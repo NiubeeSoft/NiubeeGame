@@ -5145,3 +5145,81 @@ test "rigid prop: R27 damped drift class seed 93154 - in-window re-sleep, contai
 test "rigid prop: R27 damped drift class seed 93155 - in-window re-sleep, contained stretch, deterministic" {
     assert rpt_r27_damped_drift_run(93155u64)
 }
+
+// ------------------------------------------------- R29 correction observer ---
+
+/// R29 prop-lane containment band (MEASURED figures + margin): the capped-
+/// tick final-pass corrections span 2.22e-4 .. 1.244e-3 m/s across the two
+/// seeded depths (n=12 seed 97012: 222-286 micro; n=16 seed 97016: 1035-
+/// 1244 micro - depth RAISES the tail, the convergence-rate picture the
+/// fixed lane's d14 figure anchors). The lower edge keeps the fixed lane's
+/// viability boundary verbatim (an eps <= 1e-4 gate NEVER fires - every
+/// measured floor sits above it, 2.2x margin at the worst draw); the upper
+/// edge carries ~4x margin over the worst measured draw as the divergence
+/// guard. Deeper chains than 16 scale the tail up further (the honest
+/// boundary - recorded not claimed, the R23/R25 cap-saturation shape).
+const RPT_R29_CORR_MIN: f32 = 1.0e-4f32
+const RPT_R29_CORR_MAX: f32 = 5.0e-3f32
+
+/// R29 deep-chain correction-observer lane (the seeded extension of the fixed
+/// suite's R29 witness): the plateau pin at adaptive-budget depths on seeded
+/// kicks - the regime the early-exit ticket targets (the R28 firewall lane's
+/// scene class). The observer-ON twins step the R28 firewall schedule (kick at
+/// tick 5, seeded magnitude); asserts:
+///   - non-vacuity: capped ticks exist (the transient genuinely caps - the
+///     early-exit question's target regime is exercised),
+///   - containment: every capped tick's final-pass correction sits in the band
+///     (MEASURED figures + margin; wider than the fixed lane's because depth
+///     and kick magnitude vary),
+///   - determinism: element-wise every step (rigid_states_equal now covers
+///     the corr lane),
+///   - neutrality: an observer-OFF world matches the body state element-wise
+///     every step (rpt_bodies_same - the recording reads state only).
+fn rpt_corr_observer_run(n: u64, seed: u64) -> bool {
+    let wa = rpt_deep_chain_build(n)
+    let wb = rpt_deep_chain_build(n)
+    let wc = rpt_deep_chain_build(n)
+    wa.vel_corr_watch = true
+    wb.vel_corr_watch = true
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let r = rng_new(seed)
+    let (kick_mag, _r2) = rpt_range(r, 3.0f32, 5.0f32)
+    let capped = 0u64
+    let corr_min = 1.0e9f32
+    let corr_max = 0.0f32
+    let t = 0u64
+    while t < 250u64 {
+        if t == 5u64 {
+            assert rigid_apply_impulse(mut wa, n - 1u64, v3(kick_mag, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wb, n - 1u64, v3(kick_mag, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wc, n - 1u64, v3(kick_mag, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        rigid_step(mut wc, dt, g)
+        assert rigid_states_equal(wa, wb)
+        assert rpt_bodies_same(wa, wc)
+        if wa.last_vel_iters >= 80u64 {
+            capped = capped + 1u64
+            let c = wa.last_vel_corr
+            if c < corr_min { corr_min = c }
+            if c > corr_max { corr_max = c }
+        }
+        t = t + 1u64
+    }
+    // Non-vacuity: the transient genuinely caps (the deep chain's velocity
+    // lane runs its budget - the early-exit question's target regime).
+    assert capped > 0u64
+    // Containment band (the RPT_R29_CORR_MIN/MAX doc carries the measured
+    // figures + margin; the lower edge IS the fixed lane's viability
+    // boundary - an eps <= 1e-4 gate never fires on any capped tick).
+    assert corr_min > RPT_R29_CORR_MIN
+    assert corr_max < RPT_R29_CORR_MAX
+    return true
+}
+
+test "rigid prop: R29 deep-chain correction observer - the plateau holds across seeded depths (early-exit non-viability containment)" {
+    assert rpt_corr_observer_run(12u64, 97012u64)
+    assert rpt_corr_observer_run(16u64, 97016u64)
+}

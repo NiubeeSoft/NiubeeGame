@@ -9180,3 +9180,100 @@ test "scene-editor: se_hover_node_pan gates + composes the pan-aware pick" {
     assert se_hover_node_pan(d, meshes, lay, true, 798u64, 172u64, 0i64, 0i64) == se_hover_node(d, meshes, lay, true, 798u64, 172u64)
     assert se_hover_node_pan(d, meshes, lay, true, 798u64, 172u64, 0i64, 0i64) == 0i64
 }
+
+// ------------------------------------------------- Tree-pane scroll ---
+// Arc D deepening part 29: the hierarchy pane's wheel-scroll row window -
+// the cap/mapper pair mirroring the timeline/props scroll precedent
+// (se_tl_scroll_max / se_prop_scroll_max, se_prop_row_at_scrolled). The
+// neutrality contract (scroll = 0 reproduces the unscrolled mapper exactly)
+// and the window-fit invariant (the painted window never exceeds the pane's
+// row capacity) are pinned element-wise; the round-trip geometry ties the
+// mapper to the paint's row positions (node at absolute row k paints at
+// SE_TREE_ROWS_Y0 + (k - scroll) * SE_TREE_ROW_H).
+
+test "scene-editor: se_tree_scroll_max - capacity boundary, monotonicity, window fit" {
+    // The pane fits exactly (SE_LAYOUT_STATUS_Y - SE_TREE_ROWS_Y0) /
+    // SE_TREE_ROW_H = 45 whole rows: at or below the capacity nothing moves
+    // (small trees stay byte-neutral), one row past it scrolls by one.
+    assert SE_TREE_ROWS_CAP == 45u64
+    assert se_tree_scroll_max(0u64) == 0u64
+    assert se_tree_scroll_max(1u64) == 0u64
+    assert se_tree_scroll_max(44u64) == 0u64
+    assert se_tree_scroll_max(45u64) == 0u64
+    assert se_tree_scroll_max(46u64) == 1u64
+    assert se_tree_scroll_max(60u64) == 15u64
+    assert se_tree_scroll_max(100u64) == 55u64
+    // Monotonic non-decreasing + the window-fit invariant over a wide range:
+    // for every n, the remaining visible rows (n - max) never exceed the
+    // pane's capacity (the scroll window always fits the painted band).
+    let n = 0u64
+    while n <= 300u64 {
+        let m = se_tree_scroll_max(n)
+        let left = if n > m { n - m } else { 0u64 }
+        assert left <= SE_TREE_ROWS_CAP
+        if n > 0u64 { assert m >= se_tree_scroll_max(n - 1u64) }
+        n = n + 1u64
+    }
+}
+
+test "scene-editor: se_tree_row_at_scrolled neutrality at scroll = 0" {
+    // The neutrality contract: the unscrolled form reproduces se_tree_row_at
+    // EXACTLY - element-wise over the probe grid (above the band, every row
+    // band, past the last row) for the empty forest, the small tree (no
+    // scroll reachable) and the overflowing tree.
+    let vis = Vec.new<u64>()
+    vis.push(0u64); vis.push(1u64); vis.push(5u64); vis.push(45u64); vis.push(46u64); vis.push(60u64)
+    let y = 0u64
+    while y <= 700u64 {
+        let i = 0u64
+        while i < vis.len() {
+            assert se_tree_row_at_scrolled(vis[i], 0u64, y) == se_tree_row_at(vis[i], y)
+            i = i + 1u64
+        }
+        y = y + 1u64
+    }
+}
+
+test "scene-editor: se_tree_row_at_scrolled maps the scroll window (round trip)" {
+    // A 60-flat-root doc: the visible-row list matches the node count (the
+    // mapper's input) and the ABSOLUTE row under y resolves through the
+    // scroll offset: display band r maps to absolute scroll + r; the paint
+    // position of absolute row k (SE_TREE_ROWS_Y0 + (k - scroll) * ROW_H)
+    // round-trips back to k through the mapper (the paint-map inverse - the
+    // R136/R148 ONE-source-of-truth invariant's geometric half).
+    let d = si_doc_new()
+    let i = 0u64
+    while i < 60u64 {
+        let nm = "N".clone()
+        std.text.push_u64(mut nm, i)
+        d.nodes.push(se_t_node(nm, "".clone(), 0.0f32, 0.0f32, 0.0f32))
+        i = i + 1u64
+    }
+    let vrows = se_visible_rows(d, Vec.new<u64>())
+    assert vrows.len() == 60u64
+    let smax = se_tree_scroll_max(vrows.len())
+    assert smax == 15u64
+    // Every scroll offset in [0, smax]: the round trip holds for every
+    // absolute row inside the window, and the bands past the last PAINTED
+    // row miss (the stale-offset guard's geometric twin).
+    let s = 0u64
+    while s <= smax {
+        let k = s
+        while k < vrows.len() {
+            let yk = SE_TREE_ROWS_Y0 + (k - s) * SE_TREE_ROW_H + SE_TREE_ROW_H / 2u64
+            assert se_tree_row_at_scrolled(vrows.len(), s, yk) == k.to_i64()
+            k = k + 1u64
+        }
+        // The band one row past the last painted row misses.
+        let y_past = SE_TREE_ROWS_Y0 + (vrows.len() - s) * SE_TREE_ROW_H + 1u64
+        assert se_tree_row_at_scrolled(vrows.len(), s, y_past) == -1i64
+        s = s + 1u64
+    }
+    // Above the row band misses regardless of scroll; an empty forest misses.
+    assert se_tree_row_at_scrolled(60u64, 5u64, SE_TREE_ROWS_Y0 - 1u64) == -1i64
+    assert se_tree_row_at_scrolled(0u64, 0u64, 100u64) == -1i64
+    // The scrolled-out rows above the window are unreachable (the gap this
+    // arc closes: before scroll existed they were off-screen forever).
+    assert se_tree_row_at_scrolled(60u64, 5u64, SE_TREE_ROWS_Y0 + 3u64) == 5i64
+    assert se_tree_row_at_scrolled(60u64, 0u64, SE_TREE_ROWS_Y0 + 3u64) == 0i64
+}

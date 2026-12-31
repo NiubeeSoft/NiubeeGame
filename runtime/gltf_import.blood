@@ -5456,9 +5456,10 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
 }
 
 // ---------------------------------------------------------------------------
-// JPEG baseline decode (Arc A deepening part 20 - the import arc's SECOND
-// texture format): a PURE function set decoding BASELINE sequential JPEG
-// files into canonical RGBA8 pixels, mirroring png_decode's contract exactly
+// JPEG decode (Arc A deepening part 20 baseline + part 25 progressive - the
+// import arc's SECOND texture format): a PURE function set decoding BASELINE
+// (SOF0) and PROGRESSIVE (SOF2) sequential JPEG files into canonical RGBA8
+// pixels, mirroring png_decode's contract exactly
 // (input bytes -> { ok, err, w, h, rgba }; fail-closed refusals with EMPTY
 // payload; determinism: same input -> element-wise identical output, pinned
 // by the oracle tests). No filesystem, no host services, no clock, no RNG -
@@ -5480,18 +5481,49 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
 //      per spec (Kraft over-subscription refuses; INCOMPLETE tables are
 //      ACCEPTED - missing codes simply never occur, a stray code fails the
 //      range walk at decode time); interleaved single scan only.
+//      PART 25 ADDS progressive (SOF2) decode on the SAME frame/table/IDCT/
+//      color machinery: spectral selection (Ss/Se) + successive approximation
+//      (Ah/Al) across multiple scans, the four jdphuff.c decode methods
+//      (DC_first / AC_first transmit point-transformed values coef << Al;
+//      DC_refine ORs a raw bit; AC_refine runs the correction-bit /
+//      newly-nonzero point-transform algorithm), RAW-coefficient accumulation
+//      across scans (dequant + IDCT once after the last scan - the jdcoefct.c
+//      whole_image model), per-scan local Huffman-table resolution (progressive
+//      encoders REDEFINE tables between scans - a later DHT wins), and the
+//      full libjpeg-turbo progressive scan script (validated bit-faithful
+//      against djpeg -nosmooth). Progressive is a TRANSMISSION optimization:
+//      the decoded pixels match a baseline encode of the same quality exactly
+//      (the progressive==baseline byte-exact cross-check pins this).
 // DEFERRED (documented blocker matrix - every one REFUSES fail-closed, none
 //      decodes silently wrong):
-//   - Progressive (SOF2 / multi-scan): needs successive-approximation +
-//     DC-error-refinement passes; SOF2 marker refuses JPEG_E_FORMAT.
-//   - Arithmetic coding (SOF9/SOF10 + DAC): different entropy stage; refuse.
+//   - Arithmetic coding (SOF9/SOF10 + DAC): a SEPARATE probability-based
+//     entropy coder (QMC/QM arithmetic coding with adaptive probability
+//     models, context clustering, and a causal bit-stream reader) - NOT a
+//     variant of the Huffman lane. BLOCKER MATRIX (why deferred, R143-R148
+//     P0-verdict pattern): (1) the JBIG-style QM/QMC decoder state machine +
+//     probability estimation (~400 lines, a second full entropy stage beside
+//     the Huffman one already landed), (2) the DAC (define arithmetic coding
+//     table) segment + per-scan table selection, (3) the MPC/LSD-style
+//     context modeling shared with lossless/JPEG-LS, (4) no ground-truth
+//     emitter - Pillow/libjpeg-turbo CANNOT emit arithmetic JPEG (measured),
+//     so an oracle witness would need a hand-rolled encoder. Rare in real
+//     assets (libjpeg-turbo/mozjpeg/Pillow all emit Huffman); refuses
+//     JPEG_E_FORMAT at the SOF9/SOF10 marker.
+//   - Progressive successive-approximation edge cases beyond the libjpeg-turbo
+//     script: the decoder handles ANY valid (Ss, Se, Ah, Al) sequence
+//     (validated against the spec's start_pass rules), but the ORACLE assets
+//     witness the libjpeg-turbo default script (Al in {0,1,2}); deeper
+//     bit-plane progressions (Al up to 13) are implemented but carry no
+//     ground-truth witness (Pillow emits only the default script).
 //   - 16-bit / lossless / differential / hierarchical (SOF1/3/5/6/7/13/14/15,
 //     DNL, SOP, DHP): refuse JPEG_E_FORMAT.
 //   - 4-component frames (CMYK/YCCK Adobe JPEG): refuse JPEG_E_FORMAT at
 //     SOF parse (the color-conversion lane is Y-only / YCbCr-only).
-//   - Non-interleaved or multi-scan baseline (ns != ncomp, second SOS):
-//     refuse JPEG_E_FORMAT (Pillow/libjpeg-turbo always emit one interleaved
-//     scan; the deferral keeps the MCU machinery single-path).
+//   - Non-interleaved or multi-scan BASELINE (SOF0 with ns != ncomp, or a
+//     second SOS on a SOF0 file): refuse JPEG_E_FORMAT (Pillow/libjpeg-turbo
+//     always emit one interleaved baseline scan; the deferral keeps the
+//     baseline MCU machinery single-path - progressive SOF2 multi-scan is
+//     LANDED above, this is baseline-only).
 //   - 4:1:1 oracle coverage: Pillow CANNOT emit 4:1:1 (measured: subsampling
 //     '4:1:1' falls back to 4:2:0 on Pillow 12.3.0), so the landed sampling
 //     matrix has no ground-truth witness for it even though the decoder
@@ -5541,18 +5573,21 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
 //                       without EOI; EOI before the scan completed; bit fetch
 //                       past the span end mid-decode; expected RST missing at
 //                       a restart boundary
-//   3  JPEG_E_FORMAT    unsupported variant (any SOF other than SOF0/DHT,
+//   3  JPEG_E_FORMAT    unsupported variant (any SOF other than SOF0/SOF2/DHT,
 //                       DNL/SOP/DHP), precision != 8, component count not in
 //                       {1,3}, zero dimensions, sampling factors 0 or >4 or
 //                       non-divisor of the frame maxima, duplicate component
 //                       ids, DQT Pq != 0 / Tq > 3 / duplicate id, DHT Tc > 1
-//                       / Th > 3 / duplicate id / total symbols outside
+//                       / Th > 3 / total symbols outside
 //                       [1,256] / Kraft over-subscribed / DC symbol > 15,
 //                       SOF segment-length mismatch, referenced DQT/DHT
-//                       undefined, SOS ns != ncomp / ns outside [1,4] /
-//                       length mismatch / unknown component id / Ss != 0 /
-//                       Se != 63 / Ah-Al != 0, DRI interval 0 / length != 4 /
-//                       duplicate, APP14 transform != 0
+//                       undefined, DRI interval 0 / length != 4 / duplicate,
+//                       APP14 transform != 0. BASELINE (SOF0) SOS additionally
+//                       refuses ns != ncomp / Ss != 0 / Se != 63 / Ah-Al != 0
+//                       and a duplicate DHT id; PROGRESSIVE (SOF2) SOS instead
+//                       refuses DC band Se != 0 / AC band Ss > Se or Se > 63 /
+//                       AC multi-component / refinement Al != Ah-1 / Al > 13
+//                       (a duplicate DHT id is ACCEPTED - the later table wins).
 //   4  JPEG_E_MARKER    marker-placement violations: misaligned walk (a
 //                       non-FF byte where a marker must start), unknown or
 //                       reserved marker bytes (incl. TEM, JPGn, post-EOI
@@ -5717,14 +5752,19 @@ fn jpeg_qtab_find(tabs: Vec<JpegQTab>, tq: u64) -> Option<u64> {
     return .None
 }
 
-/// Find a Huffman table by (class, id) (linear - at most 8 entries).
+/// Find a Huffman table by (class, id) - returns the LAST match so a progressive
+/// redefinition (a later DHT carrying the same id, which libjpeg-turbo emits
+/// between progressive scans) wins. Baseline files carry no duplicates (the DHT
+/// parser refuses them), so last == first there; linear scan, at most a handful
+/// of entries.
 fn jpeg_huff_find(tabs: Vec<JpegHuff>, tc: u64, th: u64) -> Option<u64> {
-    let i = 0u64
-    while i < tabs.len() {
-        if tabs[i].tc == tc && tabs[i].th == th {
-            return .Some(i)
+    let i = tabs.len()
+    while i > 0u64 {
+        let j = i - 1u64
+        if tabs[j].tc == tc && tabs[j].th == th {
+            return .Some(j)
         }
-        i = i + 1u64
+        i = j
     }
     return .None
 }
@@ -5892,6 +5932,17 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
     let span_end = 0u64
     let rst_pos = Vec.new<u64>()
     let scan_start = 0u64
+    // Progressive (SOF2) state: the raw-coefficient buffer the multi-scan
+    // accumulation fills (part 25). prog_blocks holds one 64-coefficient block
+    // per sample block in NATURAL order, RAW (never dequantized during the
+    // scans - dequant + IDCT run once after the last scan, the jdcoefct.c
+    // whole_image model). prog_bx/prog_by are the per-component block-grid
+    // dimensions; prog_off the per-component block offset (in i64 units).
+    let progressive = false
+    let prog_blocks = Vec.new<i64>()
+    let prog_bx = Vec.new<u64>()
+    let prog_by = Vec.new<u64>()
+    let prog_off = Vec.new<u64>()
     // Per-component planes at FULL resolution (filled by the entropy decode;
     // declared here so the post-walk merge can read them).
     let planes = Vec.new<u8>()
@@ -5926,8 +5977,13 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
             }
             have_eoi = true
             // pos == len here: the loop exits naturally.
-        } else if m == 0xC0u64 {
-            // ---- SOF0 (baseline frame header) ----
+        } else if m == 0xC0u64 || m == 0xC2u64 {
+            // ---- SOF0 (baseline) / SOF2 (progressive) frame header ----
+            // Both share the identical segment layout (precision, dims,
+            // component list); the ONLY difference is the scan structure
+            // (SOF0 = one interleaved scan, SOF2 = multi-scan), handled at
+            // the SOS branch + the post-walk merge. Arithmetic frames
+            // (SOF9/SOF10) stay refused by the catch-all below.
             if sof_seen || sos_seen {
                 err = JPEG_E_FORMAT
                 return .None
@@ -6039,6 +6095,30 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
             ncomp = nc
             hmax = nh
             vmax = nv
+            if m == 0xC2u64 {
+                // PROGRESSIVE (SOF2): allocate the raw-coefficient buffer the
+                // multi-scan accumulation fills. Block grid per component:
+                // (MCUs_x * hx) x (MCUs_y * vy); each block = 64 RAW i64
+                // coefficients in natural order. Bounded by JPEG_MAX_PIXELS
+                // (checked at the dimension cap above, before any allocation).
+                progressive = true
+                let pmcux = nh * 8u64
+                let pmcuy = nv * 8u64
+                let pmxn = (fw2 + pmcux - 1u64) / pmcux
+                let pmyn = (fh2 + pmcuy - 1u64) / pmcuy
+                let ptotal = 0u64
+                let pi = 0u64
+                while pi < nc {
+                    let pbx = pmxn * comps[pi].hx
+                    let pby = pmyn * comps[pi].vy
+                    prog_bx.push(pbx)
+                    prog_by.push(pby)
+                    prog_off.push(ptotal * 64u64)
+                    ptotal = ptotal + pbx * pby
+                    pi = pi + 1u64
+                }
+                prog_blocks = Vec.filled<i64>(ptotal * 64u64, 0i64)
+            }
             sof_seen = true
         } else if m == 0xDBu64 {
             // ---- DQT (quantization tables) ----
@@ -6123,7 +6203,12 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                     err = JPEG_E_FORMAT
                     return .None
                 }
-                if jpeg_huff_find(dhts, tc, th).is_some() {
+                // A duplicate (tc, th) refuses on a BASELINE file (fail-closed,
+                // the R144 discipline). Progressive files legitimately REDEFINE
+                // tables between scans (libjpeg-turbo emits a fresh DHT before
+                // each scan), so a duplicate is ACCEPTED here and the later
+                // definition wins (jpeg_huff_find returns the last match).
+                if jpeg_huff_find(dhts, tc, th).is_some() && !progressive {
                     err = JPEG_E_FORMAT
                     return .None
                 }
@@ -6257,8 +6342,11 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                 err = JPEG_E_TRUNC
                 return .None
             }
-            if sos_seen {
-                // Multi-scan (progressive-style) baseline: deferred.
+            if sos_seen && !progressive {
+                // A second SOS on a BASELINE (SOF0) file: multi-scan baseline
+                // stays deferred (refuse). Progressive (SOF2) files legitimately
+                // carry multiple scans - they fall through to the progressive
+                // decode branch below instead.
                 err = JPEG_E_FORMAT
                 return .None
             }
@@ -6288,57 +6376,64 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                 err = JPEG_E_FORMAT
                 return .None
             }
-            // Interleaved-only (documented deferral): the scan must cover
-            // every frame component (Pillow/libjpeg-turbo always emit this).
-            if ns != ncomp {
-                err = JPEG_E_FORMAT
-                return .None
+            if !progressive {
+                // Interleaved-only (documented deferral): the scan must cover
+                // every frame component (Pillow/libjpeg-turbo always emit this).
+                if ns != ncomp {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
             }
             if plen != 1u64 + 2u64 * ns + 3u64 {
                 err = JPEG_E_FORMAT
                 return .None
             }
-            let si = 0u64
-            while si < ns {
-                let ca = seg_at + 1u64 + si * 2u64
-                let cs = bytes[ca].to_u64()
-                let ptda = bytes[ca + 1u64].to_u64()
-                let td = ptda >> 4u64
-                let ta = ptda & 15u64
-                if td > 3u64 || ta > 3u64 {
-                    err = JPEG_E_FORMAT
-                    return .None
-                }
-                let found = -1i64
-                let fj = 0u64
-                while fj < ncomp {
-                    if comps[fj].cid == cs {
-                        found = fj.to_i64()
+            if !progressive {
+                let si = 0u64
+                while si < ns {
+                    let ca = seg_at + 1u64 + si * 2u64
+                    let cs = bytes[ca].to_u64()
+                    let ptda = bytes[ca + 1u64].to_u64()
+                    let td = ptda >> 4u64
+                    let ta = ptda & 15u64
+                    if td > 3u64 || ta > 3u64 {
+                        err = JPEG_E_FORMAT
+                        return .None
                     }
-                    fj = fj + 1u64
+                    let found = -1i64
+                    let fj = 0u64
+                    while fj < ncomp {
+                        if comps[fj].cid == cs {
+                            found = fj.to_i64()
+                        }
+                        fj = fj + 1u64
+                    }
+                    if found < 0i64 {
+                        err = JPEG_E_FORMAT
+                        return .None
+                    }
+                    if jpeg_huff_find(dhts, 0u64, td).is_none() || jpeg_huff_find(dhts, 1u64, ta).is_none() {
+                        err = JPEG_E_FORMAT
+                        return .None
+                    }
+                    comps[found.to_u64()].td = td.to_i64()
+                    comps[found.to_u64()].ta = ta.to_i64()
+                    si = si + 1u64
                 }
-                if found < 0i64 {
+                let ss = bytes[seg_at + 1u64 + 2u64 * ns].to_u64()
+                let se = bytes[seg_at + 2u64 + 2u64 * ns].to_u64()
+                let ahAl = bytes[seg_at + 3u64 + 2u64 * ns].to_u64()
+                if ss != 0u64 || se != 63u64 || ahAl != 0u64 {
                     err = JPEG_E_FORMAT
                     return .None
                 }
-                if jpeg_huff_find(dhts, 0u64, td).is_none() || jpeg_huff_find(dhts, 1u64, ta).is_none() {
-                    err = JPEG_E_FORMAT
-                    return .None
-                }
-                comps[found.to_u64()].td = td.to_i64()
-                comps[found.to_u64()].ta = ta.to_i64()
-                si = si + 1u64
-            }
-            let ss = bytes[seg_at + 1u64 + 2u64 * ns].to_u64()
-            let se = bytes[seg_at + 2u64 + 2u64 * ns].to_u64()
-            let ahAl = bytes[seg_at + 3u64 + 2u64 * ns].to_u64()
-            if ss != 0u64 || se != 63u64 || ahAl != 0u64 {
-                err = JPEG_E_FORMAT
-                return .None
             }
             // ---- entropy span scan: locate the scan's end (the next real
             // marker) and record RST positions (DRI active). Stuffing (FF00)
-            // is transparent; an unterminated span is truncation. ----
+            // is transparent; an unterminated span is truncation. Reset per
+            // scan: a progressive file carries many scans, each with its own
+            // restart markers (baseline has exactly one scan). ----
+            rst_pos = Vec.new<u64>()
             scan_start = pos
             let sp = pos
             let terminated = false
@@ -6377,6 +6472,7 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
             pos = span_end
             sos_seen = true
             scan_done = true
+            if !progressive {
             // ---- entropy decode (baseline sequential, MCU-ordered) ----
             let mcux = hmax * 8u64
             let mcuy = vmax * 8u64
@@ -6544,13 +6640,415 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                 }
                 mcu = mcu + 1u64
             }
+            } else {
+                // ---- PROGRESSIVE scan decode (SOF2 multi-scan) ----
+                // Parse this scan's component selection + spectral-selection
+                // (Ss/Se) + successive-approximation (Ah/Al) params, validate
+                // per jdphuff.c start_pass_phuff_decoder, resolve the scan's
+                // Huffman tables LOCALLY (progressive encoders redefine tables
+                // between scans - never stored in comps), then accumulate RAW
+                // coefficients into prog_blocks. The four decode methods mirror
+                // jdphuff.c exactly: DC_first / AC_first transmit point-
+                // transformed full values (coef << Al); DC_refine / AC_refine
+                // refine bits (DC ORs a raw bit; AC uses the correction-bit /
+                // newly-nonzero point-transform algorithm). Dequantization +
+                // IDCT happen ONCE after the last scan (post-walk merge).
+                let pns = ns
+                let sel_c = Vec.new<u64>()
+                let sel_td = Vec.new<u64>()
+                let sel_ta = Vec.new<u64>()
+                let psi = 0u64
+                while psi < pns {
+                    let ca = seg_at + 1u64 + psi * 2u64
+                    let cs = bytes[ca].to_u64()
+                    let ptda = bytes[ca + 1u64].to_u64()
+                    let td = ptda >> 4u64
+                    let ta = ptda & 15u64
+                    if td > 3u64 || ta > 3u64 {
+                        err = JPEG_E_FORMAT
+                        return .None
+                    }
+                    let found = -1i64
+                    let fj = 0u64
+                    while fj < ncomp {
+                        if comps[fj].cid == cs {
+                            found = fj.to_i64()
+                        }
+                        fj = fj + 1u64
+                    }
+                    if found < 0i64 {
+                        err = JPEG_E_FORMAT
+                        return .None
+                    }
+                    sel_c.push(found.to_u64())
+                    sel_td.push(td)
+                    sel_ta.push(ta)
+                    psi = psi + 1u64
+                }
+                let pss = bytes[seg_at + 1u64 + 2u64 * pns].to_u64()
+                let pse = bytes[seg_at + 2u64 + 2u64 * pns].to_u64()
+                let pahAl = bytes[seg_at + 3u64 + 2u64 * pns].to_u64()
+                let pah = pahAl >> 4u64
+                let pal = pahAl & 15u64
+                let is_dc = pss == 0u64
+                if is_dc {
+                    if pse != 0u64 {
+                        err = JPEG_E_FORMAT
+                        return .None
+                    }
+                } else {
+                    if pss > pse || pse > 63u64 {
+                        err = JPEG_E_FORMAT
+                        return .None
+                    }
+                    if pns != 1u64 {
+                        // AC scans carry exactly one component (spec MUST).
+                        err = JPEG_E_FORMAT
+                        return .None
+                    }
+                }
+                if pah != 0u64 && pal != pah - 1u64 {
+                    // Successive-approximation refinement: Al must equal Ah-1.
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if pal > 13u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                // Resolve this scan's Huffman tables locally (guard-then-bind).
+                let pdct = Vec.new<u64>()
+                if is_dc && pah == 0u64 {
+                    let ci = 0u64
+                    while ci < pns {
+                        let di = jpeg_huff_find(dhts, 0u64, sel_td[ci])
+                        if di.is_none() {
+                            err = JPEG_E_FORMAT
+                            return .None
+                        }
+                        if di is .Some(div) {
+                            pdct.push(div)
+                        }
+                        ci = ci + 1u64
+                    }
+                }
+                let pakt = 0u64
+                if !is_dc {
+                    let ai = jpeg_huff_find(dhts, 1u64, sel_ta[0])
+                    if ai.is_none() {
+                        err = JPEG_E_FORMAT
+                        return .None
+                    }
+                    if ai is .Some(aiv) {
+                        pakt = aiv
+                    }
+                }
+                // MCU geometry + per-scan accumulation state.
+                let pcmcux = hmax * 8u64
+                let pcmcuy = vmax * 8u64
+                let pmxn = (fw + pcmcux - 1u64) / pcmcux
+                let pmyn = (fh + pcmcuy - 1u64) / pcmcuy
+                let ptot_mcu = pmxn * pmyn
+                let pst = JbSt { pos: scan_start, cur: 0u64, bitidx: 0u64 }
+                let pdc = Vec.filled<i64>(ncomp, 0i64)
+                let peob = 0u64
+                let prst_i = 0u64
+                let pp1 = 1i64 << pal.to_i64()
+                let pm1 = 0i64 - (1i64 << pal.to_i64())
+                let pal_i = pal.to_i64()
+                if is_dc {
+                    // ---- DC scan (interleaved): frame-MCU raster, the scan's
+                    // components interleaved per MCU (the baseline MCU order).
+                    let pmcu = 0u64
+                    while pmcu < ptot_mcu {
+                        if dri > 0u64 && pmcu > 0u64 && pmcu % dri == 0u64 {
+                            if prst_i >= rst_pos.len() {
+                                err = JPEG_E_TRUNC
+                                return .None
+                            }
+                            let rp = rst_pos[prst_i]
+                            if bytes[rp] != 0xFFu8 || bytes[rp + 1u64] < 0xD0u8 || bytes[rp + 1u64] > 0xD7u8 {
+                                err = JPEG_E_TRUNC
+                                return .None
+                            }
+                            pst.pos = rp + 2u64
+                            pst.cur = 0u64
+                            pst.bitidx = 0u64
+                            prst_i = prst_i + 1u64
+                            let rc = 0u64
+                            while rc < ncomp {
+                                pdc[rc] = 0i64
+                                rc = rc + 1u64
+                            }
+                        }
+                        let pmx = pmcu % pmxn
+                        let pmy = pmcu / pmxn
+                        let pci = 0u64
+                        while pci < pns {
+                            let cidx = sel_c[pci]
+                            let comp = comps[cidx]
+                            let phx = comp.hx
+                            let pvy = comp.vy
+                            let pbr = 0u64
+                            while pbr < pvy {
+                                let pbc = 0u64
+                                while pbc < phx {
+                                    let pbx = pmx * phx + pbc
+                                    let pby = pmy * pvy + pbr
+                                    let boff = prog_off[cidx] + (pby * prog_bx[cidx] + pbx) * 64u64
+                                    if pah == 0u64 {
+                                        // DC_first: point-transformed diff + predictor.
+                                        let dct = dhts[pdct[pci]]
+                                        let cat = jpeg_huff_sym(dct, bytes, span_end, mut pst, mut err)
+                                        if gt_fail(err) {
+                                            return .None
+                                        }
+                                        if cat > 15u64 {
+                                            err = JPEG_E_HUFF
+                                            return .None
+                                        }
+                                        let diff = 0i64
+                                        if cat > 0u64 {
+                                            let dv = jb_bits(bytes, span_end, cat, mut pst, mut err)
+                                            if gt_fail(err) {
+                                                return .None
+                                            }
+                                            if dv < (1u64 << (cat - 1u64)) {
+                                                diff = dv.to_i64() - ((1u64 << cat) - 1u64).to_i64()
+                                            } else {
+                                                diff = dv.to_i64()
+                                            }
+                                        }
+                                        pdc[cidx] = pdc[cidx] + diff
+                                        prog_blocks[boff] = pdc[cidx] << pal_i
+                                    } else {
+                                        // DC_refine: the raw next bit OR'd at Al.
+                                        let bit = jb_bit(bytes, span_end, mut pst, mut err)
+                                        if gt_fail(err) {
+                                            return .None
+                                        }
+                                        if bit == 1u64 {
+                                            prog_blocks[boff] = prog_blocks[boff] | pp1
+                                        }
+                                    }
+                                    pbc = pbc + 1u64
+                                }
+                                pbr = pbr + 1u64
+                            }
+                            pci = pci + 1u64
+                        }
+                        pmcu = pmcu + 1u64
+                    }
+                } else {
+                    // ---- AC scan (single component): MCU-interleaved block
+                    // order (frame-MCU raster, the component's hx x vy blocks
+                    // per MCU) - the libjpeg-turbo consume_data visit order.
+                    let cidx = sel_c[0]
+                    let comp = comps[cidx]
+                    let phx = comp.hx
+                    let pvy = comp.vy
+                    let act = dhts[pakt]
+                    let pmcu = 0u64
+                    while pmcu < ptot_mcu {
+                        if dri > 0u64 && pmcu > 0u64 && pmcu % dri == 0u64 {
+                            if prst_i >= rst_pos.len() {
+                                err = JPEG_E_TRUNC
+                                return .None
+                            }
+                            let rp = rst_pos[prst_i]
+                            if bytes[rp] != 0xFFu8 || bytes[rp + 1u64] < 0xD0u8 || bytes[rp + 1u64] > 0xD7u8 {
+                                err = JPEG_E_TRUNC
+                                return .None
+                            }
+                            pst.pos = rp + 2u64
+                            pst.cur = 0u64
+                            pst.bitidx = 0u64
+                            prst_i = prst_i + 1u64
+                            peob = 0u64
+                        }
+                        let pmx = pmcu % pmxn
+                        let pmy = pmcu / pmxn
+                        let pbr = 0u64
+                        while pbr < pvy {
+                            let pbc = 0u64
+                            while pbc < phx {
+                                let pbx = pmx * phx + pbc
+                                let pby = pmy * pvy + pbr
+                                let boff = prog_off[cidx] + (pby * prog_bx[cidx] + pbx) * 64u64
+                                if pah == 0u64 {
+                                    // ---- AC_first: run/level + category, the
+                                    // value point-transformed (<< Al). EOBRUN
+                                    // compresses runs of all-zero blocks. ----
+                                    if peob > 0u64 {
+                                        peob = peob - 1u64
+                                    } else {
+                                        let pk = pss
+                                        while pk <= pse {
+                                            let rs = jpeg_huff_sym(act, bytes, span_end, mut pst, mut err)
+                                            if gt_fail(err) {
+                                                return .None
+                                            }
+                                            let run = rs >> 4u64
+                                            let lev = rs & 15u64
+                                            if lev > 0u64 {
+                                                let kk = pk + run
+                                                if kk > 63u64 {
+                                                    err = JPEG_E_HUFF
+                                                    return .None
+                                                }
+                                                let lv = jb_bits(bytes, span_end, lev, mut pst, mut err)
+                                                if gt_fail(err) {
+                                                    return .None
+                                                }
+                                                let val = lv.to_i64()
+                                                let sval = if lv < (1u64 << (lev - 1u64)) {
+                                                    val - ((1u64 << lev) - 1u64).to_i64()
+                                                } else {
+                                                    val
+                                                }
+                                                let nat = zscan[kk]
+                                                prog_blocks[boff + nat] = sval << pal_i
+                                                // Advance past the run AND the
+                                                // placed coefficient (jdphuff.c:
+                                                // k += r, then the for-loop k++).
+                                                pk = kk + 1u64
+                                            } else if run == 15u64 {
+                                                // ZRL: skip 15 zeros + the
+                                                // for-loop increment (k += 15, k++).
+                                                pk = pk + 16u64
+                                            } else {
+                                                peob = 1u64 << run
+                                                if run > 0u64 {
+                                                    let eb = jb_bits(bytes, span_end, run, mut pst, mut err)
+                                                    if gt_fail(err) {
+                                                        return .None
+                                                    }
+                                                    peob = peob + eb
+                                                }
+                                                peob = peob - 1u64
+                                                break
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // ---- AC_refine: the point-transform
+                                    // correction-bit algorithm (jdphuff.c
+                                    // decode_mcu_AC_refine). k is carried from
+                                    // the decode loop into the EOB-continuation
+                                    // loop (set once, never reset). ----
+                                    let pk = pss
+                                    if peob == 0u64 {
+                                        while pk <= pse {
+                                            let rs = jpeg_huff_sym(act, bytes, span_end, mut pst, mut err)
+                                            if gt_fail(err) {
+                                                return .None
+                                            }
+                                            let run = (rs >> 4u64).to_i64()
+                                            let lev = rs & 15u64
+                                            if lev == 0u64 && run != 15i64 {
+                                                // EOB: buffer the run, stop here.
+                                                // NOTE: unlike AC_first, the
+                                                // AC_refine EOB does NOT decrement
+                                                // here - jdphuff.c decrements
+                                                // EOBRUN only in the continuation
+                                                // block below (the current band is
+                                                // NOT "processed at this moment").
+                                                peob = 1u64 << run.to_u64()
+                                                if run > 0i64 {
+                                                    let eb = jb_bits(bytes, span_end, run.to_u64(), mut pst, mut err)
+                                                    if gt_fail(err) {
+                                                        return .None
+                                                    }
+                                                    peob = peob + eb
+                                                }
+                                                break
+                                            }
+                                            let sval = 0i64
+                                            if lev > 0u64 {
+                                                // newly nonzero: read the sign bit.
+                                                let sb = jb_bit(bytes, span_end, mut pst, mut err)
+                                                if gt_fail(err) {
+                                                    return .None
+                                                }
+                                                if sb == 1u64 {
+                                                    sval = pp1
+                                                } else {
+                                                    sval = pm1
+                                                }
+                                            }
+                                            // Advance over already-nonzero
+                                            // (correction bits) and still-zero
+                                            // coefficients; stop at the target.
+                                            let mut_run = run
+                                            while true {
+                                                let nat = zscan[pk]
+                                                if prog_blocks[boff + nat] != 0i64 {
+                                                    let cb = jb_bit(bytes, span_end, mut pst, mut err)
+                                                    if gt_fail(err) {
+                                                        return .None
+                                                    }
+                                                    if cb == 1u64 && (prog_blocks[boff + nat] & pp1) == 0i64 {
+                                                        if prog_blocks[boff + nat] >= 0i64 {
+                                                            prog_blocks[boff + nat] = prog_blocks[boff + nat] + pp1
+                                                        } else {
+                                                            prog_blocks[boff + nat] = prog_blocks[boff + nat] + pm1
+                                                        }
+                                                    }
+                                                } else {
+                                                    mut_run = mut_run - 1i64
+                                                    if mut_run < 0i64 {
+                                                        break
+                                                    }
+                                                }
+                                                pk = pk + 1u64
+                                                if pk > pse {
+                                                    break
+                                                }
+                                            }
+                                            if lev > 0u64 {
+                                                prog_blocks[boff + zscan[pk]] = sval
+                                            }
+                                            pk = pk + 1u64
+                                        }
+                                    }
+                                    if peob > 0u64 {
+                                        // EOB continuation: append correction
+                                        // bits to the remaining nonzero coefs.
+                                        while pk <= pse {
+                                            let nat = zscan[pk]
+                                            if prog_blocks[boff + nat] != 0i64 {
+                                                let cb = jb_bit(bytes, span_end, mut pst, mut err)
+                                                if gt_fail(err) {
+                                                    return .None
+                                                }
+                                                if cb == 1u64 && (prog_blocks[boff + nat] & pp1) == 0i64 {
+                                                    if prog_blocks[boff + nat] >= 0i64 {
+                                                        prog_blocks[boff + nat] = prog_blocks[boff + nat] + pp1
+                                                    } else {
+                                                        prog_blocks[boff + nat] = prog_blocks[boff + nat] + pm1
+                                                    }
+                                                }
+                                            }
+                                            pk = pk + 1u64
+                                        }
+                                        peob = peob - 1u64
+                                    }
+                                }
+                                pbc = pbc + 1u64
+                            }
+                            pbr = pbr + 1u64
+                        }
+                        pmcu = pmcu + 1u64
+                    }
+                }
+            }
         } else if m == 0x01u64 || m == 0xD8u64 || (m >= 0xD0u64 && m <= 0xD7u64) {
             // TEM / SOI-again / RST-outside-the-span: placement violations.
             err = JPEG_E_MARKER
             return .None
         } else if m == 0xDCu64 || m == 0xD3u64 || m == 0xD4u64 || (m >= 0xC1u64 && m <= 0xCFu64) {
             // Recognized-but-unsupported features: DNL, SOP, DHP and every
-            // SOF/DAC variant outside SOF0/DHT (progressive, arithmetic,
+            // SOF/DAC variant outside SOF0/SOF2/DHT (arithmetic SOF9/SOF10,
             // lossless, 16-bit, differential, hierarchical).
             err = JPEG_E_FORMAT
             return .None
@@ -6564,6 +7062,75 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
     if !have_eoi {
         err = JPEG_E_TRUNC
         return .None
+    }
+    if progressive {
+        // ---- progressive final reconstruction (part 25): dequantize the
+        // accumulated RAW coefficients, IDCT, and nearest-upsample into the
+        // component planes. The baseline merge below then reads them exactly
+        // as it does for a baseline decode (same YCbCr -> RGB lane). One block
+        // at a time; pcoefs is reused scratch. Dequantization here is the ONLY
+        // one (the scans accumulated raw values - jdcoefct.c whole_image model).
+        planes = Vec.filled<u8>(ncomp * fw * fh, 0u8)
+        let pcoefs = Vec.filled<f64>(64, 0.0f64)
+        let ci = 0u64
+        while ci < ncomp {
+            let comp = comps[ci]
+            let qi = jpeg_qtab_find(dqs, comp.tq)
+            if qi.is_none() {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if qi is .Some(qiv) {
+                let qt = dqs[qiv]
+                let pbx = prog_bx[ci]
+                let pby = prog_by[ci]
+                let off = prog_off[ci]
+                let sx = hmax / comp.hx
+                let sy = vmax / comp.vy
+                let by = 0u64
+                while by < pby {
+                    let bx = 0u64
+                    while bx < pbx {
+                        let boff = off + (by * pbx + bx) * 64u64
+                        let zz = 0u64
+                        while zz < 64u64 {
+                            pcoefs[zz] = (prog_blocks[boff + zz] * qt.vals[zz].to_i64()).to_f64()
+                            zz = zz + 1u64
+                        }
+                        let samples = jpeg_idct(pcoefs, ct)
+                        let base_x = bx * 8u64 * sx
+                        let base_y = by * 8u64 * sy
+                        let rr = 0u64
+                        while rr < 8u64 {
+                            let cc = 0u64
+                            while cc < 8u64 {
+                                let sv = samples[rr * 8u64 + cc] + 128.0f64
+                                let pv = std.f64.floor(sv + 0.5f64)
+                                let cl = jpeg_clamp255(pv)
+                                let dy = 0u64
+                                while dy < sy {
+                                    let dx = 0u64
+                                    while dx < sx {
+                                        let px = base_x + cc * sx + dx
+                                        let py = base_y + rr * sy + dy
+                                        if px < fw && py < fh {
+                                            planes[ci * fw * fh + py * fw + px] = cl
+                                        }
+                                        dx = dx + 1u64
+                                    }
+                                    dy = dy + 1u64
+                                }
+                                cc = cc + 1u64
+                            }
+                            rr = rr + 1u64
+                        }
+                        bx = bx + 1u64
+                    }
+                    by = by + 1u64
+                }
+            }
+            ci = ci + 1u64
+        }
     }
     // ---- merge component planes -> canonical RGBA8 ----
     let stride = fw * fh
@@ -6601,10 +7168,12 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
 // Public API (mirrors png_decode's surface exactly).
 // ---------------------------------------------------------------------------
 
-/// Decode a baseline JPEG file's bytes into canonical RGBA8. Fail-closed:
-/// ok=false + err code + empty rgba on any refusal (see the module code
-/// table). Scope: SOF0 / 8-bit / Huffman / interleaved single scan; the
-/// deferred variants refuse with their documented codes.
+/// Decode a baseline (SOF0) or progressive (SOF2) JPEG file's bytes into
+/// canonical RGBA8. Fail-closed: ok=false + err code + empty rgba on any
+/// refusal (see the module code table). Scope: 8-bit / Huffman / grayscale +
+/// YCbCr; baseline interleaved single scan AND progressive multi-scan
+/// (spectral selection + successive approximation); the deferred variants
+/// (arithmetic SOF9/SOF10, 16-bit, lossless, ...) refuse with their codes.
 pub fn jpeg_decode(bytes: [u8]) -> JpegImage {
     let err = JPEG_OK
     let d = jpeg_decode_inner(bytes, mut err)

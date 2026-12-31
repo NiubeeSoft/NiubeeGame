@@ -150,6 +150,19 @@
 # accumulator is write-only within a step - the R17 falsification holds
 # post-R143/R145/R147). The exact values pin the baseline so any scheme
 # shifting the deep-chain economics fires the contract) -
+# PLUS the R29 velocity-loop early-exit economics witness (velcorr_probe: the
+# d14 kick chain's per-pass correction plateau under the gated observer lane -
+# the gap-list #1 post-R148. MEASURED over the SAME 500-tick schedule as
+# warm_econ: 478 capped ticks whose final-pass max linear corrections span
+# 1.47e-4 .. 6.98e-4 m/s - a geometric-convergence tail ~2 orders ABOVE the
+# RB_BLOCK_DELTA_EPS deadband, so the no-op fixed-point exit never fires mid-
+# transient. The R29 assessment measured residual-gated early exits against
+# this plateau and found them non-viable as a fixed-point-preserving lever:
+# every threshold that fires (eps >= 1e-3) shifts the per-step answer by a
+# systematic ~1e-2 m/s residual, and every non-shifting threshold (eps <= 1e-4)
+# never fires - the 95.6% capped figure is genuine convergence work. The ok
+# band pins capped=478 exactly + the plateau band so a convergence-rate change
+# fires the contract) -
 # NOTE the R134 motor_hold shape change: the terminal linear velocity is now
 # printed in MICRO units (vmic=) as a bounded residual - the merged block
 # lands the coincidence rows Tikhonov-regularized instead of the sequential
@@ -242,6 +255,23 @@ echo "$OUT" | grep -q "\[rigid\] boxchain_damped settled_at=[1-9][0-9]* peak_mil
 # landing, a budget-curve change) fires this contract and forces the
 # re-evaluation with the new mechanism.
 echo "$OUT" | grep -q "\[rigid\] warm_econ vel_total=38262 jpos_total=22922 capped=478 ok=true" || { echo "FAIL: R28 warm-start economic baseline witness failed (deep-chain iteration economics shifted?)"; exit 1; }
+# R29 velocity-loop early-exit economics contract: the d14 kick chain's per-
+# pass correction plateau under the gated observer lane - the gap-list #1
+# post-R148. MEASURED over the SAME 500-tick schedule as warm_econ: 478 capped
+# ticks (the baseline reproduced exactly) whose final-pass max linear
+# corrections span 1.47e-4 .. 6.98e-4 m/s - a geometric-convergence tail ~2
+# orders ABOVE the RB_BLOCK_DELTA_EPS deadband (1e-6), so the no-op fixed-point
+# exit never fires mid-transient. The R29 assessment measured residual-gated
+# early exits against this plateau: every threshold that fires (eps >= 1e-3,
+# first crossing at passes 31-71) shifts the per-step answer by a systematic
+# ~1e-2 m/s residual (budget-scaling + per-step-isolation evidence on the R29
+# banner), and every non-shifting threshold (eps <= 1e-4) never fires - the
+# 95.6% capped figure is genuine convergence work, not waste. The grep pins
+# capped=478 exactly (scene identity + non-vacuity); the corr figures are
+# value-agnostic (the in-binary ok band carries the measured 1e-4 viability
+# boundary + 2e-3 divergence guard), so a convergence-rate change that would
+# reopen the early-exit question fires the contract.
+echo "$OUT" | grep -q "\[rigid\] velcorr_probe capped=478 corr_min_micro=[0-9]\+ corr_max_micro=[0-9]\+ ok=true" || { echo "FAIL: R29 velocity-loop correction-observer witness failed (deep-chain correction plateau shifted?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] merged_chain budget=8 settle=[1-9][0-9]* iters=[0-9]\+ stretch_m=[0-9]\+ ok=true" || { echo "FAIL: R133 merged-block reduced-budget chain witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_roll vx=[0-9]\+ wz_abs=[0-9]\+ roll_res=[0-9]\+ drift=[0-9]\+ ok=true" || { echo "FAIL: capsule roll witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_drop settled_at=[1-9][0-9]* pen=[0-9]\+ frozen=true ok=true" || { echo "FAIL: capsule drop witness failed"; exit 1; }

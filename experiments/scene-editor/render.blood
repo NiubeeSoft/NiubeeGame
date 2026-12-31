@@ -62,6 +62,10 @@ const STATUS_Y: u64 = niubee.runtime.SE_LAYOUT_STATUS_Y
 // diverge. The values reproduce the pre-arc hardcoded constants EXACTLY.
 const TREE_ROWS_Y0: u64 = niubee.runtime.SE_TREE_ROWS_Y0
 const ROW_H: u64 = niubee.runtime.SE_TREE_ROW_H
+// Part 29: the tree-pane row CAPACITY aliased from the core (the scroll
+// window's size - the row loop, the selection accent and the edit-field
+// overlay share ONE constant; SE_TL_MAX_ROWS precedent).
+const TREE_ROWS_CAP: u64 = niubee.runtime.SE_TREE_ROWS_CAP
 const INDENT: u64 = 10u64
 // Property-panel row geometry (Arc D deepening part 3): the whitelisted-field
 // rows paint top-to-bottom from PROP_ROW_Y at PROP_ROW_H spacing - the numeric
@@ -480,90 +484,142 @@ fn se_fmt_q3(v: f32) -> str {
     return out
 }
 
-/// Build the TreeView for the document: one row per se_tree_rows entry,
-/// parents mapped to their row position (-1 for roots). Rebuilt per frame -
-//  expansion state resets from the app-side collapse set every frame.
-///
-/// Stage-3 defect fix: tv_add starts rows COLLAPSED and uir_draw_tree filters
-/// by ancestor expansion - without an expansion pass here the panel painted
-/// ONLY root rows (the old "all-expanded" comment was aspirational; no code
-/// ever expanded). Every row with children is now expanded unless its node
-/// sits in the app-side collapsed set.
-fn se_build_tree(d: niubee.runtime.SceneDoc, rows: Vec<niubee.runtime.SeRow>, mut tv: niubee.runtime.TreeView, collapsed: Vec<u64>) -> Vec<u64> {
-    let ids = Vec.new<u64>()
-    let i = 0u64
-    while i < rows.len() {
-        let row = rows[i]
-        let parent_row = -1i64
-        let n = d.nodes[row.node]
-        if n.parent.len() > 0u64 {
-            // Locate the parent node's row position.
-            let pidx = niubee.runtime.se_find(d, n.parent.clone())
-            if pidx is .Some(pi) {
-                let j = 0u64
-                while j < rows.len() {
-                    if rows[j].node == pi { parent_row = j.to_i64(); break }
-                    j = j + 1u64
+/// Tree-row label glyphs (Arc D deepening part 29): the TreeView kernel's
+/// label pass replicated through the PUBLIC primitives (uitext_glyph_cp +
+/// fb_set_pixel - uir_draw_text_at is private to niubee.runtime) so the
+/// scroll-windowed row paint can skip rows the kernel has no window
+/// vocabulary for (uir_draw_tree paints EVERY visible row of its TreeView
+/// from y0; ui_render.blood is outside this arc's file set). Fidelity is by
+/// construction: same glyph data, same (CELL_W + TRACKING) pitch, same
+/// 5-row cell, same flat color; the kernel's bounds clip is fb_set_pixel's.
+/// At scroll = 0 the windowed paint reproduces the kernel's output exactly
+/// (every prior scenario's BMP witness is the empirical proof).
+fn se_r_tree_label(mut fb: niubee.runtime.Framebuffer, text: str, x: u64, y: u64) {
+    let ci = 0u64
+    for ch in text.chars() {
+        let g_opt = niubee.runtime.uitext_glyph_cp(ch)
+        if g_opt is .Some(g) {
+            let bx = x + ci * (niubee.runtime.UITEXT_CELL_W + niubee.runtime.UITEXT_TRACKING)
+            let ry2 = 0u64
+            while ry2 < niubee.runtime.UITEXT_CELL_H {
+                let row = if ry2 == 0u64 { g[0] } else { if ry2 == 1u64 { g[1] } else { if ry2 == 2u64 { g[2] } else { if ry2 == 3u64 { g[3] } else { g[4] } } } }
+                let rx2 = 0u64
+                while rx2 < niubee.runtime.UITEXT_CELL_W {
+                    if (row & (1u8 << rx2.to_u8())) != 0u8 {
+                        niubee.runtime.fb_set_pixel(mut fb, bx + rx2, y + ry2, 235u8, 235u8, 235u8)
+                    }
+                    rx2 = rx2 + 1u64
                 }
+                ry2 = ry2 + 1u64
             }
         }
-        let id = niubee.runtime.tv_add(mut tv, parent_row, d.nodes[row.node].name.clone())
-        ids.push(id)
-        i = i + 1u64
+        ci = ci + 1u64
     }
-    // Expansion pass: expand every row that has children, minus the collapsed
-    // set (leaf rows' expansion state is irrelevant - they have no children).
-    let k = 0u64
-    while k < rows.len() {
-        let node = rows[k].node
-        let has_kids = niubee.runtime.se_children(d, node).len() > 0u64
-        if has_kids && !ui_collapsed_has(collapsed, node) {
-            let _t = niubee.runtime.tv_toggle(mut tv, ids[k])
-        }
-        k = k + 1u64
-    }
-    return ids
 }
 
-/// Node tree panel: header, selection accent, TreeView kernel rows.
-fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, lay: niubee.runtime.SeLayout, hov: SeHover) {
+/// Node tree panel: header, selection accent, scroll-windowed row paint.
+/// Scroll-aware (Arc D deepening part 29): `scroll` names the first visible
+/// tree row (the wheel-scroll row window - the tl_scroll/prop_scroll
+/// precedent). The pane fits SE_TREE_ROWS_CAP whole rows; content beyond
+/// scrolls, clamped defensively into [0, se_tree_scroll_max(vrows.len())]
+/// (a stale offset - a collapse shrinking the row list - can never read
+/// past it, the timeline's soff form). The hover tint and the click
+/// router's mapper ride the SAME offset through se_tree_row_at_scrolled
+/// (the R136/R148 ONE-source-of-truth invariant: paint and pick can never
+/// diverge under scroll). Row geometry replicates the retired TreeView
+/// kernel's paint EXACTLY (indent guides, expand markers, labels - the
+/// expansion state derives from the app-side collapse set, the kernel's
+/// per-frame rebuild source): a row shows iff every strict ancestor is
+/// expanded (se_visible_rows), depth comes from the pre-order walk
+/// (SeRow.depth), the marker marks rows with children (filled square
+/// expanded, hollow ring collapsed). At scroll = 0 the window covers every
+/// visible row and the frame is byte-identical to the pre-part-29 paint
+/// (the neutrality contract).
+fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, lay: niubee.runtime.SeLayout, scroll: u64, hov: SeHover) {
     // Panel spans from below the menu bar to above the status line.
     niubee.runtime.fb_fill_rect(mut fb, lay.tree_x, MENUBAR_H + 4u64, lay.tree_w, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
     se_text(mut fb, "SCENE HIERARCHY", (lay.tree_x + 6u64).to_f32(), 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
-    let rows = niubee.runtime.se_tree_rows(d)
+    let vrows = niubee.runtime.se_visible_rows(d, collapsed)
+    // Defensive clamp (the timeline's soff form): a stale offset never reads
+    // past the row list.
+    let smax = niubee.runtime.se_tree_scroll_max(vrows.len())
+    let soff = scroll
+    if soff > smax { soff = smax }
     // Hover pass (Arc D deepening part 15): the VISIBLE row under the pointer
     // tints slate - subtle, distinct from the selection accent. Gated by the
     // pane hit-test (the same resolver the click router uses) so a pointer
     // over another pane never tints tree rows; painted BEFORE the selection
     // accent, which covers the identical band footprint, so a hovered AND
-    // selected row keeps its selection read (selection wins). The tree kernel
-    // glyphs paint last over both (countable on top).
+    // selected row keeps its selection read (selection wins). Part 29: the
+    // row mapper is the SCROLL-AWARE core form (at scroll = 0 it reproduces
+    // se_tree_row_at EXACTLY) and the tint boxes the DISPLAY row (absolute
+    // index minus the scroll offset - hri >= soff by the mapper's
+    // construction, so the subtraction never underflows). The row glyphs
+    // paint last over both (countable on top).
     if hov.on && niubee.runtime.se_layout_hit_test(lay, hov.x, hov.y) == niubee.runtime.SE_PANE_TREE {
-        let vrows = niubee.runtime.se_visible_rows(d, collapsed)
-        let hri = niubee.runtime.se_tree_row_at(vrows.len(), hov.y)
+        let hri = niubee.runtime.se_tree_row_at_scrolled(vrows.len(), soff, hov.y)
         if hri >= 0i64 {
-            let hy = TREE_ROWS_Y0 + hri.to_u64() * ROW_H
+            let hy = TREE_ROWS_Y0 + (hri.to_u64() - soff) * ROW_H
             niubee.runtime.fb_fill_rect(mut fb, lay.tree_x + 2u64, hy, lay.tree_w - 4u64, ROW_H, HOV_R, HOV_G, HOV_B)
         }
     }
     // Selection accent behind the selected node's row - aligned to the VISIBLE
     // row layout (stage 3): with collapse active, drawn row positions come
-    // from se_visible_rows, not the full pre-order list.
+    // from se_visible_rows, not the full pre-order list. Part 29: WINDOW-
+    // BOUNDED - an off-window selection paints NOTHING (the row is not on
+    // screen; the accent would float over the wrong band).
     if selected != niubee.runtime.SE_NO_SEL {
-        let vrows = niubee.runtime.se_visible_rows(d, collapsed)
         let i = 0u64
         while i < vrows.len() {
             if vrows[i].node == selected {
-                let ry = TREE_ROWS_Y0 + i * ROW_H
-                niubee.runtime.fb_fill_rect(mut fb, lay.tree_x + 2u64, ry, lay.tree_w - 4u64, ROW_H, ACC_R, ACC_G, ACC_B)
+                if i >= soff && i < soff + TREE_ROWS_CAP {
+                    let ry = TREE_ROWS_Y0 + (i - soff) * ROW_H
+                    niubee.runtime.fb_fill_rect(mut fb, lay.tree_x + 2u64, ry, lay.tree_w - 4u64, ROW_H, ACC_R, ACC_G, ACC_B)
+                }
                 break
             }
             i = i + 1u64
         }
     }
-    let tv = niubee.runtime.tv_new()
-    let _ids = se_build_tree(d, rows, mut tv, collapsed)
-    let _drawn = niubee.runtime.uir_draw_tree(mut fb, tv, lay.tree_x + 4u64, TREE_ROWS_Y0, ROW_H, INDENT)
+    // Row window paint: absolute rows [soff, min(soff + CAP, len)) at display
+    // pitch; the window always fits (soff <= smax => soff + CAP >= vis, and
+    // vis - soff <= CAP by se_tree_scroll_max's whole-row division), so no
+    // bottom clip is reachable - the pane's band holds exactly CAP rows.
+    let x0 = lay.tree_x + 4u64
+    let i = soff
+    while i < vrows.len() && i < soff + TREE_ROWS_CAP {
+        let row = vrows[i]
+        let ry = TREE_ROWS_Y0 + (i - soff) * ROW_H
+        let depth = row.depth
+        // Indent guides: one vertical line per depth level (kernel pass).
+        let dp = 0u64
+        while dp < depth {
+            niubee.runtime.fb_fill_rect(mut fb, x0 + dp * INDENT + INDENT / 2u64, ry, 1u64, ROW_H, 90u8, 90u8, 90u8)
+            dp = dp + 1u64
+        }
+        // Expand marker when any child exists (the kernel's has_kids scan
+        // equals se_children's count); filled square expanded, hollow ring
+        // collapsed - the expansion state derives from the app-side collapse
+        // set (the kernel's per-frame rebuild source).
+        let has_kids = niubee.runtime.se_children(d, row.node).len() > 0u64
+        let mx = x0 + depth * INDENT
+        if has_kids && ROW_H >= 8u64 {
+            let my = ry + ROW_H / 2u64 - 2u64
+            if !ui_collapsed_has(collapsed, row.node) {
+                niubee.runtime.fb_fill_rect(mut fb, mx + 1u64, my, 5u64, 5u64, 200u8, 200u8, 60u8)
+            } else {
+                niubee.runtime.fb_fill_rect(mut fb, mx + 1u64, my, 5u64, 1u64, 200u8, 200u8, 60u8)
+                niubee.runtime.fb_fill_rect(mut fb, mx + 1u64, my + 4u64, 5u64, 1u64, 200u8, 200u8, 60u8)
+                niubee.runtime.fb_fill_rect(mut fb, mx + 1u64, my, 1u64, 5u64, 200u8, 200u8, 60u8)
+                niubee.runtime.fb_fill_rect(mut fb, mx + 4u64, my, 1u64, 5u64, 200u8, 200u8, 60u8)
+            }
+        }
+        // Label glyphs after the marker column (the kernel's text pass).
+        let tx = mx + 8u64
+        let nname = d.nodes[row.node].name.clone()
+        se_r_tree_label(mut fb, nname, tx, ry + 2u64)
+        i = i + 1u64
+    }
 }
 
 /// Property panel: selected node's identity, whitelisted fields and its
@@ -1024,13 +1080,30 @@ fn se_r_rsz_indicator(mut fb: niubee.runtime.Framebuffer, lay: niubee.runtime.Se
 /// font has no case folding - DISPLAY is uppercase, the committed buffer keeps
 /// the typed bytes); a 1px caret marks the cursor. Falls back to the first row
 /// position when the selection has no row (add-mode with no selection).
-fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, text: str, cursor: u64, lay: niubee.runtime.SeLayout) {
+/// Scroll-aware (Arc D deepening part 29): `scroll` rides the SAME offset the
+/// row paint uses (defensively clamped like it); the box lands on the
+/// selected row's DISPLAY position, and an off-window selection paints
+/// NOTHING (the row is not on screen - the field would float over the wrong
+/// band). At scroll = 0 the behavior is byte-identical (the window covers
+/// every visible row).
+fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, scroll: u64, text: str, cursor: u64, lay: niubee.runtime.SeLayout) {
     let ry = TREE_ROWS_Y0
     if selected != niubee.runtime.SE_NO_SEL && selected < d.nodes.len() {
         let rows = niubee.runtime.se_visible_rows(d, collapsed)
+        let smax = niubee.runtime.se_tree_scroll_max(rows.len())
+        let soff = scroll
+        if soff > smax { soff = smax }
         let i = 0u64
         while i < rows.len() {
-            if rows[i].node == selected { ry = TREE_ROWS_Y0 + i * ROW_H; break }
+            if rows[i].node == selected {
+                if i >= soff && i < soff + TREE_ROWS_CAP {
+                    ry = TREE_ROWS_Y0 + (i - soff) * ROW_H
+                } else {
+                    // Off-window selection: the field paints NOTHING.
+                    return
+                }
+                break
+            }
             i = i + 1u64
         }
     }
@@ -1848,21 +1921,22 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// the resolution rides se_hover_node_pan (the pan-aware composition) so the
 /// highlight tracks its node under pan - hover/click/paint stay ONE family.
 /// tl_scroll / prop_scroll (Arc D deepening part 16) carry the wheel-scroll
-/// row windows into the timeline and property panels; at 0 both panels paint
-/// exactly as before (the neutrality contract).
+/// row windows into the timeline and property panels; tree_scroll (Arc D
+/// deepening part 29) carries it into the hierarchy pane; at 0 all three
+/// panels paint exactly as before (the neutrality contract).
 /// cp (Arc D deepening part 28) carries the persistent middle-button pan
 /// offset into the preview camera (se_r_preview + the hover overlay + the
 /// hover pick all ride se_preview_cam_pan with it); at (0,0) the preview
 /// paints exactly as before (the neutrality contract - the (0,0)
 /// short-circuit does zero float arithmetic).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan) -> niubee.runtime.Framebuffer {
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
-    se_r_tree(mut fb, d, selected, collapsed, lay, hov)
+    se_r_tree(mut fb, d, selected, collapsed, lay, tree_scroll, hov)
     if edit_active && edit_field.len() == 0u64 {
         // String-edit overlay: the tree-row field (stage 2). Painted BEFORE
         // the property panel - no overlap (tree vs property regions).
-        se_r_edit_field(mut fb, d, selected, collapsed, edit_text, edit_cursor, lay)
+        se_r_edit_field(mut fb, d, selected, collapsed, tree_scroll, edit_text, edit_cursor, lay)
     }
     se_r_props(mut fb, d, selected, lay, prop_scroll, hov)
     if edit_active && edit_field.len() > 0u64 {

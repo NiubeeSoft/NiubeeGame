@@ -8972,3 +8972,180 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/be_pan.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBePan2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bepan2.out" 2>&1
 cmp "$WORK/runBePan/scene_editor.bmp" "$WORK/runBePan2/scene_editor.bmp" || { echo "FAIL: scenario BE BMP not deterministic across runs"; exit 1; }
 echo "scenario BE green (middle-button pan: preview-camera pan with route-time arming + hover-stream live moves + Up-flag disarm, target-plane +40 continuity pinned + bulk band + centroid direction, clamp+cross-gesture persistence (x=499 marker), full-gesture two-axis form, tap inert, tree/timeline nopan recognition, mid-play exemption (zero refusals), doc-neutral on every run, siblings isolated, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BF (Arc D deepening part 29): TREE-PANE SCROLL - the editor gap
+# list's post-R148 item ("TREE-PANE SCROLL - assessed DISTINCT from pan ...
+# its own arc"). THE MECHANISM VERDICT (investigated): WHEEL-ONLY. The R136
+# timeline scroll + the props scroll are the template (scroll state + clamp +
+# wheel handling through the EXISTING `scroll <x> <y> <dy16>` hook - no new
+# injection grammar); the middle-button drag stays PREVIEW-only per R148 (a
+# tree-scroll drag gesture would need new State fields + HoverAt machinery
+# AND would flip the tree pane's "nopan" recognition marker - the wheel path
+# is byte-neutral for every prior frame by construction). THE SCROLL STATE:
+# tree_scroll (first visible tree row, u64) + tree_acc (fractional
+# accumulator) on EditorUi - the ROW-INDEX unit mirroring tl_scroll/
+# prop_scroll (the wheel delta in points converts to rows at SE_TREE_ROW_H;
+# the clamped accumulator keeps the window non-sticky after a collapse
+# shrinks the row list). THE CAP: se_tree_scroll_max counts WHOLE rows past
+# the pane's painted band ([SE_TREE_ROWS_Y0, SE_LAYOUT_STATUS_Y)); the pane
+# fits SE_TREE_ROWS_CAP = 45 whole rows exactly, so small trees (<= 45 rows)
+# keep max = 0 and the offset stays 0 (the byte-neutrality contract -
+# witnessed below against a small seed). THE WINDOW: the renderer paints
+# absolute rows [soff, soff + CAP) at display pitch (the retired TreeView
+# kernel's geometry replicated through the PUBLIC primitives - indent
+# guides, expand markers, labels; uir_draw_tree has no window vocabulary and
+# ui_render.blood is outside this arc's file set). HIT-TESTING rides the SAME
+# offset through se_tree_row_at_scrolled (the R136/R148 ONE-source-of-truth
+# invariant: paint and pick can never diverge under scroll) - the click
+# router's mapper is the scroll-aware core form (at scroll = 0 it reproduces
+# se_tree_row_at EXACTLY). PLAY-LOCK: SCROLL_TREE joins the CLICK/SCROLL
+# exemption (pure view state - mutates NOTHING; mid-play scrolling is allowed
+# like the R147 menu-open + R148 pan). DOC NEUTRALITY: scroll is a view op -
+# every run saves byte-identically to the no-scroll baseline. Auto-scroll-to-
+# reveal (arrow nav walking the selection off-window) stays DEFERRED (the
+# gap list's related item).
+# SEED: 60 flat roots (capacity 45 -> max_scroll 15; pre-part-29 the last 15
+# nodes painted BELOW the status line - unreachable, measured: 58 ink px in
+# the tree column under y=584). The small seed (5 roots) witnesses the
+# byte-neutrality.
+# WITNESSES:
+#   - LIVENESS + CONTINUITY (bf_scroll): one wheel-down (dy16=192 -> exactly
+#     one row at the 12px pitch) prints "scroll tree=1 max=15" and node N30's
+#     glyph band shifts UP EXACTLY 12px - the position-pinned byte-band
+#     equality probe (the R140/R142-R148 lesson: counts can be identical when
+#     rows shift; the band bytes cannot lie).
+#   - CLAMP BOTH ENDS (bf_clamp): 20 wheel-downs hold tree=15 max=15 (the
+#     cap witness - a broken cap would print a larger max or an overshooting
+#     offset); 20 wheel-ups restore tree=0 max=15 (the floor witness).
+#   - PICK UNDER SCROLL (bf_pick): after one row of scroll, clicking DISPLAY
+#     row 5 (y=110) selects ABSOLUTE row 6 (node 6) - "click tree sel=6
+#     row=6" (the unscrolled mapper would print sel=5 row=5 - the teeth
+#     mutation fires THIS marker).
+#   - SMALL-TREE BYTE-NEUTRALITY (bf_small_ctrl vs bf_small_scroll): the
+#     content band (y < 588 - the status band's plabel is path-dependent per
+#     the BB note) is BYTE-IDENTICAL with and without wheel events on a
+#     5-node tree (max=0 markers; the offset never engages).
+#   - PLAY-LOCK (bf_playlock): a mid-play wheel-down scrolls under the
+#     exemption (zero "refused op=scrolltree" markers - the J/BE idiom).
+#   - DOC NEUTRALITY: every run saves byte-identical to the no-scroll
+#     baseline (the scroll is a view op - the witnessed claim).
+#   - DETERMINISM: the bf_scroll rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) force
+#   eui.tree_scroll = 0 in the dispatch (disable the scroll application) ->
+#   the continuity probe fires (node N30's band does NOT shift) AND the
+#   tree=1 marker disappears; (2) make se_tree_row_at_scrolled ignore the
+#   scroll (return the display index) -> bf_pick fires (sel=5 instead of
+#   sel=6); (3) make se_tree_scroll_max return nrows (no cap) -> the clamp
+#   witness fires (max=60, offset overshoots 15). Restore -> green.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def node(name, parent):
+    return {"name": name, "parent": parent, "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+# Large: 60 flat roots (capacity 45 -> max_scroll 15). Small: 5 roots.
+large = {"version": 3, "nodes": [node("N%02d" % i, "") for i in range(60)], "statics": [], "boxes": [], "name": "", "notes": "", "props": [], "anims": []}
+with open(work + "/seed_bf.json", "w") as f:
+    json.dump(large, f, separators=(",", ":"))
+small = {"version": 3, "nodes": [node("N%02d" % i, "") for i in range(5)], "statics": [], "boxes": [], "name": "", "notes": "", "props": [], "anims": []}
+with open(work + "/seed_bfs.json", "w") as f:
+    json.dump(small, f, separators=(",", ":"))
+print("seed_bf.json (60 roots) + seed_bfs.json (5 roots) written")
+PYEOF
+{ echo "save $WORK/runBfBase/BF_BASE"; } > "$WORK/bf_base.script"
+{ echo "scroll 100 300 192"; echo "save $WORK/runBfScroll/BF_SCROLL"; } > "$WORK/bf_scroll.script"
+{ echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "scroll 100 300 -192"; echo "save $WORK/runBfClamp/BF_CLAMP"; } > "$WORK/bf_clamp.script"
+{ echo "scroll 100 300 192"; echo "pointer 100 110"; echo "save $WORK/runBfPick/BF_PICK"; } > "$WORK/bf_pick.script"
+{ echo "play"; echo "scroll 100 300 192"; echo "stop"; } > "$WORK/bf_playlock.script"
+{ echo "save $WORK/runBfSmallCtrl/BF_SCTRL"; } > "$WORK/bf_small_ctrl.script"
+{ echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "save $WORK/runBfSmallScroll/BF_SSCROLL"; } > "$WORK/bf_small_scroll.script"
+mkdir -p "$WORK/runBfBase" "$WORK/runBfScroll" "$WORK/runBfClamp" "$WORK/runBfPick" "$WORK/runBfPlaylock" "$WORK/runBfSmallCtrl" "$WORK/runBfSmallScroll" "$WORK/runBfScroll2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bf_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBfBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bf.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bfbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bf_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBfScroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bf.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bfscroll.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bf_clamp.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBfClamp" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bf.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bfclamp.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bf_pick.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBfPick" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bf.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bfpick.out" 2>&1
+# The play-lock run is NON-STRICT (the J/BE idiom): mid-play exemptions are the
+# witnesses; strict mode would fail any unexpected refusal by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bf_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBfPlaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bf.json" "$APP" > "$WORK/bfplaylock.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bf_small_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBfSmallCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bfs.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bfsmallctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bf_small_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBfSmallScroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bfs.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bfsmallscroll.out" 2>&1
+for f in bfbase bfscroll bfclamp bfpick bfsmallctrl bfsmallscroll; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BF $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] checks green" "$WORK/bfplaylock.out" || { echo "FAIL: scenario BF playlock not green"; tail -5 "$WORK/bfplaylock.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# LIVENESS: one wheel-down scrolls exactly one row (dy16=192 -> 12 points ->
+# one row at the 12px pitch) with the cap printed.
+grep -q "^\[se] scroll tree=1 max=15" "$WORK/bfscroll.out" || { echo "FAIL: BF scroll marker missing"; exit 1; }
+# CLAMP BOTH ENDS: 16 wheel-downs hold the cap; 16 wheel-ups restore the floor.
+grep -q "^\[se] scroll tree=15 max=15" "$WORK/bfclamp.out" || { echo "FAIL: BF cap marker missing"; exit 1; }
+grep -q "^\[se] scroll tree=0 max=15" "$WORK/bfclamp.out" || { echo "FAIL: BF floor marker missing"; exit 1; }
+# PICK UNDER SCROLL: display row 5 + scroll 1 = absolute row 6 (node 6).
+grep -q "^\[se] click tree sel=6 row=6" "$WORK/bfpick.out" || { echo "FAIL: BF pick-under-scroll marker missing"; exit 1; }
+# SMALL-TREE NEUTRALITY: the wheel events engage NOTHING (max=0, offset 0).
+grep -q "^\[se] scroll tree=0 max=0" "$WORK/bfsmallscroll.out" || { echo "FAIL: BF small-tree max=0 marker missing"; exit 1; }
+# PLAY-LOCK: mid-play the wheel scrolls under the exemption, zero refusals.
+grep -q "^\[se] scroll tree=" "$WORK/bfplaylock.out" || { echo "FAIL: BF play-lock scroll marker missing (mid-play exempted?)"; exit 1; }
+grep -q "refused op=scrolltree" "$WORK/bfplaylock.out" && { echo "FAIL: BF play-lock run refused a scroll act"; exit 1; }
+# --- DOC NEUTRALITY (the scroll is a view op) ---
+cmp "$WORK/runBfBase/BF_BASE" "$WORK/runBfScroll/BF_SCROLL" || { echo "FAIL: BF scroll mutated the doc"; exit 1; }
+cmp "$WORK/runBfBase/BF_BASE" "$WORK/runBfClamp/BF_CLAMP" || { echo "FAIL: BF clamp run mutated the doc"; exit 1; }
+cmp "$WORK/runBfBase/BF_BASE" "$WORK/runBfPick/BF_PICK" || { echo "FAIL: BF pick run mutated the doc"; exit 1; }
+cmp "$WORK/runBfSmallCtrl/BF_SCTRL" "$WORK/runBfSmallScroll/BF_SSCROLL" || { echo "FAIL: BF small-scroll mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bf_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+ctrl = read_bmp(work + "/runBfBase/scene_editor.bmp")
+scroll = read_bmp(work + "/runBfScroll/scene_editor.bmp")
+small_ctrl = read_bmp(work + "/runBfSmallCtrl/scene_editor.bmp")
+small_scroll = read_bmp(work + "/runBfSmallScroll/scene_editor.bmp")
+# LIVENESS: the tree column moved (the scroll really repainted).
+ndiff = sum(1 for y in range(44, 584) for x in range(4, 280) if px(ctrl, x, y) != px(scroll, x, y))
+assert ndiff > 50, "BF: tree column barely moved (%d px - scroll inert?)" % ndiff
+# CONTINUITY (position-pinned - the R140/R142-R148 lesson): node N30's label
+# band (ctrl: y 406..414 - row 30 at 44 + 30*12, glyphs at +2) shifts UP
+# EXACTLY one row (12px) under scroll=1: the scrolled frame's y 394..402 band
+# equals the ctrl frame's y 406..414 band BYTE-FOR-BYTE (the background is
+# the uniform panel fill + the glyphs are the only content; the hover tint
+# from the hook's position ping lands at display row 21 - y 296..308 - clear
+# of both bands).
+ok = True
+ink = 0
+for y in range(406, 414):
+    for x in range(14, 44):
+        if px(ctrl, x, y) != px(scroll, x, y - 12):
+            ok = False
+        if all(c > 200 for c in px(ctrl, x, y)):
+            ink += 1
+assert ink > 5, "BF: node N30's ctrl band carries no glyphs (stale pin? ink=%d)" % ink
+assert ok, "BF: node N30's band did not shift up exactly 12px (continuity broken)"
+# SMALL-TREE BYTE-NEUTRALITY: the content band (y < 588 - the status band's
+# plabel is path-dependent per the BB note) is IDENTICAL with and without the
+# wheel events on the 5-node tree (max=0: the offset never engages).
+for yy in range(0, 588):
+    for xx in range(0, 960):
+        assert px(small_ctrl, xx, yy) == px(small_scroll, xx, yy), \
+            "BF: small-tree wheel changed the content frame at (%d,%d)" % (xx, yy)
+print("bf px ok (tree column shifted %d px; node N30 band shifted up exactly 12px (ink=%d pinned); small-tree frames identical to control)" % (ndiff, ink))
+PYEOF
+python3 "$WORK/bf_px.py" "$WORK"
+BFP_RC=$?
+set -e
+[ "$BFP_RC" = "0" ] || { echo "FAIL: scenario BF pixel probe"; exit 1; }
+# DETERMINISM: the bf_scroll rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bf_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBfScroll2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bf.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bfscroll2.out" 2>&1
+cmp "$WORK/runBfScroll/scene_editor.bmp" "$WORK/runBfScroll2/scene_editor.bmp" || { echo "FAIL: scenario BF BMP not deterministic across runs"; exit 1; }
+echo "scenario BF green (tree-pane wheel scroll: one-row continuity pinned byte-exact (+12px band shift), clamp both ends (tree=15/floor=0 markers), pick-under-scroll resolves the absolute row (sel=6 row=6), small-tree byte-neutral (max=0, identical frames), mid-play exemption (zero refusals), doc-neutral on every run, deterministic)"

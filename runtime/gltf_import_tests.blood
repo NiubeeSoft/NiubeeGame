@@ -6894,3 +6894,163 @@ test "gltf: VP8+ALPH importer integration - bufferView image/webp rides GltfTex 
     // skip) - the same shape the VP8-opaque importer witness pins.
     assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
 }
+
+// ---------------------------------------------------------------------------
+// PART 25 (Arc A deepening part 25 - PROGRESSIVE (SOF2) JPEG texture decode).
+// Oracle constants come from runtime/gltf_tex_test_data.blood (PART 25 ADDITION
+// section, hand-authored via the /tmp generator - provenance comment there).
+// Ground truths are PILLOW'S OWN DECODE of the embedded progressive JPEGs (the
+// png_decode/jpeg_decode oracle culture). Bit-exactness is NOT expected in
+// general (libjpeg-turbo integer IDCT + fancy upsampling vs the decoder's f64
+// IDCT + nearest upsampling - the SAME structural divergence as baseline JPEG,
+// documented in gltf_import.blood's JPEG banner), so the pixel oracles pin a
+// MEASURED element-wise tolerance band. The flat / full-resolution assets
+// (grayscale, 4:4:4) land BIT-EXACT (tol 0): no chroma upsampling divergence
+// exists on those lanes, so the only divergence sources (IDCT + color rounding)
+// vanish for this content. The 4:2:0 assets carry the measured nearest-vs-fancy
+// chroma-edge band (GTT_JPG_PROG_TOL_420 / _420S). Rejections reuse the
+// gtt_jrj_case shape (fail-closed JPEG_E_* + empty payload).
+// ---------------------------------------------------------------------------
+
+test "gltf: progressive JPEG grayscale decode - BIT-EXACT vs Pillow ground truth" {
+    // Grayscale progressive: luma-only DC_first + AC_first + DC_refine +
+    // AC_refine accumulation (no chroma lane). Flat/gradient content makes the
+    // f64 IDCT agree with libjpeg-turbo's integer IDCT exactly -> tol 0.
+    let img = jpeg_decode(GTT_JPG_PROG_GRAY_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_GRAY_W && img.h == GTT_JPG_PROG_GRAY_H
+    assert img.rgba.len() == GTT_JPG_PROG_GRAY_W * GTT_JPG_PROG_GRAY_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_PROG_GRAY_RGBA, GTT_JPG_PROG_TOL_GRAY)
+}
+
+test "gltf: progressive JPEG 4:4:4 decode - near-exact vs Pillow (color-conversion rounding, tol 1)" {
+    // 4:4:4 progressive: every component at full resolution (sx = sy = 1), so
+    // nearest-neighbor upsampling equals the exact sample grid and fancy
+    // upsampling has nothing to smooth. The only divergence left is the SAME
+    // f64-vs-integer IDCT + color-conversion rounding the baseline 4:4:4 oracle
+    // pins (GTT_JPG_TOL_444 = 1): the progressive==baseline cross-check below
+    // proves the SOF2 path reproduces the SOF0 path byte-exactly, so this band
+    // is the baseline lane's established 1-level color-conversion bound.
+    let img = jpeg_decode(GTT_JPG_PROG_444_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_444_W && img.h == GTT_JPG_PROG_444_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_PROG_444_RGBA, GTT_JPG_PROG_TOL_444)
+}
+
+test "gltf: progressive JPEG 4:2:0 decode (quadrant) - measured-divergence witness (fancy vs nearest upsampling)" {
+    // The 4:2:0 quadrant asset: subsampled chroma (Y 2x2, Cb/Cr 1x1) with four
+    // flat-color quadrants meeting at sharp chroma boundaries. libjpeg-turbo's
+    // default fancy (smooth) upsampler blends across boundaries while this
+    // decoder replicates nearest-neighbor - a STRUCTURAL divergence (documented
+    // in the JPEG banner), not a decode error. The band is the MEASURED maximum
+    // element-wise deviation (GTT_JPG_PROG_TOL_420); the decode path itself is
+    // proven exact by the bit-exact grayscale/4:4:4 witnesses + the
+    // progressive==baseline cross-check below.
+    let img = jpeg_decode(GTT_JPG_PROG_420_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_420_W && img.h == GTT_JPG_PROG_420_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_PROG_420_RGBA, GTT_JPG_PROG_TOL_420)
+}
+
+test "gltf: progressive JPEG 4:2:0 decode (stripes) - measured-divergence witness" {
+    // A second 4:2:0 face (2px red/blue stripes = high chroma contrast at every
+    // chroma block boundary): the independent measured band (GTT_JPG_PROG_TOL_420S)
+    // confirms the divergence is content-dependent upsampling, not a fixed offset.
+    let img = jpeg_decode(GTT_JPG_PROG_420S_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_420S_W && img.h == GTT_JPG_PROG_420S_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_PROG_420S_RGBA, GTT_JPG_PROG_TOL_420S)
+}
+
+test "gltf: progressive JPEG determinism - double decode element-wise identical" {
+    // DETERMINISM IS PARAMOUNT: same input -> identical output bytes. Each landed
+    // asset is decoded twice and compared element-wise (gtt_rgba_eq, the exact
+    // lane - never a folded hash).
+    let a1 = jpeg_decode(GTT_JPG_PROG_GRAY_BYTES)
+    let a2 = jpeg_decode(GTT_JPG_PROG_GRAY_BYTES)
+    assert a1.ok && a2.ok
+    assert gtt_rgba_eq(a1.rgba.view_of(), a2.rgba.view_of())
+    let b1 = jpeg_decode(GTT_JPG_PROG_444_BYTES)
+    let b2 = jpeg_decode(GTT_JPG_PROG_444_BYTES)
+    assert b1.ok && b2.ok
+    assert gtt_rgba_eq(b1.rgba.view_of(), b2.rgba.view_of())
+    let c1 = jpeg_decode(GTT_JPG_PROG_420_BYTES)
+    let c2 = jpeg_decode(GTT_JPG_PROG_420_BYTES)
+    assert c1.ok && c2.ok
+    assert gtt_rgba_eq(c1.rgba.view_of(), c2.rgba.view_of())
+    let d1 = jpeg_decode(GTT_JPG_PROG_420S_BYTES)
+    let d2 = jpeg_decode(GTT_JPG_PROG_420S_BYTES)
+    assert d1.ok && d2.ok
+    assert gtt_rgba_eq(d1.rgba.view_of(), d2.rgba.view_of())
+}
+
+test "gltf: progressive == baseline decode BYTE-EXACT (transmission-optimization invariant)" {
+    // Progressive JPEG is a TRANSMISSION optimization: the same image at the
+    // same quality carries identical quantized coefficients whether sent in one
+    // interleaved scan (SOF0) or many refinement scans (SOF2). This decodes each
+    // asset's progressive (SOF2) and baseline (SOF0) encodes through their
+    // respective paths and pins BYTE-EXACT agreement - proving the multi-scan
+    // coefficient accumulation reconstructs exactly what the single-scan path
+    // produces (the R144 baseline lane is the independent control). Pillow's own
+    // progressive-vs-baseline decode is byte-identical on these assets too
+    // (measured in the generator), so this is not a tolerance artifact.
+    let p_gray = jpeg_decode(GTT_JPG_PROG_GRAY_BYTES)
+    let b_gray = jpeg_decode(GTT_JPG_PROG_GRAY_BASE_BYTES)
+    assert p_gray.ok && b_gray.ok
+    assert gtt_rgba_eq(p_gray.rgba.view_of(), b_gray.rgba.view_of())
+    let p_444 = jpeg_decode(GTT_JPG_PROG_444_BYTES)
+    let b_444 = jpeg_decode(GTT_JPG_PROG_444_BASE_BYTES)
+    assert p_444.ok && b_444.ok
+    assert gtt_rgba_eq(p_444.rgba.view_of(), b_444.rgba.view_of())
+    let p_420 = jpeg_decode(GTT_JPG_PROG_420_BYTES)
+    let b_420 = jpeg_decode(GTT_JPG_PROG_420_BASE_BYTES)
+    assert p_420.ok && b_420.ok
+    assert gtt_rgba_eq(p_420.rgba.view_of(), b_420.rgba.view_of())
+    let p_420s = jpeg_decode(GTT_JPG_PROG_420S_BYTES)
+    let b_420s = jpeg_decode(GTT_JPG_PROG_420S_BASE_BYTES)
+    assert p_420s.ok && b_420s.ok
+    assert gtt_rgba_eq(p_420s.rgba.view_of(), b_420s.rgba.view_of())
+}
+
+test "gltf: progressive JPEG importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // The R141 format-agnosticism proof for progressive: the SOF2 pixels ride
+    // the SAME GltfTex record + sampler wiring as PNG / baseline JPEG / WebP
+    // (the dispatch lives inside gt_resolve_image only; the sampler extraction
+    // is format-blind). The 4:4:4 asset is bit-exact, so the texture payload is
+    // pinned exactly.
+    let imp = gltf_import(GTT_JPG_PROG_444_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_PROG_444_W && t.h == GTT_JPG_PROG_444_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_PROG_444_RGBA, GTT_JPG_PROG_TOL_444)
+    // Sampler round-trip (the fixture's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: progressive JPEG decoder rejection battery (3 cases, exact codes + empty payloads)" {
+    // Progressive-specific refusals (the landed scope's fail-closed edges):
+    //   JPRJ_TRUNC   - a progressive file truncated mid-final-scan (no EOI):
+    //                  JPEG_E_TRUNC.
+    //   JPRJ_BADSCAN - a refinement scan whose Al != Ah-1 (illegal successive
+    //                  approximation): JPEG_E_FORMAT.
+    //   JPRJ_ARITH   - an arithmetic-coded frame (SOF9): still deferred, refuses
+    //                  JPEG_E_FORMAT (the blocker matrix - a separate probability-
+    //                  based entropy coder, substantially more work).
+    assert gtt_jrj_case(GTT_JPRJ0_BYTES, GTT_JPRJ0_CODE, GTT_JPRJ0_NAME)
+    assert gtt_jrj_case(GTT_JPRJ1_BYTES, GTT_JPRJ1_CODE, GTT_JPRJ1_NAME)
+    assert gtt_jrj_case(GTT_JPRJ2_BYTES, GTT_JPRJ2_CODE, GTT_JPRJ2_NAME)
+}
+
+
+

@@ -6564,6 +6564,46 @@ pub fn se_prop_row_at_scrolled(nfields: u64, scroll: u64, y: u64) -> i64 {
     return a.to_i64()
 }
 
+/// Tree-pane row capacity (Arc D deepening part 29): the WHOLE rows the
+/// painted band ([SE_TREE_ROWS_Y0, SE_LAYOUT_STATUS_Y)) fits at
+/// SE_TREE_ROW_H pitch - the scroll window's size. The renderer's row loop
+/// and the selection-accent / edit-field window bounds share this constant
+/// (single source of truth); (584 - 44) / 12 = 45 exactly, so a full window
+/// never leaves a partial row at the pane's bottom edge. Pure.
+pub const SE_TREE_ROWS_CAP: u64 = (SE_LAYOUT_STATUS_Y - SE_TREE_ROWS_Y0) / SE_TREE_ROW_H
+
+/// Max tree-pane scroll offset (the first visible tree row's index) for
+/// `nrows` visible rows (se_visible_rows length - collapse-filtered): rows
+/// beyond the pane's painted band scroll; at or below the capacity nothing
+/// moves (fail-safe 0 - small trees stay byte-neutral). Overflow pixels
+/// floor-divide into whole rows against the painted bottom band
+/// (the se_prop_scroll_max precedent; a partial row would stay visible,
+/// conservative - unreachable here because the band fits SE_TREE_ROWS_CAP
+/// whole rows exactly). Pure.
+pub fn se_tree_scroll_max(nrows: u64) -> u64 {
+    let content_bottom = SE_TREE_ROWS_Y0 + nrows * SE_TREE_ROW_H
+    if content_bottom <= SE_LAYOUT_STATUS_Y { return 0u64 }
+    return (content_bottom - SE_LAYOUT_STATUS_Y) / SE_TREE_ROW_H
+}
+
+/// Scroll-aware visible-tree-row mapper (Arc D deepening part 29): the
+/// ABSOLUTE row index under window-space y given the current scroll offset,
+/// or -1 on a miss (above the row band, past the last PAINTED row once
+/// scrolled, or an empty forest). The unscrolled form (scroll = 0)
+/// reproduces se_tree_row_at EXACTLY (the neutrality contract); half-open
+/// bands at SE_TREE_ROW_H pitch from SE_TREE_ROWS_Y0. The paint's row
+/// window and this mapper ride the SAME offset (the R136/R148 ONE-source-
+/// of-truth invariant: paint and pick can never diverge under scroll).
+/// Pure.
+pub fn se_tree_row_at_scrolled(vis: u64, scroll: u64, y: u64) -> i64 {
+    if vis == 0u64 { return -1i64 }
+    if y < SE_TREE_ROWS_Y0 { return -1i64 }
+    let i = (y - SE_TREE_ROWS_Y0) / SE_TREE_ROW_H
+    let a = i + scroll
+    if a >= vis { return -1i64 }
+    return a.to_i64()
+}
+
 // ------------------------------------------------- Pointer buttons ---
 
 /// Pointer-button vocabulary (Arc D deepening part 26): the button identity

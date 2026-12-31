@@ -8708,3 +8708,103 @@ test "rigid: damped free flight matches the closed-form drag-decay solution elem
     // g/c = 4.9 (MEASURED within ~0.1 at k=120 - the exact-fixed-point face).
     assert rbt_close(std.f32.abs(wd.bodies[0].lin_vel.y), 4.9f32, 0.15f32)
 }
+
+
+// ============================================================================
+// R29: VELOCITY-LOOP EARLY-EXIT ECONOMICS - THE CONVERGENCE CHARACTERIZATION
+// AND THE NEGATIVE RESULT (the physics gap-list #1 post-R148). The R28
+// assessment measured the d14 kick chain's transient running the FULL 80-
+// iteration velocity budget on 478/500 ticks (95.6% capped) and named the
+// iteration count as the prize; this witness class pins the characterization
+// that answers it: the per-pass correction tail plateaus ~2 orders ABOVE
+// RB_BLOCK_DELTA_EPS (genuine geometric-convergence work, not waste), so no
+// residual-gated early exit can both fire and preserve the per-step answer.
+// The full measurement record (per-pass profile, budget-scaling curve,
+// per-step isolation, rejected candidates) lives on the R29 stage banner in
+// physics_rigid.blood. TEETH: reverting the last_vel_corr recording fires
+// the corr-band assert (the reading stays 0.0); dropping the snapshot lane
+// fires the snapshot-replay identity test (the restored world reads 0.0).
+// ============================================================================
+
+test "rigid: R29 velocity-loop correction observer - the deep-chain transient plateaus above the deadband (early-exit non-viability guard)" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Twin A: the warm_econ schedule verbatim (kick at tick 30, body 13,
+    // 4 m/s) with the observer ON. Twin A2: its determinism twin (the
+    // equality below now covers the corr lane too). Twin B: the observer OFF
+    // - the neutrality face (the recording reads state only; stepping must
+    // stay bit-identical).
+    let wa = rbt_kick_chain_world()
+    let wa2 = rbt_kick_chain_world()
+    let wb = rbt_kick_chain_world()
+    wa.vel_corr_watch = true
+    wa2.vel_corr_watch = true
+    let capped = 0u64
+    let corr_min = 1.0e9f32
+    let corr_max = 0.0f32
+    let neutral = true
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            let _k3 = rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step (house discipline).
+        assert rigid_states_equal(wa, wa2)
+        // Neutrality face: the observer changes NO solver state.
+        if !rbt_bodies_same(wa, wb) { neutral = false }
+        if wa.last_vel_iters >= 80u64 {
+            capped = capped + 1u64
+            let c = wa.last_vel_corr
+            if c < corr_min { corr_min = c }
+            if c > corr_max { corr_max = c }
+        }
+        t = t + 1u64
+    }
+    // Non-vacuity + scene identity: the transient genuinely caps (the R28
+    // figure reproduced - 478 of 500 ticks run the full budget: 8 pre-sleep
+    // settling + 470 post-kick; the 22 sleeping ticks pay vi=1).
+    assert capped == 478u64
+    // The plateau band: MEASURED final-pass corrections 1.47e-4 .. 6.98e-4
+    // m/s across all 478 capped ticks (the geometric tail of a ~0.96/pass
+    // decay from the ~0.222 m/s gravity-kick re-convergence start). The band
+    // carries ~3x margin both ways; the lower edge is ~2 orders above
+    // RB_BLOCK_DELTA_EPS (1e-6) - the deadband gap IS why the no-op fixed-
+    // point exit never fires mid-transient.
+    assert corr_min > 5.0e-5f32
+    assert corr_max < 2.0e-3f32
+    // The viability boundary (the economic verdict's guard): MEASURED min
+    // 1.47e-4 - NO capped tick's correction ever fell below 1e-4, so a
+    // residual-gated early exit at eps <= 1e-4 would NEVER have fired (zero
+    // savings), and every firing threshold (eps >= 1e-3, first crossing at
+    // passes 31-71) leaves a systematic ~1e-2 m/s per-step residual (the
+    // budget-scaling + per-step-isolation measurements on the R29 banner).
+    // A future convergence-rate improvement that pushes the floor below 1e-4
+    // reopens the early-exit question - this assert fires and forces the
+    // re-evaluation with the new mechanism (the warm_econ re-base discipline).
+    assert corr_min > 1.0e-4f32
+    // The divergence guard: the plateau has not worsened (an energy injection
+    // or a solver regression raising the tail past 2e-3 fires here).
+    assert corr_max < 2.0e-3f32
+    // The neutrality face held every step.
+    assert neutral
+    // The snapshot-lane face: the observer config + reading ride
+    // snapshot/restore (replay identity - a restored world continues the SAME
+    // observability; dropping the snapshot copy fires the post-restore
+    // equality below, the recorded teeth mutation).
+    let snap = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap)
+    assert rigid_states_equal(wr, wa)
+    let si = 0u64
+    while si < 5u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wr, dt, g)
+        assert rigid_states_equal(wa, wr)
+        si = si + 1u64
+    }
+}

@@ -516,6 +516,34 @@ pub struct RigidWorld {
     /// last_contacts - compared in snapshots/equality, deliberately NOT in
     /// rigid_state_vec (its layout is pinned by the fixed suite).
     pub last_substeps: u64
+    /// R29 diagnostic lane (GATED observer): caller opt-in (false = the
+    /// shipped default - the recording branches never run, so stepping is
+    /// byte-identical to pre-R29 by construction). When true, the velocity
+    /// loop records last_vel_corr every step. The R29 early-exit economics
+    /// assessment measured the deep-chain transient's per-pass correction
+    /// profile and found the 80-iteration ceiling consumes GENUINE geometric-
+    /// convergence work (the correction tail plateaus ~2 orders above
+    /// RB_BLOCK_DELTA_EPS, so the no-op fixed-point exit never fires
+    /// mid-transient; every firing early-exit threshold shifts the per-step
+    /// answer - see the R29 banner). This lane makes that plateau observable
+    /// so a future convergence-rate change (a direct-solver landing, a
+    /// coupling improvement) fires the pinned witnesses CONSCIOUSLY instead
+    /// of silently reopening the early-exit question. Caller configuration
+    /// like vel_budget - copied by snapshot/restore and compared by
+    /// rigid_states_equal (a replay under a different observer setting
+    /// diverges by design).
+    pub vel_corr_watch: bool
+    /// Final-pass max LINEAR correction magnitude of the LAST substep's
+    /// velocity loop, recorded only while vel_corr_watch is true (else the
+    /// field keeps its prior value - 0.0 from construction). Derived state
+    /// like last_vel_iters - compared in snapshots/equality, deliberately NOT
+    /// in rigid_state_vec (its layout is pinned by the fixed suite). Under
+    /// CCD substepping it reports the LAST substep's final-pass value exactly
+    /// like last_vel_iters reports its final-substep count. Linear-only
+    /// scope: the prize class (deep joint chains) carries ang_vel == 0
+    /// throughout (R26/R29 measured), and the angular lanes keep their own
+    /// residual observability via the joint-error lanes.
+    pub last_vel_corr: f32
     /// Joints in insertion order (B7; solve order == determinism order).
     /// Empty for every pre-joint world - the joint pass iterates an empty
     /// list, so joint-less stepping is structurally byte-identical (the B5
@@ -573,7 +601,7 @@ pub struct RigidWorld {
 
 /// Fresh empty rigid world (no ground, no statics, no bodies).
 pub fn rigid_world_new() -> RigidWorld {
-    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_pos_iters: 0u64, last_jpos_iters: 0u64, last_substeps: 0u64, joints: Vec.new<RbJoint>(), vel_budget: 0u64, pos_budget: 0u64, jpos_budget: 0u64, island_sleep: true }
+    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_pos_iters: 0u64, last_jpos_iters: 0u64, last_substeps: 0u64, vel_corr_watch: false, last_vel_corr: 0.0f32, joints: Vec.new<RbJoint>(), vel_budget: 0u64, pos_budget: 0u64, jpos_budget: 0u64, island_sleep: true }
 }
 
 /// Quaternion conjugate (inverse for unit quaternions): rotates world vectors
@@ -1128,9 +1156,25 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     }
     let it = 0u64
     let vel_iters = 0u64
+    // R29 diagnostic lane: reused scratch for the gated per-pass correction
+    // capture (filled ONLY while vel_corr_watch is true - the not-watching
+    // path pays one Vec.new per step, the same class as the contacts Vec).
+    let watch_lv = Vec.new<Vec3>()
     while it < budget {
         vel_iters = vel_iters + 1u64
         let applied = false
+        // R29 diagnostic lane (gated): snapshot this pass's starting linear
+        // velocities. Recording reads state only - it never writes a solver
+        // lane, so watch-on stepping is byte-identical to watch-off by
+        // construction (the pinned neutrality face).
+        if w.vel_corr_watch {
+            watch_lv = Vec.new<Vec3>()
+            let wpi = 0u64
+            while wpi < n {
+                watch_lv.push(w.bodies[wpi].lin_vel)
+                wpi = wpi + 1u64
+            }
+        }
         // Phase 1: sphere kinds (frozen path, list order).
         let ci = 0u64
         while ci < contacts.len() {
@@ -1193,6 +1237,25 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
                 if rb_solve_joint_velocity(mut w, jvi, dt) { applied = true }
             }
             jvi = jvi + 1u64
+        }
+        // R29 diagnostic lane (gated): this pass's max linear correction
+        // magnitude across all bodies (every phase's effect included - the
+        // quantity an early-exit gate would read). The LAST pass's value is
+        // the step's recorded reading (last_vel_corr).
+        if w.vel_corr_watch {
+            let mc = 0.0f32
+            let wmi = 0u64
+            while wmi < n {
+                let dv = v3_sub(w.bodies[wmi].lin_vel, watch_lv[wmi])
+                let d1 = std.f32.abs(dv.x)
+                let d2 = std.f32.abs(dv.y)
+                let d3 = std.f32.abs(dv.z)
+                if d1 > mc { mc = d1 }
+                if d2 > mc { mc = d2 }
+                if d3 > mc { mc = d3 }
+                wmi = wmi + 1u64
+            }
+            w.last_vel_corr = mc
         }
         if !applied { it = budget }
         it = it + 1u64
@@ -1417,6 +1480,11 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
     // B6 lane: the substep count is simulation state (a restored world must
     // report the same gate decision as the source run), copied like the rest.
     o.last_substeps = w.last_substeps
+    // R29 lane: the correction-observer config + reading are observability
+    // state a restored world must keep (replay identity), copied like the
+    // rest.
+    o.vel_corr_watch = w.vel_corr_watch
+    o.last_vel_corr = w.last_vel_corr
     // B7 lane: joints are simulation state (a restored world must continue
     // with the SAME joint set - replay would diverge otherwise), copied
     // element-wise like every other lane (the lam accumulators ride along:
@@ -1478,6 +1546,8 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
     w.last_pos_iters = snap.last_pos_iters
     w.last_jpos_iters = snap.last_jpos_iters
     w.last_substeps = snap.last_substeps
+    w.vel_corr_watch = snap.vel_corr_watch
+    w.last_vel_corr = snap.last_vel_corr
     w.joints = Vec.new<RbJoint>()
     let ji = 0u64
     while ji < snap.joints.len() {
@@ -1504,6 +1574,8 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     if a.last_pos_iters != b.last_pos_iters { return false }
     if a.last_jpos_iters != b.last_jpos_iters { return false }
     if a.last_substeps != b.last_substeps { return false }
+    if a.vel_corr_watch != b.vel_corr_watch { return false }
+    if a.last_vel_corr != b.last_vel_corr { return false }
     if a.has_ground != b.has_ground { return false }
     if a.ground_y != b.ground_y { return false }
     if a.static_restitution != b.static_restitution { return false }
@@ -1730,6 +1802,15 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
 /// round that wants a lower box-lane ceiling must SPLIT the budget per lane
 /// (separate sphere/box constants), not cut the shared one. See the R16 stage
 /// banner PART 4 for the full table.
+/// R29 STATUS (post-R148 early-exit assessment): the 80-ceiling's consumption
+/// on the deep-chain transient (95.6% capped ticks - the warm_econ baseline)
+/// is MEASURED to be genuine geometric-convergence work, not waste: the
+/// per-pass correction tail decays at ~0.96/pass and plateaus ~2 orders above
+/// RB_BLOCK_DELTA_EPS, so no residual-gated early exit can both fire and
+/// preserve the per-step answer (the R29 banner carries the full viability
+/// measurement + the gated observer lane that pins the plateau). The keep-80
+/// decision stands; the convergence-rate lever (a joint-lane direct solver)
+/// is the quantified successor ticket.
 pub const RIGID_VEL_ITERS: u64 = 80u64
 
 /// Position-projection iterations per step. MEASURED (beta=0.2, g=20, dt=1/60):
@@ -6857,6 +6938,204 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 // prize), Euler gyroscopic terms (open), CCD sweep re-estimation (open),
 // convex hulls (open), capsule pairings (open), legacy-lane cleanup (open),
 // R139 residual boundary (unchanged).
+// ============================================================================
+// ============================================================================
+// ============================================================================
+// ============================================================================
+// ARC B DEEPENING - STAGE R29: VELOCITY-LOOP EARLY-EXIT ECONOMICS - THE
+// CONVERGENCE CHARACTERIZATION AND THE NEGATIVE RESULT (the physics gap-list
+// #1 post-R148: "Velocity-loop early-exit economics - the 95.6% capped-tick
+// figure (478/500 ticks at the 80-iter ceiling on the d14 kick chain) is the
+// measured concrete prize; warm-start was its candidate lever and is now
+// closed"). The R28 assessment measured that the d14 kick chain's transient
+// runs the FULL 80-iteration velocity budget on 478/500 ticks and named the
+// iteration count as the prize; this arc measures WHETHER a convergence-gated
+// early exit (stop when the per-pass correction falls below a residual
+// threshold instead of always running 80) saves iterations WITHOUT changing
+// the fixed point - and lands the safe subset per the R138/R144/R145/R148
+// staging template: the characterization record + the gated observer lane +
+// the pinned plateau witnesses. NO solver arithmetic changes anywhere.
+//
+// PART 1 - THE CONVERGENCE CHARACTERIZATION (the task's FIRST question: does
+//   the velocity loop converge before 80 on the deep-chain transient, or run
+//   all 80 unconverged? MEASURED with a throwaway per-pass instrumentation
+//   probe - pre/post-pass velocity snapshots, max |delta v_lin| per pass -
+//   deleted before landing; every figure reproducible from the pinned
+//   witnesses + the tables here; g=20, dt=1/60, the d14 kick chain verbatim:
+//   world anchor + 14 boxes exact-rest spawn, center distance joints rest
+//   1.0, NO contacts ever register, impulse-kicked at tick 30 after the R22
+//   unit sleep):
+//   FACE (i) THE PER-PASS RESIDUAL PROFILE (the mechanism truth): the
+//     correction is NOT a jitter floor and NOT converged - it is GENUINE
+//     GEOMETRIC CONVERGENCE truncated by the ceiling. MEASURED profile shape
+//     (stationary across the WHOLE transient - ticks 31/100/499 identical to
+//     the milli; every post-kick tick re-converges from the same start):
+//       pass 0:  ~0.222 m/s   (the gravity-kick re-convergence start,
+//                              g*dt = 0.333 class - the solver's first response)
+//       pass 1:  ~0.044 m/s   (a 5x drop in ONE pass - the block sweep's
+//                              coupled response is fast)
+//       passes 2-79: monotone geometric decay at ~0.96/pass (the deep-chain
+//                              diffusion rate), ending 6.3e-4 .. 7.0e-4 m/s
+//     at pass 79. Angular corrections are EXACTLY ZERO throughout (the
+//     translational kick + bilateral rods carry no torque - R26's ang_vel==0
+//     measurement confirmed per-pass). First-crossing statistics over all
+//     478 capped ticks: corr < 1e-2 at passes 5-13; corr < 1e-3 at passes
+//     31-71 (typical ~68); corr < 1e-4 NEVER within budget (the tail would
+//     need ~300 passes at the measured 0.96/pass rate to reach rounding
+//     level - log(1e-6/0.22)/log(0.96) ~ 300).
+//   FACE (ii) THE DEADBAND GAP (why the existing no-op exit never fires):
+//     the correction tail plateaus 2-3 orders ABOVE RB_BLOCK_DELTA_EPS
+//     (1e-6) - every pass applies above-deadband impulses, so the R138-style
+//     no-move fixed-point exit never fires mid-transient. The tick accounting
+//     resolves EXACTLY against the warm_econ baseline: 8 pre-sleep settling
+//     ticks x 80 + 22 sleeping ticks x 1 + 470 post-kick ticks x 80 = 38262
+//     (capped=478 = 8 + 470; the 22 sleeping ticks' vi=1 IS the no-op exit
+//     collecting its surplus - the existing machinery already harvests every
+//     provably-safe iteration saving).
+//   FACE (iii) THE BUDGET-SCALING TWINS (the outcome face - full-trajectory
+//     twins vs the shipped-80 baseline, 500 ticks, element-wise every step):
+//     NO convergence cliff exists - divergence begins at TICK 1 for every
+//     budget and SATURATES (does not compound; the R28 long_run precedent):
+//       n=8:  end dpos 153 milli / dvel 1.11 m/s, peak stretch 26 milli
+//       n=16: end dpos 78 milli  / dvel 0.51 m/s, peak stretch 16 milli
+//       n=24: end dpos 48 milli  / dvel 0.29 m/s, peak stretch 13 milli
+//       n=32: end dpos 30 milli  / dvel 0.18 m/s, peak stretch 12 milli
+//       n=48: end dpos 12 milli  / dvel 0.067 m/s, peak stretch 11 milli
+//       n=64: end dpos 4 milli   / dvel 21.5 milli, peak stretch 11 milli
+//     (peak-stretch containment - the 11-milli stiff-rod band - holds only at
+//     n >= 48; the reference run reproduces warm_econ EXACTLY: vel_total
+//     38262, peak 11 milli.)
+//   FACE (iv) THE PER-STEP ISOLATION (snapshot-before-step / restore / single
+//     step at budget n vs the baseline's next state - isolates per-step
+//     convergence from trajectory divergence): ALL 478 capped ticks diverge
+//     at EVERY budget below 80 (only the 22 sleeping ticks are bit-exact at
+//     any n - they run vi=1 regardless). Worst per-step |dvel|: 0.295 m/s
+//     (n=8) / 0.109 (n=32) / 0.0156 (n=64) - smooth decay, no cliff.
+//     Per-step dpos is STRUCTURALLY ZERO (positions integrate BEFORE the
+//     velocity loop and the position-projection lane reads identical
+//     geometry - the velocity-lane delta reaches positions only via the next
+//     step's pos += v*dt pairing).
+//
+// PART 2 - THE CANDIDATES (measured, chosen with evidence):
+//   (a) RESIDUAL-GATED EARLY EXIT (stop when max per-pass correction < eps,
+//       mirroring the R138 position-lane no-move exit): REJECTED on the
+//       fixed-point mandate. The eps landscape is bimodal with an empty
+//       middle: eps <= ~1e-4 NEVER FIRES on any capped tick (FACE i: the
+//       tail stays above 1e-4 through pass 79 - zero savings); eps >= 1e-3
+//       fires at passes 31-71 (~12-16% savings at the typical p1e3 ~ 68) but
+//       leaves the state short of the fixed point by the geometric sum below
+//       the cut - a SYSTEMATIC ~1e-2 m/s per-step residual (FACE iv's
+//       per-step deltas ARE that residual; FACE iii's saturated trajectory
+//       divergence is its compounding). The tail is monotone geometric
+//       convergence, NOT noise around the solution - every skipped pass is
+//       real work whose absence moves the answer. A firing gate and an
+//       unchanged answer cannot coexist on this class.
+//   (b) ITERATION-CAP REDUCTION: the SHARED constant cannot be lowered (R136
+//       PART 2's measured two-lane divergence stands: the sphere lane's cold
+//       floor ~64 is what 80 was sized for; the 8-sphere class NEVER sleeps
+//       at <= 48). The box-lane-only split (R136's recorded future candidate)
+//       WOULD cut the d14 chain's cap - but FACE iii shows n=64 changes the
+//       trajectory (end dvel 21.5 milli at tick 500; the re-sleep tick would
+//       shift past the legacy window) even though peak-stretch containment
+//       holds at n >= 48: a deliberate accuracy-for-speed trade on a class
+//       that currently WORKS (bounded drift, monotone energy decay, eventual
+//       re-sleep - the R26 record), requiring its own arc + witness re-bases
+//       (jointdeep_kick / boxchain_drift / boxchain_damped / warm_econ all
+//       ride the velocity lane's trajectories). NOT landed here - recorded
+//       as the narrowed successor ticket (the measurement is its starting
+//       point).
+//   (c) DEADBAND RAISE (RB_BLOCK_DELTA_EPS 1e-6 -> ~1e-3, letting the
+//       EXISTING no-op exit fire at the plateau): REJECTED - it is (a) by
+//       another name (the sub-threshold corrections are real, FACE iv), AND
+//       it violates the deadband's documented sizing (five orders below the
+//       smallest real signal ~0.3, six above the convergence-rounding deltas
+//       ~1e-7 - the B15 record): 1e-3 sits only ~2.7 orders below the real
+//       signal and would suppress genuine constraint corrections on the
+//       contact lanes too (the tower's fine convergence class).
+//   (d) THE REAL LEVER (recorded, not landed): raise the CONVERGENCE RATE -
+//       the joint-lane tridiagonal/direct solver (the gap-list item
+//       underneath this one) or stronger cross-body block coupling. The
+//       profile says exactly where the cost lives: the ~0.96/pass tail is the
+//       sequential diffusion over 14 links; a direct solve of the coupled
+//       chain collapses it to O(1) passes and the early-exit question moots
+//       itself (the loop converges inside any sane budget and the EXISTING
+//       no-op exit collects the surplus). The R29 measurement is that
+//       candidate's quantified starting point.
+//
+// PART 3 - THE FIXED-POINT VERDICT (the mandate's criterion): early exit
+//   CHANGES the per-step answer at every firing threshold (FACE iv: all 478
+//   capped ticks diverge at every n < 80) and shifts the settled/trajectory
+//   state at every savings-viable threshold (FACE iii: end-state deltas up
+//   to 1.11 m/s at n=8, 21.5 milli at n=64; peak-stretch containment holds
+//   only at n >= 48). It is therefore a REGRESSION as a shipping default -
+//   rejected, with the mechanism diagnosed (PART 2a: genuine geometric
+//   truncation, not jitter). The burden of proof (save iterations WITHOUT
+//   changing the answer) is answered NO on measured evidence - the R148
+//   warm-start negative's cautionary template applied verbatim.
+//
+// PART 4 - THE ECONOMIC VERDICT: the 95.6% capped-tick figure is NOT waste -
+//   it is the budget truncating genuine geometric convergence whose tail
+//   carries the state's precision. The existing no-op exit ALREADY collects
+//   every provably-safe saving (the 22 sleeping ticks pay vi=1; shallow
+//   converging scenes pay vi=1-2). The iteration prize at the deep-chain
+//   transient is reachable ONLY by trading solver accuracy (candidates b/c)
+//   or by raising the convergence rate (candidate d). The warm_econ baseline
+//   (vel_total=38262 jpos_total=22922 capped=478) HOLDS BIT-IDENTICAL - this
+//   arc ships zero iteration-economics change.
+//
+// PART 5 - WHAT SHIPS (the safe subset):
+//   - This record + the gap-item narrowing: the early-exit ticket CLOSES as
+//     falsification-once (the viability measurement above). Re-entry
+//     condition: a convergence-rate improvement (candidate d) that pushes the
+//     plateau floor toward the deadband - the pinned witnesses below FIRE on
+//     that event (the lower-edge assert is the viability boundary), forcing
+//     the re-evaluation with the new mechanism (the warm_econ re-base
+//     discipline).
+//   - The GATED OBSERVER LANE: w.vel_corr_watch (default false - the shipped
+//     path pays one bool test per pass; stepping is byte-identical to pre-R29
+//     by construction, the pinned neutrality face) + w.last_vel_corr (the
+//     last substep's final-pass max linear correction, recorded only while
+//     watching; snapshot/restore/equality plumbing like last_vel_iters,
+//     deliberately NOT in rigid_state_vec). The lane makes the plateau
+//     observable without the throwaway Vec instrumentation.
+//   - The fixed suite's R29 witness: the d14 kick chain under the observer -
+//     capped=478 exactly (scene identity + non-vacuity), the plateau band
+//     (MEASURED 1.47e-4 .. 6.98e-4; band (5e-5, 2e-3) ~3x margin both ways),
+//     the VIABILITY BOUNDARY pin (min corr > 1e-4 - an eps <= 1e-4 gate would
+//     never fire), the divergence guard (max < 2e-3), the determinism twin
+//     (rigid_states_equal covers the corr lane) and the neutrality twin
+//     (observer-OFF body states bit-identical every step).
+//   - The prop suite's R29 lane: the seeded deep chains (the R28 firewall
+//     scene class, depths 12/16, seeds 97012/97016) - the plateau holds
+//     across depths (MEASURED 2.22e-4 .. 1.244e-3; depth RAISES the tail -
+//     the convergence-rate picture), determinism + neutrality faces, the
+//     same 1e-4 viability boundary.
+//   - The demo's velcorr_probe witness + check contract: the SAME 500-tick
+//     schedule as warm_econ under the observer - capped=478 pinned exactly,
+//     the corr figures value-agnostic (the in-binary band carries the
+//     boundaries); the twin joins the dual battery (the state equality covers
+//     the corr lane).
+//   - TEETH (recorded): reverting the last_vel_corr recording fires the fixed
+//     witness's corr-band asserts (the reading stays 0.0 < 5e-5); dropping
+//     the snapshot lane fires the snapshot-replay identity test (the restored
+//     world reads 0.0 against the source's measured value). Restored green.
+//
+// GAP-LIST RE-RANK INPUT (post-R29): the velocity-loop early-exit economics
+//   ticket CLOSES as falsification-once (the viability measurement: every
+//   firing threshold shifts the answer, every non-shifting threshold never
+//   fires; the 95.6% capped figure is genuine geometric-convergence work).
+//   Remaining items reassessed: joint-lane tridiagonal direct solver (PROMOTED
+//   - the R29 profile quantifies its prize: the ~0.96/pass tail is the
+//   binding mechanism and a direct solve collapses it to O(1) passes),
+//   deep-corner drift saturation UNDER DAMPING (open - unchanged), sphere-
+//   joint factor-raise re-entry (open - unchanged), motor disable API (open -
+//   unchanged), R141/R143/R145 depth-cap saturation (open - unchanged), Euler
+//   gyroscopic terms (open - unchanged), CCD sweep re-estimation (open -
+//   unchanged), convex hulls (open - unchanged), capsule pairings (open -
+//   unchanged), legacy-lane cleanup (open - unchanged), R139 residual
+//   boundary (unchanged). NEW narrowed ticket: the box-lane velocity-budget
+//   split (candidate b's measurement is its starting point - the accuracy-
+//   for-speed trade needs its own arc + witness re-bases).
 // ============================================================================
 // ============================================================================
 // ============================================================================
