@@ -119,13 +119,30 @@ namespace niubee.runtime
 //   sw_slot_gate discipline), NEVER onto uv0 (sampling another UV set's
 //   texture with uv0 would be silently wrong - the class this arc refuses).
 //   uv1 rides morph/skin bakes and mesh_transform VERBATIM (UVs are not
-//   spatial vectors). THE BASE texture keeps sampling uv0 (baseColorTexture's
-//   own texCoord is a pre-existing silent-ignore residual); uv1-routed slots
-//   keep the fixed CLAMP+NEAREST convention (per-slot sampler application
-//   remains a documented deferral - its TEXCOORD_n prerequisite is now CLOSED,
-//   the per-slot sampler fields are the follow-up). THE GPU MESH LANE IS
-//   UNTOUCHED: mesh_flatten AND mesh_flatten_tan skip uv1 (stride-32/48
-//   layouts byte-identical); GPU multi-UV is a host vertex-layout follow-up.
+//   spatial vectors). uv1-routed slots keep the fixed CLAMP+NEAREST
+//   convention (per-slot sampler application remains a documented deferral -
+//   its TEXCOORD_n prerequisite is now CLOSED, the per-slot sampler fields
+//   are the follow-up). THE GPU MESH LANE IS UNTOUCHED: mesh_flatten AND
+//   mesh_flatten_tan skip uv1 (stride-32/48 layouts byte-identical); GPU
+//   multi-UV is a host vertex-layout follow-up.
+// - BASE-TEXTURE UV1 ROUTING (Arc A deepening part 16, CPU-only scope):
+//   baseColorTexture's OWN texCoord - the part-15 gap-list silent-ignore
+//   residual - LANDED. The importer parses + validates it (>= 2 refuses
+//   GLTF_E_TEXCOORD; wrong-typed refuses E_FIELD) and stores it on
+//   GltfMat.base_tex_coord; gltf_mat_slots_wire routes it onto the new
+//   Sw3DMat.base_tex_uv1 flag (defaulted false) when the value is 1 AND the
+//   base texture resolved. Both material entries sample the base atlas from
+//   the interpolated uv1 stream under THE SAME MESH GATE as the slots: a
+//   uv1-routed base texture samples uv1 only when EVERY vertex of the
+//   triangle carries uv1; a partial/absent frame fails the base lane INERT to
+//   its FACTORS-ONLY form (the white implicit texel x albedo factor - exactly
+//   the !use_tex path), NEVER onto uv0 (the silently-wrong class R139
+//   refuses) and never refuses the draw (the fragment stage cannot refuse;
+//   factors-only is the established INERT shape). The R138 sampler enums
+//   (wrap/filter) compose UNCHANGED with the routing - they apply to whatever
+//   uv stream feeds the sample. THE GPU MESH LANE IS UNTOUCHED by this arc:
+//   the host still samples the base atlas with uv0 (GPU multi-UV base-lane
+//   routing is a parallel host-domain follow-up).
 // - Normals stay in object space (same convention as the GPU path's shader),
 //   so rotate meshes with mesh_transform before drawing for correct shading.
 // - Caller supplies the depth buffer: a Vec<f32> of fb.w*fb.h cleared to 1.0
@@ -522,12 +539,12 @@ pub struct Sw3DMat {
     // discipline), NEVER onto uv0 (sampling another UV set's texture with
     // uv0 would be silently wrong - the class this arc refuses). Defaults
     // false: every pre-existing literal compiles unchanged and renders
-    // byte-identically (no routing => today's expressions verbatim). SCOPE:
-    // the BASE texture keeps sampling uv0 (baseColorTexture's own texCoord is
-    // a pre-existing silent-ignore residual); slots keep the fixed
-    // CLAMP+NEAREST convention (per-slot sampler application remains a
-    // documented deferral - its TEXCOORD_n prerequisite is now CLOSED, the
-    // fields themselves are the follow-up). ----
+    // byte-identically (no routing => today's expressions verbatim). SCOPE
+    // (as of part 15): the BASE texture kept sampling uv0 - SUPERSEDED by
+    // part 16 (baseColorTexture's own texCoord landed; see base_tex_uv1
+    // below); slots keep the fixed CLAMP+NEAREST convention (per-slot sampler
+    // application remains a documented deferral - its TEXCOORD_n prerequisite
+    // is now CLOSED, the fields themselves are the follow-up). ----
     /// OCC slot samples from uv1 (tex_coord == 1 routing). Default false.
     pub occ_uv1: bool = false
     /// MR slot samples from uv1 (tex_coord == 1 routing). Default false.
@@ -537,6 +554,28 @@ pub struct Sw3DMat {
     /// NRM slot samples from uv1 (tex_coord == 1 routing; PBR entry only -
     /// the legacy Lambert entry has no per-pixel normal path). Default false.
     pub nrm_uv1: bool = false
+    // ---- part 16: BASE-texture uv1 ROUTING (baseColorTexture.texCoord - the
+    // silent-ignore residual retired). This flag routes the BASE atlas's
+    // sampling coordinates from the interpolated uv0 stream (su/sv) to the
+    // perspective-correct interpolated uv1 stream (su1/sv1), wired by
+    // gltf_mat_slots_wire from GltfMat.base_tex_coord == 1 (parse-validated
+    // 0-or-1; >= 2 refuses GLTF_E_TEXCOORD at import). THE MESH GATE is the
+    // R139 slot-gate discipline extended to the base lane: the base texture
+    // samples uv1 only when EVERY vertex of the triangle carries uv1
+    // (uv1_on); a partial/absent frame fails the base lane INERT to its
+    // FACTORS-ONLY form (the white implicit texel x albedo factor - exactly
+    // the !use_tex path), NEVER onto uv0 (sampling another UV set's texture
+    // with uv0 would be silently wrong - the class R139 refuses) and never
+    // refuses the draw (the fragment stage cannot refuse; factors-only is
+    // the established INERT shape - EMI passes factors through, OCC passes
+    // ao = 1, NRM passes the geometric normal). Defaults false: every
+    // pre-existing literal compiles unchanged and renders byte-identically
+    // (no routing => today's expressions verbatim). SCOPE: CPU lane only -
+    // the GPU mesh lane still samples the base atlas with uv0 (multi-UV
+    // base-lane routing is a host follow-up). ----
+    /// Base texture samples from uv1 (baseColorTexture.texCoord == 1 routing;
+    /// BOTH material entries). Default false.
+    pub base_tex_uv1: bool = false
 }
 
 /// Part 14 (sampler application CPU arm): the lane's fixed-convention enums.
@@ -989,7 +1028,7 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
                         // the gate (no routing => today's arithmetic verbatim,
                         // byte-identical output).
                         let uv1_tri_ok = m.verts[i0].uv1_on && m.verts[i1].uv1_on && m.verts[i2].uv1_on
-                        let any_uv1 = (mat.occ_uv1 || mat.emi_uv1) && uv1_tri_ok
+                        let any_uv1 = (mat.occ_uv1 || mat.emi_uv1 || mat.base_tex_uv1) && uv1_tri_ok
                         let su1 = 0.0f32
                         let sv1 = 0.0f32
                         if any_uv1 {
@@ -999,7 +1038,21 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
                         // Material shading: albedo factor x texture (white
                         // implicit texture when !use_tex), lighting bypassed
                         // entirely for unlit materials, emission ADDED last.
-                        let alb = if mat.use_tex { sw_tex_rgba(atlas, tw, th, su, sv, mat.wrap_s, mat.wrap_t, mat.min_filter, mat.mag_filter) } else { (255u8, 255u8, 255u8, 255u8) }
+                        // Part 16 (baseColorTexture.texCoord): the BASE lane's
+                        // uv1 routing - the same mesh-gate discipline as the
+                        // slots above. base_tex_uv1 routes the sampling
+                        // coordinates to the interpolated uv1 stream; the
+                        // triangle mesh gate (uv1_tri_ok) fails the base lane
+                        // INERT to its FACTORS-ONLY form (the white implicit
+                        // texel - exactly the !use_tex path), NEVER onto uv0
+                        // (silently wrong) and never refuses the draw. The
+                        // sampler composition (wrap/filter) is UNCHANGED by
+                        // routing: the R138 enums apply to whatever uv stream
+                        // feeds the sample. Unrouted (default): today's
+                        // expression verbatim, byte-identical output.
+                        let bu = if mat.base_tex_uv1 { su1 } else { su }
+                        let bv = if mat.base_tex_uv1 { sv1 } else { sv }
+                        let alb = if mat.use_tex && (!mat.base_tex_uv1 || uv1_tri_ok) { sw_tex_rgba(atlas, tw, th, bu, bv, mat.wrap_s, mat.wrap_t, mat.min_filter, mat.mag_filter) } else { (255u8, 255u8, 255u8, 255u8) }
                         let br = alb.0.to_f32() / 255.0f32 * mat.albedo_r
                         let bg = alb.1.to_f32() / 255.0f32 * mat.albedo_g
                         let bb = alb.2.to_f32() / 255.0f32 * mat.albedo_b
@@ -1285,7 +1338,7 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         // the gate (no routing => today's arithmetic verbatim,
                         // byte-identical output).
                         let uv1_tri_ok = m.verts[i0].uv1_on && m.verts[i1].uv1_on && m.verts[i2].uv1_on
-                        let any_uv1 = (mat.occ_uv1 || mat.mr_uv1 || mat.emi_uv1 || mat.nrm_uv1) && uv1_tri_ok
+                        let any_uv1 = (mat.occ_uv1 || mat.mr_uv1 || mat.emi_uv1 || mat.nrm_uv1 || mat.base_tex_uv1) && uv1_tri_ok
                         let su1 = 0.0f32
                         let sv1 = 0.0f32
                         if any_uv1 {
@@ -1372,7 +1425,14 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         }
                         // Material shading: albedo factor x texture (white
                         // implicit texture when !use_tex).
-                        let alb = if mat.use_tex { sw_tex_rgba(atlas, tw, th, su, sv, mat.wrap_s, mat.wrap_t, mat.min_filter, mat.mag_filter) } else { (255u8, 255u8, 255u8, 255u8) }
+                        // Part 16 (baseColorTexture.texCoord): the BASE lane's
+                        // uv1 routing - identical discipline to the legacy
+                        // entry above (mesh gate fails the base lane INERT to
+                        // factors-only, never onto uv0; unrouted = today's
+                        // expression verbatim, byte-identical).
+                        let bu = if mat.base_tex_uv1 { su1 } else { su }
+                        let bv = if mat.base_tex_uv1 { sv1 } else { sv }
+                        let alb = if mat.use_tex && (!mat.base_tex_uv1 || uv1_tri_ok) { sw_tex_rgba(atlas, tw, th, bu, bv, mat.wrap_s, mat.wrap_t, mat.min_filter, mat.mag_filter) } else { (255u8, 255u8, 255u8, 255u8) }
                         let br = alb.0.to_f32() / 255.0f32 * mat.albedo_r
                         let bg = alb.1.to_f32() / 255.0f32 * mat.albedo_g
                         let bb = alb.2.to_f32() / 255.0f32 * mat.albedo_b

@@ -1247,6 +1247,49 @@ int nh3d_set_material_nrm_scale_3d(float scale) {
     return nh3d_set_material_nrm_scale(&h, scale);
 }
 
+// Arc C part 14: the GPU MULTI-UV-lane draw entry (stride-60 stream from
+// runtime/mesh3d.blood's mesh_flatten_uv1; split-when-inert routing + the
+// refuse-on-requested-but-failed activation - see render3d_common.h's
+// ARC-C-PART-14 section). Same g_ctx fill shape as the R96 wrappers (the
+// per-host field audit - R102: win client_w/client_h are ALREADY uint32_t -
+// NO cast; mac/linux ow/oh carry the cast). ADDITIVE ONLY - no existing symbol
+// changes.
+int nh_draw_mesh_uv1_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                        const float *view_proj, const float *light, float ambient, int clear_first) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_draw_mesh_uv1(&h, verts, nv, idx, ni, view_proj, light, ambient, clear_first);
+}
+
+// Arc C part 14: the per-slot-kind UV1 ROUTING setter (glTF texCoord == 1
+// routing; kinds 0/2/3 accepted, kind 1 (NRM) refuses closed - the composed
+// tan+uv1 variant deferral). Pure module state (per-draw UvcU upload contents -
+// no bind-group rebuild). Same g_ctx fill shape + validation convention as
+// nh3d_set_material_nrm_scale_3d.
+int nh3d_set_slot_uv1_3d(int kind, int on) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_slot_uv1(&h, kind, on);
+}
+
 // ---- U2 route B signed-off depth lane (round 96): Blood-facing wrappers ----
 // Same g_ctx fill shape as nh_draw_mesh_3d above; the sign-off contract lives
 // in render3d_common.h. ADDITIVE ONLY - no existing symbol changes. NOTE: the

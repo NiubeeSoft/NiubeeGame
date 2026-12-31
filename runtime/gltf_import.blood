@@ -301,8 +301,12 @@ namespace niubee.runtime
 // texCoord > 0 refusal (E_EXT_PAYLOAD) because that field parameterizes the
 // UV-BAKE MECHANISM the importer cannot run on a slot, whereas a bare slot
 // texCoord is pure reference metadata.
-// NOTE: baseColorTexture's OWN texCoord remains a pre-existing silent-ignore
-// residual (gap list) - untouched here (no pinned-behavior shift).
+// PART 16 UPDATE: baseColorTexture's OWN texCoord is NO LONGER a silent-ignore
+// residual - it parses, validates and stores onto GltfMat.base_tex_coord (the
+// base-lane routing arm; see the MATERIALS section + gltf_mat_slots_wire).
+// The slot-side asymmetry stands: slots keep storing VERBATIM (>= 2 stored-
+// but-unwired), the base side REFUSES >= 2 at parse (GLTF_E_TEXCOORD) because
+// the base lane actively ROUTES on the field.
 // DEDUP: gt_resolve_textures resolves all five lanes (baseColor + 4 slots)
 // through ONE img2tex table keyed by image index - a shared image decodes ONCE
 // no matter how many slots/materials reference it (the dedup extends naturally
@@ -398,8 +402,11 @@ namespace niubee.runtime
 // perspective-correct interpolated uv1 stream, gated per-triangle on mesh
 // presence (a mesh without uv1 fails the slot INERT - factor passthrough -
 // never onto uv0, the silently-wrong class this arc refuses).
-// baseColorTexture's OWN texCoord remains a pre-existing silent-ignore
-// residual (gap list) - the base atlas keeps sampling uv0.
+// PART 16 UPDATE: baseColorTexture's OWN texCoord LANDED too - it parses +
+// validates (>= 2 refuses GLTF_E_TEXCOORD) + stores onto GltfMat.base_tex_coord,
+// and gltf_mat_slots_wire routes the base lane through Sw3DMat.base_tex_uv1
+// (the sw3d fragment stage samples the base atlas from uv1 under the same
+// per-triangle mesh gate). The GPU mesh lane still ignores it (follow-up).
 // - Skins/animations (LANDED in the skin+animation deepening): skins parse,
 //   validate and resolve (joints remapped to OUTPUT-space node indices,
 //   inverseBindMatrices decoded - identity default when absent); animations
@@ -717,6 +724,12 @@ namespace niubee.runtime
 //                         (E_ATYPE / E_COMPONENT), and its SPAN via the shared
 //                         gt_check_acc_span classes (E_ACCESSOR / E_STRIDE /
 //                         E_EMPTY_PRIM) - exactly like the sibling lane.
+//                         PART 16 EXTENSION: baseColorTexture.texCoord >= 2
+//                         (the base lane's UV-set selector exceeds the two-set
+//                         lane capacity - the same structural boundary the
+//                         TEXCOORD_2+ attribute key refuses; wrong-typed
+//                         texCoord values stay E_FIELD per the house adapter
+//                         rule via gt_u64f).
 
 pub const GLTF_OK: u64 = 0u64
 pub const GLTF_E_TRUNCATED: u64 = 1u64
@@ -846,6 +859,21 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
     /// baseColorTexture, or its PNG payload failed to decode -> factors
     /// fallback with a GLTF_R_TEXTURE_SKIPPED report).
     pub base_tex: i64
+    /// Part 16 (baseColorTexture.texCoord): the UV-set index the base texture
+    /// samples (spec 5.5.1 textureInfo; default 0, value 1 selects
+    /// TEXCOORD_1). PARSE-STORED + VALIDATED at the baseColorTexture site:
+    /// wrong-typed values refuse GLTF_E_FIELD (the house adapter rule via
+    /// gt_u64f) and tex_coord >= 2 refuses GLTF_E_TEXCOORD - the CPU lane
+    /// carries TWO UV sets (TEXCOORD_0 + TEXCOORD_1), so a third set exceeds
+    /// the lane capacity exactly like the TEXCOORD_2+ attribute boundary; the
+    /// difference from the SLOT side (which stores tex_coord VERBATIM and
+    /// stays unwired) is that the BASE lane actively ROUTES on this field, so
+    /// an out-of-range value must not be stored-but-ignored - that would
+    /// recreate the silent-ignore residual this arc retires. The CPU render
+    /// lane routes via Sw3DMat.base_tex_uv1 (gltf_mat_slots_wire wires it
+    /// when base_tex_coord == 1 AND the base texture resolved); the GPU mesh
+    /// lane ignores it (multi-UV base-lane routing is a follow-up).
+    pub base_tex_coord: u64 = 0u64
     /// KHR_materials_unlit flag (curated KHR arc): true when the material
     /// declared the extension. STORED + REPORTED (GLTF_R_UNLIT_STORED); the
     /// material-aware sw3d entries HONOR it via gltf_mat_to_sw3d (part 9),
@@ -3234,6 +3262,9 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                     let eb = 0.0f64
                     let bct_present = false
                     let bct_idx = 0i64
+                    // Part 16: baseColorTexture.texCoord (spec default 0; set
+                    // only when the textureInfo object is present).
+                    let bct_tc = 0u64
                     let uvtx_local = GtUvTx { present: false, ox: 0.0f32, oy: 0.0f32, rot: 0.0f32, sx: 1.0f32, sy: 1.0f32 }
                     // Part 8: the four non-baseColor slots (stored + reported;
                     // see gt_parse_slot + the MATERIAL SLOTS banner). Defaults
@@ -3301,6 +3332,34 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                             bct_idx = x
                                         }
                                     }
+                                    // Part 16 (baseColorTexture.texCoord): the
+                                    // base lane's UV-set selector - previously a
+                                    // SILENT-IGNORE residual (the key parsed
+                                    // nowhere). Parse order mirrors gt_parse_slot
+                                    // exactly: reference first, then texCoord,
+                                    // then the extension gate. Validation:
+                                    // wrong-typed values refuse GLTF_E_FIELD via
+                                    // gt_u64f (the house adapter rule - the slot
+                                    // side's precedent); tex_coord >= 2 refuses
+                                    // GLTF_E_TEXCOORD (the CPU lane carries TWO
+                                    // UV sets - TEXCOORD_0 + TEXCOORD_1 - so no
+                                    // set above 1 exists to sample; the DOMAIN
+                                    // class owns its violations, the same class
+                                    // that refuses TEXCOORD_2+ attribute keys).
+                                    // The asymmetry with the SLOT side (stored
+                                    // VERBATIM, unwired at >= 2) is deliberate:
+                                    // the BASE lane ROUTES on this field, so a
+                                    // stored-but-ignored value would recreate
+                                    // the silent-ignore residual this arc
+                                    // retires - refusal makes the boundary
+                                    // explicit (fail-closed culture).
+                                    let btc = gt_u64f(bcn, "texCoord", 0u64, mut err)
+                                    if gt_fail(err) { return .None }
+                                    if btc >= 2u64 {
+                                        err = GLTF_E_TEXCOORD
+                                        return .None
+                                    }
+                                    bct_tc = btc
                                     // KHR_texture_transform (curated KHR arc):
                                     // the textureInfo object IS the spec's
                                     // attachment point. UNCURIATED names refuse
@@ -3359,6 +3418,10 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                         metallic: metallic.to_f32(), roughness: roughness.to_f32(),
                         emission_r: er.to_f32(), emission_g: eg.to_f32(), emission_b: eb.to_f32(),
                         base_tex: -1i64,
+                        // Part 16: the baseColorTexture.texCoord selector
+                        // (0 when the textureInfo object is absent; validated
+                        // 0-or-1 at parse - see the parse-site comment).
+                        base_tex_coord: bct_tc,
                         unlit: mat_unlit,
                     })
                     if bct_present {
@@ -6647,6 +6710,19 @@ pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
 /// SCOPE: the BASE texture's sampler only - the SLOT textures keep the sw3d
 /// fixed convention (per-slot sampler application is a documented deferral;
 /// see sw3d.blood's part-14 banner).
+///
+/// PART 16 (baseColorTexture.texCoord routing): inside the SAME base-texture
+/// block this accessor ALSO wires the base lane's uv1 ROUTING flag -
+/// out.base_tex_uv1 = (imp.mats[mid].base_tex_coord == 1), derived from the
+/// material table exactly like the sampler enums (the table is the source of
+/// truth; a pre-set input flag is overwritten by the table's verdict). The
+/// base texCoord parses + validates at the baseColorTexture site (>= 2
+/// refuses GLTF_E_TEXCOORD - the two-set lane capacity), so the stored value
+/// is 0-or-1 and the == 1 test is complete. Graceful no-wire on an absent/
+/// out-of-range base texture (the flag keeps its input value - false through
+/// the standard flow). The sw3d fragment stage consumes the flag under the
+/// per-triangle mesh gate (uv1-less mesh => base lane INERT to factors-only,
+/// never onto uv0 - the R139 slot-gate discipline extended to the base lane).
 pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
     // Rebuild the record field-wise (the input is a read borrow; the Vec
     // fields clone) so every exit path returns an owned value.
@@ -6688,6 +6764,7 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
         mr_uv1: mat.mr_uv1,
         emi_uv1: mat.emi_uv1,
         nrm_uv1: mat.nrm_uv1,
+        base_tex_uv1: mat.base_tex_uv1,
     }
     if mid >= 0i64 && mid.to_u64() < imp.mats.len() {
         // Part 14 (sampler application CPU arm): wire the resolved
@@ -6710,6 +6787,20 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
             out.wrap_t = t.wrap_t.to_u64()
             out.min_filter = t.min_filter.to_u64()
             out.mag_filter = t.mag_filter.to_u64()
+            // Part 16 (baseColorTexture.texCoord routing): DERIVE the base
+            // lane's uv1 routing flag from the material table - the same
+            // derive-from-table shape as the sampler enums above (NOT an
+            // additive OR: the table is the source of truth for an imported
+            // asset; a hand-built record's pre-set flag is overwritten by the
+            // table's verdict). base_tex_coord is parse-validated to 0-or-1
+            // (>= 2 refuses GLTF_E_TEXCOORD), so the == 1 test is the complete
+            // routing condition. Graceful no-wire on an absent/out-of-range
+            // base texture: the flag keeps its input value (false through the
+            // standard gltf_mat_to_sw3d -> wire flow), byte-identical to the
+            // pre-part-16 lane. The sw3d fragment stage samples uv1 under the
+            // per-triangle mesh gate (a uv1-less mesh fails the base lane
+            // INERT to factors-only, never onto uv0).
+            out.base_tex_uv1 = imp.mats[mid.to_u64()].base_tex_coord == 1u64
         }
         let s0 = mid.to_u64() * 4u64
         if s0 + 4u64 <= imp.mat_slots.len() {

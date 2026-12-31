@@ -812,6 +812,17 @@ struct DragState {
     p_dur: f32
     p_dx: f32
     p_dy: f32
+    /// LIVE-PREVIEW track identity (Arc D deepening part 20): the dragged
+    /// key's TRACK pair - the clip's index in doc.anims + the track's index
+    /// within that clip - captured at HANDLE START from the same
+    /// channel-resolution walk the renderer's curve sampler runs (last match;
+    /// stable because the doc is untouched until END). u64 indices, NOT names:
+    /// the preview struct rides into the Copy-POD render path (str never
+    /// copies - the invalid_copy contract). The provisional-curve sampler gates
+    /// on them ELEMENT-WISE, so only the curve whose track contains the dragged
+    /// key reshapes mid-drag (multi-track isolation). Unused by the other kinds.
+    p_clip_i: u64
+    p_trk_i: u64
     /// The press point (window space) - the zero-move tap test compares the
     /// End point against it.
     start_x: u64
@@ -819,7 +830,7 @@ struct DragState {
 }
 
 fn drg_new() -> DragState {
-    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, h_side: SE_HEDIT_SIDE_OUT, h_base_v: 0.0f32, h_in_dx: 0.0f32, h_in_dy: 0.0f32, h_out_dx: 0.0f32, h_out_dy: 0.0f32, b_clip_a: "".clone(), b_clip_b: "".clone(), b_edge: niubee.runtime.SE_BLEND_EDGE_NONE, b_base_start: 0.0f32, b_base_dur: 0.0f32, b_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, p_dx: 0.0f32, p_dy: 0.0f32, start_x: 0u64, start_y: 0u64 }
+    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, h_side: SE_HEDIT_SIDE_OUT, h_base_v: 0.0f32, h_in_dx: 0.0f32, h_in_dy: 0.0f32, h_out_dx: 0.0f32, h_out_dy: 0.0f32, b_clip_a: "".clone(), b_clip_b: "".clone(), b_edge: niubee.runtime.SE_BLEND_EDGE_NONE, b_base_start: 0.0f32, b_base_dur: 0.0f32, b_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, p_dx: 0.0f32, p_dy: 0.0f32, p_clip_i: 0u64, p_trk_i: 0u64, start_x: 0u64, start_y: 0u64 }
 }
 
 /// Clear a gesture back to its idle shape (End/Cancel commit paths).
@@ -850,6 +861,8 @@ fn drg_reset(mut d: DragState) {
     d.p_dur = 0.0f32
     d.p_dx = 0.0f32
     d.p_dy = 0.0f32
+    d.p_clip_i = 0u64
+    d.p_trk_i = 0u64
     d.start_x = 0u64
     d.start_y = 0u64
 }
@@ -2519,6 +2532,13 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                 let h_in_dy = 0.0f32
                 let h_out_dx = 0.0f32
                 let h_out_dy = 0.0f32
+                // Part 20: the grabbed key's TRACK identity (clip index in
+                // doc.anims + track index within the clip) - the provisional-
+                // curve sampler's isolation gate. Set when the channel walk
+                // resolves; hgrab implies both are >= 0 (the grab lives inside
+                // both guards below).
+                let h_ci = -1i64
+                let h_ti = -1i64
                 let hgrab = false
                 if ci >= 0i64 {
                     let nname = sess.doc.nodes[sess.selected].name.clone()
@@ -2536,6 +2556,12 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                             ti = ti + 1u64
                         }
                         if found_ti >= 0i64 {
+                            // Part 20: capture the resolved track pair (the
+                            // SAME last-match walk the renderer's curve sampler
+                            // runs - the indices agree by construction while the
+                            // doc stays untouched through the gesture).
+                            h_ci = ci
+                            h_ti = found_ti
                             let tr = a.tracks[found_ti.to_u64()]
                             if chan == "rot" {
                                 let ki = 0u64
@@ -2638,6 +2664,13 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                         eui.drg.p_dx = h_in_dx
                         eui.drg.p_dy = h_in_dy
                     }
+                    // Part 20: the grabbed key's track pair rides along - the
+                    // provisional-curve sampler gates on it element-wise, so only
+                    // the curve whose track contains THIS key reshapes mid-drag
+                    // (hgrab implies both resolved: the grab lives inside the
+                    // ci >= 0 and found_ti >= 0 guards above).
+                    eui.drg.p_clip_i = h_ci.to_u64()
+                    eui.drg.p_trk_i = h_ti.to_u64()
                     eui.drg.start_x = x
                     eui.drg.start_y = y
                     say("[se] drag start kind=handle node=${h_node} clip=${h_clip} ch=${h_chan} t=${niubee.runtime.se_fmt_num(h_t)} side=${se_hedit_side_label(h_side)}\n")?
@@ -3463,7 +3496,7 @@ fn se_blend_drag_target(edge: u64, base_start: f32, base_dur: f32, new_time: f32
 /// every pre-part-19 frame stays byte-identical (the additive-witness contract).
 /// Pure over its input.
 fn se_drg_preview(d: DragState) -> SeDragPreview {
-    let p = SeDragPreview { active: false, kind: SE_DRAG_KIND_NONE, blend_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, key_t: 0.0f32, side: SE_HEDIT_SIDE_OUT, p_dx: 0.0f32, p_dy: 0.0f32 }
+    let p = SeDragPreview { active: false, kind: SE_DRAG_KIND_NONE, blend_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, key_t: 0.0f32, side: SE_HEDIT_SIDE_OUT, p_dx: 0.0f32, p_dy: 0.0f32, clip_i: 0u64, trk_i: 0u64 }
     if d.active && (d.kind == SE_DRAG_KIND_BLENDEDGE || d.kind == SE_DRAG_KIND_BLENDBODY) {
         p.active = true
         p.kind = d.kind
@@ -3478,6 +3511,11 @@ fn se_drg_preview(d: DragState) -> SeDragPreview {
         p.side = d.h_side
         p.p_dx = d.p_dx
         p.p_dy = d.p_dy
+        // Part 20: the grabbed key's track pair rides into the preview - the
+        // polyline sampler's isolation gate (element-wise index match against
+        // the resolved clip/track, so only the plotted track's curve reshapes).
+        p.clip_i = d.p_clip_i
+        p.trk_i = d.p_trk_i
     }
     return p
 }

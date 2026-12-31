@@ -137,14 +137,12 @@ namespace rigid.demo
 //   bands pin the closure - a phase-3b revert fires them.
 //   The R138 posload witness joins it too: posload_collapse (the five-box
 //   exact-contact column's SETTLED penetration profile under the box-lane
-//   position-projection split - partially undamped cyclic projection
-//   (RIGID_POS_BETA_BOX=0.6) + the state-invariant early exit; MEASURED
-//   worst 12 / bottom 12 / top 10 milli vs the pre-R138 worst ~15 / bottom
-//   18 / top 12 - the chain-compliance gradient flattens and the bottom
-//   contact's excess over slop drops 8 -> 2 milli; the ok band pins the
-//   tightening so a damped-factor revert fires it; the full-magnitude 1.0
-//   variant was measured and rejected on realization-dependent scatter risk
-//   - the R138 stage banner carries the record).
+//   position-projection split - undamped cyclic projection + the state-
+//   invariant early exit; MEASURED at the R20-shipped RIGID_POS_BETA_BOX=1.0
+//   worst 10 / bottom 10 / top 10 milli - every contact lands AT slop itself
+//   - vs the superseded 0.6 factor's 12/12/10 and the pre-R138 damped worst
+//   ~15 / bottom 18 / top 12; the ok band pins the collapse class so a
+//   damped-factor revert fires it).
 //   The R139 stability witness joins it too: deepjitter_stack (the stability
 //   class's canonical scatter seed 91004 - a nine-box deep-jittered column in
 //   the prop suite's exact builder regime; pre-R139 this seed TOPPLED,
@@ -155,6 +153,16 @@ namespace rigid.demo
 //   rad/s; the R139 stride-2 alternating-vertex retention closes the class at
 //   its source: MEASURED post-fix settle 26 / max tilt 16 / max lateral 6
 //   milli; the ok band pins the containment so a retention revert fires it).
+//   The R20 posload-deep witness joins it too: posload_deep (the sixteen-box
+//   exact-contact column - the full-magnitude landing's DISCRIMINATOR scene;
+//   the five-box class cannot separate beta_box=0.6 from 1.0, the 16-box
+//   column does: MEASURED worst 29 milli at 0.6 vs 18 at 1.0, 40 at the
+//   pre-R138 damped baseline; the 1.0 profile reads 18 -> 10 milli bottom-to-
+//   top, an 8-milli residual gradient over 15 links that 64 iterations flatten
+//   to 10; the ok band pins the tightening so a factor revert to 0.6 fires
+//   it; R138 had rejected 1.0 on realization-dependent scatter risk that
+//   R139's source closure dissolved - the R20 stage banner carries the fresh
+//   sweep's verdict).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
 
@@ -566,6 +574,66 @@ fn rmd_run_posload(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.
         if pen > worst { worst = pen }
         if i == 0u64 { bot = pen }
         if i == 3u64 { top = pen }
+        i = i + 1u64
+    }
+    return (settled_at, worst, bot, top)
+}
+
+/// R20 posload-deep world: the SIXTEEN-box exact-contact column - the
+/// full-magnitude landing's discriminator scene (the five-box class cannot
+/// separate beta_box=0.6 from 1.0; the 16-box column does: MEASURED worst
+/// 29 milli at 0.6 vs 18 at 1.0, 40 at the pre-R138 damped 0.2).
+fn rmd_posload_deep_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < 16u64 {
+        assert niubee.runtime.rigid_add_box(mut w, i, v3d(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    return w
+}
+
+/// R20 posload-deep runner: the sixteen-box column stepped to full sleep,
+/// then the SETTLED penetration profile reported (axis-aligned => the y-
+/// interval overlap IS the exact penetration): worst over every pair +
+/// ground, plus the bottom pair and the top pair (the gradient face).
+/// MEASURED at the shipped RIGID_POS_BETA_BOX=1.0: settled 23, worst 18 /
+/// bottom 18 / top 10 milli - an 8-milli residual gradient over 15 links
+/// (the propagation-rate residual the per-lane iteration split would close;
+/// 64 iterations flatten it to 10). Returns (settled_at, worst, bot, top);
+/// 0.0 values when the scene never settled (the ok band catches it).
+fn rmd_run_posload_deep(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, f32, f32, f32) {
+    let settled_at = 0u64
+    let t = 0u64
+    while (t < 300u64) && (settled_at == 0u64) {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let all_s = true
+        let j = 0u64
+        while j < w.bodies.len() {
+            if !w.bodies[j].sleeping { all_s = false }
+            j = j + 1u64
+        }
+        if all_s { settled_at = t + 1u64 }
+        t = t + 1u64
+    }
+    if settled_at == 0u64 { return (0u64, 0.0f32, 0.0f32, 0.0f32) }
+    let b0 = w.bodies[0]
+    let low_y = b0.pos.y - b0.half_extents.y
+    let gp = if low_y < w.ground_y { w.ground_y - low_y } else { 0.0f32 }
+    let worst = gp
+    let bot = 0.0f32
+    let top = 0.0f32
+    let i = 0u64
+    while i + 1u64 < 16u64 {
+        let bi = w.bodies[i]
+        let bj = w.bodies[i + 1u64]
+        let pen = (bi.pos.y + bi.half_extents.y) - (bj.pos.y - bj.half_extents.y)
+        if pen > worst { worst = pen }
+        if i == 0u64 { bot = pen }
+        if i + 2u64 == 16u64 { top = pen }
         i = i + 1u64
     }
     return (settled_at, worst, bot, top)
@@ -1968,18 +2036,23 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
 
     // 28. R138 posload witness: the five-box exact-contact column's SETTLED
     //     penetration profile under the box-lane position-projection split
-    //     (RIGID_POS_BETA_BOX = 0.6 - partially undamped cyclic projection +
-    //     the state-invariant early exit). The chain-compliance class the
-    //     damped beta=0.2 pass left accumulating toward the stack bottom
-    //     collapses: MEASURED worst 12 / bottom 12 / top 10 milli (pre-R138:
-    //     worst ~15 / bottom 18 / top 12 - the gradient flattens and the
-    //     bottom contact's excess over slop drops 8 -> 2 milli). The ok band
-    //     pins the tightening (worst <= slop + 5 milli; bottom within 4
-    //     milli of top) so a revert to the damped factor FIRES this witness
-    //     (the teeth mutation records it). Settle tick UNCHANGED (the
-    //     position pass injects NO velocity). The full-magnitude 1.0 variant
-    //     was measured and REJECTED on realization-dependent scatter risk -
-    //     the R138 stage banner + the constant's doc carry the record.
+    //     (RIGID_POS_BETA_BOX - R20 ships 1.0, the full-magnitude undamped
+    //     cyclic projection + the state-invariant early exit). The chain-
+    //     compliance class the damped beta=0.2 pass left accumulating toward
+    //     the stack bottom collapses: MEASURED at the shipped 1.0 factor
+    //     worst 10 / bottom 10 / top 10 milli - every contact lands AT slop
+    //     itself, the undamped projection's feasibility-boundary fixed point
+    //     (at the superseded 0.6 factor: worst 12 / bottom 12 / top 10; pre-
+    //     R138 damped: worst ~15 / bottom 18 / top 12). The ok band pins the
+    //     collapse class (worst <= slop + 5 milli; bottom within 4 milli of
+    //     top) so a revert to the DAMPED factor FIRES this witness (the R138
+    //     teeth mutation records it); the 0.6-vs-1.0 discrimination lives in
+    //     the R20 deep-column witness below (section 30 - the five-box class
+    //     cannot separate the two stronger factors). Settle tick UNCHANGED
+    //     (the position pass injects NO velocity). R138 had rejected 1.0 on
+    //     realization-dependent scatter risk; R139 closed that class at its
+    //     source and R20's fresh sweep measured zero scatter at 1.0 - the
+    //     R20 stage banner carries the verdict + supersession record.
     let plw = rmd_box_tower_warm_world()
     let (pl_settled, pl_worst, pl_bot, pl_top) = rmd_run_posload(mut plw, dt, g_down)
     let ok_pl = (pl_settled > 0u64) && (pl_settled <= 40u64) && (pl_worst <= niubee.runtime.RIGID_SLOP + 0.005f32) && ((pl_bot - pl_top) < 0.004f32) && (plw.last_contacts > 0u64)
@@ -2000,6 +2073,24 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (dj_settled, dj_tilt, dj_lat) = rmd_run_deepjitter(mut djw, dt, g_down)
     let ok_dj = (dj_settled > 0u64) && (dj_settled <= 60u64) && (dj_tilt <= 0.05f32) && (dj_lat <= 0.05f32) && (djw.last_contacts > 0u64)
     say("[rigid] deepjitter_stack settled_at=${dj_settled} tilt_milli=${rmd_milli(dj_tilt)} lat_milli=${rmd_milli(dj_lat)} ok=${ok_dj}\n")?
+
+    // 30. R20 posload-deep witness: the SIXTEEN-box exact-contact column's
+    //     SETTLED penetration profile under the full-magnitude projection
+    //     (RIGID_POS_BETA_BOX = 1.0). The depth is the discriminator: the
+    //     five-box class cannot separate 0.6 from 1.0 (12 vs 10 milli, both
+    //     inside section 28's band), but the 16-box column does cleanly -
+    //     MEASURED worst 29 milli at 0.6 vs 18 at 1.0 (40 at the pre-R138
+    //     damped 0.2); the 1.0 profile reads 18 -> 10 milli bottom-to-top
+    //     (an 8-milli residual gradient over 15 links - the propagation-rate
+    //     residual the per-lane iteration split would close; 64 iterations
+    //     flatten it to 10). The ok band pins the tightening (worst <= slop
+    //     + 10 milli - 2 milli over the measured extreme; bottom within 10
+    //     milli of top) so a factor revert to 0.6 FIRES this witness (the
+    //     teeth mutation records it). Non-vacuity via last_contacts.
+    let pldw = rmd_posload_deep_world()
+    let (pld_settled, pld_worst, pld_bot, pld_top) = rmd_run_posload_deep(mut pldw, dt, g_down)
+    let ok_pld = (pld_settled > 0u64) && (pld_settled <= 60u64) && (pld_worst <= niubee.runtime.RIGID_SLOP + 0.010f32) && ((pld_bot - pld_top) < 0.010f32) && (pldw.last_contacts > 0u64)
+    say("[rigid] posload_deep settled_at=${pld_settled} worst_milli=${rmd_milli(pld_worst)} bot_milli=${rmd_milli(pld_bot)} top_milli=${rmd_milli(pld_top)} ok=${ok_pld}\n")?
 
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
@@ -2113,6 +2204,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     // builder, same settle-break runner).
     let djw2 = rmd_deepjitter_world()
     let (_dj2s, _dj2t, _dj2l) = rmd_run_deepjitter(mut djw2, dt, g_down)
+    // The R20 posload-deep twin follows the identical schedule (same builder,
+    // same settle-break runner - determinism makes the paths match).
+    let pldw2 = rmd_posload_deep_world()
+    let (_pld2s, _pld2w, _pld2b, _pld2t) = rmd_run_posload_deep(mut pldw2, dt, g_down)
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
@@ -2145,6 +2240,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(isw, isw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(plw, plw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(djw, djw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(pldw, pldw2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -2160,7 +2256,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

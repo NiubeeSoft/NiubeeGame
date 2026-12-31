@@ -95,6 +95,28 @@ extern service NiubeeRender3d {
     fn nh_draw_mesh_tan_3d(@ptr verts: [f32], nv: u64, @ptr idx: [u16], ni: u64,
                            @ptr view_proj: [f32], @ptr light: [f32], ambient: f32,
                            clear_first: i32) -> i32 = "nh_draw_mesh_tan_3d"
+    /// Arc C part 14: the GPU MULTI-UV-lane draw entry. `verts` is the stride-60
+    /// stream runtime/mesh3d.blood's mesh_flatten_uv1 produces (15 floats per
+    /// vertex: pos3 nrm3 uv2 tan4 uv1_2 + the uv1-presence flag; the first 12
+    /// floats per vertex are BYTE-IDENTICAL to nh_draw_mesh_tan_3d's stride-48
+    /// layout and the first 8 to nh_draw_mesh_3d's stride-32 layout). ROUTING
+    /// (split-when-inert, extended): when NO uv1 routing flag is set (see
+    /// nh3d_set_slot_uv1_3d), the stream SPLITS back to stride-48 and delegates
+    /// to nh_draw_mesh_tan_3d (whose own routing consumes NRM or splits further
+    /// to stride-32), so a uv1-bearing mesh renders IDENTICALLY to its uv1-less
+    /// twin whenever no routing is requested (the plumbing-inertness contract).
+    /// uv1 consumption activates iff BOTH hold - the per-draw uv1 gate passes
+    /// (EVERY vertex carries the presence flag 1.0) AND at least one routing
+    /// flag is set with the PBR knob ON - and the draw runs through the multi-UV
+    /// pipeline variant (fs_mesh_pbr_uv1: the fs_mesh_pbr kernel with the MR/
+    /// OCC/EMI sampling coordinates routed through select(uv0, uv1)). A
+    /// requested-but-failed activation REFUSES the draw (rc 1, frame untouched):
+    /// the standard chain would sample routed slots onto uv0 - the silent-wrong
+    /// class the R139 CPU arm refuses. Same validation + return form as
+    /// nh_draw_mesh_tan_3d. See render3d_common.h's ARC-C-PART-14 section.
+    fn nh_draw_mesh_uv1_3d(@ptr verts: [f32], nv: u64, @ptr idx: [u16], ni: u64,
+                           @ptr view_proj: [f32], @ptr light: [f32], ambient: f32,
+                           clear_first: i32) -> i32 = "nh_draw_mesh_uv1_3d"
 }
 
 // ---- U2 route B signed-off depth lane (round 96) --------------------------
@@ -474,6 +496,25 @@ extern service NiubeeDepth3d {
     /// clear (consumption, not contents). Returns 0 on success, 1 on refusal.
     /// See render3d_common.h's ARC-C-PART-12 section.
     fn nh3d_set_material_nrm_scale_3d(scale: f32) -> i32 = "nh3d_set_material_nrm_scale_3d"
+    /// Arc C part 14: the GPU-lane per-slot-kind UV1 ROUTING setter (module
+    /// state; the glTF texCoord == 1 routing flag mirrored GPU-side - the R139
+    /// CPU arm's Sw3DMat occ_uv1/mr_uv1/emi_uv1 vocabulary). KIND mirrors the
+    /// runtime GLTF_SLOT_* numbering EXACTLY: 0 = MR, 2 = OCC, 3 = EMI accepted
+    /// (the three kinds fs_mesh_pbr_uv1 routes through select(uv0, uv1)); kind
+    /// 1 (NRM) REFUSES CLOSED (rc 1): NRM uv1 routing requires the composed
+    /// tan+uv1 variant (TBN + uv1), a documented deferral - a silently-inert
+    /// flag would be the wrong-set class. `on` must be 0 or 1 (anything else
+    /// refuses). CONSUMPTION: nh_draw_mesh_uv1_3d's routing rule reads the
+    /// flags - when any is set, the draw activates iff the mesh gate passes
+    /// (EVERY vertex carries the presence flag) and the PBR knob is ON, and the
+    /// multi-UV variant samples the routed slots through uv1; a requested-but-
+    /// failed activation REFUSES the draw (the standard chain would sample
+    /// routed slots onto uv0 - the silent-wrong class). LIFECYCLE: pure module
+    /// state (per-draw UvcU upload contents - NO bind-group rebuild, no
+    /// invalidation concern). FAIL-CLOSED: NULL host / unknown kind / kind 1 /
+    /// bad `on` -> rc 1 with NO state mutation. Returns 0 on success, 1 on
+    /// refusal. See render3d_common.h's ARC-C-PART-14 section.
+    fn nh3d_set_slot_uv1_3d(kind: i32, on: i32) -> i32 = "nh3d_set_slot_uv1_3d"
     /// Arc C part 11: the GPU-lane SLOT-TEXTURE setter (per-kind user texture
     /// REPLACES the module-owned 1x1 white default at bindings 7/8/9 of the
     /// mesh lane's layouts). KIND mirrors the runtime GLTF_SLOT_* numbering

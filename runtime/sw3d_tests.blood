@@ -3036,3 +3036,405 @@ test "sw3d-uv1: absent-uv1 triple-witness byte-identity + routing determinism" {
     }
     assert painted > 100u64
 }
+
+// ---------------------------------------------------------------------------
+// BASE-TEXTURE UV1-ROUTING witnesses (Arc A deepening part 16 - CPU-only
+// scope): baseColorTexture's own texCoord - the R139 gap-list silent-ignore
+// residual - now routes the BASE atlas through the interpolated uv1 stream
+// under the same per-triangle mesh gate as the slots. Oracle strategy mirrors
+// the R139 witnesses: hand-computed dyadic texel selections for the legacy
+// entry (exact bytes), RELATIONAL identities for the PBR entry (the R136
+// precedent: routing-to-the-same-texel renders byte-identically;
+// routing-to-a-different-texel diverges), and the triple-witness
+// byte-identity + determinism pattern extended to the base lane. Every
+// comparison is element-wise. THE GPU MESH LANE IS UNTOUCHED by this arc.
+//
+// Atlas convention (swbt_atlas): 2x2 RGBA8, alpha 255 everywhere, index =
+// (iy*2+ix)*4 (row-major top-first, matching the decode order):
+//   texel(0,0) = red   (255,  0,   0)
+//   texel(1,0) = blue  (  0,  0, 255)
+//   texel(0,1) = yellow(255,255,  0)
+//   texel(1,1) = green (  0,255,   0)
+// The legacy-entry faces are UNLIT with white albedo (kk = 1 EXACT, emission
+// 0): the framebuffer byte IS the texel byte (sw_byte(v*255) round-trips
+// every byte value exactly in f32 - measured across all 256).
+// ---------------------------------------------------------------------------
+
+/// The part-16 witness atlas (2x2, per-texel distinct RGB, opaque).
+fn swbt_atlas() -> Vec<u8> {
+    let a = Vec.filled<u8>(16u64, 0u8)
+    let i = 0u64
+    while i < 4u64 {
+        a[i * 4u64 + 3u64] = 255u8
+        i = i + 1u64
+    }
+    // texel(0,0) = red.
+    a[0u64] = 255u8
+    // texel(1,0) = blue.
+    a[4u64 + 2u64] = 255u8
+    // texel(0,1) = yellow.
+    a[8u64] = 255u8
+    a[8u64 + 1u64] = 255u8
+    // texel(1,1) = green.
+    a[12u64 + 1u64] = 255u8
+    return a
+}
+
+test "sw3d-basetex: base texture discriminates uv0 vs uv1 sampling (routing witness)" {
+    // Face A: unrouted (samples uv0 -> texel(0,0) = red).
+    // Face B: uv1-routed (samples uv1 -> texel(1,1) = green). DISCRIMINATION:
+    //   the routed face differs from the unrouted face everywhere (a router
+    //   miswired onto uv0 collapses B onto A instantly).
+    // Face C: CLAMP fold under routing (uv1 u = 1.5 past the right edge folds
+    //   to texel column 1 -> texel(1,0) = blue).
+    // Face D: the mesh gate - a uv1-routed base texture over a mesh WITHOUT
+    //   uv1 fails INERT to FACTORS-ONLY (white implicit texel x albedo),
+    //   byte-identical to the use_tex=false twin, NEVER onto uv0.
+    let atlas = swbt_atlas()
+    let ident = swmq_ident()
+    let vd = v3(0.0f32, 0.0f32, 1.0f32)
+    // Face A: unrouted baseline (uv0 = (0.25,0.25) -> texel(0,0) red).
+    let mA = swuv1_quad(0.25f32, 0.25f32, 0.75f32, 0.75f32, 0.0f32)
+    let matA = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    let fbA = fb_new(64u64, 64u64)
+    let dA = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let nA = fb_draw_mesh_3d_sw_mat(mut fbA, mA, ident, vd, 0.5f32, mut dA, atlas.view_of(), 2u64, 2u64, matA)
+    assert nA == 2u64
+    let i = 0u64
+    while i < fbA.px.len() {
+        assert fbA.px[i] == 255u8
+        assert fbA.px[i + 1u64] == 0u8
+        assert fbA.px[i + 2u64] == 0u8
+        assert fbA.px[i + 3u64] == 255u8
+        i = i + 4u64
+    }
+    // Face B: uv1-routed (uv1 = (0.75,0.75) -> texel(1,1) green).
+    let matB = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    matB.base_tex_uv1 = true
+    let fbB = fb_new(64u64, 64u64)
+    let dB = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbB, mA, ident, vd, 0.5f32, mut dB, atlas.view_of(), 2u64, 2u64, matB)
+    let j = 0u64
+    while j < fbB.px.len() {
+        assert fbB.px[j] == 0u8
+        assert fbB.px[j + 1u64] == 255u8
+        assert fbB.px[j + 2u64] == 0u8
+        assert fbB.px[j + 3u64] == 255u8
+        j = j + 4u64
+    }
+    // Face C: CLAMP fold under routing (uv1 = (1.5,0.25): u past the right
+    // edge -> texel column 1, row 0 -> texel(1,0) blue).
+    let mC = swuv1_quad(0.25f32, 0.25f32, 1.5f32, 0.25f32, 0.0f32)
+    let fbC = fb_new(64u64, 64u64)
+    let dC = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbC, mC, ident, vd, 0.5f32, mut dC, atlas.view_of(), 2u64, 2u64, matB)
+    let k = 0u64
+    while k < fbC.px.len() {
+        assert fbC.px[k] == 0u8
+        assert fbC.px[k + 1u64] == 0u8
+        assert fbC.px[k + 2u64] == 255u8
+        assert fbC.px[k + 3u64] == 255u8
+        k = k + 4u64
+    }
+    // Face D: the mesh gate (INERT = factors-only, never uv0). The SAME
+    // routed material over a mesh WITHOUT uv1 renders the white implicit
+    // texel x albedo factor - byte-identical to the use_tex=false twin -
+    // and DIFFERS from the uv0 fallback face A (green/blue channels prove
+    // it is not texel(0,0) red).
+    let mD = swplain_quad(0.25f32, 0.25f32)
+    let fbD = fb_new(64u64, 64u64)
+    let dD = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbD, mD, ident, vd, 0.5f32, mut dD, atlas.view_of(), 2u64, 2u64, matB)
+    let matNone = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let fbN = fb_new(64u64, 64u64)
+    let dN = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbN, mD, ident, vd, 0.5f32, mut dN, atlas.view_of(), 2u64, 2u64, matNone)
+    let l = 0u64
+    while l < fbD.px.len() {
+        // INERT factors-only: white texel x white albedo.
+        assert fbD.px[l] == 255u8
+        assert fbD.px[l + 1u64] == 255u8
+        assert fbD.px[l + 2u64] == 255u8
+        assert fbD.px[l + 3u64] == 255u8
+        // Byte-identity with the use_tex=false twin (element-wise).
+        assert fbD.px[l] == fbN.px[l]
+        assert fbD.px[l + 1u64] == fbN.px[l + 1u64]
+        assert fbD.px[l + 2u64] == fbN.px[l + 2u64]
+        assert fbD.px[l + 3u64] == fbN.px[l + 3u64]
+        l = l + 4u64
+    }
+}
+
+test "sw3d-basetex: base sampler composes with uv1 routing (REPEAT wrap + LINEAR filter)" {
+    // The R138 sampler enums apply to whatever uv stream feeds the sample -
+    // routing changes the COORDINATES, not the composition.
+    let atlas = swbt_atlas()
+    let ident = swmq_ident()
+    let vd = v3(0.0f32, 0.0f32, 1.0f32)
+    // ---- S1 (wrap composition): wrap_s = REPEAT under routing. uv1 =
+    // (1.25,0.25): px = 2.5 folds to 0.5 -> texel column 0, row 0 ->
+    // texel(0,0) = red. The three-way discrimination: routed+REPEAT = red;
+    // a CLAMP-ignoring router would give column 1 = blue; the unrouted twin
+    // (uv0 = (0.75,0.75)) gives texel(1,1) = green.
+    let mS = swuv1_quad(0.75f32, 0.75f32, 1.25f32, 0.25f32, 0.0f32)
+    let matS = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    matS.wrap_s = 10497u64
+    matS.base_tex_uv1 = true
+    let fbS = fb_new(64u64, 64u64)
+    let dS = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbS, mS, ident, vd, 0.5f32, mut dS, atlas.view_of(), 2u64, 2u64, matS)
+    let i = 0u64
+    while i < fbS.px.len() {
+        assert fbS.px[i] == 255u8
+        assert fbS.px[i + 1u64] == 0u8
+        assert fbS.px[i + 2u64] == 0u8
+        assert fbS.px[i + 3u64] == 255u8
+        i = i + 4u64
+    }
+    // The unrouted twin: uv0 = (0.75,0.75) -> texel(1,1) green (the REPEAT
+    // wrap does not perturb the uv0 stream).
+    let matS0 = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    matS0.wrap_s = 10497u64
+    let fbS0 = fb_new(64u64, 64u64)
+    let dS0 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbS0, mS, ident, vd, 0.5f32, mut dS0, atlas.view_of(), 2u64, 2u64, matS0)
+    let j = 0u64
+    while j < fbS0.px.len() {
+        assert fbS0.px[j] == 0u8
+        assert fbS0.px[j + 1u64] == 255u8
+        assert fbS0.px[j + 2u64] == 0u8
+        assert fbS0.px[j + 3u64] == 255u8
+        j = j + 4u64
+    }
+    // ---- S2 (filter composition): LINEAR under routing. mag 9985 + min
+    // 9987 (degrades to 9985 - the lane has no mipmaps) selects the bilinear
+    // path. uv1 = (0.25,0.25) lands at the texel-cell CENTER (px = py = 0.5,
+    // weights 0.5/0.5 - maximal boundary margin): the bilinear over all four
+    // texels gives r = g = 0.25*(255+0+255+0) = 127.5 -> qbyte 128,
+    // b = 0.25*(0+255+0+0) = 63.75 -> qbyte 64, a = 255 (hand-computed
+    // dyadic; the /255*255 shading round-trip is exact for every byte -
+    // measured). The unrouted twin below shares the SAME filter enums and
+    // pins that the uv0 stream composes identically under them.
+    let mF = swuv1_quad(0.75f32, 0.75f32, 0.25f32, 0.25f32, 0.0f32)
+    let matF = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    matF.min_filter = 9987u64
+    matF.mag_filter = 9985u64
+    matF.base_tex_uv1 = true
+    let fbF = fb_new(64u64, 64u64)
+    let dF = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbF, mF, ident, vd, 0.5f32, mut dF, atlas.view_of(), 2u64, 2u64, matF)
+    let k = 0u64
+    while k < fbF.px.len() {
+        assert fbF.px[k] == 128u8
+        assert fbF.px[k + 1u64] == 128u8
+        assert fbF.px[k + 2u64] == 64u8
+        assert fbF.px[k + 3u64] == 255u8
+        k = k + 4u64
+    }
+    // The unrouted twin under the SAME filter enums: uv0 = (0.75,0.75) ->
+    // px = py = 1.5 -> CLAMP folds to the corner cell (1,1) with fx = fy =
+    // 0.5 -> the bilinear again lands mid-cell... NO: CLAMP folds 1.5 to
+    // 2.0 (size), floor 2 -> clamped to column 1, fx = 0.0 EXACTLY (the
+    // folded coordinate sits ON the texel boundary) -> texel(1,1) verbatim.
+    let matF0 = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    matF0.min_filter = 9987u64
+    matF0.mag_filter = 9985u64
+    let fbF0 = fb_new(64u64, 64u64)
+    let dF0 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbF0, mF, ident, vd, 0.5f32, mut dF0, atlas.view_of(), 2u64, 2u64, matF0)
+    let l = 0u64
+    while l < fbF0.px.len() {
+        assert fbF0.px[l] == 0u8
+        assert fbF0.px[l + 1u64] == 255u8
+        assert fbF0.px[l + 2u64] == 0u8
+        assert fbF0.px[l + 3u64] == 255u8
+        l = l + 4u64
+    }
+}
+
+test "sw3d-basetex: PBR entry routes base texture through uv1 (relational + gate)" {
+    // The R136 RELATIONAL pattern (no GGX re-mirror needed): routing-to-the-
+    // same-texel renders BYTE-IDENTICALLY; routing-to-a-different-texel
+    // diverges. Plus the mesh-gate face: a routed base texture over a
+    // uv1-less mesh is byte-identical to the use_tex=false twin (INERT
+    // factors-only through the PBR shade).
+    let atlas = swbt_atlas()
+    let ident = swmq_ident()
+    let lt = v3(0.4f32, 0.7f32, 0.6f32)
+    let vd = v3(0.0f32, 0.0f32, 1.0f32)
+    // X: unrouted baseline (uv0 = (0.25,0.25) -> texel(0,0) red).
+    let mX = swuv1_quad(0.25f32, 0.25f32, 0.25f32, 0.25f32, 0.0f32)
+    let matX = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, metallic: 0.0f32, roughness: 0.5f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    let fbNX = fb_new(64u64, 64u64)
+    let dNX = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbNX, mX, ident, lt, 0.25f32, mut dNX, atlas.view_of(), 2u64, 2u64, vd, matX)
+    // Y1: routed with uv1 == uv0 coords -> BYTE-IDENTICAL to X (the routed
+    // stream feeds the same texel; a router that perturbs the uv0 path or
+    // misreads the flag fires here).
+    let matY1 = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, metallic: 0.0f32, roughness: 0.5f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    matY1.base_tex_uv1 = true
+    let fbNY1 = fb_new(64u64, 64u64)
+    let dNY1 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbNY1, mX, ident, lt, 0.25f32, mut dNY1, atlas.view_of(), 2u64, 2u64, vd, matY1)
+    let i = 0u64
+    while i < fbNX.px.len() {
+        assert fbNX.px[i] == fbNY1.px[i]
+        i = i + 1u64
+    }
+    // Y2: routed with uv1 != uv0 (texel(1,1) green vs texel(0,0) red) ->
+    // DIVERGES somewhere (the discrimination teeth: a router miswired onto
+    // uv0 collapses Y2 onto X instantly).
+    let mY2 = swuv1_quad(0.25f32, 0.25f32, 0.75f32, 0.75f32, 0.0f32)
+    let fbNY2 = fb_new(64u64, 64u64)
+    let dNY2 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbNY2, mY2, ident, lt, 0.25f32, mut dNY2, atlas.view_of(), 2u64, 2u64, vd, matY1)
+    let ndiff = 0u64
+    let lo = 0u64
+    while lo < fbNX.px.len() {
+        if fbNX.px[lo] != fbNY2.px[lo] { ndiff = ndiff + 1u64 }
+        lo = lo + 1u64
+    }
+    assert ndiff > 0u64
+    // Gate face: routed material over a uv1-less mesh == use_tex=false twin
+    // (INERT factors-only), element-wise.
+    let mP = swplain_quad(0.25f32, 0.25f32)
+    let fbNP = fb_new(64u64, 64u64)
+    let dNP = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbNP, mP, ident, lt, 0.25f32, mut dNP, atlas.view_of(), 2u64, 2u64, vd, matY1)
+    let matNone = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, metallic: 0.0f32, roughness: 0.5f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    let fbNN = fb_new(64u64, 64u64)
+    let dNN = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbNN, mP, ident, lt, 0.25f32, mut dNN, atlas.view_of(), 2u64, 2u64, vd, matNone)
+    let g = 0u64
+    while g < fbNP.px.len() {
+        assert fbNP.px[g] == fbNN.px[g]
+        g = g + 1u64
+    }
+}
+
+test "sw3d-basetex: absent-base_tex_uv1 triple-witness byte-identity + routing determinism" {
+    // The R139 triple-witness pattern extended to the base lane: (a) bare
+    // literals, (b) explicit-defaults records (base_tex_uv1 spelled false),
+    // (c) uv1 data PRESENT but unrouted (presence must not perturb uv0
+    // sampling), (d) determinism under active routing (double render
+    // element-wise identical + something actually drawn).
+    let atlas = swbt_atlas()
+    let ident = swmq_ident()
+    let vd = v3(0.0f32, 0.0f32, 1.0f32)
+    // (a) baseline: plain mesh + bare-literal material (use_tex true, no
+    // routing - today's uv0 expressions verbatim).
+    let m_plain = swplain_quad(0.25f32, 0.25f32)
+    let mat_bare = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    let fb_a = fb_new(64u64, 64u64)
+    let da = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_a, m_plain, ident, vd, 0.5f32, mut da, atlas.view_of(), 2u64, 2u64, mat_bare)
+    // (b) explicit-defaults record: base_tex_uv1 spelled false (the part-16
+    // field joins the part-15 explicit-defaults discipline).
+    let mat_explicit = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true, occ_uv1: false, mr_uv1: false, emi_uv1: false, nrm_uv1: false, base_tex_uv1: false }
+    let fb_b = fb_new(64u64, 64u64)
+    let db = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_b, m_plain, ident, vd, 0.5f32, mut db, atlas.view_of(), 2u64, 2u64, mat_explicit)
+    let i = 0u64
+    while i < fb_a.px.len() {
+        assert fb_a.px[i] == fb_b.px[i]
+        i = i + 1u64
+    }
+    // (c) uv1 data PRESENT (values set, flag on) but NO base routing: the
+    // render stays byte-identical to the baseline (uv1 unused => uv0 verbatim).
+    let m_uv1 = swuv1_quad(0.25f32, 0.25f32, 0.75f32, 0.75f32, 0.0f32)
+    let fb_c = fb_new(64u64, 64u64)
+    let dc = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_c, m_uv1, ident, vd, 0.5f32, mut dc, atlas.view_of(), 2u64, 2u64, mat_bare)
+    let j = 0u64
+    while j < fb_a.px.len() {
+        assert fb_a.px[j] == fb_c.px[j]
+        j = j + 1u64
+    }
+    // (d) determinism under ACTIVE base routing: double render element-wise.
+    let mat_rt = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    mat_rt.base_tex_uv1 = true
+    let fb_d1 = fb_new(64u64, 64u64)
+    let dd1 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_d1, m_uv1, ident, vd, 0.5f32, mut dd1, atlas.view_of(), 2u64, 2u64, mat_rt)
+    let fb_d2 = fb_new(64u64, 64u64)
+    let dd2 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_d2, m_uv1, ident, vd, 0.5f32, mut dd2, atlas.view_of(), 2u64, 2u64, mat_rt)
+    let l = 0u64
+    while l < fb_d1.px.len() {
+        assert fb_d1.px[l] == fb_d2.px[l]
+        l = l + 1u64
+    }
+    // Something was actually drawn (not an empty frame): the routed face
+    // paints the green texel (uv1 = (0.75,0.75) -> texel(1,1)).
+    let painted = 0u64
+    let q = 0u64
+    while q < fb_d1.px.len() {
+        if fb_d1.px[q + 3u64] == 255u8 && fb_d1.px[q] == 0u8 && fb_d1.px[q + 1u64] == 255u8 { painted = painted + 1u64 }
+        q = q + 4u64
+    }
+    assert painted > 100u64
+}
+
+test "sw3d-basetex: wire derives base_tex_uv1 from base_tex_coord (hand-built table)" {
+    // The wiring contract (gltf_mat_slots_wire, part-16 block): the base
+    // lane's routing flag DERIVES from imp.mats[mid].base_tex_coord == 1
+    // inside the SAME base-texture block that wires the sampler enums - and
+    // stays graceful on an absent/out-of-range base texture. Hand-built
+    // records (the R139 wire-test precedent); every comparison element-wise.
+    let rgba = swbt_atlas()
+    let t0 = GltfTex { w: 2u64, h: 2u64, rgba: rgba.clone(), wrap_s: 33071i64, wrap_t: 33071i64, min_filter: 9728i64, mag_filter: 9728i64 }
+    let texs = Vec.new<GltfTex>()
+    texs.push(t0)
+    let slots = Vec.new<GltfSlot>()
+    slots.push(GltfSlot { kind: GLTF_SLOT_MR, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 })
+    slots.push(GltfSlot { kind: GLTF_SLOT_NRM, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 })
+    slots.push(GltfSlot { kind: GLTF_SLOT_OCC, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 })
+    slots.push(GltfSlot { kind: GLTF_SLOT_EMI, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 })
+    let mats = Vec.new<GltfMat>()
+    mats.push(GltfMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, base_tex: 0i64, base_tex_coord: 1u64, unlit: false })
+    let imp = GltfImport { ok: true, err: 0u64, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: mats.clone(), reports: Vec.new<GltfReport>(), texs: texs.clone(), mat_slots: slots.clone(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+    let base = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    // Face 1: coord 1 + resolved base tex -> the routing flag WIRES (and the
+    // part-14 sampler wiring in the same block stays intact).
+    let out = gltf_mat_slots_wire(base.clone(), imp, 0i64)
+    assert out.base_tex_uv1
+    assert out.wrap_s == 33071u64
+    assert out.wrap_t == 33071u64
+    assert out.min_filter == 9728u64
+    assert out.mag_filter == 9728u64
+    // Face 2: coord 0 -> no routing (byte-neutral default).
+    let mats0 = Vec.new<GltfMat>()
+    mats0.push(GltfMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, base_tex: 0i64, base_tex_coord: 0u64, unlit: false })
+    let imp0 = GltfImport { ok: true, err: 0u64, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: mats0, reports: Vec.new<GltfReport>(), texs: texs.clone(), mat_slots: slots.clone(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+    let out0 = gltf_mat_slots_wire(base.clone(), imp0, 0i64)
+    assert !out0.base_tex_uv1
+    // Face 3: coord 1 but base_tex = -1 (payload-skipped shape) -> graceful
+    // no-wire (the flag keeps its input value - false through the standard
+    // flow; the sampler fields keep their defaults too).
+    let matsx = Vec.new<GltfMat>()
+    matsx.push(GltfMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, base_tex: -1i64, base_tex_coord: 1u64, unlit: false })
+    let imp_x = GltfImport { ok: true, err: 0u64, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: matsx, reports: Vec.new<GltfReport>(), texs: texs.clone(), mat_slots: slots.clone(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+    let out_x = gltf_mat_slots_wire(base.clone(), imp_x, 0i64)
+    assert !out_x.base_tex_uv1
+    assert out_x.wrap_s == 33071u64
+    // Face 4: coord 1 but base_tex OUT OF RANGE -> graceful no-wire.
+    let matsr = Vec.new<GltfMat>()
+    matsr.push(GltfMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, base_tex: 5i64, base_tex_coord: 1u64, unlit: false })
+    let imp_r = GltfImport { ok: true, err: 0u64, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: matsr, reports: Vec.new<GltfReport>(), texs: texs.clone(), mat_slots: slots.clone(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+    let out_r = gltf_mat_slots_wire(base.clone(), imp_r, 0i64)
+    assert !out_r.base_tex_uv1
+    // Face 5: rebuild pass-through - an out-of-range mid leaves the record
+    // UNCHANGED (a pre-set flag survives; the derive-from-table path never
+    // runs).
+    let base_pre = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    base_pre.base_tex_uv1 = true
+    let out_oob = gltf_mat_slots_wire(base_pre.clone(), imp, 5i64)
+    assert out_oob.base_tex_uv1
+    let out_neg = gltf_mat_slots_wire(base_pre.clone(), imp, -1i64)
+    assert out_neg.base_tex_uv1
+    // Face 6: the DERIVE semantics - a pre-set flag is OVERWRITTEN by the
+    // table's verdict (coord 0 wins over a pre-set true; the table is the
+    // source of truth for an imported asset).
+    let out_dv = gltf_mat_slots_wire(base_pre.clone(), imp0, 0i64)
+    assert !out_dv.base_tex_uv1
+}

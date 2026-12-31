@@ -4987,3 +4987,147 @@ test "gltf: TEXCOORD_1 slot wire - tex_coord==1 OCC routes through the chain" {
     // The unrouted slots keep their routing flags false.
     assert !out.mr_uv1 && !out.emi_uv1 && !out.nrm_uv1
 }
+
+// ---------------------------------------------------------------------------
+// baseColorTexture.texCoord witnesses (Arc A deepening part 16 - CPU-only
+// scope). The base lane's UV-set selector was a pre-existing silent-ignore
+// residual (the R139 gap list); it now parses, validates and stores onto
+// GltfMat.base_tex_coord, and gltf_mat_slots_wire routes the base lane onto
+// Sw3DMat.base_tex_uv1 when the value is 1 AND the base texture resolved.
+// Oracle assets come from the PART 16 ADDITION section of
+// runtime/gltf_tex_test_data.blood (hand-authored via the repo's texture
+// generator module - same quadrant PNG + scene builder as GTT_QUAD_GLB).
+// Validation strategy (documented at the parse site): wrong-typed texCoord
+// refuses GLTF_E_FIELD (the house adapter rule via gt_u64f); tex_coord >= 2
+// refuses GLTF_E_TEXCOORD (the two-set lane capacity - the same structural
+// boundary the TEXCOORD_2+ attribute key refuses; the BASE side refuses at
+// PARSE where the SLOT side stores VERBATIM, because the base lane actively
+// ROUTES on the field and a stored-but-ignored value would recreate the
+// silent-ignore residual this arc retires).
+// ---------------------------------------------------------------------------
+
+test "gltf: baseColorTexture.texCoord=1 - parse + store element-wise exact" {
+    let imp = gltf_import(GTT_TC1_GLB)
+    assert imp.ok
+    assert imp.err == GLTF_OK
+    // The selector stores verbatim (validated 0-or-1 at parse).
+    assert imp.mats.len() == 1u64
+    assert imp.mats[0].base_tex_coord == 1u64
+    // The reference still resolves through the unchanged chain.
+    assert imp.mats[0].base_tex == 0i64
+    assert imp.texs.len() == 1u64
+    assert imp.texs[0].w == GTT_QUAD_W
+    assert imp.texs[0].h == GTT_QUAD_H
+    assert gtt_rgba_eq(imp.texs[0].rgba.view_of(), GTT_QUAD_TEX_RGBA)
+    // Factors intact (the selector does not erase them).
+    assert imp.mats[0].albedo_r == 1.0f32
+    assert imp.mats[0].roughness == 0.9f32
+    // Reports: the aggregate table-present diagnostic ONLY (payload decoded)
+    // - the SAME shape as the GTT_QUAD_GLB witness (the scene is identical
+    // except the material's texCoord key).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+    // Determinism: double import element-wise identical (the selector rides
+    // the record identically).
+    let imp2 = gltf_import(GTT_TC1_GLB)
+    assert imp2.ok
+    assert imp2.mats[0].base_tex_coord == imp.mats[0].base_tex_coord
+    assert imp2.mats[0].base_tex == imp.mats[0].base_tex
+    assert gtt_rgba_eq(imp2.texs[0].rgba.view_of(), imp.texs[0].rgba.view_of())
+}
+
+test "gltf: baseColorTexture.texCoord absent vs explicit 0 - byte-identity" {
+    // The default-0 oracle: an asset WITHOUT the texCoord key (GTT_QUAD_GLB)
+    // and one WITH an explicit texCoord: 0 (GTT_TC0_GLB) must import
+    // element-wise identical across the material + texture + report lanes -
+    // the absent-default-0 byte-identity the defaulted GltfMat field promises.
+    let a = gltf_import(GTT_QUAD_GLB)
+    let b = gltf_import(GTT_TC0_GLB)
+    assert a.ok && b.ok
+    assert a.err == GLTF_OK && b.err == GLTF_OK
+    assert a.mats.len() == b.mats.len()
+    let mi = 0u64
+    while mi < a.mats.len() {
+        assert a.mats[mi].albedo_r == b.mats[mi].albedo_r
+        assert a.mats[mi].albedo_g == b.mats[mi].albedo_g
+        assert a.mats[mi].albedo_b == b.mats[mi].albedo_b
+        assert a.mats[mi].albedo_a == b.mats[mi].albedo_a
+        assert a.mats[mi].metallic == b.mats[mi].metallic
+        assert a.mats[mi].roughness == b.mats[mi].roughness
+        assert a.mats[mi].emission_r == b.mats[mi].emission_r
+        assert a.mats[mi].emission_g == b.mats[mi].emission_g
+        assert a.mats[mi].emission_b == b.mats[mi].emission_b
+        assert a.mats[mi].base_tex == b.mats[mi].base_tex
+        // BOTH default to 0 (absent vs explicit-zero byte-identity).
+        assert a.mats[mi].base_tex_coord == 0u64
+        assert b.mats[mi].base_tex_coord == 0u64
+        assert a.mats[mi].unlit == b.mats[mi].unlit
+        mi = mi + 1u64
+    }
+    assert a.texs.len() == b.texs.len()
+    let ti = 0u64
+    while ti < a.texs.len() {
+        assert a.texs[ti].w == b.texs[ti].w
+        assert a.texs[ti].h == b.texs[ti].h
+        assert a.texs[ti].wrap_s == b.texs[ti].wrap_s
+        assert a.texs[ti].wrap_t == b.texs[ti].wrap_t
+        assert a.texs[ti].min_filter == b.texs[ti].min_filter
+        assert a.texs[ti].mag_filter == b.texs[ti].mag_filter
+        assert gtt_rgba_eq(a.texs[ti].rgba.view_of(), b.texs[ti].rgba.view_of())
+        ti = ti + 1u64
+    }
+    assert a.reports.len() == b.reports.len()
+    let ri = 0u64
+    while ri < a.reports.len() {
+        assert a.reports[ri].kind == b.reports[ri].kind
+        assert a.reports[ri].index == b.reports[ri].index
+        ri = ri + 1u64
+    }
+    // Geometry lanes untouched by the material key.
+    assert a.meshes.len() == b.meshes.len()
+    assert a.meshes[0].mesh.vert_n == b.meshes[0].mesh.vert_n
+}
+
+test "gltf: baseColorTexture.texCoord rejection battery (5 cases, codes + empty payloads)" {
+    // Every case keeps the scene VALID except the texCoord value, so the
+    // refusal code is attributable to the selector alone. gtt_rj_case also
+    // requires the empty-payload shape (no partial state leaked).
+    // Range boundary: >= 2 exceeds the two-set lane capacity -> the TEXCOORD
+    // DOMAIN class (the same class that refuses TEXCOORD_2+ attribute keys).
+    assert gtt_rj_case(GTT_TCR2_GLB, GLTF_E_TEXCOORD, "bct_texcoord_2")
+    assert gtt_rj_case(GTT_TCR5_GLB, GLTF_E_TEXCOORD, "bct_texcoord_5")
+    // Wrong-typed values: the house adapter rule (gt_u64f/as_u64) refuses
+    // GLTF_E_FIELD BEFORE the range gate can run.
+    assert gtt_rj_case(GTT_TCS_GLB, GLTF_E_FIELD, "bct_texcoord_string")
+    assert gtt_rj_case(GTT_TCN_GLB, GLTF_E_FIELD, "bct_texcoord_negative")
+    assert gtt_rj_case(GTT_TCF_GLB, GLTF_E_FIELD, "bct_texcoord_fractional")
+}
+
+test "gltf: baseColorTexture.texCoord=1 - wire routes base_tex_uv1 end-to-end" {
+    // The full CPU seam: import -> gltf_mat_to_sw3d (factor-only converter,
+    // UNCHANGED by part 16) -> gltf_mat_slots_wire (which derives the base
+    // lane's routing flag from the material table inside the SAME base-
+    // texture block that wires the sampler enums).
+    let imp = gltf_import(GTT_TC1_GLB)
+    assert imp.ok
+    let base = gltf_mat_to_sw3d(imp.mats[0])
+    // The converter stays factor-only: the routing flag defaults false here.
+    assert !base.base_tex_uv1
+    assert base.use_tex
+    let out = gltf_mat_slots_wire(base, imp, 0i64)
+    // The routing flag wires from base_tex_coord == 1.
+    assert out.base_tex_uv1
+    // The part-14 sampler wiring is UNAFFECTED (same block, same tex).
+    assert out.wrap_s == 33071u64
+    assert out.wrap_t == 10497u64
+    assert out.min_filter == 9728u64
+    assert out.mag_filter == 9985u64
+    // The explicit-zero twin: coord 0 -> no routing (byte-neutral face).
+    let imp0 = gltf_import(GTT_TC0_GLB)
+    assert imp0.ok
+    let out0 = gltf_mat_slots_wire(gltf_mat_to_sw3d(imp0.mats[0]), imp0, 0i64)
+    assert !out0.base_tex_uv1
+    assert out0.wrap_s == 33071u64
+    // The default record stays unrouted (every pre-existing literal compiles
+    // unchanged - the defaulted-field precedent).
+    assert !base.base_tex_uv1
+}

@@ -7116,3 +7116,350 @@ test "scene-editor: handle glyph footprints match the painted 3x3 squares" {
     assert se_curve_glyph_hit(l, gx2, gy2, 675u64, 553u64)
     assert !se_curve_glyph_hit(l, gx2, gy2, 810u64, 526u64)
 }
+
+// ------------------------------------------------- Part 20: provisional curve ---
+// Arc D deepening part 20 (curve reshape live preview): the polyline sampler's
+// PROVISIONAL lane. The claims pinned here mirror the app-side witnesses
+// (scenario AQ): the override reshapes ONLY the named track's dragged side
+// (hand-computed cubic pins), the committed read stays bit-exact under an
+// inactive override (the delegation neutrality), multi-track isolation holds
+// element-wise (same key times on two tracks - only the named one reshapes),
+// and the END-commit seamlessness is EXACT: the provisional sample equals the
+// post-handle-op committed sample bit-for-bit at every pinned column (the
+// seamless-transition pin extends to the polyline).
+
+/// Resolve a clip's anims index (fail-closed: -1 when absent).
+fn se_t_clip_i(d: SceneDoc, node: str, clip: str) -> i64 {
+    let hit = se_anim_find(d, node, clip)
+    if hit.is_none() { return -1i64 }
+    return (hit ?? 0u64).to_i64()
+}
+
+/// Resolve a track's index within its clip by channel (LAST match - the
+/// samplers' own walk, so the indices agree with the gate by construction);
+/// -1 when absent.
+fn se_t_trk_i(d: SceneDoc, ai: u64, channel: str) -> i64 {
+    let a = d.anims[ai]
+    let ti = 0u64
+    let found = -1i64
+    while ti < a.tracks.len() {
+        if a.tracks[ti].channel == channel { found = ti.to_i64() }
+        ti = ti + 1u64
+    }
+    return found
+}
+
+test "scene-editor: provisional curve sampling - dragged-side exactness, side semantics, key hits, committed neutrality, doc purity" {
+    // Track: keys [(0, v=0, handles out(0,1)), (1, v=2)] over duration 1 -
+    // the established cubic-lane shape (committed midpoint 1.375).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_handle(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let d = s.doc.clone()
+    let ai = se_t_clip_i(d, "Box".clone(), "ride".clone())
+    assert ai == 0i64
+    let ti = se_t_trk_i(d, 0u64, "px".clone())
+    assert ti == 0i64
+    // DOC PURITY baseline: sampling never writes (the pure-function contract).
+    let text0 = si_save(d)
+    // COMMITTED pin: bezier(0, 1, 2, 2)(0.5) = 0.375 + 0.75 + 0.25 = 1.375;
+    // the owning key carries handles -> the BEZIER sentinel colors the column.
+    let c0 = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32)
+    if c0.is_none() { assert false }
+    let c0v = c0 ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert c0v.v == 1.375f32 && c0v.ease == SE_CURVE_BEZIER
+    // OUT-side override (dy 1 -> 3): P1 = 0 + 3 -> bezier(0, 3, 2, 2)(0.5) =
+    // 1.125 + 0.75 + 0.25 = 2.125. The attribution rides the COMMITTED
+    // handles state (the override changes offsets, never presence).
+    let ovr_out = SeCurveOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, side: SE_OVR_SIDE_OUT, dy: 3.0f32 }
+    let p1 = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, ovr_out)
+    if p1.is_none() { assert false }
+    let p1v = p1 ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert p1v.v == 2.125f32 && p1v.ease == SE_CURVE_BEZIER
+    // SIDE SEMANTICS: the t=0 key's IN handle enters NO segment of this track
+    // (it owns the outgoing segment via OUT; no segment has it as the RIGHT
+    // key) - the IN override changes nothing.
+    let ovr_in = SeCurveOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, side: SE_OVR_SIDE_IN, dy: 3.0f32 }
+    let p2 = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, ovr_in)
+    if p2.is_none() { assert false }
+    let p2v = p2 ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert p2v.v == 1.375f32
+    // KEY-TIME SEMANTICS: the right key's OUT offset enters no segment either
+    // (it owns none) - an override naming (t=1, OUT) changes nothing.
+    let ovr_kt1 = SeCurveOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 1.0f32, side: SE_OVR_SIDE_OUT, dy: 3.0f32 }
+    let p3 = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, ovr_kt1)
+    if p3.is_none() { assert false }
+    let p3v = p3 ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert p3v.v == 1.375f32
+    // KEY-HIT BIT-EXACTNESS UNDER AN ACTIVE OVERRIDE: the u == 0 / u == 1 fast
+    // paths return the stored key values directly (no basis arithmetic - the
+    // override never touches them).
+    let h0 = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, ovr_out)
+    if h0.is_none() { assert false }
+    assert (h0 ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v == 0.0f32
+    let h1 = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, ovr_out)
+    if h1.is_none() { assert false }
+    assert (h1 ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v == 2.0f32
+    // COMMITTED NEUTRALITY: the inactive override equals se_anim_curve_at
+    // ELEMENT-WISE (v AND ease) at every pinned column - the delegation path
+    // is bit-for-bit the pre-part-20 sampler.
+    let ovr_off = SeCurveOvr { active: false, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, side: SE_OVR_SIDE_OUT, dy: 3.0f32 }
+    let us = Vec.new<f32>()
+    us.push(0.125f32); us.push(0.25f32); us.push(0.5f32); us.push(0.75f32)
+    let ui = 0u64
+    while ui < us.len() {
+        let u = us[ui]
+        let ca = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), u)
+        let cb = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), u, ovr_off)
+        if ca.is_none() || cb.is_none() { assert false }
+        let cav = ca ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        let cbv = cb ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        assert cav.v == cbv.v && cav.ease == cbv.ease
+        ui = ui + 1u64
+    }
+    // DOC PURITY: the save text is byte-identical after every override call.
+    assert si_save(d) == text0
+}
+
+test "scene-editor: provisional curve sampling - track identity isolation (element-wise), rot lane warp, committed neutrality" {
+    // TWO TRACKS, SAME KEY TIMES: px (track 0) and py (track 1) both carry
+    // handled keys at t=0/t=1 - the coincidence case the identity gate exists
+    // for. An override naming px must leave py's curve committed-painted.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_handle(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "py".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "py".clone(), 1.0f32, 2.0f32)
+    assert se_anim_handle(mut s, "Box".clone(), "ride".clone(), "py".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let d = s.doc.clone()
+    // Insertion order: px first, py second (the capture walk's last-match rule
+    // agrees - one track per channel word here).
+    assert d.anims[0].tracks[0].channel == "px"
+    assert d.anims[0].tracks[1].channel == "py"
+    let ovr_px = SeCurveOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, side: SE_OVR_SIDE_OUT, dy: 3.0f32 }
+    // The named track reshapes (2.125 - the test-1 pin).
+    let rx = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, ovr_px)
+    if rx.is_none() { assert false }
+    assert (rx ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v == 2.125f32
+    // ISOLATION: py keeps its committed 1.375 despite the identical key time.
+    let ry = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "py".clone(), 0.5f32, ovr_px)
+    if ry.is_none() { assert false }
+    assert (ry ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v == 1.375f32
+    // Both mismatch directions: an override naming py sampled on px, and an
+    // override naming px sampled on py, stay committed.
+    let ovr_py = SeCurveOvr { active: true, clip_i: 0u64, trk_i: 1u64, key_t: 0.0f32, side: SE_OVR_SIDE_OUT, dy: 3.0f32 }
+    let mx = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, ovr_py)
+    if mx.is_none() { assert false }
+    assert (mx ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v == 1.375f32
+    let my = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "py".clone(), 0.5f32, ovr_px)
+    if my.is_none() { assert false }
+    assert (my ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v == 1.375f32
+    // WRONG CLIP index: the gate refuses (committed).
+    let ovr_c7 = SeCurveOvr { active: true, clip_i: 7u64, trk_i: 0u64, key_t: 0.0f32, side: SE_OVR_SIDE_OUT, dy: 3.0f32 }
+    let mc = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, ovr_c7)
+    if mc.is_none() { assert false }
+    assert (mc ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v == 1.375f32
+    // ROTATION LANE: the qkey warp reads the override exactly like the scalar
+    // lane (the parameter-axis cubic). Committed out_dy=0.25 warps u=0.25 to
+    // 0.26171875 (the established pin); the override (dy=1.0) warps it to
+    // 0.578125 - dyadic-exact in f32, compared through the slerp kernel at the
+    // rotation suite's tolerance convention.
+    let s2 = se_new()
+    assert se_add(mut s2, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Door".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_qkey(mut s2, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s2, "Door".clone(), "spin".clone(), 1.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    assert se_anim_qhandle(mut s2, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.25f32)
+    let d2 = s2.doc.clone()
+    let ai2 = se_t_clip_i(d2, "Door".clone(), "spin".clone())
+    assert ai2 == 0i64
+    let ti2 = se_t_trk_i(d2, 0u64, "rot".clone())
+    assert ti2 == 0i64
+    let qa = Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    let qb = Quat { x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 }
+    // Committed qw at u=0.25 (warp 0.26171875). The curve column exposes the
+    // qw component ALONE - the comparison is component-wise (the slerp pins'
+    // tolerance convention; the warp values are dyadic-exact in f32).
+    let qc = se_anim_curve_at(d2, "Door".clone(), "spin".clone(), "rot".clone(), 0.25f32)
+    if qc.is_none() { assert false }
+    let qcv = qc ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    let qexp_c = quat_normalize(quat_slerp(qa, qb, 0.26171875f32))
+    let dwc = qcv.v - qexp_c.w
+    assert dwc <= 1e-5f32 && dwc >= -1e-5f32
+    // Override (OUT dy=1.0): warp 0.578125 - the rotation LEADS the time even
+    // harder, and genuinely differs from the committed sample.
+    let ovr_rot = SeCurveOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, side: SE_OVR_SIDE_OUT, dy: 1.0f32 }
+    let qo = se_anim_curve_at_ovr(d2, "Door".clone(), "spin".clone(), "rot".clone(), 0.25f32, ovr_rot)
+    if qo.is_none() { assert false }
+    let qov = qo ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    let qexp_o = quat_normalize(quat_slerp(qa, qb, 0.578125f32))
+    let dwo = qov.v - qexp_o.w
+    assert dwo <= 1e-5f32 && dwo >= -1e-5f32
+    let dq = qov.v - qcv.v
+    assert dq > 1e-6f32 || dq < -1e-6f32
+    // SIDE SEMANTICS (rot): the t=0 qkey's IN handle enters no segment - the
+    // IN override stays committed.
+    let ovr_rot_in = SeCurveOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, side: SE_OVR_SIDE_IN, dy: 1.0f32 }
+    let qi = se_anim_curve_at_ovr(d2, "Door".clone(), "spin".clone(), "rot".clone(), 0.25f32, ovr_rot_in)
+    if qi.is_none() { assert false }
+    let qiv = qi ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    let dwi = qiv.v - qexp_c.w
+    assert dwi <= 1e-6f32 && dwi >= -1e-6f32
+    // ISOLATION (rot): a wrong track index stays committed.
+    let ovr_rot_t1 = SeCurveOvr { active: true, clip_i: 0u64, trk_i: 1u64, key_t: 0.0f32, side: SE_OVR_SIDE_OUT, dy: 1.0f32 }
+    let qt = se_anim_curve_at_ovr(d2, "Door".clone(), "spin".clone(), "rot".clone(), 0.25f32, ovr_rot_t1)
+    if qt.is_none() { assert false }
+    let qtv = qt ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    let dwt = qtv.v - qexp_c.w
+    assert dwt <= 1e-6f32 && dwt >= -1e-6f32
+    // COMMITTED NEUTRALITY (both lanes): the inactive override equals
+    // se_anim_curve_at element-wise at every pinned column.
+    let ovr_off = SeCurveOvr { active: false, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, side: SE_OVR_SIDE_OUT, dy: 3.0f32 }
+    let us = Vec.new<f32>()
+    us.push(0.0f32); us.push(0.25f32); us.push(0.5f32); us.push(0.75f32); us.push(1.0f32)
+    let ui = 0u64
+    while ui < us.len() {
+        let u = us[ui]
+        let ca = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), u)
+        let cb = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), u, ovr_off)
+        if ca.is_none() || cb.is_none() { assert false }
+        let cav = ca ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        let cbv = cb ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        assert cav.v == cbv.v && cav.ease == cbv.ease
+        let qa2 = se_anim_curve_at(d2, "Door".clone(), "spin".clone(), "rot".clone(), u)
+        let qb2 = se_anim_curve_at_ovr(d2, "Door".clone(), "spin".clone(), "rot".clone(), u, ovr_off)
+        if qa2.is_none() || qb2.is_none() { assert false }
+        let qav = qa2 ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        let qbv = qb2 ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        assert qav.v == qbv.v && qav.ease == qbv.ease
+        ui = ui + 1u64
+    }
+}
+
+test "scene-editor: provisional curve sampling - END-commit seamlessness exact (override == post-handle-op committed), scalar + rot" {
+    // THE SEAMLESSNESS PIN at the oracle level: the provisional sample (doc +
+    // override) equals the POST-COMMIT sample (doc with the handle op applied)
+    // BIT-FOR-BIT at every pinned column - v AND ease. The app-side pixel
+    // witness (scenario AQ: mid-drag curve band == post-END curve band) rides
+    // this invariant: provisional == committed at END BY CONSTRUCTION.
+    // OUT-side commit (scalar): D has out_dy=1; D2 commits out_dy=3 (the IN
+    // side rides unchanged - the drag moves ONE side per gesture).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_handle(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let d = s.doc.clone()
+    let s2 = se_new()
+    assert se_add(mut s2, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_handle(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.5f32, 3.0f32)
+    let d2 = s2.doc.clone()
+    let ovr = SeCurveOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, side: SE_OVR_SIDE_OUT, dy: 3.0f32 }
+    let us = Vec.new<f32>()
+    us.push(0.0f32); us.push(0.125f32); us.push(0.25f32); us.push(0.5f32); us.push(0.75f32); us.push(1.0f32)
+    let ui = 0u64
+    while ui < us.len() {
+        let u = us[ui]
+        let pa = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), u, ovr)
+        let pb = se_anim_curve_at(d2, "Box".clone(), "ride".clone(), "px".clone(), u)
+        if pa.is_none() || pb.is_none() { assert false }
+        let pav = pa ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        let pbv = pb ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        // EXACT equality (not tolerance): both paths run the IDENTICAL
+        // expression sequence once the override names the committed offset.
+        assert pav.v == pbv.v && pav.ease == pbv.ease
+        ui = ui + 1u64
+    }
+    // The override is LIVE (genuinely differs from the pre-commit curve).
+    let live_a = se_anim_curve_at_ovr(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, ovr)
+    let live_b = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32)
+    if live_a.is_none() || live_b.is_none() { assert false }
+    assert (live_a ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v != (live_b ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v
+    // IN-side commit (scalar, THREE-key track so the IN handle is READ): the
+    // middle key's IN refines the PREVIOUS segment's arrival control point -
+    // the cubic lane activates on the left key's handles (k0), so k1's IN
+    // enters segment [0, 0.5]'s P2. Hand pins at u=0.25 (f=0.5 within the
+    // segment): committed bezier(0, 1, 0.5, 1)(0.5) = 0.6875; provisional
+    // (in_dy -0.5 -> -1.5) bezier(0, 1, -0.5, 1)(0.5) = 0.3125.
+    let s3 = se_new()
+    assert se_add(mut s3, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s3, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s3, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s3, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, 1.0f32)
+    assert se_anim_key(mut s3, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_handle(mut s3, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_handle(mut s3, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, 0.0f32, -0.5f32, 0.0f32, 0.0f32)
+    let d3 = s3.doc.clone()
+    let s4 = se_new()
+    assert se_add(mut s4, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s4, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s4, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s4, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, 1.0f32)
+    assert se_anim_key(mut s4, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_handle(mut s4, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // The END commit moves ONLY the IN side (out_dy rides verbatim at 0).
+    assert se_anim_handle(mut s4, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, 0.0f32, -1.5f32, 0.0f32, 0.0f32)
+    let d4 = s4.doc.clone()
+    let ovr_in = SeCurveOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.5f32, side: SE_OVR_SIDE_IN, dy: -1.5f32 }
+    let us2 = Vec.new<f32>()
+    us2.push(0.0f32); us2.push(0.125f32); us2.push(0.25f32); us2.push(0.375f32); us2.push(0.5f32); us2.push(0.625f32); us2.push(0.75f32); us2.push(0.875f32); us2.push(1.0f32)
+    let ui2 = 0u64
+    while ui2 < us2.len() {
+        let u = us2[ui2]
+        let pa = se_anim_curve_at_ovr(d3, "Box".clone(), "ride".clone(), "px".clone(), u, ovr_in)
+        let pb = se_anim_curve_at(d4, "Box".clone(), "ride".clone(), "px".clone(), u)
+        if pa.is_none() || pb.is_none() { assert false }
+        let pav = pa ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        let pbv = pb ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        assert pav.v == pbv.v && pav.ease == pbv.ease
+        ui2 = ui2 + 1u64
+    }
+    // HAND pins: the IN override genuinely reshapes segment [0, 0.5].
+    let hp = se_anim_curve_at_ovr(d3, "Box".clone(), "ride".clone(), "px".clone(), 0.25f32, ovr_in)
+    if hp.is_none() { assert false }
+    assert (hp ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v == 0.3125f32
+    let hc = se_anim_curve_at(d3, "Box".clone(), "ride".clone(), "px".clone(), 0.25f32)
+    if hc.is_none() { assert false }
+    assert (hc ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v == 0.6875f32
+    // ROT lane seamlessness: D has out_dy=0.25; D2 commits out_dy=1.0 (the
+    // other components ride unchanged). The provisional qw equals the
+    // post-commit qw BIT-FOR-BIT (identical expression sequence).
+    let s5 = se_new()
+    assert se_add(mut s5, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s5, "Door".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_qkey(mut s5, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s5, "Door".clone(), "spin".clone(), 1.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    assert se_anim_qhandle(mut s5, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.25f32)
+    let d5 = s5.doc.clone()
+    let s6 = se_new()
+    assert se_add(mut s6, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s6, "Door".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_qkey(mut s6, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s6, "Door".clone(), "spin".clone(), 1.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    assert se_anim_qhandle(mut s6, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let d6 = s6.doc.clone()
+    let ovr_rot = SeCurveOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, side: SE_OVR_SIDE_OUT, dy: 1.0f32 }
+    let us3 = Vec.new<f32>()
+    us3.push(0.0f32); us3.push(0.25f32); us3.push(0.5f32); us3.push(0.75f32); us3.push(1.0f32)
+    let ui3 = 0u64
+    while ui3 < us3.len() {
+        let u = us3[ui3]
+        let pa = se_anim_curve_at_ovr(d5, "Door".clone(), "spin".clone(), "rot".clone(), u, ovr_rot)
+        let pb = se_anim_curve_at(d6, "Door".clone(), "spin".clone(), "rot".clone(), u)
+        if pa.is_none() || pb.is_none() { assert false }
+        let pav = pa ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        let pbv = pb ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        assert pav.v == pbv.v && pav.ease == pbv.ease
+        ui3 = ui3 + 1u64
+    }
+}

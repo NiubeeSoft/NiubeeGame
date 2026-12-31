@@ -69,10 +69,12 @@
 # bands pin the closure so a phase-3b revert fires them) -
 # PLUS the R138 posload witness (posload_collapse: the five-box exact-contact
 # column's settled penetration profile under the box-lane position-projection
-# split - partially undamped cyclic projection + the state-invariant early
-# exit; MEASURED worst 12 / bottom 12 / top 10 milli vs the pre-R138 worst
-# ~15 / bottom 18 / top 12; the ok band pins the tightening - worst <= slop +
-# 5 milli, bottom within 4 milli of top - so a damped-factor revert fires it) -
+# split - undamped cyclic projection + the state-invariant early exit;
+# MEASURED at the R20-shipped RIGID_POS_BETA_BOX=1.0 worst 10 / bottom 10 /
+# top 10 milli (every contact lands AT slop itself) vs the superseded 0.6
+# factor's 12/12/10 and the pre-R138 damped worst ~15 / bottom 18 / top 12;
+# the ok band pins the collapse class - worst <= slop + 5 milli, bottom
+# within 4 milli of top - so a damped-factor revert fires it) -
 # PLUS the R139 deep-jittered-stack stability witness (deepjitter_stack: the
 # stability class's canonical scatter seed 91004 - a nine-box deep-jittered
 # column in the prop suite's exact builder regime; pre-R139 this seed TOPPLED
@@ -81,6 +83,15 @@
 # retention closes the class at its source - MEASURED settle 26 / max tilt 16 /
 # max lateral 6 milli; the ok band pins the containment - settle <= 60,
 # tilt/lateral <= 50 milli - so a retention revert fires it) -
+# PLUS the R20 posload-deep witness (posload_deep: the sixteen-box exact-
+# contact column - the full-magnitude landing's discriminator scene; the
+# five-box class cannot separate beta_box=0.6 from 1.0, the 16-box column
+# does: MEASURED worst 29 milli at 0.6 vs 18 at 1.0 (40 at the pre-R138
+# damped baseline), profile 18 -> 10 milli bottom-to-top; the ok band pins
+# the tightening - worst <= slop + 10 milli, bottom within 10 milli of top -
+# so a factor revert to 0.6 fires it; R138 had rejected 1.0 on realization-
+# dependent scatter risk that R139's source closure dissolved - the R20
+# stage banner carries the fresh sweep's verdict) -
 # NOTE the R134 motor_hold shape change: the terminal linear velocity is now
 # printed in MICRO units (vmic=) as a bounded residual - the merged block
 # lands the coincidence rows Tikhonov-regularized instead of the sequential
@@ -135,6 +146,7 @@ echo "$OUT" | grep -q "\[rigid\] hinge_contact budget=8 settle=[1-9][0-9]* iters
 echo "$OUT" | grep -q "\[rigid\] merged_angular settle=[1-9][0-9]* iters=[0-9]\+ perp_micro=[0-9]\+ ok=true" || { echo "FAIL: R135 merged-angular witness failed (settle/iteration/perp-residual bands?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] posload_collapse settled_at=[1-9][0-9]* worst_milli=[0-9]\+ bot_milli=[0-9]\+ top_milli=[0-9]\+ ok=true" || { echo "FAIL: R138 posload witness failed (chain-compliance collapse bands?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] deepjitter_stack settled_at=[1-9][0-9]* tilt_milli=[0-9]\+ lat_milli=[0-9]\+ ok=true" || { echo "FAIL: R139 deep-jittered-stack stability witness failed (containment bands?)"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] posload_deep settled_at=[1-9][0-9]* worst_milli=[0-9]\+ bot_milli=[0-9]\+ top_milli=[0-9]\+ ok=true" || { echo "FAIL: R20 posload-deep witness failed (full-magnitude collapse bands?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
 

@@ -2288,6 +2288,55 @@
 #          ALREADY u32 - NO cast) and the R104 package.blood ffi.symbols
 #          allowlist carries both new symbols; they are NOT compiled on this
 #          macOS arm64 machine (the standing cross-platform gap).
+#          ARC C PART 14 EXTENSION (GPU multi-UV - the import arc's top
+#          remaining item post-R139): mesh_flatten_uv1's stride-60 stream
+#          (pos3 nrm3 uv2 tan4 uv1_2 + the uv1-presence flag = 15 floats per
+#          vertex; the first 12 floats byte-identical to mesh_flatten_tan's
+#          output) crosses nh_draw_mesh_uv1_3d, whose split-when-inert routing
+#          renders uv1-bearing meshes IDENTICALLY to their twins whenever no
+#          routing is requested, and whose ACTIVE path draws through the
+#          multi-UV variant (fs_mesh_pbr_uv1: the fs_mesh_pbr kernel with the
+#          MR/OCC/EMI sampling coordinates routed through select(uv0, uv1) on
+#          the UvcU binding-15 flags). SECTION SU witnesses: SU0 carrier state
+#          (PBR ON + UNLIT ON + albedo BLACK + emission WHITE -> out = emv =
+#          emi_texel EXACTLY) + the setter battery (kind 1 NRM refuses - the
+#          composed-variant deferral; unknown kinds / bad `on` / NULL host
+#          refuse); SU1 PLUMBING-INERTNESS (framediff=0 vs the stride-32 twin
+#          AND vs the uv1-less twin; the center pixel anchors the carrier:
+#          emi_texel(uv0) = RED EXACTLY under the standard stage); SU2
+#          DISCRIMINATION (EMI route ON -> the RIGHT half BLUE EXACTLY; the
+#          frame differs from the inert frame; flag-OFF restores the inert
+#          frame BYTE-IDENTICALLY - bidirectional consumption); SU3 REFUSAL
+#          BATTERY (partial-uv1 + route -> rc 1; PBR-off + route -> rc 1; the
+#          post-refusal redraw equals the pre-refusal frame byte-identically -
+#          the silent-wrong class "routed slot onto uv0" is refused, not
+#          rendered); SU4 MR FLAG CONSUMPTION (per-kind independence, framediff
+#          > 0 under LIT PBR with a two-region MR texture); SU5 DETERMINISM +
+#          the error counter STILL at the section baseline. PRE-VERIFICATION
+#          RECORD (the standalone real-Metal probe, /tmp throwaway - deleted
+#          after landing): the stride-60 layout + six attributes + the vec2f
+#          uv1 @location(4) interpolant + the f32 flag @location(5)
+#          interpolant validate; the vec2f select() coordinate routing samples
+#          DIFFERENTLY under flag 0 vs 1 with exact red/blue half-split
+#          oracles; the garbage-tan DECLARED-BUT-IGNORED case moves no pixel;
+#          the 16-entry layout (tan-NRM's 15 + binding 15 UvcU) validates +
+#          binds + samples cleanly; device limits documented (stride 2048 / 16
+#          attributes / 16 inter-stage variables / 4 bind groups - far inside);
+#          ERROR CLASSES recorded: a vertex-attribute FORMAT mismatch is
+#          SILENTLY ACCEPTED at creation AND draw time on v29 (structural
+#          mirroring + witnesses are the only defense); an uncovered shader
+#          input location is REFUSED via the counter BUT RETURNS A NON-NULL
+#          HANDLE - using it panics at SUBMIT time (the R117 counter-gate
+#          discipline is load-bearing); offset >= stride and attribute count >
+#          16 refuse via the counter; the errrow class RE-CONFIRMED (unaligned
+#          bytesPerRow = FATAL Path-B abort). WIN/LINUX STATUS: the two new
+#          wrappers (nh_draw_mesh_uv1_3d / nh3d_set_slot_uv1_3d) are
+#          PATTERN-VERIFIED against each file's own nh_draw_mesh_tan_3d /
+#          nh3d_set_material_nrm_scale_3d siblings incl. the round-102 field
+#          audit (mac/linux ow/oh CAST to u32; win client_w/client_h ALREADY
+#          u32 - NO cast) and the R104 package.blood ffi.symbols allowlist
+#          carries both new symbols; they are NOT compiled on this macOS arm64
+#          machine (the standing cross-platform gap).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -2473,6 +2522,13 @@ extern int nh3d_set_atlas_sampler(const void *h, int wrap_s, int wrap_t, int min
 extern int nh3d_clear_atlas_sampler(const void *h);
 extern int nh3d_set_slot_sampler(const void *h, int kind, int wrap_s, int wrap_t, int min_filter, int mag_filter);
 extern int nh3d_clear_slot_sampler(const void *h, int kind);
+// Arc C part 14 (GPU multi-UV): the MULTI-UV-lane draw entry + the per-slot-kind
+// UV1 routing setter (wrappers; the core form below for the NULL-host refusal
+// test only - the cast-compatible pattern above).
+extern int nh_draw_mesh_uv1_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                               const float *view_proj, const float *light, float ambient, int clear_first);
+extern int nh3d_set_slot_uv1_3d(int kind, int on);
+extern int nh3d_set_slot_uv1(const void *h, int kind, int on);
 // Round 108 multi-light shadow slots: the indexed wrapper surface (slot 0 =
 // the former singleton; out-of-range slots refuse closed C-side).
 extern int nh3d_shadow_set_light_at_3d(const float *dir, int slot);
@@ -10473,6 +10529,231 @@ int main(int argc, char **argv) {
         // convention - the process ends clean).
         CHECK(nh3d_set_material_unlit_3d(0) == 0, "SA5 unlit off rc");
         CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SA5 material restore rc");
+    }
+
+    // SECTION SU (Arc C part 14): GPU MULTI-UV - the import arc's top remaining
+    // item post-R139 ("GPU multi-UV [host vertex-layout follow-up]"). The CPU
+    // lane carried uv1 end-to-end since R139 but BOTH GPU layouts (stride-32/48)
+    // skipped it; mesh_flatten_uv1's stride-60 stream (pos3 nrm3 uv2 tan4 uv1_2
+    // + the presence flag) now crosses nh_draw_mesh_uv1_3d, whose split-when-
+    // inert routing renders uv1-bearing meshes IDENTICALLY to their twins
+    // whenever no routing is requested, and whose ACTIVE path draws through the
+    // multi-UV variant (fs_mesh_pbr_uv1: the fs_mesh_pbr kernel with the MR/
+    // OCC/EMI sampling coordinates routed through select(uv0, uv1) on the UvcU
+    // flags). WITNESS CARRIER: UNLIT under PBR ON - the early return sits
+    // BEFORE the shadow sample AND the ambient term, and the PBR stage reads
+    // the albedo from MatU (NOT the atlas), so with albedo (0,0,0) the output
+    // reduces to emv = emission_factor x emi_texel EXACTLY (shadow-state-
+    // independent; integer-exact under the white... no - under the witness
+    // texture's pure integers). SCENE: the TG on-axis quad (center origin,
+    // z=0, half-size 1.5, +Z normals, CCW winding; camera E=(0,0,7); light
+    // malA; ambient 0) with uv0=(0.25,0.5) -> the EMI texture's LEFT half
+    // (RED) and uv1=(0.75,0.5) -> its RIGHT half (BLUE); the tan lanes ride
+    // the ABSENT sentinel (0,0,0,0 - the mesh carries no tangents; the DECLARED-
+    // BUT-IGNORED tan attribute moves no pixel, the P0 probe's proof). PIXEL-
+    // BUFFER CONTRACT (the TG lesson): every synthetic slot buffer spans w*h*4
+    // bytes (the 64x64 uploads are structurally aligned at 256 bpr).
+    {
+        int sugen0 = nh3d_error_gen();
+        nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+        // ---- scene streams (stride-60 + the stride-32 twin + the partial twin)
+        static float uv1v[4 * 15];
+        static float uv32[4 * 8];
+        static float uv1p[4 * 15];
+        static float uv1n[4 * 15];
+        static uint16_t suidx[6];
+        {
+            static const float xs[4] = { -1.5f, 1.5f, 1.5f, -1.5f };
+            static const float ys[4] = { -1.5f, -1.5f, 1.5f, 1.5f };
+            for (int k = 0; k < 4; k++) {
+                float *p = uv1v + k * 15;
+                p[0] = xs[k]; p[1] = ys[k]; p[2] = 0.0f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+                p[6] = 0.25f; p[7] = 0.5f;                          // uv0 -> RED half
+                p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+                p[12] = 0.75f; p[13] = 0.5f;                        // uv1 -> BLUE half
+                p[14] = 1.0f;                                       // presence flag
+            }
+            suidx[0] = 0; suidx[1] = 1; suidx[2] = 2; suidx[3] = 0; suidx[4] = 2; suidx[5] = 3;
+        }
+        for (int k = 0; k < 4; k++) memcpy(uv32 + k * 8, uv1v + k * 15, 32u);
+        memcpy(uv1p, uv1v, sizeof(uv1v));
+        uv1p[2 * 15 + 14] = 0.0f;   // vertex 2's flag cleared -> the gate fails
+        memcpy(uv1n, uv1v, sizeof(uv1v));
+        for (int k = 0; k < 4; k++) uv1n[k * 15 + 14] = 0.0f;   // uv1-less twin
+        // ---- vp (the TG on-axis shape) ----
+        static float suP[16], suV[16], suvp[16];
+        perspective(suP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+        q_look_at(suV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(suvp, suP, suV);
+        const uint64_t suvo[1] = { 0 }, suvn[1] = { 4 }, suioff[1] = { 0 }, suic[1] = { 6 };
+        // ---- carrier state: PBR ON + UNLIT ON + albedo BLACK + emission WHITE
+        // (out = emv = emi_texel EXACTLY); the routing flags all CLEAR.
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 1.0f, 1.0f) == 0, "SU0 material (black albedo) rc");
+        CHECK(nh3d_set_material_emission_3d(1.0f, 1.0f, 1.0f) == 0, "SU0 emission white rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "SU0 unlit ON (the witness carrier) rc");
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "SU0 PBR ON (the routing precondition) rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SU0 alpha default rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SU0 occ strength default rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "SU0 nrm scale default rc");
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "SU0 MR route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "SU0 OCC route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "SU0 EMI route clear rc");
+        // SU0b. SETTER BATTERY (fail-closed; NO mutation): kind 1 (NRM) refuses
+        // (the composed tan+uv1 variant deferral), unknown kinds refuse, bad `on`
+        // refuses, NULL host core refuses.
+        CHECK(nh3d_set_slot_uv1_3d(1, 1) == 1, "SU0b kind 1 (NRM) REFUSED");
+        CHECK(nh3d_set_slot_uv1_3d(4, 1) == 1, "SU0b kind 4 REFUSED");
+        CHECK(nh3d_set_slot_uv1_3d(-1, 1) == 1, "SU0b kind -1 REFUSED");
+        CHECK(nh3d_set_slot_uv1_3d(3, 2) == 1, "SU0b on=2 REFUSED");
+        CHECK(nh3d_set_slot_uv1(NULL, 3, 1) == 1, "SU0b NULL host core REFUSED");
+        // ---- the witness textures: EMI = left RED / right BLUE; MR = left
+        // (0,0,255) [b=1,g=0] / right (255,255,255) [b=1,g=1]. Both span w*h*4.
+        static uint8_t suemi[64 * 64 * 4];
+        static uint8_t sumr[64 * 64 * 4];
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                size_t i = ((size_t)y * 64 + (size_t)x) * 4;
+                if (x < 32) { suemi[i] = 255; suemi[i+1] = 0; suemi[i+2] = 0; }
+                else        { suemi[i] = 0;   suemi[i+1] = 0; suemi[i+2] = 255; }
+                suemi[i+3] = 255;
+                if (x < 32) { sumr[i] = 0;   sumr[i+1] = 0; sumr[i+2] = 255; }
+                else        { sumr[i] = 255; sumr[i+1] = 255; sumr[i+2] = 255; }
+                sumr[i+3] = 255;
+            }
+        }
+        CHECK(nh3d_set_slot_texture_3d(3, suemi, 64, 64) == 0, "SU0 EMI upload rc");
+        CHECK(nh3d_set_slot_texture_3d(0, sumr, 64, 64) == 0, "SU0 MR upload rc");
+        #define SU_UV1_DRAW(stream, light3, amb, clear) \
+            nh_draw_mesh_uv1_3d((stream), 4, suidx, 6, suvp, (light3), (amb), (clear))
+        #define SU_PLAIN_DRAW(light3, amb, clear) \
+            nh3d_draw_mesh_list_3d(uv32, 4, suidx, 6, suvo, suvn, suioff, suic, 1, \
+                                   suvp, (light3), (amb), (clear))
+        // SU1. PLUMBING-INERTNESS (the pin): the uv1-bearing stream through the
+        // uv1 entry (NO routing flags - the split path delegates to the tan
+        // entry, whose own gate/split lands on the standard chain) renders
+        // IDENTICALLY to (a) its stride-32 twin through the plain entry and
+        // (b) its uv1-less twin (all flags 0) through the uv1 entry. The center
+        // pixel anchors the carrier: emi_texel(uv0) = RED EXACTLY (the standard
+        // stage samples EMI through uv0 - the pre-part-14 behavior verbatim).
+        static uint8_t sufr1a[W * H * 4], sufr1b[W * H * 4], sufr1c[W * H * 4];
+        CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 0, "SU1 uv1-entry draw rc");
+        CHECK(nh_composite() == 0, "SU1 composite");
+        CHECK(nh_copy_pixels(sufr1a, (size_t)(W * H * 4)) == 0, "SU1 copy");
+        CHECK(SU_PLAIN_DRAW(malA, 0.0f, 1) == 0, "SU1 twin draw rc");
+        CHECK(nh_composite() == 0, "SU1 twin composite");
+        CHECK(nh_copy_pixels(sufr1b, (size_t)(W * H * 4)) == 0, "SU1 twin copy");
+        CHECK(SU_UV1_DRAW(uv1n, malA, 0.0f, 1) == 0, "SU1 uv1-less draw rc");
+        CHECK(nh_composite() == 0, "SU1 uv1-less composite");
+        CHECK(nh_copy_pixels(sufr1c, (size_t)(W * H * 4)) == 0, "SU1 uv1-less copy");
+        int su1ab = 0, su1ac = 0;
+        for (size_t k = 0; k < sizeof(sufr1a); k++) { if (sufr1a[k] != sufr1b[k]) su1ab++; }
+        for (size_t k = 0; k < sizeof(sufr1a); k++) { if (sufr1a[k] != sufr1c[k]) su1ac++; }
+        printf("[hdcheck] SU1 inertness framediff vs-twin=%d vs-uv1less=%d\n", su1ab, su1ac);
+        CHECK(su1ab == 0, "SU1 uv1 render identical to the stride-32 twin (split delegation)");
+        CHECK(su1ac == 0, "SU1 uv1-bearing render identical to its uv1-less twin (flag inert)");
+        int su1_i = (32 * W + 32) * 4;
+        CHECK(sufr1a[su1_i + 2] == 255 && sufr1a[su1_i + 1] == 0 && sufr1a[su1_i + 0] == 0,
+              "SU1 carrier anchor: center pixel = emi_texel(uv0) = RED EXACTLY (standard stage)");
+        // SU2. DISCRIMINATION (the consumption proof): route EMI to uv1 -> the
+        // active variant samples the RIGHT half (BLUE) EXACTLY; the frame DIFFERS
+        // from the inert frame; clearing the flag restores RED (the flag is
+        // consumed bidirectionally - not baked into the stream or the pipeline).
+        CHECK(nh3d_set_slot_uv1_3d(3, 1) == 0, "SU2 EMI route ON rc");
+        static uint8_t sufr2[W * H * 4];
+        CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 0, "SU2 active draw rc");
+        CHECK(nh_composite() == 0, "SU2 composite");
+        CHECK(nh_copy_pixels(sufr2, (size_t)(W * H * 4)) == 0, "SU2 copy");
+        CHECK(sufr2[su1_i + 2] == 0 && sufr2[su1_i + 1] == 0 && sufr2[su1_i + 0] == 255,
+              "SU2 uv1-routed EMI samples the RIGHT half: center pixel = BLUE EXACTLY");
+        int su2d = 0;
+        for (size_t k = 0; k < sizeof(sufr1a); k++) { if (sufr1a[k] != sufr2[k]) su2d++; }
+        printf("[hdcheck] SU2 discrimination framediff=%d\n", su2d);
+        CHECK(su2d > 0, "SU2 uv1 routing CONSUMED (frame differs from the inert frame)");
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "SU2 EMI route OFF rc");
+        static uint8_t sufr2b[W * H * 4];
+        CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 0, "SU2 restored draw rc");
+        CHECK(nh_composite() == 0, "SU2 restored composite");
+        CHECK(nh_copy_pixels(sufr2b, (size_t)(W * H * 4)) == 0, "SU2 restored copy");
+        int su2r = 0;
+        for (size_t k = 0; k < sizeof(sufr1a); k++) { if (sufr1a[k] != sufr2b[k]) su2r++; }
+        printf("[hdcheck] SU2 restore framediff=%d\n", su2r);
+        CHECK(su2r == 0, "SU2 flag-off restores the inert frame BYTE-IDENTICALLY (bidirectional)");
+        // SU3. REFUSAL BATTERY (fail-closed; frame untouched): a PARTIAL-uv1
+        // stream with the EMI route ON refuses (rc 1 - the standard chain would
+        // sample the routed slot onto uv0, the silent-wrong class); PBR OFF with
+        // the route ON refuses too. The post-refusal redraw equals the pre-
+        // refusal frame byte-identically (no GPU work submitted).
+        static uint8_t sufr3a[W * H * 4], sufr3b[W * H * 4];
+        CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 0, "SU3 pre-draw rc");
+        CHECK(nh_composite() == 0, "SU3 pre composite");
+        CHECK(nh_copy_pixels(sufr3a, (size_t)(W * H * 4)) == 0, "SU3 pre copy");
+        CHECK(nh3d_set_slot_uv1_3d(3, 1) == 0, "SU3 EMI route ON rc");
+        CHECK(SU_UV1_DRAW(uv1p, malA, 0.0f, 1) == 1, "SU3 partial-uv1 + route REFUSED");
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "SU3 PBR off rc");
+        CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 1, "SU3 PBR-off + route REFUSED");
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "SU3 PBR on restore rc");
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "SU3 EMI route OFF rc");
+        CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 0, "SU3 post-draw rc");
+        CHECK(nh_composite() == 0, "SU3 post composite");
+        CHECK(nh_copy_pixels(sufr3b, (size_t)(W * H * 4)) == 0, "SU3 post copy");
+        int su3d = 0;
+        for (size_t k = 0; k < sizeof(sufr3a); k++) { if (sufr3a[k] != sufr3b[k]) su3d++; }
+        printf("[hdcheck] SU3 refusal no-mutation framediff=%d\n", su3d);
+        CHECK(su3d == 0, "SU3 refusals left the render byte-identical (no mutation)");
+        // SU4. MR FLAG CONSUMPTION (per-kind independence, framediff-based):
+        // under LIT PBR (unlit OFF; ambient 0.5; the MR texture's halves differ
+        // in the G channel - roughness 0 vs 1 at metallic 1), flipping the MR
+        // route flag CHANGES the frame (the mr_uv1 flag is consumed independently
+        // of the EMI witness above; the GGX kernel is transcendental, so the
+        // claim is framediff > 0, not exact bytes - both draws share the shadow
+        // state, so the factor cancels in the comparison).
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "SU4 unlit OFF rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 1.0f, 1.0f) == 0, "SU4 material (white/m1/r1) rc");
+        static uint8_t sufr4a[W * H * 4], sufr4b[W * H * 4];
+        CHECK(SU_UV1_DRAW(uv1v, malA, 0.5f, 1) == 0, "SU4 mr-off draw rc");
+        CHECK(nh_composite() == 0, "SU4 mr-off composite");
+        CHECK(nh_copy_pixels(sufr4a, (size_t)(W * H * 4)) == 0, "SU4 mr-off copy");
+        CHECK(nh3d_set_slot_uv1_3d(0, 1) == 0, "SU4 MR route ON rc");
+        CHECK(SU_UV1_DRAW(uv1v, malA, 0.5f, 1) == 0, "SU4 mr-on draw rc");
+        CHECK(nh_composite() == 0, "SU4 mr-on composite");
+        CHECK(nh_copy_pixels(sufr4b, (size_t)(W * H * 4)) == 0, "SU4 mr-on copy");
+        int su4d = 0;
+        for (size_t k = 0; k < sizeof(sufr4a); k++) { if (sufr4a[k] != sufr4b[k]) su4d++; }
+        printf("[hdcheck] SU4 mr-flag framediff=%d\n", su4d);
+        CHECK(su4d > 0, "SU4 MR route flag CONSUMED (frame differs - per-kind independence)");
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "SU4 MR route OFF rc");
+        // SU5. DETERMINISM + terminal hygiene + the error counter STILL at the
+        // baseline. The active-path frame re-rendered twice byte-identical AND
+        // equal to the SU2 frame (no state drift across the section).
+        CHECK(nh3d_set_slot_uv1_3d(3, 1) == 0, "SU5 EMI route ON rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "SU5 unlit ON rc");
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 1.0f, 1.0f) == 0, "SU5 material restore rc");
+        static uint8_t sufr5a[W * H * 4], sufr5b[W * H * 4];
+        CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 0, "SU5 twin 1 rc");
+        CHECK(nh_composite() == 0, "SU5 twin 1 composite");
+        CHECK(nh_copy_pixels(sufr5a, (size_t)(W * H * 4)) == 0, "SU5 twin 1 copy");
+        CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 0, "SU5 twin 2 rc");
+        CHECK(nh_composite() == 0, "SU5 twin 2 composite");
+        CHECK(nh_copy_pixels(sufr5b, (size_t)(W * H * 4)) == 0, "SU5 twin 2 copy");
+        int su5d = 0, su5c = 0;
+        for (size_t k = 0; k < sizeof(sufr5a); k++) { if (sufr5a[k] != sufr5b[k]) su5d++; }
+        for (size_t k = 0; k < sizeof(sufr2); k++) { if (sufr2[k] != sufr5a[k]) su5c++; }
+        printf("[hdcheck] SU5 determinism framediff=%d vs-su2 framediff=%d\n", su5d, su5c);
+        CHECK(su5d == 0, "SU5 twin renders byte-identical (determinism)");
+        CHECK(su5c == 0, "SU5 frame matches the SU2 active frame (no state drift)");
+        CHECK(nh3d_error_gen() == sugen0, "SU5 error counter unchanged across the whole section");
+        // Terminal hygiene: clear the routes + slot textures + the carrier state.
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "SU5 EMI route clear rc");
+        CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SU5 EMI texture clear rc");
+        CHECK(nh3d_clear_slot_texture_3d(0) == 0, "SU5 MR texture clear rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "SU5 unlit off rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SU5 material restore rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SU5 emission restore rc");
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "SU5 PBR off rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SU5 alpha restore rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SU5 occ strength restore rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "SU5 nrm scale restore rc");
     }
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }

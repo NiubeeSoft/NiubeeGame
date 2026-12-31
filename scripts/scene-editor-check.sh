@@ -5731,4 +5731,163 @@ set -e
 [ "$APQ_RC" = "0" ] || { echo "FAIL: scenario AP pixel probe"; exit 1; }
 echo "scenario AP green (live preview inert without a drag - control frames paint committed values; edge + handle mid-drag frames paint provisional positions; docs untouched mid-drag - uniformity across all three kinds pinned)"
 
-echo "scene-editor check: all stages green (core oracles + 46 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario AQ (Arc D deepening part 20): CURVE RESHAPE LIVE PREVIEW - the R139
+# gap's follow-up. Part 19 moved the GLYPHS mid-gesture but the curve POLYLINE
+# still sampled the committed doc (the curve lagged, reshaping only at release).
+# The polyline now samples the PROVISIONAL handle offset while a handle drag is
+# live (SeCurveOvr riding SeDragPreview's clip_i/trk_i identity pair), so the
+# curve reshapes WITH the glyph - and lands EXACTLY where it was painted
+# mid-drag at END (provisional == committed by construction). Seed: Root + walk
+# clip (dur 2.0), px track, t=0 key handled out(0.25,0.5)/in(-0.25,0.5), t=2
+# key v=4 (the AN/AP shape). The drag grabs the committed OUT glyph at (709,
+# 546) and moves to (810, 526) -> pending offset (1, 2) (the AP witness).
+# WITNESSES:
+#   - CONTINUITY: the committed curve paints at the hand-computed rows (f32-
+#     emulated cubic pins: x=720 row 547, x=704 row 550); mid-drag the SAME
+#     columns paint at the PROVISIONAL rows (540 / 544) and the committed rows
+#     go clean - the curve reshapes mid-gesture, not at release.
+#   - SEAMLESS: the mid-drag curve band (y 498..554, x 674..946) is BYTE-
+#     IDENTICAL to the post-END curve band (the commit lands exactly where the
+#     provisional painted - no snap at release).
+#   - DOC UNTOUCHED mid-drag (JSON: the OUT offset still 0.25/0.5); END commits
+#     out(1.0, 2.0) with the IN side riding verbatim.
+#   - NEUTRALITY: the no-drag control frame paints the committed curve at the
+#     hand-computed rows (the delegation path is the pre-part-20 sampler).
+#   - DETERMINISM: the mid-drag rerun byte-identical.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {
+    "version": 3,
+    "nodes": [node("Root", "", 0.0, 0.0, 0.0)],
+    "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+    "anims": [
+        {"node": "Root", "name": "walk", "duration": 2.0, "is_loop": False,
+         "tracks": [
+             {"channel": "px", "keys": [
+                 {"t": 0.0, "v": 0.0, "handles": {"in_dx": -0.25, "in_dy": 0.5, "out_dx": 0.25, "out_dy": 0.5}},
+                 {"t": 2.0, "v": 4.0}
+             ], "qkeys": []}
+          ]}
+    ]
+}
+with open(work + "/seed_aq.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_aq.json written (Root + walk clip, t=0 key handled)")
+PYEOF
+cat > "$WORK/aq_ctrl.script" <<'EOF'
+select 0
+animseek 0
+key 104
+EOF
+cat > "$WORK/aq_mid.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 709 546
+dragmove 810 526
+save AQ_MID
+EOF
+cat > "$WORK/aq_end.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 709 546
+dragmove 810 526
+dragup 810 526
+save AQ_END
+EOF
+sed -i '' "s|AQ_MID|$WORK/runAQmid/AQ_MID|" "$WORK/aq_mid.script" 2>/dev/null || sed -i "s|AQ_MID|$WORK/runAQmid/AQ_MID|" "$WORK/aq_mid.script"
+sed -i '' "s|AQ_END|$WORK/runAQend/AQ_END|" "$WORK/aq_end.script" 2>/dev/null || sed -i "s|AQ_END|$WORK/runAQend/AQ_END|" "$WORK/aq_end.script"
+mkdir -p "$WORK/runAQctrl" "$WORK/runAQmid" "$WORK/runAQend" "$WORK/runAQmid2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aq_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAQctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aq.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aqctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aq_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAQmid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aq.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aqmid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aq_end.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAQend" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aq.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aqend.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aq_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAQmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aq.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aqmid2.out" 2>&1
+for f in aqctrl aqmid aqend aqmid2; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AQ $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag move kind=handle node=Root side=out x=810 y=526 pending dx=1 dy=2" "$WORK/aqmid.out" || { echo "FAIL: AQ handle-move pending marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=handle node=Root clip=walk ch=px t=0 side=out dx=1 dy=2" "$WORK/aqend.out" || { echo "FAIL: AQ handle-end commit marker missing"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+# MID-DRAG: the doc is UNTOUCHED (the OUT offset is still 0.25/0.5 - the
+# provisional lives in DragState, never the doc).
+m = json.load(open(work + "/runAQmid/AQ_MID"))
+hh = m["anims"][0]["tracks"][0]["keys"][0]["handles"]
+assert hh["out_dx"] == 0.25 and hh["out_dy"] == 0.5, "curve-drag mutated the doc mid-gesture: %s" % (hh,)
+assert hh["in_dx"] == -0.25 and hh["in_dy"] == 0.5, "IN side drifted mid-gesture: %s" % (hh,)
+# END: the provisional committed (out -> (1.0, 2.0)); the IN side rides verbatim.
+e = json.load(open(work + "/runAQend/AQ_END"))
+he = e["anims"][0]["tracks"][0]["keys"][0]["handles"]
+assert he["out_dx"] == 1.0 and he["out_dy"] == 2.0, "END did not commit the provisional offset: %s" % (he,)
+assert he["in_dx"] == -0.25 and he["in_dy"] == 0.5, "END IN side drifted (must ride verbatim): %s" % (he,)
+print("aq json witnesses ok (mid doc untouched out(0.25,0.5), END out(1,2) IN verbatim)")
+PYEOF
+AQJ_RC=$?
+set -e
+[ "$AQJ_RC" = "0" ] || { echo "FAIL: scenario AQ json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def at(tup, x, y):
+    data, off, w, h, row = tup
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+BZ = (30, 100, 255)  # handle blue (render.blood CV_BZ_*; the bezier-attributed
+                     # curve columns paint it - distinct from every chrome color)
+ctrl = read_bmp(work + "/runAQctrl/scene_editor.bmp")
+mid = read_bmp(work + "/runAQmid/scene_editor.bmp")
+end = read_bmp(work + "/runAQend/scene_editor.bmp")
+# CONTINUITY (the hand-computed f32-emulated cubic pins, MEASURED then pinned):
+# the committed curve (out_dy=0.5) paints x=720 at row 547 and x=704 at row
+# 550; the provisional curve (out_dy=2.0) paints the SAME columns at rows 540
+# / 544. Mid-drag the curve pixels MOVED to the provisional rows and the
+# committed rows went clean - the polyline reshapes WITH the glyph.
+assert at(ctrl, 720, 547) == BZ, "control curve row 547 @x=720 missing (committed sampling broken?)"
+assert at(mid, 720, 540) == BZ, "MID-DRAG curve row 540 @x=720 missing - curve NOT reshaping live (lag defect?)"
+assert at(mid, 720, 547) != BZ, "MID-DRAG kept the committed curve row 547 @x=720"
+assert at(ctrl, 720, 540) != BZ, "control painted the provisional curve row 540 @x=720"
+assert at(ctrl, 704, 550) == BZ, "control curve row 550 @x=704 missing"
+assert at(mid, 704, 544) == BZ, "MID-DRAG curve row 544 @x=704 missing"
+assert at(mid, 704, 550) != BZ, "MID-DRAG kept the committed curve row 550 @x=704"
+assert at(ctrl, 704, 544) != BZ, "control painted the provisional curve row 544 @x=704"
+print("aq continuity px ok (x=720: 547->540, x=704: 550->544 mid-drag)")
+# SEAMLESS PIN: the mid-drag curve band equals the post-END curve band BYTE-
+# FOR-BYTE (the commit lands exactly where the provisional painted - no snap
+# at release; the status-bar flags differ outside the band, so the comparison
+# is region-limited to the curve frame).
+def band(tup):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(498, 555):
+        base = off + (h - 1 - y) * row
+        out += data[base + 674 * 3 : base + 947 * 3]
+    return bytes(out)
+bm, be = band(mid), band(end)
+assert bm == be, "END curve band differs from mid-drag (snap at release?)"
+assert at(end, 720, 540) == BZ and at(end, 720, 547) != BZ, "END frame lost the reshaped curve"
+print("aq seamless px ok (mid curve band == end curve band byte-identical)")
+PYEOF
+AQK_RC=$?
+set -e
+[ "$AQK_RC" = "0" ] || { echo "FAIL: scenario AQ pixel probe"; exit 1; }
+# DETERMINISM: the mid-drag rerun byte-identical.
+cmp "$WORK/runAQmid/scene_editor.bmp" "$WORK/runAQmid2/scene_editor.bmp" || { echo "FAIL: scenario AQ BMP not deterministic across runs"; exit 1; }
+echo "scenario AQ green (curve polyline reshapes live mid-drag at the hand-computed provisional rows, committed rows go clean, END curve band == mid-drag band byte-identical (seamless), doc untouched mid-drag, control paints the committed curve, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 47 headless scenarios)"

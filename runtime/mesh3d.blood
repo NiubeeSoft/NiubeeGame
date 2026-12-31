@@ -21,19 +21,24 @@ namespace niubee.runtime
 // exactly like normals (renormalized; gated on tan_w != 0 so tangent-less
 // meshes are byte-identical).
 //
-// SECOND UV SET (Arc A deepening part 15, CPU-only scope): MeshVert carries
-// an optional per-vertex TEXCOORD_1 pair (uv1_u/uv1_v) plus an explicit
-// PRESENCE FLAG (uv1_on). The flag is the staging decision here: unlike
-// tangents (where tan_w == 0.0 is an unambiguous ABSENT sentinel because
-// valid tangents carry |w| = 1), a legitimate uv1 of exactly (0,0) is legal
-// data, so value-based absence would be ambiguous - the Sw3DMat occ_on-style
-// explicit on-flag precedent removes the ambiguity (uv1_on == false marks
-// ABSENT regardless of the uv1 values). The importer's TEXCOORD_1 lane feeds
-// it (gltf_import.blood) and the sw3d material entries consume it for
-// tex_coord == 1 slot sampling (sw3d.blood). THE GPU MESH LANE IS UNTOUCHED:
-// mesh_flatten (stride-32) and mesh_flatten_tan (stride-48) BOTH SKIP uv1 -
-// every pre-existing consumer's stream stays byte-identical; GPU multi-UV is
-// a host vertex-layout follow-up. mesh_transform passes uv1 VERBATIM (UVs are
+// SECOND UV SET (Arc A deepening part 15, CPU scope; Arc C part 14 GPU
+// plumbing): MeshVert carries an optional per-vertex TEXCOORD_1 pair
+// (uv1_u/uv1_v) plus an explicit PRESENCE FLAG (uv1_on). The flag is the
+// staging decision here: unlike tangents (where tan_w == 0.0 is an unambiguous
+// ABSENT sentinel because valid tangents carry |w| = 1), a legitimate uv1 of
+// exactly (0,0) is legal data, so value-based absence would be ambiguous - the
+// Sw3DMat occ_on-style explicit on-flag precedent removes the ambiguity
+// (uv1_on == false marks ABSENT regardless of the uv1 values). The importer's
+// TEXCOORD_1 lane feeds it (gltf_import.blood) and the sw3d material entries
+// consume it for tex_coord == 1 slot sampling (sw3d.blood). THE GPU LANE
+// JOINED IN PART 14: mesh_flatten_uv1 (the stride-60 sibling: pos3 nrm3 uv2
+// tan4 uv1_2 + the presence flag as float 14) carries uv1 end-to-end into the
+// host's multi-UV vertex stream; mesh_flatten (stride-32) AND mesh_flatten_tan
+// (stride-48) STILL SKIP uv1 - every pre-existing consumer's stream stays
+// byte-identical (the R139 flatten-neutrality guards hold; the new layout's
+// first 12 floats per vertex are byte-identical to mesh_flatten_tan's output,
+// so the host's split-when-inert path keeps uv1-less meshes rendering through
+// the existing lanes verbatim). mesh_transform passes uv1 VERBATIM (UVs are
 // not spatial vectors - they never ride the linear part; the same treatment
 // uv0 gets today via the out = m copy).
 //
@@ -67,14 +72,16 @@ pub const MESH_MAX_IDX: u64 = 256u64
     pub tan_y: f32 = 0.0f32
     pub tan_z: f32 = 0.0f32
     pub tan_w: f32 = 0.0f32
-    /// Second UV set (part 15, CPU-only): TEXCOORD_1 u/v. uv1_on marks
-    /// PRESENCE explicitly (the Sw3DMat occ_on precedent): a legitimate uv1
-    /// of exactly (0,0) is legal data, so - unlike tan_w == 0.0 (an
-    /// unambiguous ABSENT sentinel for tangents, which always carry |w| = 1)
-    /// - value-based absence would be ambiguous. Defaulted: every
+    /// Second UV set (part 15, CPU-only; part 14 GPU plumbing): TEXCOORD_1
+    /// u/v. uv1_on marks PRESENCE explicitly (the Sw3DMat occ_on precedent):
+    /// a legitimate uv1 of exactly (0,0) is legal data, so - unlike tan_w ==
+    /// 0.0 (an unambiguous ABSENT sentinel for tangents, which always carry
+    /// |w| = 1) - value-based absence would be ambiguous. Defaulted: every
     /// pre-existing MeshVert literal compiles unchanged and renders
     /// byte-identically; mesh_flatten AND mesh_flatten_tan SKIP these fields
-    /// (both GPU layouts stay byte-identical - see those functions).
+    /// (both GPU layouts stay byte-identical - see those functions); the
+    /// part-14 mesh_flatten_uv1 CARRIES them (stride-60, with uv1_on encoded
+    /// as the 1.0/0.0 presence-flag float - see that function).
     pub uv1_u: f32 = 0.0f32
     pub uv1_v: f32 = 0.0f32
     pub uv1_on: bool = false
@@ -292,9 +299,10 @@ pub fn mesh_transform(m: Mesh, xform: Mat4) -> Mesh {
 /// stream as its tangent-less twin (pinned in mesh3d_tests).
 /// PART 15 EXTENSION (same discipline): uv1 fields are ALSO deliberately
 /// SKIPPED here - a mesh WITH uv1 flattens via mesh_flatten to the exact same
-/// stream as its uv1-less twin (pinned in mesh3d_tests). GPU multi-UV needs a
-/// host vertex-layout change (a documented follow-up); this CPU-only arc does
-/// not touch either GPU layout.
+/// stream as its uv1-less twin (pinned in mesh3d_tests). Arc C part 14 added
+/// the SIBLING mesh_flatten_uv1 (stride-60, the first 8 floats per vertex
+/// byte-identical to this function's output) for the GPU multi-UV lane; this
+/// function's stream stays byte-identical for every pre-existing consumer.
 pub fn mesh_flatten(m: Mesh, mut out: Vec<f32>) -> u64 {
     let i = 0u64
     while i < m.vert_n {
@@ -320,7 +328,10 @@ pub fn mesh_flatten(m: Mesh, mut out: Vec<f32>) -> u64 {
 /// consumer keeps the stride-32 stream byte-identically).
 /// PART 15 EXTENSION (same discipline): uv1 fields are ALSO deliberately
 /// SKIPPED here - the stride-48 layout stays byte-identical for every
-/// pre-existing consumer; GPU multi-UV is a host vertex-layout follow-up.
+/// pre-existing consumer. Arc C part 14 added the SIBLING mesh_flatten_uv1
+/// (stride-60, the first 12 floats per vertex byte-identical to this
+/// function's output) for the GPU multi-UV lane; this function's stream stays
+/// byte-identical for every pre-existing consumer.
 pub fn mesh_flatten_tan(m: Mesh, mut out: Vec<f32>) -> u64 {
     let i = 0u64
     while i < m.vert_n {
@@ -332,6 +343,38 @@ pub fn mesh_flatten_tan(m: Mesh, mut out: Vec<f32>) -> u64 {
         i = i + 1u64
     }
     m.vert_n * 12u64
+}
+
+/// Flatten mesh vertices into the GPU MULTI-UV-lane stream (Arc C part 14):
+/// 15 floats per vertex - pos xyz, normal xyz, uv uv, tangent xyzw, uv1 uv1,
+/// uv1-presence flag - matching the host's stride-60 multi-UV vertex layout.
+/// THE FIRST 12 FLOATS PER VERTEX ARE BYTE-IDENTICAL to mesh_flatten_tan's
+/// stride-48 output (and therefore the first 8 to mesh_flatten's stride-32
+/// output): the host's split-when-inert path discards the trailing three
+/// floats verbatim, so a uv1-bearing mesh renders IDENTICALLY to its uv1-less
+/// twin whenever no uv1 slot routing is requested (the plumbing-inertness
+/// contract, pinned in mesh3d_tests and the demo GPU leg).
+/// THE PRESENCE FLAG (float 14): 1.0 when uv1_on, 0.0 otherwise - the
+/// EXPLICIT-FLAG encoding the R139 CPU arm chose for the record (a legitimate
+/// uv1 of exactly (0,0) is legal data, so value-based absence would be
+/// ambiguous); the host's per-draw gate scans this lane element-wise (the
+/// tan_w scan precedent) and the uv1 draw entry routes on it. uv1_u/uv1_v
+/// ride VERBATIM regardless of the flag (the flag owns presence, the values
+/// own content - the R139 separation). mesh_flatten AND mesh_flatten_tan stay
+/// UNTOUCHED (every pre-existing consumer keeps its stream byte-identically).
+pub fn mesh_flatten_uv1(m: Mesh, mut out: Vec<f32>) -> u64 {
+    let i = 0u64
+    while i < m.vert_n {
+        let vt = m.verts[i]
+        out.push(vt.pos.x); out.push(vt.pos.y); out.push(vt.pos.z)
+        out.push(vt.normal.x); out.push(vt.normal.y); out.push(vt.normal.z)
+        out.push(vt.u); out.push(vt.v)
+        out.push(vt.tan_x); out.push(vt.tan_y); out.push(vt.tan_z); out.push(vt.tan_w)
+        out.push(vt.uv1_u); out.push(vt.uv1_v)
+        out.push(if vt.uv1_on { 1.0f32 } else { 0.0f32 })
+        i = i + 1u64
+    }
+    m.vert_n * 15u64
 }
 
 /// Copy mesh triangle indices into a u16 stream for the GPU index buffer.

@@ -437,6 +437,115 @@ test "mesh3d: flatten SKIPS uv1 (stride-32/48 GPU-layout regression guards)" {
     assert !d.verts[0].uv1_on && d.verts[0].tan_w == 1.0f32
 }
 
+test "mesh3d: flatten_uv1 carries uv1 + the presence flag (stride-60 GPU lane)" {
+    // Arc C part 14: mesh_flatten_uv1 emits the stride-60 stream (15 floats
+    // per vertex: pos3 nrm3 uv2 tan4 uv1_2 + the presence flag). THE FIRST 12
+    // FLOATS PER VERTEX are byte-identical to mesh_flatten_tan's stride-48
+    // output (and the first 8 to mesh_flatten's stride-32 output) - the
+    // split-when-inert contract; the trailing three carry the uv1 pair + the
+    // explicit presence flag (1.0/0.0 - the R139 explicit-flag encoding: a
+    // legitimate uv1 of exactly (0,0) is legal data, so value-based absence
+    // would be ambiguous). The twin pair: `a` (plain cube, no uv1/tan) vs
+    // `b` (uv1-bearing copy). The existing flatten-SKIPS-uv1 guards above
+    // stay pinned verbatim (both old layouts remain byte-identical).
+    let a = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let b = mesh_new()
+    let i = 0u64
+    while i < a.vert_n {
+        let vt = a.verts[i]
+        assert mesh_add_vert_uv1(mut b, vt.pos, vt.normal, vt.u, vt.v, 0.25f32, 0.75f32)
+        i = i + 1u64
+    }
+    let oa = Vec.new<f32>()
+    let ob = Vec.new<f32>()
+    let na = mesh_flatten_uv1(a, mut oa)
+    let nb = mesh_flatten_uv1(b, mut ob)
+    assert na == nb && na == a.vert_n * 15u64
+    // Prefix identity vs BOTH existing layouts (the same mesh through all
+    // three flatters): the first 12 floats per vertex match mesh_flatten_tan,
+    // the first 8 match mesh_flatten.
+    let ta_o = Vec.new<f32>()
+    let t32_o = Vec.new<f32>()
+    let nt = mesh_flatten_tan(a, mut ta_o)
+    let n32 = mesh_flatten(a, mut t32_o)
+    assert nt == a.vert_n * 12u64 && n32 == a.vert_n * 8u64
+    let k = 0u64
+    while k < a.vert_n {
+        let f = 0u64
+        while f < 12u64 {
+            assert oa[k * 15u64 + f] == ta_o[k * 12u64 + f]
+            f = f + 1u64
+        }
+        let g = 0u64
+        while g < 8u64 {
+            assert oa[k * 15u64 + g] == t32_o[k * 8u64 + g]
+            g = g + 1u64
+        }
+        k = k + 1u64
+    }
+    // The uv1-less twin: flag lane 0.0 + identical 12-float prefixes (the
+    // plumbing-inertness contract at the flatten level).
+    let ka = 0u64
+    while ka < a.vert_n {
+        assert oa[ka * 15u64 + 14] == 0.0f32
+        let f2 = 0u64
+        while f2 < 12u64 {
+            assert oa[ka * 15u64 + f2] == ob[ka * 15u64 + f2]
+            f2 = f2 + 1u64
+        }
+        ka = ka + 1u64
+    }
+    // The uv1-bearing twin: flag 1.0 + the pair rides VERBATIM (element-wise
+    // exact vs the hand reference 0.25/0.75 - dyadic).
+    let kb = 0u64
+    while kb < b.vert_n {
+        assert ob[kb * 15u64 + 12] == 0.25f32 && ob[kb * 15u64 + 13] == 0.75f32 && ob[kb * 15u64 + 14] == 1.0f32
+        kb = kb + 1u64
+    }
+    // The combined construction (tan + uv1): the tan lanes ride at offsets
+    // 8-11 verbatim (handedness -1 included) + the uv1 pair + the flag (the
+    // four-way emit routing's stride-60 extension).
+    let c = mesh_new()
+    let j = 0u64
+    while j < a.vert_n {
+        let vt = a.verts[j]
+        assert mesh_add_vert_tan_uv1(mut c, vt.pos, vt.normal, vt.u, vt.v, v3(1.0f32, 0.0f32, 0.0f32), -1.0f32, 0.0625f32, 0.9375f32)
+        j = j + 1u64
+    }
+    let oc = Vec.new<f32>()
+    let nc = mesh_flatten_uv1(c, mut oc)
+    assert nc == a.vert_n * 15u64
+    let kc = 0u64
+    while kc < a.vert_n {
+        assert oc[kc * 15u64 + 8] == 1.0f32 && oc[kc * 15u64 + 9] == 0.0f32 && oc[kc * 15u64 + 10] == 0.0f32 && oc[kc * 15u64 + 11] == -1.0f32
+        assert oc[kc * 15u64 + 12] == 0.0625f32 && oc[kc * 15u64 + 13] == 0.9375f32 && oc[kc * 15u64 + 14] == 1.0f32
+        kc = kc + 1u64
+    }
+    // Hand-reference element-wise check on a TWO-vertex synthetic mesh (the
+    // numpy-mirror discipline at the record level): every stream float matches
+    // the hand-computed expectation EXACTLY - including the uv1-LESS vertex's
+    // flag 0.0 with its default (0.0, 0.0) pair riding verbatim (the values
+    // ride regardless of the flag; the flag owns presence).
+    let m2 = mesh_new()
+    assert mesh_add_vert_uv1(mut m2, v3(1.0f32, 2.0f32, 3.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.125f32, 0.5f32, 0.25f32, 0.75f32)
+    assert mesh_add_vert(mut m2, v3(-1.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.25f32)
+    let o2 = Vec.new<f32>()
+    let n2 = mesh_flatten_uv1(m2, mut o2)
+    assert n2 == 30u64
+    // Vertex 0 (uv1-bearing): pos/nrm/uv + tan ABSENT (zeros) + uv1 + flag 1.
+    assert o2[0] == 1.0f32 && o2[1] == 2.0f32 && o2[2] == 3.0f32
+    assert o2[3] == 0.0f32 && o2[4] == 1.0f32 && o2[5] == 0.0f32
+    assert o2[6] == 0.125f32 && o2[7] == 0.5f32
+    assert o2[8] == 0.0f32 && o2[9] == 0.0f32 && o2[10] == 0.0f32 && o2[11] == 0.0f32
+    assert o2[12] == 0.25f32 && o2[13] == 0.75f32 && o2[14] == 1.0f32
+    // Vertex 1 (uv1-less): flag 0.0 + the default pair (0.0, 0.0) verbatim.
+    assert o2[15] == -1.0f32 && o2[16] == 0.0f32 && o2[17] == 1.0f32
+    assert o2[18] == 0.0f32 && o2[19] == 0.0f32 && o2[20] == 1.0f32
+    assert o2[21] == 0.0f32 && o2[22] == 0.25f32
+    assert o2[23] == 0.0f32 && o2[24] == 0.0f32 && o2[25] == 0.0f32 && o2[26] == 0.0f32
+    assert o2[27] == 0.0f32 && o2[28] == 0.0f32 && o2[29] == 0.0f32
+}
+
 test "mesh3d: transform passes uv1 VERBATIM (UVs are not spatial vectors)" {
     // A rotation moves positions + normals + tangents but leaves BOTH uv sets
     // untouched (the out = m copy carries them - mesh_transform never writes

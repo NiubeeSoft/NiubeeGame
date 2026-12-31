@@ -1977,6 +1977,114 @@ int nh3d_clear_atlas_sampler(const Nh3dHost *h);
 int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, int min_filter, int mag_filter);
 int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind);
 
+// ---- Arc C part 14: GPU MULTI-UV (the import arc's top remaining item
+// post-R139) ------------------------------------------------------------------
+// "GPU multi-UV [host vertex-layout follow-up] - top item: the CPU lane now
+// carries uv1 end-to-end, but stride-32/48 GPU layouts still skip it; needs
+// host vertex-state work (a stride-56 uv1 lane or interleaved extension)". The
+// R139 arc plumbed TEXCOORD_1 through the CPU path (MeshVert uv1_u/uv1_v/uv1_on
+// fields, GLTF_E_TEXCOORD=33 validation, chunker carry, sw3d slot routing with
+// the mesh gate INERT-not-uv0) but mesh_flatten (stride-32) and
+// mesh_flatten_tan (stride-48) BOTH SKIP uv1. This arc plumbs uv1 to the GPU
+// vertex stream and consumes it for tex_coord==1 slot sampling on the GPU lane.
+//
+// THE PLUMBING: runtime/mesh3d.blood gained mesh_flatten_uv1 - the stride-60
+// stream (pos3 nrm3 uv2 tan4 uv1_2 + the uv1-presence flag = 15 floats per
+// vertex; the FIRST 12 FLOATS PER VERTEX ARE BYTE-IDENTICAL to mesh_flatten_tan's
+// stride-48 output and the first 8 to mesh_flatten's stride-32 output; both
+// existing flatters stay untouched, every pre-existing consumer keeps its
+// stream byte-identically - the R139 flatten-neutrality guards hold). NOTE on
+// the stride arithmetic: the task brief's "stride-56" figure (pos3+nrm3+uv2+
+// tan4+uv1_2 = 14 floats) carries NO presence signal - and the R139 staging
+// decision REFUSED value-based absence for uv1 (a legitimate uv1 of exactly
+// (0,0) is legal data). The presence flag rides as float 14 (1.0/0.0 - the
+// explicit-flag encoding mirrored into the stream), making the stride 60 BYTES.
+// The side-stream alternative (a separate uv1 buffer at a different stride) was
+// assessed and NOT chosen: the single stride-60 buffer keeps ONE FFI array +
+// ONE SetVertexBuffer call (the R138 tangent arc's zero-gain finding applies
+// verbatim; the P0 probe re-validated the single-buffer shape end-to-end).
+//
+// THE ROUTING (split-when-inert, extended): nh3d_draw_mesh_uv1 accepts the
+// stride-60 stream. When NO uv1 routing flag is set, the stream SPLITS back to
+// stride-48 (per-vertex 48-byte memcpy) and delegates to nh3d_draw_mesh_tan -
+// whose own routing consumes NRM or splits further to stride-32 - so a uv1-
+// bearing mesh renders IDENTICALLY to its uv1-less twin whenever no routing is
+// requested (the plumbing-inertness contract, pinned by the demo GPU leg +
+// host-depth section SU). uv1 consumption activates iff BOTH hold: (a) the
+// per-draw uv1 gate passes (EVERY vertex carries the presence flag 1.0 - the
+// element-wise scan mirrors the CPU arm's per-triangle gate at mesh granularity;
+// the importer's GLTF_E_TEXCOORD count gate keeps imported assets all-or-nothing,
+// the R138 tangent-gate rationale verbatim), and (b) at least one routing flag
+// is set AND the PBR knob is ON. A requested-but-failed activation REFUSES the
+// draw (rc 1, frame untouched - NO GPU work submitted): the standard chain
+// samples the slot bindings through uv0, and a routed slot landing on uv0 is
+// the silent-wrong class the R139 CPU arm refuses ("NEVER onto uv0"); the
+// refusal is the fail-closed alternative to the INERT outcome (factor
+// passthrough / ao = 1 / geometric normal) the standard stage cannot express.
+// DOCUMENTED DIVERGENCE from the CPU arm: the CPU renders the INERT result
+// per-triangle; the GPU lane refuses the whole draw when routing is requested
+// but the mesh gate fails (imported assets never reach the mixed case - the
+// count gate; hand-built mixed meshes are the only reachable input).
+//
+// THE CONSUMPTION: the ACTIVE path draws through the lazily created MULTI-UV
+// pipeline variant (stride-60 vertex state - six attributes, every declared
+// location covered; the uv1 vec2f interpolant @location(4); binding 15 UvcU -
+// the per-slot-kind routing-flag uniform uploaded PER DRAW from module state;
+// fs_mesh_pbr_uv1 - the fs_mesh_pbr kernel VERBATIM with the THREE slot
+// sampling coordinates (MR/OCC/EMI) routed through select(i.uv, i.uv1, flag),
+// the R139 CPU arm's coordinate routing (sw3d.blood :1018-1035) realized
+// GPU-side). THE MESH GATE IS STRUCTURAL: the routing rule guarantees every
+// vertex carries the flag whenever this variant draws, so the in-shader
+// coordinates are always real uv1 data for routed slots. NRM (kind 1) carries
+// NO routing flag: NRM uv1 routing requires the composed tan+uv1 variant (TBN
+// + uv1), a documented deferral - nh3d_set_slot_uv1 REFUSES kind 1 (fail-
+// closed beats a silently-inert flag). Knob exclusion while uv1 consumption
+// runs: MRT/USER/cascade/PCF/alpha/TBN are IGNORED (the uv1 entry serves the
+// PBR material family; composed variants are additive future work, the W4
+// deferral class the tan entry established). Slot 0 ONLY (no indexed-slot
+// form). SEPARATE module string (kMesh3dUv1Wgsl - the isolation precedent):
+// the DEFAULT and PBR module strings are NEVER touched, so every pre-existing
+// consumer is byte-identical by construction.
+//
+// LIFECYCLE: the multi-UV variant's resources are LAZY (created on the first
+// routing-active draw; consumers that never reach it pay zero memory - the
+// round-103 variant-isolation precedent), every creation gated on the engine-
+// wide error counter (the R117 Phase-0 contract - the P0 probe's uncovered-
+// location class proved the NON-NULL-handle risk real), and its bind group
+// CAPTURES g_3d_shview (binding 3) so it JOINS the resize rebuild list as site
+// 15 + the slot-rebuild helper's sixth capture site + the atlas-sampler
+// rebuild's eleventh. The routing flags are pure module state (per-draw UPLOAD
+// CONTENTS of the UvcU uniform, not captured handles): nh3d_set_slot_uv1 needs
+// NO bind-group rebuild. Per-host replication: two _3d wrappers per host (the
+// R102 field audit: mac/linux ow/oh cast, win client_w/client_h no cast);
+// package.blood's ffi.symbols allowlist gains the two symbols (R104).
+//
+// PRE-VERIFICATION RECORD (the standalone real-Metal probe, /tmp throwaway -
+// deleted after landing): (a) the stride-60 layout + six attributes (pos3@0
+// nrm3@12 uv2@24 tan4@32 uv1_2@48 flag@56) + the vec2f uv1 @location(4)
+// interpolant + the f32 flag @location(5) interpolant validate on real Metal/
+// v29; (b) the vec2f select() coordinate routing samples DIFFERENTLY under
+// flag 0 vs 1 with exact red/blue half-split oracles (the discrimination
+// mechanism proven GPU-side); (c) the garbage-tan DECLARED-BUT-IGNORED case
+// moves no pixel; (d) the 16-entry bind-group layout (tan-NRM's 15 entries +
+// binding 15 UvcU) validates + binds + samples cleanly; (e) device limits:
+// maxVertexBufferArrayStride 2048 / maxVertexAttributes 16 /
+// maxInterStageShaderVariables 16 / maxBindGroups 4 - stride 60 + 6 attributes
+// + 5 inter-stage variables + 1 bind group sit far inside every limit;
+// (f) ERROR CLASSES: a vertex-attribute FORMAT mismatch against the shader
+// input type is SILENTLY ACCEPTED at creation AND draw time on v29 (the
+// structural layout-mirrors-flatten discipline + witness pixels are the only
+// defense); a shader input location the vertex state does NOT cover is REFUSED
+// at creation via the uncaptured-error counter BUT RETURNS A NON-NULL HANDLE -
+// using it panics at SUBMIT time (the counter-gate discipline is load-bearing);
+// an attribute offset at/beyond the stride and an attribute count past 16 are
+// refused via the counter (non-NULL handles again); the errrow class RE-
+// CONFIRMED (unaligned bytesPerRow on a texture copy = FATAL Path-B abort).
+int nh3d_draw_mesh_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
+                       const uint16_t *idx, uint64_t ni, const float *view_proj,
+                       const float *light, float ambient, int clear_first);
+int nh3d_set_slot_uv1(const Nh3dHost *h, int kind, int on);
+
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs
 // through a dedicated pipeline variant of the host mesh lane, with FIXED

@@ -262,7 +262,12 @@ const HGH_B: u8 = 0u8
 ///     index; p_start/p_dur are the pending window (pass 1b paints the shade
 ///     from them when the index matches).
 ///   HANDLE - key_t + side name the grabbed glyph's owning key + side; p_dx/p_dy
-///     are the pending offset (pass 1d paints that glyph at them).
+///     are the pending offset (pass 1d paints that glyph at them). Part 20 adds
+///     clip_i/trk_i: the grabbed key's TRACK pair (clip index in doc.anims +
+///     track index within the clip, u64 indices - str never copies, the
+///     invalid_copy contract) - pass 1c's provisional-curve sampler gates on
+///     them element-wise, so only the curve whose track contains the dragged
+///     key reshapes mid-drag (multi-track isolation). HANDLE kind only.
 @derive(Copy) pub struct SeDragPreview {
     pub active: bool
     pub kind: u64
@@ -273,6 +278,8 @@ const HGH_B: u8 = 0u8
     pub side: u64
     pub p_dx: f32
     pub p_dy: f32
+    pub clip_i: u64
+    pub trk_i: u64
 }
 
 /// One RGB triple (the curve palette's return shape - Copy POD).
@@ -1351,12 +1358,32 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         // markers ((x + 0.5).to_u64(), the house convention); frac clamps into
         // [0, 1] defensively (the range comes from the same keys, so samples
         // stay inside it except for hand-edited out-of-range data).
+        // LIVE CURVE PREVIEW (Arc D deepening part 20): while a handle drag is
+        // live, the polyline samples the PROVISIONAL value offset for the
+        // dragged key's dragged side (dprev.p_dy - the DragState state the MOVE
+        // parked), so the curve reshapes WITH the glyph mid-gesture instead of
+        // snapping at release (the R139 gap: glyphs moved, the curve lagged).
+        // The override carries dy ALONE - the sampling chain evaluates the cubic
+        // over a linear time fraction, so dx never enters the sampled value
+        // (documented on SeCurveOvr). Track identity rides dprev.clip_i/trk_i:
+        // the core gates the override element-wise against the resolved
+        // (clip, track) pair, so only the plotted track's curve reshapes and
+        // every other curve stays committed-painted. dprev inactive (no drag /
+        // a non-HANDLE kind) builds an INACTIVE override - the core's committed
+        // path, byte-identical to the pre-part-20 frame (the additive-witness
+        // contract). Pure function of (doc, dprev) - no doc mutation; END
+        // commits the provisional into the doc and clears dprev, so the
+        // post-commit frame equals the mid-drag one BY CONSTRUCTION (the
+        // seamless-transition pin extends to the polyline).
+        let covr_active = false
+        if dprev.active && dprev.kind == SE_DRAG_KIND_HANDLE { covr_active = true }
+        let covr = niubee.runtime.SeCurveOvr { active: covr_active, clip_i: dprev.clip_i, trk_i: dprev.trk_i, key_t: dprev.key_t, side: dprev.side, dy: dprev.p_dy }
         let vspan = rg.hi - rg.lo
         let prev_y = -1i64
         let j = 0u64
         while j < cv_nc {
             let u = j.to_f32() / (cv_nc - 1u64).to_f32()
-            let col_opt = niubee.runtime.se_anim_curve_at(d, nname.clone(), active.clone(), chan.clone(), u)
+            let col_opt = niubee.runtime.se_anim_curve_at_ovr(d, nname.clone(), active.clone(), chan.clone(), u, covr)
             if col_opt is .Some(cc) {
                 let frac = (cc.v - rg.lo) / vspan
                 if frac < 0.0f32 { frac = 0.0f32 }

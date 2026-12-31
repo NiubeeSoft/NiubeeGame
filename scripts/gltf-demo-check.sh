@@ -603,6 +603,34 @@ FND=$(sed -nE 's/^\[gdg\] sam-filter=true ndiff=([0-9]+).*$/\1/p' "$WORK/gpu.out
 grep -q "\[gdg\] sam-mirror=true p1=(200,40,40) p2=(40,160,60) swap-p1=(40,160,60) swap-p2=(200,40,40)" "$WORK/gpu.out" || { echo "FAIL: GPU leg MIRRORED_REPEAT triangle-wave pair + REPEAT swap-control teeth"; exit 1; }
 grep -q "\[gdg\] sam-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg sampler determinism"; exit 1; }
 grep -q "\[gdg\] sam-refuse=true k4-rc=1 kneg-rc=1 ck4-rc=1 unk-rc=0 clear-rc=0 restore-framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg sampler refusal battery + unknown-enum fail-safe + clear-cycle restore identity"; exit 1; }
+# ---- Arc C part 14 GPU-lane MULTI-UV witnesses (native GPU leg) ----
+# The import arc's top remaining item post-R139 closed GPU-side: mesh_flatten_uv1's
+# stride-60 stream (pos3 nrm3 uv2 tan4 uv1_2 + the uv1-presence flag) crosses
+# nh_draw_mesh_uv1_3d; the split-when-inert routing renders uv1-bearing meshes
+# IDENTICALLY to their twins whenever no routing is requested; the EMI route to
+# uv1 (texCoord == 1, the R139 CPU-oracle anchor translated) samples the RIGHT
+# half of the discrimination texture EXACTLY under the unlit carrier (albedo
+# BLACK + emission WHITE -> out = emi_texel), and the refusal battery fails
+# closed (partial-uv1 + route -> rc 1; kind-1 NRM route -> rc 1; no mutation).
+# EXACT-BYTE oracles (the in-binary design note documents the unlit-carrier
+# derivation); the standing [gdg] lines above stay BYTE-IDENTICAL (measured diff
+# against the HEAD-baseline capture: 63/63 lines).
+grep -q "\[gdg\] uv-import=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg multi-UV scene import shape"; exit 1; }
+grep -q "\[gdg\] uv-fields=true dims=64x64 tc=1" "$WORK/gpu.out" || { echo "FAIL: GPU leg element-wise uv1 / slot-tex_coord oracle"; exit 1; }
+grep -q "\[gdg\] uv-flatten=true verts=60 idxs=6" "$WORK/gpu.out" || { echo "FAIL: GPU leg stride-60 flatten prefix identity"; exit 1; }
+grep -q "\[gdg\] uv-bridge-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg multi-UV EMI bridge (import record -> texture handle)"; exit 1; }
+grep -q "\[gdg\] uv-inert-draw=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg uv1-entry draw rc"; exit 1; }
+grep -q "\[gdg\] uv-inert=true framediff=0 px=(255,0,0)" "$WORK/gpu.out" || { echo "FAIL: GPU leg plumbing-inertness (uv1 render != twin?) / carrier anchor"; exit 1; }
+grep -q "\[gdg\] uv-route-oracle=true consumed=true framediff=[0-9]\+ px=(0,0,255)" "$WORK/gpu.out" || { echo "FAIL: GPU leg uv1-routed EMI oracle (RIGHT half BLUE) + consumption"; exit 1; }
+# Shell-side arithmetic on the discrimination framediff (the binary prints it;
+# the >0 claim is re-derived here independently - a zero would mean the uv1
+# routing was NOT consumed and the witness vacuous).
+UVD=$(sed -nE 's/^\[gdg\] uv-route-oracle=true consumed=true framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$UVD" ] || { echo "FAIL: uv-route framediff line missing"; exit 1; }
+[ "$UVD" -gt 0 ] || { echo "FAIL: uv1 routing not consumed (framediff $UVD)"; exit 1; }
+grep -q "\[gdg\] uv-restore=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg uv1 route-off restore identity (bidirectional consumption)"; exit 1; }
+grep -q "\[gdg\] uv-det=true framediff=0 vs-route=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg multi-UV determinism"; exit 1; }
+grep -q "\[gdg\] uv-refuse=true partial-rc=1 k1-rc=1 no-mutation framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg multi-UV refusal battery (partial-uv1 / kind-1 / no-mutation)"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse)"

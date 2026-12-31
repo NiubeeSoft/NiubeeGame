@@ -1606,6 +1606,89 @@ test "rigid: R138 undamped box projection collapses chain compliance to slop" {
     assert bot <= top + 0.004f32
 }
 
+test "rigid: R20 full-magnitude box projection collapses the deep column" {
+    // THE R20 PAYOFF WITNESS (the full-magnitude landing's DISCRIMINATOR):
+    // the SIXTEEN-box exact-contact column under RIGID_POS_BETA_BOX = 1.0
+    // (undamped cyclic projection - each visit an exact projection onto the
+    // contact's half-space). The depth is the point: the five-box class
+    // cannot discriminate the shipped magnitude (0.6 measured 12 / 1.0
+    // measured 10 milli - both inside the R138 band above), but the 16-box
+    // column separates them cleanly: MEASURED worst 29 milli at 0.6 vs 18
+    // at 1.0 (and 40 at the pre-R138 damped 0.2 baseline). The 1.0 profile
+    // reads 18 -> 10 milli bottom-to-top (an 8-milli gradient over 15 links
+    // - the propagation-rate residual the per-lane iteration split would
+    // close; 64 iterations flatten it to 10). The band below carries a
+    // 2-milli margin over the 1.0 measured extreme (worst 18 vs the
+    // slop+10m cap; min 10 vs the slop-2m floor) and FIRES on a factor
+    // revert (29 > 20) - the teeth mutation records it. R138 rejected 1.0
+    // on jittered-deep-stack scatter evidence; R139 closed that class at
+    // its source and R20's fresh sweep measured zero scatter + no sleep-
+    // delay exposure at 1.0 (the R20 stage banner carries the verdict).
+    // DETERMINISM: parallel double-run from tick 0 - element-wise state
+    // equality every step (never folded hashes), so the tightening witness
+    // IS the determinism witness for the whole trajectory.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < 16u64 {
+        // Exact-touching vertical column: centers at hy + i*2hy.
+        assert rigid_add_box(mut w, i, v3(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    let wt = rigid_world_new()
+    rigid_set_ground(mut wt, 0.0f32)
+    wt.static_restitution = 0.0f32
+    wt.static_friction = 0.5f32
+    let it = 0u64
+    while it < 16u64 {
+        assert rigid_add_box(mut wt, it, v3(0.0f32, 0.5f32 + it.to_f32(), 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        it = it + 1u64
+    }
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled_at = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, g)
+        rigid_step(mut wt, dt, g)
+        assert rigid_states_equal(w, wt)
+        assert rbt_box_max_penetration(w) <= 0.3f32
+        if settled_at == 0u64 {
+            if rbt_all_sleeping(w) { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    assert settled_at > 0u64
+    // Settle-tick band (MEASURED 23 at beta_box=1.0; the position pass
+    // injects NO velocity - the tick is the velocity solver's economics,
+    // unchanged by the magnitude).
+    assert settled_at <= 60u64
+    assert w.last_contacts > 0u64
+    // THE COLLAPSE PIN: every pairwise + ground penetration inside the
+    // tightened band at settle. The LOWER bound is anti-vacuity (the
+    // contacts genuinely register and compress to the slop boundary - a
+    // "no contacts" cheat cannot pass); the UPPER bound is the tightening
+    // itself (the 0.6 factor's bottom contact at slop+19m sits outside it).
+    let i2 = 0u64
+    while i2 + 1u64 < 16u64 {
+        let pen = rbt_obb_pen_oracle(w.bodies[i2].pos, w.bodies[i2].half_extents, w.bodies[i2].orient, w.bodies[i2 + 1u64].pos, w.bodies[i2 + 1u64].half_extents, w.bodies[i2 + 1u64].orient)
+        assert pen >= RIGID_SLOP - 0.002f32 && pen <= RIGID_SLOP + 0.010f32
+        i2 = i2 + 1u64
+    }
+    let gp = w.ground_y - (w.bodies[0].pos.y - w.bodies[0].half_extents.y)
+    assert gp >= RIGID_SLOP - 0.002f32 && gp <= RIGID_SLOP + 0.010f32
+    // GRADIENT RESIDUAL (honest scope): the 16-iteration budget leaves an
+    // 8-milli bottom-to-top gradient (MEASURED 18 -> 10); the band allows
+    // 10 milli so the witness pins the collapse WITHOUT over-claiming the
+    // budget's propagation completeness (the per-lane iteration split is
+    // the follow-up that closes it - 64 iterations measure 10 flat).
+    let bot = rbt_obb_pen_oracle(w.bodies[0].pos, w.bodies[0].half_extents, w.bodies[0].orient, w.bodies[1].pos, w.bodies[1].half_extents, w.bodies[1].orient)
+    let top = rbt_obb_pen_oracle(w.bodies[14].pos, w.bodies[14].half_extents, w.bodies[14].orient, w.bodies[15].pos, w.bodies[15].half_extents, w.bodies[15].orient)
+    assert bot <= top + 0.010f32
+}
+
 test "rigid: box sleeps, freezes, and wakes on impulse or contact" {
     // The sphere sleep/wake lifecycle replayed with a box: sleep engagement,
     // bit-freeze, wake-on-impulse, re-settle, wake-on-contact from a dropped
