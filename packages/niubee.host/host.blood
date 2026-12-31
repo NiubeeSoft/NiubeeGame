@@ -521,6 +521,35 @@ extern service NiubeeDepth3d {
     /// ranges; the resize path resets both cascade staging lanes. Returns the
     /// sample count (>0) or 0 (refusal/failure).
     fn nh3d_shadow_cascade_readback_at_3d(@ptr mut out: [f32], max_samples: u64, slot: i32, range: i32) -> i32 = "nh3d_shadow_cascade_readback_at_3d"
+    /// Arc C (user-editable shaders): register/replace the user FRAGMENT WGSL
+    /// source (module state; CPU-side ONLY - no GPU work, no compile here).
+    /// The source APPENDS to the fixed C-side prelude (the main pipeline's
+    /// vs_mesh vertex stage + the full six-binding table - render3d_common.h's
+    /// Arc C section documents the conventions table) and must define
+    /// `@fragment fn fs_user(i: VsOut) -> @location(0) vec4f`. DOMAIN:
+    /// non-empty, <= HD_USER_SHADER_MAX (65536) bytes, UTF-8 text; the length
+    /// form is authoritative (NUL handling per house FFI idioms: naga receives
+    /// data+len explicitly). FAIL-CLOSED: NULL/unready host, NULL src, empty
+    /// or over-cap source -> rc 1 with NO state mutation (the previous
+    /// registration stays intact). On success the old source + its compiled
+    /// variant are replaced/released and the compile latch resets. The compile
+    /// itself is LAZY at the first draw with the knob ON and GATED on the
+    /// engine-wide error counter (the Phase-0 failure contract: any naga
+    /// parse/semantic error fails that DRAW closed with rc 1, the diagnostic
+    /// logged, the default lanes untouched). REQUIRES cap bit0; prefer the
+    /// hd_set_user_shader wrapper (local gates first). Returns 0 on success,
+    /// 1 on refusal. Single-threaded-main assumption matches the lane.
+    fn nh3d_set_user_shader_3d(@ptr src: [u8], len: u64) -> i32 = "nh3d_set_user_shader_3d"
+    /// Arc C: the user-fragment opt-in knob (module state; DEFAULT OFF = the
+    /// built-in variants everywhere, byte-identical). enabled: 0 = off, 1 = on
+    /// (other values refused); while ON the next main-pipeline draw uses the
+    /// lazily created user pipeline variant (PRECEDENCE over PBR/cascade/PCF -
+    /// the user fragment replaces the stage entirely; the binding table gives
+    /// the user full access to the VP uniforms / atlas / shadow map). A
+    /// rejected compile fails the DRAW closed (rc 1), never the default path.
+    /// REQUIRES cap bit0; prefer the hd_use_user_shader wrapper. Returns 0 on
+    /// success, 1 on refusal. Single-threaded-main assumption matches the lane.
+    fn nh3d_use_user_shader_3d(enabled: i32) -> i32 = "nh3d_use_user_shader_3d"
 }
 
 extern service NiubeePad {

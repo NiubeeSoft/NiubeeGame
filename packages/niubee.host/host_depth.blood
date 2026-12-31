@@ -1038,3 +1038,67 @@ pub fn hd_shadow_cascade_readback_at(mut out: Vec<f32>, max_samples: u64, slot: 
     if max_samples == 0u64 || out.len() < max_samples { return 0 }
     NiubeeDepth3d.nh3d_shadow_cascade_readback_at_3d(mut out.view_of_mut(), max_samples, slot, range)
 }
+
+// ---- Arc C: user-editable fragment shaders ----------------------------------
+// The shader-authoring gap closed on the GPU lane: a user-provided FRAGMENT
+// WGSL source runs through a dedicated pipeline variant of the host mesh lane
+// with FIXED conventions and a fail-closed failure contract. The full design
+// record (conventions table, binding table, precedence, the Phase-0-based
+// failure contract) lives in render3d_common.h's Arc C section; this block is
+// the thin refuse-before-FFI wrapper family (the house hd_ discipline).
+
+/// Arc C: maximum registered user-shader source size in BYTES (mirrors
+/// NH3D_USER_SHADER_MAX in render3d_common.h - 64 KiB; the C side refuses
+/// over-cap sources closed, the local gate here saves the FFI crossing for
+/// the common mistake).
+pub const HD_USER_SHADER_MAX: u64 = 65536u64
+
+/// Arc C: the conventional fragment entry point name users must define
+/// (mirrors NH3D_USER_FS_ENTRY in render3d_common.h). The local gate in
+/// hd_set_user_shader checks the source MENTIONS this name - a cheap
+/// early-refuse for the most common authoring mistake (a missing/misnamed
+/// entry point); it can never produce a false negative (any valid source
+/// defining the entry contains the string), and the authoritative validation
+/// is the C-side gated compile (a source passing the gate but failing naga
+/// fails the first enabled draw closed with rc 1 + logged diagnostic).
+pub const HD_USER_FS_ENTRY: str = "fs_user"
+
+/// Arc C: register/replace the user FRAGMENT WGSL source (refuse-before-FFI
+/// gates: non-empty, under HD_USER_SHADER_MAX, mentions HD_USER_FS_ENTRY -
+/// mirrors the C validation so bad sources refuse without an FFI crossing).
+/// CPU-side ONLY on the C side too (no GPU work, no compile): the compile is
+/// lazy at the first draw with hd_use_user_shader(1) and GATED on the
+/// engine-wide error counter - any naga parse/semantic error fails that DRAW
+/// closed (rc 1 from the draw entry, diagnostic logged by the device
+/// callback), the failed handles are released + never used, and the default
+/// lanes stay untouched. CONVENTIONS (fixed - render3d_common.h documents the
+/// full table): the source APPENDS to the fixed prelude (vs_mesh vertex stage
+/// + the six-binding table) and must define
+/// `@fragment fn fs_user(i: VsOut) -> @location(0) vec4f`; it may USE any
+/// SUBSET of the bindings (probe-verified legal on real Metal v29). Returns
+/// true only for the documented success rc.
+pub fn hd_set_user_shader(src: str) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if src.len() == 0u64 { return false }
+    if src.len() > HD_USER_SHADER_MAX { return false }
+    if !src.contains(HD_USER_FS_ENTRY) { return false }
+    let nb = std.bytes.of_str(src)
+    let rc = NiubeeDepth3d.nh3d_set_user_shader_3d(nb.view_of(), nb.len())
+    hd_rc_ok(rc)
+}
+
+/// Arc C: the user-fragment opt-in knob (DEFAULT OFF = the built-in variants
+/// everywhere, byte-identical). enabled: 0 = off, 1 = on (other values
+/// refused locally - mirrors the C validation). While ON the next main-
+/// pipeline draw uses the lazily created user pipeline variant (PRECEDENCE
+/// over PBR/cascade/PCF - the user fragment replaces the stage entirely; the
+/// binding table gives the user full access to the VP uniforms / atlas /
+/// shadow map). A rejected compile fails the DRAW closed (rc 1), never the
+/// default path. REQUIRES cap bit0 (the draw path - the user variant binds
+/// the same core resources as every main-pipeline variant). Returns true only
+/// for the documented success rc.
+pub fn hd_use_user_shader(enabled: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if enabled != 0i32 && enabled != 1i32 { return false }
+    let rc = NiubeeDepth3d.nh3d_use_user_shader_3d(enabled)
+    hd_rc_ok(rc)
+}

@@ -355,6 +355,13 @@ int nh_init(int w, int h, const char *title) {
     }
     if (g_ctx.adapter == NULL) return 0;
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
+    // Arc C: install the engine-wide uncaptured-error callback (the v29 slot
+    // lives on the DEVICE descriptor - see render3d_common.h's section note).
+    // ADDITIVE robustness change: Path-A errors that previously aborted the
+    // process now log loudly + keep the counter; fail-closed lanes gate on
+    // nh3d_error_gen(). Pattern-verified against this file's own init flow
+    // (no windows toolchain on the verification machine - standing gap).
+    ddesc.uncapturedErrorCallbackInfo.callback = nh3d_device_error_cb;
     WGPURequestDeviceCallbackInfo di = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     di.mode = WGPUCallbackMode_AllowSpontaneous;
     di.callback = on_device;
@@ -1577,6 +1584,60 @@ int nh3d_set_material_pbr_3d(int enabled) {
     h.width = g_ctx.client_w;
     h.height = g_ctx.client_h;
     return nh3d_set_material_pbr(&h, enabled);
+}
+
+// ---- Arc C: user-editable fragment shaders ----------------------------------
+// Same g_ctx fill shape as the R96-R112 wrappers above (FIELD-NAME NOTE, the
+// round-102 lesson - THE Windows build failure of that round was a fog wrapper
+// copying the Linux context's ow/oh field names): this host's context carries
+// the client-area size as client_w/client_h (uint32_t, NO cast - verified
+// against THIS file's NHCtx struct); the mac/linux contexts use ow/oh instead
+// and their copies reflect that. ADDITIVE ONLY - no existing symbol changes.
+// The sign-off contracts live in render3d_common.h's Arc C section. Pattern-
+// verified against this file's own wrappers (no windows toolchain on the
+// verification machine - standing gap).
+
+/// Arc C: register/replace the user FRAGMENT WGSL source (module state; CPU-
+/// side only - NO GPU work, NO compile here; the compile is lazy at the first
+/// draw with the knob ON and GATED on the engine-wide error counter, failing
+/// the DRAW closed on any validation error). `src`/`len`: the source bytes
+/// (non-empty, <= NH3D_USER_SHADER_MAX = 65536, UTF-8 text; the length form
+/// is authoritative). FAIL-CLOSED: NULL/unready host, NULL src, empty or
+/// over-cap source -> rc 1 with NO state mutation (the previous registration
+/// stays intact). Returns 0 on success, 1 on refusal.
+int nh3d_set_user_shader_3d(const uint8_t *src, uint64_t len) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_user_shader(&h, (const char *)src, len);
+}
+
+/// Arc C: the user-fragment opt-in knob (module state; DEFAULT OFF = the
+/// built-in variants everywhere, byte-identical). enabled: 0 = off, 1 = on
+/// (other values refused); while ON the user pipeline variant supersedes
+/// PBR/cascade/PCF (documented precedence). A rejected compile fails the DRAW
+/// closed (rc 1), never the default path. Returns 0 on success, 1 on refusal.
+int nh3d_use_user_shader_3d(int enabled) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_use_user_shader(&h, enabled);
 }
 
 // ---- Shadow comparison-bias / eye-distance state knobs (round 104) ---------

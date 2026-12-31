@@ -5,6 +5,8 @@
 #include <webgpu/wgpu.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdio.h>  // fprintf - the Arc C uncaptured-error callback's logging
+#include <stdlib.h> // malloc/free - the Arc C user-shader source store
 #include <math.h>   // sqrtf - round-100 light-convention normalization
 
 // Local string-view helper (same shape as the hosts' internal sv()).
@@ -13,6 +15,44 @@ static WGPUStringView sv3(const char *s) {
     v.data = s;
     v.length = strlen(s);
     return v;
+}
+
+// ---- Arc C (user-editable shaders): the engine-wide uncaptured-error ------
+// surface. See render3d_common.h's section note for the full mechanism record
+// (the Phase-0 probe: Path A = the device's uncapturedErrorCallbackInfo slot,
+// capturable; Path B = direct FFI panics at submit/map, always fatal). The
+// three native hosts install nh3d_device_error_cb on their device descriptor;
+// fail-closed lanes gate on the monotonic counter via nh3d_error_gen().
+// THREADING: the library header warns the callback may fire at any time; the
+// Phase-0 probe observed SYNCHRONOUS dispatch on the calling thread for every
+// class tested, and the module's single-threaded-main assumption covers the
+// gate pattern (a torn counter read only ever trips a gate closed, never
+// open). g_3d_err_logged is callback-internal state guarded by the same
+// assumption.
+static volatile int g_3d_err_gen = 0;     // monotonic error counter (gate signal)
+
+void nh3d_device_error_cb(WGPUDevice const *device, WGPUErrorType type,
+                          WGPUStringView message, void *userdata1,
+                          void *userdata2) {
+    (void)device; (void)userdata1; (void)userdata2;
+    int gen = ++g_3d_err_gen;
+    // Flood-bounded logging (documented policy): the first NH3D_ERR_LOG_FIRST
+    // errors log verbatim; thereafter one summary line every
+    // NH3D_ERR_LOG_EVERY further errors. The counter stays exact regardless.
+    if (gen <= NH3D_ERR_LOG_FIRST) {
+        char buf[512];
+        size_t n = message.length < sizeof(buf) - 1 ? message.length : sizeof(buf) - 1;
+        if (message.data != NULL && n > 0) memcpy(buf, message.data, n);
+        if (n == 0) buf[0] = '\0';
+        fprintf(stderr, "nh3d: uncaptured device error #%d type=%d: %s\n",
+                gen, (int)type, buf);
+    } else if ((gen - NH3D_ERR_LOG_FIRST) % NH3D_ERR_LOG_EVERY == 0) {
+        fprintf(stderr, "nh3d: uncaptured device error #%d (repeat details suppressed; counter live)\n", gen);
+    }
+}
+
+int nh3d_error_gen(void) {
+    return g_3d_err_gen;
 }
 
 // Forward declarations: the round-100 light-convention builder and the shadow
@@ -59,6 +99,11 @@ static WGPUBindGroup nh3d_rebind_casc(const Nh3dHost *h, WGPUTextureView v0, WGP
 static void nh3d_cascade_split(float znear, float zfar, float blend, float *mid, float *band);
 static void nh3d_shadow_band_viewproj_at(int slot, float zn, float zf, float *out);
 static void nh3d_cascade_params_at(int slot, float *cu);
+// Arc C (user-editable shaders): the gated lazy compile of the user-fragment
+// pipeline variant (defined in the Arc C section at the file's end);
+// nh3d_draw_mesh_slot needs it for the user opt-in branch (PRECEDENCE over
+// PBR/cascade/PCF - documented in render3d_common.h).
+static int nh3d_user_ensure(const Nh3dHost *h);
 
 // ---- Shared 3D mesh core: perspective + depth buffer + Lambert ----
 // Host-independent wgpu C API shared by every native host (mac .m, win .c);
@@ -374,6 +419,24 @@ static WGPUBuffer g_3d_matub = NULL;             // 64B uniform: sixteen plain f
 // 3 - the shadow factor composes with PBR, deviation W2), so its layout is
 // stored here and its bind group joins the resize rebuild list (nh3d_rebind_pbr).
 static WGPUBindGroupLayout g_3d_pbr_blay = NULL;
+// Arc C user-shader variant state (all DEFAULT to the byte-neutral values:
+// knob OFF, no source, nothing compiled - consumers that never call the Arc C
+// entries are byte-identical by construction; the user module is NEVER
+// compiled unless the knob is first enabled with a source registered, the
+// round-103 variant-isolation precedent). BIND-GROUP SHARING (documented in
+// render3d_common.h): the user variant binds the BINARY variant's groups
+// (g_3d_bg / g_3d_bg1 - the prelude's binding table IS the main layout), so
+// the lane owns ONLY the pipeline below - zero new capture sites, the
+// round-104 twelve-site resize rebuild list is untouched.
+static int g_3d_user_on = 0;                    // knob state (default OFF)
+static char *g_3d_user_src = NULL;              // registered source (heap copy)
+static uint64_t g_3d_user_src_len = 0;          // registered source length
+static int g_3d_user_ready = 0;                 // variant built for CURRENT source
+static int g_3d_user_failed = 0;                // latch: first compile failed for
+                                                // the current registration (no
+                                                // per-frame retry churn; reset by
+                                                // a successful set_user_shader)
+static WGPURenderPipeline g_3d_pipe_user = NULL;// the user pipeline variant
 
 /// Round-104: lazy one-time setup of the SHARED BiasU uniform buffer (8 bytes:
 /// {bias f32, pad f32} - the binding size exceeds the 4-byte WGSL struct on
@@ -709,7 +772,30 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     // variant); the PCF branch below runs only when PBR is OFF.
     WGPURenderPipeline pipe = g_3d_pipe;
     WGPUBindGroup bg = g_3d_bg;
-    if (g_3d_mat_on) {
+    if (g_3d_user_on) {
+        // Arc C user-shader opt-in (PRECEDENCE over PBR/cascade/PCF - the
+        // user fragment REPLACES the stage entirely; documented in
+        // render3d_common.h's Arc C section). The lazy compile is GATED on
+        // the engine-wide error counter (the Phase-0 contract: v29 may return
+        // NON-NULL handles even on failure - any Path-A error inside a
+        // creation window fails THIS draw closed, rc 1, and the failed
+        // handles are released + never used); the default lanes are untouched
+        // by the opt-in. BIND-GROUP SHARING: the user variant binds the
+        // BINARY variant's groups (the prelude's binding table IS the main
+        // layout - g_3d_bg / g_3d_bg1 serve it directly, so the round-104
+        // twelve-site resize rebuild list covers the user lane with ZERO new
+        // capture sites). Slot 1 mirrors the binary variant's dedicated
+        // slot-1 group (lazy via the standing rebind helper).
+        if (!nh3d_user_ensure(h)) return 1;
+        pipe = g_3d_pipe_user;
+        if (slot == 1) {
+            if (g_3d_bg1 == NULL) g_3d_bg1 = nh3d_rebind_main(h, g_3d_shview1);
+            bg = g_3d_bg1;
+            if (bg == NULL) return 1;
+        } else {
+            bg = g_3d_bg;
+        }
+    } else if (g_3d_mat_on) {
         if (!nh3d_pbr_ensure(h)) return 1;
         pipe = g_3d_pipe_pbr;
         // Round 108: slot 1 selects the PBR variant's DEDICATED bind group
@@ -4334,4 +4420,212 @@ int nh3d_shadow_cascade_readback_at(const Nh3dHost *h, float *out, uint64_t max_
     memcpy(out, mapped, (size_t)n * sizeof(float));
     wgpuBufferUnmap(srb);
     return (int)n;
+}
+// ---- Arc C: user-editable fragment shaders ----------------------------------
+// See render3d_common.h's Arc C section for the FULL contract record
+// (conventions table, failure contract, precedence, bind-group sharing). The
+// mechanism underpinning the fail-closed compile: the Phase-0 probe (real
+// Metal, vendored wgpu-native v29) found that v29 routes uncaptured errors
+// through the DEVICE's uncapturedErrorCallbackInfo slot (Path A - capturable;
+// aborts without a callback) while failed creations may return NON-NULL
+// handles, and that using a failed handle aborts at submit via a direct FFI
+// panic (Path B - never capturable). The hosts install nh3d_device_error_cb;
+// this lane gates every creation call on the nh3d_error_gen() counter delta
+// and NEVER uses a handle from a dirty window (releasing failed handles is
+// probe-verified safe).
+
+// The FIXED prelude (documented conventions): the main pipeline's vertex
+// stage + binding table VERBATIM (kMesh3dWgsl minus fs_mesh). The user's
+// registered source appends after this (nh3d_user_ensure concatenates with a
+// newline separator) and supplies @fragment fn fs_user(i: VsOut) ->
+// @location(0) vec4f. Keeping the prelude C-side (not user-writable) is what
+// makes the stride-32 vertex convention mechanically guaranteed instead of
+// documentation-only.
+static const char kUserShaderPrelude[] =
+    "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f };\n"
+    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f };\n"
+    "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
+    "struct BiasU { bias: f32 };\n"
+    "@group(0) @binding(0) var<uniform> vp: VP;\n"
+    "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(4) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(5) var<uniform> biasu: BiasU;\n"
+    "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
+    "    o.nrm = i.nrm;\n"
+    "    o.uv = i.uv;\n"
+    "    o.lsp = vp.lvp * vec4f(i.pos, 1.0);\n"
+    "    return o;\n"
+    "}\n";
+
+// (Module state lives with the other g_3d_* state near the top of this file -
+// g_3d_user_on / g_3d_user_src / g_3d_user_src_len / g_3d_user_ready /
+// g_3d_user_failed / g_3d_pipe_user - because nh3d_draw_mesh_slot reads it.)
+
+/// Arc C: the gated lazy compile (INTERNAL). Builds the combined source
+/// (prelude + user fragment), creates the shader module + render pipeline
+/// through the error-counter gate, and stores the result. Idempotent; returns
+/// 0 on refusal/failure (caller fails closed - the draw refuses, rc 1) or
+/// when the lane is latched-failed for the current registration. g_3d_user_ready
+/// is set LAST so a partial failure can never expose a half-built state.
+/// PRECONDITION: nh3d_ensure(h) succeeded (the shared bind group binds the
+/// core resources nh3d_ensure created). Called ONLY from nh3d_draw_mesh_slot
+/// when the user knob is ON - the default path never reaches it.
+static int nh3d_user_ensure(const Nh3dHost *h) {
+    if (g_3d_user_ready) return 1;
+    if (g_3d_user_failed) return 0;   // latch: one diagnostic per registration
+    if (!nh3d_ensure(h)) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_ubuf == NULL || g_3d_shview == NULL || g_3d_svsamp == NULL) return 0;
+    if (g_3d_user_src == NULL || g_3d_user_src_len == 0) return 0;
+    // Combined source: prelude + '\n' + user fragment (heap buffer; the FFI
+    // length form is authoritative - naga receives data+len explicitly).
+    size_t plen = strlen(kUserShaderPrelude);
+    size_t clen = plen + 1 + (size_t)g_3d_user_src_len;
+    char *combined = (char *)malloc(clen + 1);
+    if (combined == NULL) return 0;
+    memcpy(combined, kUserShaderPrelude, plen);
+    combined[plen] = '\n';
+    memcpy(combined + plen + 1, g_3d_user_src, (size_t)g_3d_user_src_len);
+    combined[clen] = '\0';
+    // GATED module creation (the Phase-0 contract: v29 may return NON-NULL
+    // even on failure - the counter delta is the fail-closed signal; a dirty
+    // window releases the handle - probe-verified safe - and fails closed).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = combined;
+    wsl.code.length = clen;
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-user-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        free(combined);
+        // LATCH (documented contract): the compile of THIS registration failed
+        // - no per-frame retry churn (one diagnostic per bad registration,
+        // the flood-bounding policy); a successful set_user_shader resets it.
+        g_3d_user_failed = 1;
+        return 0;
+    }
+    // Pipeline layout: wraps the SHARED main bind-group layout (g_3d_main_blay
+    // - the prelude's binding table IS the main layout by construction; a
+    // dedicated pipeline-layout object wraps the shared layout object, which
+    // is legal WebGPU - the BiasU-shared-buffer precedent extends to layouts).
+    // Layout creation is CPU-side descriptor validation (fixed valid entries):
+    // a NULL return is a device-loss class failure, checked without a gate.
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_3d_main_blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    if (play == NULL) {
+        wgpuShaderModuleRelease(mod);
+        free(combined);
+        return 0;
+    }
+    // GATED pipeline creation. Shape IDENTICAL to the main pipeline (stride-32
+    // vertex state with the three standing attributes, vs_mesh/fs_user
+    // entries, BGRA8Unorm color target, Depth32Float depth-stencil Less +
+    // write + stencil disabled, Back cull / CCW front face) - the user
+    // variant draws through the SAME pass shape with the SAME attachments.
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3(NH3D_USER_FS_ENTRY);
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-user");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        free(combined);
+        // LATCH (same policy as the module gate above).
+        g_3d_user_failed = 1;
+        return 0;
+    }
+    // Clean window: the pipeline holds its own module reference - release our
+    // handle (the module stays alive through the pipeline).
+    wgpuShaderModuleRelease(mod);
+    free(combined);
+    g_3d_pipe_user = pipe;
+    g_3d_user_ready = 1;   // set LAST (the half-built-state discipline)
+    return 1;
+}
+
+int nh3d_set_user_shader(const Nh3dHost *h, const char *src, uint64_t len) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (house
+    // setter convention): NULL host/device/queue, NULL src, empty source, or
+    // over-cap source -> rc 1 with NO mutation (the previous registration and
+    // its compiled variant stay intact). The allocation happens FIRST so an
+    // allocation failure also fails closed with no mutation. On success the
+    // old source is replaced, its compiled variant released (the R105 release
+    // discipline; the SHARED bind groups are NOT touched - the user lane owns
+    // only module+pipeline), and the compile latch resets. NO GPU work here
+    // (the compile is lazy - a syntactically invalid source registers rc 0 and
+    // fails the first enabled DRAW closed instead; documented contract).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (src == NULL || len == 0) return 1;
+    if (len > NH3D_USER_SHADER_MAX) return 1;
+    char *copy = (char *)malloc((size_t)len + 1);
+    if (copy == NULL) return 1;
+    memcpy(copy, src, (size_t)len);
+    // NUL-termination convenience (the length form is authoritative; naga
+    // receives data+len explicitly in nh3d_user_ensure).
+    copy[len] = '\0';
+    free(g_3d_user_src);
+    g_3d_user_src = copy;
+    g_3d_user_src_len = len;
+    if (g_3d_pipe_user != NULL) {
+        wgpuRenderPipelineRelease(g_3d_pipe_user);
+        g_3d_pipe_user = NULL;
+    }
+    g_3d_user_ready = 0;
+    g_3d_user_failed = 0;   // a new registration retries (latch covers ONE source)
+    return 0;
+}
+
+int nh3d_use_user_shader(const Nh3dHost *h, int enabled) {
+    // Fail-closed validation BEFORE any mutation: NULL host/device/queue, or
+    // enabled outside {0, 1} -> rc 1 with NO mutation (the nh3d_shadow_set_pcf
+    // convention). NO GPU work and NO invalidation clear here (consumption,
+    // not contents - the R103/R104 rationale; the compile happens at the
+    // first enabled draw). DEFAULT OFF = byte-identical for consumers that
+    // never call this.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (enabled != 0 && enabled != 1) return 1;
+    g_3d_user_on = enabled;
+    return 0;
 }

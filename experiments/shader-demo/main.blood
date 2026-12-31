@@ -1,0 +1,322 @@
+namespace shader.demo
+
+// Arc C user-editable-shader demo: the visible end-to-end proof of the host
+// lane's user-fragment surface - a NORMAL-DEBUG PALETTE scene (three disjoint
+// camera-facing quads, each carrying ONE constant normal) rendered through a
+// USER-PROVIDED fragment shader (fs_user outputs vec4f(i.nrm, 1.0), so each
+// quad reads its own exact axis color: +X red, +Y green, +Z blue), with
+// in-binary pins following the demo3d/postfx-demo precedent: greppable
+// "shader-demo:" witness lines + element-wise EXACT byte oracles (the normals
+// are constant interpolants and the expected UNORM bytes are all-integral, so
+// no tolerance is needed) + a double-run determinism check + a BMP witness.
+//
+// The demo also exercises the Phase-0 failure contract at the consumer level:
+// an INVALID shader source registers fine (CPU-side only) but the enabled draw
+// FAILS CLOSED (rc 1, scene untouched), and re-registering a valid source
+// resets the compile latch (recovery witness). The authoritative numeric
+// validation of the invalid path lives in scripts/host-depth-check.sh section
+// U; this demo carries the consumer-facing chain.
+//
+// Conventions exercised (render3d_common.h's Arc C section documents them):
+// the fixed prelude supplies vs_mesh + the six-binding table; the user source
+// supplies @fragment fn fs_user(i: VsOut) -> @location(0) vec4f; the stride-32
+// vertex layout (pos/nrm/uv at locations 0/1/2) is the standing one; the
+// opt-in knob (hd_use_user_shader) selects the variant with precedence over
+// every built-in fragment stage. Deterministic: no clock, no RNG - every frame
+// is a pure function of its inputs.
+
+/// Framebuffer size (4:3; the palette probes land well inside each quad).
+const SD_W: u64 = 128u64
+const SD_H: u64 = 96u64
+
+/// Scene constants: three quads at z=0, centers x = -1.5 / 0 / +1.5, half-size
+/// 0.7, normals (1,0,0) / (0,1,0) / (0,0,1); camera E=(0,0,7) looking at the
+/// origin (on-axis -> the closed-form pixel mapping below is exact).
+const SD_CX0: f32 = -1.5f32
+const SD_CX1: f32 = 0.0f32
+const SD_CX2: f32 = 1.5f32
+const SD_HS: f32 = 0.7f32
+const SD_EYE_Z: f32 = 7.0f32
+const SD_FOVY: f32 = 1.0471976f32
+
+/// The user fragment source (single line - WGSL whitespace is free). Outputs
+/// the interpolated normal directly: each quad's constant normal becomes its
+/// exact color. Contains the conventional entry name fs_user (the local gate
+/// checks for it).
+const SD_SRC_OK: str = "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(i.nrm, 1.0); }"
+
+/// An INVALID source (missing semicolon before the block comment): registers
+/// fine CPU-side but fails the gated compile at draw time (the Phase-0
+/// fail-closed contract).
+const SD_SRC_BAD: str = "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0) /* missing semicolon */ }"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    // Entry points cannot list extern host services in needs; provide them
+    // here (the demo3d precedent).
+    provide { niubee.host.NiubeeHost } {
+        provide { niubee.host.NiubeeRenderTex } {
+            provide { niubee.host.NiubeeRenderLight } {
+                provide { niubee.host.NiubeeDepth3d } {
+                    run()?
+                }
+            }
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    if niubee.host.NiubeeHost.nh_init_offscreen(SD_W.to_i32(), SD_H.to_i32()) <= 0 {
+        dbg("shader-demo: offscreen init failed")
+        return 1u8
+    }
+    let atlas = niubee.runtime.synth_atlas()
+    if niubee.host.NiubeeRenderTex.nh_upload_atlas(atlas.view_of(), niubee.runtime.ATLAS_PX, niubee.runtime.ATLAS_PX) <= 0 {
+        dbg("shader-demo: atlas upload failed")
+        return 1u8
+    }
+    // Pure passthrough through fs_comp (black light target established by the
+    // clear_first=1 draws below) - the exact-byte oracles need it.
+    niubee.host.NiubeeRenderLight.nh_set_gi(1.0f32)
+
+    // ---- Scene: three disjoint quads, one constant normal each -------------
+    let verts = Vec.new<f32>()
+    let idx = Vec.new<u16>()
+    add_quad(mut verts, mut idx, 0u64, SD_CX0, SD_HS, 1.0f32, 0.0f32, 0.0f32)
+    add_quad(mut verts, mut idx, 4u64, SD_CX1, SD_HS, 0.0f32, 1.0f32, 0.0f32)
+    add_quad(mut verts, mut idx, 8u64, SD_CX2, SD_HS, 0.0f32, 0.0f32, 1.0f32)
+    let vo = Vec.new<u64>()
+    vo.push(0u64)
+    vo.push(4u64)
+    vo.push(8u64)
+    let vn = Vec.new<u64>()
+    vn.push(4u64)
+    vn.push(4u64)
+    vn.push(4u64)
+    let io = Vec.new<u64>()
+    io.push(0u64)
+    io.push(6u64)
+    io.push(12u64)
+    let inn = Vec.new<u64>()
+    inn.push(6u64)
+    inn.push(6u64)
+    inn.push(6u64)
+    // vp = P * V from the engine's OWN builders (the R111 lesson: matrices
+    // come from the engine, never hand-built).
+    let proj = niubee.runtime.mat4_perspective(SD_FOVY, SD_W.to_f32() / SD_H.to_f32(), 0.1f32, 100.0f32)
+    let view = niubee.runtime.mat4_look_at(niubee.runtime.v3(0.0f32, 0.0f32, SD_EYE_Z), niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32))
+    let vp = niubee.runtime.mat4_mul(proj, view)
+    let vpv = Vec.new<f32>()
+    let vi = 0u64
+    while vi < 16u64 {
+        vpv.push(vp.m[vi])
+        vi = vi + 1u64
+    }
+    let lv = Vec.new<f32>()
+    lv.push(0.25f32)
+    lv.push(0.25f32)
+    lv.push(1.0f32)
+
+    // ---- Register + enable the user shader ----------------------------------
+    if !niubee.host.hd_set_user_shader(SD_SRC_OK) {
+        dbg("shader-demo: set_user_shader refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_user_shader(1) {
+        dbg("shader-demo: use_user_shader refused")
+        return 1u8
+    }
+
+    // ---- Render + EXACT-oracle the palette ----------------------------------
+    let npx = niubee.host.NiubeeHost.nh_pixel_bytes()
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: palette draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: palette composite failed")
+        return 1u8
+    }
+    let frame1 = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut frame1)
+    // Probe pixels: the engine's OWN ndc transform of each quad center (the
+    // on-axis camera makes the mapping closed-form exact; truncation toward
+    // zero equals floor for these positive coordinates).
+    let p0 = probe_px(vp, SD_CX0, SD_W, SD_H)
+    let p1 = probe_px(vp, SD_CX1, SD_W, SD_H)
+    let p2 = probe_px(vp, SD_CX2, SD_W, SD_H)
+    // Expected BGRA bytes per quad (fs_user outputs vec4f(nrm, 1.0)):
+    //   L normal (1,0,0) -> B=0   G=0   R=255
+    //   M normal (0,1,0) -> B=0   G=255 R=0
+    //   R normal (0,0,1) -> B=255 G=0   R=0
+    let ok0 = check_probe(frame1, npx, p0, 0u8, 0u8, 255u8, "L")
+    let ok1 = check_probe(frame1, npx, p1, 0u8, 255u8, 0u8, "M")
+    let ok2 = check_probe(frame1, npx, p2, 255u8, 0u8, 0u8, "R")
+    if !ok0 || !ok1 || !ok2 {
+        return 1u8
+    }
+    // Non-vacuity: quad content present (pixels differing from the clear
+    // color (0.012,0.012,0.024) -> BGRA (6,3,3)).
+    let content = 0u64
+    let ci = 0u64
+    while ci + 3u64 < npx {
+        if frame1[ci] != 6u8 || frame1[ci + 1u64] != 3u8 || frame1[ci + 2u64] != 3u8 {
+            content = content + 1u64
+        }
+        ci = ci + 4u64
+    }
+    dbg("shader-demo: palette content pixels=${content}")
+    if content == 0u64 {
+        dbg("shader-demo: palette vacuous (no content)")
+        return 1u8
+    }
+
+    // ---- Determinism: double-run identity -----------------------------------
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: determinism redraw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: determinism composite failed")
+        return 1u8
+    }
+    let frame2 = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut frame2)
+    let dfd = 0u64
+    let di = 0u64
+    while di < npx {
+        if frame1[di] != frame2[di] { dfd = dfd + 1u64 }
+        di = di + 1u64
+    }
+    dbg("shader-demo: determinism framediff=${dfd}")
+    if dfd != 0u64 {
+        dbg("shader-demo: determinism broken")
+        return 1u8
+    }
+
+    // ---- BMP witness (the user-shader frame) ---------------------------------
+    let fb = niubee.runtime.fb_new(SD_W, SD_H)
+    let bi = 0u64
+    while bi < fb.px.len() {
+        fb.px[bi] = frame2[bi + 2u64]
+        fb.px[bi + 1u64] = frame2[bi + 1u64]
+        fb.px[bi + 2u64] = frame2[bi]
+        fb.px[bi + 3u64] = 255u8
+        bi = bi + 4u64
+    }
+    let out_path = "/tmp/shader-demo-normal.bmp"
+    std.sys.Fs.write(out_path, niubee.runtime.fb_to_bmp(fb))?
+    dbg("shader-demo: wrote ${out_path}")
+
+    // ---- Phase-0 failure contract at the consumer level ----------------------
+    // The invalid source REGISTERS (CPU-side only, rc 0 -> hd true) but the
+    // enabled draw FAILS CLOSED (rc 1 -> hd false; the scene target stays
+    // untouched - section U proves the no-mutation element-wise).
+    if !niubee.host.hd_set_user_shader(SD_SRC_BAD) {
+        dbg("shader-demo: invalid set unexpectedly refused (contract: CPU-side accept)")
+        return 1u8
+    }
+    if draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: invalid shader LEAKED (draw succeeded - contract broken)")
+        return 1u8
+    }
+    dbg("shader-demo: invalid contract held (draw failed closed)")
+    // Recovery: re-registering a valid source resets the compile latch; the
+    // redraw must reproduce the palette frame BYTE-IDENTICALLY.
+    if !niubee.host.hd_set_user_shader(SD_SRC_OK) {
+        dbg("shader-demo: recovery set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: recovery draw refused (latch not reset?)")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: recovery composite failed")
+        return 1u8
+    }
+    let frame3 = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut frame3)
+    let rfd = 0u64
+    let ri = 0u64
+    while ri < npx {
+        if frame1[ri] != frame3[ri] { rfd = rfd + 1u64 }
+        ri = ri + 1u64
+    }
+    dbg("shader-demo: recovery framediff=${rfd}")
+    if rfd != 0u64 {
+        dbg("shader-demo: recovery broken (latch reset or no-mutation failed)")
+        return 1u8
+    }
+
+    // Terminal hygiene: knob OFF (the registered source is harmless CPU state).
+    if !niubee.host.hd_use_user_shader(0) {
+        dbg("shader-demo: disable refused")
+        return 1u8
+    }
+    dbg("shader-demo: ALL GREEN")
+    return 0u8
+}
+
+/// One palette draw (single mesh-list call, clear_first=1) + nothing else -
+/// the callers composite/readback so they control the snapshots.
+fn draw_scene(verts: [f32], nv: u64, idx: [u16], ni: u64,
+              vert_off: [u64], vert_n: [u64], idx_off: [u64], idx_n: [u64],
+              view_proj: [f32], light: [f32]) -> bool needs { niubee.host.NiubeeDepth3d } {
+    niubee.host.hd_draw_mesh_list(verts, nv, idx, ni, vert_off, vert_n, idx_off, idx_n, 3u64, view_proj, light, 0.25f32, 1)
+}
+
+/// Append one camera-facing quad (the add_quad winding/UV contract: CCW front
+/// face) with ONE constant normal. INDEX CONTRACT (the R108/R109 trap family):
+/// the indices are 0-BASED RELATIVE to the mesh's own sub-range (the C core
+/// copies sub-ranges to buffer offset 0) - base_v documents the stream
+/// position only and MUST NOT leak into the index values.
+fn add_quad(mut verts: Vec<f32>, mut idx: Vec<u16>, base_v: u64,
+            cx: f32, hs: f32, nx: f32, ny: f32, nz: f32) {
+    let xs: [f32; 4] = [cx - hs, cx + hs, cx + hs, cx - hs]
+    let ys: [f32; 4] = [-hs, -hs, hs, hs]
+    let k = 0u64
+    while k < 4u64 {
+        verts.push(xs[k])
+        verts.push(ys[k])
+        verts.push(0.0f32)
+        verts.push(nx)
+        verts.push(ny)
+        verts.push(nz)
+        verts.push(0.0f32)
+        verts.push(0.0f32)
+        k = k + 1u64
+    }
+    idx.push(0u16)
+    idx.push(1u16)
+    idx.push(2u16)
+    idx.push(0u16)
+    idx.push(2u16)
+    idx.push(3u16)
+}
+
+/// Screen pixel of a quad center on the z=0 plane: the engine's OWN ndc
+/// transform (the projection carries f/aspect), then the standard flip/scale
+/// (row 0 = TOP). Packs (px, py) into one u64 (px low, py high).
+fn probe_px(vp: niubee.runtime.Mat4, cx: f32, w: u64, h: u64) -> u64 {
+    let ndc = niubee.runtime.mat4_xform_ndc(vp, niubee.runtime.v3(cx, 0.0f32, 0.0f32))
+    let px = ((ndc.x + 1.0f32) * 0.5f32 * w.to_f32()).to_u64()
+    let py = ((1.0f32 - ndc.y) * 0.5f32 * h.to_f32()).to_u64()
+    px | (py << 32u64)
+}
+
+/// Element-wise EXACT probe check at a packed (px, py): BGRA bytes
+/// (B,G,R) must equal the expected triple exactly (all-integral UNORM).
+fn check_probe(frame: [u8], npx: u64, packed: u64, eb: u8, eg: u8, er: u8, tag: str) -> bool {
+    let px = packed & 0xFFFFFFFFu64
+    let py = packed >> 32u64
+    let gi = (py * SD_W + px) * 4u64
+    let b = frame[gi]
+    let g = frame[gi + 1u64]
+    let r = frame[gi + 2u64]
+    dbg("shader-demo: probe ${tag} (${px},${py}) rgb=(${r},${g},${b}) expect (${er},${eg},${eb})")
+    if b != eb || g != eg || r != er {
+        dbg("shader-demo: probe ${tag} oracle broken")
+        return false
+    }
+    true
+}

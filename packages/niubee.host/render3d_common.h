@@ -3,6 +3,56 @@
 
 #include <webgpu/webgpu.h>
 
+// ---- Arc C (user-editable shaders): engine-wide uncaptured-error surface ----
+// wgpu-native v29 routes uncaptured errors through TWO paths (Phase-0 probe,
+// macOS arm64 / real Metal, recorded in scripts/host-depth-check.sh's header):
+//   PATH A (capturable): the DEVICE's uncapturedErrorCallbackInfo slot (the
+//     ONLY error-callback slot in the v29 headers - WGPUInstanceDescriptor
+//     carries NONE; it is installed on WGPUDeviceDescriptor at
+//     wgpuAdapterRequestDevice time). WITHOUT a callback, every Path-A error
+//     (naga parse failures, pipeline/bind-group validation, usage violations)
+//     panics a wgpu-native worker thread -> SIGABRT (the historical abort
+//     trap). WITH a callback, the callback fires SYNCHRONOUSLY inside the
+//     failing call (probe-verified by output ordering) and the process
+//     SURVIVES - but failed creations may return NON-NULL handles, so NULL
+//     checks alone are NOT a fail-closed signal.
+//   PATH B (always fatal): direct FFI-layer panics (wgpuQueueSubmit,
+//     wgpuBufferGetMappedRange on an unmapped buffer, ...) that bypass any
+//     handler -> SIGABRT regardless of the callback. The house gates keep
+//     these classes unreachable (documented per entry).
+// The three native hosts install nh3d_device_error_cb as their device's
+// uncaptured callback (ADDITIVE engine-wide robustness change: Path-A aborts
+// become loud logged events). Lanes that must FAIL CLOSED on creation errors
+// (the Arc C user-shader lane) gate on the monotonic counter: snapshot
+// nh3d_error_gen() before a creation call, compare after - any delta means a
+// Path-A error fired inside the window and the handle (even non-NULL) must
+// never be used (using a failed handle aborts at submit via Path B).
+// LOGGING POLICY (flood-bounding, documented): the first NH3D_ERR_LOG_FIRST
+// errors log verbatim to stderr; thereafter one summary line every
+// NH3D_ERR_LOG_EVERY further errors (the counter stays exact for gates). The
+// user-shader lane additionally LATCHES its first creation failure (no
+// per-frame retry churn - one diagnostic per bad registration).
+#define NH3D_ERR_LOG_FIRST 8
+#define NH3D_ERR_LOG_EVERY 64
+
+/// The hosts' shared uncaptured-device-error callback (install on
+/// WGPUDeviceDescriptor.uncapturedErrorCallbackInfo BEFORE
+/// wgpuAdapterRequestDevice). Increments the monotonic error counter and
+/// logs per the policy above. Safe to call from any dispatch context the
+/// library uses (counter is volatile; logging is fprintf-only - no webgpu.h
+/// API calls from the callback, per the header's reentrancy warning).
+void nh3d_device_error_cb(WGPUDevice const *device, WGPUErrorType type,
+                          WGPUStringView message, void *userdata1,
+                          void *userdata2);
+
+/// Monotonic count of uncaptured device errors seen since process start
+/// (the fail-closed gate signal; see the section note). Snapshot before a
+/// creation call, compare after: any delta = a Path-A error fired in the
+/// window = the returned handle (even non-NULL) is suspect and MUST NOT be
+/// used; release it (releasing failed handles is probe-verified safe) and
+/// fail closed.
+int nh3d_error_gen(void);
+
 // Host-independent 3D mesh pipeline (perspective projection + depth buffer +
 // Lambert lighting) shared by all native hosts. The module owns its depth
 // texture, vertex/index/uniform buffers, bind group and render pipeline;
@@ -1417,5 +1467,164 @@ int nh3d_set_material_emission(const Nh3dHost *h, float er, float eg, float eb);
 /// bit0 (the draw path); prefer the hd_set_material_pbr wrapper. Returns 0 on
 /// success, 1 on refusal. Single-threaded-main assumption matches the lane.
 int nh3d_set_material_pbr(const Nh3dHost *h, int enabled);
+
+// ---- Arc C: user-editable fragment shaders ----------------------------------
+// The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs
+// through a dedicated pipeline variant of the host mesh lane, with FIXED
+// conventions, a fail-closed failure contract (built on the Phase-0 probe's
+// dual-path finding - see the uncaptured-error section note at the top of this
+// header), and oracle-verified rendering (scripts/host-depth-check.sh section
+// U). Additive: no existing symbol/signature changes; the default shader module
+// is NEVER recompiled by this lane (the round-103 variant-isolation precedent).
+//
+// CONVENTIONS TABLE (fixed; the user's source conforms to ALL of it):
+//   - VERTEX STAGE: FIXED - the module supplies it (kUserShaderPrelude in
+//     render3d_common.c: the main pipeline's vs_mesh VERBATIM plus the binding
+//     table). The user does NOT write vertex code; the vertex buffer layout is
+//     the standing stride-32 one: Float32x3 pos @location(0) offset 0,
+//     Float32x3 nrm @location(1) offset 12, Float32x2 uv @location(2) offset
+//     24 (identical to every existing variant - user shaders receive the same
+//     inputs as fs_mesh).
+//   - FRAGMENT ENTRY POINT: the conventional name "fs_user"
+//     (NH3D_USER_FS_ENTRY), signature
+//         @fragment fn fs_user(i: VsOut) -> @location(0) vec4f
+//     where VsOut is the prelude's struct: @builtin(position) clip: vec4f,
+//     @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp:
+//     vec4f (the light-space position interpolant - the same interpolants
+//     fs_mesh/fs_mesh_pcf/fs_mesh_cascade consume).
+//   - BINDING TABLE (group 0; the EXISTING main-pipeline layout - the prelude
+//     declares all six; the user's fragment may USE any subset - a shader
+//     declaring/using FEWER bindings than the layout is legal WebGPU and was
+//     probe-verified end-to-end on real Metal v29, the binding-subset bonus):
+//       0: var<uniform> vp: VP            (Vertex|Fragment) - 144B uniform:
+//          m: mat4x4f @0, lvp: mat4x4f @64 (light view-proj), light: vec3f
+//          @128 (padded to 16), ambient: f32 @140 - the per-draw VP upload
+//          (same bytes fs_mesh reads).
+//       1: var tex: texture_2d<f32>       (Fragment) - the albedo atlas.
+//       2: var samp: sampler              (Fragment) - the atlas sampler.
+//       3: var shadow_tex: texture_depth_2d (Fragment) - the selected slot's
+//          shadow map (sample it for shadow-aware user shading; the all-lit
+//          default reads factor 1.0 everywhere).
+//       4: var csamp: sampler_comparison  (Fragment) - Less comparison sampler.
+//       5: var<uniform> biasu: BiasU      (Fragment) - 8B {bias f32} (the
+//          selected slot's comparison bias, uploaded per draw).
+//     The user's source must NOT redefine any prelude symbol (structs,
+//     bindings, vs_mesh) - a duplicate definition is a naga error that fails
+//     the gated compile closed (rc 1, diagnostic logged).
+//   - COLOR TARGET: BGRA8Unorm (house convention; unchanged). DEPTH: the
+//     standing Depth32Float depth-stencil attachment (Less, write enabled,
+//     stencil disabled) - unchanged; depth-tested draws compose exactly as
+//     they do with the built-in variants.
+//   - SOURCE DOMAIN: non-empty, at most NH3D_USER_SHADER_MAX bytes, UTF-8
+//     text; the FFI length form is authoritative (NUL handling: the stored
+//     copy is NUL-terminated as a convenience, but naga receives data+len
+//     explicitly - embedded NULs reach naga and fail the parse closed).
+//
+// FAILURE CONTRACT (Phase-0 evidence-based; the arc's core deliverable):
+//   - nh3d_set_user_shader is CPU-SIDE ONLY (validate + store + replace; NO
+//     GPU work, NO compile): rc 0 registers, rc 1 refuses with NO mutation
+//     (the previously registered source and its compiled variant stay intact).
+//     A syntactically invalid source REGISTERS fine (rc 0) - parsing happens
+//     at the lazy compile below.
+//   - COMPILE IS LAZY + GATED: the first draw with the knob ON compiles the
+//     combined source (prelude + user fragment) through wgpuDeviceCreateShaderModule
+//     + wgpuDeviceCreateRenderPipeline, each wrapped in the error-counter gate
+//     (nh3d_error_gen snapshot around the call). ANY Path-A error inside a
+//     creation window (naga parse/semantic errors, missing/misnamed entry
+//     point, interface mismatches) FAILS THE DRAW CLOSED (rc 1): the handles
+//     (which v29 may return NON-NULL even on failure - the Phase-0 finding)
+//     are RELEASED (probe-verified safe) and NEVER used (using a failed handle
+//     aborts at submit via Path B), the diagnostic is logged by the device
+//     callback, and the default lanes are untouched (the scene target stays
+//     byte-identical - element-wise proof in section U).
+//   - FAILURE LATCH (flood-bounding + predictability): after the first failed
+//     compile for a given registration, the lane LATCHES (no per-frame retry
+//     churn, one diagnostic per bad registration); every subsequent enabled
+//     draw refuses closed (rc 1) until nh3d_set_user_shader replaces the
+//     source (which resets the latch). Documented deviation from pure
+//     retry-on-demand: a broken shader failing identically every frame with a
+//     fresh naga dump would flood stderr at frame rate.
+//   - RESIDUAL PATH-B CLASSES (documented, unchanged by this arc): unmapped
+//     reads, submit-over-mapped, and use-of-invalid-handle remain abort-by-
+//     design (the library panics regardless of any callback); the user-shader
+//     surface adds NO map/submit operations of its own and its draws reuse the
+//     proven pass shape, so none is reachable from it.
+//
+// PRECEDENCE (documented decision): USER > PBR > cascade > PCF > binary. When
+// the knob is ON the user variant supersedes ALL other fragment variants - it
+// REPLACES the fragment stage entirely (composition with PBR/shadow modulation
+// would require the user WGSL to reimplement them; the binding table gives the
+// user FULL ACCESS to sample the shadow map / read the VP uniforms themselves,
+// so nothing is lost by replacement). The knob family stays one-variant-per-
+// draw; both knobs may sit ON simultaneously (user wins) - no refusal needed,
+// no hidden interaction.
+//
+// BIND-GROUP SHARING (documented simplification): the user variant's bind
+// group is the BINARY variant's - the prelude's binding table IS the main
+// layout, so g_3d_bg (slot 0) / g_3d_bg1 (slot 1, lazy via the standing
+// rebind helper) serve the user pipeline directly (a bind group is compatible
+// with any pipeline whose layout wraps the same layout object). Consequences:
+// ZERO new capture sites (the round-104 twelve-site resize rebuild list is
+// UNTOUCHED - the user lane inherits resize coverage through the shared
+// groups), zero new bind-group lifecycle, and the user lane owns only its
+// shader module + render pipeline.
+//
+// CAP-BIT DECISION (round-101..109 precedent): NO new capability bit. The
+// user variant adds no new resource/usage SHAPE on any pre-existing resource
+// (it binds the SAME six core resources and writes the SAME color target);
+// its pipeline/module are created LAZILY and fail closed within the draw (the
+// isolation round 98/102/103/107/109 established). Prerequisite: cap bit0
+// (HD_CAP_DEPTH_TESTING - the draw path), checked by the hd_ wrapper.
+//
+// NEUTRALITY IS ABSOLUTE: the knob DEFAULTS OFF; the user shader module is
+// NEVER compiled unless the knob is first enabled with a source registered
+// (the round-103 variant-isolation precedent); consumers that never call these
+// entries are byte-identical (section U pins the knob-off redraw against the
+// standing baselines).
+
+/// Maximum registered user-shader source size in BYTES (documented cap; the
+/// Blood-side mirror is HD_USER_SHADER_MAX in host_depth.blood). Rationale:
+/// bounds the module-store memory and the (single-threaded, synchronous)
+/// compile time at a generous multiple of any realistic fragment shader
+/// (the largest built-in variant, kMesh3dPbrWgsl, is ~4 KiB); 64 KiB sits far
+/// above that while keeping a pathological source from stalling the main
+/// thread. Out-of-domain lengths refuse closed (predictability over clamping -
+/// the nh3d_shadow_set_bias convention).
+#define NH3D_USER_SHADER_MAX 65536u
+
+/// The conventional fragment entry point name users must define (documented
+/// above; the C side references the pipeline at this entry).
+#define NH3D_USER_FS_ENTRY "fs_user"
+
+/// Arc C: register/replace the user FRAGMENT WGSL source (module state; the
+/// source is APPENDED to the fixed prelude - see the conventions table - and
+/// compiled lazily at the first draw with the knob ON). `src`/`len`: the
+/// source bytes (non-empty, <= NH3D_USER_SHADER_MAX, UTF-8 text; the length
+/// form is authoritative). FAIL-CLOSED REFUSALS (documented rc form): NULL
+/// host/device/queue, NULL src, len == 0, or len > cap -> rc 1 with NO state
+/// mutation and NO GPU work (the previous registration stays intact). On
+/// SUCCESS the old source is replaced, its compiled variant (if any) is
+/// released (the R105 release discipline; the SHARED bind groups are NOT
+/// touched - the user lane owns only module+pipeline), and the compile latch
+/// resets (a new registration retries). NO GPU work happens here (the compile
+/// is lazy by design - a syntactically invalid source registers with rc 0 and
+/// fails the first enabled DRAW closed instead). Returns 0 on success, 1 on
+/// refusal. Single-threaded-main assumption matches the lane.
+int nh3d_set_user_shader(const Nh3dHost *h, const char *src, uint64_t len);
+
+/// Arc C: the user-fragment opt-in knob (module state; DEFAULT OFF = the
+/// built-in variants everywhere, byte-identical). When ON, the next main-
+/// pipeline draw (nh3d_draw_mesh / nh3d_draw_mesh_list, hence nh_draw_mesh_3d
+/// too) uses the lazily created user pipeline variant (PRECEDENCE over
+/// PBR/cascade/PCF - the user fragment replaces the stage entirely; see the
+/// section note). `enabled`: 0 = off, 1 = on; any other value refused (the
+/// nh3d_shadow_set_pcf convention). NO GPU work and NO invalidation clear
+/// here (consumption, not contents - the R103/R104 rationale; the compile
+/// happens at the first enabled draw). A rejected compile FAILS THE DRAW
+/// CLOSED (rc 1 - the gated contract above; the default pipeline is never
+/// touched by the opt-in). REQUIRES cap bit0 (the draw path); prefer the
+/// hd_use_user_shader wrapper. Returns 0 on success, 1 on refusal.
+/// Single-threaded-main assumption matches the lane.
+int nh3d_use_user_shader(const Nh3dHost *h, int enabled);
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

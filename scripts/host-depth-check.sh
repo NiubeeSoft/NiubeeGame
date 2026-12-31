@@ -543,6 +543,134 @@
 #          ran green on the FIRST attempt (no sequencing/interaction defect in
 #          the R103/R105/R108 trap families reproduced; the trio is now
 #          sustained-loop-verified alongside R106's shadow+PCF+fog chain).
+#          ARC C EXTENSION (USER-EDITABLE SHADERS - the shader-authoring gap):
+#          section U runs LAST (R101-R112 neutrality convention). The host
+#          mesh lane gains a USER-FRAGMENT pipeline variant: a user-provided
+#          WGSL source (registered via nh3d_set_user_shader_3d, CPU-side only)
+#          appends to a FIXED C-side prelude (the main pipeline's vs_mesh vertex
+#          stage + the six-binding table VERBATIM - kUserShaderPrelude) and must
+#          define @fragment fn fs_user(i: VsOut) -> @location(0) vec4f; the
+#          opt-in knob (nh3d_use_user_shader_3d, DEFAULT OFF = byte-identical)
+#          selects the variant at draw time with PRECEDENCE user > PBR >
+#          cascade > PCF > binary (the user fragment REPLACES the stage entirely
+#          - documented decision; the binding table gives users full access to
+#          the VP uniforms / atlas / shadow map, so nothing is lost by
+#          replacement). BIND-GROUP SHARING: the prelude's binding table IS the
+#          main layout, so the user variant binds the BINARY variant's groups
+#          (g_3d_bg / g_3d_bg1) directly - ZERO new capture sites (the
+#          twelve-site resize rebuild list is UNTOUCHED; the user lane inherits
+#          resize coverage through the shared groups) and zero new bind-group
+#          lifecycle. CAP-BIT DECISION: NO new capability bit (round-101..109
+#          precedent - same resource/usage SHAPE, lazy caller-driven liveness;
+#          prerequisite bit0, the draw path).
+#          PHASE-0 PROBE RECORD (the arc's core deliverable - standalone real-
+#          Metal program BEFORE any shipping code, macOS arm64 / wgpu-native
+#          v29.0.1, 21 modes each in its OWN process so aborts are observable
+#          as exit 134 = SIGABRT; probe source: experiments/shader-demo/
+#          probe_abort_trap.c). MECHANISM FINDING - v29 has TWO error paths:
+#          PATH A (capturable, lib.rs:422 "wgpu uncaptured error"): routed
+#          through the DEVICE's uncapturedErrorCallbackInfo slot (NOTE:
+#          WGPUInstanceDescriptor carries NO error callback in the v29 headers
+#          - the slot lives on WGPUDeviceDescriptor, installed at
+#          wgpuAdapterRequestDevice time). WITHOUT a callback every Path-A
+#          error panics a wgpu-native worker thread -> SIGABRT (the historical
+#          abort trap REPRODUCED: invalid WGSL, missing entry point, bad vertex
+#          stride, undersized bind group, queueWriteBuffer usage violation ALL
+#          abort - exit 134 - without a callback). WITH a callback the callback
+#          fires SYNCHRONOUSLY inside the failing call (verified by output
+#          ordering) and the process SURVIVES (exit 0). PATH B (always fatal,
+#          lib.rs:605 direct FFI panics): wgpuQueueSubmit and
+#          wgpuBufferGetMappedRange-on-unmapped panic REGARDLESS of any
+#          callback (use-badpipe/use-badbg/use-badmod all exit 134 even with
+#          the callback installed - using a FAILED handle aborts at submit).
+#          CRITICAL SURPRISE: with a callback installed, failed creations
+#          return NON-NULL handles (invalid module, bad-stride pipeline,
+#          undersized bind group all non-NULL) - NULL checks alone are NOT a
+#          fail-closed signal. Releasing failed handles is probe-verified safe.
+#          Error scopes (Push/PopErrorScope) also capture Path A but need
+#          push/pop discipline + async pop polling - the device callback is
+#          simpler and engine-global (chosen). BONUS PROBE: a shader declaring
+#          ONLY binding 0 of a 6-entry layout renders cleanly end-to-end
+#          (subset bindings legal - the ergonomic convention documented in
+#          render3d_common.h). GATE PROBE: the counter-snapshot pattern works
+#          (CB fires synchronously; delta catches every Path-A class; clean
+#          creations leave the counter untouched).
+#          FAILURE CONTRACT (evidence-based): (1) the three hosts install
+#          nh3d_device_error_cb on their device descriptor (ENGINE-WIDE
+#          robustness change beyond this arc's scope - Path-A aborts become
+#          loud logged events engine-wide; guardrail-verified: the FULL suite
+#          ran green with the callback active BEFORE any Phase-1 feature was
+#          built, and leg 5a's default-mode silence is untouched - no Path-A
+#          error fires in normal operation). (2) The user-shader lane gates
+#          every creation call on the nh3d_error_gen() counter delta: any
+#          Path-A error inside a creation window FAILS THE DRAW CLOSED (rc 1),
+#          the handles (even non-NULL) are RELEASED and NEVER used, the
+#          diagnostic is logged, the default lanes stay untouched. (3) Residual
+#          Path-B classes (unmapped reads, submit-over-mapped, use-of-invalid-
+#          handle) remain abort-by-design; the user-shader surface adds NO
+#          map/submit operations and its draws reuse the proven pass shape, so
+#          none is reachable from it. FLOOD-BOUNDING (lead guardrail): the
+#          callback logs the first NH3D_ERR_LOG_FIRST (8) errors verbatim then
+#          one summary line every NH3D_ERR_LOG_EVERY (64) further errors
+#          (counter stays exact); the user lane LATCHES its first compile
+#          failure (g_3d_user_failed - no per-frame retry churn, ONE diagnostic
+#          per bad registration; a successful set_user_shader resets it). U2
+#          pins the latch empirically via the FROZEN error counter.
+#          SECTION U WITNESSES: U0 hygiene (shadow defaults + all-lit clear -
+#          the Q0 pattern) + dedicated fronto-parallel quad scene (normal +Z
+#          EXACTLY everywhere - the constant interpolant makes the normal-debug
+#          oracle closed-form exact) + baseline frame. U1a CONSTANT-COLOR
+#          oracle: fs_user returns vec4f(0.2,0.4,1.0,1.0) -> BGRA (255,102,51,
+#          255) EXACTLY (all-integral UNORM bytes - no rounding ambiguity);
+#          framediff vs baseline 1728 (additive, not inert). U1b NORMAL-INPUT
+#          reach (the R110 vp[15] lesson applied to the user lane): fs_user
+#          outputs vec4f(i.nrm,1.0) -> (255,0,0,255) EXACTLY; framediff vs the
+#          constant frame 1152 (the normal channel is LIVE through the prelude's
+#          vs_mesh + interpolants). U1c FULL-BINDING-TABLE access: fs_user
+#          samples the shadow factor via textureSampleCompare(shadow_tex, csamp,
+#          uv, 1.0 - biasu.bias) -> all-lit map reads LIT -> (255,255,255,255)
+#          EXACTLY (bindings 3/4/5 provably reachable + BiasU read). U2
+#          INVALID-SHADER behavior per the contract: invalid source REGISTERS
+#          (rc 0 - CPU-side only), the enabled draw FAILS CLOSED (rc 1), the
+#          error counter ADVANCES (diagnostic captured, process survived -
+#          exactly 1 stderr log for the whole run), the scene target stays
+#          BYTE-IDENTICAL (framediff=0 element-wise), the LATCH freezes the
+#          counter on the second draw (no retry churn), and the default lane
+#          redraws BYTE-IDENTICAL to the U0 baseline (framediff=0 - untouched).
+#          U3 PRECEDENCE: PBR ON (distinctive material) + user ON -> the USER
+#          bytes win (255,102,51,255) and differ from the PBR-only frame
+#          (framediff=1727 - teeth); the re-registration over U1c's source also
+#          witnesses SOURCE REPLACEMENT + LATCH RESET. U4 DETERMINISM: double-
+#          run framediff=0. U5 NEUTRALITY: knob-off redraw BYTE-IDENTICAL to
+#          the U0 baseline (framediff=0 - the default module never recompiled).
+#          U6 REFUSALS: NULL/empty/over-cap (65537B)/enabled-outside-{0,1} ->
+#          rc 1 with behavioral no-mutation (the last valid registration draws
+#          the user bytes after every refusal, framediff=0 vs U3's frame).
+#          First green run: ALL sections A-U green, exactly 1 captured
+#          diagnostic. TEETH (mutation checks, fired + reverted during the
+#          round): (A) the U1a oracle mutated to expect Lambert-white (255,
+#          255,255,255) where the user constant color is provably present:
+#          FAIL exit 1 at leg 3 ("MUTANT-A: U1a constant-color oracle EXACT"
+#          fired on correct data); (B) the U2 no-mutation bound inverted
+#          (== 0 -> != 0): FAIL exit 1 at leg 3 ("MUTANT-B: U2 refused draw
+#          left the scene byte-identical..." fired on correct data). Both
+#          reverted; the final run is green. DEFECTS FOUND AND FIXED THIS ROUND:
+#          the failure LATCH flag was initially never SET inside
+#          nh3d_user_ensure (the smoke test caught it: the "latched" draw
+#          retried the compile - a SECOND stderr diagnostic proved the retry
+#          churn the latch exists to prevent); fixed by setting g_3d_user_failed
+#          on both gated failure paths; the frozen-counter assert above pins
+#          the fix. PER-HOST WRAPPER FIELD AUDIT (R102 lesson, verified per
+#          file NOT a mechanical copy): mac/linux nh3d_set_user_shader_3d /
+#          nh3d_use_user_shader_3d fill h.width/h.height from NHCtx/LHCtx ow/oh
+#          (cast u32); win from client_w/client_h (native u32, NO cast) - each
+#          copied from ITS OWN file's round-107 material wrapper. Win/linux
+#          status: pattern-verified against each file's own wrappers + context
+#          struct; NOT compiled here (the mac leg is the primary verification
+#          platform; win-offscreen readback gap + no linux toolchain on this
+#          machine - the standing header note). The callback install follows
+#          the same per-file pattern (host.m x2 sites: windowed + offscreen
+#          init; host_linux.c x1; host_win.c x1).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -1443,6 +1571,16 @@ extern int nh3d_shadow_cascade_render_at_3d(const float *verts, uint64_t nv, con
                                             int clear_first, int slot);
 extern int nh3d_shadow_cascade_readback_3d(float *out, uint64_t max_samples, int range);
 extern int nh3d_shadow_cascade_readback_at_3d(float *out, uint64_t max_samples, int slot, int range);
+// Arc C user-editable shaders: the user-shader surface + the engine-wide
+// uncaptured-error counter (the Phase-0 fail-closed gate signal; exported by
+// render3d_common.c - the harness reads it to prove the capture fired and the
+// latch froze it).
+extern int nh3d_set_user_shader_3d(const uint8_t *src, uint64_t len);
+extern int nh3d_use_user_shader_3d(int enabled);
+extern int nh3d_error_gen(void);
+// Mirrors NH3D_USER_SHADER_MAX (render3d_common.h) - the harness declares its
+// externs by hand (no header include), so the cap constant is mirrored here.
+#define NH3D_USER_SHADER_MAX_LOCAL 65536u
 
 #define W 64
 #define H 64
@@ -5104,6 +5242,253 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "T4 restore emission rc");
     CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "T4 restore material rc");
 
+    // U. Arc C: user-editable fragment shaders. Runs LAST (R101-R112
+    // neutrality convention). The shader-authoring gap closed: a user-provided
+    // FRAGMENT WGSL source runs through a dedicated pipeline variant of the
+    // host mesh lane - the fixed C-side prelude supplies vs_mesh + the six-
+    // binding table, the user's source supplies @fragment fn fs_user - with
+    // the Phase-0-based fail-closed contract (the device error callback
+    // captures naga/validation errors instead of aborting; the error-counter
+    // gate fails the draw closed on any creation-window error because v29 may
+    // return NON-NULL handles even on failure; failed handles are released +
+    // never used - using one aborts at submit via Path B). Witnesses:
+    // U0 hygiene + baseline; U1a constant-color oracle (EXACT integral bytes);
+    // U1b normal-input reach (the R110 lesson applied to the user lane: the
+    // vertex attribute must provably reach the fragment stage); U1c full-
+    // binding-table access (shadow factor via bindings 3/4/5 on the all-lit
+    // map); U2 invalid-shader fail-closed + no-mutation + LATCH (one
+    // diagnostic per bad registration - the flood-bounding policy pinned via
+    // the frozen error counter); U3 precedence (user > PBR - both knobs ON
+    // renders the USER bytes, proven against a PBR-only frame); U4
+    // determinism (double-run identity); U5 neutrality (knob-off redraw
+    // byte-identical to the U0 baseline - the default module never recompiled);
+    // U6 refusal battery + behavioral no-mutation (the last valid registration
+    // survives every refusal). Source replacement + latch reset are witnessed
+    // by U3's re-registration over U1c's source and U2's latch respectively.
+    //
+    // U0. state hygiene + baseline frame --------------------------------------
+    float udL[3] = { 0.25f, 0.25f, 1.0f };
+    CHECK(nh3d_shadow_set_light_3d(udL) == 0, "U0 set_light default rc (all-lit clear)");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "U0 set_bias default rc");
+    // Dedicated scene: the standing fronto-parallel quad (z=0 spanning
+    // [-1.5,1.5]^2, normal +Z EXACTLY everywhere - the constant interpolant
+    // makes the normal-debug oracle closed-form exact) under the Q witness
+    // camera (qvp: E=(0,0,7) looking at the origin).
+    static float uvw[4 * 8];
+    static uint16_t uui[6];
+    add_quad(uvw, uui, 0, 0, 0.0f, 1.5f, 4);
+    const uint64_t uvvo[1] = { 0 }, uvn[1] = { 4 }, uivo[1] = { 0 }, uin[1] = { 6 };
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U0 baseline draw rc");
+    CHECK(nh_composite() == 0, "U0 baseline composite");
+    static uint8_t ubase[W * H * 4];
+    CHECK(nh_copy_pixels(ubase, (size_t)(W * H * 4)) == 0, "U0 baseline copy");
+    // Scene sanity: the center pixel carries quad content, not the clear color
+    // (0.012,0.012,0.024 -> bytes (6,3,3) in BGRA order).
+    CHECK(!(ubase[(32 * 64 + 32) * 4] == 6 && ubase[(32 * 64 + 32) * 4 + 1] == 3 && ubase[(32 * 64 + 32) * 4 + 2] == 3),
+          "U0 baseline center is quad content");
+    #define UPXC(buf, x, y, c) ((buf)[((size_t)(y) * W + (size_t)(x)) * 4 + (size_t)(c)])
+
+    // U1a. CONSTANT-COLOR oracle: fs_user returns vec4f(0.2, 0.4, 1.0, 1.0)
+    // -> BGRA bytes (B,G,R,A) = (255, 102, 51, 255) EXACTLY (0.2*255 = 51,
+    // 0.4*255 = 102, 1.0*255 = 255 - all integral, no UNORM rounding
+    // ambiguity). Proves the user fragment stage RUNS (the bytes differ from
+    // every built-in variant's output for this scene).
+    static const char uWgslConst[] =
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(0.2, 0.4, 1.0, 1.0);\n"
+        "}\n";
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U1a set rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "U1a enable rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U1a draw rc");
+    CHECK(nh_composite() == 0, "U1a composite");
+    static uint8_t ucon[W * H * 4];
+    CHECK(nh_copy_pixels(ucon, (size_t)(W * H * 4)) == 0, "U1a copy");
+    CHECK(UPXC(ucon, 32, 32, 0) == 255 && UPXC(ucon, 32, 32, 1) == 102 &&
+          UPXC(ucon, 32, 32, 2) == 51 && UPXC(ucon, 32, 32, 3) == 255,
+          "U1a constant-color oracle EXACT (255,102,51,255)");
+    int udiff1 = 0;
+    for (size_t k = 0; k < sizeof(ubase); k++) { if (ubase[k] != ucon[k]) udiff1++; }
+    printf("[hdcheck] U1a user-vs-baseline framediff=%d\n", udiff1);
+    CHECK(udiff1 > 0, "U1a user frame differs from baseline (additive, not inert)");
+
+    // U1b. NORMAL-INPUT reach (the R110 vp[15] silent-corruption lesson
+    // applied to the user lane): fs_user outputs vec4f(i.nrm, 1.0); the
+    // quad's normal is EXACTLY (0,0,1) everywhere (fronto-parallel, constant
+    // interpolant through the prelude's vs_mesh) -> BGRA (255,0,0,255). A
+    // broken vertex-stage/interpolant path cannot produce this. The frame must
+    // also DIFFER from U1a's constant frame (the normal channel is live, not
+    // a stale read).
+    static const char uWgslNrm[] =
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(i.nrm, 1.0);\n"
+        "}\n";
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslNrm, strlen(uWgslNrm)) == 0, "U1b set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U1b draw rc");
+    CHECK(nh_composite() == 0, "U1b composite");
+    static uint8_t unrm[W * H * 4];
+    CHECK(nh_copy_pixels(unrm, (size_t)(W * H * 4)) == 0, "U1b copy");
+    CHECK(UPXC(unrm, 32, 32, 0) == 255 && UPXC(unrm, 32, 32, 1) == 0 &&
+          UPXC(unrm, 32, 32, 2) == 0 && UPXC(unrm, 32, 32, 3) == 255,
+          "U1b normal-input oracle EXACT (255,0,0,255)");
+    int udiff1b = 0;
+    for (size_t k = 0; k < sizeof(ucon); k++) { if (ucon[k] != unrm[k]) udiff1b++; }
+    printf("[hdcheck] U1b normal-vs-constant framediff=%d\n", udiff1b);
+    CHECK(udiff1b > 0, "U1b normal channel LIVE (frame differs from the constant shader)");
+
+    // U1c. FULL-BINDING-TABLE access (the conventions table promises the user
+    // shader can sample the shadow map + read BiasU): fs_user reads the shadow
+    // factor at uv (0.5,0.5) via textureSampleCompare(shadow_tex, csamp, uv,
+    // 1.0 - biasu.bias) and outputs it grayscale. The U0 all-lit clear makes
+    // the stored depth exactly 1.0 and cref = 1.0 - 0.002 < 1.0 -> LIT ->
+    // factor 1.0 -> bytes (255,255,255,255). A broken binding-3/4/5 path
+    // cannot produce this (garbage read or validation failure).
+    static const char uWgslSh[] =
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    let sh = textureSampleCompare(shadow_tex, csamp, vec2f(0.5, 0.5), 1.0 - biasu.bias);\n"
+        "    return vec4f(sh, sh, sh, 1.0);\n"
+        "}\n";
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslSh, strlen(uWgslSh)) == 0, "U1c set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U1c draw rc");
+    CHECK(nh_composite() == 0, "U1c composite");
+    static uint8_t ush[W * H * 4];
+    CHECK(nh_copy_pixels(ush, (size_t)(W * H * 4)) == 0, "U1c copy");
+    CHECK(UPXC(ush, 32, 32, 0) == 255 && UPXC(ush, 32, 32, 1) == 255 &&
+          UPXC(ush, 32, 32, 2) == 255 && UPXC(ush, 32, 32, 3) == 255,
+          "U1c shadow-access oracle EXACT (all-lit -> 255,255,255,255)");
+
+    // U2. INVALID-SHADER behavior per the Phase-0 contract: registration is
+    // CPU-side only (rc 0 - a syntactically invalid source REGISTERS), the
+    // first enabled draw compiles lazily and FAILS CLOSED (rc 1) with the
+    // captured diagnostic logged (the error counter proves the capture fired
+    // instead of the historical abort), the scene target stays byte-identical
+    // (element-wise no-mutation proof), and the LATCH holds (the second draw
+    // refuses WITHOUT retrying the compile - the error counter must NOT
+    // advance: one diagnostic per bad registration, the flood-bounding policy
+    // pinned).
+    static const char uWgslBad[] =
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(1.0, 0.0, 0.0, 1.0)  // missing semicolon\n"
+        "}\n";
+    // Snapshot the scene BEFORE the attempt (the U1c user frame).
+    static uint8_t ubefore[W * H * 4];
+    CHECK(nh_composite() == 0, "U2 pre-snapshot composite");
+    CHECK(nh_copy_pixels(ubefore, (size_t)(W * H * 4)) == 0, "U2 pre-snapshot copy");
+    int ugen0 = nh3d_error_gen();
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslBad, strlen(uWgslBad)) == 0, "U2 invalid set rc (CPU-side accept)");
+    int rc_bad = nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1);
+    CHECK(rc_bad == 1, "U2 invalid shader draw FAILS CLOSED (rc 1)");
+    CHECK(nh3d_error_gen() > ugen0, "U2 error counter advanced (diagnostic captured, process survived)");
+    // No-mutation: the scene target still holds the pre-attempt frame.
+    static uint8_t uaft[W * H * 4];
+    CHECK(nh_composite() == 0, "U2 post composite");
+    CHECK(nh_copy_pixels(uaft, (size_t)(W * H * 4)) == 0, "U2 post copy");
+    int udiff2 = 0;
+    for (size_t k = 0; k < sizeof(ubefore); k++) { if (ubefore[k] != uaft[k]) udiff2++; }
+    printf("[hdcheck] U2 refusal no-mutation framediff=%d\n", udiff2);
+    CHECK(udiff2 == 0, "U2 refused draw left the scene byte-identical (no mutation)");
+    // LATCH: the second draw refuses WITHOUT a GPU retry (counter frozen).
+    int ugen1 = nh3d_error_gen();
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 1,
+          "U2 latched draw fails closed");
+    CHECK(nh3d_error_gen() == ugen1, "U2 latch: no retry churn (counter frozen - one diagnostic per registration)");
+    // Default lane untouched: disable + redraw == the U0 baseline.
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "U2 disable rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U2 default-lane draw rc");
+    CHECK(nh_composite() == 0, "U2 default-lane composite");
+    static uint8_t udflt[W * H * 4];
+    CHECK(nh_copy_pixels(udflt, (size_t)(W * H * 4)) == 0, "U2 default-lane copy");
+    int udiff2b = 0;
+    for (size_t k = 0; k < sizeof(ubase); k++) { if (ubase[k] != udflt[k]) udiff2b++; }
+    printf("[hdcheck] U2 default-lane-after-failure framediff=%d\n", udiff2b);
+    CHECK(udiff2b == 0, "U2 default lane untouched by the failed user lane (byte-identical to U0 baseline)");
+
+    // U3. PRECEDENCE (user > PBR > cascade > PCF > binary): with BOTH knobs
+    // ON the user variant renders - the user fragment REPLACES the stage
+    // entirely (documented decision). Re-register the constant-color shader
+    // over U1c's source (witnesses source REPLACEMENT + the LATCH RESET on a
+    // new registration), enable PBR with a distinctive material, draw -> the
+    // USER bytes (not the PBR shade). The PBR-only frame (user OFF) proves the
+    // two variants are distinguishable (the precedence assert has teeth).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U3 re-set rc (replacement + latch reset)");
+    CHECK(nh3d_set_material_3d(0.9f, 0.1f, 0.1f, 1.0f, 0.1f) == 0, "U3 material rc");
+    CHECK(nh3d_set_material_pbr_3d(1) == 0, "U3 PBR on rc");
+    // PBR-only frame (user knob OFF): the contrast reference.
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U3 PBR-only draw rc");
+    CHECK(nh_composite() == 0, "U3 PBR-only composite");
+    static uint8_t upbr[W * H * 4];
+    CHECK(nh_copy_pixels(upbr, (size_t)(W * H * 4)) == 0, "U3 PBR-only copy");
+    // Both ON: the USER variant wins.
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "U3 enable user rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U3 both-on draw rc");
+    CHECK(nh_composite() == 0, "U3 both-on composite");
+    static uint8_t uboth[W * H * 4];
+    CHECK(nh_copy_pixels(uboth, (size_t)(W * H * 4)) == 0, "U3 both-on copy");
+    CHECK(UPXC(uboth, 32, 32, 0) == 255 && UPXC(uboth, 32, 32, 1) == 102 &&
+          UPXC(uboth, 32, 32, 2) == 51 && UPXC(uboth, 32, 32, 3) == 255,
+          "U3 precedence: user bytes win with PBR also ON (255,102,51,255)");
+    int udiff3 = 0;
+    for (size_t k = 0; k < sizeof(upbr); k++) { if (upbr[k] != uboth[k]) udiff3++; }
+    printf("[hdcheck] U3 user-vs-PBR-only framediff=%d\n", udiff3);
+    CHECK(udiff3 > 0, "U3 precedence frame differs from the PBR-only frame (teeth)");
+    // Restore hygiene: PBR off + material defaults.
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "U3 PBR off rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "U3 material restore rc");
+
+    // U4. DETERMINISM: the same user frame twice is byte-identical (no clock/
+    // state drift in the lane; the double-run discipline).
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U4 run1 rc");
+    CHECK(nh_composite() == 0, "U4 run1 composite");
+    static uint8_t ud1[W * H * 4];
+    CHECK(nh_copy_pixels(ud1, (size_t)(W * H * 4)) == 0, "U4 run1 copy");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U4 run2 rc");
+    CHECK(nh_composite() == 0, "U4 run2 composite");
+    static uint8_t ud2[W * H * 4];
+    CHECK(nh_copy_pixels(ud2, (size_t)(W * H * 4)) == 0, "U4 run2 copy");
+    int udiff4 = 0;
+    for (size_t k = 0; k < sizeof(ud1); k++) { if (ud1[k] != ud2[k]) udiff4++; }
+    printf("[hdcheck] U4 determinism framediff=%d\n", udiff4);
+    CHECK(udiff4 == 0, "U4 double-run BYTE-IDENTICAL (determinism)");
+
+    // U5. NEUTRALITY: knob OFF redraws BYTE-IDENTICAL to the U0 baseline (the
+    // standing-baseline convention; the default shader module was never
+    // recompiled - the round-103 variant-isolation precedent, pinned
+    // empirically here).
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "U5 disable rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U5 neutrality draw rc");
+    CHECK(nh_composite() == 0, "U5 neutrality composite");
+    static uint8_t uneu[W * H * 4];
+    CHECK(nh_copy_pixels(uneu, (size_t)(W * H * 4)) == 0, "U5 neutrality copy");
+    int udiff5 = 0;
+    for (size_t k = 0; k < sizeof(ubase); k++) { if (ubase[k] != uneu[k]) udiff5++; }
+    printf("[hdcheck] U5 neutrality framediff=%d\n", udiff5);
+    CHECK(udiff5 == 0, "U5 knob-off redraw BYTE-IDENTICAL to the U0 baseline");
+
+    // U6. REFUSAL battery (fail-closed, no mutation): NULL src / empty /
+    // over-cap / enabled outside {0,1} -> rc 1. Behavioral no-mutation: after
+    // the refusals, re-enabling the LAST VALID registration (uWgslConst) draws
+    // the user bytes - every refusal changed nothing.
+    CHECK(nh3d_set_user_shader_3d(NULL, 10) == 1, "U6 NULL src refused");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, 0) == 1, "U6 empty src refused");
+    static uint8_t ubig[NH3D_USER_SHADER_MAX_LOCAL + 1];
+    memset(ubig, 'x', sizeof(ubig));
+    memcpy(ubig, "fs_user", 7);   // the CAP is what refuses, not the content
+    CHECK(nh3d_set_user_shader_3d(ubig, NH3D_USER_SHADER_MAX_LOCAL + 1) == 1, "U6 over-cap src refused");
+    CHECK(nh3d_use_user_shader_3d(2) == 1, "U6 enabled=2 refused");
+    CHECK(nh3d_use_user_shader_3d(-1) == 1, "U6 enabled=-1 refused");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U6 re-set valid rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "U6 enable rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U6 post-refusal draw rc");
+    CHECK(nh_composite() == 0, "U6 post-refusal composite");
+    static uint8_t uref[W * H * 4];
+    CHECK(nh_copy_pixels(uref, (size_t)(W * H * 4)) == 0, "U6 post-refusal copy");
+    int udiff6 = 0;
+    for (size_t k = 0; k < sizeof(uboth); k++) { if (uboth[k] != uref[k]) udiff6++; }
+    printf("[hdcheck] U6 refusal no-mutation framediff=%d\n", udiff6);
+    CHECK(udiff6 == 0, "U6 refusals changed nothing (last valid registration intact)");
+    // Terminal hygiene: knob off + no registered source dependency (the
+    // registration itself is harmless CPU state; the knob goes OFF).
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "U6 disable rc");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -6890,6 +7275,119 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
         return 1u8
     }
     dbg("[hdcheck-blood] r109 cascades green (refusals + per-range counts + clip signature + band-extended oracle + variant draw)")
+    // ---- Arc C USER-EDITABLE SHADERS (runs LAST - neutrality) ----------------
+    // The Blood-level chain through the hd_ wrapper: local-gate refusals
+    // (empty / missing entry name / enabled outside {0,1} - mirrors the C
+    // validation so bad inputs refuse without an FFI crossing), then the valid
+    // normal-debug shader registered + enabled -> the near cube's FRONT-face
+    // center pixel reads the EXACT normal-debug bytes (the face normal is
+    // (0,0,1) toward the origin camera -> fs_user outputs vec4f(0,0,1,1) ->
+    // BGRA (255,0,0,255) - all-integral UNORM, no tolerance needed), proving
+    // the full chain Blood -> FFI -> gated compile -> user pipeline variant ->
+    // readback. Then the NEUTRALITY witness: disable + redraw must return the
+    // scene byte-identically to the pre-registration Lambert snapshot (the
+    // default module never recompiled). Invalid-shader fail-closed coverage
+    // (rc 1 + no-mutation + latch) lives in leg 3 section U - the authoritative
+    // numeric validation is C-side; this block carries the wrapper-chain
+    // witness + restore hygiene.
+    if niubee.host.hd_set_user_shader("") {
+        dbg("hdcheck: arcC empty-source gate leaked")
+        return 1u8
+    }
+    if niubee.host.hd_set_user_shader("no entry point declared here") {
+        dbg("hdcheck: arcC missing-entry gate leaked")
+        return 1u8
+    }
+    if niubee.host.hd_use_user_shader(2) {
+        dbg("hdcheck: arcC enabled=2 gate leaked")
+        return 1u8
+    }
+    // Pre-registration Lambert snapshot (the knob is at its DEFAULT OFF here -
+    // every preceding block restored its state).
+    if !niubee.host.hd_draw_mesh_list(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 1u64, vpv.view_of(), lv.view_of(), 0.25f32, 1) {
+        dbg("hdcheck: arcC baseline draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: arcC baseline composite failed")
+        return 1u8
+    }
+    let arcnpx = niubee.host.NiubeeHost.nh_pixel_bytes()
+    let arcbase = Vec.filled<u8>(arcnpx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut arcbase)
+    // The normal-debug fragment source (single line - WGSL whitespace is free;
+    // the conventional entry name fs_user is present, satisfying the local
+    // gate; the prelude supplies vs_mesh + the binding table C-side).
+    let arcsrc = "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(i.nrm, 1.0); }"
+    if !niubee.host.hd_set_user_shader(arcsrc) {
+        dbg("hdcheck: arcC set refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_user_shader(1) {
+        dbg("hdcheck: arcC enable refused")
+        return 1u8
+    }
+    // Single-mesh draw: the near cube (stream sub-range 0), clear_first = 1.
+    if !niubee.host.hd_draw_mesh_list(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 1u64, vpv.view_of(), lv.view_of(), 0.25f32, 1) {
+        dbg("hdcheck: arcC user draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: arcC user composite failed")
+        return 1u8
+    }
+    let arcbuf = Vec.filled<u8>(arcnpx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut arcbuf)
+    let arcgi = (32u64 * 64u64 + 32u64) * 4u64
+    let arcb = arcbuf[arcgi]         // B channel = nrm.z * 255 = 255
+    let arcg = arcbuf[arcgi + 1u64]  // G channel = nrm.y * 255 = 0
+    let arcr = arcbuf[arcgi + 2u64]  // R channel = nrm.x * 255 = 0
+    dbg("[hdcheck-blood] arcC normal-debug center rgb=(${arcr},${arcg},${arcb}) expect (0,0,255)")
+    if arcb != 255u8 || arcg != 0u8 || arcr != 0u8 {
+        dbg("hdcheck: arcC normal-debug oracle broken")
+        return 1u8
+    }
+    // Non-vacuity: the user frame must DIFFER from the Lambert snapshot
+    // somewhere (the variant ran, not a stale default-lane frame).
+    let arcdiff = 0u64
+    let arck = 0u64
+    while arck < arcnpx {
+        if arcbase[arck] != arcbuf[arck] { arcdiff = arcdiff + 1u64 }
+        arck = arck + 1u64
+    }
+    dbg("[hdcheck-blood] arcC user-vs-lambert framediff=${arcdiff}")
+    if arcdiff == 0u64 {
+        dbg("hdcheck: arcC user frame inert (vacuous)")
+        return 1u8
+    }
+    // Neutrality: disable + redraw -> BYTE-IDENTICAL to the pre-registration
+    // Lambert snapshot (element-wise full compare).
+    if !niubee.host.hd_use_user_shader(0) {
+        dbg("hdcheck: arcC disable refused")
+        return 1u8
+    }
+    if !niubee.host.hd_draw_mesh_list(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 1u64, vpv.view_of(), lv.view_of(), 0.25f32, 1) {
+        dbg("hdcheck: arcC neutrality draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: arcC neutrality composite failed")
+        return 1u8
+    }
+    let arcneu = Vec.filled<u8>(arcnpx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut arcneu)
+    let arcue_diff = 0u64
+    let arceu = 0u64
+    while arceu < arcnpx {
+        if arcbase[arceu] != arcneu[arceu] { arcue_diff = arcue_diff + 1u64 }
+        arceu = arceu + 1u64
+    }
+    dbg("[hdcheck-blood] arcC neutrality framediff=${arcue_diff}")
+    if arcue_diff != 0u64 {
+        dbg("hdcheck: arcC neutrality broken (knob-off redraw differs)")
+        return 1u8
+    }
+    dbg("[hdcheck-blood] arcC user-shader chain green (gates + normal-debug oracle + non-vacuity + neutrality)")
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")
     return 0u8
 }
