@@ -4209,12 +4209,14 @@ test "rigid prop: R21 shallow cost guard holds and the depth bonus fires on deep
 // untouched).
 // ============================================================================
 
-/// R23 deep-chain containment band (milli -> units): MEASURED adaptive max-run
-/// stretch 78-151 milli across the nine seeded kicks (worst seed 93107, the
-/// depth-16 heavy draw); the band carries a 32% margin over the extreme. The
-/// forced-16 control's spread (168-608) sits far above it - the bands separate
-/// the two regimes by construction.
-const RPT_R23_STRETCH_BAND: f32 = 0.20f32
+/// R23 deep-chain containment band (milli -> units). R24 RE-PIN (the joint-lane
+/// factor split): MEASURED adaptive max-run stretch 7-15 milli across the nine
+/// seeded kicks under the shipped RIGID_JOINT_POS_BETA_BOX=1.0 (worst seed
+/// 93107, the depth-16 heavy draw); the band carries a 33% margin over the
+/// extreme (was 78-151 milli / 0.20 band under the damped baseline - the factor
+/// tightened every seed ~10x). The forced-16 control's spread (15-62 milli)
+/// still sits above it - the bands separate the two regimes by construction.
+const RPT_R23_STRETCH_BAND: f32 = 0.020f32
 
 /// R23 body-lane-only element-wise equality (EXCLUDES the caller-configuration
 /// lanes - jpos_budget/last_jpos_iters - so an adaptive twin can be compared
@@ -4341,14 +4343,18 @@ fn rpt_r23_deep_run(seed: u64) -> bool {
         if (t == 35u64) && !rpt_all_asleep(wa) { woke = true }
         t = t + 1u64
     }
-    // CONTAINMENT: the adaptive default stays inside the band (MEASURED worst
-    // 151 milli; the band carries 32% margin).
+    // CONTAINMENT: the adaptive default stays inside the band (R24 RE-PIN:
+    // MEASURED worst 15 milli under the shipped factor; the band carries 33%
+    // margin - was 151 milli / 0.20 under the damped baseline).
     assert max_a <= RPT_R23_STRETCH_BAND
-    // TIGHTENING: at least 1.5x tighter than the forced-16 control (MEASURED
-    // ratios 1.77-4.0x) - and the control genuinely carries the gradient
-    // (non-vacuity: MEASURED >= 168 milli, the band sits at 120).
+    // TIGHTENING: at least 1.5x tighter than the forced-16 control (R24 RE-PIN:
+    // MEASURED ratios 1.77-4.13x under the shipped factor - the contrast narrows
+    // from 1.77-4.0x because the FACTOR tightens the control too) - and the
+    // control genuinely carries the gradient (non-vacuity re-pin: MEASURED
+    // >= 15 milli, the band sits at 10; was >= 168 milli / band 120 under the
+    // damped baseline).
     assert max_a * 1.5f32 < max_b
-    assert max_b >= 0.12f32
+    assert max_b >= 0.010f32
     // THE RESOLUTION FACE: the adaptive twin's passes reach EXACTLY the curve
     // budget for this depth (MEASURED at every seed: 28/34/46/52/64) - a
     // floor/step/cap revert fires this.
@@ -4439,8 +4445,18 @@ fn rpt_r23_shallow_run(seed: u64) -> bool {
         if st > max_err { max_err = st }
         t = t + 1u64
     }
-    // Non-vacuity: the kick + jitter genuinely loaded the joints.
-    assert max_err > RIGID_JOINT_SLOP
+    // Non-vacuity: the kick + jitter genuinely loaded the joints. R24 RE-PIN
+    // (the joint-lane factor split): under the shipped RIGID_JOINT_POS_BETA_BOX
+    // =1.0 the full-magnitude projection keeps the shallow transient INSIDE the
+    // old deadband-referenced threshold - MEASURED peak |total stretch| across
+    // the nine pinned seeds is 418-3306 micro (worst seed 93111), so three
+    // seeds now sit below RIGID_JOINT_SLOP (1000 micro). The band drops to 200
+    // micro (~2x margin under the measured extreme; still ~2000 ulps at unit
+    // position scale - far above f32 noise, so it genuinely proves the scene is
+    // dynamically loaded rather than spawned-at-rest-and-frozen). The FLOOR'S
+    // PROMISE faces above (bit-identity + pass-count identity) are UNCHANGED and
+    // remain the lane's headline pin.
+    assert max_err > 0.0002f32
     return true
 }
 
@@ -4454,4 +4470,107 @@ test "rigid prop: R23 shallow cost guard holds over seeded shallow chains (floor
     assert rpt_r23_shallow_run(93117u64)
     assert rpt_r23_shallow_run(93118u64)
     assert rpt_r23_shallow_run(93119u64)
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R24: THE JOINT POSITION-LANE FACTOR SPLIT - SEEDED
+// SPHERE-JOINT NEUTRALITY LANE (lane C). The R24 landing splits the joint
+// position-projection factor by body kind: box/capsule-bodied joints read the
+// full-magnitude RIGID_JOINT_POS_BETA_BOX=1.0 (the convergence-rate lever),
+// sphere-bodied joints keep the damped RIGID_JOINT_POS_BETA=0.2 VERBATIM via
+// rb_joint_sphere_gated (the frozen-path mandate - the SAME predicate as the
+// R23 budget gate). This lane measures the neutrality face over SEEDED sphere
+// chains: the damped regime's stretch profile is pinned, so a gate break
+// (sphere joints reading the box factor) collapses the chain toward the
+// full-magnitude regime and FIRES the lower bound. Seeds 93121-93125 (run-
+// unique per campaign convention; the R23 lanes' 93101-93109/93111-93119 stay
+// untouched). MEASURED peak |total stretch| across the five seeds: 176-229
+// milli (the damped regime); the gate-break regime sits near 15 milli.
+// ============================================================================
+
+/// R24 seeded sphere-chain builder: n=10 spheres (radius 0.4-0.6, mass 0.5-
+/// 2.0, x-jitter +-0.02) in a vertical column at spacing 1.3 (> the max 1.2
+/// touch diameter - NO contacts ever register), world anchor + center distance
+/// joints rest 1.3. Component depth 10 resolves the joint budget ABOVE the
+/// shipped ceiling (16 + 6*2 = 28), but every joint is SPHERE-bodied - the gate
+/// caps their visits verbatim. Called once per twin (independent constructions).
+fn rpt_r24_sphere_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let n = 10u64
+    let spacing = 1.3f32
+    let w = rigid_world_new()
+    let anchor_y = spacing * (n.to_f32() + 1.0f32)
+    let i = 0u64
+    while i < n {
+        let (radius, r2) = rpt_range(r, 0.4f32, 0.6f32)
+        let (mass, r3) = rpt_range(r2, 0.5f32, 2.0f32)
+        let (jx, r4) = rpt_range(r3, -0.02f32, 0.02f32)
+        assert rigid_add_sphere(mut w, i, v3(jx, anchor_y - spacing * (i.to_f32() + 1.0f32), 0.0f32), radius, mass, 0.0f32, 0.0f32, 1.0f32)
+        r = r4
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, v3(0.0f32, anchor_y, 0.0f32), spacing)
+    let j = 0u64
+    while j + 1u64 < n {
+        assert rigid_add_distance_joint_center(mut w, j, j + 1u64, spacing)
+        j = j + 1u64
+    }
+    return w
+}
+
+/// R24 lane C run: the seeded sphere chain under the adaptive default vs its
+/// determinism twin (bit-identical EVERY step - full state) and the forced-16
+/// gate twin (body-lane identity - the sphere visits stay capped verbatim at
+/// ANY budget). Pins: the damped-regime containment band (lower bound fires on
+/// a gate break), the budget-gate visit cap, purely-jointed non-vacuity (no
+/// contacts), and loaded-beyond-deadband.
+fn rpt_r24_sphere_run(seed: u64) -> bool {
+    let wa = rpt_r24_sphere_build(seed)
+    let wa2 = rpt_r24_sphere_build(seed)
+    let wb = rpt_r24_sphere_build(seed)
+    wb.jpos_budget = 16u64
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let peak_a = 0.0f32
+    let jp_max = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism: the two default twins bit-identical EVERY step (element-
+        // wise, never folded hashes; both carry the same budget lanes).
+        assert rigid_states_equal(wa, wa2)
+        // THE BUDGET GATE (seeded face): the forced-16 twin's BODY lanes stay
+        // identical (sphere visits capped at the shipped ceiling at any budget -
+        // the configuration lanes differ by design, hence bodies_same).
+        assert rpt_bodies_same(wa, wb)
+        let st = std.f32.abs(rpt_total_stretch(wa))
+        if st > peak_a { peak_a = st }
+        if wa.last_jpos_iters > jp_max { jp_max = wa.last_jpos_iters }
+        t = t + 1u64
+    }
+    // THE NEUTRALITY PIN: the sphere chain stays in the DAMPED (loose) regime.
+    // MEASURED 176-229 milli; a gate break collapses it to ~15 milli and fires
+    // the lower bound. The upper bound is an explosion sanity cap.
+    assert peak_a > 0.10f32
+    assert peak_a < 0.35f32
+    // THE BUDGET-GATE CAP: the sphere visits never exceed the shipped ceiling
+    // (+ the one empty pass before the fixed-point exit) even though the depth-
+    // 10 component resolves the budget to 28.
+    assert jp_max <= RIGID_JOINT_POS_ITERS + 1u64
+    // NON-VACUITY: purely jointed (the 1.3 spacing exceeds the 1.2 touch
+    // diameter - no contacts ever register) and genuinely loaded (the peak
+    // stretch exceeds the deadband by two orders of magnitude).
+    assert wa.last_contacts == 0u64
+    assert peak_a > RIGID_JOINT_SLOP
+    return true
+}
+
+test "rigid prop: R24 sphere-jointed chains stay verbatim damped under the factor split, deterministic and gate-capped" {
+    assert rpt_r24_sphere_run(93121u64)
+    assert rpt_r24_sphere_run(93122u64)
+    assert rpt_r24_sphere_run(93123u64)
+    assert rpt_r24_sphere_run(93124u64)
+    assert rpt_r24_sphere_run(93125u64)
 }

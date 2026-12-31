@@ -896,12 +896,19 @@ test "gltf: source-less texture reports skip, factors kept" {
     assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 2u64
 }
 
-test "gltf: texture rejection battery (13 cases, codes + empty payloads)" {
+test "gltf: texture rejection battery (11 cases, codes + empty payloads)" {
+    // PART 20 FLIP (counted precisely: 13 -> 11): cases 4 (MIME_JPEG) and
+    // 12 (DATAURI_JPEG) LEFT this battery - they pinned the pre-part-20
+    // blanket refusal of image/jpeg mimes. Part 20 landed baseline JPEG
+    // decode, so those two scenes are no longer REFUSALS: their PNG payloads
+    // under a JPEG mime now fail INSIDE jpeg_decode (no SOI) and take the
+    // graceful GLTF_R_TEXTURE_SKIPPED path (the png_decode payload
+    // precedent). The flip witnesses below pin the new behavior; the other
+    // 11 cases are unchanged.
     assert gtt_rj_case(GTT_RJ0_BYTES, GTT_RJ0_CODE, GTT_RJ0_NAME)
     assert gtt_rj_case(GTT_RJ1_BYTES, GTT_RJ1_CODE, GTT_RJ1_NAME)
     assert gtt_rj_case(GTT_RJ2_BYTES, GTT_RJ2_CODE, GTT_RJ2_NAME)
     assert gtt_rj_case(GTT_RJ3_BYTES, GTT_RJ3_CODE, GTT_RJ3_NAME)
-    assert gtt_rj_case(GTT_RJ4_BYTES, GTT_RJ4_CODE, GTT_RJ4_NAME)
     assert gtt_rj_case(GTT_RJ5_BYTES, GTT_RJ5_CODE, GTT_RJ5_NAME)
     assert gtt_rj_case(GTT_RJ6_BYTES, GTT_RJ6_CODE, GTT_RJ6_NAME)
     assert gtt_rj_case(GTT_RJ7_BYTES, GTT_RJ7_CODE, GTT_RJ7_NAME)
@@ -909,7 +916,34 @@ test "gltf: texture rejection battery (13 cases, codes + empty payloads)" {
     assert gtt_rj_case(GTT_RJ9_BYTES, GTT_RJ9_CODE, GTT_RJ9_NAME)
     assert gtt_rj_case(GTT_RJ10_BYTES, GTT_RJ10_CODE, GTT_RJ10_NAME)
     assert gtt_rj_case(GTT_RJ11_BYTES, GTT_RJ11_CODE, GTT_RJ11_NAME)
-    assert gtt_rj_case(GTT_RJ12_BYTES, GTT_RJ12_CODE, GTT_RJ12_NAME)
+}
+
+test "gltf: JPEG-mime PNG payloads graceful-skip - the part-20 flip witness (2 cases)" {
+    // The two flipped battery cases (see the battery comment): a PNG payload
+    // under an image/jpeg mime (bufferView form: GTT_RJ4 "MIME_JPEG";
+    // data-URI form: GTT_RJ12 "DATAURI_JPEG") is NO LONGER a refusal - the
+    // mime is supported, the payload fails inside jpeg_decode (first byte
+    // 0x89 != 0xFF -> JPEG_E_SIG internally), and the failure takes the
+    // graceful factors-fallback path EXACTLY like the undecodable-PNG case
+    // (GTT_BADPNG_GLB above): import ok, zero texs, base_tex -1, factors
+    // kept, TWO TEXTURE_SKIPPED reports (aggregate + per-material), geometry
+    // intact.
+    let imp_a = gltf_import(GTT_RJ4_BYTES)
+    assert imp_a.ok
+    assert imp_a.texs.len() == 0u64
+    assert imp_a.mats.len() == 1u64
+    assert imp_a.mats[0].base_tex == -1i64
+    assert imp_a.mats[0].albedo_r == 1.0f32
+    assert gt_count_kind(imp_a.reports, GLTF_R_TEXTURE_SKIPPED) == 2u64
+    assert imp_a.meshes.len() == 1u64
+    let imp_b = gltf_import(GTT_RJ12_BYTES)
+    assert imp_b.ok
+    assert imp_b.texs.len() == 0u64
+    assert imp_b.mats.len() == 1u64
+    assert imp_b.mats[0].base_tex == -1i64
+    assert imp_b.mats[0].albedo_r == 1.0f32
+    assert gt_count_kind(imp_b.reports, GLTF_R_TEXTURE_SKIPPED) == 2u64
+    assert imp_b.meshes.len() == 1u64
 }
 
 test "gltf: textured import determinism - double import element-wise identical" {
@@ -5761,3 +5795,188 @@ test "gltf: base textureInfo texCoord:1 + transform texCoord:1 refuses - ceiling
     // Parse-time refusal -> empty payloads.
     assert gtt_rj_case(GTT_BTX_TC1RTX_GLB, GLTF_E_EXT_PAYLOAD, "btx_texcoord_ceiling")
 }
+
+// ---------------------------------------------------------------------------
+// PART 20 (Arc A deepening part 20 - baseline JPEG texture decode). Oracle
+// constants come from runtime/gltf_tex_test_data.blood (PART 20 ADDITION
+// section, hand-authored via the /tmp generator - provenance comment there).
+// Ground truths are PILLOW'S OWN DECODE of the embedded JPEGs (the
+// png_decode oracle culture); bit-exactness is NOT expected (libjpeg-turbo
+// integer IDCT + fancy upsampling vs the decoder's f64 IDCT + nearest
+// upsampling - structural divergence documented in gltf_import.blood's JPEG
+// banner), so the pixel oracles pin a MEASURED element-wise tolerance band.
+// Rejections at the decoder level assert the fail-closed JPEG_E_* code AND
+// empty payload vectors (w/h zeroed, rgba empty - the png_decode shape).
+// ---------------------------------------------------------------------------
+
+/// Element-wise RGBA agreement within a tolerance band (part 20 JPEG
+/// oracles; the exact gtt_rgba_eq stays untouched for the PNG lanes).
+fn gtt_rgba_tol(a: [u8], b: [u8], tol: u64) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        let d = if a[i] > b[i] { a[i].to_u64() - b[i].to_u64() } else { b[i].to_u64() - a[i].to_u64() }
+        if d > tol { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// jpeg_decode-level rejection case: ok=false + the exact JPEG_E_* code +
+/// EMPTY payload (w/h zeroed, rgba empty - the png_decode refusal shape).
+fn gtt_jrj_case(bytes: [u8], code: u64, name: str) -> bool {
+    let img = jpeg_decode(bytes)
+    if img.ok {
+        dbg("gltf jpg rj ${name}: unexpectedly ok")
+        return false
+    }
+    if img.err != code {
+        dbg("gltf jpg rj ${name}: err=${img.err} want=${code}")
+        return false
+    }
+    if img.w != 0u64 || img.h != 0u64 || img.rgba.len() != 0u64 {
+        dbg("gltf jpg rj ${name}: partial state leaked")
+        return false
+    }
+    return true
+}
+
+test "gltf: JPEG grayscale decode - element-wise vs Pillow ground truth (tolerance-pinned)" {
+    let img = jpeg_decode(GTT_JPG_GRAY_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_GRAY_W && img.h == GTT_JPG_GRAY_H
+    assert img.rgba.len() == GTT_JPG_GRAY_W * GTT_JPG_GRAY_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_GRAY_RGBA, GTT_JPG_TOL_GRAY)
+}
+
+test "gltf: JPEG 4:4:4 decode - element-wise vs Pillow ground truth" {
+    let img = jpeg_decode(GTT_JPG_444_BYTES)
+    assert img.ok
+    assert img.w == GTT_JPG_444_W && img.h == GTT_JPG_444_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_444_RGBA, GTT_JPG_TOL_444)
+}
+
+test "gltf: JPEG 4:2:0 decode (stripes) - measured-divergence witness (fancy vs nearest upsampling)" {
+    // The 4:2:0 stripe asset (2px red/blue stripes = MAXIMUM chroma
+    // contrast at every chroma block boundary): libjpeg-turbo's DEFAULT
+    // fancy (smooth) upsampler blends across boundaries while this decoder
+    // replicates nearest-neighbor - a STRUCTURAL divergence (documented in
+    // the JPEG banner), not a decode error. Measured diff map: interior
+    // pixels agree EXACTLY (the decode path is proven); deviations are
+    // confined to boundary columns (max 75, pinned as GTT_JPG_TOL_420E).
+    // The near-exact 4:2:0 face is the flat-chroma asset below.
+    let img = jpeg_decode(GTT_JPG_420_BYTES)
+    assert img.ok
+    assert img.w == GTT_JPG_420_W && img.h == GTT_JPG_420_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_420_RGBA, GTT_JPG_TOL_420E)
+}
+
+test "gltf: JPEG 4:2:0 decode (flat chroma) - near-exact vs Pillow ground truth" {
+    // The uniform-chroma 4:2:0 face: both luma levels share ONE Cb/Cr point
+    // (the colors differ along the gray axis), so fancy upsampling equals
+    // nearest-neighbor EXACTLY and the only divergence sources left are IDCT
+    // + color-conversion rounding (band GTT_JPG_TOL_420F). This is the
+    // near-exact 4:2:0 decode witness (MCU layout, subsampled plane
+    // replication, YCbCr merge - all exercised).
+    let img = jpeg_decode(GTT_JPG_420F_BYTES)
+    assert img.ok
+    assert img.w == GTT_JPG_420F_W && img.h == GTT_JPG_420F_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_420F_RGBA, GTT_JPG_TOL_420F)
+}
+
+test "gltf: JPEG determinism - double decode element-wise identical" {
+    let a = jpeg_decode(GTT_JPG_GRAY_BYTES)
+    let b = jpeg_decode(GTT_JPG_GRAY_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_444_BYTES)
+    let d = jpeg_decode(GTT_JPG_444_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+    let e = jpeg_decode(GTT_JPG_420_BYTES)
+    let f = jpeg_decode(GTT_JPG_420_BYTES)
+    assert e.ok && f.ok
+    assert gtt_rgba_eq(e.rgba.view_of(), f.rgba.view_of())
+    let g = jpeg_decode(GTT_JPG_420F_BYTES)
+    let h = jpeg_decode(GTT_JPG_420F_BYTES)
+    assert g.ok && h.ok
+    assert gtt_rgba_eq(g.rgba.view_of(), h.rgba.view_of())
+}
+
+test "gltf: JPEG importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // The R141 format-agnosticism proof: the JPEG pixels ride the SAME
+    // GltfTex record + sampler wiring as PNG (the dispatch lives inside
+    // gt_resolve_image only).
+    let imp = gltf_import(GTT_JPG_444_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_444_W && t.h == GTT_JPG_444_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_444_RGBA, GTT_JPG_TOL_444)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: JPEG grayscale + 4:2:0 scenes import end-to-end" {
+    let ig = gltf_import(GTT_JPG_GRAY_GLB)
+    assert ig.ok
+    assert ig.texs.len() == 1u64
+    assert ig.texs[0].w == GTT_JPG_GRAY_W && ig.texs[0].h == GTT_JPG_GRAY_H
+    assert gtt_rgba_tol(ig.texs[0].rgba.view_of(), GTT_JPG_GRAY_RGBA, GTT_JPG_TOL_GRAY)
+    assert ig.mats[0].base_tex == 0i64
+    let i2 = gltf_import(GTT_JPG_420_GLB)
+    assert i2.ok
+    assert i2.texs.len() == 1u64
+    assert i2.texs[0].w == GTT_JPG_420_W && i2.texs[0].h == GTT_JPG_420_H
+    assert gtt_rgba_tol(i2.texs[0].rgba.view_of(), GTT_JPG_420_RGBA, GTT_JPG_TOL_420E)
+    assert i2.mats[0].base_tex == 0i64
+    let i3 = gltf_import(GTT_JPG_420F_GLB)
+    assert i3.ok
+    assert i3.texs.len() == 1u64
+    assert i3.texs[0].w == GTT_JPG_420F_W && i3.texs[0].h == GTT_JPG_420F_H
+    assert gtt_rgba_tol(i3.texs[0].rgba.view_of(), GTT_JPG_420F_RGBA, GTT_JPG_TOL_420F)
+    assert i3.mats[0].base_tex == 0i64
+}
+
+test "gltf: JPEG data-URI form decodes identically to the bufferView form" {
+    let a = gltf_import(GTT_JPG_URI_GLB)
+    let b = gltf_import(GTT_JPG_444_GLB)
+    assert a.ok && b.ok
+    assert a.texs.len() == 1u64 && b.texs.len() == 1u64
+    assert a.texs[0].w == b.texs[0].w && a.texs[0].h == b.texs[0].h
+    assert gtt_rgba_eq(a.texs[0].rgba.view_of(), b.texs[0].rgba.view_of())
+    assert gtt_rgba_tol(a.texs[0].rgba.view_of(), GTT_JPG_444_RGBA, GTT_JPG_TOL_444)
+    assert a.mats[0].base_tex == 0i64
+}
+
+test "gltf: undecodable JPEG payload falls back to factors with reports" {
+    // The part-20 mirror of the undecodable-PNG test: a truncated JPEG
+    // payload is graceful degradation, NOT a refusal.
+    let imp = gltf_import(GTT_JPG_BAD_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 0u64
+    assert imp.mats.len() == 1u64
+    assert imp.mats[0].base_tex == -1i64
+    assert imp.mats[0].albedo_r == 1.0f32
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 2u64
+    assert imp.meshes.len() == 1u64
+}
+
+test "gltf: JPEG decoder rejection battery (8 cases, exact codes + empty payloads)" {
+    assert gtt_jrj_case(GTT_JRJ0_BYTES, GTT_JRJ0_CODE, GTT_JRJ0_NAME)
+    assert gtt_jrj_case(GTT_JRJ1_BYTES, GTT_JRJ1_CODE, GTT_JRJ1_NAME)
+    assert gtt_jrj_case(GTT_JRJ2_BYTES, GTT_JRJ2_CODE, GTT_JRJ2_NAME)
+    assert gtt_jrj_case(GTT_JRJ3_BYTES, GTT_JRJ3_CODE, GTT_JRJ3_NAME)
+    assert gtt_jrj_case(GTT_JRJ4_BYTES, GTT_JRJ4_CODE, GTT_JRJ4_NAME)
+    assert gtt_jrj_case(GTT_JRJ5_BYTES, GTT_JRJ5_CODE, GTT_JRJ5_NAME)
+    assert gtt_jrj_case(GTT_JRJ6_BYTES, GTT_JRJ6_CODE, GTT_JRJ6_NAME)
+    assert gtt_jrj_case(GTT_JRJ7_BYTES, GTT_JRJ7_CODE, GTT_JRJ7_NAME)
+}
+

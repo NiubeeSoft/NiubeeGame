@@ -2380,7 +2380,128 @@ int nh3d_set_material_base_tex_uv1(const Nh3dHost *h, int on);
 // uv1 variants (W3 - flag 0 = no sampling, unchanged). No public symbol or
 // signature changes (the routing is internal to nh3d_draw_mesh_uv1; the new
 // functions are static) - NO per-host replication and NO ffi.symbols allowlist
-// change (the R102/R104 audits are vacuous here).
+// change (the R102/R104 audits are vacuous here). [PART 18 SUPERSEDES the
+// alpha/MRT halves of this gap list - see the ARC-C-PART-18 section below.]
+
+// ---- ARC C PART 18: remaining binary-stage uv1 compositions (ALPHA + MRT) --
+// The shader arc's TIER-1 item post-R143: "Remaining binary-stage uv1
+// compositions [alpha/PCF/cascade/MRT/USER + uv1] - same lazy-variant pattern;
+// PCF/cascade/MRT replicate their extra uniforms." R143 landed base-uv1
+// routing on the binary family's DEFAULT stage (g_3d_pipe_binuv1). This part
+// extends the SAME lazy-variant pattern to two MORE binary-family stages and
+// records the feasibility verdicts for the rest.
+//
+// THE P0 PROBE VERDICTS (macOS arm64 / vendored wgpu-native v29 / real Metal;
+// throwaway standalone probe, deleted after landing - the house abort-trap
+// discipline). DEVICE LIMITS re-measured by the probe: maxInterStageShader-
+// Variables 16 >= the new VsOut shapes' 11 user-defined components (nrm3 +
+// uv2 + lsp4 + uv1_2 - identical to the binary shape's); maxVertexAttributes
+// 16 >= 6; maxVertexBufferArrayStride 2048 >= 60; maxBindGroups 4 >= 1;
+// maxColorAttachments 8 >= 2 (the MRT pair).
+//   THE FIVE-STAGE FEASIBILITY MATRIX:
+//   (a) ALPHA (fs_mesh_alpha) - FEASIBLE, LANDED. The stage's extra machinery
+//       is PASS-LEVEL (blend state SrcAlpha/OneMinusSrcAlpha/Add + depth WRITE
+//       disabled - the R135 conventions), NOT bind-group-level: every binding
+//       the stage consumes (vp/tex/samp/shadow/csamp/biasu/matu/occ/emi + the
+//       slot samplers) already rides the shared 16-entry uv1 layout, so the
+//       composition shares g_3d_uv1_blay/g_3d_uvbg/g_3d_uvbuf/g_3d_uvcub with
+//       ZERO new capture sites (site 15 via nh3d_uv1_ensure). Probe: module +
+//       stride-60 vertex state + blend pipeline + pixel oracles GREEN (blended
+//       BLUE-via-uv1 over a known dst EXACT; white-btex inert blend EXACT).
+//   (b) MRT (fs_mrt) - FEASIBLE, LANDED. The stage's extra machinery is the
+//       AUXILIARY COLOR ATTACHMENT (pass-level) + the struct-return FragOut
+//       shape; its fragment reads NO material fields (MatU declared-unused) and
+//       every consumed binding rides the shared uv1 layout - again ZERO new
+//       capture sites. The auxiliary target-1 texture lifecycle stays
+//       single-sourced by routing the ensure through nh3d_mrt_ensure (the
+//       binuv1 DRY-waste precedent: the stride-32 sibling pipeline is created
+//       alongside as a one-time lazy waste). Probe: module + stride-60 +
+//       TWO-target pipeline + two-attachment pass + pixel oracles GREEN (c0 =
+//       BLUE-via-uv1 EXACT at ambient 1.0 over an all-lit shadow map; c1 normal
+//       debug INVARIANT across the base flag; inert white c0).
+//   (c) PCF (fs_mesh_pcf) - MECHANICALLY FEASIBLE, DEFERRED (labor-blocked).
+//       The stage's extra uniform PCFP {radius, texel} has NO home in the
+//       shared 16-entry uv1 layout (binding 15 is the last entry; the layout is
+//       fixed by the shared g_3d_uvbg bind group). The probe verified the
+//       dedicated-shape alternative end-to-end: an 8-entry layout (the PCF
+//       variant's 7 bindings + UvcU@7) + stride-60 + the tap loop + the gated
+//       base sample validates and renders the exact oracle on real Metal. The
+//       BLOCKER is the resize machinery: a dedicated bind group captures the
+//       atlas view + the shadow view, so it would JOIN the resize rebuild list
+//       as a NEW site across the three rebuild paths (the scene-resize nb[]
+//       array + the two sampler/shadow-view swap paths) - new capture-site
+//       surface for a DEFAULT-OFF niche knob. Deferred as labor, not limits;
+//       the probe verdict stands as the re-entry path.
+//   (d) CASCADE (fs_mesh_cascade) - MECHANICALLY FEASIBLE, DEFERRED (heaviest
+//       labor). The stage needs TWO depth textures (the per-range cascade maps)
+//       + CascU + BiasU + UvcU = a 9-entry dedicated layout; the probe verified
+//       the shape end-to-end (module + pipeline + range-0 oracle EXACT). The
+//       blocker compounds (c): the dedicated bind group captures BOTH slot-0
+//       cascade views (recreated at resize sites 11/12), so the new capture
+//       site mirrors the cascade rebind shape - the largest resize-surface
+//       change of the five. Deferred as labor; the probe verdict stands.
+//   (e) USER (the user-shader stage) - DEFERRED (contract-blocked, not
+//       labor-blocked). Two structural reasons: (1) the engine CANNOT inject
+//       the gated-base-sample semantics into user-authored fragment code - the
+//       composition could only PROVIDE the uv1 interpolant + the UvcU flag for
+//       the user shader to consume itself, which is a prelude-contract EXTENSION
+//       (VsOut gains a location; the binding table grows), not a composition;
+//       (2) naively composing over the shared uv1 layout hits the binding-order
+//       silent-wrong class: the uv1 layout swaps MatU@5/BiasU@6 relative to the
+//       main layout the user prelude documents (a user shader reading biasu@5
+//       would read MatU bytes). A proper landing needs its own prelude +
+//       layout contract arc. Documented, not probed (the mechanical shape is
+//       trivially reachable given (c)/(d)'s verdicts).
+//
+// THE LANDING (a)+(b): TWO SEPARATE WGSL source strings (kMesh3dAlphaUv1Wgsl /
+// kMesh3dMrtUv1Wgsl - the kMesh3dPcfWgsl/kMesh3dBinUv1Wgsl isolation precedent:
+// the DEFAULT module strings are NEVER touched, so every opaque consumer is
+// byte-identical by construction) carrying each stage's fragment body VERBATIM
+// (op order included - IEEE rounding commutes only with identical order) with
+// ONE substitution: the base-color atlas sample becomes the R142 gated
+// var-btex shape (white-literal INERT default; uniform-dependent branch - the
+// R143 semantics verbatim; the EMI/OCC samples STAY on uv0 - this arc routes
+// ONLY baseColorTexture.texCoord). The alpha variant's ea coverage composes
+// from btex.a (the base texel's alpha rides the base coordinate routing -
+// glTF's baseColorFactor.a x baseColorTexture(uv1).a); the MRT variant's
+// target-1 normal-debug output is UNTOUCHED by the routing (aux-invariance
+// pinned). The BINDING ORDER MIRRORS THE SHARED PART-14 UV1 BIND GROUP EXACTLY
+// (MatU @5, BiasU @6, UvcU @15 - the R143 mapping). Both variants SHARE the
+// part-14 resources via nh3d_uv1_ensure (site 15, ZERO new capture sites); the
+// MRT-uv1 ensure ALSO routes through nh3d_mrt_ensure for the auxiliary
+// texture. The routing rule in nh3d_draw_mesh_uv1's base-only branch (PBR OFF)
+// gains the stage-knob compositions with the MAIN chain's precedence: MRT ON ->
+// the MRT-uv1 variant; USER/cascade/PCF ON -> the R143 fall-through (deferred
+// stages keep their documented knob-exclusion); alpha < 1.0 with no higher knob
+// -> the ALPHA-uv1 variant; else the binary uv1 variant (the R143 default).
+// PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature changes
+// (the routing is internal to nh3d_draw_mesh_uv1; the new functions are static;
+// the ffi.symbols allowlist is untouched - the R102/R104 audits are vacuous
+// here, the part-17 finding generalized).
+//
+// WITNESSES (scripts/host-depth-check.sh section BW + the demo leg's
+// glb_bw_data.blood suite): the alpha composition's discrimination (base OFF ->
+// the standard alpha stage samples uv0 -> RED-side blend; base ON -> the
+// ALPHA-uv1 variant samples uv1 -> BLUE-side blend; the parity-safe canvas
+// oracles are exact integers), the gate-inertness (WHITE-side blend - never a
+// uv0 landing), the MRT composition's c0 discrimination (BLUE-via-uv1 EXACT at
+// ambient 1.0) + aux invariance (target-1 byte-identical across the base flag)
+// + determinism; ALL standing legs stay byte-identical (measured diff against
+// the pre-change capture).
+//
+// DOCUMENTED REMAINING GAPS (re-ranked post-part-18): the PCF/cascade
+// compositions (probe-verified mechanically feasible; blocked by the dedicated
+// layout + new resize capture sites - the re-entry path is the probe's shape);
+// the USER composition (prelude-contract extension + binding-order hazard -
+// needs its own arc); the skinning lane's base-uv1 (its compute lane produces
+// no uv1 data - a deeper seam); per-draw routing granularity (the gate runs at
+// MESH granularity - the R138/R140 precedent); texCoord-0 base sampling on the
+// uv1 variants (W3 - flag 0 = no sampling, unchanged); skinned-lane NRM/base-
+// uv1; skinned-as-caster; skinning PCF/cascade; PBR+translucent composition;
+// user compute WGSL; reduction/atomics; indirect writers; VertexWritableStorage;
+// typed views; limits exposure; threading; storage textures; animation-sampling
+// seam; backend depth portability; nh_upload_atlas stale-capture notify;
+// resolver depth-limit toolchain ticket; v29 silent format-mismatch pin.
 
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs

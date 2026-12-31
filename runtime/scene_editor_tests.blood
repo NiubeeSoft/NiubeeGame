@@ -8286,3 +8286,234 @@ test "scene-editor: time-override readout twins - delegation neutrality, lane sp
     let qc = se_anim_qsample_at_tov(d, "Box".clone(), "ride".clone(), 1.0f32, ovr)
     assert qc.is_none()
 }
+
+// ------------------------------------------------ Arc D deepening part 24 ---
+// Additive-under-KEY-drag readout staleness closed: the ADDITIVE composed
+// readout previews its PROVISIONAL value during a key-marker drag. The claims
+// pinned here mirror the app-side witnesses (scenarios AX/AY): the composed
+// value reshapes when the dragged track is a CONSTITUENT side of the layer
+// (base / layer / reference - hand-computed dyadic pins per side), every side
+// outside the dragged track stays committed (the element-wise per-side gate -
+// the sibling-track isolation pin), the committed read stays bit-exact under
+// an inactive override (the delegation neutrality - the pre-part-24 expression
+// sequence), the BLEND-drag axis never reaches the composition (additive has
+// NO window - the R143 decision refined, not reversed: only the TIME axis
+// previews), and the END-commit seamlessness is EXACT: the provisional composed
+// value equals the post-retime committed composed value bit-for-bit (non-
+// crossing drags; the crossing-drag degenerate corner is documented on the
+// core twins).
+
+test "scene-editor: part-24 additive key-time override - scalar twin provisional exactness per constituent side, per-side gate isolation, delegation neutrality" {
+    // Fixture: N owns alpha (base: px 0 -> 2 over [0, 1]), beta (layer: px
+    // 0 -> 4), gamma (reference: px 0 -> 2, ref_time 0.5). Covered channel:
+    // px. Committed composed at t = 0.5: base 1.0, layer 2.0, ref gamma(0.5)
+    // = 1.0 -> 1 + 1*(2 - 1) = 2.0. All pins below are dyadic-exact.
+    let d = se_t_add_doc()
+    let al = se_t_addlayer(0.5f32, 1.0f32)
+    // The committed baseline (the pre-part-24 expression - the divergence pins
+    // below are only meaningful against it).
+    let c_mid = se_anim_sample_add_at(d, al, "px".clone(), 0.5f32) ?? -1.0f32
+    assert c_mid == 2.0f32
+    // LAYER-side drag: beta px key t=0 -> 0.5 (clip 1, track 0). Provisional
+    // beta keys [(0.5, 0), (1, 4)]; the interpolator's FIRST end clamp fires
+    // (t = 0.5 <= se_ovr_kt(0 -> 0.5) = 0.5) -> layer reads keys[0].v = 0.0.
+    // Composed: 1 + 1*(0 - 1) = 0.0 - DIVERGES from the committed 2.0.
+    let ovl = SeKeyOvr { active: true, clip_i: 1u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 0.5f32 }
+    let v_layer = se_anim_sample_add_at_ovr(d, al, "px".clone(), 0.5f32, ovl) ?? -1.0f32
+    assert v_layer == 0.0f32
+    // BASE-side drag: alpha px key t=0 -> 0.5 (clip 0, track 0). Provisional
+    // alpha keys [(0.5, 0), (1, 2)] -> base reads 0.0 at t = 0.5. Composed:
+    // 0 + 1*(2 - 1) = 1.0.
+    let ovb = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 0.5f32 }
+    let v_base = se_anim_sample_add_at_ovr(d, al, "px".clone(), 0.5f32, ovb) ?? -1.0f32
+    assert v_base == 1.0f32
+    // REFERENCE-side drag: gamma px key t=0 -> 0.5 (clip 2, track 0). The
+    // reference samples at the PINNED ref_time = 0.5 through the provisional
+    // structure -> the first end clamp fires -> ref reads 0.0. Composed:
+    // 1 + 1*(2 - 0) = 3.0 - the anchor retime moves the composition too (the
+    // key-retime dependency the blend-window axis never carries).
+    let ovr = SeKeyOvr { active: true, clip_i: 2u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 0.5f32 }
+    let v_ref = se_anim_sample_add_at_ovr(d, al, "px".clone(), 0.5f32, ovr) ?? -1.0f32
+    assert v_ref == 3.0f32
+    // GATE ISOLATION (element-wise, never folded):
+    // - mismatched clip_i (no side named): every side zeroes -> committed.
+    let ovc = SeKeyOvr { active: true, clip_i: 5u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 0.5f32 }
+    let v_clip = se_anim_sample_add_at_ovr(d, al, "px".clone(), 0.5f32, ovc) ?? -1.0f32
+    assert v_clip == 2.0f32
+    // - mismatched trk_i (beta's PZ track - clip 1, track 1): the px
+    // composition resolves (1, 0) for the layer side, so the trk_i gate
+    // zeroes it -> committed. A drag on a NON-participating track of a
+    // participating clip never leaks into the composed readout (the
+    // sibling-track isolation pin - scenario AY witnesses it end-to-end).
+    let ovt = SeKeyOvr { active: true, clip_i: 1u64, trk_i: 1u64, key_t: 0.0f32, p_key_t: 0.5f32 }
+    let v_trk = se_anim_sample_add_at_ovr(d, al, "px".clone(), 0.5f32, ovt) ?? -1.0f32
+    assert v_trk == 2.0f32
+    // - INACTIVE override: the committed read flows through the SAME
+    // expressions at every probe time (the delegation neutrality - the
+    // pre-part-24 sampler bit-for-bit).
+    let none = se_key_ovr_none()
+    let ts = Vec.new<f32>()
+    ts.push(0.0f32)
+    ts.push(0.25f32)
+    ts.push(0.5f32)
+    ts.push(0.75f32)
+    ts.push(1.0f32)
+    let i = 0u64
+    while i < ts.len() {
+        let t = ts[i]
+        let a = se_anim_sample_add_at(d, al, "px".clone(), t)
+        let b = se_anim_sample_add_at_ovr(d, al, "px".clone(), t, none)
+        if a.is_none() || b.is_none() { assert false }
+        assert (a ?? -1.0f32) == (b ?? -2.0f32)
+        i = i + 1u64
+    }
+    // - stale-field inactive form: the active flag gates alone (the reset-
+    // clear lifecycle cannot leak a provisional).
+    let stale = SeKeyOvr { active: false, clip_i: 1u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 9.0f32 }
+    let v_stale = se_anim_sample_add_at_ovr(d, al, "px".clone(), 0.5f32, stale) ?? -1.0f32
+    assert v_stale == 2.0f32
+    // LANE SPLIT + MISSING FORMS under an ACTIVE override (fail-closed).
+    let r_rot = se_anim_sample_add_at_ovr(d, al, "rot".clone(), 0.5f32, ovl)
+    assert r_rot.is_none()
+    let r_ghost = se_anim_sample_add_at_ovr(d, al, "px".clone(), 0.5f32, ovl)
+    assert !r_ghost.is_none()
+    let bad_al = SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "ghost".clone(), ref_time: 0.5f32, weight: 1.0f32 }
+    let r_miss = se_anim_sample_add_at_ovr(d, bad_al, "px".clone(), 0.5f32, ovl)
+    assert r_miss.is_none()
+    // DETERMINISM: two independently-built identical overrides resolve
+    // identically (no hidden state).
+    let ovl2 = SeKeyOvr { active: true, clip_i: 1u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 0.5f32 }
+    let va = se_anim_sample_add_at_ovr(d, al, "px".clone(), 0.5f32, ovl) ?? -1.0f32
+    let vb = se_anim_sample_add_at_ovr(d, al, "px".clone(), 0.5f32, ovl2) ?? -1.0f32
+    assert va == vb
+}
+
+test "scene-editor: part-24 additive key-time override - rotation twin provisional pin, identity fast path, gate isolation, delegation neutrality" {
+    // Hand-computable collinear fixture (the existing additive rot lane's
+    // shape): alpha rot CONSTANT identity; beta rot identity -> 90deg Y over
+    // [0, 1]; gamma rot CONSTANT identity (the anchor). Committed at t = 0.5
+    // (w = 1): qb = identity, ql = 45deg Y, qr = identity -> delta = 45deg Y
+    // -> out = 45deg Y = (0, 0.38268343, 0, 0.92387953).
+    let rd = si_doc_new()
+    rd.nodes.push(se_t_node("N".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let qk1 = Vec.new<SiAnimQKey>()
+    qk1.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qk1.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    let tr_r1 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qk1 }
+    let trs1 = Vec.new<SiAnimTrack>()
+    trs1.push(tr_r1)
+    rd.anims.push(SiAnim { node: "N".clone(), name: "alpha".clone(), duration: 1.0f32, is_loop: false, tracks: trs1 })
+    let qk2 = Vec.new<SiAnimQKey>()
+    qk2.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qk2.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    let tr_r2 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qk2 }
+    let trs2 = Vec.new<SiAnimTrack>()
+    trs2.push(tr_r2)
+    rd.anims.push(SiAnim { node: "N".clone(), name: "beta".clone(), duration: 1.0f32, is_loop: false, tracks: trs2 })
+    let qk3 = Vec.new<SiAnimQKey>()
+    qk3.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qk3.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    let tr_r3 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qk3 }
+    let trs3 = Vec.new<SiAnimTrack>()
+    trs3.push(tr_r3)
+    rd.anims.push(SiAnim { node: "N".clone(), name: "gamma".clone(), duration: 1.0f32, is_loop: false, tracks: trs3 })
+    let ral = SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: 0.0f32, weight: 1.0f32 }
+    // The committed baseline.
+    let qc = se_anim_qsample_add_at(rd, ral, 0.5f32)
+    if qc.is_none() { assert false }
+    let q45 = Quat { x: 0.0f32, y: 0.38268343f32, z: 0.0f32, w: 0.92387953f32 }
+    assert se_t_qapprox(qc ?? quat_identity(), q45, 0.00001f32)
+    // LAYER-side qkey drag: beta rot qkey t=0 -> 0.5 (clip 1, track 0).
+    // Provisional beta qkeys [(0.5, identity), (1, 90deg Y)]; the FIRST end
+    // clamp fires (t = 0.5 <= se_ovr_kt(0 -> 0.5) = 0.5) -> ql = identity.
+    // Then qb = qr = identity -> the ZERO-DELTA guard fires (ql == qr
+    // component-wise) -> out = qb = identity COMPONENT-BIT-EXACTLY (the guard
+    // returns the base directly - no normalization noise).
+    let ovl = SeKeyOvr { active: true, clip_i: 1u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 0.5f32 }
+    let qp = se_anim_qsample_add_at_ovr(rd, ral, 0.5f32, ovl)
+    if qp.is_none() { assert false }
+    let qpv = qp ?? quat_identity()
+    assert qpv.x == 0.0f32 && qpv.y == 0.0f32 && qpv.z == 0.0f32 && qpv.w == 1.0f32
+    // UNIT-NORM GUARANTEE holds at the provisional structure (the output
+    // normalization rides se_add_quat unchanged).
+    let nn = std.f32.sqrt(qpv.x * qpv.x + qpv.y * qpv.y + qpv.z * qpv.z + qpv.w * qpv.w)
+    assert std.f32.abs(nn - 1.0f32) < 0.000001f32
+    // GATE ISOLATION: mismatched clip_i -> the committed 45deg Y read; the
+    // inactive override -> committed through the SAME expressions.
+    let ovc = SeKeyOvr { active: true, clip_i: 5u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 0.5f32 }
+    let qg = se_anim_qsample_add_at_ovr(rd, ral, 0.5f32, ovc)
+    if qg.is_none() { assert false }
+    assert se_t_qapprox(qg ?? quat_identity(), q45, 0.00001f32)
+    let none = se_key_ovr_none()
+    let k = 0u64
+    while k <= 8u64 {
+        let t = k.to_f32() * 0.125f32
+        let a = se_anim_qsample_add_at(rd, ral, t)
+        let b = se_anim_qsample_add_at_ovr(rd, ral, t, none)
+        if a.is_none() || b.is_none() { assert false }
+        let va = a ?? quat_identity()
+        let vb = b ?? quat_identity()
+        assert va.x == vb.x && va.y == vb.y && va.z == vb.z && va.w == vb.w
+        k = k + 1u64
+    }
+    // MISSING form under an active override (fail-closed): uncovered rot on
+    // the scalar fixture doc -> None both lanes.
+    let sd = se_t_add_doc()
+    let sal = se_t_addlayer(0.5f32, 1.0f32)
+    let qmiss = se_anim_qsample_add_at_ovr(sd, sal, 0.5f32, ovl)
+    assert qmiss.is_none()
+}
+
+test "scene-editor: part-24 additive override END-commit == provisional - seamless pin, doc untouched mid-drag" {
+    // The drag-shaped composition on a live session: provisional composed
+    // value mid-drag == committed composed value after the END retime commits
+    // the stored provisional (non-crossing drag - the in-place substitution
+    // equals the rebuild-and-replace structure).
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "gamma".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "N".clone(), "alpha".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "N".clone(), "alpha".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_key(mut s, "N".clone(), "beta".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "N".clone(), "beta".clone(), "px".clone(), 1.0f32, 4.0f32)
+    assert se_anim_key(mut s, "N".clone(), "gamma".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "N".clone(), "gamma".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let al = SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: 1.0f32 }
+    // MID-DRAG: the layer-side key t=0 -> 0.5 provisional. Composed at t =
+    // 0.5: base 1.0, provisional layer 0.0 (first end clamp), ref 1.0 ->
+    // 1 + (0 - 1) = 0.0.
+    let ovl = SeKeyOvr { active: true, clip_i: 1u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 0.5f32 }
+    let v_mid = se_anim_sample_add_at_ovr(s.doc.clone(), al, "px".clone(), 0.5f32, ovl) ?? -1.0f32
+    assert v_mid == 0.0f32
+    // DOC-UNTOUCHED-MID-DRAG: the sampler is pure - the document text and
+    // the history survive every mid-gesture evaluation byte-for-byte.
+    let pre_text = si_save(s.doc.clone())
+    let hist_pre = s.hist.ops.len()
+    let v_again = se_anim_sample_add_at_ovr(s.doc.clone(), al, "px".clone(), 0.5f32, ovl) ?? -1.0f32
+    assert v_again == v_mid
+    assert si_save(s.doc.clone()) == pre_text
+    assert s.hist.ops.len() == hist_pre
+    // The committed baseline BEFORE the retime diverges (2.0 vs 0.0) - the
+    // staleness this arc closes.
+    let v_committed_pre = se_anim_sample_add_at(s.doc.clone(), al, "px".clone(), 0.5f32) ?? -1.0f32
+    assert v_committed_pre == 2.0f32
+    // END COMMIT: the stored provisional rides through the core retime op
+    // (exact-time targeting, sorted rebuild-and-replace).
+    assert se_anim_key_retime(mut s, "N".clone(), "beta".clone(), "px".clone(), 0.0f32, 0.5f32)
+    let keys_b = s.doc.anims[1].tracks[0].keys
+    assert keys_b.len() == 2u64
+    assert keys_b[0].t == 0.5f32 && keys_b[0].v == 0.0f32
+    assert keys_b[1].t == 1.0f32 && keys_b[1].v == 4.0f32
+    // SEAMLESS PIN: the post-commit committed composed value EQUALS the
+    // mid-drag provisional BIT-FOR-BIT (no snap at release).
+    let v_post = se_anim_sample_add_at(s.doc.clone(), al, "px".clone(), 0.5f32) ?? -1.0f32
+    assert v_post == v_mid
+    // And the provisional override evaluated against the POST-commit doc
+    // agrees with the committed read too (the override's residual effect is
+    // nil once the doc carries the provisional - the key_t gate no longer
+    // matches any committed key time at 0.0).
+    let v_post_ovr = se_anim_sample_add_at_ovr(s.doc.clone(), al, "px".clone(), 0.5f32, ovl) ?? -1.0f32
+    assert v_post_ovr == v_post
+}

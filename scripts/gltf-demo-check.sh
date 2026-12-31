@@ -721,6 +721,40 @@ grep -q "\[gdg\] bv-route=true framediff=9248 px=(0,0,255)" "$WORK/gpu.out" || {
 grep -q "\[gdg\] bv-gate-inert=true px=(255,255,255) vs-default=9248 vs-routed=9248" "$WORK/gpu.out" || { echo "FAIL: GPU leg binary-base-uv1 mesh-gate INERT (factors-only, never uv0)"; exit 1; }
 grep -q "\[gdg\] bv-restore-det=true restore-framediff=0 det-framediff=0 vs-route=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg binary-base-uv1 restore identity + determinism"; exit 1; }
 grep -q "\[gdg\] bv-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg binary-base-uv1 suite not green"; exit 1; }
+# ---- Arc C part 18: remaining binary-stage uv1 compositions (GPU leg) ----
+# The shader arc's TIER-1 post-R143 item: R143 routed base-uv1 on the binary
+# family's DEFAULT stage; this suite witnesses the two LANDED compositions -
+# the TRANSPARENT stage (fs_mesh_alpha: blend + depth-write-off over the gated
+# base sample) and the MRT stage (fs_mrt: TWO color targets, target-0 albedo
+# via the gated base sample) - each a lazy stride-60 variant sharing the
+# part-14 uv1 resources (glb_bw_data.blood sibling; no new asset - the R142
+# GDG_BU GLB reused). Carrier: UNLIT under PBR OFF, albedo WHITE + emission
+# ZERO + mat-alpha 0.5 -> out.rgb = btex, ea = 0.5 EXACTLY; the imported
+# half-split pixels bridge to the atlas with parity-safe re-values (left
+# half (255,1,0), right half (1,1,254)) so every asserted byte is an INTEGER
+# src-over composite over the engine clear (3,3,6) at coverage 0.5. Oracles:
+# bw-alpha-default (base OFF -> the stride-60 stream SPLITS down to the
+# standard chain, whose alpha selection rule routes through the STANDING
+# transparent variant, which samples uv0 -> (129,2,3) EXACTLY - the UNCHANGED
+# default / absent-byte-identity anchor); bw-alpha-route (base ON + gate pass
+# -> the ALPHA-uv1 composition samples uv1 -> (2,2,130) EXACTLY, framediff > 0
+# vs default - the TRANSPARENT-LANE discrimination); bw-gate-inert (uv1-less
+# twin + base ON -> the white-literal INERT outcome, witnessed as a canvas
+# pair (101,101,101) -> (178,178,178) EXACTLY - NEVER a uv0 landing); bw-det
+# (twin determinism + no drift); bw-mrt-route (MRT ON at ambient 1.0 over the
+# all-lit map -> target 0 = the uv1 texel (1,1,254) EXACTLY); bw-mrt-gate-
+# inert (twin -> the white-literal INERT outcome (255,255,255) EXACTLY,
+# framediff > 0). The aux-target readback + the routing-precedence pins (the
+# deferred-stage fall-through, the MRT-over-alpha precedence) are pinned by
+# host-depth-check.sh's SECTION BW. The standing [gdg] lines above stay
+# BYTE-IDENTICAL (measured diff against the pre-change capture).
+grep -q "\[gdg\] bw-alpha-default=true px=(129,2,3)" "$WORK/gpu.out" || { echo "FAIL: GPU leg alpha-composition default frame (uv0 LEFT parity-safe anchor - unchanged default)"; exit 1; }
+grep -q "\[gdg\] bw-alpha-route=true framediff=9248 px=(2,2,130)" "$WORK/gpu.out" || { echo "FAIL: GPU leg alpha-composition discrimination (uv1 RIGHT oracle / consumption)"; exit 1; }
+grep -q "\[gdg\] bw-gate-inert=true px=(178,178,178) vs-routed=12164" "$WORK/gpu.out" || { echo "FAIL: GPU leg alpha-composition mesh-gate INERT (canvas-pair factors-only, never uv0)"; exit 1; }
+grep -q "\[gdg\] bw-det=true det-framediff=0 vs-route=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg alpha-composition determinism"; exit 1; }
+grep -q "\[gdg\] bw-mrt-route=true px=(1,1,254)" "$WORK/gpu.out" || { echo "FAIL: GPU leg MRT-composition discrimination (target 0 = uv1 texel oracle)"; exit 1; }
+grep -q "\[gdg\] bw-mrt-gate-inert=true px=(255,255,255) vs-route=13872" "$WORK/gpu.out" || { echo "FAIL: GPU leg MRT-composition mesh-gate INERT (white-literal, never uv0)"; exit 1; }
+grep -q "\[gdg\] bw-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg alpha+MRT composition suite not green"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert)"

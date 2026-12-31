@@ -149,12 +149,16 @@ echo "$OUT" | grep -q "\[rigid\] ccd_bullet v=500000 contained=true contacts=tru
 echo "$OUT" | grep -q "\[rigid\] hinge_swing period=[0-9]\+ anchor_err=[0-9]\+ e_gain=[0-9]\+ e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge swing witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] distance_chain stretch=[0-9]\+ bottom_y=[0-9]\+ ok=true" || { echo "FAIL: distance chain witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] joint_sleep first=[1-9][0-9]* unit=true all=[1-9][0-9]* frozen=true ok=true" || { echo "FAIL: R22 joint-lane sleep witness failed (purely-jointed island not unit-sleeping/frozen?)"; exit 1; }
-# R23 gradient-closure contract: the depth-adaptive joint budget closes the
-# kicked deep chain's drift gradient (313 -> 94 milli) at the resolved 52-pass
-# budget - the exact printed values are the witness (a budget-scheme revert
-# returns adaptive_milli=313 and fails this; a floor/step/cap revert returns
-# jpass=16 and fails it too).
-echo "$OUT" | grep -q "\[rigid\] jointdeep_kick base_milli=313 adaptive_milli=94 top_milli=6 jpass=52 ok=true" || { echo "FAIL: R23 joint-deep witness failed (active deep-chain tightening not closing?)"; exit 1; }
+# R23/R24 gradient-closure contract: the depth-adaptive joint budget closes the
+# kicked deep chain's drift gradient, now under the R24 factor split - the exact
+# printed values are the witness. R23 (damped beta=0.2): 313 -> 94 milli at the
+# resolved 52-pass budget. R24 (RIGID_JOINT_POS_BETA_BOX=1.0): the FACTOR
+# tightens BOTH faces at the same budgets - forced-16 control 313 -> 31 milli,
+# adaptive 94 -> 11 milli, top joint 6 -> 0 (converged into the slop deadband),
+# jpass 52 -> 50 (the fixed point arrives within budget). A factor revert to 0.2
+# returns base_milli=313 adaptive_milli=94 and fails this; a budget-scheme revert
+# returns adaptive_milli=313; a floor/step/cap revert returns jpass=16.
+echo "$OUT" | grep -q "\[rigid\] jointdeep_kick base_milli=31 adaptive_milli=11 top_milli=0 jpass=50 ok=true" || { echo "FAIL: R23/R24 joint-deep witness failed (active deep-chain tightening not closing?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] merged_chain budget=8 settle=[1-9][0-9]* iters=[0-9]\+ stretch_m=[0-9]\+ ok=true" || { echo "FAIL: R133 merged-block reduced-budget chain witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_roll vx=[0-9]\+ wz_abs=[0-9]\+ roll_res=[0-9]\+ drift=[0-9]\+ ok=true" || { echo "FAIL: capsule roll witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_drop settled_at=[1-9][0-9]* pen=[0-9]\+ frozen=true ok=true" || { echo "FAIL: capsule drop witness failed"; exit 1; }
@@ -166,7 +170,15 @@ echo "$OUT" | grep -q "\[rigid\] kin_infinite identical=true bounced=true ball_v
 echo "$OUT" | grep -q "\[rigid\] island_wake settled_at=[1-9][0-9]* awake_in_one_step=4 ok=true" || { echo "FAIL: island wake witness failed (gradual wake not closed?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] removal_floater fell=true dy=-[0-9]\+ unrel_frozen=true ok=true" || { echo "FAIL: removal floater witness failed (sticky-sleep not closed?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] spring_stretch stretch=[0-9]\+ expect=[0-9]\+ e_gain=[0-9]\+ ok=true" || { echo "FAIL: spring witness failed (equilibrium/bounded-energy?)"; exit 1; }
-echo "$OUT" | grep -q "\[rigid\] hinge_limits max_theta=7[0-9]\+ at_bound=[1-9][0-9]* e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge limit witness failed (containment/non-vacuity?)"; exit 1; }
+# R24 factor-split shift (hinge_limits): the box-hinge limit-angle projection
+# lane now reads RIGID_JOINT_POS_BETA_BOX=1.0, tightening the limited pendulum's
+# containment - MEASURED max_theta 700 -> 699 milli (reaches 1 milli BELOW the
+# 700 bound instead of exactly at it), at_bound 8 -> 5 (fewer limit engagements
+# under the tighter containment), e_loss 7852 -> 7847. The bound is still
+# genuinely reached (at_bound >= 1) and impacts still dissipate; the exact
+# max_theta pins the tightened containment (a factor revert returns 700 and the
+# 699 pin fails it).
+echo "$OUT" | grep -q "\[rigid\] hinge_limits max_theta=699 at_bound=[1-9][0-9]* e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge limit witness failed (containment/non-vacuity?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] motor_spin conv=15 min_wz=-3000 final_wz=-2999 ok=true" || { echo "FAIL: motor spin-up witness failed (convergence/convention?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] motor_hold drift=[0-9]\+ wz=0 vmic=[0-9]\+ ok=true" || { echo "FAIL: motor hold witness failed (frozen-against-gravity?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] island_sleep_unit settled_at=[1-9][0-9]* unit=true wakes_post=[0-9]\+ resettled_at=[1-9][0-9]* ok=true" || { echo "FAIL: island-sleep unit witness failed (unit sleep / wake payoff?)"; exit 1; }

@@ -291,6 +291,19 @@ const HGH_B: u8 = 0u8
 ///   committed reads through the element-wise blend_idx gate, and the ADDITIVE
 ///   readout stays committed by construction (constant weight, no window, no
 ///   drag kind targets it).
+///   PART 24 closes the additive-under-KEY-drag staleness (the R143 documented
+///   follow-up): the ADDITIVE readout now previews its PROVISIONAL composed
+///   value under a KEY drag through the SAME hoisted kovr (the core's
+///   se_anim_*_add_at_ovr twins with the per-side track gate) - a key retime
+///   re-parameterizes the base/layer/reference interpolation the composition
+///   samples, so the composed readout reshapes WITH the dragged key when the
+///   dragged track is one of the layer's constituent sides. The BLEND-drag
+///   neutrality stands UNCHANGED and for a different reason: additive layers
+///   carry NO time window (a constant weight), so blend-window drags cannot
+///   change the composed value - bovr stays irrelevant to additive; only the
+///   TIME axis (p_key_t) reaches it. Sides outside the dragged track keep
+///   their committed samples (the element-wise per-side gate - the sibling-
+///   isolation discipline).
 @derive(Copy) pub struct SeDragPreview {
     pub active: bool
     pub kind: u64
@@ -1184,9 +1197,12 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // se_key_ovr_t precedent), so sibling blends keep their committed reads.
     // Inactive bovr (no drag / any other kind) samples committed through the
     // SAME expressions (the delegation neutrality). ADDITIVE scope (documented,
-    // the R142 decision extended): the additive readout below has NO window to
-    // preview - add-layers carry a CONSTANT weight and no time window - and no
-    // drag kind ever targets them, so it stays committed by construction.
+    // the R142 decision extended, part 24 refined): the additive readout below
+    // has NO WINDOW to preview - add-layers carry a CONSTANT weight, so BLEND-
+    // window drags (this bovr's axis) can never change the composed value and
+    // additive correctly stays committed under them. A KEY retime is a DIFFERENT
+    // dependency (the composition samples through key interpolation), and part
+    // 24 gives it the kovr preview below - the two axes stay orthogonal.
     let bovr_active = false
     if dprev.active && (dprev.kind == SE_DRAG_KIND_BLENDEDGE || dprev.kind == SE_DRAG_KIND_BLENDBODY) { bovr_active = true }
     let bovr = niubee.runtime.SeBlendOvr { active: bovr_active, blend_idx: dprev.blend_idx, p_start: dprev.p_start, p_dur: dprev.p_dur }
@@ -1235,10 +1251,13 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // other kind) samples committed through the SAME expressions (the
     // delegation neutrality). SCOPE (part 23 update): the BLEND readout
     // override below NOW previews its provisional window mid-drag (the R142
-    // gap-list item this arc closes); the ADDITIVE readout override stays
-    // committed - add-layers carry a constant weight with no time window and
-    // no drag kind targets them, so there is nothing provisional to preview
-    // (an additive-under-KEY-drag staleness remains a documented follow-up).
+    // gap-list item this arc closes); SCOPE (part 24 update): the ADDITIVE
+    // readout override below ALSO previews mid-drag - under a KEY drag the
+    // composed value rides the SAME hoisted kovr (a key retime re-parameterizes
+    // the base/layer/reference interpolation the composition samples), closing
+    // the R143 documented follow-up; under a BLEND drag it stays committed by
+    // construction (add-layers carry a constant weight with no time window, so
+    // the window axis never reaches the composition).
     let chan = niubee.runtime.se_anim_active_chan(a, anim_chan)
     let v_opt = niubee.runtime.se_anim_sample_at_tov(d, nname, active, chan, anim_cursor, kovr)
     let vtxt = "-".clone()
@@ -1303,20 +1322,37 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // paints last, so its value is the final one). First matching descriptor
     // in document order wins; deterministic. Nodes without add-layers keep
     // the existing readout untouched (byte-identical-frame contract).
+    // LIVE PREVIEW (Arc D deepening part 24): while a KEY drag is live, the
+    // composed readout routes through the core's _ovr twins riding the SAME
+    // hoisted kovr - the dragged key's PROVISIONAL time re-parameterizes the
+    // base/layer/reference interpolation the composition samples, so the
+    // composed value reshapes WITH the marker mid-gesture instead of lagging
+    // until END (the R143 documented additive-under-KEY-drag staleness closed;
+    // the BLEND-drag neutrality stands - additive has NO window, so bovr's
+    // axis never reaches the composition and a blend drag leaves it committed
+    // by construction). The per-side track-identity gate (se_add_ovr_eff)
+    // rides inside the core twins: a drag on a track OUTSIDE the layer's
+    // constituent sides leaves every side committed (the sibling-isolation
+    // pin), and inactive kovr (no drag / any other kind) samples committed
+    // through the SAME expressions (the delegation neutrality). Pure function
+    // of (doc, dprev) - no doc mutation; END commits the retime and clears
+    // dprev, so the post-commit frame equals the mid-drag one BY CONSTRUCTION
+    // for non-crossing drags (the seamless-transition pin; the crossing-drag
+    // degenerate corner is documented on the core twins).
     let asi = 0u64
     let shown_add = false
     while asi < addlayers.len() && !shown_add {
         let al = d.addlayers[addlayers[asi]]
         if niubee.runtime.se_add_covers_chan(d, al, chan.clone()) {
             if chan == "rot" {
-                let aq = niubee.runtime.se_anim_qsample_add_at(d, al, anim_cursor)
+                let aq = niubee.runtime.se_anim_qsample_add_at_ovr(d, al, anim_cursor, kovr)
                 if aq is .Some(q) {
                     let qq = q
                     vtxt = "${se_fmt_q3(qq.w)} ${se_fmt_q3(qq.x)} ${se_fmt_q3(qq.y)} ${se_fmt_q3(qq.z)}"
                     shown_add = true
                 }
             } else {
-                let av = niubee.runtime.se_anim_sample_add_at(d, al, chan.clone(), anim_cursor)
+                let av = niubee.runtime.se_anim_sample_add_at_ovr(d, al, chan.clone(), anim_cursor, kovr)
                 if av is .Some(v) {
                     vtxt = niubee.runtime.se_fmt_num(v)
                     shown_add = true

@@ -3411,6 +3411,13 @@ test "rigid: R23 depth-adaptive joint budget tightens the kicked deep chain (act
     // EXACTLY in the active regime). The depth-adaptive budget resolves the
     // chain's component (depth 14) to 16 + 6*6 = 52 passes and closes most of
     // the gap: MEASURED 94 milli (3.3x tighter than the forced-16 twin).
+    // R24 NOTE (the factor split superseded the damped baseline these figures
+    // were pinned against): under RIGID_JOINT_POS_BETA_BOX=1.0 the SAME budget
+    // scheme tightens further - adaptive 11.8 vs forced-16 31.0 milli (the
+    // contrast narrows to 2.6x because the FACTOR tightens the control too);
+    // the budget face (jp_max 50 vs 16) and the sleep/economy faces are
+    // UNCHANGED. The damped-factor numbers above are the R23 record, kept for
+    // the mechanism history; the live bands below carry the R24 figures.
     // Twins: A = the adaptive default, A2 = its determinism twin, B = the
     // forced jpos_budget=16 pre-R23 behavior (the contrast face).
     let dt = 1.0f32 / 60.0f32
@@ -3477,16 +3484,24 @@ test "rigid: R23 depth-adaptive joint budget tightens the kicked deep chain (act
     // The wake face: the kicked chain is active post-impulse.
     assert woke_post
     // THE TIGHTENING FACE (the landing's headline): the adaptive default is
-    // at least 2x tighter than the forced-16 pre-R23 behavior (MEASURED 94 vs
-    // 313 - a 3.3x closure), and the forced twin reproduces the R21 gradient
-    // (non-vacuity: the gradient is real at 16, >= 250 milli measured 313).
+    // at least 2x tighter than the forced-16 pre-R23 behavior. R24 RE-PIN (the
+    // joint-lane factor split superseded the damped baseline this witness was
+    // pinned against): under the shipped RIGID_JOINT_POS_BETA_BOX=1.0 the
+    // forced-16 control itself tightens 313 -> 31 milli (the factor is the
+    // convergence-rate lever at ANY budget), so the contrast narrows to a 2.6x
+    // closure (MEASURED adaptive 11.8 vs forced 31.0 milli) - still >= 2x, and
+    // the control's gradient non-vacuity re-pins to >= 25 milli (MEASURED 31,
+    // the ~80%-of-measured convention). The R23 damped-factor figures (94 vs
+    // 313, 3.3x) are recorded as superseded on the R24 stage banner.
     assert max_a * 2.0f32 < max_b
-    assert max_b > 0.25f32
+    assert max_b > 0.025f32
     assert max_a < 0.15f32
     // The top-joint face (the propagation signature: the anchor joint carries
-    // the most stretch; MEASURED 6 adaptive vs 23 forced).
+    // the most stretch; MEASURED 1.0 adaptive - AT the slop deadband - vs 3.9
+    // forced milli under the R24 factor; the damped-factor 6-vs-23 figures are
+    // superseded). The non-vacuity band re-pins to >= 3 milli (MEASURED 3.9).
     assert top_a * 2.0f32 < top_b
-    assert top_b > 0.018f32
+    assert top_b > 0.003f32
     assert top_a < 0.012f32
     // THE BUDGET-RESOLUTION FACE: the adaptive twin's passes reach the
     // resolved budget (MEASURED 52 = 16 + 6*(14-8); threshold 32 sits halfway
@@ -3619,6 +3634,77 @@ test "rigid: R23 sphere-bodied joints keep the visit ceiling verbatim under a de
     }
     assert max_err > RIGID_JOINT_SLOP
     assert max_err < 0.05f32
+}
+
+test "rigid: R24 joint-lane factor split - deep box chain tightens to the deadband, sphere chain stays verbatim damped" {
+    // THE TWO FACES OF THE R24 LANDING IN ONE WITNESS. THE SPLIT: box/capsule-
+    // bodied joints read the full-magnitude RIGID_JOINT_POS_BETA_BOX=1.0 (the
+    // convergence-rate lever R23's characterization pointed at - the joint-lane
+    // twin of R140's contact split); sphere-bodied joints keep the damped
+    // RIGID_JOINT_POS_BETA=0.2 VERBATIM via rb_joint_sphere_gated (the frozen-
+    // path mandate, structural not scene-dependent - the SAME predicate as the
+    // R23 budget gate).
+    // FACE A (box tightening + deadband convergence): the kicked depth-14 box
+    // chain (rbt_kick_chain_world) at its resolved 52-pass budget now drifts to
+    // 11.8 milli total stretch with the TOP joint converging INTO the slop
+    // deadband (999 micro ~= RIGID_JOINT_SLOP - the exact-projection signature:
+    // at beta=1.0 each visit lands the coincidence error on zero, so the anchor
+    // joint reaches feasibility). The damped baseline carried 94 milli / top 6
+    // milli here - BOTH pins FIRE on a factor revert (the teeth record). Twins
+    // bit-identical every step (full state - both carry the same budget lanes).
+    // FACE B (sphere neutrality): the 10-sphere chain (rbt_sphere_chain_world,
+    // purely-jointed, no contacts ever) keeps the DAMPED regime - peak |total
+    // stretch| 176 milli, pinned ABOVE 80 milli. A sphere-gate break (sphere
+    // joints reading the box factor) collapses the chain to ~15 milli and FIRES
+    // this lower bound (the second teeth record): the neutrality is MEASURED,
+    // not just argued. Twins bit-identical every step.
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // ---- Face A: the box chain (adaptive default + determinism twin). ----
+    let wa = rbt_kick_chain_world()
+    let wa2 = rbt_kick_chain_world()
+    let max_a = 0.0f32
+    let top_a = 0.0f32
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            assert rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        assert rigid_states_equal(wa, wa2)
+        let sa = rbt_total_stretch(wa)
+        if sa > max_a { max_a = sa }
+        let ta = rbt_joint_err(wa, 0u64)
+        if ta > top_a { top_a = ta }
+        t = t + 1u64
+    }
+    // The tightening band (the damped baseline was 94 milli; the factor closes
+    // it to 11.8 - a revert to 0.2 returns 94 and fires this).
+    assert max_a < 0.020f32
+    // The deadband-convergence face (the damped top was 6 milli; exact
+    // projection drives the anchor joint to the slop boundary - MEASURED 999
+    // micro). A factor revert returns 6 milli and fires this too.
+    assert top_a < 0.0015f32
+    // ---- Face B: the sphere chain (default + determinism twin). ----
+    let sb = rbt_sphere_chain_world()
+    let sb2 = rbt_sphere_chain_world()
+    let peak_total = 0.0f32
+    let t2 = 0u64
+    while t2 < 400u64 {
+        rigid_step(mut sb, dt, g)
+        rigid_step(mut sb2, dt, g)
+        assert rigid_states_equal(sb, sb2)
+        let st = std.f32.abs(rbt_total_stretch(sb))
+        if st > peak_total { peak_total = st }
+        t2 = t2 + 1u64
+    }
+    // THE NEUTRALITY PIN: the sphere chain stays in the DAMPED (loose) regime.
+    // MEASURED 176 milli; a gate break collapses it to ~15 milli and fires the
+    // lower bound. The upper bound is an explosion sanity cap (MEASURED 176).
+    assert peak_total > 0.08f32
+    assert peak_total < 0.30f32
 }
 
 test "rigid: loaded ground chain settles to frozen sleep with sub-slop stretch" {

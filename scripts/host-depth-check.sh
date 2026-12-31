@@ -2432,6 +2432,61 @@
 #          R104 package.blood ffi.symbols allowlist carries the new symbol;
 #          they are NOT compiled on this macOS arm64 machine (the standing
 #          cross-platform gap).
+#          ARC C PART 18 (remaining binary-stage uv1 compositions): SECTION BW
+#          witnesses the two LANDED compositions of the shader arc's TIER-1
+#          post-R143 item - the TRANSPARENT stage (fs_mesh_alpha: blend +
+#          depth-write-off over the gated base sample) and the MRT stage (fs_mrt:
+#          TWO color targets, target-0 albedo via the gated base sample) - each
+#          a lazy stride-60 variant SHARING the part-14 uv1 resources (the 16-
+#          entry layout g_3d_uv1_blay / bind group g_3d_uvbg / stride-60 vertex
+#          buffer g_3d_uvbuf / UvcU uniform g_3d_uvcub via nh3d_uv1_ensure ->
+#          site 15, ZERO new capture sites; the MRT-uv1 ensure ALSO routes
+#          through nh3d_mrt_ensure for the auxiliary texture lifecycle). The
+#          P0 probe (standalone real-Metal program, deleted after landing)
+#          verified ALL FIVE target stages on vendored wgpu-native v29: ALPHA +
+#          MRT FEASIBLE-LANDED (pixel oracles EXACT: blended BLUE-via-uv1 over
+#          a known dst; c0 = BLUE-via-uv1 at ambient 1.0 over an all-lit map;
+#          c1 normal-debug INVARIANT); PCF + CASCADE MECHANICALLY FEASIBLE-
+#          DEFERRED (their extra uniforms PCFP/CascU have NO home in the shared
+#          16-entry layout - a dedicated layout would JOIN the resize rebuild as
+#          NEW capture sites across three paths; the probe verified the dedicated
+#          shapes end-to-end as the re-entry path); USER CONTRACT-BLOCKED (the
+#          engine cannot inject gated semantics into user-authored fragments;
+#          the uv1 layout's MatU@5/BiasU@6 swap vs the user prelude's main order
+#          is the binding-order silent-wrong class). Limits re-measured:
+#          maxInterStageShaderVariables 16 >= 11 components; maxVertexAttributes
+#          16 >= 6; maxVertexBufferArrayStride 2048 >= 60; maxColorAttachments
+#          8 >= 2. ERROR CLASSES recorded: a queue-write target needs COPY_DST
+#          alongside COPY_SRC (the R142 finding RE-CONFIRMED by the probe's own
+#          first run - a zeroed atlas made the gated sample return alpha 0 ->
+#          ea=0 invisible); a render-pass color-attachment array declared INSIDE
+#          an if-block dangles by BeginRenderPass (the MRT two-target panic -
+#          hoist the array). BW witnesses: BWA1 DEFAULT (base OFF -> the split
+#          path's standing transparent variant samples uv0 -> (178,50,50) EXACT
+#          parity-safe canvas composite); BWA2 DISCRIMINATION (base ON -> the
+#          ALPHA-uv1 composition samples uv1 -> (50,50,178) EXACTLY; differs);
+#          BWA3 MESH-GATE INERT (twin + base ON -> white-literal INERT ->
+#          (178,178,178) EXACTLY, NEVER a uv0 landing); BWA4 DETERMINISM (twin
+#          canvas+fg pairs identical + equal to BWA2); BWA5 DEFERRED-STAGE
+#          FALL-THROUGH (PCF ON + base ON -> the binuv1 fall-through VERBATIM:
+#          RAW BLUE (0,0,255) - NO blend proves the deferred stage did NOT
+#          compose); BWA6 MRT-OVER-ALPHA PRECEDENCE (MRT ON + alpha 0.5 -> the
+#          mrt-uv1 composition wins: target 0 = BLUE EXACTLY); BWM1 MRT
+#          DISCRIMINATION (ambient 1.0 over the all-lit map -> target 0 = uv1
+#          BLUE EXACTLY; target 1 = the raw normal (0,0,1) EXACTLY); BWM2 MRT
+#          GATE-INERTNESS + AUX-INVARIANCE (twin -> target 0 = white EXACTLY;
+#          target 1 BYTE-IDENTICAL across the gate state); BWM3 terminal hygiene
+#          + error counter unchanged. TEETH (mutate-fire-revert, recorded):
+#          route the alpha-uv1 base sample to uv0 -> BWA2 fires; drop the
+#          white-literal INERT default -> BWA3 fires; make the MRT aux depend on
+#          the base flag -> BWM1+BWM2 fire; restore -> green. WIN/LINUX STATUS:
+#          NO new public symbols (every new function/static; the routing is
+#          internal to nh3d_draw_mesh_uv1) - NO per-host replication and NO
+#          ffi.symbols allowlist change (the R102/R104 audits are vacuous, the
+#          part-17 finding generalized); render3d_common.c compiles per-host
+#          from the shared source - PATTERN-VERIFIED against the file's own
+#          compiled siblings, NOT compiled on this macOS arm64 machine (the
+#          standing cross-platform gap).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -11506,6 +11561,288 @@ int main(int argc, char **argv) {
         CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BV6 atlas-sampler clear rc");
     }
 
+    // SECTION BW (Arc C part 18): REMAINING BINARY-STAGE uv1 COMPOSITIONS -
+    // the shader arc's TIER-1 item post-R143 ("Remaining binary-stage uv1
+    // compositions [alpha/PCF/cascade/MRT/USER + uv1]"). R143 routed base-uv1
+    // on the binary family's DEFAULT stage; THIS section witnesses the two
+    // LANDED compositions - the TRANSPARENT stage (fs_mesh_alpha: blend +
+    // depth-write-off over the gated base sample) and the MRT stage (fs_mrt:
+    // TWO color targets, target-0 albedo via the gated base sample, target-1
+    // normal-debug INVARIANT) - each a lazy stride-60 variant sharing the
+    // part-14 uv1 resources (site 15, zero new capture sites) - PLUS the
+    // ROUTING-PRECEDENCE pins (the deferred-stage fall-through + the MRT-over-
+    // alpha precedence). The PCF/cascade/USER compositions are DEFERRED with
+    // their feasibility matrix in render3d_common.h's ARC-C-PART-18 section
+    // (probe-verified mechanically feasible for PCF/cascade; labor-blocked on
+    // dedicated layouts + new resize capture sites; USER contract-blocked).
+    // WITNESS CARRIER (alpha): UNLIT under PBR OFF with albedo WHITE + emission
+    // ZERO + mat-alpha 0.5 - out.rgb = btex, ea = 0.5 x btex.a = 0.5 EXACTLY
+    // (dyadic); every asserted byte is an INTEGER result of the parity-safe
+    // src-over composites over a flat opaque canvas (the MB2/M5 discipline:
+    // coverage 0.5; source+dst channel sums EVEN - no .5 quantization boundary
+    // anywhere). SCENE: the BV on-axis quad family (camera E=(0,0,7); light
+    // malA; the fg quad at z=0, the CANVAS quad at z=-2 - farther, so the fg
+    // passes the strict-Less test against the canvas's stored depth; uv0=
+    // (0.25,0.5) -> the ATLAS's LEFT half (RED), uv1=(0.75,0.5) -> its RIGHT
+    // half (BLUE)). BGRA read order: [+0]=B [+1]=G [+2]=R [+3]=A.
+    {
+        int bwgen0 = nh3d_error_gen();
+        nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+        // ---- scene streams: fg (z=0) + canvas (z=-2) + the uv1-less twin ----
+        static float bwfg[4 * 15];
+        static float bwcv[4 * 15];
+        static float bwtw[4 * 15];
+        static uint16_t bvidx2[6] = { 0, 1, 2, 0, 2, 3 };
+        {
+            static const float xs[4] = { -1.5f, 1.5f, 1.5f, -1.5f };
+            static const float ys[4] = { -1.5f, -1.5f, 1.5f, 1.5f };
+            for (int k = 0; k < 4; k++) {
+                float *p = bwfg + k * 15;
+                p[0] = xs[k]; p[1] = ys[k]; p[2] = 0.0f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+                p[6] = 0.25f; p[7] = 0.5f;                           // uv0 -> RED half
+                p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+                p[12] = 0.75f; p[13] = 0.5f;                         // uv1 -> BLUE half
+                p[14] = 1.0f;                                        // presence flag
+            }
+            memcpy(bwcv, bwfg, sizeof(bwfg));
+            for (int k = 0; k < 4; k++) bwcv[k * 15 + 2] = -2.0f;  // canvas: FARTHER (z=-2)
+            memcpy(bwtw, bwfg, sizeof(bwfg));
+            for (int k = 0; k < 4; k++) bwtw[k * 15 + 14] = 0.0f;  // uv1-less twin (gate fails)
+        }
+        // ---- vp (the BV on-axis shape) ----
+        static float bwP[16], bwV[16], bwp[16];
+        perspective(bwP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+        q_look_at(bwV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(bwp, bwP, bwV);
+        // ---- BW0 state: PBR OFF + MRT OFF + every route CLEAR + alpha default.
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "BW0 PBR OFF (the binary lane) rc");
+        CHECK(nh3d_use_mrt_3d(0) == 0, "BW0 MRT OFF rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BW0 alpha default rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "BW0 occ strength default rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "BW0 nrm scale default rc");
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "BW0 MR route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "BW0 NRM route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "BW0 OCC route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "BW0 EMI route clear rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BW0 base route clear rc");
+        // The shadow volume resets to the J-section documented convention
+        // (half 8 / near 8 / far 40 / eye 24 - the quad plane sits at view
+        // distance 24, INSIDE the range, so its comparison reference stays
+        // below the cleared 1.0) and the map to ALL-LIT (the invalidation
+        // policy, light reset LAST so it clears whatever the setters touched).
+        // Every later frame in this section then reads sh = 1.0 deterministically
+        // (the alpha frames never sample it - the unlit early return - but the
+        // MRT + precedence frames DO).
+        CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "BW0 shadow volume reset rc");
+        CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "BW0 eye distance reset rc");
+        CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BW0 shadow all-lit reset rc");
+        // ---- the witness atlas: left RED / right BLUE (the BV carrier verbatim).
+        static uint8_t bwka[64 * 64 * 4];
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                size_t i = ((size_t)y * 64 + (size_t)x) * 4;
+                if (x < 32) { bwka[i] = 255; bwka[i+1] = 0;   bwka[i+2] = 0; }
+                else        { bwka[i] = 0;   bwka[i+1] = 0;   bwka[i+2] = 255; }
+                bwka[i+3] = 255;
+            }
+        }
+        CHECK(nh_upload_atlas(bwka, 64, 64) == 1, "BW0 atlas upload rc");
+        // The rebuild trigger (the BV witness's ordering-safe shape): the neutral
+        // CLAMP+LINEAR enums == today's fixed convention expressed as enums; the
+        // set recaptures the NEW atlas view in every live group.
+        CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "BW0 atlas-sampler rebuild trigger rc");
+        #define BW_DRAW(stream, amb, clear) \
+            nh_draw_mesh_uv1_3d((stream), 4, bvidx2, 6, bwp, malA, (amb), (clear))
+        // ---- ALPHA COMPOSITION ------------------------------------------------
+        // Every frame is a FULL canvas+fg state pair (the MB2 discipline): the
+        // canvas draws through the UNCHANGED opaque binary chain (alpha 1.0;
+        // unlit BLACK albedo x texel + emission -> flat EXACT, texel-independent;
+        // writes depth at z=-2), then the fg state (unlit WHITE albedo + ZERO
+        // emission + alpha 0.5 -> ea = 0.5) draws over it (clear_first=0; the fg
+        // at z=0 passes the strict-Less test against the canvas's stored depth).
+        // BWA1. DISCRIMINATION-OFF: base OFF -> the stride-60 stream SPLITS down
+        // (split-when-inert) to the standard chain, whose alpha selection rule
+        // (0.5 < 1.0) routes through the STANDING transparent variant, which
+        // samples uv0 -> RED; the src-over composite over the canvas (101,100,100)
+        // is (178,50,50) EXACT (every sum even - no .5 boundary).
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "BWA1 canvas albedo rc");
+        CHECK(nh3d_set_material_emission_3d(101.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "BWA1 canvas emission rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "BWA1 unlit ON (the carrier) rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BWA1 canvas alpha rc");
+        CHECK(BW_DRAW(bwcv, 0.0f, 1) == 0, "BWA1 canvas draw rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BWA1 fg albedo rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BWA1 fg emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "BWA1 fg alpha rc");
+        static uint8_t bwfr1[W * H * 4];
+        CHECK(BW_DRAW(bwfg, 0.0f, 0) == 0, "BWA1 fg draw rc");
+        CHECK(nh_composite() == 0, "BWA1 composite");
+        CHECK(nh_copy_pixels(bwfr1, (size_t)(W * H * 4)) == 0, "BWA1 copy");
+        CHECK(UPXC(bwfr1, 32, 32, 2) == 178 && UPXC(bwfr1, 32, 32, 1) == 50 && UPXC(bwfr1, 32, 32, 0) == 50,
+              "BWA1 base OFF -> uv0 RED blended over the canvas: (178,50,50) EXACT");
+        // BWA2. DISCRIMINATION-ON (the part-18 landing witnessed): base ON ->
+        // the ALPHA-uv1 composition samples uv1 -> BLUE; ea = 0.5; over the
+        // parity-safe canvas (100,100,101) the composite is (50,50,178) EXACT.
+        // The bytes DIFFER from BWA1 (the routing is consumed) AND from the raw
+        // BLUE overwrite a binuv1 mis-route would produce (the blend proves the
+        // transparent stage ran - the composition is load-bearing).
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "BWA2 canvas albedo rc");
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 101.0f / 255.0f) == 0, "BWA2 canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BWA2 canvas alpha rc");
+        CHECK(BW_DRAW(bwcv, 0.0f, 1) == 0, "BWA2 canvas draw rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BWA2 fg albedo rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BWA2 fg emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "BWA2 fg alpha rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "BWA2 base route ON rc");
+        static uint8_t bwfr2[W * H * 4];
+        CHECK(BW_DRAW(bwfg, 0.0f, 0) == 0, "BWA2 fg draw rc");
+        CHECK(nh_composite() == 0, "BWA2 composite");
+        CHECK(nh_copy_pixels(bwfr2, (size_t)(W * H * 4)) == 0, "BWA2 copy");
+        CHECK(UPXC(bwfr2, 32, 32, 2) == 50 && UPXC(bwfr2, 32, 32, 1) == 50 && UPXC(bwfr2, 32, 32, 0) == 178,
+              "BWA2 base ON -> uv1 BLUE blended via the ALPHA-uv1 composition: (50,50,178) EXACT");
+        int bwa2d = 0;
+        for (size_t k = 0; k < sizeof(bwfr1); k++) { if (bwfr1[k] != bwfr2[k]) bwa2d++; }
+        printf("[hdcheck] BWA2 discrimination framediff=%d\n", bwa2d);
+        CHECK(bwa2d > 0, "BWA2 routed frame differs from the default frame (consumption)");
+        // BWA3. MESH-GATE INERT (the R142/R143 parity): the uv1-less twin +
+        // base ON -> the gate fails -> INERT-to-factors-only -> the white-literal
+        // btex -> ea = 0.5 over the parity-safe canvas (101,101,101) -> (178,178,178)
+        // EXACT (NEVER a uv0 landing - the red-side bytes would show if the gate
+        // leaked; NEVER the blue-side bytes of BWA2).
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "BWA3 canvas albedo rc");
+        CHECK(nh3d_set_material_emission_3d(101.0f / 255.0f, 101.0f / 255.0f, 101.0f / 255.0f) == 0, "BWA3 canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BWA3 canvas alpha rc");
+        CHECK(BW_DRAW(bwcv, 0.0f, 1) == 0, "BWA3 canvas draw rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BWA3 fg albedo rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BWA3 fg emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "BWA3 fg alpha rc");
+        static uint8_t bwfr3[W * H * 4];
+        CHECK(BW_DRAW(bwtw, 0.0f, 0) == 0, "BWA3 gate-twin draw rc");
+        CHECK(nh_composite() == 0, "BWA3 composite");
+        CHECK(nh_copy_pixels(bwfr3, (size_t)(W * H * 4)) == 0, "BWA3 copy");
+        CHECK(UPXC(bwfr3, 32, 32, 2) == 178 && UPXC(bwfr3, 32, 32, 1) == 178 && UPXC(bwfr3, 32, 32, 0) == 178,
+              "BWA3 gate failure -> INERT factors-only -> white blend (178,178,178) EXACT (never a uv0 landing)");
+        int bwa3d = 0;
+        for (size_t k = 0; k < sizeof(bwfr2); k++) { if (bwfr2[k] != bwfr3[k]) bwa3d++; }
+        printf("[hdcheck] BWA3 gate-inert vs-routed framediff=%d\n", bwa3d);
+        CHECK(bwa3d > 0, "BWA3 gate-inert frame differs from the routed frame (the gate is load-bearing)");
+        // BWA4. DETERMINISM: the BWA2 state re-rendered twice (each twin a FULL
+        // canvas+fg pair - the canvas's clear_first=1 restarts the frame) byte-
+        // identical AND equal to the BWA2 frame (no state drift across the
+        // sub-section).
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "BWA4 canvas albedo rc");
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 101.0f / 255.0f) == 0, "BWA4 canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BWA4 canvas alpha rc");
+        static uint8_t bwfr4a[W * H * 4], bwfr4b[W * H * 4];
+        CHECK(BW_DRAW(bwcv, 0.0f, 1) == 0, "BWA4 twin 1 canvas rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BWA4 twin 1 fg albedo rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BWA4 twin 1 fg emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "BWA4 twin 1 fg alpha rc");
+        CHECK(BW_DRAW(bwfg, 0.0f, 0) == 0, "BWA4 twin 1 fg rc");
+        CHECK(nh_composite() == 0, "BWA4 twin 1 composite");
+        CHECK(nh_copy_pixels(bwfr4a, (size_t)(W * H * 4)) == 0, "BWA4 twin 1 copy");
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "BWA4 twin 2 canvas albedo rc");
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 101.0f / 255.0f) == 0, "BWA4 twin 2 canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BWA4 twin 2 canvas alpha rc");
+        CHECK(BW_DRAW(bwcv, 0.0f, 1) == 0, "BWA4 twin 2 canvas rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BWA4 twin 2 fg albedo rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BWA4 twin 2 fg emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "BWA4 twin 2 fg alpha rc");
+        CHECK(BW_DRAW(bwfg, 0.0f, 0) == 0, "BWA4 twin 2 fg rc");
+        CHECK(nh_composite() == 0, "BWA4 twin 2 composite");
+        CHECK(nh_copy_pixels(bwfr4b, (size_t)(W * H * 4)) == 0, "BWA4 twin 2 copy");
+        int bwa4c = 0, bwa4d = 0;
+        for (size_t k = 0; k < sizeof(bwfr4b); k++) { if (bwfr2[k] != bwfr4b[k]) bwa4d++; }
+        for (size_t k = 0; k < sizeof(bwfr4a); k++) { if (bwfr4a[k] != bwfr4b[k]) bwa4c++; }
+        printf("[hdcheck] BWA4 determinism framediff=%d vs-bwa2 framediff=%d\n", bwa4c, bwa4d);
+        CHECK(bwa4c == 0, "BWA4 twin renders byte-identical (determinism)");
+        CHECK(bwa4d == 0, "BWA4 frame matches the BWA2 frame (no state drift)");
+        // ---- ROUTING-PRECEDENCE PINS ------------------------------------------
+        // BWA5. DEFERRED-STAGE FALL-THROUGH (the PCF knob): PCF ON + base ON +
+        // alpha 0.5 -> the composition is DEFERRED (the header's matrix), so the
+        // draw falls through to the BINARY uv1 variant VERBATIM (the R143
+        // behavior): the frame is the RAW BLUE overwrite (0,0,255) EXACTLY - NO
+        // blend (the alpha-uv1 composition would give (1,1,129) over the engine
+        // clear at coverage 0.5) AND uv1-consumed (a uv0 landing would give the
+        // red side). The PCF pipeline is NEVER ensured on this path (the knob
+        // stays ignored while uv1 consumption runs - the documented exclusion).
+        CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "BWA5 PCF knob ON rc");
+        static uint8_t bwfr5[W * H * 4];
+        CHECK(BW_DRAW(bwfg, 0.0f, 1) == 0, "BWA5 fall-through draw rc");
+        CHECK(nh_composite() == 0, "BWA5 composite");
+        CHECK(nh_copy_pixels(bwfr5, (size_t)(W * H * 4)) == 0, "BWA5 copy");
+        CHECK(UPXC(bwfr5, 32, 32, 0) == 255 && UPXC(bwfr5, 32, 32, 1) == 0 && UPXC(bwfr5, 32, 32, 2) == 0,
+              "BWA5 PCF ON -> binuv1 fall-through: RAW BLUE (0,0,255) EXACT (no blend - the deferred stage did NOT compose)");
+        CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "BWA5 PCF knob OFF rc");
+        // BWA6. MRT-OVER-ALPHA PRECEDENCE (the main chain's top knob): MRT ON +
+        // alpha 0.5 + base ON -> the MRT-uv1 composition wins (the alpha
+        // selection rule never runs): target 0 = btex(uv1) at ambient 0 over the
+        // all-lit map = BLUE (0,0,255) EXACTLY (lam = 1.0 on the +Z normals; the
+        // alpha-uv1 composition would give the blended (1,1,129) instead).
+        CHECK(nh3d_use_mrt_3d(1) == 0, "BWA6 MRT ON rc");
+        static uint8_t bwfr6[W * H * 4];
+        CHECK(BW_DRAW(bwfg, 0.0f, 1) == 0, "BWA6 mrt-uv1 draw rc");
+        CHECK(nh_composite() == 0, "BWA6 composite");
+        CHECK(nh_copy_pixels(bwfr6, (size_t)(W * H * 4)) == 0, "BWA6 copy");
+        CHECK(UPXC(bwfr6, 32, 32, 0) == 255 && UPXC(bwfr6, 32, 32, 1) == 0 && UPXC(bwfr6, 32, 32, 2) == 0,
+              "BWA6 MRT ON -> mrt-uv1 wins over alpha: target 0 = BLUE (0,0,255) EXACT (precedence pinned)");
+        CHECK(nh3d_use_mrt_3d(0) == 0, "BWA6 MRT OFF rc");
+        // ---- MRT COMPOSITION ---------------------------------------------------
+        // BWM1. DISCRIMINATION-ON (the MRT composition): base ON at ambient 1.0
+        // over the all-lit map -> target 0 = uv1 texel EXACTLY (the lam term
+        // rides (1-ambient) = 0.0); target 1 (the normal-debug aux) = the raw
+        // normal (0,0,1) -> BGRA (255,0,0,255).
+        CHECK(nh3d_use_mrt_3d(1) == 0, "BWM1 MRT enable rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BWM1 alpha default rc");
+        static uint8_t bwfrm1[W * H * 4];
+        static uint8_t bwaux1[W * H * 4];
+        CHECK(BW_DRAW(bwfg, 1.0f, 1) == 0, "BWM1 mrt-uv1 draw rc");
+        CHECK(nh_composite() == 0, "BWM1 composite");
+        CHECK(nh_copy_pixels(bwfrm1, (size_t)(W * H * 4)) == 0, "BWM1 copy");
+        int naux1 = nh3d_mrt_readback_3d(bwaux1, (uint64_t)(W * H * 4));
+        CHECK(naux1 == W * H * 4, "BWM1 aux readback count");
+        CHECK(UPXC(bwfrm1, 32, 32, 0) == 255 && UPXC(bwfrm1, 32, 32, 1) == 0 && UPXC(bwfrm1, 32, 32, 2) == 0,
+              "BWM1 base ON -> target 0 = uv1 BLUE EXACTLY (the MRT composition consumed)");
+        CHECK(UPXC(bwaux1, 32, 32, 0) == 255 && UPXC(bwaux1, 32, 32, 1) == 0 && UPXC(bwaux1, 32, 32, 2) == 0 && UPXC(bwaux1, 32, 32, 3) == 255,
+              "BWM1 target 1 = the raw normal (0,0,1) EXACTLY");
+        // BWM2. GATE-INERTNESS + AUX-INVARIANCE: the uv1-less TWIN + base ON ->
+        // the gate fails -> INERT-to-factors-only -> the white-literal btex ->
+        // target 0 = white EXACTLY (NEVER a uv0 landing - the red-side bytes
+        // would show if the gate leaked; NEVER the blue-side bytes of BWM1);
+        // target 1 BYTE-IDENTICAL to BWM1's (the routing touches ONLY target 0's
+        // base sample - the aux composes undisturbed). NOTE: base OFF would NOT
+        // witness inertness here - no routing request means the split-when-inert
+        // path takes the draw to the STANDING stride-32 chain (uv0 sampling),
+        // the R143 semantics verbatim; the gate-failure twin is the inert path.
+        static uint8_t bwfrm2[W * H * 4];
+        static uint8_t bwaux2[W * H * 4];
+        CHECK(BW_DRAW(bwtw, 1.0f, 1) == 0, "BWM2 gate-twin draw rc");
+        CHECK(nh_composite() == 0, "BWM2 composite");
+        CHECK(nh_copy_pixels(bwfrm2, (size_t)(W * H * 4)) == 0, "BWM2 copy");
+        int naux2 = nh3d_mrt_readback_3d(bwaux2, (uint64_t)(W * H * 4));
+        CHECK(naux2 == W * H * 4, "BWM2 aux readback count");
+        CHECK(UPXC(bwfrm2, 32, 32, 0) == 255 && UPXC(bwfrm2, 32, 32, 1) == 255 && UPXC(bwfrm2, 32, 32, 2) == 255,
+              "BWM2 gate failure -> target 0 = INERT white EXACTLY (never a uv0 landing)");
+        int bwmd = 0;
+        for (size_t k = 0; k < sizeof(bwaux1); k++) { if (bwaux1[k] != bwaux2[k]) bwmd++; }
+        printf("[hdcheck] BWM2 aux-invariance framediff=%d\n", bwmd);
+        CHECK(bwmd == 0, "BWM2 target 1 byte-identical across the gate state (aux invariance)");
+        int bwmtd = 0;
+        for (size_t k = 0; k < sizeof(bwfrm1); k++) { if (bwfrm1[k] != bwfrm2[k]) bwmtd++; }
+        printf("[hdcheck] BWM2 c0 discrimination framediff=%d\n", bwmtd);
+        CHECK(bwmtd > 0, "BWM2 target 0 differs across the gate state (consumption)");
+        // BWM3. TERMINAL HYGIENE: MRT OFF + the route/state restored + the error
+        // counter STILL at the section baseline (the whole section fired ZERO
+        // Path-A errors).
+        CHECK(nh3d_use_mrt_3d(0) == 0, "BWM3 MRT disable rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BWM3 base route clear rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "BWM3 unlit off rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BWM3 material restore rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BWM3 emission restore rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BWM3 alpha restore rc");
+        CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BWM3 atlas-sampler clear rc");
+        CHECK(nh3d_error_gen() == bwgen0, "BWM3 error counter unchanged across the whole section");
+    }
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

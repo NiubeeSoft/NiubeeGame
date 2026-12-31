@@ -1,0 +1,426 @@
+// --------------------------------------------------------------------
+// Arc C part 18 (remaining binary-stage uv1 compositions): the GPU-leg
+// witness suite for experiments/gltf-demo - the shader arc's TIER-1 item
+// post-R143 ("Remaining binary-stage uv1 compositions [alpha/PCF/cascade/
+// MRT/USER + uv1]"). R143 routed base-uv1 on the binary family's DEFAULT
+// stage; THIS suite witnesses the two LANDED compositions on the demo leg:
+// the TRANSPARENT stage (fs_mesh_alpha: blend + depth-write-off over the
+// gated base sample) and the MRT stage (fs_mrt: TWO color targets, target-0
+// albedo via the gated base sample). The PCF/cascade/USER compositions are
+// DEFERRED with their feasibility matrix in render3d_common.h's
+// ARC-C-PART-18 section. The witness FUNCTIONS live in this sibling file
+// under the resolver's cumulative depth budget (the R142 glb_bu_data.blood /
+// R143 glb_bv_data.blood precedent: gpu_main.blood's tail budget is thin;
+// the split gives the suite its own resolution unit). Namespace gltf.demo.gpu
+// VERBATIM (run()'s unqualified calls resolve unchanged). The witness GLB is
+// the R142 GDG_BU asset REUSED (SAME quad geometry: uv0=(0.25,0.5) -> the
+// texture's LEFT half, uv1=(0.75,0.5) -> its RIGHT half) - no new asset; the
+// import/flatten oracles for this GLB are pinned by the BU suite, so this
+// suite carries the RENDER core only. EXACT-ORACLE DESIGN (the MB5/M135
+// parity-safe discipline over the ENGINE CLEAR): the imported half-split
+// pixels bridge to the atlas with THREE channels re-valued so every asserted
+// byte is an INTEGER result of the 0.5-coverage src-over composite over the
+// engine clear (3,3,6) - source+dst channel sums EVEN everywhere (left half
+// G: 0->1; right half R: 0->1, G: 0->1, B: 255->254; the untouched channels
+// ride the asset's own bytes). SUITE SCOPE NOTE: the aux-target readback +
+// the routing-precedence pins (the deferred-stage fall-through, the MRT-over-
+// alpha precedence) are pinned by scripts/host-depth-check.sh's SECTION BW -
+// the demo leg carries the consumption core (alpha discrimination / gate-
+// inertness / determinism + MRT c0 discrimination / inertness) within the
+// budget. STYLE NOTE: every boolean aggregate STAGES through intermediate
+// lets at <= 2 clauses per expression (the resolver-depth precedent).
+// --------------------------------------------------------------------
+
+namespace gltf.demo.gpu
+
+/// Arc C part 18: the ALPHA+MRT composition witness suite entry (ONE call
+/// statement from gpu_main.blood's run() tail - the resolver-budget split; the
+/// gdm_bintex_suite extraction established the pattern). Returns 0 when every
+/// witness passed; 1 on the first failure (fail-closed).
+fn gdm_alphamrt_suite(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    return gdm_alphamrt_render_witnesses(vp, vpv, lv, npb_u)?
+}
+
+/// Arc C part 18: the ALPHA+MRT composition RENDER witnesses. CARRIER: UNLIT
+/// under PBR OFF with albedo WHITE + emission ZERO + mat-alpha 0.5 - out.rgb =
+/// btex, ea = 0.5 x btex.a = 0.5 EXACTLY (dyadic); every asserted pixel is an
+/// INTEGER src-over composite over the engine clear (3,3,6) at coverage 0.5
+/// (the parity-safe atlas re-values above). THE ALPHA-LANE DISCRIMINATION:
+/// base OFF -> the stride-60 stream SPLITS down (split-when-inert) to the
+/// standard chain, whose alpha selection rule routes through the STANDING
+/// transparent variant, which samples uv0 -> the LEFT half (129,2,3) EXACTLY
+/// (the UNCHANGED default); base ON + gate pass -> the ALPHA-uv1 composition
+/// samples uv1 -> the RIGHT half (2,2,130) EXACTLY (the routing consumed; the
+/// frames DIFFER); base ON + gate FAIL (the uv1-less twin) -> the white-literal
+/// INERT outcome (129,129,129) EXACTLY (NEVER a uv0 landing). THE MRT-LANE
+/// DISCRIMINATION: MRT ON at ambient 1.0 over the all-lit shadow map -> target
+/// 0 = the uv1 texel (1,1,254) EXACTLY at base ON; the gate-failure twin ->
+/// the white-literal INERT outcome (255,255,255) EXACTLY; the frames DIFFER.
+fn gdm_alphamrt_render_witnesses(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // Data prep (self-contained re-import of the R142 GDG_BU asset; the
+    // shape/flatten oracles live in the BU suite): the stride-60 stream + the
+    // uv1-less GATE-failure twin (the five-argument form -> flag 0.0).
+    let imp_w = niubee.runtime.gltf_import(gltf.demo.gpu.GDG_BU_SCENE_GLB)
+    if !imp_w.ok {
+        gdg_say("[gdg] FAIL bw import\n")?
+        return 1u8
+    }
+    let wmw = niubee.runtime.gltf_world_meshes(imp_w)
+    if wmw.len() != 1u64 {
+        gdg_say("[gdg] FAIL bw mesh-count=${wmw.len()}\n")?
+        return 1u8
+    }
+    let mw = wmw[0]
+    if mw.vert_n != 4u64 {
+        gdg_say("[gdg] FAIL bw vert-n=${mw.vert_n}\n")?
+        return 1u8
+    }
+    let tw = imp_w.texs[0]
+    let vsw = Vec.new<f32>()
+    let inw = Vec.new<u16>()
+    niubee.runtime.mesh_flatten_uv1(mw, mut vsw)
+    niubee.runtime.mesh_indices_u16(mw, mut inw)
+    let lenw_a = vsw.len() == 60u64 && inw.len() == 6u64
+    let lenw_b = tw.w == 64u64 && tw.h == 64u64
+    let lenw_ok = lenw_a && lenw_b
+    if !lenw_ok {
+        gdg_say("[gdg] FAIL bw flatten (verts=${vsw.len()} idxs=${inw.len()})\n")?
+        return 1u8
+    }
+    // The uv1-less GATE-failure twin (every presence flag 0.0).
+    let mwn = niubee.runtime.mesh_new()
+    let mi = 0u64
+    while mi < mw.vert_n {
+        let vt = mw.verts[mi]
+        let ok_add = niubee.runtime.mesh_add_vert(mut mwn, vt.pos, vt.normal, vt.u, vt.v)
+        if !ok_add {
+            gdg_say("[gdg] FAIL bw twin add\n")?
+            return 1u8
+        }
+        mi = mi + 1u64
+    }
+    let vsnw = Vec.new<f32>()
+    niubee.runtime.mesh_flatten_uv1(mwn, mut vsnw)
+    let twinw_ok = vsnw.len() == 60u64
+    let ti = 0u64
+    while ti < 4u64 {
+        let flw = vsnw[ti * 15u64 + 14] == 0.0f32
+        twinw_ok = twinw_ok && flw
+        ti = ti + 1u64
+    }
+    if !twinw_ok {
+        gdg_say("[gdg] FAIL bw twin (presence flags)\n")?
+        return 1u8
+    }
+    // CARRIER STATE: PBR OFF (the binary lane) + MRT OFF + UNLIT ON + albedo
+    // WHITE + emission ZERO + mat-alpha 0.5 (out.rgb = btex, ea = 0.5); every
+    // slot route CLEAR; the base route OFF (the default - set explicitly for
+    // clarity).
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(1i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(2i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32)
+    let mrc_w = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1i32, 0.5f32)
+    if mrc_w != 0i32 {
+        gdg_say("[gdg] FAIL bw material reset\n")?
+        return 1u8
+    }
+    let rpc_w = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let mrt_w = niubee.host.NiubeeDepth3d.nh3d_use_mrt_3d(0)
+    let stw_a = rpc_w == 0i32 && mrt_w == 0i32
+    if !stw_a {
+        gdg_say("[gdg] FAIL bw knob resets\n")?
+        return 1u8
+    }
+    let srcw_0 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(0i32, 0i32)
+    let srcw_1 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(1i32, 0i32)
+    let srcw_2 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(2i32, 0i32)
+    let srcw_3 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(3i32, 0i32)
+    let srcw_o = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let clr_w_a = srcw_0 == 0i32 && srcw_1 == 0i32
+    let clr_w_b = srcw_2 == 0i32 && srcw_3 == 0i32
+    let clr_w_ab = clr_w_a && clr_w_b
+    let clr_ok = clr_w_ab && srcw_o == 0i32
+    if !clr_ok {
+        gdg_say("[gdg] FAIL bw route clears\n")?
+        return 1u8
+    }
+    // ATLAS BRIDGE with the PARITY-SAFE re-values: left half (255,1,0,255) /
+    // right half (1,1,254,255) - every src-over byte over the engine clear
+    // (3,3,6) at coverage 0.5 is an INTEGER (sums even); the untouched channels
+    // (left R/B/A, right A) ride the asset's own bytes. 64*4 = 256 bpr
+    // structurally aligned; the sampler set forces the rebuild recapturing the
+    // NEW atlas view in every live group (the neutral CLAMP+LINEAR enums ==
+    // today's fixed convention).
+    let mpx = Vec.new<u8>()
+    let pyw = 0u64
+    while pyw < tw.h {
+        let pxw = 0u64
+        while pxw < tw.w {
+            let bi = (pyw * tw.w + pxw) * 4u64
+            let c0w = tw.rgba[bi]
+            let c2w = tw.rgba[bi + 2u64]
+            let c3w = tw.rgba[bi + 3u64]
+            if pxw < 32u64 {
+                mpx.push(c0w)      // R rides the asset (255 - odd vs clear 3)
+                mpx.push(1u8)      // G -> 1 (odd vs clear 3)
+                mpx.push(c2w)      // B rides the asset (0 - even vs clear 6)
+                mpx.push(c3w)      // A rides the asset (255)
+            } else {
+                mpx.push(1u8)      // R -> 1 (odd vs clear 3)
+                mpx.push(1u8)      // G -> 1 (odd vs clear 3)
+                mpx.push(254u8)    // B -> 254 (even vs clear 6)
+                mpx.push(c3w)      // A rides the asset (255)
+            }
+            pxw = pxw + 1u64
+        }
+        pyw = pyw + 1u64
+    }
+    let upw = niubee.host.NiubeeRenderTex.nh_upload_atlas(mpx.view_of(), tw.w.to_i32(), tw.h.to_i32())
+    if upw != 1 {
+        gdg_say("[gdg] FAIL bw atlas upload\n")?
+        return 1u8
+    }
+    let crcw = niubee.host.NiubeeDepth3d.nh3d_set_atlas_sampler_3d(33071i32, 33071i32, 9985i32, 9985i32)
+    if crcw != 0 {
+        gdg_say("[gdg] FAIL bw sampler rebuild\n")?
+        return 1u8
+    }
+    // The probe anchor (the BV suite's): world (0,0.8,0) inside the quad.
+    let pcw = gdg_project(vp, niubee.runtime.v3(0.0f32, 0.8f32, 0.0f32), GDG_W, GDG_H)
+    if !pcw.2 {
+        gdg_say("[gdg] FAIL bw projection\n")?
+        return 1u8
+    }
+    let ambw = 0.0f32
+    // BW-A1. DEFAULT (base OFF): the stride-60 stream SPLITS down
+    // (split-when-inert) to the standard chain, whose alpha selection rule
+    // (0.5 < 1.0) routes through the STANDING transparent variant, which
+    // samples uv0 -> the LEFT half: 0.5*(255,1,0) + 0.5*(3,3,6) = (129,2,3)
+    // EXACTLY (the UNCHANGED default - the absent-byte-identity anchor).
+    let rcw_a = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsw.view_of(), mw.vert_n, inw.view_of(), inw.len(), vpv, lv, ambw, 1)
+    if rcw_a != 0i32 {
+        gdg_say("[gdg] FAIL bw-default draw\n")?
+        return 1u8
+    }
+    let rbw_a = gdm_readback(npb_u)
+    if rbw_a.len() != npb_u {
+        gdg_say("[gdg] FAIL bw-default readback\n")?
+        return 1u8
+    }
+    let pxw_a = gdg_bgra(rbw_a.view_of(), pcw.0.to_i64(), pcw.1.to_i64())
+    let a1w_x = pxw_a.0 == 129u8 && pxw_a.1 == 2u8
+    let a1w_ok = a1w_x && pxw_a.2 == 3u8
+    gdg_say("[gdg] bw-alpha-default=${a1w_ok} px=(${pxw_a.0},${pxw_a.1},${pxw_a.2})\n")?
+    if !a1w_ok {
+        gdg_say("[gdg] FAIL bw-alpha-default (base OFF not rendering the uv0 LEFT?)\n")?
+        return 1u8
+    }
+    // BW-A2. DISCRIMINATION (base ON + gate pass): the ALPHA-uv1 composition
+    // samples uv1 -> the RIGHT half: 0.5*(1,1,254) + 0.5*(3,3,6) = (2,2,130)
+    // EXACTLY; the frame DIFFERS from the default frame (the routing is
+    // consumed on the TRANSPARENT lane).
+    let srcw_f = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(1i32)
+    if srcw_f != 0i32 {
+        gdg_say("[gdg] FAIL bw route setter\n")?
+        return 1u8
+    }
+    let rcw_f = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsw.view_of(), mw.vert_n, inw.view_of(), inw.len(), vpv, lv, ambw, 1)
+    if rcw_f != 0i32 {
+        gdg_say("[gdg] FAIL bw-route draw\n")?
+        return 1u8
+    }
+    let rbw_f = gdm_readback(npb_u)
+    if rbw_f.len() != npb_u {
+        gdg_say("[gdg] FAIL bw-route readback\n")?
+        return 1u8
+    }
+    let pxw_f = gdg_bgra(rbw_f.view_of(), pcw.0.to_i64(), pcw.1.to_i64())
+    let a2w_x = pxw_f.0 == 2u8 && pxw_f.1 == 2u8
+    let a2w_ok = a2w_x && pxw_f.2 == 130u8
+    let bfdw = gdm_framediff(rbw_a.view_of(), rbw_f.view_of(), npb_u)
+    let discw_ok = a2w_ok && bfdw > 0u64
+    gdg_say("[gdg] bw-alpha-route=${discw_ok} framediff=${bfdw} px=(${pxw_f.0},${pxw_f.1},${pxw_f.2})\n")?
+    if !discw_ok {
+        gdg_say("[gdg] FAIL bw-alpha-route (oracle / consumption)\n")?
+        return 1u8
+    }
+    // BW-A3. MESH-GATE INERT (the R142/R143 parity), witnessed as a CANVAS
+    // PAIR (the MB2 discipline): the white-literal INERT outcome blends over
+    // the ENGINE CLEAR's B channel at a .5 boundary (255 odd vs 6 even - the
+    // one non-parity-safe channel of the single-draw design), so the inert
+    // frame takes the parity-safe canvas route instead: an opaque canvas
+    // (101,101,101) via the UNCHANGED binary chain (alpha 1.0; unlit BLACK
+    // albedo x texel + emission -> flat EXACT; the canvas quad is the stride-60
+    // stream shifted -2.0 in z - ALONG the view axis, so the probe pixel stays
+    // covered: the shift preserves xy, and the probe ray hits the shifted quad
+    // iff it hits the unshifted one), then the uv1-less TWIN + base ON -> the
+    // gate fails -> INERT-to-factors-only -> the white-literal btex:
+    // 0.5*(255,255,255) + 0.5*(101,101,101) = (178,178,178) EXACTLY (every sum
+    // even; NEVER a uv0 landing - the red-side bytes would show if the gate
+    // leaked; NEVER the blue-side bytes of BW-A2).
+    let cvw = Vec.new<f32>()
+    let ck = 0u64
+    while ck < 4u64 {
+        let fj = 0u64
+        while fj < 15u64 {
+            let fv = vsw[ck * 15u64 + fj]
+            if fj == 2u64 {
+                cvw.push(fv - 2.0f32)   // z -= 2 (ALONG the view axis: farther)
+            } else {
+                cvw.push(fv)
+            }
+            fj = fj + 1u64
+        }
+        ck = ck + 1u64
+    }
+    let mrc_cw = gdm_set_mat(0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 101.0f32 / 255.0f32, 101.0f32 / 255.0f32, 101.0f32 / 255.0f32, 1i32, 1.0f32)
+    if mrc_cw != 0i32 {
+        gdg_say("[gdg] FAIL bw-canvas setters\n")?
+        return 1u8
+    }
+    // The base route CLEARS for the canvas draw (the canvas rides the UNCHANGED
+    // standard chain - no routing request, the split path verbatim) and RETURNS
+    // for the twin draw (the composition branch is what gets witnessed).
+    let srcw_c0 = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    if srcw_c0 != 0i32 {
+        gdg_say("[gdg] FAIL bw-canvas route clear\n")?
+        return 1u8
+    }
+    let rcw_c = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(cvw.view_of(), mw.vert_n, inw.view_of(), inw.len(), vpv, lv, ambw, 1)
+    if rcw_c != 0i32 {
+        gdg_say("[gdg] FAIL bw-canvas draw\n")?
+        return 1u8
+    }
+    let mrc_fw = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1i32, 0.5f32)
+    if mrc_fw != 0i32 {
+        gdg_say("[gdg] FAIL bw-canvas fg setters\n")?
+        return 1u8
+    }
+    let srcw_c1 = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(1i32)
+    if srcw_c1 != 0i32 {
+        gdg_say("[gdg] FAIL bw-canvas route restore\n")?
+        return 1u8
+    }
+    let rcw_g = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsnw.view_of(), mw.vert_n, inw.view_of(), inw.len(), vpv, lv, ambw, 0)
+    if rcw_g != 0i32 {
+        gdg_say("[gdg] FAIL bw-gate draw\n")?
+        return 1u8
+    }
+    let rbw_g = gdm_readback(npb_u)
+    if rbw_g.len() != npb_u {
+        gdg_say("[gdg] FAIL bw-gate readback\n")?
+        return 1u8
+    }
+    let pxw_g = gdg_bgra(rbw_g.view_of(), pcw.0.to_i64(), pcw.1.to_i64())
+    let a3w_x = pxw_g.0 == 178u8 && pxw_g.1 == 178u8
+    let inertw_ok = a3w_x && pxw_g.2 == 178u8
+    let bgdw = gdm_framediff(rbw_f.view_of(), rbw_g.view_of(), npb_u)
+    let inertw_full = inertw_ok && bgdw > 0u64
+    gdg_say("[gdg] bw-gate-inert=${inertw_full} px=(${pxw_g.0},${pxw_g.1},${pxw_g.2}) vs-routed=${bgdw}\n")?
+    if !inertw_full {
+        gdg_say("[gdg] FAIL bw-gate-inert (gate failure not INERT-to-factors-only?)\n")?
+        return 1u8
+    }
+    // BW-A4. DETERMINISM: the BWA2 state re-rendered twice byte-identical AND
+    // equal to the discrimination frame (no state drift across the suite).
+    let rcw_h = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsw.view_of(), mw.vert_n, inw.view_of(), inw.len(), vpv, lv, ambw, 1)
+    let rcw_i = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsw.view_of(), mw.vert_n, inw.view_of(), inw.len(), vpv, lv, ambw, 1)
+    let drew_w_ok = rcw_h == 0i32 && rcw_i == 0i32
+    if !drew_w_ok {
+        gdg_say("[gdg] FAIL bw-det draws\n")?
+        return 1u8
+    }
+    let rbw_h = gdm_readback(npb_u)
+    let rbw_i = gdm_readback(npb_u)
+    let detw_a = rbw_h.len() == npb_u && rbw_i.len() == npb_u
+    if !detw_a {
+        gdg_say("[gdg] FAIL bw-det readbacks\n")?
+        return 1u8
+    }
+    let detw_b = gdm_framediff(rbw_h.view_of(), rbw_i.view_of(), npb_u)
+    let detw_c = gdm_framediff(rbw_f.view_of(), rbw_h.view_of(), npb_u)
+    let detw_ok = detw_b == 0u64 && detw_c == 0u64
+    gdg_say("[gdg] bw-det=${detw_ok} det-framediff=${detw_b} vs-route=${detw_c}\n")?
+    if !detw_ok {
+        gdg_say("[gdg] FAIL bw-det (twin renders differ / state drifted)\n")?
+        return 1u8
+    }
+    // ---- MRT COMPOSITION -------------------------------------------------------
+    // The shadow volume resets to the documented convention (half 8 / near 8 /
+    // far 40 / eye 24 - the quad plane sits INSIDE the range) and the map to
+    // ALL-LIT (light reset LAST), making the ambient-1.0 oracle reduce target 0
+    // to the gated texel IEEE-exactly (the lam term rides (1-ambient) = 0.0;
+    // sh = 1.0 everywhere).
+    let svw = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let sew = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let slw = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    let shw_a = svw == 0i32 && sew == 0i32
+    let shw_ok = shw_a && slw == 0i32
+    if !shw_ok {
+        gdg_say("[gdg] FAIL bw shadow reset\n")?
+        return 1u8
+    }
+    let mrton_w = niubee.host.NiubeeDepth3d.nh3d_use_mrt_3d(1)
+    let alphw = niubee.host.NiubeeDepth3d.nh3d_set_material_alpha_3d(1.0f32)
+    let mrt_stw_ok = mrton_w == 0i32 && alphw == 0i32
+    if !mrt_stw_ok {
+        gdg_say("[gdg] FAIL bw mrt setup\n")?
+        return 1u8
+    }
+    // BW-M1. DISCRIMINATION-ON (the MRT composition): base ON at ambient 1.0 ->
+    // target 0 = the uv1 texel (1,1,254) EXACTLY.
+    let ambm = 1.0f32
+    let rcw_m1 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsw.view_of(), mw.vert_n, inw.view_of(), inw.len(), vpv, lv, ambm, 1)
+    if rcw_m1 != 0i32 {
+        gdg_say("[gdg] FAIL bw-mrt draw\n")?
+        return 1u8
+    }
+    let rbw_m1 = gdm_readback(npb_u)
+    if rbw_m1.len() != npb_u {
+        gdg_say("[gdg] FAIL bw-mrt readback\n")?
+        return 1u8
+    }
+    let pxw_m1 = gdg_bgra(rbw_m1.view_of(), pcw.0.to_i64(), pcw.1.to_i64())
+    let m1w_x = pxw_m1.0 == 1u8 && pxw_m1.1 == 1u8
+    let m1w_ok = m1w_x && pxw_m1.2 == 254u8
+    gdg_say("[gdg] bw-mrt-route=${m1w_ok} px=(${pxw_m1.0},${pxw_m1.1},${pxw_m1.2})\n")?
+    if !m1w_ok {
+        gdg_say("[gdg] FAIL bw-mrt-route (target 0 not the uv1 texel?)\n")?
+        return 1u8
+    }
+    // BW-M2. GATE-INERTNESS: the uv1-less twin + base ON -> the gate fails ->
+    // target 0 = the white-literal INERT outcome (255,255,255) EXACTLY (NEVER a
+    // uv0 landing); the frame DIFFERS from BW-M1 (the routing is consumed).
+    let rcw_m2 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsnw.view_of(), mw.vert_n, inw.view_of(), inw.len(), vpv, lv, ambm, 1)
+    if rcw_m2 != 0i32 {
+        gdg_say("[gdg] FAIL bw-mrt-gate draw\n")?
+        return 1u8
+    }
+    let rbw_m2 = gdm_readback(npb_u)
+    if rbw_m2.len() != npb_u {
+        gdg_say("[gdg] FAIL bw-mrt-gate readback\n")?
+        return 1u8
+    }
+    let pxw_m2 = gdg_bgra(rbw_m2.view_of(), pcw.0.to_i64(), pcw.1.to_i64())
+    let m2w_x = pxw_m2.0 == 255u8 && pxw_m2.1 == 255u8
+    let m2w_ok = m2w_x && pxw_m2.2 == 255u8
+    let bmtdw = gdm_framediff(rbw_m1.view_of(), rbw_m2.view_of(), npb_u)
+    let mrtw_ok = m2w_ok && bmtdw > 0u64
+    gdg_say("[gdg] bw-mrt-gate-inert=${mrtw_ok} px=(${pxw_m2.0},${pxw_m2.1},${pxw_m2.2}) vs-route=${bmtdw}\n")?
+    if !mrtw_ok {
+        gdg_say("[gdg] FAIL bw-mrt-gate-inert (gate failure not INERT?)\n")?
+        return 1u8
+    }
+    // Terminal hygiene: MRT OFF + the base route clear + the carrier state
+    // restored + the atlas-sampler override cleared (the house convention - the
+    // process ends clean).
+    let _ = niubee.host.NiubeeDepth3d.nh3d_use_mrt_3d(0)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(0)
+    let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_atlas_sampler_3d()
+    gdg_say("[gdg] bw-witnesses green\n")?
+    return 0u8
+}

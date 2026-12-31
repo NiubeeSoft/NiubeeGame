@@ -45,7 +45,8 @@ namespace niubee.runtime
 //      TEXTURES (texture pipeline arc): samplers/textures/images tables
 //      parsed + validated; a material's baseColorTexture resolves through
 //      texture -> source image -> bufferView (or data-URI) bytes, which are
-//      PNG-decoded via png_decode into GltfTex { w, h, RGBA8 pixels, raw
+//      decoded via png_decode (PNG) or jpeg_decode (part 20: baseline JPEG)
+//      into GltfTex { w, h, RGBA8 pixels, raw
 //      sampler enums }. GltfMat.base_tex indexes GltfImport.texs (-1 none).
 //      NON-BASECOLOR SLOTS (part 8): metallicRoughnessTexture / normalTexture
 //      / occlusionTexture / emissiveTexture parse + validate + RESOLVE through
@@ -103,9 +104,13 @@ namespace niubee.runtime
 // ---------------------------------------------------------------------------
 // DEFERRALS (v1, documented - follow-up candidates)
 // ---------------------------------------------------------------------------
-// - Texture FORMATS beyond PNG: image/jpeg, image/webp and unknown mimeTypes
-//   refuse (GLTF_E_TEXTURE) rather than silently dropping - v1 decodes PNG
-//   only (see png_decode.blood for the JPEG deferral rationale). No UV remap
+// - Texture FORMATS beyond PNG + baseline JPEG: image/webp and unknown
+//   mimeTypes refuse (GLTF_E_TEXTURE) rather than silently dropping. Part 20
+//   landed BASELINE JPEG decode (SOF0 / 8-bit / Huffman / interleaved single
+//   scan; grayscale + 4:4:4 + 4:2:2 + 4:2:0 sampling; DRI restarts supported
+//   but un-witnessed - Pillow cannot emit them; progressive / arithmetic /
+//   16-bit / lossless / 4-component / multi-scan REFUSE fail-closed inside
+//   jpeg_decode - see its banner's blocker matrix). No UV remap
 //   beyond passthrough. Sampler state is EXTRACTED + VALIDATED (raw glTF
 //   enums on GltfTex) and APPLIED on the CPU lane: the base-texture sampler
 //   landed part 14 (R138) and every slot texture its own sampler in part 17
@@ -135,7 +140,8 @@ namespace niubee.runtime
 //   textureInfo names - uv1 - instead of side-effect-mutating the shared
 //   uv0; see the KHR EXTENSIONS + MATERIAL SLOTS notes); the scale/strength
 //   RANGE validation remains deferred.
-// - Mipmaps: OUT (png_decode is single-level; the host lane samples level 0).
+// - Mipmaps: OUT (png_decode / jpeg_decode are single-level; the host lane
+//   samples level 0).
 // ---------------------------------------------------------------------------
 // KHR EXTENSIONS (curated set - Arc A deepening part 4)
 // ---------------------------------------------------------------------------
@@ -700,7 +706,9 @@ namespace niubee.runtime
 //                         baseColorTexture object/index invalid, texture/
 //                         source/sampler/image/bufferView index out of
 //                         range, image without bufferView-or-uri, missing
-//                         or non-PNG mimeType, invalid sampler enum values.
+//                         or unsupported mimeType (part 20: PNG AND baseline
+//                         JPEG accepted; anything else refuses here), invalid
+//                         sampler enum values.
 //                         Part 8: the same class covers the four non-baseColor
 //                         SLOT references (metallicRoughness/normal/occlusion/
 //                         emissive - non-object slot, missing/non-integer/
@@ -710,7 +718,10 @@ namespace niubee.runtime
 //                         (Image URI handling mirrors buffers exactly: an
 //                         external uri refuses GLTF_E_EXT_URI, a malformed
 //                         data URI refuses GLTF_E_DATA_URI.) A texture whose
-//                         PNG PAYLOAD fails to decode is NOT a refusal: it
+//                         payload fails to decode (PNG OR part-20 JPEG -
+//                         including unsupported JPEG variants like
+//                         progressive, which refuse inside jpeg_decode) is
+//                         NOT a refusal: it
 //                         reports GLTF_R_TEXTURE_SKIPPED and falls back to
 //                         factors (graceful degradation, oracle-pinned).
 //  29  GLTF_E_ANIMATION   malformed animation structure (the animation
@@ -5413,10 +5424,1183 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
     return .Some(())
 }
 
+// ---------------------------------------------------------------------------
+// JPEG baseline decode (Arc A deepening part 20 - the import arc's SECOND
+// texture format): a PURE function set decoding BASELINE sequential JPEG
+// files into canonical RGBA8 pixels, mirroring png_decode's contract exactly
+// (input bytes -> { ok, err, w, h, rgba }; fail-closed refusals with EMPTY
+// payload; determinism: same input -> element-wise identical output, pinned
+// by the oracle tests). No filesystem, no host services, no clock, no RNG -
+// wasip1-friendly like the rest of the core.
+//
+// ---------------------------------------------------------------------------
+// DECODER SCOPE (landed subset - staging decision, measured)
+// ---------------------------------------------------------------------------
+// IN:  a complete baseline JPEG file (SOI + segments + entropy-coded scan +
+//      EOI). Caller supplies bytes (Fs read is the caller's job - same
+//      boundary as png_decode / gltf_import).
+// LANDED: SOF0 (baseline sequential DCT), 8-bit samples, Huffman coding,
+//      grayscale (1 component) and YCbCr color (3 components); sampling
+//      factor combinations with Hmax % Hc == 0 and Vmax % Vc == 0 for every
+//      component (covers 1x1, 4:4:4, 4:2:2, 4:2:0, 4:1:1 and the exotic
+//      divisor-legal mixes); DRI restart intervals (RSTn resync at MCU
+//      boundaries); APP0-APP15 / COM skipped (APP14 Adobe transform gated:
+//      only transform 0 = YCbCr accepted); quant + Huffman tables validated
+//      per spec (Kraft over-subscription refuses; INCOMPLETE tables are
+//      ACCEPTED - missing codes simply never occur, a stray code fails the
+//      range walk at decode time); interleaved single scan only.
+// DEFERRED (documented blocker matrix - every one REFUSES fail-closed, none
+//      decodes silently wrong):
+//   - Progressive (SOF2 / multi-scan): needs successive-approximation +
+//     DC-error-refinement passes; SOF2 marker refuses JPEG_E_FORMAT.
+//   - Arithmetic coding (SOF9/SOF10 + DAC): different entropy stage; refuse.
+//   - 16-bit / lossless / differential / hierarchical (SOF1/3/5/6/7/13/14/15,
+//     DNL, SOP, DHP): refuse JPEG_E_FORMAT.
+//   - 4-component frames (CMYK/YCCK Adobe JPEG): refuse JPEG_E_FORMAT at
+//     SOF parse (the color-conversion lane is Y-only / YCbCr-only).
+//   - Non-interleaved or multi-scan baseline (ns != ncomp, second SOS):
+//     refuse JPEG_E_FORMAT (Pillow/libjpeg-turbo always emit one interleaved
+//     scan; the deferral keeps the MCU machinery single-path).
+//   - 4:1:1 oracle coverage: Pillow CANNOT emit 4:1:1 (measured: subsampling
+//     '4:1:1' falls back to 4:2:0 on Pillow 12.3.0), so the landed sampling
+//     matrix has no ground-truth witness for it even though the decoder
+//     handles it generically (divisor-legal path, same kernel as 4:2:0).
+//   - Restart-interval oracle coverage: Pillow cannot emit restart_interval
+//     either (measured); the DRI/RST code path is implemented defensively
+//     (span scan records RST positions; boundaries validate + resync) but
+//     carries NO ground-truth witness - documented gap, follow-up candidate
+//     (a hand-rolled encoder in the test generator would close it).
+//
+// ---------------------------------------------------------------------------
+// COLOR PIPELINE + ORACLE CONVENTION (read before touching the numbers)
+// ---------------------------------------------------------------------------
+// IDCT: separable f64 (two passes, FIXED operation order -> deterministic),
+//   cosine table ct[k*8+n] = cos((2n+1)*k*pi/16) computed once per decode
+//   via std.f64.cos. Pixel = floor(IDCT + 128.0 + 0.5) clamped [0,255]
+//   (round-half-up; the +128 undoes the encoder's level shift).
+// Chroma upsampling: NEAREST-neighbor replication (each subsampled sample
+//   fills an sx x sy pixel block, sx = Hmax/Hc, sy = Vmax/Vc). libjpeg-
+//   turbo's default "fancy" (smooth) upsampling differs at chroma edges.
+// YCbCr -> RGB (JFIF/JPEG Annex K formulas, limited-range BT.601 - the
+//   universal JPEG convention; Pillow/libjpeg use the same):
+//     R = Y + 1.40200 * (Cr - 128)
+//     G = Y - 0.34414 * (Cb - 128) - 0.71414 * (Cr - 128)
+//     B = Y + 1.77200 * (Cb - 128)
+//   computed in f64, round-half-up, clamped [0,255].
+// BIT-EXACTNESS VERDICT vs Pillow (libjpeg-turbo): NOT achievable, and the
+//   divergence is STRUCTURAL, not a bug: (1) libjpeg-turbo defaults to an
+//   INTEGER IDCT (jidctint/simd) with its own rounding, this decoder uses
+//   f64 float IDCT; (2) libjpeg's fixed-point color conversion rounds
+//   differently than the f64 formula above; (3) fancy vs nearest upsampling
+//   at chroma edges. The oracle tests therefore pin a MEASURED tolerance
+//   band (GTT_JPG_TOL, element-wise |decoded - Pillow ground truth| <= tol)
+//   instead of exact bytes; FLAT-color regions are expected to agree EXACTLY
+//   (DC-only blocks are exact under both pipelines when the quantized DC
+//   divides evenly - the quadrant assets lean on this). Determinism is the
+//   hard guarantee (same input -> identical output bytes, double-decode
+//   element-wise identical); cross-Pillow-version bit drift is absorbed by
+//   the tolerance band.
+//
+// ---------------------------------------------------------------------------
+// FAILURE MODEL (mirrors png_decode's shape: ok=false + code + EMPTY rgba)
+// ---------------------------------------------------------------------------
+//   1  JPEG_E_SIG       file shorter than 2B or SOI (FFD8) missing/wrong
+//   2  JPEG_E_TRUNC     segment length overruns the file; entropy span
+//                       unterminated (no marker before EOF); walk reaches EOF
+//                       without EOI; EOI before the scan completed; bit fetch
+//                       past the span end mid-decode; expected RST missing at
+//                       a restart boundary
+//   3  JPEG_E_FORMAT    unsupported variant (any SOF other than SOF0/DHT,
+//                       DNL/SOP/DHP), precision != 8, component count not in
+//                       {1,3}, zero dimensions, sampling factors 0 or >4 or
+//                       non-divisor of the frame maxima, duplicate component
+//                       ids, DQT Pq != 0 / Tq > 3 / duplicate id, DHT Tc > 1
+//                       / Th > 3 / duplicate id / total symbols outside
+//                       [1,256] / Kraft over-subscribed / DC symbol > 15,
+//                       SOF segment-length mismatch, referenced DQT/DHT
+//                       undefined, SOS ns != ncomp / ns outside [1,4] /
+//                       length mismatch / unknown component id / Ss != 0 /
+//                       Se != 63 / Ah-Al != 0, DRI interval 0 / length != 4 /
+//                       duplicate, APP14 transform != 0
+//   4  JPEG_E_MARKER    marker-placement violations: misaligned walk (a
+//                       non-FF byte where a marker must start), unknown or
+//                       reserved marker bytes (incl. TEM, JPGn, post-EOI
+//                       data), SOI again mid-file, RST outside the entropy
+//                       span, RST inside the span without a DRI
+//   5  JPEG_E_HUFF      entropy-stage violations: Huffman category > 15, AC
+//                       run crossing the block end (zp + run > 63), code
+//                       longer than 16 bits / no matching canonical code
+//   6  JPEG_E_SIZE      w*h beyond JPEG_MAX_PIXELS (checked at SOF parse,
+//                       before any allocation - division form, no overflow)
+// Code-priority notes (deterministic classification for ambiguous inputs):
+//   the marker walk is strictly sequential (first violation wins); SOF
+//   validation (incl. the dimension cap) precedes any entropy decode; a
+//   payload whose STRUCTURE is unsupported refuses in the class above, while
+//   the IMPORTER treats every jpeg_decode failure as a graceful
+//   GLTF_R_TEXTURE_SKIPPED fallback (the png_decode payload precedent -
+//   refusals stay reserved for reference-chain/mime problems).
+//
+// PERFORMANCE NOTE (honesty, png_decode's bitwise-CRC precedent): the bit
+//   reader is per-bit (no buffered refill) and the IDCT allocates two 64-
+//   entry f64 vectors per block; ample for import-lane textures, a buffered
+//   reader + reusable scratch buffers are a documented optimization, not a
+//   correctness gap.
+
+pub const JPEG_OK: u64 = 0u64
+pub const JPEG_E_SIG: u64 = 1u64
+pub const JPEG_E_TRUNC: u64 = 2u64
+pub const JPEG_E_FORMAT: u64 = 3u64
+pub const JPEG_E_MARKER: u64 = 4u64
+pub const JPEG_E_HUFF: u64 = 5u64
+pub const JPEG_E_SIZE: u64 = 6u64
+
+/// Pixel-count cap for one image (mirrors PNG_MAX_PIXELS: 4096x4096 =
+/// 16,777,216 px). Generous for game textures; bounds worst-case allocation
+/// fail-closed (checked at SOF parse, before any allocation).
+pub const JPEG_MAX_PIXELS: u64 = 16777216u64
+
+/// One decoded image (mirrors PngImage's shape). ok=false carries err
+/// (JPEG_E_*) with an EMPTY rgba vector (fail-closed, zero partial-state
+/// leakage). On success rgba holds w*h*4 bytes (RGBA8, row-major, top row
+/// first - JPEG row 0 == image TOP row == engine UV v==0, the same
+/// no-flip convention as png_decode).
+pub struct JpegImage {
+    pub ok: bool
+    pub err: u64
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+/// One quantization table (tq = table id 0..3; vals in NATURAL order -
+/// dezigzagged from the DQT payload at parse).
+struct JpegQTab {
+    tq: u64
+    vals: Vec<u64>
+}
+
+/// One Huffman table, precomputed for the spec F.3 canonical range walk:
+/// counts[l] = number of codes of length l (l in 1..16, index 0 unused);
+/// fc[l] = first (lowest) code value of length l; sym_first[l] = offset into
+/// syms where the length-l group starts; syms = symbol values in canonical
+/// order (grouped by length, ascending within a length - the DHT payload
+/// order). tc/th record the table class (0 DC / 1 AC) + id for lookup.
+struct JpegHuff {
+    tc: u64
+    th: u64
+    counts: Vec<u64>
+    fc: Vec<u64>
+    sym_first: Vec<u64>
+    syms: Vec<u64>
+}
+
+/// One frame component (SOF0 entry; td/ta filled at SOS parse - table ids).
+@derive(Copy)
+struct JpegComp {
+    cid: u64
+    hx: u64
+    vy: u64
+    tq: u64
+    td: i64
+    ta: i64
+}
+
+/// Entropy-stream bit-reader state: pos = next byte index, cur = the current
+/// byte's bits (valid while bitidx < 8), bitidx = bits consumed in cur.
+@derive(Copy)
+struct JbSt {
+    pos: u64
+    cur: u64
+    bitidx: u64
+}
+
+/// Zigzag scan order: zscan[k] = the natural (raster) index of the k-th
+/// coefficient in zigzag order (ITU T.81 Figure A.6; verified against the
+/// definitional diagonal walk in the part-20 generator). DQT payloads store
+/// values in zigzag order; AC codes address coefficients by zigzag position.
+fn jpeg_zscan() -> Vec<u64> {
+    let z = Vec.new<u64>()
+    let seq: [u64; 64] = [
+    0u64, 1u64, 8u64, 16u64, 9u64, 2u64, 3u64, 10u64,
+    17u64, 24u64, 32u64, 25u64, 18u64, 11u64, 4u64, 5u64,
+    12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64,
+    27u64, 20u64, 13u64, 6u64, 7u64, 14u64, 21u64, 28u64,
+    35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64,
+    29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64,
+    58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64,
+    53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
+    ]
+    let i = 0u64
+    while i < 64u64 {
+        z.push(seq[i])
+        i = i + 1u64
+    }
+    return z
+}
+
+/// IDCT cosine table: ct[k*8+n] = cos((2n+1)*k*pi/16) (f64, computed once
+/// per decode; fixed argument order -> deterministic on a given platform;
+/// the oracle comparison is tolerance-based because libjpeg-turbo uses an
+/// integer IDCT - see the COLOR PIPELINE banner).
+fn jpeg_cos_table() -> Vec<f64> {
+    let ct = Vec.filled<f64>(64, 0.0f64)
+    let k = 0u64
+    while k < 8u64 {
+        let n = 0u64
+        while n < 8u64 {
+            ct[k * 8u64 + n] = std.f64.cos((2.0f64 * n.to_f64() + 1.0f64) * k.to_f64() * 0.19634954084936207f64)
+            n = n + 1u64
+        }
+        k = k + 1u64
+    }
+    return ct
+}
+
+/// Clamp a floored f64 sample value into [0,255] as u8.
+fn jpeg_clamp255(v: f64) -> u8 {
+    if v < 0.0f64 {
+        return 0u8
+    }
+    if v > 255.0f64 {
+        return 255u8
+    }
+    let iv = v.to_i64()
+    if iv < 0i64 {
+        return 0u8
+    }
+    if iv > 255i64 {
+        return 255u8
+    }
+    return iv.to_u8()
+}
+
+/// Find a quantization table by id (linear - at most 4 entries).
+fn jpeg_qtab_find(tabs: Vec<JpegQTab>, tq: u64) -> Option<u64> {
+    let i = 0u64
+    while i < tabs.len() {
+        if tabs[i].tq == tq {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Find a Huffman table by (class, id) (linear - at most 8 entries).
+fn jpeg_huff_find(tabs: Vec<JpegHuff>, tc: u64, th: u64) -> Option<u64> {
+    let i = 0u64
+    while i < tabs.len() {
+        if tabs[i].tc == tc && tabs[i].th == th {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// One bit from the entropy stream (MSB-first within each byte; FF00 stuffing
+/// consumed transparently). Any fetch past the span end refuses TRUNC - the
+/// per-bit reader has NO lookahead, so a failed fetch means the decoder
+/// wanted a bit that does not exist (precise truncation detection; the
+/// normal-completion case never fetches past the last real symbol).
+fn jb_bit(b: [u8], end: u64, mut st: JbSt, mut err: u64) -> u64 {
+    if st.bitidx == 0u64 {
+        loop {
+            if st.pos >= end {
+                err = JPEG_E_TRUNC
+                return 0u64
+            }
+            let bb = b[st.pos].to_u64()
+            if bb != 0xFFu64 {
+                st.cur = bb
+                st.pos = st.pos + 1u64
+                break
+            }
+            if st.pos + 1u64 >= end {
+                err = JPEG_E_TRUNC
+                return 0u64
+            }
+            let nb = b[st.pos + 1u64].to_u64()
+            if nb == 0x00u64 {
+                st.cur = 0xFFu64
+                st.pos = st.pos + 2u64
+                break
+            }
+            // A marker/RST byte where data was expected: the entropy segment
+            // ended early (truncation class - restart placement is validated
+            // separately at MCU boundaries, which seek by recorded position).
+            err = JPEG_E_TRUNC
+            return 0u64
+        }
+    }
+    let v = (st.cur >> (7u64 - st.bitidx)) & 1u64
+    st.bitidx = st.bitidx + 1u64
+    if st.bitidx == 8u64 {
+        st.bitidx = 0u64
+    }
+    return v
+}
+
+/// n bits (1..15) MSB-first as one unsigned value.
+fn jb_bits(b: [u8], end: u64, n: u64, mut st: JbSt, mut err: u64) -> u64 {
+    let v = 0u64
+    let i = 0u64
+    while i < n {
+        let bit = jb_bit(b, end, mut st, mut err)
+        if gt_fail(err) {
+            return 0u64
+        }
+        v = v * 2u64 + bit
+        i = i + 1u64
+    }
+    return v
+}
+
+/// Decode ONE Huffman symbol (spec F.3 canonical range walk): accumulate
+/// bits MSB-first; the accumulated (length, code) pair identifies the symbol
+/// via the canonical order within its length group. Incomplete tables are
+/// accepted at build time; a prefix that matches nothing walks to 16 bits
+/// and refuses HUFF (termination guaranteed).
+fn jpeg_huff_sym(tab: JpegHuff, b: [u8], end: u64, mut st: JbSt, mut err: u64) -> u64 {
+    let code = 0u64
+    let l = 0u64
+    loop {
+        let bit = jb_bit(b, end, mut st, mut err)
+        if gt_fail(err) {
+            return 0u64
+        }
+        code = code * 2u64 + bit
+        l = l + 1u64
+        if l > 16u64 {
+            err = JPEG_E_HUFF
+            return 0u64
+        }
+        let cl = tab.counts[l]
+        if cl > 0u64 && code >= tab.fc[l] && code < tab.fc[l] + cl {
+            return tab.syms[tab.sym_first[l] + (code - tab.fc[l])]
+        }
+    }
+}
+
+/// One 8x8 inverse DCT (separable f64, FIXED operation order -> deterministic).
+/// Input: 64 dequantized coefficients in NATURAL order. Output: 64 samples in
+/// the level-shifted domain (pixel = sample + 128, applied + clamped by the
+/// caller). DC-only check: X[0][0] = A -> every sample = A/8 (the normalization
+/// the flat-color oracles lean on).
+fn jpeg_idct(cf: Vec<f64>, ct: Vec<f64>) -> Vec<f64> {
+    // Pass 1 (columns of the coefficient matrix): tmp[x*8+v] =
+    //   sum_u C(u) * cf[u*8+v] * cos((2x+1)*u*pi/16),  C(0) = 1/sqrt(2).
+    let tmp = Vec.filled<f64>(64, 0.0f64)
+    let x = 0u64
+    while x < 8u64 {
+        let v = 0u64
+        while v < 8u64 {
+            let acc = 0.0f64
+            let u = 0u64
+            while u < 8u64 {
+                let cu = if u == 0u64 { 0.7071067811865476f64 } else { 1.0f64 }
+                acc = acc + cu * cf[u * 8u64 + v] * ct[u * 8u64 + x]
+                u = u + 1u64
+            }
+            tmp[x * 8u64 + v] = acc
+            v = v + 1u64
+        }
+        x = x + 1u64
+    }
+    // Pass 2 (rows): s[x*8+y] = 0.25 * sum_v C(v) * tmp[x*8+v] *
+    //   cos((2y+1)*v*pi/16).
+    let out = Vec.filled<f64>(64, 0.0f64)
+    let x2 = 0u64
+    while x2 < 8u64 {
+        let y = 0u64
+        while y < 8u64 {
+            let acc = 0.0f64
+            let v = 0u64
+            while v < 8u64 {
+                let cv = if v == 0u64 { 0.7071067811865476f64 } else { 1.0f64 }
+                acc = acc + cv * tmp[x2 * 8u64 + v] * ct[v * 8u64 + y]
+                v = v + 1u64
+            }
+            out[x2 * 8u64 + y] = 0.25f64 * acc
+            y = y + 1u64
+        }
+        x2 = x2 + 1u64
+    }
+    return out
+}
+
+/// Internal decode: .None signals refusal (err set). Builds the full
+/// JpegImage on success. Mirrors png_decode_inner's shape (one sequential
+/// pass: marker walk -> table/frame capture -> entropy decode -> merge).
+fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
+    // ---- signature ----
+    if bytes.len() < 2u64 {
+        err = JPEG_E_SIG
+        return .None
+    }
+    if bytes[0] != 0xFFu8 || bytes[1] != 0xD8u8 {
+        err = JPEG_E_SIG
+        return .None
+    }
+    // ---- state ----
+    let dqs = Vec.new<JpegQTab>()
+    let dhts = Vec.new<JpegHuff>()
+    let comps = Vec.new<JpegComp>()
+    let zscan = jpeg_zscan()
+    let ct = jpeg_cos_table()
+    let sof_seen = false
+    let sos_seen = false
+    let scan_done = false
+    let have_eoi = false
+    let dri = 0u64
+    let fw = 0u64
+    let fh = 0u64
+    let ncomp = 0u64
+    let hmax = 0u64
+    let vmax = 0u64
+    let span_end = 0u64
+    let rst_pos = Vec.new<u64>()
+    let scan_start = 0u64
+    // Per-component planes at FULL resolution (filled by the entropy decode;
+    // declared here so the post-walk merge can read them).
+    let planes = Vec.new<u8>()
+    let pos = 2u64
+    // ---- marker walk ----
+    while pos < bytes.len() {
+        // Marker alignment: fill bytes (0xFF runs) skipped; a non-FF byte
+        // where a marker must start is a misaligned stream.
+        if bytes[pos] != 0xFFu8 {
+            err = JPEG_E_MARKER
+            return .None
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFFu8 {
+            pos = pos + 1u64
+        }
+        if pos >= bytes.len() {
+            err = JPEG_E_TRUNC
+            return .None
+        }
+        let m = bytes[pos].to_u64()
+        pos = pos + 1u64
+        if m == 0xD9u64 {
+            // EOI: the scan must have completed; trailing data refuses
+            // (mirrors png_decode's post-IEND discipline).
+            if !sof_seen || !sos_seen || !scan_done {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            if pos < bytes.len() {
+                err = JPEG_E_MARKER
+                return .None
+            }
+            have_eoi = true
+            // pos == len here: the loop exits naturally.
+        } else if m == 0xC0u64 {
+            // ---- SOF0 (baseline frame header) ----
+            if sof_seen || sos_seen {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if pos + 2u64 > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let sl = bytes[pos].to_u64() * 256u64 + bytes[pos + 1u64].to_u64()
+            if sl < 2u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if pos + sl > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let seg_at = pos + 2u64
+            let seg_end = pos + sl
+            pos = seg_end
+            let plen = seg_end - seg_at
+            if plen < 6u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            let prec = bytes[seg_at].to_u64()
+            let fh2 = bytes[seg_at + 1u64].to_u64() * 256u64 + bytes[seg_at + 2u64].to_u64()
+            let fw2 = bytes[seg_at + 3u64].to_u64() * 256u64 + bytes[seg_at + 4u64].to_u64()
+            let nc = bytes[seg_at + 5u64].to_u64()
+            if plen != 6u64 + 3u64 * nc {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if prec != 8u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if nc != 1u64 && nc != 3u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if fw2 == 0u64 || fh2 == 0u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            // Dimension cap BEFORE any allocation (division form: no w*h
+            // overflow) - the PNG_TOOLARGE precedent.
+            if fw2 > JPEG_MAX_PIXELS / fh2 {
+                err = JPEG_E_SIZE
+                return .None
+            }
+            let ci = 0u64
+            let nh = 0u64
+            let nv = 0u64
+            while ci < nc {
+                let ca = seg_at + 6u64 + ci * 3u64
+                let cid = bytes[ca].to_u64()
+                let hv = bytes[ca + 1u64].to_u64()
+                let tq = bytes[ca + 2u64].to_u64()
+                let hx = hv >> 4u64
+                let vy = hv & 15u64
+                if cid == 0u64 || cid > 255u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if hx == 0u64 || hx > 4u64 || vy == 0u64 || vy > 4u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if tq > 3u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                // Duplicate component id: fail-closed (spec: unique ids).
+                let dj = 0u64
+                while dj < ci {
+                    if comps[dj].cid == cid {
+                        err = JPEG_E_FORMAT
+                        return .None
+                    }
+                    dj = dj + 1u64
+                }
+                if jpeg_qtab_find(dqs, tq).is_none() {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if hx > nh {
+                    nh = hx
+                }
+                if vy > nv {
+                    nv = vy
+                }
+                comps.push(JpegComp { cid: cid, hx: hx, vy: vy, tq: tq, td: -1i64, ta: -1i64 })
+                ci = ci + 1u64
+            }
+            // Divisor boundary (documented): every component's factors must
+            // divide the frame maxima (all standard combinations pass; the
+            // non-divisor mix would need fractional replication).
+            let di = 0u64
+            while di < nc {
+                if nh % comps[di].hx != 0u64 || nv % comps[di].vy != 0u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                di = di + 1u64
+            }
+            fw = fw2
+            fh = fh2
+            ncomp = nc
+            hmax = nh
+            vmax = nv
+            sof_seen = true
+        } else if m == 0xDBu64 {
+            // ---- DQT (quantization tables) ----
+            if pos + 2u64 > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let sl = bytes[pos].to_u64() * 256u64 + bytes[pos + 1u64].to_u64()
+            if sl < 2u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if pos + sl > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let seg_at = pos + 2u64
+            let seg_end = pos + sl
+            pos = seg_end
+            let q = seg_at
+            while q < seg_end {
+                let ptq = bytes[q].to_u64()
+                q = q + 1u64
+                let pq = ptq >> 4u64
+                let tq = ptq & 15u64
+                if pq != 0u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if tq > 3u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if jpeg_qtab_find(dqs, tq).is_some() {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if q + 64u64 > seg_end {
+                    err = JPEG_E_TRUNC
+                    return .None
+                }
+                let vals = Vec.filled<u64>(64, 0u64)
+                let k = 0u64
+                while k < 64u64 {
+                    // DQT stores zigzag-ordered values; zscan[k] maps the
+                    // k-th zigzag slot to its natural index.
+                    vals[zscan[k]] = bytes[q + k].to_u64()
+                    k = k + 1u64
+                }
+                q = q + 64u64
+                dqs.push(JpegQTab { tq: tq, vals: vals })
+            }
+        } else if m == 0xC4u64 {
+            // ---- DHT (Huffman tables) ----
+            if pos + 2u64 > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let sl = bytes[pos].to_u64() * 256u64 + bytes[pos + 1u64].to_u64()
+            if sl < 2u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if pos + sl > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let seg_at = pos + 2u64
+            let seg_end = pos + sl
+            pos = seg_end
+            let q = seg_at
+            while q < seg_end {
+                let ptc = bytes[q].to_u64()
+                q = q + 1u64
+                let tc = ptc >> 4u64
+                let th = ptc & 15u64
+                if tc > 1u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if th > 3u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if jpeg_huff_find(dhts, tc, th).is_some() {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if q + 16u64 > seg_end {
+                    err = JPEG_E_TRUNC
+                    return .None
+                }
+                let counts = Vec.filled<u64>(17, 0u64)
+                let total = 0u64
+                let l = 1u64
+                while l <= 16u64 {
+                    counts[l] = bytes[q + l - 1u64].to_u64()
+                    total = total + counts[l]
+                    l = l + 1u64
+                }
+                q = q + 16u64
+                if total == 0u64 || total > 256u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if q + total > seg_end {
+                    err = JPEG_E_TRUNC
+                    return .None
+                }
+                // Kraft inequality (scaled by 2^16): over-subscribed tables
+                // refuse (ambiguous decode); incomplete tables are ACCEPTED
+                // (documented scope note above).
+                let kraft = 0u64
+                let kl = 1u64
+                while kl <= 16u64 {
+                    kraft = kraft + (counts[kl] << (16u64 - kl))
+                    kl = kl + 1u64
+                }
+                if kraft > 65536u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                // Canonical first-code values (spec F.1 recurrence).
+                let fc = Vec.filled<u64>(17, 0u64)
+                let fl = 2u64
+                while fl <= 16u64 {
+                    fc[fl] = (fc[fl - 1u64] + counts[fl - 1u64]) << 1u64
+                    fl = fl + 1u64
+                }
+                let sym_first = Vec.filled<u64>(17, 0u64)
+                let syms = Vec.new<u64>()
+                let gl = 1u64
+                while gl <= 16u64 {
+                    sym_first[gl] = syms.len()
+                    let sj = 0u64
+                    while sj < counts[gl] {
+                        let sv = bytes[q + sj].to_u64()
+                        // DC tables carry categories 0..15 only.
+                        if tc == 0u64 && sv > 15u64 {
+                            err = JPEG_E_FORMAT
+                            return .None
+                        }
+                        syms.push(sv)
+                        sj = sj + 1u64
+                    }
+                    q = q + counts[gl]
+                    gl = gl + 1u64
+                }
+                dhts.push(JpegHuff { tc: tc, th: th, counts: counts, fc: fc, sym_first: sym_first, syms: syms })
+            }
+        } else if m == 0xDDu64 {
+            // ---- DRI (restart interval) ----
+            if sos_seen {
+                err = JPEG_E_MARKER
+                return .None
+            }
+            if dri != 0u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if pos + 2u64 > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let sl = bytes[pos].to_u64() * 256u64 + bytes[pos + 1u64].to_u64()
+            if sl != 4u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if pos + sl > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let seg_at = pos + 2u64
+            pos = pos + sl
+            let iv = bytes[seg_at].to_u64() * 256u64 + bytes[seg_at + 1u64].to_u64()
+            if iv == 0u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            dri = iv
+        } else if (m >= 0xE0u64 && m <= 0xEFu64) || m == 0xFEu64 {
+            // ---- APP0-APP15 / COM: skipped (length-prefixed) ----
+            if pos + 2u64 > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let sl = bytes[pos].to_u64() * 256u64 + bytes[pos + 1u64].to_u64()
+            if sl < 2u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if pos + sl > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let seg_at = pos + 2u64
+            let seg_end = pos + sl
+            if m == 0xEEu64 {
+                // APP14 (Adobe): the transform byte gates YCbCr-only support
+                // ("Adobe" identifier + version/flags0/flags1 + transform;
+                // 0 = YCbCr accepted, 1 = YCCK / 2 = RGB refuse).
+                let plen = seg_end - seg_at
+                if plen >= 12u64 && bytes[seg_at] == 0x41u8 && bytes[seg_at + 1u64] == 0x64u8 && bytes[seg_at + 2u64] == 0x6Fu8 && bytes[seg_at + 3u64] == 0x62u8 && bytes[seg_at + 4u64] == 0x65u8 {
+                    let tr = bytes[seg_at + 11u64].to_u64()
+                    if tr != 0u64 {
+                        err = JPEG_E_FORMAT
+                        return .None
+                    }
+                }
+            }
+            pos = seg_end
+        } else if m == 0xDAu64 {
+            // ---- SOS (start of scan) + entropy decode ----
+            if !sof_seen {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            if sos_seen {
+                // Multi-scan (progressive-style) baseline: deferred.
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if pos + 2u64 > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let sl = bytes[pos].to_u64() * 256u64 + bytes[pos + 1u64].to_u64()
+            if sl < 2u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if pos + sl > bytes.len() {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            let seg_at = pos + 2u64
+            let seg_end = pos + sl
+            pos = seg_end
+            let plen = seg_end - seg_at
+            if plen < 4u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            let ns = bytes[seg_at].to_u64()
+            if ns < 1u64 || ns > 4u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            // Interleaved-only (documented deferral): the scan must cover
+            // every frame component (Pillow/libjpeg-turbo always emit this).
+            if ns != ncomp {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            if plen != 1u64 + 2u64 * ns + 3u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            let si = 0u64
+            while si < ns {
+                let ca = seg_at + 1u64 + si * 2u64
+                let cs = bytes[ca].to_u64()
+                let ptda = bytes[ca + 1u64].to_u64()
+                let td = ptda >> 4u64
+                let ta = ptda & 15u64
+                if td > 3u64 || ta > 3u64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                let found = -1i64
+                let fj = 0u64
+                while fj < ncomp {
+                    if comps[fj].cid == cs {
+                        found = fj.to_i64()
+                    }
+                    fj = fj + 1u64
+                }
+                if found < 0i64 {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                if jpeg_huff_find(dhts, 0u64, td).is_none() || jpeg_huff_find(dhts, 1u64, ta).is_none() {
+                    err = JPEG_E_FORMAT
+                    return .None
+                }
+                comps[found.to_u64()].td = td.to_i64()
+                comps[found.to_u64()].ta = ta.to_i64()
+                si = si + 1u64
+            }
+            let ss = bytes[seg_at + 1u64 + 2u64 * ns].to_u64()
+            let se = bytes[seg_at + 2u64 + 2u64 * ns].to_u64()
+            let ahAl = bytes[seg_at + 3u64 + 2u64 * ns].to_u64()
+            if ss != 0u64 || se != 63u64 || ahAl != 0u64 {
+                err = JPEG_E_FORMAT
+                return .None
+            }
+            // ---- entropy span scan: locate the scan's end (the next real
+            // marker) and record RST positions (DRI active). Stuffing (FF00)
+            // is transparent; an unterminated span is truncation. ----
+            scan_start = pos
+            let sp = pos
+            let terminated = false
+            while sp < bytes.len() {
+                let bb = bytes[sp]
+                if bb != 0xFFu8 {
+                    sp = sp + 1u64
+                    continue
+                }
+                if sp + 1u64 >= bytes.len() {
+                    err = JPEG_E_TRUNC
+                    return .None
+                }
+                let nb = bytes[sp + 1u64].to_u64()
+                if nb == 0x00u64 {
+                    sp = sp + 2u64
+                    continue
+                }
+                if nb >= 0xD0u64 && nb <= 0xD7u64 {
+                    if dri == 0u64 {
+                        err = JPEG_E_MARKER
+                        return .None
+                    }
+                    rst_pos.push(sp)
+                    sp = sp + 2u64
+                    continue
+                }
+                span_end = sp
+                terminated = true
+                break
+            }
+            if !terminated {
+                err = JPEG_E_TRUNC
+                return .None
+            }
+            pos = span_end
+            sos_seen = true
+            scan_done = true
+            // ---- entropy decode (baseline sequential, MCU-ordered) ----
+            let mcux = hmax * 8u64
+            let mcuy = vmax * 8u64
+            let mxn = (fw + mcux - 1u64) / mcux
+            let myn = (fh + mcuy - 1u64) / mcuy
+            let total_mcus = mxn * myn
+            // Subsampled components replicate into the planes during the MCU
+            // loop; the merge reads them directly.
+            planes = Vec.filled<u8>(ncomp * fw * fh, 0u8)
+            let dcp = Vec.filled<i64>(ncomp, 0i64)
+            let st = JbSt { pos: scan_start, cur: 0u64, bitidx: 0u64 }
+            let rst_i = 0u64
+            let coefs = Vec.filled<f64>(64, 0.0f64)
+            let mcu = 0u64
+            while mcu < total_mcus {
+                // Restart boundary: seek to the recorded RST, reset the bit
+                // buffer + DC predictors (the span scanner validated the RST
+                // positions; the byte-level check below is defense-in-depth).
+                if dri > 0u64 && mcu > 0u64 && mcu % dri == 0u64 {
+                    if rst_i >= rst_pos.len() {
+                        err = JPEG_E_TRUNC
+                        return .None
+                    }
+                    let rp = rst_pos[rst_i]
+                    if bytes[rp] != 0xFFu8 || bytes[rp + 1u64] < 0xD0u8 || bytes[rp + 1u64] > 0xD7u8 {
+                        err = JPEG_E_TRUNC
+                        return .None
+                    }
+                    st.pos = rp + 2u64
+                    st.cur = 0u64
+                    st.bitidx = 0u64
+                    rst_i = rst_i + 1u64
+                    let rc = 0u64
+                    while rc < ncomp {
+                        dcp[rc] = 0i64
+                        rc = rc + 1u64
+                    }
+                }
+                let mx = mcu % mxn
+                let my = mcu / mxn
+                let base_x = mx * mcux
+                let base_y = my * mcuy
+                let c = 0u64
+                while c < ncomp {
+                    let comp = comps[c]
+                    let di = jpeg_huff_find(dhts, 0u64, comp.td.to_u64())
+                    let ai = jpeg_huff_find(dhts, 1u64, comp.ta.to_u64())
+                    let qi = jpeg_qtab_find(dqs, comp.tq)
+                    if di.is_none() || ai.is_none() || qi.is_none() {
+                        err = JPEG_E_FORMAT
+                        return .None
+                    }
+                    if di is .Some(div) && ai is .Some(aiv) && qi is .Some(qiv) {
+                        let dc_tab = dhts[div]
+                        let ac_tab = dhts[aiv]
+                        let qt = dqs[qiv]
+                        let sx = hmax / comp.hx
+                        let sy = vmax / comp.vy
+                        let br = 0u64
+                        while br < comp.vy {
+                            let bc = 0u64
+                            while bc < comp.hx {
+                                // Zero the coefficient buffer (reused across blocks).
+                                let zz = 0u64
+                                while zz < 64u64 {
+                                    coefs[zz] = 0.0f64
+                                    zz = zz + 1u64
+                                }
+                                // ---- DC coefficient (category + sign extension) ----
+                                let cat = jpeg_huff_sym(dc_tab, bytes, span_end, mut st, mut err)
+                                if gt_fail(err) {
+                                    return .None
+                                }
+                                if cat > 15u64 {
+                                    err = JPEG_E_HUFF
+                                    return .None
+                                }
+                                let diff = 0i64
+                                if cat > 0u64 {
+                                    let dv = jb_bits(bytes, span_end, cat, mut st, mut err)
+                                    if gt_fail(err) {
+                                        return .None
+                                    }
+                                    if dv < (1u64 << (cat - 1u64)) {
+                                        // Negative extension: subtract in the
+                                        // i64 domain (the u64 difference would
+                                        // underflow - measured trap).
+                                        diff = dv.to_i64() - ((1u64 << cat) - 1u64).to_i64()
+                                    } else {
+                                        diff = dv.to_i64()
+                                    }
+                                }
+                                dcp[c] = dcp[c] + diff
+                                coefs[0] = (dcp[c] * qt.vals[0].to_i64()).to_f64()
+                                // ---- AC coefficients (run/level + category) ----
+                                // Loop bound zp < 64: a FULL block completes
+                                // implicitly (no trailing EOB - the standard
+                                // encoder behavior; the next symbol belongs to
+                                // the next block).
+                                let zp = 1u64
+                                while zp < 64u64 {
+                                    let rs = jpeg_huff_sym(ac_tab, bytes, span_end, mut st, mut err)
+                                    if gt_fail(err) {
+                                        return .None
+                                    }
+                                    if rs == 0u64 {
+                                        break
+                                    }
+                                    let run = rs >> 4u64
+                                    let lev = rs & 15u64
+                                    if zp + run > 63u64 {
+                                        err = JPEG_E_HUFF
+                                        return .None
+                                    }
+                                    if lev > 0u64 {
+                                        let lv = jb_bits(bytes, span_end, lev, mut st, mut err)
+                                        if gt_fail(err) {
+                                            return .None
+                                        }
+                                        let val = lv.to_i64()
+                                        let sval = if lv < (1u64 << (lev - 1u64)) {
+                                            val - ((1u64 << lev) - 1u64).to_i64()
+                                        } else {
+                                            val
+                                        }
+                                        let nat = zscan[zp + run]
+                                        coefs[nat] = (sval * qt.vals[nat].to_i64()).to_f64()
+                                    }
+                                    zp = zp + run + 1u64
+                                }
+                                // ---- IDCT + replicate into the component plane ----
+                                let samples = jpeg_idct(coefs, ct)
+                                let bx0 = base_x + bc * 8u64 * sx
+                                let by0 = base_y + br * 8u64 * sy
+                                let rr = 0u64
+                                while rr < 8u64 {
+                                    let cc = 0u64
+                                    while cc < 8u64 {
+                                        let sv = samples[rr * 8u64 + cc] + 128.0f64
+                                        let pv = std.f64.floor(sv + 0.5f64)
+                                        let cl = jpeg_clamp255(pv)
+                                        let dy = 0u64
+                                        while dy < sy {
+                                            let dx = 0u64
+                                            while dx < sx {
+                                                let px = bx0 + cc * sx + dx
+                                                let py = by0 + rr * sy + dy
+                                                if px < fw && py < fh {
+                                                    planes[c * fw * fh + py * fw + px] = cl
+                                                }
+                                                dx = dx + 1u64
+                                            }
+                                            dy = dy + 1u64
+                                        }
+                                        cc = cc + 1u64
+                                    }
+                                    rr = rr + 1u64
+                                }
+                                bc = bc + 1u64
+                            }
+                            br = br + 1u64
+                        }
+                    }
+                    c = c + 1u64
+                }
+                mcu = mcu + 1u64
+            }
+        } else if m == 0x01u64 || m == 0xD8u64 || (m >= 0xD0u64 && m <= 0xD7u64) {
+            // TEM / SOI-again / RST-outside-the-span: placement violations.
+            err = JPEG_E_MARKER
+            return .None
+        } else if m == 0xDCu64 || m == 0xD3u64 || m == 0xD4u64 || (m >= 0xC1u64 && m <= 0xCFu64) {
+            // Recognized-but-unsupported features: DNL, SOP, DHP and every
+            // SOF/DAC variant outside SOF0/DHT (progressive, arithmetic,
+            // lossless, 16-bit, differential, hierarchical).
+            err = JPEG_E_FORMAT
+            return .None
+        } else {
+            // Unknown/reserved marker bytes (incl. JPGn F0-FF, DE/DF, 00,
+            // 02-0F): fail-closed.
+            err = JPEG_E_MARKER
+            return .None
+        }
+    }
+    if !have_eoi {
+        err = JPEG_E_TRUNC
+        return .None
+    }
+    // ---- merge component planes -> canonical RGBA8 ----
+    let stride = fw * fh
+    let out = Vec.filled<u8>(stride * 4u64, 0u8)
+    let i = 0u64
+    while i < stride {
+        let o = i * 4u64
+        if ncomp == 1u64 {
+            // Grayscale: Y replicated to RGB (the Pillow L->RGB conversion).
+            let g = planes[i].to_u64()
+            out[o] = g.to_u8()
+            out[o + 1u64] = g.to_u8()
+            out[o + 2u64] = g.to_u8()
+            out[o + 3u64] = 255u8
+        } else {
+            // YCbCr -> RGB (JFIF/Annex K, limited-range BT.601 - see the
+            // COLOR PIPELINE banner for the formula + tolerance rationale).
+            let y = planes[i].to_f64()
+            let cb = planes[stride + i].to_f64()
+            let cr = planes[2u64 * stride + i].to_f64()
+            let r = y + 1.40200f64 * (cr - 128.0f64)
+            let g = y - 0.34414f64 * (cb - 128.0f64) - 0.71414f64 * (cr - 128.0f64)
+            let b = y + 1.77200f64 * (cb - 128.0f64)
+            out[o] = jpeg_clamp255(r)
+            out[o + 1u64] = jpeg_clamp255(g)
+            out[o + 2u64] = jpeg_clamp255(b)
+            out[o + 3u64] = 255u8
+        }
+        i = i + 1u64
+    }
+    return .Some(JpegImage { ok: true, err: JPEG_OK, w: fw, h: fh, rgba: out })
+}
+
+// ---------------------------------------------------------------------------
+// Public API (mirrors png_decode's surface exactly).
+// ---------------------------------------------------------------------------
+
+/// Decode a baseline JPEG file's bytes into canonical RGBA8. Fail-closed:
+/// ok=false + err code + empty rgba on any refusal (see the module code
+/// table). Scope: SOF0 / 8-bit / Huffman / interleaved single scan; the
+/// deferred variants refuse with their documented codes.
+pub fn jpeg_decode(bytes: [u8]) -> JpegImage {
+    let err = JPEG_OK
+    let d = jpeg_decode_inner(bytes, mut err)
+    if d.is_none() {
+        return JpegImage { ok: false, err: err, w: 0u64, h: 0u64, rgba: Vec.new<u8>() }
+    }
+    if d is .Some(img) {
+        return img
+    }
+    return JpegImage { ok: false, err: err, w: 0u64, h: 0u64, rgba: Vec.new<u8>() }
+}
+
+/// Option-shaped convenience view: None on any refusal.
+pub fn jpeg_decode_option(bytes: [u8]) -> Option<JpegImage> {
+    let img = jpeg_decode(bytes)
+    if img.ok {
+        return .Some(img)
+    }
+    return .None
+}
 /// Resolve ONE source image into a decoded GltfTex record (part 8 extraction
 /// of the baseColorTexture chain's decode body - the baseColor lane and all
 /// four slot lanes share it byte-for-byte). Pixels come from png_decode over
-/// the image's bufferView span or data-URI payload; on success the record is
+/// the image's bufferView span or data-URI payload (part 20: format-
+/// dispatched - PNG via png_decode, baseline JPEG via jpeg_decode; both
+/// produce canonical RGBA8, so the GltfTex ride and the R141 sampler wiring
+/// below are FORMAT-AGNOSTIC); on success the record is
 /// appended to `texs` and img2tex[si] memoized. Returns Some(tex_index);
 /// None means GRACEFUL payload-level failure (GLTF_R_TEXTURE_SKIPPED already
 /// reported at material `mat_i` - the caller leaves its base_tex/slot tex at
@@ -5428,11 +6612,17 @@ fn gt_resolve_image(parsed: GtParsed, tr: GtTexRef, si: u64, mat_i: u64, mut img
     let ir = parsed.imgrefs[si]
     // ---- gather the image bytes (owned copy) ----
     let img_bytes = Vec.new<u8>()
+    // Part 20: format dispatch - PNG (png_decode) or baseline JPEG
+    // (jpeg_decode). Both decoders produce canonical RGBA8, so everything
+    // downstream (the GltfTex ride, the R141 sampler wiring) is unchanged.
+    let fmt_jpeg = false
     if ir.uri.len() > 0u64 {
         // data-URI form: mirrors buffer rules exactly (external
         // uri -> E_EXT_URI; malformed payload -> E_DATA_URI via
-        // gt_data_uri). v1 accepts PNG media types only.
-        if !ir.uri.starts_with("data:image/png") {
+        // gt_data_uri). Part 20: PNG AND JPEG media types accepted.
+        if ir.uri.starts_with("data:image/jpeg") {
+            fmt_jpeg = true
+        } else if !ir.uri.starts_with("data:image/png") {
             if ir.uri.starts_with("data:") {
                 err = GLTF_E_TEXTURE
                 return .None
@@ -5451,10 +6641,13 @@ fn gt_resolve_image(parsed: GtParsed, tr: GtTexRef, si: u64, mat_i: u64, mut img
             }
         }
     } else {
-        // bufferView form: v1 decodes PNG payloads only.
-        if ir.mime != "image/png" {
+        // bufferView form: part 20 decodes PNG AND baseline JPEG payloads.
+        if ir.mime != "image/png" && ir.mime != "image/jpeg" {
             err = GLTF_E_TEXTURE
             return .None
+        }
+        if ir.mime == "image/jpeg" {
+            fmt_jpeg = true
         }
         if ir.bv.to_u64() >= parsed.bvs.len() {
             err = GLTF_E_TEXTURE
@@ -5478,8 +6671,38 @@ fn gt_resolve_image(parsed: GtParsed, tr: GtTexRef, si: u64, mat_i: u64, mut img
         }
     }
     // ---- decode + record ----
-    let img = png_decode(img_bytes.view_of())
-    if !img.ok {
+    // Format-dispatched decode (part 20): both lanes yield canonical RGBA8;
+    // a payload-level failure of EITHER format is the same graceful skip.
+    let dw = 0u64
+    let dh = 0u64
+    let drgba = Vec.new<u8>()
+    let dok = false
+    if fmt_jpeg {
+        let d = jpeg_decode(img_bytes.view_of())
+        if d.ok {
+            dok = true
+            dw = d.w
+            dh = d.h
+            let j = 0u64
+            while j < d.rgba.len() {
+                drgba.push(d.rgba[j])
+                j = j + 1u64
+            }
+        }
+    } else {
+        let d = png_decode(img_bytes.view_of())
+        if d.ok {
+            dok = true
+            dw = d.w
+            dh = d.h
+            let j = 0u64
+            while j < d.rgba.len() {
+                drgba.push(d.rgba[j])
+                j = j + 1u64
+            }
+        }
+    }
+    if !dok {
         // Payload-level failure: graceful factors fallback.
         reports.push(GltfReport { kind: GLTF_R_TEXTURE_SKIPPED, index: mat_i })
         return .None
@@ -5497,7 +6720,7 @@ fn gt_resolve_image(parsed: GtParsed, tr: GtTexRef, si: u64, mat_i: u64, mut img
         mnf = sp.min_filter
         mgf = sp.mag_filter
     }
-    texs.push(GltfTex { w: img.w, h: img.h, rgba: img.rgba, wrap_s: ws, wrap_t: wt, min_filter: mnf, mag_filter: mgf })
+    texs.push(GltfTex { w: dw, h: dh, rgba: drgba, wrap_s: ws, wrap_t: wt, min_filter: mnf, mag_filter: mgf })
     let tix = (texs.len() - 1u64).to_i64()
     img2tex[si] = tix
     return .Some(tix)

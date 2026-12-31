@@ -205,6 +205,30 @@ static int nh3d_draw_mesh_binuv1(const Nh3dHost *h, const float *verts, uint64_t
                                  const float *light, float ambient, int clear_first, int base_on);
 static int g_3d_binuv1_ready;
 static WGPURenderPipeline g_3d_pipe_binuv1;
+// Arc C part 18 (remaining binary-stage uv1 compositions): the ALPHA-uv1 and
+// MRT-uv1 lazy pipeline variants + their draw helpers (defined in the part-18
+// section after the part-17 binary uv1 section). BOTH share the part-14
+// multi-UV variant's resources - the 16-entry bind-group layout (g_3d_uv1_blay),
+// the bind group (g_3d_uvbg), the stride-60 vertex buffer (g_3d_uvbuf) and the
+// UvcU uniform (g_3d_uvcub) - so each JOINS the resize rebuild via site 15 with
+// ZERO new capture sites (their ensures route through nh3d_uv1_ensure; the
+// MRT-uv1 ensure ALSO routes through nh3d_mrt_ensure for the shared auxiliary
+// texture lifecycle). TENTATIVE defs of the part-18 globals the draw path
+// references before the section's real definitions (the skinning-lane
+// tentative-def pattern above; the ready flags merge with their zero-
+// initializers exactly).
+static int nh3d_alpha_uv1_ensure(const Nh3dHost *h);
+static int nh3d_mrt_uv1_ensure(const Nh3dHost *h);
+static int nh3d_draw_mesh_alpha_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
+                                    const uint16_t *idx, uint64_t ni, const float *view_proj,
+                                    const float *light, float ambient, int clear_first, int base_on);
+static int nh3d_draw_mesh_mrt_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
+                                  const uint16_t *idx, uint64_t ni, const float *view_proj,
+                                  const float *light, float ambient, int clear_first, int base_on);
+static int g_3d_alpha_uv1_ready;
+static WGPURenderPipeline g_3d_pipe_alpha_uv1;
+static int g_3d_mrt_uv1_ready;
+static WGPURenderPipeline g_3d_pipe_mrt_uv1;
 
 // ---- Shared 3D mesh core: perspective + depth buffer + Lambert ----
 // Host-independent wgpu C API shared by every native host (mac .m, win .c);
@@ -6836,6 +6860,34 @@ int nh3d_draw_mesh_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
             // landing). The binary uv1 variant samples the base-color atlas
             // through uv1 when this rides 1 (the gated var-btex shape).
             int bin_base_on = all_uv1 ? 1 : 0;
+            // Arc C part 18: the STAGE-KNOB COMPOSITIONS ride this base-only
+            // branch with the MAIN chain's precedence (nh3d_draw_mesh_slot's
+            // MRT > USER > cascade > PCF > alpha; PBR is OFF here). MRT ON ->
+            // the MRT-uv1 composition (top precedence - the MRT stage replaces
+            // the fragment stage AND adds the auxiliary attachment). USER /
+            // cascade / PCF knobs ON -> their compositions are DEFERRED (the
+            // header's feasibility matrix: each needs a dedicated bind-group
+            // layout + a new resize capture site; PCFP/CascU have no home in
+            // the shared 16-entry uv1 layout) - the draw falls through to the
+            // binary uv1 variant VERBATIM (the R143 behavior: those knobs stay
+            // ignored while uv1 consumption runs, the documented knob-exclusion
+            // pattern). alpha < 1.0 with NO higher knob -> the ALPHA-uv1
+            // composition (the R135 transparency conventions over the gated
+            // base sample). Else the binary uv1 variant (the R143 default).
+            // EVERY pre-part-18 combination is byte-identical by construction:
+            // the BV/BU witnesses run alpha 1.0 + MRT off, so they keep taking
+            // the R143 fall-through.
+            if (g_3d_mrt_on) {
+                return nh3d_draw_mesh_mrt_uv1(h, verts, nv, idx, ni, view_proj, light, ambient, clear_first, bin_base_on);
+            }
+            if (g_3d_user_on || g_3d_shl_casc_on[0] || g_3d_pcf_on) {
+                // Deferred-stage knobs active: the R143 fall-through (the
+                // binary uv1 variant; the knob stays ignored - documented).
+                return nh3d_draw_mesh_binuv1(h, verts, nv, idx, ni, view_proj, light, ambient, clear_first, bin_base_on);
+            }
+            if (g_3d_mat_alpha < 1.0f) {
+                return nh3d_draw_mesh_alpha_uv1(h, verts, nv, idx, ni, view_proj, light, ambient, clear_first, bin_base_on);
+            }
             return nh3d_draw_mesh_binuv1(h, verts, nv, idx, ni, view_proj, light, ambient, clear_first, bin_base_on);
         }
         if (slot_route && !all_uv1) return 1;
@@ -7273,6 +7325,583 @@ static int nh3d_draw_mesh_binuv1(const Nh3dHost *h, const float *verts, uint64_t
     return 0;
 }
 
+// ---- Arc C part 18: remaining binary-stage uv1 compositions (ALPHA + MRT) --
+// See render3d_common.h's ARC-C-PART-18 section for the full sign-off record
+// (the P0 probe verdicts, the five-stage feasibility matrix, the staging
+// decisions). The design in one paragraph: R143 brought base-uv1 routing to the
+// binary family's DEFAULT stage via the lazy stride-60 variant g_3d_pipe_binuv1.
+// This part extends the SAME lazy-variant pattern to two MORE binary-family
+// stages - the TRANSPARENT stage (fs_mesh_alpha: blend state SrcAlpha /
+// OneMinusSrcAlpha / Add + depth WRITE disabled, the R135 convention) and the
+// MRT stage (fs_mrt: TWO color targets, the struct-return naga-v29 shape) -
+// each as a SEPARATE WGSL source string carrying that stage's fragment body
+// VERBATIM (op order included) with ONE substitution: the base-color atlas
+// sample becomes the R142 gated var-btex shape (white-literal INERT default;
+// uniform-dependent branch - the R143 semantics verbatim). Both variants SHARE
+// the part-14 multi-UV variant's resources (the 16-entry layout g_3d_uv1_blay,
+// the bind group g_3d_uvbg, the stride-60 vertex buffer g_3d_uvbuf, the UvcU
+// uniform g_3d_uvcub) via nh3d_uv1_ensure - so each JOINS the resize rebuild
+// via site 15 with ZERO new capture sites; the MRT-uv1 ensure ALSO routes
+// through nh3d_mrt_ensure so the auxiliary target-1 texture lifecycle stays
+// single-sourced (the binuv1 DRY-waste precedent: the stride-32 siblings are
+// created alongside as a one-time lazy waste). The binding order MIRRORS THE
+// SHARED PART-14 UV1 BIND GROUP EXACTLY (MatU @5, BiasU @6, UvcU @15 - the
+// R143 mapping; the shared g_3d_uvbg fixes it). The routing rule in
+// nh3d_draw_mesh_uv1's base-only branch (PBR OFF) gains the stage-knob
+// compositions with the MAIN chain's precedence: MRT ON -> the MRT-uv1 variant
+// (top precedence); USER/cascade/PCF knobs ON -> DEFERRED stages fall through
+// to the binary uv1 variant VERBATIM (the R143 behavior - their compositions
+// need dedicated bind-group layouts + new resize capture sites, documented in
+// the header's matrix); alpha < 1.0 with no higher knob -> the ALPHA-uv1
+// variant; else the binary uv1 variant (the R143 default). Every existing
+// consumer is byte-identical by construction: the DEFAULT module strings are
+// NEVER touched, the new pipelines are separate objects reached ONLY through
+// the base-only routing branch (which no pre-part-18 witness combines with the
+// MRT knob or alpha < 1.0 - the BV/BU sections run alpha 1.0 + MRT off).
+
+// Alpha-uv1 WGSL: the kMesh3dBinUv1Wgsl declarations VERBATIM (stride-60
+// VsIn/VsOut, the 16-binding table in the shared uv1 order) with the
+// fs_mesh_alpha body substituted for fs_mesh_binuv1: the R135 coverage
+// composition (ea = clamp(matu.alpha x btex.a, 0, 1) - the base texel's alpha
+// rides the base coordinate routing, glTF's baseColorFactor.a x
+// baseColorTexture(uv1).a) emitted on EVERY return path; the EMI/OCC samples
+// STAY on uv0 (this arc routes ONLY baseColorTexture.texCoord). PRE-VERIFIED
+// end-to-end on real Metal / vendored wgpu-native v29 by the part-18 P0 probe
+// BEFORE wiring (the house abort-trap discipline): module parse + the
+// stride-60 six-attribute vertex state + the 16-entry layout + the blend-state
+// pipeline with depth-write OFF + the pixel oracles (discrimination: blended
+// BLUE-via-uv1 over a known dst EXACT; inert: white-btex blend EXACT).
+static const char kMesh3dAlphaUv1Wgsl[] =
+    "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f, @location(3) tan: vec4f, @location(4) uv1: vec2f, @location(5) uv1f: f32 };\n"
+    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f, @location(3) uv1: vec2f };\n"
+    "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
+    "struct BiasU { bias: f32 };\n"
+    // MatU: the SAME 64B layout as every other variant; fs_mesh_alpha_uv1
+    // CONSUMES ar/ag/ab + alpha (the ea coverage) + er/eg/eb + unlit +
+    // occ_strength (the lit path's ao term); metallic/roughness/cam*/pad* ride
+    // unused (the binary Lambert vocabulary). The upload site mirrors the uv1
+    // path verbatim (one source of truth).
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    // UvcU: the SAME 20B five-field layout as the part-14/16/17 variants. This
+    // stage consumes ONLY the FIFTH field base_uv1 (@16) - the slot flags ride
+    // unused (the binary variant has NO slot select() routing; slot requests
+    // are refused upstream when PBR is OFF).
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, pad: f32, base_uv1: f32 };\n"
+    "@group(0) @binding(0) var<uniform> vp: VP;\n"
+    "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(4) var csamp: sampler_comparison;\n"
+    // Arc C part 18: the BINDING ORDER MIRRORS THE SHARED PART-14 UV1 BIND GROUP
+    // (g_3d_uvbg) EXACTLY - MatU @5, BiasU @6 (NOT the main pipeline's
+    // 5=BiasU/6=MatU swap). Bindings 7/10/11/14 (the MR/NRM slot textures +
+    // samplers) stay DECLARED-UNUSED (layout symmetry - the R134 precedent).
+    "@group(0) @binding(5) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(6) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(7) var mr_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(8) var occ_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(10) var nrm_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(11) var mr_samp: sampler;\n"
+    "@group(0) @binding(12) var occ_samp: sampler;\n"
+    "@group(0) @binding(13) var emi_samp: sampler;\n"
+    "@group(0) @binding(14) var nrm_samp: sampler;\n"
+    "@group(0) @binding(15) var<uniform> uvc: UvcU;\n"
+    // vs_mesh_alpha_uv1: the stride-60 vertex stage - IDENTICAL to
+    // vs_mesh_binuv1 (tangent/presence declared-not-forwarded; uv1 @4 ->
+    // VsOut @3). A distinct entry name keeps the two modules' sources
+    // self-describing; each module is standalone.
+    "@vertex fn vs_mesh_alpha_uv1(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
+    "    o.nrm = i.nrm;\n"
+    "    o.uv = i.uv;\n"
+    "    o.lsp = vp.lvp * vec4f(i.pos, 1.0);\n"
+    "    o.uv1 = i.uv1;\n"
+    "    return o;\n"
+    "}\n"
+    // fs_mesh_alpha_uv1: the kMesh3dAlphaWgsl fs_mesh_alpha body VERBATIM with
+    // ONE substitution - the base-color atlas sample becomes the R142 gated
+    // var-btex shape (the R143 semantics verbatim). The ea coverage composes
+    // from btex.a (the gated texel's alpha - the base texture's alpha rides the
+    // base coordinate routing); the white-literal default makes the INERT
+    // outcome ea = clamp(matu.alpha x 1.0) = the factor alone (the R140 CPU
+    // arm's factors-only parity). Everything else is op-order-identical.
+    "@fragment fn fs_mesh_alpha_uv1(i: VsOut) -> @location(0) vec4f {\n"
+    "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
+    "    if (uvc.base_uv1 > 0.5) {\n"
+    "        btex = textureSample(tex, samp, i.uv1);\n"
+    "    }\n"
+    "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb;\n"
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
+    "    let ea = clamp(matu.alpha * btex.a, 0.0, 1.0);\n"
+    "    if (matu.unlit > 0.5) {\n"
+    "        return vec4f(alb + emv, ea);\n"
+    "    }\n"
+    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"
+    "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vp.light), 0.0);\n"
+    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
+    "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, ea);\n"
+    "}\n";
+
+// MRT-uv1 WGSL: the SAME stride-60 declarations + 16-binding table as
+// kMesh3dAlphaUv1Wgsl (MatU DECLARED-UNUSED here - the fs_mrt body reads no
+// material fields) with the kMrtFsWgsl fragment body substituted: the struct-
+// return FragOut shape (the naga-v29-verified MRT form) with target 0's albedo
+// sample becoming the gated var-btex shape. PRE-VERIFIED end-to-end on real
+// Metal / vendored wgpu-native v29 by the part-18 P0 probe: module parse + the
+// stride-60 vertex state + the TWO-target pipeline + the two-attachment pass +
+// the pixel oracles (c0 = BLUE-via-uv1 EXACT at ambient 1.0 over an all-lit
+// shadow map; c1 normal-debug INVARIANT across the base flag; inert white c0).
+static const char kMesh3dMrtUv1Wgsl[] =
+    "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f, @location(3) tan: vec4f, @location(4) uv1: vec2f, @location(5) uv1f: f32 };\n"
+    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f, @location(3) uv1: vec2f };\n"
+    "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, pad: f32, base_uv1: f32 };\n"
+    "@group(0) @binding(0) var<uniform> vp: VP;\n"
+    "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(4) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(5) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(6) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(7) var mr_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(8) var occ_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(10) var nrm_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(11) var mr_samp: sampler;\n"
+    "@group(0) @binding(12) var occ_samp: sampler;\n"
+    "@group(0) @binding(13) var emi_samp: sampler;\n"
+    "@group(0) @binding(14) var nrm_samp: sampler;\n"
+    "@group(0) @binding(15) var<uniform> uvc: UvcU;\n"
+    "struct FragOut { @location(0) c0: vec4f, @location(1) c1: vec4f };\n"
+    "@vertex fn vs_mesh_mrt_uv1(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
+    "    o.nrm = i.nrm;\n"
+    "    o.uv = i.uv;\n"
+    "    o.lsp = vp.lvp * vec4f(i.pos, 1.0);\n"
+    "    o.uv1 = i.uv1;\n"
+    "    return o;\n"
+    "}\n"
+    // fs_mrt_uv1: the kMrtFsWgsl fs_mrt body VERBATIM with ONE substitution -
+    // target 0's albedo sample becomes the R142 gated var-btex shape. Target 1
+    // (the normal-debug auxiliary view) is UNTOUCHED by the routing (the aux-
+    // invariance witness pins it). At ambient 1.0 over an all-lit shadow map
+    // target 0 reduces to btex IEEE-exactly (x * 1.0 commutes only with the
+    // identical op order - kept verbatim).
+    "@fragment fn fs_mrt_uv1(i: VsOut) -> FragOut {\n"
+    "    var o: FragOut;\n"
+    "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
+    "    if (uvc.base_uv1 > 0.5) {\n"
+    "        btex = textureSample(tex, samp, i.uv1);\n"
+    "    }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vp.light), 0.0);\n"
+    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
+    "    let c = btex.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    "    o.c0 = vec4f(c, 1.0);\n"
+    "    o.c1 = vec4f(i.nrm, 1.0);\n"
+    "    return o;\n"
+    "}\n";
+
+/// Arc C part 18: lazy creation of the ALPHA-uv1 pipeline variant. SHARES the
+/// part-14 multi-UV variant's resources by routing through nh3d_uv1_ensure (the
+/// R143 DRY precedent) - so the variant JOINS the resize rebuild via site 15
+/// with ZERO new capture sites. The pipeline carries the R135 TRANSPARENCY
+/// conventions VERBATIM (blend SrcAlpha / OneMinusSrcAlpha / Add on BOTH the
+/// color and alpha components + depth WRITE DISABLED with the Less test
+/// RETAINED) over the stride-60 six-attribute vertex state. Every creation
+/// gated on the engine-wide error counter (the R117 Phase-0 contract).
+/// Idempotent; g_3d_alpha_uv1_ready set LAST. Called ONLY from
+/// nh3d_draw_mesh_alpha_uv1.
+static int nh3d_alpha_uv1_ensure(const Nh3dHost *h) {
+    if (g_3d_alpha_uv1_ready) return 1;
+    if (!nh3d_uv1_ensure(h)) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_uv1_blay == NULL || g_3d_uvbg == NULL) return 0;
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kMesh3dAlphaUv1Wgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-pipeline-alpha-uv1");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    // The WGSL parse class panics natively on invalid source (the house abort
+    // trap); the P0 probe pre-verified this module's shape on real Metal/v29.
+    if (mod == NULL || nh3d_error_gen() != gen0) return 0;
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_3d_uv1_blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    if (play == NULL || nh3d_error_gen() != gen0) return 0;
+    WGPUVertexAttribute va[6];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0,  .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    va[3] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x4, .offset = 32, .shaderLocation = 3 };
+    va[4] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 48, .shaderLocation = 4 };
+    va[5] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32,   .offset = 56, .shaderLocation = 5 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 60; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 6; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh_alpha_uv1");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    // THE BLEND STATE (the R135 transparency conventions verbatim): STRAIGHT-
+    // alpha src-over - src scales by the fragment's output alpha (the coverage
+    // ea), dst by one-minus-it; the fragment emits straight (non-premultiplied)
+    // color, so SrcAlpha (NOT One) is the correct src factor.
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
+    bc.srcFactor = WGPUBlendFactor_SrcAlpha;
+    bc.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    bc.operation = WGPUBlendOperation_Add;
+    WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+    bs.color = bc;
+    bs.alpha = bc;
+    cts.blend = &bs;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_mesh_alpha_uv1");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-alpha-uv1");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    // Depth-stencil state: the R135 TRANSPARENCY convention - depth WRITE
+    // DISABLED, the Less test RETAINED (transparent-does-not-write-depth; the
+    // sw3d lane's convention the R135 variant carries).
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_False;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    g_3d_pipe_alpha_uv1 = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_pipe_alpha_uv1 == NULL || nh3d_error_gen() != gen1) return 0;
+    g_3d_alpha_uv1_ready = 1;
+    return 1;
+}
+
+/// Arc C part 18: lazy creation of the MRT-uv1 pipeline variant. Routes
+/// through nh3d_mrt_ensure FIRST (the auxiliary target-1 texture lifecycle
+/// stays single-sourced; the stride-32 MRT pipeline is created alongside as the
+/// accepted one-time lazy waste - the binuv1 DRY precedent) and through
+/// nh3d_uv1_ensure for the shared stride-60 resources (site 15, zero new capture
+/// sites). The pipeline carries TWO color targets (both BGRA8Unorm, NO blend -
+/// store-only like every existing variant) over the stride-60 vertex state with
+/// the STANDARD depth convention (write ENABLED - the MRT stage is opaque like
+/// the binary stage). Every creation gated on the engine-wide error counter.
+/// Idempotent; g_3d_mrt_uv1_ready set LAST. Called ONLY from
+/// nh3d_draw_mesh_mrt_uv1.
+static int nh3d_mrt_uv1_ensure(const Nh3dHost *h) {
+    if (g_3d_mrt_uv1_ready) return 1;
+    if (!nh3d_mrt_ensure(h)) return 0;
+    if (g_3d_mrt_view == NULL) return 0;
+    if (!nh3d_uv1_ensure(h)) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_uv1_blay == NULL || g_3d_uvbg == NULL) return 0;
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kMesh3dMrtUv1Wgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-pipeline-mrt-uv1");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) return 0;
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_3d_uv1_blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    if (play == NULL || nh3d_error_gen() != gen0) return 0;
+    WGPUVertexAttribute va[6];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0,  .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    va[3] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x4, .offset = 32, .shaderLocation = 3 };
+    va[4] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 48, .shaderLocation = 4 };
+    va[5] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32,   .offset = 56, .shaderLocation = 5 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 60; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 6; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh_mrt_uv1");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    // TWO color targets (the MRT lane's shape verbatim): scene (target 0) +
+    // the auxiliary normal-debug view (target 1); both BGRA8Unorm, NO blend
+    // state (store-only - the Phase-0 probe verified per-attachment blend
+    // independently).
+    WGPUColorTargetState cts[2];
+    cts[0] = WGPU_COLOR_TARGET_STATE_INIT;
+    cts[0].format = WGPUTextureFormat_BGRA8Unorm;
+    cts[1] = WGPU_COLOR_TARGET_STATE_INIT;
+    cts[1].format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_mrt_uv1");
+    fstate.targetCount = 2; fstate.targets = cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-mrt-uv1");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    // Depth-stencil state: the STANDARD convention (write ENABLED - the MRT
+    // stage is opaque like the binary stage; the stride-32 MRT variant's shape
+    // verbatim).
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    g_3d_pipe_mrt_uv1 = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_pipe_mrt_uv1 == NULL || nh3d_error_gen() != gen1) return 0;
+    g_3d_mrt_uv1_ready = 1;
+    return 1;
+}
+
+/// Arc C part 18: the ALPHA-uv1 draw helper (internal; reached ONLY from
+/// nh3d_draw_mesh_uv1's base-only routing branch when the alpha selection rule
+/// fires). Mirrors nh3d_draw_mesh_binuv1's shapes EXACTLY (the VP/BiasU/MatU/
+/// UvcU uploads, the clear_first light-target black clear, the depth-carrying
+/// single-target pass) with ONE delta: the pipeline is g_3d_pipe_alpha_uv1
+/// (the transparent fragment stage + blend state + depth-write OFF). `verts`
+/// is the stride-60 stream; `base_on` is the per-draw base-uv1 field value
+/// (computed ONCE by the routing rule). Returns 0 on success, 1 on
+/// refusal/failure. Single-threaded-main assumption matches the lane.
+static int nh3d_draw_mesh_alpha_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
+                                    const uint16_t *idx, uint64_t ni, const float *view_proj,
+                                    const float *light, float ambient, int clear_first, int base_on) {
+    if (!nh3d_alpha_uv1_ensure(h)) return 1;
+    wgpuQueueWriteBuffer(h->queue, g_3d_uvbuf, 0, verts, (size_t)(nv * 60));
+    wgpuQueueWriteBuffer(h->queue, g_3d_ibuf, 0, idx, (size_t)(ni * 2));
+    // VP uniform (the 144B lane layout - identical to nh3d_draw_mesh_binuv1).
+    float ub[36];
+    memcpy(ub, view_proj, 64u);
+    float lvp[16];
+    nh3d_shadow_viewproj_at(0, lvp);
+    memcpy(ub + 16, lvp, 64u);
+    ub[32] = light[0]; ub[33] = light[1]; ub[34] = light[2];
+    ub[35] = ambient;
+    wgpuQueueWriteBuffer(h->queue, g_3d_ubuf, 0, ub, 144u);
+    // BiasU (slot 0's bias - the uv1 entry is slot-0 only).
+    float bu[2];
+    bu[0] = g_3d_shl_bias[0];
+    bu[1] = 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
+    // MatU (the shared 64B upload - the SAME order as every other variant; the
+    // cam* fields ride ZERO - the binary stage ignores them, no vp_cam solve).
+    float mu[16];
+    mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
+    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = g_3d_mat_nrm_scale;
+    mu[8] = 0.0f;            mu[9] = 0.0f;            mu[10] = 0.0f;          mu[11] = 0.0f;
+    mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
+    // UvcU (the routing flags - uploaded PER DRAW; the FOUR slot flags + pad
+    // ride 0 - slot routing is refused upstream when PBR is OFF; the FIFTH
+    // field (@16) carries the base signal).
+    float uvc[5];
+    uvc[0] = 0.0f;
+    uvc[1] = 0.0f;
+    uvc[2] = 0.0f;
+    uvc[3] = 0.0f;
+    uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_uvcub, 0, uvc, 20u);
+    if (clear_first) {
+        // The light-target black clear (the nh3d_draw_mesh_binuv1 shape verbatim).
+        WGPUCommandEncoderDescriptor ced0 = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc0 = wgpuDeviceCreateCommandEncoder(h->device, &ced0);
+        WGPURenderPassColorAttachment cad0 = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cad0.view = h->light_view;
+        cad0.loadOp = WGPULoadOp_Clear;
+        cad0.storeOp = WGPUStoreOp_Store;
+        cad0.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+        WGPURenderPassDescriptor rpd0 = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd0.colorAttachmentCount = 1;
+        rpd0.colorAttachments = &cad0;
+        WGPURenderPassEncoder rp0 = wgpuCommandEncoderBeginRenderPass(enc0, &rpd0);
+        wgpuRenderPassEncoderEnd(rp0);
+        WGPUCommandBufferDescriptor cbd0 = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd0 = wgpuCommandEncoderFinish(enc0, &cbd0);
+        wgpuQueueSubmit(h->queue, 1, &cmd0);
+    }
+    WGPULoadOp lop = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = h->scene_view;
+    cad.loadOp = lop;
+    cad.storeOp = WGPUStoreOp_Store;
+    cad.clearValue = (WGPUColor){ 0.012f, 0.012f, 0.024f, 1.0f };
+    WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    dsa.view = g_3d_dview;
+    dsa.depthLoadOp = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    dsa.depthStoreOp = WGPUStoreOp_Store;
+    dsa.depthClearValue = 1.0f;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    // THE PASS CARRIES THE DEPTH ATTACHMENT (the probe's panic class: a
+    // depth-stated pipeline without the matching attachment aborts at submit).
+    rpd.depthStencilAttachment = &dsa;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_3d_pipe_alpha_uv1);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_uvbg, 0, NULL);
+    wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_ibuf, WGPUIndexFormat_Uint16, 0, (size_t)(ni * 2));
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_uvbuf, 0, (size_t)(nv * 60));
+    wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)ni, 1, 0, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
+
+/// Arc C part 18: the MRT-uv1 draw helper (internal; reached ONLY from
+/// nh3d_draw_mesh_uv1's base-only routing branch when the MRT knob is ON).
+/// Mirrors nh3d_draw_mesh_binuv1's shapes EXACTLY (the VP/BiasU/MatU/UvcU
+/// uploads, the clear_first light-target black clear) with TWO deltas:
+/// (1) the pipeline is g_3d_pipe_mrt_uv1 (the two-target fragment stage);
+/// (2) the pass carries the SECOND color attachment (g_3d_mrt_view - the
+/// auxiliary normal-debug target; clears to black opaque on clear_first, loads
+/// otherwise - the nh3d_draw_mesh_slot MRT branch's convention verbatim).
+/// `verts` is the stride-60 stream; `base_on` is the per-draw base-uv1 field
+/// value. Returns 0 on success, 1 on refusal/failure. Single-threaded-main
+/// assumption matches the lane.
+static int nh3d_draw_mesh_mrt_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
+                                  const uint16_t *idx, uint64_t ni, const float *view_proj,
+                                  const float *light, float ambient, int clear_first, int base_on) {
+    if (!nh3d_mrt_uv1_ensure(h)) return 1;
+    wgpuQueueWriteBuffer(h->queue, g_3d_uvbuf, 0, verts, (size_t)(nv * 60));
+    wgpuQueueWriteBuffer(h->queue, g_3d_ibuf, 0, idx, (size_t)(ni * 2));
+    // VP uniform (the 144B lane layout - identical to nh3d_draw_mesh_binuv1).
+    float ub[36];
+    memcpy(ub, view_proj, 64u);
+    float lvp[16];
+    nh3d_shadow_viewproj_at(0, lvp);
+    memcpy(ub + 16, lvp, 64u);
+    ub[32] = light[0]; ub[33] = light[1]; ub[34] = light[2];
+    ub[35] = ambient;
+    wgpuQueueWriteBuffer(h->queue, g_3d_ubuf, 0, ub, 144u);
+    // BiasU (slot 0's bias - the uv1 entry is slot-0 only).
+    float bu[2];
+    bu[0] = g_3d_shl_bias[0];
+    bu[1] = 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
+    // MatU (the shared 64B upload - the fs_mrt_uv1 stage reads NO material
+    // fields; the upload mirrors the uv1 path verbatim - one source of truth).
+    float mu[16];
+    mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
+    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = g_3d_mat_nrm_scale;
+    mu[8] = 0.0f;            mu[9] = 0.0f;            mu[10] = 0.0f;          mu[11] = 0.0f;
+    mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
+    // UvcU (the routing flags - uploaded PER DRAW; the FIFTH field (@16)
+    // carries the base signal).
+    float uvc[5];
+    uvc[0] = 0.0f;
+    uvc[1] = 0.0f;
+    uvc[2] = 0.0f;
+    uvc[3] = 0.0f;
+    uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_uvcub, 0, uvc, 20u);
+    if (clear_first) {
+        // The light-target black clear (the nh3d_draw_mesh_binuv1 shape verbatim).
+        WGPUCommandEncoderDescriptor ced0 = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc0 = wgpuDeviceCreateCommandEncoder(h->device, &ced0);
+        WGPURenderPassColorAttachment cad0 = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cad0.view = h->light_view;
+        cad0.loadOp = WGPULoadOp_Clear;
+        cad0.storeOp = WGPUStoreOp_Store;
+        cad0.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+        WGPURenderPassDescriptor rpd0 = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd0.colorAttachmentCount = 1;
+        rpd0.colorAttachments = &cad0;
+        WGPURenderPassEncoder rp0 = wgpuCommandEncoderBeginRenderPass(enc0, &rpd0);
+        wgpuRenderPassEncoderEnd(rp0);
+        WGPUCommandBufferDescriptor cbd0 = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd0 = wgpuCommandEncoderFinish(enc0, &cbd0);
+        wgpuQueueSubmit(h->queue, 1, &cmd0);
+    }
+    WGPULoadOp lop = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = h->scene_view;
+    cad.loadOp = lop;
+    cad.storeOp = WGPUStoreOp_Store;
+    cad.clearValue = (WGPUColor){ 0.012f, 0.012f, 0.024f, 1.0f };
+    // THE SECOND COLOR ATTACHMENT (the MRT lane's convention verbatim): the
+    // auxiliary normal-debug target; clears to black opaque on clear_first,
+    // loads otherwise.
+    WGPURenderPassColorAttachment cad1 = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad1.view = g_3d_mrt_view;
+    cad1.loadOp = lop;
+    cad1.storeOp = WGPUStoreOp_Store;
+    cad1.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+    WGPURenderPassColorAttachment cams[2] = { cad, cad1 };
+    WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    dsa.view = g_3d_dview;
+    dsa.depthLoadOp = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    dsa.depthStoreOp = WGPUStoreOp_Store;
+    dsa.depthClearValue = 1.0f;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 2;
+    rpd.colorAttachments = cams;
+    // THE PASS CARRIES THE DEPTH ATTACHMENT (the probe's panic class: a
+    // depth-stated pipeline without the matching attachment aborts at submit).
+    rpd.depthStencilAttachment = &dsa;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_3d_pipe_mrt_uv1);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_uvbg, 0, NULL);
+    wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_ibuf, WGPUIndexFormat_Uint16, 0, (size_t)(ni * 2));
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_uvbuf, 0, (size_t)(nv * 60));
+    wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)ni, 1, 0, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
 // ---- Arc C part 15: COMPOSED tan+uv1 shader variant (the kind-1 re-entry
 // path; the shader arc's top remaining item post-R140) --------------------------------
 // See render3d_common.h's ARC-C-PART-15 section for the full sign-off record.

@@ -8004,9 +8004,158 @@ pub const RB_JPOS_DEPTH_STEP: u64 = 6u64
 /// the honest boundary, recorded not claimed.
 pub const RB_JPOS_BUDGET_MAX: u64 = 64u64
 
-/// Joint position-projection factor per iteration (RIGID_POS_BETA parity:
-// direct position correction, no velocity injected, no overshoot at beta<=1).
+// ============================================================================
+// ARC B DEEPENING - STAGE R24: THE JOINT POSITION-LANE FACTOR SPLIT - THE
+// CONVERGENCE-RATE FACE (the partner of R23's budget face). R23 landed the
+// depth-adaptive joint ITERATIONS (the pass-count lever) and characterized the
+// per-pass convergence rate as the remaining limiter: the damped beta=0.2 joint
+// factor removes one fraction of local excess per pass while coupled
+// re-violations propagate one hop per sweep down the chain - R138's contact-
+// lane mechanism verbatim, on the joint lane. R138's template is the guide AND
+// the caution: raising the box CONTACT factor 0.2 -> 1.0 collapsed deep-stack
+// compliance dramatically, but ONLY after R139 closed the instability class at
+// source (the full-magnitude corrections had exposed that class's awake
+// signature as a sleep-delay coupling). This arc measures whether a box-kind-
+// gated joint-factor raise tightens deep jointed chains WITHOUT more passes,
+// WITH the same staging discipline.
+// PART 1 - THE CHARACTERIZATION (probe-swept; throwaway probe package deleted
+// before landing; every figure reproducible from the pinned witnesses + tables).
+// The uniform factor was swept {0.2, 0.4, 0.6, 0.8, 1.0} over the ACTIVE deep-
+// chain batteries at fixed budget (g=20 dt=1/60, milli-units):
+//   KICKED d14 @ resolved-52:  94 / 40 / 23 / 15 / 11   (@ forced-16: 313/136/77/48/31)
+//   SEEDED-deep worst (d16):   151 / 65 / 37 / 23 / 15  (nine seeds 93101-93109, all monotone)
+//   SWINGING d14 @ 52:         72 / 34 / 21 / 14 / 12   (@ forced-16: 168/95/60/40/26)
+//   MOTORED hinge coinc_max:   18 / 9 / 5 / 4 / 3
+// MONOTONE tightening on EVERY battery across the whole range - NO stability
+// boundary up to 1.0. The R138 scatter/jitter/non-settling signatures are
+// ABSENT: zero scatter over the nine seeded kicks, vmax flat per battery to
+// within a few milli (the position pass injects no velocity - the R131
+// convention holds), and the kicked chains' sleep behavior is beta-invariant
+// (they never re-sleep in-window at ANY factor). MECHANISM DIAGNOSIS of the
+// difference vs the contact lane: the joint correction carries NO friction /
+// manifold-asymmetry / torque mechanism - it is pure translation along the
+// constraint direction - so the spin-up/creep instability class that made the
+// contact lane's 1.0 unsafe pre-R139 has no joint-lane amplifier. The R139-
+// style source-closure precondition therefore does NOT bind here; 1.0 ships
+// directly (recorded as a measured verdict, not an assumption).
+// ECONOMIC bonus: at 1.0 the fixed point arrives WITHIN budget on clean
+// transients (the kicked chain's exit fires two passes early - jpass 50 vs 52;
+// the seeded jittered lanes keep the full resolved budget - the error
+// regenerates every step), so converged tails stop paying the cap.
+// PART 2 - THE CANDIDATES (measured, chosen with evidence).
+//   (a) BOX-KIND-GATED RAISE - LANDED. Box/capsule-bodied joints read the
+//     full-magnitude RIGID_JOINT_POS_BETA_BOX=1.0; sphere-bodied joints keep
+//     the damped RIGID_JOINT_POS_BETA=0.2 VERBATIM via rb_joint_sphere_gated
+//     (the SAME predicate as the R23 budget gate - structural neutrality, not
+//     scene-dependent). Chosen: it captures the full convergence-rate payoff on
+//     the box lane while the frozen-path mandate's sphere face stays bit-
+//     identical BY CONSTRUCTION.
+//   (b) UNIFORM RAISE (sphere joints too) - REJECTED on the frozen-path
+//     discipline, NOT on instability. The sphere impact was measured honestly
+//     (scheme-(b) face): the sphere pendulum converges faster and invariantly
+//     (jpass 12 -> 2; final state unchanged) and the sphere chain TIGHTENS
+//     176 -> 15 milli - so (b) would help the sphere lane too. Rejected anyway:
+//     the campaign values bit-identity-by-construction over measured-benefit-
+//     everywhere for the frozen path; the sphere-chain tightening is recorded
+//     as a future re-entry option (a sphere-joint tightness witness class), not
+//     claimed.
+//   (c) DEPTH-ADAPTIVE FACTOR (deeper chains -> higher beta) - REJECTED on the
+//     measurement: the factor's payoff is present at EVERY depth (the shallow
+//     3-link chain tightens 10 -> 2 milli under a raise; the single-joint bob
+//     is factor-invariant in its FINAL state - it converges inside budget at
+//     any beta), so a depth gate would withhold a universally-safe benefit
+//     where it is harmless and add a second depth-dependent knob for no
+//     measured need. The budget (R23) already carries the depth dimension; the
+//     factor is depth-independent.
+//   (d) MODEST RAISE (e.g. 0.6) - REJECTED on the dominance evidence: 0.6 is
+//     strictly tighter-everywhere than 0.2 but leaves a residual gradient
+//     (kicked-d14 23 vs 11; seeded worst 37 vs 15) that 1.0 closes, with NO
+//     observed stability benefit at 1.0 to justify the looser factor. The
+//     fallback is documented, not shipped: if a future scene class exposes a
+//     joint-lane instability at 1.0, 0.6 is the measured-safe retreat.
+// PART 3 - THE SPHERE HANDLING (the frozen-path mandate, joint-lane factor
+// face). rb_project_joint_position reads beta_j = RIGID_JOINT_POS_BETA for any
+// joint whose endpoints include a sphere kind (rb_joint_sphere_gated) and
+// RIGID_JOINT_POS_BETA_BOX otherwise. Sphere-jointed worlds are bit-identical
+// to pre-R24 stepping BY CONSTRUCTION (the gate reads the same shape predicate
+// as the R23 budget gate); the neutrality is MEASURED, not just argued - the
+// fixed R24 witness Face B + the prop lane C pin the sphere chain's damped
+// stretch profile (176-229 milli), and a gate-break mutation collapses it to
+// ~15 milli and fires both (the teeth record).
+// PART 4 - THE REGRESSION DISCIPLINE (what held, what re-pinned). The R143
+// depth-adaptive budget holds EXACTLY (settled chains still sleep/no-op; the
+// seeded lanes keep jp_max == the curve budget - the fixed-point exit never
+// fires mid-transient there); the R142 joint-lane sleep holds (equilibrium
+// spawns sleep at tick 8 at any factor - the projection is a sub-deadband no-op
+// at rest); determinism twins bit-identical; the frozen sphere contact path
+// (kinds 0/1/2) untouched. RE-PINS (the factor tightened scenes that were
+// pinned against the damped baseline): the fixed kicked-deep witness's control
+// non-vacuity bands (max_b 0.25 -> 0.025, top_b 0.018 -> 0.003 - the forced-16
+// control itself tightened 313 -> 31 / 23 -> 3.9 milli); the prop deep-lane
+// containment band (0.20 -> 0.020) + control floor (0.12 -> 0.010); the prop
+// shallow-lane non-vacuity (deadband-referenced -> 0.0002 - the full-magnitude
+// projection keeps the shallow transient inside the old threshold); the demo
+// jointdeep_kick exact values (313/94/6/52 -> 31/11/0/50) + hinge_limits
+// (700/8 -> 699/5 - the limit-angle lane tightened the containment). The
+// distance_chain witness's stretch tightened 10 -> 1 milli (the factor's
+// consumer-facing payoff); merged_angular perp residual 16 -> 9 micro. ZERO
+// qualitative regressions: every shifted witness stayed inside its ok=true
+// band or was re-pinned to a freshly measured value.
+// ============================================================================
+
+/// Joint position-projection factor per iteration - R24 SCOPE NOTE: this
+// constant now serves ONLY the SPHERE-BODIED joint lane (either endpoint a
+// sphere kind - rb_joint_sphere_gated; the frozen-path mandate keeps their
+// damped projection verbatim); the box/capsule-bodied joint lane reads
+// RIGID_JOINT_POS_BETA_BOX instead. (RIGID_POS_BETA parity: direct position
+// correction, no velocity injected, no overshoot at beta<=1.)
 pub const RIGID_JOINT_POS_BETA: f32 = 0.2f32
+
+/// Box/capsule-bodied joint-lane position projection factor (R24: FULL-
+/// MAGNITUDE UNDAMPED CYCLIC PROJECTION SHIPPED - the joint-lane twin of
+/// R140's RIGID_POS_BETA_BOX=1.0 contact split). MEASURED mechanism (the
+/// R23 characterization's convergence-rate face, g=20 dt=1/60, max-run total
+/// stretch in milli-units at the RESOLVED depth-adaptive budget): the damped
+/// beta=0.2 Gauss-Seidel removes one fraction of local excess per pass while
+/// coupled re-violations propagate one hop per sweep down the chain - the
+/// SAME propagation-rate limiter R138 diagnosed on the contact lane. Raising
+/// the factor makes each visit an exact local projection (the error shrinks
+/// by (1-beta) per visit; at 1.0 the coincidence/distance error lands on zero
+/// exactly), and the deep-chain drift equilibrium collapses inside the SAME
+/// R23 budget:
+///   battery                  beta=0.2  0.4    0.6    0.8    1.0 SHIPPED
+///   K kicked-d14 @52          94       40     23     15     11
+///   K kicked-d14 @16(forced)  313      136    77     48     31
+///   S seeded-deep worst(93107,d16) 151 65     37     23     15
+///   W swinging-d14 @52        72       34     21     14     12
+///   M motored-hinge coinc_max 18       9      5      4      3
+/// (monotone tightening on EVERY battery across the whole range - NO stability
+/// boundary up to 1.0: zero scatter over the nine seeded kicks, vmax flat per
+/// battery to within a few milli (no jitter induced - the position pass injects
+/// no velocity, the R131 convention holds), and the kicked chains' sleep
+/// behavior is beta-invariant (they never re-sleep in-window at ANY factor -
+/// the R138 sleep-delay coupling has no joint-lane amplifier: the joint
+/// correction carries no friction/manifold/torque mechanism to spin up). The
+/// ECONOMIC bonus: at 1.0 the fixed point arrives WITHIN budget on clean
+/// transients (the kicked chain's exit fires two passes early - jpass 50 vs
+/// 52; the seeded jittered lanes keep the full resolved budget - the error
+/// regenerates every step), so converged tails stop paying the cap.)
+/// THE R138 PARALLEL AND ITS RESOLUTION: the contact lane needed R139's
+/// source-closure (the yawed-interface instability class) BEFORE its 1.0 was
+/// safe - the full-magnitude corrections had exposed that class's awake
+/// signature. The joint lane shows NO such class on the measured batteries
+/// (above), so 1.0 ships directly here; the mechanism difference is recorded
+/// on the R24 stage banner. SAFETY NOTES: (a) beta <= 1 never separates more
+/// than the overlap; (b) the SPHERE-BODIED joint lane keeps the damped 0.2
+/// factor (RIGID_JOINT_POS_BETA) - sphere-jointed worlds stay bit-identical by
+/// construction (the frozen-path mandate, the rb_joint_sphere_gated gate);
+/// (c) the scheme-(b) uniform-raise face was MEASURED honestly on the sphere
+/// scenes (the pendulum converges faster and invariantly - jpass 12 -> 2; the
+/// sphere chain tightens 176 -> 15) and REJECTED in favor of the structural
+/// neutrality of the gated form (the campaign's frozen-path discipline values
+/// bit-identity-by-construction over measured-benefit-everywhere; the sphere-
+/// chain tightening is recorded as a future re-entry option, not claimed).
+pub const RIGID_JOINT_POS_BETA_BOX: f32 = 1.0f32
 
 /// Joint position deadband: |constraint error| <= this counts as satisfied
 // (sub-deadband residuals never register - the MOVE_RESOLVE_EPS lesson).
@@ -8870,6 +9019,14 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) -> bool {
     // visit's gates engage. Declared once so both kind branches and the
     // shared tail return read ONE variable.
     let moved = false
+    // R24 PER-JOINT FACTOR SPLIT (the joint-lane twin of R140's contact split):
+    // sphere-bodied joints keep the shipped damped RIGID_JOINT_POS_BETA verbatim
+    // (the frozen-path mandate - structural neutrality via the SAME predicate as
+    // the budget gate, rb_joint_sphere_gated); box/capsule-bodied joints read the
+    // full-magnitude RIGID_JOINT_POS_BETA_BOX (the measured convergence-rate
+    // lever - see the constant's table and the R24 stage banner).
+    let beta_j = RIGID_JOINT_POS_BETA
+    if !rb_joint_sphere_gated(w, ji) { beta_j = RIGID_JOINT_POS_BETA_BOX }
     let (pa, pb, _, _) = rb_joint_anchors(w, j)
     if j.kind == RB_JOINT_DISTANCE {
         // B13 spring skip: a soft joint's separation error IS its physics.
@@ -8880,7 +9037,7 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) -> bool {
         let err = dist - j.rest
         if !(std.f32.abs(err) > RIGID_JOINT_SLOP) { return false }
         let n = v3_scale(d, 1.0f32 / dist)
-        let corr = err * RIGID_JOINT_POS_BETA
+        let corr = err * beta_j
         if ima > 0.0f32 {
             let ba = w.bodies[j.a]
             ba.pos = v3_sub(ba.pos, v3_scale(n, corr * ima / total))
@@ -8898,7 +9055,7 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) -> bool {
         let e = v3_sub(pa, pb)
         let elen = v3_len(e)
         if elen > RIGID_JOINT_SLOP {
-            let corr = RIGID_JOINT_POS_BETA
+            let corr = beta_j
             if ima > 0.0f32 {
                 let ba = w.bodies[j.a]
                 ba.pos = v3_sub(ba.pos, v3_scale(e, corr * ima / total))
@@ -8935,7 +9092,7 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) -> bool {
                 }
                 let kn = k_na + k_nb
                 if kn > 0.0f32 {
-                    let corr = excess * RIGID_JOINT_POS_BETA
+                    let corr = excess * beta_j
                     // Body a: +corr*share about its own anchor line.
                     if k_na > 0.0f32 {
                         let da = corr * (k_na / kn)

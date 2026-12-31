@@ -7125,3 +7125,557 @@ set -e
 # DETERMINISM: the mid-drag rerun byte-identical.
 cmp "$WORK/runAwmid/scene_editor.bmp" "$WORK/runAwmid2/scene_editor.bmp" || { echo "FAIL: scenario AW BMP not deterministic across runs"; exit 1; }
 echo "scenario AW green (sibling-blend readout isolation: dragged blend's provisional window never leaks (readout band byte-identical ctrl==mid==end), dragged shade moves while sibling band stays pinned, doc untouched mid-drag, END [0.75,1] exact + sibling verbatim, undo cascade exact, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AX (Arc D deepening part 24): ADDITIVE-READOUT LIVE PREVIEW under
+# a KEY-MARKER drag - the R143 documented gap ("additive-under-KEY-drag
+# readout staleness"). Part 22 moved the CUR VALUE readout under a KEY drag
+# and part 23 moved the BLEND-AWARE readout under blend drags, but the
+# ADDITIVE composed readout stayed COMMITTED mid-drag: retiming a key changes
+# the composed value (the additive composition samples base/layer/reference
+# through KEY INTERPOLATION, so a key retime re-parameterizes the segments the
+# composition reads), yet the readout lagged until END. The core now carries
+# the se_anim_*_add_at_ovr twins (the per-side track-identity gate
+# se_add_ovr_eff rides inside them); the renderer routes the composed readout
+# through the SAME hoisted kovr. Seed: Root + idle (base: px 1->3) + wave
+# (layer: px 0->4) + calm (reference: px 0->2, ref_time 1) composed by one
+# add-layer (weight 1). Cursor seeks to t=1: committed composed = idle(1) +
+# (wave(1) - calm(1)) = 2 + (2 - 1) = 3 -> V:3. Drag: the idle px t=0 marker
+# (674,406) -> (810,406) parks p_key_t=1 (dyadic-exact) -> provisional idle
+# keys [(1,1),(2,3)], the interpolator's FIRST end clamp fires (t=1 <= 1) ->
+# base reads 1 -> composed = 1 + (2 - 1) = 2 -> V:2. WITNESSES:
+#   - CONTINUITY (position-pinned, the R140/R142 lesson - counts CAN LIE):
+#     the ink COUNT is IDENTICAL ctrl vs mid (108 == 108: "3" and "2" share
+#     the glyph footprint - the digit cell carries 14 ink px either way), so
+#     the pinned cells are load-bearing: (742,380) ctrl-ink/mid-clean and
+#     (742,386) mid-ink/ctrl-clean (MEASURED then pinned - the AV 3->2 swap
+#     geometry, the text prefix "CUR T:1 CH:px V:" identical).
+#   - MARKER CONTINUITY (the R141 anchor holds under the additive readout):
+#     the dragged marker leaves the committed column [672,676) (16 -> 0) and
+#     fills the provisional one [808,812) (0 -> 16); the t=2 sibling stays
+#     (16 x3).
+#   - PIP PERSISTENCE: the amber add-layer pip (16 px at [948,952)x[397,401))
+#     paints in ALL THREE frames (the descriptor is untouched until END).
+#   - SEAMLESS: the readout row band, the row/shade band and the curve band
+#     are BYTE-IDENTICAL mid vs END (the post-END committed composed value ==
+#     the provisional by construction - no snap at release). The FULL-FRAME
+#     diff is pinned to the STATUS BAND ONLY (y >= 588): the dirty/undo flag
+#     chrome is the expected commit-state change, nothing else moves.
+#   - DOC UNTOUCHED mid-drag (the fine-form save before dragup keeps idle px
+#     [(0,1),(2,3)]); END commits [(1,1),(2,3)] EXACTLY (values ride verbatim);
+#     undo restores byte-exactly; the fine multi-line form edits identically.
+#   - NEUTRALITY: the no-drag control paints the committed composed readout
+#     (V:3) at the hand-computed position; the pre-part-24 frames stay
+#     byte-identical (the full suite re-proves it - every prior scenario pins
+#     exact ink counts/positions). DETERMINISM: the mid-drag and END reruns
+#     byte-identical. PLAY-LOCK: the key drag refuses mid-play uniformly (the
+#     blanket lock covers the family - part 24 adds NO act or payload).
+#   - THE ADDITIVE-vs-BLEND DISTINCTION (documented, render.blood): additive
+#     layers carry NO time window, so BLEND drags (bovr's axis) never reach
+#     the composition - this scenario previews the TIME axis (p_key_t) only.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {
+    "version": 3,
+    "nodes": [node("Root", "", 0.0, 0.0, 0.0)],
+    "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+    "anims": [
+        {"node": "Root", "name": "idle", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 1.0), skey(2.0, 3.0)], "qkeys": []}]},
+        {"node": "Root", "name": "wave", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 4.0)], "qkeys": []}]},
+        {"node": "Root", "name": "calm", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 2.0)], "qkeys": []}]}
+    ],
+    "addlayers": [{"node": "Root", "base": "idle", "layer": "wave", "reference": "calm", "ref_time": 1.0, "weight": 1.0}]
+}
+with open(work + "/seed_ax.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_ax.json written (Root + idle/wave/calm px + addlayer idle<-wave ref calm@1 w=1)")
+PYEOF
+cat > "$WORK/ax_ctrl.script" <<'EOF'
+select 0
+animseek 1
+key 104
+EOF
+# Mid-drag: the fine form stops BEFORE dragup, so the final BMP is the LIVE
+# PREVIEW frame (the composed readout at V:2, the marker at the provisional
+# column) and the save witnesses the doc-untouched neutrality (idle px
+# [(0,1),(2,3)] persists).
+cat > "$WORK/ax_mid.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragmove 810 406
+save AX_MID
+EOF
+cat > "$WORK/ax_mid2.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragmove 810 406
+save AX_MID2
+EOF
+cat > "$WORK/ax_drag.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragmove 810 406
+dragup 810 406
+save AX_EDITED
+EOF
+cat > "$WORK/ax_drag2.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragmove 810 406
+dragup 810 406
+save AX_EDITED2
+EOF
+cat > "$WORK/ax_undo.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragmove 810 406
+dragup 810 406
+undo
+save AX_UNDONE
+EOF
+cat > "$WORK/ax_fine.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragmove 810 406
+dragup 810 406
+save AX_FINE
+EOF
+# Placeholder -> absolute path substitution (the scenario A idiom).
+sed -i '' "s|AX_MID|$WORK/runAxmid/AX_MID|" "$WORK/ax_mid.script" 2>/dev/null || sed -i "s|AX_MID|$WORK/runAxmid/AX_MID|" "$WORK/ax_mid.script"
+sed -i '' "s|AX_MID2|$WORK/runAxmid2/AX_MID2|" "$WORK/ax_mid2.script" 2>/dev/null || sed -i "s|AX_MID2|$WORK/runAxmid2/AX_MID2|" "$WORK/ax_mid2.script"
+sed -i '' "s|AX_EDITED|$WORK/runAxdrag/AX_EDITED|" "$WORK/ax_drag.script" 2>/dev/null || sed -i "s|AX_EDITED|$WORK/runAxdrag/AX_EDITED|" "$WORK/ax_drag.script"
+sed -i '' "s|AX_EDITED2|$WORK/runAxdrag2/AX_EDITED2|" "$WORK/ax_drag2.script" 2>/dev/null || sed -i "s|AX_EDITED2|$WORK/runAxdrag2/AX_EDITED2|" "$WORK/ax_drag2.script"
+sed -i '' "s|AX_UNDONE|$WORK/runAxundo/AX_UNDONE|" "$WORK/ax_undo.script" 2>/dev/null || sed -i "s|AX_UNDONE|$WORK/runAxundo/AX_UNDONE|" "$WORK/ax_undo.script"
+sed -i '' "s|AX_FINE|$WORK/runAxfine/AX_FINE|" "$WORK/ax_fine.script" 2>/dev/null || sed -i "s|AX_FINE|$WORK/runAxfine/AX_FINE|" "$WORK/ax_fine.script"
+mkdir -p "$WORK/runAxctrl" "$WORK/runAxmid" "$WORK/runAxmid2" "$WORK/runAxdrag" "$WORK/runAxdrag2" "$WORK/runAxundo" "$WORK/runAxfine"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxmid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axmid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_mid2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axmid2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxdrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axdrag.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_drag2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxdrag2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axdrag2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxundo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axundo.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_fine.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxfine" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axfine.out" 2>&1
+for f in axctrl axmid axmid2 axdrag axdrag2 axundo axfine; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AX $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The grab resolved the PAINTED idle px marker (row 0, t=0) and the MOVE parked
+# the provisional time (x=810 -> t=1 dyadic-exact).
+grep -q "^\[se] drag start kind=key node=Root clip=idle ch=px t=0" "$WORK/axdrag.out" || { echo "FAIL: AX key-grab marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=key node=Root x=810 y=406 pending t=1" "$WORK/axmid.out" || { echo "FAIL: AX provisional-park marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=key node=Root clip=idle ch=px from=0 to=1" "$WORK/axdrag.out" || { echo "FAIL: AX retime-commit marker missing"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+# DOC-UNTOUCHED-MID-DRAG: the save before dragup carries the ORIGINAL times.
+m = json.load(open(work + "/runAxmid/AX_MID"))
+ts_m = [k["t"] for k in m["anims"][0]["tracks"][0]["keys"]]
+vs_m = [k["v"] for k in m["anims"][0]["tracks"][0]["keys"]]
+assert ts_m == [0.0, 2.0] and vs_m == [1.0, 3.0], "doc mutated mid-drag (neutrality broken): %s %s" % (ts_m, vs_m)
+# The sibling clips stay untouched mid-drag too.
+ts_w = [k["t"] for k in m["anims"][1]["tracks"][0]["keys"]]
+ts_c = [k["t"] for k in m["anims"][2]["tracks"][0]["keys"]]
+assert ts_w == [0.0, 2.0] and ts_c == [0.0, 2.0], "sibling clip drifted mid-drag: %s %s" % (ts_w, ts_c)
+# END commits the STORED provisional EXACTLY (times [1,2]; values ride verbatim).
+d = json.load(open(work + "/runAxdrag/AX_EDITED"))
+ts = [k["t"] for k in d["anims"][0]["tracks"][0]["keys"]]
+vs = [k["v"] for k in d["anims"][0]["tracks"][0]["keys"]]
+assert ts == [1.0, 2.0], "END commit did not land the provisional time: %s" % (ts,)
+assert vs == [1.0, 3.0], "retimed values wrong (value must ride verbatim): %s" % (vs,)
+# The additive descriptor persists verbatim through the whole cycle.
+al = d["addlayers"][0]
+assert al["node"] == "Root" and al["base"] == "idle" and al["layer"] == "wave" and al["reference"] == "calm", "addlayer triple drifted: %s" % (al,)
+assert al["ref_time"] == 1.0 and al["weight"] == 1.0, "addlayer fields drifted: %s" % (al,)
+# UNDO cascade: the pre-drag times restore byte-for-byte.
+u = json.load(open(work + "/runAxundo/AX_UNDONE"))
+ts_u = [k["t"] for k in u["anims"][0]["tracks"][0]["keys"]]
+assert ts_u == [0.0, 2.0], "undo did not restore the prior time: %s" % (ts_u,)
+# The fine-grained multi-line form edits IDENTICALLY.
+f = json.load(open(work + "/runAxfine/AX_FINE"))
+ts_f = [k["t"] for k in f["anims"][0]["tracks"][0]["keys"]]
+assert ts_f == [1.0, 2.0], "fine-form retime differs: %s" % (ts_f,)
+print("ax json witnesses ok (mid-untouched [0,2]/[1,3], END [1,2]/[1,3] exact, addlayer verbatim, undo [0,2], fine [1,2])")
+PYEOF
+AXJ_RC=$?
+set -e
+[ "$AXJ_RC" = "0" ] || { echo "FAIL: scenario AX json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def at(tup, x, y):
+    data, off, w, h, row = tup
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+def count(tup, r, g, b, y0, y1, x0, x1):
+    n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            if at(tup, x, y) == (r, g, b): n += 1
+    return n
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+INK = (225, 228, 235)
+WARN = (220, 120, 60)
+ADDL = (230, 180, 60)
+ctrl = read_bmp(work + "/runAxctrl/scene_editor.bmp")
+mid = read_bmp(work + "/runAxmid/scene_editor.bmp")
+end = read_bmp(work + "/runAxdrag/scene_editor.bmp")
+# READOUT CONTINUITY (POSITION-PINNED - the R140/R142 lesson: the ink COUNTS
+# are IDENTICAL here (108 == 108: "3" and "2" share the glyph footprint, the
+# digit cell carries 14 ink px either way) - counts CAN LIE when digits shift;
+# the pinned cells cannot. The digit cell [742,747) swaps the "3" pattern
+# (committed V:3) for the "2" pattern (provisional V:2) at the SAME cell:
+# (742,380) carries ctrl-only ink, (742,386) carries mid-only ink (MEASURED
+# then pinned - the AV 3->2 swap geometry, the text prefix identical).
+assert at(ctrl, 742, 380) == INK, "control digit-cell top-left ink missing (committed V:3 broken?)"
+assert at(mid, 742, 380) != INK, "MID-DRAG kept the committed digit pattern at (742,380) - additive readout NOT previewing (lag defect?)"
+assert at(mid, 742, 386) == INK, "MID-DRAG provisional digit-cell bottom ink missing at (742,386)"
+assert at(ctrl, 742, 386) != INK, "control painted the provisional digit pattern at (742,386)"
+# Secondary: the ink counts (identical - documented, NOT the load-bearing claim).
+ink_c = count(ctrl, *INK, 378, 390, 674, 946)
+ink_m = count(mid, *INK, 378, 390, 674, 946)
+ink_e = count(end, *INK, 378, 390, 674, 946)
+assert ink_c == 108 and ink_m == 108 and ink_e == 108, "readout ink wrong (ctrl=%d mid=%d end=%d)" % (ink_c, ink_m, ink_e)
+# MARKER CONTINUITY (the R141 anchor holds under the additive readout): the
+# dragged marker LEFT the committed column and FILLED the provisional one.
+c_old = count(ctrl, *WARN, 404, 408, 672, 676)
+m_old = count(mid, *WARN, 404, 408, 672, 676)
+e_old = count(end, *WARN, 404, 408, 672, 676)
+c_new = count(ctrl, *WARN, 404, 408, 808, 812)
+m_new = count(mid, *WARN, 404, 408, 808, 812)
+e_new = count(end, *WARN, 404, 408, 808, 812)
+c_t2 = count(ctrl, *WARN, 404, 408, 944, 948)
+m_t2 = count(mid, *WARN, 404, 408, 944, 948)
+e_t2 = count(end, *WARN, 404, 408, 944, 948)
+assert c_old == 16 and m_old == 0 and e_old == 0, "marker old column wrong (ctrl=%d mid=%d end=%d)" % (c_old, m_old, e_old)
+assert c_new == 0 and m_new == 16 and e_new == 16, "marker new column wrong (ctrl=%d mid=%d end=%d)" % (c_new, m_new, e_new)
+assert c_t2 == 16 and m_t2 == 16 and e_t2 == 16, "t=2 sibling marker drifted (ctrl=%d mid=%d end=%d)" % (c_t2, m_t2, e_t2)
+# PIP PERSISTENCE: the amber add-layer pip paints in ALL THREE frames (the
+# descriptor is untouched until END).
+p_c = count(ctrl, *ADDL, 397, 401, 948, 952)
+p_m = count(mid, *ADDL, 397, 401, 948, 952)
+p_e = count(end, *ADDL, 397, 401, 948, 952)
+assert p_c == 16 and p_m == 16 and p_e == 16, "additive pip drifted (ctrl=%d mid=%d end=%d)" % (p_c, p_m, p_e)
+# SEAMLESS PIN: the readout row band, the row/shade band and the curve band
+# are BYTE-IDENTICAL mid vs END (the commit lands exactly where the provisional
+# painted - no snap at release).
+assert band(mid, 378, 390, 674, 946) == band(end, 378, 390, 674, 946), "END readout row differs from mid-drag (snap at release?)"
+assert band(mid, 396, 440, 672, 948) == band(end, 396, 440, 672, 948), "END row band differs from mid-drag"
+assert band(mid, 498, 555, 674, 947) == band(end, 498, 555, 674, 947), "END curve band differs from mid-drag"
+# The FULL-FRAME mid/end diff is pinned to the STATUS BAND ONLY (y >= 588):
+# the dirty/undo flag chrome is the expected commit-state change; no preview
+# surface moves at release.
+w = mid[2]
+h = mid[3]
+diff_pts = [(x, y) for y in range(h) for x in range(w) if at(mid, x, y) != at(end, x, y)]
+bad = [p for p in diff_pts if p[1] < 588]
+assert len(diff_pts) > 0, "expected the commit chrome (dirty/undo flags) to differ"
+assert len(bad) == 0, "mid/end diff outside the status band: %s" % (bad[:8],)
+print("ax px ok (digit cell 3->2 pinned, ink 108x3 identical (counts lie - pinned cells load-bearing), marker 16->0 + 0->16 + sibling 16x3, pip 16x3, mid==end bands, diff confined to status chrome)")
+PYEOF
+AXP_RC=$?
+set -e
+[ "$AXP_RC" = "0" ] || { echo "FAIL: scenario AX pixel probe"; exit 1; }
+# DETERMINISM: the mid-drag and END reruns byte-identical.
+cmp "$WORK/runAxmid/scene_editor.bmp" "$WORK/runAxmid2/scene_editor.bmp" || { echo "FAIL: scenario AX mid BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/runAxdrag/scene_editor.bmp" "$WORK/runAxdrag2/scene_editor.bmp" || { echo "FAIL: scenario AX end BMP not deterministic across runs"; exit 1; }
+# PLAY LOCK: the key drag is authoring intent - mid-play it refuses
+# reason=playing uniformly at the top of the dispatch (the kind-agnostic
+# locked acts cover the family; part 24 adds NO act or payload). Armed
+# BEFORE play so the lock still fires; STRICT counts the refusal as a fail
+# (exit 1 expected, the AO pattern).
+cat > "$WORK/ax_playlock.script" <<'EOF'
+select 0
+animseek 1
+key 104
+play
+drag 674 406 810 406
+stop
+EOF
+mkdir -p "$WORK/runAxplaylock"
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxplaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axplay.out" 2>&1
+AXP_L_RC=$?
+set -e
+[ "$AXP_L_RC" = "1" ] || { echo "FAIL: AX play-lock strict run exit=$AXP_L_RC expected 1"; exit 1; }
+grep -q "^\[se] refused op=dragstart reason=playing" "$WORK/axplay.out" || { echo "FAIL: AX play-lock refusal missing"; exit 1; }
+echo "scenario AX green (additive composed readout previews the provisional value under a key drag - digit cell 3->2 position-pinned (ink counts identical 108x3 - the R140/R142 lesson), marker continuity intact, pip persistent, doc untouched mid-drag, END [1,2]/[1,3] exact with mid==end bands (seamless), full-frame diff confined to the status chrome, undo cascade exact, fine form identical, play-lock refuses, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AY (Arc D deepening part 24): the additive override's ISOLATION -
+# the sibling-TRACK discipline on the composed-readout axis. Same idle/wave/
+# calm clips as AX, PLUS a py track on idle (the NON-participating channel -
+# the add-layer covers px only: wave/calm carry no py track, so se_add_covers_
+# chan refuses py and the composition never touches it). The cursor seeks to
+# t=1: the readout shows the px composition (V:3) in EVERY frame. Dragging
+# idle's PY t=0 marker (674,428 -> 810,428, +1.0 -> provisional t=1) must
+# leave the readout BYTE-IDENTICAL: the dragged key's provisional time never
+# leaks into a composition whose constituent sides do not include its track
+# (the element-wise per-side gate se_add_ovr_eff inside the _ovr twins -
+# dropping the trk_i comparison flips the mid-drag readout to V:2, the teeth-
+# mutation target: the base side (clip 0, track 0) would match on clip_i alone
+# and the px interpolator would substitute the t=0 key the py drag names).
+# WITNESSES:
+#   - ISOLATION PIN: the readout row band ctrl == mid == END byte-identical
+#     (V:3 committed in every frame - the non-participating-track drag never
+#     leaks into the composed display).
+#   - LIVENESS (the neutrality is NOT vacuous): the dragged py marker MOVES
+#     (old column [672,676) 16 -> 0, provisional [808,812) 0 -> 16; the py
+#     t=2 sibling stays 16 x3) WHILE the px row markers stay pinned (16 x3 -
+#     same-track sibling isolation).
+#   - CURVE NEUTRALITY: the curve band (plots the ACTIVE channel px) is
+#     byte-identical ctrl vs mid (the px curve never sees the py retime).
+#   - DOC witnesses: mid untouched (py [(0,0),(2,2)] AND px [(0,1),(2,3)]);
+#     END retimes ONLY py ([(1,0),(2,2)], values verbatim; px byte-unchanged);
+#     undo restores py byte-exactly; the add-layer persists verbatim.
+#   - SEAMLESS TRIVIALITY: the mid/end diff is pinned to the STATUS BAND ONLY
+#     (y >= 588 - the commit chrome; the readout never moved, so nothing else
+#     can). DETERMINISM: the mid-drag rerun byte-identical.
+#   - SCOPE NOTE (documented): the additive readout is GLOBAL per (node,
+#     active channel) - ONE composed value; the isolation axis is the DRAGGED
+#     TRACK (per-side gate), not a per-track readout. A drag on a participating
+#     track previews (AX); a drag outside the composition stays committed (AY).
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {
+    "version": 3,
+    "nodes": [node("Root", "", 0.0, 0.0, 0.0)],
+    "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+    "anims": [
+        {"node": "Root", "name": "idle", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 1.0), skey(2.0, 3.0)], "qkeys": []},
+                    {"channel": "py", "keys": [skey(0.0, 0.0), skey(2.0, 2.0)], "qkeys": []}]},
+        {"node": "Root", "name": "wave", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 4.0)], "qkeys": []}]},
+        {"node": "Root", "name": "calm", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 2.0)], "qkeys": []}]}
+    ],
+    "addlayers": [{"node": "Root", "base": "idle", "layer": "wave", "reference": "calm", "ref_time": 1.0, "weight": 1.0}]
+}
+with open(work + "/seed_ay.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_ay.json written (AX shape + idle py track - the non-participating channel)")
+PYEOF
+cat > "$WORK/ay_ctrl.script" <<'EOF'
+select 0
+animseek 1
+key 104
+EOF
+# Mid-drag: the fine form stops BEFORE dragup - the final BMP carries the LIVE
+# gesture (the py marker at the provisional column) and the save witnesses the
+# doc-untouched neutrality (BOTH tracks keep their committed times).
+cat > "$WORK/ay_mid.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 428
+dragmove 810 428
+save AY_MID
+EOF
+cat > "$WORK/ay_mid2.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 428
+dragmove 810 428
+save AY_MID2
+EOF
+cat > "$WORK/ay_drag.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 428
+dragmove 810 428
+dragup 810 428
+save AY_EDITED
+EOF
+cat > "$WORK/ay_undo.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 428
+dragmove 810 428
+dragup 810 428
+undo
+save AY_UNDONE
+EOF
+# Placeholder -> absolute path substitution (the scenario A idiom).
+sed -i '' "s|AY_MID|$WORK/runAyMid/AY_MID|" "$WORK/ay_mid.script" 2>/dev/null || sed -i "s|AY_MID|$WORK/runAyMid/AY_MID|" "$WORK/ay_mid.script"
+sed -i '' "s|AY_MID2|$WORK/runAyMid2/AY_MID2|" "$WORK/ay_mid2.script" 2>/dev/null || sed -i "s|AY_MID2|$WORK/runAyMid2/AY_MID2|" "$WORK/ay_mid2.script"
+sed -i '' "s|AY_EDITED|$WORK/runAyDrag/AY_EDITED|" "$WORK/ay_drag.script" 2>/dev/null || sed -i "s|AY_EDITED|$WORK/runAyDrag/AY_EDITED|" "$WORK/ay_drag.script"
+sed -i '' "s|AY_UNDONE|$WORK/runAyUndo/AY_UNDONE|" "$WORK/ay_undo.script" 2>/dev/null || sed -i "s|AY_UNDONE|$WORK/runAyUndo/AY_UNDONE|" "$WORK/ay_undo.script"
+mkdir -p "$WORK/runAyCtrl" "$WORK/runAyMid" "$WORK/runAyMid2" "$WORK/runAyDrag" "$WORK/runAyUndo"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ay_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAyCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ay.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ayctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ay_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAyMid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ay.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aymid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ay_mid2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAyMid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ay.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aymid2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ay_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAyDrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ay.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aydrag.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ay_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAyUndo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ay.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ayundo.out" 2>&1
+for f in ayctrl aymid aymid2 aydrag ayundo; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AY $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The grab resolved the PAINTED idle py marker (row 1, t=0) - the ch=py word
+# pins the track identity the per-side gate consumes.
+grep -q "^\[se] drag start kind=key node=Root clip=idle ch=py t=0" "$WORK/aydrag.out" || { echo "FAIL: AY py-grab marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=key node=Root x=810 y=428 pending t=1" "$WORK/aymid.out" || { echo "FAIL: AY provisional-park marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=key node=Root clip=idle ch=py from=0 to=1" "$WORK/aydrag.out" || { echo "FAIL: AY retime-commit marker missing"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+# DOC-UNTOUCHED-MID-DRAG: BOTH tracks keep their committed times.
+m = json.load(open(work + "/runAyMid/AY_MID"))
+ts_py_m = [k["t"] for k in m["anims"][0]["tracks"][1]["keys"]]
+vs_py_m = [k["v"] for k in m["anims"][0]["tracks"][1]["keys"]]
+ts_px_m = [k["t"] for k in m["anims"][0]["tracks"][0]["keys"]]
+assert ts_py_m == [0.0, 2.0] and vs_py_m == [0.0, 2.0], "py mutated mid-drag (neutrality broken): %s %s" % (ts_py_m, vs_py_m)
+assert ts_px_m == [0.0, 2.0], "px drifted mid-drag: %s" % (ts_px_m,)
+# END retimes ONLY py (values ride verbatim); px stays byte-unchanged.
+d = json.load(open(work + "/runAyDrag/AY_EDITED"))
+ts_py = [k["t"] for k in d["anims"][0]["tracks"][1]["keys"]]
+vs_py = [k["v"] for k in d["anims"][0]["tracks"][1]["keys"]]
+ts_px = [k["t"] for k in d["anims"][0]["tracks"][0]["keys"]]
+vs_px = [k["v"] for k in d["anims"][0]["tracks"][0]["keys"]]
+assert ts_py == [1.0, 2.0], "AY END commit did not land the provisional py time: %s" % (ts_py,)
+assert vs_py == [0.0, 2.0], "retimed py values wrong: %s" % (vs_py,)
+assert ts_px == [0.0, 2.0] and vs_px == [1.0, 3.0], "px track changed at END (must stay verbatim): %s %s" % (ts_px, vs_px)
+# The additive descriptor persists verbatim.
+al = d["addlayers"][0]
+assert al["node"] == "Root" and al["base"] == "idle" and al["layer"] == "wave" and al["reference"] == "calm", "addlayer triple drifted: %s" % (al,)
+# UNDO cascade: the pre-drag py times restore byte-for-byte.
+u = json.load(open(work + "/runAyUndo/AY_UNDONE"))
+ts_py_u = [k["t"] for k in u["anims"][0]["tracks"][1]["keys"]]
+assert ts_py_u == [0.0, 2.0], "undo did not restore the prior py time: %s" % (ts_py_u,)
+print("ay json witnesses ok (mid both untouched, END py [1,2]/[0,2] + px verbatim, addlayer verbatim, undo py [0,2])")
+PYEOF
+AYJ_RC=$?
+set -e
+[ "$AYJ_RC" = "0" ] || { echo "FAIL: scenario AY json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def at(tup, x, y):
+    data, off, w, h, row = tup
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+def count(tup, r, g, b, y0, y1, x0, x1):
+    n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            if at(tup, x, y) == (r, g, b): n += 1
+    return n
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+INK = (225, 228, 235)
+WARN = (220, 120, 60)
+ctrl = read_bmp(work + "/runAyCtrl/scene_editor.bmp")
+mid = read_bmp(work + "/runAyMid/scene_editor.bmp")
+end = read_bmp(work + "/runAyDrag/scene_editor.bmp")
+# ISOLATION PIN: the readout row band is BYTE-IDENTICAL in all three frames -
+# the dragged py key's provisional time never leaks into the px composition's
+# displayed value (V:3 committed in every frame). Dropping the trk_i
+# comparison in se_add_ovr_eff flips the mid-drag readout to V:2 - the
+# teeth-mutation target.
+rc = band(ctrl, 378, 390, 674, 946)
+rm = band(mid, 378, 390, 674, 946)
+re = band(end, 378, 390, 674, 946)
+assert rc == rm, "MID-DRAG readout differs from control - the non-participating drag LEAKED into the composed display (isolation broken?)"
+assert rm == re, "END readout differs from mid-drag"
+ink_c = count(ctrl, *INK, 378, 390, 674, 946)
+ink_m = count(mid, *INK, 378, 390, 674, 946)
+ink_e = count(end, *INK, 378, 390, 674, 946)
+assert ink_c == 108 and ink_m == 108 and ink_e == 108, "readout ink wrong (ctrl=%d mid=%d end=%d)" % (ink_c, ink_m, ink_e)
+# LIVENESS: the dragged py marker MOVES (the gesture was live - the neutrality
+# is NOT vacuous) WHILE the py t=2 sibling and BOTH px markers stay pinned.
+c_py_old = count(ctrl, *WARN, 426, 430, 672, 676)
+m_py_old = count(mid, *WARN, 426, 430, 672, 676)
+e_py_old = count(end, *WARN, 426, 430, 672, 676)
+c_py_new = count(ctrl, *WARN, 426, 430, 808, 812)
+m_py_new = count(mid, *WARN, 426, 430, 808, 812)
+e_py_new = count(end, *WARN, 426, 430, 808, 812)
+c_py_t2 = count(ctrl, *WARN, 426, 430, 944, 948)
+m_py_t2 = count(mid, *WARN, 426, 430, 944, 948)
+e_py_t2 = count(end, *WARN, 426, 430, 944, 948)
+assert c_py_old == 16 and m_py_old == 0 and e_py_old == 0, "py old column wrong (ctrl=%d mid=%d end=%d)" % (c_py_old, m_py_old, e_py_old)
+assert c_py_new == 0 and m_py_new == 16 and e_py_new == 16, "py new column wrong (ctrl=%d mid=%d end=%d)" % (c_py_new, m_py_new, e_py_new)
+assert c_py_t2 == 16 and m_py_t2 == 16 and e_py_t2 == 16, "py t=2 sibling drifted (ctrl=%d mid=%d end=%d)" % (c_py_t2, m_py_t2, e_py_t2)
+c_px_old = count(ctrl, *WARN, 404, 408, 672, 676)
+m_px_old = count(mid, *WARN, 404, 408, 672, 676)
+e_px_old = count(end, *WARN, 404, 408, 672, 676)
+c_px_t2 = count(ctrl, *WARN, 404, 408, 944, 948)
+m_px_t2 = count(mid, *WARN, 404, 408, 944, 948)
+e_px_t2 = count(end, *WARN, 404, 408, 944, 948)
+assert c_px_old == 16 and m_px_old == 16 and e_px_old == 16, "px t=0 marker drifted (ctrl=%d mid=%d end=%d)" % (c_px_old, m_px_old, e_px_old)
+assert c_px_t2 == 16 and m_px_t2 == 16 and e_px_t2 == 16, "px t=2 marker drifted (ctrl=%d mid=%d end=%d)" % (c_px_t2, m_px_t2, e_px_t2)
+# CURVE NEUTRALITY: the curve band (plots the ACTIVE channel px) is
+# byte-identical ctrl vs mid - the px curve never sees the py retime.
+assert band(ctrl, 498, 555, 674, 947) == band(mid, 498, 555, 674, 947), "curve band differs ctrl vs mid (px curve saw the py retime?)"
+# SEAMLESS TRIVIALITY: the mid/end diff is pinned to the STATUS BAND ONLY
+# (y >= 588 - the commit chrome; the readout never moved).
+w = mid[2]
+h = mid[3]
+diff_pts = [(x, y) for y in range(h) for x in range(w) if at(mid, x, y) != at(end, x, y)]
+bad = [p for p in diff_pts if p[1] < 588]
+assert len(diff_pts) > 0, "expected the commit chrome (dirty/undo flags) to differ"
+assert len(bad) == 0, "mid/end diff outside the status band: %s" % (bad[:8],)
+print("ay px ok (readout ctrl==mid==end byte-identical (isolation), py marker 16->0 + 0->16 liveness, py/px siblings + px row pinned 16x3, curve band identical, diff confined to status chrome)")
+PYEOF
+AYP_RC=$?
+set -e
+[ "$AYP_RC" = "0" ] || { echo "FAIL: scenario AY pixel probe"; exit 1; }
+# DETERMINISM: the mid-drag rerun byte-identical (the provisional frame carries
+# the live state - the interesting rerun).
+cmp "$WORK/runAyMid/scene_editor.bmp" "$WORK/runAyMid2/scene_editor.bmp" || { echo "FAIL: scenario AY mid BMP not deterministic across runs"; exit 1; }
+echo "scenario AY green (non-participating-track drag isolation: readout band byte-identical ctrl==mid==end while the py marker moves (liveness - neutrality not vacuous), px row + siblings pinned, curve band identical, doc untouched mid-drag, END retimes ONLY py with px verbatim, undo cascade exact, deterministic)"

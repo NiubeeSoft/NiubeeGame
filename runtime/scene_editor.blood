@@ -5495,6 +5495,19 @@ pub fn se_add_quat(qb: Quat, ql: Quat, qr: Quat, w: f32) -> Quat {
     return quat_normalize(quat_mul(qb, dw))
 }
 
+/// Per-side track-identity gate for the additive key-time override (Arc D
+/// deepening part 24): the dragged key's (clip_i, trk_i) pair rides ONLY the
+/// constituent side it names - base, layer, or reference - and zeroes on every
+/// other side (the se_anim_sample_at_tov track-gate form, factored for the
+/// three-side reuse the additive composition needs). Element-wise - no
+/// folding, no hash. The interpolator-side se_ovr_kt still gates on the exact
+/// key time (the division of labor se_ovr_dy established: THIS gate resolves
+/// WHICH constituent side, se_ovr_kt resolves WHICH key within it).
+fn se_add_ovr_eff(clip_i: u64, trk_i: u64, ktov: SeKeyOvr) -> SeKeyOvr {
+    if ktov.active && ktov.clip_i == clip_i && ktov.trk_i == trk_i { return ktov }
+    return se_key_ovr_none()
+}
+
 /// Document-level SCALAR additive sampler: sample base and layer at RAW time
 /// t and the reference at the PINNED ref_time (each through its own clip's
 /// se_anim_time_at kernel), then compose per the coverage policy. None when
@@ -5504,7 +5517,51 @@ pub fn se_add_quat(qb: Quat, ql: Quat, qr: Quat, w: f32) -> Quat {
 /// "rot" word returns None here (the scalar lane never represents rotation -
 /// the se_anim_sample_at convention; rotation composes through
 /// se_anim_qsample_add_at below).
+///
+/// PART 24 delegation: the committed read rides the INACTIVE key override, so
+/// this entry point stays bit-for-bit the pre-part-24 sampler BY CONSTRUCTION
+/// (the single source of truth lives in se_anim_sample_add_at_ovr below - no
+/// duplicated body to drift; the se_anim_sample_at delegation precedent). With
+/// the inactive override every per-side gate zeroes and each constituent
+/// sample routes through se_anim_value_at_ovr with the SAME inactive pair the
+/// old se_anim_value_at delegated to - the expression sequence is IDENTICAL.
 pub fn se_anim_sample_add_at(d: SceneDoc, al: SiAddLayer, channel: str, t: f32) -> Option<f32> {
+    return se_anim_sample_add_at_ovr(d, al, channel, t, se_key_ovr_none())
+}
+
+/// Override-aware twin of se_anim_sample_add_at (Arc D deepening part 24):
+/// the resolution above EXCEPT each of the THREE constituent samples routes
+/// through its _ovr interpolator twin with the per-side-gated key-time
+/// override (se_add_ovr_eff) - while a KEY drag is live, the composed readout
+/// evaluates at the PROVISIONAL key-time structure of whichever constituent
+/// side the dragged track belongs to, instead of lagging until END.
+///
+/// THE ADDITIVE-vs-BLEND DEPENDENCY DISTINCTION (the R143 decision refined,
+/// not reversed): R143 documented that the additive readout carries NO time
+/// window (a constant weight), so BLEND-window drags - which move start/
+/// duration only - can never change the composed value, and the additive
+/// readout correctly stayed committed under them (bovr is irrelevant here).
+/// A KEY retime is a DIFFERENT dependency: the composition samples base /
+/// layer / reference through KEY INTERPOLATION (se_anim_value_at over the
+/// key list), so moving a key's time re-parameterizes every segment touching
+/// it and changes the composed value. This twin previews THAT axis - the
+/// time axis (SeKeyOvr / p_key_t), never the window axis (SeBlendOvr).
+///
+/// ISOLATION (element-wise, the R139-R143 discipline): the override rides
+/// ONLY the constituent side whose (clip_i, trk_i) pair the drag names; the
+/// other two sides sample committed through the SAME expressions, so a drag
+/// on a track outside the composition leaves the composed readout committed
+/// (the sibling-track isolation pin), and the interpolator-side se_ovr_kt
+/// still gates on the exact key time within a matched side.
+///
+/// SEAMLESSNESS CORNER (the R142 in-place-substitution note, verbatim scope):
+/// the preview substitutes the provisional time IN PLACE - it never re-sorts
+/// the key list - so a drag that CROSSES a sibling paints a degenerate
+/// segment pair mid-gesture; the END commit (se_anim_key_retime's rebuild-
+/// and-replace) restores the sorted structure and the composed readout lands
+/// committed. For non-crossing drags provisional == committed at END by
+/// construction (the oracle suite pins it). Pure over data - no doc mutation.
+pub fn se_anim_sample_add_at_ovr(d: SceneDoc, al: SiAddLayer, channel: str, t: f32, ktov: SeKeyOvr) -> Option<f32> {
     if channel == "rot" { return .None }
     if !se_add_covers_chan(d, al, channel.clone()) { return .None }
     let ib = se_anim_find(d, al.node.clone(), al.base.clone()) ?? 0u64
@@ -5516,9 +5573,9 @@ pub fn se_anim_sample_add_at(d: SceneDoc, al: SiAddLayer, channel: str, t: f32) 
     let tb = se_anim_track_find(b, channel.clone()) ?? 0u64
     let tl = se_anim_track_find(l, channel.clone()) ?? 0u64
     let tr = se_anim_track_find(r, channel.clone()) ?? 0u64
-    let vb = se_anim_value_at(b.tracks[tb], se_anim_time_at(b, t))
-    let vl = se_anim_value_at(l.tracks[tl], se_anim_time_at(l, t))
-    let vr = se_anim_value_at(r.tracks[tr], se_anim_time_at(r, al.ref_time))
+    let vb = se_anim_value_at_ovr(b.tracks[tb], se_anim_time_at(b, t), se_ovr_none(), se_add_ovr_eff(ib, tb, ktov))
+    let vl = se_anim_value_at_ovr(l.tracks[tl], se_anim_time_at(l, t), se_ovr_none(), se_add_ovr_eff(il, tl, ktov))
+    let vr = se_anim_value_at_ovr(r.tracks[tr], se_anim_time_at(r, al.ref_time), se_ovr_none(), se_add_ovr_eff(ir, tr, ktov))
     return .Some(se_add_scalar(vb, vl, vr, al.weight))
 }
 
@@ -5527,7 +5584,25 @@ pub fn se_anim_sample_add_at(d: SceneDoc, al: SiAddLayer, channel: str, t: f32) 
 /// coverage policy, delta composition through se_add_quat for covered "rot"
 /// tracks. None when any of the three clips is absent or the rotation track
 /// is not covered on all sides.
+///
+/// PART 24 delegation: the committed read rides the INACTIVE key override, so
+/// this entry point stays bit-for-bit the pre-part-24 sampler BY CONSTRUCTION
+/// (the single source of truth lives in se_anim_qsample_add_at_ovr below -
+/// the se_anim_sample_add_at delegation precedent, rotation lane).
 pub fn se_anim_qsample_add_at(d: SceneDoc, al: SiAddLayer, t: f32) -> Option<Quat> {
+    return se_anim_qsample_add_at_ovr(d, al, t, se_key_ovr_none())
+}
+
+/// Override-aware twin of se_anim_qsample_add_at (Arc D deepening part 24):
+/// the quaternion lane's counterpart of se_anim_sample_add_at_ovr - same
+/// per-side track-identity gate (se_add_ovr_eff), same three-constituent
+/// routing through the qvalue _ovr interpolator, same additive-vs-blend
+/// dependency distinction (the time axis previews, the window axis never
+/// touches the additive composition) and the same in-place-substitution
+/// seamlessness corner. The delta composition (se_add_quat), the unit-norm
+/// guarantee and the identity fast paths ride UNCHANGED at the provisional
+/// key times exactly like at the committed ones. Pure over data.
+pub fn se_anim_qsample_add_at_ovr(d: SceneDoc, al: SiAddLayer, t: f32, ktov: SeKeyOvr) -> Option<Quat> {
     if !se_add_covers_chan(d, al, "rot".clone()) { return .None }
     let ib = se_anim_find(d, al.node.clone(), al.base.clone()) ?? 0u64
     let il = se_anim_find(d, al.node.clone(), al.layer.clone()) ?? 0u64
@@ -5538,9 +5613,9 @@ pub fn se_anim_qsample_add_at(d: SceneDoc, al: SiAddLayer, t: f32) -> Option<Qua
     let tb = se_anim_track_find(b, "rot".clone()) ?? 0u64
     let tl = se_anim_track_find(l, "rot".clone()) ?? 0u64
     let tr = se_anim_track_find(r, "rot".clone()) ?? 0u64
-    let qb = se_anim_qvalue_at(b.tracks[tb], se_anim_time_at(b, t))
-    let ql = se_anim_qvalue_at(l.tracks[tl], se_anim_time_at(l, t))
-    let qr = se_anim_qvalue_at(r.tracks[tr], se_anim_time_at(r, al.ref_time))
+    let qb = se_anim_qvalue_at_ovr(b.tracks[tb], se_anim_time_at(b, t), se_ovr_none(), se_add_ovr_eff(ib, tb, ktov))
+    let ql = se_anim_qvalue_at_ovr(l.tracks[tl], se_anim_time_at(l, t), se_ovr_none(), se_add_ovr_eff(il, tl, ktov))
+    let qr = se_anim_qvalue_at_ovr(r.tracks[tr], se_anim_time_at(r, al.ref_time), se_ovr_none(), se_add_ovr_eff(ir, tr, ktov))
     return .Some(se_add_quat(qb, ql, qr, al.weight))
 }
 

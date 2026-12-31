@@ -52,18 +52,20 @@ namespace rigid.demo
 //                       3 boxes, center-anchored distance joints): total
 //                       stretch containment every step + bottom-box height
 //                       band (the chain/rope idiom);
-//   11a. jointdeep_kick - R23 joint-deep witness: a depth-14 hanging chain
+//   11a. jointdeep_kick - R23/R24 joint-deep witness: a depth-14 hanging chain
 //                        impulse-kicked after its R22 sleep - the active deep
-//                        chain whose awake drift equilibrium the joint-lane
-//                        budget governs. MEASURED: the forced-16 control
-//                        reproduces R21's table EXACTLY (313 milli total
-//                        stretch, top joint 23); the depth-adaptive default
-//                        (component depth 14 -> 52 passes) closes the gradient
-//                        to 94 milli (3.3x tighter, top joint 6) and spends
-//                        the full resolved budget (jpass=52 - the fixed-point
-//                        exit never fires mid-transient); the ok band pins the
-//                        tightening (adaptive*2 < base, base > 250 milli) so a
-//                        budget-scheme revert fires it;
+//                        chain whose awake drift equilibrium the joint lane
+//                        governs. R23 (damped beta=0.2): the forced-16 control
+//                        reproduced R21's table EXACTLY (313 milli, top 23);
+//                        the adaptive default (depth 14 -> 52 passes) closed it
+//                        to 94 milli. R24 (RIGID_JOINT_POS_BETA_BOX=1.0, the
+//                        convergence-rate lever) tightens BOTH faces at the same
+//                        budgets - MEASURED: forced-16 control 31 milli, adaptive
+//                        11 milli, top joint converges INTO the slop deadband
+//                        (<1 milli), jpass 50 (the fixed point arrives within
+//                        budget). The ok band pins the tightening (adaptive*2 <
+//                        base, base > 25 milli) so a factor or budget-scheme
+//                        revert fires it;
 //   11b. merged_chain  - R133 merged-block witness: the loaded ground chain
 //                        (3 boxes on the ground + 2 distance joints, middle
 //                        kicked) at velocity budget 8 - the two-lane economics
@@ -1974,21 +1976,26 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_jsleep = (js_all > 0u64) && (js_first == js_all) && js_frozen
     say("[rigid] joint_sleep first=${js_first} unit=${js_first == js_all} all=${js_all} frozen=${js_frozen} ok=${ok_jsleep}\n")?
 
-    // 11a2. R23 joint-deep witness: the depth-adaptive joint-lane budget's
-    //     headline face. A depth-14 chain impulse-kicked after its R22 sleep
-    //     drifts toward the awake dynamic equilibrium the joint-lane budget
-    //     governs - MEASURED at the forced-16 ceiling: 313 milli total stretch
-    //     (top joint 23 - R21's table reproduced EXACTLY); the adaptive default
-    //     resolves the component (depth 14) to 16 + 6*6 = 52 passes and closes
-    //     the gradient to 94 milli (3.3x tighter, top joint 6). The control
-    //     world below carries the pre-R23 behavior; the twin in the dual
-    //     battery re-runs the adaptive schedule.
+    // 11a2. R23/R24 joint-deep witness: the depth-adaptive joint-lane budget's
+    //     headline face, now under the R24 factor split. A depth-14 chain
+    //     impulse-kicked after its R22 sleep drifts toward the awake dynamic
+    //     equilibrium the joint-lane governs. R23 (damped beta=0.2): forced-16
+    //     ceiling 313 milli (top 23 - R21's table), adaptive 52-pass closes to
+    //     94 milli (3.3x, top 6). R24 (RIGID_JOINT_POS_BETA_BOX=1.0, the
+    //     convergence-rate lever): the FACTOR tightens BOTH faces at the SAME
+    //     budgets - MEASURED forced-16 31 milli, adaptive 11 milli (top joint
+    //     converges INTO the slop deadband, <1 milli); the contrast narrows to
+    //     2.6x because the control tightens too. The control world below carries
+    //     the forced-16 behavior; the twin in the dual battery re-runs adaptive.
     let jdw = rmd_jointdeep_world()
     let (jd_stretch, jd_top, jd_jpass, jd_woke) = rmd_run_jointdeep(mut jdw, dt, g_down)
     let jdw_c = rmd_jointdeep_world()
     jdw_c.jpos_budget = 16u64
     let (jd_cstretch, _jd_ctop, _jd_cjpass, _jd_cwoke) = rmd_run_jointdeep(mut jdw_c, dt, g_down)
-    let ok_jointdeep = (jd_stretch < 0.15f32) && (jd_stretch * 2.0f32 < jd_cstretch) && (jd_cstretch > 0.25f32) && (jd_top < 0.012f32) && (jd_jpass >= 32u64) && jd_woke
+    // R24 RE-PIN: the control non-vacuity band drops 0.25 -> 0.025 (the factor
+    // tightened the forced-16 control 313 -> 31 milli); every other band holds
+    // (adaptive < 0.15, ratio >= 2x, top < 0.012, jpass >= 32).
+    let ok_jointdeep = (jd_stretch < 0.15f32) && (jd_stretch * 2.0f32 < jd_cstretch) && (jd_cstretch > 0.025f32) && (jd_top < 0.012f32) && (jd_jpass >= 32u64) && jd_woke
     say("[rigid] jointdeep_kick base_milli=${rmd_milli(jd_cstretch)} adaptive_milli=${rmd_milli(jd_stretch)} top_milli=${rmd_milli(jd_top)} jpass=${jd_jpass} ok=${ok_jointdeep}\n")?
 
     // 11b. R133 merged-block witness: the loaded ground chain at REDUCED
