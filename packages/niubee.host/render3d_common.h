@@ -33,8 +33,13 @@ typedef struct Nh3dHost {
 /// consumers that never render a shadow map see factor 1.0 everywhere and
 /// byte-identical pre-round-100 output; only scenes that explicitly render a
 /// shadow map (nh3d_shadow_render) get modulation. NOTE: the shading light
-/// (the `light` parameter) and the shadow light (C-fixed convention below)
-/// can differ this round - unifying them is a documented follow-up.
+/// (the `light` parameter, per-draw caller-supplied) and the shadow light
+/// (module state, default = the C-fixed convention below) can differ unless
+/// the caller configures them to match - see nh3d_shadow_set_light (the
+/// post-round-100 unification follow-up): the shading light stays PER-DRAW
+/// (this parameter path is untouched by design), so callers that want
+/// consistent shadows pass the SAME direction to both nh3d_shadow_set_light
+/// and this entry's `light`.
 int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
                    const uint16_t *idx, uint64_t ni, const float *view_proj,
                    const float *light, float ambient, int clear_first);
@@ -176,29 +181,45 @@ int nh3d_depth_readback(const Nh3dHost *h, float *out, uint64_t max_samples);
 // entry are untouched; all round-100 resources are lazily created and fail
 // closed within their own lane.
 //
-// DOCUMENTED LIGHT-POV CONVENTION (minimal this round - no dynamic light
-// management):
-//   - A single DIRECTIONAL light with direction L = normalize(0.25, 0.25, 1.0)
-//     pointing FROM the scene TOWARD the light (the same "direction to the
-//     light" convention as the fs_mesh Lambert `light` parameter). The
-//     direction is C-fixed here (not caller-supplied) because this round has
-//     no light-management surface; the chosen tilt makes axis-aligned scenes'
-//     shadows displace by EXACT rational offsets (a plane step of dz along
-//     the light axis shifts shadows by dz*(L.x/L.z, L.y/L.z)), which is what
-//     lets scripts/host-depth-check.sh calibrate exact expected values.
+// DOCUMENTED LIGHT-POV CONVENTION (round 100 default; CONFIGURABLE since the
+// post-round-100 light-unification follow-up - see nh3d_shadow_set_light /
+// nh3d_shadow_set_volume below):
+//   - A single DIRECTIONAL light with DEFAULT direction L =
+//     normalize(0.25, 0.25, 1.0) pointing FROM the scene TOWARD the light
+//     (the same "direction to the light" convention as the fs_mesh Lambert
+//     `light` parameter). The default tilt makes axis-aligned scenes' shadows
+//     displace by EXACT rational offsets (a plane step of dz along the light
+//     axis shifts shadows by dz*(L.x/L.z, L.y/L.z)), which is what lets
+//     scripts/host-depth-check.sh calibrate exact expected values. Callers
+//     MAY replace the direction with nh3d_shadow_set_light (any nonzero
+//     direction; normalized C-side; the DEFAULT stays byte-neutral for
+//     consumers that never call it).
 //   - Light eye at E = L * NH3D_SHADOW_EYE_DIST (24 units), looking at the
-//     world origin, world +Y as the up hint.
-//   - ORTHOGRAPHIC light volume: half-extent NH3D_SHADOW_ORTHO_HALF (8) in
-//     both light-space axes, near NH3D_SHADOW_NEAR (8), far NH3D_SHADOW_FAR
-//     (40). COVERAGE CLAIM: any scene point P with |P| <= 8 (distance from
-//     the world origin) is fully covered - its view distance is
-//     24 - dot(P, L) in [16, 32] inside [8, 40], and its light-space x/y
-//     magnitudes are bounded by |P| <= 8. Points outside the volume clip
-//     (documented limitation; scene-fit volumes are a follow-up).
-//   - The light view-proj matrix is computed C-side from these constants
-//     (look_at view * WebGPU-style ortho projection mapping eye-z in
-//     [-far, -near] to NDC-z in [0, 1], matching the depth format's stored
-//     range); callers never build it themselves.
+//     world origin, world +Y as the up hint (eye distance is NOT
+//     configurable - the fixed 24 keeps the default coverage claim intact).
+//   - ORTHOGRAPHIC light volume: DEFAULT half-extent NH3D_SHADOW_ORTHO_HALF
+//     (8) in both light-space axes, near NH3D_SHADOW_NEAR (8), far
+//     NH3D_SHADOW_FAR (40). COVERAGE CLAIM (defaults): any scene point P with
+//     |P| <= 8 (distance from the world origin) is fully covered - its view
+//     distance is 24 - dot(P, L) in [16, 32] inside [8, 40], and its
+//     light-space x/y magnitudes are bounded by |P| <= 8. Points outside the
+//     volume clip; callers whose scene exceeds the default volume configure
+//     an enlarged one with nh3d_shadow_set_volume (explicit parameters -
+//     predictability over auto-fit, which the mesh-list contract cannot
+//     derive reliably: descriptors carry no bounds).
+//   - The light view-proj matrix is computed C-side from the CURRENT
+//     configured state (default = the constants above; look_at view *
+//     WebGPU-style ortho projection mapping eye-z in [-far, -near] to NDC-z
+//     in [0, 1], matching the depth format's stored range); callers never
+//     build it themselves.
+//   - INVALIDATION POLICY (documented, mirrors the creation-time clear): a
+//     SUCCESSFUL nh3d_shadow_set_light / nh3d_shadow_set_volume clears the
+//     shadow target to 1.0 (all-lit) when the shadow resources are live -
+//     stale shadows under a new light/volume are worse than all-lit, and
+//     all-lit is exactly the documented pre-shadow-render state. Refusals
+//     (fail-closed validation failures) mutate NOTHING and touch no GPU
+//     resource. Setting a value equal to the current one still clears (any
+//     successful set is a full reset; predictable over clever).
 #define NH3D_SHADOW_RES 512u          // shadow map resolution (square, independent of the scene target)
 #define NH3D_SHADOW_EYE_DIST 24.0f    // light eye distance along L from the origin
 #define NH3D_SHADOW_ORTHO_HALF 8.0f   // ortho half-extent (light-space x/y)
@@ -213,7 +234,9 @@ int nh3d_depth_readback(const Nh3dHost *h, float *out, uint64_t max_samples);
 /// through a dedicated depth-only pipeline (Depth32Float, Less compare,
 /// stencil disabled, Back cull / CCW front face matching the main pass so
 /// shadow casters keep their facing convention). The light view-proj matrix
-/// is computed C-side from the convention above (callers do NOT supply it).
+/// is computed C-side from the CURRENT configured light/volume state (default
+/// = the documented convention above; callers do NOT supply it - configure
+/// with nh3d_shadow_set_light / nh3d_shadow_set_volume instead).
 /// VERTEX/INDEX BUFFER REUSE (documented): the per-mesh sub-range copies land
 /// in the SAME core buffers as the main pipeline; queue-ordered submits make
 /// the reuse safe for any interleave of main draws and shadow renders.
@@ -275,5 +298,57 @@ int nh3d_shadow_readback(const Nh3dHost *h, float *out, uint64_t max_samples);
 /// modes. Returns 0 on success, 1 on failure or unready host (fail closed).
 int nh3d_shadow_viz(const Nh3dHost *h, const float *probes, uint64_t nprobes,
                     const float *view_proj);
+
+// ---- Shadow light/volume configurability (post-round-100 follow-up) --------
+// The round-100 shadow light was C-FIXED while the SHADING light is
+// caller-supplied per draw (the `light` parameter of nh3d_draw_mesh /
+// nh3d_draw_mesh_list -> fs_mesh uniform bytes 128..139, written EVERY draw -
+// per-draw by design, NOT module state; this surface does not restructure it).
+// These two entries make the shadow side configurable so callers can pass ONE
+// direction to both lanes. NO new capability bit: configurability is not a
+// device capability (no new resource/usage/pipeline shape - the setters only
+// change CPU-side matrix inputs and optionally re-clear an existing target),
+// so caps bit3 keeps meaning exactly what it meant in round 100. BEHAVIOR
+// NEUTRALITY: module state initializes to the round-100 constants; consumers
+// that never call these entries are byte-identical.
+
+/// Post-round-100: configure the SHADOW light direction (module state; the
+/// shading light stays per-draw - see the section note above). `dir` is any
+/// nonzero 3-float direction pointing FROM the scene TOWARD the light (same
+/// convention as the per-draw `light`); it is NORMALIZED C-SIDE (callers may
+/// pass raw rational forms like (0.25, 0.25, 1.0)). FAIL-CLOSED REFUSALS
+/// (documented rc form): NULL host/device/queue, NULL dir, or a zero-length /
+/// non-finite direction -> rc 1 with NO state mutation and NO GPU work
+/// (verified element-wise in scripts/host-depth-check.sh). On SUCCESS the
+/// shadow target is cleared to 1.0 (all-lit) when the shadow resources are
+/// live (INVALIDATION POLICY - stale shadows under a new light are worse than
+/// all-lit; mirrors the round-100 creation-time clear); when they are not yet
+/// created, the later creation-time clear covers it. Setting the default
+/// direction back restores the round-100 convention exactly. Returns 0 on
+/// success, 1 on refusal (or on a clear-pass failure AFTER the state update -
+/// the new light stays configured; the shadow map may hold stale content, so
+/// re-render it before trusting shadows). Single-threaded-main assumption
+/// matches the rest of the module.
+int nh3d_shadow_set_light(const Nh3dHost *h, const float *dir);
+
+/// Post-round-100: configure the ORTHOGRAPHIC light volume (module state;
+/// approach (a) from the follow-up analysis - EXPLICIT parameters over
+/// auto-fit, because the mesh-list descriptor contract carries no scene
+/// bounds and predictability/verifiability win). `half_extent` > 0 sets both
+/// light-space axes' half-extent; `z_near` >= 0 and `z_far` > `z_near` set
+/// the view-distance clip range (WebGPU-style ortho: eye-z in [-z_far,
+/// -z_near] maps to NDC-z [0, 1]). The DEFAULTS remain NH3D_SHADOW_ORTHO_HALF
+/// (8) / NH3D_SHADOW_NEAR (8) / NH3D_SHADOW_FAR (40) until called, so
+/// existing consumers are byte-neutral. FAIL-CLOSED REFUSALS: NULL
+/// host/device/queue, non-finite parameters, half_extent <= 0, z_near < 0,
+/// or z_far <= z_near -> rc 1 with NO state mutation and NO GPU work. On
+/// SUCCESS the same INVALIDATION POLICY as nh3d_shadow_set_light applies
+/// (clear-to-1.0 when the shadow resources are live - the volume change
+/// invalidates recorded depths exactly like a light change). Returns 0 on
+/// success, 1 on refusal (same post-update clear-failure caveat as
+/// nh3d_shadow_set_light). Single-threaded-main assumption matches the rest
+/// of the module.
+int nh3d_shadow_set_volume(const Nh3dHost *h, float half_extent,
+                           float z_near, float z_far);
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

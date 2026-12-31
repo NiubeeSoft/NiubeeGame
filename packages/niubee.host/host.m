@@ -1434,6 +1434,56 @@ int nh3d_shadow_viz_3d(const float *probes, uint64_t nprobes, const float *view_
     return nh3d_shadow_viz(&h, probes, nprobes, view_proj);
 }
 
+// ---- Shadow light/volume configurability (post-round-100 follow-up) --------
+// Same g_ctx fill shape as the R96-R100 wrappers above; the sign-off contract
+// lives in render3d_common.h (nh3d_shadow_set_light / nh3d_shadow_set_volume).
+// ADDITIVE ONLY - no existing symbol changes. Parameter names avoid the
+// windows.h near/far macros (z_near/z_far) so the mirrored win/linux copies
+// stay textually identical.
+
+/// Post-round-100: configure the SHADOW light direction (module state; the
+/// shading light stays PER-DRAW via the draw entries' `light` parameter -
+/// callers wanting consistent shadows pass the same direction to both). Any
+/// nonzero direction toward the light, normalized C-side; a successful set
+/// clears the shadow target to all-lit when the resources are live (documented
+/// invalidation policy). Returns 0 on success, 1 on refusal (unready host,
+/// NULL/zero-length/non-finite direction) or post-update clear failure.
+int nh3d_shadow_set_light_3d(const float *dir) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_set_light(&h, dir);
+}
+
+/// Post-round-100: configure the ORTHOGRAPHIC light volume (explicit
+/// parameters - predictability over auto-fit; see render3d_common.h).
+/// half_extent > 0, z_near >= 0, z_far > z_near; defaults (8/8/40) apply
+/// until called. Same invalidation policy as nh3d_shadow_set_light_3d (clear
+/// to all-lit on success). Returns 0 on success, 1 on refusal (unready host,
+/// invalid parameters) or post-update clear failure.
+int nh3d_shadow_set_volume_3d(float half_extent, float z_near, float z_far) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_set_volume(&h, half_extent, z_near, z_far);
+}
+
 /// Present the most recently composited pool frame into the window surface.
 /// Blocks only until a drawable is available (compositor pace); returns 1 when
 /// nothing can be presented (occluded window etc.) - callers ignore the rc.

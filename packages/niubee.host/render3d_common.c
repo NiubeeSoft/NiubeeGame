@@ -584,10 +584,25 @@ int nh3d_depth_readback(const Nh3dHost *h, float *out, uint64_t max_samples) {
 // the fragment-less pipeline, the colorAttachmentCount=0 depth-only pass, and
 // the compare=Less comparison sampler all validate on real Metal).
 
-// Documented light direction (render3d_common.h): L = normalize(0.25, 0.25,
-// 1.0) pointing FROM the scene TOWARD the light. Normalized at build time so
-// the raw rational form stays visible in the source.
-static const float kShadowLightRaw[3] = { 0.25f, 0.25f, 1.0f };
+// ---- Shadow light/volume configurability (post-round-100 follow-up) --------
+// Module state backing nh3d_shadow_set_light / nh3d_shadow_set_volume (see
+// render3d_common.h for the sign-off contracts + INVALIDATION POLICY). The
+// light array INITIALIZES to the round-100 documented default - L =
+// normalize(0.25, 0.25, 1.0) pointing FROM the scene TOWARD the light; the
+// raw rational form stays visible in the source (normalized at use by
+// nh3d_shadow_viewproj) - so consumers that never call the setters get the
+// byte-identical round-100 convention. nh3d_shadow_set_light replaces it
+// (normalized C-side); every consumer of the builder (the main-pipeline
+// uniform in nh3d_draw_mesh, nh3d_shadow_render, nh3d_shadow_viz) reads this
+// one source of truth. g_3d_sh_cfg_failed remembers a capturable clear-pass
+// failure so later sets do not retry-spam (setters still apply their state
+// update and report rc 1 - documented caveat). Single-threaded-main
+// assumption matches the module.
+static float g_3d_sh_light[3] = { 0.25f, 0.25f, 1.0f };  // shadow light direction (raw; normalized at use)
+static float g_3d_sh_half = NH3D_SHADOW_ORTHO_HALF;      // ortho half-extent (light-space x/y)
+static float g_3d_sh_near = NH3D_SHADOW_NEAR;            // ortho near (view distance)
+static float g_3d_sh_far = NH3D_SHADOW_FAR;              // ortho far (view distance)
+static int g_3d_sh_cfg_failed = 0;                       // sticky clear-pass failure flag
 
 // Minimal vec3/mat4 helpers for the light-convention builder (column-major
 // mat4 matching the module's existing uniform layout; vec3 math mirroring
@@ -619,15 +634,21 @@ static void nh3d_m4mul(const float *a, const float *b, float *out) {
     }
 }
 
-/// Builds the documented light view-proj into out[16] (column-major):
+/// Builds the light view-proj into out[16] (column-major):
 /// look_at(eye = L*D, origin, +Y up) * WebGPU-style ortho projection. The
 /// ortho maps eye-z in [-far, -near] to NDC-z in [0, 1] (m[10] = -1/(far-near),
 /// m[14] = -near/(far-near)), matching the Depth32Float stored range - NOT the
 /// GL-style [-1,1] mapping of runtime/math3d.blood mat4_ortho (that would put
 /// half the covered volume at negative NDC-z, which the depth buffer clips).
+/// Post-round-100 configurability: L and the volume come from the module
+/// state (g_3d_sh_light / g_3d_sh_half / g_3d_sh_near / g_3d_sh_far), which
+/// INITIALIZES to the round-100 constants - consumers that never call
+/// nh3d_shadow_set_light / nh3d_shadow_set_volume get the byte-identical
+/// matrix they had before (g_3d_sh_light initializes to the documented
+/// default direction).
 static void nh3d_shadow_viewproj(float *out) {
     float L[3], f[3], s[3], u[3], eye[3], V[16], P[16];
-    nh3d_v3norm(kShadowLightRaw, L);
+    nh3d_v3norm(g_3d_sh_light, L);
     eye[0] = L[0] * NH3D_SHADOW_EYE_DIST;
     eye[1] = L[1] * NH3D_SHADOW_EYE_DIST;
     eye[2] = L[2] * NH3D_SHADOW_EYE_DIST;
@@ -644,11 +665,12 @@ static void nh3d_shadow_viewproj(float *out) {
     V[8] = s[2]; V[9] = u[2]; V[10] = -f[2]; V[11] = 0.0f;
     V[12] = -nh3d_v3dot(s, eye); V[13] = -nh3d_v3dot(u, eye); V[14] = nh3d_v3dot(f, eye); V[15] = 1.0f;
     // Ortho projection (WebGPU-style z): symmetric about the light axis.
+    // Volume from the configured state (defaults = the round-100 macros).
     memset(P, 0, 16 * sizeof(float));
-    P[0] = 1.0f / NH3D_SHADOW_ORTHO_HALF;             // 2/(r-l) with l=-R, r=R
-    P[5] = 1.0f / NH3D_SHADOW_ORTHO_HALF;             // 2/(t-b)
-    P[10] = -1.0f / (NH3D_SHADOW_FAR - NH3D_SHADOW_NEAR);
-    P[14] = -NH3D_SHADOW_NEAR / (NH3D_SHADOW_FAR - NH3D_SHADOW_NEAR);
+    P[0] = 1.0f / g_3d_sh_half;                       // 2/(r-l) with l=-R, r=R
+    P[5] = 1.0f / g_3d_sh_half;                       // 2/(t-b)
+    P[10] = -1.0f / (g_3d_sh_far - g_3d_sh_near);
+    P[14] = -g_3d_sh_near / (g_3d_sh_far - g_3d_sh_near);
     P[15] = 1.0f;
     nh3d_m4mul(P, V, out);
 }
@@ -1128,6 +1150,93 @@ int nh3d_shadow_viz(const Nh3dHost *h, const float *probes, uint64_t nprobes,
     WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
     wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
+
+// ---- Shadow light/volume configurability (post-round-100 follow-up) --------
+// See render3d_common.h for the sign-off contracts (entries + INVALIDATION
+// POLICY). Additive: the setters only change the CPU-side matrix inputs the
+// view-proj builder already reads (state initialized to the round-100
+// constants) plus an optional re-clear of the EXISTING shadow target - no new
+// resource, usage, pipeline or shader shape (so no new capability bit and no
+// new abort-trap exposure; the clear pass below is the same depth-only shape
+// nh3d_shadow_ensure_core already runs at creation, verified on real Metal).
+
+/// Post-round-100: clears the LIVE shadow target to 1.0 (all-lit) - the
+/// INVALIDATION step both setters share (documented policy: stale shadows
+/// under a new light/volume are worse than all-lit, and all-lit is exactly
+/// the documented pre-shadow-render state the round-100 creation-time clear
+/// establishes). NO-OP (rc 0) when the shadow resources are not live yet -
+/// the later creation-time clear covers that case. Kept separate from
+/// nh3d_shadow_ensure_core so the creation path stays untouched
+/// (additive-only discipline). g_3d_sh_cfg_failed makes a capturable clear
+/// failure sticky (no retry-spam); the setters still apply their state
+/// update and report rc 1 (documented caveat).
+static int nh3d_shadow_clear_all_lit(const Nh3dHost *h) {
+    if (!g_3d_sh_ready || g_3d_shview == NULL) return 0;
+    if (g_3d_sh_cfg_failed) return 1;
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) { g_3d_sh_cfg_failed = 1; return 1; }
+    WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    dsa.view = g_3d_shview;
+    dsa.depthLoadOp = WGPULoadOp_Clear;
+    dsa.depthStoreOp = WGPUStoreOp_Store;
+    dsa.depthClearValue = 1.0f;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 0;      // depth-only pass (verified shape)
+    rpd.colorAttachments = NULL;
+    rpd.depthStencilAttachment = &dsa;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    if (cmd == NULL) { g_3d_sh_cfg_failed = 1; return 1; }
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
+
+int nh3d_shadow_set_light(const Nh3dHost *h, const float *dir) {
+    // Fail-closed validation BEFORE any state mutation or GPU work: a refusal
+    // leaves the module state byte-identical (verified element-wise in
+    // scripts/host-depth-check.sh) and touches no resource.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (dir == NULL) return 1;
+    // Non-finite components would poison the normalization (inf/inf -> NaN;
+    // huge finite components can overflow the sum-of-squares to inf); reject
+    // them closed before dividing.
+    if (!isfinite(dir[0]) || !isfinite(dir[1]) || !isfinite(dir[2])) return 1;
+    float n = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    // Zero-length refuses closed; !(n > 0) also catches a NaN norm
+    // defensively, and the isfinite guard catches sum-of-squares overflow.
+    if (!(n > 0.0f) || !isfinite(n)) return 1;
+    g_3d_sh_light[0] = dir[0] / n;
+    g_3d_sh_light[1] = dir[1] / n;
+    g_3d_sh_light[2] = dir[2] / n;
+    // INVALIDATION POLICY (documented): a successful set clears the shadow
+    // target to all-lit when the resources are live; a pre-creation set needs
+    // no work (the creation-time clear covers it). Any successful set clears
+    // even when the value equals the current one (predictable full reset).
+    if (nh3d_shadow_clear_all_lit(h) != 0) return 1;
+    return 0;
+}
+
+int nh3d_shadow_set_volume(const Nh3dHost *h, float half_extent,
+                           float z_near, float z_far) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (same
+    // no-mutation guarantee as nh3d_shadow_set_light). Ordering: half > 0,
+    // near >= 0, far > near (a zero near is mathematically valid - the ortho
+    // maps eye-z [-far, 0] to NDC-z [0, 1] - so it is accepted).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (!isfinite(half_extent) || !(half_extent > 0.0f)) return 1;
+    if (!isfinite(z_near) || !(z_near >= 0.0f)) return 1;
+    if (!isfinite(z_far) || !(z_far > z_near)) return 1;
+    g_3d_sh_half = half_extent;
+    g_3d_sh_near = z_near;
+    g_3d_sh_far = z_far;
+    // Same invalidation policy as nh3d_shadow_set_light: a volume change
+    // invalidates recorded depths exactly like a light change.
+    if (nh3d_shadow_clear_all_lit(h) != 0) return 1;
     return 0;
 }
 

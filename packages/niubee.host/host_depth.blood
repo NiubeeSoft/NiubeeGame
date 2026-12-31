@@ -61,7 +61,11 @@ pub const HD_CAP_DEPTH_READBACK: i32 = 4
 /// independent 512x512 Depth32Float light-POV target (documented light
 /// convention in render3d_common.h: directional light L = normalize(0.25,
 /// 0.25, 1.0) toward the light, eye at L*24 looking at the origin, ortho
-/// half-extent 8 / near 8 / far 40, all C-fixed) exists with its own
+/// half-extent 8 / near 8 / far 40 - the round-100 DEFAULTS, configurable
+/// since the post-round-100 light-unification follow-up via
+/// hd_shadow_set_light / hd_shadow_set_volume; configurability is NOT a
+/// capability bit: it adds no resource/usage/pipeline shape, so this bit's
+/// meaning is unchanged) exists with its own
 /// depth-only pipeline; hd_shadow_render draws scene geometry from the light
 /// POV into it and hd_shadow_readback hands back exact f32 light-space
 /// depths. Round 100 Phase C made the target CORE: core init creates it
@@ -203,6 +207,24 @@ pub fn hd_depth_readback(mut out: Vec<f32>, max_samples: u64) -> i32 needs { niu
 /// render3d_common.h). The shadow readback always copies this FULL texture.
 pub const HD_SHADOW_RES: u64 = 512u64
 
+// ---- Post-round-100 light/volume configurability defaults ------------------
+// Mirror the round-100 C-fixed convention (render3d_common.h): passing these
+// to hd_shadow_set_light / hd_shadow_set_volume restores the documented
+// default state exactly (C normalizes the direction). Consumers that never
+// call the setters already run with these values - byte-neutral by design.
+/// Default shadow light direction X (raw, unnormalized; C normalizes).
+pub const HD_SHADOW_LIGHT_DEF_X: f32 = 0.25f32
+/// Default shadow light direction Y (raw, unnormalized; C normalizes).
+pub const HD_SHADOW_LIGHT_DEF_Y: f32 = 0.25f32
+/// Default shadow light direction Z (raw, unnormalized; C normalizes).
+pub const HD_SHADOW_LIGHT_DEF_Z: f32 = 1.0f32
+/// Default ortho half-extent (light-space x/y); mirrors NH3D_SHADOW_ORTHO_HALF.
+pub const HD_SHADOW_ORTHO_HALF_DEF: f32 = 8.0f32
+/// Default ortho near (view distance); mirrors NH3D_SHADOW_NEAR.
+pub const HD_SHADOW_NEAR_DEF: f32 = 8.0f32
+/// Default ortho far (view distance); mirrors NH3D_SHADOW_FAR.
+pub const HD_SHADOW_FAR_DEF: f32 = 40.0f32
+
 /// Live signed-off shadow-map probe (round 100): true when the host reports
 /// the shadow-map capability bit. Fail closed - 0 (unavailable host/device,
 /// pre-init) and bits 0-2-only results are both false. Same PRECONDITION as
@@ -280,5 +302,46 @@ pub fn hd_shadow_viz(probes: [f32], nprobes: u64, view_proj: [f32]) -> bool need
     if nprobes == 0u64 || nprobes > HD_MAX_SHADOW_PROBES { return false }
     if probes.len() < nprobes * 3u64 || view_proj.len() < 16u64 { return false }
     let rc = NiubeeDepth3d.nh3d_shadow_viz_3d(probes, nprobes, view_proj)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-100 light unification: configure the SHADOW light direction.
+/// Refuses closed BEFORE crossing FFI unless the shadow-map capability bit is
+/// set and `dir` holds at least 3 entries (shape gate; the NUMERIC validation
+/// - zero-length / non-finite rejection - lives C-side as the single source
+/// of truth, rc 1 mapped to false here). `dir` is any nonzero direction
+/// pointing FROM the scene TOWARD the light (same convention as the per-draw
+/// `light` parameter of hd_draw_mesh_list - which stays PER-DRAW by design:
+/// callers wanting shadows consistent with Lambert shading pass the SAME
+/// direction to this entry AND to the draw's `light`). NORMALIZED C-SIDE (raw
+/// rational forms like (0.25, 0.25, 1.0) are fine). On success the shadow
+/// target clears to all-lit when the resources are live (documented
+/// invalidation policy - mirrors the round-100 creation-time clear; stale
+/// shadows under a new light are worse than all-lit). PRECONDITION: call
+/// AFTER host init + atlas upload (the capability gate probes). Pass the
+/// HD_SHADOW_LIGHT_DEF_* constants to restore the round-100 default exactly.
+/// Returns true only for the documented success rc.
+pub fn hd_shadow_set_light(dir: [f32]) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if dir.len() < 3u64 { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_light_3d(dir)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-100 light unification: configure the ORTHOGRAPHIC light volume
+/// (explicit parameters - predictability over auto-fit; the mesh-list
+/// descriptor contract carries no scene bounds). Refuses closed BEFORE
+/// crossing FFI unless the shadow-map capability bit is set AND the local
+/// domain gate passes (half_extent > 0, z_near >= 0, z_far > z_near -
+/// mirrors the C validation so bad scenes refuse without an FFI crossing;
+/// NaN inputs fail the comparisons closed). Defaults HD_SHADOW_ORTHO_HALF_DEF
+/// / HD_SHADOW_NEAR_DEF / HD_SHADOW_FAR_DEF apply until called (byte-neutral
+/// for existing consumers). Same invalidation policy as hd_shadow_set_light
+/// (clear to all-lit on success). Returns true only for the documented
+/// success rc.
+pub fn hd_shadow_set_volume(half_extent: f32, z_near: f32, z_far: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if !(half_extent > 0.0f32) || !(z_near >= 0.0f32) || !(z_far > z_near) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_volume_3d(half_extent, z_near, z_far)
     hd_rc_ok(rc)
 }

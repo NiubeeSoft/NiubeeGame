@@ -154,8 +154,11 @@ extern service NiubeeDepth3d {
     /// (identical descriptor + 0-based-relative index contract as
     /// nh3d_draw_mesh_list_3d) from the documented light POV - directional
     /// light L = normalize(0.25, 0.25, 1.0) toward the light, eye at L*24
-    /// looking at the origin, ortho half-extent 8 / near 8 / far 40 (all
-    /// C-fixed; callers never build the light view-proj) - into an
+    /// looking at the origin, ortho half-extent 8 / near 8 / far 40 (the
+    /// round-100 DEFAULTS; configurable since the post-round-100
+    /// light-unification follow-up via nh3d_shadow_set_light_3d /
+    /// nh3d_shadow_set_volume_3d - callers never build the light view-proj)
+    /// - into an
     /// independent 512x512 Depth32Float target through a dedicated depth-only
     /// pipeline. `clear_first` applies to the FIRST mesh only (clears the
     /// shadow depth to 1.0). All descriptors validated before any draw (fail
@@ -198,6 +201,37 @@ extern service NiubeeDepth3d {
     /// prefer the hd_shadow_viz wrapper (validates the bit first). Returns 0
     /// on success, 1 on failure or unready host.
     fn nh3d_shadow_viz_3d(@ptr probes: [f32], nprobes: u64, @ptr view_proj: [f32]) -> i32 = "nh3d_shadow_viz_3d"
+    /// Post-round-100 light unification: configure the SHADOW light direction
+    /// (module state; the round-100 default normalize(0.25, 0.25, 1.0) stays
+    /// until called, so existing consumers are byte-neutral). `dir` is any
+    /// NONZERO 3-float direction pointing FROM the scene TOWARD the light
+    /// (same convention as the per-draw `light` parameter of the draw
+    /// entries - which stays PER-DRAW by design; callers wanting consistent
+    /// shadows pass the SAME direction to both), normalized C-side (raw
+    /// rational forms like (0.25, 0.25, 1.0) are fine). FAIL-CLOSED: NULL /
+    /// zero-length / non-finite direction -> rc 1 with NO state mutation and
+    /// no GPU work. On SUCCESS the shadow target clears to 1.0 (all-lit) when
+    /// the resources are live (documented invalidation policy - stale shadows
+    /// under a new light are worse than all-lit). REQUIRES cap bit3; prefer
+    /// the hd_shadow_set_light wrapper (validates the bit + shape first).
+    /// Returns 0 on success, 1 on refusal or post-update clear failure (the
+    /// new light stays configured then - re-render the shadow map before
+    /// trusting shadows). Single-threaded-main assumption matches the lane.
+    fn nh3d_shadow_set_light_3d(@ptr dir: [f32]) -> i32 = "nh3d_shadow_set_light_3d"
+    /// Post-round-100 light unification: configure the ORTHOGRAPHIC light
+    /// volume (explicit parameters - predictability over auto-fit, which the
+    /// mesh-list contract cannot derive: descriptors carry no bounds).
+    /// `half_extent` > 0 sets both light-space axes' half-extent; `z_near` >=
+    /// 0 and `z_far` > `z_near` set the view-distance clip range (WebGPU-
+    /// style ortho: eye-z [-z_far, -z_near] -> NDC-z [0, 1]). DEFAULTS stay
+    /// 8 / 8 / 40 until called (byte-neutral). FAIL-CLOSED: non-finite
+    /// parameters, half_extent <= 0, z_near < 0 or z_far <= z_near -> rc 1
+    /// with NO state mutation and no GPU work. Same invalidation policy as
+    /// nh3d_shadow_set_light_3d (clear to all-lit on success). REQUIRES cap
+    /// bit3; prefer the hd_shadow_set_volume wrapper. Returns 0 on success,
+    /// 1 on refusal or post-update clear failure. Single-threaded-main
+    /// assumption matches the lane.
+    fn nh3d_shadow_set_volume_3d(half_extent: f32, z_near: f32, z_far: f32) -> i32 = "nh3d_shadow_set_volume_3d"
 }
 
 extern service NiubeePad {

@@ -77,6 +77,26 @@
 #          (bias witness), shadowed strictly darker than lit; every asserted
 #          pixel of the R96-R99 sections stays byte-identical (the occluder's
 #          shadow never touches them - verified by calibration).
+#          POST-R100 EXTENSION (light unification/configurability): leg 3
+#          gains sections K/L and leg 4 gains a configurability block AFTER
+#          every pre-existing assert (neutrality by construction - the new
+#          legs run last and nothing above them changes): K configures a
+#          NON-DEFAULT rational-tilt light (1,0,1 normalized C-side; shadows
+#          displace by dz*(1,0) - exact rational offsets again), proves the
+#          refusal forms mutate NOTHING (element-wise two-snapshot compare of
+#          the full 512x512 map), proves the INVALIDATION POLICY (successful
+#          set clears the live map to all-lit), then renders a dedicated
+#          wide-receiver scene from the new light POV and pins the shadow-
+#          center probe on the PREDICTED texel via an independent closed-form
+#          oracle for the new direction (same technique as the R100 leg); L
+#          configures an ENLARGED ortho volume (12/8/60) and proves a deep
+#          receiver at z=-30 (view distance ~52 > default far 40) clips under
+#          the DEFAULT volume (texel reads cleared 1.0 exactly) but records
+#          its oracle depth under the configured one (coverage witness: the
+#          cleared-fraction counter strictly drops). Leg 4 mirrors the chain
+#          through the hd_ wrappers (shape-gate + zero-length refusals,
+#          element-wise no-mutation snapshot, invalidation, new-direction
+#          oracle, default-restore via HD_SHADOW_LIGHT_DEF_* constants).
 #
 # WHY NATIVE-ONLY (documented gaps, do NOT fake these legs):
 #   - Windows: the win host lacks the offscreen readback family
@@ -159,6 +179,25 @@
 # occluder's shadow via the main pipeline's modulation) - every asserted
 # pixel COLOR stays byte-identical (all center/ring/self-calibrated asserts
 # pass unmodified).
+# Teeth record (post-round-100 light unification/configurability): three
+# independent mutations, each confirmed firing before reverting - (A) leg-3 K
+# new-direction expected texel mis-calibrated (shadow-center probe (-4,0,-6)
+# -> (-3,0,-6), a wrong rational offset under L=normalize(1,0,1)): FAIL exit
+# 1 at leg 3 ("K shadow-center texel equals occluder texel (same light ray)")
+# - fires alone (the other K asserts tolerate the adjacent texel), proving the
+# closed-form texel prediction is load-bearing; (B) leg-3 L volume-clipping
+# expectation inverted (deep-receiver center texel == 1.0 -> != 1.0): FAIL
+# exit 1 at leg 3 ("L default volume clips the deep receiver") - fires on
+# CORRECT data, proving the default-volume clip signature is load-bearing;
+# (C) leg-3 K invalidation witness inverted (post-set all-lit counter knon ==
+# 0 -> != 0): FAIL exit 1 at leg 3 ("K light change cleared the map to
+# all-lit (invalidation policy)") - fires on CORRECT data, proving the
+# clear-to-all-lit policy assert is load-bearing. Neutrality evidence: every
+# pre-existing leg value stays BYTE-IDENTICAL to the pre-change baseline
+# (leg-3 red=784 blue=1332, shadow occ=0.558962941, cleared=238047, viz
+# 0/255/255, phase-C (0,0,0)/(0,0,255)/255; leg-4 near=221 far=241,
+# readback 0.8685352/0.944802, witness 0.001868546, shadow occ=0.5443425,
+# viz 0/255/255, counters red=1296 blue=2541).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -280,6 +319,8 @@ extern int nh3d_shadow_render_3d(const float *verts, uint64_t nv, const uint16_t
                                  int clear_first);
 extern int nh3d_shadow_readback_3d(float *out, uint64_t max_samples);
 extern int nh3d_shadow_viz_3d(const float *probes, uint64_t nprobes, const float *view_proj);
+extern int nh3d_shadow_set_light_3d(const float *dir);
+extern int nh3d_shadow_set_volume_3d(float half_extent, float z_near, float z_far);
 
 #define W 64
 #define H 64
@@ -397,6 +438,41 @@ static int sh_texel(float px, float py, float pz) {
     float vy = dx * ux + dy * uy + dz * uz;
     float u = (vx / 8.0f) * 0.5f + 0.5f;
     float v = 0.5f - (vy / 8.0f) * 0.5f;
+    int tx = (int)floorf(u * 512.0f);
+    int ty = (int)floorf(v * 512.0f);
+    return ty * 512 + tx;
+}
+
+// ---- Post-round-100 configurability oracles (sections K/L) ------------------
+// Same closed-form technique as the R100 oracle above, PARAMETERIZED by the
+// light direction and the ortho volume (the fixed-direction/fixed-volume
+// helpers stay untouched for the pre-existing legs). Expected depth of world
+// point P under L/near/far: d = 24 - dot(P, L), depth = (d - near)/(far-near)
+// (WebGPU-style ortho, NDC-z [0,1]). Texel: the same s/u light-space basis
+// (s = normalize(cross(-L, +Y)), u = cross(s, -L)), ndc = view/half, uv flip
+// as above, texel = floor(uv * 512).
+static float sh_expected_depth_v(const float *L, float px, float py, float pz,
+                                 float znear, float zfar) {
+    float d = 24.0f - (px * L[0] + py * L[1] + pz * L[2]);
+    return (d - znear) / (zfar - znear);
+}
+
+static int sh_texel_v(const float *L, float px, float py, float pz, float half) {
+    float ex = L[0] * 24.0f, ey = L[1] * 24.0f, ez = L[2] * 24.0f;
+    float fx = -L[0], fy = -L[1], fz = -L[2];   // f = normalize(origin - eye) = -L
+    // s = normalize(cross(f, up)), up = (0,1,0): cross = (-fz, 0, fx).
+    float sx = -fz, sz = fx;
+    float sn = sqrtf(sx * sx + sz * sz);
+    sx /= sn; sz /= sn;
+    // u = cross(s, f) (unit by construction).
+    float ux = -sz * fy;
+    float uy = sz * fx - sx * fz;
+    float uz = sx * fy;
+    float dx = px - ex, dy = py - ey, dz = pz - ez;
+    float vx = dx * sx + dz * sz;
+    float vy = dx * ux + dy * uy + dz * uz;
+    float u = (vx / half) * 0.5f + 0.5f;
+    float v = 0.5f - (vy / half) * 0.5f;
     int tx = (int)floorf(u * 512.0f);
     int ty = (int)floorf(v * 512.0f);
     return ty * 512 + tx;
@@ -693,6 +769,191 @@ int main(void) {
     CHECK(jl == 255 && jll_g == 0 && jll_r == 0, "phase C lit receiver reads blue tile (factor 1)");
     CHECK(jo_r > 150 && (int)jo_r - (int)jo_b > 100, "phase C occluder self-pixel not shadowed (bias witness)");
     CHECK((int)js < (int)jl, "phase C shadowed strictly darker than lit (main pipeline)");
+    // K. Post-round-100 light unification: CONFIGURABLE shadow light. The
+    // map currently holds the J scene under the DEFAULT light. Flow:
+    //   K1 snapshot the live map (must be non-trivial - otherwise the
+    //      invalidation witness below would be vacuous),
+    //   K2 refusal forms (NULL / zero-length / non-finite direction, bad
+    //      volumes) -> rc 1,
+    //   K3 ELEMENT-WISE no-mutation proof: a second full readback must be
+    //      byte-identical to K1's (refusals touch no state and no GPU work -
+    //      not even the invalidation clear),
+    //   K4 successful set to the NEW rational-tilt light (1,0,1) - RAW form,
+    //      normalized C-side,
+    //   K5 invalidation-policy witness: the live map must now read ALL-LIT
+    //      (every texel exactly 1.0 - stale shadows under a new light are
+    //      worse than all-lit; mirrors the R100 creation-time clear),
+    //   K6/K7 render a dedicated wide-receiver scene from the NEW light POV
+    //      and pin the shadow-center probe on the PREDICTED texel via an
+    //      independent closed-form oracle for the new direction (same
+    //      technique as section H): L2 = normalize(1,0,1) makes shadows
+    //      displace by dz*(L.x/L.z, L.y/L.z) = dz*(1,0) - EXACT rational
+    //      offsets again; occluder center (0,0,-2) casts onto the receiver
+    //      plane z=-6 at (-4,0,-6) (dz=-4); lit point (2,0,-6); background
+    //      (0,6,-6) (inside the volume, outside both silhouettes).
+    //   K8 restore the default light (raw rational form) so section L runs
+    //      under the documented default convention.
+    static float kdr[512 * 512];
+    int kn1 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(kn1 == 512 * 512, "K snapshot readback count");
+    int kpre = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (kdr[k] < 1.0f) kpre++; }
+    CHECK(kpre > 0, "K pre-set map non-trivial (J scene recorded shadows)");
+    // K2 refusals (fail closed; documented rc form: 1 = refusal).
+    CHECK(nh3d_shadow_set_light_3d(NULL) == 1, "K null dir refused");
+    const float zeroL[3] = { 0.0f, 0.0f, 0.0f };
+    CHECK(nh3d_shadow_set_light_3d(zeroL) == 1, "K zero-length dir refused");
+    const float infL[3] = { INFINITY, 0.0f, 0.0f };
+    CHECK(nh3d_shadow_set_light_3d(infL) == 1, "K non-finite dir refused");
+    CHECK(nh3d_shadow_set_volume_3d(0.0f, 8.0f, 40.0f) == 1, "K half=0 refused");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 40.0f, 8.0f) == 1, "K far<=near refused");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, -1.0f, 40.0f) == 1, "K near<0 refused");
+    // K3 element-wise no-mutation snapshot (full 262144-float compare).
+    static float kdr2[512 * 512];
+    int kn2 = nh3d_shadow_readback_3d(kdr2, (uint64_t)(512 * 512));
+    CHECK(kn2 == 512 * 512, "K snapshot-2 readback count");
+    int kdiff = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (kdr[k] != kdr2[k]) kdiff++; }
+    CHECK(kdiff == 0, "K refusals left the shadow map byte-identical (no mutation, no clear)");
+    // K4 successful set to the new light (raw rational form; C normalizes).
+    const float newL[3] = { 1.0f, 0.0f, 1.0f };
+    CHECK(nh3d_shadow_set_light_3d(newL) == 0, "K set new light rc");
+    // K5 invalidation witness: the live map must now be all-lit.
+    int kn3 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(kn3 == 512 * 512, "K post-set readback count");
+    int knon = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (kdr[k] != 1.0f) knon++; }
+    CHECK(knon == 0, "K light change cleared the map to all-lit (invalidation policy)");
+    // K6 dedicated wide-receiver scene under the new light.
+    static float kverts[2 * 4 * 8];
+    static uint16_t kidx[2 * 6];
+    add_quad(kverts, kidx, 0, 0, -2.0f, 0.5f, 0);          // mesh 0: occluder
+    add_quad(kverts + 32, kidx + 6, 0, 0, -6.0f, 5.0f, 1); // mesh 1: receiver (half 5 covers the -4 shadow center)
+    const uint64_t kvoff[2] = { 0, 4 }, kvn[2] = { 4, 4 };
+    const uint64_t kioff[2] = { 0, 6 }, kin[2] = { 6, 6 };
+    CHECK(nh3d_shadow_render_3d(kverts, 16, kidx, 12, kvoff, kvn, kioff, kin, 2, 1) == 0, "K shadow render rc");
+    // Fresh readback AFTER the render (K5's snapshot predates it).
+    int kn4 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(kn4 == 512 * 512, "K post-render readback count");
+    // K7 closed-form oracle for the NEW direction (independent of the core's
+    // matrix path - validates both, same technique as section H).
+    const float L2[3] = { 1.0f / sqrtf(2.0f), 0.0f, 1.0f / sqrtf(2.0f) };
+    int kt_occ = sh_texel_v(L2, 0.0f, 0.0f, -2.0f, 8.0f);      // occluder texel
+    int kt_shc = sh_texel_v(L2, -4.0f, 0.0f, -6.0f, 8.0f);     // shadow-center texel (far plane)
+    int kt_lit = sh_texel_v(L2, 2.0f, 0.0f, -6.0f, 8.0f);      // lit receiver texel
+    int kt_bg  = sh_texel_v(L2, 0.0f, 6.0f, -6.0f, 8.0f);      // cleared background texel
+    float ke_occ  = sh_expected_depth_v(L2, 0.0f, 0.0f, -2.0f, 8.0f, 40.0f);   // ~0.544194
+    float ke_recv = sh_expected_depth_v(L2, -4.0f, 0.0f, -6.0f, 8.0f, 40.0f);  // ~0.720971 (receiver's OWN depth there)
+    float ke_lit  = sh_expected_depth_v(L2, 2.0f, 0.0f, -6.0f, 8.0f, 40.0f);   // ~0.588388
+    float kr_occ = kdr[kt_occ], kr_shc = kdr[kt_shc], kr_lit = kdr[kt_lit], kr_bg = kdr[kt_bg];
+    printf("[hdcheck] K newlight occ=%.9f want=%.9f recv=%.9f want=%.9f lit=%.9f want=%.9f bg=%.9f (texels %d/%d/%d/%d)\n",
+           (double)kr_occ, (double)ke_occ, (double)kr_shc, (double)ke_recv, (double)kr_lit, (double)ke_lit,
+           (double)kr_bg, kt_occ, kt_shc, kt_lit, kt_bg);
+    // Structural identity: the shadow-center probe lies on the SAME light ray
+    // as the occluder center (offset -4*(1,0,1) parallel to L2), so both land
+    // on the SAME texel.
+    CHECK(kt_shc == kt_occ, "K shadow-center texel equals occluder texel (same light ray)");
+    // Occluder texel matches its expected light depth under the NEW light.
+    CHECK(fabsf(kr_occ - ke_occ) <= 0.002f, "K occluder depth matches new-direction oracle");
+    // THE SHADOW ASSERT under the new light: the shadow-center texel records
+    // the OCCLUDER's depth - strictly below the receiver's own depth there.
+    CHECK(kr_shc < ke_recv, "K shadow-center depth below receiver depth (new light)");
+    CHECK(kr_shc > 0.0f && kr_shc < 1.0f, "K shadow-center depth inside (0,1)");
+    // Lit receiver texel matches its expected depth; ordering holds across
+    // texels: occluder depth < lit-receiver depth.
+    CHECK(fabsf(kr_lit - ke_lit) <= 0.002f, "K lit receiver depth matches new-direction oracle");
+    CHECK(kr_occ < kr_lit, "K occluder depth strictly below lit receiver depth");
+    // Cleared background reads exactly 1.0; bounds scan over the full map.
+    CHECK(kr_bg == 1.0f, "K background exactly 1.0");
+    int koob = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (kdr[k] < 0.0f || kdr[k] > 1.0f) koob++; }
+    CHECK(koob == 0, "K all depths within [0,1]");
+    // K8 restore the default light (raw rational form; C normalizes) so
+    // section L runs under the documented default convention.
+    const float defL[3] = { 0.25f, 0.25f, 1.0f };
+    CHECK(nh3d_shadow_set_light_3d(defL) == 0, "K restore default light rc");
+    // L. Post-round-100: CONFIGURABLE ortho volume (explicit parameters).
+    // Scene extending BEYOND the default volume in DEPTH: a receiver quad at
+    // z=-30 (every point's view distance ~52 > default far 40) plus the
+    // standard in-volume occluder at (0,0,-2). Under the DEFAULT light
+    // (restored by K8):
+    //   L1 default volume: the deep receiver clips ENTIRELY (its center texel
+    //      reads cleared 1.0 exactly - documents WHY configurability matters)
+    //      while the in-volume occluder still records its R100 oracle depth
+    //      and the shadow-center ordering holds;
+    //   L2 set_volume(12, 8, 60) succeeds and invalidates (all-lit witness);
+    //   L3 re-render under the enlarged volume: the deep receiver now RECORDS
+    //      its oracle depth (the headline coverage assert), the occluder and
+    //      the shadow-center ordering still hold, and the cleared-fraction
+    //      counter strictly drops (coverage witness: the enlarged volume
+    //      covers strictly more of the scene);
+    //   L4 restore the default volume (hygiene: module state ends at defaults).
+    static float lverts[2 * 4 * 8];
+    static uint16_t lidx[2 * 6];
+    add_quad(lverts, lidx, 0, 0, -2.0f, 0.5f, 0);            // mesh 0: occluder (in-volume)
+    add_quad(lverts + 32, lidx + 6, 0, 0, -30.0f, 4.0f, 1);  // mesh 1: deep receiver (beyond default far)
+    const uint64_t lvoff[2] = { 0, 4 }, lvn[2] = { 4, 4 };
+    const uint64_t lioff[2] = { 0, 6 }, lin[2] = { 6, 6 };
+    CHECK(nh3d_shadow_render_3d(lverts, 16, lidx, 12, lvoff, lvn, lioff, lin, 2, 1) == 0, "L default-volume render rc");
+    int ln1 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(ln1 == 512 * 512, "L readback count");
+    const float Ld[3] = { 0.25f / sqrtf(1.125f), 0.25f / sqrtf(1.125f), 1.0f / sqrtf(1.125f) };
+    int lt_deep_d = sh_texel_v(Ld, 0.0f, 0.0f, -30.0f, 8.0f);  // deep-receiver center (default volume)
+    int lt_occ_d  = sh_texel_v(Ld, 0.0f, 0.0f, -2.0f, 8.0f);   // occluder texel (default volume)
+    int lt_shc_d  = sh_texel_v(Ld, -1.0f, -1.0f, -6.0f, 8.0f); // shadow center (default light)
+    float le_occ_d = sh_expected_depth_v(Ld, 0.0f, 0.0f, -2.0f, 8.0f, 40.0f);   // ~0.558926 (R100 value)
+    float le_recv_d = sh_expected_depth_v(Ld, -1.0f, -1.0f, -6.0f, 8.0f, 40.0f); // ~0.691508
+    printf("[hdcheck] L default-vol deep=%.9f occ=%.9f want=%.9f (texels %d/%d/%d)\n",
+           (double)kdr[lt_deep_d], (double)kdr[lt_occ_d], (double)le_occ_d, lt_deep_d, lt_occ_d, lt_shc_d);
+    // The deep receiver is ENTIRELY beyond the default far plane: its center
+    // texel reads the cleared 1.0 exactly (clip signature - no fragment ever
+    // rasterized there).
+    CHECK(kdr[lt_deep_d] == 1.0f, "L default volume clips the deep receiver (center texel cleared 1.0)");
+    // In-volume geometry still records under the default volume (the clip is
+    // volume-specific, not a broken scene).
+    CHECK(fabsf(kdr[lt_occ_d] - le_occ_d) <= 0.002f, "L in-volume occluder records under default volume");
+    // Shadow-center ordering holds under the default volume too.
+    CHECK(lt_shc_d == lt_occ_d, "L shadow-center texel equals occluder texel (default light)");
+    CHECK(kdr[lt_shc_d] < le_recv_d, "L shadow-center depth below receiver depth (default volume)");
+    int lcl1 = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (kdr[k] == 1.0f) lcl1++; }
+    // L2 enlarge the volume (half 12, near 8, far 60) - invalidation clears.
+    CHECK(nh3d_shadow_set_volume_3d(12.0f, 8.0f, 60.0f) == 0, "L set volume rc");
+    int ln2 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(ln2 == 512 * 512, "L post-set readback count");
+    int lnon = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (kdr[k] != 1.0f) lnon++; }
+    CHECK(lnon == 0, "L volume change cleared the map to all-lit (invalidation policy)");
+    // L3 re-render under the enlarged volume: the deep receiver records.
+    CHECK(nh3d_shadow_render_3d(lverts, 16, lidx, 12, lvoff, lvn, lioff, lin, 2, 1) == 0, "L enlarged-volume render rc");
+    int ln3 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(ln3 == 512 * 512, "L final readback count");
+    int lt_deep_e = sh_texel_v(Ld, 0.0f, 0.0f, -30.0f, 12.0f);  // deep-receiver center (enlarged volume)
+    int lt_occ_e  = sh_texel_v(Ld, 0.0f, 0.0f, -2.0f, 12.0f);   // occluder texel (enlarged volume)
+    int lt_shc_e  = sh_texel_v(Ld, -1.0f, -1.0f, -6.0f, 12.0f); // shadow center (enlarged volume)
+    float le_deep_e = sh_expected_depth_v(Ld, 0.0f, 0.0f, -30.0f, 8.0f, 60.0f);  // ~0.851616
+    float le_occ_e  = sh_expected_depth_v(Ld, 0.0f, 0.0f, -2.0f, 8.0f, 60.0f);   // ~0.343962
+    float le_recv_e = sh_expected_depth_v(Ld, -1.0f, -1.0f, -6.0f, 8.0f, 60.0f); // ~0.425538
+    printf("[hdcheck] L enlarged-vol deep=%.9f want=%.9f occ=%.9f want=%.9f (texels %d/%d/%d)\n",
+           (double)kdr[lt_deep_e], (double)le_deep_e, (double)kdr[lt_occ_e], (double)le_occ_e,
+           lt_deep_e, lt_occ_e, lt_shc_e);
+    // HEADLINE: the deep scene is now fully covered - its center texel records
+    // the oracle depth under the configured volume.
+    CHECK(fabsf(kdr[lt_deep_e] - le_deep_e) <= 0.002f, "L deep receiver records under enlarged volume (oracle match)");
+    // No regression inside the original volume: the occluder still records.
+    CHECK(fabsf(kdr[lt_occ_e] - le_occ_e) <= 0.002f, "L occluder records under enlarged volume (oracle match)");
+    // Ordering holds under the enlarged volume too.
+    CHECK(lt_shc_e == lt_occ_e, "L shadow-center texel equals occluder texel (enlarged volume)");
+    CHECK(kdr[lt_shc_e] < le_recv_e, "L shadow-center depth below receiver depth (enlarged volume)");
+    // COVERAGE WITNESS: the enlarged volume covers strictly more of the scene
+    // (element-wise cleared-fraction counters, never a folded hash).
+    int lcl3 = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (kdr[k] == 1.0f) lcl3++; }
+    printf("[hdcheck] L cleared default=%d enlarged=%d (of 262144)\n", lcl1, lcl3);
+    CHECK(lcl3 < lcl1, "L enlarged volume covers strictly more scene (cleared counter drops)");
+    // L4 restore the default volume (module state ends at the round-100
+    // defaults - hygiene for any future legs).
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "L restore default volume rc");
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -1234,6 +1495,212 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
     // STRICT DARKNESS: the shadowed probe is strictly darker than the lit one.
     if f_sh >= f_lit {
         dbg("hdcheck: shadow darkness ordering broken sh=${f_sh} lit=${f_lit}")
+        return 1u8
+    }
+    // ---- POST-R100: shadow light/volume configurability ----
+    // Runs AFTER every pre-existing assert above (neutrality by construction:
+    // nothing here touches a pixel or state the earlier legs asserted on).
+    // The map currently holds the cube scene under the DEFAULT light.
+    // (1) Refusal forms: a short array (shape gate BEFORE FFI) and a
+    // zero-length direction (C-side numeric gate -> rc 1 -> false); an
+    // ELEMENT-WISE two-snapshot compare proves the refusals mutate NOTHING
+    // (byte-identical full 512x512 map - no state change, not even the
+    // invalidation clear).
+    let sres2 = niubee.host.HD_SHADOW_RES * niubee.host.HD_SHADOW_RES
+    let sa = Vec.filled<f32>(sres2, 0.0f32)
+    let na = niubee.host.hd_shadow_readback(mut sa, sres2)
+    if na != sres2.to_i32() {
+        dbg("hdcheck: configurability snapshot readback broken na=${na}")
+        return 1u8
+    }
+    let short_d = Vec.new<f32>()
+    short_d.push(1.0f32)
+    short_d.push(0.0f32)
+    if niubee.host.hd_shadow_set_light(short_d.view_of()) {
+        dbg("hdcheck: short dir not refused")
+        return 1u8
+    }
+    let zero_d = Vec.new<f32>()
+    zero_d.push(0.0f32)
+    zero_d.push(0.0f32)
+    zero_d.push(0.0f32)
+    if niubee.host.hd_shadow_set_light(zero_d.view_of()) {
+        dbg("hdcheck: zero-length dir not refused")
+        return 1u8
+    }
+    let sb = Vec.filled<f32>(sres2, 0.0f32)
+    let nb = niubee.host.hd_shadow_readback(mut sb, sres2)
+    if nb != sres2.to_i32() {
+        dbg("hdcheck: configurability snapshot-2 readback broken nb=${nb}")
+        return 1u8
+    }
+    let kdiff = 0u64
+    let ki = 0u64
+    while ki < sres2 {
+        if sa[ki] != sb[ki] { kdiff = kdiff + 1u64 }
+        ki = ki + 1u64
+    }
+    if kdiff != 0u64 {
+        dbg("hdcheck: refusals mutated the shadow map (kdiff=${kdiff})")
+        return 1u8
+    }
+    // The pre-set map must be non-trivial (otherwise the invalidation witness
+    // below would be vacuous) - the R100 cube scene recorded shadows.
+    let knon = 0u64
+    let kj = 0u64
+    while kj < sres2 {
+        if sa[kj] != 1.0f32 { knon = knon + 1u64 }
+        kj = kj + 1u64
+    }
+    if knon == 0u64 {
+        dbg("hdcheck: pre-set shadow map trivial (invalidation witness vacuous)")
+        return 1u8
+    }
+    // (2) Configure the NEW rational-tilt light (raw form; C normalizes) and
+    // prove the INVALIDATION POLICY: the live map clears to all-lit.
+    let nl = Vec.new<f32>()
+    nl.push(1.0f32)
+    nl.push(0.0f32)
+    nl.push(1.0f32)
+    if !niubee.host.hd_shadow_set_light(nl.view_of()) {
+        dbg("hdcheck: set new light refused")
+        return 1u8
+    }
+    let sc = Vec.filled<f32>(sres2, 0.0f32)
+    let nc = niubee.host.hd_shadow_readback(mut sc, sres2)
+    if nc != sres2.to_i32() {
+        dbg("hdcheck: post-set readback broken nc=${nc}")
+        return 1u8
+    }
+    let knon2 = 0u64
+    let kk = 0u64
+    while kk < sres2 {
+        if sc[kk] != 1.0f32 { knon2 = knon2 + 1u64 }
+        kk = kk + 1u64
+    }
+    if knon2 != 0u64 {
+        dbg("hdcheck: light change did not clear the map (knon2=${knon2})")
+        return 1u8
+    }
+    // (3) Render the cube scene under the NEW light and pin the closed-form
+    // oracle for the new direction (the parameterized helpers at the bottom):
+    // L2 = normalize(1,0,1) displaces shadows by dz*(L.x/L.z, L.y/L.z) =
+    // dz*(1,0) - the near cube's front-face center (0,0,-1.5) shadows the far
+    // cube's front face (z=-3.5) at (-2,0,-3.5) (dz=-2, EXACT by design); lit
+    // point (0,2,-3.5) - chosen with STRICTLY GREATER view distance than the
+    // occluder probe (24 + 0.7071*(3.5-0) > 24 + 0.7071*1.5, so the
+    // cross-texel ordering assert is non-degenerate under L2; (2,0,-3.5)
+    // would tie exactly) and outside the occluder's shadow (the cube's
+    // light-space silhouette projects to the face band x in [-2.5,-0.5],
+    // y in [-0.5,0.5]); background (0,6,-6) (inside the volume, outside
+    // both cubes).
+    if !niubee.host.hd_shadow_render(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, 1) {
+        dbg("hdcheck: new-light shadow render refused")
+        return 1u8
+    }
+    let sd = Vec.filled<f32>(sres2, 0.0f32)
+    let nsd = niubee.host.hd_shadow_readback(mut sd, sres2)
+    if nsd != sres2.to_i32() {
+        dbg("hdcheck: new-light readback broken nsd=${nsd}")
+        return 1u8
+    }
+    let sl2 = niubee.runtime.v3_norm(niubee.runtime.v3(1.0f32, 0.0f32, 1.0f32))
+    let se2 = niubee.runtime.v3_scale(sl2, 24.0f32)
+    let sf2 = niubee.runtime.v3_scale(sl2, -1.0f32)
+    let ss2 = niubee.runtime.v3_norm(niubee.runtime.v3_cross(sf2, niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)))
+    let su2 = niubee.runtime.v3_cross(ss2, sf2)
+    let t_occ2 = sh_texel(sl2, se2, ss2, su2, niubee.runtime.v3(0.0f32, 0.0f32, -1.5f32))
+    let t_shc2 = sh_texel(sl2, se2, ss2, su2, niubee.runtime.v3(-2.0f32, 0.0f32, -3.5f32))
+    let t_lit2 = sh_texel(sl2, se2, ss2, su2, niubee.runtime.v3(0.0f32, 2.0f32, -3.5f32))
+    let t_bg2 = sh_texel(sl2, se2, ss2, su2, niubee.runtime.v3(0.0f32, 6.0f32, -6.0f32))
+    let e_occ2 = sh_depth(sl2, niubee.runtime.v3(0.0f32, 0.0f32, -1.5f32))
+    let e_recv2 = sh_depth(sl2, niubee.runtime.v3(-2.0f32, 0.0f32, -3.5f32))
+    let e_lit2 = sh_depth(sl2, niubee.runtime.v3(0.0f32, 2.0f32, -3.5f32))
+    let r_occ2 = sd[t_occ2]
+    let r_shc2 = sd[t_shc2]
+    let r_lit2 = sd[t_lit2]
+    let r_bg2 = sd[t_bg2]
+    dbg("[hdcheck-blood] newlight occ=${r_occ2} want=${e_occ2} recv=${r_shc2} want_recv_own=${e_recv2} lit=${r_lit2} bg=${r_bg2}")
+    // Structural identity: the shadow-center probe shares the occluder's
+    // light ray under the new direction too.
+    if t_shc2 != t_occ2 {
+        dbg("hdcheck: new-light texel identity broken t_shc=${t_shc2} t_occ=${t_occ2}")
+        return 1u8
+    }
+    let docc2 = if r_occ2 > e_occ2 { r_occ2 - e_occ2 } else { e_occ2 - r_occ2 }
+    if docc2 > 0.002f32 {
+        dbg("hdcheck: new-light occluder depth off oracle r=${r_occ2} want=${e_occ2}")
+        return 1u8
+    }
+    if r_shc2 >= e_recv2 {
+        dbg("hdcheck: new-light shadow ordering broken r_shc=${r_shc2} recv_own=${e_recv2}")
+        return 1u8
+    }
+    if r_shc2 <= 0.0f32 || r_shc2 >= 1.0f32 {
+        dbg("hdcheck: new-light shadow bounds broken r_shc=${r_shc2}")
+        return 1u8
+    }
+    let dlit2 = if r_lit2 > e_lit2 { r_lit2 - e_lit2 } else { e_lit2 - r_lit2 }
+    if dlit2 > 0.002f32 {
+        dbg("hdcheck: new-light lit depth off oracle r=${r_lit2} want=${e_lit2}")
+        return 1u8
+    }
+    if r_occ2 >= r_lit2 {
+        dbg("hdcheck: new-light cross-texel ordering broken r_occ=${r_occ2} r_lit=${r_lit2}")
+        return 1u8
+    }
+    if r_bg2 != 1.0f32 {
+        dbg("hdcheck: new-light background not 1.0 r_bg=${r_bg2}")
+        return 1u8
+    }
+    // (4) Volume configurability through the wrapper: the local domain gates
+    // refuse closed BEFORE FFI; a successful set invalidates (the map from
+    // (3) is non-trivial, so the all-lit witness below is meaningful).
+    if niubee.host.hd_shadow_set_volume(0.0f32, 8.0f32, 40.0f32) {
+        dbg("hdcheck: half=0 not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_volume(8.0f32, 40.0f32, 8.0f32) {
+        dbg("hdcheck: far<=near not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_volume(8.0f32, -1.0f32, 40.0f32) {
+        dbg("hdcheck: near<0 not refused")
+        return 1u8
+    }
+    if !niubee.host.hd_shadow_set_volume(12.0f32, 8.0f32, 60.0f32) {
+        dbg("hdcheck: enlarged volume refused")
+        return 1u8
+    }
+    let sv = Vec.filled<f32>(sres2, 0.0f32)
+    let nsv = niubee.host.hd_shadow_readback(mut sv, sres2)
+    if nsv != sres2.to_i32() {
+        dbg("hdcheck: post-volume readback broken nsv=${nsv}")
+        return 1u8
+    }
+    let lnon = 0u64
+    let kl = 0u64
+    while kl < sres2 {
+        if sv[kl] != 1.0f32 { lnon = lnon + 1u64 }
+        kl = kl + 1u64
+    }
+    if lnon != 0u64 {
+        dbg("hdcheck: volume change did not clear the map (lnon=${lnon})")
+        return 1u8
+    }
+    // (5) Restore the round-100 defaults through the documented default
+    // constants (proves the restore path + that the constants mirror the C
+    // default exactly).
+    let dl = Vec.new<f32>()
+    dl.push(niubee.host.HD_SHADOW_LIGHT_DEF_X)
+    dl.push(niubee.host.HD_SHADOW_LIGHT_DEF_Y)
+    dl.push(niubee.host.HD_SHADOW_LIGHT_DEF_Z)
+    if !niubee.host.hd_shadow_set_light(dl.view_of()) {
+        dbg("hdcheck: default light restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_shadow_set_volume(niubee.host.HD_SHADOW_ORTHO_HALF_DEF, niubee.host.HD_SHADOW_NEAR_DEF, niubee.host.HD_SHADOW_FAR_DEF) {
+        dbg("hdcheck: default volume restore refused")
         return 1u8
     }
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")
