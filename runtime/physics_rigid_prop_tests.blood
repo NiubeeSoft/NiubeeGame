@@ -3162,3 +3162,85 @@ test "rigid prop: B15 seeded multi-stack islands settle contained and determinis
     assert rpt_multistack_run(82002u64)
     assert rpt_multistack_run(83003u64)
 }
+
+test "rigid prop: island-gated sleep over seeded multi-stack scenarios - all-asleep reachability, determinism, non-vacuity" {
+    // R132 PROPERTY SUITE (the deadlock retry's reachability claim over
+    // seeded space): the B12 wait-for-all gate deadlocked stack settling
+    // pre-block-solver (never all-asleep in 300 ticks); under the B15 block
+    // solver every seeded scenario reaches full sleep with per-step twin
+    // determinism. The multi-stack tests above now run under the SHIPPED
+    // gated policy (default true) and stand UNCHANGED; this suite pins the
+    // gate EXPLICITLY with the entry-clustering + frozen-phase lanes.
+    // MEASURED (seed family 424242 + k*1009, three stacks each): all ten
+    // bodies entered sleep at tick 8 in EVERY seed (spread 0), wakes 0.
+    let seeds = 0u64
+    while seeds < 3u64 {
+        let seed = 424242u64 + seeds * 1009u64
+        let wa = rpt_island_stacks(seed, 3u64)
+        let wb = rpt_island_stacks(seed, 3u64)
+        wa.island_sleep = true
+        wb.island_sleep = true
+        let dt = 1.0f32 / 60.0f32
+        let g = v3(0.0f32, -20.0f32, 0.0f32)
+        let n = wa.bodies.len()
+        let was = Vec.filled<u64>(n, 0u64)
+        let first_entry = 0u64
+        let last_entry = 0u64
+        let all_slept_at = 0u64
+        let saw_contact = false
+        let t = 0u64
+        while t < 600u64 {
+            rigid_step(mut wa, dt, g)
+            rigid_step(mut wb, dt, g)
+            // Element-wise full-state equality after EVERY step (the gate's
+            // mate scans add no nondeterminism; never folded hashes).
+            assert rigid_states_equal(wa, wb)
+            if wa.last_contacts > 0u64 { saw_contact = true }
+            let i = 0u64
+            while i < n {
+                let now = wa.bodies[i].sleeping
+                if now && (was[i] == 0u64) {
+                    if first_entry == 0u64 { first_entry = t + 1u64 }
+                    last_entry = t + 1u64
+                }
+                was[i] = if now { 1u64 } else { 0u64 }
+                i = i + 1u64
+            }
+            if all_slept_at == 0u64 && rpt_all_sleeping(wa) { all_slept_at = t + 1u64 }
+            t = t + 1u64
+        }
+        // All-asleep reachability (the deadlock question's answer) +
+        // non-vacuity (contacts genuinely registered; entries genuinely
+        // fired). MEASURED settle tick 8 in every seed; the bound keeps 7x
+        // margin (the B12 deadlock reference NEVER reached it in 600).
+        assert all_slept_at > 0u64
+        assert all_slept_at <= 60u64
+        assert rpt_all_sleeping(wa)
+        assert saw_contact
+        assert first_entry > 0u64
+        // Entry clustering: the islands' members enter together (MEASURED
+        // spread 0 in this family; the bound tolerates bounded cross-island
+        // drift without over-fitting - the STRICT unit-sleep pin lives in the
+        // fixed suite's single-island tower witness).
+        assert (last_entry - first_entry) <= 16u64
+        // Frozen phase: 30 further ticks change NOTHING (bit-stable asleep -
+        // the unit-slept islands stay frozen obstacles).
+        let snap = rigid_snapshot(wa)
+        let f = 0u64
+        while f < 30u64 {
+            rigid_step(mut wa, dt, g)
+            f = f + 1u64
+        }
+        let bi = 0u64
+        while bi < n {
+            let a = wa.bodies[bi]
+            let s = snap.bodies[bi]
+            assert a.sleeping
+            assert a.pos.x == s.pos.x && a.pos.y == s.pos.y && a.pos.z == s.pos.z
+            assert a.lin_vel.x == 0.0f32 && a.lin_vel.y == 0.0f32 && a.lin_vel.z == 0.0f32
+            assert a.ang_vel.x == 0.0f32 && a.ang_vel.y == 0.0f32 && a.ang_vel.z == 0.0f32
+            bi = bi + 1u64
+        }
+        seeds = seeds + 1u64
+    }
+}

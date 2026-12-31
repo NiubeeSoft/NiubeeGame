@@ -68,10 +68,34 @@
 #     FMA exposure; frame 2 is the matrix-multiply witness), the frame-0 pixel
 #     census pin (lit=338 - the rasterization census of the compute-written
 #     vertex stream) + non-vacuity, the PIXEL MOTION witness (the T-pose frame
-#     differs: changed=723 bytes), the determinism diff=0 (re-setup + re-pose),
+#     differs: changed=417 bytes - the first measurement of 723 was caught by
+#     this pin against an attr-slot construction bug; 417 is the corrected
+#     value both suites pin), the determinism diff=0 (re-setup + re-pose),
 #     and BOTH skinning artifacts (/tmp/compute-demo-skin.bin 320 bytes LE f32
 #     [palette | skinned verts]; /tmp/compute-demo-skinview.bin 16384 bytes
 #     BGRA) BYTE-IDENTICAL across runs;
+#   - the SHADED-SKINNING section (Arc C deepening part 7 - the skinning
+#     shading + depth integration: fs_skin applies the mesh lane's Lambert
+#     composition over the compute-sketched normal + the standing depth-stencil
+#     attachment) holds: the two-quad F0 shading oracle EXACT (LEFT normal
+#     (0,0,1) LIT (255,153,51) + RIGHT normal (1,0,0) UNLIT (64,38,13) in ONE
+#     frame - the lighting response differs across normals; both normals unit +
+#     axis-aligned so every dot against light (0,0,1) is EXACTLY {-1,0,1} and
+#     normalize is exact under ANY lowering - the P0 probe record: WGSL
+#     normalize == the CPU mirror on 12/16 probes, worst case ONE ulp; UNORM
+#     round-to-nearest confirmed 63.75 -> 64), the F1 pose-response oracle
+#     EXACT (bone0 Rx(45-deg): the left normal (0,-0.70710677,0.70710677) has
+#     an EXACTLY 1.0 f32 self-dot -> lam exact -> (199,119,40), robust to +-2
+#     ulp; the right quad unchanged; pose-diff changed=510 non-vacuous), the
+#     twin-render determinism diff=0, the DEPTH WITNESS (re-fill z=0.5 dyadic +
+#     static mesh-lane quad z=0.25: static FIRST (clear), strip SECOND (load)
+#     -> overlap-kept=true (the strip fails Less against 0.25 - THE TEETH: drop
+#     the depth attachment and the strip overwrites) + the depth readback pins
+#     overlap=0.25 / strip=0.5 / bg=1.0 EXACTLY (the probe-measured convention:
+#     depth = clip_z/w DIRECTLY, visible range [0,1])), the invalid-input
+#     battery (bad light length / clear_first=2 refuse at the local gates), and
+#     the skinshade view artifact (/tmp/compute-demo-skinshade.bin 16384 bytes
+#     BGRA - the F0 lit/unlit frame) BYTE-IDENTICAL across runs;
 #   - the PART-4 section (Arc C deepening part 4 - the TILED COVERAGE pass +
 #     the indirect dispatch) holds: the cover-view-before-cover refusal (U2
 #     form; the pre-seed forms are pinned host-side by the zpre run), the
@@ -215,7 +239,17 @@ for w in \
   "compute-demo: skin pixel motion changed=417" \
   "compute-demo: skin frame2 oracle mismatches=0" \
   "compute-demo: skin determinism diff=0" \
-  "compute-demo: wrote /tmp/compute-demo-skin.bin"; do
+  "compute-demo: wrote /tmp/compute-demo-skin.bin" \
+  "compute-demo: skinshade F0 left=(255,153,51,255) right=(64,38,13,255)" \
+  "compute-demo: skinshade F0 oracle exact (lit+unlit in one frame)" \
+  "compute-demo: skinshade F1 left=(199,119,40,255) right=(64,38,13,255)" \
+  "compute-demo: skinshade pose-diff changed=510" \
+  "compute-demo: skinshade determinism diff=0" \
+  "compute-demo: wrote /tmp/compute-demo-skinshade.bin" \
+  "compute-demo: skinshade overlap-kept=true" \
+  "compute-demo: skinshade depth-readback count=4096" \
+  "compute-demo: skinshade depth overlap=0.25 strip=0.5 bg=1.0" \
+  "compute-demo: skinshade invalid input refused"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
     exit 1
@@ -313,6 +347,17 @@ if [ "$(wc -c < /tmp/compute-demo-skinview.bin | tr -d ' ')" != "16384" ]; then
   exit 1
 fi
 cp /tmp/compute-demo-skinview.bin "$WORK/skinview1.bin"
+# Part-7 artifacts: the shaded-skinning F0 view (the lit/unlit two-quad frame;
+# 64*64*4 = 16384 BGRA bytes; cross-run byte-identity below).
+if [ ! -f /tmp/compute-demo-skinshade.bin ]; then
+  echo "FAIL: skinshade view artifact missing"
+  exit 1
+fi
+if [ "$(wc -c < /tmp/compute-demo-skinshade.bin | tr -d ' ')" != "16384" ]; then
+  echo "FAIL: skinshade view artifact wrong size"
+  exit 1
+fi
+cp /tmp/compute-demo-skinshade.bin "$WORK/skinshade1.bin"
 
 echo "== compute-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/compute-demo" > "$WORK/run2.log" 2>&1
@@ -329,6 +374,7 @@ cp /tmp/compute-demo-indirect.bin "$WORK/indirect2.bin"
 cp /tmp/compute-demo-coview.bin "$WORK/coview2.bin"
 cp /tmp/compute-demo-skin.bin "$WORK/skin2.bin"
 cp /tmp/compute-demo-skinview.bin "$WORK/skinview2.bin"
+cp /tmp/compute-demo-skinshade.bin "$WORK/skinshade2.bin"
 if ! cmp -s "$WORK/demo1.bin" "$WORK/demo2.bin"; then
   echo "FAIL: raw artifact differs across runs (non-deterministic output)"
   exit 1
@@ -361,5 +407,9 @@ if ! cmp -s "$WORK/skinview1.bin" "$WORK/skinview2.bin"; then
   echo "FAIL: skin view artifact differs across runs (non-deterministic skinning render)"
   exit 1
 fi
+if ! cmp -s "$WORK/skinshade1.bin" "$WORK/skinshade2.bin"; then
+  echo "FAIL: skinshade view artifact differs across runs (non-deterministic shaded skinning render)"
+  exit 1
+fi
 
-echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 + interop BGRA + particle state/view + indirect state/coverage view + skin state/view artifacts byte-identical across runs)"
+echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 + interop BGRA + particle state/view + indirect state/coverage view + skin state/view + skinshade view artifacts byte-identical across runs)"

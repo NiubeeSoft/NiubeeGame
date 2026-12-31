@@ -2923,24 +2923,31 @@ int nh3d_compute_skin_readback(const Nh3dHost *h, float *out, uint64_t max_f32);
 /// compute-written vout buffer (Storage|VERTEX|COPY_SRC) binds as a VERTEX
 /// BUFFER at the stride-32 mesh layout, indexed by DrawIndexed from the
 /// dedicated index buffer. `vp`: the column-major 16-float view-projection
-/// (the view_proj convention); `color`: the flat 4-float output color (the
-/// fragment stage passes it through - unshaded; shading integration is a
-/// documented gap item). The render lane's resources (module/pipeline/bind
+/// (the view_proj convention); `color`: the 4-float ALBEDO; `light`: the
+/// caller-normalized 3-float light direction + `ambient`: the Lambert floor
+/// (PART 7: fs_skin applies the mesh lane's Lambert composition - c = albedo
+/// * (ambient + (1-ambient) * max(dot(normalize(nrm), light), 0)); ambient=1.0
+/// reproduces the pre-part-7 flat-color output BYTE-EXACTLY - the neutrality
+/// mechanism for existing call sites). The render lane's resources (module/pipeline/bind
 /// group/uniform) are created LAZILY on the first live call (counter-gated;
 /// the render-lane latch is DISJOINT from the compute lane's). THE clear_first
 /// convention is the R127-R129 view-render precedent (1 clears the scene
 /// attachment to the standing clear value AND the light target to black opaque
-/// for the fs_comp pure passthrough; 0 loads them). NO depth attachment
-/// (documented: the skinning lane draws without depth interaction - depth
-/// integration is a gap item). FAIL-CLOSED REFUSALS (rc form: 0 = success, 1 =
-/// refusal/failure): NULL host/device/queue/scene_view/vp/color, clear_first
-/// outside {0,1}, the lane NOT LIVE (the pre-setup U2 form), the PRE-POSE U2
-/// form (no successful pose yet - never draws undefined skinned content), a
-/// non-finite vp/color entry, or a latched/failed creation. REQUIRES the
-/// standard draw-prerequisite class (nh3d_ensure; the hd_ wrapper checks cap
-/// bit0). Prefer the hd_compute_skin_render wrapper.
+/// for the fs_comp pure passthrough; 0 loads them). PART 7 DEPTH INTEGRATION:
+/// the pass carries the standing depth-stencil attachment (the module's
+/// Depth32Float depth texture; load/clear follows clear_first, clear value
+/// 1.0) and the pipeline the matching state (write + Less + stencil disabled)
+/// - skinned geometry occludes AND is occluded by mesh-lane draws in the
+/// shared depth buffer (see the part-7 section below for the probe record +
+/// the measured depth convention). FAIL-CLOSED REFUSALS (rc form: 0 = success,
+/// 1 = refusal/failure): NULL host/device/queue/scene_view/vp/color/light,
+/// clear_first outside {0,1}, the lane NOT LIVE (the pre-setup U2 form), the
+/// PRE-POSE U2 form (no successful pose yet - never draws undefined skinned
+/// content), a non-finite vp/color/light entry or ambient, or a latched/failed
+/// creation. REQUIRES the standard draw-prerequisite class (nh3d_ensure; the
+/// hd_ wrapper checks cap bit0). Prefer the hd_compute_skin_render wrapper.
 int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *color,
-                             int clear_first);
+                             const float *light, float ambient, int clear_first);
 
 // ---- Arc C deepening part 6: cross-submit compute visibility semantics ----------
 // The compute gap-list item post-GPU-skinning closes here ("investigate
@@ -3121,5 +3128,121 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
 // reduction/atomics, GPU-side indirect writers, VertexWritableStorage
 // evaluation, typed views, limits exposure, threading, storage textures
 // future, animation-sampling seam) - none is gated by this investigation.
+
+// ---- Arc C deepening part 7: skinning shading + depth integration --------------
+// The compute gap-list item post-cross-submit-investigation closes here
+// ("Skinning shading/depth integration - the fs_skin flat-color witness +
+// no-depth convention are the documented seams"). The R130 lane landed with an
+// UNSHADED flat-color fragment stage and NO depth attachment; this arc
+// integrates the mesh lane's shading vocabulary into the skinning pipeline
+// (Lambert - the chosen scope, below) and wires the standing depth-stencil
+// conventions, plus solves the normal-renormalization question under the
+// exact-oracle discipline. Additive surface: ONE signature change (the render
+// entry gains light/ambient - the documented contract flip below); every other
+// part-5 entry is untouched. Single-threaded-main assumption matches the module.
+//
+// PHASE-0 PROBE RECORD (wgpu-native v29.0.1.1, macOS arm64 / real Metal; two
+// throwaway harnesses in /tmp - deleted after the round, per house discipline;
+// each error mode its own process because Path-B aborts kill it):
+//   - NORMAL RENORMALIZATION (the R130 deviation: "sqrt has no exact oracle"):
+//     a compute kernel running WGSL normalize() on 16 probe normals vs the CPU
+//     f32 mirror n/sqrtf(x*x+y*y+z*z) (the same op order): BIT-EXACT on 12/16
+//     including chords ((0.5,0,0.5) -> 0.707106769...) and non-dyadic inputs
+//     ((0.3,0.6,0.7), (-0.25,0.5,-0.25)); worst-case deviation ONE ulp
+//     (maxrel 1.03e-7) on 3 probes - the lowering is NOT systematically rsqrt
+//     (chords match exactly), the residual is FMA-contraction-class noise in
+//     dot; zero vector -> NaN on BOTH sides (consistent, documented exposure -
+//     the mesh lane's fs_mesh carries the identical unguarded-normalize
+//     exposure). DECISION: the compute kernel KEEPS the linear-part-only
+//     normal (the R130 readback oracle stays bit-exact - option "skip in
+//     kernel" proven sufficient) and the FRAGMENT stage normalizes (fs_mesh
+//     parity); the shipped oracles use UNIT AXIS-ALIGNED normals + axis-
+//     aligned lights so every dot is EXACTLY {-1,0,1} (normalize of a unit
+//     axis-aligned vector: dot=1, sqrt(1)=1, div-by-1 - exact under ANY
+//     lowering), needing NO tolerance band. The measured 1-ulp exposure is
+//     recorded for future non-axis-aligned witnesses (the campaign's
+//     tolerance-band pattern covers them; R107/R99 precedent).
+//   - DEPTH ATTACHMENT on the skinning view pipeline: VALIDATES CLEANLY -
+//     Depth32Float state (write + Less + stencil disabled, the standing
+//     nh3d_draw_mesh_slot shape) + the pass attachment over the module's
+//     existing depth texture; occlusion works (near quad drawn first survives
+//     a far strip drawn second under Less). ERROR MATRIX (each its own probe
+//     process): pipeline WITH depth state + pass WITHOUT attachment AND pass
+//     WITH attachment + pipeline WITHOUT state are BOTH CAPTURABLE validation
+//     errors at wgpuCommandEncoderFinish ("Render pipeline targets are
+//     incompatible with render pass", counter +1, NON-NULL dirty handle) -
+//     the R127 encode-window gate covers both directions; no abort class
+//     observed. DEPTH CONVENTION (probe-measured, z-sweep): on this stack the
+//     depth-buffer value equals clip_z/clip_w DIRECTLY with visible range
+//     [0,1] - z=0.5 reads 0.5 EXACTLY, z=0.9 reads 0.9 (f32), NEGATIVE z
+//     CLIPS (z=-0.5 never rasterizes). Witness designs therefore place the
+//     skinned strip at z=0.5 (depth 0.5 exact) and occluders at dyadic nearer
+//     planes (0.25 exact); the cleared background reads 1.0 exactly.
+//   - SHADING SCOPE (the evidence-driven choice): LAMBERT MVP with a
+//     self-contained uniform extension CHOSEN over the shadow-slot and PBR
+//     variants. Feasibility evidence: (i) the extended SkinU (112B, MatU/
+//     FogP explicit-pad pattern) parses/validates/draws end-to-end with EXACT
+//     predicted bytes - lit quad (255,153,51) = albedo*(0.25+0.75*1.0), unlit
+//     quad (64,38,13) = albedo*0.25 with the UNORM store confirmed
+//     ROUND-TO-NEAREST (63.75 -> 64, not truncation); constant-normal
+//     interpolation is STABLE across the whole footprint (every pixel of a
+//     constant-normal quad reads the identical byte - affine interpolation of
+//     identical values at w=1); ambient=1.0 reproduces the flat color
+//     BYTE-EXACTLY (the neutrality mechanism). (ii) The SHADOW-SLOT binding
+//     shape is ALSO probe-feasible (uniform + texture_depth_2d +
+//     sampler_comparison on the skinning pipeline; vs_skin lsp output;
+//     textureSampleCompare; all-lit target -> factor 1.0 -> output identical
+//     to the unshadowed shade; the comparison semantics match the engine's
+//     documented convention - cleared 1.0 + ref<bias reads LIT). It is
+//     DEFERRED because: the factor would couple the skinning lane to the
+//     shadow lane's state knobs (bias/resolution/cascade/slot selection -
+//     four knob families the mesh lane owns), the mesh lane already
+//     demonstrates the pattern, and the Lambert MVP closes the gap item with
+//     zero new resource coupling. (iii) PBR deferred: MatU doubles the uniform
+//     surface + needs the camera-position extraction; the mesh lane's opt-in
+//     knob pattern is the precedent for a follow-up. NOTE (probe artifact,
+//     recorded for the shadow-slot follow-up): sampling a depth texture from
+//     a shader requires TextureBinding usage on the SOURCE texture - the
+//     engine's scene/shadow depth textures carry it (R98/R99), a self-made
+//     RenderAttachment-only one does NOT (the bind group then fails as a
+//     CAPTURABLE set_bind_group validation error).
+//
+// PRECEDENCE-CHAIN PLACEMENT (the R117 chain USER > PBR > cascade > PCF >
+// binary governs the MESH lane's main-pipeline variants ONLY): shaded
+// skinning sits BELOW the entire chain - the skinning render entry is a
+// DEDICATED pipeline outside the chain's selection logic (it never touches
+// g_3d_pipe/g_3d_pcfpipe/g_3d_pbrpipe/g_3d_user_pipe or their knob state),
+// applies no shadow factor, and composites through the same fs_comp host path
+// as every other scene draw. A skinned mesh does NOT inherit the mesh lane's
+// shadow/user/PBR/MRT selections; that inheritance is the shadow-slot gap
+// item's scope.
+//
+// CONTRACT FLIP (documented, R126 primitive-mode precedent): the render entry's
+// signature gains `light`/`ambient` (nh3d_compute_skin_render(h, vp, color,
+// light, ambient, clear_first)) and the uniform grows 80B -> 112B. Every
+// in-repo call site updates in the same landing (the three host wrappers, the
+// hd_ wrapper, the SK-section call sites, the demo); the EXISTING measured
+// baselines stay byte-identical because they pass ambient=1.0 (the flat-color
+// degeneration is byte-exact) - verified empirically by the full
+// host-depth-check run (all pre-existing leg values unchanged).
+//
+// FAILURE CONTRACT: unchanged house form (rc 0/1; fail-closed validation
+// BEFORE any GPU work; the U2 live-checks; TWO disjoint latches; counter-gated
+// creation windows; the encode-window gate now covering the depth-mismatch
+// error classes probed above). NEW refusal forms: NULL/non-finite light,
+// non-finite ambient, NULL depth view (device-loss class after nh3d_ensure).
+//
+// NEUTRALITY: consumers that never call the part-5 entries remain byte-
+// identical by construction (unchanged from part 5). Within the skinning
+// lane: the compute kernels/readback are UNTOUCHED (bit-exact oracles stand);
+// the render entry's ambient=1.0 path is byte-identical to the pre-part-7
+// flat color; the depth attachment changes NOTHING for clear_first=1 renders
+// (depth cleared to 1.0, the strip's fragments all pass Less) - the SK-section
+// census/motion/determinism pins reproduce EXACTLY (measured). The depth
+// texture is SHARED with the mesh lane BY DESIGN (that IS the integration):
+// a clear_first=1 skin render clears depth like any frame-start draw; a
+// clear_first=0 render composes INTO the existing depth content (occlusion
+// both ways). Sections that run AFTER a skin render and draw with
+// clear_first=1 (the standing frame-start convention) are unaffected.
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

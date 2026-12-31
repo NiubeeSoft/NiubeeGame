@@ -58,7 +58,12 @@ Rejection batteries (fail-closed codes):
     refusal).
   sparse (E_SPARSE = 11): indices componentType FLOAT; OOR index value;
     sparse.count > accessor count; values bufferView span overflow; values
-    componentType mismatch; unknown key inside the sparse object.
+    componentType mismatch; unknown key inside the sparse object; part 8 adds
+    the strictly-increasing enforcement cases - DECREASING [2,0] and
+    DUPLICATE [0,0] index streams (spec 3.6.2.3 + schema A.2/A.3 "Indices
+    MUST strictly increase"; the part-5 leniency gap CLOSED). The acceptance
+    side stays pinned by the SPRD/SPRS dense-twin identity (indices [0,2]:
+    strictly increasing WITH a gap).
 
 Oracle method: the Hermite kernel mirror (gt_hermite_comp), the bracket
 mirror (gt_bracket), the cubic-stream layout reader (gt_samp_cubic_gen), the
@@ -539,7 +544,10 @@ def sparse_scene(sparse=True, **mutations):
     Layout: 0 POSITION (dense or sparse), 1 TEXCOORD_0, 2 indices,
             3 sparse indices (u16), 4 sparse values (f32 VEC3).
     Mutations (rejection battery): indices_ct / index_oor / count_gt /
-    values_span / values_ct / unknown_key."""
+    values_span / values_ct / unknown_key / indices_dec / indices_dup
+    (the last two are the part-8 strictly-increasing enforcement cases:
+    spec 3.6.2.3 + schema A.2/A.3 "Indices MUST strictly increase" -
+    decreasing [2,0] and duplicate [0,0] streams refuse E_SPARSE)."""
     base_pos = [QUAD_JUNK, QUAD_POS[1], QUAD_JUNK, QUAD_POS[3]] if sparse else QUAD_POS
     pos_c = pack_f32_triples(base_pos)
     uv_c = pack_f32_pairs(QUAD_UV)
@@ -566,6 +574,10 @@ def sparse_scene(sparse=True, **mutations):
             sp["values"]["componentType"] = 5121
         elif mut == "unknown_key":
             sp["foo"] = 1
+        elif mut == "indices_dec":
+            chunks[3] = pack_u16_stream([2, 0])  # DECREASING: part-8 refusal
+        elif mut == "indices_dup":
+            chunks[3] = pack_u16_stream([0, 0])  # DUPLICATE: part-8 refusal
         pos_acc["sparse"] = sp
     jobj = {
         "asset": {"version": "2.0", "generator": "niubee-gen-cubic-oracle"},
@@ -773,9 +785,12 @@ def main():
     add_rj("cubic_nan_tangent", E_ANIMATION, None, nan_tangent)
 
     # ---- sparse rejection battery (code 11) ----
+    # Part 8 appends indices_dec / indices_dup (the strictly-increasing
+    # enforcement cases); the six pre-existing entries KEEP their slots and
+    # bytes (SPRR0-SPRR5 unchanged - verified by regeneration diff).
     sparse_rejections = []
     for mut_name in ("indices_ct", "index_oor", "count_gt", "values_span",
-                     "values_ct", "unknown_key"):
+                     "values_ct", "unknown_key", "indices_dec", "indices_dup"):
         sj, sc = sparse_scene(sparse=True, what=mut_name)
         sparse_rejections.append(("sparse_" + mut_name, E_SPARSE,
                                   glb_pack(sj, b"".join(sc))))
@@ -826,9 +841,11 @@ def main():
     # substring (comment-only references trip the separation lint's plain
     # grep) - name the generator by package, not full path.
     ut.append("// Produced by the gltf.demo package's gen-cubic-oracle.py generator")
-    ut.append("// (CUBICSPLINE + sparse arc, part 5). Regenerate: run the generator with")
-    ut.append("// --emit-unit and diff this block against the fresh output (deterministic:")
-    ut.append("// identical bytes).")
+    ut.append("// (CUBICSPLINE + sparse arc, part 5; part 8 appends the sparse")
+    ut.append("// strictly-increasing enforcement cases SPRR6/SPRR7 - the six")
+    ut.append("// pre-existing SPRR entries keep their slots and bytes). Regenerate:")
+    ut.append("// run the generator with --emit-unit and diff this block against the")
+    ut.append("// fresh output (deterministic: identical bytes).")
     ut.append("// ===========================================================================")
     ut.append("")
     ut.append(emit_bytes("CUA_GLB", cua_glb))

@@ -1562,28 +1562,35 @@ pub fn hd_compute_skin_readback(mut out: Vec<f32>) -> i32 needs { niubee.host.Ni
     NiubeeDepth3d.nh3d_compute_skin_readback_3d(mut out.view_of_mut(), n)
 }
 
-/// Arc C part 5: render the skinned vertex stream into the scene target
+/// Arc C part 5 (+ part 7 shading/depth): render the skinned vertex stream into the scene target
 /// through the DEDICATED skinning pipeline - the mesh-lane consumer (the
 /// compute-written vout buffer binds as a VERTEX BUFFER at the stride-32 mesh
 /// layout + DrawIndexed). `vp`: the column-major 16-float view-projection (the
 /// local gate checks the length; FINITENESS is validated C-side); `color`: the
-/// flat 4-float output color (length-checked; finiteness C-side);
-/// `clear_first`: the R127-R129 view-render convention (1 clears the scene
+/// 4-float ALBEDO (length-checked; finiteness C-side); `light`: the caller-
+/// normalized 3-float light direction (length-checked; finiteness C-side);
+/// `ambient`: the Lambert floor (FINITENESS validated C-side - the part-7
+/// probe record: ambient=1.0 degenerates to the flat-color passthrough
+/// byte-exactly); `clear_first`: the R127-R129 view-render convention (1 clears the scene
 /// attachment to the standing clear value AND the light target to black
-/// opaque; 0 loads them). Refuses closed BEFORE crossing FFI when the depth-3d
-/// lane is unavailable, vp/color are the wrong lengths, or clear_first is
-/// outside {0,1} (the C side refuses those too - the single source of truth is
-/// the C validation), then returns true only for the documented success rc.
+/// opaque; 0 loads them). PART 7: the pass carries the standing depth-stencil
+/// attachment (skinned geometry occludes AND is occluded in the shared depth
+/// buffer). Refuses closed BEFORE crossing FFI when the depth-3d
+/// lane is unavailable, vp/color/light are the wrong lengths, or clear_first
+/// is outside {0,1} (the C side refuses those too - the single source of
+/// truth is the C validation), then returns true only for the documented
+/// success rc.
 /// THE U2-PRECEDENT FAIL-CLOSED FORM lives C-side: called BEFORE any successful
 /// hd_compute_skin_setup (the lane not live) or BEFORE any successful
 /// hd_compute_skin_pose (the pre-pose form), the draw refuses (rc 1 -> false)
 /// before creating anything - it never draws undefined skinned content.
 /// REQUIRES cap bit0 (the draw path).
-pub fn hd_compute_skin_render(vp: [f32], color: [f32], clear_first: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+pub fn hd_compute_skin_render(vp: [f32], color: [f32], light: [f32], ambient: f32, clear_first: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
     if !hd_depth_available() { return false }
     if vp.len() != 16u64 { return false }
     if color.len() != 4u64 { return false }
+    if light.len() != 3u64 { return false }
     if clear_first != 0i32 && clear_first != 1i32 { return false }
-    let rc = NiubeeDepth3d.nh3d_compute_skin_render_3d(vp, color, clear_first)
+    let rc = NiubeeDepth3d.nh3d_compute_skin_render_3d(vp, color, light, ambient, clear_first)
     hd_rc_ok(rc)
 }

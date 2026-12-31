@@ -97,6 +97,10 @@ namespace rigid.demo
 //   motor_spin (a zero-g hinge motor converges to its target with bounded
 //   acceleration, world-hinge sign convention) and motor_hold (a gravity-loaded
 //   motor at target 0 holds the body frozen - no creep, no oscillation).
+//   The R132 island-sleep witness (25) joins it too: island_sleep_unit (the
+//   settled stack's WHOLE island enters sleep on ONE tick under the shipped
+//   gated policy - the B12 deadlock's closure face - and the disturbed
+//   re-settle pays single-digit wake events vs the per-body churn class).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
 
@@ -121,6 +125,8 @@ const RMD_KIN_ROTATE_TICKS: u64 = 600u64
 const RMD_KIN_INF_TICKS: u64 = 200u64
 const RMD_ISLAND_WAKE_TICKS: u64 = 400u64
 const RMD_REMOVAL_FLOATER_TICKS: u64 = 200u64
+const RMD_ISLAND_SLEEP_TICKS: u64 = 400u64
+const RMD_ISLAND_SLEEP_POST_TICKS: u64 = 300u64
 const RMD_SPRING_TICKS: u64 = 600u64
 const RMD_LIMIT_TICKS: u64 = 600u64
 const RMD_MOTOR_TICKS: u64 = 200u64
@@ -881,6 +887,77 @@ fn rmd_run_removal_floater(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.
     return (fell, dy, unrel_frozen)
 }
 
+/// Island-sleep unit witness runner (R132): settles the stack under the
+/// SHIPPED gated policy, recording whether every body entered sleep on ONE
+/// tick (the unit-sleep property - the B12 deadlock's closure face), then
+/// impulses the top box and counts the re-settle window's wake events.
+/// Returns (settled_at, unit_sleep, wakes_post, resettled_at). MEASURED on
+/// the 4-box stack: settled ~9, unit=true, wakes_post small (the per-body
+/// policy's churn class - the fixed suite pins the 5-box contrast at 17).
+fn rmd_run_island_sleep(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, bool, u64, u64) {
+    let n = w.bodies.len()
+    let was = Vec.new<u64>()
+    let wi = 0u64
+    while wi < n {
+        was.push(0u64)
+        wi = wi + 1u64
+    }
+    let settled_at = 0u64
+    let first_entry = 0u64
+    let last_entry = 0u64
+    let t = 0u64
+    while t < RMD_ISLAND_SLEEP_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let i = 0u64
+        while i < n {
+            let now = w.bodies[i].sleeping
+            if now && (was[i] == 0u64) {
+                if first_entry == 0u64 { first_entry = t + 1u64 }
+                last_entry = t + 1u64
+            }
+            was[i] = if now { 1u64 } else { 0u64 }
+            i = i + 1u64
+        }
+        if settled_at == 0u64 {
+            let all_s = true
+            let bi = 0u64
+            while bi < n {
+                if !w.bodies[bi].sleeping { all_s = false }
+                bi = bi + 1u64
+            }
+            if all_s { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    let unit_sleep = (first_entry > 0u64) && (first_entry == last_entry)
+    // Disturb the top box (id 3) and measure the re-settle churn.
+    assert niubee.runtime.rigid_apply_impulse(mut w, 3u64, v3d(3.0f32, 0.0f32, 0.0f32))
+    let wakes_post = 0u64
+    let resettled_at = 0u64
+    let t2 = 0u64
+    while t2 < RMD_ISLAND_SLEEP_POST_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let bi = 0u64
+        while bi < n {
+            let now = w.bodies[bi].sleeping
+            if (!now) && (was[bi] == 1u64) { wakes_post = wakes_post + 1u64 }
+            was[bi] = if now { 1u64 } else { 0u64 }
+            bi = bi + 1u64
+        }
+        if resettled_at == 0u64 {
+            let all_s = true
+            let ci = 0u64
+            while ci < n {
+                if !w.bodies[ci].sleeping { all_s = false }
+                ci = ci + 1u64
+            }
+            if all_s { resettled_at = t2 + 1u64 }
+        }
+        t2 = t2 + 1u64
+    }
+    return (settled_at, unit_sleep, wakes_post, resettled_at)
+}
+
 /// Kinematic carry world (B10): a kinematic box platform (half 2/0.25/2,
 /// mu=0.6) driven at v=(2,0,0) carries a dynamic box rider (half 0.5, m=1,
 /// e=0, mu=0.6) - the moving-platform/elevator idiom with the stop phase
@@ -1494,6 +1571,18 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_mhold = (mh_drift < 0.002f32) && (mh_wz == 0.0f32) && (mh_v == 0.0f32)
     say("[rigid] motor_hold drift=${rmd_milli(mh_drift)} wz=${rmd_milli(mh_wz)} v=${rmd_milli(mh_v)} ok=${ok_mhold}\n")?
 
+    // 25. Island-sleep unit witness (R132): the B12 deadlock's closure face -
+    //     under the shipped gated policy the settled stack's WHOLE island
+    //     enters sleep on ONE tick (unit=true; the pre-R132 per-body policy
+    //     staggers entries across ticks), and the disturbed re-settle pays far
+    //     fewer wake events than the per-body churn class (the fixed suite
+    //     pins the 5-box contrast: 4 vs 17 wakes). MEASURED on this 4-box
+    //     stack: see the printed values (settled ~9, wakes_post single digits).
+    let isw = rmd_island_wake_world()
+    let (is_settled, is_unit, is_wakes, is_resettled) = rmd_run_island_sleep(mut isw, dt, g_down)
+    let ok_isleep = (is_settled > 0u64) && is_unit && (is_wakes <= 8u64) && (is_resettled > 0u64) && (is_resettled <= 200u64)
+    say("[rigid] island_sleep_unit settled_at=${is_settled} unit=${is_unit} wakes_post=${is_wakes} resettled_at=${is_resettled} ok=${ok_isleep}\n")?
+
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
     //    twins run the same runners (same break/stop points by determinism);
@@ -1582,6 +1671,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (_mw2c, _mw2m, _mw2f) = rmd_run_motor(mut mw2, dt, g_zero)
     let mhw2 = rmd_motor_hold_world()
     let (_mh2d, _mh2w, _mh2v) = rmd_run_motor_hold(mut mhw2, dt, g_down)
+    // The R132 island-sleep twin follows the identical schedule (same builder,
+    // same settle + disturb + re-settle windows under the shipped policy).
+    let isw2 = rmd_island_wake_world()
+    let (_is2s, _is2u, _is2w, _is2r) = rmd_run_island_sleep(mut isw2, dt, g_down)
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
@@ -1609,6 +1702,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(lw, lw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(mw, mw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(mhw, mhw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(isw, isw2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh

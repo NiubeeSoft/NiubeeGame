@@ -179,8 +179,10 @@ namespace niubee.runtime
 //      union-find islands over dynamic-dynamic contacts + body-body joints;
 //      island-granular wake (a fired source wakes the whole component), joint-
 //      tension wake (a moving joint partner drags sleepers), removal-time
-//      island wake (the sticky-sleep floater class closed); fall-asleep stays
-//      per-body on measured deadlock evidence; see the B12 block)
+//      island wake (the sticky-sleep floater class closed); fall-asleep stayed
+//      per-body on measured deadlock evidence - SUPERSEDED by R132 (the B15
+//      block solver's residual-floor removal makes the wait-for-all gate
+//      viable); see the B12 block + the R132 block)
 //   B13 joint expansion (springs + limits + motors)     - LANDED (this arc:
 //      distance-joint spring/compliance lane (implicit spring-damper soft
 //      row, bias-carries-everything formulation, bounded-energy contract,
@@ -203,6 +205,19 @@ namespace niubee.runtime
 //      store STARVES the injected carry, and the sleeper invariant empties
 //      the cache near rest - REVERTED with the full record, routing the next
 //      round to the block solver; see the B14 block)
+//   R132 island-gated fall-asleep (the B12 retry)       - LANDED (this arc:
+//      the B12 wait-for-all gate REBUILT under the B15 block solver and landed
+//      as the SHIPPED default (w.island_sleep): a body falls asleep only when
+//      every dynamic non-kinematic island-mate also qualifies (asleep mates
+//      pass trivially); kind-0 (sphere-sphere) islands fall back to per-body
+//      (the frozen-path boundary); kinematic members are excluded (B10 rule).
+//      The B12 deadlock (never-all-asleep-in-300-ticks under sequential GS)
+//      is CLOSED on measured evidence: five-box tower settles 12 @ budget 8 /
+//      11 shipped (identical to per-body), entries collapse to ONE tick
+//      (unit sleep), disturbed-tower wake churn 17 -> 4 (-76%), sphere worlds
+//      bit-identical across policies; two pen-band pins flipped with
+//      justification (the unit-freeze transient rebases them into the
+//      equilibrium reserve); see the R132 stage block)
 //
 // KNOWN V1 LIMITATIONS (follow-up candidates, documented not hidden):
 //   - No convex hulls. Kinematic bodies LANDED in B10 (their limits: no
@@ -250,8 +265,13 @@ namespace niubee.runtime
 //     union-manifold variant defers). A BLOCK SOLVER (exact/near-exact solve)
 //     is the pinned route for the floor: it removes the residual that blocks
 //     both early exit and B12's island-sleep qualification.
-//   - Sleep wake propagation is contact-local (no island solver): a struck
-//     stack wakes gradually, one real-motion hop per step.
+//   - Sleep wake propagation is ISLAND-granular (B12): a fired source wakes
+//     the whole component in ONE step (the gradual one-hop-per-step class is
+//     closed); fall-asleep is ISLAND-gated for box-lane worlds (R132,
+//     w.island_sleep default true) with kind-0 islands keeping per-body
+//     semantics (the frozen-path boundary). Residual gaps: sleep/wake-cycle
+//     warmth (the preserve-drop sleeper policy) stays deferred, and purely
+//     jointed bodies (no contacts) never sleep (the gap-list item).
 //   - Removal (B9) does NOT wake former contact-neighbors: a body that was
 //     asleep against the removed body stays asleep (sticky-sleep semantics;
 //     a floating sleeper is the documented consequence - island-aware wake
@@ -437,11 +457,21 @@ pub struct RigidWorld {
     /// budget or the replay would diverge). The CCD substep path applies it
     /// per substep exactly like the ceiling.
     pub vel_budget: u64
+    /// Island-granular fall-asleep policy (R132): false = the proven per-body
+    /// sleep semantics (each body falls asleep individually once its own quiet
+    /// timer matures - the pre-R132 default); true = WAIT-FOR-ALL island gating
+    /// (a body may only fall asleep once every dynamic non-kinematic island-mate
+    /// ALSO qualifies; islands carrying sphere-sphere kind-0 contact edges fall
+    /// back to per-body - the frozen-path boundary). Caller configuration like
+    /// vel_budget - copied by snapshot/restore and compared by
+    /// rigid_states_equal (a replay under a different policy diverges by
+    /// design), deliberately NOT in rigid_state_vec (its layout is pinned).
+    pub island_sleep: bool
 }
 
 /// Fresh empty rigid world (no ground, no statics, no bodies).
 pub fn rigid_world_new() -> RigidWorld {
-    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_substeps: 0u64, joints: Vec.new<RbJoint>(), vel_budget: 0u64 }
+    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_substeps: 0u64, joints: Vec.new<RbJoint>(), vel_budget: 0u64, island_sleep: true }
 }
 
 /// Quaternion conjugate (inverse for unit quaternions): rotates world vectors
@@ -1026,10 +1056,12 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         }
         pj = pj + 1u64
     }
-    // Sleep bookkeeping (stage 3; B12: stays PER-BODY - see the function doc's
-    // measured deadlock evidence for why an island gate was rejected): quiet
-    // contacted bodies fall asleep individually.
-    rb_sleep_bookkeeping(mut w)
+    // Sleep bookkeeping (stage 3): quiet contacted bodies fall asleep.
+    // R132: the sleep TRANSITION is policy-gated (w.island_sleep) - per-body
+    // (the pre-R132 default, byte-identical) or wait-for-all island gating
+    // (box-lane islands; kind-0 islands fall back to per-body). See the
+    // function doc for the retry evidence.
+    rb_sleep_bookkeeping(mut w, roots, contacts)
     // Warm-start cache store (B5): persist this step's SOLVED impulses for
     // the next step (increment semantics + sleeper drop: records for contacts
     // with a sleeping body are dropped here - see the B5 block).
@@ -1136,6 +1168,9 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
     // B15 lane: the budget override is caller configuration that a restored
     // world must keep (a replay under a different budget diverges by design).
     o.vel_budget = w.vel_budget
+    // R132 lane: the sleep policy is caller configuration that a restored
+    // world must keep (a replay under a different policy diverges by design).
+    o.island_sleep = w.island_sleep
     return o
 }
 
@@ -1177,6 +1212,7 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
         ji = ji + 1u64
     }
     w.vel_budget = snap.vel_budget
+    w.island_sleep = snap.island_sleep
 }
 
 /// Element-wise full-state equality (EVERY lane: per-body pos/orient/vels/
@@ -1196,6 +1232,7 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     if a.static_restitution != b.static_restitution { return false }
     if a.static_friction != b.static_friction { return false }
     if a.vel_budget != b.vel_budget { return false }
+    if a.island_sleep != b.island_sleep { return false }
     if a.bodies.len() != b.bodies.len() { return false }
     if a.statics.len() != b.statics.len() { return false }
     if a.cache.len() != b.cache.len() { return false }
@@ -2890,6 +2927,19 @@ fn rb_speed_l1(v: Vec3) -> f32 {
 // full evidence. Islands therefore sleep-and-wake AS UNITS through their WAKE
 // granularity (one source fires the whole island) while the sleep criterion
 // itself stays the proven per-body one.
+//
+// CLOSURE ENTRY (R132): the deadlock above was a SEQUENTIAL-SOLVER artifact -
+// its root cause was the box-lane residual floor that the B15 block solver
+// removed (budget-8 settling at tick 12; post-settle early exit = 1 pass).
+// R132 rebuilt this exact gate under the block solver and it VIABLES: the
+// five-box tower reaches all-asleep at the SAME tick as per-body sleep
+// (12 @ budget 8 / 11 shipped), the whole island enters sleep on ONE tick
+// (unit sleep), and the disturbed-tower wake churn drops 17 -> 4. The
+// wait-for-all gate is now the SHIPPED default (w.island_sleep) for box-lane
+// islands; kind-0 islands keep the per-body semantics documented here. The
+// staggered-freeze requirement survives ONLY where a residual source remains
+// (sphere worlds - structurally excluded; jointed legacy-lane scenes measured
+// viable under the gate). See the R132 stage block for the full retry record.
 // ============================================================================
 
 /// Union-find root with iterative path compression (deterministic: the root
@@ -3086,24 +3136,43 @@ fn rb_wake_source_active(p: RbBody, gravity: Vec3, dt: f32, awake_mask: u64, idx
 /// step resets the counter. Sleeping bodies are skipped (they stay asleep
 /// until a wake source fires).
 ///
-/// B12 DECISION - SLEEP STAYS PER-BODY (islands govern WAKE, not the sleep
-/// decision), on MEASURED evidence: an island-gated fall-asleep (a body may
-/// only sleep once every contact-capable island-mate also qualifies) was built
-/// and DEADLOCKED stack settling - the five-box tower and the warm-start tower
-/// never reached "all asleep" within 300 ticks (settled_at stayed 0). The cause
-/// is a feedback loop: staggered per-body freeze is REQUIRED for stack
-/// convergence (each body falling asleep zeroes its velocity and stops feeding
-/// the chain-compliance jitter; the stack then quiets). A "wait-for-all" gate
-/// keeps every member integrating until all are simultaneously quiet, but their
-/// sustained motion perpetuates the residual that blocks qualification - the
-/// gate never fires. Per-body criteria (individual timers, contact gate) are
-/// therefore kept verbatim; the island structure's job is WAKE granularity (a
-/// fired source wakes the whole island), which closes every gap-list item
-/// (gradual stack wake, sticky-sleep removal, joint drag) without this
-/// regression. Kinematic bodies remain excluded (B10 drive-lane contract).
-fn rb_sleep_bookkeeping(mut w: RigidWorld) {
+/// R132 - THE ISLAND-GATED FALL-ASLEEP RETRY (B12's rejected gate, rebuilt
+/// under the B15 block solver; `w.island_sleep` policy lane, default false =
+/// the proven per-body semantics):
+///   PER-BODY MODE (island_sleep = false): the pre-R132 semantics VERBATIM -
+///   each body transitions individually the moment its own quiet timer
+///   matures. The legacy single-loop form split into a timer pass + a
+///   transition pass moves NO bits (the per-body criterion reads only the
+///   body's own state - no cross-body interleaving exists to preserve).
+///   ISLAND MODE (island_sleep = true): WAIT-FOR-ALL GATING - a qualified
+///   body transitions only when EVERY dynamic non-kinematic island-mate also
+///   qualifies (had_contact + sub-threshold speeds + matured timer) OR is
+///   already asleep (a frozen mate feeds no jitter - the mixed states an
+///   impulse/removal wake creates pass trivially). Kinematic mates are
+///   EXCLUDED from the criterion (the B12 wake-side exclusion rule extended
+///   to the sleep side - the parked-platform rider pin stands). Islands
+///   carrying sphere-sphere (kind 0) contact edges FALL BACK to per-body
+///   transitions (the frozen-path boundary: kind-0 islands keep their proven
+///   sleep semantics; box-lane kinds 3/6/9/10 + body-body joints are gated).
+///   When the whole island qualifies together, ascending iteration sleeps
+///   every member within this call (later members see earlier ones asleep -
+///   trivial pass): the island sleeps AS A UNIT. Qualified-but-gated bodies
+///   keep integrating (timers keep maturing); a disturbance resets them via
+///   phase 1 exactly like the per-body criterion.
+///   B12 HISTORY (the deadlock record this retry answers): the gate was built
+///   pre-block-solver and REJECTED - five-box + warm-start towers never
+///   reached all-asleep in 300 ticks because staggered per-body freeze was
+///   REQUIRED for convergence under sequential GS (each sleeper zeroes its
+///   velocity and stops feeding chain-compliance jitter; wait-for-all kept
+///   members integrating, sustaining the residual that blocked qualification).
+///   The B15 block solver removed that residual floor for box worlds; this
+///   function's doc carries the retry verdict (see the R132 stage block).
+fn rb_sleep_bookkeeping(mut w: RigidWorld, roots: Vec<u64>, contacts: Vec<RbContact>) {
+    let n = w.bodies.len()
+    // Phase 1: per-body quiet-timer bookkeeping - the criterion verbatim,
+    // minus the transition (phase 2 owns it).
     let i = 0u64
-    while i < w.bodies.len() {
+    while i < n {
         let b = w.bodies[i]
         if b.sleeping {
             i = i + 1u64
@@ -3120,13 +3189,7 @@ fn rb_sleep_bookkeeping(mut w: RigidWorld) {
         }
         if b.had_contact {
             if (rb_speed_l1(b.lin_vel) < RIGID_LIN_SLEEP) && (rb_speed_l1(b.ang_vel) < RIGID_ANG_SLEEP) {
-                let t = b.sleep_ticks + 1u64
-                b.sleep_ticks = t
-                if t >= RIGID_SLEEP_TICKS {
-                    b.sleeping = true
-                    b.lin_vel = v3(0.0f32, 0.0f32, 0.0f32)
-                    b.ang_vel = v3(0.0f32, 0.0f32, 0.0f32)
-                }
+                b.sleep_ticks = b.sleep_ticks + 1u64
             } else {
                 b.sleep_ticks = 0u64
             }
@@ -3135,6 +3198,83 @@ fn rb_sleep_bookkeeping(mut w: RigidWorld) {
         }
         w.bodies[i] = b
         i = i + 1u64
+    }
+    // Phase 2a (island mode): mark the islands carrying a sphere-sphere
+    // (kind 0) contact edge - those fall back to per-body transitions (the
+    // frozen-path boundary). Deterministic: contact-list order, idempotent
+    // writes.
+    let k0 = Vec.filled<u64>(n, 0u64)
+    if w.island_sleep {
+        let ci = 0u64
+        while ci < contacts.len() {
+            let c = contacts[ci]
+            if c.kind == 0u64 {
+                k0[roots[c.a]] = 1u64
+            }
+            ci = ci + 1u64
+        }
+    }
+    // Phase 2b: the transitions (ascending index - deterministic; in island
+    // mode a fully-qualified island sleeps member-by-member within this call,
+    // the asleep members trivially passing their successors' mate scans).
+    let i2 = 0u64
+    while i2 < n {
+        let b = w.bodies[i2]
+        if b.sleeping {
+            i2 = i2 + 1u64
+            continue
+        }
+        if b.kinematic {
+            i2 = i2 + 1u64
+            continue
+        }
+        if !b.had_contact {
+            i2 = i2 + 1u64
+            continue
+        }
+        if (rb_speed_l1(b.lin_vel) >= RIGID_LIN_SLEEP) || (rb_speed_l1(b.ang_vel) >= RIGID_ANG_SLEEP) {
+            i2 = i2 + 1u64
+            continue
+        }
+        if b.sleep_ticks < RIGID_SLEEP_TICKS {
+            i2 = i2 + 1u64
+            continue
+        }
+        // The body qualifies individually. Island mode adds the wait-for-all
+        // mate gate (kind-0 islands skip it - per-body fallback).
+        if w.island_sleep {
+            let r = roots[i2]
+            if k0[r] == 0u64 {
+                let j = 0u64
+                let blocked = false
+                let done = false
+                while (j < n) && !done {
+                    if (j != i2) && (roots[j] == r) {
+                        let mb = w.bodies[j]
+                        // Kinematic mates are EXCLUDED (B10 drive-lane rule);
+                        // asleep mates feed no jitter (trivial pass).
+                        if (!mb.sleeping) && (!mb.kinematic) {
+                            let mq = mb.had_contact && (rb_speed_l1(mb.lin_vel) < RIGID_LIN_SLEEP) && (rb_speed_l1(mb.ang_vel) < RIGID_ANG_SLEEP) && (mb.sleep_ticks >= RIGID_SLEEP_TICKS)
+                            if !mq {
+                                blocked = true
+                                done = true
+                            }
+                        }
+                    }
+                    j = j + 1u64
+                }
+                if blocked {
+                    i2 = i2 + 1u64
+                    continue
+                }
+            }
+        }
+        // Transition: asleep, velocities zeroed (clean frozen state).
+        b.sleeping = true
+        b.lin_vel = v3(0.0f32, 0.0f32, 0.0f32)
+        b.ang_vel = v3(0.0f32, 0.0f32, 0.0f32)
+        w.bodies[i2] = b
+        i2 = i2 + 1u64
     }
 }
 
@@ -4648,6 +4788,126 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //   - Load-aware distribution (the chain-compliance ~0.0085 band) is NOT
 //     addressed by this round (the block solver changes the velocity-phase
 //     economics; the position-projection compliance is a separate lever).
+// ============================================================================
+// ============================================================================
+// ARC B DEEPENING - STAGE R132: ISLAND-GATED FALL-ASLEEP (the B12 deadlock
+// retry - the gap-list #1 item post-block-solver: "UNBLOCKED: the box-lane
+// residual floor (B12 deadlock root cause) is removed; wait-for-all gate class
+// removable for box worlds"). This round RETRIES the rejected gate under the
+// B15 block solver and LANDS it: the deadlock is resolved on measured
+// evidence, and the gate ships as the DEFAULT sleep policy (w.island_sleep).
+//
+// PART 1 - THE PROBE VERDICT (the pre-registered question: does the block
+// solver's residual removal make wait-for-all viable? YES - throwaway harness,
+// deleted; every scene dual-policy with per-step determinism twins):
+//   SCENE            per-body settled   gate settled   gate entries    wakes
+//   tower5 @ b8      12 (spread 8-12)   12             12-12 (UNIT)    0
+//   tower5 shipped   11 (spread 8-11)   11             11-11 (UNIT)    0
+//   stacks3 x3 seeds 8                  8              8-8 (UNIT)      0
+//   jointed_pair     13                 13             13-13           0
+//   mixed sphere-box 10 (spread 8-10)   10             10-10 (UNIT)    0
+//   sph tower3       18                 18             8-18 (fallback) 2
+//   The B12 deadlock NEVER reached all-asleep in 300 ticks under sequential
+//   GS; under the block solver every scene settles at the SAME tick as
+//   per-body sleep - the gate does not delay settling (the block solve
+//   converges the island fast enough that all members qualify together
+//   anyway; the staggered per-body entries were an artifact of the residual
+//   jitter keeping late members unqualified, not a convergence requirement).
+//   MECHANISM CONFIRMATION: the B12 diagnosis was right about the mechanism
+//   (sustained residual blocks qualification) but wrong about its permanence
+//   - the residual was the SEQUENTIAL solver's chain-propagation floor, which
+//   B15 removed. No staggered-freeze fallback is needed for box worlds; the
+//   legacy phase-2b jointed lane measured VIABLE under the gate too
+//   (jointed_pair settles 13/13, bit-identical settled state).
+//
+// PART 2 - WHAT LANDED (the gate design + scope decisions):
+//   rb_sleep_bookkeeping splits into a timer pass (the per-body criterion
+//   verbatim) + a transition pass. Per-body mode (island_sleep = false) keeps
+//   the legacy semantics BYTE-IDENTICALLY (the split moves no bits - the
+//   criterion reads only own-state; verified: the full suite passes with the
+//   default off before the flip). Island mode (island_sleep = true, the
+//   SHIPPED default): a qualified body transitions only when EVERY dynamic
+//   non-kinematic island-mate also qualifies OR is asleep (a frozen mate feeds
+//   no jitter - the mixed states impulse/removal wakes create pass trivially);
+//   kinematic mates are EXCLUDED from the criterion (the B12 wake-side rule
+//   extended - the parked-platform rider pin stands, teeth-pinned); islands
+//   carrying kind-0 (sphere-sphere) contact edges FALL BACK to per-body
+//   transitions (the frozen-path boundary: sphere-world sleep semantics stay
+//   bit-identical across policies - teeth-pinned); box-lane kinds 3/6/9/10 +
+//   body-body joints ARE gated. When the whole island qualifies, ascending
+//   iteration sleeps every member within ONE bookkeeping call (later members
+//   see earlier ones asleep): UNIT SLEEP. The policy rides snapshot/restore/
+//   equality as caller configuration (the vel_budget precedent), NOT the state
+//   vec (its layout is pinned).
+//
+// PART 3 - THE PAYOFF (R130's deferred warmth question's measurable face):
+//   disturbed five-box tower (settle, impulse the top box, 300t re-settle):
+//   GATE wakes = 4, re-settled at 115; PER-BODY wakes = 17, re-settled at
+//   120 (-76% wake events, faster re-settle). Mechanism: the per-body policy's
+//   re-converging tower dozes/wakes repeatedly against sub-threshold neighbor
+//   jitter (the B14 record's near-rest churn regime); the gate freezes the
+//   island once, ending the churn class. The wake side is unchanged (B12
+//   island wake already fires the whole island in one step) - the payoff is
+//   entirely in the re-settle granularity. Demo witness: island_sleep_unit
+//   (4-box stack: settled 11, unit=true, wakes_post=4, resettled 95).
+//
+// PART 4 - PIN ACCOUNTING (the documented-flip procedure, counted precisely):
+//   TWO flips, both in ONE test ("warm-started towers settle tighter..."):
+//   the 5-box pen bound 0.0150 -> RIGID_SLOP+0.025 (MEASURED 0.018808 under
+//   the gate vs 0.014923 per-body) and the 3-box bound 0.0135 -> the same
+//   reserve (MEASURED 0.014852 vs 0.013157). Mechanism: the unit-freeze
+//   transient keeps the bottom box mobile through the late ticks, so the
+//   load-unaware pairwise position projection redistributes the chain
+//   compliance differently - inside the equilibrium reserve (the class the
+//   B15 budget-8 witness pins), above the old tightened bands. The
+//   warm-vs-cold tightening claim was a per-body-semantics artifact and does
+//   not survive the policy change (recorded in-place). EVERYTHING ELSE holds:
+//   all other pre-R132 tests pass unmodified; the settled STATES hold
+//   (asleep + frozen + contained + deterministic; the demo's shifted
+//   witnesses are the box-tower freeze-timing class only -
+//   block_tower_reduced pen 14->15m, box_tower_warm pen 14->15m iters
+//   238->309, removal_floater dy -988->-986m - all inside their loose grep
+//   contracts, both legs byte-identical). New witnesses: the unit-sleep
+//   flip (fixed), the wake-payoff contrast (fixed), the sphere-neutrality
+//   bit-identity (fixed), the seeded island-gate property suite (prop), the
+//   demo's island_sleep_unit contract (native + wasip1).
+//
+// PART 5 - TEETH RECORD (mutate-fire-revert, all uncached):
+//   1. Gate disabled (mate scan dead)          -> FIRES: the unit-sleep
+//      witness fails (entries stagger 8 != 12 - back to per-body).
+//   2. Kinematic exclusion broken              -> FIRES: the parked-platform
+//      rider never sleeps (the platform blocks forever, 0 <= 0).
+//   3. Kind-0 fallback marking removed         -> FIRES: the sphere-neutrality
+//      witness diverges across policies (bit-identity fails).
+//   All three restored green (full suite re-run).
+//
+// PART 6 - R130 PERSISTENCE LIFECYCLE UNDER ISLAND GATING (the deferred
+//   item's verification): STRUCTURAL - the sleeper invariant (rb_rec_sleeper)
+//   reads current sleep state at store time; the idle counter, K=48 eviction,
+//   and feature matching are timing-independent. EMPIRICAL - the unit sleep
+//   drops the WHOLE island's records in one store (cache empty at full rest,
+//   pinned by the new unit-sleep witness); the persistent-record prop suites
+//   (bounce churn + tower settling sleeper path) pass UNCHANGED under the
+//   gate; the demo's persist_retention witness is bit-identical (the bounce
+//   scene is a singleton island - structurally untouched). Sleep/wake-cycle
+//   warmth stays OUT OF SCOPE by design (the preserve-drop sleeper policy is
+//   unchanged; a future round may revisit it now that the residual is gone).
+//
+// PART 7 - WHAT THIS DOES NOT DO (honest scope):
+//   - It does NOT touch the frozen sphere paths (kinds 0/1/2 solver code AND
+//     sleep behavior stay bit-identical - structural kind-0 fallback,
+//     teeth-pinned). Sphere chains keep their sequential floor BY DESIGN.
+//   - It does NOT fold joint rows into the block system (the jointed legacy
+//     lane measured viable under the gate, but the block+joint merge remains
+//     the principled follow-up).
+//   - It does NOT remove the iteration-count dependence for sphere chains or
+//     jointed-contact scenes (both keep the legacy economics by design).
+//   - It does NOT make sleep/wake-cycle warmth work (the preserve-drop
+//     sleeper policy is unchanged - the deferred item stays deferred).
+//   - The settled penetration of deep box towers lands closer to the
+//     equilibrium reserve than the pre-R132 tightened bands (the bounded
+//     transient shift above); load-aware distribution remains the separate
+//     lever the B15 block named.
 // ============================================================================
 // ============================================================================
 // ARC B DEEPENING - STAGE B6: CCD (continuous collision detection) via

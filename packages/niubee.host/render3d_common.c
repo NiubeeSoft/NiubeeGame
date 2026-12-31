@@ -7075,24 +7075,53 @@ static const char kSkinVertsWgsl[] =
 // The FIXED skinning render stage (documented conventions): vs_skin consumes
 // the mesh lane's stride-32 vertex layout (pos @location(0) vec3f @0, nrm
 // @location(1) vec3f @12, uv @location(2) vec2f @24 - the mesh_flatten output
-// format; the nrm/uv slots ride the stream but the witness fragment stage is
-// unshaded flat color - shading integration is a documented gap item) and maps
-// clip = vp * vec4(pos,1) (vp rides the uniform, column-major - the view_proj
-// convention). fs_skin passes the uniform's color through. Probe-verified
-// GREEN end-to-end (a deforming quad strip renders through the compute-written
-// vertex buffer; the deformation is pixel-visible across frames).
+// format) and maps clip = vp * vec4(pos,1) (vp rides the uniform, column-major
+// - the view_proj convention). PART 7 (shading integration - the R130 flat-
+// color seam closes here): the skinned normal rides as interpolant @location(1)
+// and fs_skin applies the MESH LANE'S Lambert vocabulary verbatim -
+// c = albedo * (ambient + (1 - ambient) * max(dot(normalize(nrm), light), 0))
+// (the fs_mesh composition minus the shadow factor; the shadow-slot variant is
+// a documented gap item - its binding shape is probe-feasible). The uniform's
+// color field is now the ALBEDO. SkinU grew to 112B with the MatU/FogP
+// explicit-pad pattern (no padding trap; the C-side offsets are predictable):
+// vp mat4@0, color vec4@64, light lr/lg/lb f32@80..91 + pad0@92, ambient
+// f32@96 + pads@100..111. The light DIRECTION is caller-normalized (the
+// fs_mesh vp.light convention). NEUTRALITY MECHANISM: ambient=1.0 degenerates
+// to the flat-color passthrough BYTE-EXACTLY ((1-1)*lam = 0 exact for finite
+// lam, albedo*1 = albedo exact) - the pre-part-7 call sites pass ambient=1.0
+// and keep their measured baselines. NORMAL HANDLING (the part-7 probe record):
+// the compute kernel keeps the LINEAR-part-only normal (the R130 deviation
+// stands - the readback oracle stays bit-exact) and the FRAGMENT stage
+// normalizes (fs_mesh parity); the probe measured WGSL normalize() == the CPU
+// n/sqrtf(x*x+y*y+z*z) mirror BIT-EXACT on 12/16 probes incl. chords and
+// non-dyadic inputs, worst case ONE ulp (maxrel 1.03e-7), zero-vector NaN on
+// BOTH sides - and EXACT on unit axis-aligned normals (dot((0,0,1),(0,0,1))=1,
+// sqrt(1)=1, div-by-1 exact), so the shipped oracles (axis-aligned normals +
+// axis-aligned lights -> dot in {-1,0,1} exact) need NO tolerance band.
+// Probe-verified GREEN end-to-end (R130: the deforming strip; part 7: the
+// shaded response - lit/unlit quads at EXACT predicted bytes, UNORM store
+// round-to-nearest confirmed: 63.75 -> 64).
 static const char kSkinRenderWgsl[] =
-    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };\n"
-    "struct SkinU { vp: mat4x4<f32>, color: vec4f };\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, pad0: f32,\n"
+    "  ambient: f32, pad1: f32, pad2: f32, pad3: f32,\n"
+    "};\n"
     "@group(0) @binding(0) var<uniform> su: SkinU;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
     "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
     "    return o;\n"
     "}\n"
     "@fragment fn fs_skin(i: VOut) -> @location(0) vec4f {\n"
-    "    return su.color;\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let c = su.color.rgb * (su.ambient + (1.0 - su.ambient) * lam);\n"
+    "    return vec4f(c, su.color.a);\n"
     "}\n";
 
 // Skinning-lane module state (all DEFAULT to the byte-neutral values: nothing
@@ -7400,8 +7429,13 @@ skin_compute_fail:
 /// layout (uniform, Vertex+Fragment visible), the pipeline layout, the render
 /// pipeline (vs_skin/fs_skin; the stride-32 vertex state - pos Float32x3 @0
 /// loc0, nrm Float32x3 @12 loc1, uv Float32x2 @24 loc2, the mesh_flatten
-/// layout; ONE BGRA8Unorm target; TriangleList; cull None; NO depth-stencil -
-/// the documented no-depth-interaction convention), the 80B SkinU uniform,
+/// layout; ONE BGRA8Unorm target; TriangleList; cull None; PART 7: the
+/// standing depth-stencil state - Depth32Float + write + Less + stencil
+/// disabled (the nh3d_draw_mesh_slot convention verbatim; the part-7 probe
+/// proved BOTH mismatch directions - state-without-attachment and
+/// attachment-without-state - are CAPTURABLE validation errors at Finish, so
+/// the encode-window gate in the render entry covers them), the 112B SkinU
+/// uniform (part 7: vp@0, color/albedo@64, light@80..95, ambient@96..111),
 /// and the stable bind group. The shader-sensitive creations (module /
 /// pipeline / bind group) are EACH wrapped in the error-counter gate; the
 /// layout/uniform-buffer creations are CPU-side descriptor validation (fixed
@@ -7452,19 +7486,23 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
     plld.bindGroupLayouts = &bgl;
     WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &plld);
     if (play == NULL) { wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); g_3d_skinr_failed = 1; return 0; }
-    // SkinU uniform buffer (80 bytes: vp mat4@0, color vec4@64; written per
-    // render call). CPU-side creation; NULL = device-loss class, no gate, but
-    // LATCHED.
+    // SkinU uniform buffer (PART 7: 112 bytes - vp mat4@0 (64B), color/albedo
+    // vec4@64 (16B), light lr/lg/lb f32@80..91 + pad0@92, ambient f32@96 +
+    // pads@100..111; written per render call). CPU-side creation; NULL =
+    // device-loss class, no gate, but LATCHED.
     WGPUBufferDescriptor ubd = WGPU_BUFFER_DESCRIPTOR_INIT;
-    ubd.size = 80;
+    ubd.size = 112;
     ubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     WGPUBuffer bub = wgpuDeviceCreateBuffer(h->device, &ubd);
     if (bub == NULL) { wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play); g_3d_skinr_failed = 1; return 0; }
     // GATED render-pipeline creation (the validation window). Shape: vs_skin
     // with ONE vertex buffer layout (stride 32, three attributes - the
-    // mesh_flatten layout), fs_skin, ONE BGRA8Unorm target, TriangleList, cull
-    // None (the witness strip may flip winding under rotation), NO depth-
-    // stencil state (the documented no-depth-interaction convention).
+    // mesh_flatten layout), fs_skin (the part-7 Lambert stage), ONE BGRA8Unorm
+    // target, TriangleList, cull None (the witness strip may flip winding under
+    // rotation), PART 7: the standing depth-stencil state (Depth32Float +
+    // write + Less + stencil disabled - the nh3d_draw_mesh_slot convention
+    // verbatim; v29 requires the FORMAT declared in the state itself and the
+    // explicit stencil-disable avoids the depth-only-format conflict).
     int gen1 = nh3d_error_gen();
     WGPUVertexAttribute va[3];
     va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
@@ -7494,6 +7532,18 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
     rpd.fragment = &fstate;
     rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
     WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
     if (pipe == NULL || nh3d_error_gen() != gen1) {
         if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
@@ -7505,7 +7555,7 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
     // GATED bind-group creation (the usage-validation window - the R126/R127
     // bad-usage finding: CreateBindGroup validates usage + fires the callback;
     // a dirty window releases + latches).
-    WGPUBindGroupEntry rge = (WGPUBindGroupEntry){ .binding = 0, .buffer = bub, .offset = 0, .size = 80 };
+    WGPUBindGroupEntry rge = (WGPUBindGroupEntry){ .binding = 0, .buffer = bub, .offset = 0, .size = 112 };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = bgl;
     bgd.entries = &rge;
@@ -7699,38 +7749,68 @@ int nh3d_compute_skin_readback(const Nh3dHost *h, float *out, uint64_t max_f32) 
 }
 
 int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *color,
-                             int clear_first) {
+                             const float *light, float ambient, int clear_first) {
     // Fail-closed argument validation BEFORE any state mutation or GPU work:
-    // NULL host/device/queue/scene_view/vp/color, clear_first outside {0,1},
-    // the lane NOT LIVE (the pre-setup U2 form), the PRE-POSE U2 form (no
-    // successful pose yet - never draws undefined skinned content), or a
-    // non-finite vp/color entry -> rc 1 with NO GPU work. Documented rc form:
-    // 0 = success, 1 = refusal/failure. Renders the skinned vertex stream
-    // through the DEDICATED skinning pipeline - the compute-written vout
-    // buffer (Storage|VERTEX|COPY_SRC) binds as a VERTEX BUFFER at the
-    // stride-32 mesh layout, indexed by DrawIndexed from the dedicated index
-    // buffer (the mesh-lane integration: zero readback, zero host-side
-    // blending per frame). THE clear_first convention is the R127-R129 view-
-    // render precedent (1 clears the scene attachment to the standing clear
-    // value AND the light target to black opaque for the fs_comp pure
-    // passthrough; 0 loads them). NO depth attachment (documented: the
-    // skinning lane draws without depth interaction - depth integration is a
-    // gap item). REQUIRES the standard draw-prerequisite class (nh3d_ensure).
+    // NULL host/device/queue/scene_view/vp/color/light, clear_first outside
+    // {0,1}, the lane NOT LIVE (the pre-setup U2 form), the PRE-POSE U2 form
+    // (no successful pose yet - never draws undefined skinned content), or a
+    // non-finite vp/color/light entry or ambient -> rc 1 with NO GPU work.
+    // Documented rc form: 0 = success, 1 = refusal/failure. Renders the
+    // skinned vertex stream through the DEDICATED skinning pipeline - the
+    // compute-written vout buffer (Storage|VERTEX|COPY_SRC) binds as a VERTEX
+    // BUFFER at the stride-32 mesh layout, indexed by DrawIndexed from the
+    // dedicated index buffer (the mesh-lane integration: zero readback, zero
+    // host-side blending per frame). PART 7 SHADING: `color` is the ALBEDO and
+    // fs_skin applies the mesh lane's Lambert composition (ambient floor +
+    // directional light on the skinned normal); `light` is the caller-
+    // normalized direction (the fs_mesh vp.light convention) and `ambient` the
+    // Lambert floor. NEUTRALITY: ambient=1.0 reproduces the pre-part-7 flat-
+    // color output BYTE-EXACTLY (the (1-1)*lam = 0 mechanism in fs_skin).
+    // THE clear_first convention is the R127-R129 view-render precedent
+    // (1 clears the scene attachment to the standing clear value AND the light
+    // target to black opaque for the fs_comp pure passthrough; 0 loads them).
+    // PART 7 DEPTH INTEGRATION: the pass carries the standing depth-stencil
+    // attachment (the module's Depth32Float depth texture; load/clear follows
+    // clear_first EXACTLY like the mesh lane's nh3d_draw_mesh_slot - clear
+    // value 1.0) and the pipeline carries the matching depth-stencil STATE
+    // (write + Less + stencil disabled), so skinned geometry occludes AND is
+    // occluded by mesh-lane draws in the shared depth buffer. The part-7 probe
+    // measured BOTH mismatch directions (state-without-attachment /
+    // attachment-without-state) as CAPTURABLE Finish-time validation errors -
+    // the encode-window gate below covers them. DEPTH CONVENTION (probe-
+    // measured on this stack): the depth-buffer value equals clip_z/clip_w
+    // DIRECTLY with visible range [0,1] (negative z clips) - witness designs
+    // use dyadic z planes (0.25/0.5) for exact depth oracles. REQUIRES the
+    // standard draw-prerequisite class (nh3d_ensure).
     if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
     if (h->scene_view == NULL) return 1;
-    if (vp == NULL || color == NULL) return 1;
+    if (vp == NULL || color == NULL || light == NULL) return 1;
     if (clear_first != 0 && clear_first != 1) return 1;
     if (g_3d_skin_vin == NULL) return 1;   // lane not live (U2 precedent)
     if (g_3d_skin_nj == 0) return 1;   // pre-pose (U2 precedent)
     for (int i = 0; i < 16; i++) { if (!isfinite(vp[i])) return 1; }
     for (int i = 0; i < 4; i++) { if (!isfinite(color[i])) return 1; }
+    for (int i = 0; i < 3; i++) { if (!isfinite(light[i])) return 1; }
+    if (!isfinite(ambient)) return 1;
     if (!nh3d_ensure(h)) return 1;         // standard draw-prerequisite class
+    if (g_3d_dview == NULL) return 1;      // part 7: the depth attachment target
     if (!nh3d_skinr_ensure(h)) return 1;   // render lane (gated+latched)
-    // Write the SkinU uniform (vp column-major 16 floats @0..63, color 4
-    // floats @64..79 - the WGSL struct offsets; the view_proj convention).
-    float vub[20];
+    // Write the SkinU uniform (PART 7: 112 bytes - vp column-major 16 floats
+    // @0..63, color/albedo 4 floats @64..79, light 3 floats @80..91 + pad
+    // @92, ambient @96 + pads @100..111 - the WGSL struct offsets; the
+    // view_proj convention). The pad fields are written ZERO (the MatU/FogP
+    // upload pattern - no uninitialized uniform bytes).
+    float vub[28];
     for (int i = 0; i < 16; i++) vub[i] = vp[i];
     for (int i = 0; i < 4; i++) vub[16 + i] = color[i];
+    vub[20] = light[0];
+    vub[21] = light[1];
+    vub[22] = light[2];
+    vub[23] = 0.0f;
+    vub[24] = ambient;
+    vub[25] = 0.0f;
+    vub[26] = 0.0f;
+    vub[27] = 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_skin_vpub, 0, vub, sizeof(vub));
     if (clear_first) {
         // Clear the LIGHT target to black opaque (the R127-R129 view-render
@@ -7756,11 +7836,12 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
         if (cmd0 == NULL) { wgpuCommandEncoderRelease(enc0); return 1; }
         wgpuQueueSubmit(h->queue, 1, &cmd0);
     }
-    // Encode (the probe-verified pass shape): the scene target attachment
-    // ONLY (clear/load per clear_first, the standing clear value); NO depth
-    // attachment (the documented no-depth-interaction convention); the skinned
-    // strip draws through the compute-written vertex buffer + the dedicated
-    // index buffer.
+    // Encode (the probe-verified pass shape, PART 7 EXTENDED): the scene
+    // target attachment (clear/load per clear_first, the standing clear value)
+    // PLUS the standing depth-stencil attachment (the module's Depth32Float
+    // depth texture; load/clear follows clear_first, clear value 1.0 - the
+    // nh3d_draw_mesh_slot convention verbatim); the skinned strip draws
+    // through the compute-written vertex buffer + the dedicated index buffer.
     int genE = nh3d_error_gen();
     WGPULoadOp lop = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
@@ -7771,9 +7852,15 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     cad.loadOp = lop;
     cad.storeOp = WGPUStoreOp_Store;
     cad.clearValue = (WGPUColor){ 0.012f, 0.012f, 0.024f, 1.0f };
+    WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    dsa.view = g_3d_dview;
+    dsa.depthLoadOp = lop;
+    dsa.depthStoreOp = WGPUStoreOp_Store;
+    dsa.depthClearValue = 1.0f;
     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rpd.colorAttachmentCount = 1;
     rpd.colorAttachments = &cad;
+    rpd.depthStencilAttachment = &dsa;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     if (rp == NULL) { wgpuCommandEncoderRelease(enc); return 1; }
     wgpuRenderPassEncoderSetPipeline(rp, g_3d_pipe_skin);

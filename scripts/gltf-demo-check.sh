@@ -69,6 +69,19 @@
 # legs. The cubic scene's BMP (t=1 endpoint frame) travels as [gd] hex6=...
 # for the same cross-leg byte-identity contract.
 #
+# PART-8 WITNESSES (Arc A deepening part 8): the GD7 slot scene imports with
+# all four non-baseColor slots resolved (V1 shape, V2 fields element-wise
+# exact vs the generator oracle, V3 cross-slot image dedup - 5 references over
+# 4 unique images, V4 stored-but-unhonored GLTF_R_SLOT_*_STORED reports); a
+# malformed slot reference refuses fail-closed (V5, exact code + empty
+# payloads incl. mat_slots). The sparse strictly-increasing enforcement (the
+# part-5 leniency gap CLOSED) gets V6 (decreasing/duplicate refuse
+# GLTF_E_SPARSE) + V7 (the increasing-with-gap pair imports element-wise
+# identical to its dense twin). IMPORT-LEVEL ONLY - no render path honors a
+# slot yet (the unlit precedent: data, not behavior), so there is NO pixel leg
+# and NO new BMP hex line; the contract lines print from the SHARED gd_core,
+# so both legs emit them identically and are grepped on BOTH legs below.
+#
 # GPU LEG (third build, native-only): gltf.demo.gpu.main uploads the decoded
 # pixels through nh_upload_atlas, draws through the host 3D mesh lane (which
 # samples the uploaded texture per-fragment), composites and reads the
@@ -239,6 +252,22 @@ grep -q "\[gd\] cubic-mid=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic m
 grep -q "\[gd\] cubic-motion=true r-top=(\([0-9]\+\),\([0-9]\+\))" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic motion region counts"; exit 1; }
 grep -q "\[gd\] cubic-lindiff=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic-vs-LINEAR render difference"; exit 1; }
 grep -q "\[gd\] cubic-det=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic determinism"; exit 1; }
+
+# ---- part-8 witnesses (V series, native + wasip1 legs) ----
+# IMPORT-LEVEL ONLY (no render path honors a slot yet - the unlit precedent:
+# data, not behavior), so these are contract lines with no pixel/BMP leg.
+grep -q "\[gd\] slot-import=true nodes=1/1 meshes=1/1 mats=1/1 texs=4/4" "$WORK/native.out" || { echo "FAIL: slot import shape"; exit 1; }
+grep -q "\[gd\] slot-fields=true" "$WORK/native.out" || { echo "FAIL: slot fields element-wise oracle"; exit 1; }
+grep -q "\[gd\] slot-dedup=true" "$WORK/native.out" || { echo "FAIL: cross-slot image dedup"; exit 1; }
+grep -q "\[gd\] slot-reports=true mr=1 nrm=1 occ=1 emi=1" "$WORK/native.out" || { echo "FAIL: stored-but-unhonored slot reports"; exit 1; }
+grep -q "\[gd\] slot-reject=true err=28" "$WORK/native.out" || { echo "FAIL: malformed slot refusal"; exit 1; }
+grep -q "\[gd\] sparse-monotonic dec-reject=true dup-reject=true inc-identical=true" "$WORK/native.out" || { echo "FAIL: sparse strictly-increasing enforcement"; exit 1; }
+grep -q "\[gd\] slot-import=true nodes=1/1 meshes=1/1 mats=1/1 texs=4/4" "$WORK/wasi.out" || { echo "FAIL: wasip1 slot import shape"; exit 1; }
+grep -q "\[gd\] slot-fields=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 slot fields oracle"; exit 1; }
+grep -q "\[gd\] slot-dedup=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cross-slot dedup"; exit 1; }
+grep -q "\[gd\] slot-reports=true mr=1 nrm=1 occ=1 emi=1" "$WORK/wasi.out" || { echo "FAIL: wasip1 slot reports"; exit 1; }
+grep -q "\[gd\] slot-reject=true err=28" "$WORK/wasi.out" || { echo "FAIL: wasip1 slot refusal"; exit 1; }
+grep -q "\[gd\] sparse-monotonic dec-reject=true dup-reject=true inc-identical=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 sparse monotonicity enforcement"; exit 1; }
 
 # Cross-leg byte identity: extract each leg's raw hex payload and compare
 # literally (a one-byte divergence anywhere fails loudly). Also pin the

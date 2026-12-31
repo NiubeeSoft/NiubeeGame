@@ -1285,6 +1285,56 @@
 #          existing compute-demo flow (its own section order preserved) - every
 #          leg of THIS script stays byte-identical (verified: full green run
 #          before and after the round; legs A-SK untouched).
+#          ROUND-132 EXTENSION (Arc C deepening part 7 - SKINNING SHADING +
+#          DEPTH INTEGRATION): section SL runs LAST (R101-R130 neutrality
+#          convention). The R130 lane landed with an UNSHADED flat-color
+#          fs_skin and NO depth attachment; this round integrates the mesh
+#          lane's Lambert vocabulary into the skinning pipeline (fs_skin now
+#          computes albedo * (ambient + (1-ambient) * max(dot(normalize(nrm),
+#          light), 0)) over a 112B SkinU - vp@0, color/albedo@64,
+#          light@80..95, ambient@96..111, the MatU/FogP explicit-pad pattern)
+#          and wires the standing depth-stencil conventions (Depth32Float +
+#          write + Less + stencil disabled state; the pass carries the module's
+#          depth texture with load/clear following clear_first, clear 1.0).
+#          CONTRACT FLIP (documented, R126 precedent): nh3d_compute_skin_render
+#          gains light/ambient parameters; the EXISTING SK-section call sites
+#          pass ambient=1.0 - the flat-color degeneration ((1-1)*lam = 0,
+#          albedo*1 = albedo, byte-exact) - so EVERY pre-part-7 pin (census
+#          338, motion 417, framediff 0, oracle mismatches 0) reproduces
+#          EXACTLY (verified empirically: full green run before AND after).
+#          SECTION SL WITNESSES: SL0 hygiene. SL1 SHADING ORACLES - a two-quad
+#          strip (LEFT normal (0,0,1) bone0, RIGHT normal (1,0,0) bone1; both
+#          unit + axis-aligned so every dot against light (0,0,1) is EXACTLY
+#          {-1,0,1} and normalize is exact under ANY lowering - the P0 probe
+#          record: WGSL normalize == the CPU n/sqrtf(x*x+y*y+z*z) mirror on
+#          12/16 probes incl. chords/non-dyadic, worst case ONE ulp, zero-vector
+#          NaN on both sides) at ambient 0.25 + albedo (1.0,0.6,0.2): F0 ->
+#          LEFT LIT (255,153,51) + RIGHT UNLIT (64,38,13) EXACT (UNORM
+#          round-to-nearest confirmed: 63.75 -> 64); F1 bone0 Rx(45-deg) ->
+#          left normal (0,-0.70710677,0.70710677), self-dot EXACTLY 1.0 in f32
+#          (0.70710677^2 rounds to 0.5) -> lam exact -> bytes (199,119,40)
+#          robust to +-2 ulp (every channel >= 0.2 from a rounding boundary);
+#          readback pins the rotated normals element-wise; the frame DIFFERS
+#          across poses (pose-driven lighting response). SL2 DEPTH WITNESS -
+#          re-setup at dyadic z planes (strip z=0.5 -> depth 0.5 EXACT; static
+#          mesh-lane quad z=0.25 -> depth 0.25 EXACT; the P0 probe measured the
+#          convention: depth-buffer value = clip_z/w DIRECTLY, visible range
+#          [0,1], negative z CLIPS - z-sweep evidence); static FIRST (clear),
+#          strip SECOND (load): the overlap keeps the STATIC color (self-
+#          referential oracle - THE TEETH: drop the depth attachment and the
+#          strip overwrites) + the depth readback pins 0.25/0.5/1.0 EXACTLY.
+#          SL3 refusal battery (NULL/NaN/-inf light, NaN ambient, clear_first=2,
+#          NULL host -> rc 1, counter unchanged). SL4 NEUTRALITY (mesh frame A,
+#          shaded skin ops, mesh frame B - framediff=0 + non-vacuity). SL5
+#          terminal hygiene. The P0 probe record (the renormalization verdicts,
+#          the depth error matrix - BOTH mismatch directions CAPTURABLE at
+#          Finish, the shading-scope choice evidence incl. the shadow-slot
+#          binding-shape feasibility + the TextureBinding-usage requirement for
+#          shader-sampled depth textures, and the perimeter-order vertex-layout
+#          lesson) lives in render3d_common.h's part-7 section. Demo consumer:
+#          experiments/compute-demo + scripts/compute-demo-check.sh (shaded-
+#          skinning section: two-quad shading oracles, depth occlusion, pixel
+#          probes, artifacts byte-identical across runs).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -2256,7 +2306,8 @@ extern int nh3d_compute_skin_setup_3d(const float *verts, uint64_t nv, const flo
                                       const uint16_t *idx, uint64_t ni);
 extern int nh3d_compute_skin_pose_3d(const float *poses, uint64_t njoints);
 extern int nh3d_compute_skin_readback_3d(float *out, uint64_t max_f32);
-extern int nh3d_compute_skin_render_3d(const float *vp, const float *color, int clear_first);
+extern int nh3d_compute_skin_render_3d(const float *vp, const float *color,
+                                       const float *light, float ambient, int clear_first);
 // CORE entries for the NULL-host refusal tests only (cast-compatible
 // declarations - the real parameters are const Nh3dHost*; NULL passes cleanly
 // at the ABI level and the core refuses BEFORE any dereference; the same
@@ -2266,7 +2317,8 @@ extern int nh3d_compute_skin_setup(const void *h, const float *verts, uint64_t n
                                    const uint16_t *idx, uint64_t ni);
 extern int nh3d_compute_skin_pose(const void *h, const float *poses, uint64_t njoints);
 extern int nh3d_compute_skin_readback(const void *h, float *out, uint64_t max_f32);
-extern int nh3d_compute_skin_render(const void *h, const float *vp, const float *color, int clear_first);
+extern int nh3d_compute_skin_render(const void *h, const float *vp, const float *color,
+                                    const float *light, float ambient, int clear_first);
 // Mirrors NH3D_USER_SHADER_MAX (render3d_common.h) - the harness declares its
 // externs by hand (no header include), so the cap constant is mirrored here.
 #define NH3D_USER_SHADER_MAX_LOCAL 65536u
@@ -2993,11 +3045,12 @@ int main(int argc, char **argv) {
         // Arc C part 5: the skinning lane's pre-setup U2 forms (render / pose /
         // readback BEFORE any successful setup refuse closed - they never
         // expose undefined skinned content).
-        static float skz_vp[16], skz_col[4], skz_pose[32], skz_out[80];
+        static float skz_vp[16], skz_col[4], skz_pose[32], skz_out[80], skz_light[3];
         memset(skz_vp, 0, sizeof(skz_vp));
         memset(skz_col, 0, sizeof(skz_col));
         memset(skz_pose, 0, sizeof(skz_pose));
-        CHECK(nh3d_compute_skin_render_3d(skz_vp, skz_col, 1) == 1, "zpre: skin render pre-setup refused (U2 form)");
+        skz_light[0] = 0.0f; skz_light[1] = 0.0f; skz_light[2] = 1.0f;
+        CHECK(nh3d_compute_skin_render_3d(skz_vp, skz_col, skz_light, 1.0f, 1) == 1, "zpre: skin render pre-setup refused (U2 form)");
         CHECK(nh3d_compute_skin_pose_3d(skz_pose, 2) == 1, "zpre: skin pose pre-setup refused (U2 form)");
         CHECK(nh3d_compute_skin_readback_3d(skz_out, 80) == 0, "zpre: skin readback pre-setup refused (U2 form)");
         CHECK(nh3d_error_gen() == zgen, "zpre: refusals left the counter unchanged");
@@ -7516,6 +7569,14 @@ int main(int argc, char **argv) {
     memset(skvp, 0, sizeof(skvp));
     skvp[0] = 0.4f; skvp[5] = 0.4f; skvp[10] = 1.0f; skvp[13] = -0.6f; skvp[15] = 1.0f;
     skcol[0] = 1.0f; skcol[1] = 0.5f; skcol[2] = 0.0f; skcol[3] = 1.0f;
+    // PART 7: the light direction + Lambert floor for the SK renders. The
+    // ambient is 1.0 - the flat-color degeneration (fs_skin: (1-1)*lam = 0,
+    // albedo*1 = albedo, byte-exact) - so EVERY pre-part-7 pin below (census
+    // 338, motion 417, framediff 0, oracle mismatches 0) reproduces EXACTLY
+    // under the shaded stage + depth attachment (verified empirically: the
+    // full-run values are unchanged).
+    static float sklight[3] = { 0.0f, 0.0f, 1.0f };
+    static float skamb = 1.0f;
     static float skret[SKNJ * 16 + SKNV * 8], skretd[SKNJ * 16 + SKNV * 8];
 
     // SK1. refusals: the NULL-host core forms + the pre-setup U2 forms + the
@@ -7524,8 +7585,8 @@ int main(int argc, char **argv) {
     CHECK(nh3d_compute_skin_setup(NULL, skverts, SKNV, skattrs, skinvbind, SKNJ, skidx, SKNI) == 1, "SK1 NULL host setup refused (core)");
     CHECK(nh3d_compute_skin_pose(NULL, skpose[0], SKNJ) == 1, "SK1 NULL host pose refused (core)");
     CHECK(nh3d_compute_skin_readback(NULL, skret, sizeof(skret) / sizeof(float)) == 0, "SK1 NULL host readback refused (core)");
-    CHECK(nh3d_compute_skin_render(NULL, skvp, skcol, 1) == 1, "SK1 NULL host render refused (core)");
-    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 1, "SK1 skin render pre-setup refused (U2 form)");
+    CHECK(nh3d_compute_skin_render(NULL, skvp, skcol, sklight, skamb, 1) == 1, "SK1 NULL host render refused (core)");
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, sklight, skamb, 1) == 1, "SK1 skin render pre-setup refused (U2 form)");
     CHECK(nh3d_compute_skin_pose_3d(skpose[0], SKNJ) == 1, "SK1 skin pose pre-setup refused (U2 form)");
     CHECK(nh3d_compute_skin_readback_3d(skret, (uint64_t)(SKNJ * 16 + SKNV * 8)) == 0, "SK1 skin readback pre-setup refused (U2 form)");
     CHECK(nh3d_compute_skin_setup_3d(skverts, 0, skattrs, skinvbind, SKNJ, skidx, SKNI) == 1, "SK1 setup nv=0 refused");
@@ -7560,7 +7621,7 @@ int main(int argc, char **argv) {
     // SK3. render frame 0 + the census pin. clear_first=1 (the standing clear
     // + the black light target for the fs_comp pure passthrough); composite +
     // copy; the orange census (BGRA: B<60, 100<G<160, R>200, A>200).
-    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 0, "SK3 render frame0 rc");
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, sklight, skamb, 1) == 0, "SK3 render frame0 rc");
     CHECK(nh_composite() == 0, "SK3 composite");
     static uint8_t skfr0[W * H * 4];
     CHECK(nh_copy_pixels(skfr0, (size_t)(W * H * 4)) == 0, "SK3 copy");
@@ -7624,7 +7685,7 @@ int main(int argc, char **argv) {
         printf("[hdcheck] SK4 frame1 oracle mismatches=%d\n", skm1);
         CHECK(skm1 == 0, "SK4 frame1 oracle EXACT (T-pose; palette + LBS blend bit-exact vs CPU mirror)");
     }
-    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 0, "SK4 render frame1 rc");
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, sklight, skamb, 1) == 0, "SK4 render frame1 rc");
     CHECK(nh_composite() == 0, "SK4 composite");
     static uint8_t skfr1[W * H * 4];
     CHECK(nh_copy_pixels(skfr1, (size_t)(W * H * 4)) == 0, "SK4 copy");
@@ -7694,13 +7755,13 @@ int main(int argc, char **argv) {
     for (uint64_t i = 0; i < sktot; i++) { if (skretd[i] != skret2[i]) skdd++; }
     printf("[hdcheck] SK6 determinism diff=%d\n", skdd);
     CHECK(skdd == 0, "SK6 state determinism diff=0 (re-setup + re-pose reproduce the frame EXACTLY)");
-    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 0, "SK6 re-render rc");
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, sklight, skamb, 1) == 0, "SK6 re-render rc");
     CHECK(nh_composite() == 0, "SK6 composite");
     static uint8_t skfr2[W * H * 4];
     CHECK(nh_copy_pixels(skfr2, (size_t)(W * H * 4)) == 0, "SK6 copy");
     // SK5's frame was NOT snapshotted (SK4's was); compare the re-render
     // against a THIRD render of the same state instead (render determinism).
-    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 0, "SK6 twin render rc");
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, sklight, skamb, 1) == 0, "SK6 twin render rc");
     CHECK(nh_composite() == 0, "SK6 twin composite");
     static uint8_t skfr2b[W * H * 4];
     CHECK(nh_copy_pixels(skfr2b, (size_t)(W * H * 4)) == 0, "SK6 twin copy");
@@ -7720,7 +7781,7 @@ int main(int argc, char **argv) {
     CHECK(!(UPXC(skfrA, 32, 32, 0) == 6 && UPXC(skfrA, 32, 32, 1) == 3 && UPXC(skfrA, 32, 32, 2) == 3),
           "SK7 frameA center is quad content (non-vacuity)");
     CHECK(nh3d_compute_skin_pose_3d(skpose[1], SKNJ) == 0, "SK7 skin pose rc");
-    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 0, "SK7 skin render rc");
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, sklight, skamb, 1) == 0, "SK7 skin render rc");
     CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "SK7 frameB draw rc");
     CHECK(nh_composite() == 0, "SK7 frameB composite");
     static uint8_t skfrB[W * H * 4];
@@ -7734,6 +7795,291 @@ int main(int argc, char **argv) {
     // the SK0 baseline (the WHOLE part-5 section - creation + every dispatch +
     // every copy + every refusal - fired ZERO Path-A errors on the clean path).
     CHECK(nh3d_error_gen() == skgen0, "SK8 error counter STILL at the SK0 baseline (whole-section gate sanity)");
+
+    // ========================================================================
+    // SECTION SL (Arc C deepening part 7): SHADED SKINNING + DEPTH INTEGRATION.
+    // Runs LAST (R101-R130 neutrality convention). The R130 lane landed with an
+    // UNSHADED flat-color fragment stage and NO depth attachment; this section
+    // witnesses the part-7 landing: fs_skin applies the mesh lane's Lambert
+    // composition (albedo * (ambient + (1-ambient) * max(dot(normalize(nrm),
+    // light), 0))) on the compute-sketched normal, and the render pass carries
+    // the standing depth-stencil attachment (the module's Depth32Float texture;
+    // write + Less + stencil disabled) so skinned geometry occludes AND is
+    // occluded by mesh-lane draws in the shared depth buffer.
+    // Schedule: SL0 hygiene. SL1 SHADING ORACLES: a two-quad strip (LEFT normal
+    //    (0,0,1) rides bone0, RIGHT normal (1,0,0) rides bone1 - both unit +
+    //    axis-aligned, so every dot against the light (0,0,1) is EXACTLY {-1,0,1}
+    //    and normalize is exact under ANY lowering - the part-7 probe record)
+    //    renders at ambient 0.25 + albedo (1.0,0.6,0.2): F0 identity -> LEFT
+    //    LIT (255,153,51) + RIGHT UNLIT (64,38,13) - one frame witnessing BOTH
+    //    responses across normals, every byte EXACT (UNORM round-to-nearest:
+    //    63.75 -> 64, probe-confirmed); F1 bone0 = Rx(45-deg) -> the left
+    //    normal rotates to (0,-0.70710677,0.70710677) whose dot with itself is
+    //    EXACTLY 1.0 in f32 (0.70710677^2 rounds to 0.5) -> normalize exact ->
+    //    lam = 0.70710677 -> factor 0.78033008 -> bytes (199,119,40), robust
+    //    to +-2 ulp of factor noise (every channel >= 0.2 from a rounding
+    //    boundary); the frame DIFFERS from F0 (pose-driven lighting response)
+    //    while the right quad stays put. SL2 DEPTH WITNESS: re-setup at the
+    //    dyadic z planes (strip z=0.5 -> depth 0.5 EXACT; static mesh-lane
+    //    quad z=0.25 -> depth 0.25 EXACT - the probe-measured convention: the
+    //    depth-buffer value equals clip_z/w DIRECTLY, visible range [0,1]);
+    //    static FIRST (clear), strip SECOND (load) -> the overlap keeps the
+    //    STATIC color (self-referential oracle: the strip's fragments fail
+    //    Less against 0.25) + the depth readback pins 0.25/0.5/1.0 EXACTLY at
+    //    three probes. THE TEETH: dropping the depth attachment lets the strip
+    //    overwrite the overlap (the center probe fires) AND the overlap depth
+    //    reads 0.5 instead of 0.25 (the readback pin fires). SL3 refusal
+    //    battery (NULL/non-finite light, non-finite ambient, wrong lengths,
+    //    clear_first=2 -> rc 1, counter unchanged). SL4 NEUTRALITY (the SK7
+    //    shape): mesh frame A, shaded skin ops, mesh frame B -> framediff=0.
+    // SL5 terminal hygiene (counter at the SL0 baseline).
+    // ========================================================================
+
+    // SL0. hygiene: counter baseline + gi passthrough re-asserted.
+    int slgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    // The part-7 witness geometry: TWO quads (8 verts, perimeter order BL,BR,TR,TL
+    // per quad - the part-7 probe caught that a non-perimeter vertex order tiles
+    // WRONG: indices (0,1,2)+(0,2,3) over a BL,BR,TL,TR order produce OVERLAPPING
+    // triangles, not a rectangle). LEFT: x [-1.4,-0.6], normal (0,0,1), bone0.
+    // RIGHT: x [0.6,1.4], normal (1,0,0), bone1. SL1 fills z = 0.4 (the Rx45
+    // pose maps z' = 0.7071*(y+z) in [0.283,0.99] - fully inside the probe-
+    // measured visible range [0,1]; at z=0.5 the top edge would reach 1.06 and
+    // CLIP); SL2 re-fills z = 0.5 (its dyadic depth plane). Inverse-binds: two
+    // identities.
+    enum { SLNV = 8, SLNI = 12, SLNJ = 2 };
+    static float slverts[SLNV * 8], slattrs[SLNV * 8];
+    static float slinvbind[SLNJ * 16];
+    static uint16_t slidx[SLNI];
+    {
+        static const float slxs[2][2] = { { -1.4f, -0.6f }, { 0.6f, 1.4f } };
+        for (int q = 0; q < 2; q++) {
+            for (int p = 0; p < 4; p++) {   // PERIMETER order: BL,BR,TR,TL
+                                            // (the part-7 probe lesson: indices
+                                            // (0,1,2)+(0,2,3) over a NON-perimeter
+                                            // order tile WRONG - overlapping
+                                            // triangles with an uncovered center)
+                int vi = q * 4 + p;
+                int cx = (p == 1 || p == 2) ? 1 : 0;   // x selector
+                int ry = (p >= 2) ? 1 : 0;             // y selector
+                    slverts[vi * 8 + 0] = slxs[q][cx];
+                    slverts[vi * 8 + 1] = (float)ry;
+                    slverts[vi * 8 + 2] = 0.4f;              // z (SL1: Rx45-safe)
+                    if (q == 0) { slverts[vi * 8 + 3] = 0.0f; slverts[vi * 8 + 4] = 0.0f; slverts[vi * 8 + 5] = 1.0f; }
+                    else        { slverts[vi * 8 + 3] = 1.0f; slverts[vi * 8 + 4] = 0.0f; slverts[vi * 8 + 5] = 0.0f; }
+                    slverts[vi * 8 + 6] = 0.0f;
+                    slverts[vi * 8 + 7] = 0.0f;
+                    memset(slattrs + vi * 8, 0, 8 * sizeof(float));
+                    if (q == 0) { slattrs[vi * 8] = 1.0f;     slattrs[vi * 8 + 4] = 0.0f; }   // bone0 w=1
+                    else        { slattrs[vi * 8 + 1] = 1.0f; slattrs[vi * 8 + 5] = 1.0f; }   // bone1 w=1
+            }
+        }
+        const uint16_t slsix[2][6] = { { 0, 1, 2, 0, 2, 3 }, { 4, 5, 6, 4, 6, 7 } };
+        for (int q = 0; q < 2; q++) memcpy(slidx + q * 6, slsix[q], 6 * sizeof(uint16_t));
+        memset(slinvbind, 0, sizeof(slinvbind));
+        slinvbind[0] = slinvbind[5] = slinvbind[10] = slinvbind[15] = 1.0f;
+        slinvbind[16] = slinvbind[21] = slinvbind[26] = slinvbind[31] = 1.0f;
+    }
+    // Poses: F0 = two identities; F1 = bone0 Rx(45-deg) (col1=(0,c,s), col2=(0,-s,c)
+    // with c=s=0.70710678f - the left normal (0,0,1) -> col2 = (0,-s,c), whose
+    // self-dot is EXACTLY 1.0 in f32: 0.70710677^2 rounds to 0.5, 0.5+0.5 = 1.0).
+    static float slpose[2][SLNJ * 16];
+    for (int f = 0; f < 2; f++) memset(slpose[f], 0, sizeof(slpose[f]));
+    for (int j = 0; j < SLNJ; j++) {
+        slpose[0][j * 16 + 0] = slpose[0][j * 16 + 5] = slpose[0][j * 16 + 10] = slpose[0][j * 16 + 15] = 1.0f;
+        slpose[1][j * 16 + 0] = slpose[1][j * 16 + 5] = slpose[1][j * 16 + 10] = slpose[1][j * 16 + 15] = 1.0f;
+    }
+    slpose[1][0 * 16 + 5] = 0.70710678f;   // Rx(45): col1 y-component = cos
+    slpose[1][0 * 16 + 6] = 0.70710678f;   // col1 z-component = sin
+    slpose[1][0 * 16 + 9] = -0.70710678f;  // col2 y-component = -sin
+    slpose[1][0 * 16 + 10] = 0.70710678f;  // col2 z-component = cos
+    // The shading params: light (0,0,1) (unit + axis-aligned), ambient 0.25
+    // (dyadic), albedo (1.0,0.6,0.2,1.0). Expected bytes (UNORM round-to-
+    // nearest, probe-confirmed): LIT factor 1.0 -> (255,153,51); UNLIT factor
+    // 0.25 -> (round 63.75, round 38.25, round 12.75) = (64,38,13); Rx45
+    // factor 0.25+0.75*0.70710677 = 0.78033008 -> (round 198.98, round 119.39,
+    // round 39.80) = (199,119,40).
+    static float sllight[3] = { 0.0f, 0.0f, 1.0f };
+    static float slamb = 0.25f;
+    static float slalb[4] = { 1.0f, 0.6f, 0.2f, 1.0f };
+    // The render VP: the SK scale-only convention (clip.x = 0.4x, clip.y =
+    // 0.4y - 0.6, z pass-through -> the strip's depth = 0.5 exactly).
+    static float slvp[16];
+    memset(slvp, 0, sizeof(slvp));
+    slvp[0] = 0.4f; slvp[5] = 0.4f; slvp[10] = 1.0f; slvp[13] = -0.6f; slvp[15] = 1.0f;
+    static float slret[SLNJ * 16 + SLNV * 8];
+
+    // SL1a. setup + F0 + the two-quad shading oracle (EXACT bytes).
+    CHECK(nh3d_compute_skin_setup_3d(slverts, SLNV, slattrs, slinvbind, SLNJ, slidx, SLNI) == 0, "SL1 setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(slpose[0], SLNJ) == 0, "SL1 pose F0 rc");
+    CHECK(nh3d_compute_skin_render_3d(slvp, slalb, sllight, slamb, 1) == 0, "SL1 render F0 rc");
+    CHECK(nh_composite() == 0, "SL1 composite F0");
+    static uint8_t slfr0[W * H * 4];
+    CHECK(nh_copy_pixels(slfr0, (size_t)(W * H * 4)) == 0, "SL1 copy F0");
+    // Probe pixels (interior of each quad, away from edges): LEFT (22,45),
+    // RIGHT (44,45). Footprints: LEFT clip.x [-0.56,-0.24] -> px [14,24),
+    // clip.y [-0.6,-0.2] -> py [38,51); RIGHT px [40,50).
+    #define SLUPXC(fr, x, y, c) ((fr)[((size_t)(y) * W + (x)) * 4 + (c)])
+    printf("[hdcheck] SL1 F0 left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           (unsigned)SLUPXC(slfr0, 22, 45, 2), (unsigned)SLUPXC(slfr0, 22, 45, 1), (unsigned)SLUPXC(slfr0, 22, 45, 0),
+           (unsigned)SLUPXC(slfr0, 44, 45, 2), (unsigned)SLUPXC(slfr0, 44, 45, 1), (unsigned)SLUPXC(slfr0, 44, 45, 0));
+    CHECK(SLUPXC(slfr0, 22, 45, 2) == 255 && SLUPXC(slfr0, 22, 45, 1) == 153 && SLUPXC(slfr0, 22, 45, 0) == 51,
+          "SL1 F0 left quad LIT EXACT (255,153,51 = albedo*(0.25+0.75*1.0); bit-exact oracle)");
+    CHECK(SLUPXC(slfr0, 44, 45, 2) == 64 && SLUPXC(slfr0, 44, 45, 1) == 38 && SLUPXC(slfr0, 44, 45, 0) == 13,
+          "SL1 F0 right quad UNLIT EXACT (64,38,13 = albedo*0.25; UNORM round-to-nearest 63.75->64)");
+    // Non-vacuity: the two quads shade DIFFERENTLY in the same frame (the
+    // lighting response differs across normals - the witness's core claim).
+    CHECK(!(SLUPXC(slfr0, 22, 45, 2) == SLUPXC(slfr0, 44, 45, 2)), "SL1 F0 quads differ (non-vacuous)");
+
+    // SL1b. F1 (bone0 Rx45) + the pose-response oracle + the frame diff.
+    CHECK(nh3d_compute_skin_pose_3d(slpose[1], SLNJ) == 0, "SL1 pose F1 rc");
+    // Readback oracle: the left verts' normals rotated EXACTLY to (0,-s,c) and
+    // the right verts' stayed (1,0,0) - element-wise probes (never folded).
+    CHECK(nh3d_compute_skin_readback_3d(slret, (uint64_t)(SLNJ * 16 + SLNV * 8)) == (int)(SLNJ * 16 + SLNV * 8), "SL1 readback count");
+    {
+        const float *vl = slret + (uint64_t)SLNJ * 16;   // vertex stream base
+        // v0 (left BL) normal slot: (0, -0.70710678, 0.70710678) - the Rx45
+        // image of (0,0,1); the f32 entries are EXACTLY the pose's col2 (the
+        // linear part times a unit axis vector picks the column verbatim).
+        CHECK(vl[0 * 8 + 3] == 0.0f && vl[0 * 8 + 4] == -0.70710678f && vl[0 * 8 + 5] == 0.70710678f,
+              "SL1 F1 left normal EXACT (Rx45 image of (0,0,1))");
+        // v4 (right BL) normal slot: (1,0,0) unchanged (bone1 = identity).
+        CHECK(vl[4 * 8 + 3] == 1.0f && vl[4 * 8 + 4] == 0.0f && vl[4 * 8 + 5] == 0.0f,
+              "SL1 F1 right normal UNCHANGED (bone1 identity)");
+    }
+    CHECK(nh3d_compute_skin_render_3d(slvp, slalb, sllight, slamb, 1) == 0, "SL1 render F1 rc");
+    CHECK(nh_composite() == 0, "SL1 composite F1");
+    static uint8_t slfr1[W * H * 4];
+    CHECK(nh_copy_pixels(slfr1, (size_t)(W * H * 4)) == 0, "SL1 copy F1");
+    // The left quad at F1 (z=0.4): y' = c*y - s*0.4 in [-0.283,0.424] ->
+    // clip.y [-0.713,-0.430] -> py [46,55); x unchanged -> px [14,24). Probe (20,50):
+    // expected (199,119,40) - lam = 0.70710677 EXACT (the self-dot is exactly
+    // 1.0 in f32), factor 0.78033008, every channel >= 0.2 from a rounding
+    // boundary (robust to the measured 1-ulp normalize exposure).
+    printf("[hdcheck] SL1 F1 left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           (unsigned)SLUPXC(slfr1, 20, 50, 2), (unsigned)SLUPXC(slfr1, 20, 50, 1), (unsigned)SLUPXC(slfr1, 20, 50, 0),
+           (unsigned)SLUPXC(slfr1, 44, 45, 2), (unsigned)SLUPXC(slfr1, 44, 45, 1), (unsigned)SLUPXC(slfr1, 44, 45, 0));
+    CHECK(SLUPXC(slfr1, 20, 50, 2) == 199 && SLUPXC(slfr1, 20, 50, 1) == 119 && SLUPXC(slfr1, 20, 50, 0) == 40,
+          "SL1 F1 left quad Rx45 INTERMEDIATE EXACT (199,119,40 = albedo*0.78033008; lam exact via the f32 self-dot = 1.0)");
+    CHECK(SLUPXC(slfr1, 44, 45, 2) == 64 && SLUPXC(slfr1, 44, 45, 1) == 38 && SLUPXC(slfr1, 44, 45, 0) == 13,
+          "SL1 F1 right quad UNCHANGED (bone1 identity - the pose moved only bone0's quad)");
+    // Frame diff F0 -> F1: the left quad's region changed (lit -> intermediate
+    // + the Rx45 compression shift) - the lighting response differs across POSES.
+    int sldiff = 0;
+    for (size_t k = 0; k < sizeof(slfr0); k++) { if (slfr0[k] != slfr1[k]) sldiff++; }
+    printf("[hdcheck] SL1 F0->F1 changed=%d\n", sldiff);
+    CHECK(sldiff > 0, "SL1 frame differs across poses (pose-driven lighting response - non-vacuous)");
+
+    // SL2. DEPTH WITNESS: re-setup at the dyadic z planes + the static-quad
+    // occlusion. Strip z=0.5 (depth 0.5 EXACT); static mesh-lane quad z=0.25
+    // (depth 0.25 EXACT - the probe-measured convention: depth = clip_z/w,
+    // visible range [0,1]). Static FIRST (clear=1), strip SECOND (clear=0):
+    // the overlap keeps the STATIC color (the strip fails Less against 0.25)
+    // and the depth readback pins 0.25/0.5/1.0 at three probes.
+    // Re-setup: the same two-quad geometry but z=0.5 (already) + identity
+    // pose (F0) so both quads shade deterministically; the static quad covers
+    // the LEFT quad's footprint: world x [-1.5,-0.5], y [0,1] -> clip.x
+    // [-0.6,-0.2] -> px [13,25) - the left quad (px [14,24)) sits INSIDE it;
+    // the RIGHT quad (px [40,49)) stays OUTSIDE (the strip-only witness).
+    for (int vi = 0; vi < SLNV; vi++) slverts[vi * 8 + 2] = 0.5f;   // SL2: dyadic depth plane
+    CHECK(nh3d_compute_skin_setup_3d(slverts, SLNV, slattrs, slinvbind, SLNJ, slidx, SLNI) == 0, "SL2 re-setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(slpose[0], SLNJ) == 0, "SL2 pose rc");
+    // The static quad (mesh lane, stride-32 layout: pos3 nrm3 uv2; normal
+    // (0,0,1), uv (0,0) - the atlas tile content is IRRELEVANT: the oracle is
+    // self-referential (snapshot-compare)). Light/ambient mirror the SK7 draw.
+    {
+        static float slqv[4 * 8];
+        static uint16_t sqi[6];
+        static uint64_t slvo[1] = { 0 }, slvn[1] = { 4 }, slio[1] = { 0 }, slin[1] = { 6 };
+        memset(slqv, 0, sizeof(slqv));
+        static const float sqxy[4][2] = { { -1.5f, 0.0f }, { -0.5f, 0.0f }, { -0.5f, 1.0f }, { -1.5f, 1.0f } };
+        for (int k = 0; k < 4; k++) {
+            slqv[k * 8 + 0] = sqxy[k][0];
+            slqv[k * 8 + 1] = sqxy[k][1];
+            slqv[k * 8 + 2] = 0.25f;               // z=0.25 -> depth 0.25 EXACT
+            slqv[k * 8 + 5] = 1.0f;                // normal (0,0,1)
+        }
+        const uint16_t sqsix[6] = { 0, 1, 2, 0, 2, 3 };
+        memcpy(sqi, sqsix, sizeof(sqsix));
+        // Static FIRST (clear=1: scene + depth cleared; the quad writes 0.25).
+        CHECK(nh3d_draw_mesh_list_3d(slqv, 4, sqi, 6, slvo, slvn, slio, slin, 1, slvp, sllight, 0.25f, 1) == 0, "SL2 static draw rc");
+        CHECK(nh_composite() == 0, "SL2 static composite");
+        static uint8_t slpre[W * H * 4];
+        CHECK(nh_copy_pixels(slpre, (size_t)(W * H * 4)) == 0, "SL2 pre-strip copy");
+        // Strip SECOND (clear=0: loads color + depth; the strip's 0.5 fails
+        // Less against the static 0.25 in the overlap -> REJECTED there).
+        CHECK(nh3d_compute_skin_render_3d(slvp, slalb, sllight, slamb, 0) == 0, "SL2 strip draw rc");
+        CHECK(nh_composite() == 0, "SL2 strip composite");
+        static uint8_t slpost[W * H * 4];
+        CHECK(nh_copy_pixels(slpost, (size_t)(W * H * 4)) == 0, "SL2 post-strip copy");
+        // Overlap probe (32... the static quad covers px [12,25) x py [38,51);
+        // the left quad px [14,24) - probe (18,45) INSIDE both): the strip must
+        // NOT overwrite -> post == pre (self-referential oracle).
+        CHECK(SLUPXC(slpost, 18, 45, 0) == SLUPXC(slpre, 18, 45, 0)
+              && SLUPXC(slpost, 18, 45, 1) == SLUPXC(slpre, 18, 45, 1)
+              && SLUPXC(slpost, 18, 45, 2) == SLUPXC(slpre, 18, 45, 2),
+              "SL2 overlap keeps the STATIC quad (the strip's depth 0.5 fails Less against 0.25 - THE TEETH: drop the depth attachment and the strip overwrites here)");
+        // Strip-only probe: the RIGHT quad (px [40,50)) is OUTSIDE the static
+        // footprint -> drawn fresh (cleared background before, shaded quad
+        // after). The right quad's normal is (1,0,0) under light (0,0,1) ->
+        // lam = 0 -> UNLIT (64,38,13) at the F0 identity pose.
+        CHECK(SLUPXC(slpost, 44, 45, 2) == 64 && SLUPXC(slpost, 44, 45, 1) == 38 && SLUPXC(slpost, 44, 45, 0) == 13,
+              "SL2 strip-only region drawn (right quad UNLIT 64,38,13 - the depth 0.5 passes against cleared 1.0)");
+        CHECK(!(SLUPXC(slpost, 44, 45, 2) == SLUPXC(slpre, 44, 45, 2)
+                && SLUPXC(slpost, 44, 45, 1) == SLUPXC(slpre, 44, 45, 1)
+                && SLUPXC(slpost, 44, 45, 0) == SLUPXC(slpre, 44, 45, 0)),
+              "SL2 strip-only region CHANGED vs pre-strip (non-vacuous)");
+        // DEPTH READBACK ORACLE (the R99 lane reads the shared depth texture):
+        // overlap texel = 0.25 EXACT (the static quad's depth survived), strip-
+        // only texel = 0.5 EXACT (the strip wrote it), background = 1.0 EXACT.
+        static float sldr[W * H];
+        int slnr = nh3d_depth_readback_3d(sldr, (uint64_t)(W * H));
+        CHECK(slnr == W * H, "SL2 depth readback count");
+        printf("[hdcheck] SL2 depth overlap=%.9g strip=%.9g bg=%.9g\n",
+               (double)sldr[45 * W + 18], (double)sldr[45 * W + 44], (double)sldr[2 * W + 2]);
+        CHECK(sldr[45 * W + 18] == 0.25f, "SL2 depth overlap EXACT 0.25 (the static quad's depth - bit-exact)");
+        CHECK(sldr[45 * W + 44] == 0.5f, "SL2 depth strip-only EXACT 0.5 (the strip wrote it - bit-exact)");
+        CHECK(sldr[2 * W + 2] == 1.0f, "SL2 depth background EXACT 1.0 (cleared)");
+    }
+
+    // SL3. refusal battery (part-7 forms): NULL/non-finite light, non-finite
+    // ambient, wrong lengths, clear_first=2 -> rc 1, counter unchanged.
+    int slgen3 = nh3d_error_gen();
+    {
+        static float badlight[3] = { 0.0f, 0.0f, NAN };
+        static float neglight[3] = { -INFINITY, 0.0f, 1.0f };
+        CHECK(nh3d_compute_skin_render_3d(slvp, slalb, badlight, slamb, 1) == 1, "SL3 NaN light refused");
+        CHECK(nh3d_compute_skin_render_3d(slvp, slalb, neglight, slamb, 1) == 1, "SL3 -inf light refused");
+        CHECK(nh3d_compute_skin_render_3d(slvp, slalb, sllight, NAN, 1) == 1, "SL3 NaN ambient refused");
+        CHECK(nh3d_compute_skin_render_3d(slvp, slalb, NULL, slamb, 1) == 1, "SL3 NULL light refused");
+        CHECK(nh3d_compute_skin_render_3d(slvp, slalb, sllight, slamb, 2) == 1, "SL3 clear_first=2 refused");
+        CHECK(nh3d_compute_skin_render(NULL, slvp, slalb, sllight, slamb, 1) == 1, "SL3 NULL host render refused");
+    }
+    CHECK(nh3d_error_gen() == slgen3, "SL3 refusals left the counter unchanged");
+
+    // SL4. NEUTRALITY (the SK7 shape): mesh frame A, shaded skin ops BETWEEN
+    // the renders, mesh frame B -> A == B BYTE-IDENTICAL (the part-7 lane
+    // leaves the render lane untouched; the skin renders' own depth writes are
+    // cleared by frame B's clear_first=1 - the standing frame-start convention).
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "SL4 frameA draw rc");
+    CHECK(nh_composite() == 0, "SL4 frameA composite");
+    static uint8_t slfrA[W * H * 4];
+    CHECK(nh_copy_pixels(slfrA, (size_t)(W * H * 4)) == 0, "SL4 frameA copy");
+    CHECK(!(SLUPXC(slfrA, 32, 32, 0) == 6 && SLUPXC(slfrA, 32, 32, 1) == 3 && SLUPXC(slfrA, 32, 32, 2) == 3),
+          "SL4 frameA center is quad content (non-vacuity)");
+    CHECK(nh3d_compute_skin_pose_3d(slpose[1], SLNJ) == 0, "SL4 skin pose rc");
+    CHECK(nh3d_compute_skin_render_3d(slvp, slalb, sllight, slamb, 1) == 0, "SL4 skin render rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "SL4 frameB draw rc");
+    CHECK(nh_composite() == 0, "SL4 frameB composite");
+    static uint8_t slfrB[W * H * 4];
+    CHECK(nh_copy_pixels(slfrB, (size_t)(W * H * 4)) == 0, "SL4 frameB copy");
+    int slnd = 0;
+    for (size_t k = 0; k < sizeof(slfrA); k++) { if (slfrA[k] != slfrB[k]) slnd++; }
+    printf("[hdcheck] SL4 neutrality framediff=%d\n", slnd);
+    CHECK(slnd == 0, "SL4 render lane BYTE-IDENTICAL across shaded skin ops (neutrality)");
+
+    // SL5. terminal hygiene: the counter still at the SL0 baseline.
+    CHECK(nh3d_error_gen() == slgen0, "SL5 error counter STILL at the SL0 baseline (whole-section gate sanity)");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

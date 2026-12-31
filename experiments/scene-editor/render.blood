@@ -32,25 +32,32 @@ namespace scene.editor
 
 /// Window size (pixels == points; the editor fills the window with one
 /// uploaded framebuffer image, m2-window's external-slot pattern).
-pub const SE_WIN_W: u64 = 960u64
-pub const SE_WIN_H: u64 = 600u64
+// ALIASED from the core layout constants (Arc D deepening part 12): the
+// framebuffer size and the layout clamps share ONE source of truth, so they
+// can never diverge.
+pub const SE_WIN_W: u64 = niubee.runtime.SE_LAYOUT_WIN_W
+pub const SE_WIN_H: u64 = niubee.runtime.SE_LAYOUT_WIN_H
 
 /// Menu-bar sentinel: no menu open.
 pub const SE_MENU_NONE: u64 = 18446744073709551615u64
 
-// Panel geometry (pixels).
-const MENUBAR_H: u64 = 20u64
-const TREE_X: u64 = 4u64
-const TREE_W: u64 = 276u64
-const PROP_X: u64 = 288u64
-const PROP_W: u64 = 344u64
-const PREV_X: u64 = 640u64
-const PREV_W: u64 = 316u64
-const PREV_Y: u64 = 24u64
-const PREV_H: u64 = 296u64
+// Panel geometry (Arc D deepening part 12, the layout layer): the pane
+// RECTANGLES are no longer constants here - they travel as niubee.runtime
+// SeLayout state (the loop owns it; se_render_frame takes it as a parameter)
+// and every pane draw reads its geometry from the layout instead of these
+// bands. The DEFAULT layout (niubee.runtime.se_layout_default) reproduces
+// the pre-layout hardcoded geometry EXACTLY (tree 4/276, props 288/344,
+// preview 640/24/316/296, timeline 640/340/316/236 - pinned field-by-field
+// by the oracle suite and byte-identically by the BMP witness), so every
+// prior pixel probe keeps its exact region. What stays below is FIXED chrome
+// and panel-INTERNAL geometry (row pitches, paddings) that the layout does
+// not parameterize; the timeline's track-area / curve-frame bands moved to
+// the core's derived getters (se_layout_tx0/tx1/row_y/cv_y0/cv_y1/
+// cv_label_y/cv_nc) because resizing the timeline moves them.
+const MENUBAR_H: u64 = niubee.runtime.SE_LAYOUT_MENUBAR_H
+const STATUS_Y: u64 = niubee.runtime.SE_LAYOUT_STATUS_Y
 const ROW_H: u64 = 12u64
 const INDENT: u64 = 10u64
-const STATUS_Y: u64 = 584u64
 // Property-panel row geometry (Arc D deepening part 3): the whitelisted-field
 // rows paint top-to-bottom from PROP_ROW_Y at PROP_ROW_H spacing - the numeric
 // inline-edit overlay boxes EXACTLY these rows (shared constants keep the
@@ -58,37 +65,25 @@ const STATUS_Y: u64 = 584u64
 const PROP_ROW_Y: u64 = 96u64
 const PROP_ROW_H: u64 = 14u64
 
-// Timeline panel geometry (Arc D deepening part 5): a dedicated pane in the
-// right column's free band BELOW the preview (chosen over a full-width bottom
-// band so NO existing panel geometry moves - every prior pixel probe keeps
-// its exact region, and the preview label row at y 326 stays clear). The
-// track area TL_TX0..TL_TX1 carries the time-proportional markers; track rows
-// paint top-to-bottom at TL_ROW_H spacing from TL_ROW_Y.
-const TL_X: u64 = 640u64
-const TL_Y: u64 = 340u64
-const TL_W: u64 = 316u64
-const TL_H: u64 = 236u64
-const TL_TX0: u64 = 674u64
-const TL_TX1: u64 = 946u64
-const TL_ROW_Y: u64 = 396u64
+// Timeline panel INTERNAL geometry (Arc D deepening part 5; the pane RECT and
+// the track-area/curve bands are layout-derived since Arc D deepening part
+// 12 - see above). Track rows paint top-to-bottom at TL_ROW_H spacing from
+// the layout's first-row y (se_layout_row_y).
 const TL_ROW_H: u64 = 22u64
 const TL_MAX_ROWS: u64 = 7u64
-// Curve-view geometry (Arc D deepening part 10): the value-profile graph in
-// the timeline pane's LOWER band - the SAME time axis as the track rows
-// (x = TL_TX0..TL_TX1), framed at y CV_Y0..CV_Y1. Chosen below the 4-row
-// common case (rows end at y 482 for four tracks) so NO existing probe region
-// collides with the painted curve; documents carrying 5-7 tracks see the
-// curve frame overlap their lower rows (markers and cursor paint LAST and
-// stay countable - the documented visual limitation; a dedicated resizable
-// pane is the Godot-class follow-up). Interior plot columns span
-// TL_TX0+1..TL_TX1-1 (CV_NC = 271 columns, u = j / (CV_NC - 1)); interior
-// plot rows span CV_Y0+1..CV_Y1-1 (55 rows; frac maps onto 54 steps).
-const CV_Y0: u64 = 498u64
-const CV_Y1: u64 = 554u64
-const CV_NC: u64 = 271u64
-/// Curve label row (the channel the curve plots; sits in the pane's slack
-/// band above the frame for <= 4-track documents).
-const CV_LABEL_Y: u64 = 486u64
+// Curve-view geometry (Arc D deepening part 10; LAYOUT-DERIVED since Arc D
+// deepening part 12): the value-profile graph in the timeline pane's LOWER
+// band - the SAME time axis as the track rows (x = se_layout_tx0..
+// se_layout_tx1), framed at y se_layout_cv_y0..se_layout_cv_y1. The frame
+// ANCHORS TO THE PANE'S BOTTOM BAND, which is the curve-overlap resolution:
+// documents carrying 5-7 tracks saw the frame overlap their lower rows at
+// the default split (markers and cursor paint LAST and stayed countable -
+// the R131 documented limitation); resizing the timeline's height lifts the
+// pane top while the frame stays anchored, giving the rows room (the AA-
+// pixels witness pins both states). Interior plot columns span
+// tx0+1..tx1-1 (cv_nc = 271 columns at default, u = j / (cv_nc - 1));
+// interior plot rows span cv_y0+1..cv_y1-1 (55 rows; frac maps onto 54
+// steps) - all layout-derived.
 
 // Palette (dark editor chrome).
 const BG_R: u8 = 22u8
@@ -229,30 +224,37 @@ fn se_upper(text: str) -> str {
 /// Paint ONE Bezier handle glyph (Arc D deepening part 11): a 3x3 square at
 /// the (time, value) position mapped through the curve view's OWN scaling -
 /// time onto the interior columns (the markers' rounded mapping family),
-/// value onto the interior rows (the curve columns' mapping). Off-frame
-/// offsets CLAMP to the frame edges (the documented MVP form - no edge
-/// arrows; the clamped dot still witnesses the handle's existence and its
-/// direction). `selected` paints the white selection color (the 'h' mode's
-/// held handle); otherwise the handle blue. Pure over its inputs.
-fn se_r_glyph(mut fb: niubee.runtime.Framebuffer, t_g: f32, v_g: f32, dur: f32, lo: f32, hi: f32, selected: bool) {
+/// value onto the interior rows (the curve columns' mapping). The curve
+/// bands are LAYOUT-DERIVED (Arc D deepening part 12): the glyph follows the
+/// timeline pane wherever the layout moves it. Off-frame offsets CLAMP to
+/// the frame edges (the documented MVP form - no edge arrows; the clamped
+/// dot still witnesses the handle's existence and its direction).
+/// `selected` paints the white selection color (the 'h' mode's held handle);
+/// otherwise the handle blue. Pure over its inputs.
+fn se_r_glyph(mut fb: niubee.runtime.Framebuffer, lay: niubee.runtime.SeLayout, t_g: f32, v_g: f32, dur: f32, lo: f32, hi: f32, selected: bool) {
+    let tx0 = niubee.runtime.se_layout_tx0(lay)
+    let tx1 = niubee.runtime.se_layout_tx1(lay)
+    let cv_y0 = niubee.runtime.se_layout_cv_y0(lay)
+    let cv_y1 = niubee.runtime.se_layout_cv_y1(lay)
+    let cv_nc = niubee.runtime.se_layout_cv_nc(lay)
     // Time -> column (clamped into the frame interior).
     let tf = 0.0f32
     if dur > 0.0f32 { tf = t_g / dur }
     if tf < 0.0f32 { tf = 0.0f32 }
     if tf > 1.0f32 { tf = 1.0f32 }
-    let gx = TL_TX0 + 1u64 + (tf * (CV_NC - 1u64).to_f32() + 0.5f32).to_u64()
-    if gx > TL_TX1 - 1u64 { gx = TL_TX1 - 1u64 }
+    let gx = tx0 + 1u64 + (tf * (cv_nc - 1u64).to_f32() + 0.5f32).to_u64()
+    if gx > tx1 - 1u64 { gx = tx1 - 1u64 }
     // Value -> row (the curve columns' mapping; clamped like their frac).
     let vspan = hi - lo
     let frac = 0.0f32
     if vspan > 0.0f32 { frac = (v_g - lo) / vspan }
     if frac < 0.0f32 { frac = 0.0f32 }
     if frac > 1.0f32 { frac = 1.0f32 }
-    let gy = (CV_Y1 - 1u64) - ((frac * (CV_Y1 - CV_Y0 - 2u64).to_f32()) + 0.5f32).to_u64()
+    let gy = (cv_y1 - 1u64) - ((frac * (cv_y1 - cv_y0 - 2u64).to_f32()) + 0.5f32).to_u64()
     // Color: white when selected, handle blue otherwise. The 3x3 footprint
     // centered on (gx, gy) stays inside the frame by construction (gx in
-    // [TL_TX0+1, TL_TX1-1], gy in [CV_Y1-1-54, CV_Y1-1] - the -1/+1 offsets
-    // never underflow).
+    // [tx0+1, tx1-1], gy in [cv_y1-1-54, cv_y1-1] - the -1/+1 offsets never
+    // underflow).
     let gr = CV_BZ_R
     let gg = CV_BZ_G
     let gb = CV_BZ_B
@@ -350,10 +352,10 @@ fn se_build_tree(d: niubee.runtime.SceneDoc, rows: Vec<niubee.runtime.SeRow>, mu
 }
 
 /// Node tree panel: header, selection accent, TreeView kernel rows.
-fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>) {
+fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, lay: niubee.runtime.SeLayout) {
     // Panel spans from below the menu bar to above the status line.
-    niubee.runtime.fb_fill_rect(mut fb, TREE_X, MENUBAR_H + 4u64, TREE_W, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
-    se_text(mut fb, "SCENE HIERARCHY", 10.0f32, 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+    niubee.runtime.fb_fill_rect(mut fb, lay.tree_x, MENUBAR_H + 4u64, lay.tree_w, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
+    se_text(mut fb, "SCENE HIERARCHY", (lay.tree_x + 6u64).to_f32(), 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
     let rows = niubee.runtime.se_tree_rows(d)
     // Selection accent behind the selected node's row - aligned to the VISIBLE
     // row layout (stage 3): with collapse active, drawn row positions come
@@ -364,7 +366,7 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
         while i < vrows.len() {
             if vrows[i].node == selected {
                 let ry = 44u64 + i * ROW_H
-                niubee.runtime.fb_fill_rect(mut fb, TREE_X + 2u64, ry, TREE_W - 4u64, ROW_H, ACC_R, ACC_G, ACC_B)
+                niubee.runtime.fb_fill_rect(mut fb, lay.tree_x + 2u64, ry, lay.tree_w - 4u64, ROW_H, ACC_R, ACC_G, ACC_B)
                 break
             }
             i = i + 1u64
@@ -372,7 +374,7 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
     }
     let tv = niubee.runtime.tv_new()
     let _ids = se_build_tree(d, rows, mut tv, collapsed)
-    let _drawn = niubee.runtime.uir_draw_tree(mut fb, tv, 8u64, 44u64, ROW_H, INDENT)
+    let _drawn = niubee.runtime.uir_draw_tree(mut fb, tv, lay.tree_x + 4u64, 44u64, ROW_H, INDENT)
 }
 
 /// Property panel: selected node's identity, whitelisted fields and its
@@ -383,19 +385,20 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
 /// whitelist exactly - the 12th row shifted the inspector header down 14px,
 /// which every existing BMP assertion tolerates: they are all self-referential
 /// determinism/diff probes, never golden bytes).
-fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64) {
-    niubee.runtime.fb_fill_rect(mut fb, PROP_X, MENUBAR_H + 4u64, PROP_W, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
-    se_text(mut fb, "PROPERTIES", 294.0f32, 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, lay: niubee.runtime.SeLayout) {
+    let px = (lay.prop_x + 6u64).to_f32()
+    niubee.runtime.fb_fill_rect(mut fb, lay.prop_x, MENUBAR_H + 4u64, lay.prop_w, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
+    se_text(mut fb, "PROPERTIES", px, 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
     if selected == niubee.runtime.SE_NO_SEL || selected >= d.nodes.len() {
-        se_text(mut fb, "NO NODE SELECTED", 294.0f32, 48.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+        se_text(mut fb, "NO NODE SELECTED", px, 48.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
         return
     }
     let nname = d.nodes[selected].name.clone()
     let nparent = d.nodes[selected].parent.clone()
-    se_text(mut fb, "NODE ${selected}", 294.0f32, 46.0f32, 1.0f32, INK_R, INK_G, INK_B)
-    se_text(mut fb, "NAME: ${nname}", 294.0f32, 60.0f32, 1.0f32, INK_R, INK_G, INK_B)
+    se_text(mut fb, "NODE ${selected}", px, 46.0f32, 1.0f32, INK_R, INK_G, INK_B)
+    se_text(mut fb, "NAME: ${nname}", px, 60.0f32, 1.0f32, INK_R, INK_G, INK_B)
     let plabel = if nparent.len() == 0u64 { "-" } else { nparent }
-    se_text(mut fb, "PARENT: ${plabel}", 294.0f32, 74.0f32, 1.0f32, INK_R, INK_G, INK_B)
+    se_text(mut fb, "PARENT: ${plabel}", px, 74.0f32, 1.0f32, INK_R, INK_G, INK_B)
     // Transform + body fields (the FULL whitelisted set, canonical order).
     let keys = niubee.runtime.se_field_list()
     let y = PROP_ROW_Y.to_f32()
@@ -405,21 +408,21 @@ fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
         let v_opt = niubee.runtime.se_get_field(d, selected, kname.clone())
         let vtxt = ""
         if v_opt is .Some(v) { vtxt.push("${v}") } else { vtxt.push("-") }
-        se_text(mut fb, "${kname}: ${vtxt}", 294.0f32, y + (k.to_f32() * PROP_ROW_H.to_f32()), 1.0f32, INK_R, INK_G, INK_B)
+        se_text(mut fb, "${kname}: ${vtxt}", px, y + (k.to_f32() * PROP_ROW_H.to_f32()), 1.0f32, INK_R, INK_G, INK_B)
         k = k + 1u64
     }
     // Inspector properties.
     let py = y + keys.len().to_f32() * PROP_ROW_H.to_f32() + 8.0f32
-    se_text(mut fb, "INSPECTOR PROPS", 294.0f32, py, 1.0f32, DIM_R, DIM_G, DIM_B)
+    se_text(mut fb, "INSPECTOR PROPS", px, py, 1.0f32, DIM_R, DIM_G, DIM_B)
     let props = niubee.runtime.se_props_of(d, selected)
     if props.len() == 0u64 {
-        se_text(mut fb, "(NONE)", 294.0f32, py + 14.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+        se_text(mut fb, "(NONE)", px, py + 14.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
     }
     let p = 0u64
     while p < props.len() {
         let pkey = props[p].key.clone()
         let pval = props[p].value
-        se_text(mut fb, "${pkey}: ${pval}", 294.0f32, py + 14.0f32 + (p.to_f32() * 14.0f32), 1.0f32, INK_R, INK_G, INK_B)
+        se_text(mut fb, "${pkey}: ${pval}", px, py + 14.0f32 + (p.to_f32() * 14.0f32), 1.0f32, INK_R, INK_G, INK_B)
         p = p + 1u64
     }
 }
@@ -427,8 +430,8 @@ fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
 /// 3D preview pane: mesh-bearing nodes rasterized through the engine's
 /// software 3D path into a sub-buffer, blitted into the panel region. Nodes
 /// without a mesh entry contribute nothing; an empty scene shows a hint.
-fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>) {
-    niubee.runtime.fb_fill_rect(mut fb, PREV_X, PREV_Y, PREV_W, PREV_H, 12u8, 13u8, 18u8)
+fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>, lay: niubee.runtime.SeLayout) {
+    niubee.runtime.fb_fill_rect(mut fb, lay.prev_x, lay.prev_y, lay.prev_w, lay.prev_h, 12u8, 13u8, 18u8)
     let cam = niubee.runtime.rcam_new(niubee.runtime.v3(0.0f32, 0.0f32, 6.0f32), niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 100.0f32)
     let s = niubee.runtime.rscene_new(cam, niubee.runtime.RLight { dir: niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 })
     let used = Vec.new<niubee.runtime.Mesh>()
@@ -447,17 +450,17 @@ fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, 
         i = i + 1u64
     }
     if used.len() == 0u64 {
-        se_text(mut fb, "PREVIEW: NO MESH NODES", 648.0f32, 32.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
-        se_text(mut fb, "IMPORT A GLB OR SET MESH IDX", 648.0f32, 46.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+        se_text(mut fb, "PREVIEW: NO MESH NODES", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + 8u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
+        se_text(mut fb, "IMPORT A GLB OR SET MESH IDX", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + 22u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
         return
     }
     s.insts = insts
     let plan = niubee.runtime.rscene_compile(s, used)
-    let sub = niubee.runtime.fb_new(PREV_W - 8u64, PREV_H - 8u64)
+    let sub = niubee.runtime.fb_new(lay.prev_w - 8u64, lay.prev_h - 8u64)
     niubee.runtime.fb_clear(mut sub, 12u8, 13u8, 18u8)
     let _px = niubee.runtime.rplan_rasterize(mut sub, plan)
-    let _blit = niubee.runtime.fb_blit_region(mut fb, sub, 0u64, 0u64, PREV_W - 8u64, PREV_H - 8u64, PREV_X + 4u64, PREV_Y + 4u64)
-    se_text(mut fb, "PREVIEW (MESH NODES: ${used.len()})", 648.0f32, (PREV_Y + PREV_H).to_f32() + 6.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+    let _blit = niubee.runtime.fb_blit_region(mut fb, sub, 0u64, 0u64, lay.prev_w - 8u64, lay.prev_h - 8u64, lay.prev_x + 4u64, lay.prev_y + 4u64)
+    se_text(mut fb, "PREVIEW (MESH NODES: ${used.len()})", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + lay.prev_h).to_f32() + 6.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
 }
 
 /// Status line: validation diagnostics (first line), last message, and the
@@ -534,7 +537,7 @@ fn se_r_menubar(mut fb: niubee.runtime.Framebuffer, menu_open: u64, menu_sel: u6
 /// font has no case folding - DISPLAY is uppercase, the committed buffer keeps
 /// the typed bytes); a 1px caret marks the cursor. Falls back to the first row
 /// position when the selection has no row (add-mode with no selection).
-fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, text: str, cursor: u64) {
+fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, text: str, cursor: u64, lay: niubee.runtime.SeLayout) {
     let ry = 44u64
     if selected != niubee.runtime.SE_NO_SEL && selected < d.nodes.len() {
         let rows = niubee.runtime.se_visible_rows(d, collapsed)
@@ -545,13 +548,13 @@ fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDo
         }
     }
     // Field box: accent-dark fill across the tree panel row.
-    niubee.runtime.fb_fill_rect(mut fb, TREE_X + 2u64, ry, TREE_W - 4u64, ROW_H, 40u8, 52u8, 84u8)
+    niubee.runtime.fb_fill_rect(mut fb, lay.tree_x + 2u64, ry, lay.tree_w - 4u64, ROW_H, 40u8, 52u8, 84u8)
     // Border rule (top + bottom 1px) so the field reads as an input.
-    niubee.runtime.fb_fill_rect(mut fb, TREE_X + 2u64, ry, TREE_W - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
-    niubee.runtime.fb_fill_rect(mut fb, TREE_X + 2u64, ry + ROW_H - 1u64, TREE_W - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
+    niubee.runtime.fb_fill_rect(mut fb, lay.tree_x + 2u64, ry, lay.tree_w - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
+    niubee.runtime.fb_fill_rect(mut fb, lay.tree_x + 2u64, ry + ROW_H - 1u64, lay.tree_w - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
     // Buffer text + caret. The font step is (FONT_W + 1) = 6px per char at
     // scale 1 (font.blood), so the caret sits at text_x + len * 6.
-    let tx = TREE_X + 6u64
+    let tx = lay.tree_x + 6u64
     se_text(mut fb, text, tx.to_f32(), (ry + 2u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
     let cx = tx + cursor * 6u64 + 1u64
     niubee.runtime.fb_fill_rect(mut fb, cx, ry + 2u64, 1u64, ROW_H - 4u64, 250u8, 250u8, 250u8)
@@ -568,7 +571,7 @@ fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDo
 /// box and row stay aligned by construction; an unknown field (unreachable
 /// through the whitelist path) falls back to the first row - on-screen, never
 /// off-panel.
-fn se_r_edit_field_num(mut fb: niubee.runtime.Framebuffer, field: str, text: str, cursor: u64) {
+fn se_r_edit_field_num(mut fb: niubee.runtime.Framebuffer, field: str, text: str, cursor: u64, lay: niubee.runtime.SeLayout) {
     let fl = niubee.runtime.se_field_list()
     let row = 0u64
     let i = 0u64
@@ -579,10 +582,10 @@ fn se_r_edit_field_num(mut fb: niubee.runtime.Framebuffer, field: str, text: str
     // Box the field's panel row: rows paint at PROP_ROW_Y + k * PROP_ROW_H
     // with the text at the row top; the box spans the text line (-2px pad).
     let ry = PROP_ROW_Y + row * PROP_ROW_H - 2u64
-    niubee.runtime.fb_fill_rect(mut fb, PROP_X + 2u64, ry, PROP_W - 4u64, ROW_H, 40u8, 52u8, 84u8)
-    niubee.runtime.fb_fill_rect(mut fb, PROP_X + 2u64, ry, PROP_W - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
-    niubee.runtime.fb_fill_rect(mut fb, PROP_X + 2u64, ry + ROW_H - 1u64, PROP_W - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
-    let tx = 294u64
+    niubee.runtime.fb_fill_rect(mut fb, lay.prop_x + 2u64, ry, lay.prop_w - 4u64, ROW_H, 40u8, 52u8, 84u8)
+    niubee.runtime.fb_fill_rect(mut fb, lay.prop_x + 2u64, ry, lay.prop_w - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
+    niubee.runtime.fb_fill_rect(mut fb, lay.prop_x + 2u64, ry + ROW_H - 1u64, lay.prop_w - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
+    let tx = lay.prop_x + 6u64
     se_text(mut fb, "${field}: ${text}", tx.to_f32(), (ry + 2u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
     // Caret after the typed text (prefix = field key + ": ").
     let cx = tx + (field.len() + 2u64 + cursor) * 6u64 + 1u64
@@ -614,28 +617,28 @@ pub struct SePlayView {
 /// off-screen garbage; the degenerate-w guard inside mat4_xform_ndc keeps
 /// behind-camera points out via the range check). The label witnesses the
 /// run length under the pane.
-fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: niubee.runtime.RPlan) {
-    niubee.runtime.fb_fill_rect(mut fb, PREV_X, PREV_Y, PREV_W, PREV_H, 12u8, 13u8, 18u8)
-    let sub = niubee.runtime.fb_new(PREV_W - 8u64, PREV_H - 8u64)
+fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: niubee.runtime.RPlan, lay: niubee.runtime.SeLayout) {
+    niubee.runtime.fb_fill_rect(mut fb, lay.prev_x, lay.prev_y, lay.prev_w, lay.prev_h, 12u8, 13u8, 18u8)
+    let sub = niubee.runtime.fb_new(lay.prev_w - 8u64, lay.prev_h - 8u64)
     niubee.runtime.fb_clear(mut sub, 12u8, 13u8, 18u8)
     let _px = niubee.runtime.rplan_rasterize(mut sub, plan)
-    let _blit = niubee.runtime.fb_blit_region(mut fb, sub, 0u64, 0u64, PREV_W - 8u64, PREV_H - 8u64, PREV_X + 4u64, PREV_Y + 4u64)
+    let _blit = niubee.runtime.fb_blit_region(mut fb, sub, 0u64, 0u64, lay.prev_w - 8u64, lay.prev_h - 8u64, lay.prev_x + 4u64, lay.prev_y + 4u64)
     // Body markers: current simulated positions through the plan's vp.
-    let pw = (PREV_W - 8u64).to_f32()
-    let ph = (PREV_H - 8u64).to_f32()
+    let pw = (lay.prev_w - 8u64).to_f32()
+    let ph = (lay.prev_h - 8u64).to_f32()
     let i = 0u64
     while i < pv.body_pos.len() {
         let ndc = niubee.runtime.mat4_xform_ndc(plan.vp, pv.body_pos[i])
         if ndc.x >= -1.0f32 && ndc.x <= 1.0f32 && ndc.y >= -1.0f32 && ndc.y <= 1.0f32 && ndc.z >= -1.0f32 && ndc.z <= 1.0f32 {
-            let sx = (PREV_X + 4u64).to_f32() + (ndc.x * 0.5f32 + 0.5f32) * pw
-            let sy = (PREV_Y + 4u64).to_f32() + (1.0f32 - (ndc.y * 0.5f32 + 0.5f32)) * ph
+            let sx = (lay.prev_x + 4u64).to_f32() + (ndc.x * 0.5f32 + 0.5f32) * pw
+            let sy = (lay.prev_y + 4u64).to_f32() + (1.0f32 - (ndc.y * 0.5f32 + 0.5f32)) * ph
             // 4x4 marker centred on the projection; the frustum check above
             // keeps sx/sy inside the pane, so the -2 offset never underflows.
             niubee.runtime.fb_fill_rect(mut fb, sx.to_u64() - 2u64, sy.to_u64() - 2u64, 4u64, 4u64, WARN_R, WARN_G, WARN_B)
         }
         i = i + 1u64
     }
-    se_text(mut fb, "PLAYING TICK:${pv.ticks} BODIES:${pv.bodies}", 648.0f32, (PREV_Y + PREV_H).to_f32() + 6.0f32, 1.0f32, WARN_R, WARN_G, WARN_B)
+    se_text(mut fb, "PLAYING TICK:${pv.ticks} BODIES:${pv.bodies}", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + lay.prev_h).to_f32() + 6.0f32, 1.0f32, WARN_R, WARN_G, WARN_B)
 }
 
 /// Animation timeline panel (Arc D deepening part 5): the selected node's
@@ -715,17 +718,30 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
 /// (SEL_* - window-only state; no scripted form, so no prior frame witness
 /// moves). Tracks WITHOUT handled keys paint NO glyphs: every pre-handle
 /// frame stays byte-identical (the additive-witness contract).
-fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64) {
-    niubee.runtime.fb_fill_rect(mut fb, TL_X, TL_Y, TL_W, TL_H, PANEL_R, PANEL_G, PANEL_B)
-    se_text(mut fb, "ANIM TIMELINE", (TL_X + 6u64).to_f32(), (TL_Y + 4u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
+fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout) {
+    // Layout-derived geometry (Arc D deepening part 12): every band below
+    // reads from the layout instead of absolute constants - the DEFAULT
+    // layout reproduces the pre-layout values EXACTLY (the neutrality
+    // contract: tx0 674 / tx1 946 / row_y 396 / cv frame 498..554 / label
+    // 486 / 271 columns), and resizing the timeline moves them with the pane
+    // (the curve-overlap resolution: the frame anchors to the pane bottom).
+    let tx0 = niubee.runtime.se_layout_tx0(lay)
+    let tx1 = niubee.runtime.se_layout_tx1(lay)
+    let row_y = niubee.runtime.se_layout_row_y(lay)
+    let cv_y0 = niubee.runtime.se_layout_cv_y0(lay)
+    let cv_y1 = niubee.runtime.se_layout_cv_y1(lay)
+    let cv_label_y = niubee.runtime.se_layout_cv_label_y(lay)
+    let cv_nc = niubee.runtime.se_layout_cv_nc(lay)
+    niubee.runtime.fb_fill_rect(mut fb, lay.tl_x, lay.tl_y, lay.tl_w, lay.tl_h, PANEL_R, PANEL_G, PANEL_B)
+    se_text(mut fb, "ANIM TIMELINE", (lay.tl_x + 6u64).to_f32(), (lay.tl_y + 4u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
     if selected == niubee.runtime.SE_NO_SEL || selected >= d.nodes.len() {
-        se_text(mut fb, "NO NODE SELECTED", (TL_X + 6u64).to_f32(), (TL_ROW_Y).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
+        se_text(mut fb, "NO NODE SELECTED", (lay.tl_x + 6u64).to_f32(), (row_y).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
         return
     }
     let nname = d.nodes[selected].name.clone()
     let clips = niubee.runtime.se_anim_clips_of(d, nname)
     if clips.len() == 0u64 {
-        se_text(mut fb, "NO CLIPS ON THIS NODE", (TL_X + 6u64).to_f32(), (TL_ROW_Y).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
+        se_text(mut fb, "NO CLIPS ON THIS NODE", (lay.tl_x + 6u64).to_f32(), (row_y).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
         return
     }
     // Active-clip resolution (the core recovery form: stale/empty want snaps
@@ -762,12 +778,12 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         list.push(" +")
         std.text.push_u64(mut list, clips.len() - li)
     }
-    se_text(mut fb, list, (TL_X + 6u64).to_f32(), (TL_Y + 16u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
+    se_text(mut fb, list, (lay.tl_x + 6u64).to_f32(), (lay.tl_y + 16u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
     // Active clip info: duration + loop flag (the loop indication; the strip
     // itself scales to the duration, so a looping clip's wrap is visible in
     // the readout's sampled value at the boundary).
     let loop_label = if a.is_loop { "LOOP".clone() } else { "ONCE".clone() }
-    se_text(mut fb, "CLIP: ${a.name} DUR:${niubee.runtime.se_fmt_num(a.duration)} ${loop_label}", (TL_X + 6u64).to_f32(), (TL_Y + 28u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
+    se_text(mut fb, "CLIP: ${a.name} DUR:${niubee.runtime.se_fmt_num(a.duration)} ${loop_label}", (lay.tl_x + 6u64).to_f32(), (lay.tl_y + 28u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
     // Cursor readout with the interpolated preview value (R124 sampling
     // semantics via se_anim_sample_at; "-" when the channel has no keys yet).
     // ROTATION channels (Arc D deepening part 6) take the quaternion twin:
@@ -849,24 +865,24 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         }
         asi = asi + 1u64
     }
-    se_text(mut fb, "CUR T:${niubee.runtime.se_fmt_num(anim_cursor)} CH:${chan} V:${vtxt}", (TL_X + 6u64).to_f32(), (TL_Y + 40u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
+    se_text(mut fb, "CUR T:${niubee.runtime.se_fmt_num(anim_cursor)} CH:${chan} V:${vtxt}", (lay.tl_x + 6u64).to_f32(), (lay.tl_y + 40u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
     // Row band geometry (shared by all three passes below).
     let nrows = a.tracks.len()
     let rmax = if nrows < TL_MAX_ROWS { nrows } else { TL_MAX_ROWS }
-    let span = (TL_TX1 - TL_TX0).to_f32()
+    let span = (tx1 - tx0).to_f32()
     let dur = a.duration
     // Pass 1 - row chrome: active-row background, channel label, time axis,
     // duration tick.
     let r = 0u64
     while r < rmax {
         let tr = a.tracks[r]
-        let ry = TL_ROW_Y + r * TL_ROW_H
+        let ry = row_y + r * TL_ROW_H
         if tr.channel == chan {
-            niubee.runtime.fb_fill_rect(mut fb, TL_X + 2u64, ry, TL_W - 4u64, TL_ROW_H - 2u64, 40u8, 52u8, 84u8)
+            niubee.runtime.fb_fill_rect(mut fb, lay.tl_x + 2u64, ry, lay.tl_w - 4u64, TL_ROW_H - 2u64, 40u8, 52u8, 84u8)
         }
-        se_text(mut fb, tr.channel, (TL_X + 6u64).to_f32(), (ry + 6u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
-        niubee.runtime.fb_fill_rect(mut fb, TL_TX0, ry + 10u64, span.to_u64(), 1u64, DIM_R, DIM_G, DIM_B)
-        niubee.runtime.fb_fill_rect(mut fb, TL_TX1, ry + 6u64, 1u64, 9u64, DIM_R, DIM_G, DIM_B)
+        se_text(mut fb, tr.channel, (lay.tl_x + 6u64).to_f32(), (ry + 6u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
+        niubee.runtime.fb_fill_rect(mut fb, tx0, ry + 10u64, span.to_u64(), 1u64, DIM_R, DIM_G, DIM_B)
+        niubee.runtime.fb_fill_rect(mut fb, tx1, ry + 6u64, 1u64, 9u64, DIM_R, DIM_G, DIM_B)
         r = r + 1u64
     }
     // Pass 1b - blend-window shading (Arc D deepening part 8): each blend on
@@ -890,10 +906,10 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         if dur > 0.0f32 { f1 = (bl.start + bl.duration) / dur }
         if f1 < 0.0f32 { f1 = 0.0f32 }
         if f1 > 1.0f32 { f1 = 1.0f32 }
-        let x0 = TL_TX0 + (f0 * span + 0.5f32).to_u64()
-        let x1 = TL_TX0 + (f1 * span + 0.5f32).to_u64()
+        let x0 = tx0 + (f0 * span + 0.5f32).to_u64()
+        let x1 = tx0 + (f1 * span + 0.5f32).to_u64()
         if x1 > x0 {
-            niubee.runtime.fb_fill_rect(mut fb, x0, TL_ROW_Y, x1 - x0, band_h, BLEND_R, BLEND_G, BLEND_B)
+            niubee.runtime.fb_fill_rect(mut fb, x0, row_y, x1 - x0, band_h, BLEND_R, BLEND_G, BLEND_B)
         }
         shi = shi + 1u64
     }
@@ -903,9 +919,9 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // se_anim_curve_range - the SAME se_anim_time_at / se_anim_value_at /
     // se_anim_qvalue_at kernels play samples through, so the painted curve IS
     // the sampling chain by construction). Layout: a 1px DIM frame around the
-    // plot rect (x TL_TX0..TL_TX1, y CV_Y0..CV_Y1 - the shared time axis), a
+    // plot rect (x tx0..tx1, y cv_y0..cv_y1 - the shared time axis), a
     // label row naming the plotted channel above it, and one sample per
-    // interior column (u = j / (CV_NC - 1)); each column paints a vertical
+    // interior column (u = j / (cv_nc - 1)); each column paints a vertical
     // span to its neighbor's row (no gaps on steep segments) in its OWNING
     // segment's mode color (the core's attribution rule - display and the 'm'
     // cycle agree by construction). VALUE scaling (documented, deterministic):
@@ -925,12 +941,12 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     let cv_range = niubee.runtime.se_anim_curve_range(d, nname.clone(), active.clone(), chan.clone())
     if cv_range is .Some(rg) {
         // Frame: 1px DIM border around the plot rect.
-        let fw = TL_TX1 - TL_TX0 + 1u64
-        let fh = CV_Y1 - CV_Y0 + 1u64
-        niubee.runtime.fb_fill_rect(mut fb, TL_TX0, CV_Y0, fw, 1u64, DIM_R, DIM_G, DIM_B)
-        niubee.runtime.fb_fill_rect(mut fb, TL_TX0, CV_Y1, fw, 1u64, DIM_R, DIM_G, DIM_B)
-        niubee.runtime.fb_fill_rect(mut fb, TL_TX0, CV_Y0, 1u64, fh, DIM_R, DIM_G, DIM_B)
-        niubee.runtime.fb_fill_rect(mut fb, TL_TX1, CV_Y0, 1u64, fh, DIM_R, DIM_G, DIM_B)
+        let fw = tx1 - tx0 + 1u64
+        let fh = cv_y1 - cv_y0 + 1u64
+        niubee.runtime.fb_fill_rect(mut fb, tx0, cv_y0, fw, 1u64, DIM_R, DIM_G, DIM_B)
+        niubee.runtime.fb_fill_rect(mut fb, tx0, cv_y1, fw, 1u64, DIM_R, DIM_G, DIM_B)
+        niubee.runtime.fb_fill_rect(mut fb, tx0, cv_y0, 1u64, fh, DIM_R, DIM_G, DIM_B)
+        niubee.runtime.fb_fill_rect(mut fb, tx1, cv_y0, 1u64, fh, DIM_R, DIM_G, DIM_B)
         // Label row: which channel the curve plots (rot names the qw convention).
         let clabel = "CURVE CH:".clone()
         if chan == "rot" {
@@ -938,7 +954,7 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         } else {
             clabel.push(chan)
         }
-        se_text(mut fb, clabel, (TL_X + 6u64).to_f32(), CV_LABEL_Y.to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
+        se_text(mut fb, clabel, (lay.tl_x + 6u64).to_f32(), cv_label_y.to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
         // Sample + plot: one column per interior pixel; vertical spans keep
         // the polyline continuous. The value -> row mapping rounds like the
         // markers ((x + 0.5).to_u64(), the house convention); frac clamps into
@@ -947,16 +963,16 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         let vspan = rg.hi - rg.lo
         let prev_y = -1i64
         let j = 0u64
-        while j < CV_NC {
-            let u = j.to_f32() / (CV_NC - 1u64).to_f32()
+        while j < cv_nc {
+            let u = j.to_f32() / (cv_nc - 1u64).to_f32()
             let col_opt = niubee.runtime.se_anim_curve_at(d, nname.clone(), active.clone(), chan.clone(), u)
             if col_opt is .Some(cc) {
                 let frac = (cc.v - rg.lo) / vspan
                 if frac < 0.0f32 { frac = 0.0f32 }
                 if frac > 1.0f32 { frac = 1.0f32 }
-                let yrow = (CV_Y1 - 1u64) - ((frac * (CV_Y1 - CV_Y0 - 2u64).to_f32()) + 0.5f32).to_u64()
+                let yrow = (cv_y1 - 1u64) - ((frac * (cv_y1 - cv_y0 - 2u64).to_f32()) + 0.5f32).to_u64()
                 let rgb = se_cv_mode_rgb(cc.ease)
-                let cx = TL_TX0 + 1u64 + j
+                let cx = tx0 + 1u64 + j
                 if prev_y >= 0i64 {
                     let ylo = if prev_y <= yrow.to_i64() { prev_y } else { yrow.to_i64() }
                     let yhi = if prev_y <= yrow.to_i64() { yrow.to_i64() } else { prev_y }
@@ -999,8 +1015,8 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
                         has_handles = true
                         let sel_out = hedit_active && k.t == hedit_key_t && hedit_side == 0u64
                         let sel_in = hedit_active && k.t == hedit_key_t && hedit_side == 1u64
-                        se_r_glyph(mut fb, k.t + h.out_dx, k.w + h.out_dy, dur, rg.lo, rg.hi, sel_out)
-                        se_r_glyph(mut fb, k.t + h.in_dx, k.w + h.in_dy, dur, rg.lo, rg.hi, sel_in)
+                        se_r_glyph(mut fb, lay, k.t + h.out_dx, k.w + h.out_dy, dur, rg.lo, rg.hi, sel_out)
+                        se_r_glyph(mut fb, lay, k.t + h.in_dx, k.w + h.in_dy, dur, rg.lo, rg.hi, sel_in)
                     }
                     ki = ki + 1u64
                 }
@@ -1012,8 +1028,8 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
                         has_handles = true
                         let sel_out = hedit_active && k.t == hedit_key_t && hedit_side == 0u64
                         let sel_in = hedit_active && k.t == hedit_key_t && hedit_side == 1u64
-                        se_r_glyph(mut fb, k.t + h.out_dx, k.v + h.out_dy, dur, rg.lo, rg.hi, sel_out)
-                        se_r_glyph(mut fb, k.t + h.in_dx, k.v + h.in_dy, dur, rg.lo, rg.hi, sel_in)
+                        se_r_glyph(mut fb, lay, k.t + h.out_dx, k.v + h.out_dy, dur, rg.lo, rg.hi, sel_out)
+                        se_r_glyph(mut fb, lay, k.t + h.in_dx, k.v + h.in_dy, dur, rg.lo, rg.hi, sel_in)
                     }
                     ki = ki + 1u64
                 }
@@ -1028,23 +1044,23 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     if dur > 0.0f32 { cfrac = anim_cursor / dur }
     if cfrac < 0.0f32 { cfrac = 0.0f32 }
     if cfrac > 1.0f32 { cfrac = 1.0f32 }
-    let cx = TL_TX0 + (cfrac * span + 0.5f32).to_u64()
-    niubee.runtime.fb_fill_rect(mut fb, cx, TL_ROW_Y, 1u64, band_h, CUR_R, CUR_G, CUR_B)
+    let cx = tx0 + (cfrac * span + 0.5f32).to_u64()
+    niubee.runtime.fb_fill_rect(mut fb, cx, row_y, 1u64, band_h, CUR_R, CUR_G, CUR_B)
     // Pass 3 - key markers: 4x4 WARN squares centred on each row's axis at
-    // the time-proportional x (rounded, clamped into [TL_TX0, TL_TX1]).
+    // the time-proportional x (rounded, clamped into [tx0, tx1]).
     // Non-LINEAR keys add the 2x2 ease pip (Arc D deepening part 7) AFTER
     // the square - same last-paint pass, so pips stay countable like markers.
     let r = 0u64
     while r < rmax {
         let tr = a.tracks[r]
-        let ry = TL_ROW_Y + r * TL_ROW_H
+        let ry = row_y + r * TL_ROW_H
         let k = 0u64
         while k < tr.keys.len() {
             let frac = 0.0f32
             if dur > 0.0f32 { frac = tr.keys[k].t / dur }
             if frac < 0.0f32 { frac = 0.0f32 }
             if frac > 1.0f32 { frac = 1.0f32 }
-            let mx = TL_TX0 + (frac * span + 0.5f32).to_u64()
+            let mx = tx0 + (frac * span + 0.5f32).to_u64()
             niubee.runtime.fb_fill_rect(mut fb, mx - 2u64, ry + 8u64, 4u64, 4u64, WARN_R, WARN_G, WARN_B)
             let kev = tr.keys[k].ease
             if kev is .Some(em) {
@@ -1058,17 +1074,17 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     }
     // Pass 3b - additive-layer pips (Arc D deepening part 9): one amber 4x4
     // square per add-layer descriptor owned by the selected node, stacked
-    // vertically at the row band's right margin (x = TL_TX1 + 2 - clear of
-    // the duration tick at TL_TX1 and of every marker footprint, which span
-    // at most to mx+1 <= TL_TX1+1). Additive layers have NO time window, so
+    // vertically at the row band's right margin (x = tx1 + 2 - clear of
+    // the duration tick at tx1 and of every marker footprint, which span
+    // at most to mx+1 <= tx1+1). Additive layers have NO time window, so
     // they get a countable per-descriptor marker instead of a shade region.
     // Painted in the same last-paint family as the markers (countable on
     // top). Nodes WITHOUT add-layers paint NOTHING (byte-identical-frame
     // contract); pathological stacks stop at the panel margin (fail-safe).
     let api = 0u64
-    let ay = TL_ROW_Y + 1u64
-    while api < addlayers.len() && ay + 4u64 <= TL_Y + TL_H - 16u64 {
-        niubee.runtime.fb_fill_rect(mut fb, TL_TX1 + 2u64, ay, 4u64, 4u64, ADDL_R, ADDL_G, ADDL_B)
+    let ay = row_y + 1u64
+    while api < addlayers.len() && ay + 4u64 <= lay.tl_y + lay.tl_h - 16u64 {
+        niubee.runtime.fb_fill_rect(mut fb, tx1 + 2u64, ay, 4u64, 4u64, ADDL_R, ADDL_G, ADDL_B)
         api = api + 1u64
         ay = ay + 6u64
     }
@@ -1088,40 +1104,43 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // identical (the conditional-append neutrality rule the legends above
     // established).
     if has_handles { footer.push(" H:HANDLES") }
-    se_text(mut fb, footer, (TL_X + 6u64).to_f32(), (TL_Y + TL_H - 12u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
+    se_text(mut fb, footer, (lay.tl_x + 6u64).to_f32(), (lay.tl_y + lay.tl_h - 12u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
 }
 
 /// edit_field (Arc D deepening part 3): non-empty ONLY while a NUMERIC inline
 /// field is open - it selects the overlay target (property-panel row of the
 /// named field). String edits pass "" and keep the tree-row overlay.
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64) -> niubee.runtime.Framebuffer {
+/// The layout parameter (Arc D deepening part 12) carries every pane
+/// rectangle; the DEFAULT layout reproduces the pre-layout hardcoded geometry
+/// byte-identically (the neutrality contract).
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
-    se_r_tree(mut fb, d, selected, collapsed)
+    se_r_tree(mut fb, d, selected, collapsed, lay)
     if edit_active && edit_field.len() == 0u64 {
         // String-edit overlay: the tree-row field (stage 2). Painted BEFORE
         // the property panel - no overlap (tree vs property regions).
-        se_r_edit_field(mut fb, d, selected, collapsed, edit_text, edit_cursor)
+        se_r_edit_field(mut fb, d, selected, collapsed, edit_text, edit_cursor, lay)
     }
-    se_r_props(mut fb, d, selected)
+    se_r_props(mut fb, d, selected, lay)
     if edit_active && edit_field.len() > 0u64 {
         // Numeric-edit overlay (Arc D deepening part 3): painted AFTER the
         // property panel - se_r_props repaints the whole panel rect, so an
         // earlier pass would be erased (defect caught by the pixel probe
         // before staging).
-        se_r_edit_field_num(mut fb, edit_field, edit_text, edit_cursor)
+        se_r_edit_field_num(mut fb, edit_field, edit_text, edit_cursor, lay)
     }
     if pv.active {
-        se_r_preview_play(mut fb, pv, play_plan)
+        se_r_preview_play(mut fb, pv, play_plan, lay)
     } else {
-        se_r_preview(mut fb, d, meshes)
+        se_r_preview(mut fb, d, meshes, lay)
     }
     // Timeline panel (Arc D deepening part 5): painted after the preview -
     // the regions do not overlap (timeline y 340..576 vs preview y 24..320),
     // but the paint order keeps the read-out layers independent. The hedit
     // parameters (Arc D deepening part 11) carry the window-only handle-edit
     // selection state into the glyph pass (white selected glyph).
-    se_r_timeline(mut fb, d, selected, anim_clip, anim_chan, anim_cursor, hedit_active, hedit_key_t, hedit_side)
+    se_r_timeline(mut fb, d, selected, anim_clip, anim_chan, anim_cursor, hedit_active, hedit_key_t, hedit_side, lay)
     se_r_menubar(mut fb, menu_open, menu_sel)
     se_r_status(mut fb, msg, d, dirty, can_undo, can_redo, path)
     return fb

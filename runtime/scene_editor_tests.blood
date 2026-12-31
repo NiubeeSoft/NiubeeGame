@@ -5642,3 +5642,232 @@ test "scene-editor: handle cascades and play application - rename carries, clear
         k = k + 1u64
     }
 }
+
+// ------------------------------------------------- Layout layer (Arc D deepening part 12) ---
+
+/// Element-wise SeLayout equality (the house comparison discipline - never a
+/// folded hash): all twelve fields compared individually.
+fn se_t_layout_eq(a: SeLayout, b: SeLayout) -> bool {
+    return a.tree_x == b.tree_x
+        && a.tree_w == b.tree_w
+        && a.prop_x == b.prop_x
+        && a.prop_w == b.prop_w
+        && a.prev_x == b.prev_x
+        && a.prev_y == b.prev_y
+        && a.prev_w == b.prev_w
+        && a.prev_h == b.prev_h
+        && a.tl_x == b.tl_x
+        && a.tl_y == b.tl_y
+        && a.tl_w == b.tl_w
+        && a.tl_h == b.tl_h
+}
+
+test "scene-editor: layout defaults == the pre-layout hardcoded geometry field-by-field" {
+    // The neutrality contract: every field reproduces the EXACT constant the
+    // renderer hardcoded before the layout layer landed (render.blood's old
+    // TREE_X/TREE_W/PROP_X/... band). A perturbation of any default fires
+    // this test AND the byte-identity BMP witness.
+    let l = se_layout_default()
+    assert l.tree_x == 4u64
+    assert l.tree_w == 276u64
+    assert l.prop_x == 288u64
+    assert l.prop_w == 344u64
+    assert l.prev_x == 640u64
+    assert l.prev_y == 24u64
+    assert l.prev_w == 316u64
+    assert l.prev_h == 296u64
+    assert l.tl_x == 640u64
+    assert l.tl_y == 340u64
+    assert l.tl_w == 316u64
+    assert l.tl_h == 236u64
+    // Derived spacings hold by construction (the cascade invariants at the
+    // default - hand-computed pins).
+    assert l.prop_x == l.tree_x + l.tree_w + SE_LAYOUT_GAP_X
+    assert l.prev_x == l.prop_x + l.prop_w + SE_LAYOUT_GAP_X
+    assert l.tl_x == l.prev_x
+    assert l.tl_y == l.prev_y + l.prev_h + SE_LAYOUT_GAP_Y
+    assert l.prev_h + l.tl_h == SE_LAYOUT_VSUM
+    assert l.tree_w + l.prop_w + l.tl_w == SE_LAYOUT_HSUM
+    // The chrome constants themselves pin the window bands.
+    assert SE_LAYOUT_WIN_W == 960u64
+    assert SE_LAYOUT_WIN_H == 600u64
+    assert SE_LAYOUT_MENUBAR_H == 20u64
+    assert SE_LAYOUT_STATUS_Y == 584u64
+    assert SE_LAYOUT_COL_TOP == 24u64
+    assert SE_LAYOUT_COL_BOTTOM == 576u64
+    assert SE_LAYOUT_VSUM == 532u64
+    assert SE_LAYOUT_HSUM == 936u64
+}
+
+test "scene-editor: layout derived getters reproduce the hardcoded curve/track bands at default" {
+    // The renderer's timeline internals were absolute constants before the
+    // layout layer; the derived getters must reproduce them EXACTLY at the
+    // default (674/946 track area, 396 first row, 498..554 curve frame,
+    // 486 label row, 271 interior columns).
+    let l = se_layout_default()
+    assert se_layout_tx0(l) == 674u64
+    assert se_layout_tx1(l) == 946u64
+    assert se_layout_row_y(l) == 396u64
+    assert se_layout_cv_y0(l) == 498u64
+    assert se_layout_cv_y1(l) == 554u64
+    assert se_layout_cv_label_y(l) == 486u64
+    assert se_layout_cv_nc(l) == 271u64
+    assert se_layout_cv_nc(l) == se_layout_tx1(l) - se_layout_tx0(l) - 1u64
+}
+
+test "scene-editor: layout resize clamps honor bounds and the linked-split invariant" {
+    let l = se_layout_default()
+    // Timeline height: grow past the ceiling clamps to VSUM - MIN (412);
+    // the preview takes the complement (120) - the fixed-sum invariant.
+    let big = se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_H, 9999u64)
+    assert big.tl_h == SE_LAYOUT_VSUM - SE_LAYOUT_MIN_PANE
+    assert big.prev_h == SE_LAYOUT_MIN_PANE
+    assert big.prev_h + big.tl_h == SE_LAYOUT_VSUM
+    // Shrink below the floor clamps to MIN; preview takes 412.
+    let small = se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_H, 10u64)
+    assert small.tl_h == SE_LAYOUT_MIN_PANE
+    assert small.prev_h == SE_LAYOUT_VSUM - SE_LAYOUT_MIN_PANE
+    // The preview twin names ITS OWN height (the complement flips).
+    let pbig = se_layout_apply(l, SE_PANE_PREVIEW, SE_DIM_H, 9999u64)
+    assert pbig.prev_h == SE_LAYOUT_VSUM - SE_LAYOUT_MIN_PANE
+    assert pbig.tl_h == SE_LAYOUT_MIN_PANE
+    // tl_y tracks prev_h (the column's bottom edge stays anchored).
+    assert big.tl_y == SE_LAYOUT_COL_TOP + big.prev_h + SE_LAYOUT_GAP_Y
+    assert big.tl_y + big.tl_h == SE_LAYOUT_COL_BOTTOM
+    // Widths: tree clamps to [MIN, HSUM - props - right]; at the default the
+    // ceiling IS the default (276) - the window is full.
+    let tmax = se_layout_apply(l, SE_PANE_TREE, SE_DIM_W, 9999u64)
+    assert tmax.tree_w == SE_LAYOUT_HSUM - l.prop_w - l.tl_w
+    assert tmax.tree_w == 276u64
+    let tmin = se_layout_apply(l, SE_PANE_TREE, SE_DIM_W, 0u64)
+    assert tmin.tree_w == SE_LAYOUT_MIN_PANE
+    // The cascade follows: prop_x/prev_x/tl_x shift with the widths.
+    assert tmin.prop_x == tmin.tree_x + tmin.tree_w + SE_LAYOUT_GAP_X
+    assert tmin.prev_x == tmin.prop_x + tmin.prop_w + SE_LAYOUT_GAP_X
+    assert tmin.tl_x == tmin.prev_x
+    // Freed budget lets another pane grow: shrink props to 200, then tree
+    // may reach HSUM - 200 - 316 = 420.
+    let ps = se_layout_apply(l, SE_PANE_PROPS, SE_DIM_W, 200u64)
+    assert ps.prop_w == 200u64
+    let tg = se_layout_apply(ps, SE_PANE_TREE, SE_DIM_W, 400u64)
+    assert tg.tree_w == 400u64
+    let tx = se_layout_apply(ps, SE_PANE_TREE, SE_DIM_W, 9999u64)
+    assert tx.tree_w == SE_LAYOUT_HSUM - 200u64 - l.tl_w
+    // Right-column width is SHARED (prev_w == tl_w after any set).
+    let rw = se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_W, 200u64)
+    assert rw.tl_w == 200u64
+    assert rw.prev_w == 200u64
+    let rwmax = se_layout_apply(l, SE_PANE_PREVIEW, SE_DIM_W, 9999u64)
+    assert rwmax.prev_w == SE_LAYOUT_HSUM - l.tree_w - l.prop_w
+    assert rwmax.tl_w == rwmax.prev_w
+    // Relative form: +/- steps through the SAME applier; negative targets
+    // saturate into the floor.
+    let up = se_layout_resize(l, SE_PANE_TIMELINE, SE_DIM_H, 8i64)
+    assert up.tl_h == 244u64
+    let down = se_layout_resize(up, SE_PANE_TIMELINE, SE_DIM_H, -8i64)
+    assert se_t_layout_eq(down, l)
+    let sat = se_layout_resize(se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_H, 120u64), SE_PANE_TIMELINE, SE_DIM_H, -1000i64)
+    assert sat.tl_h == SE_LAYOUT_MIN_PANE
+    // Incompatible pairs leave the layout UNTOUCHED (fail-safe guard).
+    let th = se_layout_apply(l, SE_PANE_TREE, SE_DIM_H, 300u64)
+    assert se_t_layout_eq(th, l)
+    assert !se_layout_dim_ok(SE_PANE_TREE, SE_DIM_H)
+    assert !se_layout_dim_ok(SE_PANE_PROPS, SE_DIM_H)
+    assert se_layout_dim_ok(SE_PANE_TREE, SE_DIM_W)
+    assert se_layout_dim_ok(SE_PANE_PROPS, SE_DIM_W)
+    assert se_layout_dim_ok(SE_PANE_PREVIEW, SE_DIM_H)
+    assert se_layout_dim_ok(SE_PANE_TIMELINE, SE_DIM_H)
+    assert se_layout_dim_ok(SE_PANE_TIMELINE, SE_DIM_W)
+    // dim_of read points.
+    assert se_layout_dim_of(l, SE_PANE_TREE, SE_DIM_W) == 276u64
+    assert se_layout_dim_of(l, SE_PANE_TIMELINE, SE_DIM_H) == 236u64
+    assert se_layout_dim_of(l, SE_PANE_PREVIEW, SE_DIM_H) == 296u64
+    assert se_layout_dim_of(l, SE_PANE_TREE, SE_DIM_H) == 0u64
+}
+
+test "scene-editor: layout revert restores the default layout element-exactly" {
+    // The scenario AA witness's core claim at the pure level: enlarge, then
+    // set back to the default value - the layout returns byte-identically
+    // (element-wise, never a folded hash), so the rendered frame does too.
+    let l = se_layout_default()
+    let a = se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_H, 300u64)
+    assert !se_t_layout_eq(a, l)
+    let b = se_layout_apply(a, SE_PANE_TIMELINE, SE_DIM_H, 236u64)
+    assert se_t_layout_eq(b, l)
+    // A multi-pane churn also reverts exactly.
+    let c = se_layout_apply(l, SE_PANE_TREE, SE_DIM_W, 200u64)
+    let d = se_layout_apply(c, SE_PANE_PROPS, SE_DIM_W, 300u64)
+    let e = se_layout_apply(d, SE_PANE_TIMELINE, SE_DIM_H, 350u64)
+    let f = se_layout_apply(e, SE_PANE_TIMELINE, SE_DIM_W, 316u64)
+    let g = se_layout_apply(f, SE_PANE_PROPS, SE_DIM_W, 344u64)
+    let h = se_layout_apply(g, SE_PANE_TREE, SE_DIM_W, 276u64)
+    let i = se_layout_apply(h, SE_PANE_TIMELINE, SE_DIM_H, 236u64)
+    assert se_t_layout_eq(i, l)
+}
+
+test "scene-editor: curve-overlap math - default overlaps rows 5-7, enlarged timeline resolves it" {
+    // The R131 documented limitation as pure math: with SEVEN track rows the
+    // lowest row band (row index 6: ry = row_y + 6*22, band ry..ry+20 - the
+    // TL_ROW_H/TL_ROW_H-2 render geometry) reaches y 548 at the default,
+    // PAST the curve frame top (498) - the overlap. Enlarging the timeline
+    // (tl_h 300) lifts the pane top (tl_y 276) so the same row ends at 484,
+    // CLEAR of the frame (the frame anchors to the pane bottom, which stays
+    // put - the resolution mechanism). The threshold: tl_h >= 287 clears all
+    // seven rows (tl_y <= 289).
+    let l = se_layout_default()
+    let row6_end = se_layout_row_y(l) + 6u64 * 22u64 + 20u64
+    assert row6_end == 548u64
+    assert row6_end > se_layout_cv_y0(l)
+    let big = se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_H, 300u64)
+    assert big.tl_y == 276u64
+    let row6_end_big = se_layout_row_y(big) + 6u64 * 22u64 + 20u64
+    assert row6_end_big == 484u64
+    assert row6_end_big < se_layout_cv_y0(big)
+    // The frame top stays ANCHORED across the split (the bottom-edge anchor).
+    assert se_layout_cv_y0(big) == se_layout_cv_y0(l)
+    // Threshold pin: 286 still overlaps (row6 ends 498 == frame top), 287
+    // clears (row6 ends 497 < 498).
+    let t286 = se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_H, 286u64)
+    assert se_layout_row_y(t286) + 6u64 * 22u64 + 20u64 >= se_layout_cv_y0(t286)
+    let t287 = se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_H, 287u64)
+    assert se_layout_row_y(t287) + 6u64 * 22u64 + 20u64 < se_layout_cv_y0(t287)
+}
+
+test "scene-editor: layoutset grammar parses, malformed forms fail closed, se_apply refuses (app dispatches)" {
+    // Accepted shapes (the pane/dim vocabulary gates at parse).
+    let c1 = se_parse_command("layoutset timeline h 300")
+    if c1 is .Some(v) { assert v.op == SE_OP_LAYOUT_SET && v.a == "timeline" && v.b == "h" && v.num == 300.0f32 } else { assert false }
+    let c2 = se_parse_command("layoutset tree w 200")
+    if c2 is .Some(v) { assert v.op == SE_OP_LAYOUT_SET && v.a == "tree" && v.b == "w" && v.num == 200.0f32 } else { assert false }
+    let c3 = se_parse_command("layoutset preview w 100")
+    if c3.is_none() { assert false }
+    let c4 = se_parse_command("layoutset props h 100")
+    // The parse gate stays SHAPE-only: the incompatible pair parses (the
+    // dispatch refuses reason=nodim - the animseek responsibility split).
+    if c4 is .None { assert false }
+    // Malformed forms fail closed.
+    if se_parse_command("layoutset").is_some() { assert false }
+    if se_parse_command("layoutset timeline h").is_some() { assert false }
+    if se_parse_command("layoutset timeline h 300 x").is_some() { assert false }
+    if se_parse_command("layoutset bogus h 100").is_some() { assert false }
+    if se_parse_command("layoutset timeline x 100").is_some() { assert false }
+    if se_parse_command("layoutset timeline h -5").is_some() { assert false }
+    if se_parse_command("layoutset timeline h 1.5").is_some() { assert false }
+    if se_parse_command("layoutset timeline h abc").is_some() { assert false }
+    if se_parse_command("layoutset TIMELINE h 100").is_some() { assert false }
+    if se_parse_command("layoutset timeline h 0x10").is_some() { assert false }
+    // UI op: se_apply REFUSES it (the app owns the dispatch, like the
+    // edit/nav family) - the document stays untouched.
+    let s = se_new()
+    let before = se_save_text(s)
+    assert se_apply(mut s, c1 ?? se_cmd_new_probe()) == SE_REFUSED
+    assert se_apply(mut s, c2 ?? se_cmd_new_probe()) == SE_REFUSED
+    assert se_save_text(s) == before
+    // Play-lock membership: the uniformity precedent (session UI state joins
+    // the lock; the keyboard twin auto-locks via the app pseudo-range).
+    assert se_op_play_locked(SE_OP_LAYOUT_SET)
+    // View-only ops stay unlocked (the standing contract).
+    assert !se_op_play_locked(SE_OP_SELECT)
+    assert !se_op_play_locked(SE_OP_NAV_UP)
+    assert !se_op_play_locked(SE_OP_STATUS)
+}

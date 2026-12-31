@@ -139,6 +139,26 @@
 #       the keyless/handle-less controls paint ZERO blue (byte-identity
 #       contract), the white selected-glyph path stays inert without hedit
 #       state, with a determinism rerun.
+#   16. scenario AA (Arc D deepening part 12): the dock/resizable panel
+#       layout's grammar surface - `layoutset <pane> <dim> <value>` markers
+#       pin the clamp bounds (timeline h ceiling 412 / floor 120, the linked
+#       preview complement, the tree width budget after a props shrink), the
+#       width cascade (prop_x/prev_x follow the widths), the nodim refusal
+#       (tree h), the play-lock refusal mid-play (reason=playing - the
+#       uniformity precedent), the parse refusals under STRICT (bad pane/dim
+#       words, negative/fractional/garbage values, arity), and the document
+#       neutrality (the layout ops never touch the saved doc: cmp against a
+#       no-layout control run).
+#   17. scenario AA-pixels (Arc D deepening part 12): the curve-overlap
+#       resolution's pixel witnesses on a SEVEN-track document (the R131
+#       documented limitation's exact shape) - at the DEFAULT split the row
+#       bands 5-7 intrude into the curve frame region (accent-dark row
+#       backgrounds + DIM axis lines countable INSIDE the frame rect);
+#       enlarging the timeline (h 300) lifts the pane top so every row band
+#       clears the frame (zero accent-dark inside the frame region, the gap
+#       band probes PANEL) while the frame stays ANCHORED at its bottom-band
+#       position (the frame-top probe DIM in both); the revert (h back to
+#       236) restores the default frame BYTE-IDENTICALLY; determinism rerun.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -3256,4 +3276,245 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/zp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/ru
 cmp "$WORK/runZPa/scene_editor.bmp" "$WORK/runZPa2/scene_editor.bmp" || { echo "FAIL: scenario Z-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario Z-pixels green (blue handled segments + column-exact cubic profile + 9px glyph blocks + sign-flip reshape + rot glyphs + keyless/handle-less zero-blue + inert white, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 29 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario AA (Arc D deepening part 12): the dock/resizable panel layout's
+# grammar surface - clamp bounds, width cascade, nodim/play-lock refusals,
+# parse refusals under STRICT, document neutrality vs a no-layout control.
+# ---------------------------------------------------------------
+cat > "$WORK/aa.script" <<'EOF'
+new
+add Root _ 0 0 0
+select 0
+animadd Root walk 2 0
+animkey Root walk px 0 0
+animkey Root walk px 2 4
+layoutset timeline h 9999
+layoutset timeline h 10
+layoutset preview h 200
+layoutset tree w 9999
+layoutset props w 200
+layoutset tree w 400
+layoutset tree w 9999
+layoutset timeline w 200
+layoutset preview w 9999
+layoutset tree w 276
+layoutset props w 344
+layoutset timeline h 236
+save SCENE_AA
+EOF
+sed -i '' "s|SCENE_AA|$WORK/aa.json|" "$WORK/aa.script" 2>/dev/null || sed -i "s|SCENE_AA|$WORK/aa.json|" "$WORK/aa.script"
+# Control run: the SAME document edits WITHOUT any layout op - the saved doc
+# must be byte-identical (the layout ops never touch the document).
+cat > "$WORK/aa_ctrl.script" <<'EOF'
+new
+add Root _ 0 0 0
+select 0
+animadd Root walk 2 0
+animkey Root walk px 0 0
+animkey Root walk px 2 4
+save SCENE_AACTRL
+EOF
+sed -i '' "s|SCENE_AACTRL|$WORK/aactrl.json|" "$WORK/aa_ctrl.script" 2>/dev/null || sed -i "s|SCENE_AACTRL|$WORK/aactrl.json|" "$WORK/aa_ctrl.script"
+mkdir -p "$WORK/runAA" "$WORK/runAACtrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aa.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAA" "$APP" > "$WORK/aa.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/aa.out" || { echo "FAIL: scenario AA not green"; tail -5 "$WORK/aa.out"; exit 1; }
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aa_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAACtrl" "$APP" > "$WORK/aactrl.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/aactrl.out" || { echo "FAIL: scenario AA control run not green"; exit 1; }
+# Clamp-bound witnesses (the markers print the APPLIED value - animseek precedent).
+grep -q "^\[se\] layout set pane=timeline dim=h from=236 to=412" "$WORK/aa.out" || { echo "FAIL: timeline h ceiling clamp missing"; exit 1; }
+grep -q "^\[se\] layout set pane=timeline dim=h from=412 to=120" "$WORK/aa.out" || { echo "FAIL: timeline h floor clamp missing"; exit 1; }
+grep -q "^\[se\] layout set pane=preview dim=h from=412 to=200" "$WORK/aa.out" || { echo "FAIL: preview h linked complement missing"; exit 1; }
+# The default tree width sits AT the horizontal budget ceiling (936-344-316).
+grep -q "^\[se\] layout set pane=tree dim=w from=276 to=276" "$WORK/aa.out" || { echo "FAIL: tree w default-ceiling witness missing"; exit 1; }
+# The freed budget lets the tree grow after a props shrink (max 936-200-316=420).
+grep -q "^\[se\] layout set pane=tree dim=w from=276 to=400" "$WORK/aa.out" || { echo "FAIL: tree w freed-budget growth missing"; exit 1; }
+grep -q "^\[se\] layout set pane=tree dim=w from=400 to=420" "$WORK/aa.out" || { echo "FAIL: tree w dynamic ceiling clamp missing"; exit 1; }
+grep -q "^\[se\] layout set pane=timeline dim=w from=316 to=200" "$WORK/aa.out" || { echo "FAIL: right-column width set missing"; exit 1; }
+grep -q "^\[se\] layout set pane=preview dim=w from=200 to=316" "$WORK/aa.out" || { echo "FAIL: right-column width dynamic ceiling missing"; exit 1; }
+# Document neutrality: the layout ops never touched the saved document.
+cmp "$WORK/aa.json" "$WORK/aactrl.json" || { echo "FAIL: layout ops left a trace in the saved document"; exit 1; }
+grep -q '"name":"Root"' "$WORK/aa.json" || { echo "FAIL: accepted add missing in AA doc"; exit 1; }
+# Refusal run under STRICT: play-lock (reason=playing), nodim, parse refusals.
+cat > "$WORK/aa_refuse.script" <<'EOF'
+new
+add Root _ 0 0 0
+select 0
+animadd Root walk 2 0
+play
+layoutset timeline h 300
+stop
+layoutset tree h 100
+layoutset bogus h 100
+layoutset timeline x 100
+layoutset timeline h -5
+layoutset timeline h 1.5
+layoutset timeline h
+EOF
+mkdir -p "$WORK/runAARef"
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aa_refuse.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAARef" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aaref.use.out" 2>&1
+AA_REF_RC=$?
+set -e
+[ "$AA_REF_RC" = "1" ] || { echo "FAIL: AA strict refusal run exit=$AA_REF_RC expected 1"; exit 1; }
+grep -q "^\[se\] refused op=layoutset reason=playing" "$WORK/aaref.use.out" || { echo "FAIL: layout play-lock refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=layoutset pane=tree dim=h reason=nodim" "$WORK/aaref.use.out" || { echo "FAIL: layout nodim refusal missing"; exit 1; }
+grep -q "^\[se\] badline line=8" "$WORK/aaref.use.out" || { echo "FAIL: bad-pane badline missing"; exit 1; }
+grep -q "^\[se\] badline line=9" "$WORK/aaref.use.out" || { echo "FAIL: bad-dim badline missing"; exit 1; }
+grep -q "^\[se\] badline line=10" "$WORK/aaref.use.out" || { echo "FAIL: negative-value badline missing"; exit 1; }
+grep -q "^\[se\] badline line=11" "$WORK/aaref.use.out" || { echo "FAIL: fractional-value badline missing"; exit 1; }
+grep -q "^\[se\] badline line=12" "$WORK/aaref.use.out" || { echo "FAIL: arity badline missing"; exit 1; }
+grep -q "^\[se\] checks failed fails=7" "$WORK/aaref.use.out" || { echo "FAIL: AA strict refusal count wrong"; exit 1; }
+echo "scenario AA green (clamp bounds + cascade + nodim/play-lock/parse refusals + doc neutrality)"
+
+# ---------------------------------------------------------------
+# Scenario AA-pixels (Arc D deepening part 12): the curve-overlap
+# resolution's pixel witnesses on a SEVEN-track document - the R131
+# documented limitation's exact shape (rows 5-7 vs the curve frame).
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, copy, sys
+work = sys.argv[1]
+# Build the seven-track seed from the SAME generator shape the scenarios use:
+# one node, one clip "walk" (duration 2) with tracks px/py/pz/rot plus
+# duplicate px/py/pz entries (legal data - si_validate carries NO uniqueness
+# gate; the timeline paints one row per track entry). Written as v3 JSON.
+# KEY-COMPLETENESS NOTE (defect witnessed during staging): a hand-written v3
+# doc MISSING the "props" key silently LOSES its "anims" on load (the
+# decoder's lenient path skips fields past the first missing non-default
+# field; props has no declared default). Pre-existing (witnessed on the
+# pre-change binary), NOT introduced by this arc - the seed therefore emits
+# the FULL key set the editor itself writes (name/notes/props/blends/
+# addlayers included), which decodes intact.
+def skey(t, v):
+    return {"t": t, "v": v}
+def qkey(t, x, y, z, w):
+    return {"t": t, "x": x, "y": y, "z": z, "w": w}
+doc = {
+    "version": 3,
+    "nodes": [{"name": "Root", "parent": "", "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}],
+    "statics": [],
+    "boxes": [],
+    "name": "",
+    "notes": "",
+    "props": [],
+    "anims": [{
+        "node": "Root", "name": "walk", "duration": 2.0, "is_loop": False,
+        "tracks": [
+            {"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 4.0)], "qkeys": []},
+            {"channel": "py", "keys": [skey(0.0, 1.0), skey(2.0, 1.0)], "qkeys": []},
+            {"channel": "pz", "keys": [skey(0.0, 0.0), skey(2.0, 0.0)], "qkeys": []},
+            {"channel": "rot", "keys": [], "qkeys": [qkey(0.0, 0.0, 0.0, 0.0, 1.0), qkey(2.0, 0.0, 0.7071, 0.0, 0.7071)]},
+            {"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 4.0)], "qkeys": []},
+            {"channel": "py", "keys": [skey(0.0, 1.0), skey(2.0, 1.0)], "qkeys": []},
+            {"channel": "pz", "keys": [skey(0.0, 0.0), skey(2.0, 0.0)], "qkeys": []}
+        ]
+    }]
+}
+with open(work + "/seed7_aa.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed7_aa.json written (7 tracks)")
+PYEOF
+cat > "$WORK/aa_a.script" <<'EOF'
+select 0
+EOF
+cat > "$WORK/aa_b.script" <<'EOF'
+select 0
+layoutset timeline h 300
+EOF
+cat > "$WORK/aa_c.script" <<'EOF'
+select 0
+layoutset timeline h 300
+layoutset timeline h 236
+EOF
+mkdir -p "$WORK/runAAa" "$WORK/runAAb" "$WORK/runAAc"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aa_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAAa" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed7_aa.json" "$APP" > "$WORK/aaa.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aa_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAAb" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed7_aa.json" "$APP" > "$WORK/aab.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aa_c.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAAc" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed7_aa.json" "$APP" > "$WORK/aac.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/aaa.out" || { echo "FAIL: scenario AA-pixels aa-a not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/aab.out" || { echo "FAIL: scenario AA-pixels aa-b not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/aac.out" || { echo "FAIL: scenario AA-pixels aa-c not green"; exit 1; }
+grep -q "^\[se\] layout set pane=timeline dim=h from=236 to=300" "$WORK/aab.out" || { echo "FAIL: aa-b enlarge marker missing"; exit 1; }
+grep -q "^\[se\] layout set pane=timeline dim=h from=300 to=236" "$WORK/aac.out" || { echo "FAIL: aa-c revert marker missing"; exit 1; }
+# The resize genuinely changed the frame: aa-b differs from aa-a...
+cmp -s "$WORK/runAAa/scene_editor.bmp" "$WORK/runAAb/scene_editor.bmp" && { echo "FAIL: aa-b resize changed nothing (witness dead?)"; exit 1; }
+# ...and the revert restores the default frame BYTE-IDENTICALLY.
+cmp "$WORK/runAAa/scene_editor.bmp" "$WORK/runAAc/scene_editor.bmp" || { echo "FAIL: aa-c revert not byte-identical to default"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e abort.
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(path, x, y):
+    """One pixel as (r, g, b) - the 24-bit BMP stores BGR."""
+    data, off, w, h, row = read_bmp(path)
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return data[i + 2], data[i + 1], data[i]
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+PANEL = (30, 33, 42)       # timeline pane background
+ACCENT = (40, 52, 84)      # active-row background (the intruding rows)
+DIM = (130, 136, 150)      # axis lines + the curve frame border
+a = work + "/runAAa/scene_editor.bmp"   # default split (tl_h 236)
+b = work + "/runAAb/scene_editor.bmp"   # enlarged (tl_h 300)
+# GEOMETRY PINS (the core's derived getters at both layouts):
+#   default: tl_y 340, row_y 396, rows 4/5/6 bands 484..504/506..526/528..548,
+#            curve frame 498..554 -> rows 5-7 INTRUDE (the R131 limitation).
+#   enlarged: tl_y 276, row_y 332, row 6 band 464..484 < 498 -> ALL CLEAR;
+#            the frame stays ANCHORED at 498..554 (bottom-band anchor).
+# OVERLAP WITNESS 1: (800, 490) sits inside the frame region (498..554 is the
+# frame; 490 is 8px above its top border - inside ROW 4's default band
+# 484..504). Default: row 4's accent-dark background (track 4 duplicates the
+# active px channel). Enlarged: the clear gap band -> PANEL.
+assert px(a, 800, 490) == ACCENT, "aa-a row-4 intrusion probe missed (got %s)" % (px(a, 800, 490),)
+assert px(b, 800, 490) == PANEL, "aa-b gap probe not PANEL (got %s)" % (px(b, 800, 490),)
+# OVERLAP WITNESS 2: (800, 494) - row 4's DIM axis line (ry+10 = 494) at the
+# default; the clear gap at the enlarged layout.
+assert px(a, 800, 494) == DIM, "aa-a row-4 axis probe missed (got %s)" % (px(a, 800, 494),)
+assert px(b, 800, 494) == PANEL, "aa-b gap axis probe not PANEL (got %s)" % (px(b, 800, 494),)
+# ROW-MOVED-UP WITNESS: (800, 425) - row 4 (the duplicate px track, the
+# ACTIVE channel) carries the accent-dark background. Default: row 4 sits at
+# 484..504 (intruding the frame - witness 1 above); (800, 425) lands in row
+# 1's band (py track, NO background; clear of its axis line at 428) -> PANEL.
+# Enlarged: row 4's band moved UP to 420..439 (axis at 430) -> (800, 425)
+# paints the accent-dark background above the axis.
+assert px(a, 800, 425) == PANEL, "aa-a row-1 probe not PANEL (got %s)" % (px(a, 800, 425),)
+assert px(b, 800, 425) == ACCENT, "aa-b row-4 moved-up probe missed (got %s)" % (px(b, 800, 425),)
+# ANCHOR WITNESS: the frame top border (700, 498) stays DIM in BOTH layouts
+# (the bottom-band anchor - the resolution mechanism).
+assert px(a, 700, 498) == DIM, "aa-a frame-top probe missed (got %s)" % (px(a, 700, 498),)
+assert px(b, 700, 498) == DIM, "aa-b frame-top anchor probe missed (got %s)" % (px(b, 700, 498),)
+# COUNTABLE WITNESS: accent-dark pixels INSIDE the frame rect (x 674..946,
+# y 499..553 - between the borders). Default: row 4's background intrudes
+# (> 0). Enlarged: every row band ends at 484 -> ZERO (the overlap resolved).
+ca = count_color(a, *ACCENT, y0=499, y1=554, x0=674, x1=947)
+cb = count_color(b, *ACCENT, y0=499, y1=554, x0=674, x1=947)
+print("accent-in-frame px: a(default)=%d b(enlarged)=%d" % (ca, cb))
+assert ca > 0, "aa-a painted no accent inside the frame region (overlap witness dead?)"
+assert cb == 0, "aa-b painted accent inside the frame region (%d px - overlap NOT resolved?)" % cb
+PYEOF
+AAP_RC=$?
+set -e
+[ "$AAP_RC" = "0" ] || { echo "FAIL: scenario AA-pixels layout probe"; exit 1; }
+# Determinism: aa-b rerun byte-identical.
+mkdir -p "$WORK/runAAb2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aa_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAAb2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed7_aa.json" "$APP" > "$WORK/aab2.out" 2>&1
+cmp "$WORK/runAAb/scene_editor.bmp" "$WORK/runAAb2/scene_editor.bmp" || { echo "FAIL: scenario AA-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario AA-pixels green (default rows 5-7 intrude the frame + enlarged clears them + anchored frame + revert byte-identity, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 31 headless scenarios)"

@@ -41,6 +41,12 @@ namespace niubee.runtime
 //      texture -> source image -> bufferView (or data-URI) bytes, which are
 //      PNG-decoded via png_decode into GltfTex { w, h, RGBA8 pixels, raw
 //      sampler enums }. GltfMat.base_tex indexes GltfImport.texs (-1 none).
+//      NON-BASECOLOR SLOTS (part 8): metallicRoughnessTexture / normalTexture
+//      / occlusionTexture / emissiveTexture parse + validate + RESOLVE through
+//      the same chain and the same per-image dedup into GltfImport.mat_slots
+//      (flat, 4 per material, GLTF_SLOT_* order); stored + reported
+//      (GLTF_R_SLOT_*_STORED), honored by NO render path yet - see the
+//      MATERIAL SLOTS section below for the schema + decisions.
 // MORPH TARGETS (morph arc): primitive.targets[] parsed + validated
 //      (per-target POSITION/NORMAL delta accessors applied on demand;
 //      TANGENT deltas are recognized-but-unapplied like the base TANGENT
@@ -59,7 +65,10 @@ namespace niubee.runtime
 //      GLTF_R_ANIMATION_SKIPPED per entry), KHR_materials_unlit acceptance
 //      (the flag is STORED on GltfMat.unlit and reported per material -
 //      GLTF_R_UNLIT_STORED - but the render path ignores it today; see the
-//      KHR EXTENSIONS section below for the storage-vs-render honesty note).
+//      KHR EXTENSIONS section below for the storage-vs-render honesty note),
+//      NON-BASECOLOR texture slots (part 8: parsed + stored + reported per
+//      material via GLTF_R_SLOT_*_STORED, but NO render path honors them yet
+//      - the unlit precedent: data, not behavior; see MATERIAL SLOTS below).
 // FAIL-CLOSED (refusals): draco/UNCURATED object-level extensions (the
 //      curated KHR set below is accepted; everything else refuses exactly as
 //      before), extensionsRequired, UNCURATED TOP-LEVEL "extensions" OBJECT
@@ -86,8 +95,13 @@ namespace niubee.runtime
 //   LINEAR/LINEAR + repeat sampler today; per-texture sampler APPLICATION is
 //   a documented follow-up (would need a host-side sampler parameter).
 // - Texture slots other than baseColorTexture (metallicRoughnessTexture,
-//   normalTexture, occlusionTexture, emissiveTexture): still ignored WITHOUT
-//   report (status quo; baseColorTexture is the witnessed v1 slot).
+//   normalTexture, occlusionTexture, emissiveTexture): LANDED part 8 as
+//   STORED + REPORTED data (GltfImport.mat_slots + GLTF_R_SLOT_*_STORED; see
+//   the MATERIAL SLOTS section) - the import-side gap is CLOSED. The RENDER-
+//   SIDE honoring (a material-aware render path consuming the slots) remains
+//   a documented follow-up: today NO render path reads them (the unlit
+//   precedent - data, not behavior). Slot KHR_texture_transform storage and
+//   scale/strength RANGE validation are also deferred (MATERIAL SLOTS notes).
 // - Mipmaps: OUT (png_decode is single-level; the host lane samples level 0).
 // ---------------------------------------------------------------------------
 // KHR EXTENSIONS (curated set - Arc A deepening part 4)
@@ -205,6 +219,63 @@ namespace niubee.runtime
 //   object-level empty-extensions precedent and the top-level empty
 //   extensionsRequired-array precedent). Non-object types refuse
 //   GLTF_E_FIELD (the house container/type rule).
+// ---------------------------------------------------------------------------
+// MATERIAL SLOTS - non-baseColor texture slots (Arc A deepening part 8)
+// ---------------------------------------------------------------------------
+// The import-side gap "non-baseColor texture slots ignored WITHOUT report" is
+// CLOSED here on the unlit precedent's template: DATA, NOT BEHAVIOR. The four
+// remaining textureInfo slots - metallicRoughnessTexture (inside
+// pbrMetallicRoughness), normalTexture / occlusionTexture / emissiveTexture
+// (material level; spec 5.5.1) - are parsed, validated, RESOLVED through the
+// baseColorTexture chain and reported per material, but NO render path honors
+// any of them yet (sw3d takes no material at all; MaterialDef has no slot
+// knobs; zero-host is this arc's contract). The data exists complete and
+// correct for the future renderer seam; until then it is stored + reported.
+// SCHEMA: GltfImport.mat_slots - flat Vec<GltfSlot>, ALWAYS parallel at stride
+// 4 (material m occupies [m*4, m*4+4) in GLTF_SLOT_MR/NRM/OCC/EMI order;
+// empty iff no materials). GltfSlot { kind, tex, tex_coord, scale, strength }:
+// `tex` indexes GltfImport.texs AFTER resolution (-1 = absent / source-less /
+// payload-skipped); `tex_coord` stores the slot's texCoord VERBATIM; `scale`
+// is meaningful for NORMAL only and `strength` for OCCLUSION only (spec
+// defaults 1.0 elsewhere; kind-gated at parse so stray keys on other slots
+// fall into the textureInfo permissiveness bucket). GltfMat itself is UNCHANGED
+// (base_tex stays the baseColor lane's field; the slot table is additive -
+// zero churn to every pre-existing material literal/pin).
+// VALIDATION (gt_parse_slot): the reference itself mirrors baseColorTexture
+// EXACTLY - non-object slot / missing / non-integer / negative index refuse
+// GLTF_E_TEXTURE (the texture-reference class); OOR texture refs refuse at
+// resolve time (same as baseColor). Wrong-typed optional params (texCoord /
+// scale / strength) refuse GLTF_E_FIELD (the house adapter rule); non-finite
+// scale/strength refuse GLTF_E_TEXTURE (domain class, defense-in-depth).
+// RANGE validation of scale/strength beyond finiteness is DEFERRED (the spec
+// text could not be web-verified this arc; negative/oversized values store
+// verbatim rather than refuse on an unverified bound - documented residual).
+// texCoord DECISION - STORE, do not refuse: the mesh lane carries TEXCOORD_0
+// only, but refusing texCoord > 0 on a slot would reject assets for a field
+// NOTHING reads yet (the slot is inert data); storing it keeps the record
+// complete for the renderer seam (which will need the UV-set identity). This
+// differs from KHR_texture_transform's texCoord > 0 refusal (E_EXT_PAYLOAD)
+// because that field parameterizes the UV-BAKE MECHANISM the importer cannot
+// run on a slot, whereas a bare slot texCoord is pure reference metadata.
+// NOTE: baseColorTexture's OWN texCoord remains a pre-existing silent-ignore
+// residual (gap list) - untouched here (no pinned-behavior shift).
+// DEDUP: gt_resolve_textures resolves all five lanes (baseColor + 4 slots)
+// through ONE img2tex table keyed by image index - a shared image decodes ONCE
+// no matter how many slots/materials reference it (the dedup extends naturally
+// from materials to slots; oracle-pinned). Report order is deterministic: per
+// material, baseColor first, then slots MR/NRM/OCC/EMI.
+// REPORTS: a successfully STORED slot fires its GLTF_R_SLOT_*_STORED (index =
+// material index). Graceful mirrors of the baseColor lane: a source-less
+// texture or an undecodable PNG payload reports GLTF_R_TEXTURE_SKIPPED and
+// leaves the slot's tex at -1 (NO SLOT_STORED - nothing was stored); failures
+// are not memoized (a later consumer retries + reports, the pre-part-8
+// per-material retry behavior preserved exactly).
+// EXTENSIONS on slots: the textureInfo gate (gt_parse_texinfo_exts) runs on
+// every present slot exactly like baseColorTexture (uncurated names refuse
+// GLTF_E_EXTENSION; malformed curated payloads GLTF_E_EXT_PAYLOAD; transform
+// texCoord > 0 GLTF_E_EXT_PAYLOAD). A WELL-FORMED KHR_texture_transform on a
+// non-baseColor slot is accepted but NOT stored/applied (the v1 UV bake lane
+// is baseColorTexture-only; storage is a renderer-seam follow-up candidate).
 // - Skins/animations (LANDED in the skin+animation deepening): skins parse,
 //   validate and resolve (joints remapped to OUTPUT-space node indices,
 //   inverseBindMatrices decoded - identity default when absent); animations
@@ -270,12 +341,15 @@ namespace niubee.runtime
 //   * sparse.count == 0 accepted as a no-op; schema A.2 sets minimum 1 (the
 //     no-op is well-defined and deterministic; refusing would be schema-
 //     strict but buys nothing).
-//   * indices NOT required to form a strictly increasing sequence (spec
-//     3.6.2.3 + schema A.2/A.3 descriptions: "Indices MUST strictly
-//     increase"); non-monotonic/duplicate indices patch deterministically
-//     (later application wins) rather than refusing. Enforcement deferred:
-//     it would reject currently-importable files and needs its own battery;
-//     re-ranked in the arc gap list.
+//   * ~~indices NOT required to form a strictly increasing sequence~~ CLOSED
+//     part 8: ENFORCED now - non-strictly-increasing (duplicate/decreasing)
+//     sparse indices refuse GLTF_E_SPARSE in gt_materialize_sparse (spec
+//     3.6.2.3 + schema A.2/A.3 "Indices MUST strictly increase"). The pre-
+//     part-8 leniency (deterministic last-wins patching) is gone; well-formed
+//     assets are unaffected (the dense-twin identity witness pins the
+//     acceptance side; the decreasing/duplicate battery pins the refusal).
+//     Was OPEN since part 5 ("enforcement deferred: it would reject
+//     currently-importable files and needs its own battery").
 //   * bufferView/byteOffset alignment to the componentType size (schema A.3
 //     "MUST be aligned") is not enforced - the module-wide documented
 //     alignment leniency ("out-of-spec-but-span-valid files import rather
@@ -340,6 +414,9 @@ namespace niubee.runtime
 //           x chunk order; each holds a LOCAL-space Mesh (pre-world-transform)
 //           plus its material index (-1 none) and source node index.
 //   mats:   the full glTF material table (factor mapping only).
+//   mat_slots: the four non-baseColor texture slots PER MATERIAL (part 8),
+//           flat stride-4 in GLTF_SLOT_* order (MR, NRM, OCC, EMI); stored +
+//           reported, honored by no render path yet (MATERIAL SLOTS banner).
 // Render-ready extraction: gltf_world_meshes applies each record's node world
 // matrix (mesh_transform: affine positions, linear-part normals renormalized)
 // for direct drawing with vp = proj*view (no model matrix).
@@ -370,8 +447,12 @@ namespace niubee.runtime
 //                         SCALAR unsigned-int; values componentType must
 //                         match the parent), count inconsistencies, span
 //                         overflows, OOR index values, unknown keys inside
-//                         the sparse objects. Well-formed sparse accessors
-//                         MATERIALIZE DENSE at build and import intact.)
+//                         the sparse objects. Part 8: also NON-STRICTLY-
+//                         INCREASING indices (duplicate/decreasing streams -
+//                         spec 3.6.2.3 MUST; the part-5 leniency gap CLOSED,
+//                         enforced in gt_materialize_sparse). Well-formed
+//                         sparse accessors MATERIALIZE DENSE at build and
+//                         import intact.)
 //  12  GLTF_E_MODE        non-TRIANGLES primitive mode (spec enums 0-3, 5-6
 //                         or unknown values; an ABSENT mode defaults to
 //                         TRIANGLES per spec and is ACCEPTED)
@@ -406,6 +487,12 @@ namespace niubee.runtime
 //                         source/sampler/image/bufferView index out of
 //                         range, image without bufferView-or-uri, missing
 //                         or non-PNG mimeType, invalid sampler enum values.
+//                         Part 8: the same class covers the four non-baseColor
+//                         SLOT references (metallicRoughness/normal/occlusion/
+//                         emissive - non-object slot, missing/non-integer/
+//                         negative index, OOR texture ref, non-finite
+//                         scale/strength; wrong-typed optional params stay
+//                         E_FIELD per the house adapter rule).
 //                         (Image URI handling mirrors buffers exactly: an
 //                         external uri refuses GLTF_E_EXT_URI, a malformed
 //                         data URI refuses GLTF_E_DATA_URI.) A texture whose
@@ -520,6 +607,25 @@ pub const GLTF_R_NO_NORMAL: u64 = 5u64
 /// render path ignores it today (storage-vs-render honesty report; index =
 /// material index). See the KHR EXTENSIONS section of the module banner.
 pub const GLTF_R_UNLIT_STORED: u64 = 6u64
+/// Non-baseColor texture slots (part 8): the slot is PARSED + STORED on
+/// GltfImport.mat_slots but NO render path honors it today (storage-vs-render
+/// honesty - the unlit precedent: data, not behavior). One kind per slot,
+/// fired per material when that slot resolved successfully (index = material
+/// index); a slot whose PNG payload fails to decode instead reports
+/// GLTF_R_TEXTURE_SKIPPED (graceful mirror of the baseColorTexture lane) and
+/// leaves its tex at -1. See the MATERIAL SLOTS section of the module banner.
+pub const GLTF_R_SLOT_MR_STORED: u64 = 7u64
+pub const GLTF_R_SLOT_NRM_STORED: u64 = 8u64
+pub const GLTF_R_SLOT_OCC_STORED: u64 = 9u64
+pub const GLTF_R_SLOT_EMI_STORED: u64 = 10u64
+
+/// Slot kind enums (part 8): the four non-baseColor texture slots in the
+/// FIXED order the flat GltfImport.mat_slots table lays them out (material m
+/// occupies [m*4, m*4+4)). GltfSlot.kind mirrors the position.
+pub const GLTF_SLOT_MR: u64 = 0u64
+pub const GLTF_SLOT_NRM: u64 = 1u64
+pub const GLTF_SLOT_OCC: u64 = 2u64
+pub const GLTF_SLOT_EMI: u64 = 3u64
 
 /// Format selector for gltf_import_forced.
 pub const GLTF_FMT_AUTO: i64 = 0i64
@@ -566,6 +672,32 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
     /// declared the extension. STORED + REPORTED only - the render path
     /// ignores it today (GLTF_R_UNLIT_STORED).
     pub unlit: bool
+}
+
+/// One non-baseColor material texture slot (part 8): metallicRoughness /
+/// normal / occlusion / emissive. STORAGE-VS-RENDER HONESTY (the unlit
+/// precedent): the reference is parsed, validated and RESOLVED like
+/// baseColorTexture (same chain, same image dedup, same graceful payload
+/// fallback) and reported per material (GLTF_R_SLOT_*_STORED), but NO render
+/// path honors any slot today - sw3d takes no material at all, so the data
+/// exists complete and correct for the future renderer seam, nothing more.
+/// Schema (spec 5.5.1 textureInfo objects): kind selects the slot (fixed
+/// table order, GLTF_SLOT_* constants); `tex` indexes GltfImport.texs AFTER
+/// resolution (-1 = absent, source-less, or payload-skipped); `tex_coord`
+/// stores the slot's texCoord VERBATIM (data-first: the mesh lane carries
+/// TEXCOORD_0 only, but refusing texCoord > 0 here would reject assets for a
+/// field nothing reads yet - see the MATERIAL SLOTS banner); `scale` is
+/// meaningful for the NORMAL slot only (spec default 1.0 elsewhere) and
+/// `strength` for the OCCLUSION slot only (spec default 1.0 elsewhere) -
+/// kind-gated at parse, so stray keys on other slots fall into the
+/// textureInfo permissiveness bucket (ignored, like unknown keys anywhere on
+/// a textureInfo object).
+@derive(Copy) pub struct GltfSlot {
+    pub kind: u64
+    pub tex: i64
+    pub tex_coord: u64
+    pub scale: f32
+    pub strength: f32
 }
 
 /// One extracted texture image: decoded RGBA8 pixels (w*h*4 bytes, row-major,
@@ -722,9 +854,19 @@ pub struct GltfImport {
     pub meshes: Vec<GltfMeshRec>
     pub mats: Vec<GltfMat>
     pub reports: Vec<GltfReport>
-    /// Extracted baseColorTexture images (decoded PNG pixels + sampler state),
-    /// indexed by GltfMat.base_tex. Empty when no material resolved a texture.
+    /// Extracted texture images (decoded PNG pixels + sampler state), indexed
+    /// by GltfMat.base_tex AND by every GltfSlot.tex (part 8: the four
+    /// non-baseColor slots resolve through the SAME table with the same
+    /// per-image dedup - a shared image decodes once no matter how many
+    /// slots/materials reference it). Empty when no material resolved a
+    /// texture.
     pub texs: Vec<GltfTex>
+    /// The four non-baseColor texture slots PER MATERIAL (part 8), flat and
+    /// always parallel: material m occupies [m*4, m*4+4) in GLTF_SLOT_* order
+    /// (MR, NRM, OCC, EMI). Empty iff there are no materials. STORED +
+    /// REPORTED only - no render path honors a slot today (GLTF_R_SLOT_*_
+    /// STORED; see the MATERIAL SLOTS banner).
+    pub mat_slots: Vec<GltfSlot>
     /// Parsed skins (OUTPUT-space joints), indexed by GltfMeshRec.skin.
     pub skins: Vec<GltfSkin>
     /// Parsed animations (samplers + channels), indexed by consumers passing
@@ -946,6 +1088,12 @@ struct GtParsed {
     pub imgrefs: Vec<GtImgRef>
     /// Per-material baseColorTexture texture index (-1 = none).
     pub mats_tex: Vec<i64>
+    /// Per-material non-baseColor slot records (part 8), flat and always
+    /// parallel: material m occupies [m*4, m*4+4) in GLTF_SLOT_* order. At
+    /// parse time `.tex` holds the SOURCE textures[] index (-1 = absent);
+    /// gt_resolve_textures REWRITES it to the resolved GltfImport.texs index
+    /// (-1 = absent/skipped) before the table reaches the output.
+    pub mats_slots: Vec<GltfSlot>
     /// Per-material KHR_texture_transform (parallel to mats; identity +
     /// present=false when the material declares none). Applied to the
     /// TEXCOORD_0 stream in gt_process_prim (CPU-side bake).
@@ -1480,6 +1628,94 @@ fn gt_parse_texinfo_exts(n: std.json.DocNode, mut err: u64) -> Option<GtUvTx> {
         }
     }
     return .Some(ident)
+}
+
+/// Parse one non-baseColor textureInfo slot object (part 8): returns the raw
+/// slot record with `.tex` = the SOURCE textures[] index (-1 = absent). Code
+/// split mirrors the baseColorTexture site EXACTLY for the reference itself
+/// (non-object / missing / non-integer / negative index refuse GLTF_E_TEXTURE
+/// - the texture-reference class); wrong-typed optional params refuse
+/// GLTF_E_FIELD (the house adapter rule); non-finite scale/strength refuse
+/// GLTF_E_TEXTURE (domain class, defense-in-depth - the JSON layer already
+/// refuses NaN/Infinity tokens and overflowing literals upstream). Fields are
+/// KIND-GATED per spec: texCoord on every slot (valid on all textureInfo
+/// objects), scale only on NORMAL, strength only on OCCLUSION - stray keys on
+/// other slots fall into the textureInfo permissiveness bucket (ignored, like
+/// unknown keys anywhere on a textureInfo object; the baseColorTexture site's
+/// long-standing behavior). Range validation of scale/strength (beyond
+/// finiteness) is DEFERRED pending spec-text verification (web unavailable
+/// this arc - documented in the MATERIAL SLOTS banner). The textureInfo
+/// extension gate (gt_parse_texinfo_exts) runs on every present slot exactly
+/// like baseColorTexture: uncurated names refuse GLTF_E_EXTENSION, malformed
+/// curated payloads GLTF_E_EXT_PAYLOAD, transform texCoord > 0
+/// GLTF_E_EXT_PAYLOAD. A WELL-FORMED KHR_texture_transform on a non-baseColor
+/// slot is accepted but NOT stored/applied (the v1 UV bake lane is
+/// baseColorTexture-only; storage is a renderer-seam follow-up candidate -
+/// documented deferral).
+fn gt_parse_slot(n: std.json.DocNode, key: str, kind: u64, mut err: u64) -> GltfSlot {
+    let absent = GltfSlot { kind: kind, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 }
+    let sn = n.get(key)
+    if sn.is_none() { return absent }
+    if sn is .Some(svn) {
+        if !svn.is_object() {
+            err = GLTF_E_TEXTURE
+            return absent
+        }
+        // index: required integer >= 0 (mirrors baseColorTexture exactly).
+        let ixo = svn.get("index")
+        if ixo.is_none() {
+            err = GLTF_E_TEXTURE
+            return absent
+        }
+        let tex_ref = -1i64
+        if ixo is .Some(ixn) {
+            let ival = ixn.as_i64()
+            if ival.is_none() {
+                err = GLTF_E_TEXTURE
+                return absent
+            }
+            if ival is .Some(x) {
+                if x < 0i64 {
+                    err = GLTF_E_TEXTURE
+                    return absent
+                }
+                tex_ref = x
+            }
+        }
+        // texCoord: stored VERBATIM (data-first; see GltfSlot doc).
+        let tc = gt_u64f(svn, "texCoord", 0u64, mut err)
+        if gt_fail(err) { return absent }
+        // scale (NORMAL only) / strength (OCCLUSION only): spec default 1.0.
+        let sc = 1.0f64
+        let st = 1.0f64
+        if kind == GLTF_SLOT_NRM {
+            sc = gt_f64f(svn, "scale", 1.0f64, mut err)
+            if gt_fail(err) { return absent }
+        }
+        if kind == GLTF_SLOT_OCC {
+            st = gt_f64f(svn, "strength", 1.0f64, mut err)
+            if gt_fail(err) { return absent }
+        }
+        if !gt_finite(sc) || !gt_finite(st) {
+            err = GLTF_E_TEXTURE
+            return absent
+        }
+        // Extension gate: identical semantics to the baseColorTexture site
+        // (the result is deliberately not stored for slots - see docstring;
+        // the _ prefix marks the intentional discard for the lint).
+        let _uvtx_o = gt_parse_texinfo_exts(svn, mut err)
+        if gt_fail(err) { return absent }
+        return GltfSlot { kind: kind, tex: tex_ref, tex_coord: tc, scale: sc.to_f32(), strength: st.to_f32() }
+    }
+    return absent
+}
+
+/// Report kind for slot position k (0..3) - no closures in this codebase.
+fn gt_slot_report_kind(k: u64) -> u64 {
+    if k == 0u64 { return GLTF_R_SLOT_MR_STORED }
+    if k == 1u64 { return GLTF_R_SLOT_NRM_STORED }
+    if k == 2u64 { return GLTF_R_SLOT_OCC_STORED }
+    return GLTF_R_SLOT_EMI_STORED
 }
 
 /// Optional u64 field; def when absent, E_FIELD when present-but-invalid.
@@ -2722,6 +2958,11 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
     // (identity + present=false when the material declares none). Baked into
     // the TEXCOORD_0 stream in gt_process_prim.
     let mats_uvtx = Vec.new<GtUvTx>()
+    // Per-material non-baseColor slot records (part 8); flat and always
+    // parallel: material m occupies [m*4, m*4+4) in GLTF_SLOT_* order. `.tex`
+    // holds the SOURCE textures[] index at parse; gt_resolve_textures rewrites
+    // it to the resolved texs index before output.
+    let mats_slots = Vec.new<GltfSlot>()
     let matn = root.get("materials")
     if matn.is_some() {
         if matn is .Some(marr) {
@@ -2769,6 +3010,14 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                     let bct_present = false
                     let bct_idx = 0i64
                     let uvtx_local = GtUvTx { present: false, ox: 0.0f32, oy: 0.0f32, rot: 0.0f32, sx: 1.0f32, sy: 1.0f32 }
+                    // Part 8: the four non-baseColor slots (stored + reported;
+                    // see gt_parse_slot + the MATERIAL SLOTS banner). Defaults
+                    // when a slot is absent; MR parses inside the pbr object
+                    // (its spec home), the other three at material level.
+                    let slot_mr = GltfSlot { kind: GLTF_SLOT_MR, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 }
+                    let slot_nrm = GltfSlot { kind: GLTF_SLOT_NRM, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 }
+                    let slot_occ = GltfSlot { kind: GLTF_SLOT_OCC, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 }
+                    let slot_emi = GltfSlot { kind: GLTF_SLOT_EMI, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 }
                     let pbr = entry.get("pbrMetallicRoughness")
                     if pbr.is_some() {
                         if pbr is .Some(pobj) {
@@ -2841,8 +3090,25 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                     }
                                 }
                             }
+                            // metallicRoughnessTexture: the slot's spec home
+                            // is INSIDE pbrMetallicRoughness (part 8).
+                            let mr_o = gt_parse_slot(pobj, "metallicRoughnessTexture", GLTF_SLOT_MR, mut err)
+                            if gt_fail(err) { return .None }
+                            slot_mr = mr_o
                         }
                     }
+                    // normalTexture / occlusionTexture / emissiveTexture:
+                    // material-level slots (part 8; spec 5.5.1 - these three
+                    // sit on the material object, NOT inside pbr).
+                    let nrm_o = gt_parse_slot(entry, "normalTexture", GLTF_SLOT_NRM, mut err)
+                    if gt_fail(err) { return .None }
+                    slot_nrm = nrm_o
+                    let occ_o = gt_parse_slot(entry, "occlusionTexture", GLTF_SLOT_OCC, mut err)
+                    if gt_fail(err) { return .None }
+                    slot_occ = occ_o
+                    let emi_o = gt_parse_slot(entry, "emissiveTexture", GLTF_SLOT_EMI, mut err)
+                    if gt_fail(err) { return .None }
+                    slot_emi = emi_o
                     let ef = entry.get("emissiveFactor")
                     if ef.is_some() {
                         if ef is .Some(efn) {
@@ -2876,6 +3142,12 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                         mats_tex.push(-1i64)
                     }
                     mats_uvtx.push(uvtx_local)
+                    // Part 8: fixed slot order MR, NRM, OCC, EMI (the flat
+                    // table's stride-4 layout; GLTF_SLOT_* constants).
+                    mats_slots.push(slot_mr)
+                    mats_slots.push(slot_nrm)
+                    mats_slots.push(slot_occ)
+                    mats_slots.push(slot_emi)
                 }
                 mi = mi + 1u64
             }
@@ -3333,7 +3605,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
             }
         }
     }
-    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, sparses: sparses, meshes: meshes, nodes: nodes, mats: mats, samplers: samplers, texrefs: texrefs, imgrefs: imgrefs, mats_tex: mats_tex, mats_uvtx: mats_uvtx, skins: skins_raw, anims: anims_raw, roots: roots, reports: reports })
+    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, sparses: sparses, meshes: meshes, nodes: nodes, mats: mats, samplers: samplers, texrefs: texrefs, imgrefs: imgrefs, mats_tex: mats_tex, mats_uvtx: mats_uvtx, mats_slots: mats_slots, skins: skins_raw, anims: anims_raw, roots: roots, reports: reports })
 }
 
 fn gt_type_ncomp(t: str) -> u64 {
@@ -3458,11 +3730,16 @@ fn gt_validate_bvs(parsed: GtParsed, mut err: u64) -> bool {
 // vertex-attribute concept per 5.11.4); unknown keys inside the sparse/
 // indices/values objects refuse as curated-payload HOUSE DISCIPLINE
 // (deliberately stricter than the bare schema - typo detection, pinned).
-// Leniency gaps (documented, not enforced - see the module banner's sparse
-// entry): a zero sparse count is accepted as a no-op (schema A.2 minimum
-// is 1); indices are NOT required to strictly increase (spec 3.6.2.3 MUST -
-// non-monotonic indices patch deterministically, later application wins);
-// componentType alignment is not enforced (module-wide alignment leniency).
+// Part 8 ENFORCEMENT (the part-5 leniency gap CLOSED): indices MUST strictly
+// increase (spec 3.6.2.3 + schema A.2/A.3 "Indices MUST strictly increase") -
+// a duplicate/decreasing stream refuses GLTF_E_SPARSE in the patch loop below
+// (sequence invariant checked before the per-element OOR gate; same code
+// either way). Well-formed assets are unaffected: the check only fires on
+// streams the spec already forbids, and the dense-twin identity witness pins
+// the acceptance side. Remaining leniency gaps (documented, not enforced -
+// see the module banner's sparse entry): a zero sparse count is accepted as a
+// no-op (schema A.2 minimum is 1); componentType alignment is not enforced
+// (module-wide alignment leniency).
 //
 // Determinism: fixed loop orders, no RNG/clock/hash - same input -> identical
 // dense bytes -> identical import output.
@@ -3548,6 +3825,16 @@ fn gt_materialize_sparse(mut parsed: GtParsed, mut err: u64) -> bool {
         let idata = parsed.bufs[ibv.buf.to_u64()].data.view_of()
         let vdata = parsed.bufs[vbv.buf.to_u64()].data.view_of()
         let j = 0u64
+        // Part 8 ENFORCEMENT: sparse indices MUST strictly increase (spec
+        // 3.6.2.3 + schema A.2/A.3 "Indices MUST strictly increase"). The
+        // pre-part-8 leniency (deterministic last-wins patching of
+        // non-monotonic/duplicate streams) is CLOSED: a non-increasing stream
+        // refuses GLTF_E_SPARSE here, at the single point every sparse
+        // accessor passes through. Well-formed assets are UNAFFECTED (the
+        // check only fires on streams the spec already forbids; the dense-twin
+        // identity witness pins the acceptance side). Sequence-level invariant
+        // checked BEFORE the per-element OOR gate (same code either way).
+        let prev_idx = 0u64
         while j < m {
             let idx = gt_read_index_raw(sp.ict, idata, ibv.off + sp.ibo + j * ics)
             if idx.is_none() {
@@ -3555,11 +3842,17 @@ fn gt_materialize_sparse(mut parsed: GtParsed, mut err: u64) -> bool {
                 return false
             }
             if idx is .Some(x) {
+                if j > 0u64 && x <= prev_idx {
+                    // Duplicate or decreasing index: spec MUST violated.
+                    err = GLTF_E_SPARSE
+                    return false
+                }
                 if x >= acc.count {
                     // Index points past the accessor's element space.
                     err = GLTF_E_SPARSE
                     return false
                 }
+                prev_idx = x
                 // The new buffer starts at bv.off, so positions are relative
                 // to bv.off (the copy preserved the absolute layout).
                 let dst = acc.off + x * stride
@@ -4335,19 +4628,115 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
     return .Some(())
 }
 
-/// Resolve every material's baseColorTexture reference chain into decoded
-/// GltfTex records (texture pipeline arc). Pixels come from png_decode over
-/// the image's bufferView span or data-URI payload; source images are
-/// deduplicated (one GltfTex per image, shared across materials). A payload
-/// that fails to decode is NOT a refusal: it reports GLTF_R_TEXTURE_SKIPPED
-/// and leaves base_tex at -1 (factors fallback - graceful degradation,
-/// oracle-pinned). Malformed references refuse: GLTF_E_TEXTURE (chain/table),
+/// Resolve ONE source image into a decoded GltfTex record (part 8 extraction
+/// of the baseColorTexture chain's decode body - the baseColor lane and all
+/// four slot lanes share it byte-for-byte). Pixels come from png_decode over
+/// the image's bufferView span or data-URI payload; on success the record is
+/// appended to `texs` and img2tex[si] memoized. Returns Some(tex_index);
+/// None means GRACEFUL payload-level failure (GLTF_R_TEXTURE_SKIPPED already
+/// reported at material `mat_i` - the caller leaves its base_tex/slot tex at
+/// -1; failures are NOT memoized, so a later consumer retries and reports
+/// too - the pre-part-8 per-material retry behavior, preserved exactly).
+/// Malformed references refuse via `err`: GLTF_E_TEXTURE (chain/table),
 /// GLTF_E_EXT_URI / GLTF_E_DATA_URI (uri forms, mirroring buffers exactly).
-fn gt_resolve_textures(parsed: GtParsed, mut mats: Vec<GltfMat>, mut texs: Vec<GltfTex>, mut reports: Vec<GltfReport>, mut err: u64) -> Option<()> {
+fn gt_resolve_image(parsed: GtParsed, tr: GtTexRef, si: u64, mat_i: u64, mut img2tex: Vec<i64>, mut texs: Vec<GltfTex>, mut reports: Vec<GltfReport>, mut err: u64) -> Option<i64> {
+    let ir = parsed.imgrefs[si]
+    // ---- gather the image bytes (owned copy) ----
+    let img_bytes = Vec.new<u8>()
+    if ir.uri.len() > 0u64 {
+        // data-URI form: mirrors buffer rules exactly (external
+        // uri -> E_EXT_URI; malformed payload -> E_DATA_URI via
+        // gt_data_uri). v1 accepts PNG media types only.
+        if !ir.uri.starts_with("data:image/png") {
+            if ir.uri.starts_with("data:") {
+                err = GLTF_E_TEXTURE
+                return .None
+            }
+            err = GLTF_E_EXT_URI
+            return .None
+        }
+        let decoded = gt_data_uri(ir.uri, mut err)
+        if gt_fail(err) { return .None }
+        if decoded.is_none() { return .None }
+        if decoded is .Some(dv) {
+            let j = 0u64
+            while j < dv.len() {
+                img_bytes.push(dv[j])
+                j = j + 1u64
+            }
+        }
+    } else {
+        // bufferView form: v1 decodes PNG payloads only.
+        if ir.mime != "image/png" {
+            err = GLTF_E_TEXTURE
+            return .None
+        }
+        if ir.bv.to_u64() >= parsed.bvs.len() {
+            err = GLTF_E_TEXTURE
+            return .None
+        }
+        let bv = parsed.bvs[ir.bv.to_u64()]
+        if bv.buf < 0i64 || bv.buf.to_u64() >= parsed.bufs.len() {
+            err = GLTF_E_TEXTURE
+            return .None
+        }
+        let buf = parsed.bufs[bv.buf.to_u64()]
+        if bv.off + bv.len > buf.len {
+            err = GLTF_E_TEXTURE
+            return .None
+        }
+        let bdata = buf.data.view_of()
+        let j = 0u64
+        while j < bv.len {
+            img_bytes.push(bdata[bv.off + j])
+            j = j + 1u64
+        }
+    }
+    // ---- decode + record ----
+    let img = png_decode(img_bytes.view_of())
+    if !img.ok {
+        // Payload-level failure: graceful factors fallback.
+        reports.push(GltfReport { kind: GLTF_R_TEXTURE_SKIPPED, index: mat_i })
+        return .None
+    }
+    // Sampler state: spec defaults when the texture references no sampler
+    // (sampler OOR was refused at parse time).
+    let ws = 10497i64
+    let wt = 10497i64
+    let mnf = 9987i64
+    let mgf = 9985i64
+    if tr.sampler >= 0i64 {
+        let sp = parsed.samplers[tr.sampler.to_u64()]
+        ws = sp.wrap_s
+        wt = sp.wrap_t
+        mnf = sp.min_filter
+        mgf = sp.mag_filter
+    }
+    texs.push(GltfTex { w: img.w, h: img.h, rgba: img.rgba, wrap_s: ws, wrap_t: wt, min_filter: mnf, mag_filter: mgf })
+    let tix = (texs.len() - 1u64).to_i64()
+    img2tex[si] = tix
+    return .Some(tix)
+}
+
+/// Resolve one material's texture chains into decoded GltfTex records: the
+/// baseColorTexture reference (texture pipeline arc) AND the four non-baseColor
+/// slots (part 8: metallicRoughness/normal/occlusion/emissive - stored +
+/// reported, NOT honored by any render path yet; see the MATERIAL SLOTS
+/// banner). All five lanes share gt_resolve_image and the SAME per-image
+/// dedup (img2tex keyed by image index: a shared image decodes once no matter
+/// how many slots/materials reference it - the dedup extends naturally from
+/// materials to slots). A payload that fails to decode is NOT a refusal: it
+/// reports GLTF_R_TEXTURE_SKIPPED and leaves the reference at -1 (graceful
+/// degradation, oracle-pinned). Malformed references refuse: GLTF_E_TEXTURE
+/// (chain/table), GLTF_E_EXT_URI / GLTF_E_DATA_URI (uri forms, mirroring
+/// buffers exactly). Report order is deterministic: per material, baseColor
+/// first, then slots in GLTF_SLOT_* order (MR, NRM, OCC, EMI).
+fn gt_resolve_textures(parsed: GtParsed, mut mats: Vec<GltfMat>, mut texs: Vec<GltfTex>, mut reports: Vec<GltfReport>, mut slots_out: Vec<GltfSlot>, mut err: u64) -> Option<()> {
     let img2tex = Vec.filled<i64>(parsed.imgrefs.len(), -1i64)
     let m = 0u64
     while m < mats.len() {
         if gt_fail(err) { return .None }
+        // ---- baseColorTexture (the witnessed v1 lane; behavior unchanged) ----
         let ti = parsed.mats_tex[m]
         if ti >= 0i64 {
             if ti.to_u64() >= parsed.texrefs.len() {
@@ -4369,86 +4758,65 @@ fn gt_resolve_textures(parsed: GtParsed, mut mats: Vec<GltfMat>, mut texs: Vec<G
                     // Already decoded for an earlier material: share the record.
                     mats[m].base_tex = img2tex[si]
                 } else {
-                    let ir = parsed.imgrefs[si]
-                    // ---- gather the image bytes (owned copy) ----
-                    let img_bytes = Vec.new<u8>()
-                    if ir.uri.len() > 0u64 {
-                        // data-URI form: mirrors buffer rules exactly (external
-                        // uri -> E_EXT_URI; malformed payload -> E_DATA_URI via
-                        // gt_data_uri). v1 accepts PNG media types only.
-                        if !ir.uri.starts_with("data:image/png") {
-                            if ir.uri.starts_with("data:") {
-                                err = GLTF_E_TEXTURE
-                                return .None
-                            }
-                            err = GLTF_E_EXT_URI
-                            return .None
-                        }
-                        let decoded = gt_data_uri(ir.uri, mut err)
-                        if gt_fail(err) { return .None }
-                        if decoded.is_none() { return .None }
-                        if decoded is .Some(dv) {
-                            let j = 0u64
-                            while j < dv.len() {
-                                img_bytes.push(dv[j])
-                                j = j + 1u64
-                            }
+                    let r = gt_resolve_image(parsed, tr, si, m, mut img2tex, mut texs, mut reports, mut err)
+                    if gt_fail(err) { return .None }
+                    if r.is_some() {
+                        if r is .Some(tix) {
+                            mats[m].base_tex = tix
                         }
                     } else {
-                        // bufferView form: v1 decodes PNG payloads only.
-                        if ir.mime != "image/png" {
-                            err = GLTF_E_TEXTURE
-                            return .None
-                        }
-                        if ir.bv.to_u64() >= parsed.bvs.len() {
-                            err = GLTF_E_TEXTURE
-                            return .None
-                        }
-                        let bv = parsed.bvs[ir.bv.to_u64()]
-                        if bv.buf < 0i64 || bv.buf.to_u64() >= parsed.bufs.len() {
-                            err = GLTF_E_TEXTURE
-                            return .None
-                        }
-                        let buf = parsed.bufs[bv.buf.to_u64()]
-                        if bv.off + bv.len > buf.len {
-                            err = GLTF_E_TEXTURE
-                            return .None
-                        }
-                        let bdata = buf.data.view_of()
-                        let j = 0u64
-                        while j < bv.len {
-                            img_bytes.push(bdata[bv.off + j])
-                            j = j + 1u64
-                        }
-                    }
-                    // ---- decode + record ----
-                    let img = png_decode(img_bytes.view_of())
-                    if !img.ok {
-                        // Payload-level failure: graceful factors fallback.
-                        reports.push(GltfReport { kind: GLTF_R_TEXTURE_SKIPPED, index: m })
                         mats[m].base_tex = -1i64
-                    } else {
-                        // Sampler state: spec defaults when the texture
-                        // references no sampler (sampler OOR was refused at
-                        // parse time).
-                        let ws = 10497i64
-                        let wt = 10497i64
-                        let mnf = 9987i64
-                        let mgf = 9985i64
-                        if tr.sampler >= 0i64 {
-                            let sp = parsed.samplers[tr.sampler.to_u64()]
-                            ws = sp.wrap_s
-                            wt = sp.wrap_t
-                            mnf = sp.min_filter
-                            mgf = sp.mag_filter
-                        }
-                        texs.push(GltfTex { w: img.w, h: img.h, rgba: img.rgba, wrap_s: ws, wrap_t: wt, min_filter: mnf, mag_filter: mgf })
-                        let tix = (texs.len() - 1u64).to_i64()
-                        img2tex[si] = tix
-                        mats[m].base_tex = tix
                     }
                 }
             }
+        }
+        // ---- part 8: the four non-baseColor slots (stored + reported) ----
+        // Same chain, same dedup, same graceful payload fallback as the
+        // baseColor lane; a successfully STORED slot additionally fires its
+        // GLTF_R_SLOT_*_STORED report (index = material index).
+        let s0 = m * 4u64
+        let k = 0u64
+        while k < 4u64 {
+            if gt_fail(err) { return .None }
+            let raw = parsed.mats_slots[s0 + k].tex
+            if raw >= 0i64 {
+                if raw.to_u64() >= parsed.texrefs.len() {
+                    err = GLTF_E_TEXTURE
+                    return .None
+                }
+                let tr = parsed.texrefs[raw.to_u64()]
+                if tr.source < 0i64 {
+                    // Legal-but-empty texture: skip report, slot stays empty.
+                    reports.push(GltfReport { kind: GLTF_R_TEXTURE_SKIPPED, index: m })
+                    slots_out[s0 + k].tex = -1i64
+                } else {
+                    if tr.source.to_u64() >= parsed.imgrefs.len() {
+                        err = GLTF_E_TEXTURE
+                        return .None
+                    }
+                    let si = tr.source.to_u64()
+                    if img2tex[si] >= 0i64 {
+                        // Dedup hit: the image already decoded (an earlier
+                        // slot OR material) - share the record + report.
+                        slots_out[s0 + k].tex = img2tex[si]
+                        reports.push(GltfReport { kind: gt_slot_report_kind(k), index: m })
+                    } else {
+                        let r = gt_resolve_image(parsed, tr, si, m, mut img2tex, mut texs, mut reports, mut err)
+                        if gt_fail(err) { return .None }
+                        if r.is_some() {
+                            if r is .Some(tix) {
+                                slots_out[s0 + k].tex = tix
+                                reports.push(GltfReport { kind: gt_slot_report_kind(k), index: m })
+                            }
+                        } else {
+                            // Graceful payload skip: TEXTURE_SKIPPED already
+                            // reported inside; no SLOT_STORED (nothing stored).
+                            slots_out[s0 + k].tex = -1i64
+                        }
+                    }
+                }
+            }
+            k = k + 1u64
         }
         m = m + 1u64
     }
@@ -4569,12 +4937,15 @@ fn gt_build(mut parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
     // downstream paths stay the plain dense path (zero consumer changes).
     if !gt_materialize_sparse(mut parsed, mut err) { return .None }
     // Texture resolution (needs validated buffers): each material's
-    // baseColorTexture chain decodes here; payload failures degrade to
-    // factors WITH a report, malformed references refuse fail-closed.
+    // baseColorTexture chain AND its four non-baseColor slots (part 8) decode
+    // here through the shared per-image dedup; payload failures degrade to
+    // factors / empty slots WITH a report, malformed references refuse
+    // fail-closed.
     let mats_out = parsed.mats.clone()
     let texs = Vec.new<GltfTex>()
     let reports = parsed.reports.clone()
-    gt_resolve_textures(parsed, mut mats_out, mut texs, mut reports, mut err)
+    let slots_out = parsed.mats_slots.clone()
+    gt_resolve_textures(parsed, mut mats_out, mut texs, mut reports, mut slots_out, mut err)
     if gt_fail(err) { return .None }
     // BFS world transforms from the scene roots (visited marking doubles as
     // cycle / double-parent / duplicate-root detection).
@@ -4915,7 +5286,7 @@ fn gt_build(mut parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
         }
         oi = oi + 1u64
     }
-    return .Some(GltfImport { ok: true, err: GLTF_OK, nodes: nodes_out, meshes: recs, mats: mats_out, reports: reports, texs: texs, skins: skins_out, anims: anims_out })
+    return .Some(GltfImport { ok: true, err: GLTF_OK, nodes: nodes_out, meshes: recs, mats: mats_out, reports: reports, texs: texs, mat_slots: slots_out, skins: skins_out, anims: anims_out })
 }
 
 
@@ -4929,7 +5300,7 @@ pub fn gltf_import_forced(bytes: [u8], force: i64) -> GltfImport {
     let err = GLTF_OK
     let cont = gt_container(bytes, force, mut err)
     if cont.is_none() {
-        return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+        return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), mat_slots: Vec.new<GltfSlot>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
     }
     if cont is .Some(c) {
         let json_v = c.0
@@ -4937,17 +5308,17 @@ pub fn gltf_import_forced(bytes: [u8], force: i64) -> GltfImport {
         let have_bin = c.2
         let parsed = gt_parse_doc(json_v.view_of(), bin_v.view_of(), have_bin, mut err)
         if parsed.is_none() {
-            return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+            return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), mat_slots: Vec.new<GltfSlot>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
         }
         if parsed is .Some(p) {
             let built = gt_build(mut p, mut err)
             if built.is_none() {
-                return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+                return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), mat_slots: Vec.new<GltfSlot>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
             }
             if built is .Some(b) { return b }
         }
     }
-    return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+    return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), mat_slots: Vec.new<GltfSlot>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
 }
 
 /// Import with automatic format sniffing ('glTF' magic => GLB, else .gltf).

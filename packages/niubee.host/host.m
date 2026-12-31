@@ -2188,16 +2188,23 @@ int nh3d_compute_skin_readback_3d(float *out, uint64_t max_f32) {
 /// through the DEDICATED skinning pipeline - the mesh-lane consumer: the
 /// compute-written vout buffer (Storage|VERTEX|COPY_SRC) binds as a VERTEX
 /// BUFFER at the stride-32 mesh layout, indexed by DrawIndexed. `vp`: the
-/// column-major 16-float view-projection; `color`: the flat 4-float output
-/// color (unshaded witness stage). `clear_first`: the R127-R129 view-render
+/// column-major 16-float view-projection; `color`: the 4-float ALBEDO;
+/// `light`: the caller-normalized 3-float light direction; `ambient`: the
+/// Lambert floor (PART 7: fs_skin applies the mesh lane's Lambert composition;
+/// ambient=1.0 reproduces the pre-part-7 flat-color output byte-exactly).
+/// `clear_first`: the R127-R129 view-render
 /// convention (1 clears the scene attachment to the standing clear value AND
-/// the light target to black opaque; 0 loads them). FAIL-CLOSED (rc form: 0 =
-/// success, 1 = refusal/failure): unready host, NULL vp/color, clear_first
-/// outside {0,1}, the lane NOT LIVE (the pre-setup U2 form), the PRE-POSE U2
-/// form, a non-finite vp/color entry, or a latched/failed creation. REQUIRES
+/// the light target to black opaque; 0 loads them). PART 7: the pass carries
+/// the standing depth-stencil attachment (skinned geometry occludes AND is
+/// occluded in the shared depth buffer). FAIL-CLOSED (rc form: 0 =
+/// success, 1 = refusal/failure): unready host, NULL vp/color/light,
+/// clear_first outside {0,1}, the lane NOT LIVE (the pre-setup U2 form), the
+/// PRE-POSE U2 form, a non-finite vp/color/light entry or ambient, or a
+/// latched/failed creation. REQUIRES
 /// the standard draw-prerequisite class (cap bit0); returns 0 on success, 1 on
 /// refusal.
-int nh3d_compute_skin_render_3d(const float *vp, const float *color, int clear_first) {
+int nh3d_compute_skin_render_3d(const float *vp, const float *color,
+                                const float *light, float ambient, int clear_first) {
     if (!g_ctx.ready) return 1;
     nh_gi_ensure();
     Nh3dHost h;
@@ -2209,7 +2216,7 @@ int nh3d_compute_skin_render_3d(const float *vp, const float *color, int clear_f
     h.sampler = g_ctx.asamp;
     h.width = (uint32_t)g_ctx.ow;
     h.height = (uint32_t)g_ctx.oh;
-    return nh3d_compute_skin_render(&h, vp, color, clear_first);
+    return nh3d_compute_skin_render(&h, vp, color, light, ambient, clear_first);
 }
 
 // ---- Shadow comparison-bias / eye-distance state knobs (round 104) ---------

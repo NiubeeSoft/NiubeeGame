@@ -189,6 +189,104 @@ def quad_ground_truth():
     return bytes(out)
 
 
+def solid_png(rgb):
+    """4x4 RGBA solid-color PNG (part 8 slot assets: distinct, decodable
+    payloads for the non-baseColor slot textures - import-level witnesses do
+    not probe their texels, but distinct colors keep records distinguishable)."""
+    im = Image.new("RGBA", (4, 4), (rgb[0], rgb[1], rgb[2], 255))
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def slot_scene(png_a, png_b, png_c, png_d):
+    """Part 8 slot scene: the fixed quad geometry + FOUR images (A quadrant,
+    B/C/D solids) and ONE material exercising every slot:
+      baseColorTexture        -> texture 0 (image A)   [the witnessed lane]
+      metallicRoughnessTexture-> texture 1 (image B)   [inside pbr, per spec]
+      normalTexture           -> texture 2 (image C), scale 0.75
+      occlusionTexture        -> texture 3 (image D), strength 0.5, texCoord 1
+      emissiveTexture         -> texture 1 (image B AGAIN - the cross-slot
+                                 dedup witness: B decodes ONCE, texs==4 not 5)
+    Expected resolution (material 0): base_tex=0; slots MR tex=1 tc=0,
+    NRM tex=2 tc=0 scale=0.75, OCC tex=3 tc=1 strength=0.5, EMI tex=1 tc=0
+    (dedup hit on B). Reports: aggregate TEXTURE_SKIPPED(0) at parse + four
+    GLTF_R_SLOT_*_STORED(0) at resolve (MR, NRM, OCC, EMI order)."""
+    pos = [-1, 1, 0, 1, 1, 0, 1, -1, 0, -1, -1, 0]
+    nrm = [0, 0, 1] * 4
+    uv = [0, 0, 1, 0, 1, 1, 0, 1]
+    idx = [0, 3, 2, 0, 2, 1]
+    bin_data = b""
+    def align4():
+        nonlocal bin_data
+        pad = (-len(bin_data)) % 4
+        bin_data += b"\x00" * pad
+    align4()
+    bv_pos = len(bin_data); bin_data += struct.pack("<%df" % len(pos), *pos)
+    align4()
+    bv_nrm = len(bin_data); bin_data += struct.pack("<%df" % len(nrm), *nrm)
+    align4()
+    bv_uv = len(bin_data); bin_data += struct.pack("<%df" % len(uv), *uv)
+    align4()
+    bv_idx = len(bin_data); bin_data += struct.pack("<%dH" % len(idx), *idx)
+    align4()
+    bv_a = len(bin_data); bin_data += png_a
+    align4()
+    bv_b = len(bin_data); bin_data += png_b
+    align4()
+    bv_c = len(bin_data); bin_data += png_c
+    align4()
+    bv_d = len(bin_data); bin_data += png_d
+    jobj = {
+        "asset": {"version": "2.0", "generator": "niubee-gen-test-gltf-tex"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "SlotNode", "mesh": 0}],
+        "meshes": [{"primitives": [{
+            "mode": 4,
+            "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+            "indices": 3, "material": 0}]}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+            {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": bv_pos, "byteLength": len(pos) * 4},
+            {"buffer": 0, "byteOffset": bv_nrm, "byteLength": len(nrm) * 4},
+            {"buffer": 0, "byteOffset": bv_uv, "byteLength": len(uv) * 4},
+            {"buffer": 0, "byteOffset": bv_idx, "byteLength": len(idx) * 2},
+            {"buffer": 0, "byteOffset": bv_a, "byteLength": len(png_a)},
+            {"buffer": 0, "byteOffset": bv_b, "byteLength": len(png_b)},
+            {"buffer": 0, "byteOffset": bv_c, "byteLength": len(png_c)},
+            {"buffer": 0, "byteOffset": bv_d, "byteLength": len(png_d)},
+        ],
+        "buffers": [{"byteLength": len(bin_data)}],
+        "materials": [{
+            "name": "SlotMat",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9,
+                "baseColorTexture": {"index": 0},
+                "metallicRoughnessTexture": {"index": 1},
+            },
+            "normalTexture": {"index": 2, "scale": 0.75},
+            "occlusionTexture": {"index": 3, "strength": 0.5, "texCoord": 1},
+            "emissiveTexture": {"index": 1},
+        }],
+        "samplers": [{"wrapS": 33071, "wrapT": 10497, "minFilter": 9728, "magFilter": 9985}],
+        "textures": [{"source": 0, "sampler": 0}, {"source": 1, "sampler": 0},
+                     {"source": 2, "sampler": 0}, {"source": 3, "sampler": 0}],
+        "images": [{"bufferView": 4, "mimeType": "image/png"},
+                   {"bufferView": 5, "mimeType": "image/png"},
+                   {"bufferView": 6, "mimeType": "image/png"},
+                   {"bufferView": 7, "mimeType": "image/png"}],
+    }
+    return jobj, bin_data
+
+
 def base_scene(png_bytes, two_prims=False, sampler=None, texture=None, image=None):
     """The textured-quad scene; geometry fixed, texture slots parameterized."""
     # Geometry: quad in XY plane facing +Z, CCW from outside (the engine's
@@ -559,6 +657,80 @@ def main():
         ("KHR_TT_EXTREQ", mutate(kmTtExtReq), E_EXTENSION),
     ]
 
+    # ---- part 8: non-baseColor texture slots (stored + reported) ----
+    # Four images: A quadrant (baseColor), B/C/D solids. B is referenced TWICE
+    # (metallicRoughness + emissive) - the cross-slot dedup witness: B decodes
+    # ONCE, so texs == 4 (not 5). Expected resolution (material 0):
+    #   base_tex=0; MR tex=1 tc=0 scale=1 strength=1;
+    #   NRM tex=2 tc=0 scale=0.75 strength=1; OCC tex=3 tc=1 scale=1
+    #   strength=0.5; EMI tex=1 (dedup hit) tc=0 scale=1 strength=1.
+    # Reports: aggregate TEXTURE_SKIPPED(0) at parse + four
+    # GLTF_R_SLOT_*_STORED(0) at resolve (MR, NRM, OCC, EMI order) = 5 total.
+    png_b = solid_png((200, 40, 200))   # magenta - MR + EMI (shared)
+    png_c = solid_png((40, 200, 200))   # cyan    - NRM
+    png_d = solid_png((200, 120, 40))   # orange  - OCC
+    j, b = slot_scene(png, png_b, png_c, png_d)
+    slot_glb = glb_pack(j, b)
+
+    def smut(fn):
+        jj, bb = slot_scene(png, png_b, png_c, png_d)
+        fn(jj)
+        return glb_pack(jj, bb)
+
+    def ms_mr_notobj(j):
+        j["materials"][0]["pbrMetallicRoughness"]["metallicRoughnessTexture"] = 5
+    def ms_nrm_no_index(j):
+        j["materials"][0]["normalTexture"] = {}
+    def ms_occ_index_neg(j):
+        j["materials"][0]["occlusionTexture"] = {"index": -1}
+    def ms_emi_index_str(j):
+        j["materials"][0]["emissiveTexture"] = {"index": "0"}
+    def ms_nrm_texcoord_str(j):
+        j["materials"][0]["normalTexture"] = {"index": 2, "texCoord": "x"}
+    def ms_nrm_scale_str(j):
+        j["materials"][0]["normalTexture"] = {"index": 2, "scale": "x"}
+    def ms_mr_tex_oor(j):
+        j["materials"][0]["pbrMetallicRoughness"]["metallicRoughnessTexture"] = {"index": 9}
+    def ms_occ_img_no_bv(j):
+        del j["images"][3]["bufferView"]
+    def ms_mr_khr_uncurated(j):
+        j["materials"][0]["pbrMetallicRoughness"]["metallicRoughnessTexture"] = \
+            {"index": 1, "extensions": {"KHR_something": {}}}
+    def ms_mr_tt_texcoord(j):
+        j["materials"][0]["pbrMetallicRoughness"]["metallicRoughnessTexture"] = \
+            {"index": 1, "extensions": {"KHR_texture_transform": {"texCoord": 1}}}
+
+    slot_rejects = [
+        ("SLOT_MR_NOTOBJ", smut(ms_mr_notobj), E_TEXTURE),
+        ("SLOT_NRM_NO_INDEX", smut(ms_nrm_no_index), E_TEXTURE),
+        ("SLOT_OCC_INDEX_NEG", smut(ms_occ_index_neg), E_TEXTURE),
+        ("SLOT_EMI_INDEX_STR", smut(ms_emi_index_str), E_TEXTURE),
+        ("SLOT_NRM_TC_STR", smut(ms_nrm_texcoord_str), E_FIELD),
+        ("SLOT_NRM_SCALE_STR", smut(ms_nrm_scale_str), E_FIELD),
+        ("SLOT_MR_TEX_OOR", smut(ms_mr_tex_oor), E_TEXTURE),
+        ("SLOT_OCC_IMG_NO_BV", smut(ms_occ_img_no_bv), E_TEXTURE),
+        ("SLOT_MR_KHR_UNCURATED", smut(ms_mr_khr_uncurated), E_EXTENSION),
+        ("SLOT_MR_TT_TEXCOORD", smut(ms_mr_tt_texcoord), E_EXT_PAYLOAD),
+    ]
+
+    # ---- part 8: graceful-skip slot scene (the baseColor lane's degradation
+    # mirrors, pinned for the slot lanes too). SAME document shape as the slot
+    # oracle scene except: image C (the NRM payload) is signature-only junk
+    # (undecodable -> GLTF_R_TEXTURE_SKIPPED, NRM tex stays -1) and texture 3
+    # (the OCC ref) carries NO source (source-less -> GLTF_R_TEXTURE_SKIPPED,
+    # OCC tex stays -1). Expected: base A -> tex 0; MR B -> tex 1 (stored);
+    # NRM skip; OCC skip; EMI dedup-hits B -> tex 1 (stored). texs == 2 (A+B;
+    # C never decodes, D stays unreferenced). Reports (deterministic order):
+    # aggregate TEXTURE_SKIPPED(0), MR_STORED(0), TEXTURE_SKIPPED(0) [NRM],
+    # TEXTURE_SKIPPED(0) [OCC], EMI_STORED(0) = 5 total; ZERO NRM/OCC
+    # SLOT_STORED reports (nothing was stored for those slots). The skipped
+    # slots KEEP their parse-level params (NRM scale 0.75, OCC strength 0.5 +
+    # texCoord 1) - reference data survives a payload failure.
+    junk_png = b"\x89PNG\r\n\x1a\n"
+    j, b = slot_scene(png, png_b, junk_png, png_d)
+    j["textures"][3] = {"sampler": 0}
+    slotb_glb = glb_pack(j, b)
+
     with open(OUT, "w") as f:
         f.write("// --------------------------------------------------------------------\n")
         f.write("// GENERATED FILE - DO NOT EDIT BY HAND.\n")
@@ -627,12 +799,52 @@ def main():
             f.write(f'pub const GTT_KRJ{i}_NAME: str = "{name}"\n')
             f.write(f"pub const GTT_KRJ{i}_CODE: u64 = {code}u64\n")
             emit_bytes(f, f"GTT_KRJ{i}_BYTES", data)
+        # ---- part 8: non-baseColor texture slots (stored + reported) ----
+        f.write("// ---- non-baseColor texture slots (Arc A deepening part 8) ----\n")
+        f.write("// The four remaining textureInfo slots (metallicRoughness /\n")
+        f.write("// normal / occlusion / emissive) parse + resolve + report;\n")
+        f.write("// NO render path honors them yet (the unlit precedent: data,\n")
+        f.write("// not behavior). Image B is referenced by BOTH metallicRoughness\n")
+        f.write("// and emissive - the cross-slot dedup witness (texs == 4, not 5).\n")
+        f.write("// Expected resolution (material 0) is hand-computed below; the\n")
+        f.write("// report contract is aggregate TEXTURE_SKIPPED(0) + four\n")
+        f.write("// GLTF_R_SLOT_*_STORED(0) in MR/NRM/OCC/EMI order.\n")
+        emit_bytes(f, "GTT_SLOT_GLB", slot_glb)
+        f.write("pub const GTT_SLOT_TEXS_N: u64 = 4u64\n")
+        f.write("pub const GTT_SLOT_BASE_TEX: i64 = 0i64\n")
+        f.write("pub const GTT_SLOT_EXPECT_TEX: [i64; 4] = [1i64, 2i64, 3i64, 1i64]\n")
+        f.write("pub const GTT_SLOT_EXPECT_TC: [u64; 4] = [0u64, 0u64, 1u64, 0u64]\n")
+        f.write("pub const GTT_SLOT_EXPECT_SCALE: [f32; 4] = [" + ", ".join(lit_f32(x) for x in [1.0, 0.75, 1.0, 1.0]) + "]\n")
+        f.write("pub const GTT_SLOT_EXPECT_STRENGTH: [f32; 4] = [" + ", ".join(lit_f32(x) for x in [1.0, 1.0, 0.5, 1.0]) + "]\n")
+        f.write("pub const GTT_SLOT_REPORT_N: u64 = 5u64\n\n")
+        f.write("// ---- slot rejection battery ----\n")
+        f.write(f"pub const GTT_SRJ_N: u64 = {len(slot_rejects)}u64\n\n")
+        for i, (name, data, code) in enumerate(slot_rejects):
+            f.write(f"// case {i}: {name} -> code {code}\n")
+            f.write(f'pub const GTT_SRJ{i}_NAME: str = "{name}"\n')
+            f.write(f"pub const GTT_SRJ{i}_CODE: u64 = {code}u64\n")
+            emit_bytes(f, f"GTT_SRJ{i}_BYTES", data)
+        # ---- part 8: graceful-skip slot scene ----
+        f.write("// ---- graceful-skip slot scene (part 8) ----\n")
+        f.write("// NRM payload undecodable + OCC texture source-less: both skip\n")
+        f.write("// gracefully (TEXTURE_SKIPPED, tex stays -1, NO SLOT_STORED);\n")
+        f.write("// MR/EMI still store; EMI dedup-hits B. The skipped slots keep\n")
+        f.write("// their parse-level params (scale/strength/texCoord verbatim).\n")
+        emit_bytes(f, "GTT_SLOTB_GLB", slotb_glb)
+        f.write("pub const GTT_SLOTB_TEXS_N: u64 = 2u64\n")
+        f.write("pub const GTT_SLOTB_BASE_TEX: i64 = 0i64\n")
+        f.write("pub const GTT_SLOTB_MR_TEX: i64 = 1i64\n")
+        f.write("pub const GTT_SLOTB_EMI_TEX: i64 = 1i64\n")
+        f.write("pub const GTT_SLOTB_REPORT_N: u64 = 5u64\n\n")
 
     print(f"wrote {OUT} ({os.path.getsize(OUT)} bytes)")
     print(f"  quad_glb={len(quad_glb)}B uri_glb={len(uri_glb)}B rejects={len(rejects)}")
     for name, _, code in rejects:
         print(f"    RJ {name} -> {code}")
     print(f"  KHR assets: off/ofs/rot/rotsc/def/es/unlit/all + {len(khr_rejects)} KHR rejects")
+    print(f"  part-8 slots: slot_glb={len(slot_glb)}B slotb_glb={len(slotb_glb)}B + {len(slot_rejects)} slot rejects")
+    for name, _, code in slot_rejects:
+        print(f"    SRJ {name} -> {code}")
     print(f"    khrrot_uv={[repr(x) for x in khrrot_uv]}")
     print(f"    khrrsc_uv={[repr(x) for x in khrrsc_uv]}")
     print(f"    khrrotneg_uv={[repr(x) for x in khrrotneg_uv]}")

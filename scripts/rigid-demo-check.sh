@@ -42,6 +42,11 @@
 # cache records outlive the contact gaps - the idle counter reaches the
 # hysteresis window and recontacts within it find the carry available;
 # pre-B14 the cache was empty at every recontact) -
+# PLUS the R132 island-sleep witness (island_sleep_unit: the settled stack's
+# WHOLE island enters sleep on ONE tick under the shipped gated policy -
+# unit=true, the B12 deadlock's closure face - and the disturbed re-settle
+# pays single-digit wake events vs the per-body churn class the fixed suite
+# pins at 17) -
 # with the wasip1 leg BYTE-IDENTICAL to the native one
 # (pure computation: no clock, no filesystem, no argv; the minimal WASI shim
 # runner scripts/run-wasm.js imports only fd_write + proc_exit). Exits
@@ -84,6 +89,7 @@ echo "$OUT" | grep -q "\[rigid\] spring_stretch stretch=[0-9]\+ expect=[0-9]\+ e
 echo "$OUT" | grep -q "\[rigid\] hinge_limits max_theta=7[0-9]\+ at_bound=[1-9][0-9]* e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge limit witness failed (containment/non-vacuity?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] motor_spin conv=15 min_wz=-3000 final_wz=-2999 ok=true" || { echo "FAIL: motor spin-up witness failed (convergence/convention?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] motor_hold drift=[0-9]\+ wz=0 v=0 ok=true" || { echo "FAIL: motor hold witness failed (frozen-against-gravity?)"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] island_sleep_unit settled_at=[1-9][0-9]* unit=true wakes_post=[0-9]\+ resettled_at=[1-9][0-9]* ok=true" || { echo "FAIL: island-sleep unit witness failed (unit sleep / wake payoff?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
 

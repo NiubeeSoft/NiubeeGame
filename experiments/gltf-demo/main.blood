@@ -141,11 +141,37 @@ namespace gltf.demo
 //   The cubic scene's BMP (t=1 endpoint frame) travels as a sixth hex line
 //   ([gd] hex6=...) for the cross-leg byte-identity contract.
 //
+// Part-8 witnesses (Arc A deepening part 8, GD7_* assets from
+// glb_slot_data.blood / gen-slot-glb.py): non-baseColor texture slots +
+// sparse strictly-increasing enforcement. IMPORT-LEVEL ONLY - no render path
+// honors a slot yet (the unlit precedent: data, not behavior), so there is NO
+// pixel leg and NO new BMP hex line (the X4/X5 import-shape precedent):
+//   V1 slot-import    - the slot GLB imports with all four slots resolved
+//                       (shape + 4 decoded textures from 5 references).
+//   V2 slot-fields    - every slot's fields element-wise exact vs the
+//                       generator oracle (kind, tex index, texCoord, scale,
+//                       strength - the OCC slot pins the texCoord STORE
+//                       decision: texCoord 1 stored, NOT refused).
+//   V3 slot-dedup     - image B referenced by BOTH metallicRoughness and
+//                       emissive decodes ONCE (texs == 4, MR/EMI share tex 1).
+//   V4 slot-reports   - exactly one GLTF_R_SLOT_*_STORED per slot at material
+//                       index 0 (stored-but-unhonored honesty reports).
+//   V5 slot-reject    - a malformed slot reference refuses fail-closed
+//                       (exact code + empty payloads incl. mat_slots).
+//   V6 sparse-dec-reject / sparse-dup-reject - decreasing [2,0] and duplicate
+//                       [0,0] sparse indices refuse GLTF_E_SPARSE (the
+//                       part-5 leniency gap CLOSED; spec 3.6.2.3 MUST).
+//   V7 sparse-inc-identical - the increasing-with-gap [0,2] pair imports
+//                       ELEMENT-WISE IDENTICAL to its dense twin (the
+//                       enforcement changes no valid-asset behavior).
+//
 // Dual-leg contract (skin-demo precedent): BMP byte GENERATION is pure
 // computation shared by both legs; DISK WRITING is native-only (the wasip1
 // libc lacks openat/unlinkat); the wasip1 leg transports its bytes as hex
 // and scripts/gltf-demo-check.sh compares the payloads literally for
-// cross-leg byte identity.
+// cross-leg byte identity. The part-8 witnesses are import-level contract
+// lines printed by the SHARED gd_core, so both legs emit them identically
+// and the check script greps both.
 //
 // Coordinate conventions (pinned by the unit tests, witnessed here): the
 // engine is right-handed +Y-up CCW-from-outside, IDENTICAL to glTF 2.0, so
@@ -862,7 +888,75 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) nee
     }
     say("[gd] cubic-det=${cubic_det}\n")?
     say("[gd] bmp6-bytes=${bmp_c6.len()}\n")?
-    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det && khr_shape_ok && uvbake_ok && shift_ok && emis_ok && unlit_ok && khr_rot_shape_ok && rotuv_ok && rotpix_ok && cubic_shape_ok && mid6_ok && motion6_ok && lindiff6_ok && cubic_det
+    // ---- PART 8 witnesses (V series, GD7_* assets from glb_slot_data.blood /
+    // gen-slot-glb.py): non-baseColor texture slots + sparse strictly-increasing
+    // enforcement. IMPORT-LEVEL ONLY - no render path honors a slot yet (the
+    // unlit precedent: data, not behavior), so there is NO pixel leg and NO new
+    // BMP hex line (the X4/X5 import-shape precedent applies). ----
+    let imp7 = niubee.runtime.gltf_import(GD7_SCENE_GLB)
+    let slot_shape_ok = imp7.ok && imp7.nodes.len() == GD7_NODE_N && imp7.meshes.len() == GD7_MESHREC_N && imp7.mats.len() == GD7_MAT_N && imp7.texs.len() == GD7_TEX_N
+    say("[gd] slot-import=${slot_shape_ok} nodes=${imp7.nodes.len()}/${GD7_NODE_N} meshes=${imp7.meshes.len()}/${GD7_MESHREC_N} mats=${imp7.mats.len()}/${GD7_MAT_N} texs=${imp7.texs.len()}/${GD7_TEX_N}\n")?
+    let slot_fields_ok = false
+    let slot_dedup_ok = false
+    let slot_reports_ok = false
+    if slot_shape_ok {
+        let ms = imp7.mat_slots
+        // V2: slot fields element-wise exact vs the generator oracle (all four
+        // slots, all five fields each - never folded).
+        let f0 = ms[0].kind == niubee.runtime.GLTF_SLOT_MR && ms[0].tex == GD7_SLOT_TEX[0] && ms[0].tex_coord == GD7_SLOT_TC[0] && ms[0].scale == GD7_SLOT_SCALE[0] && ms[0].strength == GD7_SLOT_STRENGTH[0]
+        let f1 = ms[1].kind == niubee.runtime.GLTF_SLOT_NRM && ms[1].tex == GD7_SLOT_TEX[1] && ms[1].tex_coord == GD7_SLOT_TC[1] && ms[1].scale == GD7_SLOT_SCALE[1] && ms[1].strength == GD7_SLOT_STRENGTH[1]
+        let f2 = ms[2].kind == niubee.runtime.GLTF_SLOT_OCC && ms[2].tex == GD7_SLOT_TEX[2] && ms[2].tex_coord == GD7_SLOT_TC[2] && ms[2].scale == GD7_SLOT_SCALE[2] && ms[2].strength == GD7_SLOT_STRENGTH[2]
+        let f3 = ms[3].kind == niubee.runtime.GLTF_SLOT_EMI && ms[3].tex == GD7_SLOT_TEX[3] && ms[3].tex_coord == GD7_SLOT_TC[3] && ms[3].scale == GD7_SLOT_SCALE[3] && ms[3].strength == GD7_SLOT_STRENGTH[3]
+        slot_fields_ok = ms.len() == 4u64 && imp7.mats[0].base_tex == GD7_BASE_TEX && f0 && f1 && f2 && f3
+        say("[gd] slot-fields=${slot_fields_ok}\n")?
+        // V3: dedup - image B referenced by BOTH metallicRoughness and
+        // emissive decodes ONCE: 5 references over 4 unique images -> 4
+        // records, MR and EMI sharing tex 1. A per-slot re-decode fires this.
+        slot_dedup_ok = imp7.texs.len() == 4u64 && ms[0].tex == 1i64 && ms[3].tex == 1i64 && ms[0].tex == ms[3].tex
+        say("[gd] slot-dedup=${slot_dedup_ok}\n")?
+        // V4: stored-but-unhonored reports - exactly one GLTF_R_SLOT_*_STORED
+        // per slot at material index 0 (kinds counted individually).
+        let mr_n = 0u64
+        let nrm_n = 0u64
+        let occ_n = 0u64
+        let emi_n = 0u64
+        let ri7 = 0u64
+        while ri7 < imp7.reports.len() {
+            let kd = imp7.reports[ri7].kind
+            let ix = imp7.reports[ri7].index
+            if kd == niubee.runtime.GLTF_R_SLOT_MR_STORED && ix == 0u64 { mr_n = mr_n + 1u64 }
+            if kd == niubee.runtime.GLTF_R_SLOT_NRM_STORED && ix == 0u64 { nrm_n = nrm_n + 1u64 }
+            if kd == niubee.runtime.GLTF_R_SLOT_OCC_STORED && ix == 0u64 { occ_n = occ_n + 1u64 }
+            if kd == niubee.runtime.GLTF_R_SLOT_EMI_STORED && ix == 0u64 { emi_n = emi_n + 1u64 }
+            ri7 = ri7 + 1u64
+        }
+        slot_reports_ok = mr_n == 1u64 && nrm_n == 1u64 && occ_n == 1u64 && emi_n == 1u64
+        say("[gd] slot-reports=${slot_reports_ok} mr=${mr_n} nrm=${nrm_n} occ=${occ_n} emi=${emi_n}\n")?
+    }
+    // V5: malformed slot reference refuses fail-closed (exact code + empty
+    // payloads INCLUDING the additive mat_slots vector).
+    let imp7r = niubee.runtime.gltf_import(GD7_REJECT_GLB)
+    let slot_reject_ok = !imp7r.ok && imp7r.err == GD7_REJECT_CODE && imp7r.nodes.len() == 0u64 && imp7r.meshes.len() == 0u64 && imp7r.mats.len() == 0u64 && imp7r.reports.len() == 0u64 && imp7r.texs.len() == 0u64 && imp7r.mat_slots.len() == 0u64
+    say("[gd] slot-reject=${slot_reject_ok} err=${imp7r.err}\n")?
+    // V6/V7: sparse strictly-increasing enforcement (the part-5 leniency gap
+    // CLOSED). Decreasing [2,0] and duplicate [0,0] refuse GLTF_E_SPARSE; the
+    // increasing-with-gap [0,2] pair imports ELEMENT-WISE IDENTICAL to its
+    // dense twin (the enforcement changes no valid-asset behavior).
+    let imp7d = niubee.runtime.gltf_import(GD7_SDEC_GLB)
+    let sdec_ok = !imp7d.ok && imp7d.err == GD7_SPARSE_CODE && imp7d.nodes.len() == 0u64 && imp7d.meshes.len() == 0u64 && imp7d.mat_slots.len() == 0u64
+    let imp7u = niubee.runtime.gltf_import(GD7_SDUP_GLB)
+    let sdup_ok = !imp7u.ok && imp7u.err == GD7_SPARSE_CODE && imp7u.nodes.len() == 0u64 && imp7u.meshes.len() == 0u64 && imp7u.mat_slots.len() == 0u64
+    let imp7a = niubee.runtime.gltf_import(GD7_SINC_GLB)
+    let imp7z = niubee.runtime.gltf_import(GD7_SDEN_GLB)
+    let sinc_ok = false
+    if imp7a.ok && imp7z.ok {
+        let wma = niubee.runtime.gltf_world_meshes(imp7a)
+        let wmz = niubee.runtime.gltf_world_meshes(imp7z)
+        sinc_ok = wma.len() > 0u64 && wma.len() == wmz.len() && gd_meshes_eq(wma, wmz)
+    }
+    let sparse_mono_ok = sdec_ok && sdup_ok && sinc_ok
+    say("[gd] sparse-monotonic dec-reject=${sdec_ok} dup-reject=${sdup_ok} inc-identical=${sinc_ok}\n")?
+    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det && khr_shape_ok && uvbake_ok && shift_ok && emis_ok && unlit_ok && khr_rot_shape_ok && rotuv_ok && rotpix_ok && cubic_shape_ok && mid6_ok && motion6_ok && lindiff6_ok && cubic_det && slot_shape_ok && slot_fields_ok && slot_dedup_ok && slot_reports_ok && slot_reject_ok && sparse_mono_ok
     return (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6)
 }
 

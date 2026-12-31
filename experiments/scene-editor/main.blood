@@ -216,8 +216,41 @@ namespace scene.editor
 // glyphs paint at the handle positions (off-frame offsets clamp to the frame
 // edges); the hedit-selected glyph paints white. Mouse-dragging handles and
 // control arms remain documented follow-ups.
+//
+// DOCK / RESIZABLE PANEL LAYOUT (Arc D deepening part 12): the editor's pane
+// geometry becomes STATE instead of hardcoded renderer constants - the
+// loop-owned niubee.runtime.SeLayout (one rectangle per pane; the pkg/ui
+// State stays Copy, m2 lesson) travels into se_render_frame as a parameter,
+// and every pane draw reads its geometry from it. The DEFAULT layout
+// (se_layout_default) reproduces the pre-layout hardcoded geometry EXACTLY
+// (the neutrality contract: all prior scenarios stay byte-unchanged at the
+// default, witnessed by the BMP byte-identity check). Keyboard resizing:
+// 'g' (103 - free: the standing bindings are a/z/y/s/n/o/f/e/r/p/k/c/t/m/h/
+// ,/./[/]/-=/+ plus arrows/F2/F5/Tab/Del/Enter/Esc/Backspace/Home/End) enters
+// RESIZE mode; while active, Tab cycles the selected pane (tree -> props ->
+// preview -> timeline), the arrows resize it by SE_LAYOUT_RESIZE_STEP (8px,
+// on the default geometry's 4px grid; Left/Right = width, Up/Down = height),
+// Escape/'g' leave (the hedit-mode binding-switch precedent - the Copy State
+// mirror drives draw()'s branch). Bounds clamp fail-closed (the animseek
+// clamp precedent: markers print the APPLIED value; tree/props carry no
+// height dimension - reason=nodim refusal). The grammar twin `layoutset
+// <pane> <dim> <value>` (opcode 42) converges on the SAME core applier
+// (se_layout_apply - one clamping path, the se_anim_key/se_anim_key_e
+// precedent) and joins the play lock (uniformity: layout IS session UI state;
+// the keyboard twins auto-lock via the pseudo range). The CURVE-OVERLAP
+// resolution: the timeline's height is resizable and the curve frame anchors
+// to the pane's BOTTOM band (the core's derived getters), so enlarging the
+// timeline lifts the pane top and gives track rows 5-7 room instead of
+// overlapping them (the R131 documented limitation; scenario AA-pixels pins
+// both states + the revert's byte-identity). UNDO policy: layout changes are
+// NOT undoable (chrome state, not document history - the selection/collapse-
+// set precedent). PERSISTENCE: session-only (the scene-doc schema stays
+// precious; layout is per-user chrome preference - a future store would be
+// separate from the scene document). Multi-window/dock-to-edges is DEFERRED
+// (the single-window framebuffer architecture is the host pattern; this
+// per-pane state IS the prerequisite - documented).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -275,6 +308,18 @@ const SE_APP_ANIM_EASE_CYCLE: u64 = 112u64
 const SE_APP_ANIM_HANDLE_TOGGLE: u64 = 113u64
 const SE_APP_ANIM_HANDLE_SIDE: u64 = 114u64
 const SE_APP_ANIM_HANDLE_NUDGE: u64 = 115u64
+// Layout twins (Arc D deepening part 12): TOGGLE ('g') enters/leaves the
+// resize mode; PANE_CYCLE (Tab while active) advances the selected pane
+// (tree -> props -> preview -> timeline); RESIZE (arrows while active) moves
+// the selected pane's dimension by SE_LAYOUT_RESIZE_STEP and commits through
+// the core applier (se_layout_resize - one clamping path with the grammar
+// twin `layoutset`). The direction rides the payload (0=up h+, 1=down h-,
+// 2=left w-, 3=right w+). All sit in the pseudo-op range, so the play-mode
+// edit lock covers them automatically - matching the grammar form's explicit
+// lock membership (se_op_play_locked), so keyboard and script agree mid-play.
+const SE_APP_LAYOUT_TOGGLE: u64 = 116u64
+const SE_APP_LAYOUT_PANE_CYCLE: u64 = 117u64
+const SE_APP_LAYOUT_RESIZE: u64 = 118u64
 /// Handle-edit side words (the marker witnesses print WORDS, never bare
 /// numbers - the se_ease_label precedent).
 const SE_HEDIT_SIDE_OUT: u64 = 0u64
@@ -338,6 +383,11 @@ const SE_SLOT: u32 = 1u32
     /// active, the arrows nudge the selected Bezier handle instead of walking
     /// the tree (the editing-flag binding-switch precedent).
     hedit: bool
+    /// Mirror of the loop-owned resize-mode active flag (Arc D deepening
+    /// part 12): draw() switches its key bindings on it - while the mode is
+    /// active, the arrows resize the selected pane and Tab cycles panes
+    /// (the hedit-flag binding-switch precedent).
+    lmode: bool
     /// Packed UI action queue (nav + edit), FIFO within a frame; the loop
     /// drains it through se_run_cmd in order after each poll batch.
     act_q: [u64; 16]
@@ -350,7 +400,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn st_new() -> State {
-    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, act_q: [0u64; 16], act_qn: 0u64 }
+    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, act_q: [0u64; 16], act_qn: 0u64 }
 }
 
 /// Push one packed action onto the State queue (drop on overflow).
@@ -415,6 +465,22 @@ fn hnd_new() -> HandleState {
     return HandleState { active: false, key_t: 0.0f32, side: SE_HEDIT_SIDE_OUT }
 }
 
+/// Loop-owned resize-mode state (Arc D deepening part 12): which pane the
+/// arrows resize while the mode is active. Loop-owned like the edit buffer
+/// and the handle selection (the pkg/ui State stays Copy - m2 lesson; the
+/// Copy mirror carries only the active flag for draw()'s binding switch).
+struct ResizeState {
+    active: bool
+    /// SE_PANE_* identifier of the selected pane (the cycle walks them in
+    /// order; the default selection is the timeline - the curve-overlap
+    /// resolution's headline pane).
+    pane: u64
+}
+
+fn rsz_new() -> ResizeState {
+    return ResizeState { active: false, pane: niubee.runtime.SE_PANE_TIMELINE }
+}
+
 struct EditorUi {
     ed: EditState
     collapsed: Vec<u64>
@@ -429,10 +495,18 @@ struct EditorUi {
     anim_chan: str
     /// Handle-edit selection state (Arc D deepening part 11).
     hnd: HandleState
+    /// Pane layout (Arc D deepening part 12): the authoritative geometry
+    /// every pane draw reads from (se_render_frame takes it as a parameter).
+    /// Loop-owned; the DEFAULT reproduces the pre-layout hardcoded geometry
+    /// byte-identically (the neutrality contract). Session-only (no
+    /// persistence - the documented decision).
+    layout: niubee.runtime.SeLayout
+    /// Resize-mode selection state (Arc D deepening part 12).
+    rsz: ResizeState
 }
 
 fn ui_new() -> EditorUi {
-    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new() }
+    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new(), layout: niubee.runtime.se_layout_default(), rsz: rsz_new() }
 }
 
 /// Buffer contents as display text; fail-closed to "" on invalid UTF-8 (the
@@ -510,6 +584,10 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_ANIM_HANDLE_TOGGLE { return "animhandletoggle" }
     if op == SE_APP_ANIM_HANDLE_SIDE { return "animhandleside" }
     if op == SE_APP_ANIM_HANDLE_NUDGE { return "animhandlenudge" }
+    if op == niubee.runtime.SE_OP_LAYOUT_SET { return "layoutset" }
+    if op == SE_APP_LAYOUT_TOGGLE { return "layouttoggle" }
+    if op == SE_APP_LAYOUT_PANE_CYCLE { return "layoutpanecycle" }
+    if op == SE_APP_LAYOUT_RESIZE { return "layoutresize" }
     if op == SE_APP_NUDGE_X { return "nudge-x" }
     if op == SE_APP_NUDGE_Y { return "nudge-y" }
     if op == SE_APP_EDIT_OPEN_RENAME { return "editopen-rename" }
@@ -1641,6 +1719,90 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         say("[se] refused op=animhandlenudge node=${node} clip=${clip} ch=${chan} reason=refused\n")?
         return niubee.runtime.SE_REFUSED
     }
+    // ------------------------------------------------ Layout ops ---
+    // Dock / resizable panel layout (Arc D deepening part 12): the pane
+    // geometry lives in the loop-owned SeLayout (eui.layout); the grammar
+    // form `layoutset <pane> <dim> <value>` and the keyboard twins converge
+    // here on ONE handler set. The play lock already refused all of them
+    // mid-play at the top of this function (the core predicate for the
+    // grammar form, the pseudo-range rule for the twins - the uniformity
+    // precedent). Markers carry the APPLIED value (the animseek clamp
+    // precedent: out-of-range targets clamp silently, the witness shows what
+    // landed); incompatible pane/dim pairs refuse reason=nodim (tree/props
+    // carry no height dimension - their band is fixed chrome).
+    if op == niubee.runtime.SE_OP_LAYOUT_SET {
+        let pane = se_pane_of(cmd.a.clone())
+        let dim = se_dim_of(cmd.b.clone())
+        if pane >= niubee.runtime.SE_PANE_COUNT {
+            // Unreachable through the parse gate (the vocabulary validates at
+            // parse); fail-closed defense for direct dispatch callers.
+            say("[se] refused op=layoutset pane=${cmd.a} reason=badpane\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        if !niubee.runtime.se_layout_dim_ok(pane, dim) {
+            say("[se] refused op=layoutset pane=${se_pane_label(pane)} dim=${se_dim_label(dim)} reason=nodim\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let from = niubee.runtime.se_layout_dim_of(eui.layout, pane, dim)
+        eui.layout = niubee.runtime.se_layout_apply(eui.layout, pane, dim, cmd.num.to_u64())
+        let to = niubee.runtime.se_layout_dim_of(eui.layout, pane, dim)
+        say("[se] layout set pane=${se_pane_label(pane)} dim=${se_dim_label(dim)} from=${from} to=${to}\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == SE_APP_LAYOUT_TOGGLE {
+        // 'g' enters/leaves the resize mode (the hedit-toggle precedent).
+        if eui.rsz.active {
+            eui.rsz.active = false
+            say("[se] layout mode off\n")?
+            return niubee.runtime.SE_OK
+        }
+        eui.rsz.active = true
+        say("[se] layout mode on pane=${se_pane_label(eui.rsz.pane)}\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == SE_APP_LAYOUT_PANE_CYCLE {
+        // Tab while active: advance the selected pane (tree -> props ->
+        // preview -> timeline -> tree). Refuses outside the mode (the
+        // animhandleside reason=off precedent).
+        if !eui.rsz.active {
+            say("[se] refused op=layoutpanecycle reason=off\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let old = eui.rsz.pane
+        let next = (old + 1u64) % niubee.runtime.SE_PANE_COUNT
+        eui.rsz.pane = next
+        say("[se] layout pane from=${se_pane_label(old)} to=${se_pane_label(next)}\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == SE_APP_LAYOUT_RESIZE {
+        // Arrows while active: move the selected pane's dimension by
+        // SE_LAYOUT_RESIZE_STEP (dyadic-exact accumulation on the 4px grid)
+        // through the SAME core applier as the grammar form (one clamping
+        // path). Direction payload: 0=up h+, 1=down h-, 2=left w-, 3=right
+        // w+ (the handle-nudge payload precedent).
+        if !eui.rsz.active {
+            say("[se] refused op=layoutresize reason=off\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let pane = eui.rsz.pane
+        let pay = cmd.num.to_u64()
+        let dim = niubee.runtime.SE_DIM_W
+        let delta = 0i64
+        let step = niubee.runtime.SE_LAYOUT_RESIZE_STEP.to_i64()
+        if pay == 0u64 { dim = niubee.runtime.SE_DIM_H; delta = step }
+        else if pay == 1u64 { dim = niubee.runtime.SE_DIM_H; delta = 0i64 - step }
+        else if pay == 2u64 { delta = 0i64 - step }
+        else { delta = step }
+        if !niubee.runtime.se_layout_dim_ok(pane, dim) {
+            say("[se] refused op=layoutresize pane=${se_pane_label(pane)} dim=${se_dim_label(dim)} reason=nodim\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let from = niubee.runtime.se_layout_dim_of(eui.layout, pane, dim)
+        eui.layout = niubee.runtime.se_layout_resize(eui.layout, pane, dim, delta)
+        let to = niubee.runtime.se_layout_dim_of(eui.layout, pane, dim)
+        say("[se] layout resize pane=${se_pane_label(pane)} dim=${se_dim_label(dim)} from=${from} to=${to}\n")?
+        return niubee.runtime.SE_OK
+    }
     // Pure document ops: core dispatch.
     return niubee.runtime.se_apply(mut sess, cmd)
 }
@@ -1684,6 +1846,22 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .AnimHandleToggle)
         v.key(ui.KeyIn.Char { ch: 104 }, ui.Mods {}, .AnimHandleToggle) // h: leave handle mode
         v.key(ui.KeyIn.Char { ch: 106 }, ui.Mods {}, .AnimHandleSide)   // j: flip out/in side
+    } else if s.lmode {
+        // Resize mode (Arc D deepening part 12): the arrows resize the
+        // selected pane by SE_LAYOUT_RESIZE_STEP (Left/Right = width,
+        // Up/Down = height - bounds-clamped fail-closed through the core
+        // applier); Tab cycles the selected pane; Escape/'g' leave the mode
+        // (the hedit-mode binding-switch precedent - driven by the Copy State
+        // mirror of the loop-owned ResizeState). Every other key is UNBOUND
+        // here (the layout stays frozen while resizing - no accidental
+        // document edits mid-resize).
+        v.key(ui.KeyIn.Up, ui.Mods {}, .LayoutUp)
+        v.key(ui.KeyIn.Down, ui.Mods {}, .LayoutDown)
+        v.key(ui.KeyIn.Left, ui.Mods {}, .LayoutLeft)
+        v.key(ui.KeyIn.Right, ui.Mods {}, .LayoutRight)
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .LayoutPaneCycle)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .LayoutToggle)
+        v.key(ui.KeyIn.Char { ch: 103 }, ui.Mods {}, .LayoutToggle) // g: leave resize mode
     } else {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
         v.key(ui.KeyIn.Up, ui.Mods {}, .NavUp)
@@ -1742,6 +1920,11 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         // key under the scrub cursor. The grammar twins are `animhandle` /
         // `animhandleclear`; both converge on the core handle ops.
         v.key(ui.KeyIn.Char { ch: 104 }, ui.Mods {}, .AnimHandleToggle) // h: handle-edit mode
+        // Layout resize entry (Arc D deepening part 12): 'g' (103 - free:
+        // the standing bindings above plus m/h; investigated, no collision)
+        // enters the resize mode; the grammar twin is `layoutset <pane>
+        // <dim> <value>`; both converge on the core layout applier.
+        v.key(ui.KeyIn.Char { ch: 103 }, ui.Mods {}, .LayoutToggle) // g: resize mode
     }
     let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 18u8, 28u8, 1.0)), pad: ui.Insets.all(0.0) })
     v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
@@ -1799,6 +1982,40 @@ fn se_ease_label(mode: u64) -> str {
 fn se_hedit_side_label(side: u64) -> str {
     if side == SE_HEDIT_SIDE_IN { return "in".clone() }
     return "out".clone()
+}
+
+/// Pane word -> SE_PANE_* identifier (Arc D deepening part 12): the grammar
+/// form's cmd.a word; the parse gate already validated the vocabulary, so
+/// the sentinel fallthrough is unreachable on every live path (fail-safe).
+fn se_pane_of(word: str) -> u64 {
+    if word == "tree" { return niubee.runtime.SE_PANE_TREE }
+    if word == "props" { return niubee.runtime.SE_PANE_PROPS }
+    if word == "preview" { return niubee.runtime.SE_PANE_PREVIEW }
+    if word == "timeline" { return niubee.runtime.SE_PANE_TIMELINE }
+    return niubee.runtime.SE_PANE_COUNT
+}
+
+/// Dimension word -> SE_DIM_* identifier (Arc D deepening part 12): the
+/// grammar form's cmd.b word ("w"/"h"; the parse gate validates both).
+fn se_dim_of(word: str) -> u64 {
+    if word == "h" { return niubee.runtime.SE_DIM_H }
+    return niubee.runtime.SE_DIM_W
+}
+
+/// Pane identifier -> marker WORD (Arc D deepening part 12): the witnesses
+/// print words, never bare numbers (the se_ease_label precedent).
+fn se_pane_label(pane: u64) -> str {
+    if pane == niubee.runtime.SE_PANE_TREE { return "tree".clone() }
+    if pane == niubee.runtime.SE_PANE_PROPS { return "props".clone() }
+    if pane == niubee.runtime.SE_PANE_PREVIEW { return "preview".clone() }
+    if pane == niubee.runtime.SE_PANE_TIMELINE { return "timeline".clone() }
+    return "?".clone()
+}
+
+/// Dimension identifier -> marker WORD (Arc D deepening part 12).
+fn se_dim_label(dim: u64) -> str {
+    if dim == niubee.runtime.SE_DIM_H { return "h".clone() }
+    return "w".clone()
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -1916,6 +2133,17 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .AnimHandleDown => { st_push_act(mut s, SE_APP_ANIM_HANDLE_NUDGE, 1u64) }
         .AnimHandleLeft => { st_push_act(mut s, SE_APP_ANIM_HANDLE_NUDGE, 2u64) }
         .AnimHandleRight => { st_push_act(mut s, SE_APP_ANIM_HANDLE_NUDGE, 3u64) }
+        // Layout actions queue through the SAME packed FIFO into the same
+        // se_run_cmd dispatch (Arc D deepening part 12): TOGGLE enters/leaves
+        // the resize mode, PANE_CYCLE advances the selected pane, RESIZE
+        // carries the direction as payload (0=up h+, 1=down h-, 2=left w-,
+        // 3=right w+).
+        .LayoutToggle => { st_push_act(mut s, SE_APP_LAYOUT_TOGGLE, 0u64) }
+        .LayoutPaneCycle => { st_push_act(mut s, SE_APP_LAYOUT_PANE_CYCLE, 0u64) }
+        .LayoutUp => { st_push_act(mut s, SE_APP_LAYOUT_RESIZE, 0u64) }
+        .LayoutDown => { st_push_act(mut s, SE_APP_LAYOUT_RESIZE, 1u64) }
+        .LayoutLeft => { st_push_act(mut s, SE_APP_LAYOUT_RESIZE, 2u64) }
+        .LayoutRight => { st_push_act(mut s, SE_APP_LAYOUT_RESIZE, 3u64) }
     }
     move cmds
 }
@@ -2021,10 +2249,14 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         // Handle-edit mirror (Arc D deepening part 11): draw()'s binding
         // switch routes the arrows to handle nudges while the mode is active.
         st.hedit = eui.hnd.active
+        // Resize-mode mirror (Arc D deepening part 12): draw()'s binding
+        // switch routes the arrows to pane resizing and Tab to pane cycling
+        // while the mode is active.
+        st.lmode = eui.rsz.active
         st_sync(mut st, sess)
         // Render the editor frame and upload it through the external slot.
         let pv = se_play_view(eui.play)
-        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side)
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout)
         let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
         let kind = scene.step_with(st, mut sh, text, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -2097,7 +2329,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st_sync(mut st, sess)
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout)
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -2110,7 +2342,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
     }
     // BMP witness of the final frame.
     let pv = se_play_view(eui.play)
-    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side)
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout)
     let bmp = niubee.runtime.fb_to_bmp(fb)
     let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
     std.sys.Fs.write(bmp_path, bmp)?

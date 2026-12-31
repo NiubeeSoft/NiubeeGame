@@ -134,6 +134,10 @@ const SK_PALN: u64 = 32u64
 /// independent process runs.
 const SK_ARTIFACT: str = "/tmp/compute-demo-skin.bin"
 const SK_VIEW_ARTIFACT: str = "/tmp/compute-demo-skinview.bin"
+/// Shaded-skinning section (Arc C deepening part 7): the SHADED witness frame
+/// (BGRA bytes of the F0 two-quad render - the lit/unlit pair) + the depth-
+/// phase readback state; cross-run byte-identity pinned by the check script.
+const SK7_ARTIFACT: str = "/tmp/compute-demo-skinshade.bin"
 
 pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
     // Entry points cannot list extern host services in needs; provide them
@@ -1488,8 +1492,18 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
     skcol.push(0.5f32)
     skcol.push(0.0f32)
     skcol.push(1.0f32)
+    // PART 7 (shading integration): the light direction + Lambert floor for
+    // the SK renders. ambient=1.0 - the flat-color degeneration (fs_skin:
+    // (1-1)*lam = 0, albedo*1 = albedo, byte-exact) - so every pre-part-7 pin
+    // below (census 338, motion 417, oracle mismatches 0) reproduces EXACTLY
+    // under the shaded stage + depth attachment.
+    let sklight = Vec.new<f32>()
+    sklight.push(0.0f32)
+    sklight.push(0.0f32)
+    sklight.push(1.0f32)
+    let skamb = 1.0f32
     let poseF0 = sk_ident2()
-    if niubee.host.hd_compute_skin_render(skvp.view_of(), skcol.view_of(), 1) {
+    if niubee.host.hd_compute_skin_render(skvp.view_of(), skcol.view_of(), sklight.view_of(), skamb, 1) {
         dbg("compute-demo: skin pre-lane render LEAKED (contract broken)")
         return 1u8
     }
@@ -1567,7 +1581,7 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
         return 1u8
     }
     let skvpbad = Vec.filled<f32>(15u64, 0.0f32)
-    if niubee.host.hd_compute_skin_render(skvpbad.view_of(), skcol.view_of(), 1) {
+    if niubee.host.hd_compute_skin_render(skvpbad.view_of(), skcol.view_of(), sklight.view_of(), skamb, 1) {
         dbg("compute-demo: skin bad-vp render LEAKED (contract broken)")
         return 1u8
     }
@@ -1596,7 +1610,7 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
     if !check_elem(skret0.view_of(), SK_PALN + 1u64, 0.0f32, "skin-vert0-y") { return 1u8 }
     // Frame-0 render + census (the compute-written vertex buffer consumed
     // through the mesh lane; orange flat color on the standing clear).
-    if !niubee.host.hd_compute_skin_render(skvp.view_of(), skcol.view_of(), 1) {
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), skcol.view_of(), sklight.view_of(), skamb, 1) {
         dbg("compute-demo: skin frame0 render refused")
         return 1u8
     }
@@ -1643,7 +1657,7 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
         dbg("compute-demo: skin frame1 oracle broken")
         return 1u8
     }
-    if !niubee.host.hd_compute_skin_render(skvp.view_of(), skcol.view_of(), 1) {
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), skcol.view_of(), sklight.view_of(), skamb, 1) {
         dbg("compute-demo: skin frame1 render refused")
         return 1u8
     }
@@ -1725,6 +1739,358 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
     }
     std.sys.Fs.write(SK_ARTIFACT, skbytes)?
     dbg("compute-demo: wrote ${SK_ARTIFACT}")
+
+    // ---- SK-P7: shaded skinning + depth integration (Arc C deepening part 7) --
+    // The R130 lane landed with an UNSHADED flat-color fs_skin and NO depth
+    // attachment; this section witnesses the part-7 landing: fs_skin applies
+    // the mesh lane's Lambert composition (albedo * (ambient + (1-ambient) *
+    // max(dot(normalize(nrm), light), 0))) over the compute-sketched normal,
+    // and the render pass carries the standing depth-stencil attachment.
+    // Witness geometry: TWO quads in PERIMETER order (BL,BR,TR,TL - the P0
+    // probe lesson: indices (0,1,2)+(0,2,3) over a NON-perimeter order tile
+    // WRONG). LEFT: x [-1.4,-0.6], normal (0,0,1), bone0; RIGHT: x [0.6,1.4],
+    // normal (1,0,0), bone1. Both normals unit + axis-aligned so every dot
+    // against the light (0,0,1) is EXACTLY {-1,0,1} and normalize is exact
+    // under ANY lowering (the P0 probe: WGSL normalize == the CPU mirror on
+    // 12/16 probes, worst case ONE ulp - the axis-aligned design needs NO
+    // tolerance band). Shading params: ambient 0.25 + albedo (1.0,0.6,0.2):
+    // F0 identity -> LEFT LIT (255,153,51) + RIGHT UNLIT (64,38,13) EXACT
+    // (UNORM round-to-nearest: 63.75 -> 64, probe-confirmed); F1 bone0
+    // Rx(45-deg) -> the left normal (0,-0.70710677,0.70710677) has an EXACTLY
+    // 1.0 f32 self-dot (0.70710677^2 rounds to 0.5) -> lam exact -> bytes
+    // (199,119,40), robust to +-2 ulp (every channel >= 0.2 from a rounding
+    // boundary). The depth phase re-fills z=0.5 (dyadic: strip depth 0.5
+    // EXACT) + a static mesh-lane quad at z=0.25 (depth 0.25 EXACT - the P0
+    // probe measured depth = clip_z/w DIRECTLY, visible range [0,1]): static
+    // FIRST (clear), strip SECOND (load) -> the overlap keeps the STATIC color
+    // (the strip fails Less against 0.25) + the depth readback pins
+    // 0.25/0.5/1.0 EXACTLY.
+    let sk7nv = 8u64
+    let sk7ni = 12u64
+    let sk7nj = 2u64
+    let sk7verts = Vec.filled<f32>(sk7nv * 8u64, 0.0f32)
+    let sk7attrs = Vec.filled<f32>(sk7nv * 8u64, 0.0f32)
+    let sk7invbind = Vec.filled<f32>(sk7nj * 16u64, 0.0f32)
+    let sk7idx = Vec.new<u16>()
+    {
+        let sk7xs = Vec.new<f32>()
+        sk7xs.push(-1.4f32)
+        sk7xs.push(-0.6f32)
+        sk7xs.push(0.6f32)
+        sk7xs.push(1.4f32)
+        let q = 0u64
+        while q < 2u64 {
+            let p = 0u64
+            while p < 4u64 {
+                let vi = q * 4u64 + p
+                let cx = if p == 1u64 || p == 2u64 { 1u64 } else { 0u64 }
+                let ry = if p >= 2u64 { 1u64 } else { 0u64 }
+                sk7verts[vi * 8u64] = sk7xs[q * 2u64 + cx]
+                sk7verts[vi * 8u64 + 1u64] = ry.to_f32()
+                sk7verts[vi * 8u64 + 2u64] = 0.4f32   // SL1: Rx45-safe z plane
+                if q == 0u64 {
+                    sk7verts[vi * 8u64 + 5u64] = 1.0f32   // normal (0,0,1)
+                    sk7attrs[vi * 8u64] = 1.0f32          // bone0 w=1
+                } else {
+                    sk7verts[vi * 8u64 + 3u64] = 1.0f32   // normal (1,0,0)
+                    sk7attrs[vi * 8u64 + 1u64] = 1.0f32   // bone1 w=1
+                    sk7attrs[vi * 8u64 + 5u64] = 1.0f32
+                }
+                p = p + 1u64
+            }
+            q = q + 1u64
+        }
+        // Inverse-binds: two identities.
+        sk7invbind[0u64] = 1.0f32
+        sk7invbind[5u64] = 1.0f32
+        sk7invbind[10u64] = 1.0f32
+        sk7invbind[15u64] = 1.0f32
+        sk7invbind[16u64] = 1.0f32
+        sk7invbind[21u64] = 1.0f32
+        sk7invbind[26u64] = 1.0f32
+        sk7invbind[31u64] = 1.0f32
+        // Indices: two quads, perimeter order.
+        let sk7six = Vec.new<u16>()
+        sk7six.push(0u16)
+        sk7six.push(1u16)
+        sk7six.push(2u16)
+        sk7six.push(0u16)
+        sk7six.push(2u16)
+        sk7six.push(3u16)
+        sk7six.push(4u16)
+        sk7six.push(5u16)
+        sk7six.push(6u16)
+        sk7six.push(4u16)
+        sk7six.push(6u16)
+        sk7six.push(7u16)
+        let i7 = 0u64
+        while i7 < sk7ni {
+            sk7idx.push(sk7six[i7])
+            i7 = i7 + 1u64
+        }
+    }
+    // Poses: F0 = two identities; F1 = bone0 Rx(45-deg) (column-major:
+    // m[0]=1, m[5]=c, m[6]=s, m[9]=-s, m[10]=c, m[15]=1 with c=s=0.70710678).
+    let sk7poseF0 = Vec.filled<f32>(sk7nj * 16u64, 0.0f32)
+    sk7poseF0[0u64] = 1.0f32
+    sk7poseF0[5u64] = 1.0f32
+    sk7poseF0[10u64] = 1.0f32
+    sk7poseF0[15u64] = 1.0f32
+    sk7poseF0[16u64] = 1.0f32
+    sk7poseF0[21u64] = 1.0f32
+    sk7poseF0[26u64] = 1.0f32
+    sk7poseF0[31u64] = 1.0f32
+    let sk7poseF1 = Vec.filled<f32>(sk7nj * 16u64, 0.0f32)
+    sk7poseF1[0u64] = 1.0f32
+    sk7poseF1[5u64] = 0.70710678f32
+    sk7poseF1[6u64] = 0.70710678f32
+    sk7poseF1[9u64] = -0.70710678f32
+    sk7poseF1[10u64] = 0.70710678f32
+    sk7poseF1[15u64] = 1.0f32
+    sk7poseF1[16u64] = 1.0f32
+    sk7poseF1[21u64] = 1.0f32
+    sk7poseF1[26u64] = 1.0f32
+    sk7poseF1[31u64] = 1.0f32
+    // Shading params + the render VP (the SK scale-only convention).
+    let sk7light = Vec.new<f32>()
+    sk7light.push(0.0f32)
+    sk7light.push(0.0f32)
+    sk7light.push(1.0f32)
+    let sk7amb = 0.25f32
+    let sk7alb = Vec.new<f32>()
+    sk7alb.push(1.0f32)
+    sk7alb.push(0.6f32)
+    sk7alb.push(0.2f32)
+    sk7alb.push(1.0f32)
+    let sk7vp = Vec.filled<f32>(16u64, 0.0f32)
+    sk7vp[0u64] = 0.4f32
+    sk7vp[5u64] = 0.4f32
+    sk7vp[10u64] = 1.0f32
+    sk7vp[13u64] = -0.6f32
+    sk7vp[15u64] = 1.0f32
+    // SK7a: setup + F0 + the two-quad shading oracle (EXACT bytes).
+    if !niubee.host.hd_compute_skin_setup(sk7verts.view_of(), sk7attrs.view_of(), sk7invbind.view_of(), sk7idx.view_of()) {
+        dbg("compute-demo: skinshade setup refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_skin_pose(sk7poseF0.view_of()) {
+        dbg("compute-demo: skinshade pose F0 refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_skin_render(sk7vp.view_of(), sk7alb.view_of(), sk7light.view_of(), sk7amb, 1) {
+        dbg("compute-demo: skinshade render F0 refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skinshade composite F0 failed")
+        return 1u8
+    }
+    let npxs7 = niubee.host.NiubeeHost.nh_pixel_bytes()
+    let sk7fr0 = Vec.filled<u8>(npxs7, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut sk7fr0)
+    // Probe pixels (interior of each quad): LEFT (22,45) LIT (255,153,51),
+    // RIGHT (44,45) UNLIT (64,38,13) - BGRA byte order.
+    let loff = (45u64 * CI_W + 22u64) * 4u64
+    let roff = (45u64 * CI_W + 44u64) * 4u64
+    dbg("compute-demo: skinshade F0 left=(${sk7fr0[loff + 2u64]},${sk7fr0[loff + 1u64]},${sk7fr0[loff]},${sk7fr0[loff + 3u64]}) right=(${sk7fr0[roff + 2u64]},${sk7fr0[roff + 1u64]},${sk7fr0[roff]},${sk7fr0[roff + 3u64]})")
+    if !(sk7fr0[loff + 2u64] == 255u8 && sk7fr0[loff + 1u64] == 153u8 && sk7fr0[loff] == 51u8 && sk7fr0[loff + 3u64] == 255u8) {
+        dbg("compute-demo: skinshade F0 left quad broken")
+        return 1u8
+    }
+    if !(sk7fr0[roff + 2u64] == 64u8 && sk7fr0[roff + 1u64] == 38u8 && sk7fr0[roff] == 13u8 && sk7fr0[roff + 3u64] == 255u8) {
+        dbg("compute-demo: skinshade F0 right quad broken")
+        return 1u8
+    }
+    if sk7fr0[loff + 2u64] == sk7fr0[roff + 2u64] {
+        dbg("compute-demo: skinshade F0 quads identical (vacuous)")
+        return 1u8
+    }
+    dbg("compute-demo: skinshade F0 oracle exact (lit+unlit in one frame)")
+    // SK7b: F1 (bone0 Rx45) + the pose-response oracle + twin-render determinism.
+    if !niubee.host.hd_compute_skin_pose(sk7poseF1.view_of()) {
+        dbg("compute-demo: skinshade pose F1 refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_skin_render(sk7vp.view_of(), sk7alb.view_of(), sk7light.view_of(), sk7amb, 1) {
+        dbg("compute-demo: skinshade render F1 refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skinshade composite F1 failed")
+        return 1u8
+    }
+    let sk7fr1 = Vec.filled<u8>(npxs7, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut sk7fr1)
+    // F1 left quad: y' = c*y - s*0.4 in [-0.283,0.424] -> py [46,55); x
+    // unchanged -> px [14,24). Probe (20,50): (199,119,40) EXACT-robust.
+    let l1off = (50u64 * CI_W + 20u64) * 4u64
+    dbg("compute-demo: skinshade F1 left=(${sk7fr1[l1off + 2u64]},${sk7fr1[l1off + 1u64]},${sk7fr1[l1off]},${sk7fr1[l1off + 3u64]}) right=(${sk7fr1[roff + 2u64]},${sk7fr1[roff + 1u64]},${sk7fr1[roff]},${sk7fr1[roff + 3u64]})")
+    if !(sk7fr1[l1off + 2u64] == 199u8 && sk7fr1[l1off + 1u64] == 119u8 && sk7fr1[l1off] == 40u8 && sk7fr1[l1off + 3u64] == 255u8) {
+        dbg("compute-demo: skinshade F1 left quad broken")
+        return 1u8
+    }
+    if !(sk7fr1[roff + 2u64] == 64u8 && sk7fr1[roff + 1u64] == 38u8 && sk7fr1[roff] == 13u8 && sk7fr1[roff + 3u64] == 255u8) {
+        dbg("compute-demo: skinshade F1 right quad broken (pose moved only bone0)")
+        return 1u8
+    }
+    let sk7diff = sk_frame_diff(sk7fr0.view_of(), sk7fr1.view_of(), npxs7)
+    dbg("compute-demo: skinshade pose-diff changed=${sk7diff}")
+    if sk7diff == 0u64 {
+        dbg("compute-demo: skinshade pose-diff vacuous")
+        return 1u8
+    }
+    // Twin-render determinism (the same state renders byte-identically).
+    if !niubee.host.hd_compute_skin_render(sk7vp.view_of(), sk7alb.view_of(), sk7light.view_of(), sk7amb, 1) {
+        dbg("compute-demo: skinshade twin render refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skinshade twin composite failed")
+        return 1u8
+    }
+    let sk7fr1b = Vec.filled<u8>(npxs7, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut sk7fr1b)
+    let sk7tdiff = sk_frame_diff(sk7fr1.view_of(), sk7fr1b.view_of(), npxs7)
+    dbg("compute-demo: skinshade determinism diff=${sk7tdiff}")
+    if sk7tdiff != 0u64 {
+        dbg("compute-demo: skinshade determinism broken")
+        return 1u8
+    }
+    // The F0 shaded frame artifact (cross-run byte-identity).
+    std.sys.Fs.write(SK7_ARTIFACT, sk7fr0)?
+    dbg("compute-demo: wrote ${SK7_ARTIFACT}")
+    // SK7c: DEPTH WITNESS - re-fill z=0.5 (dyadic depth plane) + re-setup +
+    // the static-quad occlusion. Static mesh-lane quad: world x [-1.5,-0.5],
+    // y [0,1], z=0.25 (depth 0.25 EXACT), covering the LEFT quad's footprint
+    // (px [13,25)); the RIGHT quad (px [40,49)) stays OUTSIDE (strip-only).
+    {
+        let v7 = 0u64
+        while v7 < sk7nv {
+            sk7verts[v7 * 8u64 + 2u64] = 0.5f32
+            v7 = v7 + 1u64
+        }
+        if !niubee.host.hd_compute_skin_setup(sk7verts.view_of(), sk7attrs.view_of(), sk7invbind.view_of(), sk7idx.view_of()) {
+            dbg("compute-demo: skinshade depth re-setup refused")
+            return 1u8
+        }
+        if !niubee.host.hd_compute_skin_pose(sk7poseF0.view_of()) {
+            dbg("compute-demo: skinshade depth pose refused")
+            return 1u8
+        }
+        // The static quad (stride-32 mesh layout; perimeter order; normal
+        // (0,0,1); uv (0,0) - the atlas tile content is IRRELEVANT: the
+        // overlap oracle is self-referential).
+        let sqv = Vec.filled<f32>(4u64 * 8u64, 0.0f32)
+        let sqxy = Vec.new<f32>()
+        sqxy.push(-1.5f32)
+        sqxy.push(0.0f32)
+        sqxy.push(-0.5f32)
+        sqxy.push(0.0f32)
+        sqxy.push(-0.5f32)
+        sqxy.push(1.0f32)
+        sqxy.push(-1.5f32)
+        sqxy.push(1.0f32)
+        let k7 = 0u64
+        while k7 < 4u64 {
+            sqv[k7 * 8u64] = sqxy[k7 * 2u64]
+            sqv[k7 * 8u64 + 1u64] = sqxy[k7 * 2u64 + 1u64]
+            sqv[k7 * 8u64 + 2u64] = 0.25f32   // z=0.25 -> depth 0.25 EXACT
+            sqv[k7 * 8u64 + 5u64] = 1.0f32    // normal (0,0,1)
+            k7 = k7 + 1u64
+        }
+        let sqi = Vec.new<u16>()
+        sqi.push(0u16)
+        sqi.push(1u16)
+        sqi.push(2u16)
+        sqi.push(0u16)
+        sqi.push(2u16)
+        sqi.push(3u16)
+        let vo7 = Vec.new<u64>()
+        vo7.push(0u64)
+        let vn7 = Vec.new<u64>()
+        vn7.push(4u64)
+        let io7 = Vec.new<u64>()
+        io7.push(0u64)
+        let inn7 = Vec.new<u64>()
+        inn7.push(6u64)
+        // Static FIRST (clear=1: scene + depth cleared; the quad writes 0.25).
+        if !niubee.host.hd_draw_mesh_list(sqv.view_of(), 4u64, sqi.view_of(), 6u64, vo7.view_of(), vn7.view_of(), io7.view_of(), inn7.view_of(), 1u64, sk7vp.view_of(), sk7light.view_of(), 0.25f32, 1) {
+            dbg("compute-demo: skinshade static draw refused")
+            return 1u8
+        }
+        if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+            dbg("compute-demo: skinshade static composite failed")
+            return 1u8
+        }
+        let sk7pre = Vec.filled<u8>(npxs7, 0u8)
+        niubee.host.NiubeeHost.nh_copy_pixels(mut sk7pre)
+        // Strip SECOND (clear=0: loads color + depth; the strip's 0.5 fails
+        // Less against the static 0.25 in the overlap -> REJECTED there).
+        if !niubee.host.hd_compute_skin_render(sk7vp.view_of(), sk7alb.view_of(), sk7light.view_of(), sk7amb, 0) {
+            dbg("compute-demo: skinshade strip draw refused")
+            return 1u8
+        }
+        if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+            dbg("compute-demo: skinshade strip composite failed")
+            return 1u8
+        }
+        let sk7post = Vec.filled<u8>(npxs7, 0u8)
+        niubee.host.NiubeeHost.nh_copy_pixels(mut sk7post)
+        // Overlap probe (18,45) INSIDE both quads: the strip must NOT
+        // overwrite -> post == pre (THE TEETH: drop the depth attachment and
+        // the strip overwrites here).
+        let ooff = (45u64 * CI_W + 18u64) * 4u64
+        let kept = sk7post[ooff] == sk7pre[ooff] && sk7post[ooff + 1u64] == sk7pre[ooff + 1u64] && sk7post[ooff + 2u64] == sk7pre[ooff + 2u64] && sk7post[ooff + 3u64] == sk7pre[ooff + 3u64]
+        dbg("compute-demo: skinshade overlap-kept=${kept}")
+        if !kept {
+            dbg("compute-demo: skinshade overlap overwritten (depth test broken?)")
+            return 1u8
+        }
+        // Strip-only probe (44,45): the RIGHT quad is OUTSIDE the static
+        // footprint -> drawn fresh: UNLIT (64,38,13) at F0 (normal (1,0,0)
+        // under light (0,0,1) -> lam = 0).
+        if !(sk7post[roff + 2u64] == 64u8 && sk7post[roff + 1u64] == 38u8 && sk7post[roff] == 13u8 && sk7post[roff + 3u64] == 255u8) {
+            dbg("compute-demo: skinshade strip-only region broken")
+            return 1u8
+        }
+        if sk7post[roff + 2u64] == sk7pre[roff + 2u64] && sk7post[roff + 1u64] == sk7pre[roff + 1u64] && sk7post[roff] == sk7pre[roff] {
+            dbg("compute-demo: skinshade strip-only region vacuous")
+            return 1u8
+        }
+        // DEPTH READBACK ORACLE: overlap texel = 0.25 EXACT (the static
+        // quad's depth survived), strip-only texel = 0.5 EXACT (the strip
+        // wrote it), background = 1.0 EXACT (cleared).
+        let sk7dr = Vec.filled<f32>(CI_W * CI_H, 0.0f32)
+        let sk7drc = niubee.host.hd_depth_readback(mut sk7dr, CI_W * CI_H)
+        dbg("compute-demo: skinshade depth-readback count=${sk7drc}")
+        if sk7drc != 4096i32 {   // CI_W * CI_H = 64*64
+            dbg("compute-demo: skinshade depth readback count wrong")
+            return 1u8
+        }
+        let dov = sk7dr[45u64 * CI_W + 18u64]
+        let dso = sk7dr[45u64 * CI_W + 44u64]
+        let dbg7 = sk7dr[2u64 * CI_W + 2u64]
+        dbg("compute-demo: skinshade depth overlap=${dov} strip=${dso} bg=${dbg7}")
+        if dov != 0.25f32 || dso != 0.5f32 || dbg7 != 1.0f32 {
+            dbg("compute-demo: skinshade depth oracle broken")
+            return 1u8
+        }
+    }
+    // SK7d: invalid-input refusal battery (the local gates refuse before FFI).
+    {
+        let badlight = Vec.new<f32>()
+        badlight.push(0.0f32)
+        badlight.push(0.0f32)   // length 2 (must be 3)
+        if niubee.host.hd_compute_skin_render(sk7vp.view_of(), sk7alb.view_of(), badlight.view_of(), sk7amb, 1) {
+            dbg("compute-demo: skinshade bad-light render LEAKED (contract broken)")
+            return 1u8
+        }
+        if niubee.host.hd_compute_skin_render(sk7vp.view_of(), sk7alb.view_of(), sk7light.view_of(), sk7amb, 2) {
+            dbg("compute-demo: skinshade bad-clear render LEAKED (contract broken)")
+            return 1u8
+        }
+        dbg("compute-demo: skinshade invalid input refused")
+    }
 
     // ---- Raw artifact (LE f32 bits of the output buffer; cross-run identity).
     let bytes = Vec.new<u8>()

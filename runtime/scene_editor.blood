@@ -271,6 +271,27 @@ pub const SE_OP_ANIM_KEY_EASE: u64 = 39u64
 //           routing.
 pub const SE_OP_ANIM_HANDLE: u64 = 40u64
 pub const SE_OP_ANIM_HANDLE_CLEAR: u64 = 41u64
+// Layout opcode (Arc D deepening part 12): the dock/resizable panel layout's
+// scripted grammar form. Like the edit/nav/timeline families above this is a
+// UI operation - the pane geometry lives APP-SIDE (the loop-owned SeLayout,
+// the pkg/ui State stays Copy), so se_parse_command accepts it for scripted
+// scenarios but se_apply REFUSES it through its catch-all (the edit/nav
+// family precedent) - the editor app dispatches it through se_run_cmd.
+// Grammar:
+//   layoutset <pane> <dim> <value>
+//     pane is one of tree/props/preview/timeline (SE_PANE_*); dim is w or h
+//     (SE_DIM_*); value is the target pixel size (STRICT u64 parse gate -
+//     negative/exponent/garbage forms are badline). The pane/dim words
+//     validate against their vocabularies at PARSE time (fail-closed badline,
+//     the editopen mode-word precedent); out-of-range values CLAMP silently
+//     at dispatch (the animseek clamp precedent - the marker prints the
+//     applied value); incompatible pane/dim pairs refuse at dispatch
+//     (reason=nodim - the parse gate stays shape-only, the animseek
+//     negative-time responsibility split). It joins the play lock (the
+//     uniformity precedent): layout IS session UI state, and freezing it
+//     uniformly keeps the grammar form and the keyboard twin (auto-locked
+//     via the app pseudo-range) in agreement mid-play.
+pub const SE_OP_LAYOUT_SET: u64 = 42u64
 /// Curve-view DISPLAY sentinel (Arc D deepening part 11): the owning key
 /// carries handles, so its segment samples through the cubic-Bezier lane and
 /// paints in the handle hue. DISPLAY-ONLY - never stored in documents:
@@ -754,6 +775,25 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         c.b = toks[2].clone()
         c.c = toks[3].clone()
         c.num = t_opt ?? 0.0f32
+        return .Some(c)
+    }
+    if op == "layoutset" {
+        // Layout setter (Arc D deepening part 12): the pane and dimension
+        // words validate against their vocabularies at PARSE time (fail-
+        // closed badline, the editopen mode-word precedent); the value takes
+        // the STRICT u64 gate (pixel counts - negative/exponent/garbage forms
+        // are badline). Out-of-range values CLAMP at dispatch (the animseek
+        // precedent); incompatible pane/dim pairs refuse there (reason=nodim
+        // - the parse gate stays shape-only, the animseek negative-time
+        // responsibility split).
+        if toks.len() != 4u64 { return .None }
+        if toks[1] != "tree" && toks[1] != "props" && toks[1] != "preview" && toks[1] != "timeline" { return .None }
+        if toks[2] != "w" && toks[2] != "h" { return .None }
+        let v = try { std.num.parse_u64(toks[3])? } catch { _ => return .None }
+        c.op = SE_OP_LAYOUT_SET
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.num = v.to_f32()
         return .Some(c)
     }
     if op == "rename" {
@@ -2963,6 +3003,274 @@ pub fn se_anim_key_at_q(mut s: EditorSession, move node: str, move clip: str, t:
     return .Some(Quat { x: nd.qx, y: nd.qy, z: nd.qz, w: nd.qw })
 }
 
+// ------------------------------------------------- Layout layer ---
+
+// Dock / resizable panel layout (Arc D deepening part 12): the editor's pane
+// geometry becomes STATE instead of hardcoded renderer constants. The
+// loop-owned SeLayout (the pkg/ui State stays Copy - m2 lesson) carries one
+// rectangle per pane; se_layout_default reproduces the pre-layout hardcoded
+// geometry EXACTLY (the neutrality contract: every prior pixel probe keeps
+// its exact region at the default layout - pinned field-by-field by the
+// oracle suite and byte-identically by the BMP witness). The PURE resolvers
+// (se_layout_apply / se_layout_resize / se_layout_dim_ok + the derived-
+// geometry getters) live here so the oracle suite can pin them without a
+// window; the editor app owns the mutable state and the keyboard/grammar
+// dispatch.
+//
+// Pane model (the documented MVP shape):
+//   tree     - node-hierarchy panel (left column); WIDTH-resizable only.
+//   props    - property inspector (middle column); WIDTH-resizable only.
+//   preview  - 3D preview pane (right column top); HEIGHT-resizable, LINKED
+//              with the timeline (the right column's vertical split is a
+//              fixed-sum pair: prev_h + tl_h = SE_LAYOUT_VSUM).
+//   timeline - animation timeline pane (right column bottom); HEIGHT-
+//              resizable (linked) and WIDTH-resizable (the shared right-
+//              column width). Resizing its height is the curve-overlap
+//              resolution: the curve frame anchors to the pane's BOTTOM band
+//              (the derived getters below), so an enlarged timeline gives
+//              track rows 5-7 room instead of overlapping them (the R131
+//              documented limitation resolves).
+// Tree/props heights stay fixed (the menu-bar..status band - the status line
+// is fixed chrome); docking to edges / multi-window is a documented
+// follow-up (this per-pane state IS the prerequisite).
+//
+// Persistence decision: SESSION-ONLY. The scene-doc schema is precious
+// (version/migration culture) and layout is per-user chrome preference, not
+// scene data - the Godot separation (editor settings vs scene files). A
+// future persistence would live in a separate layout config store, never in
+// the scene document (keeps saves byte-neutral).
+// Undo policy: layout changes are NOT undoable - chrome state, not document
+// history (the selection / collapse-set / edit-buffer precedent: UI state
+// stays out of the SNAP history so undo never repaints the chrome under the
+// user mid-edit).
+
+/// Window-space chrome constants (the SINGLE SOURCE OF TRUTH for the layout
+/// clamps; render.blood aliases these so the framebuffer size and the clamp
+/// bounds can never diverge).
+pub const SE_LAYOUT_WIN_W: u64 = 960u64
+pub const SE_LAYOUT_WIN_H: u64 = 600u64
+pub const SE_LAYOUT_MENUBAR_H: u64 = 20u64
+pub const SE_LAYOUT_STATUS_Y: u64 = 584u64
+/// Horizontal gap between columns (tree|props|right) and the left/right
+/// window margins (the default geometry's exact spacing).
+pub const SE_LAYOUT_GAP_X: u64 = 8u64
+pub const SE_LAYOUT_MARGIN: u64 = 4u64
+/// Vertical gap between the preview and timeline panes (the right column's
+/// internal split gap).
+pub const SE_LAYOUT_GAP_Y: u64 = 20u64
+/// Minimum pane size on any resizable axis (the clamp floor - a pane never
+/// collapses to zero; the splitter-floor shape).
+pub const SE_LAYOUT_MIN_PANE: u64 = 120u64
+/// Keyboard resize step (pixels per arrow press): aligned to the default
+/// geometry's 4px grid, so repeated resizing stays on-grid.
+pub const SE_LAYOUT_RESIZE_STEP: u64 = 8u64
+/// The right column's vertical span: preview top = menubar + 4 (the panel
+/// top padding), timeline bottom = status line - 8 (the gap above the
+/// status) - the default geometry's exact bands.
+pub const SE_LAYOUT_COL_TOP: u64 = SE_LAYOUT_MENUBAR_H + 4u64
+pub const SE_LAYOUT_COL_BOTTOM: u64 = SE_LAYOUT_STATUS_Y - 8u64
+/// Fixed-sum vertical split of the right column: prev_h + tl_h = COL_BOTTOM
+/// - COL_TOP - GAP_Y (the linked-resize invariant; the default geometry
+/// sums to EXACTLY this - 296 + 236 = 532).
+pub const SE_LAYOUT_VSUM: u64 = SE_LAYOUT_COL_BOTTOM - SE_LAYOUT_COL_TOP - SE_LAYOUT_GAP_Y
+/// Max total width of the three columns (the horizontal budget: margins +
+/// gaps subtracted from the window width; the default geometry sums to
+/// EXACTLY this - 276 + 344 + 316 = 936).
+pub const SE_LAYOUT_HSUM: u64 = SE_LAYOUT_WIN_W - 2u64 * SE_LAYOUT_MARGIN - 2u64 * SE_LAYOUT_GAP_X
+
+/// Pane identifiers (the layoutset grammar words map onto these at parse
+/// time; the keyboard cycle walks them in order).
+pub const SE_PANE_TREE: u64 = 0u64
+pub const SE_PANE_PROPS: u64 = 1u64
+pub const SE_PANE_PREVIEW: u64 = 2u64
+pub const SE_PANE_TIMELINE: u64 = 3u64
+pub const SE_PANE_COUNT: u64 = 4u64
+
+/// Dimension identifiers.
+pub const SE_DIM_W: u64 = 0u64
+pub const SE_DIM_H: u64 = 1u64
+
+/// One editor layout: a rectangle per pane (pixels). All fields are part of
+/// the neutrality contract at their DEFAULT values (se_layout_default pins
+/// them field-by-field against the pre-layout hardcoded geometry).
+@derive(Copy) pub struct SeLayout {
+    pub tree_x: u64
+    pub tree_w: u64
+    pub prop_x: u64
+    pub prop_w: u64
+    pub prev_x: u64
+    pub prev_y: u64
+    pub prev_w: u64
+    pub prev_h: u64
+    pub tl_x: u64
+    pub tl_y: u64
+    pub tl_w: u64
+    pub tl_h: u64
+}
+
+/// The default layout: the pre-layout hardcoded geometry EXACTLY (the
+/// neutrality contract - every field pinned by the oracle suite, the whole
+/// frame pinned byte-identically by the BMP witness). Derived spacings hold
+/// by construction: prop_x = 4 + 276 + 8 = 288; prev_x = tl_x = 288 + 344 +
+/// 8 = 640; prev_y = 24; tl_y = 24 + 296 + 20 = 340; prev_h + tl_h = 532;
+/// tree_w + prop_w + tl_w = 936.
+pub fn se_layout_default() -> SeLayout {
+    return SeLayout {
+        tree_x: 4u64,
+        tree_w: 276u64,
+        prop_x: 288u64,
+        prop_w: 344u64,
+        prev_x: 640u64,
+        prev_y: 24u64,
+        prev_w: 316u64,
+        prev_h: 296u64,
+        tl_x: 640u64,
+        tl_y: 340u64,
+        tl_w: 316u64,
+        tl_h: 236u64
+    }
+}
+
+/// Clamp `v` into [lo, hi] (callers pass floors that respect hi >= lo).
+/// Pure.
+fn se_layout_clamp(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+/// Max width for ONE column given the OTHER two columns' current widths (the
+/// horizontal budget: tree_w + prop_w + right_w <= HSUM; the floor keeps the
+/// result >= MIN even in a degenerate state - unreachable from valid
+/// layouts, fail-safe). i64 arithmetic guards the subtraction against
+/// underflow. Pure.
+fn se_layout_wmax(o1: u64, o2: u64) -> u64 {
+    let m = SE_LAYOUT_HSUM.to_i64() - o1.to_i64() - o2.to_i64()
+    if m < SE_LAYOUT_MIN_PANE.to_i64() { return SE_LAYOUT_MIN_PANE }
+    return m.to_u64()
+}
+
+/// True when the pane/dim pair names a resizable dimension (the dispatch's
+/// fail-closed gate: tree/props carry NO height dimension in the MVP - their
+/// band is fixed chrome between the menu bar and the status line; every
+/// pane resizes in width, preview/timeline also in height). Pure.
+pub fn se_layout_dim_ok(pane: u64, dim: u64) -> bool {
+    if dim == SE_DIM_W {
+        return pane == SE_PANE_TREE || pane == SE_PANE_PROPS || pane == SE_PANE_PREVIEW || pane == SE_PANE_TIMELINE
+    }
+    if dim == SE_DIM_H {
+        return pane == SE_PANE_PREVIEW || pane == SE_PANE_TIMELINE
+    }
+    return false
+}
+
+/// The CURRENT pixel size of the pane's dimension (the keyboard twin's read
+/// point; the marker witnesses print it). Unknown panes/dims report 0 (fail-
+/// safe - unreachable through the validated dispatch paths). Pure.
+pub fn se_layout_dim_of(l: SeLayout, pane: u64, dim: u64) -> u64 {
+    if pane == SE_PANE_TREE {
+        if dim == SE_DIM_W { return l.tree_w }
+        return 0u64
+    }
+    if pane == SE_PANE_PROPS {
+        if dim == SE_DIM_W { return l.prop_w }
+        return 0u64
+    }
+    if pane == SE_PANE_PREVIEW {
+        if dim == SE_DIM_W { return l.prev_w }
+        if dim == SE_DIM_H { return l.prev_h }
+        return 0u64
+    }
+    if pane == SE_PANE_TIMELINE {
+        if dim == SE_DIM_W { return l.tl_w }
+        if dim == SE_DIM_H { return l.tl_h }
+        return 0u64
+    }
+    return 0u64
+}
+
+/// Apply ONE pane/dimension change (ABSOLUTE target value in pixels),
+/// clamped to the layout's bounds, then re-derive every dependent geometry
+/// (the cascade: prop_x follows tree_w; prev_x/tl_x follow prop_w; tl_y
+/// follows prev_h; prev_w follows the shared right-column width). Pure:
+/// returns the NEW layout; the caller owns the state. `value` names the
+/// TARGET PANE's own size on `dim` (for the linked height pair the partner
+/// takes the VSUM complement). Incompatible pairs leave the layout UNTOUCHED
+/// (the dispatch refuses them first via se_layout_dim_ok - reason=nodim;
+/// this guard keeps the pure function fail-safe for direct callers).
+pub fn se_layout_apply(l: SeLayout, pane: u64, dim: u64, value: u64) -> SeLayout {
+    let n = l
+    if pane == SE_PANE_TREE && dim == SE_DIM_W {
+        let hi = se_layout_wmax(n.prop_w, n.tl_w)
+        n.tree_w = se_layout_clamp(value, SE_LAYOUT_MIN_PANE, hi)
+    } else if pane == SE_PANE_PROPS && dim == SE_DIM_W {
+        let hi = se_layout_wmax(n.tree_w, n.tl_w)
+        n.prop_w = se_layout_clamp(value, SE_LAYOUT_MIN_PANE, hi)
+    } else if dim == SE_DIM_W && (pane == SE_PANE_PREVIEW || pane == SE_PANE_TIMELINE) {
+        // Shared right-column width: BOTH panes carry it (prev_w == tl_w by
+        // construction; the cascade re-derives tl_x from prop_x).
+        let hi = se_layout_wmax(n.tree_w, n.prop_w)
+        let nw = se_layout_clamp(value, SE_LAYOUT_MIN_PANE, hi)
+        n.prev_w = nw
+        n.tl_w = nw
+    } else if dim == SE_DIM_H && (pane == SE_PANE_PREVIEW || pane == SE_PANE_TIMELINE) {
+        // Linked vertical split: the VALUE names the target pane's own
+        // height; the linked partner takes the VSUM complement (the fixed-
+        // sum invariant keeps the column's bottom edge anchored).
+        let hi = SE_LAYOUT_VSUM - SE_LAYOUT_MIN_PANE
+        if pane == SE_PANE_TIMELINE {
+            let th = se_layout_clamp(value, SE_LAYOUT_MIN_PANE, hi)
+            n.tl_h = th
+            n.prev_h = SE_LAYOUT_VSUM - th
+        } else {
+            let ph = se_layout_clamp(value, SE_LAYOUT_MIN_PANE, hi)
+            n.prev_h = ph
+            n.tl_h = SE_LAYOUT_VSUM - ph
+        }
+    }
+    // Cascade re-derivation (positions and the linked complements).
+    n.prop_x = n.tree_x + n.tree_w + SE_LAYOUT_GAP_X
+    n.prev_x = n.prop_x + n.prop_w + SE_LAYOUT_GAP_X
+    n.tl_x = n.prev_x
+    n.tl_y = n.prev_y + n.prev_h + SE_LAYOUT_GAP_Y
+    return n
+}
+
+/// The keyboard twin's RELATIVE form: target = current + delta (signed),
+/// funneled through the SAME applier (one clamping path - the se_anim_key /
+/// se_anim_key_e precedent). Negative targets saturate to 0 and clamp into
+/// the floor via the applier. Incompatible pairs leave the layout UNTOUCHED
+/// (the caller refuses reason=nodim via se_layout_dim_ok). Pure.
+pub fn se_layout_resize(l: SeLayout, pane: u64, dim: u64, delta: i64) -> SeLayout {
+    if !se_layout_dim_ok(pane, dim) { return l }
+    let cur = se_layout_dim_of(l, pane, dim)
+    let nv = cur.to_i64() + delta
+    let uv = if nv < 0i64 { 0u64 } else { nv.to_u64() }
+    return se_layout_apply(l, pane, dim, uv)
+}
+
+/// Timeline track-area x0 (the time axis start): tl_x + 34 - the channel
+/// label band's exact width in the default geometry (674). Pure.
+pub fn se_layout_tx0(l: SeLayout) -> u64 { return l.tl_x + 34u64 }
+/// Timeline track-area x1 (the time axis end): tl_x + tl_w - 10 (946 at
+/// default). Pure.
+pub fn se_layout_tx1(l: SeLayout) -> u64 { return l.tl_x + l.tl_w - 10u64 }
+/// First track row's y: tl_y + 56 - the header/clip-list/info/readout band
+/// (396 at default). Pure.
+pub fn se_layout_row_y(l: SeLayout) -> u64 { return l.tl_y + 56u64 }
+/// Curve frame top: ANCHORED TO THE PANE'S BOTTOM BAND (tl_y + tl_h - 78;
+/// 498 at default). The anchor is the curve-overlap resolution: an enlarged
+/// timeline pushes the frame down WITH the pane bottom, giving track rows
+/// 5-7 room above it instead of overlapping them (the R131 limitation).
+/// Pure.
+pub fn se_layout_cv_y0(l: SeLayout) -> u64 { return l.tl_y + l.tl_h - 78u64 }
+/// Curve frame bottom: tl_y + tl_h - 22 (554 at default). Pure.
+pub fn se_layout_cv_y1(l: SeLayout) -> u64 { return l.tl_y + l.tl_h - 22u64 }
+/// Curve label row: cv_y0 - 12 (486 at default). Pure.
+pub fn se_layout_cv_label_y(l: SeLayout) -> u64 { return se_layout_cv_y0(l) - 12u64 }
+/// Interior plot column count: tx1 - tx0 - 1 (271 at default). Pure.
+pub fn se_layout_cv_nc(l: SeLayout) -> u64 { return se_layout_tx1(l) - se_layout_tx0(l) - 1u64 }
+
 // ------------------------------------------------- Orientation extraction ---
 
 /// Basis (axis images as columns) back to a unit quaternion, trace-based
@@ -4399,4 +4707,10 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // mid-play would mutate the frozen document.
         || op == SE_OP_ANIM_HANDLE
         || op == SE_OP_ANIM_HANDLE_CLEAR
+        // Layout resizing joins the lock (Arc D deepening part 12): same
+        // uniformity precedent - the pane geometry IS session UI state (the
+        // edit/nav/timeline families' contract), and freezing it uniformly
+        // keeps the grammar form and the keyboard twin (auto-locked via the
+        // app pseudo-range) in agreement mid-play.
+        || op == SE_OP_LAYOUT_SET
 }
