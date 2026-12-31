@@ -860,3 +860,149 @@ pub fn hd_draw_mesh_list_at(verts: [f32], nv: u64, idx: [u16], ni: u64,
                                                      view_proj, light, ambient, clear_first, light_slot)
     hd_rc_ok(rc)
 }
+
+// ---- GPU-lane cascaded shadow maps (post-round-109 follow-up) ------------------
+// True cascades ship on the GPU lane: one light's ortho volume divides into
+// HD_CASCADE_RANGES view-distance bands (the CPU-lane precedent split formula
+// applied to the slot's CURRENT volume), each band gets its own depth target,
+// and the main pipeline's fragment stage selects the band PER FRAGMENT by the
+// fragment's light-axis view distance with a LINEAR CROSSFADE over a documented
+// blend band at the split. CAP-BIT DECISION (round-101..108 precedent): NO new
+// capability bit - the cascade textures carry the same format+usage triple, the
+// render pass reuses the verified fragment-less pipeline + comparison sampler +
+// render layout, and the draw variant's resources are created LAZILY C-side and
+// fail closed within the draw; cascade liveness is caller-driven STATE, not a
+// device capability (the round-108 slot-1 rationale). The prerequisite is cap
+// bit3 (HD_CAP_SHADOW_MAP), gated here before any FFI crossing. DELIVERY DESIGN:
+// opt-in per-slot state knob (hd_shadow_set_cascade, DEFAULT OFF = byte-identical
+// everywhere) + render/readback entries; precedence PBR > cascade > PCF > binary
+// (documented in render3d_common.h). See render3d_common.h's cascade section
+// for the full design record (split formula, overlap band, routing metric, bias
+// interaction, resize extension).
+
+/// Cascade range count per slot; mirrors NH3D_CASCADE_RANGES in
+/// render3d_common.h. Chosen for verification tractability (one boundary = one
+/// seam witness); the WGSL generalizes to N if a third range is ever wanted.
+pub const HD_CASCADE_RANGES: i32 = 2
+/// Default split blend (the CPU-lane precedent formula's mix parameter; 0 =
+/// uniform, 1 = geometric/logarithmic); mirrors NH3D_CASCADE_BLEND_DEF. Passing
+/// this to hd_shadow_set_cascade restores the default state exactly.
+pub const HD_CASCADE_BLEND_DEF: f32 = 0.5f32
+/// Blend-band half-width fraction: band half-width = FRAC * min(span0, span1)
+/// (total band = 10% of the shorter adjacent band's span); mirrors
+/// NH3D_CASCADE_BLEND_FRAC. PINNED constant - the seam witness pins the
+/// blend-band behavior exactly.
+pub const HD_CASCADE_BLEND_FRAC: f32 = 0.05f32
+
+/// Post-round-109: configure the GPU-lane CASCADE knob of slot 0 (module state;
+/// DEFAULT OFF = byte-identical for consumers that never call this). Refuses
+/// closed BEFORE crossing FFI unless the shadow-map capability bit is set AND
+/// the local domain gate passes (enabled in {0, 1}; blend finite within [0, 1] -
+/// NaN inputs fail the comparisons closed, mirroring the hd_shadow_set_pcf
+/// pattern; the AUTHORITATIVE numeric validation lives C-side as the single
+/// source of truth, rc 1 maps to false here). On success the NEXT main-pipeline
+/// draw of slot 0 uses the lazily created cascade fragment variant (per-fragment
+/// range selection + boundary crossfade over the slot's two cascade maps); while
+/// ON it supersedes the PCF knob (documented precedence; composition is additive
+/// future work). NO invalidation clear happens here (consumption, not contents -
+/// the PCF-knob rationale; the light/volume/eye/res setters extend THEIR clears
+/// to live cascade textures). PRECONDITION: call AFTER host init + atlas upload
+/// (the capability gate probes). Pass slot 0's defaults
+/// (HD_CASCADE_BLEND_DEF) to restore the default state exactly. Returns true
+/// only for the documented success rc.
+pub fn hd_shadow_set_cascade(enabled: i32, blend: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if enabled != 0 && enabled != 1 { return false }
+    if !(blend >= 0.0f32) || !(blend <= 1.0f32) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_cascade_3d(enabled, blend)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-109: configure the GPU-lane CASCADE knob of ONE slot. Refuses
+/// closed BEFORE crossing FFI unless the shadow-map capability bit is set, the
+/// slot is in range, AND the local domain gate passes (same gates as
+/// hd_shadow_set_cascade). Per-slot state; the draw consumption reuses
+/// hd_draw_mesh_list_at's light_slot (NO new draw entry - the draw reads the
+/// SELECTED slot's cascade state). Returns true only for the documented success
+/// rc.
+pub fn hd_shadow_set_cascade_at(enabled: i32, blend: f32, slot: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if slot < 0 || slot >= HD_MAX_SHADOW_LIGHTS { return false }
+    if enabled != 0 && enabled != 1 { return false }
+    if !(blend >= 0.0f32) || !(blend <= 1.0f32) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_cascade_at_3d(enabled, blend, slot)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-109: render the mesh-list streams into slot 0's TWO cascade
+/// targets (band-extended view-projs derived from the slot's CURRENT state -
+/// callers never build the matrices). Refuses closed BEFORE crossing FFI unless
+/// the shadow-map capability bit is set AND the descriptors validate locally
+/// with the SAME hd_list_valid contract as hd_shadow_render (fail closed before
+/// FFI). `clear_first` applies to the FIRST mesh of EACH range's pass (each
+/// target clears independently). PRECONDITION: pass the SAME vertex/index
+/// streams as the main draw whose shadows you want (the 0-based-relative index
+/// contract applies). Returns true only for the documented success rc.
+pub fn hd_shadow_cascade_render(verts: [f32], nv: u64, idx: [u16], ni: u64,
+                                vert_off: [u64], vert_n: [u64], idx_off: [u64], idx_n: [u64],
+                                nmesh: u64, clear_first: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if !hd_list_valid(nv, ni, nmesh, vert_off, vert_n, idx_off, idx_n) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_cascade_render_3d(verts, nv, idx, ni,
+                                                         vert_off, vert_n, idx_off, idx_n, nmesh, clear_first)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-109: render the mesh-list streams into ONE slot's TWO cascade
+/// targets. Refuses closed BEFORE crossing FFI unless the shadow-map capability
+/// bit is set, the slot is in range, AND the descriptors validate locally (same
+/// gates as hd_shadow_cascade_render). Slot 1's resources are created lazily
+/// C-side within this entry (failing closed inside it). Returns true only for
+/// the documented success rc.
+pub fn hd_shadow_cascade_render_at(verts: [f32], nv: u64, idx: [u16], ni: u64,
+                                   vert_off: [u64], vert_n: [u64], idx_off: [u64], idx_n: [u64],
+                                   nmesh: u64, clear_first: i32, slot: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if slot < 0 || slot >= HD_MAX_SHADOW_LIGHTS { return false }
+    if !hd_list_valid(nv, ni, nmesh, vert_off, vert_n, idx_off, idx_n) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_cascade_render_at_3d(verts, nv, idx, ni,
+                                                            vert_off, vert_n, idx_off, idx_n, nmesh, clear_first, slot)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-109: exact f32 depth readback of slot 0's cascade range texture.
+/// Refuses closed BEFORE crossing FFI unless the shadow-map capability bit is
+/// set, the range is within 0..HD_CASCADE_RANGES, AND max_samples is positive
+/// with `out` holding enough entries; returns the C entry's COUNT-form rc
+/// UNCHANGED: positive = samples written (min(max_samples, res*res where res is
+/// the SHARED configured resolution)), depths are NDC-z under the RANGE's
+/// band-extended mapping (cleared background exactly 1.0); 0 = refusal/failure
+/// - callers MUST treat 0 as closed. Do NOT route the result through hd_rc_ok
+/// (this entry's 0 means failure, not success). CALLER DISCIPLINE: in cascade
+/// mode the slot's MAIN texture is not rendered (hd_shadow_readback returns its
+/// stale/all-lit content) - read the cascade ranges instead. PRECONDITION: call
+/// AFTER hd_shadow_cascade_render whose depths you want to read. Blocks until
+/// the copy completes (C-side device poll).
+pub fn hd_shadow_cascade_readback(mut out: Vec<f32>, max_samples: u64, range: i32) -> i32 needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return 0 }
+    if range < 0 || range >= HD_CASCADE_RANGES { return 0 }
+    if max_samples == 0u64 || out.len() < max_samples { return 0 }
+    NiubeeDepth3d.nh3d_shadow_cascade_readback_3d(mut out.view_of_mut(), max_samples, range)
+}
+
+/// Post-round-109: exact f32 depth readback of ONE slot's cascade range texture.
+/// Refuses closed BEFORE crossing FFI unless the shadow-map capability bit is
+/// set, the slot is in range, the range is within 0..HD_CASCADE_RANGES, AND
+/// max_samples is positive with `out` holding enough entries; returns the C
+/// entry's COUNT-form rc UNCHANGED (same form as hd_shadow_cascade_readback).
+/// Each slot's cascade staging buffer is DEDICATED and reused sequentially
+/// across ranges; after a resolution change the C side resets both cascade
+/// staging lanes. PRECONDITION: call AFTER hd_shadow_cascade_render_at whose
+/// depths you want to read. Blocks until the copy completes.
+pub fn hd_shadow_cascade_readback_at(mut out: Vec<f32>, max_samples: u64, slot: i32, range: i32) -> i32 needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return 0 }
+    if slot < 0 || slot >= HD_MAX_SHADOW_LIGHTS { return 0 }
+    if range < 0 || range >= HD_CASCADE_RANGES { return 0 }
+    if max_samples == 0u64 || out.len() < max_samples { return 0 }
+    NiubeeDepth3d.nh3d_shadow_cascade_readback_at_3d(mut out.view_of_mut(), max_samples, slot, range)
+}

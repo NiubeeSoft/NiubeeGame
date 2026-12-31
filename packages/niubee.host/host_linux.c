@@ -1487,6 +1487,142 @@ int nh3d_draw_mesh_list_at_3d(const float *verts, uint64_t nv, const uint16_t *i
                                   clear_first, light_slot);
 }
 
+// ---- GPU-lane cascaded shadow maps (post-round-109 follow-up) -----------------
+// Same g_ctx fill shape as the R96-R108 wrappers above (round-102 lesson: this
+// host's context carries the offscreen/window size as ow/oh - int, cast u32 -
+// verified against THIS file's NHCtx struct, NOT a mechanical copy; the Windows
+// context uses client_w/client_h instead and its copy reflects that). ADDITIVE
+// ONLY - no existing symbol changes.
+// The sign-off contracts live in render3d_common.h's cascade section; parameter
+// names avoid the windows.h near/far macros so the mirrored copies stay
+// textually identical.
+
+/// Round 109: configure the GPU-lane CASCADE knob of slot 0 (the former
+/// singleton; out-of-range slots refuse closed C-side for the _at form). NO
+/// invalidation clear on success (consumption, not contents - the PCF-knob
+/// rationale). Returns 0 on success, 1 on refusal.
+int nh3d_shadow_set_cascade_3d(int enabled, float blend) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+        h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+
+    return nh3d_shadow_set_cascade(&h, enabled, blend);
+}
+
+/// Round 109: configure the GPU-lane CASCADE knob of ONE slot (out-of-range
+/// slot refused closed C-side with NO state mutation). Returns 0 on success,
+/// 1 on refusal.
+int nh3d_shadow_set_cascade_at_3d(int enabled, float blend, int slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+        h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+
+    return nh3d_shadow_set_cascade_at(&h, enabled, blend, slot);
+}
+
+/// Round 109: render the mesh-list streams into ONE slot's TWO cascade targets
+/// (band-extended view-projs derived from the slot's CURRENT state; out-of-range
+/// slot refused closed C-side; slot 1's resources created lazily within this
+/// entry). Returns 0 when all meshes rendered into all ranges, 1 on first
+/// failure or unready host.
+int nh3d_shadow_cascade_render_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                                  const uint64_t *vert_off, const uint64_t *vert_n,
+                                  const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
+                                  int clear_first) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+        h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+
+    return nh3d_shadow_cascade_render(&h, verts, nv, idx, ni, vert_off, vert_n,
+                                      idx_off, idx_n, nmesh, clear_first);
+}
+
+/// Round 109: render the mesh-list streams into ONE slot's TWO cascade targets
+/// (out-of-range slot refused closed C-side). Returns 0 on success, 1 on first
+/// failure or unready host.
+int nh3d_shadow_cascade_render_at_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                                     const uint64_t *vert_off, const uint64_t *vert_n,
+                                     const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
+                                     int clear_first, int slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+        h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+
+    return nh3d_shadow_cascade_render_at(&h, verts, nv, idx, ni, vert_off, vert_n,
+                                         idx_off, idx_n, nmesh, clear_first, slot);
+}
+
+/// Round 109: exact f32 depth readback of ONE slot's cascade range texture
+/// (out-of-range slot/range refused closed with the readback form's 0). Returns
+/// the number of samples written (>0) on success, 0 on failure/refusal (fail
+/// closed).
+int nh3d_shadow_cascade_readback_3d(float *out, uint64_t max_samples, int range) {
+    if (!g_ctx.ready) return 0;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+        h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+
+    return nh3d_shadow_cascade_readback(&h, out, max_samples, range);
+}
+
+/// Round 109: exact f32 depth readback of ONE slot's cascade range texture
+/// (out-of-range slot/range refused closed with the COUNT form's 0). Returns
+/// the number of samples written (>0) on success, 0 on failure/refusal.
+int nh3d_shadow_cascade_readback_at_3d(float *out, uint64_t max_samples, int slot, int range) {
+    if (!g_ctx.ready) return 0;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+        h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+
+    return nh3d_shadow_cascade_readback_at(&h, out, max_samples, slot, range);
+}
+
 // ---- Deferred-scope stubs (windowing / input / audio / gamepad) ----
 // Each returns "unavailable" so callers degrade explicitly instead of crashing.
 int nh_draw_offscreen(const float *v, uint64_t n) { (void)v; (void)n; return 1; }

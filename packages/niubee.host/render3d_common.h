@@ -596,15 +596,11 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res);
 //     five to ten capture sites - the exhaustive list lives in the section's
 //     implementation notes); rollback remains complete (any failure leaves the
 //     old state of BOTH slots untouched).
-//   - CASCADE STRETCH (one light, multiple depth ranges): NOT SHIPPED -
-//     documented follow-up. True cascades need PER-FRAGMENT range selection
-//     (sample several maps, pick by the fragment's view distance), i.e. a
-//     multi-texture fragment stage = new WGSL + new bind-group shapes (the
-//     abort-trap pre-verification burden of a new shader lane). The shipped
-//     model DOES support manual per-draw range selection cheaply: configure
-//     several slots with the SAME direction but different volumes and pick the
-//     slot per draw by camera distance - coarse but exact, and it composes
-//     with the per-draw consumption model above without new resources.
+//   - CASCADE STRETCH (one light, multiple depth ranges): SHIPPED post-round-
+//     108 as the GPU-lane cascade section below (per-fragment range selection
+//     with boundary blending, opt-in per slot). The manual per-draw range
+//     selection this note originally documented remains available and
+//     composes with cascades (a slot may run either model).
 //   - NEUTRALITY IS ABSOLUTE: default state (slot 1 unused/off) reproduces the
 //     pre-change behavior byte-for-byte - every un-indexed entry delegates to
 //     slot 0, slot-0 state initializes to the former singleton values, and the
@@ -709,6 +705,193 @@ int nh3d_draw_mesh_list_at(const Nh3dHost *h, const float *verts, uint64_t nv,
                            uint64_t nmesh, const float *view_proj,
                            const float *light, float ambient, int clear_first,
                            int light_slot);
+
+// ---- GPU-lane cascaded shadow maps (post-round-109 follow-up) -----------------
+// True cascades ship: ONE light's ortho volume divides into NH3D_CASCADE_RANGES
+// view-distance bands, each band gets its OWN depth target rendered from a
+// band-extended light view-proj, and the main pipeline's fragment stage selects
+// the band PER FRAGMENT by the fragment's light-axis view distance with a LINEAR
+// CROSSFADE over a documented blend band at the split. This completes the
+// multi-light/cascade arc the round-108 section deferred ("per-fragment range
+// selection = multi-texture fragment stage = new WGSL + new bind-group shapes").
+// The CPU-lane precedent (runtime/shadow_cascade.blood, R73) supplies the MODEL
+// conventions this section aligns with where sensible: the log/uniform hybrid
+// split formula (cascade_split_distances) is ported verbatim for n = 2; the
+// CPU lane's HARD-SWITCH routing is deliberately EXTENDED (the task's blend
+// requirement - hard select shows seams; the crossfade band is the point of
+// shipping cascades on the GPU lane), and the CPU lane's camera-frustum-fitted
+// per-band volumes are NOT ported (the GPU lane's volume is light-fixed and the
+// batched-draw contract carries no camera/scene bounds - the same reason round
+// 101 chose explicit volumes over auto-fit; per-range xy fitting is a documented
+// follow-up, the manual multi-slot workaround remains for callers who need it).
+//
+// DESIGN DECISIONS (documented per the task's design-guidance items):
+//   - RANGE COUNT: NH3D_CASCADE_RANGES = 2. Chosen for verification
+//     tractability: one boundary = one seam witness, one blend band, the
+//     smallest multi-texture bind-group shape that still demonstrates
+//     per-fragment selection + blending. The WGSL generalizes to N via a
+//     bounded loop if a third range is ever wanted (documented follow-up).
+//   - VOLUME SPLIT: the slot's configured view-distance range [z_near, z_far]
+//     splits by the CPU-lane precedent formula (blend parameter b in [0, 1]:
+//     mid = (1-b)*(near+far)/2 + b*sqrt(near*far); endpoints exact; b = 0
+//     uniform, b = 1 geometric). The split is DERIVED STATE - computed at use
+//     time from the slot's CURRENT near/far + the knob's blend, so a later
+//     nh3d_shadow_set_volume_at automatically retunes the split (one source of
+//     truth; no separate split state to invalidate). Degenerate near == 0: the
+//     log term requires near > 0 (the CPU lane refuses it); the GPU lane
+//     DEGRADES to the uniform term only (graceful - the volume setter's domain
+//     allows near == 0, documented deviation from the CPU kernel's refusal).
+//     BOTH ranges share the slot's half-extent and light basis (single source
+//     of truth; the multi-light precedent's shared-resolution philosophy - the
+//     measurable cascade benefit here is per-band depth precision + per-band
+//     z-clipping coverage, oracle-verified; per-range xy density fitting is the
+//     documented follow-up).
+//   - SETTER INTERACTION (set_volume_at in cascade mode): cascade mode does NOT
+//     override or refuse the slot's volume setters - the slot volume remains
+//     the SINGLE configuration input and the splits derive from it (above). A
+//     successful volume/light/eye/res set clears the slot's LIVE CASCADE
+//     textures too (nh3d_shadow_clear_slot extension - stale cascades under a
+//     new light/volume are worse than all-lit, the established invalidation
+//     policy extended to the new resources).
+//   - BLEND RULE (pinned): band half-width = NH3D_CASCADE_BLEND_FRAC *
+//     min(span0, span1) (FRAC = 0.05 -> total band = 10% of the shorter
+//     adjacent band's span; wide enough to hide texel-density seams, narrow
+//     enough that most of each band renders with ONE textureSampleCompare).
+//     Outside the band [mid - w, mid + w]: HARD select (range 0 below, range 1
+//     above). Inside: LINEAR crossfade sh = s0 + (s1 - s0) * t with
+//     t = clamp((vd - (mid - w)) / (2w), 0, 1). OVERLAP EXTENSION (industry
+//     standard): range 0's map renders with far = mid + w and range 1's with
+//     near = mid - w, so BOTH maps give meaningful comparisons across the whole
+//     band (without the overlap, band-edge fragments would sample a neighbor
+//     map beyond its z-range and read over-shadowed against empty texels).
+//   - ROUTING METRIC: the fragment's LIGHT-AXIS view distance vd = near +
+//     lsp.z * (far - near) - AFFINE-exact under the ortho projection, computed
+//     from the fragment's EXISTING lsp interpolant with the slot's FULL-RANGE
+//     view-proj riding vp.lvp (UNCHANGED from the binary lane - the cascade
+//     variant only replaces the fragment stage). DELIBERATE DIVERGENCE from the
+//     CPU lane's camera clip-w routing metric: the GPU lane's volume is
+//     light-fixed and the render contract carries no camera data; light-axis
+//     routing keeps the whole mechanism inside the existing convention. The
+//     interpolant is screen-space affine like every existing shadow consumer
+//     (on planar receivers this equals the pixel-center world-point value -
+//     probe-verified; non-planar skew is the lane's pre-existing class).
+//   - BIAS INTERACTION: the comparison reference stays rz_r - bias PER RANGE
+//     (the slot's BiasU, unchanged). The bias remains in NDC-z units per range:
+//     the self-comparison LIT guarantee (headroom = bias in NDC-z) is
+//     range-independent, while the bias's WORLD-SPACE footprint scales with the
+//     band's span (range 1 shifts more world units than range 0 at the same
+//     NDC-z bias - documented asymmetry; acne risk is worst in the far band,
+//     which gets the larger shift).
+//   - KNOB SEMANTICS: nh3d_shadow_set_cascade(_at) - per-slot state
+//     (g_3d_shl_casc_on / g_3d_shl_casc_blend), DEFAULT OFF + blend
+//     NH3D_CASCADE_BLEND_DEF = byte-identical everywhere for consumers that
+//     never call it (the PBR/material knob pattern). enabled in {0, 1}; blend
+//     finite within [0, 1] REFUSED outside (house convention - predictability
+//     over cleverness; the CPU kernel's clamp stays a kernel-level convenience,
+//     documented divergence). NO invalidation clear on the setter itself
+//     (consumption knob - the PCF precedent; the cascade textures are created
+//     all-lit and the light/volume/eye/res setters extend THEIR clears to them).
+//   - SLOT APPLICABILITY: ANY slot via the indexed entries (per-slot knob
+//     state); un-indexed entries operate on slot 0 (the R108 pattern). Draw
+//     consumption reuses nh3d_draw_mesh_list_at's light_slot - NO new draw
+//     entry: the draw reads the SELECTED slot's cascade state and picks the
+//     cascade pipeline variant + that slot's bind group.
+//   - PRECEDENCE: PBR > cascade > PCF > binary (W4 extended: while PBR is ON
+//     both shadow knobs are ignored - binary single-map sampling inside the PBR
+//     variant; while cascade is ON the PCF knob is ignored - the cascade variant
+//     is binary-per-range; composition variants are additive future work).
+//   - CAP-BIT DECISION (round-101..108 precedent): NO new capability bit. The
+//     cascade textures carry the SAME format+usage triple as the slot textures
+//     (verified on real Metal), the render pass reuses the SAME fragment-less
+//     pipeline + comparison sampler + render layout, and the draw variant's
+//     resources are created LAZILY and fail closed within the draw. Cascade
+//     liveness is caller-driven STATE, not a device capability - exactly the
+//     round-108 slot-1 rationale (an eager bit would either force creation for
+//     every consumer or make the bit's meaning time-dependent). Prerequisite:
+//     bit3 (HD_CAP_SHADOW_MAP) for the cascade entries, bit0 for the draw path.
+//   - RESIZE: nh3d_shadow_set_resolution recreates the LIVE cascade textures
+//     alongside their slot's main texture and rebuilds the cascade draw bind
+//     groups - the capture-site audit extends from TEN to TWELVE sites (the
+//     exhaustive list lives in nh3d_shadow_set_resolution's step-2 comment);
+//     rollback remains complete; the cascade staging lanes reset; the new
+//     targets clear all-lit (step 6 via the extended nh3d_shadow_clear_slot).
+//   - NEUTRALITY IS ABSOLUTE: default state (knob OFF) reproduces the
+//     pre-change behavior byte-for-byte - the cascade pipeline module is NEVER
+//     compiled unless the knob is first enabled (the round-103 variant-
+//     isolation precedent), the cascade textures are never created unless an
+//     indexed cascade entry or a cascade draw asks for them, and every resize/
+//     clear extension is gated on cascade liveness.
+#define NH3D_CASCADE_RANGES 2          // cascade ranges per slot (verification-tractability decision above)
+/// Default split blend (the CPU-lane formula's mix parameter; 0 = uniform,
+/// 1 = geometric/logarithmic). Module state initializes to this - consumers
+/// that never call the setter are byte-identical.
+#define NH3D_CASCADE_BLEND_DEF 0.5f
+/// Blend-band half-width fraction: band half-width = FRAC * min(span0, span1)
+/// (total band = 10% of the shorter adjacent band's span). PINNED constant -
+/// the seam witness pins the band behavior exactly (scripts/host-depth-check.sh
+/// section S); changing it changes the verified seam geometry.
+#define NH3D_CASCADE_BLEND_FRAC 0.05f
+
+/// Post-round-109: configure the GPU-lane CASCADE knob of ONE slot (module
+/// state; see the section note). `enabled`: 0 = off (the binary/PCF/PBR
+/// pipeline selection above applies), 1 = on (the next main-pipeline draw of
+/// this slot uses the lazily created cascade fragment variant - per-fragment
+/// range selection + boundary crossfade over the slot's two cascade maps).
+/// `blend`: the split-formula mix parameter, finite within [0, 1] (refused
+/// outside - house convention; NaN fails the comparisons closed). Identical
+/// contract to nh3d_shadow_set_cascade except the slot parameter (out-of-range
+/// slot refused closed, rc 1, no mutation). NO invalidation clear on success
+/// (consumption, not contents - the PCF-knob rationale; the cascade textures
+/// are created all-lit, and the light/volume/eye/res setters extend THEIR
+/// clears to live cascade textures). A device rejecting the lazy cascade draw
+/// resources FAILS THE DRAW CLOSED (rc 1 - the same creation-error class as any
+/// other; the default pipeline is never touched by the opt-in). Returns 0 on
+/// success, 1 on refusal. Single-threaded-main assumption matches the module.
+int nh3d_shadow_set_cascade(const Nh3dHost *h, int enabled, float blend);
+int nh3d_shadow_set_cascade_at(const Nh3dHost *h, int enabled, float blend, int slot);
+
+/// Post-round-109: render the mesh-list streams into ONE slot's TWO cascade
+/// targets - range 0 from the band-extended view-proj [z_near, mid + band] and
+/// range 1 from [mid - band, z_far] (the split derived from the slot's CURRENT
+/// state at call time; callers never build the matrices). Identical descriptor
+/// + 0-based-relative index contract to nh3d_shadow_render (fail-closed
+/// validation before any GPU work; out-of-range slot refused closed; slot 1's
+/// resources created lazily within this entry, failing closed inside it).
+/// `clear_first` applies to the FIRST mesh of EACH range's pass (each target
+/// clears independently). The per-mesh sub-range copies land in the SAME core
+/// vertex/index buffers (queue-ordered reuse, documented on nh3d_shadow_render).
+/// REQUIRES caps bit3. nh3d_shadow_cascade_render remains = this entry with
+/// slot 0. Returns 0 when all meshes rendered into all ranges, 1 on first
+/// failure or unready host.
+int nh3d_shadow_cascade_render(const Nh3dHost *h, const float *verts, uint64_t nv,
+                               const uint16_t *idx, uint64_t ni,
+                               const uint64_t *vert_off, const uint64_t *vert_n,
+                               const uint64_t *idx_off, const uint64_t *idx_n,
+                               uint64_t nmesh, int clear_first);
+int nh3d_shadow_cascade_render_at(const Nh3dHost *h, const float *verts, uint64_t nv,
+                                  const uint16_t *idx, uint64_t ni,
+                                  const uint64_t *vert_off, const uint64_t *vert_n,
+                                  const uint64_t *idx_off, const uint64_t *idx_n,
+                                  uint64_t nmesh, int clear_first, int slot);
+
+/// Post-round-109: exact f32 depth readback of ONE slot's cascade range
+/// texture. Identical contract to nh3d_shadow_readback (COUNT form: positive =
+/// samples written min(max_samples, res*res); 0 = refusal/failure - treat 0 as
+/// closed) EXCEPT the `range` parameter (0..NH3D_CASCADE_RANGES-1; out-of-range
+/// refused closed with the readback form's 0, no mutation) and the depths are
+/// NDC-z under the RANGE's band-extended mapping (range r spans
+/// [s_r, s_r+1] -> NDC-z [0, 1]; cleared background exactly 1.0). Each slot's
+/// cascade staging buffer is DEDICATED (the R103 lesson) and reused SEQUENTIALLY
+/// across ranges (safe: the readback is synchronous within its call,
+/// single-threaded-main); the resize path resets both cascade staging lanes.
+/// REQUIRES caps bit3. nh3d_shadow_cascade_readback remains = this entry with
+/// slot 0, range 0. CALLER DISCIPLINE: in cascade mode the slot's MAIN texture
+/// is not rendered (nh3d_shadow_readback_at returns its stale/all-lit content)
+/// - read the cascade ranges instead.
+int nh3d_shadow_cascade_readback(const Nh3dHost *h, float *out, uint64_t max_samples,
+                                 int range);
+int nh3d_shadow_cascade_readback_at(const Nh3dHost *h, float *out, uint64_t max_samples,
+                                    int slot, int range);
 
 // ---- U2 core-mediated depth-consuming post-FX (round 102): depth fog ------
 // The flagship consumer of the signed-off depth channel as a POST-FX input: a

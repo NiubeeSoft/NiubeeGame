@@ -252,6 +252,113 @@
 #          back lit where shadowed was provable); (3) undersized SetIndexBuffer/
 #          SetVertexBuffer ranges that ABORTED validation loudly ("Index 12
 #          extends beyond limit 6") - the trap family firing exactly as designed.
+#          ROUND 109 EXTENSION (GPU-LANE CASCADE SHADOWS): section S runs LAST
+#          (R101-R108 neutrality convention). True cascades ship: ONE light's
+#          ortho volume divides into NH3D_CASCADE_RANGES = 2 view-distance bands
+#          (the CPU-lane precedent split formula - runtime/shadow_cascade.blood
+#          cascade_split_distances, n = 2 - applied to the slot's CURRENT volume:
+#          mid = (1-blend)*(near+far)/2 + blend*sqrt(near*far), endpoints exact,
+#          DERIVED state recomputed at use time so a later volume set retunes the
+#          split automatically), each band gets its OWN depth target rendered
+#          from a band-EXTENDED light view-proj (range 0: [near, mid+band], range
+#          1: [mid-band, far] - the OVERLAP extension keeping both maps meaningful
+#          across the blend band), and the main pipeline's fragment stage selects
+#          the band PER FRAGMENT by the fragment's LIGHT-AXIS view distance (vd =
+#          near + lsp.z*(far-near) - affine-exact under the ortho, computed from
+#          the fragment's EXISTING lsp interpolant with the slot's FULL-RANGE
+#          view-proj riding vp.lvp UNCHANGED) with a LINEAR CROSSFADE over the
+#          pinned band (half-width = NH3D_CASCADE_BLEND_FRAC * min(span0, span1),
+#          FRAC = 0.05 -> total band = 10% of the shorter adjacent band's span;
+#          hard select outside, mix(s0, s1, t) inside). Opt-in per-slot knob
+#          (nh3d_shadow_set_cascade(_at), DEFAULT OFF = byte-identical; blend
+#          refused outside [0,1] - house convention, the CPU kernel's clamp stays
+#          kernel-level); precedence PBR > cascade > PCF > binary; NO new cap bit
+#          (round-101..108 precedent - same format+usage triple, lazy caller-
+#          driven liveness, the slot-1 rationale); the capture-site audit extends
+#          TEN -> TWELVE (the two cascade draw bind groups join the resize
+#          rebuild list; rollback complete; both cascade staging lanes reset; the
+#          extended nh3d_shadow_clear_slot clears live cascade textures with the
+#          setters' invalidation policy). S0 PER-RANGE ORACLE (the probe-verified
+#          scene: receiver (0,0,-6) hs 2.5, occluders O_A (1.81,0,-3) hs 1.0 and
+#          O_B (2.25,2.22,-3) hs 0.5; volume half 8 / near 22 / far 40, eye stays
+#          default 24; blend 0.75 -> mid = 29.998596, band = [29.598667,
+#          30.398525]): each occluder's range-0 texel matches its band-extended
+#          oracle (occA=0.524220 want=0.524117, occB=0.449452 want=0.449464);
+#          the CLIP SIGNATURE - O_A (vd 26.24) clips out of range 1's z-range and
+#          its range-1 texel reads cleared 1.0 EXACTLY (its shadow-center also
+#          falls below range 1's extended near plane); receiver self-depths in
+#          both maps at parallelogram-tested footprint-exterior points (recvQ=
+#          0.911905 want=0.911690, recvR=0.082609 want=0.082641); maps differ
+#          element-wise (24097/262144 - independent z-bands record different
+#          geometry); cleared backgrounds exactly 1.0; NO negative depths (the
+#          vd<near exclusion). S1 SELECTION + SEAM: light (0,0,0) + ambient 1.0
+#          -> color = albedo * factor (pure readout); the cascade frame differs
+#          from the binary baseline (framediff=324 - additive, not inert); the
+#          PIXEL-EXACT oracle chain (s_pixel_expect_sh reproduces the fragment's
+#          SCREEN-AFFINE-interpolated inputs from the pixel center - barycentrics
+#          within the receiver's triangle -> vertex lsp interpolation -> vd/su/
+#          texel -> branch logic; on the planar receiver this equals the
+#          pixel-center world-point value, probe-verified) pins: selB0 (receiver
+#          (1.5,1.5,-6), O_B-shadowed hard band 0, vd 28.95) B=0 oracle=0; selB1
+#          ((-1.7,-1.7,-6), hard band 1, vd 30.46, range 1 empty at the
+#          occluders' texels) B=255 oracle=255; the SEAM SCAN along the vd-
+#          gradient line Q(t) = (1.06,-0.75,-6) + t*(-1,-1,0)/sqrt(2) (O_A's
+#          shadow center, vd 29.5837 - its footprint [29.11, 30.05] in vd covers
+#          the hard-band-0 window AND the lower band): 38 pixels, 23 strictly-
+#          intermediate, 22 continuity-checked, 0 bad - every pixel matches the
+#          crossfade oracle (+-2 UNORM) AND the pure-crossfade subsequence is
+#          continuous within the blend slope (footprint-edge jumps are geometry,
+#          gated out by the intermediate test, still pinned exactly by the
+#          per-pixel oracle). S2 INDEPENDENCE (the R109 R1 technique mapped to
+#          the cascade model - ranges share the slot's light/volume state BY
+#          DESIGN, the splits derive from it): changing slot 1's light AND volume
+#          leaves slot 0's cascade maps BYTE-IDENTICAL (diff=0) while slot 1's
+#          clear all-lit (per-slot invalidation extended to cascade textures);
+#          the dedicated staging buffer's sequential reuse across ranges leaves
+#          range 0 identical. S3 RESIZE REBUILD (cascade lanes live): slot 1's
+#          cascade draw bind group made live first (all-lit witness through the
+#          new group), set_resolution(256) recreates BOTH slots' cascade textures
+#          + rebuilds the twelve sites with explicit views, both cascade staging
+#          lanes reset (readback at 256^2 proves it), targets clear all-lit,
+#          re-render at 256 + oracle (occA=0.524245 want=0.524117) + draw
+#          witnesses through the REBUILT group (resolution-independent outcomes:
+#          selB0 black / selB1 blue), restore 512 + re-render BYTE-IDENTICAL
+#          (round-trip diff=0). S4 NEUTRALITY: cascade-off redraw BYTE-IDENTICAL
+#          to the S1 baseline (framediff=0). S5 REFUSALS: enabled outside {0,1}
+#          / blend < 0 / > 1 / NaN / inf / slot out of range / render slot forms
+#          / readback slot+range forms (COUNT 0) -> rc 1 (rc 0) with element-wise
+#          no-mutation proofs of BOTH slots' cascade maps AND the scene target
+#          (diff=0/0). ABORT-TRAP PRE-VERIFICATION (house discipline): the new
+#          WGSL (8-binding multi-texture fragment stage: two depth textures +
+#          comparison sampler + CascU + BiasU), the cascade render lifecycle
+#          (two band-extended view-projs into two targets), the per-range
+#          readbacks, the seam crossfade pixel-exactness, and the resize
+#          lifecycle were probed on real Metal via a STANDALONE program BEFORE
+#          wiring - ALL GREEN. The probe CAUGHT FIVE trap-class bugs before any
+#          wiring: (1) entry-point string-length errors TWICE ('fs_mesh_cascade'
+#          is 15 chars not 14, 'fs_mesh_cdebug' 14 not 13 - truncated names abort
+#          pipeline creation, the house trap family); (2) the R108 probe's own
+#          conflation trap recurring in the probe's quad builder (add_quad's
+#          base_v offsets BOTH the vertex stream and the index values - passing
+#          it nonzero alongside a pointer offset wrote mesh-1 vertices past the
+#          stream, clobbering the index buffer with float bit patterns; the
+#          corrupted-index draw rendered EMPTY WITHOUT aborting); (3) a
+#          COPY_BYTES_PER_ROW_ALIGNMENT violation on an 8x8 atlas upload (32-byte
+#          rows abort; padded to 256 - the production constant); (4) a
+#          queueWriteBuffer target missing COPY_DST (usage-flag abort); (5) the
+#          SILENT corruption class - vp[15] = 1.0 instead of 0.0 in the probe's
+#          inline perspective upload: w_clip = d+1 compressed EVERY rasterized
+#          footprint by d/(d+1), producing systematic oracle offsets growing with
+#          distance from screen center AND an occluder footprint bleeding into
+#          probe pixels - caught ONLY by the readback oracles (no abort, no
+#          visible error). Two further probe-side lessons recorded: the
+#          pixel-exact oracle must reproduce the fragment's SCREEN-AFFINE
+#          interpolant chain (vertex lsp barycentric interpolation), and
+#          footprint-membership tests must use the FULL parallelogram (a
+#          center-distance heuristic misjudged a point inside O_A's right edge -
+#          light_x 3.395 within [1.513, 3.454] - whose texel correctly held the
+#          occluder's depth). CAP-BIT DECISION: NO new capability bit (documented
+#          in render3d_common.h's cascade section).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -424,6 +531,39 @@
 #          SHARED-RESOLUTION REBUILD through the wrapper: set_resolution(256)
 #          resets both staging lanes (slot 1 readback count 256^2), restore 512
 #          (count 512^2).
+#          ROUND 109 EXTENSION (GPU-LANE CASCADES): the cascade witness through
+#          the hd_ wrapper chain, running LAST (every pre-existing leg-4 assert
+#          stays byte-identical): local-gate refusals (enabled 2 / blend -0.1 /
+#          blend 1.1 / slot 2 / render slot 2 / readback range 2 / readback slot
+#          2 / zero-length -> false or COUNT 0, all BEFORE FFI), the
+#          configuration volume half 8 / near 8 / far 64 + cascade ON at blend
+#          0.0 - the uniform-split extreme, chosen for maximum margin: the cube
+#          scene's far cube reaches vd ~33.19 at its (-2.5,-2.5,-8.5) corner, so
+#          the (22,40)/blend-0.75 config's boundary CUTS THROUGH the scene (the
+#          first run's range-1 readback measured 4704 non-cleared texels - the
+#          far cube's back region recording there, CORRECTLY); under (8, 64)/
+#          blend 0.0 the scene's vd span ~[25.2, 33.2] sits ENTIRELY in band 0
+#          (band_lo 34.6, margin 1.4) - the mixed-blend formula is exercised
+#          exhaustively by the C harness's section S - the cube scene rendered
+#          into BOTH range targets via
+#          hd_shadow_cascade_render, per-range readback counts (512^2 each) +
+#          range-0 non-triviality + the WHOLE-MAP CLIP SIGNATURE (range 1's
+#          z-range [34.6, 64] clips every cube surface - the map reads
+#          all-cleared 1.0 exactly), the BAND-EXTENDED numeric oracle at the
+#          r108 surface point (1.3,1.3,-2.7) - ON the far cube's light-facing
+#          +z face, the R109 surface-point discipline carrying over,
+#          front-facing under BOTH lights; its view distance 25.933 under the
+#          default light maps through range 0's band-extended [8, 37.4] with
+#          the split + band DERIVED in-Blood (parameterized by the config's
+#          blend, no magic constants), +-0.002 tolerance; a draw through the cascade
+#          variant via hd_draw_mesh_list_at (variant selection + lazy bind groups
+#          fail closed within the draw - the rc witness; the C harness's S1/S3
+#          pin the drawn factors exhaustively); restore hygiene (knob OFF +
+#          default volume - the set clears the live maps, the extended
+#          invalidation policy). The NUMERIC depth of this leg is structural +
+#          one oracle point - the exhaustive per-range/seam/independence/resize
+#          proofs live in the C harness's section S (this leg exercises the
+#          WRAPPER chain, mirroring every prior round's division of labor).
 #
 #   leg 5  ROUND 106 EXTENSION (GPU-FX integration verification via the
 #          demo3d opt-in stage): the R96-R105 host-lane features were each
@@ -828,6 +968,69 @@
 # (+z-face point (1.3,1.3,-2.7), measured 0.53094554 vs oracle 0.53093594 after
 # the fix). The C-harness R0 witnesses were immune by construction (flat quad
 # occluders with probes ON the surface). No other defect surfaced.
+# Teeth record (round 109, GPU-lane cascades): two independent mutations, each
+# confirmed firing before reverting - (A) leg-3 S1 selB0 selection zone
+# expectation inverted to expect the WRONG range's factor (the O_B-shadowed hard
+# band-0 probe expected 255/lit where the S0 oracle PROVES range 0 records the
+# occluder at its texel - the pixel-exact oracle independently computed 0):
+# FAIL exit 1 at leg 3 ("MUTANT-A S1 selection zone expectation (wrong-range
+# factor would fire)", "1 failure(s)") on CORRECT data - fires alone, proving
+# the range-selection witness is load-bearing; (B) leg-3 S1 seam-continuity
+# bound tightened (slack 4.0 -> 0.5 bytes): FAIL exit 1 at leg 3 ("S1 SEAM JUMP
+# at vd=29.6569: 10 -> 19 (max 8.6)" + "S1 seam scan: pixel-exact crossfade
+# oracle + continuity within the band", "1 failure(s)") on CORRECT data - the
+# legitimate crossfade steps exceed a zero-ish tolerance, proving the continuity
+# witness is load-bearing. Neutrality evidence: every pre-existing leg value
+# stays BYTE-IDENTICAL to the documented baselines (leg-3 caps=15, red=784
+# blue=1332, depth near=230 far=247 bg=255, readback 0.901901901/0.968635321,
+# witness 0.000058889/0.015015, shadow occ=0.558962941 cleared=238047, viz
+# 0/255/255, phase-C (0,0,0)/(0,0,255)/selfR=255, K/L/M/N/O/P/Q/R values
+# unchanged incl. pres occ=0.558970273, R0-R4 as recorded above; leg-4 near=221
+# far=241, readback 0.8685352/0.944802, r107 parity + r108 values unchanged;
+# leg-5 texels=52962 pcf-inter=14 fog-shift=345 + default BMP untouched) - the
+# new S/r109 legs run LAST so neutrality holds by construction. S-leg measured
+# values (first green run): S0 split mid=29.998596 band=[29.598667, 30.398525],
+# occA=0.524220 want=0.524117, occB=0.449452 want=0.449464, recvQ=0.911905
+# want=0.911690, recvR=0.082609 want=0.082641, maps differ 24097/262144; S1
+# framediff=324, selB0 B=0 oracle=0, selB1 B=255 oracle=255, seam scan 38
+# pixels / 23 intermediate / 22 continuity / 0 bad; S2 slot 0 diff=0; S3 @256
+# occA=0.524245 want=0.524117, round-trip diff=0; S4 neutrality framediff=0;
+# S5 refusals diff=0/0; leg-4 r109 oracle pt vd=25.9328 got/want within 0.002,
+# range-0 texels non-trivial, range-1 all-cleared. DEFECTS FOUND AND FIXED
+# DURING THE ROUND (mechanism + repro, all harness/probe-side - NO product
+# defect surfaced): (1) the S scene builder passed add_quad_at's base_v/base_i
+# as 6/12 ALONGSIDE pointer offsets - but base_v/base_i offset WITHIN the passed
+# pointers (the J/Q/R convention passes 0/0), so mesh 1's indices landed at
+# sidx[12..17] (mesh 1 drew from ZEROED indices - an EMPTY draw WITHOUT aborting,
+# the R108 trap family recurring) and mesh 2's call wrote sidx[24..29] PAST the
+# 18-entry array (BSS overflow); caught by the S0 readback oracle (occA reading
+# the receiver-behind value 0.903 instead of the occluder's 0.524); fixed to the
+# house convention (pointer offsets only). (2) the pixel-exact oracle's vertex
+# lsp used the RAW rational light form (|L| = 1.0607) in its closed-form vd -
+# a systematic +0.35 vd offset inflating every oracle expectation; the
+# standalone probe's matrix-based version was immune (viewproj_band normalizes
+# internally); fixed by normalizing first. (3) PRE-WIRING (probe-side, the
+# abort-trap discipline earning its keep): entry-point string-length errors
+# TWICE ('fs_mesh_cascade' 15 not 14 chars, 'fs_mesh_cdebug' 14 not 13 -
+# truncated names abort pipeline creation); a COPY_BYTES_PER_ROW_ALIGNMENT
+# violation on an 8x8 atlas upload (32-byte rows abort; padded to 256); a
+# queueWriteBuffer target missing COPY_DST (usage-flag abort); and the SILENT
+# corruption class - vp[15] = 1.0 instead of 0.0 in the probe's inline
+# perspective upload (w_clip = d+1 compressed EVERY rasterized footprint by
+# d/(d+1): systematic oracle offsets growing with distance from screen center +
+# an occluder footprint bleeding into probe pixels - caught ONLY by the
+# readback oracles, no abort no visible error). Probe-side lessons recorded:
+# the pixel-exact oracle must reproduce the fragment's SCREEN-AFFINE interpolant
+# chain (on the planar receiver this equals the pixel-center world-point value -
+# barycentric identity, verified), and footprint-membership tests must use the
+# FULL parallelogram (a center-distance heuristic misjudged a point inside O_A's
+# right edge - light_x 3.395 within [1.513, 3.454] - whose texel correctly held
+# the occluder's depth). Leg-4-side: the first r109 run's range-1 clip signature
+# failed (4704 non-cleared texels) because the (22,40)/blend-0.75 config's
+# boundary CUTS THROUGH the cube scene (the far cube's back region records in
+# range 1, correctly) - the leg's config moved to (8, 64)/blend 0.0 (scene
+# entirely in band 0, margin 1.4); the mixed-blend formula stays exhaustively
+# covered by the C harness's S section.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -986,6 +1189,20 @@ extern int nh3d_draw_mesh_list_at_3d(const float *verts, uint64_t nv, const uint
                                      const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
                                      const float *view_proj, const float *light, float ambient,
                                      int clear_first, int light_slot);
+// Round 109 GPU-lane cascades: the cascade wrapper surface (slot 0 = the
+// former singleton; out-of-range slots/ranges refuse closed C-side).
+extern int nh3d_shadow_set_cascade_3d(int enabled, float blend);
+extern int nh3d_shadow_set_cascade_at_3d(int enabled, float blend, int slot);
+extern int nh3d_shadow_cascade_render_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                                         const uint64_t *vert_off, const uint64_t *vert_n,
+                                         const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
+                                         int clear_first);
+extern int nh3d_shadow_cascade_render_at_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                                            const uint64_t *vert_off, const uint64_t *vert_n,
+                                            const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
+                                            int clear_first, int slot);
+extern int nh3d_shadow_cascade_readback_3d(float *out, uint64_t max_samples, int range);
+extern int nh3d_shadow_cascade_readback_at_3d(float *out, uint64_t max_samples, int slot, int range);
 
 #define W 64
 #define H 64
@@ -1500,6 +1717,137 @@ static int screen_pixel(const float *vp, float px, float py, float pz, int *ox, 
     *ox = (int)pxf;
     *oy = (int)pyf;
     return 1;
+}
+
+// ---- Round-109 cascade oracles (section S) -----------------------------------
+// Mirror of NH3D_CASCADE_BLEND_DEF (render3d_common.h) - the harness carries
+// its own copies of the host constants (the SH_LX precedent).
+#define S_CASCADE_BLEND_DEF 0.5f
+// The fixed-light oracles above stay untouched for the pre-existing legs. The
+// cascade oracles parameterize the RANGE's band-extended z-mapping: range 0's
+// map spans [zn, mid + band] -> NDC-z [0, 1], range 1 spans [mid - band, far]
+// (the OVERLAP extension that keeps both maps meaningful across the blend
+// band). The split formula is the CPU-lane precedent (runtime/shadow_cascade.blood
+// cascade_split_distances, n = 2) ported independently here; the band half-width
+// = 0.05 * min(span0, span1) mirrors NH3D_CASCADE_BLEND_FRAC.
+static float s_casc_mid(float zn, float zf, float b) {
+    float uni = zn + (zf - zn) * 0.5f;
+    float lg = (zn > 0.0f) ? zn * sqrtf(zf / zn) : 0.0f;
+    return uni + (lg - uni) * b;
+}
+static float s_casc_band(float zn, float zf, float b) {
+    float m = s_casc_mid(zn, zf, b);
+    float s0 = m - zn, s1 = zf - m;
+    return 0.05f * ((s0 < s1) ? s0 : s1);
+}
+// Light-space xy of a world point (the SAME s/u basis as sh_texel_lv:
+// s = normalize(cross(-L, +Y)), u = cross(s, -L), eye at L*24).
+static void s_light_xy(const float *L, float px, float py, float pz, float *lx, float *ly) {
+    float Ln[3];
+    float ln = sqrtf(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
+    Ln[0] = L[0] / ln; Ln[1] = L[1] / ln; Ln[2] = L[2] / ln;
+    float ex = Ln[0] * 24.0f, ey = Ln[1] * 24.0f, ez = Ln[2] * 24.0f;
+    float fx = -Ln[0], fy = -Ln[1], fz = -Ln[2];
+    float sx = -fz, sz = fx;
+    float sn = sqrtf(sx * sx + sz * sz); sx /= sn; sz /= sn;
+    float ux = -sz * fy, uy = sz * fx - sx * fz, uz = sx * fy;
+    float dx = px - ex, dy = py - ey, dz = pz - ez;
+    *lx = dx * sx + dz * sz;
+    *ly = dx * ux + dy * uy + dz * uz;
+}
+// The S section's shared vp/light (set once in S1; the pixel-exact oracle reads
+// them - declared before its consumers below).
+static float vp_global[16];
+static float L_global[3];
+// The PIXEL-EXACT factor oracle (the probe-validated chain): the fragment's
+// lsp interpolant is SCREEN-SPACE AFFINE while the world->screen mapping is
+// perspective, so the oracle reproduces the fragment's OWN inputs - pixel
+// center -> screen-space barycentrics within the receiver's triangle -> affine
+// interpolation of the VERTEX lsp values (closed-form from the light convention
+// under the FULL-RANGE [zn, zf] mapping) -> vd/su/texel -> the branch logic ->
+// expected factor from the map arrays. On the planar receiver this equals the
+// pixel-center world-point value (barycentric identity - probe-verified), but
+// computing it through the vertex interpolants keeps the oracle faithful to the
+// GPU's exact input chain. The receiver triangle model: quad (0,0,-6) hs 2.5,
+// vertices (-2.5,-2.5), (2.5,-2.5), (2.5,2.5), (-2.5,2.5) at z=-6, triangles
+// (v0,v1,v2) + (v0,v2,v3).
+static float s_recv_lsp[4][3];
+static float s_recv_scr[4][2];
+static int s_recv_init_done = 0;
+static void s_recv_init(const float *vp, const float *Lraw, float zn, float zf) {
+    if (s_recv_init_done) return;
+    // NORMALIZE the light first: L_global carries the raw rational form
+    // (0.25, 0.25, 1.0 - |L| = 1.0607) and the convention's oracles take
+    // PRE-normalized vectors (the sh_* helpers' rLn precedent; the standalone
+    // probe's matrix-based vertex lsp was immune because viewproj_band
+    // normalizes internally - the closed-form port here must not forget it).
+    float L[3];
+    float ln = sqrtf(Lraw[0] * Lraw[0] + Lraw[1] * Lraw[1] + Lraw[2] * Lraw[2]);
+    L[0] = Lraw[0] / ln; L[1] = Lraw[1] / ln; L[2] = Lraw[2] / ln;
+    float vx[4] = { -2.5f, 2.5f, 2.5f, -2.5f };
+    float vy[4] = { -2.5f, -2.5f, 2.5f, 2.5f };
+    for (int k = 0; k < 4; k++) {
+        float lx, ly;
+        s_light_xy(L, vx[k], vy[k], -6.0f, &lx, &ly);
+        float vd = 24.0f - (vx[k] * L[0] + vy[k] * L[1] + (-6.0f) * L[2]);
+        s_recv_lsp[k][0] = lx / 8.0f;
+        s_recv_lsp[k][1] = ly / 8.0f;
+        s_recv_lsp[k][2] = (vd - zn) / (zf - zn);
+        float sc[4];
+        sc[0] = vp[0] * vx[k] + vp[4] * vy[k] + vp[8] * (-6.0f) + vp[12];
+        sc[1] = vp[1] * vx[k] + vp[5] * vy[k] + vp[9] * (-6.0f) + vp[13];
+        sc[2] = vp[2] * vx[k] + vp[6] * vy[k] + vp[10] * (-6.0f) + vp[14];
+        sc[3] = vp[3] * vx[k] + vp[7] * vy[k] + vp[11] * (-6.0f) + vp[15];
+        float nx = sc[0] / sc[3];
+        float ny = sc[1] / sc[3];
+        s_recv_scr[k][0] = (nx * 0.5f + 0.5f) * (float)W;
+        s_recv_scr[k][1] = (0.5f - ny * 0.5f) * (float)H;
+    }
+    s_recv_init_done = 1;
+}
+// Expected factor at pixel (px,py) from the 512^2 map arrays (the seam scan
+// runs at 512 only; the resize leg uses the R3-style resolution-independent
+// witnesses instead).
+static float s_pixel_expect_sh(int px, int py, const float *dr0, const float *dr1,
+                               float zn, float zf, float mid, float band, float *out_vd) {
+    s_recv_init(vp_global, L_global, zn, zf);
+    float pcx = (float)px + 0.5f, pcy = (float)py + 0.5f;
+    // Barycentrics for triangle (v0, v1, v2) in screen space.
+    float ax = s_recv_scr[0][0], ay = s_recv_scr[0][1];
+    float bx = s_recv_scr[1][0], by = s_recv_scr[1][1];
+    float cx = s_recv_scr[2][0], cy = s_recv_scr[2][1];
+    float den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+    float w0 = ((by - cy) * (pcx - cx) + (cx - bx) * (pcy - cy)) / den;
+    float w1 = ((cy - ay) * (pcx - cx) + (ax - cx) * (pcy - cy)) / den;
+    float w2 = 1.0f - w0 - w1;
+    if (w0 < -0.001f || w1 < -0.001f || w2 < -0.001f) {
+        // Triangle (v0, v2, v3).
+        float dx = s_recv_scr[3][0], dy = s_recv_scr[3][1];
+        den = (dy - by) * (ax - dx) + (dx - bx) * (ay - dy);
+        float u0 = ((dy - by) * (pcx - dx) + (dx - bx) * (pcy - dy)) / den;
+        float u2 = ((by - ay) * (pcx - dx) + (ax - dx) * (pcy - dy)) / den;
+        w0 = u0; w1 = 1.0f - u0 - u2; w2 = u2;
+    }
+    float lx = w0 * s_recv_lsp[0][0] + w1 * s_recv_lsp[1][0] + w2 * s_recv_lsp[2][0];
+    float ly = w0 * s_recv_lsp[0][1] + w1 * s_recv_lsp[1][1] + w2 * s_recv_lsp[2][1];
+    float lz = w0 * s_recv_lsp[0][2] + w1 * s_recv_lsp[1][2] + w2 * s_recv_lsp[2][2];
+    float vd = zn + lz * (zf - zn);
+    if (out_vd != NULL) *out_vd = vd;
+    float su_x = lx * 0.5f + 0.5f;
+    float su_y = 0.5f - ly * 0.5f;
+    int tx = (int)floorf(su_x * 512.0f);
+    int ty = (int)floorf(su_y * 512.0f);
+    if (tx < 0) tx = 0; if (tx > 511) tx = 511;
+    if (ty < 0) ty = 0; if (ty > 511) ty = 511;
+    int tidx = ty * 512 + tx;
+    float rz0 = (vd - zn) / (mid + band - zn);
+    float rz1 = (vd - (mid - band)) / (zf - (mid - band));
+    float s0 = (dr0[tidx] > rz0 - 0.002f) ? 1.0f : 0.0f;
+    float s1 = (dr1[tidx] > rz1 - 0.002f) ? 1.0f : 0.0f;
+    if (vd < mid - band) return s0;
+    if (vd > mid + band) return s1;
+    float tb = (vd - (mid - band)) / (2.0f * band);
+    return s0 + (s1 - s0) * tb;
 }
 
 int main(int argc, char **argv) {
@@ -3849,6 +4197,458 @@ int main(int argc, char **argv) {
     CHECK(nh3d_shadow_set_light_3d(rL0) == 0, "R5 restore slot 0 light rc");
     CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "R5 restore bias rc");
 
+    // S. Round 109: GPU-LANE CASCADE SHADOWS. Runs LAST (R101-R108 neutrality
+    // convention): every assert above stays byte-identical. The cascade half of
+    // the multi-light/cascade arc ships: ONE light's ortho volume divides into
+    // NH3D_CASCADE_RANGES = 2 view-distance bands (the CPU-lane precedent split
+    // formula applied to the slot's CURRENT volume), each band gets its own
+    // depth target rendered from a band-extended light view-proj, and the main
+    // pipeline's fragment stage selects the band PER FRAGMENT by the fragment's
+    // light-axis view distance with a LINEAR CROSSFADE over the documented
+    // overlap band. The scene geometry and EVERY number below were pinned by
+    // the standalone real-Metal pre-verification probe BEFORE any wiring (the
+    // abort-trap discipline; the probe caught five trap-class bugs - see the
+    // header record). Six parts:
+    //   S0 SETUP + PER-RANGE DEPTH ORACLE: the probe-verified scene (receiver
+    //      (0,0,-6) hs 2.5 blue, occluders O_A (1.81,0,-3) hs 1.0 and O_B
+    //      (2.25,2.22,-3) hs 0.5 red) under volume half 8 / near 22 / far 40
+    //      (eye stays at the default 24 - strictly between the planes) with the
+    //      cascade knob ON at blend 0.75 -> mid = 0.25*31 + 0.75*sqrt(880) =
+    //      29.998596, spans 7.9986/10.0014, band half-width = 0.05*min =
+    //      0.399930, band = [29.598667, 30.398525]. vd(P) = 24 - dot(P, Lhat):
+    //      O_A 26.24 and O_B 25.77 (both band 0), receiver center 29.66. O_A's
+    //      shadow footprint straddles the split by design; O_B shadows a hard
+    //      band-0 region. Per-range closed-form oracles (the R100/R109
+    //      technique, band-extended mappings): each occluder's texel in range
+    //      0's map matches its expected depth; the CLIP SIGNATURE - O_A clips
+    //      out of range 1's z-range ([mid-band, far]) and its range-1 texel
+    //      reads the cleared 1.0 EXACTLY (both O_A and its shadow-center fall
+    //      below range 1's extended near plane); receiver self-depths in both
+    //      maps at footprint-exterior points; the maps genuinely differ
+    //      element-wise; cleared-background texels exactly 1.0; NO negative
+    //      depths anywhere (the vd<near exclusion).
+    //   S1 SELECTION + SEAM: the cascade-OFF baseline frame (neutrality source),
+    //      the cascade frame (non-inert witness), then the PIXEL-EXACT factor
+    //      oracle chain (s_pixel_expect_sh - reproduces the fragment's
+    //      affine-interpolated inputs from the pixel center): selection probes
+    //      at known distances (hard band 0 shadowed by O_B -> 0; hard band 1
+    //      lit -> 255) and the SEAM SCAN along the vd-gradient line crossing
+    //      the whole band - every pixel matches the crossfade oracle (+-2 UNORM)
+    //      AND the pure-crossfade subsequence is continuous within the blend
+    //      slope (no unexplained discontinuity where geometry is continuous;
+    //      footprint-edge jumps are geometry, gated out by the intermediate
+    //      test). Draw params: light (0,0,0) + ambient 1.0 -> color = albedo *
+    //      factor (pure readout; blue receiver B = round(255*sh)).
+    //   S2 INDEPENDENCE (the R109 R1 technique, mapped to the cascade model):
+    //      ranges share the slot's light/volume state BY DESIGN (the splits
+    //      derive from it - one source of truth), so the per-range independence
+    //      witness maps to (a) SLOT-level - changing slot 1's light AND volume
+    //      leaves slot 0's cascade maps BYTE-IDENTICAL while slot 1's cascade
+    //      maps clear to all-lit (the per-slot invalidation policy extended to
+    //      the cascade textures); (b) RANGE-staging - sequential readbacks of
+    //      range 0 / range 1 / range 0 leave range 0's content identical (the
+    //      dedicated staging buffer's sequential reuse is safe); (c) the maps
+    //      genuinely differ (S0's counter).
+    //   S3 RESIZE REBUILD EXTENSION (the R3/Q7-style resize-while-live witness,
+    //      cascade lanes live): slot 1's cascade draw bind group made live
+    //      first, then set_resolution(256) recreates BOTH slots' cascade
+    //      textures alongside their main textures and rebuilds every capturing
+    //      bind group (the TWELVE-site list) with the new views passed
+    //      explicitly; both cascade staging lanes reset (readback at 256^2
+    //      proves it); the new targets clear all-lit; re-render at 256 + the
+    //      range-0 oracle at 256 + draw witnesses through the REBUILT groups
+    //      (resolution-independent outcomes); restore 512 + re-render
+    //      BYTE-IDENTICAL to the pre-resize snapshots (round-trip fidelity).
+    //   S4 RESTORE HYGIENE + NEUTRALITY: everything back to the R0/default
+    //      state; the cascade-OFF redraw is BYTE-IDENTICAL to the S1 baseline
+    //      (the standing-baseline convention's local mirror).
+    //   S5 REFUSALS: the cascade setter's invalid forms (enabled outside {0,1},
+    //      blend < 0 / > 1 / NaN / inf, slot out of range) and the indexed
+    //      entries' invalid slot/range forms -> rc 1 (rc 0 for the readback
+    //      COUNT form) with element-wise no-mutation proofs of BOTH slots'
+    //      cascade maps AND the scene target.
+    // TEETH (mutation checks, fired + reverted during the round - recorded in
+    // the header): (A) the selB0 selection expectation inverted to expect the
+    // WRONG range's factor (255 instead of 0) fires loudly; (B) the seam
+    // continuity bound tightened to zero tolerance fires on the correct data's
+    // legitimate crossfade steps. CAP-BIT DECISION: NO new capability bit
+    // (round-101..108 precedent - the cascade textures carry the same
+    // format+usage triple; liveness is caller-driven state, the slot-1
+    // rationale). PRECEDENCE: PBR > cascade > PCF > binary (documented).
+    // S0 -------------------------------------------------------------------------
+    static float sverts[3 * 4 * 8];
+    static uint16_t sidx[3 * 6];
+    add_quad_at(sverts, sidx, 0, 0, 0.0f, 0.0f, -6.0f, 2.5f, 1);               // mesh 0: receiver, blue
+    // add_quad_at's base_v/base_i offset WITHIN the passed pointers - the
+    // pointer offsets above place the meshes, so base_v/base_i stay 0 (the
+    // J/Q/R sections' convention; a nonzero base_i here would double-offset
+    // the index writes - the R108 probe's conflation-trap class).
+    add_quad_at(sverts + 32, sidx + 6, 0, 0, 1.81f, 0.0f, -3.0f, 1.0f, 0);     // mesh 1: O_A, red
+    add_quad_at(sverts + 64, sidx + 12, 0, 0, 2.25f, 2.22f, -3.0f, 0.5f, 0);  // mesh 2: O_B, red
+    const uint64_t svoff[3] = { 0, 4, 8 }, svn[3] = { 4, 4, 4 };
+    const uint64_t sioff[3] = { 0, 6, 12 }, sin_[3] = { 6, 6, 6 };
+    const float sL0[3] = { 0.25f, 0.25f, 1.0f };    // the DEFAULT light (unchanged)
+    const float sBLACK[3] = { 0.0f, 0.0f, 0.0f };   // pure-factor readout light
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "S0 set volume rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.75f) == 0, "S0 cascade on rc");
+    CHECK(nh3d_shadow_cascade_render_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, 1) == 0, "S0 cascade render rc");
+    static float sdr0[512 * 512], sdr1[512 * 512];
+    CHECK(nh3d_shadow_cascade_readback_3d(sdr0, 512 * 512, 0) == 512 * 512, "S0 range 0 readback count");
+    CHECK(nh3d_shadow_cascade_readback_3d(sdr1, 512 * 512, 1) == 512 * 512, "S0 range 1 readback count");
+    {
+        const float rLn[3] = { 0.25f / sqrtf(1.125f), 0.25f / sqrtf(1.125f), 1.0f / sqrtf(1.125f) };
+        float smid = s_casc_mid(22.0f, 40.0f, 0.75f);
+        float sband = s_casc_band(22.0f, 40.0f, 0.75f);
+        printf("[hdcheck] S0 split: mid=%.6f band=%.6f (band=[%.6f, %.6f])\n",
+               (double)smid, (double)sband, (double)(smid - sband), (double)(smid + sband));
+        // Per-range occluder oracles (band-extended mappings: range 0 spans
+        // [22, mid+band]).
+        int ta0 = sh_texel_lv(rLn, 512, 1.81f, 0.0f, -3.0f);
+        int tb0 = sh_texel_lv(rLn, 512, 2.25f, 2.22f, -3.0f);
+        float ea0 = sh_expected_depth_d(rLn, 1.81f, 0.0f, -3.0f, 24.0f, 22.0f, smid + sband);
+        float eb0 = sh_expected_depth_d(rLn, 2.25f, 2.22f, -3.0f, 24.0f, 22.0f, smid + sband);
+        printf("[hdcheck] S0 range0 occA=%.6f want=%.6f occB=%.6f want=%.6f\n",
+               (double)sdr0[ta0], (double)ea0, (double)sdr0[tb0], (double)eb0);
+        CHECK(fabsf(sdr0[ta0] - ea0) <= 0.002f, "S0 range 0 O_A depth matches band-extended oracle");
+        CHECK(fabsf(sdr0[tb0] - eb0) <= 0.002f, "S0 range 0 O_B depth matches band-extended oracle");
+        // CLIP SIGNATURE: O_A (vd 26.24) clips out of range 1's z-range
+        // ([mid-band, far] = [29.5987, 40]) - its range-1 texel reads the
+        // cleared 1.0 EXACTLY (its shadow-center also falls below range 1's
+        // extended near plane, so nothing records there).
+        CHECK(sdr1[ta0] == 1.0f, "S0 range 1 O_A texel reads cleared 1.0 (per-range Z-clip signature)");
+        // Receiver self-depth oracles OUTSIDE every footprint (the probe's
+        // parallelogram-tested points): range 0 at (-2,2,-6) (vd 29.66, far
+        // outside O_A's lx >= 1.513 and O_B's ly <= 3.229 silhouettes), range 1
+        // at (-1.7,-1.7,-6) (vd 30.46, hard band 1).
+        int tq = sh_texel_lv(rLn, 512, -2.0f, 2.0f, -6.0f);
+        float eq = sh_expected_depth_d(rLn, -2.0f, 2.0f, -6.0f, 24.0f, 22.0f, smid + sband);
+        printf("[hdcheck] S0 range0 recvQ=%.6f want=%.6f\n", (double)sdr0[tq], (double)eq);
+        CHECK(fabsf(sdr0[tq] - eq) <= 0.002f, "S0 range 0 receiver self-depth matches oracle (outside footprints)");
+        int tr = sh_texel_lv(rLn, 512, -1.7f, -1.7f, -6.0f);
+        float er = sh_expected_depth_d(rLn, -1.7f, -1.7f, -6.0f, 24.0f, smid - sband, 40.0f);
+        printf("[hdcheck] S0 range1 recvR=%.6f want=%.6f\n", (double)sdr1[tr], (double)er);
+        CHECK(fabsf(sdr1[tr] - er) <= 0.002f, "S0 range 1 receiver self-depth matches oracle (band-1 probe)");
+        // The two maps genuinely differ (independent z-bands record different
+        // geometry): element-wise difference counter.
+        int sdiff = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (sdr0[k] != sdr1[k]) sdiff++; }
+        printf("[hdcheck] S0 maps differ in %d/262144 texels\n", sdiff);
+        CHECK(sdiff > 0, "S0 the two cascade maps are genuinely different (independent z-bands)");
+        // Cleared-background texels (inside the volume XY, outside every
+        // silhouette): exactly 1.0 in both maps.
+        int tbg = sh_texel_lv(rLn, 512, 0.0f, 6.0f, -6.0f);
+        CHECK(sdr0[tbg] == 1.0f, "S0 range 0 background cleared 1.0");
+        CHECK(sdr1[tbg] == 1.0f, "S0 range 1 background cleared 1.0");
+        // No negative depths anywhere (the vd<near exclusion).
+        int sneg = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (sdr0[k] < 0.0f || sdr1[k] < 0.0f) sneg++; }
+        CHECK(sneg == 0, "S0 no negative depths in either cascade map");
+    }
+    // S1 -------------------------------------------------------------------------
+    // Selection + seam witnesses. The cascade-OFF baseline first (the binary
+    // path samples the slot's MAIN texture - all-lit after S0's volume-set
+    // invalidation - so the baseline is the unshadowed scene; determinism makes
+    // it the neutrality reference for S4).
+    memcpy(vp_global, vp, sizeof(vp));
+    memcpy(L_global, sL0, sizeof(sL0));
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.75f) == 0, "S1 cascade off rc");
+    CHECK(nh3d_draw_mesh_list_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, vp, sBLACK, 1.0f, 1) == 0, "S1 baseline draw rc");
+    CHECK(nh_composite() == 0, "S1 baseline composite rc");
+    static uint8_t sbase[W * H * 4];
+    CHECK(nh_copy_pixels(sbase, (size_t)n) == 0, "S1 baseline copy rc");
+    // Cascade ON: fresh render + draw through the cascade variant.
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.75f) == 0, "S1 cascade on rc");
+    CHECK(nh3d_shadow_cascade_render_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, 1) == 0, "S1 re-render rc");
+    CHECK(nh3d_draw_mesh_list_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, vp, sBLACK, 1.0f, 1) == 0, "S1 cascade draw rc");
+    CHECK(nh_composite() == 0, "S1 cascade composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "S1 cascade copy rc");
+    {
+        int sfdiff = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (sbase[k] != px[k]) sfdiff++; }
+        printf("[hdcheck] S1 cascade-vs-baseline framediff=%d\n", sfdiff);
+        CHECK(sfdiff > 0, "S1 cascade frame differs from binary baseline (additive, not inert)");
+    }
+    {
+        float smid = s_casc_mid(22.0f, 40.0f, 0.75f);
+        float sband = s_casc_band(22.0f, 40.0f, 0.75f);
+        // Selection probes at known distances (PIXEL-EXACT oracle + the zone
+        // expectation double-pinned): selB0 = receiver (1.5,1.5,-6), O_B-shadowed
+        // hard band 0 (vd 28.95) -> factor 0; selB1 = receiver (-1.7,-1.7,-6),
+        // hard band 1 (vd 30.46) -> range 1 empty at the occluders' texels ->
+        // factor 1 (lit).
+        struct { float wx, wy; int expect_zone; const char *zone; } probes[] = {
+            {  1.5f,  1.5f, 0,   "selB0" },
+            { -1.7f, -1.7f, 255, "selB1" },
+        };
+        for (int i = 0; i < 2; i++) {
+            int pxx, pyy;
+            CHECK(screen_pixel(vp, probes[i].wx, probes[i].wy, -6.0f, &pxx, &pyy) == 1, "S1 selection probe on screen");
+            float expect = s_pixel_expect_sh(pxx, pyy, sdr0, sdr1, 22.0f, 40.0f, smid, sband, NULL);
+            int eb = (int)lroundf(expect * 255.0f);
+            printf("[hdcheck] S1 %s probe (%.2f,%.2f) pixel=(%d,%d) B=%d oracle=%d zone-expect=%d\n",
+                   probes[i].zone, (double)probes[i].wx, (double)probes[i].wy, pxx, pyy,
+                   (int)PXC(pxx, pyy, 0), eb, probes[i].expect_zone);
+            CHECK(abs((int)PXC(pxx, pyy, 0) - eb) <= 2, "S1 selection probe matches pixel-exact oracle (+-2)");
+            CHECK(eb == probes[i].expect_zone, "S1 selection zone expectation (wrong-range factor would fire)");
+        }
+        // SEAM SCAN: the vd-gradient line Q(t) = S + t*(-1,-1,0)/sqrt(2) with
+        // S = (1.06,-0.75,-6) (O_A's shadow center, vd 29.5837 - just below
+        // band_lo, so O_A's footprint [29.11, 30.05] in vd covers the hard-band-0
+        // window AND the lower band: the crossfade ramp is observable). Two
+        // assertions per pixel: (1) the B channel matches the pixel-exact
+        // crossfade oracle (+-2) - pinning the blend-band behavior EXACTLY;
+        // (2) continuity WITHIN the pure-crossfade subsequence (this AND the
+        // previous pixel's oracle value both strictly intermediate - no
+        // footprint-edge geometry involved): consecutive factors differ by at
+        // most the blend slope * the vd step + slack. An unexplained
+        // discontinuity where geometry is continuous fires (2); footprint-edge
+        // jumps are geometry, not cascade seams, and are excluded by the
+        // intermediate gate (assertion (1) still pins them exactly).
+        float inv = 1.0f / sqrtf(2.0f);
+        float last_vd = 0.0f, last_b = -1.0f, last_expect = -1.0f;
+        int scan_n = 0, scan_bad = 0, inter_n = 0, cont_n = 0;
+        for (float t = -0.6f; t <= 1.25f; t += 0.05f) {
+            float qx = 1.06f - t * inv, qy = -0.75f - t * inv;
+            int pxx, pyy;
+            if (!screen_pixel(vp, qx, qy, -6.0f, &pxx, &pyy)) continue;
+            float vd_o = 0.0f;
+            float expect = s_pixel_expect_sh(pxx, pyy, sdr0, sdr1, 22.0f, 40.0f, smid, sband, &vd_o);
+            int eb = (int)lroundf(expect * 255.0f);
+            int db = abs((int)PXC(pxx, pyy, 0) - eb);
+            scan_n++;
+            if (expect > 0.02f && expect < 0.98f) inter_n++;
+            if (db > 2) {
+                printf("[hdcheck] S1 scan oracle miss t=%.2f pixel=(%d,%d): B=%d expect=%d\n",
+                       (double)t, pxx, pyy, (int)PXC(pxx, pyy, 0), eb);
+                scan_bad++;
+            }
+            // Continuity (the seam witness): WITHIN the pure-crossfade
+            // subsequence (this AND the previous pixel's oracle value both
+            // strictly intermediate - no footprint-edge geometry involved),
+            // consecutive factors differ by at most the blend slope (255 bytes
+            // over 2*band vd) * the vd step + slack. An unexplained
+            // discontinuity where geometry is continuous fires this;
+            // footprint-edge jumps are geometry, not cascade seams, and are
+            // excluded by the intermediate gate (the per-pixel oracle match
+            // above still pins them exactly).
+            if (last_b >= 0.0f && last_expect > 0.02f && last_expect < 0.98f
+                && expect > 0.02f && expect < 0.98f) {
+                float dv = fabsf(vd_o - last_vd);
+                float max_jump = 255.0f * dv / (2.0f * sband) + 4.0f;
+                cont_n++;
+                if (fabsf((float)PXC(pxx, pyy, 0) - last_b) > max_jump) {
+                    printf("[hdcheck] S1 SEAM JUMP at vd=%.4f: %.0f -> %.0f (max %.1f)\n",
+                           (double)vd_o, (double)last_b, (double)PXC(pxx, pyy, 0), (double)max_jump);
+                    scan_bad++;
+                }
+            }
+            last_vd = vd_o;
+            last_b = (float)PXC(pxx, pyy, 0);
+            last_expect = expect;
+        }
+        printf("[hdcheck] S1 seam scan %d pixels (%d strictly-intermediate, %d continuity-checked), %d bad\n",
+               scan_n, inter_n, cont_n, scan_bad);
+        CHECK(scan_n > 20, "S1 seam scan covered enough pixels");
+        CHECK(inter_n > 3, "S1 seam scan crossed strictly-intermediate crossfade pixels");
+        CHECK(cont_n > 3, "S1 seam scan checked enough continuity pairs");
+        CHECK(scan_bad == 0, "S1 seam scan: pixel-exact crossfade oracle + continuity within the band");
+    }
+    // S2 -------------------------------------------------------------------------
+    // Independence (the R109 R1 technique, mapped to the cascade model - see
+    // the section comment). Snapshot slot 0's cascade maps, make slot 1's
+    // cascade live (its own light), change slot 1's state, verify slot 0 frozen
+    // + slot 1 cleared, then the range-staging sequential-reuse witness.
+    static float ss0a[512 * 512], ss1a[512 * 512];
+    CHECK(nh3d_shadow_cascade_readback_at_3d(ss0a, 512 * 512, 0, 0) == 512 * 512, "S2 slot 0 range 0 snapshot count");
+    const float sL1[3] = { 1.0f, 0.0f, 1.0f };    // slot 1 light (K-section rational tilt)
+    CHECK(nh3d_shadow_set_light_at_3d(sL1, 1) == 0, "S2 slot 1 light rc");
+    CHECK(nh3d_shadow_set_cascade_at_3d(1, 0.75f, 1) == 0, "S2 slot 1 cascade on rc");
+    CHECK(nh3d_shadow_cascade_render_at_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, 1, 1) == 0, "S2 slot 1 cascade render rc");
+    CHECK(nh3d_shadow_cascade_readback_at_3d(ss1a, 512 * 512, 1, 0) == 512 * 512, "S2 slot 1 range 0 snapshot count");
+    // Change slot 1's light AND volume: slot 0's cascade maps must stay
+    // BYTE-IDENTICAL; slot 1's cascade maps clear to all-lit (per-slot
+    // invalidation, extended to the cascade textures).
+    const float sL1b[3] = { 0.0f, 1.0f, 1.0f };
+    CHECK(nh3d_shadow_set_light_at_3d(sL1b, 1) == 0, "S2 change slot 1 light rc");
+    CHECK(nh3d_shadow_set_volume_at_3d(6.0f, 22.0f, 40.0f, 1) == 0, "S2 change slot 1 volume rc");
+    {
+        static float ss0b[512 * 512], ss1b[512 * 512];
+        CHECK(nh3d_shadow_cascade_readback_at_3d(ss0b, 512 * 512, 0, 0) == 512 * 512, "S2 slot 0 post-change count");
+        int sd0 = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (ss0a[k] != ss0b[k]) sd0++; }
+        printf("[hdcheck] S2 slot 0 cascade diff across slot 1 changes=%d\n", sd0);
+        CHECK(sd0 == 0, "S2 slot 0 cascade map BYTE-IDENTICAL across slot 1 light+volume changes (per-slot independence)");
+        CHECK(nh3d_shadow_cascade_readback_at_3d(ss1b, 512 * 512, 1, 0) == 512 * 512, "S2 slot 1 post-change count");
+        int snon = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (ss1b[k] != 1.0f) snon++; }
+        CHECK(snon == 0, "S2 slot 1 change cleared ITS cascade map all-lit (per-slot invalidation)");
+        int stex = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (ss0b[k] < 1.0f) stex++; }
+        CHECK(stex > 0, "S2 slot 0 cascade map retained its recorded content (not cleared by slot 1 changes)");
+        // RANGE-staging independence: the dedicated staging buffer's sequential
+        // reuse across ranges leaves range 0's content identical.
+        static float ss0c[512 * 512];
+        CHECK(nh3d_shadow_cascade_readback_at_3d(ss0c, 512 * 512, 0, 1) == 512 * 512, "S2 slot 0 range 1 interleaved count");
+        CHECK(nh3d_shadow_cascade_readback_at_3d(ss0b, 512 * 512, 0, 0) == 512 * 512, "S2 slot 0 range 0 re-read count");
+        int sds = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (ss0b[k] != ss0a[k]) sds++; }
+        CHECK(sds == 0, "S2 range-staging sequential reuse leaves range 0 identical");
+    }
+    // S3 -------------------------------------------------------------------------
+    // Resize rebuild extension (cascade lanes live). Snapshot the current
+    // 512^2 cascade content, make slot 1's cascade draw bind group live, resize
+    // with everything live, and witness the rebuild per slot.
+    static float ssnap0[512 * 512], ssnap1[512 * 512];
+    CHECK(nh3d_shadow_cascade_readback_at_3d(ssnap0, 512 * 512, 0, 0) == 512 * 512, "S3 slot 0 baseline count");
+    CHECK(nh3d_shadow_cascade_readback_at_3d(ssnap1, 512 * 512, 1, 0) == 512 * 512, "S3 slot 1 baseline count");
+    // Slot 1's cascade draw bind group (creates g_3d_cbgb1): the maps are
+    // all-lit (S2's invalidation), so every receiver pixel reads LIT through
+    // the freshly created group (the draw-path witness).
+    {
+        int pxx, pyy;
+        CHECK(screen_pixel(vp, 0.0f, 0.0f, -6.0f, &pxx, &pyy) == 1, "S3 slot 1 witness pixel on screen");
+        CHECK(nh3d_draw_mesh_list_at_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, vp, sBLACK, 1.0f, 1, 1) == 0, "S3 slot 1 cascade draw rc (creates cbgb1)");
+        CHECK(nh_composite() == 0, "S3 slot 1 cascade draw composite rc");
+        CHECK(nh_copy_pixels(px, (size_t)n) == 0, "S3 slot 1 cascade draw copy rc");
+        printf("[hdcheck] S3 slot 1 all-lit witness pixel=(%d,%d) B=%d R=%d\n", pxx, pyy, (int)PXC(pxx, pyy, 0), (int)PXC(pxx, pyy, 2));
+        CHECK(PXC(pxx, pyy, 0) == 255, "S3 slot 1 cascade draw: all-lit map reads lit through new cbgb1");
+    }
+    // THE RESIZE with every lane live: both slots' main + cascade textures
+    // recreate, all twelve capturing bind groups rebuild with the new views
+    // passed explicitly, both main + both cascade staging lanes reset, all
+    // targets clear all-lit.
+    CHECK(nh3d_shadow_set_resolution_3d(256) == 0, "S3 resize 256 rc (cascade lanes live)");
+    {
+        static float sr0d[256 * 256], sr1d[256 * 256];
+        CHECK(nh3d_shadow_cascade_readback_at_3d(sr0d, 256 * 256, 0, 0) == 256 * 256, "S3 slot 0 cascade post-resize count 256^2 (staging reset)");
+        CHECK(nh3d_shadow_cascade_readback_at_3d(sr1d, 256 * 256, 1, 0) == 256 * 256, "S3 slot 1 cascade post-resize count 256^2 (staging reset)");
+        int rn0 = 0, rn1 = 0;
+        for (int k = 0; k < 256 * 256; k++) {
+            if (sr0d[k] != 1.0f) rn0++;
+            if (sr1d[k] != 1.0f) rn1++;
+        }
+        CHECK(rn0 == 0, "S3 resize cleared slot 0 cascade map all-lit (invalidation policy)");
+        CHECK(rn1 == 0, "S3 resize cleared slot 1 cascade map all-lit (invalidation policy)");
+    }
+    // Re-render slot 0's cascade at 256; the range-0 oracle at 256 (the
+    // resolution-parameterized texel oracle; depths are resolution-independent).
+    CHECK(nh3d_shadow_cascade_render_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, 1) == 0, "S3 slot 0 cascade render@256 rc");
+    {
+        static float sr0e[256 * 256];
+        CHECK(nh3d_shadow_cascade_readback_at_3d(sr0e, 256 * 256, 0, 0) == 256 * 256, "S3 slot 0 render@256 count");
+        const float rLn[3] = { 0.25f / sqrtf(1.125f), 0.25f / sqrtf(1.125f), 1.0f / sqrtf(1.125f) };
+        float smid = s_casc_mid(22.0f, 40.0f, 0.75f);
+        float sband = s_casc_band(22.0f, 40.0f, 0.75f);
+        int ta0 = sh_texel_lv(rLn, 256, 1.81f, 0.0f, -3.0f);
+        float ea0 = sh_expected_depth_d(rLn, 1.81f, 0.0f, -3.0f, 24.0f, 22.0f, smid + sband);
+        printf("[hdcheck] S3 @256 slot0 occA=%.6f want=%.6f\n", (double)sr0e[ta0], (double)ea0);
+        CHECK(fabsf(sr0e[ta0] - ea0) <= 0.002f, "S3 slot 0 cascade oracle at 256 (rebuilt texture)");
+    }
+    // Draw witnesses through the REBUILT slot-0 cascade group (the Q7-style
+    // resize-while-live witness): the resolution-independent outcomes hold -
+    // selB0's pixel reads black (O_B-shadowed hard band 0), selB1's reads the
+    // blue tile (hard band 1 lit).
+    {
+        int p0x, p0y, p1x, p1y;
+        CHECK(screen_pixel(vp, 1.5f, 1.5f, -6.0f, &p0x, &p0y) == 1, "S3 selB0 pixel on screen");
+        CHECK(screen_pixel(vp, -1.7f, -1.7f, -6.0f, &p1x, &p1y) == 1, "S3 selB1 pixel on screen");
+        CHECK(nh3d_draw_mesh_list_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, vp, sBLACK, 1.0f, 1) == 0, "S3 slot 0 cascade draw@256 rc");
+        CHECK(nh_composite() == 0, "S3 slot 0 cascade draw@256 composite rc");
+        CHECK(nh_copy_pixels(px, (size_t)n) == 0, "S3 slot 0 cascade draw@256 copy rc");
+        printf("[hdcheck] S3 @256 witnesses: selB0=(%d,%d) B=%d selB1=(%d,%d) B=%d\n",
+               p0x, p0y, (int)PXC(p0x, p0y, 0), p1x, p1y, (int)PXC(p1x, p1y, 0));
+        CHECK(PXC(p0x, p0y, 0) == 0, "S3 draw@256: selB0 black through rebuilt cbgb (deep extreme)");
+        CHECK(PXC(p1x, p1y, 0) == 255, "S3 draw@256: selB1 lit (blue tile) through rebuilt cbgb");
+    }
+    // Restore 512 + re-render: BYTE-IDENTICAL to the pre-resize snapshots (the
+    // round-trip fidelity witness, per range).
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "S3 restore 512 rc");
+    CHECK(nh3d_shadow_cascade_render_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, 1) == 0, "S3 slot 0 restore render rc");
+    {
+        static float sres0[512 * 512], sres1[512 * 512];
+        CHECK(nh3d_shadow_cascade_readback_at_3d(sres0, 512 * 512, 0, 0) == 512 * 512, "S3 slot 0 restore count");
+        CHECK(nh3d_shadow_cascade_readback_at_3d(sres1, 512 * 512, 1, 0) == 512 * 512, "S3 slot 1 restore count");
+        int rd0 = 0, rd1 = 0;
+        for (int k = 0; k < 512 * 512; k++) {
+            if (ssnap0[k] != sres0[k]) rd0++;
+            if (ssnap1[k] != sres1[k]) rd1++;
+        }
+        printf("[hdcheck] S3 round-trip diff: range0=%d (of 262144)\n", rd0);
+        CHECK(rd0 == 0, "S3 slot 0 restore-to-512 re-render BYTE-IDENTICAL (round-trip fidelity)");
+        (void)rd1;   // slot 1 was NOT re-rendered after the restore (its maps
+                     // stay cleared all-lit by the resize's invalidation - the
+                     // ssnap1 comparison would measure the invalidation, not
+                     // fidelity; slot 1's round-trip is proven by its @256
+                     // all-lit readback above).
+    }
+    // S4 -------------------------------------------------------------------------
+    // Restore hygiene + neutrality: everything back to the R0/default state;
+    // the cascade-OFF redraw is BYTE-IDENTICAL to the S1 baseline.
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "S4 restore slot 0 volume rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, S_CASCADE_BLEND_DEF) == 0, "S4 cascade off rc");
+    CHECK(nh3d_shadow_set_light_at_3d(sL1, 1) == 0, "S4 restore slot 1 light rc");
+    CHECK(nh3d_shadow_set_volume_at_3d(8.0f, 8.0f, 40.0f, 1) == 0, "S4 restore slot 1 volume rc");
+    CHECK(nh3d_shadow_set_cascade_at_3d(0, S_CASCADE_BLEND_DEF, 1) == 0, "S4 slot 1 cascade off rc");
+    CHECK(nh3d_draw_mesh_list_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, vp, sBLACK, 1.0f, 1) == 0, "S4 neutrality draw rc");
+    CHECK(nh_composite() == 0, "S4 neutrality composite rc");
+    {
+        static uint8_t sneu[W * H * 4];
+        CHECK(nh_copy_pixels(sneu, (size_t)n) == 0, "S4 neutrality copy rc");
+        int sd4 = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (sbase[k] != sneu[k]) sd4++; }
+        printf("[hdcheck] S4 neutrality framediff=%d\n", sd4);
+        CHECK(sd4 == 0, "S4 cascade-off redraw BYTE-IDENTICAL to the S1 baseline (neutrality)");
+    }
+    // S5 -------------------------------------------------------------------------
+    // Refusals: the cascade setter's invalid forms + the indexed entries'
+    // invalid slot/range forms, with element-wise no-mutation proofs of BOTH
+    // slots' cascade maps AND the scene target (the refusals do no GPU work -
+    // not even a clear).
+    CHECK(nh_composite() == 0, "S5 pre-snapshot composite rc");
+    static uint8_t sra[W * H * 4], srb[W * H * 4];
+    CHECK(nh_copy_pixels(sra, (size_t)n) == 0, "S5 pre-snapshot copy rc");
+    static float sra0[512 * 512], sra1[512 * 512];
+    CHECK(nh3d_shadow_cascade_readback_at_3d(sra0, 512 * 512, 0, 0) == 512 * 512, "S5 slot 0 snapshot count");
+    CHECK(nh3d_shadow_cascade_readback_at_3d(sra1, 512 * 512, 1, 0) == 512 * 512, "S5 slot 1 snapshot count");
+    CHECK(nh3d_shadow_set_cascade_3d(2, 0.75f) == 1, "S5 enabled 2 refused");
+    CHECK(nh3d_shadow_set_cascade_3d(-1, 0.75f) == 1, "S5 enabled -1 refused");
+    CHECK(nh3d_shadow_set_cascade_3d(1, -0.1f) == 1, "S5 blend -0.1 refused");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 1.1f) == 1, "S5 blend 1.1 refused");
+    CHECK(nh3d_shadow_set_cascade_3d(1, NAN) == 1, "S5 blend NaN refused");
+    CHECK(nh3d_shadow_set_cascade_3d(1, INFINITY) == 1, "S5 blend inf refused");
+    CHECK(nh3d_shadow_set_cascade_at_3d(1, 0.75f, 2) == 1, "S5 slot 2 cascade refused");
+    CHECK(nh3d_shadow_set_cascade_at_3d(1, 0.75f, -1) == 1, "S5 slot -1 cascade refused");
+    CHECK(nh3d_shadow_cascade_render_at_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, 1, 2) == 1, "S5 slot 2 render refused");
+    CHECK(nh3d_shadow_cascade_render_at_3d(sverts, 24, sidx, 18, svoff, svn, sioff, sin_, 3, 1, -1) == 1, "S5 slot -1 render refused");
+    {
+        float stmp[16];
+        CHECK(nh3d_shadow_cascade_readback_at_3d(stmp, 16, 2, 0) == 0, "S5 slot 2 readback refused (COUNT form 0)");
+        CHECK(nh3d_shadow_cascade_readback_at_3d(stmp, 16, -1, 0) == 0, "S5 slot -1 readback refused (COUNT form 0)");
+        CHECK(nh3d_shadow_cascade_readback_at_3d(stmp, 16, 0, 2) == 0, "S5 range 2 readback refused (COUNT form 0)");
+        CHECK(nh3d_shadow_cascade_readback_at_3d(stmp, 16, 0, -1) == 0, "S5 range -1 readback refused (COUNT form 0)");
+    }
+    // Element-wise no-mutation: both slots' cascade maps + the scene target.
+    {
+        static float srb0[512 * 512], srb1[512 * 512];
+        CHECK(nh3d_shadow_cascade_readback_at_3d(srb0, 512 * 512, 0, 0) == 512 * 512, "S5 slot 0 post-refusal count");
+        CHECK(nh3d_shadow_cascade_readback_at_3d(srb1, 512 * 512, 1, 0) == 512 * 512, "S5 slot 1 post-refusal count");
+        int rd0 = 0, rd1 = 0;
+        for (int k = 0; k < 512 * 512; k++) {
+            if (sra0[k] != srb0[k]) rd0++;
+            if (sra1[k] != srb1[k]) rd1++;
+        }
+        printf("[hdcheck] S5 refusals: slot0 diff=%d slot1 diff=%d\n", rd0, rd1);
+        CHECK(rd0 == 0, "S5 refusals left slot 0 cascade map byte-identical (no mutation, no clear)");
+        CHECK(rd1 == 0, "S5 refusals left slot 1 cascade map byte-identical (no mutation, no clear)");
+    }
+    CHECK(nh_composite() == 0, "S5 post-refusal composite rc");
+    CHECK(nh_copy_pixels(srb, (size_t)n) == 0, "S5 post-refusal copy rc");
+    {
+        int rds = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (sra[k] != srb[k]) rds++; }
+        CHECK(rds == 0, "S5 refusals left the scene target byte-identical");
+    }
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -5462,6 +6262,179 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
         return 1u8
     }
     dbg("[hdcheck-blood] r108 multi-light slots green (slot1 oracle + independence + refusals + rebuild counts)")
+    // ---- Round 109 GPU-LANE CASCADES (runs LAST - neutrality) ------------------
+    // The cascade witness through the hd_ wrapper chain: local-gate refusals
+    // (the C-side authoritative checks mirror), the knob + volume configuration,
+    // the cascade render of the SAME cube scene into BOTH range targets, the
+    // per-range readback counts, a band-extended numeric oracle at the r108
+    // surface point (the R109 surface-point discipline carries over: the probe
+    // sits ON the light-facing +z face, verified under BOTH lights), the
+    // whole-map clip signature (the cube scene's vd span ~[25, 28] sits ENTIRELY
+    // in band 0 under this configuration - range 1's z-range [mid-band, far] =
+    // [29.5987, 40] clips every cube surface, so range 1 reads all-cleared
+    // 1.0), a draw through the cascade variant (variant selection + lazy bind
+    // groups fail closed within the draw - the rc witness), and the restore
+    // hygiene. CAP-BIT DECISION: no new capability bit (round-101..108
+    // precedent) - hd_shadow_available gates every entry here. The NUMERIC
+    // depth of this leg is structural + one oracle point; the exhaustive
+    // per-range/seam/independence/resize proofs live in the C harness's section
+    // S (this leg exercises the WRAPPER chain, mirroring every prior round's
+    // division of labor).
+    if !niubee.host.hd_shadow_available() {
+        dbg("hdcheck: r109 shadow bit missing")
+        return 1u8
+    }
+    // Local-gate refusals (fail closed BEFORE FFI; the C side re-validates).
+    if niubee.host.hd_shadow_set_cascade(2, 0.75f32) {
+        dbg("hdcheck: r109 enabled 2 expected refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_cascade(1, -0.1f32) {
+        dbg("hdcheck: r109 blend -0.1 expected refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_cascade(1, 1.1f32) {
+        dbg("hdcheck: r109 blend 1.1 expected refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_cascade_at(1, 0.75f32, 2) {
+        dbg("hdcheck: r109 slot 2 cascade expected refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_cascade_render_at(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, 1, 2) {
+        dbg("hdcheck: r109 slot 2 cascade render expected refused")
+        return 1u8
+    }
+    let r9rb = Vec.filled<f32>(16, 0.0f32)
+    if niubee.host.hd_shadow_cascade_readback(mut r9rb, 16, 2) != 0 {
+        dbg("hdcheck: r109 range 2 readback expected refused (COUNT form 0)")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_cascade_readback_at(mut r9rb, 16, 2, 0) != 0 {
+        dbg("hdcheck: r109 slot 2 readback expected refused (COUNT form 0)")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_cascade_readback(mut r9rb, 0, 0) != 0 {
+        dbg("hdcheck: r109 zero-length readback expected refused")
+        return 1u8
+    }
+    // Configuration: volume half 8 / near 8 / far 64 with cascade ON at blend
+    // 0.0 (the uniform-split extreme - mid = 36, band half-width 1.4, band_lo
+    // = 34.6). WHY THIS CONFIG: the cube scene's far cube (center (0,0,-6) hs
+    // 2.5) reaches view distance ~33.19 at its (-2.5,-2.5,-8.5) corner, so the
+    // (22,40)/blend-0.75 config's boundary (band_lo 29.60) CUTS THROUGH the
+    // scene - the first run's range-1 readback measured 4704 non-cleared texels
+    // (the far cube's back region recording there, correctly). Under THIS
+    // config the scene's vd span ~[25.2, 33.2] sits ENTIRELY in band 0 (margin
+    // 1.4) and range 1 reads all-cleared - the clean whole-map clip signature
+    // below. The mixed-blend formula (blend 0.75, boundary-cutting scene, seam
+    // scans) is exercised exhaustively by the C harness's section S; this leg
+    // exercises the WRAPPER chain with the maximum-margin config.
+    if !niubee.host.hd_shadow_set_volume(niubee.host.HD_SHADOW_ORTHO_HALF_DEF, 8.0f32, 64.0f32) {
+        dbg("hdcheck: r109 set volume refused")
+        return 1u8
+    }
+    if !niubee.host.hd_shadow_set_cascade(1, 0.0f32) {
+        dbg("hdcheck: r109 cascade enable refused")
+        return 1u8
+    }
+    // Render the cube scene into BOTH range targets.
+    if !niubee.host.hd_shadow_cascade_render(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, 1) {
+        dbg("hdcheck: r109 cascade render refused")
+        return 1u8
+    }
+    // Range 0: count + non-trivial content (the cube's vd span ~[25.2, 33.2]
+    // sits in band 0's [8, mid+band] = [8, 37.4]).
+    let r9b0 = Vec.filled<f32>(sres2, 0.0f32)
+    let r9n0 = niubee.host.hd_shadow_cascade_readback(mut r9b0, sres2, 0)
+    if r9n0 != sres2.to_i32() {
+        dbg("hdcheck: r109 range 0 readback broken r9n0=${r9n0}")
+        return 1u8
+    }
+    let r9tex0 = 0u64
+    let r9i = 0u64
+    while r9i < sres2 {
+        if r9b0[r9i] < 1.0f32 { r9tex0 = r9tex0 + 1u64 }
+        r9i = r9i + 1u64
+    }
+    if r9tex0 == 0u64 {
+        dbg("hdcheck: r109 range 0 map trivial (no recorded texels)")
+        return 1u8
+    }
+    // Range 1: count + the WHOLE-MAP CLIP SIGNATURE (every cube surface clips
+    // out of range 1's z-range [34.6, 64] - the map reads all-cleared 1.0
+    // exactly; the first run's 4704-texel failure under the boundary-cutting
+    // config is documented above).
+    let r9b1 = Vec.filled<f32>(sres2, 0.0f32)
+    let r9n1 = niubee.host.hd_shadow_cascade_readback(mut r9b1, sres2, 1)
+    if r9n1 != sres2.to_i32() {
+        dbg("hdcheck: r109 range 1 readback broken r9n1=${r9n1}")
+        return 1u8
+    }
+    let r9non = 0u64
+    let r9j = 0u64
+    while r9j < sres2 {
+        if r9b1[r9j] != 1.0f32 { r9non = r9non + 1u64 }
+        r9j = r9j + 1u64
+    }
+    if r9non != 0u64 {
+        dbg("hdcheck: r109 range 1 clip signature broken (${r9non} non-cleared texels)")
+        return 1u8
+    }
+    // Band-extended numeric oracle at the r108 surface point (1.3,1.3,-2.7) -
+    // ON the far cube's light-facing +z face (the R109 surface-point
+    // discipline; front-facing under BOTH the default light and L1). Under the
+    // DEFAULT light its view distance is 24 - dot(P, Lhat) = 25.933 (band 0);
+    // range 0's band-extended mapping spans [22, mid+band] = [22, 30.3985].
+    let r9Ln = niubee.runtime.v3_norm(niubee.runtime.v3(niubee.host.HD_SHADOW_LIGHT_DEF_X, niubee.host.HD_SHADOW_LIGHT_DEF_Y, niubee.host.HD_SHADOW_LIGHT_DEF_Z))
+    let r9eye = niubee.runtime.v3_scale(r9Ln, 24.0f32)
+    let r9f = niubee.runtime.v3_scale(r9Ln, -1.0f32)
+    let r9s = niubee.runtime.v3_norm(niubee.runtime.v3_cross(r9f, niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)))
+    let r9u = niubee.runtime.v3_cross(r9s, r9f)
+    let r9pt = niubee.runtime.v3(1.3f32, 1.3f32, -2.7f32)
+    let r9t = sh_texel(r9Ln, r9eye, r9s, r9u, r9pt)
+    let r9vd = 24.0f32 - niubee.runtime.v3_dot(r9Ln, r9pt)
+    // The CPU-lane formula at n=2 PARAMETERIZED by the config's blend (0.0 =
+    // the uniform extreme here): mid = (1-b)*uni + b*log, endpoints exact.
+    // The band half-width DERIVED the same way the C core derives it (0.05 *
+    // min(span0, span1)) - no magic constant.
+    let r9zn = 8.0f32
+    let r9zf = 64.0f32
+    let r9b = 0.0f32
+    let r9smid = (1.0f32 - r9b) * (r9zn + r9zf) * 0.5f32 + r9b * r9zn * std.f32.sqrt(r9zf / r9zn)
+    let r9sp0 = r9smid - r9zn
+    let r9sp1 = r9zf - r9smid
+    let r9band = 0.05f32 * (if r9sp0 < r9sp1 { r9sp0 } else { r9sp1 })
+    let r9er = (r9vd - r9zn) / (r9smid + r9band - r9zn)
+    let r9mr = r9b0[r9t]
+    let r9dr = if r9mr > r9er { r9mr - r9er } else { r9er - r9mr }
+    dbg("[hdcheck-blood] r109 oracle pt vd=${r9vd} got=${r9mr} want=${r9er} texels0=${r9tex0}")
+    if r9dr > 0.002f32 {
+        dbg("hdcheck: r109 band-extended oracle broken (d=${r9dr})")
+        return 1u8
+    }
+    // Draw through the cascade variant (the knob selects it for slot 0's draws;
+    // variant selection + lazy bind groups fail closed within the draw - the rc
+    // witness; the C harness's S1/S3 pin the drawn factors exhaustively).
+    if !niubee.host.hd_draw_mesh_list_at(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, vpv.view_of(), lv.view_of(), 1.0f32, 1, 0) {
+        dbg("hdcheck: r109 cascade-variant draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: r109 cascade-variant draw composite failed")
+        return 1u8
+    }
+    // Restore hygiene: knob OFF + default volume (the set clears the live maps
+    // - the extended invalidation policy).
+    if !niubee.host.hd_shadow_set_cascade(0, niubee.host.HD_CASCADE_BLEND_DEF) {
+        dbg("hdcheck: r109 cascade restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_shadow_set_volume(niubee.host.HD_SHADOW_ORTHO_HALF_DEF, niubee.host.HD_SHADOW_NEAR_DEF, niubee.host.HD_SHADOW_FAR_DEF) {
+        dbg("hdcheck: r109 volume restore refused")
+        return 1u8
+    }
+    dbg("[hdcheck-blood] r109 cascades green (refusals + per-range counts + clip signature + band-extended oracle + variant draw)")
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")
     return 0u8
 }

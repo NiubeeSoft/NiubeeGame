@@ -46,6 +46,19 @@ static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview);
 static int nh3d_pcf_ensure(const Nh3dHost *h);
 static int nh3d_pbr_ensure(const Nh3dHost *h);
 static int nh3d_vp_cam(const float *vp, float *out);
+// Round 109 (GPU-lane cascades): the cascade draw-pipeline lazy-ensure, the
+// per-slot cascade-resource ensure, the cascade draw bind-group rebind helper,
+// the CPU-lane split-formula port and the band view-proj builder (all defined
+// in the round-109 section at the file's end); nh3d_draw_mesh_slot needs the
+// first three for the cascade opt-in branch (precedence over PCF - documented
+// in render3d_common.h) and nh3d_shadow_clear_slot / nh3d_shadow_set_resolution
+// need the cascade state they share.
+static int nh3d_casc_ensure(const Nh3dHost *h);
+static int nh3d_shadow_ensure_cascade(const Nh3dHost *h, int slot);
+static WGPUBindGroup nh3d_rebind_casc(const Nh3dHost *h, WGPUTextureView v0, WGPUTextureView v1);
+static void nh3d_cascade_split(float znear, float zfar, float blend, float *mid, float *band);
+static void nh3d_shadow_band_viewproj_at(int slot, float zn, float zf, float *out);
+static void nh3d_cascade_params_at(int slot, float *cu);
 
 // ---- Shared 3D mesh core: perspective + depth buffer + Lambert ----
 // Host-independent wgpu C API shared by every native host (mac .m, win .c);
@@ -223,6 +236,57 @@ static WGPUBindGroup g_3d_pbgb1 = NULL;    // PBR main variant, captures g_3d_sh
 // The shadow-render bind-group layout (stored by nh3d_shadow_ensure_core so
 // slot 1's ensure can build its render bind group with the SAME layout).
 static WGPUBindGroupLayout g_3d_sh_rlay = NULL;
+
+// ---- GPU-lane cascaded shadow maps (post-round-109 follow-up) -----------------
+// See render3d_common.h's cascade section for the full sign-off contract (range
+// count, split formula, blend rule, routing metric, bias interaction, knob
+// semantics, slot applicability, precedence, cap-bit decision, resize
+// extension). The knob state INITIALIZES to OFF + NH3D_CASCADE_BLEND_DEF, so
+// consumers that never call nh3d_shadow_set_cascade run the byte-identical
+// pre-change pipeline selection. The per-slot cascade resources are LAZY and
+// ISOLATED (the R98/R103/R108 precedent): created on first indexed use, failing
+// closed WITHIN that entry; consumers that never enable cascades pay zero
+// memory and zero risk (the cascade draw pipeline's shader module is NEVER
+// compiled unless the knob is first enabled - the round-103 variant-isolation
+// precedent). Single-threaded-main assumption matches the module.
+static int g_3d_shl_casc_on[NH3D_MAX_SHADOW_LIGHTS] = { 0, 0 };
+static float g_3d_shl_casc_blend[NH3D_MAX_SHADOW_LIGHTS] = { NH3D_CASCADE_BLEND_DEF, NH3D_CASCADE_BLEND_DEF };
+// Per-slot cascade resource sets (atomic all-or-nothing ensure; the sticky
+// failure flags mirror the slot-0/slot-1 core flags). Each set: TWO Depth32Float
+// textures + views at the CURRENT shared resolution (same format+usage triple -
+// the cap-bit decision), creation-time all-lit clears, DEDICATED 64B lvp
+// uniforms + render bind groups on the SHARED fragment-less pipeline layout
+// (the R103 cross-lane-reuse lesson: nothing shared but the verified-shape
+// pipeline/sampler/layout).
+static int g_3d_casc_ready[NH3D_MAX_SHADOW_LIGHTS] = { 0, 0 };
+static int g_3d_casc_failed[NH3D_MAX_SHADOW_LIGHTS] = { 0, 0 };
+static WGPUTexture g_3d_shtexc[NH3D_MAX_SHADOW_LIGHTS][NH3D_CASCADE_RANGES];
+static WGPUTextureView g_3d_shviewc[NH3D_MAX_SHADOW_LIGHTS][NH3D_CASCADE_RANGES];
+static WGPUBuffer g_3d_shubc[NH3D_MAX_SHADOW_LIGHTS][NH3D_CASCADE_RANGES];
+static WGPUBindGroup g_3d_shbgc[NH3D_MAX_SHADOW_LIGHTS][NH3D_CASCADE_RANGES];
+// Per-slot cascade readback staging (DEDICATED per slot, reused SEQUENTIALLY
+// across ranges - safe because the readback is synchronous within its call;
+// sized from the SHARED resolution, reset by the resize path).
+static int g_3d_shrc_ready[NH3D_MAX_SHADOW_LIGHTS] = { 0, 0 };
+static WGPUBuffer g_3d_shrcb[NH3D_MAX_SHADOW_LIGHTS] = { NULL, NULL };
+static uint32_t g_3d_shrc_bpr[NH3D_MAX_SHADOW_LIGHTS] = { 0, 0 };
+static uint64_t g_3d_shrc_size[NH3D_MAX_SHADOW_LIGHTS] = { 0, 0 };
+// The cascade DRAW pipeline variant (lazy, global - ONE pipeline serves both
+// slots; the per-slot bind groups capture each slot's two cascade views).
+// g_3d_cbgb captures slot 0's views (created by nh3d_casc_ensure); g_3d_cbgb1
+// is slot 1's dedicated group (created lazily on first slot-1 cascade draw via
+// nh3d_rebind_casc with the slot-1 views passed explicitly - the R105
+// stale-handle discipline). Both JOIN the resize rebuild list (sites 11/12 of
+// the twelve-site audit in nh3d_shadow_set_resolution's step-2 comment). The
+// ready flag is SCALAR (one pipeline for both slots) - named distinctly from
+// the per-slot g_3d_casc_ready[] resource arrays above (the pcf/pbr precedent's
+// naming shape).
+static int g_3d_cascpipe_ready = 0;
+static WGPURenderPipeline g_3d_pipe_casc = NULL;
+static WGPUBindGroupLayout g_3d_casc_blay = NULL;
+static WGPUBuffer g_3d_cascub = NULL;             // 16B uniform {near, far, mid, band} (CascU)
+static WGPUBindGroup g_3d_cbgb = NULL;
+static WGPUBindGroup g_3d_cbgb1 = NULL;
 
 // Shadow-viz state (round 100 Phase B): comparison sampler + full-screen-
 // quad-style probe pass mirroring nh3d_dsample_ensure's lazy pattern. The
@@ -662,6 +726,46 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
         mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = 0.0f;             mu[7] = 0.0f;
         mu[8] = cam[0];          mu[9] = cam[1];          mu[10] = cam[2];           mu[11] = 0.0f;
         wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 48u);
+    } else if (g_3d_shl_casc_on[slot]) {
+        // Round 109 cascade opt-in (PRECEDENCE over PCF - documented in
+        // render3d_common.h): when the NAMED slot's cascade knob is ON, draw
+        // through the lazily created cascade pipeline variant (fs_mesh_cascade -
+        // per-fragment range selection + boundary crossfade over the slot's two
+        // cascade maps); the DEFAULT path (knob OFF) uses g_3d_pipe unchanged,
+        // so consumers that never enable cascades are byte-identical by
+        // construction (the cascade shader module is never compiled unless the
+        // knob is first enabled - the round-103 variant-isolation precedent). A
+        // device rejecting the cascade resources fails THIS draw closed (rc 1).
+        // The VP uniform's lvp stays the slot's FULL-RANGE view-proj (uploaded
+        // above, UNCHANGED) - the fragment's vd linearization rides it
+        // affine-exactly; only the fragment stage changes. The CascU upload
+        // carries the split DERIVED from the slot's CURRENT near/far + blend at
+        // call time (one source of truth - a later volume set retunes it
+        // automatically).
+        if (!nh3d_casc_ensure(h)) return 1;
+        if (!nh3d_shadow_ensure_cascade(h, slot)) return 1;
+        pipe = g_3d_pipe_casc;
+        // Round 108 pattern: slot 1 selects the cascade variant's DEDICATED
+        // bind group (lazy creation via the rebind helper with the slot-1 views
+        // passed explicitly - never the stale global).
+        if (slot == 1) {
+            if (g_3d_cbgb1 == NULL) {
+                g_3d_cbgb1 = nh3d_rebind_casc(h, g_3d_shviewc[1][0], g_3d_shviewc[1][1]);
+            }
+            bg = g_3d_cbgb1;
+            if (bg == NULL) return 1;
+        } else {
+            bg = g_3d_cbgb;
+        }
+        // The CascU upload carries the split DERIVED from the slot's CURRENT
+        // near/far + blend at call time (one source of truth - a later volume
+        // set retunes it automatically). The helper is defined in the round-109
+        // section (it reads the late-declared volume state) and reached through
+        // the forward declaration - the house pattern for the draw path's
+        // access to slot state (nh3d_shadow_viewproj_at's shape).
+        float cu[4];
+        nh3d_cascade_params_at(slot, cu);
+        wgpuQueueWriteBuffer(h->queue, g_3d_cascub, 0, cu, 16u);
     } else if (g_3d_pcf_on) {
         if (!nh3d_pcf_ensure(h)) return 1;
         pipe = g_3d_pipe_pcf;
@@ -1671,6 +1775,32 @@ int nh3d_shadow_viz_at(const Nh3dHost *h, const float *probes, uint64_t nprobes,
 // new abort-trap exposure; the clear pass below is the same depth-only shape
 // nh3d_shadow_ensure_core already runs at creation, verified on real Metal).
 
+/// Round 109: clear ONE depth view to 1.0 (all-lit) - the invalidation pass
+/// shape nh3d_shadow_clear_slot already runs, extracted as a helper for the
+/// CASCADE extension below (the existing inline pass stays untouched -
+/// additive-only discipline; the shape is the verified depth-only pass).
+static int nh3d_clear_depth_view(const Nh3dHost *h, WGPUTextureView view) {
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 1;
+    WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    dsa.view = view;
+    dsa.depthLoadOp = WGPULoadOp_Clear;
+    dsa.depthStoreOp = WGPUStoreOp_Store;
+    dsa.depthClearValue = 1.0f;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 0;      // depth-only pass (verified shape)
+    rpd.colorAttachments = NULL;
+    rpd.depthStencilAttachment = &dsa;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    if (cmd == NULL) return 1;
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
+
 /// Post-round-100: clears a slot's LIVE shadow target to 1.0 (all-lit) - the
 /// INVALIDATION step the setters share (documented policy: stale shadows
 /// under a new light/volume are worse than all-lit, and all-lit is exactly
@@ -1685,6 +1815,11 @@ int nh3d_shadow_viz_at(const Nh3dHost *h, const float *probes, uint64_t nprobes,
 /// ROUND 108 (multi-light slots): SLOT-PARAMETERIZED - clearing one slot's
 /// target leaves every other slot's map bytes untouched (the per-slot
 /// independence the check script verifies element-wise).
+/// ROUND 109 (cascades): the slot's LIVE CASCADE textures clear too (same
+/// policy extended to the new resources - stale cascades under a new
+/// light/volume are worse than all-lit); the no-op gate above still applies
+/// (cascade textures exist only when the slot core is live), and a cascade
+/// clear failure reuses the slot's sticky flag.
 static int nh3d_shadow_clear_slot(const Nh3dHost *h, int slot) {
     WGPUTextureView tview;
     int *failed_flag;
@@ -1716,6 +1851,18 @@ static int nh3d_shadow_clear_slot(const Nh3dHost *h, int slot) {
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
     if (cmd == NULL) { *failed_flag = 1; return 1; }
     wgpuQueueSubmit(h->queue, 1, &cmd);
+    // ROUND 109: the slot's live cascade textures clear with the same policy
+    // (the main-texture clear above already landed; a cascade clear failure
+    // reports through the SAME per-slot sticky flag).
+    if (g_3d_casc_ready[slot]) {
+        for (int r = 0; r < NH3D_CASCADE_RANGES; r++) {
+            if (g_3d_shviewc[slot][r] == NULL) continue;
+            if (nh3d_clear_depth_view(h, g_3d_shviewc[slot][r]) != 0) {
+                *failed_flag = 1;
+                return 1;
+            }
+        }
+    }
     return 0;
 }
 
@@ -1987,6 +2134,41 @@ static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview) {
 /// a draw (the abort-trap family this design exists to avoid). The lifecycle
 /// was pre-verified on real Metal via a standalone probe before wiring
 /// (scripts/host-depth-check.sh header record).
+/// Round 109: release the cascade texture+view pairs created by
+/// nh3d_resize_cascade_set during a FAILED resize (NULL-guarded and
+/// self-NULLing, so calling it on an already-cleaned set is safe).
+static void nh3d_resize_cascade_undo(WGPUTexture *tex, WGPUTextureView *view, int count) {
+    for (int j = 0; j < count; j++) {
+        if (view[j] != NULL) { wgpuTextureViewRelease(view[j]); view[j] = NULL; }
+        if (tex[j] != NULL) { wgpuTextureDestroy(tex[j]); wgpuTextureRelease(tex[j]); tex[j] = NULL; }
+    }
+}
+
+/// Round 109: create `count` replacement cascade texture+view pairs at the
+/// descriptor's extent (the resize path's cascade recreation step). On ANY
+/// failure every pair created during THIS call is destroyed+released (and the
+/// out entries NULLed) and 0 is returned - the caller rolls back its own
+/// earlier objects. Mirrors the creation path's format+usage triple exactly.
+static int nh3d_resize_cascade_set(const Nh3dHost *h, const WGPUTextureDescriptor *td,
+                                   WGPUTexture *out_tex, WGPUTextureView *out_view, int count) {
+    for (int k = 0; k < count; k++) {
+        out_tex[k] = wgpuDeviceCreateTexture(h->device, td);
+        if (out_tex[k] == NULL) {
+            nh3d_resize_cascade_undo(out_tex, out_view, k);
+            return 0;
+        }
+        out_view[k] = wgpuTextureCreateView(out_tex[k], NULL);
+        if (out_view[k] == NULL) {
+            wgpuTextureDestroy(out_tex[k]);
+            wgpuTextureRelease(out_tex[k]);
+            out_tex[k] = NULL;
+            nh3d_resize_cascade_undo(out_tex, out_view, k);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // Fail-closed refusals BEFORE any mutation: NULL host/device/queue, or a
     // resolution outside [NH3D_SHADOW_RES_MIN, NH3D_SHADOW_RES_MAX]. The int
@@ -2009,17 +2191,19 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // the resolution is SHARED, so a resize recreates every live slot texture
     // and rebuilds every capturing bind group of every live slot. The
     // EXHAUSTIVE capture-site audit (the R105 discipline, extended): exactly
-    // TEN bind groups can capture a shadow view -
+    // TWELVE bind groups can capture a shadow view -
     //   slot 0: g_3d_bg (main binary), g_3d_svbg (binary viz), g_3d_pcfbg
-    //            (PCF main), g_3d_svp_bg (viz-PCF), g_3d_pbgb (PBR main);
-    //   slot 1: g_3d_bg1, g_3d_svbg1, g_3d_pcfbg1, g_3d_svpbg1, g_3d_pbgb1
-    //            (the same five lanes, dedicated per-slot groups created
-    //            lazily by the indexed draw/viz entries).
+    //            (PCF main), g_3d_svp_bg (viz-PCF), g_3d_pbgb (PBR main),
+    //            g_3d_cbgb (cascade main - round 109);
+    //   slot 1: g_3d_bg1, g_3d_svbg1, g_3d_pcfbg1, g_3d_svpbg1, g_3d_pbgb1,
+    //            g_3d_cbgb1 (the same six lanes, dedicated per-slot groups
+    //            created lazily by the indexed draw/viz entries).
     // Transient depth attachments (the shadow-render pass, the all-lit clears)
     // read the view FRESH per call - no rebuild needed for them. Pipelines
     // capture only resolution-INDEPENDENT layouts. A lane/slot that is not
     // live is skipped (its bind group is NULL), so single-light consumers run
-    // the pre-round-108 five-site path byte-for-byte.
+    // the pre-round-108 five-site path byte-for-byte and cascade-free consumers
+    // run the pre-round-109 ten-site path byte-for-byte.
     // Step 1: build the new texture + view(s) at the new extent (the old ones
     // stay live and valid until every rebuild succeeds).
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -2060,13 +2244,44 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
             return 1;
         }
     }
+    // Round 109: replacement cascade textures for LIVE cascade slots (the
+    // capture-site audit extends to TWELVE - see the step-2 comment). Only
+    // slots whose cascade resource set exists recreate; a non-live slot's
+    // entries stay NULL and its bind-group site skips below.
+    WGPUTexture nctex[2][NH3D_CASCADE_RANGES];
+    WGPUTextureView ncview[2][NH3D_CASCADE_RANGES];
+    memset(nctex, 0, sizeof(nctex));
+    memset(ncview, 0, sizeof(ncview));
+    int casc_ok = 1;
+    if (g_3d_casc_ready[0]) {
+        casc_ok = nh3d_resize_cascade_set(h, &td, nctex[0], ncview[0], NH3D_CASCADE_RANGES);
+    }
+    if (casc_ok && g_3d_casc_ready[1]) {
+        casc_ok = nh3d_resize_cascade_set(h, &td, nctex[1], ncview[1], NH3D_CASCADE_RANGES);
+    }
+    if (!casc_ok) {
+        // Rollback: the failed slot's partial set is already undone inside the
+        // helper; release the OTHER slot's completed set (if any), then this
+        // call's main textures - the old state was never touched.
+        nh3d_resize_cascade_undo(nctex[0], ncview[0], NH3D_CASCADE_RANGES);
+        nh3d_resize_cascade_undo(nctex[1], ncview[1], NH3D_CASCADE_RANGES);
+        if (nview1 != NULL) wgpuTextureViewRelease(nview1);
+        if (ntex1 != NULL) { wgpuTextureDestroy(ntex1); wgpuTextureRelease(ntex1); }
+        wgpuTextureViewRelease(nview);
+        wgpuTextureDestroy(ntex);
+        wgpuTextureRelease(ntex);
+        g_3d_sh_res = old_res;
+        return 1;
+    }
     // Step 2: rebuild EVERY live bind group that captures a shadow view with
     // the NEW view passed EXPLICITLY (stored layouts; mirrored entries; the
     // R105 stale-handle discipline - never read the un-swapped global). Any
     // failure rolls back completely (old state untouched). Round 107: the PBR
     // main variant joined the list (deviation W2). Round 108: the five slot-1
     // groups join alongside their slot-0 siblings (NULL = not live = skip).
-    WGPUBindGroup nb[10] = { NULL };
+    // Round 109: the two cascade draw bind groups join (sites 11/12 - each
+    // captures BOTH of its slot's cascade views).
+    WGPUBindGroup nb[12] = { NULL };
     int ok = 1;
     if (g_3d_ready)          { nb[0] = nh3d_rebind_main(h, nview);   ok = ok && (nb[0] != NULL); }
     if (ok && g_3d_sv_ready) { nb[1] = nh3d_rebind_sviz(h, nview);   ok = ok && (nb[1] != NULL); }
@@ -2080,13 +2295,20 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     if (ok && g_3d_pcfbg1 != NULL) { nb[7] = nh3d_rebind_pcf(h, nview1);   ok = ok && (nb[7] != NULL); }
     if (ok && g_3d_svpbg1 != NULL) { nb[8] = nh3d_rebind_svizp(h, nview1); ok = ok && (nb[8] != NULL); }
     if (ok && g_3d_pbgb1 != NULL)  { nb[9] = nh3d_rebind_pbr(h, nview1);   ok = ok && (nb[9] != NULL); }
+    // Round 109: cascade draw bind groups (each rebuilt only when that lane
+    // created it - g_3d_cbgb exists once the cascade draw pipeline ensured,
+    // g_3d_cbgb1 once a slot-1 cascade draw ran).
+    if (ok && g_3d_cbgb != NULL)  { nb[10] = nh3d_rebind_casc(h, ncview[0][0], ncview[0][1]); ok = ok && (nb[10] != NULL); }
+    if (ok && g_3d_cbgb1 != NULL) { nb[11] = nh3d_rebind_casc(h, ncview[1][0], ncview[1][1]); ok = ok && (nb[11] != NULL); }
     if (!ok) {
         // Rollback: release everything built during this call; the old
         // texture / view / bind groups were never touched; restore the
         // recorded resolution (fail closed: NO mutation on failure).
-        for (int k = 0; k < 10; k++) {
+        for (int k = 0; k < 12; k++) {
             if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
         }
+        nh3d_resize_cascade_undo(nctex[0], ncview[0], NH3D_CASCADE_RANGES);
+        nh3d_resize_cascade_undo(nctex[1], ncview[1], NH3D_CASCADE_RANGES);
         if (nview1 != NULL) wgpuTextureViewRelease(nview1);
         if (ntex1 != NULL) { wgpuTextureDestroy(ntex1); wgpuTextureRelease(ntex1); }
         wgpuTextureViewRelease(nview);
@@ -2097,12 +2319,18 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     }
     // Step 3: swap the globals (textures, views, resolution) and install the
     // rebuilt bind groups. From here on every consumer reads the new state.
-    WGPUBindGroup olds[10] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb,
-                               g_3d_bg1, g_3d_svbg1, g_3d_pcfbg1, g_3d_svpbg1, g_3d_pbgb1 };
+    WGPUBindGroup olds[12] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb,
+                               g_3d_bg1, g_3d_svbg1, g_3d_pcfbg1, g_3d_svpbg1, g_3d_pbgb1,
+                               g_3d_cbgb, g_3d_cbgb1 };
     WGPUTexture otex = g_3d_shtex;
     WGPUTextureView oview = g_3d_shview;
     WGPUTexture otex1 = g_3d_shtex1;
     WGPUTextureView oview1 = g_3d_shview1;
+    // Round 109: the old cascade textures/views (saved for step 4's release).
+    WGPUTexture octex[2][NH3D_CASCADE_RANGES];
+    WGPUTextureView oviewc[2][NH3D_CASCADE_RANGES];
+    memcpy(octex, g_3d_shtexc, sizeof(octex));
+    memcpy(oviewc, g_3d_shviewc, sizeof(oviewc));
     g_3d_shtex = ntex;
     g_3d_shview = nview;
     g_3d_sh_res = new_res;
@@ -2123,13 +2351,32 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
         g_3d_shtex1 = ntex1;
         g_3d_shview1 = nview1;
     }
+    // Round 109: cascade groups + textures swap in ONLY where they were live
+    // (the same mirror-the-skip-conditions discipline as step 2).
+    if (g_3d_cbgb != NULL)  g_3d_cbgb = nb[10];
+    if (g_3d_cbgb1 != NULL) g_3d_cbgb1 = nb[11];
+    for (int s = 0; s < 2; s++) {
+        if (!g_3d_casc_ready[s]) continue;
+        for (int r = 0; r < NH3D_CASCADE_RANGES; r++) {
+            g_3d_shtexc[s][r] = nctex[s][r];
+            g_3d_shviewc[s][r] = ncview[s][r];
+        }
+    }
     // Step 4: release the replaced objects - bind groups FIRST (they reference
     // the old views), then the old views, then destroy+release the old
     // textures. wgpu refcounts keep any in-flight submitted work safe (command
     // buffers hold their own references until execution completes);
     // single-threaded-main guarantees no encoder is mid-build here.
-    for (int k = 0; k < 10; k++) {
+    for (int k = 0; k < 12; k++) {
         if (olds[k] != NULL) wgpuBindGroupRelease(olds[k]);
+    }
+    // Round 109: the old cascade views/textures (same dependency order;
+    // non-live slots' entries are NULL and skip).
+    for (int s = 0; s < 2; s++) {
+        for (int r = 0; r < NH3D_CASCADE_RANGES; r++) {
+            if (oviewc[s][r] != NULL) wgpuTextureViewRelease(oviewc[s][r]);
+            if (octex[s][r] != NULL) { wgpuTextureDestroy(octex[s][r]); wgpuTextureRelease(octex[s][r]); }
+        }
     }
     if (oview1 != NULL) wgpuTextureViewRelease(oview1);
     if (otex1 != NULL) { wgpuTextureDestroy(otex1); wgpuTextureRelease(otex1); }
@@ -2156,12 +2403,25 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     g_3d_shr1_ready = 0;
     g_3d_shr1_bpr = 0;
     g_3d_shr1_size = 0;
+    // Round 109: reset BOTH cascade staging lanes (same sizing/reset logic).
+    for (int s = 0; s < 2; s++) {
+        if (g_3d_shrc_ready[s] && g_3d_shrcb[s] != NULL) {
+            wgpuBufferDestroy(g_3d_shrcb[s]);
+            wgpuBufferRelease(g_3d_shrcb[s]);
+        }
+        g_3d_shrcb[s] = NULL;
+        g_3d_shrc_ready[s] = 0;
+        g_3d_shrc_bpr[s] = 0;
+        g_3d_shrc_size[s] = 0;
+    }
     // Step 6: INVALIDATION POLICY - clear the NEW target(s) to all-lit (same
     // policy as the light/volume/eye-distance setters: stale shadows at a
     // different texel density are worse than all-lit). Round 108: BOTH live
     // slots clear (clear_slot no-ops for a slot whose resources are not live).
-    // The new texture's content is undefined until this clear lands; on
-    // failure the new resolution stays configured (state + resources
+    // Round 109: clear_slot ALSO clears each live slot's cascade textures (the
+    // extended invalidation policy), so the new cascade targets land all-lit
+    // here too. The new texture's content is undefined until this clear lands;
+    // on failure the new resolution stays configured (state + resources
     // consistently new) and the map content stays undefined until the next
     // shadow render with clear_first=1 - mirrors the setters' post-update
     // clear-failure caveat (the sticky flags make the failure sticky, no
@@ -3410,4 +3670,607 @@ int nh3d_set_material_pbr(const Nh3dHost *h, int enabled) {
     if (enabled != 0 && enabled != 1) return 1;
     g_3d_mat_on = enabled;
     return 0;
+}
+
+// ---- U2 GPU-lane cascaded shadow maps (post-round-109 follow-up) --------------
+// See render3d_common.h's cascade section for the full sign-off contract (range
+// count, split formula, blend rule + overlap extension, routing metric, bias
+// interaction, knob semantics, slot applicability, precedence, cap-bit decision,
+// resize extension, neutrality). Additive: the knob selects between pipeline
+// variants at draw time (the default variant untouched and its shader module
+// never compiled unless the knob is first enabled), the cascade resources are
+// created lazily per slot, and every resize/clear extension is gated on cascade
+// liveness. Single-threaded-main assumption matches the module. The WGSL below
+// was PRE-VERIFIED on macOS arm64 / wgpu-native v29 via a standalone real-Metal
+// probe BEFORE wiring (the house abort trap: wgpu-native panics the process on
+// WGSL parse errors and native-layer validation errors): module parse, the
+// 8-binding layout (two depth textures + comparison sampler + CascU + BiasU),
+// the depth-stencil pipeline shape, the bind group, draws through the real
+// entries, the per-slot cascade render lifecycle (two band-extended view-projs
+// into two targets), per-range readbacks with closed-form oracles, the seam
+// crossfade pixel-exactness, and the resize lifecycle (recreate + explicit-view
+// rebuild + swap + dependency-order release + staging reset + clear) all
+// validate on real Metal (probe record: scripts/host-depth-check.sh header).
+
+// Round-109 cascade WGSL: the round-100 mesh module VERBATIM (same VsIn/VsOut/
+// VP structs, same bindings 0-2, same vs_mesh) PLUS a second depth-texture
+// binding (binding 4), the CascU uniform (binding 6) and the fs_mesh_cascade
+// fragment entry - per-fragment range selection by the light-axis view distance
+// with the documented linear crossfade over the overlap band. Kept as a SEPARATE
+// source string (not an edit of kMesh3dWgsl) so the DEFAULT pipeline's shader
+// module stays byte-identical in source AND creation timing - the cascade module
+// compiles lazily only when the knob is first enabled (abort-trap isolation: a
+// parse failure here can never take down the default lane - the round-103 PCF
+// precedent). The fragment body mirrors the pre-verified probe source EXACTLY
+// (the probe's pixel-exact oracle validated every branch on real Metal).
+static const char kMesh3dCascadeWgsl[] =
+    "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f };\n"
+    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f };\n"
+    "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
+    // CascU: four plain f32 fields (the FogP/MatU no-padding-trap pattern;
+    // offsets 0..12, size 16 - the C-side upload order matches exactly):
+    // near/far = the slot's FULL-RANGE view distances (the routing
+    // linearization), mid = the split distance, band = the blend-band
+    // half-width (all derived from the slot's CURRENT state at upload time).
+    "struct CascU { near: f32, far: f32, mid: f32, band: f32 };\n"
+    "struct BiasU { bias: f32 };\n"
+    "@group(0) @binding(0) var<uniform> vp: VP;\n"
+    "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var shadow_tex0: texture_depth_2d;\n"
+    "@group(0) @binding(4) var shadow_tex1: texture_depth_2d;\n"
+    "@group(0) @binding(5) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(6) var<uniform> casc: CascU;\n"
+    "@group(0) @binding(7) var<uniform> biasu: BiasU;\n"
+    "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
+    "    o.nrm = i.nrm;\n"
+    "    o.uv = i.uv;\n"
+    "    o.lsp = vp.lvp * vec4f(i.pos, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    // fs_mesh_cascade: the round-100 Phase-C body with the single binary
+    // textureSampleCompare replaced by the documented selection + crossfade.
+    // vd = near + lsp.z * (far - near) is AFFINE-EXACT under the ortho
+    // projection (vp.lvp rides the slot's FULL-RANGE matrix - unchanged from
+    // the binary lane), so the routing works for ANY fragment regardless of
+    // which band its geometry sits in. The per-range comparison references
+    // rz_r convert vd into the RANGE's band-extended NDC-z mapping (range 0
+    // spans [near, mid + band], range 1 spans [mid - band, far] - the OVERLAP
+    // extension that keeps both maps meaningful across the whole band); the
+    // slot's bias shifts each reference uniformly (NDC-z units per range -
+    // documented interaction in the header). Outside the band: ONE
+    // textureSampleCompare (hard select); inside: BOTH + the linear mix.
+    "@fragment fn fs_mesh_cascade(i: VsOut) -> @location(0) vec4f {\n"
+    "    let albedo = textureSample(tex, samp, i.uv);\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vp.light), 0.0);\n"
+    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let vd = casc.near + i.lsp.z * (casc.far - casc.near);\n"
+    "    var sh = 0.0;\n"
+    "    if (vd < casc.mid - casc.band) {\n"
+    "        let rz = (vd - casc.near) / (casc.mid + casc.band - casc.near);\n"
+    "        sh = textureSampleCompare(shadow_tex0, csamp, su, rz - biasu.bias);\n"
+    "    } else if (vd > casc.mid + casc.band) {\n"
+    "        let rz = (vd - (casc.mid - casc.band)) / (casc.far - (casc.mid - casc.band));\n"
+    "        sh = textureSampleCompare(shadow_tex1, csamp, su, rz - biasu.bias);\n"
+    "    } else {\n"
+    "        let t = clamp((vd - (casc.mid - casc.band)) / (2.0 * casc.band), 0.0, 1.0);\n"
+    "        let rz0 = (vd - casc.near) / (casc.mid + casc.band - casc.near);\n"
+    "        let rz1 = (vd - (casc.mid - casc.band)) / (casc.far - (casc.mid - casc.band));\n"
+    "        let s0 = textureSampleCompare(shadow_tex0, csamp, su, rz0 - biasu.bias);\n"
+    "        let s1 = textureSampleCompare(shadow_tex1, csamp, su, rz1 - biasu.bias);\n"
+    "        sh = s0 + (s1 - s0) * t;\n"
+    "    }\n"
+    "    let c = albedo.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    "    return vec4f(c, 1.0);\n"
+    "}\n";
+
+/// Round 109: the CPU-lane precedent split formula (runtime/shadow_cascade.blood
+/// cascade_split_distances, n = 2) ported verbatim: mid = (1-blend)*uniform +
+/// blend*log with the endpoints exact by construction; the band half-width =
+/// NH3D_CASCADE_BLEND_FRAC * min(span0, span1) (documented pinned constant).
+/// Degenerate near == 0: the log term requires near > 0 (the CPU kernel refuses
+/// it); the GPU lane DEGRADES to the uniform term only (lg = 0 - graceful, the
+/// volume setter's domain allows near == 0; documented deviation). Span safety:
+/// far > near (the volume setter's contract) forces mid strictly inside
+/// (near, far), so both spans - and the band - are strictly positive and every
+/// downstream division is safe.
+static void nh3d_cascade_split(float znear, float zfar, float blend, float *mid, float *band) {
+    float uni = znear + (zfar - znear) * 0.5f;
+    float lg = (znear > 0.0f) ? znear * sqrtf(zfar / znear) : 0.0f;
+    float m = uni + (lg - uni) * blend;
+    float s0 = m - znear;
+    float s1 = zfar - m;
+    float mn = (s0 < s1) ? s0 : s1;
+    *mid = m;
+    *band = NH3D_CASCADE_BLEND_FRAC * mn;
+}
+
+/// Round 109: fill cu[4] = {near, far, mid, band} from the slot's CURRENT state
+/// (the split derived at call time - one source of truth). Defined HERE (after
+/// the late-declared g_3d_shl_near/far volume state) so the draw branch reaches
+/// it through the forward declaration at the file's top - the house pattern for
+/// the draw path's access to slot state (nh3d_shadow_viewproj_at's shape).
+static void nh3d_cascade_params_at(int slot, float *cu) {
+    float mid, band;
+    nh3d_cascade_split(g_3d_shl_near[slot], g_3d_shl_far[slot],
+                       g_3d_shl_casc_blend[slot], &mid, &band);
+    cu[0] = g_3d_shl_near[slot];
+    cu[1] = g_3d_shl_far[slot];
+    cu[2] = mid;
+    cu[3] = band;
+}
+
+/// Round 109: the BAND view-proj builder - the SAME eye/basis/half as the
+/// slot's main matrix (nh3d_shadow_viewproj_at reads the same state), with the
+/// ortho z-range parameterized to [zn, zf] mapped to NDC-z [0, 1] (WebGPU-style,
+/// matching the depth format's stored range). The cascade render pass uses it
+/// twice per slot: range 0 with [near, mid + band] and range 1 with
+/// [mid - band, far] (the OVERLAP extension). Duplicated rather than refactored
+/// out of nh3d_shadow_viewproj_at (additive-only discipline - the existing
+/// builder stays untouched; the basis math is the verified look_at * ortho
+/// product).
+static void nh3d_shadow_band_viewproj_at(int slot, float zn, float zf, float *out) {
+    float L[3], f[3], s[3], u[3], eye[3], V[16], P[16];
+    nh3d_v3norm(g_3d_shl_light[slot], L);
+    eye[0] = L[0] * g_3d_shl_eye[slot];
+    eye[1] = L[1] * g_3d_shl_eye[slot];
+    eye[2] = L[2] * g_3d_shl_eye[slot];
+    f[0] = -L[0]; f[1] = -L[1]; f[2] = -L[2];
+    float up[3] = { 0.0f, 1.0f, 0.0f };
+    nh3d_v3cross(f, up, s);
+    nh3d_v3norm(s, s);
+    nh3d_v3cross(s, f, u);
+    V[0] = s[0]; V[1] = u[0]; V[2] = -f[0]; V[3] = 0.0f;
+    V[4] = s[1]; V[5] = u[1]; V[6] = -f[1]; V[7] = 0.0f;
+    V[8] = s[2]; V[9] = u[2]; V[10] = -f[2]; V[11] = 0.0f;
+    V[12] = -nh3d_v3dot(s, eye); V[13] = -nh3d_v3dot(u, eye); V[14] = nh3d_v3dot(f, eye); V[15] = 1.0f;
+    memset(P, 0, 16 * sizeof(float));
+    P[0] = 1.0f / g_3d_shl_half[slot];
+    P[5] = 1.0f / g_3d_shl_half[slot];
+    P[10] = -1.0f / (zf - zn);
+    P[14] = -zn / (zf - zn);
+    P[15] = 1.0f;
+    nh3d_m4mul(P, V, out);
+}
+
+/// Round 109: lazy one-time setup of ONE slot's cascade resource set (atomic
+/// all-or-nothing: TWO Depth32Float textures + views at the CURRENT shared
+/// resolution, creation-time all-lit clears, DEDICATED 64B lvp uniforms + render
+/// bind groups on the SHARED fragment-less pipeline layout g_3d_sh_rlay).
+/// ISOLATION (the R98/R103/R108 precedent): a creation failure is remembered in
+/// g_3d_casc_failed[slot] (no retry-spam) and fails closed WITHIN the calling
+/// entry - the slot's main-texture lane and every other slot are untouched.
+/// PRECONDITION: the slot's core is live (slot 0: g_3d_sh_ready; slot 1:
+/// g_3d_sh1_ready) so the shared pipeline/sampler/layout exist; called ONLY
+/// from the indexed cascade entries and the cascade draw branch. The core never
+/// re-enters this function (no recursion).
+static int nh3d_shadow_ensure_cascade(const Nh3dHost *h, int slot) {
+    if (g_3d_casc_ready[slot]) return 1;
+    if (g_3d_casc_failed[slot]) return 0;
+    if (slot == 0) {
+        if (!g_3d_sh_ready || g_3d_shpipe == NULL || g_3d_svsamp == NULL || g_3d_sh_rlay == NULL) return 0;
+    } else {
+        if (!g_3d_sh1_ready || g_3d_shpipe == NULL || g_3d_svsamp == NULL || g_3d_sh_rlay == NULL) return 0;
+    }
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    // Same extent source as the slot's main texture (the SHARED resolution
+    // state) and the SAME format+usage triple (the cap-bit decision: no new
+    // SHAPE - verified on real Metal by the pre-verification probe).
+    td.size = (WGPUExtent3D){ .width = g_3d_sh_res, .height = g_3d_sh_res, .depthOrArrayLayers = 1 };
+    td.format = WGPUTextureFormat_Depth32Float;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
+    int ok = 1;
+    for (int r = 0; r < NH3D_CASCADE_RANGES && ok; r++) {
+        g_3d_shtexc[slot][r] = wgpuDeviceCreateTexture(h->device, &td);
+        if (g_3d_shtexc[slot][r] == NULL) { ok = 0; break; }
+        g_3d_shviewc[slot][r] = wgpuTextureCreateView(g_3d_shtexc[slot][r], NULL);
+        if (g_3d_shviewc[slot][r] == NULL) { ok = 0; break; }
+        // Creation-time all-lit clear (mirrors the slot core's policy exactly -
+        // a never-rendered cascade reads fully LIT).
+        if (nh3d_clear_depth_view(h, g_3d_shviewc[slot][r]) != 0) { ok = 0; break; }
+        WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+        bd.size = 64;
+        bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+        g_3d_shubc[slot][r] = wgpuDeviceCreateBuffer(h->device, &bd);
+        if (g_3d_shubc[slot][r] == NULL) { ok = 0; break; }
+        WGPUBindGroupEntry ge = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_shubc[slot][r], .offset = 0, .size = 64 };
+        WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bgd.layout = g_3d_sh_rlay; bgd.entries = &ge; bgd.entryCount = 1;
+        g_3d_shbgc[slot][r] = wgpuDeviceCreateBindGroup(h->device, &bgd);
+        if (g_3d_shbgc[slot][r] == NULL) { ok = 0; break; }
+    }
+    if (!ok) {
+        // Rollback the partial set (dependency order: bind groups -> views ->
+        // destroy+release textures); the sticky flag remembers the failure.
+        for (int r = 0; r < NH3D_CASCADE_RANGES; r++) {
+            if (g_3d_shbgc[slot][r] != NULL) { wgpuBindGroupRelease(g_3d_shbgc[slot][r]); g_3d_shbgc[slot][r] = NULL; }
+            if (g_3d_shubc[slot][r] != NULL) { wgpuBufferDestroy(g_3d_shubc[slot][r]); wgpuBufferRelease(g_3d_shubc[slot][r]); g_3d_shubc[slot][r] = NULL; }
+            if (g_3d_shviewc[slot][r] != NULL) { wgpuTextureViewRelease(g_3d_shviewc[slot][r]); g_3d_shviewc[slot][r] = NULL; }
+            if (g_3d_shtexc[slot][r] != NULL) { wgpuTextureDestroy(g_3d_shtexc[slot][r]); wgpuTextureRelease(g_3d_shtexc[slot][r]); g_3d_shtexc[slot][r] = NULL; }
+        }
+        g_3d_casc_failed[slot] = 1;
+        return 0;
+    }
+    g_3d_casc_ready[slot] = 1;
+    return 1;
+}
+
+/// Round 109: lazy one-time setup of the cascade DRAW pipeline variant (16-byte
+/// CascU uniform buffer, 8-binding layout - bindings 0-2 MIRROR the main
+/// pipeline's, binding 3 the slot's range-0 view, binding 4 the range-1 view,
+/// binding 5 the shared Less comparison sampler, binding 6 the CascU uniform,
+/// binding 7 the shared BiasU uniform - plus pipeline layout, shader module from
+/// kMesh3dCascadeWgsl, render pipeline with the fs_mesh_cascade fragment entry,
+/// and the slot-0 bind group g_3d_cbgb capturing slot 0's two cascade views).
+/// Mirrors nh3d_pcf_ensure's shape; idempotent; g_3d_casc_ready (the GLOBAL
+/// flag - distinct from the per-slot g_3d_casc_ready[] arrays above) is set LAST
+/// so a partial failure can never expose a half-built state. PRECONDITION:
+/// nh3d_ensure(h) succeeded AND slot 0's cascade resources exist (the bind group
+/// binds them). Called ONLY from the cascade draw branch - the default path
+/// never reaches it (and the cascade shader module is NEVER compiled unless the
+/// knob is first enabled - the round-103 variant-isolation precedent).
+static int nh3d_casc_ensure(const Nh3dHost *h) {
+    if (g_3d_cascpipe_ready) return 1;
+    if (!nh3d_ensure(h)) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_ubuf == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL) return 0;
+    if (!nh3d_shadow_ensure_cascade(h, 0)) return 0;
+    if (g_3d_shviewc[0][0] == NULL || g_3d_shviewc[0][1] == NULL) return 0;
+    // CascU uniform buffer (16B: four plain f32 fields - no padding trap).
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = 16;
+    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g_3d_cascub = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_cascub == NULL) return 0;
+    // Bind group layout: bindings 0-2 mirror the main pipeline's entries
+    // (binding 0 keeps Vertex|Fragment because vs_mesh reads the VP uniform),
+    // bindings 3/4 the two cascade depth textures, binding 5 the comparison
+    // sampler, bindings 6/7 the CascU/BiasU uniforms (fragment-only).
+    WGPUBindGroupLayoutEntry be[8];
+    be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
+    be[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bld.entries = be; bld.entryCount = 8;
+    WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    // Store the layout for the resize path's bind-group rebuild (g_3d_cbgb
+    // captures BOTH slot-0 cascade views - sites 11/12 of the twelve-site audit).
+    g_3d_casc_blay = blay;
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kMesh3dCascadeWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL) return 0;
+    // Vertex state: IDENTICAL to the main pipeline (stride 32, three attributes
+    // - vs_mesh is verbatim from kMesh3dWgsl).
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    // BGRA8Unorm matches the scene target on all current hosts (same convention
+    // as the main/PCF/PBR pipelines).
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_mesh_cascade");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-cascade");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    // Depth-stencil state: IDENTICAL to the main pipeline (the cascade variant
+    // draws through the SAME pass shape with the SAME depth attachment).
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    g_3d_pipe_casc = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_pipe_casc == NULL) return 0;
+    // Bind group: bindings 0-2 bind the SAME core resources as the main
+    // pipeline's g_3d_bg (same offsets/sizes), bindings 3/4 slot 0's two
+    // cascade views, binding 5 the shared comparison sampler, binding 6 the
+    // CascU uniform, binding 7 the shared BiasU uniform.
+    WGPUBindGroupEntry ge[8];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shviewc[0][0] };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .textureView = g_3d_shviewc[0][1] };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .sampler = g_3d_svsamp };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_cascub, .offset = 0, .size = 16 };
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 8;
+    g_3d_cbgb = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (g_3d_cbgb == NULL) return 0;
+    g_3d_cascpipe_ready = 1;
+    return 1;
+}
+
+/// Post-round-104 pattern: rebuild the CASCADE draw bind group capturing `v0`
+/// and `v1` (the NEW cascade views passed EXPLICITLY - see nh3d_rebind_main's
+/// note; the caller swaps the globals only AFTER every rebuild succeeds, so
+/// reading the un-swapped globals here would capture the OLD views - the
+/// stale-handle trap family this design exists to avoid). Mirrors
+/// nh3d_casc_ensure's ge[8] exactly. Used by the resize path (sites 11/12) and
+/// by the slot-1 cascade draw branch (lazy dedicated group).
+static WGPUBindGroup nh3d_rebind_casc(const Nh3dHost *h, WGPUTextureView v0, WGPUTextureView v1) {
+    if (!g_3d_cascpipe_ready || g_3d_casc_blay == NULL) return NULL;
+    if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
+    if (v0 == NULL || v1 == NULL || g_3d_svsamp == NULL || g_3d_cascub == NULL || g_3d_biasub == NULL) return NULL;
+    WGPUBindGroupEntry ge[8];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = v0 };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .textureView = v1 };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .sampler = g_3d_svsamp };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_cascub, .offset = 0, .size = 16 };
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_casc_blay; bgd.entries = ge; bgd.entryCount = 8;
+    return wgpuDeviceCreateBindGroup(h->device, &bgd);
+}
+
+/// Round 109: lazy one-time setup of a slot's cascade readback staging buffer
+/// (MAP_READ|COPY_DST, sized from the SHADOW texture's dimensions with
+/// bytesPerRow rounded up to NH3D_COPY_BYTES_PER_ROW_ALIGN). Mirrors
+/// nh3d_shr_ensure_at exactly; idempotent; the ready flag set LAST. The buffer
+/// is reused SEQUENTIALLY across the slot's ranges (safe: the readback is
+/// synchronous within its call, single-threaded-main); the resize path resets
+/// both cascade staging lanes.
+static int nh3d_shrc_ensure_at(const Nh3dHost *h, int slot) {
+    if (g_3d_shrc_ready[slot]) return 1;
+    if (!nh3d_shadow_ensure_cascade(h, slot)) return 0;
+    uint32_t bpr = ((g_3d_sh_res * 4u + NH3D_COPY_BYTES_PER_ROW_ALIGN - 1u) / NH3D_COPY_BYTES_PER_ROW_ALIGN) * NH3D_COPY_BYTES_PER_ROW_ALIGN;
+    uint64_t size = (uint64_t)bpr * (uint64_t)g_3d_sh_res;
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = size;
+    bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    g_3d_shrcb[slot] = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_shrcb[slot] == NULL) return 0;
+    g_3d_shrc_bpr[slot] = bpr;
+    g_3d_shrc_size[slot] = size;
+    g_3d_shrc_ready[slot] = 1;
+    return 1;
+}
+
+int nh3d_shadow_set_cascade(const Nh3dHost *h, int enabled, float blend) {
+    // Round 108 pattern: the slot-0 wrapper over nh3d_shadow_set_cascade_at
+    // (byte-neutral for every existing consumer).
+    return nh3d_shadow_set_cascade_at(h, enabled, blend, 0);
+}
+
+/// Round 109 (post-round-108): configure the GPU-lane CASCADE knob of ONE slot.
+/// Identical contract to nh3d_shadow_set_cascade except the slot parameter (see
+/// the header's cascade section for the full semantics: per-slot state, split
+/// derived from the slot's CURRENT volume at use time, NO invalidation clear on
+/// success - consumption knob, the PCF precedent). Fail-closed validation
+/// BEFORE any state mutation or GPU work: a refusal leaves the module state
+/// byte-identical and touches no resource (the check script's section S proves
+/// this element-wise). Ordering note: the domain comparisons refuse NaN closed
+/// (a NaN comparison is false) alongside the explicit isfinite guard.
+int nh3d_shadow_set_cascade_at(const Nh3dHost *h, int enabled, float blend, int slot) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    // Slot validation BEFORE any mutation (fail closed, the R108 convention).
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
+    if (enabled != 0 && enabled != 1) return 1;
+    if (!isfinite(blend) || blend < 0.0f || blend > 1.0f) return 1;
+    g_3d_shl_casc_on[slot] = enabled;
+    g_3d_shl_casc_blend[slot] = blend;
+    // NO invalidation clear (documented contrast with the light/volume setters):
+    // the knob changes how the shadow maps are CONSUMED, not their contents -
+    // the cascade textures are created all-lit and the light/volume/eye/res
+    // setters extend THEIR clears to live cascade textures (the extended
+    // invalidation policy in nh3d_shadow_clear_slot).
+    return 0;
+}
+
+int nh3d_shadow_cascade_render(const Nh3dHost *h, const float *verts, uint64_t nv,
+                               const uint16_t *idx, uint64_t ni,
+                               const uint64_t *vert_off, const uint64_t *vert_n,
+                               const uint64_t *idx_off, const uint64_t *idx_n,
+                               uint64_t nmesh, int clear_first) {
+    // Round 108 pattern: the slot-0 wrapper over nh3d_shadow_cascade_render_at.
+    return nh3d_shadow_cascade_render_at(h, verts, nv, idx, ni, vert_off, vert_n,
+                                         idx_off, idx_n, nmesh, clear_first, 0);
+}
+
+/// Round 109 (post-round-108): render the mesh-list streams into ONE slot's TWO
+/// cascade targets. Identical descriptor + fail-closed validation contract to
+/// nh3d_shadow_render_at (including the slot parameter and the 0-based-relative
+/// index contract); the light view-projs come from the NAMED slot's state via
+/// the band builder (callers never build them); the split derives from the
+/// slot's CURRENT near/far + blend at call time. Each range's pass is a separate
+/// depth-only submit through the SHARED fragment-less pipeline with the range's
+/// DEDICATED uniform + render bind group; `clear_first` applies to the FIRST
+/// mesh of EACH range (each target clears independently). Returns 0 when all
+/// meshes rendered into all ranges, 1 on first failure or unready host.
+int nh3d_shadow_cascade_render_at(const Nh3dHost *h, const float *verts, uint64_t nv,
+                                  const uint16_t *idx, uint64_t ni,
+                                  const uint64_t *vert_off, const uint64_t *vert_n,
+                                  const uint64_t *idx_off, const uint64_t *idx_n,
+                                  uint64_t nmesh, int clear_first, int slot) {
+    // Fail-closed descriptor validation BEFORE any GPU work (identical checks
+    // to nh3d_shadow_render_at; subtraction guards run only after offset <=
+    // length checks, so no underflow).
+    if (h == NULL || verts == NULL || idx == NULL) return 1;
+    if (vert_off == NULL || vert_n == NULL || idx_off == NULL || idx_n == NULL) return 1;
+    if (nmesh == 0 || nmesh > NH3D_MAX_LIST_MESHES) return 1;
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
+    uint64_t i = 0;
+    while (i < nmesh) {
+        if (vert_n[i] == 0 || vert_n[i] > MESH3D_MAX_VERTS) return 1;
+        if (vert_off[i] > nv || vert_n[i] > nv - vert_off[i]) return 1;
+        if (idx_n[i] == 0 || idx_n[i] > MESH3D_MAX_IDX) return 1;
+        if (idx_off[i] > ni || idx_n[i] > ni - idx_off[i]) return 1;
+        i = i + 1;
+    }
+    if (!nh3d_ensure(h)) return 1;
+    if (slot == 0) {
+        if (!nh3d_shadow_ensure(h)) return 1;
+    } else {
+        if (!nh3d_shadow_ensure_slot1(h)) return 1;
+    }
+    if (!nh3d_shadow_ensure_cascade(h, slot)) return 1;
+    // The split derives from the slot's CURRENT state at call time (one source
+    // of truth - a later volume set retunes it automatically).
+    float mid, band;
+    nh3d_cascade_split(g_3d_shl_near[slot], g_3d_shl_far[slot],
+                       g_3d_shl_casc_blend[slot], &mid, &band);
+    // Range 0: [near, mid + band]; range 1: [mid - band, far] (the OVERLAP
+    // extension - both maps cover the whole blend band).
+    float rzn[NH3D_CASCADE_RANGES], rzf[NH3D_CASCADE_RANGES];
+    rzn[0] = g_3d_shl_near[slot];
+    rzf[0] = mid + band;
+    rzn[1] = mid - band;
+    rzf[1] = g_3d_shl_far[slot];
+    for (int r = 0; r < NH3D_CASCADE_RANGES; r++) {
+        float vp[16];
+        nh3d_shadow_band_viewproj_at(slot, rzn[r], rzf[r], vp);
+        // Written once per range; identical for every mesh. The DEDICATED
+        // per-range uniform (the R103 cross-lane-reuse lesson).
+        wgpuQueueWriteBuffer(h->queue, g_3d_shubc[slot][r], 0, vp, 64u);
+        i = 0;
+        while (i < nmesh) {
+            wgpuQueueWriteBuffer(h->queue, g_3d_vbuf, 0, verts + vert_off[i] * 8, (size_t)(vert_n[i] * 32));
+            wgpuQueueWriteBuffer(h->queue, g_3d_ibuf, 0, idx + idx_off[i], (size_t)(idx_n[i] * 2));
+            WGPULoadOp dlop = (i == 0 && clear_first) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+            WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+            WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+            WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+            dsa.view = g_3d_shviewc[slot][r];
+            dsa.depthLoadOp = dlop;
+            dsa.depthStoreOp = WGPUStoreOp_Store;
+            dsa.depthClearValue = 1.0f;
+            WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+            rpd.colorAttachmentCount = 0;      // depth-only pass (verified shape)
+            rpd.colorAttachments = NULL;
+            rpd.depthStencilAttachment = &dsa;
+            WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+            wgpuRenderPassEncoderSetPipeline(rp, g_3d_shpipe);
+            wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_shbgc[slot][r], 0, NULL);
+            wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_ibuf, WGPUIndexFormat_Uint16, 0, (size_t)(idx_n[i] * 2));
+            wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_vbuf, 0, (size_t)(vert_n[i] * 32));
+            wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)idx_n[i], 1, 0, 0, 0);
+            wgpuRenderPassEncoderEnd(rp);
+            WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+            WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+            wgpuQueueSubmit(h->queue, 1, &cmd);
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+int nh3d_shadow_cascade_readback(const Nh3dHost *h, float *out, uint64_t max_samples,
+                                 int range) {
+    // Round 108 pattern: the slot-0 wrapper over nh3d_shadow_cascade_readback_at.
+    return nh3d_shadow_cascade_readback_at(h, out, max_samples, 0, range);
+}
+
+/// Round 109 (post-round-108): exact f32 depth readback of ONE slot's cascade
+/// range texture. Identical contract to nh3d_shadow_readback_at (COUNT form;
+/// 0 = refusal/failure - treat 0 as closed) EXCEPT the `range` parameter (0..
+/// NH3D_CASCADE_RANGES-1; out-of-range refused closed with the COUNT form's 0,
+/// no mutation) and the depths are NDC-z under the RANGE's band-extended
+/// mapping. The slot's cascade staging buffer is DEDICATED and reused
+/// sequentially across ranges (synchronous readback, single-threaded-main);
+/// the resize path resets both cascade staging lanes.
+int nh3d_shadow_cascade_readback_at(const Nh3dHost *h, float *out, uint64_t max_samples,
+                                    int slot, int range) {
+    // Fail-closed refusals BEFORE any GPU work (same forms as
+    // nh3d_shadow_readback_at; return form: 0 = failure/refusal, positive =
+    // samples written).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 0;
+    if (out == NULL || max_samples == 0) return 0;
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 0;
+    if (range < 0 || range >= NH3D_CASCADE_RANGES) return 0;
+    uint64_t total = (uint64_t)g_3d_sh_res * (uint64_t)g_3d_sh_res;
+    if (total > 0x7FFFFFFFu) return 0;
+    if (slot == 0) {
+        if (!nh3d_shadow_ensure(h)) return 0;
+    } else {
+        if (!nh3d_ensure(h)) return 0;
+        if (!nh3d_shadow_ensure_slot1(h)) return 0;
+    }
+    if (!nh3d_shrc_ensure_at(h, slot)) return 0;
+    WGPUTexture stex = g_3d_shtexc[slot][range];
+    WGPUBuffer srb = g_3d_shrcb[slot];
+    uint32_t sbpr = g_3d_shrc_bpr[slot];
+    uint64_t ssize = g_3d_shrc_size[slot];
+    uint64_t n = max_samples < total ? max_samples : total;
+    // COPY GEOMETRY: always the FULL range texture (mip 0, origin 0, default
+    // aspect, full extent), row-major into the staging buffer with the
+    // 256-aligned bytesPerRow computed at ensure time. max_samples only
+    // truncates what is exposed below.
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 0;
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = stex;
+    src.mipLevel = 0;
+    src.origin = (WGPUOrigin3D){ 0, 0, 0 };
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.buffer = srb;
+    dst.layout.offset = 0;
+    dst.layout.bytesPerRow = sbpr;
+    dst.layout.rowsPerImage = g_3d_sh_res;
+    WGPUExtent3D extent = { .width = g_3d_sh_res, .height = g_3d_sh_res, .depthOrArrayLayers = 1 };
+    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    if (cmd == NULL) return 0;
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    // MAP AFTER SUBMIT + one blocking DevicePoll resolving copy AND map (the
+    // R99 ordering; both abort-trap classes avoided by construction).
+    WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mi.mode = WGPUCallbackMode_AllowSpontaneous;
+    mi.callback = nh3d_dmap_cb;
+    wgpuBufferMapAsync(srb, WGPUMapMode_Read, 0, (size_t)ssize, mi);
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    const float *mapped = (const float *)wgpuBufferGetMappedRange(srb, 0, (size_t)ssize);
+    if (mapped == NULL) { wgpuBufferUnmap(srb); return 0; }
+    memcpy(out, mapped, (size_t)n * sizeof(float));
+    wgpuBufferUnmap(srb);
+    return (int)n;
 }
