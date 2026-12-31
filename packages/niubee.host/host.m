@@ -1711,6 +1711,77 @@ int nh3d_set_material_alpha_3d(float alpha) {
     return nh3d_set_material_alpha(&h, alpha);
 }
 
+// Arc C part 11: the GPU-lane OCCLUSION STRENGTH setter (module state; DEFAULT
+// 1.0 = the glTF spec default AND the byte-neutral value with the white-default
+// OCC texture). Sibling entry (additive-only discipline - the R134/R135 setter
+// precedents). DOMAIN (mirrors the sw3d lane's contract EXACTLY): ANY FINITE
+// value accepted - PASS-THROUGH with NO clamp (the sw3d lane applies strength
+// verbatim in ao = 1 + (texel.r/255 - 1) * strength). NON-FINITE refuses
+// closed. NO invalidation clear (consumption, not contents). Same g_ctx fill
+// shape as the R96 wrappers (the per-host field audit: this host's width/
+// height source - R102). Returns 0 on success, 1 on refusal.
+int nh3d_set_material_occ_strength_3d(float strength) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_set_material_occ_strength(&h, strength);
+}
+
+// Arc C part 11: the GPU-lane SLOT-TEXTURE setter (per-kind user texture
+// REPLACES the white default; kind mirrors the runtime GLTF_SLOT_* numbering -
+// 0 = MR, 2 = OCC, 3 = EMI; 1 = NRM REFUSES CLOSED - the tangent prerequisite
+// deferral pinned at the API surface). The int-domain dimension guard runs
+// BEFORE the u32 cast (negative/zero refuse closed here; the core re-validates
+// independently - defense in depth). Pixels are RGBA8 row-major top-row-first
+// (the GltfTex.rgba convention). Lifecycle: rollback-safe (the old state
+// survives any failure byte-identically); the upload aligns bytesPerRow
+// structurally (the P0 errrow abort class). Same g_ctx fill shape as the R96
+// wrappers (the per-host field audit - R102). Returns 0 on success, 1 on
+// refusal/failure.
+int nh3d_set_slot_texture_3d(int kind, const uint8_t *px, int w, int h) {
+    if (!g_ctx.ready) return 1;
+    if (w <= 0 || h <= 0) return 1;
+    nh_gi_ensure();
+    Nh3dHost hh;
+    hh.device = g_ctx.device;
+    hh.queue = g_ctx.queue;
+    hh.scene_view = g_ctx.stview;
+    hh.light_view = g_ctx.ltview;
+    hh.atlas_view = g_ctx.aview;
+    hh.sampler = g_ctx.asamp;
+    hh.width = (uint32_t)g_ctx.ow;
+    hh.height = (uint32_t)g_ctx.oh;
+    return nh3d_set_slot_texture(&hh, kind, px, (uint32_t)w, (uint32_t)h);
+}
+
+// Arc C part 11: the GPU-lane SLOT-TEXTURE clear setter (restore the white
+// default for one kind; idempotent - clearing an already-default kind is rc 0
+// with NO work). Same KIND encoding + validation as nh3d_set_slot_texture_3d.
+// Same g_ctx fill shape as the R96 wrappers (the per-host field audit - R102).
+// Returns 0 on success, 1 on refusal/failure.
+int nh3d_clear_slot_texture_3d(int kind) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_clear_slot_texture(&h, kind);
+}
+
 /// PART 10 (Arc C deepening part 10): the SKINNING-lane TEXTURE gate setter
 /// (module state; DEFAULT OFF = byte-inert). Sibling entry (additive-only
 /// discipline - the R112 emission / R134 unlit / R135 alpha setter precedents).

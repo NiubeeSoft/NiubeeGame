@@ -139,3 +139,99 @@ test "mesh3d: box_tile honors per-axis extents and winding" {
     let cr = v3_cross(v3_sub(v1, v0), v3_sub(v2, v1))
     assert cr.x > 0.0f32
 }
+
+// ---------------------------------------------------------------------------
+// TANGENT FRAME witnesses (Arc A deepening part 13, CPU-only scope): the
+// MeshVert tangent fields, the additive mesh_add_vert_tan entry, the
+// mesh_transform carry, and the GPU-lane neutrality pin (mesh_flatten SKIPS
+// tangents - stride-32 layout byte-identical).
+// ---------------------------------------------------------------------------
+
+test "mesh3d: tangent field round-trip + zero-tangent default" {
+    let m = mesh_new()
+    // The five-argument form stores the ABSENT sentinel (tan_w == 0).
+    assert mesh_add_vert(mut m, v3(1.0f32, 2.0f32, 3.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.5f32, 0.25f32)
+    let v0 = m.verts[0]
+    assert v0.pos.x == 1.0f32 && v0.pos.y == 2.0f32 && v0.pos.z == 3.0f32
+    assert v0.normal.y == 1.0f32
+    assert v0.u == 0.5f32 && v0.v == 0.25f32
+    assert v0.tan_x == 0.0f32 && v0.tan_y == 0.0f32 && v0.tan_z == 0.0f32 && v0.tan_w == 0.0f32
+    // The tangent-bearing form stores direction + handedness element-wise.
+    assert mesh_add_vert_tan(mut m, v3(-1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32, v3(0.0f32, 0.0f32, -1.0f32), -1.0f32)
+    let v1 = m.verts[1]
+    assert v1.pos.x == -1.0f32 && v1.pos.z == 0.0f32
+    assert v1.normal.z == 1.0f32
+    assert v1.u == 0.0f32 && v1.v == 1.0f32
+    assert v1.tan_x == 0.0f32 && v1.tan_y == 0.0f32 && v1.tan_z == -1.0f32 && v1.tan_w == -1.0f32
+    // Capacity guard mirrors mesh_add_vert (false when full, no corruption).
+    // NB: fill INLINE - mesh_add_vert_loop takes the Mesh by value (the
+    // caller's copy would stay empty).
+    let full = mesh_new()
+    let fi = 0u64
+    while fi < MESH_MAX_VERTS {
+        assert mesh_add_vert(mut full, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+        fi = fi + 1u64
+    }
+    assert full.vert_n == MESH_MAX_VERTS
+    assert !mesh_add_vert_tan(mut full, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32)
+    assert full.vert_n == MESH_MAX_VERTS
+}
+
+test "mesh3d: flatten SKIPS tangents (stride-32 GPU-layout regression guard)" {
+    // The CPU-only scope's neutrality pin: a mesh WITH tangents flattens to
+    // the exact same byte stream as its tangent-less twin (same pos/nrm/uv)
+    // - the GPU vertex layout stays stride-32 and the upload path is
+    // untouched by the tangent lane.
+    let a = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let b = mesh_new()
+    let i = 0u64
+    while i < a.vert_n {
+        let vt = a.verts[i]
+        assert mesh_add_vert_tan(mut b, vt.pos, vt.normal, vt.u, vt.v, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32)
+        i = i + 1u64
+    }
+    let oa = Vec.new<f32>()
+    let ob = Vec.new<f32>()
+    let na = mesh_flatten(a, mut oa)
+    let nb = mesh_flatten(b, mut ob)
+    assert na == nb
+    assert na == 24u64 * 8u64
+    assert oa.len() == ob.len()
+    let k = 0u64
+    while k < na {
+        assert oa[k] == ob[k]
+        k = k + 1u64
+    }
+    // And the tangent twin really carries tangents (the guard discriminates).
+    assert b.verts[0].tan_w == 1.0f32
+}
+
+test "mesh3d: transform carries tangents through the linear part" {
+    // Yaw +90deg maps +X onto -Z (the engine's rotation convention, the
+    // importer's rot90 witness twin). Tangents follow the linear part and
+    // renormalize exactly like normals; handedness passes verbatim.
+    let m = mesh_new()
+    assert mesh_add_vert_tan(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32)
+    assert mesh_add_vert_tan(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32, v3(1.0f32, 0.0f32, 0.0f32), -1.0f32)
+    let t = mesh_transform(m, mat4_rot_y(1.57079632679f32))
+    // Vertex 0: tangent (1,0,0) -> (~0, 0, ~-1); handedness +1 verbatim.
+    assert mclose(t.verts[0].tan_x, 0.0f32, 1.0e-6)
+    assert mclose(t.verts[0].tan_y, 0.0f32, 1.0e-6)
+    assert mclose(t.verts[0].tan_z, -1.0f32, 1.0e-6)
+    assert t.verts[0].tan_w == 1.0f32
+    // Vertex 1: handedness -1 survives the transform verbatim.
+    assert mclose(t.verts[1].tan_x, 0.0f32, 1.0e-6)
+    assert mclose(t.verts[1].tan_z, -1.0f32, 1.0e-6)
+    assert t.verts[1].tan_w == -1.0f32
+    // Zero-tangent vertices keep the ABSENT sentinel (byte-identity gate).
+    let z = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let tz = mesh_transform(z, mat4_rot_y(1.57079632679f32))
+    let i = 0u64
+    while i < tz.vert_n {
+        assert tz.verts[i].tan_w == 0.0f32
+        assert tz.verts[i].tan_x == 0.0f32
+        assert tz.verts[i].tan_y == 0.0f32
+        assert tz.verts[i].tan_z == 0.0f32
+        i = i + 1u64
+    }
+}

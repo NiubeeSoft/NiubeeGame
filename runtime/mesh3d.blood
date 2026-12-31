@@ -6,6 +6,18 @@ namespace niubee.runtime
 // clockwise seen from outside each face (standard front-face convention);
 // normals point outward / up.
 //
+// TANGENT FRAMES (Arc A deepening part 13, CPU-only scope): MeshVert carries
+// an optional per-vertex tangent (tan_x/y/z = direction, tan_w = handedness
+// sign +/-1; tan_w == 0.0 marks ABSENT - a valid glTF tangent always carries
+// |w| = 1, so zero is a safe sentinel). The importer's TANGENT lane feeds it
+// (gltf_import.blood) and the sw3d PBR material entry consumes it for NRM
+// normal mapping (sw3d.blood). THE GPU MESH LANE IS UNTOUCHED: mesh_flatten
+// SKIPS tangents, keeping the stride-32 vertex layout byte-identical (GPU
+// tangent consumption is a documented follow-up needing host vertex-state
+// work). mesh_transform carries tangents through the linear part exactly like
+// normals (renormalized; gated on tan_w != 0 so tangent-less meshes are
+// byte-identical).
+//
 // v1 limits (documented): max 256 verts / 256 indices per mesh; mesh_transform
 // rotates normals with the matrix's linear part and renormalizes (exact for
 // rotations/uniform scales; shears are an approximation).
@@ -24,6 +36,18 @@ pub const MESH_MAX_IDX: u64 = 256u64
     pub col_r: f32 = 0.0f32
     pub col_g: f32 = 0.0f32
     pub col_b: f32 = 0.0f32
+    /// Tangent frame (part 13, CPU-only): xyz = tangent DIRECTION (object
+    /// space, unit length per the glTF convention - not enforced at store),
+    /// w = HANDEDNESS sign (+/-1 per spec; the sw3d TBN construction folds
+    /// its sign into the bitangent). tan_w == 0.0f32 marks ABSENT (a valid
+    /// glTF TANGENT always carries |w| = 1, so zero is an unambiguous
+    /// sentinel). Defaulted: every pre-existing MeshVert literal compiles
+    /// unchanged and renders byte-identically; mesh_flatten SKIPS these four
+    /// fields (stride-32 GPU layout untouched - see mesh_flatten).
+    pub tan_x: f32 = 0.0f32
+    pub tan_y: f32 = 0.0f32
+    pub tan_z: f32 = 0.0f32
+    pub tan_w: f32 = 0.0f32
 }
 
 @derive(Copy) pub struct Mesh {
@@ -45,9 +69,23 @@ pub fn mesh_new() -> Mesh {
 }
 
 /// Append a vertex; false when the mesh is full (no panic, no overwrite).
+/// Zero-tangent default (part 13): the five-argument form keeps its signature
+/// and stores tan_w = 0.0 (ABSENT) - every pre-existing caller compiles
+/// unchanged; the tangent-bearing form is mesh_add_vert_tan below.
 pub fn mesh_add_vert(mut m: Mesh, p: Vec3, n: Vec3, u: f32, v: f32) -> bool {
     if m.vert_n >= MESH_MAX_VERTS { return false }
     m.verts[m.vert_n] = MeshVert { pos: p, normal: n, u: u, v: v }
+    m.vert_n = m.vert_n + 1u64
+    true
+}
+
+/// Append a vertex WITH a tangent frame (part 13, additive slice). `tan` is
+/// the tangent DIRECTION; `tan_w` the handedness sign (+/-1 per the glTF
+/// TANGENT convention; pass 0.0 to mark absent). Same full-mesh guard as
+/// mesh_add_vert (false when full, no panic, no overwrite).
+pub fn mesh_add_vert_tan(mut m: Mesh, p: Vec3, n: Vec3, u: f32, v: f32, tan: Vec3, tan_w: f32) -> bool {
+    if m.vert_n >= MESH_MAX_VERTS { return false }
+    m.verts[m.vert_n] = MeshVert { pos: p, normal: n, u: u, v: v, tan_x: tan.x, tan_y: tan.y, tan_z: tan.z, tan_w: tan_w }
     m.vert_n = m.vert_n + 1u64
     true
 }
@@ -155,7 +193,10 @@ pub fn mesh_plane_tile(s: f32, tile: u64) -> Mesh {
 }
 
 /// Apply an affine transform to positions; normals follow the linear part and
-/// are renormalized (exact for rotation/uniform scale). Returns a new mesh.
+/// are renormalized (exact for rotation/uniform scale). Tangents (part 13)
+/// follow the SAME linear-part-plus-renormalize treatment and keep their
+/// handedness verbatim - gated on tan_w != 0 so tangent-less meshes come out
+/// byte-identical to the pre-part-13 lane. Returns a new mesh.
 pub fn mesh_transform(m: Mesh, xform: Mat4) -> Mesh {
     let out = m
     let i = 0u64
@@ -169,6 +210,18 @@ pub fn mesh_transform(m: Mesh, xform: Mat4) -> Mesh {
             xform.m[1] * vt.normal.x + xform.m[5] * vt.normal.y + xform.m[9] * vt.normal.z,
             xform.m[2] * vt.normal.x + xform.m[6] * vt.normal.y + xform.m[10] * vt.normal.z)
         out.verts[i].normal = v3_norm(nr)
+        // Tangents ride the same linear part (part 13); handedness is a SIGN,
+        // not a direction - it passes verbatim. Zero-tangent vertices skip
+        // the arithmetic entirely (the byte-identity gate).
+        if vt.tan_w != 0.0f32 {
+            let tr = v3_norm(v3(
+                xform.m[0] * vt.tan_x + xform.m[4] * vt.tan_y + xform.m[8] * vt.tan_z,
+                xform.m[1] * vt.tan_x + xform.m[5] * vt.tan_y + xform.m[9] * vt.tan_z,
+                xform.m[2] * vt.tan_x + xform.m[6] * vt.tan_y + xform.m[10] * vt.tan_z))
+            out.verts[i].tan_x = tr.x
+            out.verts[i].tan_y = tr.y
+            out.verts[i].tan_z = tr.z
+        }
         i = i + 1u64
     }
     out
@@ -176,6 +229,11 @@ pub fn mesh_transform(m: Mesh, xform: Mat4) -> Mesh {
 /// Flatten mesh vertices into an interleaved f32 stream (8 floats per vertex:
 /// pos xyz, normal xyz, uv uv) matching the GPU vertex layout (stride 32B).
 /// Returns floats written.
+/// PART 13 NEUTRALITY PIN: tangents are DELIBERATELY SKIPPED here - the GPU
+/// vertex layout stays stride-32 byte-identical (the CPU-only tangent scope's
+/// whole point; GPU tangent consumption is a documented follow-up needing
+/// host vertex-state work). A mesh WITH tangents flattens to the exact same
+/// stream as its tangent-less twin (pinned in mesh3d_tests).
 pub fn mesh_flatten(m: Mesh, mut out: Vec<f32>) -> u64 {
     let i = 0u64
     while i < m.vert_n {

@@ -192,9 +192,14 @@ static const char kMesh3dWgsl[] =
     // slot (@12) is now the albedo ALPHA factor (fs_mesh still IGNORES it -
     // only the transparent variant's fs_mesh_alpha consumes it; the rename
     // is codegen-neutral, probe-measured framediff=0 with a dirty field).
+    // Arc C part 11: the former pad1 slot (@24) is now the OCCLUSION STRENGTH
+    // factor (fs_mesh/fs_mesh_alpha consume it below; DEFAULT module state
+    // 1.0 = the glTF spec default - with the white-default OCC texture the
+    // ao term reduces to 1.0 EXACTLY, probe-measured framediff=0). fs_mesh
+    // still IGNORES metallic/roughness/cam*/alpha.
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
-    "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
     "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
     "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
     "};\n"
@@ -205,6 +210,24 @@ static const char kMesh3dWgsl[] =
     "@group(0) @binding(4) var csamp: sampler_comparison;\n"
     "@group(0) @binding(5) var<uniform> biasu: BiasU;\n"
     "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+    // Arc C part 11 (slot textures): bindings 7/8/9 carry the MR/OCC/EMI slot
+    // textures (the R136 CPU-arm consumption vocabulary mirrored GPU-side).
+    // mr_tex is DECLARED but UNUSED by fs_mesh (the binary stage has no
+    // metallic/roughness to feed - the PBR variant consumes it; the entry
+    // stays declared for layout symmetry across the shared-layout variants,
+    // the R134 binding-1/2-in-PBR precedent - unused entries are legal
+    // WebGPU, pre-verified). occ_tex scales the AMBIENT floor only (ao =
+    // 1 + (texel.r - 1) * strength, the sw3d lane's op order verbatim - the
+    // direct-Lambert term stays unoccluded); emi_tex MULTIPLIES the emission
+    // factors (emissiveTexture x emissiveFactor; survives the unlit bypass -
+    // emission is not a light). The DEFAULT binding is the module-owned 1x1
+    // WHITE texture (all channels 1.0 EXACTLY under UNORM->f32), so every
+    // consumption term reduces to its pre-part-11 value IEEE-exactly
+    // (x * 1.0; 1 + (1.0 - 1.0) * s = 1.0) - probe-measured framediff=0
+    // old-vs-new at default state on real Metal/v29.
+    "@group(0) @binding(7) var mr_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(8) var occ_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
     "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
@@ -225,17 +248,35 @@ static const char kMesh3dWgsl[] =
     // computation VALUE-FOR-VALUE (vec3f(1,1,1)*tex == tex IEEE-exactly;
     // c + vec3f(0,0,0) == c IEEE-exactly) - and the standalone probe measured
     // the two stages BYTE-IDENTICAL on real Metal (framediff=0).
+    // Arc C part 11 (slot textures, the R136 CPU-arm parity): the EMI texel
+    // MULTIPLIES the emission factors (emissiveTexture x emissiveFactor;
+    // sampled BEFORE the unlit branch so the multiply SURVIVES unlit - the
+    // sw3d lane computes er/eg/eb once and adds them on EVERY path); the OCC
+    // texel scales the AMBIENT floor only (ao = 1 + (texel.r - 1) * strength
+    // - the sw3d lane's exact op order; the direct-Lambert term stays
+    // unoccluded, glTF's occlusion-affects-global-illumination convention);
+    // the unlit path keeps NO ambient term to occlude (the early return sits
+    // before the ao computation - the sw3d "unlit keeps kk = 1" parity).
+    // WHITE-DEFAULT DEGENERACY (the neutrality mechanism, probe-measured
+    // framediff=0 old-vs-new): emt.rgb = (1,1,1) -> emv unchanged IEEE-
+    // exactly; oct.r = 1 -> ao = 1 + 0*strength = 1 -> ao*ambient = ambient
+    // IEEE-exactly. mr_tex is never sampled here (the binary stage has no
+    // metallic/roughness - the PBR variant consumes it; the binding stays
+    // declared for layout symmetry).
     "    let texc = textureSample(tex, samp, i.uv);\n"
     "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * texc.rgb;\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    let emt = textureSample(emi_tex, samp, i.uv);\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
     "    if (matu.unlit > 0.5) {\n"
     "        return vec4f(alb + emv, 1.0);\n"
     "    }\n"
+    "    let oct = textureSample(occ_tex, samp, i.uv);\n"
+    "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
-    "    let c = alb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
     "}\n";
 
@@ -267,9 +308,13 @@ static const char kMesh3dAlphaWgsl[] =
     "struct BiasU { bias: f32 };\n"
     // Round-135: the MatU material uniform with the alpha field CONSUMED (the
     // former pad0 slot @12 - the same 64B layout, no size change anywhere).
+    // Arc C part 11: the former pad1 slot (@24) is now occ_strength (consumed
+    // by fs_mesh_alpha below; DEFAULT 1.0 = inert with the white-default OCC
+    // texture - the main module's rename mirrored here so ONE MatU vocabulary
+    // spans every stage that declares it, the R135 all-five-modules precedent).
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
-    "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
     "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
     "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
     "};\n"
@@ -280,6 +325,17 @@ static const char kMesh3dAlphaWgsl[] =
     "@group(0) @binding(4) var csamp: sampler_comparison;\n"
     "@group(0) @binding(5) var<uniform> biasu: BiasU;\n"
     "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+    // Arc C part 11: the slot-texture bindings (7/8/9) - INHERITED by this
+    // variant automatically through the SHARED main bind-group layout (the
+    // R135 binding-6 inheritance precedent: g_3d_pipe_alpha wraps
+    // g_3d_main_blay, so the extended entries ride along with zero new
+    // capture sites; probe-verified on real Metal/v29 - the alpha pipeline
+    // consumes occ_tex over the inherited layout with exact src-over oracles).
+    // mr_tex stays declared-unused (the Lambert-family stage has no
+    // metallic/roughness to feed).
+    "@group(0) @binding(7) var mr_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(8) var occ_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
     "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
@@ -291,20 +347,27 @@ static const char kMesh3dAlphaWgsl[] =
     // fs_mesh_alpha: the fs_mesh body VERBATIM plus the coverage composition
     // (ea computed BEFORE the unlit branch so BOTH paths emit it; the lit
     // path's lighting/shadow terms are UNCHANGED - coverage rides the output
-    // alpha, never the color terms).
+    // alpha, never the color terms). Arc C part 11: the slot-texture
+    // consumption mirrors the extended fs_mesh body VERBATIM (EMI multiply
+    // before the unlit branch - survives unlit; OCC ambient-floor scaling
+    // after it - the unlit path keeps no ambient term to occlude; the white-
+    // default degeneracy is IEEE-exact exactly as in fs_mesh).
     "@fragment fn fs_mesh_alpha(i: VsOut) -> @location(0) vec4f {\n"
     "    let texc = textureSample(tex, samp, i.uv);\n"
     "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * texc.rgb;\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    let emt = textureSample(emi_tex, samp, i.uv);\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
     "    let ea = clamp(matu.alpha * texc.a, 0.0, 1.0);\n"
     "    if (matu.unlit > 0.5) {\n"
     "        return vec4f(alb + emv, ea);\n"
     "    }\n"
+    "    let oct = textureSample(occ_tex, samp, i.uv);\n"
+    "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
-    "    let c = alb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, ea);\n"
     "}\n";
 
@@ -576,6 +639,36 @@ static int g_3d_mat_unlit = 0;
 // emits it as the output alpha for the hardware src-over blend. Stored as
 // f32; uploaded to MatU.alpha (the former pad0 slot @12 - NO size change).
 static float g_3d_mat_alpha = 1.0f;
+// Arc C part 11 (slot textures - the R136 CPU-arm consumption vocabulary
+// mirrored GPU-side): the OCCLUSION STRENGTH factor state (glTF
+// occlusionTexture.strength; uploaded to MatU.occ_strength - the former pad1
+// slot @24, NO size change). DEFAULT 1.0 = the glTF spec default AND the
+// byte-neutral value with the white-default OCC texture (ao = 1 + (1-1)*s = 1
+// IEEE-exactly for ANY s). DOMAIN (mirrors the sw3d lane's contract EXACTLY):
+// ANY FINITE value accepted - PASS-THROUGH with NO clamp (the sw3d lane applies
+// strength verbatim in ao = 1 + (texel.r/255 - 1) * strength; out-of-domain
+// values extrapolate identically on both lanes). NON-FINITE refuses closed
+// (isfinite catches NaN/inf - the house setter convention).
+static float g_3d_mat_occ_strength = 1.0f;
+// Arc C part 11: the SLOT-TEXTURE handles (MR/OCC/EMI). Each kind carries a
+// user-set RGBA8Unorm texture + view (NULL until set) and falls back to the
+// module-owned 1x1 WHITE default (g_3d_slot_white_view - created EAGERLY by
+// nh3d_ensure because the bind-group entries at bindings 7/8/9 cannot be
+// optional, the round-134 matub precedent). The *_view globals are ALWAYS
+// non-NULL after ensure succeeds (white or user); the rebind helpers read them
+// LIVE (the resolution-stable recapture pattern - slot views are never touched
+// by the shadow-resolution path, so the resize rebuild list gains NO new
+// capture sites). The NRM kind has NO handle here: normal mapping stays
+// deferred (no tangents - the R136 assessment stands) and the setter REFUSES
+// kind 1 at the API surface. Single-threaded-main assumption matches the lane.
+static WGPUTexture g_3d_slot_white_tex = NULL;   // 1x1 white default (never released)
+static WGPUTextureView g_3d_slot_white_view = NULL;
+static WGPUTexture g_3d_slot_mr_tex = NULL;      // user-set per kind (NULL = white default active)
+static WGPUTextureView g_3d_slot_mr_view = NULL;
+static WGPUTexture g_3d_slot_occ_tex = NULL;
+static WGPUTextureView g_3d_slot_occ_view = NULL;
+static WGPUTexture g_3d_slot_emi_tex = NULL;
+static WGPUTextureView g_3d_slot_emi_view = NULL;
 // Round-135: the TRANSPARENT pipeline variant (lazy; the DEFAULT pipeline
 // g_3d_pipe is untouched and its shader module is never recompiled - the
 // round-103 variant-isolation precedent). BIND-GROUP SHARING (documented in
@@ -681,6 +774,66 @@ static int nh3d_matub_ensure(const Nh3dHost *h) {
     return (g_3d_matub != NULL) ? 1 : 0;
 }
 
+/// Arc C part 11: lazy one-time creation of the module-owned 1x1 WHITE default
+/// texture for the slot-texture bindings (7/8/9). Idempotent create-or-reuse,
+/// mirroring nh3d_matub_ensure's shape EXACTLY (a plain creation-error class:
+/// NULL fails closed; NO counter-gate - core-init buffer/texture creation, the
+/// round-104 BiasU / round-134 matub precedent; the GATED windows are the
+/// setter's bind-group rebuilds below). The three *_view globals point at this
+/// view until a setter replaces them per kind.
+/// UPLOAD SHAPE (the P0 probe's errrow finding): bytesPerRow is ALWAYS rounded
+/// up to NH3D_COPY_BYTES_PER_ROW_ALIGN (256) - an unaligned bytesPerRow is a
+/// FATAL Path-B abort class on v29/Metal ("Bytes per row does not respect
+/// COPY_BYTES_PER_ROW_ALIGNMENT" panics the process; probe-verified), so the
+/// staging buffer carries the aligned stride and the single white pixel sits
+/// at offset 0. The white value (255,255,255,255) samples as exactly 1.0 in
+/// every channel under UNORM->f32, making every consumption term IEEE-neutral
+/// (probe-measured framediff=0 old-vs-new at default state).
+static int nh3d_slot_white_ensure(const Nh3dHost *h) {
+    if (g_3d_slot_white_view != NULL) return 1;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = (WGPUExtent3D){ .width = 1, .height = 1, .depthOrArrayLayers = 1 };
+    td.format = WGPUTextureFormat_RGBA8Unorm;
+    td.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    WGPUTexture tex = wgpuDeviceCreateTexture(h->device, &td);
+    if (tex == NULL) return 0;
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = NH3D_COPY_BYTES_PER_ROW_ALIGN;   // bpr = 256 (aligned), 1 row
+    bd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer buf = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (buf == NULL) { wgpuTextureRelease(tex); return 0; }
+    uint8_t stage[NH3D_COPY_BYTES_PER_ROW_ALIGN];
+    memset(stage, 0, sizeof(stage));
+    stage[0] = 255u; stage[1] = 255u; stage[2] = 255u; stage[3] = 255u;
+    wgpuQueueWriteBuffer(h->queue, buf, 0, stage, sizeof(stage));
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    src.buffer = buf;
+    src.layout.bytesPerRow = NH3D_COPY_BYTES_PER_ROW_ALIGN;
+    src.layout.rowsPerImage = 1;
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dst.texture = tex;
+    WGPUExtent3D extent = { .width = 1, .height = 1, .depthOrArrayLayers = 1 };
+    wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &extent);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    wgpuBufferRelease(buf);
+    WGPUTextureView view = wgpuTextureCreateView(tex, NULL);
+    if (view == NULL) { wgpuTextureRelease(tex); return 0; }
+    g_3d_slot_white_tex = tex;
+    g_3d_slot_white_view = view;
+    // All three kinds start on the white default (the views are NEVER NULL
+    // again after this point - the rebind helpers' fail-closed checks below
+    // are defense, not a live path).
+    g_3d_slot_mr_view = view;
+    g_3d_slot_occ_view = view;
+    g_3d_slot_emi_view = view;
+    return 1;
+}
+
 // Full-screen quad for the depth-sampling pass: clip-space corner + texel-
 // center uv pairs, stride 16. The uv.y flip is baked in (framebuffer row 0 /
 // texture v 0 is the TOP row; clip y is up), so pixel centers land exactly on
@@ -758,7 +911,13 @@ static int nh3d_ensure(const Nh3dHost *h) {
     // Round-134 adds a seventh entry: the shared MatU material uniform
     // (binding 6) consumed by fs_mesh's material composition (the default
     // lane honors the R107/R112 module-state family now).
-    WGPUBindGroupLayoutEntry be[7];
+    // Arc C part 11 adds an eighth through tenth entry: the MR/OCC/EMI slot
+    // textures (bindings 7/8/9 - Float sampleType, 2D, fragment-only; the
+    // white-default views bound until a setter replaces them per kind). The
+    // USER/MRT/alpha variants wrap THIS layout object, so they inherit the
+    // extended entries automatically (the round-134 binding-6 inheritance
+    // precedent, probe-verified for the alpha variant's consumption).
+    WGPUBindGroupLayoutEntry be[10];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -773,8 +932,17 @@ static int nh3d_ensure(const Nh3dHost *h) {
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    // Arc C part 11: bindings 7/8/9 - the MR/OCC/EMI slot textures (Float
+    // sampleType, 2D view dimension, fragment-only; the entry shape mirrors
+    // binding 1's exactly - the same atlas sampling convention).
+    be[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[8] = (WGPUBindGroupLayoutEntry){ .binding = 8, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[9] = (WGPUBindGroupLayoutEntry){ .binding = 9, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 7;
+    bld.entries = be; bld.entryCount = 10;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     // Post-round-104: store the layout for the resize path's bind-group
     // rebuild (g_3d_bg captures g_3d_shview at binding 3).
@@ -847,7 +1015,12 @@ static int nh3d_ensure(const Nh3dHost *h) {
     // the SAME reason (the main bind group references it at binding 6; a
     // creation failure fails core init closed - the BiasU precedent verbatim).
     if (!nh3d_matub_ensure(h)) return 0;
-    WGPUBindGroupEntry ge[7];
+    // Arc C part 11: the white-default slot texture joins the core-init
+    // critical path for the SAME reason (the main bind group references it at
+    // bindings 7/8/9; a bind-group entry cannot be optional - the round-134
+    // matub precedent verbatim).
+    if (!nh3d_slot_white_ensure(h)) return 0;
+    WGPUBindGroupEntry ge[10];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
@@ -859,8 +1032,14 @@ static int nh3d_ensure(const Nh3dHost *h) {
     // Round-134 binding 6: the shared MatU material uniform (fragment-only;
     // fs_mesh reads ar/ag/ab + er/eg/eb + unlit for the material composition).
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    // Arc C part 11 bindings 7/8/9: the MR/OCC/EMI slot textures (white
+    // defaults until a setter replaces them per kind; the rebind helpers
+    // recapture the CURRENT views live on every resize rebuild).
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 7;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 10;
     g_3d_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_bg == NULL) return 0;
     g_3d_ready = 1;
@@ -1186,11 +1365,15 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     // DEFAULT Lambert stage consumes ar/ag/ab + er/eg/eb + unlit at binding
     // 6, the PBR variant additionally reads metallic/roughness/cam*. Upload
     // order matches the WGSL struct EXACTLY (sixteen plain f32 fields - the
-    // FogP no-padding-trap pattern): ar@0 ag@4 ab@8 pad@12, metallic@16
-    // roughness@20 pad@24 pad@28, camx@32 camy@36 camz@40 pad@44, er@48
+    // FogP no-padding-trap pattern): ar@0 ag@4 ab@8 alpha@12, metallic@16
+    // roughness@20 occ_strength@24 pad@28, camx@32 camy@36 camz@40 pad@44, er@48
     // eg@52 eb@56 unlit@60 (64 bytes total - the R112 layout; the R134 change
-    // RENAMED pad4 to unlit, NO size change). g_3d_matub is guaranteed
-    // non-NULL here because nh3d_ensure creates it on its critical path
+    // RENAMED pad4 to unlit, NO size change). Arc C part 11: field 3 (@12) is
+    // the albedo ALPHA factor (R135) and field 6 (@24, the former pad1) now
+    // carries the OCCLUSION STRENGTH factor (DEFAULT 1.0 = byte-inert with the
+    // white-default OCC texture - ao reduces to 1.0 IEEE-exactly; consumed by
+    // fs_mesh/fs_mesh_alpha/fs_mesh_pbr). g_3d_matub is guaranteed non-NULL
+    // here because nh3d_ensure creates it on its critical path
     // (nh3d_matub_ensure, fail-closed - the BiasU precedent). The DEFAULT
     // module state (white albedo / zero emission / unlit off) makes this
     // upload byte-inert for consumers that never call the material setters
@@ -1201,7 +1384,7 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     // neutrality framediff=0 with a dirty field).
     float mu[16];
     mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
-    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = 0.0f;             mu[7] = 0.0f;
+    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = 0.0f;
     mu[8] = mcam[0];          mu[9] = mcam[1];          mu[10] = mcam[2];         mu[11] = 0.0f;
     mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
     wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
@@ -2456,13 +2639,20 @@ int nh3d_shadow_set_eye_dist_at(const Nh3dHost *h, float dist, int slot) {
 /// the global here would capture the OLD view - the stale-handle trap family
 /// this design exists to avoid; the first wiring had exactly that bug and the
 /// check script's post-resize draw witness caught it as a real-Metal
-/// "Texture has been destroyed" submit abort). Mirrors nh3d_ensure's ge[7]
-/// exactly (round-134: binding 6 = the shared MatU uniform).
+/// "Texture has been destroyed" submit abort). Mirrors nh3d_ensure's ge[10]
+/// exactly (round-134: binding 6 = the shared MatU uniform; Arc C part 11:
+/// bindings 7/8/9 = the MR/OCC/EMI slot views read LIVE from the module state
+/// - they are resolution-STABLE (never touched by the shadow-resolution path),
+/// so the resize rebuild recaptures the CURRENT handles with NO new capture
+/// sites joining the rebuild list).
 static WGPUBindGroup nh3d_rebind_main(const Nh3dHost *h, WGPUTextureView nview) {
     if (!g_3d_ready || g_3d_main_blay == NULL) return NULL;
     if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
     if (nview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL || g_3d_matub == NULL) return NULL;
-    WGPUBindGroupEntry ge[7];
+    // Arc C part 11: the slot views are NEVER NULL after nh3d_ensure's white
+    // ensure (defense-in-depth check - a NULL here means core init was bypassed).
+    if (g_3d_slot_mr_view == NULL || g_3d_slot_occ_view == NULL || g_3d_slot_emi_view == NULL) return NULL;
+    WGPUBindGroupEntry ge[10];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
@@ -2473,8 +2663,15 @@ static WGPUBindGroup nh3d_rebind_main(const Nh3dHost *h, WGPUTextureView nview) 
     // rebuilds this group through the SAME helper - slot 1's dedicated main
     // group and every resize rebuild inherit the entry automatically).
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    // Arc C part 11 bindings 7/8/9: the CURRENT slot views (live read - the
+    // setter swaps the globals BEFORE any rebuild, so a resize after a setter
+    // recaptures the user textures; a resize before any setter recaptures the
+    // white defaults).
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_main_blay; bgd.entries = ge; bgd.entryCount = 7;
+    bgd.layout = g_3d_main_blay; bgd.entries = ge; bgd.entryCount = 10;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -2531,14 +2728,18 @@ static WGPUBindGroup nh3d_rebind_svizp(const Nh3dHost *h, WGPUTextureView nview)
 
 /// Round 107: rebuild the PBR main pipeline's bind group (g_3d_pbgb) capturing
 /// `nview` (explicit - see nh3d_rebind_main's note). Mirrors nh3d_pbr_ensure's
-/// ge[7] exactly. The PBR bind group captures the shadow view (binding 3 - the
-/// shadow factor composes with PBR, deviation W2), so it JOINS the resize
-/// rebuild list (the round-104 stale-handle trap family covers it).
+/// ge[10] exactly (Arc C part 11 extended it from ge[7]: bindings 7/8/9 = the
+/// MR/OCC/EMI slot views read LIVE from the module state - resolution-stable,
+/// NO new capture sites). The PBR bind group captures the shadow view (binding
+/// 3 - the shadow factor composes with PBR, deviation W2), so it JOINS the
+/// resize rebuild list (the round-104 stale-handle trap family covers it).
 static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview) {
     if (!g_3d_pbr_ready || g_3d_pbr_blay == NULL) return NULL;
     if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
     if (nview == NULL || g_3d_svsamp == NULL || g_3d_matub == NULL || g_3d_biasub == NULL) return NULL;
-    WGPUBindGroupEntry ge[7];
+    // Arc C part 11: defense-in-depth (never NULL after nh3d_ensure).
+    if (g_3d_slot_mr_view == NULL || g_3d_slot_occ_view == NULL || g_3d_slot_emi_view == NULL) return NULL;
+    WGPUBindGroupEntry ge[10];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
@@ -2546,8 +2747,13 @@ static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview) {
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 64 };
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    // Arc C part 11 bindings 7/8/9: the CURRENT slot views (live read - the
+    // setter swaps the globals BEFORE any rebuild).
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_pbr_blay; bgd.entries = ge; bgd.entryCount = 7;
+    bgd.layout = g_3d_pbr_blay; bgd.entries = ge; bgd.entryCount = 10;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -3811,9 +4017,12 @@ static const char kMesh3dPbrWgsl[] =
     // fs_mesh_pbr still IGNORES it (the PBR variant emits opaque alpha 1.0;
     // composed PBR+translucent variants are a documented deferral); the
     // rename is codegen-neutral (probe-measured framediff=0).
+    // Arc C part 11: the former pad1 slot (@24) is now occ_strength (consumed
+    // by fs_mesh_pbr below; DEFAULT 1.0 = inert with the white-default OCC
+    // texture - probe-measured framediff=0 old-vs-new at default state).
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
-    "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
     "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
     "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
     "};\n"
@@ -3828,6 +4037,20 @@ static const char kMesh3dPbrWgsl[] =
     "@group(0) @binding(4) var csamp: sampler_comparison;\n"
     "@group(0) @binding(5) var<uniform> matu: MatU;\n"
     "@group(0) @binding(6) var<uniform> biasu: BiasU;\n"
+    // Arc C part 11 (slot textures): bindings 7/8/9 carry the MR/OCC/EMI slot
+    // textures. fs_mesh_pbr consumes ALL THREE: mr_tex feeds the GGX entry
+    // per-texel (metallic = B channel, roughness = G channel - glTF's packing;
+    // factor x texel composition, the sw3d lane's op order), occ_tex scales
+    // the additive ambient FLOOR only, emi_tex multiplies the emission factors
+    // (survives every return path including unlit - emission is not a light).
+    // The PBR layout carries its OWN 10-entry variant (bindings 5/6 swap
+    // MatU/BiasU vs the main layout - the standing R107 shape extended).
+    // WHITE-DEFAULT DEGENERACY (probe-measured framediff=0): mrt.b/g = 1 ->
+    // m/r unchanged IEEE-exactly; oct.r = 1 -> ao = 1 -> base*(1*ambient) ==
+    // base*ambient IEEE-exactly; emt.rgb = 1 -> emv unchanged.
+    "@group(0) @binding(7) var mr_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(8) var occ_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
     "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
@@ -3846,15 +4069,29 @@ static const char kMesh3dPbrWgsl[] =
     // Coefficient clamp - material.blood:121-122 (m<0 -> 0, m>1 -> 1, else m;
     // WGSL clamp is identical for finite inputs; the C-side setter refuses
     // non-finite values, so NaN never reaches this shader).
-    "    let m = clamp(matu.metallic, 0.0, 1.0);\n"
-    "    let r = clamp(matu.roughness, 0.0, 1.0);\n"
+    // Arc C part 11 (MR slot): per-texel metallic/roughness - glTF packs
+    // metallic in BLUE, roughness in GREEN (R unused); factor x texel
+    // composition per spec (the sw3d lane's met/rou construction verbatim:
+    // mat.metallic * (mr_texel.b), mat.roughness * (mr_texel.g), THEN the
+    // kernel's standing clamp - the CPU lane passes the raw product to
+    // pbr_shade which clamps at :121-122, so the clamp stays HERE and the
+    // product order matches exactly). The white-default texture (b=g=1)
+    // reduces m/r to the flat factors IEEE-exactly (x * 1.0).
+    "    let mrt = textureSample(mr_tex, samp, i.uv);\n"
+    "    let m = clamp(matu.metallic * mrt.b, 0.0, 1.0);\n"
+    "    let r = clamp(matu.roughness * mrt.g, 0.0, 1.0);\n"
     "    let base = vec3f(matu.ar, matu.ag, matu.ab);\n"
     // R112 emission vector - mat_shade_pbr:199's per-channel addition term
     // (c.x + m.emission_r etc.). PASS-THROUGH: NO clamp here, mirroring the CPU
     // contract EXACTLY (material.blood:199 adds the raw f32 fields verbatim -
     // negative/>1 values shade verbatim and the UNORM store clamps, the Q5
     // documented class); the C-side setter refuses non-finite values first.
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C part 11 (EMI slot): the EMI texel MULTIPLIES the factors (one
+    // sample feeds all three channels - the sw3d lane's construction); sampled
+    // BEFORE the unlit branch so the multiply rides EVERY return path (emission
+    // is not a light - it survives unlit, the established convention).
+    "    let emt = textureSample(emi_tex, samp, i.uv);\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
     // Round-134 (KHR_materials_unlit on the PBR variant): the flag returns
     // base + emission DIRECTLY - no kernel, no ambient floor, no shadow
     // modulation (the sw3d lane's fb_draw_mesh_3d_sw_pbr_mat unlit semantics
@@ -3960,9 +4197,18 @@ static const char kMesh3dPbrWgsl[] =
     // albedo (sw3d precedent: out = base*ambient + pbr_shade(...)). With the
     // witness scenes' all-lit map (factor exactly 1.0) the output reduces to
     // base*ambient + lit - the bare kernel plus the documented floor.
+    // Arc C part 11 (OCC slot): ao scales the additive ambient FLOOR only -
+    // the sw3d PBR entry's construction verbatim (sr = br * (ao * ambient) +
+    // lit.x + er: the ao*ambient product FIRST, then base x it - the op order
+    // mirrored exactly; the GGX kernel itself never sees ao). Sampled AFTER
+    // the unlit early return (unlit keeps no ambient term to occlude - the
+    // sw3d "AO is inert when unlit" parity). The white-default texel (r=1)
+    // reduces ao to 1 and base*(1*ambient) to base*ambient IEEE-exactly.
+    "    let oct = textureSample(occ_tex, samp, i.uv);\n"
+    "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
-    "    let c = (base * vp.ambient + lit) * sh;\n"
+    "    let c = (base * (ao * vp.ambient) + lit) * sh;\n"
     // R112 (deviation W7): emission ADDS AFTER the host-lane composition -
     // unshadowed and unfloored, mirroring mat_shade_pbr:199 which adds emission
     // AFTER pbr_shade returns (the CPU lane has no shadow/ambient inputs to the
@@ -4058,7 +4304,10 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
     // (fragment-only; fs_mesh_pbr reads biasu.bias for the comparison
     // reference). Identical in SHAPE to the PCF variant's layout (both swap
     // one 8B uniform for another at binding 5).
-    WGPUBindGroupLayoutEntry be[7];
+    // Arc C part 11: bindings 7/8/9 extend the layout with the MR/OCC/EMI slot
+    // textures (the SAME entry shape as the main layout's - Float sampleType,
+    // 2D, fragment-only; fs_mesh_pbr consumes all three).
+    WGPUBindGroupLayoutEntry be[10];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -4073,8 +4322,14 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[8] = (WGPUBindGroupLayoutEntry){ .binding = 8, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[9] = (WGPUBindGroupLayoutEntry){ .binding = 9, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 7;
+    bld.entries = be; bld.entryCount = 10;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     // Store the layout for the resize path's bind-group rebuild (g_3d_pbgb
     // captures g_3d_shview at binding 3 - the round-104 discipline).
@@ -4135,8 +4390,10 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
     if (g_3d_pipe_pbr == NULL) return 0;
     // Bind group: bindings 0-4 bind the SAME core resources as the main
     // pipeline's g_3d_bg (same offsets/sizes), binding 5 the MatU uniform,
-    // binding 6 the shared BiasU uniform.
-    WGPUBindGroupEntry ge[7];
+    // binding 6 the shared BiasU uniform. Arc C part 11: bindings 7/8/9 the
+    // CURRENT slot views (white defaults until a setter replaces them; the
+    // rebind helper recaptures them live on every resize rebuild).
+    WGPUBindGroupEntry ge[10];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
@@ -4144,8 +4401,11 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 64 };
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 7;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 10;
     g_3d_pbgb = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_pbgb == NULL) return 0;
     g_3d_pbr_ready = 1;
@@ -4397,6 +4657,268 @@ int nh3d_set_material_alpha(const Nh3dHost *h, float alpha) {
     if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
     if (!isfinite(alpha)) return 1;
     g_3d_mat_alpha = alpha;
+    return 0;
+}
+
+// ---- Arc C part 11: GPU-lane SLOT TEXTURES (the import arc's top remaining
+// item - the R136 CPU-arm consumption vocabulary mirrored GPU-side) ----------
+// See render3d_common.h's ARC-C-PART-11 section for the full sign-off record.
+// The design in one paragraph: the mesh lane's bind-group layouts grow THREE
+// texture bindings (7/8/9 = MR/OCC/EMI) beside the atlas; each binding carries
+// a module-owned view - the 1x1 WHITE default until nh3d_set_slot_texture
+// replaces it per kind - so every consumption term reduces to its pre-part-11
+// value IEEE-exactly at default state (probe-measured framediff=0 old-vs-new
+// on real Metal/v29: fs_mesh, fs_mesh_alpha AND fs_mesh_pbr all neutral, no
+// codegen drift). The fragment stages consume the R136 CPU-arm semantics
+// verbatim: OCC scales the AMBIENT floor only (ao = 1 + (texel.r - 1) *
+// strength - the sw3d op order; direct light never occluded; inert when unlit
+// because the early return sits before the ao computation), MR feeds the GGX
+// entry per-texel (metallic = B, roughness = G - glTF's packing; factor x
+// texel THEN the standing clamp; PBR variant only), EMI multiplies the
+// emission factors (survives unlit - emission is not a light). NRM stays
+// deferred (no tangents - the R136 assessment stands; the tangent plumbing is
+// a parallel arc) and the setter REFUSES kind 1 at the API surface. The
+// USER/MRT/alpha variants wrap the SHARED main layout, so they inherit the
+// extended entries automatically (the R134/R135 binding-6 inheritance
+// precedent, probe-verified for the alpha variant's consumption); PCF/cascade/
+// skinning keep their OWN layouts and consume no slot textures this arc
+// (documented deferrals - knob exclusion). Slot views are resolution-STABLE
+// (never touched by the shadow-resolution path), so the resize rebuild list
+// gains NO new capture sites - the existing helpers recapture the CURRENT
+// views live (P0-probe-verified: swap changes the frame, swap-back restores
+// byte-identically). Single-threaded-main assumption matches the lane.
+// PRE-VERIFIED on macOS arm64 / wgpu-native v29 via the standalone real-Metal
+// probe BEFORE wiring (the house abort trap): the 10-entry layout + bind
+// groups + pipelines on the mesh-lane shape, the white-default upload (bpr
+// 256-aligned), the exact OCC/EMI/MR oracles, the alpha-variant inheritance,
+// the rebuild-swap lifecycle, the old-vs-new framediff=0 neutrality triple,
+// AND the two error classes (errbind: a usage-mismatched bind group returns a
+// NON-NULL handle with the counter dirty - the counter-gate below is REQUIRED;
+// errrow: an unaligned bytesPerRow is a FATAL Path-B abort - the upload aligns
+// unconditionally). Probe artifact: /tmp throwaway (deleted after landing).
+
+/// Arc C part 11: the OCCLUSION STRENGTH setter (module state; DEFAULT 1.0 =
+/// the glTF spec default AND the byte-neutral value with the white-default OCC
+/// texture). SIBLING ENTRY (additive-only discipline - the R112 emission /
+/// R134 unlit / R135 alpha setter precedents: a NEW symbol rather than growing
+/// an existing signature; no call site or ABI changes). DOMAIN (mirrors the
+/// sw3d lane's contract EXACTLY): ANY FINITE value accepted - PASS-THROUGH
+/// with NO clamp (the sw3d lane applies strength verbatim in
+/// ao = 1 + (texel.r/255 - 1) * strength; out-of-domain values extrapolate
+/// identically on both lanes). NON-FINITE values refuse closed (isfinite
+/// catches NaN/inf - the house setter convention). FAIL-CLOSED: NULL
+/// host/device/queue or non-finite strength -> rc 1 with NO state mutation and
+/// NO GPU work. NO invalidation clear (consumption, not contents - the
+/// R103/R104 rationale). Returns 0 on success, 1 on refusal. Consumed by
+/// fs_mesh / fs_mesh_alpha / fs_mesh_pbr via MatU.occ_strength (the former
+/// pad1 slot @24 - NO size change); uploaded per draw from BOTH the mesh and
+/// the skinning MatU upload sites (one source of truth).
+int nh3d_set_material_occ_strength(const Nh3dHost *h, float strength) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (!isfinite(strength)) return 1;
+    g_3d_mat_occ_strength = strength;
+    return 0;
+}
+
+/// Arc C part 11: upload one slot texture (RGBA8 pixels, row-major, top row
+/// first - the GltfTex.rgba convention) into a fresh RGBA8Unorm
+/// CopyDst|TextureBinding texture + view. INTERNAL. The bytesPerRow is ALWAYS
+/// rounded up to NH3D_COPY_BYTES_PER_ROW_ALIGN (256) and the rows expanded
+/// into the aligned staging layout - an unaligned bytesPerRow is a FATAL
+/// Path-B abort class on v29/Metal (the P0 errrow probe: "Bytes per row does
+/// not respect COPY_BYTES_PER_ROW_ALIGNMENT" panics the process), so the
+/// alignment is structural, never caller-dependent. Plain creation-error
+/// class (NULL fails closed; NO counter-gate - core-init-style resource
+/// creation, the nh_upload_atlas / round-104 BiasU precedent). On success the
+/// out entries hold the new texture/view (the CALLER owns releasing them on a
+/// later failure); on failure both are untouched (NULL).
+static int nh3d_slot_upload(const Nh3dHost *h, const uint8_t *px, uint32_t w, uint32_t hgt,
+                            WGPUTexture *out_tex, WGPUTextureView *out_view) {
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = (WGPUExtent3D){ .width = w, .height = hgt, .depthOrArrayLayers = 1 };
+    td.format = WGPUTextureFormat_RGBA8Unorm;
+    td.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    WGPUTexture tex = wgpuDeviceCreateTexture(h->device, &td);
+    if (tex == NULL) return 0;
+    uint32_t bpr = ((w * 4u + NH3D_COPY_BYTES_PER_ROW_ALIGN - 1u) / NH3D_COPY_BYTES_PER_ROW_ALIGN) * NH3D_COPY_BYTES_PER_ROW_ALIGN;
+    uint64_t size = (uint64_t)bpr * (uint64_t)hgt;
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = size;
+    bd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer buf = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (buf == NULL) { wgpuTextureRelease(tex); return 0; }
+    uint8_t *stage = (uint8_t *)malloc((size_t)size);
+    if (stage == NULL) { wgpuBufferRelease(buf); wgpuTextureRelease(tex); return 0; }
+    for (uint32_t y = 0; y < hgt; y++) {
+        memcpy(stage + (size_t)y * (size_t)bpr, px + (size_t)y * (size_t)w * 4u, (size_t)w * 4u);
+    }
+    wgpuQueueWriteBuffer(h->queue, buf, 0, stage, (size_t)size);
+    free(stage);
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    src.buffer = buf;
+    src.layout.bytesPerRow = bpr;
+    src.layout.rowsPerImage = hgt;
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dst.texture = tex;
+    WGPUExtent3D extent = { .width = w, .height = hgt, .depthOrArrayLayers = 1 };
+    wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &extent);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    wgpuBufferRelease(buf);
+    WGPUTextureView view = wgpuTextureCreateView(tex, NULL);
+    if (view == NULL) { wgpuTextureRelease(tex); return 0; }
+    *out_tex = tex;
+    *out_view = view;
+    return 1;
+}
+
+/// Arc C part 11: rebuild EVERY live bind group that captures a slot view
+/// (g_3d_bg / g_3d_bg1 / g_3d_pbgb / g_3d_pbgb1) AFTER the caller swapped the
+/// per-kind slot VIEW globals - the rebind helpers read the views LIVE, so the
+/// swap-first ordering lands the NEW handles (the resize path's step-2 shape;
+/// the skip conditions mirror its sites exactly: a NULL slot-1 group means
+/// that lane never ran for slot 1). GATED on the engine-wide error counter
+/// (the R117 Phase-0 contract: v29 may return NON-NULL handles even on failure
+/// - the P0 errbind probe verified a usage-mismatched bind group returns
+/// NON-NULL with the counter dirty; ANY Path-A error inside the window fails
+/// closed and the caller rolls back). Returns 1 when every live group rebuilt;
+/// 0 on ANY failure (the out entries hold whatever was built - the CALLER
+/// releases them; the globals were NOT touched by this helper).
+static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGroup *nb1,
+                             WGPUBindGroup *np0, WGPUBindGroup *np1) {
+    *nb0 = NULL; *nb1 = NULL; *np0 = NULL; *np1 = NULL;
+    int gen0 = nh3d_error_gen();
+    int ok = 1;
+    if (g_3d_ready) { *nb0 = nh3d_rebind_main(h, g_3d_shview); ok = ok && (*nb0 != NULL); }
+    if (ok && g_3d_bg1 != NULL) { *nb1 = nh3d_rebind_main(h, g_3d_shview1); ok = ok && (*nb1 != NULL); }
+    if (ok && g_3d_pbr_ready) { *np0 = nh3d_rebind_pbr(h, g_3d_shview); ok = ok && (*np0 != NULL); }
+    if (ok && g_3d_pbgb1 != NULL) { *np1 = nh3d_rebind_pbr(h, g_3d_shview1); ok = ok && (*np1 != NULL); }
+    return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
+}
+
+/// Arc C part 11: release the four rebuilt-or-not group pointers from a
+/// FAILED nh3d_slot_rebuild (NULL-guarded; the caller's rollback step).
+static void nh3d_slot_release4(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d) {
+    if (a != NULL) wgpuBindGroupRelease(a);
+    if (b != NULL) wgpuBindGroupRelease(b);
+    if (c != NULL) wgpuBindGroupRelease(c);
+    if (d != NULL) wgpuBindGroupRelease(d);
+}
+
+/// Arc C part 11: the SLOT-TEXTURE setter (module state; the per-kind user
+/// texture REPLACES the white default). SIBLING ENTRY (additive-only
+/// discipline). KIND mirrors the runtime GLTF_SLOT_* numbering EXACTLY so the
+/// import bridge passes GltfSlot.kind verbatim: 0 = MR (metallicRoughness),
+/// 2 = OCC (occlusion), 3 = EMI (emissive); 1 = NRM REFUSES CLOSED (normal
+/// mapping stays deferred - no tangent frame exists on the mesh lane, the
+/// R136 assessment stands; the refusal pins the deferral at the API surface);
+/// anything else refuses closed. VALIDATION (fail-closed BEFORE any state
+/// mutation or GPU work): NULL host/device/queue, unknown kind, NULL pixels,
+/// zero/negative dimensions (the wrapper's int domain), or a w*h*4 product
+/// beyond the u32 byte-count domain -> rc 1 with NO mutation. LIFECYCLE
+/// (rollback-safe, the resize-path shape): the new texture+view are built
+/// FIRST; the kind's view global swaps; every live capturing group rebuilds
+/// through the GATED helper; on ANY failure the globals restore, the rebuilt
+/// groups release, the new texture/view release, and the OLD state survives
+/// byte-identically (a stale view can never survive into a draw). On success
+/// the replaced USER texture/view release AFTER the groups swapped (the
+/// dependency order: groups first, then the texture); the white default is
+/// NEVER released (module-owned, reused by the other kinds + clears). The
+/// upload aligns bytesPerRow structurally (nh3d_slot_upload - the errrow
+/// abort class). Returns 0 on success, 1 on refusal/failure. NO invalidation
+/// clear (consumption, not contents - the R103/R104 rationale).
+/// Single-threaded-main assumption matches the lane.
+int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32_t w, uint32_t hgt) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (kind != 0 && kind != 2 && kind != 3) return 1;   // NRM (1) deferred; unknown refused
+    if (px == NULL || w == 0 || hgt == 0) return 1;
+    // Size-overflow guard: w*hgt*4 must stay inside the u32 byte-count domain
+    // (both dimensions are u32; the product is computed in u64 and compared).
+    if ((uint64_t)w * (uint64_t)hgt > (0xFFFFFFFFull - 3ull) / 4ull) return 1;
+    if (!nh3d_ensure(h)) return 1;
+    if (g_3d_slot_white_view == NULL) return 1;   // defensive (ensure creates it)
+    // Step 1: build the replacement (plain creation-error class).
+    WGPUTexture ntex = NULL;
+    WGPUTextureView nview = NULL;
+    if (!nh3d_slot_upload(h, px, w, hgt, &ntex, &nview)) return 1;
+    // Step 2: swap the kind's view global (the rebind helpers read it live).
+    WGPUTexture otext = NULL;
+    WGPUTextureView oview = NULL;
+    if (kind == 0)      { otext = g_3d_slot_mr_tex;  oview = g_3d_slot_mr_view;  g_3d_slot_mr_tex = ntex;  g_3d_slot_mr_view = nview; }
+    else if (kind == 2) { otext = g_3d_slot_occ_tex; oview = g_3d_slot_occ_view; g_3d_slot_occ_tex = ntex; g_3d_slot_occ_view = nview; }
+    else                { otext = g_3d_slot_emi_tex; oview = g_3d_slot_emi_view; g_3d_slot_emi_tex = ntex; g_3d_slot_emi_view = nview; }
+    // Step 3: rebuild every live capturing group (GATED window).
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1)) {
+        // Rollback: restore the globals, release the rebuilt groups + the new
+        // texture/view; the OLD state was never touched.
+        if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
+        else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
+        else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
+        nh3d_slot_release4(nb0, nb1, np0, np1);
+        wgpuTextureViewRelease(nview);
+        wgpuTextureDestroy(ntex);
+        wgpuTextureRelease(ntex);
+        return 1;
+    }
+    // Step 4: install (release the old groups FIRST - they reference the old
+    // view; the dependency order the resize path's step 4 established).
+    if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
+    if (nb1 != NULL) { if (g_3d_bg1 != NULL) wgpuBindGroupRelease(g_3d_bg1); g_3d_bg1 = nb1; }
+    if (np0 != NULL) { if (g_3d_pbgb != NULL) wgpuBindGroupRelease(g_3d_pbgb); g_3d_pbgb = np0; }
+    if (np1 != NULL) { if (g_3d_pbgb1 != NULL) wgpuBindGroupRelease(g_3d_pbgb1); g_3d_pbgb1 = np1; }
+    // Step 5: release the replaced USER texture/view (the white default is
+    // module-owned and NEVER released; the groups no longer reference the old
+    // view - step 4 released every capturing group that did).
+    if (oview != NULL && oview != g_3d_slot_white_view) {
+        wgpuTextureViewRelease(oview);
+        if (otext != NULL) { wgpuTextureDestroy(otext); wgpuTextureRelease(otext); }
+    }
+    return 0;
+}
+
+/// Arc C part 11: the SLOT-TEXTURE clear setter (restore the white default for
+/// one kind). Idempotent: clearing an already-default kind is rc 0 with NO
+/// work (the view-equality check short-circuits). Same KIND encoding +
+/// validation as nh3d_set_slot_texture (NRM refuses closed). Same lifecycle
+/// shape (swap -> gated rebuild -> install -> release the user texture); on
+/// failure the OLD state survives byte-identically. Returns 0 on success,
+/// 1 on refusal/failure. NO invalidation clear (consumption, not contents).
+int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (kind != 0 && kind != 2 && kind != 3) return 1;
+    if (!nh3d_ensure(h)) return 1;
+    if (g_3d_slot_white_view == NULL) return 1;
+    WGPUTextureView cur = (kind == 0) ? g_3d_slot_mr_view : ((kind == 2) ? g_3d_slot_occ_view : g_3d_slot_emi_view);
+    if (cur == g_3d_slot_white_view) return 0;   // already default: no-op
+    // Swap to the white default, rebuild, install (the setter's shape minus
+    // the upload).
+    WGPUTexture otext = NULL;
+    WGPUTextureView oview = cur;
+    if (kind == 0)      { otext = g_3d_slot_mr_tex;  g_3d_slot_mr_view = g_3d_slot_white_view; }
+    else if (kind == 2) { otext = g_3d_slot_occ_tex; g_3d_slot_occ_view = g_3d_slot_white_view; }
+    else                { otext = g_3d_slot_emi_tex; g_3d_slot_emi_view = g_3d_slot_white_view; }
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1)) {
+        if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
+        else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
+        else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
+        nh3d_slot_release4(nb0, nb1, np0, np1);
+        return 1;
+    }
+    if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
+    if (nb1 != NULL) { if (g_3d_bg1 != NULL) wgpuBindGroupRelease(g_3d_bg1); g_3d_bg1 = nb1; }
+    if (np0 != NULL) { if (g_3d_pbgb != NULL) wgpuBindGroupRelease(g_3d_pbgb); g_3d_pbgb = np0; }
+    if (np1 != NULL) { if (g_3d_pbgb1 != NULL) wgpuBindGroupRelease(g_3d_pbgb1); g_3d_pbgb1 = np1; }
+    // Release the replaced user texture (the white default persists).
+    if (oview != NULL) {
+        wgpuTextureViewRelease(oview);
+        if (otext != NULL) { wgpuTextureDestroy(otext); wgpuTextureRelease(otext); }
+    }
     return 0;
 }
 
@@ -7698,7 +8220,7 @@ static const char kSkinRenderWgsl[] =
     "struct BiasU { bias: f32 };\n"
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
-    "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
     "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
     "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
     "};\n"
@@ -7773,7 +8295,7 @@ static const char kSkinRenderAlphaWgsl[] =
     "struct BiasU { bias: f32 };\n"
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
-    "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
     "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
     "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
     "};\n"
@@ -8759,9 +9281,13 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     // nh3d_skinr_ensure's top checks fail closed without it). The DEFAULT
     // module state (white albedo / zero emission / unlit off) makes this
     // upload byte-inert for consumers that never call the material setters.
+    // Arc C part 11: mu[6] carries the CURRENT occ_strength (the skinning
+    // stage IGNORES the field - no OCC consumption on this lane - but the
+    // buffer stays consistent with the mesh lane's upload so a future skinning
+    // OCC arc reads one source of truth; the R135 alpha-field precedent).
     float mu[16];
     mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
-    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = 0.0f;             mu[7] = 0.0f;
+    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = 0.0f;
     mu[8] = 0.0f;            mu[9] = 0.0f;            mu[10] = 0.0f;            mu[11] = 0.0f;
     mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
     wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);

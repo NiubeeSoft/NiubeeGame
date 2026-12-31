@@ -53,13 +53,35 @@ namespace niubee.runtime
 //   texel.r/255, strength) - glTF's occlusion-affects-global-illumination
 //   convention), MR feeds the PBR entry's GGX kernel per texel (glTF
 //   B=metallic G=roughness, factor x texel composition), EMI multiplies the
-//   emission factors (additive over the lit result, both entries). NRM stays
-//   DEFERRED (normal mapping needs a tangent frame and the mesh lane carries
-//   no tangents) and tex_coord > 0 slots stay unwired (the mesh lane carries
-//   TEXCOORD_0 only). Slot absence is byte-identical to the pre-part-12 lane
-//   (the gate branches reduce to today's expressions verbatim); slot textures
-//   never touch alpha/coverage, so the part-11 transparency trigger is
-//   unchanged. See the MATERIAL-AWARE LANE section below.
+//   emission factors (additive over the lit result, both entries). NRM joined
+//   the lane in part 13 (the tangent prerequisite landed): the PBR material
+//   entry builds a per-pixel TBN from the interpolated tangent frame and
+//   perturbs the shading normal (see the part-13 note below + the
+//   MATERIAL-AWARE LANE section). tex_coord > 0 slots stay unwired (the mesh
+//   lane carries TEXCOORD_0 only). Slot absence is byte-identical to the
+//   pre-slot lane (the gate branches reduce to today's expressions verbatim);
+//   slot textures never touch alpha/coverage, so the part-11 transparency
+//   trigger is unchanged. See the MATERIAL-AWARE LANE section below.
+// - NORMAL MAPPING (Arc A deepening part 13, CPU-only scope): MeshVert now
+//   carries an optional tangent frame (tan_x/y/z direction + tan_w handedness;
+//   tan_w == 0 = absent) fed by the importer's TANGENT lane. The PBR material
+//   entry consumes the NRM slot per-pixel: perspective-correct interpolation
+//   of T/N/W (the R134 premultiplied construction - TBN vectors interpolate
+//   like any other attribute), Gram-Schmidt renormalization (T' = normalize(T
+//   - N(N.T))), handedness-folded bitangent (B' = cross(N, T') x sign(W)),
+//   and the glTF normalTexture perturbation n' = normalize(T't.x + B't.y +
+//   N*t.z) with t = 2*texel-1, xy scaled by the slot's `scale` (z untouched).
+//   The perturbed normal replaces the geometric one in pbr_shade ONLY (the
+//   LEGACY Lambert material entry bakes its lighting term per-vertex from
+//   geometric normals and has no per-pixel normal path - consuming NRM there
+//   would restructure the entry's defining bake; the R133 structural-scope
+//   precedent keeps legacy entries minimal, the opt-in PBR entry is the
+//   lane's full-fidelity path). NRM is inert under unlit (no normal-dependent
+//   term exists - the AO/MR inertness convention). Draws whose mesh lacks
+//   tangents fall back to geometric normals PER TRIANGLE (never silently
+//   wrong). THE GPU MESH LANE IS UNTOUCHED: mesh_flatten skips tangents
+//   (stride-32 layout byte-identical); GPU tangent consumption is a
+//   documented follow-up needing host vertex-state work.
 // - Normals stay in object space (same convention as the GPU path's shader),
 //   so rotate meshes with mesh_transform before drawing for correct shading.
 // - Caller supplies the depth buffer: a Vec<f32> of fb.w*fb.h cleared to 1.0
@@ -286,17 +308,22 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
 //   Slot textures never touch alpha/coverage, so the part-11 transparency
 //   trigger (albedo_a < 1 || use_tex) is UNCHANGED by them - a slot-only
 //   draw keeps its opaque fast path.
-// - STORED-NOT-CONSUMED (documented): the NRM slot (normal mapping needs a
-//   tangent frame; the mesh lane carries NO tangents - MeshVert has no
-//   tangent field and the importer ignores TANGENT attributes with a report.
-//   The prerequisite is TANGENT plumbing (chunker -> MeshVert -> per-pixel
-//   TBN + Gram-Schmidt), NOT a screen-space-derivative approximation: the
-//   CPU lane's perspective-correct premultiplied interpolation makes finite-
-//   difference frames awkward at triangle edges and degenerate-UV-prone,
-//   i.e. faking it would be the silent-wrong class this lane refuses) and
-//   slots declaring tex_coord > 0 (the mesh lane carries TEXCOORD_0 only -
-//   sampling another UV set's texture with TEXCOORD_0 would be silently
-//   wrong; prerequisite: TEXCOORD_n plumbing into MeshVert).
+// - CONSUMED (part 13, NRM slot - the tangent CPU arm): the PBR material
+//   entry consumes the NRM slot per-pixel against the interpolated TBN frame
+//   (full construction in the file header's part-13 bullet). The LEGACY
+//   Lambert material entry NEVER reads it (documented scope: its per-vertex
+//   baked Lambert has no per-pixel normal path; the R133 structural-scope
+//   precedent keeps legacy entries minimal). NRM is inert under unlit (no
+//   normal-dependent term). Slot absence - or a mesh whose vertices lack
+//   tangents - is byte-identical to the pre-part-13 lane (the gate branches
+//   reduce to today's expressions verbatim; the per-triangle tangent gate
+//   keeps partial frames out).
+// - STORED-NOT-CONSUMED (documented): slots declaring tex_coord > 0 (the
+//   mesh lane carries TEXCOORD_0 only - sampling another UV set's texture
+//   with TEXCOORD_0 would be silently wrong; prerequisite: TEXCOORD_n
+//   plumbing into MeshVert) and every slot on the GPU mesh lane (the
+//   stride-32 vertex layout carries no tangent/slot surface - host
+//   vertex-state work is the documented follow-up).
 //
 // SAMPLING: nearest-texel with CLAMP-to-edge on both axes (the R131 lane
 // convention: no REPEAT - sampler application stays a documented deferral);
@@ -382,6 +409,27 @@ pub struct Sw3DMat {
     pub emi_rgba: Vec<u8> = Vec.new<u8>()
     pub emi_w: u64 = 0u64
     pub emi_h: u64 = 0u64
+    // ---- part 13: NRM slot surface (normal mapping - the tangent
+    // prerequisite landed). Consumed by the PBR material entry ONLY (the
+    // legacy Lambert entry bakes its lighting term per-vertex from geometric
+    // normals and has no per-pixel normal path; see the part-13 banner note).
+    // Same gate discipline as every slot above: flag off (the default) =
+    // today's expressions verbatim, byte-identical output. ----
+    /// NRM slot present: sample nrm_rgba and perturb the shading normal
+    /// per-pixel against the interpolated TBN frame (Gram-Schmidt
+    /// renormalization + handedness-folded bitangent), feeding the perturbed
+    /// normal to pbr_shade in place of the geometric one. A draw whose mesh
+    /// vertices lack tangents (tan_w == 0) falls back to geometric normals
+    /// per-triangle - inert, never silently wrong.
+    pub nrm_on: bool = false
+    /// NRM slot pixels, RGBA8 row-major top-first (the GltfTex.rgba shape).
+    pub nrm_rgba: Vec<u8> = Vec.new<u8>()
+    pub nrm_w: u64 = 0u64
+    pub nrm_h: u64 = 0u64
+    /// glTF normalTexture.scale (spec default 1.0, parse-stored): multiplies
+    /// the sampled normal's X/Y components (z untouched - spec 5.5.1
+    /// convention); wired from the NRM slot by gltf_mat_slots_wire.
+    pub nrm_scale: f32 = 1.0f32
 }
 
 /// Sample an RGBA8 texture at absolute uv with EXPLICIT dimensions (unlike
@@ -807,6 +855,12 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
 /// gate branch reduces to today's expression verbatim; the white default MR
 /// texel would also pass the factors through bit-exactly, but the branches
 /// keep the identity structural rather than arithmetic).
+/// Part 13 (NRM): this entry ALSO consumes the NRM slot per-pixel - the
+/// shading normal fed to pbr_shade becomes the perturbed n' = normalize(T't.x
+/// + B't.y + N*t.z) when the NRM slot resolves AND every triangle vertex
+/// carries a tangent AND the material is lit (full construction + gates in
+/// the fragment body; inert under unlit, geometric-normal fallback otherwise
+/// - both byte-identical to the pre-part-13 expressions).
 pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], tw: u64, th: u64, view_dir: Vec3, mat: Sw3DMat) -> u64 {
     let ln = v3_norm(light)
     let vd = v3_norm(view_dir)
@@ -826,6 +880,17 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
     let nxw = Vec.new<f32>()
     let nyw = Vec.new<f32>()
     let nzw = Vec.new<f32>()
+    // Part 13 (NRM): the tangent frame rides the SAME perspective-correct
+    // premultiplication as every other attribute (R134/R10 construction):
+    // xyz premultiplied by 1/clip.w; the handedness sign interpolates like an
+    // attribute too (uniform-w triangles recover their sign EXACTLY through
+    // the divide; mixed-w triangles are degenerate assets - the fragment
+    // stage sign-folds deterministically). Zero-tangent vertices push zeros
+    // (the per-triangle gate below keeps them out of the TBN path entirely).
+    let txw = Vec.new<f32>()
+    let tyw = Vec.new<f32>()
+    let tzv = Vec.new<f32>()
+    let hw = Vec.new<f32>()
     let i = 0u64
     while i < n {
         let vt = m.verts[i]
@@ -843,6 +908,10 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
         nxw.push(vt.normal.x * iw)
         nyw.push(vt.normal.y * iw)
         nzw.push(vt.normal.z * iw)
+        txw.push(vt.tan_x * iw)
+        tyw.push(vt.tan_y * iw)
+        tzv.push(vt.tan_z * iw)
+        hw.push(vt.tan_w * iw)
         i = i + 1u64
     }
     // Part 11 draw order + blend-layer marker: identical construction to
@@ -908,6 +977,76 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         let snx = (wa * nxw[i0] + wb * nxw[i1] + wc * nxw[i2]) / iwc
                         let sny = (wa * nyw[i0] + wb * nyw[i1] + wc * nyw[i2]) / iwc
                         let snz = (wa * nzw[i0] + wb * nzw[i1] + wc * nzw[i2]) / iwc
+                        // Part 13 (NRM): per-pixel TBN reconstruction from the
+                        // perspective-correct interpolated tangent frame. The
+                        // gate: the slot resolves AND every vertex of THIS
+                        // triangle carries a tangent (tan_w != 0 - a partial
+                        // frame would be silently wrong) AND the material is
+                        // lit (unlit has no normal-dependent term - NRM is
+                        // inert there, the AO/MR inertness convention). Gate
+                        // failure leaves shx/shy/shz at the geometric normal
+                        // verbatim (today's expression, byte-identical).
+                        let nrm_ok = m.verts[i0].tan_w != 0.0f32 && m.verts[i1].tan_w != 0.0f32 && m.verts[i2].tan_w != 0.0f32 && !mat.unlit && sw_slot_gate(mat.nrm_on, mat.nrm_w, mat.nrm_h, mat.nrm_rgba.len())
+                        let shx = snx
+                        let shy = sny
+                        let shz = snz
+                        if nrm_ok {
+                            // Interpolated tangent + handedness (same premultiplied
+                            // construction as uv/normal - R134 perspective correction).
+                            let stx = (wa * txw[i0] + wb * txw[i1] + wc * txw[i2]) / iwc
+                            let sty = (wa * tyw[i0] + wb * tyw[i1] + wc * tyw[i2]) / iwc
+                            let stz = (wa * tzv[i0] + wb * tzv[i1] + wc * tzv[i2]) / iwc
+                            let swh = (wa * hw[i0] + wb * hw[i1] + wc * hw[i2]) / iwc
+                            // N_hat: renormalize the interpolated geometric normal
+                            // (interpolation shrinks it; the frame needs a unit N).
+                            let nh = v3_norm(v3(snx, sny, snz))
+                            // Gram-Schmidt: T' = T - N (N . T). A near-parallel T
+                            // (degenerate frame) collapses below the threshold -
+                            // fall back to the geometric normal rather than build
+                            // a garbage basis (the threshold separates ulp-level
+                            // cancellation noise from a meaningful direction).
+                            let dnt = nh.x * stx + nh.y * sty + nh.z * stz
+                            let tpx = stx - nh.x * dnt
+                            let tpy = sty - nh.y * dnt
+                            let tpz = stz - nh.z * dnt
+                            let tt = tpx * tpx + tpy * tpy + tpz * tpz
+                            if tt > 1.0e-12f32 {
+                                let th = v3_norm(v3(tpx, tpy, tpz))
+                                // B' = cross(N, T') x handedness. The sign fold:
+                                // the interpolated w is a weighted average of the
+                                // triangle's signs; uniform-w triangles (the norm)
+                                // recover their sign exactly, mixed-w triangles
+                                // are degenerate assets and resolve deterministically.
+                                let hnd = if swh < 0.0f32 { -1.0f32 } else { 1.0f32 }
+                                let bc = v3_cross(nh, th)
+                                let bhx = bc.x * hnd
+                                let bhy = bc.y * hnd
+                                let bhz = bc.z * hnd
+                                // glTF normalTexture convention (spec 5.5.1):
+                                // t = 2*texel - 1 with the X/Y components scaled
+                                // by `scale` (z untouched); n' = normalize(T't.x +
+                                // B't.y + N*t.z) replaces the geometric normal.
+                                let nt = sw_tex_rgba(mat.nrm_rgba.view_of(), mat.nrm_w, mat.nrm_h, su, sv)
+                                let sc = mat.nrm_scale
+                                let trx = (2.0f32 * (nt.0.to_f32() / 255.0f32) - 1.0f32) * sc
+                                let trv = (2.0f32 * (nt.1.to_f32() / 255.0f32) - 1.0f32) * sc
+                                let trw = 2.0f32 * (nt.2.to_f32() / 255.0f32) - 1.0f32
+                                let npx = th.x * trx + bhx * trv + nh.x * trw
+                                let npy = th.y * trx + bhy * trv + nh.y * trw
+                                let npz = th.z * trx + bhz * trv + nh.z * trw
+                                // Defense-in-depth: byte texels make a zero-length
+                                // sum unreachable (r = g = 128 still leaves 1/255
+                                // in xy), but a degenerate sum would poison the
+                                // kernel - keep the geometric normal instead.
+                                let npl = npx * npx + npy * npy + npz * npz
+                                if npl > 0.0f32 {
+                                    let np = v3_norm(v3(npx, npy, npz))
+                                    shx = np.x
+                                    shy = np.y
+                                    shz = np.z
+                                }
+                            }
+                        }
                         // Material shading: albedo factor x texture (white
                         // implicit texture when !use_tex).
                         let alb = if mat.use_tex { sw_tex_rgba(atlas, tw, th, su, sv) } else { (255u8, 255u8, 255u8, 255u8) }
@@ -980,7 +1119,10 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                             sg = bg + eg
                             sb = bb + eb
                         } else {
-                            let lit = pbr_shade(v3(br, bg, bb), v3(snx, sny, snz), vd, ln, light, met, rou)
+                            // Part 13: the shading normal is the NRM-perturbed
+                            // one when the gate passed (shx/shy/shz), the
+                            // geometric normal verbatim otherwise.
+                            let lit = pbr_shade(v3(br, bg, bb), v3(shx, shy, shz), vd, ln, light, met, rou)
                             sr = br * (ao * ambient) + lit.x + er
                             sg = bg * (ao * ambient) + lit.y + eg
                             sb = bb * (ao * ambient) + lit.z + eb

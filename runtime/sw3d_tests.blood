@@ -1643,8 +1643,9 @@ test "sw3d-slot: gltf_mat_slots_wire maps slots element-wise (accessor)" {
     // Wire -> factor fields copied element-wise; MR/OCC/EMI wired with the
     // source pixels element-wise (cloned - the source stays intact); OCC
     // carries the strength. Skip faces: tex=-1 unwired; tex_coord=1 unwired
-    // (the GD7 OCC shape); an NRM-ONLY import wires NOTHING (the tangent
-    // prerequisite is structural); mid out of range leaves the record alone.
+    // (the GD7 OCC shape); part 13 FLIP: an NRM-ONLY import now WIRES the NRM
+    // slot (the tangent prerequisite landed - see skip face 3 below); mid out
+    // of range leaves the record alone.
     let t_white = GltfTex { w: 1u64, h: 1u64, rgba: Vec.filled<u8>(4u64, 255u8), wrap_s: 10497i64, wrap_t: 10497i64, min_filter: 9728i64, mag_filter: 9728i64 }
     let t_mr = GltfTex { w: 2u64, h: 2u64, rgba: Vec.filled<u8>(16u64, 111u8), wrap_s: 10497i64, wrap_t: 10497i64, min_filter: 9728i64, mag_filter: 9728i64 }
     let t_nrm = GltfTex { w: 2u64, h: 2u64, rgba: Vec.filled<u8>(16u64, 122u8), wrap_s: 10497i64, wrap_t: 10497i64, min_filter: 9728i64, mag_filter: 9728i64 }
@@ -1734,8 +1735,11 @@ test "sw3d-slot: gltf_mat_slots_wire maps slots element-wise (accessor)" {
     let out_tc = gltf_mat_slots_wire(base.clone(), imp_tc, 0i64)
     assert !out_tc.occ_on
     assert out_tc.occ_rgba.len() == 0u64
-    // Skip face 3: an NRM-ONLY import wires NOTHING (the tangent
-    // prerequisite is structural - there is no NRM field to fill).
+    // Skip face 3 FLIPPED in part 13 (TANGENT attribute plumbing): an
+    // NRM-only import now WIRES the NRM slot - the tangent prerequisite
+    // landed (MeshVert carries tangent frames), so the record gains the slot
+    // pixels + the normal-only scale parameter element-wise. MR/OCC/EMI stay
+    // unwired (their slots are tex = -1 here).
     let slots_n = Vec.new<GltfSlot>()
     slots_n.push(GltfSlot { kind: GLTF_SLOT_MR, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 })
     slots_n.push(GltfSlot { kind: GLTF_SLOT_NRM, tex: 2i64, tex_coord: 0u64, scale: 0.75f32, strength: 1.0f32 })
@@ -1744,10 +1748,436 @@ test "sw3d-slot: gltf_mat_slots_wire maps slots element-wise (accessor)" {
     let imp_n = GltfImport { ok: true, err: 0u64, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: mats.clone(), reports: Vec.new<GltfReport>(), texs: texs.clone(), mat_slots: slots_n, skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
     let out_n = gltf_mat_slots_wire(base.clone(), imp_n, 0i64)
     assert !out_n.mr_on && !out_n.occ_on && !out_n.emi_on
+    // Part 13 acceptance side: NRM wired element-wise with the scale.
+    assert out_n.nrm_on
+    assert out_n.nrm_w == 2u64
+    assert out_n.nrm_h == 2u64
+    assert out_n.nrm_scale == 0.75f32
+    assert out_n.nrm_rgba.len() == 16u64
+    let ni = 0u64
+    while ni < out_n.nrm_rgba.len() {
+        assert out_n.nrm_rgba[ni] == imp.texs[2].rgba[ni]
+        ni = ni + 1u64
+    }
+    // The default record stays NRM-off (every pre-existing literal compiles
+    // unchanged - the defaulted-field precedent).
+    assert !base.nrm_on
+    assert base.nrm_rgba.len() == 0u64
+    assert base.nrm_scale == 1.0f32
     // Fail-safe: mid out of range leaves the record unchanged.
     let out_oob = gltf_mat_slots_wire(base.clone(), imp, 5i64)
     assert out_oob.albedo_r == 0.25f32
     assert !out_oob.mr_on && !out_oob.occ_on && !out_oob.emi_on
     let out_neg = gltf_mat_slots_wire(base.clone(), imp, -1i64)
     assert !out_neg.mr_on && !out_neg.occ_on && !out_neg.emi_on
+}
+
+
+// ---------------------------------------------------------------------------
+// NORMAL-MAPPING witnesses (Arc A deepening part 13 - the TANGENT CPU arm):
+// the PBR material entry consumes the NRM slot per-pixel against the
+// interpolated TBN frame (Gram-Schmidt renormalization + handedness-folded
+// bitangent + glTF normalTexture perturbation).
+//
+// ORACLE PROVENANCE: the expected bytes below come from an INDEPENDENT numpy
+// float32 mirror of fb_draw_mesh_3d_sw_pbr_mat (vertex pass, edge functions,
+// barycentrics, depth, premultiplied interpolation, TBN + Gram-Schmidt +
+// perturbation, pbr_shade, composition, quantization - operation-for-
+// operation, R133's mirror pattern), verified byte-exact against the live
+// lane at every pinned pixel before pinning (the mirror/lane agreement is
+// what makes these EXACT pins rather than bands). Witness geometry: axis-
+// aligned normals (0,0,1) + canonical tangents (1,0,0) make the TBN frame
+// the IDENTITY matrix exactly (Gram-Schmidt on orthogonal inputs is exact;
+// the scale-0 face pins that degeneration structurally), so the perturbed
+// normal reduces to normalize(t) with t the decoded texel vector.
+//
+// Pinned pixels: identity-vp witnesses use [(32,32),(1,1),(62,62),(8,40)]
+// (all painted, uniform frame); the perspective witness uses the trapezoid
+// pixels [(32,32),(30,35),(26,40),(38,28)].
+// ---------------------------------------------------------------------------
+
+// SWNRM_BASE: geometric normals, no NRM (light (0.4,0.8,0.4), ambient 0.5,
+// albedo 0.7, metallic 0, roughness 0.5, view (0,0,1)).
+pub const SWNRM_BASE_PX: [u8; 16] = [
+    118u8, 148u8, 118u8, 255u8, 118u8, 148u8, 118u8, 255u8, 118u8, 148u8, 118u8, 255u8,
+    118u8, 148u8, 118u8, 255u8,
+]
+
+// SWNRM_BLUE: flat blue map (128,128,255), scale 1 - near-identity (every
+// channel within 1 of BASE: the 1/255 xy residual of byte 128 tilts n' by
+// ~0.0039 rad, sub-byte at this lighting).
+pub const SWNRM_BLUE_PX: [u8; 16] = [
+    119u8, 149u8, 119u8, 255u8, 119u8, 149u8, 119u8, 255u8, 119u8, 149u8, 119u8, 255u8,
+    119u8, 149u8, 119u8, 255u8,
+]
+
+// SWNRM_T255: red-dominant map (255,128,255) - t = (1, 1/255, 1), n' tilts
+// ~45deg toward +T (measurable response witness).
+pub const SWNRM_T255_PX: [u8; 16] = [
+    130u8, 172u8, 130u8, 255u8, 130u8, 172u8, 130u8, 255u8, 130u8, 172u8, 130u8, 255u8,
+    130u8, 172u8, 130u8, 255u8,
+]
+
+// SWNRM_HP / SWNRM_HM: handedness pair - map (128,200,255) under light
+// (0.3,0.3,0.9) keeps BOTH sides lit (no facing guard): w=+1 tilts n' toward
+// +B, w=-1 mirrors it toward -B; the GGX response differs measurably.
+pub const SWNRM_HP_PX: [u8; 16] = [
+    139u8, 139u8, 241u8, 255u8, 139u8, 139u8, 241u8, 255u8, 139u8, 139u8, 241u8, 255u8,
+    139u8, 139u8, 241u8, 255u8,
+]
+pub const SWNRM_HM_PX: [u8; 16] = [
+    123u8, 123u8, 192u8, 255u8, 123u8, 123u8, 192u8, 255u8, 123u8, 123u8, 192u8, 255u8,
+    123u8, 123u8, 192u8, 255u8,
+]
+
+// SWNRM_GP / SWNRM_GM: the dramatic mirror face - map (128,255,128) under
+// light (0.4,0.8,0.4): w=+1 stays lit (148,206,148); w=-1 mirrors the tilt
+// into the unlit half-space and pbr_shade's facing guard collapses the lit
+// term to zero - out = base*ambient = (89,89,89) exactly.
+pub const SWNRM_GP_PX: [u8; 16] = [
+    148u8, 206u8, 148u8, 255u8, 148u8, 206u8, 148u8, 255u8, 148u8, 206u8, 148u8, 255u8,
+    148u8, 206u8, 148u8, 255u8,
+]
+pub const SWNRM_GM_PX: [u8; 16] = [
+    89u8, 89u8, 89u8, 255u8, 89u8, 89u8, 89u8, 255u8, 89u8, 89u8, 89u8, 255u8,
+    89u8, 89u8, 89u8, 255u8,
+]
+
+// SWNRM_PBASE / SWNRM_PNRM: the perspective leg - the tilted quad (clip w in
+// {1, 2} under swfid_vp_tilt) with canonical tangents; the TBN vectors ride
+// the R134 premultiplied interpolation, so the fragment TBN is genuinely
+// perspective-correct here (not the constant-w identity case above).
+pub const SWNRM_PBASE_PX: [u8; 16] = [
+    118u8, 148u8, 118u8, 255u8, 118u8, 148u8, 118u8, 255u8, 118u8, 148u8, 118u8, 255u8,
+    118u8, 148u8, 118u8, 255u8,
+]
+pub const SWNRM_PNRM_PX: [u8; 16] = [
+    130u8, 172u8, 130u8, 255u8, 130u8, 172u8, 130u8, 255u8, 130u8, 172u8, 130u8, 255u8,
+    130u8, 172u8, 130u8, 255u8,
+]
+
+/// Full-screen tangent quad (part 13 NRM witnesses): swmq_full geometry with
+/// canonical tangents (1,0,0) and the given handedness sign.
+fn swnrm_quad(tan_w: f32) -> Mesh {
+    let m = mesh_new()
+    mesh_add_vert_tan(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32, v3(1.0f32, 0.0f32, 0.0f32), tan_w)
+    mesh_add_vert_tan(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32, v3(1.0f32, 0.0f32, 0.0f32), tan_w)
+    mesh_add_vert_tan(mut m, v3(1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 1.0f32, v3(1.0f32, 0.0f32, 0.0f32), tan_w)
+    mesh_add_vert_tan(mut m, v3(-1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32, v3(1.0f32, 0.0f32, 0.0f32), tan_w)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 3u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 1u16)
+    return m
+}
+
+/// The tilted-quad witness geometry WITH canonical tangents (swfid_tilt_quad
+/// positions/uv/winding + tan (1,0,0), handedness +1).
+fn swnrm_tilt_quad() -> Mesh {
+    let m = mesh_new()
+    mesh_add_vert_tan(mut m, v3(-1.0f32, -1.0f32, -2.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32)
+    mesh_add_vert_tan(mut m, v3(1.0f32, -1.0f32, -2.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32)
+    mesh_add_vert_tan(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 1.0f32, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32)
+    mesh_add_vert_tan(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 3u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 1u16)
+    return m
+}
+
+/// The witness material record (factors-only albedo, opaque): the NRM slot
+/// fields are the caller's variable surface.
+fn swnrm_mat(move nrm_rgba: Vec<u8>, nrm_w: u64, nrm_h: u64, nrm_scale: f32, unlit: bool) -> Sw3DMat {
+    return Sw3DMat { albedo_r: 0.7f32, albedo_g: 0.7f32, albedo_b: 0.7f32, metallic: 0.0f32, roughness: 0.5f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: unlit, use_tex: false, nrm_on: nrm_rgba.len() > 0u64, nrm_rgba: nrm_rgba, nrm_w: nrm_w, nrm_h: nrm_h, nrm_scale: nrm_scale }
+}
+
+/// Compare a framebuffer's pinned pixels [(x,y) x4] against an oracle array
+/// (RGBA per pixel) element-wise. Returns true when every byte matches.
+fn swnrm_px_ok(fb: Framebuffer, pix: [u64; 8], want: [u8; 16]) -> bool {
+    let i = 0u64
+    while i < 4u64 {
+        let x = pix[i * 2u64]
+        let y = pix[i * 2u64 + 1u64]
+        let pi = (y * fb.w + x) * 4u64
+        if fb.px[pi] != want[i * 4u64] { return false }
+        if fb.px[pi + 1u64] != want[i * 4u64 + 1u64] { return false }
+        if fb.px[pi + 2u64] != want[i * 4u64 + 2u64] { return false }
+        if fb.px[pi + 3u64] != want[i * 4u64 + 3u64] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+const SWNRM_IDPIX: [u64; 8] = [32u64, 32u64, 1u64, 1u64, 62u64, 62u64, 8u64, 40u64]
+const SWNRM_TILTPX: [u64; 8] = [32u64, 32u64, 30u64, 35u64, 26u64, 40u64, 38u64, 28u64]
+
+test "sw3d-nrm: absent-NRM byte identity (regression guard)" {
+    // The R136 gate discipline extended to NRM: THREE faces must all render
+    // BYTE-IDENTICALLY - (a) tangent mesh + NRM off, (b) tangent-less mesh +
+    // NRM off (tangent presence alone shifts nothing), (c) tangent-less mesh
+    // + NRM ON (the per-triangle tangent gate falls back to geometric
+    // normals verbatim).
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let mat_off = swnrm_mat(Vec.new<u8>(), 0u64, 0u64, 1.0f32, false)
+    let blue = swmq_atlas(1u64, 1u64, 128u8, 128u8, 255u8)
+    let mat_on = swnrm_mat(blue.clone(), 1u64, 1u64, 1.0f32, false)
+    let mt = swnrm_quad(1.0f32)
+    let fa = fb_new(64u64, 64u64)
+    let da = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fa, mt, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut da, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_off)
+    let fb = fb_new(64u64, 64u64)
+    let db = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fb, swmq_full(), swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut db, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_off)
+    let fc = fb_new(64u64, 64u64)
+    let dc = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fc, swmq_full(), swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut dc, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_on)
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == fb.px[i]
+        assert fa.px[i] == fc.px[i]
+        i = i + 1u64
+    }
+    // And the reference face holds the mirror oracle (the guard renders the
+    // documented geometric-normal path).
+    assert swnrm_px_ok(fa, SWNRM_IDPIX, SWNRM_BASE_PX)
+}
+
+test "sw3d-nrm: flat blue near-identity + scale-0 exact identity" {
+    // Face A (near-identity): the flat blue map (128,128,255) - byte 128
+    // decodes to 1/255, not 0, so n' tilts ~0.0039 rad: EVERY channel stays
+    // within 1 of the geometric-normal render, and the pinned pixels carry
+    // the mirror-exact near-identity bytes.
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let blue = swmq_atlas(1u64, 1u64, 128u8, 128u8, 255u8)
+    let mat_b = swnrm_mat(blue.clone(), 1u64, 1u64, 1.0f32, false)
+    let mat_b0 = swnrm_mat(blue.clone(), 1u64, 1u64, 0.0f32, false)
+    let mat_off = swnrm_mat(Vec.new<u8>(), 0u64, 0u64, 1.0f32, false)
+    let mt = swnrm_quad(1.0f32)
+    let fb = fb_new(64u64, 64u64)
+    let d = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fb, mt, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut d, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_b)
+    assert swnrm_px_ok(fb, SWNRM_IDPIX, SWNRM_BLUE_PX)
+    // Bounded near-identity against the geometric-normal render: max channel
+    // delta <= 1 across the WHOLE frame (the 1/255 residual is sub-byte).
+    let fbase = fb_new(64u64, 64u64)
+    let dbase = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbase, mt, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut dbase, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_off)
+    let i = 0u64
+    while i < fb.px.len() {
+        let diff = if fb.px[i] > fbase.px[i] { fb.px[i] - fbase.px[i] } else { fbase.px[i] - fb.px[i] }
+        assert diff <= 1u8
+        i = i + 1u64
+    }
+    // Face B (scale-0 EXACT identity): normalTexture scale 0 zeroes the xy
+    // components (z untouched per spec), so n' = N_hat EXACTLY and the frame
+    // is BYTE-IDENTICAL to the NRM-off render - the TBN degeneration pinned
+    // structurally, not arithmetically.
+    let fb0 = fb_new(64u64, 64u64)
+    let d0 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fb0, mt, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut d0, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_b0)
+    let j = 0u64
+    while j < fb0.px.len() {
+        assert fb0.px[j] == fbase.px[j]
+        j = j + 1u64
+    }
+    // Determinism: double-render of the NRM path is element-wise identical.
+    let fb2 = fb_new(64u64, 64u64)
+    let d2 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fb2, mt, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut d2, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_b)
+    let k = 0u64
+    while k < fb.px.len() {
+        assert fb.px[k] == fb2.px[k]
+        k = k + 1u64
+    }
+}
+
+test "sw3d-nrm: red-shifted map tilts the normal (mirror-exact)" {
+    // The response witness: the red-dominant map (255,128,255) decodes to
+    // t = (1, 1/255, 1) - n' tilts ~45deg toward +T and the GGX response
+    // moves measurably (mirror-exact pinned pixels; whole-frame diff vs the
+    // geometric render proves discrimination).
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let t255 = swmq_atlas(1u64, 1u64, 255u8, 128u8, 255u8)
+    let mat_t = swnrm_mat(t255.clone(), 1u64, 1u64, 1.0f32, false)
+    let mat_off = swnrm_mat(Vec.new<u8>(), 0u64, 0u64, 1.0f32, false)
+    let mt = swnrm_quad(1.0f32)
+    let fb = fb_new(64u64, 64u64)
+    let d = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fb, mt, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut d, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_t)
+    assert swnrm_px_ok(fb, SWNRM_IDPIX, SWNRM_T255_PX)
+    let fbase = fb_new(64u64, 64u64)
+    let dbase = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbase, mt, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut dbase, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_off)
+    let diff = 0u64
+    let i = 0u64
+    while i < fb.px.len() {
+        if fb.px[i] != fbase.px[i] { diff = diff + 1u64 }
+        i = i + 1u64
+    }
+    assert diff > 100u64
+}
+
+test "sw3d-nrm: handedness mirror - flipped w mirrors the normal map" {
+    // Face A (both-sides-lit): map (128,200,255) under light (0.3,0.3,0.9)
+    // keeps both handedness sides above the facing guard; w=+1 tilts n'
+    // toward +B, w=-1 mirrors it toward -B - the GGX responses differ
+    // measurably (mirror-exact pinned pixels on both).
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let g200 = swmq_atlas(1u64, 1u64, 128u8, 200u8, 255u8)
+    let mat_h = swnrm_mat(g200.clone(), 1u64, 1u64, 1.0f32, false)
+    let fp = fb_new(64u64, 64u64)
+    let dp = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fp, swnrm_quad(1.0f32), swmq_ident(), v3(0.3f32, 0.3f32, 0.9f32), 0.5f32, mut dp, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_h)
+    assert swnrm_px_ok(fp, SWNRM_IDPIX, SWNRM_HP_PX)
+    let fm = fb_new(64u64, 64u64)
+    let dm = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fm, swnrm_quad(-1.0f32), swmq_ident(), v3(0.3f32, 0.3f32, 0.9f32), 0.5f32, mut dm, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_h)
+    assert swnrm_px_ok(fm, SWNRM_IDPIX, SWNRM_HM_PX)
+    let hdiff = 0u64
+    let i = 0u64
+    while i < fp.px.len() {
+        if fp.px[i] != fm.px[i] { hdiff = hdiff + 1u64 }
+        i = i + 1u64
+    }
+    assert hdiff > 100u64
+    // Face B (the dramatic mirror): map (128,255,128) under light
+    // (0.4,0.8,0.4) - w=+1 stays lit; w=-1 mirrors the tilt into the unlit
+    // half-space and pbr_shade's facing guard collapses the lit term to
+    // zero: out = base*ambient = (89,89,89) exactly. The mirror is not just
+    // different bytes - it is a distinguishable SHADING outcome.
+    let g255 = swmq_atlas(1u64, 1u64, 128u8, 255u8, 128u8)
+    let mat_g = swnrm_mat(g255.clone(), 1u64, 1u64, 1.0f32, false)
+    let fg = fb_new(64u64, 64u64)
+    let dg = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fg, swnrm_quad(1.0f32), swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut dg, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_g)
+    assert swnrm_px_ok(fg, SWNRM_IDPIX, SWNRM_GP_PX)
+    let fg2 = fb_new(64u64, 64u64)
+    let dg2 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fg2, swnrm_quad(-1.0f32), swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut dg2, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_g)
+    assert swnrm_px_ok(fg2, SWNRM_IDPIX, SWNRM_GM_PX)
+}
+
+test "sw3d-nrm: perspective-correct TBN interpolation (tilt witness)" {
+    // The tilted quad under swfid_vp_tilt (clip w in {1, 2}): the TBN vectors
+    // ride the R134 premultiplied interpolation, so the fragment TBN is
+    // GENUINELY perspective-correct here (the identity-vp witnesses above
+    // have constant clip-w). Mirror-exact pinned pixels inside the trapezoid
+    // + discrimination vs the NRM-off render of the SAME mesh (isolating the
+    // NRM lane from tangent presence).
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let t255 = swmq_atlas(1u64, 1u64, 255u8, 128u8, 255u8)
+    let mat_t = swnrm_mat(t255.clone(), 1u64, 1u64, 1.0f32, false)
+    let mat_off = swnrm_mat(Vec.new<u8>(), 0u64, 0u64, 1.0f32, false)
+    let tq = swnrm_tilt_quad()
+    let fb = fb_new(64u64, 64u64)
+    let d = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fb, tq, swfid_vp_tilt(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut d, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_t)
+    assert swnrm_px_ok(fb, SWNRM_TILTPX, SWNRM_PNRM_PX)
+    let fbase = fb_new(64u64, 64u64)
+    let dbase = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbase, tq, swfid_vp_tilt(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut dbase, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_off)
+    assert swnrm_px_ok(fbase, SWNRM_TILTPX, SWNRM_PBASE_PX)
+    // Tangent presence alone shifts nothing under the perspective vp either
+    // (the tangent-less twin renders byte-identically with NRM off).
+    let ftan = fb_new(64u64, 64u64)
+    let dtan = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut ftan, swfid_tilt_quad(), swfid_vp_tilt(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut dtan, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_off)
+    let i = 0u64
+    while i < fbase.px.len() {
+        assert fbase.px[i] == ftan.px[i]
+        i = i + 1u64
+    }
+    // Discrimination: the NRM render differs from the geometric one.
+    let diff = 0u64
+    let j = 0u64
+    while j < fb.px.len() {
+        if fb.px[j] != fbase.px[j] { diff = diff + 1u64 }
+        j = j + 1u64
+    }
+    assert diff > 100u64
+}
+
+test "sw3d-nrm: unlit keeps NRM inert + legacy entry never reads it" {
+    // Face A (unlit): the unlit bypass has no normal-dependent term, so NRM
+    // is inert there (the AO/MR inertness convention) - unlit + NRM on +
+    // tangent mesh renders BYTE-IDENTICALLY to unlit + NRM off.
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let blue = swmq_atlas(1u64, 1u64, 128u8, 128u8, 255u8)
+    let mat_uo = swnrm_mat(Vec.new<u8>(), 0u64, 0u64, 1.0f32, true)
+    let mat_un = swnrm_mat(blue.clone(), 1u64, 1u64, 1.0f32, true)
+    let mt = swnrm_quad(1.0f32)
+    let fa = fb_new(64u64, 64u64)
+    let da = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fa, mt, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut da, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_uo)
+    let fb = fb_new(64u64, 64u64)
+    let db = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fb, mt, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut db, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_un)
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == fb.px[i]
+        i = i + 1u64
+    }
+    // Face B (legacy structural scope pin, the R133 MR precedent extended to
+    // NRM): the LEGACY Lambert material entry NEVER reads the NRM slot - two
+    // records differing ONLY in the NRM surface render BYTE-IDENTICALLY
+    // through fb_draw_mesh_3d_sw_mat (its per-vertex baked Lambert has no
+    // per-pixel normal path; the documented scope decision).
+    let mat_lo = swnrm_mat(Vec.new<u8>(), 0u64, 0u64, 1.0f32, false)
+    let mat_ln = swnrm_mat(blue.clone(), 1u64, 1u64, 1.0f32, false)
+    let fl = fb_new(64u64, 64u64)
+    let dl = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fl, mt, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut dl, white.view_of(), 1u64, 1u64, mat_lo)
+    let fl2 = fb_new(64u64, 64u64)
+    let dl2 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fl2, mt, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut dl2, white.view_of(), 1u64, 1u64, mat_ln)
+    let j = 0u64
+    while j < fl.px.len() {
+        assert fl.px[j] == fl2.px[j]
+        j = j + 1u64
+    }
+}
+
+// SWNRM_GS: the Gram-Schmidt teeth witness - NON-orthogonal tangent (1,0,1)
+// against normal (0,0,1) under the T255 map. WITH Gram-Schmidt the tangent
+// projects onto the canonical frame (T' = (1,0,1) - (0,0,1)*1 = (1,0,0)) and
+// the response equals the canonical one EXACTLY; WITHOUT it the raw tilted
+// frame yields (127,166,127) at these pixels (measured, max channel delta 6
+// across the frame) - the mutation fires this pin and nothing else (the
+// canonical witnesses are orthogonal-input no-ops for GS, bit-identical
+// either way).
+pub const SWNRM_GS_PX: [u8; 16] = [
+    130u8, 172u8, 130u8, 255u8, 130u8, 172u8, 130u8, 255u8, 130u8, 172u8, 130u8, 255u8,
+    130u8, 172u8, 130u8, 255u8,
+]
+
+test "sw3d-nrm: Gram-Schmidt orthogonalizes a non-orthogonal tangent" {
+    // The tangent (1,0,1) is NOT perpendicular to the normal (0,0,1): the
+    // fragment stage must project it (T' = T - N(N.T), renormalize) before
+    // building the bitangent. The witness pins the projected response - which
+    // coincides with the canonical frame's EXACTLY (the projection lands on
+    // (1,0,0)) - so dropping the Gram-Schmidt step diverges measurably
+    // (the recorded no-GS bytes (127,166,127) fail this pin).
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let t255 = swmq_atlas(1u64, 1u64, 255u8, 128u8, 255u8)
+    let mat_t = swnrm_mat(t255.clone(), 1u64, 1u64, 1.0f32, false)
+    let m = mesh_new()
+    mesh_add_vert_tan(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32, v3(1.0f32, 0.0f32, 1.0f32), 1.0f32)
+    mesh_add_vert_tan(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32, v3(1.0f32, 0.0f32, 1.0f32), 1.0f32)
+    mesh_add_vert_tan(mut m, v3(1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 1.0f32, v3(1.0f32, 0.0f32, 1.0f32), 1.0f32)
+    mesh_add_vert_tan(mut m, v3(-1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32, v3(1.0f32, 0.0f32, 1.0f32), 1.0f32)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 3u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 1u16)
+    let fb = fb_new(64u64, 64u64)
+    let d = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fb, m, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut d, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_t)
+    assert swnrm_px_ok(fb, SWNRM_IDPIX, SWNRM_GS_PX)
 }

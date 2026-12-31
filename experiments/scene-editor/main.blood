@@ -373,13 +373,35 @@ namespace scene.editor
 // `scroll <x> <y> <dy16>` injects EV_MOVE + EV_SCROLL through the REAL routing
 // (the mac shell's own move-then-scroll cadence). Keyboard alternative NOT
 // needed (the wheel reaches the app); PageUp/PageDown remain unbound
-// (collision-checked free keys, documented option). Stretches assessed and
-// DEFERRED with sketches: preview-hover highlight (a per-frame se_pick_node
-// against the hov mirror - the cost is negligible next to the rasterizer's
-// per-pixel fill, but the highlight SHAPE needs projected-edge overlay
-// machinery); tree-pane scroll (the same window math over se_visible_rows);
+// (collision-checked free keys, documented option). Stretches assessed then:
+// tree-pane scroll (the same window math over se_visible_rows) and
 // animated-pose picking mid-play (the pick follows the document's authored
-// pose; the instance's plan may differ).
+// pose; the instance's plan may differ) stayed DEFERRED with sketches; the
+// third - preview-hover highlight - landed the round after (below).
+// PREVIEW-HOVER HIGHLIGHT (Arc D deepening part 17): the R136 deferral's
+// edge-overlay machinery lands (the cost verdict held: a per-frame
+// se_pick_node is O(triangles), negligible next to the rasterizer's
+// O(pixels) fill). The renderer derives the hovered node LIVE
+// at draw time through the core's se_hover_node - a gate over se_pick_node
+// (hov_on false = invalid; otherwise the EXACT click-pick composition, so
+// hover and click can never disagree) - and se_r_hover_edge overlays the
+// node's world-space triangle edges projected via mat4_xform_ndc through
+// the preview camera's view-projection (the R122 marker NDC convention),
+// stroked 1px Bresenham in pure green (HGH_* - exact-RGB distinct from
+// every chrome color). The overlay draws OVER the preview content as a UI
+// overlay (no depth test - painter's order, back-facing edges included,
+// matching the picker's winding-blind semantics); it follows the DOCUMENT's
+// authored pose mid-play (consistent with picking, the R136 caveat
+// documented, not re-litigated). No new State field: the Copy SeHover mirror
+// (on/x/y) already rides every se_render_frame call site, and the node
+// resolves from the frame's own (doc, meshes, layout) - nothing to go stale
+// (the R135 batch-shape lesson applied by construction). node < 0 (hover
+// off / off-pane / sky / border band) paints NOTHING - every pre-part-17
+// frame stays byte-identical. Headless witness: the existing `hover <x> <y>`
+// hook + BMP pixel probes (scenario AL). Still DEFERRED: tree-pane scroll
+// (the same window math over se_visible_rows); animated-pose picking
+// mid-play (the pick follows the document's authored pose; the instance's
+// plan may differ).
 
 @derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 } }
 
@@ -591,6 +613,10 @@ const SE_SLOT: u32 = 1u32
     /// owns them directly like menu_open/menu_sel). `hov_on` false = no
     /// pointer position known (the initial state): the renderer's hover passes
     /// paint NOTHING, so every pre-part-15 frame stays byte-identical.
+    /// Part 17: the preview pane's wireframe highlight reads these mirrors
+    /// too - se_render_frame resolves the hovered node live from them (the
+    /// core's se_hover_node gate over se_pick_node); no hovered-node field
+    /// rides here (nothing to go stale - the derivation is draw-time).
     hov_on: bool
     hov_x: u64
     hov_y: u64

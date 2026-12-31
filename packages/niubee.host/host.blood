@@ -433,6 +433,50 @@ extern service NiubeeDepth3d {
     /// refusal. Single-threaded-main assumption matches the lane. See
     /// render3d_common.h's ROUND-135 section.
     fn nh3d_set_material_alpha_3d(alpha: f32) -> i32 = "nh3d_set_material_alpha_3d"
+    /// Arc C part 11 (slot textures - the R136 CPU-arm consumption vocabulary
+    /// mirrored GPU-side): the GPU-lane OCCLUSION STRENGTH setter (module state;
+    /// DEFAULT 1.0 = the glTF spec default AND the byte-neutral value with the
+    /// white-default OCC texture). Sibling entry (additive-only discipline).
+    /// CONSUMPTION: fs_mesh / fs_mesh_alpha / fs_mesh_pbr scale the AMBIENT
+    /// floor by ao = 1 + (occ_texel.r - 1) * strength (the sw3d op order; direct
+    /// light never occluded; inert when unlit). DOMAIN (mirrors the sw3d lane's
+    /// contract EXACTLY): ANY FINITE value accepted - PASS-THROUGH with NO clamp.
+    /// NON-FINITE refuses closed. FAIL-CLOSED: NULL host / non-finite strength
+    /// -> rc 1 with NO state mutation and NO GPU work. NO invalidation clear
+    /// (consumption, not contents). Returns 0 on success, 1 on refusal. See
+    /// render3d_common.h's ARC-C-PART-11 section.
+    fn nh3d_set_material_occ_strength_3d(strength: f32) -> i32 = "nh3d_set_material_occ_strength_3d"
+    /// Arc C part 11: the GPU-lane SLOT-TEXTURE setter (per-kind user texture
+    /// REPLACES the module-owned 1x1 white default at bindings 7/8/9 of the
+    /// mesh lane's layouts). KIND mirrors the runtime GLTF_SLOT_* numbering
+    /// EXACTLY so the import bridge passes GltfSlot.kind verbatim: 0 = MR
+    /// (metallicRoughness), 2 = OCC (occlusion), 3 = EMI (emissive); 1 = NRM
+    /// REFUSES CLOSED (normal mapping stays deferred - no tangent frame exists
+    /// on the mesh lane, the R136 assessment stands); anything else refuses
+    /// closed. PIXELS: RGBA8 row-major top-row-first (the GltfTex.rgba
+    /// convention); w/h are the pixel dimensions (int domain; <= 0 refuses
+    /// closed before the u32 cast). CONSUMPTION: MR feeds fs_mesh_pbr's GGX
+    /// entry per-texel (metallic = B, roughness = G - glTF's packing; factor x
+    /// texel THEN the standing clamp); OCC scales the ambient floor (see
+    /// nh3d_set_material_occ_strength_3d); EMI multiplies the emission factors
+    /// (survives unlit). The tex_coord == 0 gating (the mesh lane carries
+    /// TEXCOORD_0 only) lives in the IMPORT BRIDGE (caller-side, mirroring
+    /// gltf_mat_slots_wire's rules) - this entry takes pixels, not records.
+    /// LIFECYCLE: rollback-safe (the old state survives any failure
+    /// byte-identically; a stale view can never survive into a draw); the
+    /// upload aligns bytesPerRow structurally (the P0 errrow abort class).
+    /// FAIL-CLOSED: NULL host / unknown kind / NULL pixels / zero dimensions /
+    /// size overflow -> rc 1 with NO state mutation and NO GPU work. NO
+    /// invalidation clear (consumption, not contents). Returns 0 on success,
+    /// 1 on refusal/failure. See render3d_common.h's ARC-C-PART-11 section.
+    fn nh3d_set_slot_texture_3d(kind: i32, @ptr px: [u8], w: i32, h: i32) -> i32 = "nh3d_set_slot_texture_3d"
+    /// Arc C part 11: the GPU-lane SLOT-TEXTURE clear setter (restore the
+    /// white default for one kind; idempotent - clearing an already-default
+    /// kind is rc 0 with NO work). Same KIND encoding + validation as
+    /// nh3d_set_slot_texture_3d. FAIL-CLOSED: NULL host / unknown kind -> rc 1
+    /// with NO state mutation and NO GPU work. Returns 0 on success, 1 on
+    /// refusal/failure. See render3d_common.h's ARC-C-PART-11 section.
+    fn nh3d_clear_slot_texture_3d(kind: i32) -> i32 = "nh3d_clear_slot_texture_3d"
     /// PART 10 (Arc C deepening part 10): the SKINNING-lane TEXTURE gate
     /// setter (module state; DEFAULT OFF = byte-inert). Sibling entry
     /// (additive-only discipline - the R112 emission / R134 unlit / R135 alpha

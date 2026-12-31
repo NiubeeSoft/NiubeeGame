@@ -220,6 +220,21 @@ const HOV_R: u8 = 48u8
 const HOV_G: u8 = 58u8
 const HOV_B: u8 = 78u8
 
+/// Preview-hover highlight stroke (Arc D deepening part 17): pure green -
+/// the wireframe edge overlay of the mesh node under the pointer in the 3D
+/// preview pane (the Godot viewport-hover idiom's edge-overlay treatment).
+/// Distinct from EVERY chrome color by exact RGB (BG, PANEL, INK, DIM, ACC,
+/// WARN, CUR, EASE, BLEND, ADDL, the five curve hues, CV_BZ handle blue,
+/// SEL white, RSZ rose, the slate HOV tint, the preview backdrop) so the
+/// pixel probes count it as its own region; deliberately NOT the slate UI
+/// hover tint (that language stays 2D-chrome-only) and NOT the selection
+/// accent (selection keeps its white/accent read). Hover-off / off-pane /
+/// sky / border-band resolve to no node and paint NOTHING (every pre-part-
+/// 17 frame stays byte-identical - the additive-witness contract).
+const HGH_R: u8 = 0u8
+const HGH_G: u8 = 255u8
+const HGH_B: u8 = 0u8
+
 /// Pointer-hover snapshot (Arc D deepening part 15): the window-space point
 /// the pointer occupies, or `on: false` when no pointer position is known
 /// (the initial state - the hover passes paint nothing while off). View-only
@@ -586,6 +601,116 @@ fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, 
     let _px = niubee.runtime.rplan_rasterize(mut sub, plan)
     let _blit = niubee.runtime.fb_blit_region(mut fb, sub, 0u64, 0u64, lay.prev_w - 8u64, lay.prev_h - 8u64, lay.prev_x + 4u64, lay.prev_y + 4u64)
     se_text(mut fb, "PREVIEW (MESH NODES: ${used.len()})", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + lay.prev_h).to_f32() + 6.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+}
+
+/// Stroke one pixel line (Arc D deepening part 17 - the hover highlight's
+/// edge primitive; the framebuffer carries no line kernel, so this is a
+/// local Bresenham over fb_set_pixel). Endpoints inclusive; both must be
+/// non-negative (the caller's projection helper range-checks them inside
+/// the pane); negative coordinates skip per-pixel fail-safe (fb_set_pixel
+/// clips out-of-range anyway). Deterministic integer arithmetic - same
+/// endpoints, same pixels (the determinism contract).
+fn se_r_line(mut fb: niubee.runtime.Framebuffer, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8) {
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+    let stepx = if x0 < x1 { 1i64 } else { if x0 > x1 { -1i64 } else { 0i64 } }
+    let stepy = if y0 < y1 { 1i64 } else { if y0 > y1 { -1i64 } else { 0i64 } }
+    let x = x0
+    let y = y0
+    let err = dx - dy
+    // Paint the start pixel, then step until the endpoint lands (the
+    // degenerate single-point segment paints exactly one pixel).
+    if x >= 0i64 && y >= 0i64 {
+        niubee.runtime.fb_set_pixel(mut fb, x.to_u64(), y.to_u64(), r, g, b)
+    }
+    while !(x == x1 && y == y1) {
+        let e2 = err * 2i64
+        if e2 > 0i64 - dy {
+            err = err - dy
+            x = x + stepx
+        }
+        if e2 < dx {
+            err = err + dx
+            y = y + stepy
+        }
+        if x >= 0i64 && y >= 0i64 {
+            niubee.runtime.fb_set_pixel(mut fb, x.to_u64(), y.to_u64(), r, g, b)
+        }
+    }
+}
+
+/// Stroke ONE projected edge segment (Arc D deepening part 17): both
+/// endpoints must be valid projections (non-negative); a refused endpoint
+/// (off-frustum or behind-camera) skips the WHOLE segment - no near-plane
+/// clipping (the documented MVP form; the play marker's skip-
+/// out-of-frustum precedent). Index bounds fail closed (a malformed index
+/// buffer can never panic the overlay).
+fn se_r_edge_seg(mut fb: niubee.runtime.Framebuffer, pxx: Vec<i64>, pyy: Vec<i64>, a: u64, b: u64) {
+    if a >= pxx.len() || b >= pyy.len() { return }
+    let ax = pxx[a]
+    let ay = pyy[a]
+    let bx = pxx[b]
+    let by = pyy[b]
+    if ax < 0i64 || ay < 0i64 || bx < 0i64 || by < 0i64 { return }
+    se_r_line(mut fb, ax, ay, bx, by, HGH_R, HGH_G, HGH_B)
+}
+
+/// Preview-hover highlight (Arc D deepening part 17): the WIREFRAME EDGE
+/// OVERLAY of the hovered mesh node - the deferred R136 gap item, landed as
+/// the edge-overlay shape (staging evidence in the arc report): project the
+/// node's world-space triangle edges through the preview camera's view-
+/// projection (mat4_xform_ndc - the same NDC convention rplan_rasterize and
+/// the R122 play markers use) and stroke them 1px in the HGH green.
+/// Conventions (documented):
+//   - Placement: rmesh_world with the node's LOCAL transform - the SAME flat
+//     placement se_r_preview paints and se_pick_node picks with, so the
+//     overlay, the raster and the pick share one geometry source (hierarchy-
+//     composed transforms remain the documented MVP limitation all three
+//     share).
+//   - Depth: the overlay draws OVER the preview content as a UI overlay - no
+//     depth test, painter's order (back-facing edges show too, matching the
+//     picker's winding-blind two-sided semantics: what you can hover is what
+//     gets outlined). An acceptable hover-hint divergence, not scene content.
+//   - Mid-play: the overlay follows the DOCUMENT's authored pose (drawn over
+//     the instance's rendered plan), consistent with the picker's documented
+//     mid-play semantics - hover-highlight and click always agree on what
+//     they point at.
+//   - node < 0 (hover off / off-pane / sky / border band) paints NOTHING
+//     (the additive-witness contract). Shared edges stroke twice (directed
+//     triangle triples) - idempotent same-color writes.
+fn se_r_hover_edge(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>, lay: niubee.runtime.SeLayout, node: i64) {
+    if node < 0i64 { return }
+    if node.to_u64() >= d.nodes.len() { return }
+    let n = d.nodes[node.to_u64()]
+    if n.mesh < 0i64 || n.mesh.to_u64() >= meshes.len() { return }
+    let q = niubee.runtime.Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
+    let tr = niubee.runtime.Transform3D { basis: niubee.runtime.basis_from_quat(q), origin: niubee.runtime.v3(n.px, n.py, n.pz) }
+    let wm = niubee.runtime.rmesh_world(meshes[n.mesh.to_u64()], tr)
+    let cam = niubee.runtime.se_preview_cam()
+    let vp = niubee.runtime.rcam_view_proj(cam)
+    // Project every vertex ONCE (the edge walk indexes the parallel caches;
+    // -1 entries mark refused vertices, skipped per-segment below).
+    let pxx = Vec.new<i64>()
+    let pyy = Vec.new<i64>()
+    let i = 0u64
+    while i < wm.vert_n {
+        let pr = niubee.runtime.se_preview_proj(vp, lay, cam, wm.verts[i].pos)
+        pxx.push(pr.0)
+        pyy.push(pr.1)
+        i = i + 1u64
+    }
+    // Stroke the triangle edges (directed triples; an incomplete trailing
+    // index refuses - fail-closed).
+    let k = 0u64
+    while k + 2u64 < wm.idx_n {
+        let i0 = wm.idx[k].to_u64()
+        let i1 = wm.idx[k + 1u64].to_u64()
+        let i2 = wm.idx[k + 2u64].to_u64()
+        se_r_edge_seg(mut fb, pxx, pyy, i0, i1)
+        se_r_edge_seg(mut fb, pxx, pyy, i1, i2)
+        se_r_edge_seg(mut fb, pxx, pyy, i2, i0)
+        k = k + 3u64
+    }
 }
 
 /// Status line: validation diagnostics (first line), last message, and the
@@ -1350,6 +1475,12 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// hov (Arc D deepening part 15) carries the pointer-hover snapshot into the
 /// three hover passes (menu title cell, tree row, property row); `on: false`
 /// paints NOTHING (every pre-part-15 frame stays byte-identical).
+/// Arc D deepening part 17 extends hov into the PREVIEW pane: the hovered
+/// mesh node resolves through the core's se_hover_node (the se_pick_node
+/// composition) against the SAME (doc, meshes, layout) this frame paints
+/// with, and se_r_hover_edge overlays its wireframe - derived LIVE at draw
+/// time, so no mirror can go stale and hover/click can never disagree. No
+/// node (hover off / off-pane / sky / border band) paints NOTHING.
 /// tl_scroll / prop_scroll (Arc D deepening part 16) carry the wheel-scroll
 /// row windows into the timeline and property panels; at 0 both panels paint
 /// exactly as before (the neutrality contract).
@@ -1375,6 +1506,16 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     } else {
         se_r_preview(mut fb, d, meshes, lay)
     }
+    // Preview-hover highlight (Arc D deepening part 17): painted right after
+    // the preview branch - over BOTH the static raster and the mid-play
+    // instance plan (the overlay follows the DOCUMENT's authored pose, the
+    // picker's mid-play semantics). The pick derives from this frame's own
+    // (d, meshes, lay) + the hov mirror; node < 0 paints nothing (every
+    // pre-part-17 frame stays byte-identical). The overlay stays inside the
+    // sub-buffer rect (the projection's range check), so the resize-mode
+    // indicator's 2px pane border and every other pane never overlap it.
+    let hn = niubee.runtime.se_hover_node(d, meshes, lay, hov.on, hov.x, hov.y)
+    se_r_hover_edge(mut fb, d, meshes, lay, hn)
     // Timeline panel (Arc D deepening part 5): painted after the preview -
     // the regions do not overlap (timeline y 340..576 vs preview y 24..320),
     // but the paint order keeps the read-out layers independent. The hedit

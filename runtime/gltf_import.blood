@@ -30,7 +30,9 @@ namespace niubee.runtime
 //      this module (a caller-side helper that pre-inlines data URIs is the
 //      v1 shape and stays the recommended one).
 // PARSED: scenes (default scene selection), nodes (hierarchy + TRS/matrix),
-//      meshes -> primitives -> attributes POSITION/NORMAL/TEXCOORD_0,
+//      meshes -> primitives -> attributes POSITION/NORMAL/TEXCOORD_0/TANGENT
+//      (part 13: TANGENT parses + validates + stores into MeshVert's tangent
+//      fields - see the TANGENT ATTRIBUTE section below),
 //      indices (u8/u16/u32 + implicit sequential when absent), accessors
 //      (componentTypes 5120..5126, types SCALAR/VEC2/VEC3/VEC4, normalized
 //      flag, byteStride bufferViews), materials (pbrMetallicRoughness
@@ -46,18 +48,25 @@ namespace niubee.runtime
 //      the same chain and the same per-image dedup into GltfImport.mat_slots
 //      (flat, 4 per material, GLTF_SLOT_* order); stored + reported
 //      (GLTF_R_SLOT_*_STORED); part 12: the sw3d material entries CONSUME
-//      the MR/OCC/EMI slot textures via gltf_mat_slots_wire (NRM deferred -
-//      no tangent frame) - see the MATERIAL SLOTS section below.
+//      the MR/OCC/EMI slot textures via gltf_mat_slots_wire; part 13: the NRM
+//      slot joins the wire (the tangent prerequisite landed) and the sw3d PBR
+//      material entry consumes it per-pixel - see the MATERIAL SLOTS section
+//      below.
 // MORPH TARGETS (morph arc): primitive.targets[] parsed + validated
 //      (per-target POSITION/NORMAL delta accessors applied on demand;
-//      TANGENT deltas are recognized-but-unapplied like the base TANGENT
-//      attribute - GLTF_R_ATTR_IGNORED per key); mesh.weights/node.weights
+//      TANGENT deltas stay recognized-but-unapplied - GLTF_R_ATTR_IGNORED per
+//      key; frame blending is a documented deferral even though the BASE
+//      TANGENT attribute parses since part 13 - see the TANGENT ATTRIBUTE
+//      section); mesh.weights/node.weights
 //      default weights resolve per record (node.weights overrides
 //      mesh.weights, zeros when neither); "weights" animation channels
 //      ACCEPTED (the R125 refusal flipped) and sampled through the R125
 //      sampler machinery; CPU delta blending bakes into the mesh buffer path
 //      (gltf_morphed_world_meshes / gltf_pose_world_meshes).
-// IGNORED-WITH-REPORT: extra vertex attributes (TANGENT, COLOR_0, ...),
+// IGNORED-WITH-REPORT: extra vertex attributes (COLOR_0, ...; part 13:
+//      TANGENT MOVED OUT of this bucket into parse-and-store - the report
+//      count on a TANGENT-bearing primitive drops by one, the pin flip is
+//      accounted in the test file),
 //      TANGENT morph deltas (see above), extensionsUsed declarations,
 //      textures/images/samplers (aggregate table-present report; a
 //      baseColorTexture whose PNG payload fails to decode falls back to
@@ -69,8 +78,9 @@ namespace niubee.runtime
 //      KHR EXTENSIONS section below for the storage-vs-render honesty note),
 //      NON-BASECOLOR texture slots (part 8: parsed + stored + reported per
 //      material via GLTF_R_SLOT_*_STORED; part 12: the sw3d material entries
-//      consume the MR/OCC/EMI slot textures via gltf_mat_slots_wire - NRM
-//      stays stored-not-consumed pending tangents; see MATERIAL SLOTS below).
+//      consume the MR/OCC/EMI slot textures via gltf_mat_slots_wire; part 13:
+//      the NRM slot joins the wire and the sw3d PBR entry consumes it - see
+//      MATERIAL SLOTS below).
 // FAIL-CLOSED (refusals): draco/UNCURATED object-level extensions (the
 //      curated KHR set below is accepted; everything else refuses exactly as
 //      before), extensionsRequired, UNCURATED TOP-LEVEL "extensions" OBJECT
@@ -102,8 +112,10 @@ namespace niubee.runtime
 //   the MATERIAL SLOTS section) - the import-side gap is CLOSED. The RENDER-
 //   SIDE half landed part 12 on the CPU lane: gltf_mat_slots_wire wires the
 //   MR/OCC/EMI slot textures onto Sw3DMat and the material-aware sw3d entries
-//   consume them (NRM stays stored-not-consumed pending a tangent frame;
-//   tex_coord > 0 slots stay unwired pending TEXCOORD_n plumbing; the GPU
+//   consume them; part 13 extended the wire to the NRM slot (the tangent
+//   prerequisite landed - see the TANGENT ATTRIBUTE section) and the sw3d PBR
+//   material entry consumes it per-pixel (TBN + Gram-Schmidt). tex_coord > 0
+//   slots stay unwired pending TEXCOORD_n plumbing; the GPU
 //   mesh lane still honors no slot). Slot KHR_texture_transform storage and
 //   scale/strength RANGE validation are also deferred (MATERIAL SLOTS notes).
 // - Mipmaps: OUT (png_decode is single-level; the host lane samples level 0).
@@ -240,10 +252,14 @@ namespace niubee.runtime
 // == 0 only) onto Sw3DMat and the material-aware sw3d entries CONSUME them
 // (OCC scales the ambient floor, MR feeds the PBR entry's GGX kernel per
 // texel, EMI multiplies the emission factors - composition conventions in
-// sw3d.blood's part-12 banner). The NRM slot stays STORED-NOT-CONSUMED
-// everywhere (normal mapping needs a tangent frame; the mesh lane carries no
-// tangents), as do tex_coord > 0 slots (TEXCOORD_0-only mesh lane). The data
-// exists complete and correct for the remaining renderer seams.
+// sw3d.blood's part-12 banner). Part 13 moved the NRM half forward: the wire
+// extends to the NRM slot (tex_coord == 0 only; the slot's `scale` - the
+// normal-only spec parameter - rides onto Sw3DMat.nrm_scale) and the sw3d PBR
+// material entry CONSUMES it per-pixel against the interpolated TBN frame
+// (Gram-Schmidt renormalization; composition conventions in sw3d.blood's
+// part-13 banner). tex_coord > 0 slots stay STORED-NOT-CONSUMED (TEXCOORD_0-
+// only mesh lane), as does every slot on the GPU mesh lane. The data exists
+// complete and correct for the remaining renderer seams.
 // SCHEMA: GltfImport.mat_slots - flat Vec<GltfSlot>, ALWAYS parallel at stride
 // 4 (material m occupies [m*4, m*4+4) in GLTF_SLOT_MR/NRM/OCC/EMI order;
 // empty iff no materials). GltfSlot { kind, tex, tex_coord, scale, strength }:
@@ -289,6 +305,43 @@ namespace niubee.runtime
 // texCoord > 0 GLTF_E_EXT_PAYLOAD). A WELL-FORMED KHR_texture_transform on a
 // non-baseColor slot is accepted but NOT stored/applied (the v1 UV bake lane
 // is baseColorTexture-only; storage is a renderer-seam follow-up candidate).
+// ---------------------------------------------------------------------------
+// TANGENT ATTRIBUTE (Arc A deepening part 13 - CPU-only scope)
+// ---------------------------------------------------------------------------
+// The top deferred prerequisite of the import arc ("TANGENT attribute
+// plumbing - prerequisite for NRM consumption", R136's deferral) LANDED here.
+// The importer once ignored TANGENT attributes with a GLTF_R_ATTR_IGNORED
+// report ("the mesh lane carries no tangents at all"); the report code FLIPPED
+// to parse-and-store (the pin flip is accounted in the test file's report-
+// count witness - R126/R127 precedent). SPEC CONVENTION (glTF 2.0 spec
+// 3.7.3.1, from the knowledge/spec tables - web verification unavailable per
+// prior arcs): TANGENT is VEC4 FLOAT NON-NORMALIZED; xyz = tangent direction,
+// w = HANDEDNESS sign (-1 or 1); "When tangents are specified, normals must
+// also be specified" (a TANGENT-bearing primitive WITHOUT NORMAL refuses
+// GLTF_E_TANGENT - the zero-padded normals would poison the TBN frame).
+// VALIDATION (all GLTF_E_TANGENT, the skin/morph domain-class precedent;
+// container-type errors stay E_FIELD, an OOR accessor ref stays E_INDEX via
+// the shared range-check block): role (VEC4 + ct 5126 + non-normalized),
+// span (gt_check_tangent_span: stride rules + element span inside the
+// bufferView), count == POSITION count (a partial tangent frame is garbage -
+// unlike the zero-padded NORMAL/UV lanes, whose padding predates this
+// attribute and stays untouched), finiteness of every decoded component, and
+// handedness EXACTLY +/-1 (dyadic-exact; well-formed assets never fire). The
+// direction LENGTH is NOT validated (unit length is a convention, not a MUST;
+// the sw3d fragment stage orthogonalizes + renormalizes).
+// STORAGE: MeshVert.tan_x/y/z/tan_w (mesh3d.blood; tan_w == 0.0 marks ABSENT
+// - a valid glTF TANGENT always carries |w| = 1, so zero is an unambiguous
+// sentinel). The streams ride chunking by GLOBAL id (boundary duplication
+// carries them verbatim - the skin_verts precedent) and morph/skin bakes carry
+// them through (tangents follow the linear part like normals, handedness
+// verbatim; morph TANGENT DELTAS stay unapplied - frame blending is a
+// documented deferral, the base frame rides verbatim). THE GPU MESH LANE IS
+// UNTOUCHED: mesh_flatten SKIPS tangents (stride-32 layout byte-identical);
+// GPU tangent consumption is a documented follow-up needing host vertex-state
+// work. CONSUMPTION: the sw3d PBR material entry builds a per-pixel TBN from
+// the perspective-correct interpolated frame (Gram-Schmidt renormalization +
+// handedness-folded bitangent) and perturbs the shading normal per the
+// normalTexture convention (sw3d.blood's part-13 banner).
 // - Skins/animations (LANDED in the skin+animation deepening): skins parse,
 //   validate and resolve (joints remapped to OUTPUT-space node indices,
 //   inverseBindMatrices decoded - identity default when absent); animations
@@ -299,10 +352,14 @@ namespace niubee.runtime
 //   gltf_skinned_world_meshes / gltf_pose_world_meshes) with CPU
 //   linear-blend skinning baked into the mesh buffer path. Morph targets
 //   LANDED in the morph deepening (see the morph section below). STILL OUT:
-//   TANGENT morph deltas (recognized + reported, NOT applied - the mesh lane
-//   carries no tangents at all, so the base TANGENT attribute is
-//   ignored-with-report too), GPU morphing/skinning (CPU bake only; a GPU
-//   path would need host changes - zero-host is this arc's contract).
+//   TANGENT morph deltas (recognized + reported, NOT applied - frame blending
+//   is a documented deferral; the BASE TANGENT attribute parses since part 13
+//   and rides morph/skin bakes verbatim, so a morphed or skinned record keeps
+//   its base tangent frame - see the TANGENT ATTRIBUTE section), GPU
+//   morphing/skinning (CPU bake only; a GPU path would need host changes -
+//   zero-host is this arc's contract), GPU TANGENT consumption (mesh_flatten
+//   skips tangents - stride-32 layout untouched; a follow-up needing host
+//   vertex-state work).
 // - Morph scope decisions (morph arc, documented): POSITION + NORMAL delta
 //   application only; target capacity cap GLTF_MORPH_MAX_TARGETS (64) with
 //   fail-closed overflow (blend cost is O(verts x targets); 64 covers
@@ -561,6 +618,23 @@ namespace niubee.runtime
 //                         object (KHR_materials_emissive_strength /
 //                         KHR_materials_unlit / KHR_texture_transform).
 //                         UNCURATED extension names keep refusing GLTF_E_EXTENSION.
+//  32  GLTF_E_TANGENT     malformed TANGENT attribute (part 13, the tangent
+//                         DOMAIN class - the skin/morph precedent: every
+//                         violation of a recognized TANGENT lane refuses in
+//                         the domain class; container-type errors stay E_FIELD
+//                         and an out-of-range accessor ref stays E_INDEX per
+//                         the shared range-check block): TANGENT present
+//                         WITHOUT NORMAL (spec 3.7.3.1: "When tangents are
+//                         specified, normals must also be specified"), bad
+//                         role (TANGENT must be VEC4 FLOAT non-normalized per
+//                         spec), span violations (stride rules / element span
+//                         inside the bufferView), count != POSITION count,
+//                         non-finite component bytes, handedness w not exactly
+//                         +/-1 (spec: the w component is the handness, -1 or
+//                         1). The tangent DIRECTION length is NOT validated
+//                         (unit length is a convention, not a MUST; the sw3d
+//                         TBN construction Gram-Schmidt-orthogonalizes and
+//                         renormalizes at the fragment stage).
 
 pub const GLTF_OK: u64 = 0u64
 pub const GLTF_E_TRUNCATED: u64 = 1u64
@@ -592,6 +666,9 @@ pub const GLTF_E_TEXTURE: u64 = 28u64
 pub const GLTF_E_ANIMATION: u64 = 29u64
 pub const GLTF_E_MORPH: u64 = 30u64
 pub const GLTF_E_EXT_PAYLOAD: u64 = 31u64
+/// Malformed TANGENT attribute (part 13, the tangent DOMAIN class - see the
+/// code table above for the full violation list).
+pub const GLTF_E_TANGENT: u64 = 32u64
 
 /// Morph target capacity cap (morph arc): a primitive declaring more targets
 /// than this refuses GLTF_E_MORPH (fail-closed overflow - the blend cost is
@@ -699,9 +776,10 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
 /// the RENDER half forward on the CPU lane: gltf_mat_slots_wire wires the
 /// MR/OCC/EMI slot textures (tex_coord == 0 only) onto Sw3DMat and the
 /// material-aware sw3d entries consume them (composition conventions in
-/// sw3d.blood's part-12 banner); the NRM slot stays stored-not-consumed (no
-/// tangent frame exists on the mesh lane) and the GPU mesh lane still honors
-/// no slot.
+/// sw3d.blood's part-12 banner); part 13 extended the wire to the NRM slot
+/// (the tangent prerequisite landed - MeshVert carries tangent frames) and
+/// the sw3d PBR material entry consumes it per-pixel; the GPU mesh lane still
+/// honors no slot.
 /// Schema (spec 5.5.1 textureInfo objects): kind selects the slot (fixed
 /// table order, GLTF_SLOT_* constants); `tex` indexes GltfImport.texs AFTER
 /// resolution (-1 = absent, source-less, or payload-skipped); `tex_coord`
@@ -887,7 +965,8 @@ pub struct GltfImport {
     /// (MR, NRM, OCC, EMI). Empty iff there are no materials. STORED +
     /// REPORTED (GLTF_R_SLOT_*_STORED; see the MATERIAL SLOTS banner); part
     /// 12: the MR/OCC/EMI slots reach the sw3d material entries through
-    /// gltf_mat_slots_wire (NRM stays stored-not-consumed - no tangents).
+    /// gltf_mat_slots_wire; part 13: the NRM slot joins the wire (tangent
+    /// frames landed) and the sw3d PBR entry consumes it.
     pub mat_slots: Vec<GltfSlot>
     /// Parsed skins (OUTPUT-space joints), indexed by GltfMeshRec.skin.
     pub skins: Vec<GltfSkin>
@@ -949,7 +1028,9 @@ struct GtSpars {
 /// the applied delta roles (-1 = absent -> zero stream for that role); any
 /// other key in a target object (TANGENT deltas, unknown keys) counts toward
 /// `ignored` and reports GLTF_R_ATTR_IGNORED like unrecognized primitive
-/// attributes (the mesh lane carries no tangents, so applying them is out).
+/// attributes (TANGENT delta application is a documented deferral - frame
+/// blending; the BASE TANGENT attribute parses since part 13 and rides morph
+/// bakes verbatim, but per-target tangent DELTAS stay unapplied).
 @derive(Copy)
 struct GtTargetRef {
     pub apos: i64
@@ -965,6 +1046,10 @@ struct GtPrim {
     pub apos: i64
     pub anrm: i64
     pub auv: i64
+    /// TANGENT attribute accessor (part 13; -1 = absent). Validated + read in
+    /// gt_process_prim (GLTF_E_TANGENT domain class); rides through chunking
+    /// by global id exactly like pos/nrm/uv.
+    pub atan: i64
     /// Skin attribute accessor indices (-1 = absent; recognized keys since
     /// the skin+animation arc - validated only when the owning node is
     /// skinned, GLTF_E_SKIN class otherwise).
@@ -2455,7 +2540,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                 }
                                 if pen is .Some(pentry) {
                                     if gt_obj_ext_refuse(pentry, mut err) { return .None }
-                                    let prim = GtPrim { mode: 4i64, apos: -1i64, anrm: -1i64, auv: -1i64, ajnt: -1i64, awgt: -1i64, ignored: 0u64, idx: -1i64, mat: -1i64, tgts: Vec.new<GtTargetRef>() }
+                                    let prim = GtPrim { mode: 4i64, apos: -1i64, anrm: -1i64, auv: -1i64, atan: -1i64, ajnt: -1i64, awgt: -1i64, ignored: 0u64, idx: -1i64, mat: -1i64, tgts: Vec.new<GtTargetRef>() }
                                     let md = pentry.get("mode")
                                     if md.is_some() {
                                         if md is .Some(mv) {
@@ -2500,6 +2585,15 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                                         prim.anrm = ax
                                                     } else if key == "TEXCOORD_0" {
                                                         prim.auv = ax
+                                                    } else if key == "TANGENT" {
+                                                        // Part 13: TANGENT moved OUT of the
+                                                        // ignored-with-report bucket into the
+                                                        // parse-and-store lane (the pin flip is
+                                                        // accounted in the test file's report-
+                                                        // count witness). Role/span/count/
+                                                        // handedness validation lives in
+                                                        // gt_process_prim (GLTF_E_TANGENT).
+                                                        prim.atan = ax
                                                     } else if key == "JOINTS_0" {
                                                         prim.ajnt = ax
                                                     } else if key == "WEIGHTS_0" {
@@ -3940,6 +4034,63 @@ fn gt_read_stream(acc: GtAcc, bv: GtBv, buf: [u8], mut out: Vec<Vec3>, mut err: 
     return .Some(())
 }
 
+/// Read one TANGENT stream (part 13): VEC4 FLOAT honoring byteStride; appends
+/// the direction (xyz) to `tans` and the handedness sign (w) to `tanw`, both
+/// 1:1 with the accessor count. Domain gates (GLTF_E_TANGENT): every decoded
+/// component must be FINITE (the w component feeds a SIGN fold downstream -
+/// NaN would poison the whole TBN frame), and w must be EXACTLY +/-1 (spec
+/// 3.7.3.1: "The w component is the handness (-1 or 1)"). The direction
+/// LENGTH is not gated (unit length is a convention, not a MUST; the sw3d
+/// fragment stage orthogonalizes + renormalizes). Callers pre-validate the
+/// role (gt_check_tangent_role: VEC4 FLOAT non-normalized), so the decode
+/// path below is always the plain f32 lane.
+fn gt_read_stream4(acc: GtAcc, bv: GtBv, buf: [u8], mut tans: Vec<Vec3>, mut tanw: Vec<f32>, mut err: u64) -> Option<()> {
+    let cs = gt_comp_size(acc.ct)
+    if cs == 0u64 {
+        err = GLTF_E_TANGENT
+        return .None
+    }
+    let stride = if bv.stride == 0u64 { cs * acc.ncomp } else { bv.stride }
+    let k = 0u64
+    while k < acc.count {
+        let base = bv.off + acc.off + k * stride
+        let v0 = 0.0f32
+        let v1 = 0.0f32
+        let v2 = 0.0f32
+        let v3v = 0.0f32
+        let j = 0u64
+        while j < acc.ncomp {
+            let at = base + j * cs
+            let d = gt_decode(acc.ct, acc.norm, buf, at)
+            if d.is_none() {
+                err = GLTF_E_TANGENT
+                return .None
+            }
+            if d is .Some(dv) {
+                if !gt_finite(dv.to_f64()) {
+                    err = GLTF_E_TANGENT
+                    return .None
+                }
+                if j == 0u64 { v0 = dv }
+                if j == 1u64 { v1 = dv }
+                if j == 2u64 { v2 = dv }
+                if j == 3u64 { v3v = dv }
+            }
+            j = j + 1u64
+        }
+        // Handedness gate: exactly +/-1 (dyadic-exact comparison; a valid
+        // glTF TANGENT always carries it, so well-formed assets never fire).
+        if v3v != 1.0f32 && v3v != -1.0f32 {
+            err = GLTF_E_TANGENT
+            return .None
+        }
+        tans.push(v3(v0, v1, v2))
+        tanw.push(v3v)
+        k = k + 1u64
+    }
+    return .Some(())
+}
+
 /// Read one raw index value (indices are UNSIGNED component types; a signed
 /// 5122 value is read as its bit pattern - negatives land past vert_n and
 /// refuse there). Kept separate from gt_decode because index values exceed
@@ -4000,9 +4151,11 @@ fn gt_read_indices(acc: GtAcc, bv: GtBv, buf: [u8], vert_n: u64, mut out: Vec<u6
 /// Split one primitive's triangles into capacity-safe chunks (see module
 /// note): greedy accumulation, boundary vertex duplication, chunk-local index
 /// remap. Morph delta streams (mpos/mnrm, target-major GLOBAL-vertex aligned)
-/// ride through by global id exactly like the skin-vert stream. Appends
-/// GltfMeshRec records to `out`.
-fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+/// ride through by global id exactly like the skin-vert stream; the TANGENT
+/// streams (part 13: tan direction + tan handedness, GLOBAL-vertex aligned,
+/// EMPTY when the primitive carries no TANGENT) ride the same way - boundary
+/// duplication carries them verbatim. Appends GltfMeshRec records to `out`.
+fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, tan: Vec<Vec3>, tanw: Vec<f32>, idx: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
     let vert_n = pos.len()
     let tri_n = idx.len() / 3u64
     let map = Vec.filled<i64>(vert_n, -1i64)
@@ -4020,7 +4173,7 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, n
         let new_n = na + nb + nc
         if cur_v.len() + new_n > MESH_MAX_VERTS || cur_i.len() + 3u64 > MESH_MAX_IDX {
             if cur_v.len() > 0u64 {
-                gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
+                gt_emit_chunk(pos, nrm, uv, tan, tanw, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
                 if gt_fail(err) { return .None }
             }
             cur_v = Vec.new<u64>()
@@ -4048,7 +4201,7 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, n
         t = t + 1u64
     }
     if cur_v.len() > 0u64 {
-        gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
+        gt_emit_chunk(pos, nrm, uv, tan, tanw, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
         if gt_fail(err) { return .None }
     }
     return .Some(())
@@ -4058,8 +4211,10 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, n
 /// index list; appends to `out`. Skin data (when the record is skinned) is
 /// copied per chunk-local vertex by GLOBAL id (boundary duplication carries
 /// joint/weight data verbatim, exactly like pos/nrm/uv); morph delta streams
-/// copy the same way (target-major, chunk-local output layout).
-fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, cur_v: Vec<u64>, cur_i: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+/// copy the same way (target-major, chunk-local output layout); the TANGENT
+/// streams (part 13; EMPTY = no tangent attribute) copy by global id the same
+/// way - a duplicated boundary vertex carries its source tangent VERBATIM.
+fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, tan: Vec<Vec3>, tanw: Vec<f32>, cur_v: Vec<u64>, cur_i: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
     let m = mesh_new()
     let svs = Vec.new<GltfSkinVert>()
     // Morph streams: target-major flat, chunk-local vertex order (the record
@@ -4079,10 +4234,18 @@ fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, cur_v: Vec<u64>,
         }
         mj = mj + 1u64
     }
+    // Part 13: the tangent lane rides when the primitive carried TANGENT
+    // (streams are GLOBAL-vertex aligned; empty => the five-argument form).
+    let has_tan = tan.len() > 0u64
     let vi = 0u64
     while vi < cur_v.len() {
         let g = cur_v[vi]
-        let ok = mesh_add_vert(mut m, pos[g], nrm[g], uv[g].x, uv[g].y)
+        let ok = false
+        if has_tan {
+            ok = mesh_add_vert_tan(mut m, pos[g], nrm[g], uv[g].x, uv[g].y, tan[g], tanw[g])
+        } else {
+            ok = mesh_add_vert(mut m, pos[g], nrm[g], uv[g].x, uv[g].y)
+        }
         if !ok {
             err = GLTF_E_CHUNKFULL
             return .None
@@ -4134,6 +4297,64 @@ fn gt_check_attr_role(parsed: GtParsed, acc_i: i64, want_ncomp: u64, position: b
             err = GLTF_E_COMPONENT
             return false
         }
+    }
+    return true
+}
+
+/// ROLE validation for a TANGENT attribute accessor (part 13): spec 3.7.3.1
+/// fixes TANGENT as VEC4 FLOAT non-normalized (the only attribute role with a
+/// single legal componentType). Every violation refuses in the GLTF_E_TANGENT
+/// domain class (the skin/morph precedent - the tangent domain owns these
+/// accessors; the shared OOR range check upstream keeps E_INDEX).
+fn gt_check_tangent_role(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
+    if acc_i < 0i64 || acc_i.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_TANGENT
+        return false
+    }
+    let acc = parsed.accs[acc_i.to_u64()]
+    if acc.ncomp != 4u64 || acc.ct != 5126u64 || acc.norm {
+        err = GLTF_E_TANGENT
+        return false
+    }
+    return true
+}
+
+/// Span validation for a TANGENT attribute accessor (part 13): same shape as
+/// gt_check_skin_span/gt_check_morph_span but every violation refuses in the
+/// GLTF_E_TANGENT domain class. count != 0, stride rules, full element span
+/// inside the bufferView.
+fn gt_check_tangent_span(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
+    if acc_i < 0i64 || acc_i.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_TANGENT
+        return false
+    }
+    let acc = parsed.accs[acc_i.to_u64()]
+    if acc.bv < 0i64 || acc.bv.to_u64() >= parsed.bvs.len() {
+        err = GLTF_E_TANGENT
+        return false
+    }
+    let bv = parsed.bvs[acc.bv.to_u64()]
+    let cs = gt_comp_size(acc.ct)
+    if cs == 0u64 {
+        err = GLTF_E_TANGENT
+        return false
+    }
+    if acc.count == 0u64 {
+        err = GLTF_E_TANGENT
+        return false
+    }
+    let elem = cs * acc.ncomp
+    if bv.stride != 0u64 {
+        if bv.stride < elem || bv.stride % cs != 0u64 {
+            err = GLTF_E_TANGENT
+            return false
+        }
+    }
+    let stride = if bv.stride == 0u64 { elem } else { bv.stride }
+    let last_end = bv.off + acc.off + (acc.count - 1u64) * stride + elem
+    if last_end > bv.off + bv.len {
+        err = GLTF_E_TANGENT
+        return false
     }
     return true
 }
@@ -4357,6 +4578,10 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
         err = GLTF_E_INDEX
         return .None
     }
+    if prim.atan >= 0i64 && prim.atan.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_INDEX
+        return .None
+    }
     if prim.idx >= 0i64 && prim.idx.to_u64() >= parsed.accs.len() {
         err = GLTF_E_INDEX
         return .None
@@ -4403,6 +4628,21 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
     if prim.auv >= 0i64 {
         if !gt_check_attr_role(parsed, prim.auv, 2u64, false, mut err) { return .None }
     }
+    // TANGENT (part 13): spec 3.7.3.1 demands NORMAL alongside tangents
+    // ("When tangents are specified, normals must also be specified") - a
+    // TANGENT-bearing primitive WITHOUT NORMAL refuses here (the zero-padded
+    // normals would poison the TBN frame; fail-closed beats silently wrong).
+    // Role + span validate in the GLTF_E_TANGENT domain class (the
+    // skin/morph precedent); the count-alignment + handedness gates run
+    // below, after the POSITION count is known.
+    if prim.atan >= 0i64 {
+        if prim.anrm < 0i64 {
+            err = GLTF_E_TANGENT
+            return .None
+        }
+        if !gt_check_tangent_role(parsed, prim.atan, mut err) { return .None }
+        if !gt_check_tangent_span(parsed, prim.atan, mut err) { return .None }
+    }
     if !gt_check_acc_span(parsed, prim.apos, mut err) { return .None }
     if prim.anrm >= 0i64 && !gt_check_acc_span(parsed, prim.anrm, mut err) { return .None }
     if prim.auv >= 0i64 && !gt_check_acc_span(parsed, prim.auv, mut err) { return .None }
@@ -4444,6 +4684,25 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
     }
     gt_pad_zero(mut nrm, vert_n)
     gt_pad_zero(mut uv, vert_n)
+    // TANGENT stream (part 13): count must align 1:1 with POSITION (a
+    // partial tangent frame is garbage - unlike the zero-padded NORMAL/UV
+    // lanes, whose padding predates this attribute and stays untouched);
+    // finiteness + handedness gates live in gt_read_stream4. Streams ride
+    // through chunking by global id (boundary duplication carries them
+    // verbatim - the skin_verts precedent). EMPTY streams = no TANGENT
+    // attribute (the five-argument emit path; byte-identical to pre-13).
+    let tans = Vec.new<Vec3>()
+    let tanw = Vec.new<f32>()
+    if prim.atan >= 0i64 {
+        let acc_t = parsed.accs[prim.atan.to_u64()]
+        if acc_t.count != vert_n {
+            err = GLTF_E_TANGENT
+            return .None
+        }
+        let bv_t = parsed.bvs[acc_t.bv.to_u64()]
+        gt_read_stream4(acc_t, bv_t, parsed.bufs[bv_t.buf.to_u64()].data.view_of(), mut tans, mut tanw, mut err)
+        if gt_fail(err) { return .None }
+    }
     // KHR_texture_transform bake (curated KHR arc): the owning material's
     // textureInfo transform applies HERE - CPU-side, BEFORE chunking, so
     // boundary duplication carries transformed UVs verbatim (the chunk lane
@@ -4645,7 +4904,7 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
         }
     }
     // Chunk + emit records.
-    gt_chunk_prim(pos, nrm, uv, idx, node_i, prim.mat, sverts, skin_i, mpos, mnrm, mw_def, mut recs, mut err)
+    gt_chunk_prim(pos, nrm, uv, tans, tanw, idx, node_i, prim.mat, sverts, skin_i, mpos, mnrm, mw_def, mut recs, mut err)
     if gt_fail(err) { return .None }
     return .Some(())
 }
@@ -5716,7 +5975,19 @@ fn gt_bake_skinned_mesh(src: Mesh, svs: Vec<GltfSkinVert>, bones: Vec<Mat4>, bon
             blend.m[0] * vt.normal.x + blend.m[4] * vt.normal.y + blend.m[8] * vt.normal.z,
             blend.m[1] * vt.normal.x + blend.m[5] * vt.normal.y + blend.m[9] * vt.normal.z,
             blend.m[2] * vt.normal.x + blend.m[6] * vt.normal.y + blend.m[10] * vt.normal.z))
-        mesh_add_vert(mut m, np, nn, vt.u, vt.v)
+        // Tangents (part 13) ride the SAME linear-part-plus-renormalize
+        // treatment as normals; handedness is a sign and passes verbatim.
+        // Gated on tan_w != 0 so tangent-less meshes bake byte-identically
+        // to the pre-part-13 lane (the existing LBS oracles hold).
+        if vt.tan_w != 0.0f32 {
+            let nt = v3_norm(v3(
+                blend.m[0] * vt.tan_x + blend.m[4] * vt.tan_y + blend.m[8] * vt.tan_z,
+                blend.m[1] * vt.tan_x + blend.m[5] * vt.tan_y + blend.m[9] * vt.tan_z,
+                blend.m[2] * vt.tan_x + blend.m[6] * vt.tan_y + blend.m[10] * vt.tan_z))
+            mesh_add_vert_tan(mut m, np, nn, vt.u, vt.v, nt, vt.tan_w)
+        } else {
+            mesh_add_vert(mut m, np, nn, vt.u, vt.v)
+        }
         vi = vi + 1u64
     }
     let ii = 0u64
@@ -5777,7 +6048,15 @@ fn gt_morph_local(rec: GltfMeshRec, w: Vec<f32>) -> Mesh {
             fj = fj + 1u64
         }
         if fz {
-            mesh_add_vert(mut m, vt.pos, vt.normal, vt.u, vt.v)
+            // Part 13: base tangents ride morph bakes VERBATIM (morph
+            // TANGENT deltas stay UNAPPLIED - frame blending is a documented
+            // deferral; the base frame survives so NRM keeps working through
+            // morphs). Gated on tan_w != 0 for byte-identity.
+            if vt.tan_w != 0.0f32 {
+                mesh_add_vert_tan(mut m, vt.pos, vt.normal, vt.u, vt.v, v3(vt.tan_x, vt.tan_y, vt.tan_z), vt.tan_w)
+            } else {
+                mesh_add_vert(mut m, vt.pos, vt.normal, vt.u, vt.v)
+            }
         } else {
             // Positional delta accumulation (fixed target order).
             let dpx = 0.0f32
@@ -5808,7 +6087,12 @@ fn gt_morph_local(rec: GltfMeshRec, w: Vec<f32>) -> Mesh {
             // Zero-delta fast paths keep the base components BIT-EXACT.
             let np = if dpx == 0.0f32 && dpy == 0.0f32 && dpz == 0.0f32 { vt.pos } else { v3(vt.pos.x + dpx, vt.pos.y + dpy, vt.pos.z + dpz) }
             let nn = if dnx == 0.0f32 && dny == 0.0f32 && dnz == 0.0f32 { vt.normal } else { v3_norm(v3(vt.normal.x + dnx, vt.normal.y + dny, vt.normal.z + dnz)) }
-            mesh_add_vert(mut m, np, nn, vt.u, vt.v)
+            // Part 13: base tangents verbatim (see the fast-path note).
+            if vt.tan_w != 0.0f32 {
+                mesh_add_vert_tan(mut m, np, nn, vt.u, vt.v, v3(vt.tan_x, vt.tan_y, vt.tan_z), vt.tan_w)
+            } else {
+                mesh_add_vert(mut m, np, nn, vt.u, vt.v)
+            }
         }
         vi = vi + 1u64
     }
@@ -6095,8 +6379,9 @@ pub fn gltf_mat_to_def(m: GltfMat) -> MaterialDef {
 /// CPU lane, documented in sw3d.blood): this converter stays FACTOR-ONLY so
 /// its single-argument signature and every existing caller hold. The SLOT
 /// textures arrive through gltf_mat_slots_wire (part 12), which wires the
-/// MR/OCC/EMI slots onto the record's slot fields; the NRM slot stays
-/// stored-not-consumed (no tangent frame - documented in sw3d.blood).
+/// MR/OCC/EMI slots onto the record's slot fields; part 13 extended the wire
+/// to the NRM slot (the tangent prerequisite landed: MeshVert carries tangent
+/// frames and the sw3d PBR material entry consumes NRM per-pixel).
 pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
     return Sw3DMat {
         albedo_r: m.albedo_r,
@@ -6124,18 +6409,21 @@ pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
 /// `let mat = gltf_mat_slots_wire(gltf_mat_to_sw3d(gm), imp, mid)`.
 ///
 /// CONSUMPTION SCOPE (mirrors sw3d.blood's part-12 banner exactly):
-/// - MR / OCC / EMI slots with tex >= 0 AND tex_coord == 0 are wired. The
-///   mesh lane carries TEXCOORD_0 only, so a slot declaring another UV set
+/// - MR / NRM / OCC / EMI slots with tex >= 0 AND tex_coord == 0 are wired.
+///   The mesh lane carries TEXCOORD_0 only, so a slot declaring another UV set
 ///   cannot be sampled correctly and stays UNWIRED (the documented TEXCOORD_n
 ///   prerequisite - wrong-UV-set sampling would be silently wrong; the GD7
 ///   witness asset's OCC slot is exactly this case: texCoord 1).
-/// - The NRM slot is NEVER wired: normal mapping needs a tangent frame and
-///   the mesh lane carries no tangents (MeshVert has no tangent field; the
-///   importer ignores TANGENT attributes with a report).
+/// - Part 13: the NRM slot wires now that the mesh lane carries tangent frames
+///   (MeshVert.tan_* fed by the importer's TANGENT lane); the record carries
+///   the slot's `scale` as nrm_scale (spec: normal-only parameter) and the
+///   sw3d PBR material entry consumes it per-pixel (TBN + Gram-Schmidt). A
+///   draw whose mesh lacks tangents still falls back to geometric normals at
+///   the fragment stage (the gate is per-triangle there, not here).
 /// - OCC carries the slot's strength (spec: occlusion-only); MR/EMI carry
 ///   none (spec default 1.0; emissive strength lives in the FACTOR, already
-///   baked at parse). `scale` is normal-only per spec and stays unwired with
-///   the NRM slot.
+///   baked at parse). `scale` is normal-only per spec and rides with the NRM
+///   slot alone.
 /// Fail-safe: mid outside the material table or a short mat_slots span leaves
 /// the record UNCHANGED; a slot whose tex index is out of range or whose rgba
 /// buffer does not span w*h*4 stays unwired (graceful - gt_resolve_textures
@@ -6171,6 +6459,11 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
         emi_rgba: mat.emi_rgba.clone(),
         emi_w: mat.emi_w,
         emi_h: mat.emi_h,
+        nrm_on: mat.nrm_on,
+        nrm_rgba: mat.nrm_rgba.clone(),
+        nrm_w: mat.nrm_w,
+        nrm_h: mat.nrm_h,
+        nrm_scale: mat.nrm_scale,
     }
     if mid >= 0i64 && mid.to_u64() < imp.mats.len() {
         let s0 = mid.to_u64() * 4u64
@@ -6189,8 +6482,23 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
                     out.mr_h = t.h
                 }
             }
-            // NRM (position 1): NEVER wired - the tangent-frame prerequisite
-            // (documented above; sw3d.blood's part-12 banner).
+            // NRM (position 1): normalTexture - part 13 wires it now that the
+            // mesh lane carries tangent frames. The slot's `scale` is the
+            // NORMAL-only spec parameter (spec 5.5.1: a scalar multiplier on
+            // the sampled normal's X/Y components, z untouched) and rides
+            // onto the record as nrm_scale; the sw3d PBR material entry
+            // consumes it per-pixel against the interpolated TBN frame.
+            let sn = imp.mat_slots[s0 + 1u64]
+            if sn.tex >= 0i64 && sn.tex_coord == 0u64 && sn.tex.to_u64() < imp.texs.len() {
+                let t = imp.texs[sn.tex.to_u64()]
+                if t.w > 0u64 && t.h > 0u64 && t.rgba.len() >= t.w * t.h * 4u64 {
+                    out.nrm_on = true
+                    out.nrm_rgba = t.rgba.clone()
+                    out.nrm_w = t.w
+                    out.nrm_h = t.h
+                    out.nrm_scale = sn.scale
+                }
+            }
             // OCC (position 2): occlusionTexture (+ strength).
             let so = imp.mat_slots[s0 + 2u64]
             if so.tex >= 0i64 && so.tex_coord == 0u64 && so.tex.to_u64() < imp.texs.len() {

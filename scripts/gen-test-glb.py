@@ -980,7 +980,15 @@ def variant_ext_declared(cube_glb):
 
 
 def variant_ignored_attrs(cube_glb):
-    """TANGENT + COLOR_0 attributes: ignored with report entries."""
+    """TANGENT + COLOR_0 attributes: TANGENT PARSES since part-13 (GLTF_E_TANGENT
+    domain); COLOR_0 stays ignored with a report entry. The bufferView references
+    below were fixed 4->3 / 5->4 by the lead at R137 integration (the base cube
+    carries THREE bufferViews 0-2, so the appended tangent/color views are 3 and 4;
+    the old 4/5 references pointed acc4 at the COLOR region and acc5 out of range —
+    invisible while TANGENT was ignored, latent once it parsed). The generated
+    constant carries the matching hand-fix + annotation (gltf_test_data.blood);
+    regeneration must reconcile that annotation block (the generator does not emit
+    it) and GT_RPT_ATTR_N below is emitted as 1 to match the post-part-13 count."""
     jobj, bin_data = glb_unpack(cube_glb)
     n = jobj["accessors"][0]["count"]
     # VEC4 streams: 4 floats per vertex.
@@ -994,8 +1002,8 @@ def variant_ignored_attrs(cube_glb):
         {"buffer": 0, "byteOffset": o_c, "byteLength": len(col)},
     ]
     jobj["accessors"] += [
+        {"bufferView": 3, "byteOffset": 0, "componentType": 5126, "count": n, "type": "VEC4"},
         {"bufferView": 4, "byteOffset": 0, "componentType": 5126, "count": n, "type": "VEC4"},
-        {"bufferView": 5, "byteOffset": 0, "componentType": 5126, "count": n, "type": "VEC4"},
     ]
     attrs = jobj["meshes"][0]["primitives"][0]["attributes"]
     attrs["TANGENT"] = 4
@@ -1754,7 +1762,7 @@ def main():
     W("pub const GT_RPT_EXT_N: u64 = 1u64")
     W("")
     W(emit_bytes("GT_RPT_ATTR_GLB", variant_ignored_attrs(cube_glb)))
-    W("pub const GT_RPT_ATTR_N: u64 = 2u64")
+    W("pub const GT_RPT_ATTR_N: u64 = 1u64")
     W("")
     W(emit_bytes("GT_RPT_TEX_GLB", variant_textures(cube_glb)))
     W("pub const GT_RPT_TEX_N: u64 = 2u64")

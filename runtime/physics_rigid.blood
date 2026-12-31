@@ -60,9 +60,12 @@ namespace niubee.runtime
 //                    contract), hinge joints gain LIMITS (angular min/max -
 //                    door swing stops) and MOTORS (velocity-driven drives -
 //                    wheels/turrets, constraint-consistent delivery, island
-//                    wake). Fixed/prismatic/ball types and cross-step joint
-//                    warm-start stay deferred (the B13 block's deferral
-//                    record). Joint rows are shape-agnostic (they read body
+//                    wake). Fixed/prismatic/ball types stay deferred (the B13
+//                    block's deferral record); cross-step joint warm-start
+//                    CLOSED BY FALSIFICATION at R17 (the bilateral-row
+//                    accumulator is write-only within a step - no cone/clamp
+//                    feedback for seeding to feed; see the R17 block). Joint
+//                    rows are shape-agnostic (they read body
 //                    state generically): capsules attach to joints with no
 //                    extra machinery (pinned by the capsule-joint witness).
 //   REMOVAL (B9) : rigid_remove_body (by stable id) + rigid_remove_static (by
@@ -227,13 +230,20 @@ namespace niubee.runtime
 //     joints/motors lane yet - joints ATTACH to kinematic bodies but cannot
 //     DRIVE them). Joints LANDED in B7 and EXPANDED in B13
 //     (distance + hinge; springs/limits/motors); their remaining limits: no
-//     fixed/prismatic/ball types, no cross-step joint warm-start carry,
-//     world-fixed hinge axes only, single-revolution limit angles (theta wraps
+//     fixed/prismatic/ball types, world-fixed hinge axes only, single-
+//     revolution limit angles (theta wraps
 //     at +/-pi), body-body motors use the anchor-comoving gauge (O(delta*r)
 //     momentum leak for free-floating pairs), and no motor-disable API. The
 //     frozen-anchor sleep semantics were superseded by the B12 island-aware
 //     joint wake for the moving-partner case; motors wake their islands as
 //     drives (the B13 block records every pinned decision).
+//     Cross-step joint warm-start carry CLOSED BY FALSIFICATION (R17): the
+//     bilateral-row accumulator is write-only within a step (no cone/clamp
+//     feedback), so accumulator-only seeding has no dynamic mechanism - the
+//     measured carry is rounding noise (the accumulator round-trip's
+//     cancellation class) with zero economic payoff; see the R17 block's
+//     negative result, the lifecycle pins that guard its premises, and the
+//     re-entry ticket.
 //   - Capsules (B8): axis-aligned local segments only (off-axis segments need
 //     a full 3x3 inertia lane - follow-up); capsule-capsule is single-point
 //     (side-side rests are not tip-stable - the multi-point variant defers,
@@ -265,6 +275,9 @@ namespace niubee.runtime
 //     union-manifold variant defers). A BLOCK SOLVER (exact/near-exact solve)
 //     is the pinned route for the floor: it removes the residual that blocks
 //     both early exit and B12's island-sleep qualification.
+//     The JOINT face of warm starting closed at R17 as a falsification (the
+//     bilateral-row accumulator is write-only - seeding has no mechanism to
+//     feed; see the R17 block).
 //   - Sleep wake propagation is ISLAND-granular (B12): a fired source wakes
 //     the whole component in ONE step (the gradual one-hop-per-step class is
 //     closed); fall-asleep is ISLAND-gated for box-lane worlds (R132,
@@ -5958,6 +5971,143 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //     Euler gyroscopic terms, CCD sweep re-estimation, convex hulls, capsule
 //     pairings, motor disable API, purely-jointed-body sleep, the sphere-chain
 //     floor, and the new per-lane budget-split candidate: all still open.
+// ============================================================================
+// ============================================================================
+// ARC B DEEPENING - STAGE R17: JOINT WARM-START CARRY - THE NEGATIVE RESULT
+// (the physics gap-list #1 post-R136: "Joint warm-start carry - OPEN (B5 cache
+// seeds contact accumulators; joint lam[] not carried cross-step)").
+//
+// THE QUESTION: the R130 warm cache carries CONTACT accumulators across steps;
+// joint accumulators still reset per substep with no cross-step carry (noted
+// since R133/R135). With the block solver now solving 5 rows/hinge/pass
+// (R135), would carrying lam[0..4] across steps cut transient cost - the
+// joint-face analogue of the contact cache's measured wins?
+//
+// THE MECHANISM ANALYSIS (why the contact payoff has NO joint analogue):
+//   the contact cache's seeding pays because pn feeds BACK into the solve:
+//   the friction cone floor (mu*pn) and the one-sided clamp (pn >= 0) -
+//   seeding changes the feasible set and the cone head start (the B5/B11/B14
+//   measured record). The bilateral joint rows have NO such feedback: lambda
+//   is computed FRESH from the current residual and effective mass every
+//   visit (distance radial, hinge p2p x3, hinge angular x2; the spring row's
+//   target is the per-substep-recomputed bias), and the applied impulse is
+//   delta = lam_new - lam_old. In EXACT arithmetic delta == lambda for ANY
+//   seed - the accumulator is WRITE-ONLY within a step, pure observability.
+//   There is no cone, no clamp, no target dependence on the accumulated
+//   value. The Box2D joint warm-start payoff comes from VELOCITY INJECTION
+//   (applying the carried impulse up front), which this campaign's
+//   falsification culture forbids without feature attachment (the B5 record)
+//   and which the B14 re-trial then refuted even WITH features (the
+//   increment store starves injected carries; the residual floor is
+//   mode-independent). Accumulator-only seeding - the only form the B5
+//   record leaves safe - has nothing to feed.
+//
+// THE MEASUREMENT (twin probe, six jointed scenes + long-run + variable-dt +
+// snapshot; carry implemented in full discipline, measured, then REVERTED):
+//   twins stepped in lockstep - twin A carry-active (seed lam[s] =
+//   carry[s]*cache_dt/dt, store increments, sleeper-drop, motor slot 5
+//   excluded), twin B carry-zeroed before every step (= the pre-carry reset
+//   semantics exactly; all scenes verified single-substep so the equivalence
+//   is exact). Results (micro-unit divergences, iteration economics):
+//     pendulum (disturbed):  div_tick 34, max dpos 3u, dvel 12u,  iters 896/896
+//     chain (3-link loaded): div_tick 1,  max dpos 0u, dvel 0u,   iters 4200/4200
+//     hinge swing (5-row):   div_tick 1,  max dpos 6u, dvel 20u,  iters 1187/1189
+//     motor spin-up:         div_tick 5,  max dpos 0u, dvel 1u,   iters 599/599
+//     sphere pendulum (P4):  div_tick 35, max dpos 0u, dvel 3u,   iters 600/600
+//     spring suspension:     div_tick 13, max dpos 0u, dvel 2u,   iters 900/900
+//     long-run (2000 steps): div_tick 34, max dpos 3u, dvel 12u,  iters 5996/5996
+//   VERDICT: ZERO economic payoff (iteration counts identical in 6 of 7 runs;
+//   the hinge's 1187-vs-1189 is a 0.17% wobble with arbitrary sign - the
+//   rounding-noise class below, not a convergence mechanism) and NO stability
+//   benefit (divergence bounded at micro-units over 2000 steps - no chaotic
+//   blow-up, no improvement). The carry lane's ONLY observable footprint is
+//   the lam[] observability lane itself (lam_div > 0 in every scene - the
+//   seed path demonstrably fired; non-vacuity pinned).
+//
+// THE SUBTLETY THE MEASUREMENT CAUGHT THAT THE ANALYSIS MISSED: the
+// trajectories are NOT bit-identical between carry-active and cold twins.
+// Mechanism: delta = fl(fl(lam_old + lambda) - lam_old) is EXACTLY lambda
+// only when lam_old == 0 (or benign magnitudes); a seeded accumulator makes
+// the round-trip LOSSY - an O(ulp(seed)) perturbation of the applied impulse
+// per visit (the cancellation class). Fingerprint: micro-unit divergences
+// (max dpos 0-6 u, dvel 0-20 u over 300 steps), onset tick varying per scene
+// (1-35 - divergence becomes visible once residuals enter the
+// cancellation-sensitive regime relative to the carry magnitude), bounded
+// compounding (no blow-up). So the honest statement is NOT "inert" but
+// "dynamically marginal": the only coupling is rounding noise with zero
+// compensating benefit - strictly worse than the cold start's lossless
+// round-trip (lam_old == 0), which is what ships.
+//
+// DESIGN DECISIONS VERIFIED DURING THE MEASUREMENT BUILD (the record a
+// future re-entry needs; all were implemented and measured before revert):
+//   IDENTITY: the joint INDEX + slot. Stability VERIFIED: no joint-removal
+//     API exists and rigid_remove_body refuses any body carrying a joint
+//     (the B9 fail-closed gate), so the joint list never compacts; body
+//     removal remaps the a/b fields but NEVER shifts ji. CONTRACT: a future
+//     joint-removal API MUST purge/remap carry lanes exactly like
+//     rb_purge_cache does for contact records. Simpler than contacts (no
+//     fid packing, no feature matching - the index IS the identity).
+//   CARRY SEMANTICS: INCREMENT storage (carry = lam_final - seeded), the
+//     B5 bounded-carry form. Growth analysis MEASURED: the carry lane stays
+//     O(one step's constraint impulse) - end-of-run magnitudes 0.34-1.0
+//     across 300 AND 2000 steps (no linear growth); TOTAL storage would
+//     grow ~linearly like B5's measured contact-total defect (166 -> 333 ->
+//     500 milli over 6 ticks). Bilateral rows need NO clamp (the cone-
+//     loosening consequence that drove contact increments has no joint
+//     analogue - no mu*pn consumer).
+//   MOTOR SLOT 5 EXCLUDED (structural): the +/-motor_force*dt clamp is a
+//     PER-SUBSTEP bounded-acceleration contract - a persisted motor
+//     accumulator would saturate against the cap (delta = cap - lam_old -> 0
+//     under saturation) and stall the drive. The carry lane covers slots
+//     0..4 only; slot 5 stays a pure per-substep reset.
+//   SLEEP/WAKE: sleeper-drop implemented per the R130 precedent (any
+//     sleeping endpoint drops the lane at store; a later wake seeds cold).
+//     Measured unobservable in PURE-joint scenes (purely-jointed bodies
+//     never sleep - the gap-list item); it fires only in mixed joint+contact
+//     scenes. Carries must not wake sleepers: the seed injects NO velocity
+//     (accumulator-only), so the wake surface is empty by construction.
+//   DT SCALING: the cache's cache_dt/dt ratio lane verbatim (exactly 1.0 for
+//     fixed-dt callers; fail-closed zero on degenerate dt; first step's
+//     cache_dt == 0 takes the same path). Variable-dt self-determinism
+//     MEASURED green (alternating 1/60 + 1/50 schedule, double-run
+//     bit-identical). Snapshot/replay MEASURED green (the carry rides the
+//     joint wholesale; rigid_states_equal extended to the lane).
+//   FROZEN SPHERE PATH: kinds 0/1/2 contact code untouched throughout;
+//     sphere-bodied joints keep PHASE4 routing and their (marginal) carry
+//     follows the same path - measured micro-unit class only (the sphere
+//     pendulum's divergence: dpos 0u, dvel 3u).
+//   PIN NEUTRALITY: the full 173-test rigid suite passes with the carry
+//     ACTIVE (zero pin flips) - carry is pin-neutral, consistent with its
+//     dynamic marginality. Shipping it anyway would add a semantic surface
+//     (the carry lane in equality/snapshot) + per-step seed/store work for
+//     zero benefit and a rounding-noise trajectory perturbation: the
+//     campaign's measured-value culture (B5's rejected variants, B13's
+//     augmented-mass falsification, B14's injection re-trial) says no.
+//
+// WHAT SHIPS INSTEAD (the safe subset):
+//   - This record + the KNOWN LIMITATIONS update (the gap item closes as
+//     FALSIFIED, not open).
+//   - Two fixed-suite lifecycle pins + one property pin: the cold-start
+//     firewall contract the negative result depends on. Every step starts
+//     with lam cold (the per-substep reset) and the both-frozen no-op keeps
+//     it cold; external writes to lam cannot leak into the next solve. If a
+//     future round ever makes lam load-bearing, these pins fire and force
+//     the carry question to be re-evaluated WITH the new mechanism.
+//   - TEETH (recorded): removing the per-substep reset fires the firewall
+//     pin (garbage leaks, ulp(1e6) perturbation diverges within one step);
+//     resetting only slots 3..5 fires the cold-lifecycle pin (stale p2p
+//     values survive the sleep transition). Restored green.
+//
+// THE RE-ENTRY TICKET (when this item reopens, it reopens for REAL):
+//   revisit only if a solver round makes lam LOAD-BEARING - (a) the soft-
+//   constraint augmented-mass variant returning (B13 falsified it; its
+//   accumulator feeds the solve), (b) one-sided rope/limit joint variants
+//   (the B7 deferred list - a pn >= 0 clamp would create the contact-style
+//   feedback), (c) an iterative block solve with true warm-start injection
+//   (the B5/B14 records govern the safety form), or (d) any design where
+//   the applied impulse reads the accumulator. Until then the accumulator
+//   stays a per-substep observability lane and the round-trip stays
+//   lossless (lam_old == 0).
 // ============================================================================
 // ============================================================================
 // ARC B DEEPENING - STAGE B6: CCD (continuous collision detection) via

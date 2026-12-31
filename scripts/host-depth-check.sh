@@ -2373,6 +2373,12 @@ extern int nh3d_set_material_emission_3d(float er, float eg, float eb);
 // material flag consumed by BOTH main-pipeline fragment stages).
 extern int nh3d_set_material_unlit_3d(int enabled);
 extern int nh3d_set_material_alpha_3d(float alpha);
+// Arc C part 11 (slot textures): the GPU-lane slot-texture setters (wrappers;
+// the NULL-host core forms below for the refusal tests only - the
+// cast-compatible core declaration pattern).
+extern int nh3d_set_material_occ_strength_3d(float strength);
+extern int nh3d_set_slot_texture_3d(int kind, const uint8_t *px, int w, int h);
+extern int nh3d_clear_slot_texture_3d(int kind);
 // Round-136 (Arc C part 10): the SKINNING-lane texture-gate setter (wrapper +
 // NULL-host core form for the refusal test only - the cast-compatible core
 // declaration pattern above).
@@ -2387,6 +2393,13 @@ extern int nh3d_set_material_pbr(const void *h, int enabled);
 extern int nh3d_set_material_emission(const void *h, float er, float eg, float eb);
 extern int nh3d_set_material_unlit(const void *h, int enabled);
 extern int nh3d_set_material_alpha(const void *h, float alpha);
+// Arc C part 11: core forms for the NULL-host refusal tests only (the
+// cast-compatible pattern above; the real parameters are const Nh3dHost* /
+// uint32_t dimensions - NULL passes cleanly at the ABI level and the core
+// refuses BEFORE any dereference).
+extern int nh3d_set_slot_texture(const void *h, int kind, const uint8_t *px, uint32_t w, uint32_t hgt);
+extern int nh3d_clear_slot_texture(const void *h, int kind);
+extern int nh3d_set_material_occ_strength(const void *h, float strength);
 // Round 108 multi-light shadow slots: the indexed wrapper surface (slot 0 =
 // the former singleton; out-of-range slots refuse closed C-side).
 extern int nh3d_shadow_set_light_at_3d(const float *dir, int slot);
@@ -3157,6 +3170,52 @@ static float s_pixel_expect_sh(int px, int py, const float *dr0, const float *dr
     if (vd > mid + band) return s1;
     float tb = (vd - (mid - band)) / (2.0f * band);
     return s0 + (s1 - s0) * tb;
+}
+
+// Arc C part 11 (ST section): slot-texture witness fills. make_slot_bands
+// fills a 256x256 RGBA image with three x-bands (A: x<32, B: 32..63,
+// C: 64..95) + filler (x>=96) - the band structure matches the MA atlas's
+// probe texels (18/50/82 land >= 14 texels inside their bands, so bilinear
+// taps never mix bands - the R134 purity discipline). make_slot_solid fills
+// one color everywhere (the white-equivalent MR shape: B=G=255 samples 1.0).
+// make_slot_mr_split fills the Q-scene MR split (x<144 metal-smooth B=255/
+// G=0; else dielectric-rough B=0/G=255 - the Q quad's UV footprint [0.5,
+// 0.625] maps to texel x [128,160); the probes at texel ~137/~153 sit
+// >= 7 texels inside their halves, taps pure).
+static void make_slot_bands(uint8_t *px,
+                            uint8_t ra, uint8_t ga, uint8_t ba,
+                            uint8_t rb, uint8_t gb, uint8_t bb,
+                            uint8_t rc, uint8_t gc, uint8_t bc,
+                            uint8_t rf, uint8_t gf, uint8_t bf) {
+    for (int y = 0; y < 256; y++) {
+        for (int x = 0; x < 256; x++) {
+            uint8_t r, g, b;
+            if (x < 32) { r = ra; g = ga; b = ba; }
+            else if (x < 64) { r = rb; g = gb; b = bb; }
+            else if (x < 96) { r = rc; g = gc; b = bc; }
+            else { r = rf; g = gf; b = bf; }
+            size_t i = ((size_t)y * 256 + (size_t)x) * 4;
+            px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255;
+        }
+    }
+}
+static void make_slot_solid(uint8_t *px, uint8_t r, uint8_t g, uint8_t b) {
+    for (int y = 0; y < 256; y++) {
+        for (int x = 0; x < 256; x++) {
+            size_t i = ((size_t)y * 256 + (size_t)x) * 4;
+            px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255;
+        }
+    }
+}
+static void make_slot_mr_split(uint8_t *px) {
+    for (int y = 0; y < 256; y++) {
+        for (int x = 0; x < 256; x++) {
+            size_t i = ((size_t)y * 256 + (size_t)x) * 4;
+            if (x < 144) { px[i] = 0; px[i + 1] = 0; px[i + 2] = 255; }   // metal-smooth
+            else { px[i] = 0; px[i + 1] = 255; px[i + 2] = 0; }           // dielectric-rough
+            px[i + 3] = 255;
+        }
+    }
 }
 
 int main(int argc, char **argv) {
@@ -9304,6 +9363,413 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SC8 restore emission rc");
     CHECK(nh3d_set_material_unlit_3d(0) == 0, "SC8 restore unlit rc");
     CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SC8 restore alpha rc");
+
+    // SECTION ST (Arc C part 11): GPU-lane SLOT TEXTURES - the import arc's
+    // top remaining item (the R136 CPU-arm consumption vocabulary mirrored
+    // GPU-side). The mesh lane's layouts carry bindings 7/8/9 (MR/OCC/EMI);
+    // fs_mesh/fs_mesh_alpha consume OCC (ambient-floor scaling) + EMI
+    // (emission multiply); fs_mesh_pbr additionally consumes MR per-texel
+    // (metallic = B, roughness = G). SCENE: the standing MA quad + atlas
+    // (tile 0 RED / tile 1 BLUE / tile 2 GRAY at probes (4,4)/(12,4)/(20,4))
+    // for the Lambert-family witnesses; the Q scene (qwv/qvp - camera
+    // (0,0,7) closed-form extraction) for the PBR witnesses. EXACT-ORACLE
+    // DESIGN (the MA/MB discipline extended): light (0,0,1) -> lam = 1.0
+    // EXACT; ambient 0.5 -> k = ao*0.5 + 0.5; shadow all-lit (ST0 reset) ->
+    // sh = 1.0; slot textures are 256x256 band-structured PNG-free fills
+    // whose probe texels sit >= 14 texels inside their bands (bilinear taps
+    // never mix bands). Expected bytes are round-to-nearest of ideal values;
+    // every asserted value sits >= 0.2 from a .5 quantization boundary OR is
+    // an exact integer/dyadic product (margins documented per check; ulp
+    // exposure ~1e-4). The NRM deferral (no tangents) is pinned at the API
+    // surface by the ST6 refusal battery (kind 1 refuses closed).
+    int stgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    CHECK(nh3d_shadow_set_light_3d(madeflight) == 0, "ST0 shadow all-lit reset rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "ST0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "ST0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "ST0 unlit off rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "ST0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "ST0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "ST0 strength default rc");
+    // Idempotent clears on the already-default kinds (rc 0, NO work - the
+    // view-equality short-circuit).
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "ST0 clear MR idempotent rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "ST0 clear OCC idempotent rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "ST0 clear EMI idempotent rc");
+    // ST0. BASELINE DEGENERATION under the slot machinery: the default state
+    // (white slots) renders the raw texels EXACTLY - the extended layout is
+    // invisible to no-slot consumers (the harness-level neutrality witness;
+    // the demo's slot-neutrality twin).
+    static uint8_t stfr0[W * H * 4];
+    {
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST0 baseline draw rc");
+        CHECK(nh_composite() == 0, "ST0 baseline composite");
+        CHECK(nh_copy_pixels(stfr0, (size_t)(W * H * 4)) == 0, "ST0 baseline copy");
+        CHECK(UPXC(stfr0, 4, 4, 2) == 255 && UPXC(stfr0, 4, 4, 1) == 0 && UPXC(stfr0, 4, 4, 0) == 0 &&
+              UPXC(stfr0, 12, 4, 2) == 0 && UPXC(stfr0, 12, 4, 1) == 0 && UPXC(stfr0, 12, 4, 0) == 255 &&
+              UPXC(stfr0, 20, 4, 2) == 128 && UPXC(stfr0, 20, 4, 1) == 128 && UPXC(stfr0, 20, 4, 0) == 128,
+              "ST0 default-state degeneration: raw texels EXACT under the slot machinery");
+    }
+    // ST1. OCC AMBIENT-FLOOR SCALING (exact): the checker OCC texture (band A
+    // r=0 -> ao = 1 + (0-1)*0.5 = 0.5 EXACTLY; band B r=255 -> ao = 1.0) at
+    // strength 0.5 scales the AMBIENT floor only: probe 1 (RED tile) k =
+    // 0.5*0.5 + 0.5*1 = 0.75 -> (191.25 -> 191, margin 0.25 from the .5
+    // boundary, round-to-nearest); probe 2 (BLUE, ao=1) k = 1 -> (0,0,255)
+    // EXACT; probe 3 (GRAY, ao=0.5) k = 0.75 -> (96,96,96) EXACT (dyadic).
+    static uint8_t st_occ1[256 * 256 * 4];
+    static uint8_t st_occ_u[256 * 256 * 4];
+    static uint8_t st_emi[256 * 256 * 4];
+    static uint8_t st_mr[256 * 256 * 4];
+    static uint8_t st_mrw[256 * 256 * 4];
+    make_slot_bands(st_occ1, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255);
+    make_slot_solid(st_occ_u, 0, 0, 0);
+    make_slot_bands(st_emi, 64, 64, 64, 32, 32, 32, 16, 16, 16, 255, 255, 255);
+    make_slot_mr_split(st_mr);
+    make_slot_solid(st_mrw, 0, 255, 255);
+    {
+        CHECK(nh3d_set_slot_texture_3d(2, st_occ1, 256, 256) == 0, "ST1 OCC upload rc");
+        CHECK(nh3d_set_material_occ_strength_3d(0.5f) == 0, "ST1 strength 0.5 rc");
+        static uint8_t stfr1[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST1 draw rc");
+        CHECK(nh_composite() == 0, "ST1 composite");
+        CHECK(nh_copy_pixels(stfr1, (size_t)(W * H * 4)) == 0, "ST1 copy");
+        CHECK(UPXC(stfr1, 4, 4, 2) == 191 && UPXC(stfr1, 4, 4, 1) == 0 && UPXC(stfr1, 4, 4, 0) == 0 &&
+              UPXC(stfr1, 12, 4, 2) == 0 && UPXC(stfr1, 12, 4, 1) == 0 && UPXC(stfr1, 12, 4, 0) == 255 &&
+              UPXC(stfr1, 20, 4, 2) == 96 && UPXC(stfr1, 20, 4, 1) == 96 && UPXC(stfr1, 20, 4, 0) == 96,
+              "ST1 OCC ambient-scaling EXACT (191,0,0)@0.25-margin / (0,0,255) / (96,96,96)");
+        int st1d = 0;
+        for (size_t k = 0; k < sizeof(stfr1); k++) { if (stfr0[k] != stfr1[k]) st1d++; }
+        printf("[hdcheck] ST1 OCC-vs-baseline framediff=%d\n", st1d);
+        CHECK(st1d > 0, "ST1 OCC texture CONSUMED (frame differs from the white-default baseline)");
+    }
+    // ST1b. DIRECT-LIGHT-NOT-OCCLUDED (the R136 CPU-arm anchor precedent):
+    // ambient ZERO -> k = ao*0 + 1*lam = lam REGARDLESS of ao - the occluded
+    // band renders the raw texel EXACTLY (the direct term never sees the
+    // occlusion factor).
+    {
+        static uint8_t stfr1b[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.0f) == 0, "ST1b draw rc");
+        CHECK(nh_composite() == 0, "ST1b composite");
+        CHECK(nh_copy_pixels(stfr1b, (size_t)(W * H * 4)) == 0, "ST1b copy");
+        CHECK(UPXC(stfr1b, 4, 4, 2) == 255 && UPXC(stfr1b, 4, 4, 1) == 0 && UPXC(stfr1b, 4, 4, 0) == 0,
+              "ST1b ambient-zero: the occluded band renders the raw texel EXACTLY (direct light unoccluded)");
+    }
+    // ST2. EMI MULTIPLY (exact, per-channel) + UNLIT SURVIVAL: the EMI texture
+    // (band A (64,64,64) / band B (32,32,32) / band C (16,16,16)) multiplies
+    // the emission factors (1,1,1) over the lit result; OCC cleared (ao=1,
+    // k=1). Probe 1 (RED): (255,0,0)+(64,64,64) -> R saturates (319 -> 255
+    // EXACT clamp), G/B = 64 EXACT (the per-channel proof). Probe 2 (BLUE):
+    // (0,0,255)+(32,32,32) -> (32,32,255) (B saturates). Probe 3 (GRAY):
+    // (128,128,128)+(16,16,16) -> (144,144,144) EXACT-integer. Unlit survival
+    // under malB (lam=0) at the GRAY probe (every value an exact integer - no
+    // .5 boundary anywhere): the LIT frame is 0.5*texel + emi -> 64+16 =
+    // (80,80,80) EXACT; the UNLIT frame drops the lighting term -> 128+16 =
+    // (144,144,144) EXACT - the two DIFFER (flag consumed) and the unlit
+    // frame carries the multiplied emission (EMI survives unlit - emission is
+    // not a light). (The demo's slot-emi-lit BL probe pins the black-texel
+    // zeroing class; this section stays boundary-free.)
+    {
+        CHECK(nh3d_clear_slot_texture_3d(2) == 0, "ST2 OCC clear rc");
+        CHECK(nh3d_set_slot_texture_3d(3, st_emi, 256, 256) == 0, "ST2 EMI upload rc");
+        CHECK(nh3d_set_material_emission_3d(1.0f, 1.0f, 1.0f) == 0, "ST2 emission rc");
+        static uint8_t stfr2[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST2 lit draw rc");
+        CHECK(nh_composite() == 0, "ST2 lit composite");
+        CHECK(nh_copy_pixels(stfr2, (size_t)(W * H * 4)) == 0, "ST2 lit copy");
+        CHECK(UPXC(stfr2, 4, 4, 2) == 255 && UPXC(stfr2, 4, 4, 1) == 64 && UPXC(stfr2, 4, 4, 0) == 64 &&
+              UPXC(stfr2, 12, 4, 2) == 32 && UPXC(stfr2, 12, 4, 1) == 32 && UPXC(stfr2, 12, 4, 0) == 255 &&
+              UPXC(stfr2, 20, 4, 2) == 144 && UPXC(stfr2, 20, 4, 1) == 144 && UPXC(stfr2, 20, 4, 0) == 144,
+              "ST2 EMI multiply EXACT (255,64,64) / (32,32,255) / (144,144,144)");
+        // Unlit survival pair under malB (lam = 0 EXACT) at the GRAY probe.
+        static uint8_t stfr2a[W * H * 4], stfr2b[W * H * 4];
+        CHECK(MA_DRAW(malB, 0.5f) == 0, "ST2 lit-malB draw rc");
+        CHECK(nh_composite() == 0, "ST2 lit-malB composite");
+        CHECK(nh_copy_pixels(stfr2a, (size_t)(W * H * 4)) == 0, "ST2 lit-malB copy");
+        CHECK(UPXC(stfr2a, 20, 4, 2) == 80 && UPXC(stfr2a, 20, 4, 1) == 80 && UPXC(stfr2a, 20, 4, 0) == 80,
+              "ST2 lit-malB k=0.5 EXACT (80,80,80) - 64+16 integer");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "ST2 unlit on rc");
+        CHECK(MA_DRAW(malB, 0.5f) == 0, "ST2 unlit-malB draw rc");
+        CHECK(nh_composite() == 0, "ST2 unlit-malB composite");
+        CHECK(nh_copy_pixels(stfr2b, (size_t)(W * H * 4)) == 0, "ST2 unlit-malB copy");
+        CHECK(UPXC(stfr2b, 20, 4, 2) == 144 && UPXC(stfr2b, 20, 4, 1) == 144 && UPXC(stfr2b, 20, 4, 0) == 144,
+              "ST2 unlit-malB EXACT (144,144,144) - EMI multiply SURVIVES unlit");
+        int st2d = 0;
+        for (size_t k = 0; k < sizeof(stfr2a); k++) { if (stfr2a[k] != stfr2b[k]) st2d++; }
+        printf("[hdcheck] ST2 unlit-vs-lit framediff=%d\n", st2d);
+        CHECK(st2d > 0, "ST2 FLAG CONSUMED: unlit differs from lit under the same light");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "ST2 unlit off rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "ST2 emission zero rc");
+        CHECK(nh3d_clear_slot_texture_3d(3) == 0, "ST2 EMI clear rc");
+    }
+    // ST3. MR PER-TEXEL CONSUMPTION (the PBR variant; the Q scene - camera
+    // (0,0,7) closed-form extraction, quad UV footprint [0.5,0.625] -> slot
+    // texel x [128,160); the split at 144 puts probe (26,32) ~texel 137 in
+    // the metal-smooth half and probe (38,32) ~texel 153 in the
+    // dielectric-rough half, taps pure). (a) The BINARY stage PROVABLY
+    // IGNORES the MR texture (framediff 0 bound vs cleared). (b) The PBR
+    // variant CONSUMES it per-texel (framediff > 0 bound vs cleared AND the
+    // bound frame's two probes DIFFER - the divergence is SPATIAL). (c) The
+    // white-equivalent MR (B=G=255 -> m/r = factor x 1.0 IEEE-exactly) renders
+    // byte-identically to the cleared default (framediff 0 - the setter
+    // lifecycle's neutrality). (d) OCC under PBR scales the additive ambient
+    // FLOOR only (directional: every channel <= the cleared twin, at least
+    // one strictly darker - base*(ao*amb) halves while the GGX kernel never
+    // sees ao).
+    {
+        static uint8_t stfr3a[W * H * 4], stfr3b[W * H * 4];
+        CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 1.0f, 1.0f) == 0, "ST3 albedo/mf/rf rc");
+        // (a) binary-ignore: bound vs cleared under the BINARY pipeline.
+        CHECK(nh3d_set_slot_texture_3d(0, st_mr, 256, 256) == 0, "ST3a MR upload rc");
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, malA, 0.25f, 1) == 0, "ST3a bound draw rc");
+        CHECK(nh_composite() == 0, "ST3a bound composite");
+        CHECK(nh_copy_pixels(stfr3a, (size_t)(W * H * 4)) == 0, "ST3a bound copy");
+        CHECK(nh3d_clear_slot_texture_3d(0) == 0, "ST3a MR clear rc");
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, malA, 0.25f, 1) == 0, "ST3a cleared draw rc");
+        CHECK(nh_composite() == 0, "ST3a cleared composite");
+        CHECK(nh_copy_pixels(stfr3b, (size_t)(W * H * 4)) == 0, "ST3a cleared copy");
+        int st3ad = 0;
+        for (size_t k = 0; k < sizeof(stfr3a); k++) { if (stfr3a[k] != stfr3b[k]) st3ad++; }
+        printf("[hdcheck] ST3a binary-MR-ignore framediff=%d\n", st3ad);
+        CHECK(st3ad == 0, "ST3a binary stage PROVABLY IGNORES the MR texture");
+        // (b) PBR-consumes: bound vs cleared under the knob + spatial split.
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "ST3b PBR on rc");
+        CHECK(nh3d_set_slot_texture_3d(0, st_mr, 256, 256) == 0, "ST3b MR upload rc");
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, malA, 0.25f, 1) == 0, "ST3b bound draw rc");
+        CHECK(nh_composite() == 0, "ST3b bound composite");
+        CHECK(nh_copy_pixels(stfr3a, (size_t)(W * H * 4)) == 0, "ST3b bound copy");
+        CHECK(nh3d_clear_slot_texture_3d(0) == 0, "ST3b MR clear rc");
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, malA, 0.25f, 1) == 0, "ST3b cleared draw rc");
+        CHECK(nh_composite() == 0, "ST3b cleared composite");
+        CHECK(nh_copy_pixels(stfr3b, (size_t)(W * H * 4)) == 0, "ST3b cleared copy");
+        int st3bd = 0;
+        for (size_t k = 0; k < sizeof(stfr3a); k++) { if (stfr3a[k] != stfr3b[k]) st3bd++; }
+        int st3bsp = (UPXC(stfr3a, 26, 32, 2) != UPXC(stfr3a, 38, 32, 2)) ||
+                     (UPXC(stfr3a, 26, 32, 1) != UPXC(stfr3a, 38, 32, 1)) ||
+                     (UPXC(stfr3a, 26, 32, 0) != UPXC(stfr3a, 38, 32, 0));
+        printf("[hdcheck] ST3b PBR-MR-consumes framediff=%d spatial=%d tl=(%d,%d,%d) tr=(%d,%d,%d)\n",
+               st3bd, st3bsp,
+               UPXC(stfr3a, 26, 32, 2), UPXC(stfr3a, 26, 32, 1), UPXC(stfr3a, 26, 32, 0),
+               UPXC(stfr3a, 38, 32, 2), UPXC(stfr3a, 38, 32, 1), UPXC(stfr3a, 38, 32, 0));
+        CHECK(st3bd > 0, "ST3b PBR variant CONSUMES the MR texture (bound differs from cleared)");
+        CHECK(st3bsp, "ST3b the divergence is SPATIAL (metal-smooth vs dielectric-rough probes differ - per-texel, not uniform)");
+        // (c) white-equivalent neutrality: solid (0,255,255) x flat factors ==
+        // the cleared default (factor x 1.0 IEEE-exactly).
+        CHECK(nh3d_set_slot_texture_3d(0, st_mrw, 256, 256) == 0, "ST3c white-equiv MR upload rc");
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, malA, 0.25f, 1) == 0, "ST3c draw rc");
+        CHECK(nh_composite() == 0, "ST3c composite");
+        CHECK(nh_copy_pixels(stfr3a, (size_t)(W * H * 4)) == 0, "ST3c copy");
+        int st3cd = 0;
+        for (size_t k = 0; k < sizeof(stfr3b); k++) { if (stfr3b[k] != stfr3a[k]) st3cd++; }
+        printf("[hdcheck] ST3c white-equiv neutrality framediff=%d\n", st3cd);
+        CHECK(st3cd == 0, "ST3c white-equivalent MR (B=G=255) x flat factors == cleared default EXACTLY");
+        // (d) OCC under PBR: the ambient floor halves (directional witness).
+        CHECK(nh3d_clear_slot_texture_3d(0) == 0, "ST3d MR clear rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 1.0f, 1.0f) == 0, "ST3d albedo white rc");
+        CHECK(nh3d_set_slot_texture_3d(2, st_occ_u, 256, 256) == 0, "ST3d OCC upload rc");
+        CHECK(nh3d_set_material_occ_strength_3d(0.5f) == 0, "ST3d strength 0.5 rc");
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, malA, 0.25f, 1) == 0, "ST3d OCC-bound draw rc");
+        CHECK(nh_composite() == 0, "ST3d OCC-bound composite");
+        CHECK(nh_copy_pixels(stfr3a, (size_t)(W * H * 4)) == 0, "ST3d OCC-bound copy");
+        CHECK(nh3d_clear_slot_texture_3d(2) == 0, "ST3d OCC clear rc");
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, malA, 0.25f, 1) == 0, "ST3d cleared draw rc");
+        CHECK(nh_composite() == 0, "ST3d cleared composite");
+        CHECK(nh_copy_pixels(stfr3b, (size_t)(W * H * 4)) == 0, "ST3d cleared copy");
+        int st3dd = 0, st3dle = 1;   // d = framediff; le = every channel <= twin
+        for (size_t k = 0; k < sizeof(stfr3a); k++) {
+            if (stfr3a[k] != stfr3b[k]) st3dd++;
+            if (stfr3a[k] > stfr3b[k]) st3dle = 0;
+        }
+        int st3dlT = 0;   // at least one channel strictly darker somewhere
+        for (size_t k = 0; k < sizeof(stfr3a); k++) { if (stfr3a[k] < stfr3b[k]) { st3dlT = 1; break; } }
+        printf("[hdcheck] ST3d PBR-OCC directional framediff=%d le=%d strict=%d\n", st3dd, st3dle, st3dlT);
+        CHECK(st3dd > 0 && st3dle && st3dlT, "ST3d OCC scales the PBR ambient FLOOR only (every channel <= twin, at least one strictly darker)");
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "ST3d PBR off rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "ST3d strength default rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "ST3d material defaults rc");
+    }
+    // ST4. ALPHA-VARIANT INHERITANCE (the R135 binding-6 inheritance precedent
+    // extended): the transparent pipeline variant wraps the SHARED main layout,
+    // so bindings 7/8/9 ride along automatically - fs_mesh_alpha consumes the
+    // OCC texture over the inherited entries. EXACT src-over oracle (the MB2
+    // parity-safe class): the flat (100,100,100) emission canvas (unlit black
+    // albedo, depth 0.75) then the translucent overlay (mbq4, depth 0.7 passes
+    // the strict-Less test; alpha 0.5 -> ea = 0.5 x 1.0; uniform OCC r=0 at
+    // strength 0.5 -> ao = 0.5 -> k = 0.75; the GRAY-tile texel 128 x 0.75 =
+    // 96 EXACT-integer source): out = 0.5*96 + 0.5*100 = (98,98,98) EXACT at
+    // the gray-tile probes (32,32)/(60,60) - integer s+d with even sum under
+    // dyadic coverage (no .5 boundary anywhere). The cleared twin (ao=1 ->
+    // k=1 -> src=128 -> out=(114,114,114)) DIFFERS (the alpha stage consumes
+    // the inherited binding).
+    {
+        CHECK(nh3d_clear_slot_texture_3d(3) == 0, "ST4 EMI clear rc (idempotent)");
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "ST4 canvas albedo rc");
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "ST4 canvas emission rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "ST4 canvas unlit rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "ST4 canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "ST4 canvas draw rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "ST4 overlay albedo rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "ST4 overlay emission rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "ST4 overlay unlit off rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "ST4 overlay alpha rc");
+        CHECK(nh3d_set_slot_texture_3d(2, st_occ_u, 256, 256) == 0, "ST4 OCC upload rc");
+        CHECK(nh3d_set_material_occ_strength_3d(0.5f) == 0, "ST4 strength 0.5 rc");
+        static uint8_t stfr4[W * H * 4], stfr4t[W * H * 4];
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "ST4 overlay draw rc");
+        CHECK(nh_composite() == 0, "ST4 composite");
+        CHECK(nh_copy_pixels(stfr4, (size_t)(W * H * 4)) == 0, "ST4 copy");
+        CHECK(UPXC(stfr4, 32, 32, 2) == 98 && UPXC(stfr4, 32, 32, 1) == 98 && UPXC(stfr4, 32, 32, 0) == 98 &&
+              UPXC(stfr4, 60, 60, 2) == 98 && UPXC(stfr4, 60, 60, 1) == 98 && UPXC(stfr4, 60, 60, 0) == 98,
+              "ST4 alpha-variant OCC src-over EXACT (98,98,98) over the (100,100,100) canvas");
+        CHECK(nh3d_clear_slot_texture_3d(2) == 0, "ST4 OCC clear rc");
+        // The twin needs a FRESH canvas (the first overlay left its composite
+        // in the target - compositing onto THAT would double-blend instead of
+        // measuring the cleared-twin oracle).
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "ST4 twin canvas albedo rc");
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "ST4 twin canvas emission rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "ST4 twin canvas unlit rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "ST4 twin canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "ST4 twin canvas draw rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "ST4 twin overlay albedo rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "ST4 twin overlay emission rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "ST4 twin overlay unlit off rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "ST4 twin overlay alpha rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "ST4 twin overlay draw rc");
+        CHECK(nh_composite() == 0, "ST4 twin composite");
+        CHECK(nh_copy_pixels(stfr4t, (size_t)(W * H * 4)) == 0, "ST4 twin copy");
+        CHECK(UPXC(stfr4t, 32, 32, 2) == 114 && UPXC(stfr4t, 32, 32, 1) == 114 && UPXC(stfr4t, 32, 32, 0) == 114,
+              "ST4 cleared-twin (114,114,114) EXACT (ao=1 -> k=1 -> src=128)");
+        int st4d = 0;
+        for (size_t k = 0; k < sizeof(stfr4); k++) { if (stfr4[k] != stfr4t[k]) st4d++; }
+        printf("[hdcheck] ST4 alpha-OCC consumption framediff=%d\n", st4d);
+        CHECK(st4d > 0, "ST4 the alpha variant CONSUMES the inherited OCC binding");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "ST4 alpha default rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "ST4 strength default rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "ST4 material defaults rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "ST4 emission zero rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "ST4 unlit off rc");
+    }
+    // ST5. SETTER LIFECYCLE + RESIZE INTERACTION: (a) swap/clear/re-set -
+    // the bound frame differs from the cleared frame AND the re-set frame
+    // restores BYTE-IDENTICALLY (the rollback-safe rebuild lifecycle; the
+    // P0 probe's F5 pattern at harness level). (b) RESIZE with slots bound:
+    // the resolution change rebuilds every capturing bind group through the
+    // standing helpers, which recapture the CURRENT slot views LIVE (slot
+    // views are resolution-STABLE - NO new capture sites join the rebuild
+    // list); after the all-lit reset the redraw is BYTE-IDENTICAL to the
+    // pre-resize frame (a stale/dropped slot entry would abort the submit or
+    // misrender). (c) The PBR group's rebuild carries the slot views too
+    // (structural: the post-resize PBR draw validates + renders).
+    {
+        static uint8_t stfr5a[W * H * 4], stfr5b[W * H * 4], stfr5c[W * H * 4];
+        CHECK(nh3d_set_slot_texture_3d(2, st_occ1, 256, 256) == 0, "ST5a OCC upload rc");
+        CHECK(nh3d_set_material_occ_strength_3d(0.5f) == 0, "ST5a strength 0.5 rc");
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST5a bound draw rc");
+        CHECK(nh_composite() == 0, "ST5a bound composite");
+        CHECK(nh_copy_pixels(stfr5a, (size_t)(W * H * 4)) == 0, "ST5a bound copy");
+        CHECK(nh3d_clear_slot_texture_3d(2) == 0, "ST5a clear rc");
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST5a cleared draw rc");
+        CHECK(nh_composite() == 0, "ST5a cleared composite");
+        CHECK(nh_copy_pixels(stfr5b, (size_t)(W * H * 4)) == 0, "ST5a cleared copy");
+        int st5ad = 0;
+        for (size_t k = 0; k < sizeof(stfr5a); k++) { if (stfr5a[k] != stfr5b[k]) st5ad++; }
+        CHECK(st5ad > 0, "ST5a the bound frame differs from the cleared frame");
+        CHECK(nh3d_set_slot_texture_3d(2, st_occ1, 256, 256) == 0, "ST5a re-set rc");
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST5a re-set draw rc");
+        CHECK(nh_composite() == 0, "ST5a re-set composite");
+        CHECK(nh_copy_pixels(stfr5c, (size_t)(W * H * 4)) == 0, "ST5a re-set copy");
+        int st5ab = 0;
+        for (size_t k = 0; k < sizeof(stfr5a); k++) { if (stfr5a[k] != stfr5c[k]) st5ab++; }
+        printf("[hdcheck] ST5a swap framediff=%d swap-back framediff=%d\n", st5ad, st5ab);
+        CHECK(st5ab == 0, "ST5a swap-back to the same texture restores BYTE-IDENTICALLY");
+        // (b) resize with the slot bound: frame W (pre-resize, OCC bound +
+        // all-lit) vs frame V (post-resize + all-lit reset) - identical.
+        static uint8_t stfr5w[W * H * 4], stfr5v[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST5b pre-resize draw rc");
+        CHECK(nh_composite() == 0, "ST5b pre-resize composite");
+        CHECK(nh_copy_pixels(stfr5w, (size_t)(W * H * 4)) == 0, "ST5b pre-resize copy");
+        CHECK(nh3d_shadow_set_resolution_3d(384) == 0, "ST5b resize 384 rc");
+        CHECK(nh3d_shadow_set_light_3d(madeflight) == 0, "ST5b all-lit reset rc");
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST5b post-resize draw rc");
+        CHECK(nh_composite() == 0, "ST5b post-resize composite");
+        CHECK(nh_copy_pixels(stfr5v, (size_t)(W * H * 4)) == 0, "ST5b post-resize copy");
+        int st5bb = 0;
+        for (size_t k = 0; k < sizeof(stfr5w); k++) { if (stfr5w[k] != stfr5v[k]) st5bb++; }
+        printf("[hdcheck] ST5b resize neutrality framediff=%d\n", st5bb);
+        CHECK(st5bb == 0, "ST5b the resize rebuild recaptured the slot view LIVE (frame byte-identical)");
+        CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "ST5b restore 512 rc");
+        CHECK(nh3d_shadow_set_light_3d(madeflight) == 0, "ST5b restore all-lit rc");
+        // (c) the PBR group's rebuild carries the slot views (structural).
+        CHECK(nh3d_set_slot_texture_3d(0, st_mr, 256, 256) == 0, "ST5c MR upload rc");
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "ST5c PBR on rc");
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, malA, 0.25f, 1) == 0, "ST5c post-resize PBR draw rc");
+        CHECK(nh_composite() == 0, "ST5c PBR composite");
+        CHECK(nh3d_error_gen() == stgen0, "ST5c the whole ST run fired ZERO Path-A errors so far");
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "ST5c PBR off rc");
+        CHECK(nh3d_clear_slot_texture_3d(0) == 0, "ST5c MR clear rc");
+    }
+    // ST6. INVALID-INPUT REFUSAL + behavioral no-mutation: the NRM kind
+    // refuses closed (the tangent prerequisite - the deferral pinned at the
+    // API surface), unknown/negative kinds refuse, NULL pixels refuse, zero/
+    // negative dimensions refuse (the wrapper's int-domain guard), NaN/inf
+    // strength refuses, and the CORE entries refuse a NULL host - every
+    // refusal leaves the state byte-identical (the post-refusal redraw equals
+    // the pre-refusal frame).
+    {
+        static uint8_t stpx[16];
+        memset(stpx, 0x80, sizeof(stpx));
+        static uint8_t stfr6a[W * H * 4], stfr6b[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST6 pre-draw rc");
+        CHECK(nh_composite() == 0, "ST6 pre composite");
+        CHECK(nh_copy_pixels(stfr6a, (size_t)(W * H * 4)) == 0, "ST6 pre copy");
+        CHECK(nh3d_set_slot_texture_3d(1, stpx, 4, 4) == 1, "ST6 NRM kind REFUSED (tangent deferral)");
+        CHECK(nh3d_set_slot_texture_3d(4, stpx, 4, 4) == 1, "ST6 unknown kind 4 REFUSED");
+        CHECK(nh3d_set_slot_texture_3d(-1, stpx, 4, 4) == 1, "ST6 negative kind REFUSED");
+        CHECK(nh3d_set_slot_texture_3d(0, NULL, 4, 4) == 1, "ST6 NULL pixels REFUSED");
+        CHECK(nh3d_set_slot_texture_3d(2, stpx, 0, 4) == 1, "ST6 zero width REFUSED");
+        CHECK(nh3d_set_slot_texture_3d(2, stpx, 4, -1) == 1, "ST6 negative height REFUSED");
+        CHECK(nh3d_clear_slot_texture_3d(1) == 1, "ST6 NRM clear REFUSED");
+        CHECK(nh3d_clear_slot_texture_3d(5) == 1, "ST6 unknown clear kind REFUSED");
+        float snan = 0.0f / 0.0f;
+        float s_inf = 1.0f / 0.0f;
+        CHECK(nh3d_set_material_occ_strength_3d(snan) == 1, "ST6 NaN strength REFUSED");
+        CHECK(nh3d_set_material_occ_strength_3d(s_inf) == 1, "ST6 inf strength REFUSED");
+        CHECK(nh3d_set_slot_texture(NULL, 0, stpx, 4, 4) == 1, "ST6 NULL host core REFUSED");
+        CHECK(nh3d_clear_slot_texture(NULL, 0) == 1, "ST6 NULL host core clear REFUSED");
+        CHECK(nh3d_set_material_occ_strength(NULL, 1.0f) == 1, "ST6 NULL host core strength REFUSED");
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST6 post-draw rc");
+        CHECK(nh_composite() == 0, "ST6 post composite");
+        CHECK(nh_copy_pixels(stfr6b, (size_t)(W * H * 4)) == 0, "ST6 post copy");
+        int st6d = 0;
+        for (size_t k = 0; k < sizeof(stfr6a); k++) { if (stfr6a[k] != stfr6b[k]) st6d++; }
+        printf("[hdcheck] ST6 refusal no-mutation framediff=%d\n", st6d);
+        CHECK(st6d == 0, "ST6 refusals left the render byte-identical (no mutation)");
+    }
+    // ST7. DETERMINISM + terminal hygiene: twin renders byte-identical; the
+    // counter STILL at the ST0 baseline (the whole section - including the
+    // resize - fired ZERO Path-A errors); every slot kind cleared + the
+    // default material state restored.
+    {
+        static uint8_t stfr7a[W * H * 4], stfr7b[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST7 twin 1 rc");
+        CHECK(nh_composite() == 0, "ST7 twin 1 composite");
+        CHECK(nh_copy_pixels(stfr7a, (size_t)(W * H * 4)) == 0, "ST7 twin 1 copy");
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "ST7 twin 2 rc");
+        CHECK(nh_composite() == 0, "ST7 twin 2 composite");
+        CHECK(nh_copy_pixels(stfr7b, (size_t)(W * H * 4)) == 0, "ST7 twin 2 copy");
+        int st7d = 0;
+        for (size_t k = 0; k < sizeof(stfr7a); k++) { if (stfr7a[k] != stfr7b[k]) st7d++; }
+        printf("[hdcheck] ST7 determinism framediff=%d\n", st7d);
+        CHECK(st7d == 0, "ST7 twin renders byte-identical (determinism)");
+    }
+    CHECK(nh3d_error_gen() == stgen0, "ST7 error counter STILL at the ST0 baseline");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "ST7 clear MR rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "ST7 clear OCC rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "ST7 clear EMI rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "ST7 restore strength rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "ST7 restore material rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "ST7 restore emission rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "ST7 restore unlit rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "ST7 restore alpha rc");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

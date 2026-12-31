@@ -6625,3 +6625,149 @@ test "scene-editor: scroll-aware property row mapper matches the unscrolled form
     // Above the band always misses.
     assert se_prop_row_at_scrolled(nf, 3u64, 50u64) == -1i64
 }
+
+// ------------------------------------------------- Hover highlight (part 17) ---
+// The preview-hover highlight's two core surfaces: se_hover_node (the gate
+// over se_pick_node the renderer composes) and se_preview_proj (the world ->
+// pane-pixel projection the edge overlay strokes through). Both are pure and
+// window-free; the pixel-level witnesses (the wireframe appearing/disappearing
+// with the hover state) live in the check script's scenario AL.
+
+test "scene-editor: se_hover_node hover-off is invalid regardless of position" {
+    // The hov_on=false mirror (the initial state) fails closed to -1 EVEN AT
+    // a position that would hit a mesh node when on - the mirror validity is
+    // the load-bearing gate (the renderer paints nothing while off, so every
+    // pre-part-17 frame stays byte-identical).
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Q".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    // The center pixel WOULD hit (se_pick_node returns 0 there when on)...
+    assert se_pick_node(d, meshes, lay, 798u64, 172u64) == 0i64
+    // ...but hover-off refuses it (and the initial (0,0) mirror too).
+    assert se_hover_node(d, meshes, lay, false, 798u64, 172u64) == -1i64
+    assert se_hover_node(d, meshes, lay, false, 0u64, 0u64) == -1i64
+}
+
+test "scene-editor: se_hover_node on-hover composes se_pick_node exactly" {
+    // With hov_on=true the composition delegates to se_pick_node VERBATIM:
+    // element-wise equivalence across hit / sky / off-pane / border-band
+    // positions (the composition adds no geometry logic of its own, so hover
+    // and click can never disagree).
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Q".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    let xs = Vec.new<u64>()
+    xs.push(798u64) // hit (center)
+    xs.push(648u64) // sky
+    xs.push(100u64) // off-pane (tree region)
+    xs.push(643u64) // border band
+    xs.push(894u64) // sky right of the quad
+    let ys = Vec.new<u64>()
+    ys.push(172u64)
+    ys.push(32u64)
+    ys.push(100u64)
+    ys.push(172u64)
+    ys.push(172u64)
+    let i = 0u64
+    while i < xs.len() {
+        assert se_hover_node(d, meshes, lay, true, xs[i], ys[i]) == se_pick_node(d, meshes, lay, xs[i], ys[i])
+        i = i + 1u64
+    }
+    // The concrete resolutions (the same values se_pick_node pins above).
+    assert se_hover_node(d, meshes, lay, true, 798u64, 172u64) == 0i64
+    assert se_hover_node(d, meshes, lay, true, 648u64, 32u64) == -1i64
+    assert se_hover_node(d, meshes, lay, true, 100u64, 100u64) == -1i64
+    assert se_hover_node(d, meshes, lay, true, 643u64, 172u64) == -1i64
+}
+
+test "scene-editor: se_hover_node resolves the NEAREST node on overlap (pick parity)" {
+    // The nearest-hit resolution rides through the composition unchanged: the
+    // near quad (z=3) wins over the far quad (z=0) under the center ray.
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Far".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    rows.push(("Near".clone(), 0.0f32, 0.0f32, 3.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    assert se_hover_node(d, meshes, lay, true, 798u64, 172u64) == 1i64
+}
+
+test "scene-editor: se_preview_proj maps the camera axis to the exact pane-center pixel" {
+    // The origin (straight down the camera axis) projects to the sub-buffer
+    // center: sx = 644 + 0.5*308 = 798, sy = 28 + 0.5*288 = 172 - dyadic
+    // EXACT (no tan/division rounding on the axis). A point closer along the
+    // axis (z=5, still in front) lands on the SAME pixel (depth does not move
+    // an on-axis point).
+    let cam = se_preview_cam()
+    let vp = rcam_view_proj(cam)
+    let lay = se_layout_default()
+    let p0 = se_preview_proj(vp, lay, cam, v3(0.0f32, 0.0f32, 0.0f32))
+    assert p0.0 == 798i64 && p0.1 == 172i64
+    let p5 = se_preview_proj(vp, lay, cam, v3(0.0f32, 0.0f32, 5.0f32))
+    assert p5.0 == 798i64 && p5.1 == 172i64
+}
+
+test "scene-editor: se_preview_proj off-axis pin (numpy-mirrored float32 chain)" {
+    // P=(0.5, 0.5, 0) projects to window (821, 150). The pin comes from a
+    // numpy float32 mirror of the FULL chain (rcam_view_proj = mat4_mul(proj,
+    // view) over mat4_perspective/mat4_look_at, then mat4_xform_ndc, then the
+    // marker mapping), op-order-faithful; the pixel fractions (0.49, 0.03)
+    // sit far from truncation boundaries, so a 1-ulp matrix difference cannot
+    // flip the integer result. This pins the x AND y mappings + the perspective
+    // division simultaneously (an on-axis pin cannot).
+    let cam = se_preview_cam()
+    let vp = rcam_view_proj(cam)
+    let lay = se_layout_default()
+    let pr = se_preview_proj(vp, lay, cam, v3(0.5f32, 0.5f32, 0.0f32))
+    assert pr.0 == 821i64 && pr.1 == 150i64
+}
+
+test "scene-editor: se_preview_proj refusals (behind camera, off-frustum, degenerate pane)" {
+    let cam = se_preview_cam()
+    let vp = rcam_view_proj(cam)
+    let lay = se_layout_default()
+    // Behind the camera (z=7 > eye z=6, looking -z): the front-of-camera guard
+    // refuses BEFORE the NDC range check (mat4_xform_ndc would pass the raw
+    // point through on degenerate w, and (0,0,7) sits inside [-1,1]^2's x/y -
+    // the bare-range-check caveat this guard closes).
+    let pb = se_preview_proj(vp, lay, cam, v3(0.0f32, 0.0f32, 7.0f32))
+    assert pb.0 == -1i64 && pb.1 == -1i64
+    // Off-frustum (x=10 -> |ndc.x| > 1).
+    let po = se_preview_proj(vp, lay, cam, v3(10.0f32, 0.0f32, 0.0f32))
+    assert po.0 == -1i64 && po.1 == -1i64
+    // Degenerate pane (prev_w <= 8): fail closed even for an on-axis point.
+    let dl = se_layout_default()
+    dl.prev_w = 8u64
+    let pd = se_preview_proj(vp, dl, cam, v3(0.0f32, 0.0f32, 0.0f32))
+    assert pd.0 == -1i64 && pd.1 == -1i64
+}
+
+test "scene-editor: se_preview_proj containment (in-range results stay in the sub-buffer rect)" {
+    // The overlay's safety argument: every NON-refused projection lands inside
+    // [prev_x+4, prev_x+prev_w-4] x [prev_y+4, prev_y+prev_h-4] = [644,952] x
+    // [28,316] (the NDC range check bounds the mapping), so the edge strokes
+    // never leave the canvas region (no separate clip pass, no border-chrome
+    // overlap). Swept over a world grid at z=0.
+    let cam = se_preview_cam()
+    let vp = rcam_view_proj(cam)
+    let lay = se_layout_default()
+    let x = -1.5f32
+    while x <= 1.5f32 {
+        let y = -1.5f32
+        while y <= 1.5f32 {
+            let pr = se_preview_proj(vp, lay, cam, v3(x, y, 0.0f32))
+            if pr.0 >= 0i64 && pr.1 >= 0i64 {
+                assert pr.0 >= 644i64 && pr.0 <= 952i64 && pr.1 >= 28i64 && pr.1 <= 316i64
+            }
+            y = y + 0.25f32
+        }
+        x = x + 0.25f32
+    }
+}

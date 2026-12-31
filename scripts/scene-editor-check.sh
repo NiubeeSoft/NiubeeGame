@@ -259,6 +259,27 @@
 #       ZERO), the clamp holds, wheel-up restores, the property wheel prints
 #       the applied offset + cap, the scrolled frame differs from the control,
 #       and determinism.
+#   28. scenario AL (Arc D deepening part 17): PREVIEW-HOVER HIGHLIGHT - the
+#       R136 deferral's edge-overlay machinery. Hovering the preview pane
+#       resolves the mesh node under the pointer through the core's
+#       se_hover_node (a gate over the R136 se_pick_node stack - hover and
+#       click can never disagree) and overlays its world-space triangle edges
+#       projected via mat4_xform_ndc through the preview camera's view-
+#       projection, stroked 1px in pure green (0,255,0 - exact-RGB distinct
+#       from every chrome color). The existing `hover <x> <y>` hook injects
+#       through the REAL routing; witnesses pin the wireframe appearing on a
+#       mesh hover (countable region + two pinned projection pixels: the
+#       dyadic-exact axis/base pixel (798,172) and the apex-edge pixel
+#       (768,130)), the sky hover painting NOTHING, the hover-off state
+#       reverting BYTE-IDENTICALLY to the sky-only frame, the region MOVING
+#       between nodes (Side vs Arm bounding boxes differ), containment (no
+#       highlight pixel outside the sub-buffer rect), the control frame clean,
+#       and determinism. The MID-PLAY phase pins the pose-following choice:
+#       with Side animated away from its authored pose (animadd/animkey +
+#       playstep 30), the hover wireframe stays EXACTLY at the document pose
+#       (pixel-set-identical to the static frame's wireframe) while the
+#       instance rendering diverges - the highlight follows the DOCUMENT
+#       (consistent with picking), not the instance.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -4753,4 +4774,248 @@ set -e
 [ "$AK_RC" = "0" ] || { echo "FAIL: scenario AK pixel probe"; exit 1; }
 echo "scenario AK green (timeline wheel-scroll moves the row window - active highlight leaves the band, clamp holds, wheel-up restores, props wheel prints offset+cap, control clean, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 41 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario AL (Arc D deepening part 17): PREVIEW-HOVER HIGHLIGHT - hovering
+# the preview pane overlays the hovered mesh node's wireframe (the R136
+# deferral's edge-overlay treatment). Same hierarchy.glb seed as AJ: Side at
+# doc index 1 (tree row 3), Arm at doc index 2 (row 1), Leaf at 3 (row 2).
+# The hover coordinates are AJ's pick witnesses (800,130 = Side, 738,158 =
+# Arm, 700,100 = empty sky), so the highlight resolves to EXACTLY the node a
+# click there would select (se_hover_node delegates to se_pick_node verbatim).
+# Witnesses: the wireframe appears on the Side hover (countable HGH region +
+# the two pinned projection pixels), the sky hover paints NOTHING, the
+# hover-off state (Side then sky) reverts BYTE-IDENTICALLY to the sky-only
+# frame, the region MOVES between nodes (Side vs Arm bboxes differ), no
+# highlight pixel lands outside the sub-buffer rect, the control is clean,
+# and the rerun is byte-identical (determinism).
+# ---------------------------------------------------------------
+GLB="experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB" || { echo "FAIL: $GLB missing"; exit 1; }
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; } > "$WORK/al_ctrl.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; echo "hover 800 130"; } > "$WORK/al_side.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; echo "hover 700 100"; } > "$WORK/al_sky.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; echo "hover 738 158"; } > "$WORK/al_arm.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; echo "hover 800 130"; echo "hover 700 100"; } > "$WORK/al_off.script"
+mkdir -p "$WORK/runALctrl" "$WORK/runALside" "$WORK/runALsky" "$WORK/runALarm" "$WORK/runALoff" "$WORK/runALside2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/al_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runALctrl" "$APP" > "$WORK/alctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/al_side.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runALside" "$APP" > "$WORK/als.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/al_sky.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runALsky" "$APP" > "$WORK/alsky.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/al_arm.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runALarm" "$APP" > "$WORK/ala.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/al_off.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runALoff" "$APP" > "$WORK/alo.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/al_side.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runALside2" "$APP" > "$WORK/als2.out" 2>&1
+for f in alctrl als alsky ala alo als2; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AL $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# Hover-hook markers (element-wise): the Side hover routes ok at line 3; the
+# hover-off run routes BOTH hovers ok (lines 3 and 4).
+grep -q "^\[se] ok line=3 op=hover" "$WORK/als.out" || { echo "FAIL: AL side-hover ok marker missing"; exit 1; }
+grep -q "^\[se] ok line=3 op=hover" "$WORK/alo.out" || { echo "FAIL: AL off-run first-hover marker missing"; exit 1; }
+grep -q "^\[se] ok line=4 op=hover" "$WORK/alo.out" || { echo "FAIL: AL off-run second-hover marker missing"; exit 1; }
+# Motion: the Side-hover frame differs from the control...
+cmp -s "$WORK/runALctrl/scene_editor.bmp" "$WORK/runALside/scene_editor.bmp" && { echo "FAIL: AL side hover changed nothing (witness dead?)"; exit 1; }
+# ...the hover-off state reverts BYTE-IDENTICALLY to the sky-only frame (the
+# highlight disappears exactly - no residue)...
+cmp "$WORK/runALsky/scene_editor.bmp" "$WORK/runALoff/scene_editor.bmp" || { echo "FAIL: AL hover-off did not revert byte-identically to sky-only"; exit 1; }
+# ...and the Side-hover rerun is BYTE-IDENTICAL (determinism).
+cmp "$WORK/runALside/scene_editor.bmp" "$WORK/runALside2/scene_editor.bmp" || { echo "FAIL: scenario AL BMP not deterministic across runs"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+def px(path, x, y):
+    data, off, w, h, row = read_bmp(path)
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return data[i + 2], data[i + 1], data[i]
+def bbox_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    xs = []
+    ys = []
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                xs.append(x)
+                ys.append(y)
+    if not xs:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+HGH = (0, 255, 0)  # hover-highlight green (render.blood HGH_*)
+ctrl = work + "/runALctrl/scene_editor.bmp"
+side = work + "/runALside/scene_editor.bmp"
+sky  = work + "/runALsky/scene_editor.bmp"
+arm  = work + "/runALarm/scene_editor.bmp"
+off  = work + "/runALoff/scene_editor.bmp"
+# CONTROL WITNESS: zero highlight pixels ANYWHERE (hover-off paints nothing -
+# the additive-witness contract at the highlight layer).
+c_all = count_color(ctrl, *HGH, y0=0, y1=600, x0=0, x1=960)
+print("ctrl HGH total:", c_all)
+assert c_all == 0, "ctrl painted highlight (%d px - witness dead?)" % c_all
+# SIDE WITNESS: the Side pyramid's wireframe is a countable region inside the
+# preview pane (sub-buffer rect x [644,952) y [28,316)); measured 462 px, the
+# threshold stays well above the floor. CONTAINMENT: the whole-window count
+# equals the in-pane count (no stray pixel outside the canvas region - the
+# projection's range-check guarantee at the pixel level).
+s_pane = count_color(side, *HGH, y0=28, y1=316, x0=644, x1=952)
+s_all = count_color(side, *HGH, y0=0, y1=600, x0=0, x1=960)
+print("side HGH px: pane=%d all=%d" % (s_pane, s_all))
+assert s_pane > 200, "side hover painted no highlight region (%d px)" % s_pane
+assert s_all == s_pane, "highlight pixels outside the sub-buffer rect (%d vs %d)" % (s_all, s_pane)
+# PINNED PROJECTION PIXELS (measured-then-pinned; the projection chain is
+# independently oracle-pinned by se_preview_proj's tests):
+#   (798,172) - the dyadic-exact axis/base pixel: the pyramid's base square
+#     lies in the world XZ plane (y=0), which the camera views EDGE-ON, so
+#     every base vertex projects to sy = 28 + 0.5*288 = 172 EXACTLY, and the
+#     base line spans the screen-center column (798 = 644 + 0.5*308).
+#   (768,130) - an apex-edge pixel: the left-front silhouette edge runs from
+#     the base corner (741,172) to the apex (798,84); Bresenham at y=130
+#     crosses x = 741 + (42/88)*57 ~ 768. Its neighbors (766,130)/(770,130)
+#     are scene pixels (preview backdrop / shaded mesh), keeping the pin an
+#     isolated 1px witness.
+assert px(side, 798, 172) == HGH, "axis/base pin (798,172) not highlighted in side frame"
+assert px(side, 768, 130) == HGH, "apex-edge pin (768,130) not highlighted in side frame"
+assert px(ctrl, 798, 172) != HGH, "control frame highlights the axis/base pin (leak?)"
+assert px(ctrl, 768, 130) != HGH, "control frame highlights the apex-edge pin (leak?)"
+# SKY WITNESS: hovering empty sky resolves to no node - zero highlight pixels.
+k_all = count_color(sky, *HGH, y0=0, y1=600, x0=0, x1=960)
+o_all = count_color(off, *HGH, y0=0, y1=600, x0=0, x1=960)
+print("sky HGH total:", k_all, "off HGH total:", o_all)
+assert k_all == 0, "sky hover painted highlight (%d px - fail-closed broken?)" % k_all
+assert o_all == 0, "hover-off state kept highlight pixels (%d px - revert broken?)" % o_all
+# REGION-SHIFT WITNESS: the highlight FOLLOWS THE PICK - the Side and Arm
+# frames carry highlight regions with DIFFERENT bounding boxes (the wireframe
+# moves between nodes as the hover position moves).
+b_side = bbox_color(side, *HGH, y0=28, y1=316, x0=644, x1=952)
+b_arm_box = bbox_color(arm, *HGH, y0=28, y1=316, x0=644, x1=952)
+a_pane = count_color(arm, *HGH, y0=28, y1=316, x0=644, x1=952)
+print("side bbox:", b_side, "arm bbox:", b_arm_box, "arm px:", a_pane)
+assert a_pane > 200, "arm hover painted no highlight region (%d px)" % a_pane
+assert b_side is not None and b_arm_box is not None, "missing highlight bbox"
+assert b_side != b_arm_box, "Side and Arm highlight bboxes identical (%s - highlight did not follow the pick?)" % (b_side,)
+PYEOF
+AL_RC=$?
+set -e
+[ "$AL_RC" = "0" ] || { echo "FAIL: scenario AL pixel probe"; exit 1; }
+# MID-PLAY PHASE: pin the pose-following choice (the highlight follows the
+# DOCUMENT's authored pose, consistent with picking - NOT the instance). The
+# seed normalizes Side's stored px to 0 (setfield), adds a move clip driving
+# px 0->4 over 2s, plays, and steps 30 ticks (t~0.5s -> the INSTANCE sits
+# ~1 world unit right of the authored pose). The hover then resolves against
+# the DOCUMENT (se_pick_node reads the stored transform - anim keys never
+# touch it), so the wireframe must stay EXACTLY at the static frame's position
+# while the instance rendering has visibly diverged. Measured-then-pinned:
+# the wireframe is pixel-set-identical to the static frame's (same document
+# pose); 290 wireframe px sit left of ALL instance geometry and 4892 instance
+# px sit right of the wireframe (thresholds keep a wide margin below both).
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; echo "setfield 1 px 0"; echo "animadd Side move 2.0 0"; echo "animkey Side move px 0.0 0.0"; echo "animkey Side move px 2.0 4.0"; echo "play"; echo "playstep 30"; echo "hover 770 160"; } > "$WORK/al_play.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; echo "setfield 1 px 0"; echo "animadd Side move 2.0 0"; echo "animkey Side move px 0.0 0.0"; echo "animkey Side move px 2.0 4.0"; echo "play"; echo "playstep 30"; } > "$WORK/al_playctrl.script"
+mkdir -p "$WORK/runALplay" "$WORK/runALplayctrl" "$WORK/runALplay2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/al_play.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runALplay" "$APP" > "$WORK/alplay.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/al_playctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runALplayctrl" "$APP" > "$WORK/alplayctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/al_play.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runALplay2" "$APP" > "$WORK/alplay2.out" 2>&1
+for f in alplay alplayctrl alplay2; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AL mid-play $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# Mid-play markers: play started (mesh-only doc, bodies=0), the step ran, and
+# the hover routed ok DURING play (view-only - the R135 no-lock precedent).
+grep -q "^\[se] play started nodes=4 bodies=0" "$WORK/alplay.out" || { echo "FAIL: AL mid-play start marker missing"; exit 1; }
+grep -q "^\[se] ok line=8 op=playstep" "$WORK/alplay.out" || { echo "FAIL: AL mid-play playstep marker missing"; exit 1; }
+grep -q "^\[se] ok line=9 op=hover" "$WORK/alplay.out" || { echo "FAIL: AL mid-play hover marker missing"; exit 1; }
+# Motion: the mid-play hovered frame differs from the mid-play no-hover frame
+# (the instance rendering is present and the hover adds the wireframe)...
+cmp -s "$WORK/runALplayctrl/scene_editor.bmp" "$WORK/runALplay/scene_editor.bmp" && { echo "FAIL: AL mid-play hover changed nothing (witness dead?)"; exit 1; }
+# ...and the mid-play rerun is BYTE-IDENTICAL (determinism).
+cmp "$WORK/runALplay/scene_editor.bmp" "$WORK/runALplay2/scene_editor.bmp" || { echo "FAIL: scenario AL mid-play BMP not deterministic across runs"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def hgh_set(path):
+    data, off, w, h, row = read_bmp(path)
+    s = set()
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            if data[i] == 0 and data[i + 1] == 255 and data[i + 2] == 0:
+                s.add((x, y))
+    return s
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+side = work + "/runALside/scene_editor.bmp"
+play = work + "/runALplay/scene_editor.bmp"
+playctrl = work + "/runALplayctrl/scene_editor.bmp"
+# POSE-FOLLOWING PIN: the mid-play wireframe is PIXEL-SET-IDENTICAL to the
+# static frame's (the document pose is play-invariant - the overlay followed
+# the document, not the shifted instance). An instance-following highlight
+# would sit on the animated geometry instead (bbox shifted ~+70px right).
+hs = hgh_set(side)
+hp = hgh_set(play)
+print("mid-play HGH set == static HGH set:", hp == hs, "(%d px)" % len(hp))
+assert len(hp) > 200, "mid-play hover painted no wireframe (%d px)" % len(hp)
+assert hp == hs, "mid-play wireframe diverged from the static document-pose wireframe (instance-following?)"
+# NO-HOVER MID-PLAY: zero highlight pixels (the overlay stays hover-gated
+# during play - view-only, no lock concern).
+pc = count_color(playctrl, 0, 255, 0, y0=0, y1=600, x0=0, x1=960)
+print("mid-play no-hover HGH total:", pc)
+assert pc == 0, "mid-play no-hover frame painted highlight (%d px)" % pc
+# DIVERGENCE WITNESSES (measured: 290 / 4892, thresholds keep margin): wireframe
+# pixels left of ALL instance geometry (the overlay occupies space the instance
+# has vacated) AND instance pixels right of the wireframe (the instance moved).
+BG = (12, 13, 18)
+data, off, w, h, row = read_bmp(play)
+shaded_xs = []
+for y in range(28, 316):
+    base = off + (h - 1 - y) * row
+    for x in range(644, 952):
+        i = base + x * 3
+        p = (data[i + 2], data[i + 1], data[i])
+        if p != BG and p != (0, 255, 0):
+            shaded_xs.append(x)
+sx_min = min(shaded_xs)
+hx_max = max(x for (x, y) in hp)
+doc_side = sum(1 for (x, y) in hp if x < sx_min)
+inst_side = sum(1 for x in shaded_xs if x > hx_max)
+print("doc-side wireframe px (x < %d): %d | instance px beyond wireframe (x > %d): %d" % (sx_min, doc_side, hx_max, inst_side))
+assert doc_side > 100, "wireframe did not extend into instance-free space (%d px - pose-following unproven?)" % doc_side
+assert inst_side > 100, "instance rendering did not diverge past the wireframe (%d px)" % inst_side
+PYEOF
+ALP_RC=$?
+set -e
+[ "$ALP_RC" = "0" ] || { echo "FAIL: scenario AL mid-play pixel probe"; exit 1; }
+echo "scenario AL green (preview-hover wireframe appears on mesh hover with pinned projection pixels, sky paints nothing, hover-off reverts byte-identically, region follows the pick between nodes, containment holds, mid-play wireframe stays at the document pose while the instance diverges, control clean, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 42 headless scenarios)"

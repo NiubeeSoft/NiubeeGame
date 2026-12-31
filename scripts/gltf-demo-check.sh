@@ -496,6 +496,29 @@ grep -q "\[gdg\] mat-mr-binary-ignore=true framediff=0" "$WORK/gpu.out" || { ech
 PGD=$(sed -nE 's/^\[gdg\] mat-mr-pbr-consumes=true framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
 [ -n "$PGD" ] || { echo "FAIL: mat-mr-pbr-consumes framediff line missing"; exit 1; }
 [ "$PGD" -gt 0 ] || { echo "FAIL: PBR variant did not consume metallic/roughness (framediff $PGD)"; exit 1; }
+# ---- Arc C part 11 GPU-lane SLOT-TEXTURE witnesses (native GPU leg) ----
+# The import arc's top remaining item: the mesh lane consumes the stored
+# OCC/MR/EMI slot textures where its shading model allows (the R136 CPU-arm
+# vocabulary mirrored GPU-side). EXACT-BYTE oracles (the in-binary design note
+# documents the integer-product derivations); the GDG_S asset closes the R136
+# gap note (tc=0 slot textures for the render leg); the standing [gdg] lines
+# above stay BYTE-IDENTICAL (additive-only greps).
+grep -q "\[gdg\] slot-import=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot scene import shape"; exit 1; }
+grep -q "\[gdg\] slot-fields=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot record oracle (tex/tc/strength element-wise)"; exit 1; }
+grep -q "\[gdg\] slot-neutrality=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot opacity-path neutrality (no-slot render == degenerate frame)"; exit 1; }
+grep -q "\[gdg\] slot-bridge-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot bridge (import records -> texture handles)"; exit 1; }
+grep -q "\[gdg\] slot-occ-oracle=true tl=(150,30,30) tr=(40,160,60) bl=(30,60,150) br=(200,180,40)" "$WORK/gpu.out" || { echo "FAIL: GPU leg OCC ambient-floor scaling exact oracle"; exit 1; }
+grep -q "\[gdg\] slot-emi-lit=true tl=(178,138,138) tr=(137,167,142) bl=(10,20,50) br=(178,173,138)" "$WORK/gpu.out" || { echo "FAIL: GPU leg EMI multiply exact oracle (per-channel, black-texel zeroing)"; exit 1; }
+grep -q "\[gdg\] slot-emi-unlit=true survives=true flag-consumed=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg EMI unlit survival + flag consumption"; exit 1; }
+grep -q "\[gdg\] slot-mr-binary-ignore=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg binary-stage MR ignore pin"; exit 1; }
+# Shell-side arithmetic on the PBR MR-consumption framediff AND the spatial
+# divergence claim (the binary prints both; re-derived here independently - a
+# zero framediff OR a missing spatial=true would mean per-texel MR was ignored).
+SPD=$(sed -nE 's/^\[gdg\] slot-mr-pbr-consumes=true spatial=true framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$SPD" ] || { echo "FAIL: slot-mr-pbr-consumes framediff line missing"; exit 1; }
+[ "$SPD" -gt 0 ] || { echo "FAIL: PBR variant did not consume per-texel MR (framediff $SPD)"; exit 1; }
+grep -q "\[gdg\] slot-det=true vs-slocc=true framediff=0 slocc-framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot determinism + state consistency"; exit 1; }
+grep -q "\[gdg\] slot-refuse=true nrm-rc=1 k4-rc=1 kneg-rc=1 w0-rc=1 hneg-rc=1 cnrm-rc=1 ck4-rc=1 snan-rc=1 no-mutation framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot refusal battery (NRM deferral / kinds / dims / NaN strength) + no-mutation"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/refusal)"

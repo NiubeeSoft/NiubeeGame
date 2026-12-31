@@ -1680,6 +1680,119 @@ int nh3d_set_material_unlit(const Nh3dHost *h, int enabled);
 /// Single-threaded-main assumption matches the lane.
 int nh3d_set_material_alpha(const Nh3dHost *h, float alpha);
 
+// ---- Arc C part 11: GPU-lane SLOT TEXTURES (the import arc's top remaining
+// item - the R136 CPU-arm consumption vocabulary mirrored GPU-side) ----------
+// THE GAP: the R136 arc made the sw3d CPU lane consume the stored OCC/MR/EMI
+// slot textures (OCC scales the ambient floor only; MR feeds pbr_shade per-
+// texel B/G; EMI multiplies emission additive surviving unlit), but the GPU
+// mesh lane - which stores the same slot records through GltfSlot (R132) -
+// consumed NONE. This section brings the GPU lane to consumption parity where
+// its shading model allows. NRM stays deferred (no tangents - the R136 CPU-arm
+// assessment stands; the tangent plumbing is a parallel arc this wave).
+//
+// BINDING-SHAPE DECISION (P0-probed on real Metal / vendored wgpu-native v29
+// before wiring - the house abort trap): the mesh lane's bind-group layouts
+// grow THREE texture bindings beside the atlas:
+//   main layout (g_3d_main_blay, shared by binary/USER/MRT/alpha):
+//     7 = mr_tex, 8 = occ_tex, 9 = emi_tex (texture_2d<f32>, Float sampleType,
+//     2D view dimension, fragment-only - binding 1's entry shape verbatim).
+//   PBR layout (g_3d_pbr_blay): the SAME 7/8/9 entries (its 5/6 MatU/BiasU
+//     swap vs the main layout stays - the standing R107 shape extended).
+// REJECTED shapes: a second bind group (every pipeline variant would need a
+// group-1 layout in its pipeline layout - invasive across all variants for one
+// state family); per-draw rebinding (WebGPU bind groups are immutable once
+// created; dynamic offsets cover buffers only). The chosen shape rides the
+// R134/R135 inheritance precedent: the USER/MRT/alpha variants WRAP the shared
+// main layout, so they inherit the extended entries AUTOMATICALLY (the alpha
+// variant's consumption is probe-verified with exact src-over oracles); PCF/
+// cascade/skinning keep their OWN layouts and consume no slot textures this
+// arc (documented deferrals - knob exclusion; their draws are unaffected).
+//
+// WHITE-DEFAULT NEUTRALITY (the mechanism, probe-measured framediff=0 old-vs-
+// new at default state on real Metal/v29 for ALL THREE stages): each binding
+// carries a module-owned view - the 1x1 WHITE RGBA8Unorm texture (created
+// EAGERLY by nh3d_ensure because a bind-group entry cannot be optional, the
+// round-134 matub precedent) until nh3d_set_slot_texture replaces it per kind.
+// White samples as exactly 1.0 in every channel under UNORM->f32, so every
+// consumption term reduces to its pre-part-11 value IEEE-exactly (x * 1.0;
+// ao = 1 + (1.0 - 1.0) * s = 1.0). NO gate knob is needed (unlike the
+// skinning lane's texon - the mesh lane already sampled unconditionally since
+// round 100; its neutrality came from the default white albedo, and the slot
+// bindings join that pattern).
+//
+// FRAGMENT CONSUMPTION (the R136 CPU-arm semantics mirrored, op order verbatim):
+//   fs_mesh / fs_mesh_alpha (Lambert family):
+//     emv = vec3f(er,eg,eb) * emi_texel.rgb   (sampled BEFORE the unlit branch
+//                                              - EMI survives unlit)
+//     ao  = 1.0 + (occ_texel.r - 1.0) * occ_strength   (the sw3d op order;
+//          sampled AFTER the unlit early return - unlit keeps no ambient term
+//          to occlude, the sw3d "kk = 1 when unlit" parity)
+//     c   = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv
+//          (the DIRECT-Lambert term stays unoccluded - glTF's
+//          occlusion-affects-global-illumination convention)
+//     mr_tex is DECLARED but UNUSED here (the binary stage has no
+//     metallic/roughness to feed - layout symmetry only, the R134 binding-1/
+//     2-in-PBR precedent).
+//   fs_mesh_pbr (PBR variant):
+//     m = clamp(matu.metallic * mr_texel.b, 0, 1)   (glTF packs metallic in
+//     r = clamp(matu.roughness * mr_texel.g, 0, 1)  BLUE, roughness in GREEN;
+//          factor x texel THEN the standing clamp - the sw3d construction)
+//     emv = vec3f(er,eg,eb) * emi_texel.rgb         (rides EVERY return path)
+//     ao  = 1.0 + (occ_texel.r - 1.0) * occ_strength (sampled after the unlit
+//          early return; the GGX kernel never sees ao)
+//     c   = (base * (ao * vp.ambient) + lit) * sh   (the sw3d PBR entry's
+//          sr = br * (ao * ambient) + lit.x + er op order mirrored)
+//
+// RESIZE INTERACTION (P0-probed): slot views are resolution-STABLE (never
+// touched by the shadow-resolution path - the atlas-view sibling class), so
+// the resize rebuild list gains NO new capture sites: nh3d_rebind_main /
+// nh3d_rebind_pbr recapture the CURRENT views LIVE from the module state (the
+// nh3d_rebind_skin part-10 live-recapture precedent). The setter's own rebuild
+// swaps the view global FIRST, then rebuilds every live capturing group
+// (g_3d_bg / g_3d_bg1 / g_3d_pbgb / g_3d_pbgb1 - the resize path's skip
+// conditions mirrored) through a COUNTER-GATED window (the P0 errbind finding:
+// v29 returns a NON-NULL handle on a usage-mismatched bind group with the
+// counter dirty - the gate is REQUIRED), rolling back completely on any
+// failure (the old state survives byte-identically; a stale view can never
+// survive into a draw). Probe-verified: swap changes the frame (framediff > 0),
+// swap-back restores byte-identically (framediff = 0).
+//
+// UPLOAD SHAPE (the P0 errrow finding): bytesPerRow is ALWAYS rounded up to
+// NH3D_COPY_BYTES_PER_ROW_ALIGN (256) with rows expanded into the aligned
+// staging layout - an unaligned bytesPerRow is a FATAL Path-B abort class on
+// v29/Metal ("Bytes per row does not respect COPY_BYTES_PER_ROW_ALIGNMENT"
+// panics the process), so the alignment is structural, never caller-dependent.
+//
+// KIND ENCODING: mirrors the runtime GLTF_SLOT_* numbering EXACTLY so the
+// import bridge passes GltfSlot.kind verbatim: 0 = MR, 2 = OCC, 3 = EMI;
+// 1 = NRM REFUSES CLOSED (the tangent prerequisite - documented deferral);
+// anything else refuses closed. The tex_coord == 0 gating (the mesh lane
+// carries TEXCOORD_0 only) lives in the IMPORT BRIDGE (demo-side, mirroring
+// gltf_mat_slots_wire's rules) - the setter takes pixels, not records.
+//
+// DEFERRED (re-ranked gap list): NRM consumption (tangent plumbing - parallel
+// arc); PCF/cascade/skinning slot consumption (their layouts stay unextended);
+// per-slot sampler application (the host sampler stays fixed LINEAR/LINEAR -
+// the standing sampler-application gap); multi-material per-draw binding (the
+// module-state family is per-scene today - the R107 decision stands).
+//
+// PRE-VERIFICATION RECORD (the standalone real-Metal probe, /tmp throwaway -
+// deleted after landing): (a) the 10-entry layout + bind groups + pipelines on
+// the mesh-lane shape validate on real Metal/v29; (b) the white-default upload
+// (bpr 256-aligned) samples 1.0 exactly; (c) fs_mesh_pbr consumes per-texel MR
+// (white-equivalent == flat factors framediff 0; metal/dielectric split
+// diverges; binary stage provably ignores MR framediff 0); (d) fs_mesh/fs_
+// mesh_alpha consume OCC (exact ambient-scaling oracles) + EMI (exact per-
+// channel multiply oracles + unlit survival); (e) the alpha variant inherits
+// the extended layout automatically (exact src-over oracles over the inherited
+// bindings); (f) old-vs-new framediff=0 neutrality at default state for all
+// three stages (no codegen drift); (g) the rebuild-swap lifecycle (swap
+// changes, swap-back restores byte-identically); (h) the two error classes
+// (errbind NON-NULL + counter dirty; errrow fatal abort on unaligned bpr).
+int nh3d_set_material_occ_strength(const Nh3dHost *h, float strength);
+int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32_t w, uint32_t hgt);
+int nh3d_clear_slot_texture(const Nh3dHost *h, int kind);
+
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs
 // through a dedicated pipeline variant of the host mesh lane, with FIXED

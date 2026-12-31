@@ -503,11 +503,30 @@ test "gltf: extensionsUsed declaration imports with report" {
 }
 
 test "gltf: unknown attributes ignored with per-primitive reports" {
+    // PART 13 PIN FLIP (TANGENT attribute plumbing): the count dropped 2 -> 1.
+    // The asset carries TANGENT (well-formed VEC4 FLOAT x24, payload
+    // (1,0,0,+1)) AND COLOR_0; TANGENT moved out of the ignored bucket into
+    // parse-and-store (MeshVert.tan_*), so only COLOR_0 fires
+    // GLTF_R_ATTR_IGNORED now. The flip is justified by the spec role: TANGENT
+    // is a first-class attribute (spec 3.7.3.1), not an extension key - the
+    // R126/R127 precedent for report-code flips. The tangent-stored assertion
+    // below pins the acceptance side element-wise.
     let imp = gltf_import(GT_RPT_ATTR_GLB)
     assert imp.ok
     assert gt_count_kind(imp.reports, GLTF_R_ATTR_IGNORED) == GT_RPT_ATTR_N
     assert imp.meshes.len() == 1u64
     assert imp.meshes[0].mesh.vert_n == GT_CUBE_VERT_N
+    // Part 13 acceptance side: every vertex carries the source tangent
+    // (1,0,0) with handedness +1, element-wise (never folded).
+    let r = imp.meshes[0]
+    let i = 0u64
+    while i < r.mesh.vert_n {
+        assert r.mesh.verts[i].tan_x == 1.0f32
+        assert r.mesh.verts[i].tan_y == 0.0f32
+        assert r.mesh.verts[i].tan_z == 0.0f32
+        assert r.mesh.verts[i].tan_w == 1.0f32
+        i = i + 1u64
+    }
 }
 
 test "gltf: textures/samplers/images skipped with reports, factors kept" {
@@ -4453,4 +4472,229 @@ test "gltf: sparse indices strictly-increasing - decreasing/duplicate refuse (pa
     // changes NO valid-asset behavior.
     assert gt_rj_case(SPRR6_BYTES, SPRR6_CODE, 0u64, SPRR6_NAME)
     assert gt_rj_case(SPRR7_BYTES, SPRR7_CODE, 0u64, SPRR7_NAME)
+}
+
+// ---------------------------------------------------------------------------
+// TANGENT ATTRIBUTE witnesses (Arc A deepening part 13 - CPU-only scope).
+// The ignore-with-report bucket flipped to parse-and-store (the RPT_ATTR
+// report-count pin above accounts the flip). Oracles are hand-computed from
+// the generator's dyadic tables; every comparison is element-wise.
+// ---------------------------------------------------------------------------
+
+test "gltf: TANGENT quad - parse + store element-wise exact (w=+1)" {
+    let imp = gltf_import(GTAN_QUAD_GLB)
+    assert imp.ok
+    // No reports at all: every attribute key recognized, NORMAL present,
+    // no texture/slot lanes involved.
+    assert imp.reports.len() == 0u64
+    assert imp.meshes.len() == 1u64
+    let r = imp.meshes[0]
+    assert r.material == 0i64
+    assert r.node == 0i64
+    assert r.skin == -1i64
+    assert r.mesh.vert_n == 4u64
+    assert r.mesh.idx_n == 6u64
+    // CHUNKER ORDER (the R128 to_output_order convention, pinned here for
+    // the tangent lane): the source index pattern [0,3,2, 0,2,1] makes
+    // first-appearance vertex order [src0, src3, src2, src1], so the output
+    // indices are the remapped [0,1,2, 0,2,3]. The tangent lane rides the
+    // same global-id copy - boundary/order fidelity is part of this witness.
+    let want_idx: [u64; 6] = [0u64, 1u64, 2u64, 0u64, 2u64, 3u64]
+    let i = 0u64
+    while i < 6u64 {
+        assert r.mesh.idx[i].to_u64() == want_idx[i]
+        i = i + 1u64
+    }
+    // Per-vertex streams in OUTPUT (chunk-local) order - which is the source
+    // permutation [src0, src3, src2, src1]: positions, normals, uvs AND the
+    // tangent frame (direction + handedness), element-wise (never folded).
+    let px: [f32; 4] = [-1.0f32, -1.0f32, 1.0f32, 1.0f32]
+    let py: [f32; 4] = [1.0f32, -1.0f32, -1.0f32, 1.0f32]
+    let uu: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    let vv: [f32; 4] = [0.0f32, 1.0f32, 1.0f32, 0.0f32]
+    let k = 0u64
+    while k < 4u64 {
+        let vt = r.mesh.verts[k]
+        assert vt.pos.x == px[k]
+        assert vt.pos.y == py[k]
+        assert vt.pos.z == 0.0f32
+        assert vt.normal.x == 0.0f32
+        assert vt.normal.y == 0.0f32
+        assert vt.normal.z == 1.0f32
+        assert vt.u == uu[k]
+        assert vt.v == vv[k]
+        // The tangent lane: (1,0,0) direction, +1 handedness.
+        assert vt.tan_x == 1.0f32
+        assert vt.tan_y == 0.0f32
+        assert vt.tan_z == 0.0f32
+        assert vt.tan_w == 1.0f32
+        k = k + 1u64
+    }
+}
+
+test "gltf: TANGENT handedness -1 stores verbatim (spec w = -1 or 1)" {
+    // The handedness sign is DATA, not a convention the importer normalizes:
+    // a w=-1 asset stores -1 on every vertex (the sw3d mirror witness feeds
+    // off this at the fragment stage).
+    let imp = gltf_import(GTAN_NEG_GLB)
+    assert imp.ok
+    assert imp.reports.len() == 0u64
+    let r = imp.meshes[0]
+    let i = 0u64
+    while i < r.mesh.vert_n {
+        let vt = r.mesh.verts[i]
+        assert vt.tan_x == 1.0f32
+        assert vt.tan_y == 0.0f32
+        assert vt.tan_z == 0.0f32
+        assert vt.tan_w == -1.0f32
+        i = i + 1u64
+    }
+}
+
+test "gltf: TANGENT chunking - boundary duplication carries tangents verbatim" {
+    // 300-vert grid -> capacity-split chunks (the mirrored greedy chunker
+    // pins the shape). Every chunk-local vertex's tangent must equal its
+    // SOURCE global vertex's tangent: positions identify global ids (unique
+    // per vertex), and tan.x encodes the id dyadic-exactly (k/512, k < 512),
+    // so the test recovers k from the tangent itself and pins the pos/tan
+    // pairing element-wise. A dropped/misaligned tangent lane breaks the
+    // k-recovery or the pairing instantly.
+    let imp = gltf_import(GTAN_GRID_GLB)
+    assert imp.ok
+    assert imp.reports.len() == 0u64
+    assert imp.meshes.len() == GTAN_GRID_NCHUNKS
+    // Chunk-shape oracle (vert_n, idx_n per chunk, flat pairs).
+    let total_v = 0u64
+    let c = 0u64
+    while c < imp.meshes.len() {
+        assert imp.meshes[c].mesh.vert_n == GTAN_GRID_CHUNKS[c * 2u64]
+        assert imp.meshes[c].mesh.idx_n == GTAN_GRID_CHUNKS[c * 2u64 + 1u64]
+        assert imp.meshes[c].material == 0i64
+        total_v = total_v + imp.meshes[c].mesh.vert_n
+        c = c + 1u64
+    }
+    // Boundary duplication MUST have occurred (chunked output exceeds the
+    // source vertex count).
+    assert total_v > GTAN_GRID_VN
+    // Per-vertex pairing: recover k from tan.x, pin pos + full tangent.
+    let m = 0u64
+    while m < imp.meshes.len() {
+        let r = imp.meshes[m]
+        let vi = 0u64
+        while vi < r.mesh.vert_n {
+            let vt = r.mesh.verts[vi]
+            let kf = vt.tan_x * 512.0f32
+            let kk = kf.to_u64()
+            assert kk < GTAN_GRID_VN
+            // Dyadic round-trip: tan.x == k/512 EXACTLY.
+            assert vt.tan_x == kk.to_f32() / 512.0f32
+            assert vt.tan_y == 0.0f32
+            assert vt.tan_z == 0.0f32
+            assert vt.tan_w == 1.0f32
+            // Position identifies the same global id (grid geometry).
+            let ex = -1.0f32 + (kk % 20u64).to_f32() * 0.125f32
+            let ey = -1.0f32 + (kk / 20u64).to_f32() * 0.125f32
+            assert vt.pos.x == ex
+            assert vt.pos.y == ey
+            assert vt.pos.z == 0.0f32
+            vi = vi + 1u64
+        }
+        m = m + 1u64
+    }
+}
+
+test "gltf: TANGENT rejection battery (9 cases, codes + empty payloads)" {
+    // The GLTF_E_TANGENT domain class (32): missing NORMAL companion, bad
+    // role (VEC3 / normalized-byte), count mismatch, non-finite handedness,
+    // non-+/-1 handedness, span overrun, bad stride. The OOR accessor ref
+    // stays the shared E_INDEX (15) class (the range-check block precedes
+    // the domain gates, exactly like every other attribute).
+    assert gt_rj_case(GTAN_RJ0_NO_NORMAL_BYTES, GTAN_RJ0_NO_NORMAL_CODE, 0u64, GTAN_RJ0_NO_NORMAL_NAME)
+    assert gt_rj_case(GTAN_RJ1_VEC3_BYTES, GTAN_RJ1_VEC3_CODE, 0u64, GTAN_RJ1_VEC3_NAME)
+    assert gt_rj_case(GTAN_RJ2_NORM_BYTE_BYTES, GTAN_RJ2_NORM_BYTE_CODE, 0u64, GTAN_RJ2_NORM_BYTE_NAME)
+    assert gt_rj_case(GTAN_RJ3_COUNT_BYTES, GTAN_RJ3_COUNT_CODE, 0u64, GTAN_RJ3_COUNT_NAME)
+    assert gt_rj_case(GTAN_RJ4_NAN_W_BYTES, GTAN_RJ4_NAN_W_CODE, 0u64, GTAN_RJ4_NAN_W_NAME)
+    assert gt_rj_case(GTAN_RJ5_HALF_W_BYTES, GTAN_RJ5_HALF_W_CODE, 0u64, GTAN_RJ5_HALF_W_NAME)
+    assert gt_rj_case(GTAN_RJ6_SPAN_BYTES, GTAN_RJ6_SPAN_CODE, 0u64, GTAN_RJ6_SPAN_NAME)
+    assert gt_rj_case(GTAN_RJ7_OOR_BYTES, GTAN_RJ7_OOR_CODE, 0u64, GTAN_RJ7_OOR_NAME)
+    assert gt_rj_case(GTAN_RJ8_STRIDE_BYTES, GTAN_RJ8_STRIDE_CODE, 0u64, GTAN_RJ8_STRIDE_NAME)
+}
+
+test "gltf: TANGENT determinism - double import element-wise identical" {
+    // Same input -> identical output bytes, tangent fields included (the
+    // determinism guarantee extends to the new lane).
+    let a = gltf_import(GTAN_GRID_GLB)
+    let b = gltf_import(GTAN_GRID_GLB)
+    assert a.ok && b.ok
+    assert a.meshes.len() == b.meshes.len()
+    let i = 0u64
+    while i < a.meshes.len() {
+        assert a.meshes[i].mesh.vert_n == b.meshes[i].mesh.vert_n
+        let j = 0u64
+        while j < a.meshes[i].mesh.vert_n {
+            let va = a.meshes[i].mesh.verts[j]
+            let vb = b.meshes[i].mesh.verts[j]
+            assert va.tan_x == vb.tan_x
+            assert va.tan_y == vb.tan_y
+            assert va.tan_z == vb.tan_z
+            assert va.tan_w == vb.tan_w
+            assert va.pos.x == vb.pos.x
+            assert va.normal.x == vb.normal.x
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+
+test "gltf: TANGENT rides morph bakes verbatim (base frame survives blending)" {
+    // The morph-bake carry pin: a POSITION-only morph target blends the
+    // positions while the BASE tangent frame rides VERBATIM through both the
+    // delta-blend kernel and the world transform (morph TANGENT deltas stay
+    // unapplied - the documented deferral; this witness covers the base-frame
+    // half). Chunker order applies ([src0,src3,src2,src1] per the quad
+    // pattern), tangents are uniform so order-invariant.
+    let imp = gltf_import(GTAN_MORPH_GLB)
+    assert imp.ok
+    assert imp.meshes.len() == 1u64
+    let r = imp.meshes[0]
+    assert r.morph_w.len() == 1u64
+    // Base mesh: tangent (1,0,0,+1) on every vertex.
+    let i = 0u64
+    while i < r.mesh.vert_n {
+        assert r.mesh.verts[i].tan_x == 1.0f32
+        assert r.mesh.verts[i].tan_w == 1.0f32
+        i = i + 1u64
+    }
+    // Blend at w=1: positions gain the +Z delta (dyadic-exact), normals hold
+    // the zero-delta fast path, tangents ride verbatim.
+    let mm = gltf_morphed_world_meshes(imp, 0i64, Vec.filled<f32>(1u64, 1.0f32))
+    assert mm.is_some()
+    if mm is .Some(m1) {
+        assert m1.vert_n == 4u64
+        let j = 0u64
+        while j < 4u64 {
+            let vt = m1.verts[j]
+            assert vt.pos.z == 1.0f32
+            assert vt.normal.x == 0.0f32
+            assert vt.normal.y == 0.0f32
+            assert vt.normal.z == 1.0f32
+            assert vt.tan_x == 1.0f32
+            assert vt.tan_y == 0.0f32
+            assert vt.tan_z == 0.0f32
+            assert vt.tan_w == 1.0f32
+            j = j + 1u64
+        }
+    }
+    // Identity weights: the fast path keeps positions AND tangents exact.
+    let m0 = gltf_morphed_world_meshes(imp, 0i64, Vec.filled<f32>(1u64, 0.0f32))
+    assert m0.is_some()
+    if m0 is .Some(m2) {
+        let k = 0u64
+        while k < 4u64 {
+            assert m2.verts[k].pos.z == 0.0f32
+            assert m2.verts[k].tan_w == 1.0f32
+            k = k + 1u64
+        }
+    }
 }

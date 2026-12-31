@@ -7237,3 +7237,127 @@ test "rigid: body-body hinge with a perpendicular kick settles contained under t
         t2 = t2 + 1u64
     }
 }
+
+// ------------------------------------------------- R17 joint carry falsification ---
+
+/// R17 JOINT WARM-START CARRY - THE NEGATIVE RESULT'S LIFECYCLE PINS. The
+/// carry question closed as a falsification (the module banner's R17 block:
+/// the bilateral-row accumulator is WRITE-ONLY within a step - no cone/clamp
+/// feedback for seeding to feed; the measured carry was rounding noise with
+/// zero economic payoff). These pins guard the two load-bearing premises the
+/// negative result depends on: every step starts with lam COLD (the per-
+/// substep reset), and the both-frozen no-op keeps it cold across the sleep
+/// transition. TEETH: resetting only slots 3..5 (leaving the p2p slots stale)
+/// fires the first pin; removing the reset entirely fires the second test's
+/// firewall. A future round that makes lam load-bearing must re-evaluate the
+/// carry question WITH the new mechanism (the R17 block's re-entry ticket).
+test "rigid: joint accumulators cold-start per step through the sleep transition (R17 carry-falsification premise)" {
+    // Scene: the drawbridge class WITHOUT the post - a plank hinged to the
+    // world at its near end swings down onto the ground and settles to sleep
+    // (the demo's hinge_contact shape minus the post; the proven sleeping
+    // path). The swing loads the coincidence rows hard (non-vacuity); once
+    // the plank sleeps, the joint visit is a FULL no-op (awake_a false, the
+    // world side frozen) and the per-substep reset leaves lam at [0; 6]
+    // exactly - the cold-start lifecycle the carry falsification rests on.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(1.0f32, 1.0f32, 0.0f32), v3(1.0f32, 0.05f32, 0.4f32), 2.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let max_lam = 0.0f32
+    let settled_at = 0u64
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, dt, g)
+        let li = 0u64
+        while li < 6u64 {
+            let al = std.f32.abs(w.joints[0].lam[li])
+            if al > max_lam { max_lam = al }
+            li = li + 1u64
+        }
+        if (settled_at == 0u64) && w.bodies[0].sleeping { settled_at = t + 1u64 }
+        t = t + 1u64
+    }
+    // Non-vacuity face 1: the scene genuinely settles to sleep (the demo
+    // runner's contract on this shape).
+    assert settled_at > 0u64
+    // Non-vacuity face 2: the joint rows genuinely loaded during the swing
+    // (the cold-lifecycle assertion below would be vacuous on a dead joint).
+    assert max_lam > 0.05f32
+    // The cold-start lifecycle: every step AFTER the sleep transition starts
+    // and ends with lam at EXACT zero - the per-substep reset plus the
+    // both-frozen no-op. A stale-accumulator leak (a removed reset, or a
+    // carry scheme without the discipline) fails this loudly.
+    let t2 = 0u64
+    while t2 < 30u64 {
+        rigid_step(mut w, dt, g)
+        assert w.bodies[0].sleeping
+        let li = 0u64
+        while li < 6u64 {
+            assert w.joints[0].lam[li] == 0.0f32
+            li = li + 1u64
+        }
+        t2 = t2 + 1u64
+    }
+}
+
+/// R17 firewall-test world builder: a swinging pendulum bob (the joint rows
+/// fire EVERY step through the swing - the injection lands mid-transient).
+/// Called once per twin (the independent-construction idiom).
+fn rbt_firewall_world() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 2.0f32)
+    return w
+}
+
+test "rigid: joint accumulator lane is firewalled per step - external writes cannot leak into the next solve (R17)" {
+    // The carry falsification's second premise: no cross-step state can
+    // influence the solve THROUGH the accumulator lane, because the per-step
+    // reset wipes it before any read. Twin A gets a garbage lam write between
+    // steps; twin B never does. Both must stay bit-identical EVERY step (the
+    // equality compares the full lam lane too) - the garbage is firewalled.
+    // TEETH: removing the reset leaks ulp(1e6)-class perturbations into the
+    // very next visit's applied impulse (the round-trip cancellation class
+    // the R17 probe measured) and diverges within one step.
+    let wa = rbt_firewall_world()
+    let wb = rbt_firewall_world()
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let max_lam_pre = 0.0f32
+    let t = 0u64
+    while t < 60u64 {
+        if t == 30u64 {
+            // The injection: garbage into the accumulator lane BETWEEN steps.
+            // The next step's reset must wipe it before any solver read.
+            wa.joints[0].lam = [1000000.0f32; 6]
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        if t < 30u64 {
+            let li = 0u64
+            while li < 6u64 {
+                let al = std.f32.abs(wa.joints[0].lam[li])
+                if al > max_lam_pre { max_lam_pre = al }
+                li = li + 1u64
+            }
+        }
+        // Element-wise every step (never folded hashes), the garbage step
+        // included: post-step the twins hold identical SOLVED lam lanes.
+        assert rigid_states_equal(wa, wb)
+        t = t + 1u64
+    }
+    // Non-vacuity: the joint rows genuinely fired before the injection (the
+    // firewall would be untested on a dead lane).
+    assert max_lam_pre > 1.0e-3f32
+    // The sharp face: the injected values are GONE - twin A's lane equals
+    // twin B's (which never held them), slot by slot.
+    let li = 0u64
+    while li < 6u64 {
+        assert wa.joints[0].lam[li] == wb.joints[0].lam[li]
+        li = li + 1u64
+    }
+}

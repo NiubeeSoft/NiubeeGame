@@ -5299,6 +5299,63 @@ pub fn se_pick_node(d: SceneDoc, meshes: Vec<Mesh>, lay: SeLayout, win_x: u64, w
     return best_node
 }
 
+/// Hover-highlight composition (Arc D deepening part 17): the mesh node
+/// under the pointer, or -1 when nothing is highlighted. The renderer's
+/// preview-hover path uses EXACTLY this composition - a gate over the R136
+/// pick stack:
+//   - `hov_on` false (no pointer position known - the initial state) fails
+//     closed to -1 REGARDLESS of position: the hover mirror is invalid, so
+//     the renderer paints no highlight and every pre-part-17 frame stays
+//     byte-identical.
+//   - Otherwise it delegates to se_pick_node VERBATIM - same camera, same
+//     pane gate, same 4px border-band refusal, same nearest-hit and
+//     earliest-tree-order tie-breaks - so the highlight always resolves to
+//     exactly the node a click at the same position would select (hover and
+//     click can never disagree; the composition adds no geometry logic of
+//     its own).
+/// Pure.
+pub fn se_hover_node(d: SceneDoc, meshes: Vec<Mesh>, lay: SeLayout, hov_on: bool, hov_x: u64, hov_y: u64) -> i64 {
+    if !hov_on { return -1i64 }
+    return se_pick_node(d, meshes, lay, hov_x, hov_y)
+}
+
+/// Project a world-space point to a PREVIEW PANE window pixel (Arc D
+/// deepening part 17 - the hover highlight's projection machinery). The
+/// mapping reproduces se_r_preview_play's body-marker mapping EXACTLY (the
+/// mat4_xform_ndc NDC convention rplan_rasterize fills against internally):
+/// sub-buffer dims prev_w-8 / prev_h-8, sub-buffer origin (prev_x+4,
+/// prev_y+4), x left-to-right, y top-to-bottom, truncated to integer pixels.
+/// Fail-closed refusals (-1, -1):
+//   - Degenerate pane (prev_w/h <= 8 - the sub-buffer dims would underflow;
+//     the same guard se_pick_node carries).
+//   - Points BEHIND the camera: an explicit front-of-camera dot-product
+//     guard over the view axis. This is strictly stronger than a bare NDC
+//     range check, because mat4_xform_ndc passes degenerate-w points through
+//     UNCHANGED and their raw coordinates could slip past the [-1,1] range
+//     test (the play marker's documented caveat, closed here).
+//   - Points outside the NDC cube (|x|,|y|,|z| > 1 - off-frustum; the
+//     overlay skips whole edge segments whose endpoints refuse - no
+//     near-plane clipping, the documented MVP form).
+/// An in-range result is guaranteed inside the sub-buffer rect
+/// [prev_x+4, prev_x+prev_w-4] x [prev_y+4, prev_y+prev_h-4] (the range
+/// check bounds the mapping), so callers can stroke without a separate clip
+/// pass. Pure.
+pub fn se_preview_proj(vp: Mat4, lay: SeLayout, cam: RCamera, p: Vec3) -> (i64, i64) {
+    if lay.prev_w <= 8u64 || lay.prev_h <= 8u64 { return (-1i64, -1i64) }
+    let f = v3_norm(v3_sub(cam.target, cam.eye))
+    let fwd = v3_dot(v3_sub(p, cam.eye), f)
+    if !(fwd > 0.0f32) { return (-1i64, -1i64) }
+    let ndc = mat4_xform_ndc(vp, p)
+    if ndc.x < -1.0f32 || ndc.x > 1.0f32 || ndc.y < -1.0f32 || ndc.y > 1.0f32 || ndc.z < -1.0f32 || ndc.z > 1.0f32 {
+        return (-1i64, -1i64)
+    }
+    let pw = (lay.prev_w - 8u64).to_f32()
+    let ph = (lay.prev_h - 8u64).to_f32()
+    let sx = (lay.prev_x + 4u64).to_f32() + (ndc.x * 0.5f32 + 0.5f32) * pw
+    let sy = (lay.prev_y + 4u64).to_f32() + (1.0f32 - (ndc.y * 0.5f32 + 0.5f32)) * ph
+    return (sx.to_u64().to_i64(), sy.to_u64().to_i64())
+}
+
 /// Timeline painted-row cap (the renderer's TL_MAX_ROWS alias - the single
 /// source of truth moved to the core so the scroll-window math and the paint
 /// share one constant; the value reproduces the renderer's literal EXACTLY).

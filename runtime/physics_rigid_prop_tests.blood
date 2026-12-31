@@ -3485,3 +3485,76 @@ test "rigid prop: seeded body-body hinge kick scenes settle contained, determini
     assert rpt_bb_kick_run(108021u64)
     assert rpt_bb_kick_run(109022u64)
 }
+
+// ------------------------------------------------- R17 accumulator firewall ---
+
+/// R17 JOINT WARM-START CARRY - THE NEGATIVE RESULT'S SEEDED FIREWALL PIN.
+/// The carry falsification (the module banner's R17 block) rests on the
+/// per-step cold-start of the accumulator lane: external writes to lam cannot
+/// leak into the next solve. This runs the contract over the SEEDED grounded-
+/// chain space (jitter/drop/mass/kick randomization): twin B gets a garbage
+/// lam injection at step 5 - MID-TRANSIENT, the joint rows actively loaded -
+/// and must stay bit-identical to the never-injected twin A every step while
+/// settling contained. Non-vacuity: the rows genuinely carried impulse and
+/// the scene settles to sleep. TEETH: removing the per-substep reset leaks
+/// ulp(1e6)-class perturbations into the injection step's visits and diverges
+/// within one step (the fixed suite's firewall witness pins the same contract
+/// on the pendulum class).
+fn rpt_firewall_run(seed: u64) -> bool {
+    let wa = rpt_joint_chain_build(seed)
+    let wb = rpt_joint_chain_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let nj = wa.joints.len()
+    let max_err = 0.0f32
+    let max_lam = 0.0f32
+    let settled_at = 0u64
+    let t = 0u64
+    while t < 200u64 {
+        if t == 5u64 {
+            // The injection: garbage into BOTH joints' accumulator lanes
+            // between steps - the next step's reset must wipe them before any
+            // solver read (mid-transient: the rows are actively loaded here).
+            let ji = 0u64
+            while ji < nj {
+                wa.joints[ji].lam = [1000000.0f32; 6]
+                ji = ji + 1u64
+            }
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step (the equality
+        // compares the full lam lane too - the injection is firewalled).
+        assert rigid_states_equal(wa, wb)
+        let ji = 0u64
+        while ji < nj {
+            let e = rpt_joint_err(wa, ji)
+            if e > max_err { max_err = e }
+            let li = 0u64
+            while li < 6u64 {
+                let al = std.f32.abs(wa.joints[ji].lam[li])
+                if al > max_lam { max_lam = al }
+                li = li + 1u64
+            }
+            ji = ji + 1u64
+        }
+        if settled_at == 0u64 {
+            if rpt_all_sleeping(wa) { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Settling (the chain class settles well inside the window).
+    assert settled_at > 0u64
+    assert settled_at <= 60u64
+    // Containment: the joint error holds through the injected step's class.
+    assert max_err < RPT_TOL_JOINT_ERR
+    // Non-vacuity: the joint rows genuinely carried impulse (the firewall
+    // would be untested on a dead lane).
+    assert max_lam > 0.05f32
+    return true
+}
+
+test "rigid prop: joint accumulator firewall holds over seeded chains - mid-transient injection cannot leak (R17)" {
+    assert rpt_firewall_run(95005u64)
+    assert rpt_firewall_run(96006u64)
+}
