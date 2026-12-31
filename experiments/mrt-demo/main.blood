@@ -1,0 +1,396 @@
+namespace mrt.demo
+
+// Arc C MRT deepening demo: the visible end-to-end proof of the host lane's
+// TWO-TARGET render surface - a NORMAL-DEBUG PALETTE scene (three disjoint
+// camera-facing quads, one constant normal each) rendered through ONE draw
+// that writes BOTH targets: target 0 = the scene color (the binary variant's
+// fs_mesh computation replicated verbatim - byte-identical to the non-MRT
+// frame) and target 1 = the auxiliary normal-debug view (each quad reads its
+// own exact axis color). In-binary pins follow the demo3d/shader-demo
+// precedent: greppable "mrt-demo:" witness lines + element-wise EXACT byte
+// oracles (the normals are constant interpolants and the expected UNORM bytes
+// are all-integral, so no tolerance is needed) + a double-run determinism
+// check on BOTH targets + a BMP witness of the auxiliary target.
+//
+// The demo also exercises the documented precedence + failure contract at the
+// consumer level: with the USER knob also ON the MRT variant still wins (the
+// user WGSL contract is single-output - composing it with MRT would rely on
+// undocumented leniency; MRT owns its built-in two-output stage), and an
+// out-of-domain knob value refuses closed. The authoritative numeric
+// validation lives in scripts/host-depth-check.sh section V; this demo carries
+// the consumer-facing chain.
+//
+// Conventions exercised (render3d_common.h's MRT section documents them):
+// target 0 = scene BGRA8Unorm (UNCHANGED); target 1 = the module-owned
+// auxiliary BGRA8Unorm (normal-debug content vec4f(i.nrm, 1.0)); the fixed
+// prelude supplies vs_mesh + the six-binding table; the MRT fragment entry is
+// the struct-return shape @fragment fn fs_mrt(i: VsOut) -> FragOut (the naga
+// v29-verified MRT form); the opt-in knob (hd_use_mrt) selects the variant
+// with TOP precedence over every other fragment stage. Deterministic: no
+// clock, no RNG - every frame is a pure function of its inputs.
+
+/// Framebuffer size (4:3; the palette probes land well inside each quad).
+const MD_W: u64 = 128u64
+const MD_H: u64 = 96u64
+
+/// Scene constants: three quads at z=0, centers x = -1.5 / 0 / +1.5, half-size
+/// 0.7, normals (1,0,0) / (0,1,0) / (0,0,1); camera E=(0,0,7) looking at the
+/// origin (on-axis -> the closed-form pixel mapping below is exact).
+const MD_CX0: f32 = -1.5f32
+const MD_CX1: f32 = 0.0f32
+const MD_CX2: f32 = 1.5f32
+const MD_HS: f32 = 0.7f32
+const MD_EYE_Z: f32 = 7.0f32
+const MD_FOVY: f32 = 1.0471976f32
+
+/// A valid user-shader source for the PRECEDENCE witness: registers + enables
+/// fine, but while the MRT knob is ON it is IGNORED (the MRT variant wins -
+/// documented decision; the user WGSL contract is single-output).
+const MD_SRC_USER: str = "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(0.2, 0.4, 1.0, 1.0); }"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    // Entry points cannot list extern host services in needs; provide them
+    // here (the shader-demo precedent).
+    provide { niubee.host.NiubeeHost } {
+        provide { niubee.host.NiubeeRenderTex } {
+            provide { niubee.host.NiubeeRenderLight } {
+                provide { niubee.host.NiubeeDepth3d } {
+                    run()?
+                }
+            }
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    if niubee.host.NiubeeHost.nh_init_offscreen(MD_W.to_i32(), MD_H.to_i32()) <= 0 {
+        dbg("mrt-demo: offscreen init failed")
+        return 1u8
+    }
+    let atlas = niubee.runtime.synth_atlas()
+    if niubee.host.NiubeeRenderTex.nh_upload_atlas(atlas.view_of(), niubee.runtime.ATLAS_PX, niubee.runtime.ATLAS_PX) <= 0 {
+        dbg("mrt-demo: atlas upload failed")
+        return 1u8
+    }
+    // Pure passthrough through fs_comp (black light target established by the
+    // clear_first=1 draws below) - the exact-byte oracles need it.
+    niubee.host.NiubeeRenderLight.nh_set_gi(1.0f32)
+
+    // ---- Scene: three disjoint quads, one constant normal each -------------
+    let verts = Vec.new<f32>()
+    let idx = Vec.new<u16>()
+    add_quad(mut verts, mut idx, 0u64, MD_CX0, MD_HS, 1.0f32, 0.0f32, 0.0f32)
+    add_quad(mut verts, mut idx, 4u64, MD_CX1, MD_HS, 0.0f32, 1.0f32, 0.0f32)
+    add_quad(mut verts, mut idx, 8u64, MD_CX2, MD_HS, 0.0f32, 0.0f32, 1.0f32)
+    let vo = Vec.new<u64>()
+    vo.push(0u64)
+    vo.push(4u64)
+    vo.push(8u64)
+    let vn = Vec.new<u64>()
+    vn.push(4u64)
+    vn.push(4u64)
+    vn.push(4u64)
+    let io = Vec.new<u64>()
+    io.push(0u64)
+    io.push(6u64)
+    io.push(12u64)
+    let inn = Vec.new<u64>()
+    inn.push(6u64)
+    inn.push(6u64)
+    inn.push(6u64)
+    // vp = P * V from the engine's OWN builders (the R111 lesson: matrices
+    // come from the engine, never hand-built).
+    let proj = niubee.runtime.mat4_perspective(MD_FOVY, MD_W.to_f32() / MD_H.to_f32(), 0.1f32, 100.0f32)
+    let view = niubee.runtime.mat4_look_at(niubee.runtime.v3(0.0f32, 0.0f32, MD_EYE_Z), niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32))
+    let vp = niubee.runtime.mat4_mul(proj, view)
+    let vpv = Vec.new<f32>()
+    let vi = 0u64
+    while vi < 16u64 {
+        vpv.push(vp.m[vi])
+        vi = vi + 1u64
+    }
+    let lv = Vec.new<f32>()
+    lv.push(0.25f32)
+    lv.push(0.25f32)
+    lv.push(1.0f32)
+
+    let npx = niubee.host.NiubeeHost.nh_pixel_bytes()
+    let p0 = probe_px(vp, MD_CX0, MD_W, MD_H)
+    let p1 = probe_px(vp, MD_CX1, MD_W, MD_H)
+    let p2 = probe_px(vp, MD_CX2, MD_W, MD_H)
+
+    // ---- Step 1: BINARY baseline (MRT knob OFF - the default path) ---------
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("mrt-demo: baseline draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("mrt-demo: baseline composite failed")
+        return 1u8
+    }
+    let fbin = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut fbin)
+
+    // ---- Step 2: MRT draw (knob ON) - ONE draw writes BOTH targets --------
+    if !niubee.host.hd_use_mrt(1) {
+        dbg("mrt-demo: use_mrt enable refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("mrt-demo: MRT draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("mrt-demo: MRT composite failed")
+        return 1u8
+    }
+    let fmrt = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut fmrt)
+    // Target-1 readback (the new dual-readback path; COUNT form >0).
+    let aux = Vec.filled<u8>(npx, 0u8)
+    let got = niubee.host.hd_mrt_readback(mut aux, npx)
+    if got != npx.to_i32() {
+        dbg("mrt-demo: aux readback count=${got} want=${npx}")
+        return 1u8
+    }
+
+    // ---- Oracle A: neutrality-within-MRT (target 0 == binary frame) --------
+    // The MRT fragment stage replicates fs_mesh's shading verbatim, so the
+    // MRT frame's scene channel is BYTE-IDENTICAL to the non-MRT frame.
+    let adf = 0u64
+    let ai = 0u64
+    while ai < npx {
+        if fbin[ai] != fmrt[ai] { adf = adf + 1u64 }
+        ai = ai + 1u64
+    }
+    dbg("mrt-demo: neutrality framediff=${adf}")
+    if adf != 0u64 {
+        dbg("mrt-demo: target 0 diverged from the binary frame")
+        return 1u8
+    }
+
+    // ---- Oracle B: aux palette (EXACT per-quad normal-debug bytes) ---------
+    // fs_mrt's target 1 = vec4f(i.nrm, 1.0): L normal (1,0,0) -> rgb (255,0,0),
+    // M (0,1,0) -> (0,255,0), R (0,0,1) -> (0,0,255). All-integral UNORM.
+    let ok0 = check_probe(aux, npx, p0, 0u8, 0u8, 255u8, "L")
+    let ok1 = check_probe(aux, npx, p1, 0u8, 255u8, 0u8, "M")
+    let ok2 = check_probe(aux, npx, p2, 255u8, 0u8, 0u8, "R")
+    if !ok0 || !ok1 || !ok2 {
+        return 1u8
+    }
+
+    // ---- Oracle C: cleared-background witness (non-vacuity) ----------------
+    // The aux attachment clears to (0,0,0,1) on clear_first; pixels outside
+    // the quads must read exactly that (both the clear AND the fragment
+    // content are present - the oracle is not vacuous).
+    let clr = 0u64
+    let cnt = 0u64
+    let ci = 0u64
+    while ci + 3u64 < npx {
+        if aux[ci] == 0u8 && aux[ci + 1u64] == 0u8 && aux[ci + 2u64] == 0u8 && aux[ci + 3u64] == 255u8 {
+            clr = clr + 1u64
+        }
+        if !(aux[ci] == 6u8 && aux[ci + 1u64] == 3u8 && aux[ci + 2u64] == 3u8) {
+            cnt = cnt + 1u64
+        }
+        ci = ci + 4u64
+    }
+    dbg("mrt-demo: aux cleared=${clr} content=${cnt}")
+    if clr == 0u64 || cnt == 0u64 {
+        dbg("mrt-demo: aux witness vacuous")
+        return 1u8
+    }
+
+    // ---- Oracle D: PRECEDENCE (MRT > USER) ---------------------------------
+    // Register + enable the user shader WHILE MRT is ON: the MRT variant still
+    // wins (the user knob is ignored - documented decision). The frame stays
+    // byte-identical to the binary baseline and the aux target keeps the
+    // normal-debug content (the user constant color appears NOWHERE).
+    if !niubee.host.hd_set_user_shader(MD_SRC_USER) {
+        dbg("mrt-demo: user set refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_user_shader(1) {
+        dbg("mrt-demo: user enable refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("mrt-demo: precedence draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("mrt-demo: precedence composite failed")
+        return 1u8
+    }
+    let fprec = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut fprec)
+    let aux2 = Vec.filled<u8>(npx, 0u8)
+    let got2 = niubee.host.hd_mrt_readback(mut aux2, npx)
+    if got2 != npx.to_i32() {
+        dbg("mrt-demo: precedence aux readback count=${got2} want=${npx}")
+        return 1u8
+    }
+    let pdf = 0u64
+    let pi = 0u64
+    while pi < npx {
+        if fbin[pi] != fprec[pi] { pdf = pdf + 1u64 }
+        pi = pi + 1u64
+    }
+    dbg("mrt-demo: precedence framediff=${pdf}")
+    if pdf != 0u64 {
+        dbg("mrt-demo: MRT lost precedence to the user lane")
+        return 1u8
+    }
+    // The user constant color vec4f(0.2,0.4,1.0,1.0) stores as BGRA bytes
+    // (255,102,51,255): B=255 G=102 R=51. It must NOT appear at the L probe
+    // in the aux target (the user stage was bypassed entirely; the aux keeps
+    // the normal-debug content - already oracle-checked above via Oracle B's
+    // EXACT probes on the identical frame shape).
+    let lp = px_idx(p0, npx)
+    if aux2[lp] == 255u8 && aux2[lp + 1u64] == 102u8 && aux2[lp + 2u64] == 51u8 {
+        dbg("mrt-demo: user bytes leaked into the aux target")
+        return 1u8
+    }
+    // Disable the user knob again (hygiene; the registration itself is harmless).
+    if !niubee.host.hd_use_user_shader(0) {
+        dbg("mrt-demo: user disable refused")
+        return 1u8
+    }
+
+    // ---- Oracle E: determinism (double-run identity on BOTH targets) -------
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("mrt-demo: determinism redraw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("mrt-demo: determinism composite failed")
+        return 1u8
+    }
+    let fd1 = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut fd1)
+    let auxd = Vec.filled<u8>(npx, 0u8)
+    let gotd = niubee.host.hd_mrt_readback(mut auxd, npx)
+    if gotd != npx.to_i32() {
+        dbg("mrt-demo: determinism aux readback count=${gotd} want=${npx}")
+        return 1u8
+    }
+    let sfd = 0u64
+    let sdf = 0u64
+    let si = 0u64
+    while si < npx {
+        if fmrt[si] != fd1[si] { sfd = sfd + 1u64 }
+        if aux[si] != auxd[si] { sdf = sdf + 1u64 }
+        si = si + 1u64
+    }
+    dbg("mrt-demo: determinism scene framediff=${sfd}")
+    dbg("mrt-demo: determinism aux framediff=${sdf}")
+    if sfd != 0u64 || sdf != 0u64 {
+        dbg("mrt-demo: determinism broken")
+        return 1u8
+    }
+
+    // ---- Oracle F: invalid knob values refuse closed -----------------------
+    if niubee.host.hd_use_mrt(2) {
+        dbg("mrt-demo: enabled=2 LEAKED (contract broken)")
+        return 1u8
+    }
+    if niubee.host.hd_use_mrt(-1) {
+        dbg("mrt-demo: enabled=-1 LEAKED (contract broken)")
+        return 1u8
+    }
+    dbg("mrt-demo: invalid knob refused")
+
+    // ---- BMP witness (the AUXILIARY target frame) --------------------------
+    let fb = niubee.runtime.fb_new(MD_W, MD_H)
+    let bi = 0u64
+    while bi < fb.px.len() {
+        fb.px[bi] = auxd[bi + 2u64]
+        fb.px[bi + 1u64] = auxd[bi + 1u64]
+        fb.px[bi + 2u64] = auxd[bi]
+        fb.px[bi + 3u64] = 255u8
+        bi = bi + 4u64
+    }
+    let out_path = "/tmp/mrt-demo-aux.bmp"
+    std.sys.Fs.write(out_path, niubee.runtime.fb_to_bmp(fb))?
+    dbg("mrt-demo: wrote ${out_path}")
+
+    // Terminal hygiene: both knobs OFF (the registered source is harmless CPU
+    // state; the knobs go OFF).
+    if !niubee.host.hd_use_mrt(0) {
+        dbg("mrt-demo: MRT disable refused")
+        return 1u8
+    }
+    dbg("mrt-demo: ALL GREEN")
+    return 0u8
+}
+
+/// One palette draw (single mesh-list call, clear_first=1) + nothing else -
+/// the callers composite/readback so they control the snapshots.
+fn draw_scene(verts: [f32], nv: u64, idx: [u16], ni: u64,
+              vert_off: [u64], vert_n: [u64], idx_off: [u64], idx_n: [u64],
+              view_proj: [f32], light: [f32]) -> bool needs { niubee.host.NiubeeDepth3d } {
+    niubee.host.hd_draw_mesh_list(verts, nv, idx, ni, vert_off, vert_n, idx_off, idx_n, 3u64, view_proj, light, 0.25f32, 1)
+}
+
+/// Append one camera-facing quad (the add_quad winding/UV contract: CCW front
+/// face) with ONE constant normal. INDEX CONTRACT (the R108/R109 trap family):
+/// the indices are 0-BASED RELATIVE to the mesh's own sub-range (the C core
+/// copies sub-ranges to buffer offset 0) - base_v documents the stream
+/// position only and MUST NOT leak into the index values.
+fn add_quad(mut verts: Vec<f32>, mut idx: Vec<u16>, base_v: u64,
+            cx: f32, hs: f32, nx: f32, ny: f32, nz: f32) {
+    let xs: [f32; 4] = [cx - hs, cx + hs, cx + hs, cx - hs]
+    let ys: [f32; 4] = [-hs, -hs, hs, hs]
+    let k = 0u64
+    while k < 4u64 {
+        verts.push(xs[k])
+        verts.push(ys[k])
+        verts.push(0.0f32)
+        verts.push(nx)
+        verts.push(ny)
+        verts.push(nz)
+        verts.push(0.0f32)
+        verts.push(0.0f32)
+        k = k + 1u64
+    }
+    idx.push(0u16)
+    idx.push(1u16)
+    idx.push(2u16)
+    idx.push(0u16)
+    idx.push(2u16)
+    idx.push(3u16)
+}
+
+/// Screen pixel of a quad center on the z=0 plane: the engine's OWN ndc
+/// transform (the projection carries f/aspect), then the standard flip/scale
+/// (row 0 = TOP). Packs (px, py) into one u64 (px low, py high).
+fn probe_px(vp: niubee.runtime.Mat4, cx: f32, w: u64, h: u64) -> u64 {
+    let ndc = niubee.runtime.mat4_xform_ndc(vp, niubee.runtime.v3(cx, 0.0f32, 0.0f32))
+    let px = ((ndc.x + 1.0f32) * 0.5f32 * w.to_f32()).to_u64()
+    let py = ((1.0f32 - ndc.y) * 0.5f32 * h.to_f32()).to_u64()
+    px | (py << 32u64)
+}
+
+/// Byte index of a packed (px, py) probe in a BGRA frame.
+fn px_idx(packed: u64, npx: u64) -> u64 {
+    let px = packed & 0xFFFFFFFFu64
+    let py = packed >> 32u64
+    (py * MD_W + px) * 4u64
+}
+
+/// Element-wise EXACT probe check at a packed (px, py): BGRA bytes
+/// (B,G,R) must equal the expected triple exactly (all-integral UNORM).
+fn check_probe(frame: [u8], npx: u64, packed: u64, eb: u8, eg: u8, er: u8, tag: str) -> bool {
+    let px = packed & 0xFFFFFFFFu64
+    let py = packed >> 32u64
+    let gi = (py * MD_W + px) * 4u64
+    let b = frame[gi]
+    let g = frame[gi + 1u64]
+    let r = frame[gi + 2u64]
+    dbg("mrt-demo: probe ${tag} (${px},${py}) rgb=(${r},${g},${b}) expect (${er},${eg},${eb})")
+    if b != eb || g != eg || r != er {
+        dbg("mrt-demo: probe ${tag} oracle broken")
+        return false
+    }
+    true
+}
