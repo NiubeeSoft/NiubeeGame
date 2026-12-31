@@ -113,6 +113,13 @@
 # fires mid-transient). The exact-value contract below pins both printed
 # figures so a budget-scheme revert (adaptive back to 313) AND a
 # floor/step/cap revert (jpass back to 16) fire it) -
+# PLUS the R25 sphere-chain sleep witness (spherechain_sleep: a depth-10
+# sphere-jointed chain that NEVER slept pre-R25 - the sequential phase-4
+# lane left a ~60-milli steady creep above the sleep floor at that depth;
+# the sphere-joint-gated depth-adaptive velocity budget converges the lane
+# and the chain unit-sleeps through the EXISTING R22 joint lane. MEASURED:
+# settled_at=8, stretch_milli=43 (176 -> 43, 4.1x), frozen=true. A
+# velocity-raise revert fires the contract) -
 # NOTE the R134 motor_hold shape change: the terminal linear velocity is now
 # printed in MICRO units (vmic=) as a bounded residual - the merged block
 # lands the coincidence rows Tikhonov-regularized instead of the sequential
@@ -159,6 +166,17 @@ echo "$OUT" | grep -q "\[rigid\] joint_sleep first=[1-9][0-9]* unit=true all=[1-
 # returns base_milli=313 adaptive_milli=94 and fails this; a budget-scheme revert
 # returns adaptive_milli=313; a floor/step/cap revert returns jpass=16.
 echo "$OUT" | grep -q "\[rigid\] jointdeep_kick base_milli=31 adaptive_milli=11 top_milli=0 jpass=50 ok=true" || { echo "FAIL: R23/R24 joint-deep witness failed (active deep-chain tightening not closing?)"; exit 1; }
+# R25 sphere-chain sleep contract: the depth-10 sphere-jointed chain now
+# UNIT-SLEEPS through the sphere-joint-gated depth-adaptive velocity budget
+# (pre-R25 it NEVER slept - the sequential phase-4 Gauss-Seidel lane left a
+# ~60-milli steady creep above the 50-milli sleep floor at that depth, zero
+# sign flips: a dynamic equilibrium, not oscillation). MEASURED: settled_at=8
+# (the box chain's tick), stretch_milli=43 (the damped-creep 176 tightened
+# 4.1x - the sleep preempts the creep), frozen=true. A velocity-raise revert
+# returns the never-sleep regime (settled_at=0, ok=false) and fails this; the
+# stretch band (>20/<60 milli) fires on both a revert (176) and an
+# over-tightening anomaly.
+echo "$OUT" | grep -q "\[rigid\] spherechain_sleep settled_at=[1-9][0-9]* stretch_milli=[0-9]\+ frozen=true ok=true" || { echo "FAIL: R25 sphere-chain sleep witness failed (velocity-budget raise not converging the sphere lane?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] merged_chain budget=8 settle=[1-9][0-9]* iters=[0-9]\+ stretch_m=[0-9]\+ ok=true" || { echo "FAIL: R133 merged-block reduced-budget chain witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_roll vx=[0-9]\+ wz_abs=[0-9]\+ roll_res=[0-9]\+ drift=[0-9]\+ ok=true" || { echo "FAIL: capsule roll witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_drop settled_at=[1-9][0-9]* pen=[0-9]\+ frozen=true ok=true" || { echo "FAIL: capsule drop witness failed"; exit 1; }

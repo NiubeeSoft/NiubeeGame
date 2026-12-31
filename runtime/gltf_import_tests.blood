@@ -5980,3 +5980,233 @@ test "gltf: JPEG decoder rejection battery (8 cases, exact codes + empty payload
     assert gtt_jrj_case(GTT_JRJ7_BYTES, GTT_JRJ7_CODE, GTT_JRJ7_NAME)
 }
 
+// ---------------------------------------------------------------------------
+// PART 21 (Arc A deepening part 21 - WebP LOSSLESS (VP8L) texture decode).
+// Oracle constants come from runtime/gltf_tex_test_data.blood (PART 21
+// ADDITION section, hand-authored via the /tmp generator - provenance comment
+// there). Ground truths are PILLOW'S OWN DECODE of the embedded WebPs (the
+// png_decode/jpeg_decode oracle culture); VP8L is LOSSLESS, so every pixel
+// oracle pins BIT-EXACT agreement (gtt_rgba_eq, tol 0) - the structural-
+// divergence situation JPEG hit (integer IDCT vs f64) does not exist on this
+// lane. Rejections at the decoder level assert the fail-closed WEBP_E_* code
+// AND empty payload vectors (w/h zeroed, rgba empty - the png_decode shape).
+// Meta-Huffman codes ARE witnessed (the DIAG asset: two groups + 4-bit color
+// cache + Average-family predictor modes - see its test comment).
+// ---------------------------------------------------------------------------
+
+/// webp_decode-level rejection case: ok=false + the exact WEBP_E_* code +
+/// EMPTY payload (w/h zeroed, rgba empty - the gtt_jrj_case shape).
+fn gtt_wrj_case(bytes: [u8], code: u64, name: str) -> bool {
+    let img = webp_decode(bytes)
+    if img.ok {
+        dbg("gltf webp rj ${name}: unexpectedly ok")
+        return false
+    }
+    if img.err != code {
+        dbg("gltf webp rj ${name}: err=${img.err} want=${code}")
+        return false
+    }
+    if img.w != 0u64 || img.h != 0u64 || img.rgba.len() != 0u64 {
+        dbg("gltf webp rj ${name}: partial state leaked")
+        return false
+    }
+    return true
+}
+
+test "gltf: WebP quadrant decode - BIT-EXACT vs Pillow ground truth (color indexing, 2-bit bundling)" {
+    let img = webp_decode(GTT_WPB_QUAD_RGB_BYTES)
+    assert img.ok
+    assert img.err == WEBP_OK
+    assert img.w == GTT_WPB_QUAD_RGB_W && img.h == GTT_WPB_QUAD_RGB_H
+    assert img.rgba.len() == GTT_WPB_QUAD_RGB_W * GTT_WPB_QUAD_RGB_H * 4u64
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_WPB_QUAD_RGB_RGBA)
+}
+
+test "gltf: WebP RGBA quadrant decode - BIT-EXACT (alpha channel via the color-index table)" {
+    // Per-quadrant alpha variation (255/128/64/200): the alphas ride inside
+    // the VP8L ARGB stream (lossless WebP never uses an ALPH chunk - measured
+    // on Pillow output), exercised through the delta-coded color table.
+    let img = webp_decode(GTT_WPB_QUAD_RGBA_BYTES)
+    assert img.ok
+    assert img.err == WEBP_OK
+    assert img.w == GTT_WPB_QUAD_RGBA_W && img.h == GTT_WPB_QUAD_RGBA_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_WPB_QUAD_RGBA_RGBA)
+}
+
+test "gltf: WebP gradient decode - BIT-EXACT (predictor + cross-color transforms)" {
+    // The gradient face exercises the PREDICTOR transform (all boundary
+    // rules: row-0 mode-0/mode-1 chain, left-column T, right-column TR wrap)
+    // AND the CROSS_COLOR transform at 9-bit blocks (256px tiles).
+    let img = webp_decode(GTT_WPB_GRAD_BYTES)
+    assert img.ok
+    assert img.err == WEBP_OK
+    assert img.w == GTT_WPB_GRAD_W && img.h == GTT_WPB_GRAD_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_WPB_GRAD_RGBA)
+}
+
+test "gltf: WebP noise decode - BIT-EXACT (no transforms: literals + LZ77)" {
+    // The seeded-noise face carries NO transforms: the pure entropy lane -
+    // prefix-coded literals (green/red/blue/alpha symbols), LZ77 backward
+    // references with the neighborhood + raster distance maps, overlapping
+    // copies. The heaviest single asset in the battery (3,178B payload).
+    let img = webp_decode(GTT_WPB_NOISE_BYTES)
+    assert img.ok
+    assert img.err == WEBP_OK
+    assert img.w == GTT_WPB_NOISE_W && img.h == GTT_WPB_NOISE_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_WPB_NOISE_RGBA)
+}
+
+test "gltf: WebP alpha-varying decode - BIT-EXACT (color cache + predictor + cross-color)" {
+    // The 7-bit color-cache face: repeated colors resolve through the
+    // multiply-hash cache (lazy [last_cached, pos) insert order pinned by
+    // bit-exactness), stacked on predictor + cross-color transforms, with
+    // per-pixel alpha variation (0/64/128/255).
+    let img = webp_decode(GTT_WPB_ALPHA_BYTES)
+    assert img.ok
+    assert img.err == WEBP_OK
+    assert img.w == GTT_WPB_ALPHA_W && img.h == GTT_WPB_ALPHA_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_WPB_ALPHA_RGBA)
+}
+
+test "gltf: WebP checker decode - BIT-EXACT (color indexing, 8-pixel bundling)" {
+    // Two unique colors -> the narrowest bundling width (8 indices packed
+    // LSB-first per source pixel) + the delta-coded 2-entry color table.
+    let img = webp_decode(GTT_WPB_CHECKER_BYTES)
+    assert img.ok
+    assert img.err == WEBP_OK
+    assert img.w == GTT_WPB_CHECKER_W && img.h == GTT_WPB_CHECKER_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_WPB_CHECKER_RGBA)
+}
+
+test "gltf: WebP green-dominant decode - BIT-EXACT (SUBTRACT_GREEN inverse)" {
+    // R correlates with G -> the encoder picks SUBTRACT_GREEN; the inverse
+    // (red = red + green mod 256, blue likewise) stacks under predictor +
+    // cross-color transforms.
+    let img = webp_decode(GTT_WPB_GREEN_BYTES)
+    assert img.ok
+    assert img.err == WEBP_OK
+    assert img.w == GTT_WPB_GREEN_W && img.h == GTT_WPB_GREEN_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_WPB_GREEN_RGBA)
+}
+
+test "gltf: WebP palette decode - BIT-EXACT (color indexing, 4-pixel bundling)" {
+    // Four unique colors -> 4-indices-per-pixel bundling (2 bits each,
+    // LSB-first) + the 4-entry delta-coded table expanded to 16 (black tail).
+    let img = webp_decode(GTT_WPB_PAL4_BYTES)
+    assert img.ok
+    assert img.err == WEBP_OK
+    assert img.w == GTT_WPB_PAL4_W && img.h == GTT_WPB_PAL4_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_WPB_PAL4_RGBA)
+}
+
+test "gltf: WebP odd-size decode - BIT-EXACT (color indexing, unbundled)" {
+    // 17x13 random content -> >16 unique colors -> NO bundling (the bits=0
+    // path) + odd dimensions through the whole pipeline.
+    let img = webp_decode(GTT_WPB_ODD_BYTES)
+    assert img.ok
+    assert img.err == WEBP_OK
+    assert img.w == GTT_WPB_ODD_W && img.h == GTT_WPB_ODD_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_WPB_ODD_RGBA)
+}
+
+test "gltf: WebP diagonal decode - BIT-EXACT (meta-Huffman + color cache + Average predictor modes)" {
+    // The combination witness: four quadrants with wildly different
+    // statistics make the encoder split into TWO meta-Huffman groups AND
+    // pick the Average-family predictor modes (0/1/8/10/12/13 measured on
+    // the encoder side) alongside a 4-bit color cache. Pins: the meta group
+    // lookup, the Average2 SWAR identity (modes 8/10), the composed averages
+    // (mode 10), ClampAddSubtractHalf's C truncation-toward-zero division
+    // (mode 13), the row-0 mode-0 special case, and the meta + cache +
+    // Average-mode interaction (the exact combination that exposed a
+    // prototype-stage state-clobbering bug during development - the Blood
+    // lane passes per-stream state explicitly by construction).
+    let img = webp_decode(GTT_WPB_DIAG_BYTES)
+    assert img.ok
+    assert img.err == WEBP_OK
+    assert img.w == GTT_WPB_DIAG_W && img.h == GTT_WPB_DIAG_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_WPB_DIAG_RGBA)
+}
+
+test "gltf: WebP determinism - double decode element-wise identical" {
+    let a = webp_decode(GTT_WPB_QUAD_RGB_BYTES)
+    let b = webp_decode(GTT_WPB_QUAD_RGB_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = webp_decode(GTT_WPB_GRAD_BYTES)
+    let d = webp_decode(GTT_WPB_GRAD_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+    let e = webp_decode(GTT_WPB_NOISE_BYTES)
+    let f = webp_decode(GTT_WPB_NOISE_BYTES)
+    assert e.ok && f.ok
+    assert gtt_rgba_eq(e.rgba.view_of(), f.rgba.view_of())
+    let g = webp_decode(GTT_WPB_ALPHA_BYTES)
+    let h = webp_decode(GTT_WPB_ALPHA_BYTES)
+    assert g.ok && h.ok
+    assert gtt_rgba_eq(g.rgba.view_of(), h.rgba.view_of())
+    let i = webp_decode(GTT_WPB_ODD_BYTES)
+    let j = webp_decode(GTT_WPB_ODD_BYTES)
+    assert i.ok && j.ok
+    assert gtt_rgba_eq(i.rgba.view_of(), j.rgba.view_of())
+    let k = webp_decode(GTT_WPB_DIAG_BYTES)
+    let l = webp_decode(GTT_WPB_DIAG_BYTES)
+    assert k.ok && l.ok
+    assert gtt_rgba_eq(k.rgba.view_of(), l.rgba.view_of())
+}
+
+test "gltf: WebP importer integration - bufferView image/webp rides GltfTex + sampler wiring" {
+    // The R141 format-agnosticism proof, part 21 edition: the WebP pixels
+    // ride the SAME GltfTex record + sampler wiring as PNG/JPEG (the dispatch
+    // lives inside gt_resolve_image only). BIT-EXACT pixels (lossless).
+    let imp = gltf_import(GTT_WPB_QUAD_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_WPB_QUAD_RGB_W && t.h == GTT_WPB_QUAD_RGB_H
+    assert gtt_rgba_eq(t.rgba.view_of(), GTT_WPB_QUAD_RGB_RGBA)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: WebP data-URI form decodes identically to the bufferView form" {
+    let a = gltf_import(GTT_WPB_URI_GLB)
+    let b = gltf_import(GTT_WPB_QUAD_GLB)
+    assert a.ok && b.ok
+    assert a.texs.len() == 1u64 && b.texs.len() == 1u64
+    assert a.texs[0].w == b.texs[0].w && a.texs[0].h == b.texs[0].h
+    assert gtt_rgba_eq(a.texs[0].rgba.view_of(), b.texs[0].rgba.view_of())
+    assert gtt_rgba_eq(a.texs[0].rgba.view_of(), GTT_WPB_QUAD_RGB_RGBA)
+    assert a.mats[0].base_tex == 0i64
+}
+
+test "gltf: undecodable WebP payload falls back to factors with reports" {
+    // The part-21 mirror of the undecodable-PNG/JPEG tests: a truncated WebP
+    // payload (chunk size fixed, bitstream cut short -> WEBP_E_TRUNC inside
+    // webp_decode) is graceful degradation, NOT a refusal.
+    let imp = gltf_import(GTT_WPB_BAD_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 0u64
+    assert imp.mats.len() == 1u64
+    assert imp.mats[0].base_tex == -1i64
+    assert imp.mats[0].albedo_r == 1.0f32
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 2u64
+    assert imp.meshes.len() == 1u64
+}
+
+test "gltf: WebP decoder rejection battery (9 cases, exact codes + empty payloads)" {
+    assert gtt_wrj_case(GTT_WRJ0_BYTES, GTT_WRJ0_CODE, GTT_WRJ0_NAME)
+    assert gtt_wrj_case(GTT_WRJ1_BYTES, GTT_WRJ1_CODE, GTT_WRJ1_NAME)
+    assert gtt_wrj_case(GTT_WRJ2_BYTES, GTT_WRJ2_CODE, GTT_WRJ2_NAME)
+    assert gtt_wrj_case(GTT_WRJ3_BYTES, GTT_WRJ3_CODE, GTT_WRJ3_NAME)
+    assert gtt_wrj_case(GTT_WRJ4_BYTES, GTT_WRJ4_CODE, GTT_WRJ4_NAME)
+    assert gtt_wrj_case(GTT_WRJ5_BYTES, GTT_WRJ5_CODE, GTT_WRJ5_NAME)
+    assert gtt_wrj_case(GTT_WRJ6_BYTES, GTT_WRJ6_CODE, GTT_WRJ6_NAME)
+    assert gtt_wrj_case(GTT_WRJ7_BYTES, GTT_WRJ7_CODE, GTT_WRJ7_NAME)
+    assert gtt_wrj_case(GTT_WRJ8_BYTES, GTT_WRJ8_CODE, GTT_WRJ8_NAME)
+}

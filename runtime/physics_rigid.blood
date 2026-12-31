@@ -1062,7 +1062,27 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     // The budget reads w.vel_budget (0 = the shipped RIGID_VEL_ITERS ceiling;
     // the reduced-budget witnesses pin the block solver's economics against
     // it - see the field doc). CCD substeps apply it per substep.
-    let budget = if w.vel_budget > 0u64 { w.vel_budget } else { RIGID_VEL_ITERS }
+    // R25 SPHERE-JOINT-GATED DEPTH-ADAPTIVE VELOCITY BUDGET (the velocity-face
+    // twin of R23's joint-position curve - the full characterization record
+    // lives on the RB_VELS_DEPTH_FLOOR banner): a world carrying a sphere-
+    // bodied joint resolves the ceiling along the joint-component-depth curve
+    // when the caller leaves vel_budget at 0; every other world (and any
+    // explicit vel_budget override, which wins outright - the jpos_budget
+    // precedent) keeps the shipped ceiling verbatim. The joint-component
+    // depth is computed ONCE here and shared with the position lane below
+    // (the same invariant state within the step - one union-find per step).
+    let vdepth = rb_max_joint_component(w)
+    let budget = RIGID_VEL_ITERS
+    if w.vel_budget > 0u64 {
+        budget = w.vel_budget
+    } else {
+        if rb_world_has_sphere_joint(w) && (vdepth > RB_VELS_DEPTH_FLOOR) {
+            budget = RIGID_VEL_ITERS + RB_VELS_DEPTH_STEP * (vdepth - RB_VELS_DEPTH_FLOOR)
+            if budget > RB_VELS_BUDGET_MAX {
+                budget = RB_VELS_BUDGET_MAX
+            }
+        }
+    }
     let it = 0u64
     let vel_iters = 0u64
     while it < budget {
@@ -1220,10 +1240,12 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     // skips only provable no-ops, so every witness's trajectory is unchanged.
     let jb = w.jpos_budget
     if jb == 0u64 {
-        let jdepth = rb_max_joint_component(w)
+        // R25: the joint-component depth is hoisted to the velocity-budget
+        // site above (the same invariant state within the step - one
+        // union-find per step instead of two).
         jb = RIGID_JOINT_POS_ITERS
-        if jdepth > RB_JPOS_DEPTH_FLOOR {
-            jb = RIGID_JOINT_POS_ITERS + RB_JPOS_DEPTH_STEP * (jdepth - RB_JPOS_DEPTH_FLOOR)
+        if vdepth > RB_JPOS_DEPTH_FLOOR {
+            jb = RIGID_JOINT_POS_ITERS + RB_JPOS_DEPTH_STEP * (vdepth - RB_JPOS_DEPTH_FLOOR)
         }
         if jb > RB_JPOS_BUDGET_MAX {
             jb = RB_JPOS_BUDGET_MAX
@@ -2531,6 +2553,22 @@ fn rb_joint_sphere_gated(w: RigidWorld, ji: u64) -> bool {
     let j = w.joints[ji]
     if w.bodies[j.a].shape == RB_SHAPE_SPHERE { return true }
     if (j.b != RIGID_JOINT_WORLD) && (w.bodies[j.b].shape == RB_SHAPE_SPHERE) { return true }
+    return false
+}
+
+/// R25: the world-level sphere-bodied-joint predicate (the velocity-budget
+/// gate): true when ANY joint in the world has a sphere endpoint (the SAME
+/// shape reads as rb_joint_sphere_gated, applied across the joint list).
+/// Pure sphere-CONTACT worlds (no joints) and box/capsule-jointed worlds keep
+/// the shipped RIGID_VEL_ITERS ceiling verbatim - the raise is structural to
+/// the sphere-jointed class only. Deterministic: insertion order,
+/// short-circuit on the first hit.
+fn rb_world_has_sphere_joint(w: RigidWorld) -> bool {
+    let ji = 0u64
+    while ji < w.joints.len() {
+        if rb_joint_sphere_gated(w, ji) { return true }
+        ji = ji + 1u64
+    }
     return false
 }
 
@@ -8180,6 +8218,190 @@ const RB_JOINT_DIST_EPS: f32 = 1.0e-6f32
 /// exit fires) while real dynamics engage at full strength. Precedent:
 /// RIGID_TANG_EPS's direction-noise gate.
 const RB_JOINT_VEL_EPS: f32 = 1.0e-5f32
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R25: THE SPHERE-JOINTED CHAIN SLEEP QUALIFICATION /
+// SPHERE-CHAIN FLOOR - THE VELOCITY-BUDGET FACE (the gap-list #1 post-R144
+// closure). R144 tightened the box joint lane (RIGID_JOINT_POS_BETA_BOX=1.0)
+// while sphere-bodied joints kept their verbatim damped projection, leaving
+// TWO coupled observations on the sphere side: (i) sphere-jointed chains NEVER
+// qualified for the R22 joint-lane sleep within 300 ticks (a persistent ~0.06
+// residual velocity above the sleep floor; the box chains converge to <1e-6
+// and unit-sleep at tick 8); (ii) the factor split left the sphere chains
+// DAMPED-LOOSE (176-229 milli stretch vs the box chains' ~11). This stage
+// characterizes BOTH faces, diagnoses the mechanism, and lands the safe
+// subset with measurement discipline (the R138/R144 staging template).
+// PART 1 - THE CHARACTERIZATION (probe-swept; the throwaway probe package was
+// deleted before landing; every figure reproducible from the pinned witnesses
+// + the tables below; g=20, dt=1/60, milli-units throughout).
+// The R24 fixed sphere-chain shape (world anchor + 10 spheres, spacing 1.2 =
+// rest 1.2, radius 0.5, mass 1.0 - NO contacts ever register) traced over
+// 400 ticks against the SAME shape on boxes (the control):
+//   sphere chain: max-L1 lin velocity PINNED at 60 milli from tick 1; total
+//     stretch ramps 5 -> 176 milli by tick ~125 then FREEZES there; vi=80
+//     EVERY step (the loop never early-exits); slept=0 over 400 ticks.
+//   box chain:    lin=0 from tick 0; stretch 5 -> 8 milli; UNIT SLEEP at
+//     tick 8; vi=1 (the fixed-point exit) once asleep.
+// FACE (i) RESIDUAL STRUCTURE (the oscillation hypothesis, REFUTED): the
+// sphere chain's per-body vy is a STEADY DOWNWARD CREEP graded by depth
+// (-10/-20/-30/-38/-45/-51/-56/-59/-60/-60 milli at tick 400) with ZERO sign
+// flips over a 300-tick window and the stretch min==max==176 - a dynamic
+// equilibrium, not an oscillation. Sphere rotational inertia plays NO role:
+// center distance joints carry r_a=r_b=0 (the angular row terms vanish) and
+// wz=0 throughout. The bottom five bodies sit ABOVE the 50-milli sleep floor
+// (51-60) and reset their timers every tick; the top five mature theirs
+// (sleep_ticks=400 measured) but the wait-for-all island gate blocks them -
+// the whole island waits for the slowest member.
+// FACE (i) ROOT CAUSE (the budget, MEASURED by scaling): the sequential
+// phase-4 Gauss-Seidel lane does not CONVERGE within RIGID_VEL_ITERS=80 on a
+// depth-10 sphere chain - the residual it leaves (60 milli) sits above the
+// sleep floor forever. Velocity-budget scaling on the same scene (300-400
+// ticks): vb=8 -> lin 1729 / stretch 839 (under-converged churn); vb=80 ->
+// lin 60 / stretch 176 / never sleeps (the shipped defect); vb=200 -> lin 0 /
+// stretch 43 / FULL UNIT SLEEP; vb=800 identical to 200. The minimum
+// converging budget for k=10 is <= 120 (vb=120 -> lin 0 / sleep), so the
+// failure sits in the (80, 120] window - the 80 ceiling is the binding
+// constraint, NOT any arithmetic property of the sphere rows.
+// DEPTH SCALING (the critical-depth curve): anchor + k spheres, 300-400
+// ticks, default budget: k=1 -> lin 0 / stretch 0 / sleep tick 1; k=2 -> 3 /
+// sleep; k=5 -> 26 / sleep (all vi=1 - the shallow chains CONVERGE inside 80
+// and early-exit); k=10 -> the defect. The GS diffusion rate over a k-link
+// chain makes the required sweep count grow ~k^2: k=12/14 converge at vb=200,
+// k=16 needs ~512 (vb=200 leaves lin 67 / stretch 461 - WORSE than the
+// vb=80 status quo: an undersized budget churns the transient past the
+// stalled equilibrium, so CURVE SIZING IS SAFETY-CRITICAL, not cosmetic),
+// k=20 needs ~512 as well. Heterogeneity (mass/radius/x-jitter in the prop
+// lane's regime) raises both the residual AND the static equilibrium: the
+// deterministic mass-ramp proxy holds stretch 377 even when converged
+// (vb=208), and the TRUE seeded chains 93121-93125 sleep at ticks 61-105
+// with peaks 148-178 (the late sleep = the longer awake window before the
+// heterogeneous transient settles; the R24 peak band 176-229 SURVIVES the
+// fix at 148-178).
+// PART 2 - THE CANDIDATES (measured, chosen with evidence).
+//   (a) WITNESS CLASS ONLY (the R144-recorded re-entry): INSUFFICIENT alone -
+//     a measured positive fix exists (Part 1's budget scaling); the campaign
+//     lands safe positives (R140's beta=1.0, R144's box gate), not records of
+//     fixes it declined to measure into existence. The witness class lands
+//     BELOW this one (the new sleep/tightness pins), not instead of it.
+//   (b) SPHERE-JOINT-GATED FACTOR RAISE (the MIRROR of R144's box gate,
+//     beta 0.2 -> 1.0): RE-ASSESSED and NOT landed here. It tightens the
+//     POSITION face (R24 measured the sphere chain 176 -> 15 milli) but does
+//     NOT close the SLEEP face - the residual is budget-driven (Part 1: the
+//     vb=200 landing converges WITHOUT any factor change), and the factor
+//     raise would break the structural neutrality R24 established (sphere
+//     joints keep their verbatim damping BY CONSTRUCTION; Face B + lane C pin
+//     it). It remains the documented re-entry option for face (ii)'s residual
+//     looseness (the heterogeneous k=16 chain holds 588 milli even AFTER the
+//     sleep fix - the damped-projection equilibrium under heavy static load).
+//   (c) SLEEP-QUALIFICATION ADJUSTMENT (relative-velocity or joint-residual
+//     criteria for sphere joints): REJECTED on the measurement - the creep is
+//     a COMMON-MODE numerical artifact (the whole island sinks at up to
+//     1 milli/step with adjacent relative velocities <= 10 milli); a
+//     relative-velocity criterion would qualify the island and FREEZE A
+//     SINKING CHAIN (the drift locked in, resuming on any wake). The honest
+//     fix removes the artifact (convergence), not the symptom (the criterion).
+//   (d) MERGE SPHERE-JOINT ROWS INTO THE BLOCK SOLVER (the box lane's
+//     convergence mechanism): REJECTED on the frozen-path mandate - the
+//     routing predicate sends sphere-bodied joints to PHASE4 only BY DESIGN
+//     ("sphere-bodied anything: PHASE4 only"; R138 PART 7: "the structural
+//     exclusion stands"). A routing change is outside this arc's permissible
+//     surface (the joint-lane ITERATION ECONOMICS, not the row routing).
+//   (e) LANDED: THE SPHERE-JOINT-GATED DEPTH-ADAPTIVE VELOCITY BUDGET - the
+//     iteration-economics twin of R23's joint-position curve. No arithmetic
+//     changes anywhere (the same rows, the same solver, more passes where the
+//     depth demands); the floor keeps every shallow scene bit-identical; the
+//     early-exit machinery collects the surplus on converged scenes.
+// PART 3 - THE SCHEME (the R23 shape, velocity face):
+//     vbudget(world) = w.vel_budget                          (override wins)
+//                   = RIGID_VEL_ITERS                        otherwise, UNLESS
+//     (rb_world_has_sphere_joint AND joint-depth > FLOOR):
+//       min(RIGID_VEL_ITERS + STEP*(depth - FLOOR), CAP)
+//     with depth = rb_max_joint_component (the SAME body-body-joint component
+//     metric the position lane uses - hoisted to ONE union-find per step,
+//     shared by both lanes). FLOOR = 8: every shipped joint scene is depth
+//     <= 3 EXCEPT the two depth-10 sphere witnesses (the target class), and
+//     the demo carries NO sphere-bodied joints at all - the floor's
+//     bit-identity promise covers every shipped scene with margin. STEP = 64:
+//     sized so the deepest shipped-class reference (depth 16) resolves to 592
+//     >= the measured 512 requirement (uniform AND heterogeneous both
+//     verified); depth 10 resolves to 208 against a measured <=120
+//     requirement (1.7x margin). CAP = 1024: the measured reference is k=20
+//     converging at 512; the cap gives headroom through depth ~24 and bounds
+//     the worst-case transient - components deeper than ~24 saturate and
+//     retain a gradient (the honest boundary, recorded not claimed - the same
+//     shape as R23's cap saturation and R139's residual boundary).
+// PART 4 - THE SPHERE HANDLING (the frozen-path mandate boundary, precise).
+//   The sphere CONTACT solver (kinds 0/1/2) is BYTE-IDENTICAL: no contact
+//   arithmetic, ordering, or gating changed. The raise touches ONLY the
+//   velocity-loop CEILING (a pass-count economy), gated on the world carrying
+//   a sphere-bodied joint - the same joint-lane surface R24's factor split
+//   already occupies. MIXED-WORLD EXPOSURE (the R23 precedent, documented):
+//   in a world that is unconverged-at-80 AND carries sphere-bodied joints,
+//   the extra passes apply to every phase - box bodies sharing the world see
+//   more visits (rounding-level trajectory shifts toward the SAME fixed
+//   point), and sphere CONTACTS in such a world see more applications (their
+//   arithmetic unchanged). No shipped scene is in that class (the demo has no
+//   sphere-bodied joints; the sphere-joint witnesses are purely jointed -
+//   spacing exceeds the touch diameter); the exposure is the same class R23's
+//   mixed-world argument accepted ("only the magnitude differs").
+// PART 5 - THE MEASURED LANDINGS (the scheme's effect on BOTH faces).
+//   Fixed sphere chain (depth 10, resolved budget 208): UNIT SLEEP at tick 8
+//   (the box chain's tick - the joint-lane qualification closes); total
+//   stretch tightens 176 -> 43 milli (4.1x; the sleep preempts the creep -
+//   R143's mechanism, now on the sphere side); frozen bit-stably over 30
+//   further ticks; determinism twins bit-identical EVERY step; the transient
+//   is clean (lin peaks at 2 milli, monotone stretch ramp, zero oscillation).
+//   Seeded chains 93121-93125 (depth 10): ALL FIVE now sleep (ticks 61-105;
+//   pre-R25: never within 300); peaks 148-178 milli (the R24 containment band
+//   survives untouched). Heterogeneous k=16 @ 592: converges, sleeps (tick
+//   205). k=20 @ 848: converges, sleeps. Box chains: BIT-IDENTICAL (no
+//   sphere-bodied joint -> gate false -> the shipped ceiling verbatim).
+// PART 6 - THE REGRESSION DISCIPLINE (what held, what re-pinned). The R24
+//   factor split holds (box chains tighten; the sphere CONTACT path
+//   byte-identical); the R23 budget resolution holds (the position lane's
+//   curve is UNCHANGED - the depth metric is now shared, same value); the R22
+//   joint-lane sleep holds (the box hanging chain still unit-sleeps tick 8);
+//   determinism twins bit-identical; settled states hold. RE-PINS: the R24
+//   Face B lower bound (peak > 80 milli - the damped-regime pin) FIRES on the
+//   fix (the chain tightens to ~43) and re-pins to the tightened band; the
+//   R23 gate witness's visit-ceiling counters (jp 17/16) and body-lane
+//   identity HOLD (the position lane is untouched); the prop lane C
+//   containment band (100-350) HOLDS at the measured 148-178 and gains a
+//   sleep-qualification pin. The teeth direction INVERTS with the re-pin: the
+//   upper bound now fires on a velocity-raise revert (the chain returns to
+//   176 and never sleeps).
+// PART 7 - THE ECONOMIC VERDICT. Shallow scenes (depth <= 8) and every
+//   non-sphere-jointed world: ZERO change (bit-identical - the floor's
+//   promise; the gate's promise). Deep sphere-jointed worlds: the resolved
+//   budget during the awake transient (208-1024 passes x the chain's joints -
+//   the prize's cost; joint visits are ~50 flops, the cheap lane), then the
+//   sleep transition ends the payment (vi=1 thereafter). The LIFETIME
+//   accounting favors the raise decisively: the pre-R25 defect paid 80 passes
+//   EVERY step FOREVER (never sleeping, never converging); the fix pays a
+//   bounded one-time transient and then sleeps. A scene that stays awake for
+//   other reasons (motored sphere joints, perpetual disturbance) pays the
+//   resolved budget per step - the R23 active-scene trade, recorded.
+// ============================================================================
+
+/// R25 sphere-joint velocity-budget floor: joint components at or below this
+/// member count keep the shipped RIGID_VEL_ITERS ceiling verbatim (MEASURED:
+/// every shipped joint scene is depth <= 3 except the two depth-10 sphere
+/// witnesses - the target class; the demo carries no sphere-bodied joints).
+pub const RB_VELS_DEPTH_FLOOR: u64 = 8u64
+
+/// R25 sphere-joint velocity-budget step: passes added per joint-component
+/// member above the floor (MEASURED sizing: STEP=64 lands the deepest
+/// shipped-class reference, depth 16, on 592 >= the measured 512 requirement
+/// - uniform AND heterogeneous both verified; depth 10 resolves to 208
+/// against a measured <=120 requirement, 1.7x margin).
+pub const RB_VELS_DEPTH_STEP: u64 = 64u64
+
+/// R25 sphere-joint velocity-budget cap: the measured reference is k=20
+/// converging at 512; the cap gives headroom through depth ~24 and bounds the
+/// worst-case transient. Components deeper than ~24 saturate here and retain
+/// a gradient - the honest boundary, recorded not claimed (the R23 cap's
+/// shape).
+pub const RB_VELS_BUDGET_MAX: u64 = 1024u64
 
 /// One joint: kind + body/world sides + local anchors + material lanes +
 /// within-step accumulators. Anchor convention: `la`/`lb` are BODY-LOCAL

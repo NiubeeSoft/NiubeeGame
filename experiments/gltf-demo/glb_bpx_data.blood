@@ -1,0 +1,421 @@
+// --------------------------------------------------------------------
+// Arc C part 19 (PCF+uv1 composition): the GPU-leg witness suite for
+// experiments/gltf-demo - the shader arc's TIER-1 item post-R144 ("PCF+uv1
+// composition - probe-verified mechanically feasible; blocked by dedicated
+// layout + new resize capture sites"). R144 landed ALPHA+uv1 and MRT+uv1
+// (zero-new-capture-site via the shared 16-entry uv1 layout); THIS part lands
+// the PCF composition via the DEDICATED 8-entry layout (the PCF variant's 7
+// bindings + UvcU@7) + its OWN bind group/PCFP uniform + the stride-60 vertex
+// state sharing the part-14 uv1 resources - and the NEW resize capture site
+// across the three rebuild paths. The witness FUNCTIONS live in this sibling
+// file under the resolver's cumulative depth budget (the R142-R144
+// glb_*_data.blood precedent: gpu_main.blood's tail budget is thin; the split
+// gives the suite its own resolution unit). Namespace gltf.demo.gpu VERBATIM
+// (run()'s unqualified calls resolve unchanged). The witness GLB is the R142
+// GDG_BU asset REUSED (SAME quad geometry: uv0 -> the texture's LEFT half RED,
+// uv1 -> its RIGHT half BLUE) - no new asset; the import/flatten oracles for
+// this GLB are pinned by the BU suite, so this suite carries the RENDER core
+// only. SUITE SCOPE NOTE: the resize-capture participation witness (the
+// dedicated bind group surviving TWO scene-resize rebuilds byte-identically) +
+// the routing-precedence pins are pinned by scripts/host-depth-check.sh's
+// SECTION BPX - the demo leg carries the consumption core (shadowing
+// discrimination / gate-inertness / determinism) within the budget.
+// THE DISCRIMINATION DESIGN (the R103 N3 pattern over the uv1 lane): a uniform
+// shadow map gives BOTH stages sh=1.0 or sh=0.0 identically - the tap average
+// differs from the single tap ONLY where the kernel straddles an edge. A
+// CASTER quad (center (0.3, 0.8, 0.5), half 0.3) renders into the shadow map
+// ALONE; with light L=(0,0,1) the shadow falls straight down (-Z, no xy
+// displacement) spanning world x in [0, 0.6] on the receiver plane - its EDGE
+// crosses the anchor (0, 0.8, 0), so the r=2 kernel's 5-texel window straddling
+// the edge yields STRICTLY INTERMEDIATE factors (k/5, k in {1..4}) where the
+// binary single tap is EXTREME (0 or 1). The oracle arithmetic: c = btex *
+// (0 + 1*lam) * sh = btex * sh (ambient 0; lam = 1.0 EXACT on the +Z normals);
+// the BLUE texel's B channel carries sh (round(255*sh): deep-lit 255,
+// deep-shadow 0, penumbra 51/102/153/204). STYLE NOTE: every boolean aggregate
+// STAGES through intermediate lets at <= 2 clauses per expression (the
+// resolver-depth precedent); element-wise compares only (no folded hashes).
+// --------------------------------------------------------------------
+
+namespace gltf.demo.gpu
+
+/// Arc C part 19: the PCF+uv1 composition witness suite entry (ONE call
+/// statement from gpu_main.blood's run() tail - the resolver-budget split; the
+/// gdm_alphamrt_suite extraction established the pattern). Returns 0 when
+/// every witness passed; 1 on the first failure (fail-closed).
+fn gdm_pcfuv1_suite(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    return gdm_pcfuv1_render_witnesses(vp, vpv, lv, npb_u)?
+}
+
+/// Arc C part 19: the PCF+uv1 composition RENDER witnesses. CARRIER: LIT
+/// under PBR OFF with albedo WHITE + emission ZERO + unlit OFF + mat-alpha
+/// 1.0 - the PCF stage reads NO material fields (out = btex * lam * sh) and
+/// the binuv1 fall-through reduces to the SAME composition at these defaults
+/// (ao = 1.0 EXACT on the white-default OCC; emission + 0.0 IEEE-exact). THE
+/// GDG_BU asset's imported pixels bridge to the ATLAS (binding 1; nh_upload_atlas
+/// + the sampler-set rebuild trigger, the BV/BW witness's ordering-safe shape;
+/// the OPAQUE lane needs NO parity-safe re-value - every asserted byte is an
+/// INTEGER result of btex * sh over the engine clear). THE DISCRIMINATION:
+/// F1 (PCF ON r=2 + base ON -> the PCF-uv1 composition) vs F2 (PCF OFF + base
+/// ON + alpha 1.0 -> the binuv1 fall-through): the frames DIFFER exactly where
+/// the r=2 kernel straddles the caster's shadow edge (the tap average strictly
+/// intermediate, the single tap extreme); everywhere else they CONVERGE (the
+/// deep-extreme regions - the R103 N3 pattern). THE GATE-INERTNESS: the uv1-less
+/// twin + base ON -> the gate fails -> INERT-to-factors-only -> the white-literal
+/// btex -> WHITE over the all-lit map EXACTLY (NEVER a uv0 landing).
+fn gdm_pcfuv1_render_witnesses(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // Data prep (self-contained re-import of the R142 GDG_BU asset; the
+    // shape/flatten oracles live in the BU suite): the stride-60 stream + the
+    // uv1-less GATE-failure twin (the five-argument form -> flag 0.0).
+    let imp_x = niubee.runtime.gltf_import(gltf.demo.gpu.GDG_BU_SCENE_GLB)
+    if !imp_x.ok {
+        gdg_say("[gdg] FAIL bpx import\n")?
+        return 1u8
+    }
+    let wmx = niubee.runtime.gltf_world_meshes(imp_x)
+    if wmx.len() != 1u64 {
+        gdg_say("[gdg] FAIL bpx mesh-count=${wmx.len()}\n")?
+        return 1u8
+    }
+    let mx = wmx[0]
+    if mx.vert_n != 4u64 {
+        gdg_say("[gdg] FAIL bpx vert-n=${mx.vert_n}\n")?
+        return 1u8
+    }
+    let tx = imp_x.texs[0]
+    let vsx = Vec.new<f32>()
+    let inx = Vec.new<u16>()
+    niubee.runtime.mesh_flatten_uv1(mx, mut vsx)
+    niubee.runtime.mesh_indices_u16(mx, mut inx)
+    let lenx_a = vsx.len() == 60u64 && inx.len() == 6u64
+    let lenx_b = tx.w == 64u64 && tx.h == 64u64
+    let lenx_ok = lenx_a && lenx_b
+    if !lenx_ok {
+        gdg_say("[gdg] FAIL bpx flatten (verts=${vsx.len()} idxs=${inx.len()})\n")?
+        return 1u8
+    }
+    // The uv1-less GATE-failure twin (every presence flag 0.0).
+    let mxn = niubee.runtime.mesh_new()
+    let mix = 0u64
+    while mix < mx.vert_n {
+        let vtx = mx.verts[mix]
+        let ok_add = niubee.runtime.mesh_add_vert(mut mxn, vtx.pos, vtx.normal, vtx.u, vtx.v)
+        if !ok_add {
+            gdg_say("[gdg] FAIL bpx twin add\n")?
+            return 1u8
+        }
+        mix = mix + 1u64
+    }
+    let vsnx = Vec.new<f32>()
+    niubee.runtime.mesh_flatten_uv1(mxn, mut vsnx)
+    let twinx_ok = vsnx.len() == 60u64
+    let tix = 0u64
+    while tix < 4u64 {
+        let flx = vsnx[tix * 15u64 + 14] == 0.0f32
+        twinx_ok = twinx_ok && flx
+        tix = tix + 1u64
+    }
+    if !twinx_ok {
+        gdg_say("[gdg] FAIL bpx twin (presence flags)\n")?
+        return 1u8
+    }
+    // CARRIER STATE: PBR OFF (the binary lane) + MRT OFF + UNLIT OFF + albedo
+    // WHITE + emission ZERO + mat-alpha 1.0 (the PCF stage reads NO material
+    // fields; the binuv1 fall-through reduces to btex * lam * sh at these
+    // defaults); every slot route CLEAR; the base route OFF (the default - set
+    // explicitly for clarity).
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(1i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(2i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32)
+    let mrc_x = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    if mrc_x != 0i32 {
+        gdg_say("[gdg] FAIL bpx material reset\n")?
+        return 1u8
+    }
+    let rpc_x = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let mrtn_x = niubee.host.NiubeeDepth3d.nh3d_use_mrt_3d(0)
+    let stx_a = rpc_x == 0i32 && mrtn_x == 0i32
+    if !stx_a {
+        gdg_say("[gdg] FAIL bpx knob resets\n")?
+        return 1u8
+    }
+    let srcx_0 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(0i32, 0i32)
+    let srcx_1 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(1i32, 0i32)
+    let srcx_2 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(2i32, 0i32)
+    let srcx_3 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(3i32, 0i32)
+    let srcx_o = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let clrx_a = srcx_0 == 0i32 && srcx_1 == 0i32
+    let clrx_b = srcx_2 == 0i32 && srcx_3 == 0i32
+    let clrx_ab = clrx_a && clrx_b
+    let clrx_ok = clrx_ab && srcx_o == 0i32
+    if !clrx_ok {
+        gdg_say("[gdg] FAIL bpx route clears\n")?
+        return 1u8
+    }
+    // SHADOW STATE: the documented volume convention (half 8 / near 8 / far 40
+    // / eye 24) + the light lv LAST (the invalidation policy - the map clears
+    // to ALL-LIT whatever the setters touched).
+    let svx = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let sewx = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let slwx = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    let shx_a = svx == 0i32 && sewx == 0i32
+    let shx_ok = shx_a && slwx == 0i32
+    if !shx_ok {
+        gdg_say("[gdg] FAIL bpx shadow reset\n")?
+        return 1u8
+    }
+    // ATLAS BRIDGE: the imported half-split pixels bridge to the ATLAS (binding
+    // 1; 64*4 = 256 bpr structurally aligned; the OPAQUE lane carries the raw
+    // imported pixels - no parity-safe re-value needed); the sampler set forces
+    // the rebuild recapturing the NEW atlas view in every live group (the
+    // neutral CLAMP+LINEAR enums == today's fixed convention).
+    let upx = niubee.host.NiubeeRenderTex.nh_upload_atlas(tx.rgba.view_of(), tx.w.to_i32(), tx.h.to_i32())
+    if upx != 1 {
+        gdg_say("[gdg] FAIL bpx atlas upload\n")?
+        return 1u8
+    }
+    let crcx = niubee.host.NiubeeDepth3d.nh3d_set_atlas_sampler_3d(33071i32, 33071i32, 9985i32, 9985i32)
+    if crcx != 0 {
+        gdg_say("[gdg] FAIL bpx sampler rebuild\n")?
+        return 1u8
+    }
+    // THE CASTER: a small quad (center (0.3, 0.8, 0.5), half 0.3, z=0.5 -
+    // BETWEEN the light and the receiver plane) rendered into the shadow map
+    // ALONE (the receiver never casts - it is drawn to the scene target AFTER
+    // this pass). Stride-32 (pos3 nrm3 uv2); with L=(0,0,1) the shadow falls
+    // straight down spanning world x in [0, 0.6], y in [0.5, 1.1] - its EDGE at
+    // x=0 crosses the anchor (0, 0.8, 0).
+    let cvst = Vec.new<f32>()
+    let cvx: [f32; 4] = [0.0f32, 0.6f32, 0.6f32, 0.0f32]
+    let cvy: [f32; 4] = [0.5f32, 0.5f32, 1.1f32, 1.1f32]
+    let cvj = 0u64
+    while cvj < 4u64 {
+        cvst.push(cvx[cvj])
+        cvst.push(cvy[cvj])
+        cvst.push(0.5f32)
+        cvst.push(0.0f32)
+        cvst.push(0.0f32)
+        cvst.push(1.0f32)
+        cvst.push(0.0f32)
+        cvst.push(0.0f32)
+        cvj = cvj + 1u64
+    }
+    let cvidx = Vec.new<u16>()
+    cvidx.push(0u16)
+    cvidx.push(1u16)
+    cvidx.push(2u16)
+    cvidx.push(0u16)
+    cvidx.push(2u16)
+    cvidx.push(3u16)
+    let cvoff = Vec.new<u64>()
+    cvoff.push(0u64)
+    let cvn = Vec.new<u64>()
+    cvn.push(4u64)
+    let cioff = Vec.new<u64>()
+    cioff.push(0u64)
+    let cin = Vec.new<u64>()
+    cin.push(6u64)
+    let rc_cst = niubee.host.NiubeeDepth3d.nh3d_shadow_render_3d(cvst.view_of(), 4u64, cvidx.view_of(), 6u64, cvoff.view_of(), cvn.view_of(), cioff.view_of(), cin.view_of(), 1u64, 1)
+    if rc_cst != 0 {
+        gdg_say("[gdg] FAIL bpx caster render\n")?
+        return 1u8
+    }
+    // The probe anchor (the BV/BW suites'): world (0,0.8,0) inside the quad.
+    let pcx = gdg_project(vp, niubee.runtime.v3(0.0f32, 0.8f32, 0.0f32), GDG_W, GDG_H)
+    if !pcx.2 {
+        gdg_say("[gdg] FAIL bpx projection\n")?
+        return 1u8
+    }
+    let ambx = 0.0f32
+    // ---- BPX-D1. DISCRIMINATION UNDER RENDERED SHADOWING ----
+    // F1: PCF ON (r=2) + base ON -> the PCF-uv1 composition (the gated uv1
+    // sample modulated by the 5-tap box average). F2: PCF OFF + base ON +
+    // alpha 1.0 -> the binuv1 fall-through (the SAME gated sample, the
+    // SINGLE-tap binary factor).
+    let pcfx = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(1i32, 2.0f32)
+    let srcxf = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(1i32)
+    let stfx_ok = pcfx == 0i32 && srcxf == 0i32
+    if !stfx_ok {
+        gdg_say("[gdg] FAIL bpx d1 setup\n")?
+        return 1u8
+    }
+    let rcx_f1 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsx.view_of(), mx.vert_n, inx.view_of(), inx.len(), vpv, lv, ambx, 1)
+    if rcx_f1 != 0i32 {
+        gdg_say("[gdg] FAIL bpx-d1 draw\n")?
+        return 1u8
+    }
+    let rbx_f1 = gdm_readback(npb_u)
+    if rbx_f1.len() != npb_u {
+        gdg_say("[gdg] FAIL bpx-d1 readback\n")?
+        return 1u8
+    }
+    let pcfx_off = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(0i32, 2.0f32)
+    if pcfx_off != 0i32 {
+        gdg_say("[gdg] FAIL bpx d1 pcf off\n")?
+        return 1u8
+    }
+    let rcx_f2 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsx.view_of(), mx.vert_n, inx.view_of(), inx.len(), vpv, lv, ambx, 1)
+    if rcx_f2 != 0i32 {
+        gdg_say("[gdg] FAIL bpx-d1 f2 draw\n")?
+        return 1u8
+    }
+    let rbx_f2 = gdm_readback(npb_u)
+    if rbx_f2.len() != npb_u {
+        gdg_say("[gdg] FAIL bpx-d1 f2 readback\n")?
+        return 1u8
+    }
+    // The frame scan (element-wise; no folded hashes): count the differing
+    // pixels + verify EVERY differing pixel's relationship (F2's B channel
+    // EXTREME, F1's B channel STRICTLY INTERMEDIATE, hue channels IDENTICAL -
+    // a uv0 mis-route would flip the R/G pattern) + count the converged
+    // deep-extreme pixels (the R103 N3 convergence face).
+    let npx = GDG_W * GDG_H
+    let sxi = 0u64
+    let diffs = 0u64
+    let mids = 0u64
+    let hues = 0u64
+    let convs = 0u64
+    while sxi < npx {
+        let i4 = sxi * 4u64
+        let b1 = rbx_f1[i4]
+        let b2 = rbx_f2[i4]
+        let g1 = rbx_f1[i4 + 1u64]
+        let g2 = rbx_f2[i4 + 1u64]
+        let r1 = rbx_f1[i4 + 2u64]
+        let r2 = rbx_f2[i4 + 2u64]
+        let db = b1 != b2
+        let dg = g1 != g2
+        let dif_a = db || dg
+        let dr = r1 != r2
+        let dif = dif_a || dr
+        if dif {
+            diffs = diffs + 1u64
+            let f2e_a = b2 == 0u8
+            let f2e_b = b2 == 255u8
+            let f2e = f2e_a || f2e_b
+            let f1m_a = b1 > 0u8
+            let f1m_b = b1 < 255u8
+            let f1m = f1m_a && f1m_b
+            let mid = f2e && f1m
+            if mid {
+                mids = mids + 1u64
+            }
+            let hg = g1 == g2
+            let hr = r1 == r2
+            let hu = hg && hr
+            if hu {
+                hues = hues + 1u64
+            }
+        } else {
+            let bex_a = b1 == 0u8
+            let bex_b = b1 == 255u8
+            let bex = bex_a || bex_b
+            let gro = g1 == 0u8
+            let rro = r1 == 0u8
+            let gr = gro && rro
+            let conv = bex && gr
+            if conv {
+                convs = convs + 1u64
+            }
+        }
+        sxi = sxi + 1u64
+    }
+    let d1a = diffs > 0u64
+    let d1b = mids == diffs
+    let d1_ab = d1a && d1b
+    let d1c = hues == diffs
+    let disc_ok = d1_ab && d1c
+    gdg_say("[gdg] bpx-disc=${disc_ok} diff=${diffs} mid=${mids} hue=${hues} conv=${convs}\n")?
+    if !disc_ok {
+        gdg_say("[gdg] FAIL bpx-disc (penumbra band / relationships)\n")?
+        return 1u8
+    }
+    // ---- BPX-D2. MESH-GATE INERTNESS through the PCF stage: the uv1-less
+    // twin + base ON -> the gate fails -> INERT-to-factors-only -> the
+    // white-literal btex -> WHITE over the ALL-LIT map EXACTLY (NEVER a uv0
+    // landing). The shadow map resets to ALL-LIT first (light LAST).
+    let svx2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let sewx2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let slwx2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    let shx2_a = svx2 == 0i32 && sewx2 == 0i32
+    let shx2_ok = shx2_a && slwx2 == 0i32
+    if !shx2_ok {
+        gdg_say("[gdg] FAIL bpx d2 shadow reset\n")?
+        return 1u8
+    }
+    let pcfx2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(1i32, 2.0f32)
+    if pcfx2 != 0i32 {
+        gdg_say("[gdg] FAIL bpx d2 pcf on\n")?
+        return 1u8
+    }
+    let rcx_g = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsnx.view_of(), mx.vert_n, inx.view_of(), inx.len(), vpv, lv, ambx, 1)
+    if rcx_g != 0i32 {
+        gdg_say("[gdg] FAIL bpx-d2 draw\n")?
+        return 1u8
+    }
+    let rbx_g = gdm_readback(npb_u)
+    if rbx_g.len() != npb_u {
+        gdg_say("[gdg] FAIL bpx-d2 readback\n")?
+        return 1u8
+    }
+    let px_g = gdg_bgra(rbx_g.view_of(), pcx.0.to_i64(), pcx.1.to_i64())
+    let w2a = px_g.0 == 255u8 && px_g.1 == 255u8
+    let inert_ok = w2a && px_g.2 == 255u8
+    let fdx_g = gdm_framediff(rbx_f1.view_of(), rbx_g.view_of(), npb_u)
+    let inert_full = inert_ok && fdx_g > 0u64
+    gdg_say("[gdg] bpx-gate-inert=${inert_full} px=(${px_g.0},${px_g.1},${px_g.2}) vs-routed=${fdx_g}\n")?
+    if !inert_full {
+        gdg_say("[gdg] FAIL bpx-gate-inert (gate failure not INERT?)\n")?
+        return 1u8
+    }
+    // ---- BPX-D3. DETERMINISM: the BPX-D1 F1 state re-rendered twice (each a
+    // FULL clear_first restart) byte-identical AND equal to F1 (no state drift
+    // across the suite). The caster map must be re-rendered (BPX-D2's all-lit
+    // reset cleared it).
+    let rc_cst2 = niubee.host.NiubeeDepth3d.nh3d_shadow_render_3d(cvst.view_of(), 4u64, cvidx.view_of(), 6u64, cvoff.view_of(), cvn.view_of(), cioff.view_of(), cin.view_of(), 1u64, 1)
+    if rc_cst2 != 0 {
+        gdg_say("[gdg] FAIL bpx d3 caster re-render\n")?
+        return 1u8
+    }
+    let pcfx3 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(1i32, 2.0f32)
+    if pcfx3 != 0i32 {
+        gdg_say("[gdg] FAIL bpx d3 pcf on\n")?
+        return 1u8
+    }
+    let rcx_h = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsx.view_of(), mx.vert_n, inx.view_of(), inx.len(), vpv, lv, ambx, 1)
+    let rcx_i = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsx.view_of(), mx.vert_n, inx.view_of(), inx.len(), vpv, lv, ambx, 1)
+    let drewx_ok = rcx_h == 0i32 && rcx_i == 0i32
+    if !drewx_ok {
+        gdg_say("[gdg] FAIL bpx-det draws\n")?
+        return 1u8
+    }
+    let rbx_h = gdm_readback(npb_u)
+    let rbx_i = gdm_readback(npb_u)
+    let detx_a = rbx_h.len() == npb_u && rbx_i.len() == npb_u
+    if !detx_a {
+        gdg_say("[gdg] FAIL bpx-det readbacks\n")?
+        return 1u8
+    }
+    let fdx_h = gdm_framediff(rbx_h.view_of(), rbx_i.view_of(), npb_u)
+    let fdx_r = gdm_framediff(rbx_f1.view_of(), rbx_h.view_of(), npb_u)
+    let det_ok = fdx_h == 0u64 && fdx_r == 0u64
+    gdg_say("[gdg] bpx-det=${det_ok} det-framediff=${fdx_h} vs-route=${fdx_r}\n")?
+    if !det_ok {
+        gdg_say("[gdg] FAIL bpx-det (twin renders differ / state drifted)\n")?
+        return 1u8
+    }
+    // Terminal hygiene: PCF OFF + the base route clear + the carrier state
+    // restored + the atlas-sampler override cleared + the shadow map back to
+    // ALL-LIT (the house convention - the process ends clean).
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(0i32, 2.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(0i32)
+    let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_atlas_sampler_3d()
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    gdg_say("[gdg] bpx-witnesses green\n")?
+    return 0u8
+}

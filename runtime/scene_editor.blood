@@ -2776,6 +2776,87 @@ pub fn se_anim_key_retime(mut s: EditorSession, move node: str, move clip: str, 
     return true
 }
 
+/// RETIME one existing ROTATION key (Arc D deepening part 25 - rot-lane
+/// timeline markers): the quaternion twin of se_anim_key_retime - identical
+/// semantics over the "rot" track's qkeys lane (exact-time targeting with
+/// FIRST match on duplicates, sorted rebuild-and-replace with the
+/// equal-times-before insert rule, idempotent no-op gate, ONE snapshot entry
+/// per applied retime, the same refusal forms). The moved SiAnimQKey keeps
+/// x/y/z/w, ease mode AND Bezier handles verbatim (the R131 schema decision
+/// pays off here exactly as it does on the scalar lane: the handles live IN
+/// the key record, so remove-and-reinsert carries them cascade-free).
+/// WHY A TWIN AND NOT AN EXTENSION of se_anim_key_retime: the "rot" channel
+/// word is deliberately OUTSIDE se_anim_channel_ok (the documented rotation-
+/// lane separation - the scalar surface must never route rotation keys), and
+/// the se_anim_qhandle/se_anim_handle precedent (Arc D deepening part 11)
+/// established the dedicated-twin shape for every rot-lane authoring op. The
+/// timeline key-drag surface (the app's SE_APP_DRAG_* dispatch) routes the
+/// KEY-kind END commit here when the grabbed track's channel is "rot".
+pub fn se_anim_qkey_retime(mut s: EditorSession, move node: str, move clip: str, old_t: f32, new_t: f32) -> bool {
+    if old_t < 0.0f32 || !se_anim_finite(old_t) { return false }
+    if new_t < 0.0f32 || !se_anim_finite(new_t) { return false }
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    let ai = hit ?? 0u64
+    // Track lookup by the "rot" channel word (insertion order); no creation -
+    // a retime never makes tracks (the se_anim_key_retime discipline).
+    let ti = 0u64
+    let found_t = false
+    let found_ti = 0u64
+    while ti < s.doc.anims[ai].tracks.len() {
+        if s.doc.anims[ai].tracks[ti].channel == "rot" { found_t = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found_t { return false }
+    // Exact-time key lookup (FIRST match on duplicates - the established
+    // rule; the walk counter runs to the end, the se_anim_key defect-class
+    // guard).
+    let qks = s.doc.anims[ai].tracks[found_ti].qkeys.clone()
+    let n = qks.len()
+    let ki = 0u64
+    let found_k = false
+    let found_ki = 0u64
+    while ki < n {
+        if !found_k && qks[ki].t == old_t { found_k = true; found_ki = ki }
+        ki = ki + 1u64
+    }
+    if !found_k { return false }
+    // Idempotent no-op: same time -> true, NO mutation, NO history entry
+    // (a zero-length retime adds no journal noise - the scalar twin's gate).
+    if qks[found_ki].t == new_t { return true }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    // Rebuild-and-replace: drop the target slot, re-insert the retimed key
+    // with the se_anim_qkey sorted rule (`new_t <= qkeys[i].t` places the
+    // moved key BEFORE existing keys at an equal time - sampling resolves
+    // duplicates to the left segment deterministically).
+    let out_keys = Vec.new<SiAnimQKey>()
+    let inserted = false
+    let i = 0u64
+    while i < n {
+        if i != found_ki {
+            if !inserted && new_t <= qks[i].t {
+                out_keys.push(SiAnimQKey { t: new_t, x: qks[found_ki].x, y: qks[found_ki].y, z: qks[found_ki].z, w: qks[found_ki].w, ease: qks[found_ki].ease, handles: qks[found_ki].handles })
+                inserted = true
+            }
+            out_keys.push(qks[i].clone())
+        }
+        i = i + 1u64
+    }
+    if !inserted {
+        out_keys.push(SiAnimQKey { t: new_t, x: qks[found_ki].x, y: qks[found_ki].y, z: qks[found_ki].z, w: qks[found_ki].w, ease: qks[found_ki].ease, handles: qks[found_ki].handles })
+    }
+    s.doc.anims[ai].tracks[found_ti].qkeys = out_keys
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
 /// Remove a clip (and its tracks) from the document. Refused on unknown
 /// (node, clip). Records a snapshot entry (undo restores the clip exactly).
 /// BLEND CASCADE (Arc D deepening part 8): every blend descriptor referencing

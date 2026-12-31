@@ -11758,21 +11758,25 @@ int main(int argc, char **argv) {
         CHECK(bwa4c == 0, "BWA4 twin renders byte-identical (determinism)");
         CHECK(bwa4d == 0, "BWA4 frame matches the BWA2 frame (no state drift)");
         // ---- ROUTING-PRECEDENCE PINS ------------------------------------------
-        // BWA5. DEFERRED-STAGE FALL-THROUGH (the PCF knob): PCF ON + base ON +
-        // alpha 0.5 -> the composition is DEFERRED (the header's matrix), so the
-        // draw falls through to the BINARY uv1 variant VERBATIM (the R143
-        // behavior): the frame is the RAW BLUE overwrite (0,0,255) EXACTLY - NO
-        // blend (the alpha-uv1 composition would give (1,1,129) over the engine
-        // clear at coverage 0.5) AND uv1-consumed (a uv0 landing would give the
-        // red side). The PCF pipeline is NEVER ensured on this path (the knob
-        // stays ignored while uv1 consumption runs - the documented exclusion).
+        // BWA5. PCF-PRECEDENCE OVER ALPHA (the Arc C part 19 LIFT): PCF ON +
+        // base ON + alpha 0.5 -> the PCF-uv1 composition WINS over alpha (the
+        // main chain's precedence: MRT > USER > cascade > PCF > alpha): the
+        // frame is the RAW BLUE overwrite (0,0,255) EXACTLY - NO blend (the
+        // alpha-uv1 composition would give (1,1,129) over the engine clear at
+        // coverage 0.5) AND uv1-consumed (a uv0 landing would give the red
+        // side). The oracle point REDUCES the PCF stage to btex (ambient 0 +
+        // the all-lit map + lam 1.0 on the +Z normals -> sh = 1.0 EXACTLY), so
+        // the BYTES coincide with the R144 fall-through they replace; the
+        // SECTION BPX witnesses carry the shadow-discrimination teeth (the
+        // penumbra pixel DIFFERS from the binary fall-through where the tap
+        // average is intermediate and the single tap is extreme).
         CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "BWA5 PCF knob ON rc");
         static uint8_t bwfr5[W * H * 4];
         CHECK(BW_DRAW(bwfg, 0.0f, 1) == 0, "BWA5 fall-through draw rc");
         CHECK(nh_composite() == 0, "BWA5 composite");
         CHECK(nh_copy_pixels(bwfr5, (size_t)(W * H * 4)) == 0, "BWA5 copy");
         CHECK(UPXC(bwfr5, 32, 32, 0) == 255 && UPXC(bwfr5, 32, 32, 1) == 0 && UPXC(bwfr5, 32, 32, 2) == 0,
-              "BWA5 PCF ON -> binuv1 fall-through: RAW BLUE (0,0,255) EXACT (no blend - the deferred stage did NOT compose)");
+              "BWA5 PCF ON -> pcf-uv1 composition wins over alpha: RAW BLUE (0,0,255) EXACT (no blend; the oracle point reduces the PCF stage to btex)");
         CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "BWA5 PCF knob OFF rc");
         // BWA6. MRT-OVER-ALPHA PRECEDENCE (the main chain's top knob): MRT ON +
         // alpha 0.5 + base ON -> the MRT-uv1 composition wins (the alpha
@@ -11842,6 +11846,259 @@ int main(int argc, char **argv) {
         CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BWM3 alpha restore rc");
         CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BWM3 atlas-sampler clear rc");
         CHECK(nh3d_error_gen() == bwgen0, "BWM3 error counter unchanged across the whole section");
+    }
+    // SECTION BPX (Arc C part 19): PCF+uv1 COMPOSITION - the shader arc's
+    // TIER-1 item post-R144 ("PCF+uv1 composition - probe-verified mechanically
+    // feasible; blocked by dedicated layout + new resize capture sites"). R144
+    // landed ALPHA+uv1 and MRT+uv1 (zero-new-capture-site); THIS part lands the
+    // PCF composition via the DEDICATED 8-entry layout (the PCF variant's 7
+    // bindings + UvcU@7) + its OWN bind group/PCFP uniform + the stride-60
+    // vertex state sharing the part-14 uv1 resources - and the NEW resize
+    // capture site across the three rebuild paths (scene-resize nb[] site 17 +
+    // the slot-rebuild eighth pointer + the atlas-sampler-rebuild thirteenth
+    // entry). WITNESS CARRIER: the BW quad family (camera E=(0,0,7); light
+    // malA=(0,0,1) - lam = 1.0 EXACT on the +Z normals; uv0=(0.4,0.4) -> the
+    // ATLAS's LEFT half (RED), uv1=(0.6,0.6) -> its RIGHT half (BLUE)). THE
+    // DISCRIMINATION requires a RENDERED shadow map (a uniform map gives BOTH
+    // stages sh=1.0 or sh=0.0 identically - the tap average differs from the
+    // single tap ONLY where the kernel straddles an edge): a CASTER quad
+    // (center (0.3,0,0.5), half 0.3) renders into the shadow map ALONE; with
+    // light L=(0,0,1) the shadow falls straight down (-Z, no xy displacement)
+    // spanning world x in [0, 0.6] on the receiver plane z=0 - its EDGE crosses
+    // the screen center (world x=0), so the r=2 kernel's 5-texel window
+    // straddling the edge yields STRICTLY INTERMEDIATE factors (k/5, k in
+    // {1..4}) where the binary single tap is EXTREME (0 or 1). The oracle
+    // arithmetic: c = btex * (0 + 1*lam) * sh = btex * sh (ambient 0); the BLUE
+    // texel's B channel carries sh (round(255*sh): deep-lit 255, deep-shadow 0,
+    // penumbra 51/102/153/204). BGRA read order: [+0]=B [+1]=G [+2]=R [+3]=A.
+    {
+        int bpxgen0 = nh3d_error_gen();
+        nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+        // ---- scene streams: the receiver quad (stride-60) + its uv1-less
+        // gate-failure twin + the caster quad (stride-32, shadow lane) ----
+        static float bpxrcv[4 * 15];
+        static float bxtw[4 * 15];
+        static float bpxcst[4 * 8];
+        static uint16_t bpxidx[6] = { 0, 1, 2, 0, 2, 3 };
+        {
+            static const float rx[4] = { -2.0f, 2.0f, 2.0f, -2.0f };
+            static const float ry[4] = { -2.0f, -2.0f, 2.0f, 2.0f };
+            for (int k = 0; k < 4; k++) {
+                float *p = bpxrcv + k * 15;
+                p[0] = rx[k]; p[1] = ry[k]; p[2] = 0.0f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;          // nrm +Z
+                p[6] = 0.4f; p[7] = 0.4f;                        // uv0 -> RED half
+                p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+                p[12] = 0.6f; p[13] = 0.6f;                      // uv1 -> BLUE half
+                p[14] = 1.0f;                                    // presence flag
+            }
+            memcpy(bxtw, bpxrcv, sizeof(bpxrcv));
+            for (int k = 0; k < 4; k++) bxtw[k * 15 + 14] = 0.0f; // gate-failure twin
+            // The caster: center (0.3, 0, 0.5), half 0.3, z=0.5 (BETWEEN the
+            // light and the receiver plane); stride-32 (pos3 nrm3 uv2).
+            static const float cx[4] = { 0.0f, 0.6f, 0.6f, 0.0f };
+            static const float cy[4] = { -0.3f, -0.3f, 0.3f, 0.3f };
+            static const float cuv[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+            for (int k = 0; k < 4; k++) {
+                float *p = bpxcst + k * 8;
+                p[0] = cx[k]; p[1] = cy[k]; p[2] = 0.5f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+                p[6] = cuv[k][0]; p[7] = cuv[k][1];
+            }
+        }
+        // ---- vp (the BW on-axis shape) ----
+        static float bpxP[16], bpxV[16], bpxp[16];
+        perspective(bpxP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+        q_look_at(bpxV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(bpxp, bpxP, bpxV);
+        // ---- BPX0 state: PBR OFF + MRT OFF + every route CLEAR + defaults ----
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "BPX0 PBR OFF (the binary lane) rc");
+        CHECK(nh3d_use_mrt_3d(0) == 0, "BPX0 MRT OFF rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "BPX0 unlit OFF rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BPX0 albedo WHITE rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BPX0 emission ZERO rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BPX0 alpha default rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "BPX0 occ strength default rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "BPX0 nrm scale default rc");
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "BPX0 MR route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "BPX0 NRM route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "BPX0 OCC route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "BPX0 EMI route clear rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BPX0 base route clear rc");
+        // The shadow volume resets to the J-section documented convention
+        // (half 8 / near 8 / far 40 / eye 24) and the map to ALL-LIT (light
+        // reset LAST so it clears whatever the setters touched).
+        CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "BPX0 shadow volume reset rc");
+        CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "BPX0 eye distance reset rc");
+        CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BPX0 shadow all-lit reset rc");
+        // ---- the witness atlas: left RED / right BLUE (the BW carrier verbatim).
+        static uint8_t bpxka[64 * 64 * 4];
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                size_t i = ((size_t)y * 64 + (size_t)x) * 4;
+                if (x < 32) { bpxka[i] = 255; bpxka[i+1] = 0;   bpxka[i+2] = 0; }
+                else        { bpxka[i] = 0;   bpxka[i+1] = 0;   bpxka[i+2] = 255; }
+                bpxka[i+3] = 255;
+            }
+        }
+        CHECK(nh_upload_atlas(bpxka, 64, 64) == 1, "BPX0 atlas upload rc");
+        // The rebuild trigger (the BW witness's ordering-safe shape): the neutral
+        // CLAMP+LINEAR enums == today's fixed convention expressed as enums; the
+        // set recaptures the NEW atlas view in every live group.
+        CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "BPX0 atlas-sampler rebuild trigger rc");
+        // ---- the shadow map: render the CASTER ALONE (the receiver never
+        // casts - it is drawn to the scene target AFTER this pass). ----
+        static const uint64_t bpxvo[1] = { 0u };
+        static const uint64_t bpxvn[1] = { 4u };
+        static const uint64_t bpxio[1] = { 0u };
+        static const uint64_t bpxin[1] = { 6u };
+        CHECK(nh3d_shadow_render_3d(bpxcst, 4, bpxidx, 6, bpxvo, bpxvn, bpxio, bpxin, 1, 1) == 0,
+              "BPX caster shadow render rc");
+        #define BPX_DRAW(stream, amb, clear) \
+            nh_draw_mesh_uv1_3d((stream), 4, bpxidx, 6, bpxp, malA, (amb), (clear))
+        // ---- BPX1. DISCRIMINATION UNDER RENDERED SHADOWING ----
+        // F1: PCF ON (r=2) + base ON -> the PCF-uv1 composition (the gated
+        // uv1 sample modulated by the 5-tap box average). F2: PCF OFF + base
+        // ON + alpha 1.0 -> the binuv1 fall-through (the SAME gated sample, the
+        // SINGLE-tap binary factor). The frames DIFFER exactly where the r=2
+        // kernel straddles the shadow edge (the tap average strictly
+        // intermediate, the single tap extreme); everywhere else they CONVERGE
+        // (deep-lit/deep-shadow extremes - the R103 N3 pattern over the uv1
+        // lane). At every differing pixel: F2's B channel is EXTREME (0 or
+        // 255), F1's is STRICTLY INTERMEDIATE (0 < v < 255), and the hue
+        // channels are IDENTICAL (both zero on the BLUE texel - a uv0 mis-route
+        // would flip the R/G pattern).
+        CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "BPX1 PCF ON r=2 rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "BPX1 base route ON rc");
+        static uint8_t bxf1[W * H * 4];
+        static uint8_t bxf2[W * H * 4];
+        CHECK(BPX_DRAW(bpxrcv, 0.0f, 1) == 0, "BPX1 pcf-uv1 draw rc");
+        CHECK(nh_composite() == 0, "BPX1 composite");
+        CHECK(nh_copy_pixels(bxf1, (size_t)(W * H * 4)) == 0, "BPX1 copy");
+        CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "BPX1 PCF OFF rc");
+        CHECK(BPX_DRAW(bpxrcv, 0.0f, 1) == 0, "BPX1 binuv1 draw rc");
+        CHECK(nh_composite() == 0, "BPX1 composite 2");
+        CHECK(nh_copy_pixels(bxf2, (size_t)(W * H * 4)) == 0, "BPX1 copy 2");
+        int bxdiff = 0, bxmid = 0, bxext = 0, bxhue = 0;
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                size_t i = ((size_t)y * W + (size_t)x) * 4;
+                if (bxf1[i] != bxf2[i] || bxf1[i+1] != bxf2[i+1] || bxf1[i+2] != bxf2[i+2]) {
+                    bxdiff++;
+                    // B channel: F2 extreme, F1 strictly intermediate.
+                    if ((bxf2[i] == 0 || bxf2[i] == 255) && bxf1[i] > 0 && bxf1[i] < 255) bxmid++;
+                    if (bxf2[i] == 0 || bxf2[i] == 255) bxext++;
+                    // Hue channels identical (both zero on the BLUE texel).
+                    if (bxf1[i+1] == bxf2[i+1] && bxf1[i+2] == bxf2[i+2]) bxhue++;
+                }
+            }
+        }
+        printf("[hdcheck] BPX1 discrimination diff=%d mid=%d ext=%d hue=%d\n", bxdiff, bxmid, bxext, bxhue);
+        CHECK(bxdiff > 0, "BPX1 the penumbra band exists (pcf != binuv1 under rendered shadowing)");
+        CHECK(bxmid == bxdiff, "BPX1 EVERY differing pixel: F2 B-channel EXTREME + F1 B-channel STRICTLY INTERMEDIATE (the tap average is the discriminator)");
+        CHECK(bxext == bxdiff, "BPX1 EVERY differing pixel: F2 B-channel in {0,255} (the single tap is extreme)");
+        CHECK(bxhue == bxdiff, "BPX1 EVERY differing pixel: hue channels identical (no uv0 mis-route)");
+        // The convergence face (the R103 N3 pattern): deep-extreme pixels are
+        // IDENTICAL across the two stages - count the converged extreme pixels
+        // (the quad's deep-lit/deep-shadow regions away from the edge).
+        int bxconv = 0;
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                size_t i = ((size_t)y * W + (size_t)x) * 4;
+                if (bxf1[i] == bxf2[i] && (bxf1[i] == 0 || bxf1[i] == 255) && bxf1[i+2] == 0 && bxf1[i+1] == 0) bxconv++;
+            }
+        }
+        printf("[hdcheck] BPX1 converged-extreme pixels=%d\n", bxconv);
+        CHECK(bxconv > 0, "BPX1 deep-extreme pixels CONVERGE across the two stages (the R103 N3 pattern)");
+        // ---- BPX2. MESH-GATE INERTNESS through the PCF stage: the uv1-less
+        // twin + base ON -> the gate fails -> INERT-to-factors-only -> the
+        // white-literal btex -> out = white * lam * sh over the ALL-LIT map =
+        // WHITE (255,255,255) EXACTLY (NEVER a uv0 landing - the red-side
+        // bytes would show if the gate leaked; NEVER the blue-side bytes of
+        // BPX1's F1). The shadow map resets to ALL-LIT first (light LAST).
+        CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "BPX2 shadow volume reset rc");
+        CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "BPX2 eye distance reset rc");
+        CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BPX2 shadow all-lit reset rc");
+        CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "BPX2 PCF ON r=2 rc");
+        static uint8_t bxf3[W * H * 4];
+        CHECK(BPX_DRAW(bxtw, 0.0f, 1) == 0, "BPX2 gate-twin draw rc");
+        CHECK(nh_composite() == 0, "BPX2 composite");
+        CHECK(nh_copy_pixels(bxf3, (size_t)(W * H * 4)) == 0, "BPX2 copy");
+        CHECK(UPXC(bxf3, 32, 32, 0) == 255 && UPXC(bxf3, 32, 32, 1) == 255 && UPXC(bxf3, 32, 32, 2) == 255,
+              "BPX2 gate failure -> INERT factors-only -> white EXACT (never a uv0 landing)");
+        int bxd2 = 0;
+        for (size_t k = 0; k < sizeof(bxf1); k++) { if (bxf1[k] != bxf3[k]) bxd2++; }
+        printf("[hdcheck] BPX2 gate-inert vs-F1 framediff=%d\n", bxd2);
+        CHECK(bxd2 > 0, "BPX2 gate-inert frame differs from the routed frame (the gate is load-bearing)");
+        // ---- BPX3. DETERMINISM: the BPX1 F1 state re-rendered twice (each a
+        // FULL clear_first restart) byte-identical AND equal to F1 (no state
+        // drift across the sub-section). The caster map must be re-rendered
+        // (BPX2's all-lit reset cleared it).
+        CHECK(nh3d_shadow_render_3d(bpxcst, 4, bpxidx, 6, bpxvo, bpxvn, bpxio, bpxin, 1, 1) == 0,
+              "BPX3 caster re-render rc");
+        static uint8_t bxf4a[W * H * 4], bxf4b[W * H * 4];
+        CHECK(BPX_DRAW(bpxrcv, 0.0f, 1) == 0, "BPX3 twin 1 draw rc");
+        CHECK(nh_composite() == 0, "BPX3 twin 1 composite");
+        CHECK(nh_copy_pixels(bxf4a, (size_t)(W * H * 4)) == 0, "BPX3 twin 1 copy");
+        CHECK(BPX_DRAW(bpxrcv, 0.0f, 1) == 0, "BPX3 twin 2 draw rc");
+        CHECK(nh_composite() == 0, "BPX3 twin 2 composite");
+        CHECK(nh_copy_pixels(bxf4b, (size_t)(W * H * 4)) == 0, "BPX3 twin 2 copy");
+        int bxd3 = 0, bxd4 = 0;
+        for (size_t k = 0; k < sizeof(bxf4b); k++) { if (bxf4a[k] != bxf4b[k]) bxd3++; }
+        for (size_t k = 0; k < sizeof(bxf4a); k++) { if (bxf1[k] != bxf4a[k]) bxd4++; }
+        printf("[hdcheck] BPX3 determinism framediff=%d vs-F1 framediff=%d\n", bxd3, bxd4);
+        CHECK(bxd3 == 0, "BPX3 twin renders byte-identical (determinism)");
+        CHECK(bxd4 == 0, "BPX3 frame matches the BPX1 F1 frame (no state drift)");
+        // ---- BPX4. RESIZE-CAPTURE PARTICIPATION (the part-19 crux): the
+        // DEDICATED bind group joins the scene-resize rebuild list as site 17
+        // (and the slot/atlas-sampler paths as the eighth/thirteenth entries).
+        // A resize WHILE the variant is live must rebuild it against the NEW
+        // shadow view: resize to 256 (the PCFP texel field tracks the
+        // resolution live - 1/256), re-render the caster, redraw -> the frame
+        // DIFFERS from F1 (the widened world-space penumbra band proves the
+        // rebuilt group + the live texel upload compose); then resize BACK to
+        // 512, re-render, redraw -> BYTE-IDENTICAL to F1 (the full round-trip
+        // through TWO resize rebuilds of the dedicated group - a stale capture
+        // would sample the destroyed old view: a validation error at draw time
+        // (counter dirty) or wrong-map pixels).
+        CHECK(nh3d_shadow_set_resolution_3d(256) == 0, "BPX4 resize to 256 rc");
+        CHECK(nh3d_shadow_render_3d(bpxcst, 4, bpxidx, 6, bpxvo, bpxvn, bpxio, bpxin, 1, 1) == 0,
+              "BPX4 caster re-render at 256 rc");
+        static uint8_t bxf5[W * H * 4];
+        CHECK(BPX_DRAW(bpxrcv, 0.0f, 1) == 0, "BPX4 256 draw rc");
+        CHECK(nh_composite() == 0, "BPX4 composite");
+        CHECK(nh_copy_pixels(bxf5, (size_t)(W * H * 4)) == 0, "BPX4 copy");
+        int bxd5 = 0;
+        for (size_t k = 0; k < sizeof(bxf5); k++) { if (bxf1[k] != bxf5[k]) bxd5++; }
+        printf("[hdcheck] BPX4 256-resize vs-F1 framediff=%d\n", bxd5);
+        CHECK(bxd5 > 0, "BPX4 the 256-resize frame differs (the widened kernel + rebuilt group compose)");
+        CHECK(nh3d_error_gen() == bpxgen0, "BPX4 error counter clean after the 256 resize rebuild");
+        CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "BPX4 resize back to 512 rc");
+        CHECK(nh3d_shadow_render_3d(bpxcst, 4, bpxidx, 6, bpxvo, bpxvn, bpxio, bpxin, 1, 1) == 0,
+              "BPX4 caster re-render at 512 rc");
+        static uint8_t bxf6[W * H * 4];
+        CHECK(BPX_DRAW(bpxrcv, 0.0f, 1) == 0, "BPX4 512 draw rc");
+        CHECK(nh_composite() == 0, "BPX4 composite 2");
+        CHECK(nh_copy_pixels(bxf6, (size_t)(W * H * 4)) == 0, "BPX4 copy 2");
+        int bxd6 = 0;
+        for (size_t k = 0; k < sizeof(bxf6); k++) { if (bxf1[k] != bxf6[k]) bxd6++; }
+        printf("[hdcheck] BPX4 512-roundtrip vs-F1 framediff=%d\n", bxd6);
+        CHECK(bxd6 == 0, "BPX4 the 512 round-trip frame is BYTE-IDENTICAL to F1 (the dedicated group survived TWO resize rebuilds)");
+        CHECK(nh3d_error_gen() == bpxgen0, "BPX4 error counter clean after the 512 resize rebuild");
+        // ---- BPX5. TERMINAL HYGIENE: PCF OFF + the route/state restored +
+        // the shadow map back to ALL-LIT + the resolution at the default +
+        // the error counter STILL at the section baseline (the whole section
+        // fired ZERO Path-A errors).
+        CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "BPX5 PCF OFF rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BPX5 base route clear rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BPX5 material restore rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BPX5 emission restore rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BPX5 alpha restore rc");
+        CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BPX5 atlas-sampler clear rc");
+        CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "BPX5 shadow volume restore rc");
+        CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "BPX5 eye distance restore rc");
+        CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BPX5 shadow all-lit restore rc");
+        CHECK(nh3d_error_gen() == bpxgen0, "BPX5 error counter unchanged across the whole section");
     }
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

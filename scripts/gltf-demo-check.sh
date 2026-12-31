@@ -755,6 +755,35 @@ grep -q "\[gdg\] bw-det=true det-framediff=0 vs-route=0" "$WORK/gpu.out" || { ec
 grep -q "\[gdg\] bw-mrt-route=true px=(1,1,254)" "$WORK/gpu.out" || { echo "FAIL: GPU leg MRT-composition discrimination (target 0 = uv1 texel oracle)"; exit 1; }
 grep -q "\[gdg\] bw-mrt-gate-inert=true px=(255,255,255) vs-route=13872" "$WORK/gpu.out" || { echo "FAIL: GPU leg MRT-composition mesh-gate INERT (white-literal, never uv0)"; exit 1; }
 grep -q "\[gdg\] bw-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg alpha+MRT composition suite not green"; exit 1; }
+# ARC C PART 19 (PCF+uv1 composition): the shader arc's TIER-1 post-R144 item
+# landed via the DEDICATED 8-entry layout (the PCF variant's 7 bindings +
+# UvcU@7) + its OWN bind group/PCFP uniform + the NEW resize capture site
+# across the three rebuild paths (glb_bpx_data.blood sibling; no new asset -
+# the R142 GDG_BU GLB reused). Carrier: LIT under PBR OFF, albedo WHITE +
+# emission ZERO + unlit OFF + mat-alpha 1.0 (the PCF stage reads NO material
+# fields; the binuv1 fall-through reduces to btex * lam * sh at these defaults);
+# the imported half-split pixels bridge to the atlas RAW (the OPAQUE lane needs
+# no parity-safe re-value). A CASTER quad (center (0.3, 0.8, 0.5), half 0.3)
+# renders into the shadow map ALONE; with L=(0,0,1) the shadow falls straight
+# down spanning world x in [0, 0.6] - its EDGE crosses the anchor (0, 0.8, 0),
+# so the r=2 kernel's 5-texel window straddling the edge yields STRICTLY
+# INTERMEDIATE factors where the binary single tap is EXTREME. Oracles:
+# bpx-disc (F1 = PCF ON + base ON -> the PCF-uv1 composition; F2 = PCF OFF +
+# base ON -> the binuv1 fall-through: the frames DIFFER exactly at the penumbra
+# band - EVERY differing pixel: F2's B channel EXTREME (0/255), F1's B channel
+# STRICTLY INTERMEDIATE, hue channels IDENTICAL; plus the deep-extreme
+# CONVERGENCE count - the R103 N3 pattern over the uv1 lane); bpx-gate-inert
+# (uv1-less twin + base ON -> the white-literal INERT outcome (255,255,255)
+# EXACTLY over the all-lit map - NEVER a uv0 landing); bpx-det (twin
+# determinism + no drift). The resize-capture participation witness (the
+# dedicated bind group surviving TWO scene-resize rebuilds byte-identically) +
+# the routing-precedence pins are pinned by host-depth-check.sh's SECTION BPX.
+# The standing [gdg] lines above stay BYTE-IDENTICAL (measured diff against the
+# pre-change capture).
+grep -q "\[gdg\] bpx-disc=true diff=320 mid=320 hue=320 conv=4304" "$WORK/gpu.out" || { echo "FAIL: GPU leg PCF-composition discrimination (penumbra band / tap-average relationships / convergence)"; exit 1; }
+grep -q "\[gdg\] bpx-gate-inert=true px=(255,255,255) vs-routed=9824" "$WORK/gpu.out" || { echo "FAIL: GPU leg PCF-composition mesh-gate INERT (white-literal, never uv0)"; exit 1; }
+grep -q "\[gdg\] bpx-det=true det-framediff=0 vs-route=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg PCF-composition determinism"; exit 1; }
+grep -q "\[gdg\] bpx-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg PCF+uv1 composition suite not green"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det)"

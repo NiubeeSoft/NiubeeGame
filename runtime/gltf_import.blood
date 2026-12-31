@@ -45,8 +45,9 @@ namespace niubee.runtime
 //      TEXTURES (texture pipeline arc): samplers/textures/images tables
 //      parsed + validated; a material's baseColorTexture resolves through
 //      texture -> source image -> bufferView (or data-URI) bytes, which are
-//      decoded via png_decode (PNG) or jpeg_decode (part 20: baseline JPEG)
-//      into GltfTex { w, h, RGBA8 pixels, raw
+//      decoded via png_decode (PNG), jpeg_decode (part 20: baseline JPEG) or
+//      webp_decode (part 21: WebP LOSSLESS/VP8L) into GltfTex { w, h, RGBA8
+//      pixels, raw
 //      sampler enums }. GltfMat.base_tex indexes GltfImport.texs (-1 none).
 //      NON-BASECOLOR SLOTS (part 8): metallicRoughnessTexture / normalTexture
 //      / occlusionTexture / emissiveTexture parse + validate + RESOLVE through
@@ -104,13 +105,17 @@ namespace niubee.runtime
 // ---------------------------------------------------------------------------
 // DEFERRALS (v1, documented - follow-up candidates)
 // ---------------------------------------------------------------------------
-// - Texture FORMATS beyond PNG + baseline JPEG: image/webp and unknown
-//   mimeTypes refuse (GLTF_E_TEXTURE) rather than silently dropping. Part 20
+// - Texture FORMATS beyond PNG + baseline JPEG + WebP LOSSLESS: part 20
 //   landed BASELINE JPEG decode (SOF0 / 8-bit / Huffman / interleaved single
 //   scan; grayscale + 4:4:4 + 4:2:2 + 4:2:0 sampling; DRI restarts supported
 //   but un-witnessed - Pillow cannot emit them; progressive / arithmetic /
 //   16-bit / lossless / 4-component / multi-scan REFUSE fail-closed inside
-//   jpeg_decode - see its banner's blocker matrix). No UV remap
+//   jpeg_decode - see its banner's blocker matrix). Part 21 landed WEBP
+//   LOSSLESS decode (the full VP8L format: all four transforms, color cache,
+//   color indexing, meta-Huffman codes, LZ77 - bit-exact vs Pillow; the VP8
+//   LOSSY half / ALPH / ANIM chunks REFUSE fail-closed inside webp_decode -
+//   see its banner's blocker matrix). Unknown mimeTypes still refuse
+//   (GLTF_E_TEXTURE) rather than silently dropping. No UV remap
 //   beyond passthrough. Sampler state is EXTRACTED + VALIDATED (raw glTF
 //   enums on GltfTex) and APPLIED on the CPU lane: the base-texture sampler
 //   landed part 14 (R138) and every slot texture its own sampler in part 17
@@ -706,9 +711,9 @@ namespace niubee.runtime
 //                         baseColorTexture object/index invalid, texture/
 //                         source/sampler/image/bufferView index out of
 //                         range, image without bufferView-or-uri, missing
-//                         or unsupported mimeType (part 20: PNG AND baseline
-//                         JPEG accepted; anything else refuses here), invalid
-//                         sampler enum values.
+//                         or unsupported mimeType (parts 20/21: PNG, baseline
+//                         JPEG AND WebP-lossless accepted; anything else
+//                         refuses here), invalid sampler enum values.
 //                         Part 8: the same class covers the four non-baseColor
 //                         SLOT references (metallicRoughness/normal/occlusion/
 //                         emissive - non-object slot, missing/non-integer/
@@ -6594,13 +6599,1391 @@ pub fn jpeg_decode_option(bytes: [u8]) -> Option<JpegImage> {
     }
     return .None
 }
+
+// ---------------------------------------------------------------------------
+// WebP lossless decode (Arc A deepening part 21 - the import arc's THIRD
+// texture format): a PURE function set decoding WEBP LOSSLESS (VP8L) files
+// into canonical RGBA8 pixels, mirroring png_decode/jpeg_decode's contract
+// exactly (input bytes -> { ok, err, w, h, rgba }; fail-closed refusals with
+// EMPTY payload; determinism: same input -> element-wise identical output,
+// pinned by the oracle tests). No filesystem, no host services, no clock, no
+// RNG - wasip1-friendly like the rest of the core. INTEGER-ONLY arithmetic
+// throughout (no float anywhere on this lane): every operation is exact, so
+// the oracle comparison against Pillow's decode is BIT-EXACT (tol 0) - the
+// structural-divergence situation JPEG hit (integer IDCT vs f64) does not
+// exist here: VP8L is a lossless format and both sides run the same
+// integer reconstruction.
+//
+// ---------------------------------------------------------------------------
+// DECODER SCOPE (landed subset - staging decision, measured)
+// ---------------------------------------------------------------------------
+// IN:  a complete WebP file (RIFF/WEBP container + VP8L lossless chunk).
+//      Caller supplies bytes (Fs read is the caller's job - same boundary as
+//      png_decode / jpeg_decode / gltf_import).
+// LANDED (full VP8L lossless scope - measured against Pillow 12.3.0 /
+//      libwebp 1.6.0 encodes, ALL BIT-EXACT):
+//   - RIFF container walk: 'RIFF'/'WEBP' magic, FourCC chunk walk with even
+//     padding, unknown chunks (VP8X/ICCP/XMP/...) skipped per the container's
+//     forward-compat rule; the FIRST VP8L chunk wins (a second one refuses).
+//   - VP8L frame header: 0x2F signature, 14-bit width/height (-1 encoded),
+//     alpha_is_used hint (read, ignored - spec: hint only), 3-bit version
+//     (must be 0).
+//   - ALL FOUR transforms, in any order/composition, each at most once per
+//     stream (spec MUST): PREDICTOR (all 14 modes incl. Select /
+//     ClampAddSubtractFull / ClampAddSubtractHalf; block sizes 4..256 via
+//     2+ReadBits(3); the row-0 / left-column / right-column TR-wrap boundary
+//     rules restated verbatim from libwebp's PredictorInverseTransform),
+//     CROSS_COLOR (per-block ColorTransformElement deltas, 3.5 fixed-point,
+//     int8 sign-extended channels), SUBTRACT_GREEN (add-green-to-R/B inverse),
+//     COLOR_INDEXING (delta-coded color table expanded byte-wise to a power
+//     of two with a black tail; pixel bundling at all four widths - 8/4/2/1
+//     bits per index, LSB-first unpack).
+//   - Entropy stage: canonical Huffman codes (simple + code-length-coded
+//     forms, 16/17/18 repeat codes, the optional "use length" cap), the
+//     five-codes-per-group layout (green+lencodes+cache / red / blue / alpha
+//     / distance), META Huffman codes (subsampled group-index image, groups
+//     stored by raw index - libwebp's >200-group remap is a memory
+//     optimization with identical output semantics), LZ77 backward references
+//     (prefix-coded length/distance, the 120-entry neighborhood distance map
+//     + raster distances > 120, overlapping-copy semantics), and the COLOR
+//     CACHE (0x1e35a7bd multiply-hash, single-probe, lazy insert of
+//     [last_cached, pos) at each cache-hit symbol - the exact libwebp
+//     insertion order).
+//   - Output: ARGB -> RGBA8, row-major, top row first (the same no-flip
+//     convention as png_decode/jpeg_decode).
+// DEFERRED (documented blocker matrix - every one REFUSES fail-closed, none
+//      decodes silently wrong):
+//   - VP8 LOSSY (the 'VP8 ' chunk): a different codec entirely (intra-frame
+//     prediction + DCT-like transform + boolean-arithmetic entropy coding +
+//     YUVV color pipeline) - roughly the size of the whole JPEG decoder the
+//     previous round landed, for a format the gap list ranks behind lossless.
+//     Refuses WEBP_E_FORMAT at the chunk walk. BLOCKER MATRIX: (1) boolean
+//     arithmetic decoder + probability models (~400 lines), (2) 4x4/8x8 DCT
+//     inverse + 16 intra prediction modes (~300 lines), (3) YUV->RGB
+//     conversion + upsampling filters (~150 lines), (4) loop filter /
+//     entropy-parallel token machinery. A follow-up arc; the lossless half
+//     landing first is the staged decision (the gap note itself ranks
+//     "lossless VP8L is the easier half").
+//   - ALPH chunk (the lossy-format alpha plane): only meaningful paired with
+//     a 'VP8 ' chunk; refuses WEBP_E_FORMAT (a lossless WebP carries its
+//     alpha INSIDE the VP8L ARGB stream - measured: Pillow never emits ALPH
+//     for lossless).
+//   - Animated WebP (ANIM/ANMF): glTF textures are static; refuses
+//     WEBP_E_FORMAT.
+// META-HUFFMAN COVERAGE NOTE (the development-stage finding worth keeping):
+//     the first embedded-battery draft shipped WITHOUT a meta witness (the
+//     then-smallest found meta asset measured 128x128 -> 65KB ground truth);
+//     a differential sweep against Pillow later surfaced a 48x48 composite
+//     (GTT_WPB_DIAG) that splits into two groups AND carries a 4-bit color
+//     cache AND Average-family predictor modes - the exact combination that
+//     exposed a state-clobbering bug in the PROTOTYPE decoder (shared
+//     per-stream state overwritten by meta-substream recursion; the Blood
+//     lane passes cbits/groups/himage explicitly by construction and is
+//     immune to that class). The embedded battery now witnesses meta codes
+//     end-to-end; larger composites (300x300) stay as prototype validation.
+//
+// ---------------------------------------------------------------------------
+// BIT ORDER + CANONICAL HUFFMAN (read before touching the numbers)
+// ---------------------------------------------------------------------------
+// Bit order (verified three ways - the spec text, libwebp's bit_reader_utils
+// window semantics, and an empirical hexdump of Pillow output): bytes stream
+// in order; within each byte bits are consumed LSB-FIRST (bit 0 first); a
+// multi-bit read accumulates with the FIRST-consumed bit as the LSB of the
+// value (equivalently: a little-endian bit window - the WbSt acc/nbits pair
+// below). Max single read = 24 bits (libwebp VP8L_MAX_NUM_BIT_READ; larger
+// refuses WEBP_E_FORMAT).
+// Huffman codes are CANONICAL (ascending symbol within each length group;
+// first code of a length = (previous length's last code + 1) << 1) and are
+// decoded with the first-consumed code bit as the MSB of the code value via
+// the canonical range walk - the SAME shape as jpeg_huff_sym above. Validity
+// gates (fail-closed WEBP_E_HUFF): all-zero lengths, any length > 15, Kraft
+// over-subscription, and incomplete MULTI-symbol trees (the spec's "the
+// described tree must be a full binary tree"); the single-symbol special case
+// consumes ZERO bits (libwebp's lone-leaf rule; a lone length-15 symbol
+// refuses, matching libwebp's full-tree check which excludes length-15 from
+// its symbol count). Simple codes with an out-of-alphabet symbol refuse
+// WEBP_E_FORMAT (libwebp's effective behavior: the in-alphabet histogram
+// stays all-zero and the table build refuses).
+// Predictor mode 13 uses C truncation-toward-zero division ((a-b)/2) and the
+// color-transform delta uses an arithmetic >> 5 - both verified against the
+// toolchain's i64 semantics on blood 0.0.28 (trunc-div + arithmetic shift
+// match C exactly; measured via probe).
+//
+// ---------------------------------------------------------------------------
+// FAILURE MODEL (mirrors jpeg_decode's shape: ok=false + code + EMPTY rgba)
+// ---------------------------------------------------------------------------
+//   1  WEBP_E_SIG       container/header signature problems: file shorter
+//                       than 12B, 'RIFF'/'WEBP' magic wrong, VP8L payload
+//                       shorter than 5B, 0x2F signature wrong, version != 0
+//   2  WEBP_E_TRUNC     chunk header/payload overruns the file; a bit fetch
+//                       past the VP8L payload end mid-decode
+//   3  WEBP_E_FORMAT    unsupported variant or structural violation: no
+//                       VP8L chunk, duplicate VP8L, 'VP8 '/'ALPH'/'ANIM'/
+//                       'ANMF' chunk (the deferral matrix above), duplicate
+//                       transform type, color-cache bits outside [1,11],
+//                       predictor mode > 13 (libwebp would deref a NULL
+//                       function pointer on such input - refusal is strictly
+//                       safer; unreachable from a valid encoder), simple-code
+//                       symbol outside the alphabet, "use length" cap above
+//                       the alphabet size, meta-group minimum-size violation
+//                       (< 20 bits per declared group), internal invariant
+//                       breaks (inverse-transform output length)
+//   4  WEBP_E_HUFF      entropy-stage violations: Huffman validity gates
+//                       (see the BIT ORDER banner), code-length repeat
+//                       crossing the alphabet end, no matching canonical
+//                       code within 15 bits, LZ77 backward reference pointing
+//                       before the image start or copying past the image end
+//                       (the JPEG AC-run-crossing-block-end precedent)
+//   5  WEBP_E_SIZE      w*h beyond WEBP_MAX_PIXELS (checked at header parse,
+//                       before any allocation - division form, no overflow;
+//                       the PNG/JPEG cap precedent)
+// Code-priority notes (deterministic classification for ambiguous inputs):
+// the RIFF walk is strictly sequential (first violation wins); the dimension
+// cap precedes all later stages; a payload whose STRUCTURE is unsupported
+// refuses in the class above, while the IMPORTER treats every webp_decode
+// failure as a graceful GLTF_R_TEXTURE_SKIPPED fallback (the png_decode /
+// jpeg_decode payload precedent - refusals stay reserved for reference-chain/
+// mime problems).
+//
+// PERFORMANCE NOTE (honesty, the jpeg_decode bitwise-CRC precedent): the bit
+// reader refills a 64-bit window per read group and the per-group Huffman
+// tables are bound by value per symbol read (the jpeg_huff_sym precedent);
+// ample for import-lane textures, a buffered reader + reusable scratch
+// buffers are a documented optimization, not a correctness gap.
+
+pub const WEBP_OK: u64 = 0u64
+pub const WEBP_E_SIG: u64 = 1u64
+pub const WEBP_E_TRUNC: u64 = 2u64
+pub const WEBP_E_FORMAT: u64 = 3u64
+pub const WEBP_E_HUFF: u64 = 4u64
+pub const WEBP_E_SIZE: u64 = 5u64
+
+/// Pixel-count cap for one image (mirrors PNG_MAX_PIXELS / JPEG_MAX_PIXELS:
+/// 4096x4096 = 16,777,216 px). Generous for game textures; bounds worst-case
+/// allocation fail-closed (checked at header parse, before any allocation).
+pub const WEBP_MAX_PIXELS: u64 = 16777216u64
+
+/// One decoded image (mirrors JpegImage's shape). ok=false carries err
+/// (WEBP_E_*) with an EMPTY rgba vector (fail-closed, zero partial-state
+/// leakage). On success rgba holds w*h*4 bytes (RGBA8, row-major, top row
+/// first - the same no-flip convention as png_decode/jpeg_decode).
+pub struct WebpImage {
+    pub ok: bool
+    pub err: u64
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+/// Bit-reader state: pos = next byte index into the payload, acc = the
+/// little-endian bit window (next unconsumed bit at position 0), nbits =
+/// valid bits in acc. Scalar-only -> Copy (the JbSt precedent).
+@derive(Copy)
+struct WbSt {
+    pos: u64
+    acc: u64
+    nbits: u64
+}
+
+fn wb_st_new() -> WbSt {
+    return WbSt { pos: 0u64, acc: 0u64, nbits: 0u64 }
+}
+
+/// Read n bits (1..24) from the payload: LSB-first within each byte, first
+/// consumed bit becomes the LSB of the result (the spec's little-endian bit
+/// window - see the BIT ORDER banner). Any fetch past the payload end
+/// refuses TRUNC (the jb_bit precise-truncation precedent).
+fn wb_read(b: [u8], n: u64, mut st: WbSt, mut err: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    if n > 24u64 {
+        err = WEBP_E_FORMAT
+        return 0u64
+    }
+    while st.nbits <= 56u64 && st.pos < b.len() {
+        st.acc = st.acc | (b[st.pos].to_u64() << st.nbits)
+        st.pos = st.pos + 1u64
+        st.nbits = st.nbits + 8u64
+    }
+    if st.nbits < n {
+        err = WEBP_E_TRUNC
+        return 0u64
+    }
+    let v = st.acc & ((1u64 << n) - 1u64)
+    st.acc = st.acc >> n
+    st.nbits = st.nbits - n
+    return v
+}
+
+/// One canonical Huffman table (the JpegHuff shape): counts[l] = number of
+/// codes of length l (l in 1..15); fc[l] = first (lowest) code value of
+/// length l; sym_first[l] = offset into syms where the length-l group starts;
+/// syms = symbol values in canonical order. single >= 0 marks the
+/// single-symbol special case (that symbol, consuming ZERO bits).
+struct WbHuff {
+    counts: Vec<u64>
+    fc: Vec<u64>
+    sym_first: Vec<u64>
+    syms: Vec<u64>
+    single: i64
+}
+
+/// Build a canonical table from code lengths (one entry per alphabet slot,
+/// 0..15). Validity gates per the FAILURE MODEL banner; counting-sort fill
+/// yields ascending symbols within each length group for free.
+fn wb_huff_build(lengths: Vec<u64>, alphabet: u64, mut err: u64) -> Option<WbHuff> {
+    let n_nonzero = 0u64
+    let single_l = 0u64
+    let single_s = 0u64
+    let kraft = 0u64
+    let i = 0u64
+    while i < alphabet {
+        let l = lengths[i]
+        if l > 0u64 {
+            n_nonzero = n_nonzero + 1u64
+            if l > 15u64 {
+                err = WEBP_E_HUFF
+                return .None
+            }
+            single_l = l
+            single_s = i
+            kraft = kraft + (1u64 << (15u64 - l))
+        }
+        i = i + 1u64
+    }
+    if n_nonzero == 0u64 {
+        err = WEBP_E_HUFF
+        return .None
+    }
+    if n_nonzero == 1u64 {
+        // Lone-leaf rule: zero-bit code; a lone length-15 symbol refuses
+        // (libwebp's full-tree check excludes length-15 - see banner).
+        if single_l == 15u64 {
+            err = WEBP_E_HUFF
+            return .None
+        }
+        let counts = Vec.filled<u64>(16, 0u64)
+        let fc = Vec.filled<u64>(17, 0u64)
+        let sym_first = Vec.filled<u64>(17, 0u64)
+        let syms = Vec.new<u64>()
+        return .Some(WbHuff { counts: counts, fc: fc, sym_first: sym_first, syms: syms, single: single_s.to_i64() })
+    }
+    if kraft != (1u64 << 15) {
+        // Over-subscribed (kraft > 2^15) or incomplete (kraft < 2^15): the
+        // spec requires a full binary tree for multi-symbol codes.
+        err = WEBP_E_HUFF
+        return .None
+    }
+    let counts = Vec.filled<u64>(16, 0u64)
+    let j = 0u64
+    while j < alphabet {
+        let l = lengths[j]
+        if l > 0u64 {
+            counts[l] = counts[l] + 1u64
+        }
+        j = j + 1u64
+    }
+    let fc = Vec.filled<u64>(17, 0u64)
+    let acc = 0u64
+    let l2 = 1u64
+    while l2 <= 15u64 {
+        fc[l2] = acc
+        acc = (acc + counts[l2]) << 1u64
+        l2 = l2 + 1u64
+    }
+    let sym_first = Vec.filled<u64>(17, 0u64)
+    let off = 0u64
+    let l3 = 1u64
+    while l3 <= 15u64 {
+        sym_first[l3] = off
+        off = off + counts[l3]
+        l3 = l3 + 1u64
+    }
+    let syms = Vec.filled<u64>(off, 0u64)
+    let cursor = Vec.filled<u64>(16, 0u64)
+    let s = 0u64
+    while s < alphabet {
+        let l = lengths[s]
+        if l > 0u64 {
+            syms[sym_first[l] + cursor[l]] = s
+            cursor[l] = cursor[l] + 1u64
+        }
+        s = s + 1u64
+    }
+    return .Some(WbHuff { counts: counts, fc: fc, sym_first: sym_first, syms: syms, single: -1i64 })
+}
+
+/// Decode ONE Huffman symbol (canonical range walk - the jpeg_huff_sym
+/// shape; first-consumed code bit = MSB of the code value).
+fn wb_huff_sym(tab: WbHuff, b: [u8], mut st: WbSt, mut err: u64) -> u64 {
+    if tab.single >= 0i64 {
+        return tab.single.to_u64()
+    }
+    let code = 0u64
+    let l = 0u64
+    loop {
+        let bit = wb_read(b, 1u64, mut st, mut err)
+        if gt_fail(err) {
+            return 0u64
+        }
+        code = code * 2u64 + bit
+        l = l + 1u64
+        if l > 15u64 {
+            err = WEBP_E_HUFF
+            return 0u64
+        }
+        let cl = tab.counts[l]
+        if cl > 0u64 && code >= tab.fc[l] && code < tab.fc[l] + cl {
+            return tab.syms[tab.sym_first[l] + (code - tab.fc[l])]
+        }
+    }
+}
+
+/// Read ONE Huffman code: the simple form (1 bit + 1-2 symbols) or the
+/// code-length-coded form (19-symbol code-length alphabet in the spec's
+/// kCodeLengthCodeOrder, optional "use length" cap, 16/17/18 repeat codes).
+/// Mirrors libwebp ReadHuffmanCode + ReadHuffmanCodeLengths.
+fn wb_read_huff_code(b: [u8], alphabet: u64, mut st: WbSt, mut err: u64) -> Option<WbHuff> {
+    let lengths = Vec.filled<u64>(alphabet, 0u64)
+    let simple = wb_read(b, 1u64, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    if simple == 1u64 {
+        let num_symbols = wb_read(b, 1u64, mut st, mut err) + 1u64
+        if gt_fail(err) {
+            return .None
+        }
+        let first_8 = wb_read(b, 1u64, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        let nb0 = if first_8 == 0u64 { 1u64 } else { 8u64 }
+        let s0 = wb_read(b, nb0, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        if s0 >= alphabet {
+            err = WEBP_E_FORMAT
+            return .None
+        }
+        lengths[s0] = 1u64
+        if num_symbols == 2u64 {
+            let s1 = wb_read(b, 8u64, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            if s1 >= alphabet {
+                err = WEBP_E_FORMAT
+                return .None
+            }
+            lengths[s1] = 1u64
+        }
+    } else {
+        let num_codes = wb_read(b, 4u64, mut st, mut err) + 4u64
+        if gt_fail(err) {
+            return .None
+        }
+        let order: [u64; 19] = [
+        17u64, 18u64, 0u64, 1u64, 2u64, 3u64, 4u64, 5u64,
+        16u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64,
+        13u64, 14u64, 15u64,
+        ]
+        let cl_cl = Vec.filled<u64>(19, 0u64)
+        let ci = 0u64
+        while ci < num_codes {
+            let v = wb_read(b, 3u64, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            cl_cl[order[ci]] = v
+            ci = ci + 1u64
+        }
+        let cl_tab = wb_huff_build(cl_cl, 19u64, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        if cl_tab.is_none() {
+            return .None
+        }
+        if cl_tab is .Some(ct) {
+            // Optional "use length" cap (hardening; valid streams may set
+            // it). The cap limits how many alphabet slots may be coded;
+            // trailing slots stay zero.
+            let max_symbol = alphabet
+            let use_len = wb_read(b, 1u64, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            if use_len == 1u64 {
+                let length_nbits = 2u64 + 2u64 * wb_read(b, 3u64, mut st, mut err)
+                if gt_fail(err) {
+                    return .None
+                }
+                max_symbol = 2u64 + wb_read(b, length_nbits, mut st, mut err)
+                if gt_fail(err) {
+                    return .None
+                }
+                if max_symbol > alphabet {
+                    err = WEBP_E_FORMAT
+                    return .None
+                }
+            }
+            let sym = 0u64
+            let prev_code_len = 8u64
+            while sym < alphabet && max_symbol > 0u64 {
+                max_symbol = max_symbol - 1u64
+                let code_len = wb_huff_sym(ct, b, mut st, mut err)
+                if gt_fail(err) {
+                    return .None
+                }
+                if code_len < 16u64 {
+                    lengths[sym] = code_len
+                    if code_len != 0u64 {
+                        prev_code_len = code_len
+                    }
+                    sym = sym + 1u64
+                } else {
+                    let slot = code_len - 16u64
+                    let extra_bits = if slot == 0u64 { 2u64 } else if slot == 1u64 { 3u64 } else { 7u64 }
+                    let repeat_offset = if slot == 0u64 { 3u64 } else if slot == 1u64 { 3u64 } else { 11u64 }
+                    let repeat = wb_read(b, extra_bits, mut st, mut err) + repeat_offset
+                    if gt_fail(err) {
+                        return .None
+                    }
+                    if sym + repeat > alphabet {
+                        err = WEBP_E_HUFF
+                        return .None
+                    }
+                    let fill = if code_len == 16u64 { prev_code_len } else { 0u64 }
+                    let r = 0u64
+                    while r < repeat {
+                        lengths[sym] = fill
+                        sym = sym + 1u64
+                        r = r + 1u64
+                    }
+                }
+            }
+        }
+    }
+    return wb_huff_build(lengths, alphabet, mut err)
+}
+
+/// One parsed transform (type 0 PREDICTOR / 1 CROSS_COLOR / 2 SUBTRACT_GREEN
+/// / 3 COLOR_INDEXING). xar = the working width AT READ time (pre-shrink for
+/// color indexing); data = the transform's sub-image pixels (ARGB u64; empty
+/// for SUBTRACT_GREEN). NOT Copy (carries Vecs - the JpegQTab precedent).
+struct WbTransform {
+    ttype: u64
+    bits: u64
+    xar: u64
+    data: Vec<u64>
+}
+
+/// The level-0 header result: transforms + widths + color-cache bits + the
+/// optional meta-Huffman image + the per-group code sets (flat, stride 5:
+/// green / red / blue / alpha / distance).
+struct WbStream {
+    trs: Vec<WbTransform>
+    widths: Vec<u64>
+    cbits: u64
+    himage: Vec<u64>
+    hxsize: u64
+    hprec: u64
+    groups: Vec<WbHuff>
+    work_w: u64
+}
+
+/// Color-cache hash: (argb * 0x1e35a7bd) mod 2^32, shifted to the key space
+/// (libwebp VP8LHashPix; the product fits u64 without overflow - argb and
+/// the multiplier are both < 2^32).
+fn wb_hash_pix(argb: u64, bits: u64) -> u64 {
+    let prod = (argb & 0xFFFFFFFFu64) * 0x1e35A7BDu64
+    let masked = prod & 0xFFFFFFFFu64
+    return masked >> (32u64 - bits)
+}
+
+/// LZ77 prefix-code value (length or distance): prefix code < 4 is direct,
+/// else extra_bits = (code-2)>>1 raw bits follow (the spec's table; max
+/// extra_bits = 18 for the 40-symbol distance alphabet).
+fn wb_prefix_value(b: [u8], pc: u64, mut st: WbSt, mut err: u64) -> u64 {
+    if pc < 4u64 {
+        return pc + 1u64
+    }
+    let extra = (pc - 2u64) >> 1u64
+    let offset = (2u64 + (pc & 1u64)) << extra
+    let bits = wb_read(b, extra, mut st, mut err)
+    if gt_fail(err) {
+        return 0u64
+    }
+    return offset + bits + 1u64
+}
+
+/// The 120-entry neighborhood distance map (libwebp kCodeToPlane): codes
+/// 1..120 map to (yoffset, xoffset) neighbor offsets; codes > 120 are raw
+/// raster distances offset by 120. dist < 1 clamps to 1 (tiny images).
+fn wb_plane_dist(xsize: u64, plane_code: u64) -> u64 {
+    if plane_code > 120u64 {
+        return plane_code - 120u64
+    }
+    let CPLANE: [u64; 120] = [
+    0x18u64, 0x07u64, 0x17u64, 0x19u64, 0x28u64, 0x06u64, 0x27u64, 0x29u64,
+    0x16u64, 0x1Au64, 0x26u64, 0x2Au64, 0x38u64, 0x05u64, 0x37u64, 0x39u64,
+    0x15u64, 0x1Bu64, 0x36u64, 0x3Au64, 0x25u64, 0x2Bu64, 0x48u64, 0x04u64,
+    0x47u64, 0x49u64, 0x14u64, 0x1Cu64, 0x35u64, 0x3Bu64, 0x46u64, 0x4Au64,
+    0x24u64, 0x2Cu64, 0x58u64, 0x45u64, 0x4Bu64, 0x34u64, 0x3Cu64, 0x03u64,
+    0x57u64, 0x59u64, 0x13u64, 0x1Du64, 0x56u64, 0x5Au64, 0x23u64, 0x2Du64,
+    0x44u64, 0x4Cu64, 0x55u64, 0x5Bu64, 0x33u64, 0x3Du64, 0x68u64, 0x02u64,
+    0x67u64, 0x69u64, 0x12u64, 0x1Eu64, 0x66u64, 0x6Au64, 0x22u64, 0x2Eu64,
+    0x54u64, 0x5Cu64, 0x43u64, 0x4Du64, 0x65u64, 0x6Bu64, 0x32u64, 0x3Eu64,
+    0x78u64, 0x01u64, 0x77u64, 0x79u64, 0x53u64, 0x5Du64, 0x11u64, 0x1Fu64,
+    0x64u64, 0x6Cu64, 0x42u64, 0x4Eu64, 0x76u64, 0x7Au64, 0x21u64, 0x2Fu64,
+    0x75u64, 0x7Bu64, 0x31u64, 0x3Fu64, 0x63u64, 0x6Du64, 0x52u64, 0x5Eu64,
+    0x00u64, 0x74u64, 0x7Cu64, 0x41u64, 0x4Fu64, 0x10u64, 0x20u64, 0x62u64,
+    0x6Eu64, 0x30u64, 0x73u64, 0x7Du64, 0x51u64, 0x5Fu64, 0x40u64, 0x72u64,
+    0x7Eu64, 0x61u64, 0x6Fu64, 0x50u64, 0x71u64, 0x7Fu64, 0x60u64, 0x70u64,
+    ]
+    let dist_code = CPLANE[(plane_code - 1u64)]
+    let yoffset = dist_code >> 4u64
+    let xoffset = 8u64 - (dist_code & 0xFu64)
+    let dist = yoffset * xsize + xoffset
+    if dist < 1u64 {
+        return 1u64
+    }
+    return dist
+}
+
+/// Decode ONE image stream's pixels into `data` (filled in place, ARGB u64,
+/// raster order). Mirrors libwebp DecodeImageData (non-incremental, full
+/// image): per-pixel group lookup from the meta image (when present), the
+/// green/lencode/cache symbol dispatch, literal R/B/A reads, LZ77 with the
+/// bounds gates, and the color cache's lazy [last_cached, pos) insert at
+/// each cache-hit symbol (the exact libwebp insertion order).
+fn wb_decode_pixels(b: [u8], mut data: Vec<u64>, width: u64, height: u64, himage: Vec<u64>, hxsize: u64, hprec: u64, cbits: u64, groups: Vec<WbHuff>, mut st: WbSt, mut err: u64) -> Option<()> {
+    let n = width * height
+    let cache = if cbits > 0u64 { Vec.filled<u64>(1u64 << cbits, 0u64) } else { Vec.new<u64>() }
+    let last_cached = 0u64
+    let len_limit = 280u64
+    let cc_limit = len_limit + (if cbits > 0u64 { 1u64 << cbits } else { 0u64 })
+    let pos = 0u64
+    while pos < n {
+        let row = pos / width
+        let col = pos % width
+        let gi = if himage.len() > 0u64 { himage[(row >> hprec) * hxsize + (col >> hprec)] } else { 0u64 }
+        if gi * 5u64 + 4u64 >= groups.len() {
+            err = WEBP_E_HUFF
+            return .None
+        }
+        let gbase = gi * 5u64
+        let code = wb_huff_sym(groups[gbase], b, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        if code < 256u64 {
+            // Literal: green symbol in hand; read red, blue, alpha.
+            let r = wb_huff_sym(groups[gbase + 1u64], b, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            let bl = wb_huff_sym(groups[gbase + 2u64], b, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            let a = wb_huff_sym(groups[gbase + 3u64], b, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            data[pos] = (a << 24u64) | (r << 16u64) | (code << 8u64) | bl
+            pos = pos + 1u64
+        } else if code < len_limit {
+            // LZ77 backward reference.
+            let length = wb_prefix_value(b, code - 256u64, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            let dist_sym = wb_huff_sym(groups[gbase + 4u64], b, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            let dist_code = wb_prefix_value(b, dist_sym, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            let d = wb_plane_dist(width, dist_code)
+            if pos < d || n - pos < length {
+                err = WEBP_E_HUFF
+                return .None
+            }
+            let src = pos - d
+            let i = 0u64
+            while i < length {
+                data[pos + i] = data[src + i]
+                i = i + 1u64
+            }
+            pos = pos + length
+        } else {
+            // Color cache hit: insert [last_cached, pos) in raster order,
+            // then look up the key (single-probe, no collision resolution).
+            if cbits == 0u64 {
+                err = WEBP_E_HUFF
+                return .None
+            }
+            let key = code - len_limit
+            let i = last_cached
+            while i < pos {
+                let hidx = wb_hash_pix(data[i], cbits)
+                cache[hidx] = data[i]
+                i = i + 1u64
+            }
+            last_cached = pos
+            data[pos] = cache[key]
+            pos = pos + 1u64
+        }
+    }
+    return .Some(())
+}
+
+/// Decode ONE sub-image stream (transform data / meta-Huffman image / color
+/// table): color-cache bit + ONE group set (no meta recursion - libwebp's
+/// allow_recursion=0) + pixels. Returns the decoded ARGB pixels.
+fn wb_sub_stream(b: [u8], xsize: u64, ysize: u64, mut st: WbSt, mut err: u64) -> Option<Vec<u64>> {
+    let cbits = 0u64
+    let has_cc = wb_read(b, 1u64, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    if has_cc == 1u64 {
+        cbits = wb_read(b, 4u64, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        if cbits < 1u64 || cbits > 11u64 {
+            err = WEBP_E_FORMAT
+            return .None
+        }
+    }
+    let galpha = 280u64 + (if cbits > 0u64 { 1u64 << cbits } else { 0u64 })
+    let green = wb_read_huff_code(b, galpha, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    let red = wb_read_huff_code(b, 256u64, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    let blue = wb_read_huff_code(b, 256u64, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    let alpha = wb_read_huff_code(b, 256u64, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    let dist = wb_read_huff_code(b, 40u64, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    if green.is_none() || red.is_none() || blue.is_none() || alpha.is_none() || dist.is_none() {
+        return .None
+    }
+    let groups = Vec.new<WbHuff>()
+    if green is .Some(gv) && red is .Some(rv) && blue is .Some(bv) && alpha is .Some(av) && dist is .Some(dv) {
+        groups.push(gv)
+        groups.push(rv)
+        groups.push(bv)
+        groups.push(av)
+        groups.push(dv)
+    }
+    let data = Vec.filled<u64>(xsize * ysize, 0u64)
+    let empty_img = Vec.new<u64>()
+    wb_decode_pixels(b, mut data, xsize, ysize, empty_img, 0u64, 0u64, cbits, groups, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    return .Some(data)
+}
+
+/// Read the level-0 header: transforms (each type at most once), the color
+/// cache bits, the optional meta-Huffman image, and the per-group code sets.
+fn wb_read_header(b: [u8], w: u64, h: u64, mut st: WbSt, mut err: u64) -> Option<WbStream> {
+    let trs = Vec.new<WbTransform>()
+    let widths = Vec.new<u64>()
+    let txsize = w
+    let seen = 0u64
+    loop {
+        let has = wb_read(b, 1u64, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        if has == 0u64 {
+            break
+        }
+        let ttype = wb_read(b, 2u64, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        if ttype > 3u64 {
+            err = WEBP_E_FORMAT
+            return .None
+        }
+        if (seen & (1u64 << ttype)) != 0u64 {
+            // Each transform type may appear at most once per stream (spec).
+            err = WEBP_E_FORMAT
+            return .None
+        }
+        seen = seen | (1u64 << ttype)
+        if ttype == 0u64 || ttype == 1u64 {
+            // PREDICTOR / CROSS_COLOR: block size = 1 << (2 + ReadBits(3)).
+            let bits = 2u64 + wb_read(b, 3u64, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            let tile = 1u64 << bits
+            let sx = (txsize + tile - 1u64) >> bits
+            let sy = (h + tile - 1u64) >> bits
+            let data = wb_sub_stream(b, sx, sy, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            if data.is_none() {
+                return .None
+            }
+            if data is .Some(dv) {
+                trs.push(WbTransform { ttype: ttype, bits: bits, xar: txsize, data: dv })
+            }
+            widths.push(txsize)
+        } else if ttype == 3u64 {
+            // COLOR_INDEXING: delta-coded table + pixel bundling.
+            let num_colors = wb_read(b, 8u64, mut st, mut err) + 1u64
+            if gt_fail(err) {
+                return .None
+            }
+            let bits = if num_colors > 16u64 { 0u64 } else if num_colors > 4u64 { 1u64 } else if num_colors > 2u64 { 2u64 } else { 3u64 }
+            let ppb_shift = bits
+            txsize = (txsize + (1u64 << ppb_shift) - 1u64) >> ppb_shift
+            let raw = wb_sub_stream(b, num_colors, 1u64, mut st, mut err)
+            if gt_fail(err) {
+                return .None
+            }
+            if raw.is_none() {
+                return .None
+            }
+            if raw is .Some(rv) {
+                // ExpandColorMap: BYTE-WISE cumulative addition (each channel
+                // accumulates independently mod 256 - no cross-channel carry)
+                // expanded to a power-of-two size with a black tail.
+                let final_n = 1u64 << (8u64 >> bits)
+                let expanded = Vec.filled<u64>(final_n, 0u64)
+                if rv.len() > 0u64 {
+                    expanded[0] = rv[0]
+                }
+                let ei = 1u64
+                while ei < final_n {
+                    if ei < num_colors && ei < rv.len() {
+                        let ch = 0u64
+                        while ch < 4u64 {
+                            let sh = ch * 8u64
+                            let cur = ((rv[ei] >> sh) & 0xFFu64) + ((expanded[ei - 1u64] >> sh) & 0xFFu64)
+                            expanded[ei] = expanded[ei] | ((cur & 0xFFu64) << sh)
+                            ch = ch + 1u64
+                        }
+                    }
+                    ei = ei + 1u64
+                }
+                trs.push(WbTransform { ttype: 3u64, bits: bits, xar: txsize, data: expanded })
+            }
+            widths.push(txsize)
+        } else {
+            // SUBTRACT_GREEN: no payload.
+            let empty = Vec.new<u64>()
+            trs.push(WbTransform { ttype: 2u64, bits: 0u64, xar: txsize, data: empty })
+            widths.push(txsize)
+        }
+    }
+    // Color cache bits.
+    let cbits = 0u64
+    let has_cc = wb_read(b, 1u64, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    if has_cc == 1u64 {
+        cbits = wb_read(b, 4u64, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        if cbits < 1u64 || cbits > 11u64 {
+            err = WEBP_E_FORMAT
+            return .None
+        }
+    }
+    // Meta-Huffman codes (optional; level-0 only).
+    let himage = Vec.new<u64>()
+    let hxsize = 0u64
+    let hprec = 0u64
+    let num_groups = 1u64
+    let use_meta = wb_read(b, 1u64, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    if use_meta == 1u64 {
+        hprec = 2u64 + wb_read(b, 3u64, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        let tile = 1u64 << hprec
+        hxsize = (txsize + tile - 1u64) >> hprec
+        let hysize = (h + tile - 1u64) >> hprec
+        let hi = wb_sub_stream(b, hxsize, hysize, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        if hi.is_none() {
+            return .None
+        }
+        if hi is .Some(hv) {
+            let groups_max = 0u64
+            let i = 0u64
+            while i < hv.len() {
+                let g = (hv[i] >> 8u64) & 0xFFFFu64
+                himage.push(g)
+                if g > groups_max {
+                    groups_max = g
+                }
+                i = i + 1u64
+            }
+            // Minimum-size check: ~20 bits per declared group (+ window
+            // slack) - the libwebp DoS gate.
+            let remaining = (b.len() - st.pos) * 8u64 + 64u64
+            if remaining < (groups_max + 1u64) * 20u64 {
+                err = WEBP_E_FORMAT
+                return .None
+            }
+            num_groups = groups_max + 1u64
+        }
+    }
+    // Per-group code sets (flat, stride 5).
+    let galpha = 280u64 + (if cbits > 0u64 { 1u64 << cbits } else { 0u64 })
+    let groups = Vec.new<WbHuff>()
+    let gni = 0u64
+    while gni < num_groups {
+        let green = wb_read_huff_code(b, galpha, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        let red = wb_read_huff_code(b, 256u64, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        let blue = wb_read_huff_code(b, 256u64, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        let alpha = wb_read_huff_code(b, 256u64, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        let dist = wb_read_huff_code(b, 40u64, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        if green.is_none() || red.is_none() || blue.is_none() || alpha.is_none() || dist.is_none() {
+            return .None
+        }
+        if green is .Some(gv) && red is .Some(rv) && blue is .Some(bv) && alpha is .Some(av) && dist is .Some(dv) {
+            groups.push(gv)
+            groups.push(rv)
+            groups.push(bv)
+            groups.push(av)
+            groups.push(dv)
+        }
+        gni = gni + 1u64
+    }
+    let work_w = if widths.len() > 0u64 { widths[widths.len() - 1u64] } else { w }
+    return .Some(WbStream { trs: trs, widths: widths, cbits: cbits, himage: himage, hxsize: hxsize, hprec: hprec, groups: groups, work_w: work_w })
+}
+
+/// Per-channel extract / average / add primitives (ARGB u64: alpha bits
+/// 31-24, red 23-16, green 15-8, blue 7-0). Average2 is libwebp's SWAR
+/// identity (((a^b) & 0xFEFEFEFE) >> 1) + (a & b) = per-channel floor mean.
+fn wb_avg2(a: u64, b: u64) -> u64 {
+    return (((a ^ b) & 0xFEFEFEFEu64) >> 1u64) + (a & b)
+}
+
+fn wb_add_pixels(res: u64, pred: u64) -> u64 {
+    let out = 0u64
+    let sh = 24i64
+    while sh >= 0i64 {
+        let su = sh.to_u64()
+        let v = (((res >> su) & 0xFFu64) + ((pred >> su) & 0xFFu64)) & 0xFFu64
+        out = out | (v << su)
+        sh = sh - 8i64
+    }
+    return out
+}
+
+/// Predictor mode 11 (Select): L iff pL < pT else T, where E = L + T - TL
+/// per channel (signed) and pX is the manhattan distance from neighbor X to
+/// E (the spec's Select; libwebp's pa_minus_pb <= 0 fold is the same rule).
+fn wb_select_pred(left: u64, top: u64, tl: u64) -> u64 {
+    let pl = 0i64
+    let pt = 0i64
+    let sh = 24i64
+    while sh >= 0i64 {
+        let su = sh.to_u64()
+        let lc = (left >> su) & 0xFFu64
+        let tc = (top >> su) & 0xFFu64
+        let tlc = (tl >> su) & 0xFFu64
+        let e = lc.to_i64() + tc.to_i64() - tlc.to_i64()
+        let dl = e - lc.to_i64()
+        let dt = e - tc.to_i64()
+        pl = pl + (if dl < 0i64 { -dl } else { dl })
+        pt = pt + (if dt < 0i64 { -dt } else { dt })
+        sh = sh - 8i64
+    }
+    if pl < pt {
+        return left
+    }
+    return top
+}
+
+/// Predictor mode 12 (ClampAddSubtractFull): per channel clamp(L + T - TL).
+fn wb_clasf_pred(left: u64, top: u64, tl: u64) -> u64 {
+    let out = 0u64
+    let sh = 24i64
+    while sh >= 0i64 {
+        let su = sh.to_u64()
+        let v = ((left >> su) & 0xFFu64).to_i64() + ((top >> su) & 0xFFu64).to_i64() - ((tl >> su) & 0xFFu64).to_i64()
+        let c = if v < 0i64 { 0i64 } else if v > 255i64 { 255i64 } else { v }
+        out = out | (c.to_u64() << su)
+        sh = sh - 8i64
+    }
+    return out
+}
+
+/// Predictor mode 13 (ClampAddSubtractHalf): per channel clamp(A + (A-B)/2)
+/// with A = Average2(L, T), B = TL; the division is C truncation-toward-zero
+/// (verified against the toolchain's i64 semantics - see the BIT ORDER
+/// banner).
+fn wb_cash_pred(left: u64, top: u64, tl: u64) -> u64 {
+    let ave = wb_avg2(left, top)
+    let out = 0u64
+    let sh = 24i64
+    while sh >= 0i64 {
+        let su = sh.to_u64()
+        let a = (ave >> su) & 0xFFu64
+        let bv = (tl >> su) & 0xFFu64
+        let v = a.to_i64() + (a.to_i64() - bv.to_i64()) / 2i64
+        let c = if v < 0i64 { 0i64 } else if v > 255i64 { 255i64 } else { v }
+        out = out | (c.to_u64() << su)
+        sh = sh - 8i64
+    }
+    return out
+}
+
+/// One predictor value by mode (0..13; the caller gates mode > 13).
+fn wb_predict(mode: u64, left: u64, top: u64, tl: u64, tr: u64) -> u64 {
+    if mode == 0u64 {
+        return 0xFF000000u64
+    }
+    if mode == 1u64 {
+        return left
+    }
+    if mode == 2u64 {
+        return top
+    }
+    if mode == 3u64 {
+        return tr
+    }
+    if mode == 4u64 {
+        return tl
+    }
+    if mode == 5u64 {
+        return wb_avg2(wb_avg2(left, tr), top)
+    }
+    if mode == 6u64 {
+        return wb_avg2(left, tl)
+    }
+    if mode == 7u64 {
+        return wb_avg2(left, top)
+    }
+    if mode == 8u64 {
+        return wb_avg2(tl, top)
+    }
+    if mode == 9u64 {
+        return wb_avg2(top, tr)
+    }
+    if mode == 10u64 {
+        return wb_avg2(wb_avg2(left, tl), wb_avg2(top, tr))
+    }
+    if mode == 11u64 {
+        return wb_select_pred(left, top, tl)
+    }
+    if mode == 12u64 {
+        return wb_clasf_pred(left, top, tl)
+    }
+    return wb_cash_pred(left, top, tl)
+}
+
+/// PREDICTOR inverse (libwebp PredictorInverseTransform restated): row 0 -
+/// pixel 0 predicts 0xFF000000 REGARDLESS of mode, pixels x >= 1 chain the L
+/// mode over decoded OUTPUT; rows y >= 1 - x = 0 uses T, x >= 1 processes
+/// tiles of 1 << bits pixels sharing one mode from the sub-image's GREEN
+/// byte (low 4 bits); the rightmost column's TR wraps to the row's leftmost
+/// pixel (libwebp's pointer arithmetic makes this automatic; restated
+/// explicitly here).
+fn wb_inverse_predictor(tr: WbTransform, data: Vec<u64>, height: u64, mut err: u64) -> Option<Vec<u64>> {
+    let w = tr.xar
+    let tile = 1u64 << tr.bits
+    let tpr = (w + tile - 1u64) >> tr.bits
+    let out = Vec.filled<u64>(w * height, 0u64)
+    out[0] = wb_add_pixels(data[0], 0xFF000000u64)
+    let x = 1u64
+    while x < w {
+        out[x] = wb_add_pixels(data[x], out[x - 1u64])
+        x = x + 1u64
+    }
+    let y = 1u64
+    while y < height {
+        let base = y * w
+        out[base] = wb_add_pixels(data[base], out[base - w])
+        let xx = 1u64
+        while xx < w {
+            let mode = (tr.data[(y >> tr.bits) * tpr + (xx >> tr.bits)] >> 8u64) & 0xFu64
+            if mode > 13u64 {
+                err = WEBP_E_FORMAT
+                return .None
+            }
+            let xtile = (xx / tile) * tile + tile
+            let x_end = if xtile < w { xtile } else { w }
+            let cx = xx
+            while cx < x_end {
+                let i = base + cx
+                let left = out[i - 1u64]
+                let top = out[i - w]
+                let tl = out[i - w - 1u64]
+                let tr_px = if cx < w - 1u64 { out[i - w + 1u64] } else { out[base] }
+                out[i] = wb_add_pixels(data[i], wb_predict(mode, left, top, tl, tr_px))
+                cx = cx + 1u64
+            }
+            xx = x_end
+        }
+        y = y + 1u64
+    }
+    return .Some(out)
+}
+
+/// int8 sign-extension of a byte value (the color-transform delta domain).
+fn wb_s8(v: u64) -> i64 {
+    let iv = v & 0xFFu64
+    if iv >= 128u64 {
+        return iv.to_i64() - 256i64
+    }
+    return iv.to_i64()
+}
+
+/// CROSS_COLOR inverse (libwebp VP8LTransformColorInverse restated): per
+/// block, multipliers from the sub-image pixel (green_to_red = blue byte,
+/// green_to_blue = green byte, red_to_blue = red byte); new_r = r +
+/// delta(g2r, green) mod 256, then new_b = b + delta(g2b, green) +
+/// delta(r2b, new_r-as-int8) mod 256; delta(t, c) = (t * c) >> 5 with
+/// int8-sign-extended operands (arithmetic shift = floor divide by 32).
+fn wb_inverse_color(tr: WbTransform, data: Vec<u64>, height: u64, mut err: u64) -> Option<Vec<u64>> {
+    let w = tr.xar
+    let tile = 1u64 << tr.bits
+    let tpr = (w + tile - 1u64) >> tr.bits
+    let out = Vec.filled<u64>(w * height, 0u64)
+    let y = 0u64
+    while y < height {
+        let prow = (y >> tr.bits) * tpr
+        let x = 0u64
+        while x < w {
+            let cc = tr.data[prow + (x >> tr.bits)]
+            let g2r = wb_s8(cc & 0xFFu64)
+            let g2b = wb_s8((cc >> 8u64) & 0xFFu64)
+            let r2b = wb_s8((cc >> 16u64) & 0xFFu64)
+            let xtile = (x / tile) * tile + tile
+            let x_end = if xtile < w { xtile } else { w }
+            let cx = x
+            while cx < x_end {
+                let i = y * w + cx
+                let p = data[i]
+                let green = wb_s8((p >> 8u64) & 0xFFu64)
+                let new_r = ((p >> 16u64) & 0xFFu64).to_i64() + ((g2r * green) >> 5i64)
+                new_r = new_r & 0xFFi64
+                let new_b = (p & 0xFFu64).to_i64() + ((g2b * green) >> 5i64) + ((r2b * wb_s8(new_r.to_u64())) >> 5i64)
+                new_b = new_b & 0xFFi64
+                out[i] = (p & 0xFF00FF00u64) | (new_r.to_u64() << 16u64) | new_b.to_u64()
+                cx = cx + 1u64
+            }
+            x = x_end
+        }
+        y = y + 1u64
+    }
+    return .Some(out)
+}
+
+/// SUBTRACT_GREEN inverse: red = (red + green) mod 256, blue likewise.
+fn wb_inverse_sg(data: Vec<u64>) -> Vec<u64> {
+    let out = Vec.filled<u64>(data.len(), 0u64)
+    let i = 0u64
+    while i < data.len() {
+        let p = data[i]
+        let g = (p >> 8u64) & 0xFFu64
+        let r = (((p >> 16u64) & 0xFFu64) + g) & 0xFFu64
+        let bv = ((p & 0xFFu64) + g) & 0xFFu64
+        out[i] = (p & 0xFF00FF00u64) | (r << 16u64) | bv
+        i = i + 1u64
+    }
+    return out
+}
+
+/// COLOR_INDEXING inverse: the GREEN byte of each decoded pixel is an index
+/// into the expanded color table. Unbundled (bits = 0): one index per pixel.
+/// Bundled (bits 1..3): 2/4/8 indices packed LSB-first into one pixel's
+/// green byte; the last bundle of a row may be partial (truncate to
+/// w_before). Out-of-table indices cannot occur (the table is expanded to a
+/// power of two with a black tail - libwebp ExpandColorMap).
+fn wb_inverse_ci(tr: WbTransform, data: Vec<u64>, height: u64, w_before: u64) -> Vec<u64> {
+    let bpp = 8u64 >> tr.bits
+    let cmap = tr.data
+    if bpp == 8u64 {
+        let out = Vec.filled<u64>(data.len(), 0u64)
+        let i = 0u64
+        while i < data.len() {
+            out[i] = cmap[(data[i] >> 8u64) & 0xFFu64]
+            i = i + 1u64
+        }
+        return out
+    }
+    let ppb = 1u64 << tr.bits
+    let mask = (1u64 << bpp) - 1u64
+    let row_w = data.len() / height
+    let out = Vec.filled<u64>(w_before * height, 0u64)
+    let y = 0u64
+    while y < height {
+        let ox = 0u64
+        let sx = 0u64
+        while sx < row_w && ox < w_before {
+            let gidx = (data[y * row_w + sx] >> 8u64) & 0xFFu64
+            let k = 0u64
+            while k < ppb && ox < w_before {
+                out[y * w_before + ox] = cmap[(gidx >> (k * bpp)) & mask]
+                ox = ox + 1u64
+                k = k + 1u64
+            }
+            sx = sx + 1u64
+        }
+        y = y + 1u64
+    }
+    return out
+}
+
+/// Internal decode: .None signals refusal (err set). Builds the full
+/// WebpImage on success. Mirrors jpeg_decode_inner's shape (RIFF walk ->
+/// header -> transform/cache/code capture -> pixel decode -> inverse
+/// transforms -> RGBA8 merge).
+fn webp_decode_inner(bytes: [u8], mut err: u64) -> Option<WebpImage> {
+    // ---- RIFF container ----
+    if bytes.len() < 12u64 {
+        err = WEBP_E_SIG
+        return .None
+    }
+    if bytes[0] != 0x52u8 || bytes[1] != 0x49u8 || bytes[2] != 0x46u8 || bytes[3] != 0x46u8 {
+        err = WEBP_E_SIG
+        return .None
+    }
+    if bytes[8] != 0x57u8 || bytes[9] != 0x45u8 || bytes[10] != 0x42u8 || bytes[11] != 0x50u8 {
+        err = WEBP_E_SIG
+        return .None
+    }
+    let vp8l = Vec.new<u8>()
+    let have_vp8l = false
+    let pos = 12u64
+    while pos + 8u64 <= bytes.len() {
+        let sz = bytes[pos + 4u64].to_u64() | (bytes[pos + 5u64].to_u64() << 8u64) | (bytes[pos + 6u64].to_u64() << 16u64) | (bytes[pos + 7u64].to_u64() << 24u64)
+        let body_at = pos + 8u64
+        if body_at + sz > bytes.len() {
+            err = WEBP_E_TRUNC
+            return .None
+        }
+        let is_vp8l = bytes[pos] == 0x56u8 && bytes[pos + 1u64] == 0x50u8 && bytes[pos + 2u64] == 0x38u8 && bytes[pos + 3u64] == 0x4Cu8
+        let is_vp8 = bytes[pos] == 0x56u8 && bytes[pos + 1u64] == 0x50u8 && bytes[pos + 2u64] == 0x38u8 && bytes[pos + 3u64] == 0x20u8
+        let is_alph = bytes[pos] == 0x41u8 && bytes[pos + 1u64] == 0x4Cu8 && bytes[pos + 2u64] == 0x50u8 && bytes[pos + 3u64] == 0x48u8
+        let is_anim = bytes[pos] == 0x41u8 && bytes[pos + 1u64] == 0x4Eu8 && bytes[pos + 2u64] == 0x49u8 && bytes[pos + 3u64] == 0x4Du8
+        let is_anmf = bytes[pos] == 0x41u8 && bytes[pos + 1u64] == 0x4Eu8 && bytes[pos + 2u64] == 0x4Du8 && bytes[pos + 3u64] == 0x46u8
+        if is_vp8l {
+            if have_vp8l {
+                err = WEBP_E_FORMAT
+                return .None
+            }
+            have_vp8l = true
+            let j = 0u64
+            while j < sz {
+                vp8l.push(bytes[(body_at + j)])
+                j = j + 1u64
+            }
+        } else if is_vp8 || is_alph || is_anim || is_anmf {
+            // The deferral matrix: lossy / alpha-chunk / animation refuse.
+            err = WEBP_E_FORMAT
+            return .None
+        }
+        // Unknown chunks (VP8X/ICCP/XMP/...): skipped per the container's
+        // forward-compat rule.
+        pos = body_at + sz + (sz & 1u64)
+    }
+    if !have_vp8l {
+        err = WEBP_E_FORMAT
+        return .None
+    }
+    // ---- VP8L frame header ----
+    if vp8l.len() < 5u64 {
+        err = WEBP_E_SIG
+        return .None
+    }
+    let st = wb_st_new()
+    let sig = wb_read(vp8l, 8u64, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    if sig != 0x2Fu64 {
+        err = WEBP_E_SIG
+        return .None
+    }
+    let w = wb_read(vp8l, 14u64, mut st, mut err) + 1u64
+    if gt_fail(err) {
+        return .None
+    }
+    let h = wb_read(vp8l, 14u64, mut st, mut err) + 1u64
+    if gt_fail(err) {
+        return .None
+    }
+    let _alpha_used = wb_read(vp8l, 1u64, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    let version = wb_read(vp8l, 3u64, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    if version != 0u64 {
+        err = WEBP_E_SIG
+        return .None
+    }
+    // Dimension cap BEFORE any allocation (division form: no w*h overflow -
+    // the PNG/JPEG cap precedent).
+    if w > WEBP_MAX_PIXELS / h {
+        err = WEBP_E_SIZE
+        return .None
+    }
+    // ---- header stream (transforms + cache + codes) ----
+    let stream = wb_read_header(vp8l, w, h, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    if stream.is_none() {
+        return .None
+    }
+    if stream is .Some(sv) {
+        // ---- main pixel decode at the working width ----
+        let main = Vec.filled<u64>(sv.work_w * h, 0u64)
+        wb_decode_pixels(vp8l, mut main, sv.work_w, h, sv.himage, sv.hxsize, sv.hprec, sv.cbits, sv.groups, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        // ---- inverse transforms, REVERSE read order ----
+        let cur = main
+        let ntr = sv.trs.len()
+        let idx = ntr
+        while idx > 0u64 {
+            idx = idx - 1u64
+            let tr = sv.trs[idx]
+            let w_before = if idx == 0u64 { w } else { sv.widths[idx - 1u64] }
+            if tr.ttype == 0u64 {
+                let r = wb_inverse_predictor(tr, cur, h, mut err)
+                if gt_fail(err) {
+                    return .None
+                }
+                if r.is_some() == false {
+                    return .None
+                }
+                if r is .Some(rv) {
+                    cur = rv
+                }
+            } else if tr.ttype == 1u64 {
+                let r = wb_inverse_color(tr, cur, h, mut err)
+                if gt_fail(err) {
+                    return .None
+                }
+                if r.is_none() {
+                    return .None
+                }
+                if r is .Some(rv) {
+                    cur = rv
+                }
+            } else if tr.ttype == 3u64 {
+                cur = wb_inverse_ci(tr, cur, h, w_before)
+            } else {
+                cur = wb_inverse_sg(cur)
+            }
+        }
+        if cur.len() != w * h {
+            err = WEBP_E_FORMAT
+            return .None
+        }
+        // ---- ARGB -> RGBA8 (row-major, top row first) ----
+        let rgba = Vec.filled<u8>(w * h * 4u64, 0u8)
+        let i = 0u64
+        while i < w * h {
+            let p = cur[i]
+            let o = i * 4u64
+            rgba[o] = ((p >> 16u64) & 0xFFu64).to_u8()
+            rgba[(o + 1u64)] = ((p >> 8u64) & 0xFFu64).to_u8()
+            rgba[(o + 2u64)] = (p & 0xFFu64).to_u8()
+            rgba[(o + 3u64)] = ((p >> 24u64) & 0xFFu64).to_u8()
+            i = i + 1u64
+        }
+        return .Some(WebpImage { ok: true, err: WEBP_OK, w: w, h: h, rgba: rgba })
+    }
+    return .None
+}
+
+// ---------------------------------------------------------------------------
+// Public API (mirrors jpeg_decode's surface exactly).
+// ---------------------------------------------------------------------------
+
+/// Decode a WebP LOSSLESS (VP8L) file's bytes into canonical RGBA8.
+/// Fail-closed: ok=false + err code + empty rgba on any refusal (see the
+/// module code table). Scope: the full VP8L lossless format; the deferred
+/// variants (VP8 lossy / ALPH / ANIM) refuse with their documented codes.
+pub fn webp_decode(bytes: [u8]) -> WebpImage {
+    let err = WEBP_OK
+    let d = webp_decode_inner(bytes, mut err)
+    if d.is_none() {
+        return WebpImage { ok: false, err: err, w: 0u64, h: 0u64, rgba: Vec.new<u8>() }
+    }
+    if d is .Some(img) {
+        return img
+    }
+    return WebpImage { ok: false, err: err, w: 0u64, h: 0u64, rgba: Vec.new<u8>() }
+}
+
+/// Option-shaped convenience view: None on any refusal.
+pub fn webp_decode_option(bytes: [u8]) -> Option<WebpImage> {
+    let img = webp_decode(bytes)
+    if img.ok {
+        return .Some(img)
+    }
+    return .None
+}
 /// Resolve ONE source image into a decoded GltfTex record (part 8 extraction
 /// of the baseColorTexture chain's decode body - the baseColor lane and all
 /// four slot lanes share it byte-for-byte). Pixels come from png_decode over
 /// the image's bufferView span or data-URI payload (part 20: format-
-/// dispatched - PNG via png_decode, baseline JPEG via jpeg_decode; both
-/// produce canonical RGBA8, so the GltfTex ride and the R141 sampler wiring
-/// below are FORMAT-AGNOSTIC); on success the record is
+/// dispatched - PNG via png_decode, baseline JPEG via jpeg_decode; part 21:
+/// WEBP LOSSLESS via webp_decode; all three produce canonical RGBA8, so the
+/// GltfTex ride and the R141 sampler wiring below are FORMAT-AGNOSTIC); on
+/// success the record is
 /// appended to `texs` and img2tex[si] memoized. Returns Some(tex_index);
 /// None means GRACEFUL payload-level failure (GLTF_R_TEXTURE_SKIPPED already
 /// reported at material `mat_i` - the caller leaves its base_tex/slot tex at
@@ -6612,16 +7995,21 @@ fn gt_resolve_image(parsed: GtParsed, tr: GtTexRef, si: u64, mat_i: u64, mut img
     let ir = parsed.imgrefs[si]
     // ---- gather the image bytes (owned copy) ----
     let img_bytes = Vec.new<u8>()
-    // Part 20: format dispatch - PNG (png_decode) or baseline JPEG
-    // (jpeg_decode). Both decoders produce canonical RGBA8, so everything
-    // downstream (the GltfTex ride, the R141 sampler wiring) is unchanged.
+    // Part 20/21: format dispatch - PNG (png_decode), baseline JPEG
+    // (jpeg_decode), or WEBP LOSSLESS (webp_decode). All decoders produce
+    // canonical RGBA8, so everything downstream (the GltfTex ride, the R141
+    // sampler wiring) is unchanged.
     let fmt_jpeg = false
+    let fmt_webp = false
     if ir.uri.len() > 0u64 {
         // data-URI form: mirrors buffer rules exactly (external
         // uri -> E_EXT_URI; malformed payload -> E_DATA_URI via
-        // gt_data_uri). Part 20: PNG AND JPEG media types accepted.
+        // gt_data_uri). Parts 20/21: PNG, JPEG AND WebP-lossless media
+        // types accepted.
         if ir.uri.starts_with("data:image/jpeg") {
             fmt_jpeg = true
+        } else if ir.uri.starts_with("data:image/webp") {
+            fmt_webp = true
         } else if !ir.uri.starts_with("data:image/png") {
             if ir.uri.starts_with("data:") {
                 err = GLTF_E_TEXTURE
@@ -6641,13 +8029,17 @@ fn gt_resolve_image(parsed: GtParsed, tr: GtTexRef, si: u64, mat_i: u64, mut img
             }
         }
     } else {
-        // bufferView form: part 20 decodes PNG AND baseline JPEG payloads.
-        if ir.mime != "image/png" && ir.mime != "image/jpeg" {
+        // bufferView form: parts 20/21 decode PNG, baseline JPEG AND WebP
+        // lossless payloads.
+        if ir.mime != "image/png" && ir.mime != "image/jpeg" && ir.mime != "image/webp" {
             err = GLTF_E_TEXTURE
             return .None
         }
         if ir.mime == "image/jpeg" {
             fmt_jpeg = true
+        }
+        if ir.mime == "image/webp" {
+            fmt_webp = true
         }
         if ir.bv.to_u64() >= parsed.bvs.len() {
             err = GLTF_E_TEXTURE
@@ -6671,13 +8063,25 @@ fn gt_resolve_image(parsed: GtParsed, tr: GtTexRef, si: u64, mat_i: u64, mut img
         }
     }
     // ---- decode + record ----
-    // Format-dispatched decode (part 20): both lanes yield canonical RGBA8;
-    // a payload-level failure of EITHER format is the same graceful skip.
+    // Format-dispatched decode (parts 20/21): every lane yields canonical
+    // RGBA8; a payload-level failure of ANY format is the same graceful skip.
     let dw = 0u64
     let dh = 0u64
     let drgba = Vec.new<u8>()
     let dok = false
-    if fmt_jpeg {
+    if fmt_webp {
+        let d = webp_decode(img_bytes.view_of())
+        if d.ok {
+            dok = true
+            dw = d.w
+            dh = d.h
+            let j = 0u64
+            while j < d.rgba.len() {
+                drgba.push(d.rgba[j])
+                j = j + 1u64
+            }
+        }
+    } else if fmt_jpeg {
         let d = jpeg_decode(img_bytes.view_of())
         if d.ok {
             dok = true

@@ -392,6 +392,24 @@ fn se_r_glyph(mut fb: niubee.runtime.Framebuffer, lay: niubee.runtime.SeLayout, 
     niubee.runtime.fb_fill_rect(mut fb, gx - 1u64, gy - 1u64, 3u64, 3u64, gr, gg, gb)
 }
 
+/// Paint ONE key-marker dot at its pixel position (Arc D deepening part 25):
+/// the 4x4 WARN square centred on the row's marker band plus the 2x2 ease
+/// pip when the key's stored ease mode is NON-LINEAR (the part-7 convention,
+/// mx+3/ry+5 - clear of the 4x4 body). THE single source of truth for the
+/// marker footprint: the pass-3 scalar AND rotation lane walks paint through
+/// THIS function, and the drag START's grab hit-test agrees with it by
+/// construction (the core's se_tl_marker_x / se_tl_marker_y0 /
+/// se_tl_marker_hit restate these exact numbers - the R134 "the grab
+/// footprint IS the painted footprint" discipline). Pure over its inputs.
+fn se_r_marker_dot(mut fb: niubee.runtime.Framebuffer, mx: u64, ry: u64, kev: Option<u64>) {
+    niubee.runtime.fb_fill_rect(mut fb, mx - 2u64, ry + 8u64, 4u64, 4u64, WARN_R, WARN_G, WARN_B)
+    if kev is .Some(em) {
+        if em != niubee.runtime.SE_EASE_LINEAR {
+            niubee.runtime.fb_fill_rect(mut fb, mx + 3u64, ry + 5u64, 2u64, 2u64, EASE_R, EASE_G, EASE_B)
+        }
+    }
+}
+
 fn se_text(mut fb: niubee.runtime.Framebuffer, text: str, x: f32, y: f32, sc: f32, r: u8, g: u8, b: u8) {
     niubee.runtime.fb_draw_text(mut fb, se_upper(text), x, y, sc, r, g, b)
 }
@@ -1077,9 +1095,17 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
 /// LINEAR keys (the declared default, .None) paint NO pip: every pre-ease
 /// frame stays byte-identical, and the T-pixels WARN-count probes keep their
 /// exact numbers. The CUR readout shows eased values automatically (it samples
-/// through the eased kernels). Rotation-lane keys carry NO markers yet (the
-/// scalar-lane-only marker walk predates this arc) - extending markers to the
-/// rot lane is a documented follow-up alongside handle editing.
+/// through the eased kernels). ROT-LANE MARKERS LANDED (Arc D deepening
+/// part 25 - the R142 deferral's closing move): the "rot" track's qkeys now
+/// paint the SAME 4x4 WARN dot (+ the same ease pip for non-linear keys) at
+/// their time-proportional positions - the lane-agnostic marker meaning
+/// ("a key sits at this time on this track") under the rot-lane handle
+/// glyphs' shared-visual precedent (part 11), with the shared footprint
+/// keeping the drag START's grab hit-test identical for both lanes. The grab
+/// walk and the END retime commit (se_anim_qkey_retime) extend together, and
+/// the R141-R144 preview stack (SeKeyOvr / curve / glyph / readout) was
+/// already rot-aware on the sampling side, so a rot-key drag previews
+/// mid-gesture through the same provisional mechanism.
 ///
 /// BLEND-WINDOW SHADING (Arc D deepening part 8): each blend descriptor owned
 /// by the selected node paints a violet region (BLEND_* palette) across the
@@ -1666,22 +1692,41 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     while r < rmax {
         let tr = a.tracks[soff + r]
         let ry = row_y + r * TL_ROW_H
-        let k = 0u64
-        while k < tr.keys.len() {
-            let kt_paint = niubee.runtime.se_key_ovr_t(tr.keys[k].t, ci, soff + r, kovr)
-            let frac = 0.0f32
-            if dur > 0.0f32 { frac = kt_paint / dur }
-            if frac < 0.0f32 { frac = 0.0f32 }
-            if frac > 1.0f32 { frac = 1.0f32 }
-            let mx = tx0 + (frac * span + 0.5f32).to_u64()
-            niubee.runtime.fb_fill_rect(mut fb, mx - 2u64, ry + 8u64, 4u64, 4u64, WARN_R, WARN_G, WARN_B)
-            let kev = tr.keys[k].ease
-            if kev is .Some(em) {
-                if em != niubee.runtime.SE_EASE_LINEAR {
-                    niubee.runtime.fb_fill_rect(mut fb, mx + 3u64, ry + 5u64, 2u64, 2u64, EASE_R, EASE_G, EASE_B)
-                }
+        // Lane selection (Arc D deepening part 25 - rot-lane markers): the
+        // "rot" channel word reads the qkeys lane, every other channel the
+        // scalar keys lane - the SAME split the core's samplers and curve
+        // range use (si_validate's code-4 gate refuses shape mismatches on
+        // hand-edited documents). ROT MARKERS SHARE THE SCALAR DOT VISUAL
+        // (the documented part-25 choice): the marker's meaning is "a key
+        // sits at this time on this track", lane-agnostic; the rot-lane
+        // handle glyphs already share the scalar glyph language (part 11),
+        // and the shared 4x4 footprint keeps the drag START's grab hit-test
+        // (se_tl_marker_hit over se_tl_marker_x/y0) identical for both
+        // lanes - no second palette entry for the probes to discriminate.
+        if tr.channel == "rot" {
+            let k = 0u64
+            while k < tr.qkeys.len() {
+                let kt_paint = niubee.runtime.se_key_ovr_t(tr.qkeys[k].t, ci, soff + r, kovr)
+                let frac = 0.0f32
+                if dur > 0.0f32 { frac = kt_paint / dur }
+                if frac < 0.0f32 { frac = 0.0f32 }
+                if frac > 1.0f32 { frac = 1.0f32 }
+                let mx = tx0 + (frac * span + 0.5f32).to_u64()
+                se_r_marker_dot(mut fb, mx, ry, tr.qkeys[k].ease)
+                k = k + 1u64
             }
-            k = k + 1u64
+        } else {
+            let k = 0u64
+            while k < tr.keys.len() {
+                let kt_paint = niubee.runtime.se_key_ovr_t(tr.keys[k].t, ci, soff + r, kovr)
+                let frac = 0.0f32
+                if dur > 0.0f32 { frac = kt_paint / dur }
+                if frac < 0.0f32 { frac = 0.0f32 }
+                if frac > 1.0f32 { frac = 1.0f32 }
+                let mx = tx0 + (frac * span + 0.5f32).to_u64()
+                se_r_marker_dot(mut fb, mx, ry, tr.keys[k].ease)
+                k = k + 1u64
+            }
         }
         r = r + 1u64
     }

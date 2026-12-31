@@ -7679,3 +7679,395 @@ set -e
 # the live state - the interesting rerun).
 cmp "$WORK/runAyMid/scene_editor.bmp" "$WORK/runAyMid2/scene_editor.bmp" || { echo "FAIL: scenario AY mid BMP not deterministic across runs"; exit 1; }
 echo "scenario AY green (non-participating-track drag isolation: readout band byte-identical ctrl==mid==end while the py marker moves (liveness - neutrality not vacuous), px row + siblings pinned, curve band identical, doc untouched mid-drag, END retimes ONLY py with px verbatim, undo cascade exact, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AZ (Arc D deepening part 25): ROT-LANE TIMELINE MARKERS -
+# the R142 deferral's closing move. The timeline's key-marker walk was
+# SCALAR-ONLY (the qkeys lane painted no dots and grabbed nothing); this
+# arc extends the marker PAINT (render.blood pass 3's lane split), the
+# drag START's grab walk (the SAME painted footprint - se_tl_marker_x/y0/
+# hit are lane-agnostic row geometry) and the END retime commit (the
+# se_anim_qkey_retime quaternion twin) together, so rot keys render
+# markers, grab them and retime them exactly like their scalar siblings.
+# The seed: Door + one spin clip (duration 2) carrying a rot track (row 0:
+# qkeys at t=0 identity and t=1 90deg-Y) AND a px sibling track (row 1:
+# keys at t=0/t=1) - the mixed-lane document makes the ISOLATION witnesses
+# load-bearing. Runs: az_ctrl (the rendering witness - two rot dots + two
+# px dots, position-pinned), az_mid (fine-form dragdown/dragmove: the
+# grabbed t=0 rot marker previews at the provisional t=0.5 column 742 while
+# the original column vacates to the cursor, the sibling rot key AND the
+# px row stay pinned, the doc stays untouched mid-drag, the curve band -
+# plotting the ACTIVE channel (rot here) - RESHAPES live (the R141-R144
+# preview stack on the rot lane)), az_end (dragup: the commit lands the
+# marker at the provisional column - the row band AND the curve band are
+# byte-identical mid vs end (the seamless pin), the saved doc retimes ONLY
+# the rot key element-wise with the px track verbatim), az_undo (the undo
+# cascade restores the control doc byte-for-byte), az_full (the full `drag`
+# form converges on the fine form's doc), az_tap (the zero-move tap commits
+# NOTHING - the click-router fallback intact), and the determinism rerun.
+# ---------------------------------------------------------------
+cat > "$WORK/az_ctrl.script" <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+animkey Door spin px 0 0
+animkey Door spin px 1 2
+key 104
+save AZ_CTRL
+EOF
+cat > "$WORK/az_mid.script" <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+animkey Door spin px 0 0
+animkey Door spin px 1 2
+key 104
+dragdown 674 406
+dragmove 742 406
+save AZ_MID
+EOF
+cat > "$WORK/az_end.script" <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+animkey Door spin px 0 0
+animkey Door spin px 1 2
+key 104
+dragdown 674 406
+dragmove 742 406
+dragup 742 406
+save AZ_END
+EOF
+cat > "$WORK/az_undo.script" <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+animkey Door spin px 0 0
+animkey Door spin px 1 2
+key 104
+dragdown 674 406
+dragmove 742 406
+dragup 742 406
+undo
+save AZ_UNDO
+EOF
+cat > "$WORK/az_full.script" <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+animkey Door spin px 0 0
+animkey Door spin px 1 2
+key 104
+drag 674 406 742 406
+save AZ_FULL
+EOF
+cat > "$WORK/az_tap.script" <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+animkey Door spin px 0 0
+animkey Door spin px 1 2
+key 104
+dragdown 674 406
+dragup 674 406
+save AZ_TAP
+EOF
+# Placeholder -> absolute path substitution (the AF scenario idiom).
+sed -i '' "s|AZ_CTRL|$WORK/runAzCtrl/AZ_CTRL|" "$WORK/az_ctrl.script" 2>/dev/null || sed -i "s|AZ_CTRL|$WORK/runAzCtrl/AZ_CTRL|" "$WORK/az_ctrl.script"
+sed -i '' "s|AZ_MID|$WORK/runAzMid/AZ_MID|" "$WORK/az_mid.script" 2>/dev/null || sed -i "s|AZ_MID|$WORK/runAzMid/AZ_MID|" "$WORK/az_mid.script"
+sed -i '' "s|AZ_END|$WORK/runAzEnd/AZ_END|" "$WORK/az_end.script" 2>/dev/null || sed -i "s|AZ_END|$WORK/runAzEnd/AZ_END|" "$WORK/az_end.script"
+sed -i '' "s|AZ_UNDO|$WORK/runAzUndo/AZ_UNDO|" "$WORK/az_undo.script" 2>/dev/null || sed -i "s|AZ_UNDO|$WORK/runAzUndo/AZ_UNDO|" "$WORK/az_undo.script"
+sed -i '' "s|AZ_FULL|$WORK/runAzFull/AZ_FULL|" "$WORK/az_full.script" 2>/dev/null || sed -i "s|AZ_FULL|$WORK/runAzFull/AZ_FULL|" "$WORK/az_full.script"
+sed -i '' "s|AZ_TAP|$WORK/runAzTap/AZ_TAP|" "$WORK/az_tap.script" 2>/dev/null || sed -i "s|AZ_TAP|$WORK/runAzTap/AZ_TAP|" "$WORK/az_tap.script"
+mkdir -p "$WORK/runAzCtrl" "$WORK/runAzMid" "$WORK/runAzEnd" "$WORK/runAzUndo" "$WORK/runAzFull" "$WORK/runAzTap" "$WORK/runAzCtrl2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/az_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAzCtrl" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/azctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/az_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAzMid" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/azmid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/az_end.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAzEnd" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/azend.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/az_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAzUndo" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/azundo.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/az_full.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAzFull" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/azfull.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/az_tap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAzTap" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aztap.out" 2>&1
+for f in azctrl azmid azend azundo azfull aztap; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AZ $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The grab resolved the PAINTED rot marker under the press (row 0 / rot track
+# / t=0) and the MOVE parked the provisional t=0.5; the END committed it
+# through the qkey twin (ch=rot on BOTH marker lines - the lane routing).
+grep -q "^\[se] drag start kind=key node=Door clip=spin ch=rot t=0" "$WORK/azmid.out" || { echo "FAIL: AZ rot-grab marker missing"; grep "drag" "$WORK/azmid.out"; exit 1; }
+grep -q "^\[se] drag move kind=key node=Door x=742 y=406 pending t=0.5" "$WORK/azmid.out" || { echo "FAIL: AZ provisional-move marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=key node=Door clip=spin ch=rot from=0 to=0.5" "$WORK/azend.out" || { echo "FAIL: AZ retime-commit marker missing"; grep "drag" "$WORK/azend.out"; exit 1; }
+# The tap commits NOTHING (the click-router fallback - the AS precedent).
+grep -q "^\[se] drag end kind=key tap node=Door t=0" "$WORK/aztap.out" || { echo "FAIL: AZ tap marker missing"; exit 1; }
+# Doc witnesses: mid == ctrl (untouched mid-drag), undo == ctrl (cascade),
+# full == end (form convergence), tap == ctrl (no commit).
+cmp "$WORK/runAzMid/AZ_MID" "$WORK/runAzCtrl/AZ_CTRL" || { echo "FAIL: AZ mid-drag mutated the doc"; exit 1; }
+cmp "$WORK/runAzUndo/AZ_UNDO" "$WORK/runAzCtrl/AZ_CTRL" || { echo "FAIL: AZ undo did not restore the control doc"; exit 1; }
+cmp "$WORK/runAzFull/AZ_FULL" "$WORK/runAzEnd/AZ_END" || { echo "FAIL: AZ full-form doc != fine-form doc"; exit 1; }
+cmp "$WORK/runAzTap/AZ_TAP" "$WORK/runAzCtrl/AZ_CTRL" || { echo "FAIL: AZ tap committed a change"; exit 1; }
+# Element-wise JSON witness: the rot track retimed t 0 -> 0.5 with the
+# quaternion components verbatim; the px sibling track verbatim.
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+d = json.load(open(work + "/runAzEnd/AZ_END"))
+tr0 = d["anims"][0]["tracks"][0]
+assert tr0["channel"] == "rot", "track 0 is not rot"
+qs = tr0["qkeys"]
+assert len(qs) == 2, "expected 2 qkeys, got %d" % len(qs)
+assert qs[0]["t"] == 0.5 and qs[0]["x"] == 0.0 and qs[0]["w"] == 1.0, "moved qkey wrong: %s" % (qs[0],)
+assert abs(qs[1]["t"] - 1.0) < 1e-7 and abs(qs[1]["y"] - 0.70710678) < 1e-7, "sibling qkey moved: %s" % (qs[1],)
+tr1 = d["anims"][0]["tracks"][1]
+assert tr1["channel"] == "px", "track 1 is not px"
+assert [k["t"] for k in tr1["keys"]] == [0.0, 1.0], "px times changed"
+assert [k["v"] for k in tr1["keys"]] == [0.0, 2.0], "px values changed"
+print("az json ok (rot qkey [0.5 identity, 1 yrot], px verbatim)")
+PYEOF
+AZJ_RC=$?
+set -e
+[ "$AZJ_RC" = "0" ] || { echo "FAIL: scenario AZ json witness"; exit 1; }
+# Pixel witnesses (position-pinned - the R140/R142 lesson: counts alone can
+# hide span shifts, so every claim pins a coordinate).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def at(path, x, y):
+    data, off, w, h, row = read_bmp(path)
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+def band(path, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0*3 : base + x1*3]
+    return bytes(out)
+WARN = (220, 120, 60)   # key-marker orange (render.blood WARN_*)
+ctrl = work + "/runAzCtrl/scene_editor.bmp"
+mid  = work + "/runAzMid/scene_editor.bmp"
+end  = work + "/runAzEnd/scene_editor.bmp"
+# --- CONTROL: the rot lane paints its markers (the part-25 rendering
+# witness). Row 0 (rot): two 4x4 dots at t=0 (col 674) and t=1 (col 810);
+# row 1 (px sibling): the same columns. No dot at t=0.5 (col 742).
+assert at(ctrl, 674, 406) == WARN, "az ctrl: rot marker at t=0 missing (got %s)" % (at(ctrl, 674, 406),)
+assert at(ctrl, 810, 406) == WARN, "az ctrl: rot marker at t=1 missing"
+assert at(ctrl, 742, 406) != WARN, "az ctrl: spurious rot marker at t=0.5"
+n_rot = count_color(ctrl, *WARN, 404, 408, 670, 950)
+assert n_rot == 32, "az ctrl: rot row WARN px %d != 32 (two 4x4 dots)" % n_rot
+assert at(ctrl, 674, 428) == WARN and at(ctrl, 810, 428) == WARN, "az ctrl: px row markers missing"
+n_px = count_color(ctrl, *WARN, 426, 430, 670, 950)
+assert n_px == 32, "az ctrl: px row WARN px %d != 32" % n_px
+# --- MID-DRAG (continuity): the dragged rot marker previews at the
+# provisional t=0.5 column; the original column VACATES (the scrub cursor
+# shows through - markers paint over it only when present); the sibling rot
+# key AND the px row stay pinned (isolation).
+assert at(mid, 742, 406) == WARN, "az mid: provisional rot marker not at t=0.5"
+assert at(mid, 674, 406) != WARN, "az mid: vacated rot marker still painted"
+assert at(mid, 810, 406) == WARN, "az mid: sibling rot key moved (isolation broken)"
+assert at(mid, 674, 428) == WARN and at(mid, 810, 428) == WARN, "az mid: px row moved"
+n_mid = count_color(mid, *WARN, 404, 408, 670, 950)
+assert n_mid == 32, "az mid: rot row WARN px %d != 32 (dot moved, not duplicated)" % n_mid
+# --- END (seamless): the committed marker lands at the provisional column;
+# the row band AND the curve band are byte-identical mid vs end.
+assert at(end, 742, 406) == WARN, "az end: committed rot marker not at t=0.5"
+assert at(end, 674, 406) != WARN, "az end: old position still painted"
+assert at(end, 810, 406) == WARN, "az end: sibling rot key moved"
+assert band(mid, 396, 442, 640, 956) == band(end, 396, 442, 640, 956), "az: row band mid != end (snap at release?)"
+# --- LIVE PREVIEW (the R141-R144 stack on the rot lane): the curve band
+# plots the ACTIVE channel (rot - the first track) and RESHAPES mid-drag
+# (liveness - the provisional structure differs from committed), then equals
+# the mid band at END (seamless).
+assert band(ctrl, 498, 555, 674, 947) != band(mid, 498, 555, 674, 947), "az: curve band ctrl==mid (rot preview inert?)"
+assert band(mid, 498, 555, 674, 947) == band(end, 498, 555, 674, 947), "az: curve band mid != end (snap?)"
+print("az px ok (rot dots 2x16 ctrl, provisional move 674->742 + vacate, sibling rot + px row pinned 32x2, row band + curve band mid==end seamless, curve ctrl!=mid live)")
+PYEOF
+AZP_RC=$?
+set -e
+[ "$AZP_RC" = "0" ] || { echo "FAIL: scenario AZ pixel probe"; exit 1; }
+# DETERMINISM: the control rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/az_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAzCtrl2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/azctrl2.out" 2>&1
+cmp "$WORK/runAzCtrl/scene_editor.bmp" "$WORK/runAzCtrl2/scene_editor.bmp" || { echo "FAIL: scenario AZ BMP not deterministic across runs"; exit 1; }
+echo "scenario AZ green (rot-lane markers render at the rot-key times, grab + fine/full drag retime via the qkey twin, mid-drag continuity + sibling rot/px isolation, doc untouched mid-drag, curve band live + mid==end seamless, tap inert, undo cascade exact, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BA (Arc D deepening part 25): the rot-lane marker's EASE PIP +
+# the pip's sibling isolation under a drag. The eased rot key (t=0, easein)
+# paints the SAME 2x2 green pip the scalar lane uses (mx+3, ry+5 - the
+# shared-dot choice's pip convention); dragging the OTHER rot key (t=1 ->
+# 0.5) moves its dot while the pip stays pinned at the eased key's column
+# (the key_t gate's lane-composed isolation), the moved dot's original
+# column vacates, and the END commit carries the ease mode verbatim on the
+# surviving key (JSON witness: "ease":2 on the t=0 qkey). The linear rot
+# key paints NO pip (the declared-default neutrality). Determinism rerun.
+# ---------------------------------------------------------------
+cat > "$WORK/ba_ctrl.script" <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin rot 0 0 0 0 1 easein
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+key 104
+save BA_CTRL
+EOF
+cat > "$WORK/ba_mid.script" <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin rot 0 0 0 0 1 easein
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+key 104
+dragdown 810 406
+dragmove 742 406
+save BA_MID
+EOF
+cat > "$WORK/ba_end.script" <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin rot 0 0 0 0 1 easein
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+key 104
+dragdown 810 406
+dragmove 742 406
+dragup 742 406
+save BA_END
+EOF
+sed -i '' "s|BA_CTRL|$WORK/runBaCtrl/BA_CTRL|" "$WORK/ba_ctrl.script" 2>/dev/null || sed -i "s|BA_CTRL|$WORK/runBaCtrl/BA_CTRL|" "$WORK/ba_ctrl.script"
+sed -i '' "s|BA_MID|$WORK/runBaMid/BA_MID|" "$WORK/ba_mid.script" 2>/dev/null || sed -i "s|BA_MID|$WORK/runBaMid/BA_MID|" "$WORK/ba_mid.script"
+sed -i '' "s|BA_END|$WORK/runBaEnd/BA_END|" "$WORK/ba_end.script" 2>/dev/null || sed -i "s|BA_END|$WORK/runBaEnd/BA_END|" "$WORK/ba_end.script"
+mkdir -p "$WORK/runBaCtrl" "$WORK/runBaMid" "$WORK/runBaEnd" "$WORK/runBaCtrl2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ba_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBaCtrl" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bactrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ba_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBaMid" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bamid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ba_end.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBaEnd" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/baend.out" 2>&1
+for f in bactrl bamid baend; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BA $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The grab resolved the t=1 rot marker (the SECOND qkey - the walk's first
+# match on the painted footprint) and the END committed t=1 -> 0.5.
+grep -q "^\[se] drag start kind=key node=Door clip=spin ch=rot t=1" "$WORK/bamid.out" || { echo "FAIL: BA rot-grab marker missing"; grep "drag" "$WORK/bamid.out"; exit 1; }
+grep -q "^\[se] drag end kind=key node=Door clip=spin ch=rot from=1 to=0.5" "$WORK/baend.out" || { echo "FAIL: BA retime-commit marker missing"; exit 1; }
+cmp "$WORK/runBaMid/BA_MID" "$WORK/runBaCtrl/BA_CTRL" || { echo "FAIL: BA mid-drag mutated the doc"; exit 1; }
+# Element-wise JSON witness: the ease mode rides the SURVIVING t=0 qkey
+# verbatim ("ease":2 = SE_EASE_IN); the moved key lands at t=0.5 with its
+# quaternion verbatim.
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+d = json.load(open(work + "/runBaEnd/BA_END"))
+qs = d["anims"][0]["tracks"][0]["qkeys"]
+assert len(qs) == 2, "expected 2 qkeys, got %d" % len(qs)
+assert qs[0]["t"] == 0.0 and qs[0].get("ease") == 2, "ease lost on the surviving key: %s" % (qs[0],)
+assert qs[0]["w"] == 1.0, "identity component lost: %s" % (qs[0],)
+assert abs(qs[1]["t"] - 0.5) < 1e-7 and abs(qs[1]["y"] - 0.70710678) < 1e-7, "moved qkey wrong: %s" % (qs[1],)
+assert "ease" not in qs[1], "linear key gained an ease field: %s" % (qs[1],)
+print("ba json ok (ease=2 verbatim on t=0, moved key [0.5 yrot] linear)")
+PYEOF
+BAJ_RC=$?
+set -e
+[ "$BAJ_RC" = "0" ] || { echo "FAIL: scenario BA json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def at(path, x, y):
+    data, off, w, h, row = read_bmp(path)
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+def band(path, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0*3 : base + x1*3]
+    return bytes(out)
+WARN = (220, 120, 60)
+EASE = (90, 210, 130)
+ctrl = work + "/runBaCtrl/scene_editor.bmp"
+mid  = work + "/runBaMid/scene_editor.bmp"
+end  = work + "/runBaEnd/scene_editor.bmp"
+# --- CONTROL: the eased rot key (t=0, col 674) paints the 2x2 pip at
+# (677..679, 401..403); the linear rot key (t=1, col 810) paints NO pip.
+assert at(ctrl, 677, 402) == EASE, "ba ctrl: ease pip missing at the eased key (got %s)" % (at(ctrl, 677, 402),)
+assert at(ctrl, 678, 401) == EASE, "ba ctrl: ease pip second pixel missing"
+assert at(ctrl, 813, 402) != EASE, "ba ctrl: linear key gained a pip"
+n_pip = count_color(ctrl, *EASE, 396, 418, 670, 950)
+assert n_pip == 4, "ba ctrl: pip px %d != 4 (one 2x2 pip)" % n_pip
+n_rot = count_color(ctrl, *WARN, 404, 408, 670, 950)
+assert n_rot == 32, "ba ctrl: rot row WARN px %d != 32" % n_rot
+# --- MID-DRAG: the dragged t=1 marker moves to 742; its original column
+# vacates; the pip stays pinned at the eased key's column (the key_t gate's
+# isolation - the pip belongs to the NON-dragged key).
+assert at(mid, 742, 406) == WARN, "ba mid: provisional marker not at t=0.5"
+assert at(mid, 810, 406) != WARN, "ba mid: vacated marker still painted"
+assert at(mid, 677, 402) == EASE, "ba mid: pip moved with the drag (isolation broken)"
+n_pip_mid = count_color(mid, *EASE, 396, 418, 670, 950)
+assert n_pip_mid == 4, "ba mid: pip px %d != 4 (pip duplicated or lost)" % n_pip_mid
+# --- END (seamless): the row band mid == end byte-identical.
+assert at(end, 742, 406) == WARN, "ba end: committed marker not at t=0.5"
+assert at(end, 677, 402) == EASE, "ba end: pip lost after commit"
+assert band(mid, 396, 442, 640, 956) == band(end, 396, 442, 640, 956), "ba: row band mid != end (snap at release?)"
+print("ba px ok (eased pip 4px at 677, linear no pip, mid move 810->742 + vacate, pip pinned mid+end, row band mid==end seamless)")
+PYEOF
+BAP_RC=$?
+set -e
+[ "$BAP_RC" = "0" ] || { echo "FAIL: scenario BA pixel probe"; exit 1; }
+# DETERMINISM: the control rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ba_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBaCtrl2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bactrl2.out" 2>&1
+cmp "$WORK/runBaCtrl/scene_editor.bmp" "$WORK/runBaCtrl2/scene_editor.bmp" || { echo "FAIL: scenario BA BMP not deterministic across runs"; exit 1; }
+echo "scenario BA green (rot ease pip renders at the eased key, linear key pip-free, pip sibling-isolated under a drag, moved dot vacates + lands seamlessly, ease verbatim in the saved doc, deterministic)"

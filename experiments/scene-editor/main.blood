@@ -288,6 +288,16 @@ namespace scene.editor
 //     so the whole sampled surface reshapes WITH the moving marker instead of
 //     lagging until END - the marker was the last parked surface in part 21,
 //     the sampled trio is part 22's.
+//     PART 25 extends the key gesture to the ROTATION lane: the "rot" track's
+//     qkeys paint the shared 4x4 marker dot (render.blood's pass-3 lane
+//     split), the grab walk below reads the qkeys lane through the SAME
+//     painted footprint (se_tl_marker_x/y0/hit are lane-agnostic row
+//     geometry), and the END commit routes through the quaternion twin
+//     se_anim_qkey_retime ("rot" stays outside se_anim_channel_ok's scalar
+//     whitelist - the se_anim_qhandle/se_anim_handle dedicated-twin
+//     precedent). The R141-R144 preview stack was already rot-aware on the
+//     sampling side (SeKeyOvr's element-wise gate, the q-sample _ovr twins),
+//     so a rot-key drag previews mid-gesture through the SAME mechanism.
 // Play lock: all four drag acts (SE_APP_DRAG_START/MOVE/END/CANCEL, pseudo
 // range 120-123) sit under the BLANKET lock without a router exemption (every
 // drag act is authoring intent - mid-play they refuse reason=playing
@@ -2516,15 +2526,26 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                         let ti = soff + r
                         if ti < total_tracks {
                             let tr = sess.doc.anims[ci.to_u64()].tracks[ti]
+                            // PART 25 lane selection (the renderer's pass-3
+                            // split): the "rot" channel word grabs through the
+                            // qkeys lane, every other channel the scalar keys
+                            // lane. The grab FOOTPRINT is the SAME painted one
+                            // (se_tl_marker_x/y0/hit - lane-agnostic row
+                            // geometry), so a rot marker grabs exactly like its
+                            // scalar sibling and the provisional resolver gates
+                            // on the same (clip_i, trk_i, key_t) identity pair.
+                            let is_rot = tr.channel == "rot"
+                            let n_keys = if is_rot { tr.qkeys.len() } else { tr.keys.len() }
                             let k = 0u64
-                            while k < tr.keys.len() && !grabbed {
-                                let mx = niubee.runtime.se_tl_marker_x(eui.layout, tr.keys[k].t, dur)
+                            while k < n_keys && !grabbed {
+                                let kt = if is_rot { tr.qkeys[k].t } else { tr.keys[k].t }
+                                let mx = niubee.runtime.se_tl_marker_x(eui.layout, kt, dur)
                                 if niubee.runtime.se_tl_marker_hit(eui.layout, r, mx, x, y) {
                                     grabbed = true
                                     g_node = sess.doc.nodes[sess.selected].name.clone()
                                     g_clip = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
                                     g_chan = tr.channel.clone()
-                                    g_t = tr.keys[k].t
+                                    g_t = kt
                                     g_ci = ci.to_u64()
                                     g_ti = ti
                                 }
@@ -3098,7 +3119,19 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         // MOVE commits the START baseline - se_anim_key_retime's idempotence
         // gate absorbs it (true, no mutation, no journal noise; the uniform
         // part-19 exposure).
-        let ok = niubee.runtime.se_anim_key_retime(mut sess, g_node.clone(), g_clip.clone(), g_chan.clone(), g_t, p_t)
+        // PART 25: the ROTATION lane commits through the quaternion twin
+        // (se_anim_qkey_retime - the se_anim_qhandle/se_anim_handle dedicated-
+        // twin precedent; "rot" stays outside se_anim_channel_ok's scalar
+        // whitelist). The provisional-commit shape is IDENTICAL on both lanes:
+        // the stored p_key_t rides through, exact-time targeting, sorted
+        // rebuild-and-replace, ONE snapshot entry - provisional == committed
+        // at END by construction.
+        let ok = false
+        if g_chan == "rot" {
+            ok = niubee.runtime.se_anim_qkey_retime(mut sess, g_node.clone(), g_clip.clone(), g_t, p_t)
+        } else {
+            ok = niubee.runtime.se_anim_key_retime(mut sess, g_node.clone(), g_clip.clone(), g_chan.clone(), g_t, p_t)
+        }
         if ok {
             say("[se] drag end kind=key node=${g_node} clip=${g_clip} ch=${g_chan} from=${niubee.runtime.se_fmt_num(g_t)} to=${niubee.runtime.se_fmt_num(p_t)}\n")?
             return niubee.runtime.SE_OK

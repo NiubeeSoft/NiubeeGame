@@ -3603,11 +3603,24 @@ test "rigid: R23 sphere-bodied joints keep the visit ceiling verbatim under a de
     // fires) before stopping - MEASURED 17 vs the forced twin's 16. Removing
     // the gate lets the sphere joints receive the extra visits and diverges
     // this witness (the teeth mutation record).
+    // PIN-CONFLICT ACCOUNTING (R25): the pre-R25 form pinned the FINAL counter
+    // at 17/16 - measured on the NEVER-SLEEPING chain (the defect this arc
+    // closes). Under R25's velocity-budget raise the chain UNIT-SLEEPS at tick
+    // 8 (MEASURED), and a sleeping chain's position lane collapses to ONE pass
+    // via the R23 fixed-point exit (both-asleep visits return false). The
+    // witness keeps its original teeth by pinning the AWAKE-WINDOW maximum
+    // (MEASURED 17/16 over ticks 0-7 - the gate-break mutation still fires it:
+    // uncapped sphere joints ride box_live and resolve the full 28-pass
+    // adaptive budget) PLUS the new sleeping-economy final counters (MEASURED
+    // 1/1 - a velocity-raise revert that un-sleeps the chain returns them to
+    // 17/16 and fires this).
     let dt = 1.0f32 / 60.0f32
     let g = v3(0.0f32, -20.0f32, 0.0f32)
     let wa = rbt_sphere_chain_world()
     let wb = rbt_sphere_chain_world()
     wb.jpos_budget = 16u64
+    let jp_max_a = 0u64
+    let jp_max_b = 0u64
     let t = 0u64
     while t < 300u64 {
         rigid_step(mut wa, dt, g)
@@ -3615,12 +3628,20 @@ test "rigid: R23 sphere-bodied joints keep the visit ceiling verbatim under a de
         // Body-lane identity (the budget lanes differ by design - the
         // configuration face, not the physics face).
         assert rbt_bodies_same(wa, wb)
+        if wa.last_jpos_iters > jp_max_a { jp_max_a = wa.last_jpos_iters }
+        if wb.last_jpos_iters > jp_max_b { jp_max_b = wb.last_jpos_iters }
         t = t + 1u64
     }
-    // THE COUNTER FACE: the adaptive twin stopped at 17 (16 gated sphere
-    // visits + 1 empty pass before the exit); the forced twin at exactly 16.
-    assert wa.last_jpos_iters == 17u64
-    assert wb.last_jpos_iters == 16u64
+    // THE COUNTER FACE (the awake-window maximum - the gate's teeth): the
+    // adaptive twin reached 17 (16 gated sphere visits + 1 empty pass before
+    // the exit); the forced twin exactly 16.
+    assert jp_max_a == 17u64
+    assert jp_max_b == 16u64
+    // THE SLEEPING-ECONOMY FACE (R25): once the chain unit-sleeps, the
+    // position lane's both-asleep visits early-return and the fixed-point exit
+    // collapses BOTH twins to ONE pass (MEASURED 1/1).
+    assert wa.last_jpos_iters == 1u64
+    assert wb.last_jpos_iters == 1u64
     // Non-vacuity: the scene is purely jointed (the 1.2 spacing exceeds the
     // 1.0 touch diameter - no contacts ever register) and the chain genuinely
     // loaded (the worst joint error exceeds the deadband).
@@ -3636,7 +3657,7 @@ test "rigid: R23 sphere-bodied joints keep the visit ceiling verbatim under a de
     assert max_err < 0.05f32
 }
 
-test "rigid: R24 joint-lane factor split - deep box chain tightens to the deadband, sphere chain stays verbatim damped" {
+test "rigid: R24 joint-lane factor split - deep box chain tightens to the deadband, sphere chain sleeps and tightens under the R25 velocity budget" {
     // THE TWO FACES OF THE R24 LANDING IN ONE WITNESS. THE SPLIT: box/capsule-
     // bodied joints read the full-magnitude RIGID_JOINT_POS_BETA_BOX=1.0 (the
     // convergence-rate lever R23's characterization pointed at - the joint-lane
@@ -3652,12 +3673,20 @@ test "rigid: R24 joint-lane factor split - deep box chain tightens to the deadba
     // joint reaches feasibility). The damped baseline carried 94 milli / top 6
     // milli here - BOTH pins FIRE on a factor revert (the teeth record). Twins
     // bit-identical every step (full state - both carry the same budget lanes).
-    // FACE B (sphere neutrality): the 10-sphere chain (rbt_sphere_chain_world,
-    // purely-jointed, no contacts ever) keeps the DAMPED regime - peak |total
-    // stretch| 176 milli, pinned ABOVE 80 milli. A sphere-gate break (sphere
-    // joints reading the box factor) collapses the chain to ~15 milli and FIRES
-    // this lower bound (the second teeth record): the neutrality is MEASURED,
-    // not just argued. Twins bit-identical every step.
+    // FACE B (sphere face - PIN-CONFLICT ACCOUNTING, R25): the 10-sphere chain
+    // (rbt_sphere_chain_world, purely-jointed, no contacts ever) used to pin
+    // the DAMPED regime (peak 176 milli, pinned ABOVE 80 - the R24 neutrality
+    // pin, fired by a sphere-gate break collapsing it to ~15). R25's
+    // velocity-budget raise SUPERSEDES that regime: the chain now UNIT-SLEEPS
+    // at tick 8 and tightens to a peak of 43.2 milli (MEASURED - the sleep
+    // preempts the creep, R143's mechanism on the sphere side), so the lower
+    // bound re-pins to the tightened band (> 20 milli: still loaded 20x past
+    // the deadband - non-vacuity stands) and the UPPER bound becomes the new
+    // teeth: a velocity-raise revert returns the chain to 176 milli and FIRES
+    // it (< 60 milli). The factor-split neutrality itself is now pinned
+    // STRUCTURALLY (the sphere CONTACT path byte-identical; the joint-lane
+    // factor split unchanged) and by the R25 sleep witness below. Twins
+    // bit-identical every step.
     let dt = 1.0f32 / 60.0f32
     let g = v3(0.0f32, -20.0f32, 0.0f32)
     // ---- Face A: the box chain (adaptive default + determinism twin). ----
@@ -3700,11 +3729,85 @@ test "rigid: R24 joint-lane factor split - deep box chain tightens to the deadba
         if st > peak_total { peak_total = st }
         t2 = t2 + 1u64
     }
-    // THE NEUTRALITY PIN: the sphere chain stays in the DAMPED (loose) regime.
-    // MEASURED 176 milli; a gate break collapses it to ~15 milli and fires the
-    // lower bound. The upper bound is an explosion sanity cap (MEASURED 176).
-    assert peak_total > 0.08f32
-    assert peak_total < 0.30f32
+    // THE TIGHTENED-REGIME PIN (R25 rebase): MEASURED peak 43.2 milli. The
+    // lower bound keeps non-vacuity (loaded 20x past the deadband); the upper
+    // bound is the teeth - a velocity-raise revert returns 176 milli and fires
+    // it (a future factor-raise re-entry tightening past 20 milli re-pins the
+    // lower bound, the regime-change discipline).
+    assert peak_total > 0.020f32
+    assert peak_total < 0.060f32
+}
+
+test "rigid: R25 sphere-jointed chain unit-sleeps and tightens under the depth-adaptive velocity budget" {
+    // THE GAP-LIST #1 CLOSURE WITNESS (post-R144): the 10-sphere hanging chain
+    // (rbt_sphere_chain_world - purely jointed, no contacts ever) NEVER slept
+    // pre-R25: the sequential phase-4 Gauss-Seidel lane did not converge within
+    // RIGID_VEL_ITERS=80 at component depth 10, leaving a steady downward creep
+    // (MEASURED: lin pinned at 60 milli > the 50-milli floor; zero sign flips -
+    // a dynamic equilibrium, NOT oscillation; sphere rotational inertia plays no
+    // role - center joints carry r=0 and wz=0 throughout). R25's sphere-joint-
+    // gated depth-adaptive velocity budget resolves the component (depth 10 ->
+    // 80 + 64*2 = 208 passes), the lane converges, and the chain falls asleep
+    // through the EXISTING R22 joint lane - no sleep-policy change. PINS:
+    //   - unit sleep within budget (MEASURED tick 8 - the box chain's tick);
+    //   - the tightened stretch band (MEASURED peak 43.2 milli vs the pre-R25
+    //     damped-creep 176 - a 4.1x tightening; the sleep preempts the creep,
+    //     R143's mechanism on the sphere side);
+    //   - bit-stable freeze over 30 further ticks;
+    //   - sleeping-economy counters (vi=1 / jp=1 - the fixed-point exits fire);
+    //   - twin determinism EVERY step through the sleep transition;
+    //   - non-vacuity: purely jointed + loaded past the deadband.
+    // TEETH: a velocity-raise revert (ceiling back to 80 for this class)
+    // un-sleeps the chain and fires the sleep + tighten pins together.
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let wa = rbt_sphere_chain_world()
+    let wb = rbt_sphere_chain_world()
+    let settled_at = 0u64
+    let peak_stretch = 0.0f32
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism: the twins stay bit-identical EVERY step through the
+        // sleep transition (element-wise, never folded hashes).
+        assert rigid_states_equal(wa, wb)
+        let st = std.f32.abs(rbt_total_stretch(wa))
+        if st > peak_stretch { peak_stretch = st }
+        if settled_at == 0u64 {
+            let all_s = wa.bodies[0].sleeping && wa.bodies[9].sleeping
+            if all_s { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Unit sleep within budget (MEASURED tick 8; the band keeps margin).
+    assert settled_at > 0u64
+    assert settled_at <= 20u64
+    // The tightened band (MEASURED 43.2 milli; the pre-R25 damped creep was
+    // 176 - a revert fires the upper bound).
+    assert peak_stretch > 0.020f32
+    assert peak_stretch < 0.060f32
+    // Sleeping-economy counters: the velocity loop early-exits (the converged
+    // lane applies nothing) and the position lane collapses to one pass.
+    assert wa.last_vel_iters == 1u64
+    assert wa.last_jpos_iters == 1u64
+    // Non-vacuity: purely jointed (the 1.2 spacing exceeds the 1.0 touch
+    // diameter - no contacts ever register) and genuinely loaded.
+    assert wa.last_contacts == 0u64
+    assert peak_stretch > RIGID_JOINT_SLOP
+    // Frozen: 30 further ticks change NOTHING (all asleep, joints idle) -
+    // element-wise body-lane comparison (the tick lane advances by design).
+    let snap = rigid_snapshot(wa)
+    let q = 0u64
+    while q < 30u64 {
+        rigid_step(mut wa, dt, g)
+        q = q + 1u64
+    }
+    let fi = 0u64
+    while fi < wa.bodies.len() {
+        assert rbt_body_frozen(wa.bodies[fi], snap.bodies[fi])
+        fi = fi + 1u64
+    }
 }
 
 test "rigid: loaded ground chain settles to frozen sleep with sub-slop stretch" {

@@ -8517,3 +8517,249 @@ test "scene-editor: part-24 additive override END-commit == provisional - seamle
     let v_post_ovr = se_anim_sample_add_at_ovr(s.doc.clone(), al, "px".clone(), 0.5f32, ovl) ?? -1.0f32
     assert v_post_ovr == v_post
 }
+
+// ------------------------------------------------ Arc D deepening part 25 ---
+// ROT-LANE TIMELINE MARKERS: the qkey retime twin (se_anim_qkey_retime), the
+// rot lane's share of the scalar marker geometry, and the rot-key drag's
+// preview-commit seamlessness. Same discipline as the layers above: element-
+// wise component pins (never folded hashes), exact-text undo round trips,
+// every refusal form pinned with the document proven untouched.
+
+test "scene-editor: rot qkey retime moves the key sorted, carrying components/ease/handles" {
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "spin".clone(), 2.0f32, false)
+    assert se_anim_qkey(mut s, "Box".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s, "Box".clone(), "spin".clone(), 2.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    // Ease + handles ride the qkey record BEFORE the retime (the R131 schema
+    // decision's cascade-free property composed for the rotation lane: the
+    // remove-and-reinsert carries them with zero extra code).
+    assert se_anim_qkey_ease(mut s, "Box".clone(), "spin".clone(), 0.0f32, SE_EASE_IN)
+    assert se_anim_qhandle(mut s, "Box".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.25f32, 1.0f32)
+    let hist0 = s.hist.ops.len()
+    // The happy path: t=0 -> t=1. Sorted order preserved, components verbatim,
+    // ease/handles carried, ONE snapshot entry recorded.
+    assert se_anim_qkey_retime(mut s, "Box".clone(), "spin".clone(), 0.0f32, 1.0f32)
+    let tr = s.doc.anims[0].tracks[0]
+    assert tr.qkeys.len() == 2u64
+    assert tr.qkeys[0].t == 1.0f32 && tr.qkeys[0].w == 1.0f32 && tr.qkeys[0].x == 0.0f32
+    assert tr.qkeys[1].t == 2.0f32 && tr.qkeys[1].y == 0.70710678f32
+    let ke = tr.qkeys[0].ease
+    assert ke.is_some()
+    if ke.is_some() { assert (ke ?? 0u64) == SE_EASE_IN }
+    let kh = tr.qkeys[0].handles
+    assert kh.is_some()
+    if kh is .Some(h) {
+        assert h.out_dx == 0.25f32 && h.in_dy == 0.0f32
+    }
+    assert s.hist.ops.len() == hist0 + 1u64
+    assert s.dirty
+    // Sorted discipline across the middle: retime the t=2 key to 1.5 - it
+    // lands BETWEEN the two existing keys.
+    assert se_anim_qkey_retime(mut s, "Box".clone(), "spin".clone(), 2.0f32, 1.5f32)
+    let tr2 = s.doc.anims[0].tracks[0]
+    assert tr2.qkeys.len() == 2u64
+    assert tr2.qkeys[0].t == 1.0f32 && tr2.qkeys[1].t == 1.5f32
+    // Equal-times-before policy: retiming onto an existing time places the
+    // moved key BEFORE the incumbent (the insert rule's established shape).
+    assert se_anim_qkey_retime(mut s, "Box".clone(), "spin".clone(), 1.5f32, 1.0f32)
+    let tr3 = s.doc.anims[0].tracks[0]
+    assert tr3.qkeys.len() == 2u64
+    assert tr3.qkeys[0].t == 1.0f32 && tr3.qkeys[0].y == 0.70710678f32 // the MOVED key first
+    assert tr3.qkeys[1].t == 1.0f32 && tr3.qkeys[1].w == 1.0f32         // the incumbent
+    // Idempotent no-op: same time -> true, NO mutation, NO history entry.
+    let hist_now = s.hist.ops.len()
+    let pre_text = si_save(s.doc.clone())
+    assert se_anim_qkey_retime(mut s, "Box".clone(), "spin".clone(), 1.0f32, 1.0f32)
+    assert s.hist.ops.len() == hist_now
+    assert si_save(s.doc.clone()) == pre_text
+}
+
+test "scene-editor: rot qkey retime refusals leave the document untouched" {
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "spin".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "spin".clone(), "px".clone(), 0.0f32, 5.0f32)
+    let nan = 0.0f32 / 0.0f32
+    // Unknown node / clip.
+    assert !se_anim_qkey_retime(mut s, "Ghost".clone(), "spin".clone(), 0.0f32, 1.0f32)
+    assert !se_anim_qkey_retime(mut s, "Box".clone(), "nope".clone(), 0.0f32, 1.0f32)
+    // Missing rot track (the clip exists but carries ONLY a scalar track -
+    // the lane separation the twin enforces; the scalar surface never routes
+    // rotation keys and vice versa).
+    assert !se_anim_qkey_retime(mut s, "Box".clone(), "spin".clone(), 0.0f32, 1.0f32)
+    // Now the rot track exists (one key at t=0.5): inexact targeting refuses.
+    assert se_anim_qkey(mut s, "Box".clone(), "spin".clone(), 0.5f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let pre_text = si_save(s.doc.clone())
+    let hist_pre = s.hist.ops.len()
+    assert !se_anim_qkey_retime(mut s, "Box".clone(), "spin".clone(), 0.0f32, 1.0f32)
+    // Domain gates: negative / non-finite old or new time.
+    assert !se_anim_qkey_retime(mut s, "Box".clone(), "spin".clone(), -1.0f32, 1.0f32)
+    assert !se_anim_qkey_retime(mut s, "Box".clone(), "spin".clone(), nan, 1.0f32)
+    assert !se_anim_qkey_retime(mut s, "Box".clone(), "spin".clone(), 0.5f32, -1.0f32)
+    assert !se_anim_qkey_retime(mut s, "Box".clone(), "spin".clone(), 0.5f32, nan)
+    // Every refusal left the document byte-untouched and the journal intact.
+    assert si_save(s.doc.clone()) == pre_text
+    assert s.hist.ops.len() == hist_pre
+}
+
+test "scene-editor: rot qkey retime undo restores the prior time exactly" {
+    // The cascade witness: one drag-shaped retime records ONE snapshot; undo
+    // restores the pre-retime document byte-for-byte, redo re-applies it.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "spin".clone(), 2.0f32, false)
+    assert se_anim_qkey(mut s, "Box".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s, "Box".clone(), "spin".clone(), 2.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    let pre_text = si_save(s.doc.clone())
+    assert se_anim_qkey_retime(mut s, "Box".clone(), "spin".clone(), 0.0f32, 1.0f32)
+    let post_text = si_save(s.doc.clone())
+    assert post_text != pre_text // the retime really changed the document
+    assert se_undo(mut s)
+    assert si_save(s.doc.clone()) == pre_text // exact restoration
+    assert se_redo(mut s)
+    assert si_save(s.doc.clone()) == post_text // exact re-application
+}
+
+test "scene-editor: rot-lane markers share the scalar time->pixel map element-wise" {
+    // The part-25 RENDERING witness at the oracle level: the rot lane's marker
+    // positions ride the SAME core getters the scalar walk paints through
+    // (se_tl_marker_x over se_tl_marker_y0/se_tl_marker_hit), driven by the
+    // qkey's TIME field ALONE - the quaternion components never enter the
+    // marker geometry (contrast the glyph pass, where w rides the value axis).
+    // A rot key and a scalar key at the SAME time land on the SAME pixel
+    // column; different components at the same time stay pinned; the hit
+    // footprint grabs the painted square exactly (the grab-walk contract).
+    let l = se_layout_default()
+    let dur = 2.0f32
+    // The rot key at t=1 maps to the SAME column as any scalar key at t=1
+    // (dyadic-exact half-span: 810 - the scalar suite's own pin).
+    let mx_rot = se_tl_marker_x(l, 1.0f32, dur)
+    assert mx_rot == 810u64
+    // The row band: row 0's rot markers sit at y0 404 (the scalar convention -
+    // the shared dot means the shared band), interior hits + half-open edges.
+    let y0 = se_tl_marker_y0(l, 0u64)
+    assert y0 == 404u64
+    assert se_tl_marker_hit(l, 0u64, mx_rot, 810u64, 406u64)  // center
+    assert se_tl_marker_hit(l, 0u64, mx_rot, 808u64, 404u64)  // top-left corner
+    assert !se_tl_marker_hit(l, 0u64, mx_rot, 807u64, 406u64) // left of the square
+    assert !se_tl_marker_hit(l, 0u64, mx_rot, 812u64, 406u64) // right (half-open)
+    assert !se_tl_marker_hit(l, 0u64, mx_rot, 810u64, 408u64) // below (half-open)
+    // End-to-end through a REAL doc: seed a rot clip, read the qkey's stored
+    // time back out, and confirm the paint map + hit agree with it (the
+    // element-wise chain the app's grab walk mirrors).
+    let s = se_new()
+    assert se_add(mut s, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Door".clone(), "spin".clone(), 2.0f32, false)
+    assert se_anim_qkey(mut s, "Door".clone(), "spin".clone(), 0.5f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s, "Door".clone(), "spin".clone(), 1.5f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    let d = s.doc.clone()
+    let ti = se_t_trk_i(d, 0u64, "rot".clone())
+    assert ti == 0i64
+    let qk0 = d.anims[0].tracks[0].qkeys[0]
+    let qk1 = d.anims[0].tracks[0].qkeys[1]
+    // t=0.5 -> quarter column 742; t=1.5 -> three-quarter column 878 (the
+    // scalar suite's dyadic-exact pins - the rot lane lands on them too).
+    assert se_tl_marker_x(l, qk0.t, 2.0f32) == 742u64
+    assert se_tl_marker_x(l, qk1.t, 2.0f32) == 878u64
+    assert se_tl_marker_hit(l, 0u64, 742u64, 742u64, 406u64)
+    assert se_tl_marker_hit(l, 0u64, 878u64, 878u64, 406u64)
+    // The provisional resolver moves the rot marker's PAINT time exactly like
+    // the scalar lane (the live-preview gate is lane-agnostic): dragging the
+    // t=0.5 key to 1.0 previews column 810 mid-gesture.
+    let ovr = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.5f32, p_key_t: 1.0f32 }
+    let kt_paint = se_key_ovr_t(qk0.t, 0u64, 0u64, ovr)
+    assert kt_paint == 1.0f32
+    assert se_tl_marker_x(l, kt_paint, 2.0f32) == 810u64
+    // Sibling isolation at the resolver level: a key_t mismatch (the sibling
+    // qkey) keeps its committed paint time.
+    let kt_sib = se_key_ovr_t(qk1.t, 0u64, 0u64, ovr)
+    assert kt_sib == 1.5f32
+    assert se_tl_marker_x(l, kt_sib, 2.0f32) == 878u64
+}
+
+test "scene-editor: rot-key drag previews and commits seamlessly through the qkey twin" {
+    // The part-25 PREVIEW-COMMIT witness: a rot-key drag's provisional state
+    // (SeKeyOvr riding the rot track's identity) reshapes the rot readout AND
+    // the rot curve mid-gesture while the doc stays untouched and a scalar
+    // sibling track in the SAME clip reads committed (the trk_i gate's
+    // lane-crossing isolation); the END commit through se_anim_qkey_retime
+    // makes the committed reads EQUAL the mid-drag provisionals component-
+    // wise (the seamless pin - no snap at release on the rotation lane).
+    let s = se_new()
+    assert se_add(mut s, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Door".clone(), "spin".clone(), 2.0f32, false)
+    assert se_anim_qkey(mut s, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s, "Door".clone(), "spin".clone(), 2.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    // A scalar sibling track in the SAME clip (the isolation target).
+    assert se_anim_key(mut s, "Door".clone(), "spin".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Door".clone(), "spin".clone(), "px".clone(), 2.0f32, 4.0f32)
+    let d = s.doc.clone()
+    let text0 = si_save(d)
+    let hist0 = s.hist.ops.len()
+    let ti_rot = se_t_trk_i(d, 0u64, "rot".clone())
+    let ti_px = se_t_trk_i(d, 0u64, "px".clone())
+    assert ti_rot == 0i64 && ti_px == 1i64
+    // MID-DRAG: the dragged rot key t=0 -> p_key_t=1 (the provisional
+    // structure). The override names the ROT track's identity pair.
+    let ovr = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 1.0f32 }
+    // The rot readout shifts (t=1.5 samples a different slerp point than
+    // committed - the parameter moved from 0.75 to 0.5 of the arc).
+    let qa = se_anim_qsample_at(d, "Door".clone(), "spin".clone(), 1.5f32)
+    let qb = se_anim_qsample_at_tov(d, "Door".clone(), "spin".clone(), 1.5f32, ovr)
+    if qa.is_none() || qb.is_none() { assert false }
+    let qav = qa ?? quat_identity()
+    let qbv = qb ?? quat_identity()
+    assert !se_t_qapprox(qav, qbv, 0.0001f32)
+    // The rot curve reshapes with it (the curve column tracks the readout's w).
+    let cv_mid = se_anim_curve_at_tov(d, "Door".clone(), "spin".clone(), "rot".clone(), 0.75f32, ovr)
+    if cv_mid.is_none() { assert false }
+    let cv_midv = (cv_mid ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v
+    let rs_mid = (qb ?? quat_identity()).w
+    assert cv_midv == rs_mid
+    // LANE-CROSSING ISOLATION: the px sibling in the SAME clip reads COMMITTED
+    // under the rot-targeted override (the trk_i gate fails closed).
+    let px_committed = se_anim_sample_at(d, "Door".clone(), "spin".clone(), "px".clone(), 1.0f32)
+    let px_under_ovr = se_anim_sample_at_tov(d, "Door".clone(), "spin".clone(), "px".clone(), 1.0f32, ovr)
+    if px_committed.is_none() || px_under_ovr.is_none() { assert false }
+    assert (px_under_ovr ?? -1.0f32) == (px_committed ?? 0.0f32)
+    // DOC-UNTOUCHED-MID-DRAG: the samplers are pure - text + journal survive.
+    assert si_save(s.doc.clone()) == text0
+    assert s.hist.ops.len() == hist0
+    // END COMMIT: the stored provisional rides through the qkey twin.
+    assert se_anim_qkey_retime(mut s, "Door".clone(), "spin".clone(), 0.0f32, 1.0f32)
+    assert s.hist.ops.len() == hist0 + 1u64
+    // SEAMLESS PIN: the post-commit committed rot read EQUALS the mid-drag
+    // provisional component-wise BIT-FOR-BIT across a grid (clamp regions +
+    // interior - no snap at release).
+    let d_post = s.doc.clone()
+    let ts = Vec.new<f32>()
+    ts.push(-0.5f32)
+    ts.push(0.0f32)
+    ts.push(0.5f32)
+    ts.push(1.0f32)
+    ts.push(1.5f32)
+    ts.push(2.0f32)
+    ts.push(2.5f32)
+    let gi = 0u64
+    while gi < ts.len() {
+        let tq = ts[gi]
+        let q_post = se_anim_qsample_at(d_post, "Door".clone(), "spin".clone(), tq)
+        let q_mid = se_anim_qsample_at_tov(d, "Door".clone(), "spin".clone(), tq, ovr)
+        if q_post.is_none() || q_mid.is_none() { assert false }
+        let qpv = q_post ?? quat_identity()
+        let qmv = q_mid ?? quat_identity()
+        assert qpv.x == qmv.x && qpv.y == qmv.y && qpv.z == qmv.z && qpv.w == qmv.w
+        // And the residual override against the POST-commit doc agrees too
+        // (the key_t gate no longer matches any committed key time at 0.0).
+        let q_res = se_anim_qsample_at_tov(d_post, "Door".clone(), "spin".clone(), tq, ovr)
+        if q_res.is_none() { assert false }
+        let qrv = q_res ?? quat_identity()
+        assert qrv.x == qpv.x && qrv.y == qpv.y && qrv.z == qpv.z && qrv.w == qpv.w
+        gi = gi + 1u64
+    }
+    // The px sibling survives the rot retime verbatim (lane independence).
+    let px_post = se_anim_sample_at(d_post, "Door".clone(), "spin".clone(), "px".clone(), 1.0f32)
+    if px_post.is_none() { assert false }
+    assert (px_post ?? 0.0f32) == (px_committed ?? 0.0f32)
+}
