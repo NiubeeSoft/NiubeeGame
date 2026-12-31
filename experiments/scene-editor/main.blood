@@ -523,6 +523,13 @@ const SE_APP_SCROLL_PROPS: u64 = 125u64
 const SE_DRAG_KIND_NONE: u64 = 0u64
 const SE_DRAG_KIND_SPLITTER: u64 = 1u64
 const SE_DRAG_KIND_KEY: u64 = 2u64
+// Arc D deepening part 18: the two curve/timeline authoring drag kinds.
+// HANDLE grabs a Bezier control glyph in the curve view (the owning key's OUT
+// or IN 3x3 square); BLENDEDGE grabs a blend-window shade edge in the row
+// band (the START or END edge band). Both commit at gesture-END through their
+// core applier (ONE snapshot per gesture - the R134 key-drag precedent).
+const SE_DRAG_KIND_HANDLE: u64 = 3u64
+const SE_DRAG_KIND_BLENDEDGE: u64 = 4u64
 /// DragEvent kind words (the on_drag handler's mapping input; mirrors
 /// pkg/ui's DragKind Start/Move/End/Cancel order).
 const SE_DRAG_EV_START: u64 = 0u64
@@ -725,8 +732,11 @@ fn rsz_new() -> ResizeState {
 /// the undo granularity of a drag is the whole drag, not its moves).
 struct DragState {
     active: bool
-    /// SE_DRAG_KIND_SPLITTER / SE_DRAG_KIND_KEY (SE_DRAG_KIND_NONE between
-    /// gestures - fail-safe).
+    /// SE_DRAG_KIND_SPLITTER / SE_DRAG_KIND_KEY / SE_DRAG_KIND_HANDLE /
+    /// SE_DRAG_KIND_BLENDEDGE (SE_DRAG_KIND_NONE between gestures - fail-
+    /// safe). Part 18 added the two curve/timeline authoring kinds: HANDLE
+    /// (a Bezier control glyph under the press) and BLENDEDGE (a blend-window
+    /// shade edge under the press).
     kind: u64
     /// Splitter: SE_SPLIT_* zone identifier (the se_splitter_at result).
     zone: u64
@@ -738,13 +748,42 @@ struct DragState {
     /// Splitter: the baseline dimension value at press time (the live update
     /// computes base + pointer-delta - absolute positioning, no drift).
     base: u64
-    /// Key: the grabbed key's identity (node name, clip name, channel word,
-    /// EXACT stored time - the exact-time targeting rule the ease/handle ops
-    /// use). Empty/0 when the gesture grabbed nothing (fail-safe).
+    /// Key / Handle: the grabbed key's identity (node name, clip name,
+    /// channel word, EXACT stored time - the exact-time targeting rule the
+    /// ease/handle ops use). Empty/0 when the gesture grabbed nothing (fail-
+    /// safe). The HANDLE kind reuses these four for the OWNING key of the
+    /// dragged control glyph.
     node: str
     clip: str
     chan: str
     key_t: f32
+    /// Handle: which side of the owning key the glyph is (SE_HEDIT_SIDE_OUT /
+    /// SE_HEDIT_SIDE_IN) + the key's BASE value the dy offset rides on (k.v
+    /// scalar lane / k.w rotation lane - captured at START so the END commit
+    /// computes offset = unproj(pointer).v - base_v without re-reading the
+    /// doc). Unused by the other kinds.
+    h_side: u64
+    h_base_v: f32
+    /// Handle: the grabbed key's CURRENT four handle offsets, captured at
+    /// START (a glyph only paints for a handled key, so they are always .Some
+    /// here). The END commit updates ONLY the dragged side's two components and
+    /// funnels all four through the core handle op (the untouched side rides
+    /// verbatim) - no re-read, no lane split at commit time. MOVE never mutates,
+    /// so START's capture stays valid through END.
+    h_in_dx: f32
+    h_in_dy: f32
+    h_out_dx: f32
+    h_out_dy: f32
+    /// Blend-edge: the grabbed blend's identity (node rides `node` above; the
+    /// TWO clip names + which edge) and the baseline window the anchor rule
+    /// computes against (base_start / base_dur captured at START). The START
+    /// edge keeps the END anchored (duration = end - new_start); the END edge
+    /// keeps the START anchored (duration = new_end - start).
+    b_clip_a: str
+    b_clip_b: str
+    b_edge: u64
+    b_base_start: f32
+    b_base_dur: f32
     /// The press point (window space) - the zero-move tap test compares the
     /// End point against it.
     start_x: u64
@@ -752,7 +791,7 @@ struct DragState {
 }
 
 fn drg_new() -> DragState {
-    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, start_x: 0u64, start_y: 0u64 }
+    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, h_side: SE_HEDIT_SIDE_OUT, h_base_v: 0.0f32, h_in_dx: 0.0f32, h_in_dy: 0.0f32, h_out_dx: 0.0f32, h_out_dy: 0.0f32, b_clip_a: "".clone(), b_clip_b: "".clone(), b_edge: niubee.runtime.SE_BLEND_EDGE_NONE, b_base_start: 0.0f32, b_base_dur: 0.0f32, start_x: 0u64, start_y: 0u64 }
 }
 
 /// Clear a gesture back to its idle shape (End/Cancel commit paths).
@@ -767,6 +806,17 @@ fn drg_reset(mut d: DragState) {
     d.clip = "".clone()
     d.chan = "".clone()
     d.key_t = 0.0f32
+    d.h_side = SE_HEDIT_SIDE_OUT
+    d.h_base_v = 0.0f32
+    d.h_in_dx = 0.0f32
+    d.h_in_dy = 0.0f32
+    d.h_out_dx = 0.0f32
+    d.h_out_dy = 0.0f32
+    d.b_clip_a = "".clone()
+    d.b_clip_b = "".clone()
+    d.b_edge = niubee.runtime.SE_BLEND_EDGE_NONE
+    d.b_base_start = 0.0f32
+    d.b_base_dur = 0.0f32
     d.start_x = 0u64
     d.start_y = 0u64
 }
@@ -2397,6 +2447,216 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                     }
                     r = r + 1u64
                 }
+                if grabbed {
+                    drg_reset(mut eui.drg)
+                    eui.drg.active = true
+                    eui.drg.kind = SE_DRAG_KIND_KEY
+                    eui.drg.node = g_node.clone()
+                    eui.drg.clip = g_clip.clone()
+                    eui.drg.chan = g_chan.clone()
+                    eui.drg.key_t = g_t
+                    eui.drg.start_x = x
+                    eui.drg.start_y = y
+                    say("[se] drag start kind=key node=${g_node} clip=${g_clip} ch=${g_chan} t=${niubee.runtime.se_fmt_num(g_t)}\n")?
+                    return niubee.runtime.SE_OK
+                }
+                // ---- Part 18 families (Arc D deepening part 18), tried ONLY
+                // when no key marker was grabbed: HANDLE glyphs (curve band),
+                // then BLENDEDGE edges (row band). The priority is deterministic
+                // without contention: a curve-band press never hits a row-band
+                // marker (different y bands), and within the row band the marker
+                // walk above already held first refusal (the AF witness stays
+                // byte-identical). ----
+                //
+                // HANDLE GLYPH family: the active channel's track's handled keys
+                // paint an OUT and IN 3x3 glyph each at their curve-mapped
+                // positions (the renderer's pass 1d). The grab footprint IS the
+                // painted square: se_curve_glyph_hit over se_curve_glyph_x/y -
+                // the paint's OWN forward map, shared by construction (render.blood
+                // composes the same getters). The owning key's identity + side +
+                // base value ride DragState; the END commit routes through the
+                // core handle ops (ONE snapshot per gesture).
+                let h_node = "".clone()
+                let h_clip = "".clone()
+                let h_chan = "".clone()
+                let h_t = 0.0f32
+                let h_side = SE_HEDIT_SIDE_OUT
+                let h_bv = 0.0f32
+                let h_in_dx = 0.0f32
+                let h_in_dy = 0.0f32
+                let h_out_dx = 0.0f32
+                let h_out_dy = 0.0f32
+                let hgrab = false
+                if ci >= 0i64 {
+                    let nname = sess.doc.nodes[sess.selected].name.clone()
+                    let active = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+                    let a = sess.doc.anims[ci.to_u64()]
+                    let chan = niubee.runtime.se_anim_active_chan(a, eui.anim_chan.clone())
+                    let rg_opt = niubee.runtime.se_anim_curve_range(sess.doc, nname.clone(), active.clone(), chan.clone())
+                    if rg_opt is .Some(rg) {
+                        let rlo = rg.lo
+                        let rhi = rg.hi
+                        let ti = 0u64
+                        let found_ti = -1i64
+                        while ti < a.tracks.len() {
+                            if a.tracks[ti].channel == chan { found_ti = ti.to_i64() }
+                            ti = ti + 1u64
+                        }
+                        if found_ti >= 0i64 {
+                            let tr = a.tracks[found_ti.to_u64()]
+                            if chan == "rot" {
+                                let ki = 0u64
+                                while ki < tr.qkeys.len() && !hgrab {
+                                    let k = tr.qkeys[ki]
+                                    if k.handles is .Some(h) {
+                                        let hh = h
+                                        h_in_dx = hh.in_dx
+                                        h_in_dy = hh.in_dy
+                                        h_out_dx = hh.out_dx
+                                        h_out_dy = hh.out_dy
+                                        let ox = niubee.runtime.se_curve_glyph_x(eui.layout, k.t + hh.out_dx, dur)
+                                        let oy = niubee.runtime.se_curve_glyph_y(eui.layout, k.w + hh.out_dy, rlo, rhi)
+                                        if niubee.runtime.se_curve_glyph_hit(eui.layout, ox, oy, x, y) {
+                                            hgrab = true
+                                            h_node = nname.clone()
+                                            h_clip = active.clone()
+                                            h_chan = chan.clone()
+                                            h_t = k.t
+                                            h_side = SE_HEDIT_SIDE_OUT
+                                            h_bv = k.w
+                                        } else {
+                                            let ix = niubee.runtime.se_curve_glyph_x(eui.layout, k.t + hh.in_dx, dur)
+                                            let iy = niubee.runtime.se_curve_glyph_y(eui.layout, k.w + hh.in_dy, rlo, rhi)
+                                            if niubee.runtime.se_curve_glyph_hit(eui.layout, ix, iy, x, y) {
+                                                hgrab = true
+                                                h_node = nname.clone()
+                                                h_clip = active.clone()
+                                                h_chan = chan.clone()
+                                                h_t = k.t
+                                                h_side = SE_HEDIT_SIDE_IN
+                                                h_bv = k.w
+                                            }
+                                        }
+                                    }
+                                    ki = ki + 1u64
+                                }
+                            } else {
+                                let ki = 0u64
+                                while ki < tr.keys.len() && !hgrab {
+                                    let k = tr.keys[ki]
+                                    if k.handles is .Some(h) {
+                                        let hh = h
+                                        h_in_dx = hh.in_dx
+                                        h_in_dy = hh.in_dy
+                                        h_out_dx = hh.out_dx
+                                        h_out_dy = hh.out_dy
+                                        let ox = niubee.runtime.se_curve_glyph_x(eui.layout, k.t + hh.out_dx, dur)
+                                        let oy = niubee.runtime.se_curve_glyph_y(eui.layout, k.v + hh.out_dy, rlo, rhi)
+                                        if niubee.runtime.se_curve_glyph_hit(eui.layout, ox, oy, x, y) {
+                                            hgrab = true
+                                            h_node = nname.clone()
+                                            h_clip = active.clone()
+                                            h_chan = chan.clone()
+                                            h_t = k.t
+                                            h_side = SE_HEDIT_SIDE_OUT
+                                            h_bv = k.v
+                                        } else {
+                                            let ix = niubee.runtime.se_curve_glyph_x(eui.layout, k.t + hh.in_dx, dur)
+                                            let iy = niubee.runtime.se_curve_glyph_y(eui.layout, k.v + hh.in_dy, rlo, rhi)
+                                            if niubee.runtime.se_curve_glyph_hit(eui.layout, ix, iy, x, y) {
+                                                hgrab = true
+                                                h_node = nname.clone()
+                                                h_clip = active.clone()
+                                                h_chan = chan.clone()
+                                                h_t = k.t
+                                                h_side = SE_HEDIT_SIDE_IN
+                                                h_bv = k.v
+                                            }
+                                        }
+                                    }
+                                    ki = ki + 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+                if hgrab {
+                    drg_reset(mut eui.drg)
+                    eui.drg.active = true
+                    eui.drg.kind = SE_DRAG_KIND_HANDLE
+                    eui.drg.node = h_node.clone()
+                    eui.drg.clip = h_clip.clone()
+                    eui.drg.chan = h_chan.clone()
+                    eui.drg.key_t = h_t
+                    eui.drg.h_side = h_side
+                    eui.drg.h_base_v = h_bv
+                    eui.drg.h_in_dx = h_in_dx
+                    eui.drg.h_in_dy = h_in_dy
+                    eui.drg.h_out_dx = h_out_dx
+                    eui.drg.h_out_dy = h_out_dy
+                    eui.drg.start_x = x
+                    eui.drg.start_y = y
+                    say("[se] drag start kind=handle node=${h_node} clip=${h_clip} ch=${h_chan} t=${niubee.runtime.se_fmt_num(h_t)} side=${se_hedit_side_label(h_side)}\n")?
+                    return niubee.runtime.SE_OK
+                }
+                // BLENDEDGE family: each blend owned by the selected node paints
+                // a violet shade across the row band (the renderer's pass 1b);
+                // the drag targets are the two EDGE BANDS straddling its start/end
+                // edges (se_blend_edge_at - nearest-edge-wins, half-open y band).
+                // The window BODY is NOT a target this round (documented follow-up).
+                // The END commit routes through se_blend_edit (ONE snapshot per
+                // gesture) under the Godot edge convention (the dragged edge moves,
+                // the other anchors).
+                let b_node = "".clone()
+                let b_ca = "".clone()
+                let b_cb = "".clone()
+                let b_edge = niubee.runtime.SE_BLEND_EDGE_NONE
+                let b_bs = 0.0f32
+                let b_bd = 0.0f32
+                let bgrab = false
+                if ci >= 0i64 {
+                    let nname = sess.doc.nodes[sess.selected].name.clone()
+                    let bls = niubee.runtime.se_blends_of(sess.doc, nname.clone())
+                    // Row-band geometry (the renderer's pass 1b band, restated:
+                    // rmax caps the track count, band_h spans the painted rows).
+                    let rmax = if total_tracks < TL_MAX_ROWS { total_tracks } else { TL_MAX_ROWS }
+                    let band_h = if rmax > 0u64 { rmax * TL_ROW_H - 2u64 } else { TL_ROW_H - 2u64 }
+                    let row_y = niubee.runtime.se_layout_row_y(eui.layout)
+                    let bi = 0u64
+                    while bi < bls.len() && !bgrab {
+                        let bl = sess.doc.blends[bls[bi]]
+                        let edge = niubee.runtime.se_blend_edge_at(eui.layout, bl.start, bl.duration, dur, row_y, band_h, x, y)
+                        if edge != niubee.runtime.SE_BLEND_EDGE_NONE {
+                            bgrab = true
+                            b_node = nname.clone()
+                            b_ca = bl.clip_a.clone()
+                            b_cb = bl.clip_b.clone()
+                            b_edge = edge
+                            b_bs = bl.start
+                            b_bd = bl.duration
+                        }
+                        bi = bi + 1u64
+                    }
+                }
+                if bgrab {
+                    drg_reset(mut eui.drg)
+                    eui.drg.active = true
+                    eui.drg.kind = SE_DRAG_KIND_BLENDEDGE
+                    eui.drg.node = b_node.clone()
+                    eui.drg.b_clip_a = b_ca.clone()
+                    eui.drg.b_clip_b = b_cb.clone()
+                    eui.drg.b_edge = b_edge
+                    eui.drg.b_base_start = b_bs
+                    eui.drg.b_base_dur = b_bd
+                    eui.drg.start_x = x
+                    eui.drg.start_y = y
+                    say("[se] drag start kind=blendedge node=${b_node} clips=${b_ca}/${b_cb} edge=${se_blend_edge_label(b_edge)} start=${niubee.runtime.se_fmt_num(b_bs)} dur=${niubee.runtime.se_fmt_num(b_bd)}\n")?
+                    return niubee.runtime.SE_OK
+                }
+                // Nothing grabbed (empty row space / header / unhandled curve
+                // band / blend-free row band): the gesture stays armed so a
+                // zero-move tap still falls back to the click router; a moved
+                // drag refuses nokey.
                 drg_reset(mut eui.drg)
                 eui.drg.active = true
                 eui.drg.kind = SE_DRAG_KIND_KEY
@@ -2406,14 +2666,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                 eui.drg.key_t = g_t
                 eui.drg.start_x = x
                 eui.drg.start_y = y
-                if grabbed {
-                    say("[se] drag start kind=key node=${g_node} clip=${g_clip} ch=${g_chan} t=${niubee.runtime.se_fmt_num(g_t)}\n")?
-                } else {
-                    // Nothing grabbed (empty row space / header / curve band):
-                    // the gesture stays armed so a zero-move tap still falls
-                    // back to the click router; a moved drag refuses nokey.
-                    say("[se] drag start kind=key x=${x} y=${y} grabbed=0\n")?
-                }
+                say("[se] drag start kind=key x=${x} y=${y} grabbed=0\n")?
                 return niubee.runtime.SE_OK
             }
             // Fail-safe: the Pass gate and this resolver read the same State
@@ -2456,6 +2709,35 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                 say("[se] drag move kind=splitter zone=${se_split_label(eui.drg.zone)} pane=${se_pane_label(eui.drg.pane)} dim=${se_dim_label(eui.drg.dim)} from=${from} to=${to}\n")?
                 return niubee.runtime.SE_OK
             }
+            if eui.drg.kind == SE_DRAG_KIND_HANDLE {
+                // Handle family: MOVE parks (the offset commits at END - one
+                // SNAP entry per gesture, not per frame). The pending target
+                // rides the curve coordinate bridge (se_curve_unproj) so the
+                // mid-gesture marker witnesses the pixel->offset inversion
+                // BEFORE any mutation (the doc stays byte-identical until END).
+                let dur = se_active_dur(sess, eui)
+                let pdx = 0.0f32
+                let pdy = 0.0f32
+                let rg_opt = niubee.runtime.se_anim_curve_range(sess.doc, eui.drg.node.clone(), eui.drg.clip.clone(), eui.drg.chan.clone())
+                if rg_opt is .Some(rg) {
+                    let up = niubee.runtime.se_curve_unproj(eui.layout, x, y, dur, rg.lo, rg.hi)
+                    pdx = up.0 - eui.drg.key_t
+                    pdy = up.1 - eui.drg.h_base_v
+                }
+                say("[se] drag move kind=handle node=${eui.drg.node} side=${se_hedit_side_label(eui.drg.h_side)} x=${x} y=${y} pending dx=${niubee.runtime.se_fmt_num(pdx)} dy=${niubee.runtime.se_fmt_num(pdy)}\n")?
+                return niubee.runtime.SE_OK
+            }
+            if eui.drg.kind == SE_DRAG_KIND_BLENDEDGE {
+                // Blend-edge family: MOVE parks (the window commits at END). The
+                // pending start/duration ride the anchor rule (se_blend_drag_
+                // target) so the mid-gesture marker witnesses the edge tracking
+                // before any mutation.
+                let dur = se_active_dur(sess, eui)
+                let new_time = niubee.runtime.se_timeline_time_at(eui.layout, x, dur)
+                let tgt = se_blend_drag_target(eui.drg.b_edge, eui.drg.b_base_start, eui.drg.b_base_dur, new_time)
+                say("[se] drag move kind=blendedge node=${eui.drg.node} edge=${se_blend_edge_label(eui.drg.b_edge)} x=${x} y=${y} pending start=${niubee.runtime.se_fmt_num(tgt.0)} dur=${niubee.runtime.se_fmt_num(tgt.1)}\n")?
+                return niubee.runtime.SE_OK
+            }
             // Key family: MOVE parks (the retime commits at END - one SNAP
             // entry per gesture, not per frame).
             say("[se] drag move kind=key node=${eui.drg.node} x=${x} y=${y}\n")?
@@ -2472,6 +2754,97 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             drg_reset(mut eui.drg)
             say("[se] drag end kind=splitter zone=${zone} final=${fin}\n")?
             return niubee.runtime.SE_OK
+        }
+        // Handle family END (Arc D deepening part 18): commit the dragged
+        // glyph's new offset through the core handle op (exact-time targeting,
+        // ONE snapshot per gesture). The pointer maps through the curve
+        // coordinate bridge (se_curve_unproj) to a target (time, value); the
+        // offset = target - the key's base. ONLY the dragged side changes - the
+        // other side rides verbatim from the START capture (no re-read, no lane
+        // split at commit time). A zero-move tap commits nothing (a tap is not
+        // an edit; the glyph stays put).
+        if kind == SE_DRAG_KIND_HANDLE {
+            let h_node = eui.drg.node.clone()
+            let h_clip = eui.drg.clip.clone()
+            let h_chan = eui.drg.chan.clone()
+            let h_t = eui.drg.key_t
+            let h_side = eui.drg.h_side
+            let h_bv = eui.drg.h_base_v
+            let c_in_dx = eui.drg.h_in_dx
+            let c_in_dy = eui.drg.h_in_dy
+            let c_out_dx = eui.drg.h_out_dx
+            let c_out_dy = eui.drg.h_out_dy
+            let s_x = eui.drg.start_x
+            let s_y = eui.drg.start_y
+            let moved = x != s_x || y != s_y
+            drg_reset(mut eui.drg)
+            if !moved {
+                say("[se] drag end kind=handle tap node=${h_node} t=${niubee.runtime.se_fmt_num(h_t)}\n")?
+                return niubee.runtime.SE_OK
+            }
+            let dur = se_active_dur(sess, eui)
+            let ok = false
+            let ndx = 0.0f32
+            let ndy = 0.0f32
+            let rg_opt = niubee.runtime.se_anim_curve_range(sess.doc, h_node.clone(), h_clip.clone(), h_chan.clone())
+            if rg_opt is .Some(rg) {
+                let up = niubee.runtime.se_curve_unproj(eui.layout, x, y, dur, rg.lo, rg.hi)
+                ndx = up.0 - h_t
+                ndy = up.1 - h_bv
+                let f_in_dx = c_in_dx
+                let f_in_dy = c_in_dy
+                let f_out_dx = c_out_dx
+                let f_out_dy = c_out_dy
+                if h_side == SE_HEDIT_SIDE_OUT {
+                    f_out_dx = ndx
+                    f_out_dy = ndy
+                } else {
+                    f_in_dx = ndx
+                    f_in_dy = ndy
+                }
+                if h_chan == "rot" {
+                    ok = niubee.runtime.se_anim_qhandle(mut sess, h_node.clone(), h_clip.clone(), h_t, f_in_dx, f_in_dy, f_out_dx, f_out_dy)
+                } else {
+                    ok = niubee.runtime.se_anim_handle(mut sess, h_node.clone(), h_clip.clone(), h_chan.clone(), h_t, f_in_dx, f_in_dy, f_out_dx, f_out_dy)
+                }
+            }
+            if ok {
+                say("[se] drag end kind=handle node=${h_node} clip=${h_clip} ch=${h_chan} t=${niubee.runtime.se_fmt_num(h_t)} side=${se_hedit_side_label(h_side)} dx=${niubee.runtime.se_fmt_num(ndx)} dy=${niubee.runtime.se_fmt_num(ndy)}\n")?
+                return niubee.runtime.SE_OK
+            }
+            say("[se] refused op=dragend kind=handle node=${h_node} clip=${h_clip} ch=${h_chan} reason=refused\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        // Blend-edge family END (Arc D deepening part 18): commit the pending
+        // window through se_blend_edit (ONE snapshot per gesture). The anchor
+        // rule (the dragged edge moves, the other anchors) lives in
+        // se_blend_drag_target; a degenerate window refuses at the applier's
+        // gate (reason=refused). A zero-move tap commits nothing.
+        if kind == SE_DRAG_KIND_BLENDEDGE {
+            let b_node = eui.drg.node.clone()
+            let b_ca = eui.drg.b_clip_a.clone()
+            let b_cb = eui.drg.b_clip_b.clone()
+            let b_edge = eui.drg.b_edge
+            let b_bs = eui.drg.b_base_start
+            let b_bd = eui.drg.b_base_dur
+            let s_x = eui.drg.start_x
+            let s_y = eui.drg.start_y
+            let moved = x != s_x || y != s_y
+            drg_reset(mut eui.drg)
+            if !moved {
+                say("[se] drag end kind=blendedge tap node=${b_node} edge=${se_blend_edge_label(b_edge)}\n")?
+                return niubee.runtime.SE_OK
+            }
+            let dur = se_active_dur(sess, eui)
+            let new_time = niubee.runtime.se_timeline_time_at(eui.layout, x, dur)
+            let tgt = se_blend_drag_target(b_edge, b_bs, b_bd, new_time)
+            let ok = niubee.runtime.se_blend_edit(mut sess, b_node.clone(), b_ca.clone(), b_cb.clone(), tgt.0, tgt.1)
+            if ok {
+                say("[se] drag end kind=blendedge node=${b_node} clips=${b_ca}/${b_cb} edge=${se_blend_edge_label(b_edge)} from start=${niubee.runtime.se_fmt_num(b_bs)} dur=${niubee.runtime.se_fmt_num(b_bd)} to start=${niubee.runtime.se_fmt_num(tgt.0)} dur=${niubee.runtime.se_fmt_num(tgt.1)}\n")?
+                return niubee.runtime.SE_OK
+            }
+            say("[se] refused op=dragend kind=blendedge node=${b_node} clips=${b_ca}/${b_cb} reason=refused\n")?
+            return niubee.runtime.SE_REFUSED
         }
         // Key family END: grab identity + movement decide the outcome.
         let g_node = eui.drg.node.clone()
@@ -2934,7 +3307,37 @@ fn se_split_label(zone: u64) -> str {
 fn se_drag_kind_label(kind: u64) -> str {
     if kind == SE_DRAG_KIND_SPLITTER { return "splitter".clone() }
     if kind == SE_DRAG_KIND_KEY { return "key".clone() }
+    if kind == SE_DRAG_KIND_HANDLE { return "handle".clone() }
+    if kind == SE_DRAG_KIND_BLENDEDGE { return "blendedge".clone() }
     return "none".clone()
+}
+
+/// Blend-edge word (the marker witnesses print WORDS, never bare numbers -
+/// the se_drag_kind_label precedent). Pure.
+fn se_blend_edge_label(edge: u64) -> str {
+    if edge == niubee.runtime.SE_BLEND_EDGE_START { return "start".clone() }
+    if edge == niubee.runtime.SE_BLEND_EDGE_END { return "end".clone() }
+    return "none".clone()
+}
+
+/// The pending blend window a BLENDEDGE drag's pointer addresses (Arc D
+/// deepening part 18): the Godot edge convention - the DRAGGED edge moves, the
+/// OTHER edge ANCHORS. `new_time` is the pointer-x mapped onto the active clip's
+/// time axis (se_timeline_time_at, clamped into [0, dur] upstream). START edge:
+/// start = clamp(new_time, 0, end), duration = end - start (the end anchors).
+/// END edge: start stays, end = max(new_time, base_start), duration = end -
+/// start. The result feeds se_blend_edit at gesture-END (ONE snapshot per
+/// gesture); a degenerate zero/negative duration refuses there (the applier's
+/// gate - the drag never writes an invalid window). MOVE prints it as the
+/// mid-gesture witness; END commits it. Pure.
+fn se_blend_drag_target(edge: u64, base_start: f32, base_dur: f32, new_time: f32) -> (f32, f32) {
+    let end = base_start + base_dur
+    if edge == niubee.runtime.SE_BLEND_EDGE_START {
+        let ns = if new_time < 0.0f32 { 0.0f32 } else { if new_time > end { end } else { new_time } }
+        return (ns, end - ns)
+    }
+    let ne = if new_time < base_start { base_start } else { new_time }
+    return (base_start, ne - base_start)
 }
 
 /// Menu-item effect table (Arc D deepening part 15): the ONE dispatch table

@@ -1294,6 +1294,45 @@ int nh_draw_mesh_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64
     return nh3d_draw_mesh(&h, verts, nv, idx, ni, view_proj, light, ambient, clear_first);
 }
 
+// Arc C part 12: the GPU TANGENT-lane draw entry (stride-48 stream from
+// runtime/mesh3d.blood's mesh_flatten_tan; split-when-inert routing - see
+// render3d_common.h's ARC-C-PART-12 section). Same g_ctx fill shape as the
+// R96 wrappers (the per-host field audit - R102: mac/linux ow/oh CAST, win
+// client_w/client_h NO cast). ADDITIVE ONLY - no existing symbol changes.
+int nh_draw_mesh_tan_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                        const float *view_proj, const float *light, float ambient, int clear_first) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_draw_mesh_tan(&h, verts, nv, idx, ni, view_proj, light, ambient, clear_first);
+}
+
+// Arc C part 12: the NRM SCALE setter (glTF normalTexture.scale; DEFAULT 1.0 =
+// the spec default; consumed by fs_mesh_pbr_tbn via MatU.pad2). Same g_ctx
+// fill shape + validation convention as nh3d_set_material_occ_strength_3d.
+int nh3d_set_material_nrm_scale_3d(float scale) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_set_material_nrm_scale(&h, scale);
+}
+
 // ---- U2 route B signed-off depth lane (round 96): Blood-facing wrappers ----
 // Same g_ctx fill shape as nh_draw_mesh_3d above; the sign-off contract lives
 // in render3d_common.h. ADDITIVE ONLY - no existing symbol changes.

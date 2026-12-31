@@ -1165,6 +1165,114 @@ test "rigid prop: warm-started seeded box towers settle contained and determinis
 }
 
 // ============================================================================
+// ARC B DEEPENING - STAGE R138 WITNESSES: SEEDED DEEP STACKS under the
+// box-lane position-projection split (RIGID_POS_BETA_BOX = 0.6). The
+// warm-tower family above pins the shipped 3-5 depth class; this lane pushes
+// the depth to 6-10 boxes WITH the same seeded jitter regime (x/z offsets +
+// yaw - the manifold-churn class) and pins the R138 tightening face: at
+// settle the deep column's worst penetration lands inside the slop band
+// (the pre-R138 damped pass left multi-milli chain compliance growing with
+// depth - measured 8-box worst 24-milli, 16-box 40-milli on exact columns;
+// the shipped beta_box=0.6 tightens the stable seeds ~40%: 26->15 / 22->13 /
+// 20->12). SEED NOTES (the nine-seed sweep, measured at all three factors):
+//   - SELECTED: 91005 (n=9) / 91006 (n=7) / 91011 (n=6) / 91012 (n=6) -
+//     stable under EVERY scheme measured (baseline included).
+//   - EXCLUDED scatter class: 91004 / 91008 / 91009 / 91010 scatter under
+//     EVERY scheme INCLUDING the pre-R138 baseline - an INTRINSIC instability
+//     of this depth/jitter class (~44% of seeds; the warm-tower jitter
+//     amplitude at depth 6-10 exceeds the stability basin for many
+//     realizations), NOT an R138 regression (the R138 stage banner records
+//     the full rate table). The rejected beta=1.0 variant carried additional
+//     REALIZATION-DEPENDENT risk (a sibling RNG realization scattered two
+//     seeds at 1.0 that stayed stable at 0.6/0.2 - the sleep-delay/exposure
+//     mechanism), which is why the shipped factor stays at 0.6.
+//   - EXCLUDED 91007 (n=9): the baseline NEVER settles it inside 400 ticks
+//     (worst 91-milli at the cap); both stronger factors settle it (0.6 at
+//     tick 147, 1.0 at 117) - a convergence IMPROVEMENT class, kept out of
+//     this lane's clean-settling pins and recorded in the banner instead.
+// Determinism stays paramount: twins bit-identical EVERY step; the cache
+// invariants ride verbatim; non-vacuity via last_contacts at the frozen end.
+// Seeds are run-unique per campaign convention.
+// ============================================================================
+
+/// R138 settled-band reserve for the seeded deep stacks (slop + reserve).
+/// MEASURED across the four selected seeds (worst 15-milli, seed 91005
+/// n=9); the margin keeps the band honest (>= 6 milli over the measured
+/// extreme) while catching any regression of the tightening.
+const RPT_DEEP_RESERVE: f32 = 0.012f32
+
+/// R138 seeded deep-stack BUILDER: n boxes (6-10) in a column with small
+/// seeded x/z offsets + yaw (the warm-tower builder's jitter regime at
+/// depth), exact-touching vertical spacing. Called once per twin.
+fn rpt_deep_tower_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let n = 6u64 + rng_below(r, 5u64).0
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < n {
+        let (ox, r2) = rpt_range(r, -0.04f32, 0.04f32)
+        let (oz, r3) = rpt_range(r2, -0.04f32, 0.04f32)
+        let (yaw, r4) = rpt_range(r3, -0.02f32, 0.02f32)
+        assert rigid_add_box(mut w, i, v3(ox, 0.5f32 + i.to_f32(), oz), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        w.bodies[i].orient = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), yaw)
+        r = r4
+        i = i + 1u64
+    }
+    return w
+}
+
+fn rpt_deep_tower_run(seed: u64) -> bool {
+    let wa = rpt_deep_tower_build(seed)
+    let wb = rpt_deep_tower_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled = 0u64
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        assert rpt_cache_invariants(wa)
+        let pen = rpt_box_max_penetration(wa)
+        if t < 150u64 {
+            assert pen <= RPT_PEN_TRANSIENT
+        } else {
+            assert pen <= RIGID_SLOP + RPT_PEN_RESERVE
+        }
+        if settled == 0u64 {
+            let all_s = true
+            let j = 0u64
+            while j < wa.bodies.len() {
+                if !wa.bodies[j].sleeping { all_s = false }
+                j = j + 1u64
+            }
+            if all_s { settled = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Settling criterion: the deep stack reaches full sleep within budget.
+    assert settled > 0u64
+    // NON-VACUITY: contacts genuinely registered (the frozen end state still
+    // builds them - sleeping bodies do not skip contact detection).
+    assert wa.last_contacts > 0u64
+    // THE R138 TIGHTENING FACE: at the frozen end the deep column's worst
+    // penetration lands inside the tightened slop band (the per-tick band
+    // above is the transient containment class, unchanged).
+    assert rpt_box_max_penetration(wa) <= RIGID_SLOP + RPT_DEEP_RESERVE
+    return true
+}
+
+test "rigid prop: seeded deep stacks settle contained with the R138 tightened band" {
+    assert rpt_deep_tower_run(91005u64)
+    assert rpt_deep_tower_run(91006u64)
+    assert rpt_deep_tower_run(91011u64)
+    assert rpt_deep_tower_run(91012u64)
+}
+
+// ============================================================================
 // ARC B DEEPENING - STAGE B14 WITNESSES: PERSISTENT RECORD LIFECYCLE over
 // seeded scenario space. The B14 persistence layer (records outlive one
 // step's contact list via the idle/hysteresis counter) adds a lifecycle

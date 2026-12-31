@@ -5018,4 +5018,351 @@ set -e
 [ "$ALP_RC" = "0" ] || { echo "FAIL: scenario AL mid-play pixel probe"; exit 1; }
 echo "scenario AL green (preview-hover wireframe appears on mesh hover with pinned projection pixels, sky paints nothing, hover-off reverts byte-identically, region follows the pick between nodes, containment holds, mid-play wireframe stays at the document pose while the instance diverges, control clean, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 42 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario AM (Arc D deepening part 18): BLEND-WINDOW EDGE DRAGGING - the
+# violet shade's edges become direct drag targets. The handle-edit mode ('h')
+# arms the timeline surface; a press on a shade EDGE BAND grabs that edge
+# (nearest-edge-wins, half-open y band); the drag moves the grabbed edge while
+# the OTHER edge anchors (the Godot edge convention) and commits at gesture-END
+# through se_blend_edit (ONE snapshot per gesture). Witnesses: the saved
+# document carries the edited window element-wise, undo restores the prior
+# window byte-exactly, the shade region MOVES in the BMP (violet-count probes
+# at the old/new edge bands), the END-edge drag shrinks the window the mirrored
+# way, the fine-grained multi-line form edits identically, determinism rerun.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {
+    "version": 3,
+    "nodes": [node("Root", "", 0.0, 0.0, 0.0)],
+    "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+    "anims": [
+        {"node": "Root", "name": "alpha", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 4.0)], "qkeys": []},
+                    {"channel": "py", "keys": [skey(0.0, 1.0), skey(2.0, 1.0)], "qkeys": []}]},
+        {"node": "Root", "name": "beta", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 4.0), skey(2.0, 0.0)], "qkeys": []},
+                    {"channel": "py", "keys": [skey(0.0, 1.0), skey(2.0, 1.0)], "qkeys": []}]}
+    ],
+    "blends": [{"node": "Root", "clip_a": "alpha", "clip_b": "beta", "start": 0.5, "duration": 1.0}]
+}
+with open(work + "/seed_am.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_am.json written (Root + alpha/beta clips + blend window [0.5, 1.5])")
+PYEOF
+cat > "$WORK/am_ctrl.script" <<'EOF'
+select 0
+animseek 0
+key 104
+EOF
+cat > "$WORK/am_drag.script" <<'EOF'
+select 0
+animseek 0
+key 104
+drag 742 400 810 400
+save AM_EDITED
+EOF
+cat > "$WORK/am_undo.script" <<'EOF'
+select 0
+animseek 0
+key 104
+drag 742 400 810 400
+undo
+save AM_UNDONE
+EOF
+cat > "$WORK/am_end.script" <<'EOF'
+select 0
+animseek 0
+key 104
+drag 878 400 810 400
+save AM_END
+EOF
+cat > "$WORK/am_fine.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 742 400
+dragmove 810 400
+dragup 810 400
+save AM_FINE
+EOF
+# Placeholder -> absolute path substitution (the scenario A idiom).
+sed -i '' "s|AM_EDITED|$WORK/runAMdrag/AM_EDITED|" "$WORK/am_drag.script" 2>/dev/null || sed -i "s|AM_EDITED|$WORK/runAMdrag/AM_EDITED|" "$WORK/am_drag.script"
+sed -i '' "s|AM_UNDONE|$WORK/runAMundo/AM_UNDONE|" "$WORK/am_undo.script" 2>/dev/null || sed -i "s|AM_UNDONE|$WORK/runAMundo/AM_UNDONE|" "$WORK/am_undo.script"
+sed -i '' "s|AM_END|$WORK/runAMend/AM_END|" "$WORK/am_end.script" 2>/dev/null || sed -i "s|AM_END|$WORK/runAMend/AM_END|" "$WORK/am_end.script"
+sed -i '' "s|AM_FINE|$WORK/runAMfine/AM_FINE|" "$WORK/am_fine.script" 2>/dev/null || sed -i "s|AM_FINE|$WORK/runAMfine/AM_FINE|" "$WORK/am_fine.script"
+mkdir -p "$WORK/runAMctrl" "$WORK/runAMdrag" "$WORK/runAMundo" "$WORK/runAMend" "$WORK/runAMdrag2" "$WORK/runAMfine"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/am_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAMctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_am.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/amctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/am_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAMdrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_am.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/amdrag.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/am_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAMundo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_am.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/amundo.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/am_end.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAMend" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_am.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/amend.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/am_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAMdrag2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_am.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/amdrag2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/am_fine.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAMfine" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_am.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/amfine.out" 2>&1
+for f in amctrl amdrag amundo amend amdrag2 amfine; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AM $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The grab resolved the PAINTED shade edge under the press (START edge of the
+# alpha->beta window) and the commit moved start 0.5 -> 1 with the end anchored
+# at 1.5 (duration 1 -> 0.5).
+grep -q "^\[se] drag start kind=blendedge node=Root clips=alpha/beta edge=start" "$WORK/amdrag.out" || { echo "FAIL: AM blend-edge grab marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=blendedge node=Root clips=alpha/beta edge=start" "$WORK/amdrag.out" || { echo "FAIL: AM blend-edge commit marker missing"; exit 1; }
+# The edited window persists ELEMENT-WISE in the saved document (start 1,
+# duration 0.5; the ease rides unchanged - linear emits no ease field).
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+d = json.load(open(work + "/runAMdrag/AM_EDITED"))
+bl = d["blends"][0]
+assert bl["node"] == "Root" and bl["clip_a"] == "alpha" and bl["clip_b"] == "beta", "blend triple drifted: %s" % (bl,)
+assert bl["start"] == 1.0, "START-edge drag did not move start to 1.0: %s" % (bl["start"],)
+assert bl["duration"] == 0.5, "START-edge drag did not anchor the end (duration != 0.5): %s" % (bl["duration"],)
+assert "ease" not in bl, "linear blend emitted an ease field (omit_empty broken): %s" % (bl,)
+# UNDO CASCADE: the pre-drag window restores byte-for-byte.
+u = json.load(open(work + "/runAMundo/AM_UNDONE"))
+bu = u["blends"][0]
+assert bu["start"] == 0.5 and bu["duration"] == 1.0, "undo did not restore the prior window: %s" % (bu,)
+# END-edge drag: the END edge moves (start anchors) - window [0.5, 1.0].
+e = json.load(open(work + "/runAMend/AM_END"))
+be = e["blends"][0]
+assert be["start"] == 0.5, "END-edge drag moved the start (should anchor): %s" % (be["start"],)
+assert be["duration"] == 0.5, "END-edge drag did not shrink the duration to 0.5: %s" % (be["duration"],)
+# The fine-grained multi-line form edits IDENTICALLY (same window shape).
+f = json.load(open(work + "/runAMfine/AM_FINE"))
+bf = f["blends"][0]
+assert bf["start"] == 1.0 and bf["duration"] == 0.5, "fine-form blend edit differs: %s" % (bf,)
+print("am json witnesses ok (start-edge [1,0.5], undo [0.5,1], end-edge [0.5,0.5], fine [1,0.5])")
+PYEOF
+AMP_RC=$?
+set -e
+[ "$AMP_RC" = "0" ] || { echo "FAIL: scenario AM json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+BLEND = (120, 70, 200)  # blend-window shade violet (render.blood BLEND_*)
+ctrl = work + "/runAMctrl/scene_editor.bmp"
+dr = work + "/runAMdrag/scene_editor.bmp"
+en = work + "/runAMend/scene_editor.bmp"
+# SHADE-MOVE WITNESS (START edge): the control shade spans [742, 878); after the
+# START-edge drag it spans [810, 878). The left band [742, 810) is FULL in the
+# control and EMPTY after; the right band [810, 878) stays shaded in both.
+c_left = count_color(ctrl, *BLEND, y0=396, y1=438, x0=742, x1=810)
+d_left = count_color(dr, *BLEND, y0=396, y1=438, x0=742, x1=810)
+c_right = count_color(ctrl, *BLEND, y0=396, y1=438, x0=810, x1=878)
+d_right = count_color(dr, *BLEND, y0=396, y1=438, x0=810, x1=878)
+print("am blend px: left ctrl=%d drag=%d | right ctrl=%d drag=%d" % (c_left, d_left, c_right, d_right))
+assert c_left > 100, "control shade left band empty (shading inert?)"
+assert d_left == 0, "START-edge drag kept the old shade left band (%d)" % d_left
+assert c_right > 100 and d_right > 100, "anchored shade right band missing (ctrl=%d drag=%d)" % (c_right, d_right)
+# END-edge mirror: the control shade [742, 878) shrinks to [742, 810) - the
+# RIGHT band [810, 878) empties, the LEFT band [742, 810) stays.
+e_right = count_color(en, *BLEND, y0=396, y1=438, x0=810, x1=878)
+e_left = count_color(en, *BLEND, y0=396, y1=438, x0=742, x1=810)
+print("am end-edge px: left=%d right=%d" % (e_left, e_right))
+assert e_right == 0, "END-edge drag kept the old shade right band (%d)" % e_right
+assert e_left > 100, "END-edge drag lost the anchored left band (%d)" % e_left
+PYEOF
+AMQ_RC=$?
+set -e
+[ "$AMQ_RC" = "0" ] || { echo "FAIL: scenario AM pixel probe"; exit 1; }
+# DETERMINISM: the blend-edge drag rerun byte-identical.
+cmp "$WORK/runAMdrag/scene_editor.bmp" "$WORK/runAMdrag2/scene_editor.bmp" || { echo "FAIL: scenario AM BMP not deterministic across runs"; exit 1; }
+# PLAY LOCK (Arc D deepening part 18): the blend-edge drag is authoring intent,
+# so mid-play it refuses reason=playing uniformly at the top of the dispatch
+# (the drag acts sit in the blanket-locked pseudo range WITHOUT a router
+# exemption - the layoutset/animseek uniformity precedent). The handle kind
+# rides the SAME locked acts (one kind-agnostic lock), so this witness covers
+# both new surfaces. Armed BEFORE play so the Pass gate still fires; STRICT
+# counts the three drag refusals as fails (exit 1 expected, the AA pattern).
+cat > "$WORK/am_playlock.script" <<'EOF'
+select 0
+animseek 0
+key 104
+play
+drag 742 400 810 400
+stop
+EOF
+mkdir -p "$WORK/runAMplaylock"
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/am_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAMplaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_am.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/amplay.out" 2>&1
+AMP_L_RC=$?
+set -e
+[ "$AMP_L_RC" = "1" ] || { echo "FAIL: AM play-lock strict run exit=$AMP_L_RC expected 1"; exit 1; }
+grep -q "^\[se] refused op=dragstart reason=playing" "$WORK/amplay.out" || { echo "FAIL: AM play-lock refusal missing"; exit 1; }
+echo "scenario AM green (blend shade edges drag via se_blend_edit with the anchored-edge convention, undo cascade exact, shade moves in BMP both edges, fine form identical, play-lock refuses mid-play, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AN (Arc D deepening part 18): BEZIER-HANDLE DIRECT DRAGGING - the
+# curve view's 3x3 control glyphs become direct drag targets. The handle-edit
+# mode ('h') arms the surface; a press on a glyph footprint grabs that handle
+# (the grab footprint IS the painted square, via the core forward map shared by
+# construction); the drag maps the pointer through the curve coordinate bridge
+# (se_curve_unproj - pixel -> time/value) to a target offset and commits at
+# gesture-END through the core handle op (ONE snapshot per gesture). Witnesses:
+# the saved document carries the new offset element-wise (the untouched side
+# rides verbatim), undo restores the prior offset byte-exactly, the WHITE
+# selected-glyph footprint MOVES in the BMP (old footprint empties, the new one
+# fills - the round trip lands the glyph exactly at the drag endpoint), the
+# fine-grained multi-line form drags identically, determinism rerun.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {
+    "version": 3,
+    "nodes": [node("Root", "", 0.0, 0.0, 0.0)],
+    "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+    "anims": [
+        {"node": "Root", "name": "walk", "duration": 2.0, "is_loop": False,
+         "tracks": [
+            {"channel": "px", "keys": [
+                {"t": 0.0, "v": 0.0, "handles": {"in_dx": -0.25, "in_dy": 0.5, "out_dx": 0.25, "out_dy": 0.5}},
+                {"t": 2.0, "v": 4.0}
+            ], "qkeys": []}
+         ]}
+    ]
+}
+with open(work + "/seed_an.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_an.json written (Root + walk clip, t=0 key handled out(0.25,0.5)/in(-0.25,0.5))")
+PYEOF
+cat > "$WORK/an_ctrl.script" <<'EOF'
+select 0
+animseek 0
+key 104
+EOF
+cat > "$WORK/an_drag.script" <<'EOF'
+select 0
+animseek 0
+key 104
+drag 709 546 810 526
+save AN_HANDLED
+EOF
+cat > "$WORK/an_undo.script" <<'EOF'
+select 0
+animseek 0
+key 104
+drag 709 546 810 526
+undo
+save AN_UNDONE
+EOF
+cat > "$WORK/an_fine.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 709 546
+dragmove 810 526
+dragup 810 526
+save AN_FINE
+EOF
+sed -i '' "s|AN_HANDLED|$WORK/runANdrag/AN_HANDLED|" "$WORK/an_drag.script" 2>/dev/null || sed -i "s|AN_HANDLED|$WORK/runANdrag/AN_HANDLED|" "$WORK/an_drag.script"
+sed -i '' "s|AN_UNDONE|$WORK/runANundo/AN_UNDONE|" "$WORK/an_undo.script" 2>/dev/null || sed -i "s|AN_UNDONE|$WORK/runANundo/AN_UNDONE|" "$WORK/an_undo.script"
+sed -i '' "s|AN_FINE|$WORK/runANfine/AN_FINE|" "$WORK/an_fine.script" 2>/dev/null || sed -i "s|AN_FINE|$WORK/runANfine/AN_FINE|" "$WORK/an_fine.script"
+mkdir -p "$WORK/runANctrl" "$WORK/runANdrag" "$WORK/runANundo" "$WORK/runANdrag2" "$WORK/runANfine"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/an_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runANctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_an.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ancrtl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/an_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runANdrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_an.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/andr.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/an_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runANundo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_an.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/anu.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/an_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runANdrag2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_an.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/andr2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/an_fine.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runANfine" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_an.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/anf.out" 2>&1
+for f in ancrtl andr anu andr2 anf; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AN $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The grab resolved the PAINTED OUT glyph under the press (t=0 key / OUT side)
+# and the commit moved the OUT offset to the unprojected pointer target.
+grep -q "^\[se] drag start kind=handle node=Root clip=walk ch=px t=0 side=out" "$WORK/andr.out" || { echo "FAIL: AN handle-grab marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=handle node=Root clip=walk ch=px t=0 side=out" "$WORK/andr.out" || { echo "FAIL: AN handle-commit marker missing"; exit 1; }
+# The new offset persists ELEMENT-WISE (OUT -> (1, 2); the IN side rides
+# verbatim from the START capture).
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+d = json.load(open(work + "/runANdrag/AN_HANDLED"))
+h = d["anims"][0]["tracks"][0]["keys"][0]["handles"]
+assert h["out_dx"] == 1.0, "OUT dx did not commit to 1.0: %s" % (h,)
+assert h["out_dy"] == 2.0, "OUT dy did not commit to 2.0: %s" % (h,)
+assert h["in_dx"] == -0.25 and h["in_dy"] == 0.5, "IN side drifted (must ride verbatim): %s" % (h,)
+# UNDO CASCADE: the pre-drag handles restore byte-for-byte.
+u = json.load(open(work + "/runANundo/AN_UNDONE"))
+hu = u["anims"][0]["tracks"][0]["keys"][0]["handles"]
+assert hu["out_dx"] == 0.25 and hu["out_dy"] == 0.5, "undo did not restore the prior OUT offset: %s" % (hu,)
+assert hu["in_dx"] == -0.25 and hu["in_dy"] == 0.5, "undo IN side wrong: %s" % (hu,)
+# The fine-grained multi-line form drags IDENTICALLY.
+f = json.load(open(work + "/runANfine/AN_FINE"))
+hf = f["anims"][0]["tracks"][0]["keys"][0]["handles"]
+assert hf["out_dx"] == 1.0 and hf["out_dy"] == 2.0, "fine-form handle drag differs: %s" % (hf,)
+print("an json witnesses ok (OUT->(1,2), IN verbatim (-0.25,0.5), undo (0.25,0.5), fine (1,2))")
+PYEOF
+ANP_RC=$?
+set -e
+[ "$ANP_RC" = "0" ] || { echo "FAIL: scenario AN json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+SEL = (255, 255, 255)  # selected-glyph white (render.blood SEL_*; distinct from
+                       # the cursor 250,250,250 / INK 225,228,235 / handle blue)
+ctrl = work + "/runANctrl/scene_editor.bmp"
+dr = work + "/runANdrag/scene_editor.bmp"
+# GLYPH-MOVE WITNESS: the hedit-selected OUT glyph (t=0 key, OUT side, white)
+# paints at (709, 546) in the control; after the drag the round trip lands it
+# exactly at the drag endpoint (810, 526). Old footprint [708,711)x[545,548)
+# FULL -> EMPTY; new footprint [809,812)x[525,528) EMPTY -> FULL (9px each).
+c_old = count_color(ctrl, *SEL, y0=545, y1=548, x0=708, x1=711)
+d_old = count_color(dr, *SEL, y0=545, y1=548, x0=708, x1=711)
+c_new = count_color(ctrl, *SEL, y0=525, y1=528, x0=809, x1=812)
+d_new = count_color(dr, *SEL, y0=525, y1=528, x0=809, x1=812)
+print("an sel-white px: old ctrl=%d drag=%d | new ctrl=%d drag=%d" % (c_old, d_old, c_new, d_new))
+assert c_old == 9, "control glyph footprint incomplete (%d)" % c_old
+assert d_old == 0, "dragged run kept the old glyph (%d)" % d_old
+assert c_new == 0, "control painted the new footprint (%d)" % c_new
+assert d_new == 9, "dragged run's new glyph footprint incomplete (%d)" % d_new
+PYEOF
+ANQ_RC=$?
+set -e
+[ "$ANQ_RC" = "0" ] || { echo "FAIL: scenario AN pixel probe"; exit 1; }
+# DETERMINISM: the handle drag rerun byte-identical.
+cmp "$WORK/runANdrag/scene_editor.bmp" "$WORK/runANdrag2/scene_editor.bmp" || { echo "FAIL: scenario AN BMP not deterministic across runs"; exit 1; }
+echo "scenario AN green (handle glyph drags via the curve coordinate bridge + core handle op, IN side verbatim, undo cascade exact, white glyph moves to the drag endpoint in BMP, fine form identical, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 44 headless scenarios)"

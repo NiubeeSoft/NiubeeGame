@@ -518,7 +518,53 @@ SPD=$(sed -nE 's/^\[gdg\] slot-mr-pbr-consumes=true spatial=true framediff=([0-9
 [ -n "$SPD" ] || { echo "FAIL: slot-mr-pbr-consumes framediff line missing"; exit 1; }
 [ "$SPD" -gt 0 ] || { echo "FAIL: PBR variant did not consume per-texel MR (framediff $SPD)"; exit 1; }
 grep -q "\[gdg\] slot-det=true vs-slocc=true framediff=0 slocc-framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot determinism + state consistency"; exit 1; }
-grep -q "\[gdg\] slot-refuse=true nrm-rc=1 k4-rc=1 kneg-rc=1 w0-rc=1 hneg-rc=1 cnrm-rc=1 ck4-rc=1 snan-rc=1 no-mutation framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot refusal battery (NRM deferral / kinds / dims / NaN strength) + no-mutation"; exit 1; }
+# ARC C PART 12 PIN FLIP (justified - the R137 two-pin-flip precedent): the
+# kind-1 refusal that pinned the NRM deferral LIFTS now that the GPU tangent
+# plumbing landed. The old single battery line (nrm-rc=1 ... cnrm-rc=1) splits
+# into TWO witnesses: slot-nrm-lift (the kind-1 set/clear pair ACCEPTS, rc 0)
+# and slot-refuse (the remaining refusals unchanged + the no-mutation proof
+# extended over the bind+clear cycle).
+grep -q "\[gdg\] slot-nrm-lift=true nrm-rc=0 cnrm-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg NRM lift witness (kind 1 accepted)"; exit 1; }
+grep -q "\[gdg\] slot-refuse=true k4-rc=1 kneg-rc=1 w0-rc=1 hneg-rc=1 ck4-rc=1 snan-rc=1 no-mutation framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot refusal battery (kinds / dims / NaN strength) + no-mutation"; exit 1; }
+# ---- Arc C part 12 GPU-lane TANGENT witnesses (native GPU leg) ----
+# The import arc's top follow-up closed: mesh_flatten_tan's stride-48 stream
+# crosses the FFI boundary into nh_draw_mesh_tan_3d, the split-when-inert
+# routing renders tangent-bearing meshes IDENTICALLY to their twins (the
+# plumbing-inertness pin), and the lifted kind-1 binding feeds the tan-NRM
+# variant's fs_mesh_pbr_tbn (the R137-mirrored TBN construction). EXACT-BYTE
+# oracles: the GDG_N asset's tangents are dyadic-exact (T=(1,0,0), w=+1), its
+# normal map a solid flat blue; the consumption frames match the in-binary
+# closed-form gdn_oracle_px (Blood f32 TBN + pbr_shade port) within +-1 at
+# every probe, AND the tilt/mirror/scale frames DIFFER from the geometric
+# reference beyond the near-identity band (the consumption is real). The
+# standing [gdg] lines above stay BYTE-IDENTICAL (measured diff against the
+# pre-change capture; the S-g battery's documented pin flip splits into
+# slot-nrm-lift + slot-refuse above).
+grep -q "\[gdg\] tan-import=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg tangent import shape"; exit 1; }
+grep -q "\[gdg\] tan-fields=true nrm-slot=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg element-wise tangent / NRM slot oracle"; exit 1; }
+grep -q "\[gdg\] tan-flatten=true verts=48 idxs=6" "$WORK/gpu.out" || { echo "FAIL: GPU leg stride-48 flatten prefix identity"; exit 1; }
+grep -q "\[gdg\] tan-inert-draw=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg tan-entry draw rc"; exit 1; }
+grep -q "\[gdg\] tan-inert=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg plumbing-inertness (tangent render != twin?)"; exit 1; }
+grep -q "\[gdg\] nrm-flat-bind-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg NRM bind rc (kind 1 accepted)"; exit 1; }
+grep -q "\[gdg\] nrm-flat-oracle=true geo-oracle=true near-identity=true framediff=0 px=(0,0,255) orc=(0,0,255) geo-px=(0,0,255) geo-orc=(0,0,255)" "$WORK/gpu.out" || { echo "FAIL: GPU leg flat-blue near-identity + dual oracle"; exit 1; }
+grep -q "\[gdg\] nrm-tilt-oracle=true consumed=true framediff=[0-9]\+ px=(0,0,181) orc=(0,0,181)" "$WORK/gpu.out" || { echo "FAIL: GPU leg red-tilt oracle + consumption"; exit 1; }
+# Shell-side arithmetic on the tilt framediff (the binary prints it; the > 8
+# claim is re-derived here independently - a zero would mean the tilt was NOT
+# consumed and the witness vacuous).
+NTD=$(sed -nE 's/^\[gdg\] nrm-tilt-oracle=true consumed=true framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$NTD" ] || { echo "FAIL: nrm-tilt framediff line missing"; exit 1; }
+[ "$NTD" -gt 8 ] || { echo "FAIL: red tilt not consumed (framediff $NTD)"; exit 1; }
+grep -q "\[gdg\] nrm-scale-consumed=true framediff=[0-9]\+" "$WORK/gpu.out" || { echo "FAIL: GPU leg nrm_scale consumption (pad2)"; exit 1; }
+NSD=$(sed -nE 's/^\[gdg\] nrm-scale-consumed=true framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$NSD" ] || { echo "FAIL: nrm-scale framediff line missing"; exit 1; }
+[ "$NSD" -gt 0 ] || { echo "FAIL: nrm_scale not consumed (framediff $NSD)"; exit 1; }
+grep -q "\[gdg\] nrm-mirror-oracle=true/true differs=true framediff=[0-9]\+ wp1=(88,117,0) wm1=(0,0,0)" "$WORK/gpu.out" || { echo "FAIL: GPU leg handedness mirror pair (oracle + sign-fold divergence)"; exit 1; }
+NMD=$(sed -nE 's/^\[gdg\] nrm-mirror-oracle=true\/true differs=true framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$NMD" ] || { echo "FAIL: nrm-mirror framediff line missing"; exit 1; }
+[ "$NMD" -gt 0 ] || { echo "FAIL: handedness mirror not discriminating (framediff $NMD)"; exit 1; }
+grep -q "\[gdg\] nrm-absent=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg NRM-absent byte-identity"; exit 1; }
+grep -q "\[gdg\] nrm-gate-fallback=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg partial-tangent gate fallback"; exit 1; }
+grep -q "\[gdg\] nrm-det=true vs-n3=true framediff=0 n3-framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg NRM determinism"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/refusal)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det)"

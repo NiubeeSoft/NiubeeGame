@@ -6771,3 +6771,218 @@ test "scene-editor: se_preview_proj containment (in-range results stay in the su
         x = x + 0.25f32
     }
 }
+
+// ------------------------------------------------ Arc D deepening part 18 ---
+// Drag completion: the blend-window edge-drag applier (se_blend_edit) and its
+// shade-edge hit geometry, plus the Bezier-handle direct-drag coordinate bridge
+// (the curve forward/inverse maps + the glyph footprint). Same discipline as
+// the layers above: pure window-free geometry pinned region-by-region and
+// boundary-by-boundary (half-open, matching the paint), applier semantics
+// pinned element-wise against hand-computed values, refusals proven doc-
+// untouched, undo/redo byte-exact.
+
+test "scene-editor: blend-edit applier - window mutation exact, idempotent no-op, one SNAP per edit" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 2.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 2.0f32, false)
+    assert se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.5f32, 1.0f32, SE_EASE_LINEAR)
+    let hist0 = s.hist.ops.len()
+    // Happy path: move the window (start 0.5 -> 0.25, duration 1.0 -> 0.75).
+    // The mutation is exact; ease rides UNCHANGED (.None stays .None); ONE
+    // snapshot entry records.
+    assert se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.75f32)
+    assert s.doc.blends.len() == 1u64
+    assert s.doc.blends[0].start == 0.25f32 && s.doc.blends[0].duration == 0.75f32
+    assert s.doc.blends[0].ease.is_none()
+    assert s.hist.ops.len() == hist0 + 1u64
+    assert s.dirty
+    // Idempotent no-op: same window -> true, NO mutation, NO history entry.
+    let hist_now = s.hist.ops.len()
+    let pre_text = se_save_text(s)
+    assert se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.75f32)
+    assert s.hist.ops.len() == hist_now
+    assert se_save_text(s) == pre_text
+    // A SECOND edit records its own snapshot (the journal grows one per edit).
+    assert se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.0f32, 2.0f32)
+    assert s.hist.ops.len() == hist_now + 1u64
+    assert s.doc.blends[0].start == 0.0f32 && s.doc.blends[0].duration == 2.0f32
+}
+
+test "scene-editor: blend-edit refusals leave the document untouched" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 2.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 2.0f32, false)
+    assert se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.5f32, 1.0f32, SE_EASE_IN_OUT)
+    let base = se_save_text(s)
+    let hist_pre = s.hist.ops.len()
+    let nan = 0.0f32 / 0.0f32
+    // Unknown triple / empty names.
+    assert !se_blend_edit(mut s, "Ghost".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32)
+    assert !se_blend_edit(mut s, "N".clone(), "ghost".clone(), "beta".clone(), 0.25f32, 0.5f32)
+    assert !se_blend_edit(mut s, "".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32)
+    // Domain gates mirror se_anim_blend: negative/non-finite start, non-
+    // positive/non-finite duration.
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), -0.5f32, 0.5f32)
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), nan, 0.5f32)
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.0f32)
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, -1.0f32)
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, nan)
+    // Every refusal left the document byte-untouched and the journal intact.
+    assert se_save_text(s) == base
+    assert s.hist.ops.len() == hist_pre
+}
+
+test "scene-editor: blend-edit undo restores the prior window byte-exactly" {
+    // The drag-shaped witness: one edit records ONE snapshot; undo restores the
+    // pre-edit document byte-for-byte, redo re-applies it.
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 2.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 2.0f32, false)
+    assert se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.5f32, 1.0f32, SE_EASE_LINEAR)
+    let pre = se_save_text(s)
+    assert se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32)
+    let post = se_save_text(s)
+    assert post != pre // the edit really changed the document
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre // exact restoration
+    assert se_redo(mut s)
+    assert se_save_text(s) == post // exact re-application
+}
+
+test "scene-editor: blend shade edges sit at the marker mapping, bands half-open" {
+    // The shade pass reuses the markers' rounded/clamped formula, so the shade
+    // edges equal se_tl_marker_x at times start and start+duration EXACTLY.
+    let l = se_layout_default()
+    let start = 0.5f32
+    let dur_c = 1.0f32
+    let axis = 2.0f32
+    let x0 = se_blend_shade_x0(l, start, axis)
+    let x1 = se_blend_shade_x1(l, start, dur_c, axis)
+    assert x0 == se_tl_marker_x(l, start, axis)
+    assert x1 == se_tl_marker_x(l, start + dur_c, axis)
+    // Hand-computed: tx0 674, span 272. start 0.5 -> frac 0.25 -> 674+68=742;
+    // end 1.5 -> frac 0.75 -> 674+204=878.
+    assert x0 == 742u64
+    assert x1 == 878u64
+    // Edge bands: row band [396, 438) (2 tracks -> band_h 42). GRAB half-width
+    // 3. START band straddles 742, END band straddles 878; nearest-edge-wins.
+    let ry = se_layout_row_y(l)
+    assert ry == 396u64
+    let bh = 42u64
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 742u64, 400u64) == SE_BLEND_EDGE_START
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 745u64, 400u64) == SE_BLEND_EDGE_START // +3 inclusive
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 739u64, 400u64) == SE_BLEND_EDGE_START // -3 inclusive
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 746u64, 400u64) == SE_BLEND_EDGE_NONE  // +4 misses
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 738u64, 400u64) == SE_BLEND_EDGE_NONE  // -4 misses
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 878u64, 400u64) == SE_BLEND_EDGE_END
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 875u64, 400u64) == SE_BLEND_EDGE_END   // -3 inclusive
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 874u64, 400u64) == SE_BLEND_EDGE_NONE  // -4 misses
+    // The WINDOW BODY is not a target (mid-shade misses both bands).
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 800u64, 400u64) == SE_BLEND_EDGE_NONE
+    // y-band boundaries are half-open: [ry, ry+bh).
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 742u64, ry) == SE_BLEND_EDGE_START
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 742u64, ry + bh - 1u64) == SE_BLEND_EDGE_START
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 742u64, ry + bh) == SE_BLEND_EDGE_NONE
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 742u64, ry - 1u64) == SE_BLEND_EDGE_NONE
+    // The bands follow the layout (a resized timeline moves the axis).
+    let l1 = se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_W, 300u64)
+    let x0b = se_blend_shade_x0(l1, start, axis)
+    assert x0b == se_tl_marker_x(l1, start, axis)
+    assert se_blend_edge_at(l1, start, dur_c, axis, se_layout_row_y(l1), bh, x0b, se_layout_row_y(l1) + 4u64) == SE_BLEND_EDGE_START
+}
+
+test "scene-editor: curve forward map pins - glyph columns/rows hand-computed" {
+    // Default geometry: tx0 674, cv_nc 271 (interior cols [675, 945]); cv_y0
+    // 498, cv_y1 554 (row multiplier 54). These restate se_r_glyph EXACTLY.
+    let l = se_layout_default()
+    assert se_layout_cv_nc(l) == 271u64
+    // Time -> column: gx = 675 + round(tf * 270), clamped <= 945.
+    assert se_curve_glyph_x(l, 0.0f32, 2.0f32) == 675u64  // tf 0
+    assert se_curve_glyph_x(l, 1.0f32, 2.0f32) == 810u64  // tf 0.5 -> +135
+    assert se_curve_glyph_x(l, 2.0f32, 2.0f32) == 945u64  // tf 1 -> +270
+    // Clamping: negative time pins the left interior col, past-duration pins
+    // the right, degenerate duration pins tf=0.
+    assert se_curve_glyph_x(l, -1.0f32, 2.0f32) == 675u64
+    assert se_curve_glyph_x(l, 3.0f32, 2.0f32) == 945u64
+    assert se_curve_glyph_x(l, 1.0f32, 0.0f32) == 675u64
+    // Value -> row: gy = 553 - round(frac * 54), range [0,4] over lo..hi.
+    assert se_curve_glyph_y(l, 0.0f32, 0.0f32, 4.0f32) == 553u64 // frac 0 (bottom)
+    assert se_curve_glyph_y(l, 2.0f32, 0.0f32, 4.0f32) == 526u64 // frac 0.5 -> -27
+    assert se_curve_glyph_y(l, 4.0f32, 0.0f32, 4.0f32) == 499u64 // frac 1 -> -54 (top)
+    // Clamping: below-lo pins the bottom, above-hi pins the top, flat range
+    // pins frac=0.
+    assert se_curve_glyph_y(l, -1.0f32, 0.0f32, 4.0f32) == 553u64
+    assert se_curve_glyph_y(l, 5.0f32, 0.0f32, 4.0f32) == 499u64
+    assert se_curve_glyph_y(l, 2.0f32, 2.0f32, 2.0f32) == 553u64
+}
+
+test "scene-editor: curve inverse map round-trips pixels exactly, fractions within tolerance" {
+    // The coordinate bridge's load-bearing property: pixel -> fraction -> pixel
+    // is IDEMPOTENT (the forward map's rounding is a fixed point on already-
+    // quantized columns/rows), and the direct pins land exactly at the frame's
+    // interior endpoints + midpoint. The converse (fraction -> pixel -> fraction)
+    // carries the documented sub-pixel quantization (half a step).
+    let l = se_layout_default()
+    // x-axis: j = gx - 675, tf = j / 270.
+    assert se_curve_x_to_frac(l, 675u64) == 0.0f32
+    assert se_curve_x_to_frac(l, 810u64) == 0.5f32
+    assert se_curve_x_to_frac(l, 945u64) == 1.0f32
+    // Clamping fail-closed at the frame edges.
+    assert se_curve_x_to_frac(l, 0u64) == 0.0f32
+    assert se_curve_x_to_frac(l, 2000u64) == 1.0f32
+    // Round trip (pixel -> fraction -> pixel): the quantization is IDEMPOTENT
+    // on pixels - a column maps to a fraction whose forward image is the SAME
+    // column (the forward map's rounding is a fixed point on already-quantized
+    // values). NOTE the converse (fraction -> pixel -> fraction) is NOT exact
+    // for non-multiple fractions: 0.25 * 270 = 67.5 rounds to 68, so the
+    // return fraction is 68/270 - the documented sub-pixel quantization below.
+    let gx_rt = 743u64
+    let frt = se_curve_x_to_frac(l, gx_rt)
+    assert se_curve_glyph_x(l, frt * 2.0f32, 2.0f32) == gx_rt
+    // y-axis: rv = 553 - gy, frac = rv / 54.
+    assert se_curve_y_to_frac(l, 553u64) == 0.0f32
+    assert se_curve_y_to_frac(l, 526u64) == 0.5f32
+    assert se_curve_y_to_frac(l, 499u64) == 1.0f32
+    assert se_curve_y_to_frac(l, 9999u64) == 0.0f32
+    assert se_curve_y_to_frac(l, 0u64) == 1.0f32
+    let gy_rt = 512u64
+    let vrt = se_curve_y_to_frac(l, gy_rt)
+    assert se_curve_glyph_y(l, vrt * 4.0f32, 0.0f32, 4.0f32) == gy_rt
+    // Full unprojection: the half-span/half-height pixel addresses the middle
+    // of the (time, value) box (hand-computed: t = 0.5*2 = 1, v = 0 + 0.5*4 = 2).
+    let up = se_curve_unproj(l, 810u64, 526u64, 2.0f32, 0.0f32, 4.0f32)
+    assert up.0 == 1.0f32
+    assert up.1 == 2.0f32
+    // Sub-pixel tolerance: a NON-multiple fraction's column maps back within
+    // the forward map's half-step rounding bound (x-axis max error 0.5/270
+    // ~= 0.00185; 0.123 * 270 = 33.21 rounds to 33, returning 33/270).
+    let tf2 = 0.123f32
+    let gx2 = se_curve_glyph_x(l, tf2 * 2.0f32, 2.0f32)
+    let back = se_curve_x_to_frac(l, gx2)
+    let diff = back - tf2
+    assert diff < 0.01f32 && diff > -0.01f32
+}
+
+test "scene-editor: handle glyph footprints match the painted 3x3 squares" {
+    // The grab footprint IS the painted square [gx-1, gx+2) x [gy-1, gy+2).
+    let l = se_layout_default()
+    let gx = se_curve_glyph_x(l, 1.0f32, 2.0f32) // 810
+    let gy = se_curve_glyph_y(l, 2.0f32, 0.0f32, 4.0f32) // 526
+    assert gx == 810u64 && gy == 526u64
+    // Interior + corners hit; every boundary half-open.
+    assert se_curve_glyph_hit(l, gx, gy, 810u64, 526u64)  // center
+    assert se_curve_glyph_hit(l, gx, gy, 809u64, 525u64)  // top-left corner
+    assert se_curve_glyph_hit(l, gx, gy, 811u64, 527u64)  // bottom-right interior
+    assert !se_curve_glyph_hit(l, gx, gy, 808u64, 526u64) // left of it
+    assert !se_curve_glyph_hit(l, gx, gy, 812u64, 526u64) // right of it (half-open)
+    assert !se_curve_glyph_hit(l, gx, gy, 810u64, 524u64) // above
+    assert !se_curve_glyph_hit(l, gx, gy, 810u64, 528u64) // below (half-open)
+    // The footprint follows the glyph (a different key paints elsewhere).
+    let gx2 = se_curve_glyph_x(l, 0.0f32, 2.0f32) // 675
+    let gy2 = se_curve_glyph_y(l, 0.0f32, 0.0f32, 4.0f32) // 553
+    assert se_curve_glyph_hit(l, gx2, gy2, 675u64, 553u64)
+    assert !se_curve_glyph_hit(l, gx2, gy2, 810u64, 526u64)
+}

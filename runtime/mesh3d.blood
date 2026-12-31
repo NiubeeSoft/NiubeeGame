@@ -6,17 +6,20 @@ namespace niubee.runtime
 // clockwise seen from outside each face (standard front-face convention);
 // normals point outward / up.
 //
-// TANGENT FRAMES (Arc A deepening part 13, CPU-only scope): MeshVert carries
-// an optional per-vertex tangent (tan_x/y/z = direction, tan_w = handedness
-// sign +/-1; tan_w == 0.0 marks ABSENT - a valid glTF tangent always carries
-// |w| = 1, so zero is a safe sentinel). The importer's TANGENT lane feeds it
-// (gltf_import.blood) and the sw3d PBR material entry consumes it for NRM
-// normal mapping (sw3d.blood). THE GPU MESH LANE IS UNTOUCHED: mesh_flatten
-// SKIPS tangents, keeping the stride-32 vertex layout byte-identical (GPU
-// tangent consumption is a documented follow-up needing host vertex-state
-// work). mesh_transform carries tangents through the linear part exactly like
-// normals (renormalized; gated on tan_w != 0 so tangent-less meshes are
-// byte-identical).
+// TANGENT FRAMES (Arc A deepening part 13, CPU scope; Arc C part 12 GPU
+// plumbing): MeshVert carries an optional per-vertex tangent (tan_x/y/z =
+// direction, tan_w = handedness sign +/-1; tan_w == 0.0 marks ABSENT - a valid
+// glTF tangent always carries |w| = 1, so zero is a safe sentinel). The
+// importer's TANGENT lane feeds it (gltf_import.blood) and the sw3d PBR
+// material entry consumes it for NRM normal mapping (sw3d.blood). The GPU
+// lane gained mesh_flatten_tan (part 12): the stride-48 tangent stream whose
+// first 8 floats per vertex are byte-identical to mesh_flatten's stride-32
+// output - mesh_flatten itself STILL SKIPS tangents (every pre-existing
+// consumer's stream stays byte-identical); the host's tan draw entry splits
+// the stream back to stride-32 when no NRM is consumed (plumbing-inert by
+// construction). mesh_transform carries tangents through the linear part
+// exactly like normals (renormalized; gated on tan_w != 0 so tangent-less
+// meshes are byte-identical).
 //
 // v1 limits (documented): max 256 verts / 256 indices per mesh; mesh_transform
 // rotates normals with the matrix's linear part and renormalizes (exact for
@@ -229,10 +232,11 @@ pub fn mesh_transform(m: Mesh, xform: Mat4) -> Mesh {
 /// Flatten mesh vertices into an interleaved f32 stream (8 floats per vertex:
 /// pos xyz, normal xyz, uv uv) matching the GPU vertex layout (stride 32B).
 /// Returns floats written.
-/// PART 13 NEUTRALITY PIN: tangents are DELIBERATELY SKIPPED here - the GPU
-/// vertex layout stays stride-32 byte-identical (the CPU-only tangent scope's
-/// whole point; GPU tangent consumption is a documented follow-up needing
-/// host vertex-state work). A mesh WITH tangents flattens to the exact same
+/// PART 13 NEUTRALITY PIN (still standing): tangents are DELIBERATELY SKIPPED
+/// here - the stride-32 GPU vertex layout stays byte-identical for every
+/// pre-existing consumer. Arc C part 12 added the SIBLING mesh_flatten_tan
+/// (stride-48, the first 8 floats per vertex byte-identical to this function's
+/// output); a mesh WITH tangents flattens via mesh_flatten to the exact same
 /// stream as its tangent-less twin (pinned in mesh3d_tests).
 pub fn mesh_flatten(m: Mesh, mut out: Vec<f32>) -> u64 {
     let i = 0u64
@@ -244,6 +248,30 @@ pub fn mesh_flatten(m: Mesh, mut out: Vec<f32>) -> u64 {
         i = i + 1u64
     }
     m.vert_n * 8u64
+}
+
+/// Flatten mesh vertices into the GPU TANGENT-lane stream (Arc C part 12):
+/// 12 floats per vertex - pos xyz, normal xyz, uv uv, tangent xyzw - matching
+/// the host's stride-48 tangent vertex layout. THE FIRST 8 FLOATS PER VERTEX
+/// ARE BYTE-IDENTICAL to mesh_flatten's stride-32 output (the host's
+/// split-when-inert path discards the trailing four floats verbatim, so a
+/// tangent-bearing mesh renders IDENTICALLY to its tangent-less twin whenever
+/// no NRM is consumed - the plumbing-inertness contract, pinned in
+/// mesh3d_tests and the demo GPU leg). Tangent frames carry mesh_add_vert_tan's
+/// convention verbatim (tan_w == 0.0 marks ABSENT; the host's per-draw gate
+/// reads the w lane). mesh_flatten itself stays UNTOUCHED (every pre-existing
+/// consumer keeps the stride-32 stream byte-identically).
+pub fn mesh_flatten_tan(m: Mesh, mut out: Vec<f32>) -> u64 {
+    let i = 0u64
+    while i < m.vert_n {
+        let vt = m.verts[i]
+        out.push(vt.pos.x); out.push(vt.pos.y); out.push(vt.pos.z)
+        out.push(vt.normal.x); out.push(vt.normal.y); out.push(vt.normal.z)
+        out.push(vt.u); out.push(vt.v)
+        out.push(vt.tan_x); out.push(vt.tan_y); out.push(vt.tan_z); out.push(vt.tan_w)
+        i = i + 1u64
+    }
+    m.vert_n * 12u64
 }
 
 /// Copy mesh triangle indices into a u16 stream for the GPU index buffer.

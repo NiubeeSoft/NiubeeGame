@@ -82,6 +82,24 @@ namespace niubee.runtime
 //   wrong). THE GPU MESH LANE IS UNTOUCHED: mesh_flatten skips tangents
 //   (stride-32 layout byte-identical); GPU tangent consumption is a
 //   documented follow-up needing host vertex-state work.
+// - SAMPLER APPLICATION (Arc A deepening part 14, CPU arm): the importer's
+//   stored glTF sampler enums (GltfTex.wrap_s/wrap_t/min_filter/mag_filter,
+//   R124 extraction) are now CONSUMED by the base-texture sampling site of
+//   both material entries. The Sw3DMat record carries the resolved
+//   baseColorTexture's sampler as four defaulted u64 fields (wrap_s/wrap_t/
+//   min_filter/mag_filter; defaults = today's fixed NEAREST + CLAMP-to-edge,
+//   so absent-sampler records render byte-identically), wired by
+//   gltf_mat_slots_wire. sw_tex_rgba generalizes to per-axis WRAP (REPEAT =
+//   modulo, MIRRORED_REPEAT = triangle-wave, CLAMP_TO_EDGE = today's behavior)
+//   and FILTER (NEAREST = today's texel selection; LINEAR = bilinear over the
+//   four neighbors, operating on the R134 perspective-corrected uv). MIPMAP
+//   minFilter variants degrade to their base filter (the lane has no mipmaps -
+//   png_decode is single-level); the filter rule is LINEAR iff BOTH mag and
+//   degraded-min request it (no LOD machinery exists to pick a regime). The
+//   SLOT textures keep the fixed convention (documented deferral: per-slot
+//   sampler fields would mirror the slot-pixel pattern; the host's gap note
+//   names per-slot sampler application as the eventual target on both lanes).
+//   The GPU leg mirrors this consumption vocabulary as a separate follow-up.
 // - Normals stay in object space (same convention as the GPU path's shader),
 //   so rotate meshes with mesh_transform before drawing for correct shading.
 // - Caller supplies the depth buffer: a Vec<f32> of fb.w*fb.h cleared to 1.0
@@ -325,14 +343,24 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
 //   stride-32 vertex layout carries no tangent/slot surface - host
 //   vertex-state work is the documented follow-up).
 //
-// SAMPLING: nearest-texel with CLAMP-to-edge on both axes (the R131 lane
-// convention: no REPEAT - sampler application stays a documented deferral);
+// SAMPLING: part 14 (the sampler-application CPU arm) generalizes the base-
+// texture sampler - per-axis WRAP (REPEAT / MIRRORED_REPEAT / CLAMP_TO_EDGE)
+// and FILTER (NEAREST / LINEAR, MIPMAP minFilter variants degraded to their
+// base filter since the lane has no mipmaps) consumed from the Sw3DMat record's
+// sampler fields (wired by gltf_mat_slots_wire from the GltfTex enums). The
+// defaults (CLAMP + NEAREST) reproduce the R131/R136 fixed convention
+// BYTE-IDENTICALLY, so absent-sampler records are unchanged. The SLOT textures
+// keep the fixed convention (their sites pass SW_WRAP_CLAMP/SW_FILTER_NEAREST
+// verbatim - per-slot sampler application is a documented deferral; applying
+// the base sampler to slots would be silently wrong for multi-sampler assets).
 // UV origin top-left, v-down, matching the decode order (PNG row order ==
 // engine UV v order, no flip). UV interpolation is PERSPECTIVE-CORRECT
 // (part 10, all four entries): 1/clip.w rides per vertex and the fragment
 // stage divides the interpolated uv/w by the interpolated 1/w, removing
 // the affine warp on perspective-projected geometry (the file-header
-// banner documents the construction and the depth exception).
+// banner documents the construction and the depth exception). LINEAR filtering
+// operates on that corrected uv (no separate perspective-correct sampling
+// concern exists - see sw_tex_rgba's doc).
 // ---------------------------------------------------------------------------
 
 /// The sw3d lane's material input surface (part 9). All fields are consumed
@@ -430,29 +458,199 @@ pub struct Sw3DMat {
     /// the sampled normal's X/Y components (z untouched - spec 5.5.1
     /// convention); wired from the NRM slot by gltf_mat_slots_wire.
     pub nrm_scale: f32 = 1.0f32
+    // ---- part 14: base-texture SAMPLER surface (wrap/filter consumption -
+    // the sampler-application CPU arm). The resolved baseColorTexture's glTF
+    // sampler (texture.sampler), wired by gltf_mat_slots_wire from the GltfTex
+    // record's wrap_s/wrap_t/min_filter/mag_filter (R124 extraction). Consumed
+    // by the BASE-texture sampling site in BOTH material entries via the
+    // generalized sw_tex_rgba. Defaults reproduce TODAY's fixed convention
+    // (NEAREST + CLAMP-to-edge) EXACTLY, so a record with absent/default
+    // samplers samples byte-identically to the pre-part-14 lane (the R136 gate
+    // discipline extended to the sampler: structural, not arithmetic luck).
+    // SCOPE: the SLOT textures keep the fixed convention (their sampling sites
+    // pass SW_WRAP_CLAMP/SW_FILTER_NEAREST verbatim) - per-slot sampler
+    // application is a documented deferral whose prerequisite is per-slot
+    // sampler fields mirroring the slot-pixel pattern; applying the BASE
+    // sampler to slots would be silently wrong for multi-sampler assets. ----
+    /// glTF wrapS enum of the base texture's sampler (10497 repeat, 33071
+    /// clamp-to-edge, 33648 mirrored repeat). Default CLAMP-to-edge.
+    pub wrap_s: u64 = 33071u64
+    /// glTF wrapT enum of the base texture's sampler. Default CLAMP-to-edge.
+    pub wrap_t: u64 = 33071u64
+    /// glTF minFilter enum of the base texture's sampler (MIPMAP variants
+    /// degrade to their base filter at sample time - the lane has no mipmaps).
+    /// Default NEAREST.
+    pub min_filter: u64 = 9728u64
+    /// glTF magFilter enum of the base texture's sampler (9728 nearest or
+    /// 9985 linear). Default NEAREST.
+    pub mag_filter: u64 = 9728u64
+}
+
+/// Part 14 (sampler application CPU arm): the lane's fixed-convention enums.
+/// CLAMP-to-edge + NEAREST reproduce the R131/R136 lane convention EXACTLY -
+/// they are the Sw3DMat sampler-field defaults AND the enums the SLOT sampling
+/// sites pass verbatim, so absent/default samplers and every slot texture keep
+/// the pre-part-14 bytes by construction.
+const SW_WRAP_CLAMP: u64 = 33071u64    // glTF CLAMP_TO_EDGE
+const SW_FILTER_NEAREST: u64 = 9728u64 // glTF NEAREST
+
+/// Part 14: degrade a minFilter enum's MIPMAP variants to their base filter.
+/// This lane has NO mipmaps (png_decode decodes a single level - the R136 gap
+/// note), so a MIPMAP minFilter cannot select a LOD chain. It degrades
+/// DETERMINISTICALLY to its base filter instead of being refused: refusal would
+/// drop the texture for assets that merely declared the SPEC DEFAULT
+/// minFilter (9987 LINEAR_MIPMAP_LINEAR), which is the common case, not an
+/// error. Mapping (glTF 2.0 spec 5.5.1 sampler enums; the importer's gt_minf
+/// validates exactly this set):
+///   9984 NEAREST_MIPMAP_NEAREST -> 9728 NEAREST
+///   9986 LINEAR_MIPMAP_NEAREST  -> 9985 LINEAR
+///   9987 LINEAR_MIPMAP_LINEAR   -> 9985 LINEAR
+///   9728 / 9985 pass through unchanged; any other value passes through and
+///   then fails the LINEAR test in sw_tex_rgba (fail-safe to NEAREST).
+fn sw_mip_degrade(minf: u64) -> u64 {
+    if minf == 9984u64 { 9728u64 } else { if minf == 9986u64 || minf == 9987u64 { 9985u64 } else { minf } }
+}
+
+/// Part 14: fold a pixel-space coordinate into the texture's domain per the
+/// wrap enum, returning the folded CONTINUOUS coordinate (the LINEAR path needs
+/// its fractional part; the NEAREST path floors it). Per-axis (glTF wrapS/wrapT
+/// apply independently):
+/// - REPEAT (10497): modulo wrap into [0, size).
+/// - MIRRORED_REPEAT (33648): triangle-wave fold into [0, size] - p and -p
+///   agree, and p and 2*size-p agree (mirror about 0 and about each edge).
+/// - CLAMP_TO_EDGE (33071) and any UNKNOWN enum: clamp into [0, size] (unknown
+///   fails safe to today's CLAMP convention).
+fn sw_wrap_c(p: f32, size_f: f32, wrap: u64) -> f32 {
+    if wrap == 10497u64 {
+        p - size_f * std.f32.floor(p / size_f)
+    } else {
+        if wrap == 33648u64 {
+            let period = 2.0f32 * size_f
+            let m = p - period * std.f32.floor(p / period)
+            if m < size_f { m } else { period - m }
+        } else {
+            if p < 0.0f32 { 0.0f32 } else { if p > size_f { size_f } else { p } }
+        }
+    }
+}
+
+/// Part 14 NEAREST-path texel index: floor the wrapped coordinate to a valid
+/// texel index. REPEAT/MIRRORED_REPEAT fold via the shared sw_wrap_c (new code,
+/// no legacy constraint); CLAMP_TO_EDGE (and unknown -> CLAMP) reproduces the
+/// PRE-PART-14 selection VERBATIM (negative guard, to_u64, edge clamp), so a
+/// default-sampler record is byte-identical by construction, not by arithmetic
+/// coincidence.
+fn sw_wrap_ix(p: f32, size: u64, wrap: u64) -> u64 {
+    if wrap == 10497u64 || wrap == 33648u64 {
+        let c = sw_wrap_c(p, size.to_f32(), wrap)
+        let i = std.f32.floor(c).to_u64()
+        if i >= size { size - 1u64 } else { i }
+    } else {
+        let pp = if p < 0.0f32 { 0.0f32 } else { p }
+        let i = pp.to_u64()
+        if i >= size { size - 1u64 } else { i }
+    }
+}
+
+/// Part 14 LINEAR-path per-axis texel cell. Returns (ix0, fx, ix1): ix0 = the
+/// floor texel index (valid, [0, size-1]), fx = the fractional offset within
+/// the cell ([0,1)), ix1 = the NEXT texel index for the bilinear blend. The
+/// mirror/clamp fold already happened in sw_wrap_c, so the folded coordinate's
+/// neighborhood is consecutive texels: ix1 wraps for REPEAT (seamless) and
+/// edge-clamps for CLAMP/MIRRORED_REPEAT (the peak/edge texel replicates).
+fn sw_wrap_axis(p: f32, size: u64, wrap: u64) -> (u64, f32, u64) {
+    let sf = size.to_f32()
+    let c = sw_wrap_c(p, sf, wrap)
+    let x0f = std.f32.floor(c)
+    let fx = c - x0f
+    let ix0r = x0f.to_u64()
+    let ix0 = if ix0r >= size { size - 1u64 } else { ix0r }
+    let ix1r = ix0 + 1u64
+    let ix1 = if wrap == 10497u64 {
+        if ix1r >= size { 0u64 } else { ix1r }
+    } else {
+        if ix1r >= size { size - 1u64 } else { ix1r }
+    }
+    return (ix0, fx, ix1)
+}
+
+/// Part 14: quantize a bilinear-interpolated byte-domain value ([0,255]) to a
+/// byte with round-half-up (floor(v + 0.5)), clamped fail-safe. Only the LINEAR
+/// path interpolates (the NEAREST path returns texel bytes verbatim); dyadic
+/// texel/weight combinations land on exact integers (the oracle witnesses pin
+/// those), so the rounding choice is documented rather than load-bearing for
+/// them.
+fn sw_qbyte(v: f32) -> u8 {
+    let r = std.f32.floor(v + 0.5f32)
+    if r < 0.0f32 { 0u8 } else { if r > 255.0f32 { 255u8 } else { r.to_u8() } }
 }
 
 /// Sample an RGBA8 texture at absolute uv with EXPLICIT dimensions (unlike
-/// sw_atlas_rgb, whose pixel domain is the fixed atlas constant). Nearest
-/// texel, CLAMP-to-edge both axes (the lane's R131 convention), top-left uv
-/// origin. Returns the full RGBA quad - the alpha channel feeds the part-10
-/// blend composition (effective coverage = albedo_a x texel_alpha/255).
-/// Caller contract: atlas.len() >= tw*th*4 (same shape as the legacy lane's
-/// aw contract). Zero dimensions defend to 1 (fail-safe, never a u64
-/// underflow on tw-1).
-fn sw_tex_rgba(atlas: [u8], tw: u64, th: u64, u: f32, v: f32) -> (u8, u8, u8, u8) {
+/// sw_atlas_rgb, whose pixel domain is the fixed atlas constant). Part 14
+/// generalizes the sampler (the sampler-application CPU arm): per-axis WRAP
+/// (REPEAT / MIRRORED_REPEAT / CLAMP_TO_EDGE) and FILTER (NEAREST / LINEAR,
+/// with MIPMAP minFilter variants degraded to their base filter - the lane has
+/// no mipmaps, sw_mip_degrade). UV origin top-left, v-down, matching the decode
+/// order (PNG row order == engine UV v order, no flip).
+///
+/// FILTER RULE (documented convention): LINEAR iff BOTH mag_filter AND the
+/// degraded min_filter equal LINEAR (9985); otherwise NEAREST. The lane carries
+/// no LOD/derivative machinery to choose between the magnification (magFilter)
+/// and minification (minFilter) regimes a real GPU switches on, so bilinear
+/// requires BOTH knobs to agree on smooth sampling - a conservative composition
+/// where any NEAREST request keeps the sample sharp. The spec-default sampler
+/// (mag 9985, min 9987 -> degraded 9985) resolves to LINEAR, converging
+/// default-sampler assets toward the host's fixed LINEAR convention.
+///
+/// LINEAR operates on the PERSPECTIVE-CORRECTED uv (the R134 correction produces
+/// su/sv upstream; there is no separate perspective-correct sampling concern -
+/// bilinear interpolates the four texels around the corrected uv). The bilinear
+/// blends in the BYTE domain (texel values 0..255) with weights summing to 1,
+/// left-to-right accumulation (the oracle mirrors this exact op order), then
+/// quantizes round-half-up (sw_qbyte).
+///
+/// Returns the full RGBA quad - the alpha channel feeds the part-10 blend
+/// composition (effective coverage = albedo_a x texel_alpha/255). Caller
+/// contract: atlas.len() >= tw*th*4 (same shape as the legacy lane's aw
+/// contract). Zero dimensions defend to 1 (fail-safe, never a u64 underflow on
+/// tw-1).
+fn sw_tex_rgba(atlas: [u8], tw: u64, th: u64, u: f32, v: f32, wrap_s: u64, wrap_t: u64, min_filter: u64, mag_filter: u64) -> (u8, u8, u8, u8) {
     let tws = if tw == 0u64 { 1u64 } else { tw }
     let ths = if th == 0u64 { 1u64 } else { th }
+    let minf = sw_mip_degrade(min_filter)
+    let linear = mag_filter == 9985u64 && minf == 9985u64
     let px = u * tws.to_f32()
     let py = v * ths.to_f32()
-    if px < 0.0f32 { px = 0.0f32 }
-    if py < 0.0f32 { py = 0.0f32 }
-    let ix = px.to_u64()
-    let iy = py.to_u64()
-    if ix >= tws { ix = tws - 1u64 }
-    if iy >= ths { iy = ths - 1u64 }
-    let i = (iy * tws + ix) * 4u64
-    (atlas[i], atlas[i + 1u64], atlas[i + 2u64], atlas[i + 3u64])
+    if !linear {
+        // NEAREST path: today's texel selection, made wrap-aware (the CLAMP
+        // branch is the pre-part-14 expression verbatim - see sw_wrap_ix).
+        let ix = sw_wrap_ix(px, tws, wrap_s)
+        let iy = sw_wrap_ix(py, ths, wrap_t)
+        let i = (iy * tws + ix) * 4u64
+        return (atlas[i], atlas[i + 1u64], atlas[i + 2u64], atlas[i + 3u64])
+    }
+    // LINEAR path: bilinear over the four neighboring texels.
+    let ax = sw_wrap_axis(px, tws, wrap_s)
+    let ay = sw_wrap_axis(py, ths, wrap_t)
+    let x0 = ax.0
+    let fx = ax.1
+    let x1 = ax.2
+    let y0 = ay.0
+    let fy = ay.1
+    let y1 = ay.2
+    let i00 = (y0 * tws + x0) * 4u64
+    let i10 = (y0 * tws + x1) * 4u64
+    let i01 = (y1 * tws + x0) * 4u64
+    let i11 = (y1 * tws + x1) * 4u64
+    let w00 = (1.0f32 - fx) * (1.0f32 - fy)
+    let w10 = fx * (1.0f32 - fy)
+    let w01 = (1.0f32 - fx) * fy
+    let w11 = fx * fy
+    let rr = atlas[i00].to_f32() * w00 + atlas[i10].to_f32() * w10 + atlas[i01].to_f32() * w01 + atlas[i11].to_f32() * w11
+    let gg = atlas[i00 + 1u64].to_f32() * w00 + atlas[i10 + 1u64].to_f32() * w10 + atlas[i01 + 1u64].to_f32() * w01 + atlas[i11 + 1u64].to_f32() * w11
+    let bb = atlas[i00 + 2u64].to_f32() * w00 + atlas[i10 + 2u64].to_f32() * w10 + atlas[i01 + 2u64].to_f32() * w01 + atlas[i11 + 2u64].to_f32() * w11
+    let aa = atlas[i00 + 3u64].to_f32() * w00 + atlas[i10 + 3u64].to_f32() * w10 + atlas[i01 + 3u64].to_f32() * w01 + atlas[i11 + 3u64].to_f32() * w11
+    return (sw_qbyte(rr), sw_qbyte(gg), sw_qbyte(bb), sw_qbyte(aa))
 }
 
 /// Part 12 (slot textures): the consumption gate. A slot rides only when its
@@ -721,7 +919,7 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
                         // Material shading: albedo factor x texture (white
                         // implicit texture when !use_tex), lighting bypassed
                         // entirely for unlit materials, emission ADDED last.
-                        let alb = if mat.use_tex { sw_tex_rgba(atlas, tw, th, su, sv) } else { (255u8, 255u8, 255u8, 255u8) }
+                        let alb = if mat.use_tex { sw_tex_rgba(atlas, tw, th, su, sv, mat.wrap_s, mat.wrap_t, mat.min_filter, mat.mag_filter) } else { (255u8, 255u8, 255u8, 255u8) }
                         let br = alb.0.to_f32() / 255.0f32 * mat.albedo_r
                         let bg = alb.1.to_f32() / 255.0f32 * mat.albedo_g
                         let bb = alb.2.to_f32() / 255.0f32 * mat.albedo_b
@@ -733,7 +931,7 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
                         // possibly-malformed strength). Unlit keeps kk = 1:
                         // there is no ambient term to occlude.
                         let ao = if sw_slot_gate(mat.occ_on, mat.occ_w, mat.occ_h, mat.occ_rgba.len()) {
-                            let oc = sw_tex_rgba(mat.occ_rgba.view_of(), mat.occ_w, mat.occ_h, su, sv)
+                            let oc = sw_tex_rgba(mat.occ_rgba.view_of(), mat.occ_w, mat.occ_h, su, sv, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
                             1.0f32 + (oc.0.to_f32() / 255.0f32 - 1.0f32) * mat.occ_strength
                         } else {
                             1.0f32
@@ -746,7 +944,7 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
                         // three channels; gate failure passes the factors
                         // through verbatim (byte-identical addition).
                         let emi_t = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) {
-                            sw_tex_rgba(mat.emi_rgba.view_of(), mat.emi_w, mat.emi_h, su, sv)
+                            sw_tex_rgba(mat.emi_rgba.view_of(), mat.emi_w, mat.emi_h, su, sv, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
                         } else {
                             (255u8, 255u8, 255u8, 255u8)
                         }
@@ -1026,7 +1224,7 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                                 // t = 2*texel - 1 with the X/Y components scaled
                                 // by `scale` (z untouched); n' = normalize(T't.x +
                                 // B't.y + N*t.z) replaces the geometric normal.
-                                let nt = sw_tex_rgba(mat.nrm_rgba.view_of(), mat.nrm_w, mat.nrm_h, su, sv)
+                                let nt = sw_tex_rgba(mat.nrm_rgba.view_of(), mat.nrm_w, mat.nrm_h, su, sv, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
                                 let sc = mat.nrm_scale
                                 let trx = (2.0f32 * (nt.0.to_f32() / 255.0f32) - 1.0f32) * sc
                                 let trv = (2.0f32 * (nt.1.to_f32() / 255.0f32) - 1.0f32) * sc
@@ -1049,7 +1247,7 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         }
                         // Material shading: albedo factor x texture (white
                         // implicit texture when !use_tex).
-                        let alb = if mat.use_tex { sw_tex_rgba(atlas, tw, th, su, sv) } else { (255u8, 255u8, 255u8, 255u8) }
+                        let alb = if mat.use_tex { sw_tex_rgba(atlas, tw, th, su, sv, mat.wrap_s, mat.wrap_t, mat.min_filter, mat.mag_filter) } else { (255u8, 255u8, 255u8, 255u8) }
                         let br = alb.0.to_f32() / 255.0f32 * mat.albedo_r
                         let bg = alb.1.to_f32() / 255.0f32 * mat.albedo_g
                         let bb = alb.2.to_f32() / 255.0f32 * mat.albedo_b
@@ -1059,7 +1257,7 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         // One sample feeds both channels; gate failure
                         // passes the flat factors through verbatim.
                         let mr_t = if sw_slot_gate(mat.mr_on, mat.mr_w, mat.mr_h, mat.mr_rgba.len()) {
-                            sw_tex_rgba(mat.mr_rgba.view_of(), mat.mr_w, mat.mr_h, su, sv)
+                            sw_tex_rgba(mat.mr_rgba.view_of(), mat.mr_w, mat.mr_h, su, sv, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
                         } else {
                             (255u8, 255u8, 255u8, 255u8)
                         }
@@ -1077,7 +1275,7 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         // FLOOR only (same convention as the Lambert material
                         // entry above); gate failure -> ao = 1.0 EXACTLY.
                         let ao = if sw_slot_gate(mat.occ_on, mat.occ_w, mat.occ_h, mat.occ_rgba.len()) {
-                            let oc = sw_tex_rgba(mat.occ_rgba.view_of(), mat.occ_w, mat.occ_h, su, sv)
+                            let oc = sw_tex_rgba(mat.occ_rgba.view_of(), mat.occ_w, mat.occ_h, su, sv, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
                             1.0f32 + (oc.0.to_f32() / 255.0f32 - 1.0f32) * mat.occ_strength
                         } else {
                             1.0f32
@@ -1085,7 +1283,7 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         // Part 12 (EMI slot): multiplies the emission factors
                         // (same construction as the Lambert material entry).
                         let emi_t = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) {
-                            sw_tex_rgba(mat.emi_rgba.view_of(), mat.emi_w, mat.emi_h, su, sv)
+                            sw_tex_rgba(mat.emi_rgba.view_of(), mat.emi_w, mat.emi_h, su, sv, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
                         } else {
                             (255u8, 255u8, 255u8, 255u8)
                         }

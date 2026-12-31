@@ -1765,13 +1765,15 @@ int nh3d_set_material_alpha(const Nh3dHost *h, float alpha);
 //
 // KIND ENCODING: mirrors the runtime GLTF_SLOT_* numbering EXACTLY so the
 // import bridge passes GltfSlot.kind verbatim: 0 = MR, 2 = OCC, 3 = EMI;
-// 1 = NRM REFUSES CLOSED (the tangent prerequisite - documented deferral);
-// anything else refuses closed. The tex_coord == 0 gating (the mesh lane
+// 1 = NRM (Arc C part 12 LIFTED the refusal now that the tangent plumbing
+// landed - see the ARC-C-PART-12 section below); anything else refuses closed.
+// The tex_coord == 0 gating (the mesh lane
 // carries TEXCOORD_0 only) lives in the IMPORT BRIDGE (demo-side, mirroring
 // gltf_mat_slots_wire's rules) - the setter takes pixels, not records.
 //
-// DEFERRED (re-ranked gap list): NRM consumption (tangent plumbing - parallel
-// arc); PCF/cascade/skinning slot consumption (their layouts stay unextended);
+// DEFERRED (re-ranked gap list): PCF/cascade/skinning slot consumption (their
+// layouts stay unextended - NRM consumption LANDED in Arc C part 12 for the
+// mesh lane's tan-NRM variant);
 // per-slot sampler application (the host sampler stays fixed LINEAR/LINEAR -
 // the standing sampler-application gap); multi-material per-draw binding (the
 // module-state family is per-scene today - the R107 decision stands).
@@ -1792,6 +1794,84 @@ int nh3d_set_material_alpha(const Nh3dHost *h, float alpha);
 int nh3d_set_material_occ_strength(const Nh3dHost *h, float strength);
 int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32_t w, uint32_t hgt);
 int nh3d_clear_slot_texture(const Nh3dHost *h, int kind);
+
+// ---- Arc C part 12: GPU TANGENT CONSUMPTION (NRM normal mapping) -----------
+// The import arc's top follow-up closed: "GPU tangent consumption - host
+// vertex-state work (stride-32 -> wider layout or side stream); mesh_flatten
+// skip + host compile-check are the current boundary". The R137 CPU arm had
+// plumbed TANGENT through MeshVert (tan_x/y/z direction + tan_w handedness;
+// tan_w == 0 marks ABSENT) and consumed it in the sw3d PBR entry with
+// numpy-mirror byte-exact oracles, but mesh_flatten SKIPPED tangents (the
+// stride-32 GPU layout carried none) and the kind-1 setter refused closed.
+//
+// THE PLUMBING: runtime/mesh3d.blood gained mesh_flatten_tan - the stride-48
+// stream (pos3 nrm3 uv2 tan4 = 12 floats per vertex; the FIRST 8 FLOATS PER
+// VERTEX ARE BYTE-IDENTICAL to mesh_flatten's stride-32 output; mesh_flatten
+// itself stays untouched, every pre-existing consumer keeps its stream
+// byte-identically). NOTE on the stride arithmetic: pos3+nrm3+uv2+tan4 = 12
+// floats = 48 BYTES (the task brief's "stride-44" figure drops one float -
+// the tangent frame is VEC4 per the glTF spec and MeshVert's four tan fields;
+// a stride-44 tan3 lane could NOT carry the per-vertex handedness sign).
+//
+// THE ROUTING (split-when-inert): nh3d_draw_mesh_tan accepts the stride-48
+// stream. NRM consumption activates iff ALL THREE hold: (a) the per-draw
+// tangent gate passes (EVERY vertex's tan_w != 0 - the element-wise scan
+// mirrors the CPU arm's per-triangle gate at mesh granularity; the importer
+// validates count == POSITION count, so imported assets agree lane-for-lane),
+// (b) the PBR knob is ON (NRM is a PBR-entry feature on BOTH lanes - the R137
+// scoping mirrored), and (c) an NRM slot texture is bound (the view differs
+// from the white-default sentinel). The ACTIVE path draws through the lazily
+// created TAN-NRM pipeline variant (stride-48 vertex state + the vec4f
+// tangent interpolant + binding 10 nrm_tex + fs_mesh_pbr_tbn - the PBR kernel
+// with the R137-mirrored TBN prefix: Gram-Schmidt T' = T - N(N.T) with the
+// tt <= 1e-12 degenerate guard, B' = cross(N_hat, T') x sign(W_interp), t =
+// ((2r-1)*sc, (2g-1)*sc, 2b-1), n' = normalize(T't.x + B't.y + N t.z) with
+// the zero-length defense; the scale rides MatU.pad2 via
+// nh3d_set_material_nrm_scale). EVERY other state SPLITS the stream back to
+// stride-32 (per-vertex 32-byte memcpy) and delegates to nh3d_draw_mesh_slot
+// - the standard knob chain handles the draw verbatim, so a tangent-bearing
+// mesh renders IDENTICALLY to its tangent-less twin whenever no NRM is
+// consumed (the plumbing-inertness contract, pinned by the demo GPU leg +
+// host-depth section T2). DOCUMENTED DIVERGENCES from the CPU arm: the
+// per-TRIANGLE all-three-vertices gate runs C-SIDE as the per-DRAW scan
+// (mesh granularity; partial frames render geometric-normal verbatim via the
+// split path - the CPU arm's fallback semantics); the slot-resolves gate is
+// STRUCTURAL (the routing binds a user texture or never draws here); the
+// lit gate is the unlit early return BEFORE the TBN block. Knob exclusion:
+// while NRM consumption runs, MRT/USER/cascade/PCF/alpha are IGNORED (the tan
+// entry serves the material family; composed variants are additive future
+// work, the W4 deferral class). Slot 0 ONLY (no indexed-slot form).
+//
+// LIFECYCLE: the tan-NRM variant's resources are LAZY (created on the first
+// active draw; consumers that never reach it pay zero memory - the round-103
+// variant-isolation precedent), every creation gated on the engine-wide error
+// counter (the R117 Phase-0 contract), and its bind group CAPTURES g_3d_shview
+// (binding 3) so it JOINS the resize rebuild list as site 14 + the slot-rebuild
+// helper's fifth capture site (the kind-1 setter swap recaptures it live).
+// The kind-1 refusal LIFTS with this arc; the two check-script pins that
+// encoded the deferral flip with justification (gltf-demo-check.sh S-g
+// battery + host-depth-check.sh ST6 battery).
+//
+// PRE-VERIFICATION RECORD (the standalone real-Metal probe, /tmp throwaway -
+// deleted after landing): (a) the stride-48 vertex layout + Float32x4 tangent
+// attribute + vec4f tangent interpolant validate on real Metal/v29; (b) the
+// WGSL TBN math (normalize/cross/dot/select confirmed in naga v29) matches the
+// closed-form C oracle BYTE-EXACT at every probe pixel (flat-blue near-
+// identity d=(0,0,0); red-dominant tilt + handedness mirror d=(0,0,0); the
+// degenerate-frame geometric fallback exact; the sign-fold teeth firing);
+// (c) the side-stream alternative (two vertex buffers, different strides)
+// validates - NOT chosen (the single stride-48 buffer keeps ONE FFI array +
+// ONE SetVertexBuffer call); (d) the 11-entry bind-group layout (binding 10 =
+// NRM) validates + samples cleanly; (e) device limits: maxVertexBufferArrayStride
+// 2048 / maxVertexAttributes 16 / maxInterStageShaderVariables 16 - stride 48
+// + 4 attributes + 5 inter-stage variables sit far inside every limit;
+// (f) ERROR CLASS: a pipeline/pass depth-format mismatch is a SUBMIT-TIME
+// PANIC the error counter does NOT catch (the first probe run aborted exactly
+// here) - this lane's pass carries the matching depth attachment.
+int nh3d_draw_mesh_tan(const Nh3dHost *h, const float *verts, uint64_t nv,
+                       const uint16_t *idx, uint64_t ni, const float *view_proj,
+                       const float *light, float ambient, int clear_first);
+int nh3d_set_material_nrm_scale(const Nh3dHost *h, float scale);
 
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs

@@ -2232,6 +2232,62 @@
 #          u32 - NO cast) and the R104 package.blood ffi.symbols allowlist
 #          carries the new symbol; they are NOT compiled on this macOS arm64
 #          machine (the standing cross-platform gap).
+#          ARC C PART 12 EXTENSION (GPU TANGENT CONSUMPTION): section TG runs
+#          LAST (R101-R137 neutrality convention). The import arc's top
+#          follow-up closed: mesh_flatten_tan's stride-48 stream (pos3 nrm3
+#          uv2 tan4 - the first 8 floats per vertex BYTE-IDENTICAL to
+#          mesh_flatten's stride-32 output) crosses nh_draw_mesh_tan_3d, whose
+#          split-when-inert routing renders tangent-bearing meshes IDENTICALLY
+#          to their twins whenever no NRM is consumed (TG1 framediff=0 - the
+#          plumbing-inertness pin), and the LIFTED kind-1 binding feeds the
+#          lazily created tan-NRM pipeline variant (stride-48 vertex state +
+#          the vec4f tangent interpolant + binding 10 + fs_mesh_pbr_tbn - the
+#          PBR kernel with the R137-mirrored TBN prefix: Gram-Schmidt with the
+#          tt <= 1e-12 degenerate guard, B' = cross(N_hat, T') x sign(W), t =
+#          ((2r-1)*sc, (2g-1)*sc, 2b-1), n' = normalize(T't.x + B't.y + N t.z)).
+#          TG1 INERTNESS (framediff=0 vs the stride-32 twin under the PBR
+#          chain); TG2 refusal battery (NULL pointers / zero counts / capacity
+#          overflow -> rc 1 + behavioral no-mutation); TG3 FLAT-BLUE NEAR-
+#          IDENTITY + DUAL ORACLE (the R137 CPU-arm anchor: the tbn frame AND
+#          the geometric frame each match the tg_tbn+pbr_oracle expectation
+#          within +-1; the two frames stay inside the measured near-identity
+#          band - at roughness 1 the GGX D term is normal-INDEPENDENT); TG4
+#          RED-DOMINANT TILT (oracle +-1 + consumed beyond the band - at
+#          ambient 0 the B channel reads ~181 vs the geometric 255; the demo
+#          leg's measured saturation lesson inverted into a discriminator);
+#          TG5 HANDEDNESS MIRROR (green-dominant under the OFF-AXIS malB light
+#          - with malA the kernel would be blind to the bitangent's y-sign:
+#          w=+1 lights, the w=-1 twin lands in shadow via the facing guard;
+#          each frame oracle-exact, the pair discriminates); TG6 NRM-ABSENT
+#          byte-identity (cleared kind routes the split path -> the geometric
+#          stage's pipeline + uniforms exactly); TG7 GATE FALLBACK (a partial-
+#          tangent stream fails the C-side per-draw scan -> geometric-normal
+#          verbatim == the reference frame); TG8 NRM SCALE (NaN/inf/NULL-host
+#          refusals + 2.0 changes the frame - pad2 consumed); TG9 DETERMINISM
+#          (twin renders + no state drift vs TG3); TG10 the error counter STILL
+#          at the section baseline. ST6's kind-1 refusal pins FLIP with
+#          justification (the R137 two-pin-flip precedent): the set/clear pair
+#          now ACCEPTS (rc 0) and the no-mutation proof extends over the
+#          bind+clear cycle. PRE-VERIFICATION RECORD (the standalone real-Metal
+#          probe, /tmp throwaway - deleted after landing): the stride-48 layout
+#          + Float32x4 tangent attribute + vec4f interpolant validate; the WGSL
+#          TBN math (normalize/cross/dot/select confirmed in naga v29) matches
+#          the closed-form C oracle BYTE-EXACT (flat-blue / red-tilt / mirror /
+#          degenerate-fallback all d=(0,0,0)); the side-stream alternative
+#          (two vertex buffers) validates but is NOT chosen (one FFI array +
+#          one SetVertexBuffer call wins); the 11-entry layout (binding 10 =
+#          NRM) validates + samples cleanly; device limits documented (stride
+#          2048 / 16 attributes / 16 inter-stage variables - far inside); the
+#          pipeline/pass depth-format mismatch panic class re-confirmed (the
+#          counter-gate does NOT catch it - the lane's pass carries the
+#          matching attachment). WIN/LINUX STATUS: the two new wrappers
+#          (nh_draw_mesh_tan_3d / nh3d_set_material_nrm_scale_3d) are
+#          PATTERN-VERIFIED against each file's own nh_draw_mesh_3d /
+#          nh3d_set_material_occ_strength_3d siblings incl. the round-102
+#          field audit (mac/linux ow/oh CAST to u32; win client_w/client_h
+#          ALREADY u32 - NO cast) and the R104 package.blood ffi.symbols
+#          allowlist carries both new symbols; they are NOT compiled on this
+#          macOS arm64 machine (the standing cross-platform gap).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -2377,6 +2433,10 @@ extern int nh3d_set_material_alpha_3d(float alpha);
 // the NULL-host core forms below for the refusal tests only - the
 // cast-compatible core declaration pattern).
 extern int nh3d_set_material_occ_strength_3d(float strength);
+// Arc C part 12: the GPU TANGENT-lane draw entry + the NRM scale setter.
+extern int nh_draw_mesh_tan_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                               const float *view_proj, const float *light, float ambient, int clear_first);
+extern int nh3d_set_material_nrm_scale_3d(float scale);
 extern int nh3d_set_slot_texture_3d(int kind, const uint8_t *px, int w, int h);
 extern int nh3d_clear_slot_texture_3d(int kind);
 // Round-136 (Arc C part 10): the SKINNING-lane texture-gate setter (wrapper +
@@ -2400,6 +2460,7 @@ extern int nh3d_set_material_alpha(const void *h, float alpha);
 extern int nh3d_set_slot_texture(const void *h, int kind, const uint8_t *px, uint32_t w, uint32_t hgt);
 extern int nh3d_clear_slot_texture(const void *h, int kind);
 extern int nh3d_set_material_occ_strength(const void *h, float strength);
+extern int nh3d_set_material_nrm_scale(const void *h, float scale);
 // Round 108 multi-light shadow slots: the indexed wrapper surface (slot 0 =
 // the former singleton; out-of-range slots refuse closed C-side).
 extern int nh3d_shadow_set_light_at_3d(const float *dir, int slot);
@@ -2742,6 +2803,47 @@ static void pbr_oracle(float br, float bg, float bb,
     float sg = d_ggx * g * fg * inv * lcgc;
     float sb = d_ggx * g * fb * inv * lcb;
     out[0] = dr + sr; out[1] = dg + sg; out[2] = db + sb;
+}
+
+// ---- Arc C part 12: TBN oracle (section TG) ---------------------------------
+// The R137-mirrored TBN construction (sw3d.blood fb_draw_mesh_3d_sw_pbr_mat
+// :993-1048, mirrored GPU-side by fs_mesh_pbr_tbn) as a closed-form C oracle:
+// N_hat = normalize(N); Gram-Schmidt T' = T - N(N.T) with the tt <= 1e-12
+// degenerate guard -> geometric fallback; B' = cross(N_hat, T') x sign(W);
+// glTF decode t = ((2r-1)*sc, (2g-1)*sc, 2b-1); n' = normalize(T't.x +
+// B't.y + N t.z) with the zero-length defense. The P0 probe verified this
+// shape BYTE-EXACT against the live WGSL on real Metal (flat-blue / red-tilt /
+// handedness-mirror / degenerate-fallback oracles all d=(0,0,0)). Scene-fixed
+// inputs: N = (0,0,1), T = (1,0,0) (the TG quad's U axis). tr/tg/tb are the
+// texel channels as f32 in [0,1]; hnd the interpolated handedness; sc the
+// nrm_scale; the output is the perturbed shading normal.
+static void tg_tbn(float tr, float tg_, float tb, float hnd, float sc,
+                   float *onx, float *ony, float *onz) {
+    float nhx = 0.0f, nhy = 0.0f, nhz = 1.0f;   // normalize((0,0,1)) exact
+    float tx = 1.0f, ty = 0.0f, tz = 0.0f;
+    float dnt = nhx * tx + nhy * ty + nhz * tz;
+    float tpx = tx - nhx * dnt, tpy = ty - nhy * dnt, tpz = tz - nhz * dnt;
+    float tt = tpx * tpx + tpy * tpy + tpz * tpz;
+    *onx = 0.0f; *ony = 0.0f; *onz = 1.0f;      // the geometric fallback default
+    if (tt > 1.0e-12f) {
+        float tl = sqrtf(tpx * tpx + tpy * tpy + tpz * tpz);
+        float thx = tpx / tl, thy = tpy / tl, thz = tpz / tl;
+        float hs = (hnd < 0.0f) ? -1.0f : 1.0f;
+        float bhx = (nhy * thz - nhz * thy) * hs;
+        float bhy = (nhz * thx - nhx * thz) * hs;
+        float bhz = (nhx * thy - nhy * thx) * hs;
+        float trx = (2.0f * tr - 1.0f) * sc;
+        float trv = (2.0f * tg_ - 1.0f) * sc;
+        float trw = (2.0f * tb - 1.0f);
+        float npx = thx * trx + bhx * trv + nhx * trw;
+        float npy = thy * trx + bhy * trv + nhy * trw;
+        float npz = thz * trx + bhz * trv + nhz * trw;
+        float npl = npx * npx + npy * npy + npz * npz;
+        if (npl > 0.0f) {
+            float npl2 = sqrtf(npl);
+            *onx = npx / npl2; *ony = npy / npl2; *onz = npz / npl2;
+        }
+    }
 }
 
 // ---- Round-100 light-convention oracle (section H) --------------------------
@@ -9707,9 +9809,13 @@ int main(int argc, char **argv) {
         CHECK(nh3d_set_material_pbr_3d(0) == 0, "ST5c PBR off rc");
         CHECK(nh3d_clear_slot_texture_3d(0) == 0, "ST5c MR clear rc");
     }
-    // ST6. INVALID-INPUT REFUSAL + behavioral no-mutation: the NRM kind
-    // refuses closed (the tangent prerequisite - the deferral pinned at the
-    // API surface), unknown/negative kinds refuse, NULL pixels refuse, zero/
+    // ST6. INVALID-INPUT REFUSAL + behavioral no-mutation, with the PART-12
+    // NRM LIFT: the kind-1 refusal that pinned the tangent deferral LIFTS now
+    // that the GPU tangent plumbing landed (JUSTIFIED PIN FLIP - the R137
+    // two-pin-flip precedent): the NRM set/clear pair ACCEPTS (rc 0) and the
+    // no-mutation proof extends over the bind+clear CYCLE (the NRM binding is
+    // frame-inert in this non-consuming state - stride-32 draws never see the
+    // binding). Unknown/negative kinds still refuse, NULL pixels refuse, zero/
     // negative dimensions refuse (the wrapper's int-domain guard), NaN/inf
     // strength refuses, and the CORE entries refuse a NULL host - every
     // refusal leaves the state byte-identical (the post-refusal redraw equals
@@ -9721,13 +9827,13 @@ int main(int argc, char **argv) {
         CHECK(MA_DRAW(malA, 0.5f) == 0, "ST6 pre-draw rc");
         CHECK(nh_composite() == 0, "ST6 pre composite");
         CHECK(nh_copy_pixels(stfr6a, (size_t)(W * H * 4)) == 0, "ST6 pre copy");
-        CHECK(nh3d_set_slot_texture_3d(1, stpx, 4, 4) == 1, "ST6 NRM kind REFUSED (tangent deferral)");
+        CHECK(nh3d_set_slot_texture_3d(1, stpx, 4, 4) == 0, "ST6 NRM kind ACCEPTED (part 12 lift)");
         CHECK(nh3d_set_slot_texture_3d(4, stpx, 4, 4) == 1, "ST6 unknown kind 4 REFUSED");
         CHECK(nh3d_set_slot_texture_3d(-1, stpx, 4, 4) == 1, "ST6 negative kind REFUSED");
         CHECK(nh3d_set_slot_texture_3d(0, NULL, 4, 4) == 1, "ST6 NULL pixels REFUSED");
         CHECK(nh3d_set_slot_texture_3d(2, stpx, 0, 4) == 1, "ST6 zero width REFUSED");
         CHECK(nh3d_set_slot_texture_3d(2, stpx, 4, -1) == 1, "ST6 negative height REFUSED");
-        CHECK(nh3d_clear_slot_texture_3d(1) == 1, "ST6 NRM clear REFUSED");
+        CHECK(nh3d_clear_slot_texture_3d(1) == 0, "ST6 NRM clear ACCEPTED (part 12 lift)");
         CHECK(nh3d_clear_slot_texture_3d(5) == 1, "ST6 unknown clear kind REFUSED");
         float snan = 0.0f / 0.0f;
         float s_inf = 1.0f / 0.0f;
@@ -9770,6 +9876,297 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "ST7 restore emission rc");
     CHECK(nh3d_set_material_unlit_3d(0) == 0, "ST7 restore unlit rc");
     CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "ST7 restore alpha rc");
+
+    // TG. Arc C part 12: GPU TANGENT lane - plumbing inertness + NRM
+    // consumption witnesses. Runs LAST (R101-R137 neutrality convention).
+    // SCENE: the on-axis quad (center origin, z=0, half-size 1.5, +Z normals,
+    // CCW winding) with camera E=(0,0,7) and vp = P*V (the Q-section shape -
+    // the camera-position extraction has the closed form C=(0,0,7)); light
+    // malA = (0,0,1) (lam = 1.0 EXACT on +Z normals); ambient 0 (bare kernel
+    // - the demo leg's measured saturation lesson: any ambient floor clamps
+    // the B channel under L1 and MASKS the tilt). The stride-48 stream carries
+    // T = (1,0,0), w = +1 on every vertex (the quad's U axis; dyadic-exact);
+    // uv (0.5,0.5) everywhere (solid textures sample identically anywhere).
+    // SHADOW PREMISE (the MA0/MB0/ST precedent): the map is ALL-LIT - it was
+    // recreated (cleared 1.0 at creation) by the last resize and never rendered
+    // since -> sh = 1.0 at every pixel. The kernel oracle is the harness's own
+    // pbr_oracle (the Q-section port of pbr_shade) fed with the tg_tbn-
+    // perturbed normal; +-1 UNORM tolerance (the Q-section convention). The
+    // demo GPU leg (scripts/gltf-demo-check.sh) carries the matching Blood-side
+    // oracle battery (gdn_oracle_px) - the two lanes' witnesses cross-validate.
+    // PIXEL-BUFFER CONTRACT (the TG black-frame bisect's root cause, pinned
+    // here so it cannot recur): every synthetic slot buffer MUST span w*h*4
+    // bytes - the uploader's row loop reads exactly that many; an undersized
+    // buffer reads past the end (the first run's rows 1-3 were OOB zeros and
+    // the uv-(0.5,0.5) probe sampled a zero row).
+    {
+        int tggen0 = nh3d_error_gen();
+        // ---- scene streams (stride-48 + the stride-32 split twin) ----
+        static float tgv[4 * 12];
+        static float tg32[4 * 8];
+        static uint16_t tgi[6];
+        {
+            static const float xs[4] = { -1.5f, 1.5f, 1.5f, -1.5f };
+            static const float ys[4] = { -1.5f, -1.5f, 1.5f, 1.5f };
+            for (int k = 0; k < 4; k++) {
+                float *p = tgv + k * 12;
+                p[0] = xs[k]; p[1] = ys[k]; p[2] = 0.0f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+                p[6] = 0.5f; p[7] = 0.5f;
+                p[8] = 1.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 1.0f;
+            }
+            tgi[0] = 0; tgi[1] = 1; tgi[2] = 2; tgi[3] = 0; tgi[4] = 2; tgi[5] = 3;
+        }
+        for (int k = 0; k < 4; k++) memcpy(tg32 + k * 8, tgv + k * 12, 32u);
+        // ---- vp (the Q-section on-axis shape) ----
+        static float tgP[16], tgV[16], tgvp[16];
+        perspective(tgP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+        q_look_at(tgV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(tgvp, tgP, tgV);
+        const uint64_t tgvo[1] = { 0 }, tgvn[1] = { 4 }, tgio[1] = { 0 }, tgin[1] = { 6 };
+        // ---- clean chain + material defaults + PBR ON ----
+        const float tgdefL[3] = { 0.25f, 0.25f, 1.0f };
+        CHECK(nh3d_shadow_set_light_3d(tgdefL) == 0, "TG0 light rc");
+        CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "TG0 pcf off rc");
+        CHECK(nh3d_shadow_set_cascade_3d(0, 0.75f) == 0, "TG0 cascade off rc");
+        CHECK(nh3d_use_user_shader_3d(0) == 0, "TG0 user off rc");
+        CHECK(nh3d_use_mrt_3d(0) == 0, "TG0 mrt off rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "TG0 material rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "TG0 emission rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "TG0 unlit rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "TG0 alpha rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "TG0 occ strength rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "TG0 nrm scale rc");
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "TG0 pbr on rc");
+        #define TG_TAN_DRAW(light3, amb, clear) \
+            nh_draw_mesh_tan_3d(tgv, 4, tgi, 6, tgvp, light3, amb, clear)
+        #define TG_PLAIN_DRAW(light3, amb, clear) \
+            nh3d_draw_mesh_list_3d(tg32, 4, tgi, 6, tgvo, tgvn, tgio, tgin, 1, \
+                                   tgvp, light3, amb, clear)
+        // TG1. PLUMBING-INERTNESS (the pin): the tangent-bearing mesh through
+        // the tan entry (NO NRM bound - the white-default sentinel routes the
+        // draw through the split path) renders IDENTICALLY to its tangent-less
+        // twin through the plain entry (both take the PBR variant - the split
+        // path delegates to the standard chain verbatim). framediff == 0.
+        static uint8_t tgfr1a[W * H * 4], tgfr1b[W * H * 4];
+        CHECK(TG_TAN_DRAW(malA, 0.0f, 1) == 0, "TG1 tan draw rc");
+        CHECK(nh_composite() == 0, "TG1 composite");
+        CHECK(nh_copy_pixels(tgfr1a, (size_t)(W * H * 4)) == 0, "TG1 copy");
+        CHECK(TG_PLAIN_DRAW(malA, 0.0f, 1) == 0, "TG1 twin draw rc");
+        CHECK(nh_composite() == 0, "TG1 twin composite");
+        CHECK(nh_copy_pixels(tgfr1b, (size_t)(W * H * 4)) == 0, "TG1 twin copy");
+        int tg1d = 0;
+        for (size_t k = 0; k < sizeof(tgfr1a); k++) { if (tgfr1a[k] != tgfr1b[k]) tg1d++; }
+        printf("[hdcheck] TG1 inertness framediff=%d\n", tg1d);
+        CHECK(tg1d == 0, "TG1 tangent render identical to twin (plumbing inert)");
+        // TG2. INVALID-INPUT REFUSALS (fail closed; frame untouched): NULL
+        // pointers / zero counts / capacity overflow -> rc 1, and the post-
+        // refusal redraw equals the pre-refusal frame byte-identically.
+        static uint8_t tgfr2a[W * H * 4], tgfr2b[W * H * 4];
+        CHECK(TG_TAN_DRAW(malA, 0.0f, 1) == 0, "TG2 pre-draw rc");
+        CHECK(nh_composite() == 0, "TG2 pre composite");
+        CHECK(nh_copy_pixels(tgfr2a, (size_t)(W * H * 4)) == 0, "TG2 pre copy");
+        CHECK(nh_draw_mesh_tan_3d(NULL, 4, tgi, 6, tgvp, malA, 0.0f, 1) == 1, "TG2 NULL verts REFUSED");
+        CHECK(nh_draw_mesh_tan_3d(tgv, 4, NULL, 6, tgvp, malA, 0.0f, 1) == 1, "TG2 NULL idx REFUSED");
+        CHECK(nh_draw_mesh_tan_3d(tgv, 4, tgi, 6, NULL, malA, 0.0f, 1) == 1, "TG2 NULL vp REFUSED");
+        CHECK(nh_draw_mesh_tan_3d(tgv, 4, tgi, 6, tgvp, NULL, 0.0f, 1) == 1, "TG2 NULL light REFUSED");
+        CHECK(nh_draw_mesh_tan_3d(tgv, 0, tgi, 6, tgvp, malA, 0.0f, 1) == 1, "TG2 nv=0 REFUSED");
+        CHECK(nh_draw_mesh_tan_3d(tgv, 4, tgi, 0, tgvp, malA, 0.0f, 1) == 1, "TG2 ni=0 REFUSED");
+        CHECK(nh_draw_mesh_tan_3d(tgv, 257, tgi, 6, tgvp, malA, 0.0f, 1) == 1, "TG2 nv overflow REFUSED");
+        CHECK(nh_draw_mesh_tan_3d(tgv, 4, tgi, 257, tgvp, malA, 0.0f, 1) == 1, "TG2 ni overflow REFUSED");
+        CHECK(TG_TAN_DRAW(malA, 0.0f, 1) == 0, "TG2 post-draw rc");
+        CHECK(nh_composite() == 0, "TG2 post composite");
+        CHECK(nh_copy_pixels(tgfr2b, (size_t)(W * H * 4)) == 0, "TG2 post copy");
+        int tg2d = 0;
+        for (size_t k = 0; k < sizeof(tgfr2a); k++) { if (tgfr2a[k] != tgfr2b[k]) tg2d++; }
+        printf("[hdcheck] TG2 refusal no-mutation framediff=%d\n", tg2d);
+        CHECK(tg2d == 0, "TG2 refusals left the render byte-identical (no mutation)");
+        // TG3. FLAT-BLUE NEAR-IDENTITY + DUAL ORACLE (the R137 CPU-arm anchor):
+        // bind the flat-blue NRM (128,128,255 - synthetic pixels; the rebind
+        // proves the lifted kind-1 setter path), draw through the tan entry
+        // (fs_mesh_pbr_tbn) and through the plain entry (fs_mesh_pbr geometric
+        // - the reference frame). The tbn frame matches the tg_tbn+pbr_oracle
+        // expectation within +-1 AND the geometric frame matches its own
+        // oracle AND the two frames stay inside the near-identity band (the
+        // flat-blue t.xy ~ 0.004 tilts n' by ~0.2 deg; at roughness 1 the D
+        // term is normal-INDEPENDENT, so the divergence concentrates in G/F's
+        // cosine terms - measured, then pinned).
+        static uint8_t tgpx_flat[64];
+        for (int k = 0; k < 16; k++) { tgpx_flat[k*4] = 128; tgpx_flat[k*4+1] = 128; tgpx_flat[k*4+2] = 255; tgpx_flat[k*4+3] = 255; }
+        CHECK(nh3d_set_slot_texture_3d(1, tgpx_flat, 4, 4) == 0, "TG3 NRM bind rc");
+        static uint8_t tgfr3a[W * H * 4], tgfr3b[W * H * 4];
+        CHECK(TG_TAN_DRAW(malA, 0.0f, 1) == 0, "TG3 tbn draw rc");
+        CHECK(nh_composite() == 0, "TG3 composite");
+        CHECK(nh_copy_pixels(tgfr3a, (size_t)(W * H * 4)) == 0, "TG3 copy");
+        CHECK(TG_PLAIN_DRAW(malA, 0.0f, 1) == 0, "TG3 geo draw rc");
+        CHECK(nh_composite() == 0, "TG3 geo composite");
+        CHECK(nh_copy_pixels(tgfr3b, (size_t)(W * H * 4)) == 0, "TG3 geo copy");
+        // The center-pixel probe (32,32) - inside the quad.
+        int tgp_i = (32 * W + 32) * 4;
+        uint8_t tg_r3a = tgfr3a[tgp_i + 2], tg_g3a = tgfr3a[tgp_i + 1], tg_b3a = tgfr3a[tgp_i];
+        uint8_t tg_r3b = tgfr3b[tgp_i + 2], tg_g3b = tgfr3b[tgp_i + 1], tg_b3b = tgfr3b[tgp_i];
+        // Oracle A: the flat-blue perturbed frame. Oracle B: the geometric frame.
+        float tgnx, tgny, tgnz, tgo3[3];
+        tg_tbn(128.0f / 255.0f, 128.0f / 255.0f, 255.0f / 255.0f, 1.0f, 1.0f, &tgnx, &tgny, &tgnz);
+        pbr_oracle(1.0f, 1.0f, 1.0f, tgnx, tgny, tgnz, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, tgo3);
+        uint8_t tger = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[0] * 255.0f + 0.5f));
+        uint8_t tgeg = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[1] * 255.0f + 0.5f));
+        uint8_t tgeb = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[2] * 255.0f + 0.5f));
+        int tgoa_d = abs((int)tg_r3a - (int)tger) <= 1 && abs((int)tg_g3a - (int)tgeg) <= 1 && abs((int)tg_b3a - (int)tgeb) <= 1;
+        pbr_oracle(1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, tgo3);
+        uint8_t tgerb = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[0] * 255.0f + 0.5f));
+        uint8_t tgegb = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[1] * 255.0f + 0.5f));
+        uint8_t tgebb = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[2] * 255.0f + 0.5f));
+        int tgob_d = abs((int)tg_r3b - (int)tgerb) <= 1 && abs((int)tg_g3b - (int)tgegb) <= 1 && abs((int)tg_b3b - (int)tgebb) <= 1;
+        int tg3d = 0;
+        for (size_t k = 0; k < sizeof(tgfr3a); k++) { if (tgfr3a[k] != tgfr3b[k]) tg3d++; }
+        printf("[hdcheck] TG3 flat-blue oracle=%d geo-oracle=%d near-identity framediff=%d px=(%d,%d,%d) orc=(%d,%d,%d)\n",
+               tgoa_d, tgob_d, tg3d, tg_r3a, tg_g3a, tg_b3a, tger, tgeg, tgeb);
+        CHECK(tgoa_d, "TG3 flat-blue frame matches the TBN+pbr oracle (+-1)");
+        CHECK(tgob_d, "TG3 geometric frame matches its oracle (+-1)");
+        CHECK(tg3d <= 8, "TG3 flat-blue near-identity band (measured, then pinned)");
+        // TG4. RED-DOMINANT TILT + ORACLE + CONSUMPTION: rebind (255,128,255):
+        // t = (1, 0.004, 1) -> n' tilts ~45 deg toward the tangent. The frame
+        // matches its oracle AND DIFFERS from the geometric reference beyond
+        // the near-identity band (the tilt is CONSUMED - at ambient 0 the B
+        // channel reads ~181 vs the geometric 255, the demo leg's measured
+        // saturation lesson inverted into a discriminator).
+        static uint8_t tgpx_red[64];
+        for (int k = 0; k < 16; k++) { tgpx_red[k*4] = 255; tgpx_red[k*4+1] = 128; tgpx_red[k*4+2] = 255; tgpx_red[k*4+3] = 255; }
+        CHECK(nh3d_set_slot_texture_3d(1, tgpx_red, 4, 4) == 0, "TG4 NRM rebind rc");
+        static uint8_t tgfr4[W * H * 4];
+        CHECK(TG_TAN_DRAW(malA, 0.0f, 1) == 0, "TG4 tilt draw rc");
+        CHECK(nh_composite() == 0, "TG4 composite");
+        CHECK(nh_copy_pixels(tgfr4, (size_t)(W * H * 4)) == 0, "TG4 copy");
+        uint8_t tg_r4 = tgfr4[tgp_i + 2], tg_g4 = tgfr4[tgp_i + 1], tg_b4 = tgfr4[tgp_i];
+        tg_tbn(255.0f / 255.0f, 128.0f / 255.0f, 255.0f / 255.0f, 1.0f, 1.0f, &tgnx, &tgny, &tgnz);
+        pbr_oracle(1.0f, 1.0f, 1.0f, tgnx, tgny, tgnz, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, tgo3);
+        uint8_t tger4 = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[0] * 255.0f + 0.5f));
+        uint8_t tgeg4 = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[1] * 255.0f + 0.5f));
+        uint8_t tgeb4 = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[2] * 255.0f + 0.5f));
+        int tgo4_d = abs((int)tg_r4 - (int)tger4) <= 1 && abs((int)tg_g4 - (int)tgeg4) <= 1 && abs((int)tg_b4 - (int)tgeb4) <= 1;
+        int tg4d = 0;
+        for (size_t k = 0; k < sizeof(tgfr3b); k++) { if (tgfr3b[k] != tgfr4[k]) tg4d++; }
+        printf("[hdcheck] TG4 tilt oracle=%d consumed framediff=%d px=(%d,%d,%d) orc=(%d,%d,%d)\n",
+               tgo4_d, tg4d, tg_r4, tg_g4, tg_b4, tger4, tgeg4, tgeb4);
+        CHECK(tgo4_d, "TG4 red-tilt frame matches the TBN+pbr oracle (+-1)");
+        CHECK(tg4d > 8, "TG4 red tilt CONSUMED (differs beyond the near-identity band)");
+        // TG5. HANDEDNESS MIRROR (the sign fold is load-bearing): green-
+        // dominant (128,255,255) under malB = (0.6,0.8,0) - OFF-AXIS, because
+        // with malA the kernel would be blind to the bitangent's y-sign (every
+        // dot rides the z axis). The w=+1 frame lights; the w=-1 twin (a
+        // stride-48 stream copy with the w lane flipped - the C-side gate still
+        // passes, every vertex carries a frame) folds B' the other way and
+        // lands in shadow (nol < 0 -> the facing guard). Each frame matches its
+        // oracle AND the two frames DIFFER.
+        static uint8_t tgpx_green[64];
+        for (int k = 0; k < 16; k++) { tgpx_green[k*4] = 128; tgpx_green[k*4+1] = 255; tgpx_green[k*4+2] = 255; tgpx_green[k*4+3] = 255; }
+        CHECK(nh3d_set_slot_texture_3d(1, tgpx_green, 4, 4) == 0, "TG5 NRM rebind rc");
+        static float tgv_m[4 * 12];
+        memcpy(tgv_m, tgv, sizeof(tgv));
+        for (int k = 0; k < 4; k++) tgv_m[k * 12 + 11] = -1.0f;
+        static uint8_t tgfr5a[W * H * 4], tgfr5b[W * H * 4];
+        CHECK(nh_draw_mesh_tan_3d(tgv, 4, tgi, 6, tgvp, malB, 0.0f, 1) == 0, "TG5 w+1 draw rc");
+        CHECK(nh_composite() == 0, "TG5 w+1 composite");
+        CHECK(nh_copy_pixels(tgfr5a, (size_t)(W * H * 4)) == 0, "TG5 w+1 copy");
+        CHECK(nh_draw_mesh_tan_3d(tgv_m, 4, tgi, 6, tgvp, malB, 0.0f, 1) == 0, "TG5 w-1 draw rc");
+        CHECK(nh_composite() == 0, "TG5 w-1 composite");
+        CHECK(nh_copy_pixels(tgfr5b, (size_t)(W * H * 4)) == 0, "TG5 w-1 copy");
+        uint8_t tg_r5a = tgfr5a[tgp_i + 2], tg_g5a = tgfr5a[tgp_i + 1], tg_b5a = tgfr5a[tgp_i];
+        uint8_t tg_r5b = tgfr5b[tgp_i + 2], tg_g5b = tgfr5b[tgp_i + 1], tg_b5b = tgfr5b[tgp_i];
+        tg_tbn(128.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f, 1.0f, 1.0f, &tgnx, &tgny, &tgnz);
+        pbr_oracle(1.0f, 1.0f, 1.0f, tgnx, tgny, tgnz, 0.0f, 0.0f, 1.0f, 0.6f, 0.8f, 0.0f, 0.6f, 0.8f, 0.0f, 0.0f, 1.0f, tgo3);
+        uint8_t tger5a = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[0] * 255.0f + 0.5f));
+        uint8_t tgeg5a = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[1] * 255.0f + 0.5f));
+        uint8_t tgeb5a = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[2] * 255.0f + 0.5f));
+        tg_tbn(128.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f, -1.0f, 1.0f, &tgnx, &tgny, &tgnz);
+        pbr_oracle(1.0f, 1.0f, 1.0f, tgnx, tgny, tgnz, 0.0f, 0.0f, 1.0f, 0.6f, 0.8f, 0.0f, 0.6f, 0.8f, 0.0f, 0.0f, 1.0f, tgo3);
+        uint8_t tger5b = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[0] * 255.0f + 0.5f));
+        uint8_t tgeg5b = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[1] * 255.0f + 0.5f));
+        uint8_t tgeb5b = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[2] * 255.0f + 0.5f));
+        int tgo5a_d = abs((int)tg_r5a - (int)tger5a) <= 1 && abs((int)tg_g5a - (int)tgeg5a) <= 1 && abs((int)tg_b5a - (int)tgeb5a) <= 1;
+        int tgo5b_d = abs((int)tg_r5b - (int)tger5b) <= 1 && abs((int)tg_g5b - (int)tgeg5b) <= 1 && abs((int)tg_b5b - (int)tgeb5b) <= 1;
+        int tg5d = 0;
+        for (size_t k = 0; k < sizeof(tgfr5a); k++) { if (tgfr5a[k] != tgfr5b[k]) tg5d++; }
+        printf("[hdcheck] TG5 mirror oracle=%d/%d differs framediff=%d wp1=(%d,%d,%d) wm1=(%d,%d,%d)\n",
+               tgo5a_d, tgo5b_d, tg5d, tg_r5a, tg_g5a, tg_b5a, tg_r5b, tg_g5b, tg_b5b);
+        CHECK(tgo5a_d, "TG5 w=+1 frame matches its oracle (+-1)");
+        CHECK(tgo5b_d, "TG5 w=-1 frame matches its oracle (+-1)");
+        CHECK(tg5d > 0, "TG5 handedness mirror DISCRIMINATES (sign fold load-bearing)");
+        // TG6. NRM-ABSENT byte-identity: clear kind 1 -> the tan draw routes
+        // through the split path -> the PBR variant's geometric stage == the
+        // reference frame's pipeline + uniforms EXACTLY (framediff 0 -
+        // structural: same pipeline, same uploads, same stride-32 bytes).
+        CHECK(nh3d_clear_slot_texture_3d(1) == 0, "TG6 NRM clear rc");
+        static uint8_t tgfr6[W * H * 4];
+        CHECK(TG_TAN_DRAW(malA, 0.0f, 1) == 0, "TG6 absent draw rc");
+        CHECK(nh_composite() == 0, "TG6 composite");
+        CHECK(nh_copy_pixels(tgfr6, (size_t)(W * H * 4)) == 0, "TG6 copy");
+        int tg6d = 0;
+        for (size_t k = 0; k < sizeof(tgfr3b); k++) { if (tgfr3b[k] != tgfr6[k]) tg6d++; }
+        printf("[hdcheck] TG6 absent framediff=%d\n", tg6d);
+        CHECK(tg6d == 0, "TG6 cleared NRM renders byte-identically to the geometric frame");
+        // TG7. GATE FALLBACK (partial-tangent frame): zero vertex 2's tan_w on
+        // a stream copy -> the C-side per-draw gate fails -> the split path
+        // renders the geometric normal verbatim (the CPU arm's fallback
+        // semantics at mesh granularity) == the reference frame (framediff 0).
+        static float tgv_p[4 * 12];
+        memcpy(tgv_p, tgv, sizeof(tgv));
+        tgv_p[2 * 12 + 11] = 0.0f;
+        CHECK(nh3d_set_slot_texture_3d(1, tgpx_green, 4, 4) == 0, "TG7 NRM rebind rc");
+        static uint8_t tgfr7[W * H * 4];
+        CHECK(nh_draw_mesh_tan_3d(tgv_p, 4, tgi, 6, tgvp, malA, 0.0f, 1) == 0, "TG7 gate draw rc");
+        CHECK(nh_composite() == 0, "TG7 composite");
+        CHECK(nh_copy_pixels(tgfr7, (size_t)(W * H * 4)) == 0, "TG7 copy");
+        int tg7d = 0;
+        for (size_t k = 0; k < sizeof(tgfr3b); k++) { if (tgfr3b[k] != tgfr7[k]) tg7d++; }
+        printf("[hdcheck] TG7 gate-fallback framediff=%d\n", tg7d);
+        CHECK(tg7d == 0, "TG7 partial-tangent frame falls back to the geometric normal");
+        // TG8. NRM SCALE: NaN/inf refuse (rc 1, no mutation); 2.0 changes the
+        // frame vs 1.0 (pad2 CONSUMED); restore 1.0.
+        float tgs_nan = 0.0f / 0.0f;
+        float tgs_inf = 1.0f / 0.0f;
+        CHECK(nh3d_set_material_nrm_scale_3d(tgs_nan) == 1, "TG8 NaN scale REFUSED");
+        CHECK(nh3d_set_material_nrm_scale_3d(tgs_inf) == 1, "TG8 inf scale REFUSED");
+        CHECK(nh3d_set_material_nrm_scale(NULL, 1.0f) == 1, "TG8 NULL host core REFUSED");
+        CHECK(nh3d_set_material_nrm_scale_3d(2.0f) == 0, "TG8 scale 2.0 rc");
+        static uint8_t tgfr8[W * H * 4];
+        CHECK(TG_TAN_DRAW(malA, 0.0f, 1) == 0, "TG8 scale draw rc");
+        CHECK(nh_composite() == 0, "TG8 composite");
+        CHECK(nh_copy_pixels(tgfr8, (size_t)(W * H * 4)) == 0, "TG8 copy");
+        int tg8d = 0;
+        for (size_t k = 0; k < sizeof(tgfr4); k++) { if (tgfr4[k] != tgfr8[k]) tg8d++; }
+        printf("[hdcheck] TG8 scale-consumed framediff=%d\n", tg8d);
+        CHECK(tg8d > 0, "TG8 nrm_scale CONSUMED (pad2 changes the frame)");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "TG8 scale restore rc");
+        // TG9. DETERMINISM: the flat-blue consumption frame re-rendered
+        // byte-identical (the twin protocol; also == the TG3 frame - no state
+        // drift across the section).
+        CHECK(nh3d_set_slot_texture_3d(1, tgpx_flat, 4, 4) == 0, "TG9 NRM rebind rc");
+        static uint8_t tgfr9a[W * H * 4], tgfr9b[W * H * 4];
+        CHECK(TG_TAN_DRAW(malA, 0.0f, 1) == 0, "TG9 twin 1 rc");
+        CHECK(nh_composite() == 0, "TG9 twin 1 composite");
+        CHECK(nh_copy_pixels(tgfr9a, (size_t)(W * H * 4)) == 0, "TG9 twin 1 copy");
+        CHECK(TG_TAN_DRAW(malA, 0.0f, 1) == 0, "TG9 twin 2 rc");
+        CHECK(nh_composite() == 0, "TG9 twin 2 composite");
+        CHECK(nh_copy_pixels(tgfr9b, (size_t)(W * H * 4)) == 0, "TG9 twin 2 copy");
+        int tg9d = 0, tg9c = 0;
+        for (size_t k = 0; k < sizeof(tgfr9a); k++) { if (tgfr9a[k] != tgfr9b[k]) tg9d++; }
+        for (size_t k = 0; k < sizeof(tgfr3a); k++) { if (tgfr3a[k] != tgfr9a[k]) tg9c++; }
+        printf("[hdcheck] TG9 determinism framediff=%d vs-tg3 framediff=%d\n", tg9d, tg9c);
+        CHECK(tg9d == 0, "TG9 twin renders byte-identical (determinism)");
+        CHECK(tg9c == 0, "TG9 frame matches the TG3 flat-blue frame (no state drift)");
+        // TG10. terminal hygiene + the error counter STILL at the baseline.
+        CHECK(nh3d_error_gen() == tggen0, "TG10 error counter unchanged across the whole section");
+        CHECK(nh3d_clear_slot_texture_3d(1) == 0, "TG10 NRM clear rc");
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "TG10 PBR off rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "TG10 scale restore rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "TG10 material restore rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "TG10 emission restore rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "TG10 unlit restore rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "TG10 alpha restore rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "TG10 occ strength restore rc");
+    }
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

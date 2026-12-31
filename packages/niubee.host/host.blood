@@ -78,6 +78,23 @@ extern service NiubeeRender3d {
     fn nh_draw_mesh_3d(@ptr verts: [f32], nv: u64, @ptr idx: [u16], ni: u64,
                        @ptr view_proj: [f32], @ptr light: [f32], ambient: f32,
                        clear_first: i32) -> i32 = "nh_draw_mesh_3d"
+    /// Arc C part 12: the GPU TANGENT-lane draw entry. `verts` is the stride-48
+    /// stream runtime/mesh3d.blood's mesh_flatten_tan produces (12 floats per
+    /// vertex: pos3 nrm3 uv2 tan4; the first 8 floats per vertex are
+    /// BYTE-IDENTICAL to nh_draw_mesh_3d's stride-32 layout). ROUTING
+    /// (split-when-inert): NRM consumption activates iff ALL THREE hold - the
+    /// per-draw tangent gate passes (EVERY vertex's tan_w != 0), the PBR knob
+    /// is ON, and an NRM slot texture is bound (kind 1 of
+    /// nh3d_set_slot_texture_3d) - and the draw runs through the tan-NRM
+    /// pipeline variant (fs_mesh_pbr_tbn: the R137-mirrored TBN construction).
+    /// EVERY other state SPLITS the stream back to stride-32 and delegates to
+    /// nh_draw_mesh_3d's chain verbatim, so a tangent-bearing mesh renders
+    /// IDENTICALLY to its tangent-less twin whenever no NRM is consumed (the
+    /// plumbing-inertness contract). Same validation + return form as
+    /// nh_draw_mesh_3d. See render3d_common.h's ARC-C-PART-12 section.
+    fn nh_draw_mesh_tan_3d(@ptr verts: [f32], nv: u64, @ptr idx: [u16], ni: u64,
+                           @ptr view_proj: [f32], @ptr light: [f32], ambient: f32,
+                           clear_first: i32) -> i32 = "nh_draw_mesh_tan_3d"
 }
 
 // ---- U2 route B signed-off depth lane (round 96) --------------------------
@@ -446,14 +463,25 @@ extern service NiubeeDepth3d {
     /// (consumption, not contents). Returns 0 on success, 1 on refusal. See
     /// render3d_common.h's ARC-C-PART-11 section.
     fn nh3d_set_material_occ_strength_3d(strength: f32) -> i32 = "nh3d_set_material_occ_strength_3d"
+    /// Arc C part 12: the NRM SCALE setter (glTF normalTexture.scale; DEFAULT
+    /// 1.0 = the spec default AND the byte-neutral value). CONSUMPTION:
+    /// fs_mesh_pbr_tbn scales the X/Y normal-map decode components by it
+    /// (t = ((2r-1)*sc, (2g-1)*sc, 2b-1) - the sw3d lane's op order; every
+    /// other stage ignores the field). DOMAIN (mirrors the sw3d lane's
+    /// contract EXACTLY): ANY FINITE value accepted - PASS-THROUGH with NO
+    /// clamp. NON-FINITE refuses closed. FAIL-CLOSED: NULL host / non-finite
+    /// scale -> rc 1 with NO state mutation and NO GPU work. NO invalidation
+    /// clear (consumption, not contents). Returns 0 on success, 1 on refusal.
+    /// See render3d_common.h's ARC-C-PART-12 section.
+    fn nh3d_set_material_nrm_scale_3d(scale: f32) -> i32 = "nh3d_set_material_nrm_scale_3d"
     /// Arc C part 11: the GPU-lane SLOT-TEXTURE setter (per-kind user texture
     /// REPLACES the module-owned 1x1 white default at bindings 7/8/9 of the
     /// mesh lane's layouts). KIND mirrors the runtime GLTF_SLOT_* numbering
     /// EXACTLY so the import bridge passes GltfSlot.kind verbatim: 0 = MR
-    /// (metallicRoughness), 2 = OCC (occlusion), 3 = EMI (emissive); 1 = NRM
-    /// REFUSES CLOSED (normal mapping stays deferred - no tangent frame exists
-    /// on the mesh lane, the R136 assessment stands); anything else refuses
-    /// closed. PIXELS: RGBA8 row-major top-row-first (the GltfTex.rgba
+    /// (metallicRoughness), 1 = NRM (normal - Arc C part 12 LIFTED the refusal
+    /// now that the tangent plumbing landed; nh_draw_mesh_tan_3d's routing rule
+    /// reads the handle), 2 = OCC (occlusion), 3 = EMI (emissive); anything
+    /// else refuses closed. PIXELS: RGBA8 row-major top-row-first (the GltfTex.rgba
     /// convention); w/h are the pixel dimensions (int domain; <= 0 refuses
     /// closed before the u32 cast). CONSUMPTION: MR feeds fs_mesh_pbr's GGX
     /// entry per-texel (metallic = B, roughness = G - glTF's packing; factor x

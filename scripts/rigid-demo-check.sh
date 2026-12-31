@@ -67,6 +67,12 @@
 # re-convergence: MEASURED settle 14 / iters 661 / perp 14 micro-rad/s vs the
 # pre-fix premium settle 16 / iters 923 / perp 34 milli; the re-based contract
 # bands pin the closure so a phase-3b revert fires them) -
+# PLUS the R138 posload witness (posload_collapse: the five-box exact-contact
+# column's settled penetration profile under the box-lane position-projection
+# split - partially undamped cyclic projection + the state-invariant early
+# exit; MEASURED worst 12 / bottom 12 / top 10 milli vs the pre-R138 worst
+# ~15 / bottom 18 / top 12; the ok band pins the tightening - worst <= slop +
+# 5 milli, bottom within 4 milli of top - so a damped-factor revert fires it) -
 # NOTE the R134 motor_hold shape change: the terminal linear velocity is now
 # printed in MICRO units (vmic=) as a bounded residual - the merged block
 # lands the coincidence rows Tikhonov-regularized instead of the sequential
@@ -119,6 +125,7 @@ echo "$OUT" | grep -q "\[rigid\] motor_hold drift=[0-9]\+ wz=0 vmic=[0-9]\+ ok=t
 echo "$OUT" | grep -q "\[rigid\] island_sleep_unit settled_at=[1-9][0-9]* unit=true wakes_post=[0-9]\+ resettled_at=[1-9][0-9]* ok=true" || { echo "FAIL: island-sleep unit witness failed (unit sleep / wake payoff?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] hinge_contact budget=8 settle=[1-9][0-9]* iters=[0-9]\+ anchor_err_m=[0-9]\+ ok=true" || { echo "FAIL: R134 merged-hinge reduced-budget witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] merged_angular settle=[1-9][0-9]* iters=[0-9]\+ perp_micro=[0-9]\+ ok=true" || { echo "FAIL: R135 merged-angular witness failed (settle/iteration/perp-residual bands?)"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] posload_collapse settled_at=[1-9][0-9]* worst_milli=[0-9]\+ bot_milli=[0-9]\+ top_milli=[0-9]\+ ok=true" || { echo "FAIL: R138 posload witness failed (chain-compliance collapse bands?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
 

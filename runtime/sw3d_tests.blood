@@ -2181,3 +2181,381 @@ test "sw3d-nrm: Gram-Schmidt orthogonalizes a non-orthogonal tangent" {
     fb_draw_mesh_3d_sw_pbr_mat(mut fb, m, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.5f32, mut d, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_t)
     assert swnrm_px_ok(fb, SWNRM_IDPIX, SWNRM_GS_PX)
 }
+
+
+// ---------------------------------------------------------------------------
+// SAMPLER-APPLICATION witnesses (Arc A deepening part 14 - the sampler CPU
+// arm): the base-texture wrap/filter enums stored by the importer (GltfTex,
+// R124) are CONSUMED by the generalized sw_tex_rgba through the Sw3DMat
+// sampler fields.
+//
+// ORACLE STRATEGY (two layers, per the arc's verification list):
+// - PURE sampling oracles call sw_tex_rgba DIRECTLY (same namespace) with
+//   hand-computed dyadic inputs. The function is pure, so every expected quad
+//   is EXACT (no rasterizer barycentric-rounding ambiguity): REPEAT modulo,
+//   MIRRORED_REPEAT triangle-wave, LINEAR bilinear midpoints, MIPMAP
+//   degradation, and the LINEAR-requires-BOTH-knobs filter rule.
+// - RASTERIZER witnesses call fb_draw_mesh_3d_sw_mat directly (the R135/R136/
+//   R137 isolation pattern) and prove the Sw3DMat sampler fields REACH the
+//   sampler (REPEAT != CLAMP bytes; LINEAR != NEAREST bytes), plus pinned
+//   pixels on the documented swmq_uv geometry.
+// - ABSENT-sampler byte-identity extends the R136 triple-witness pattern, and
+//   the wire accessor test pins gltf_mat_slots_wire's base-sampler wiring
+//   element-wise. Every comparison is element-wise; nothing here touches the
+//   pre-existing entries (additive slice - all prior suites stay unchanged).
+// ---------------------------------------------------------------------------
+
+test "sw3d-sampler: REPEAT wrap exactness (pure sampling oracle)" {
+    // 4x1 texture [T0,T1,T2,T3] = (10,20,30)/(40,50,60)/(70,80,90)/(100,110,120),
+    // alpha 255. NEAREST filter (defaults), wrap_s = REPEAT (10497), wrap_t =
+    // CLAMP (33071). v = 0.5 -> py = 0.5 -> row 0 (ths = 1). Hand-computed:
+    //   u = 0.125 -> px = 0.5  -> floor(0.5/4)=0, wp=0.5      -> ix 0 -> T0
+    //   u = 1.125 -> px = 4.5  -> floor(4.5/4)=1, wp=0.5      -> ix 0 -> T0 (WRAPPED)
+    //   u = -0.125 -> px = -0.5 -> floor(-0.125)=-1, wp=3.5   -> ix 3 -> T3 (NEG wrap)
+    //   u = 1.625 -> px = 6.5  -> floor(6.5/4)=1, wp=2.5      -> ix 2 -> T2
+    let tex = Vec.filled<u8>(16u64, 0u8)
+    tex[0u64] = 10u8
+    tex[1u64] = 20u8
+    tex[2u64] = 30u8
+    tex[3u64] = 255u8
+    tex[4u64] = 40u8
+    tex[5u64] = 50u8
+    tex[6u64] = 60u8
+    tex[7u64] = 255u8
+    tex[8u64] = 70u8
+    tex[9u64] = 80u8
+    tex[10u64] = 90u8
+    tex[11u64] = 255u8
+    tex[12u64] = 100u8
+    tex[13u64] = 110u8
+    tex[14u64] = 120u8
+    tex[15u64] = 255u8
+    // In-range sample lands on T0.
+    let q0 = sw_tex_rgba(tex.view_of(), 4u64, 1u64, 0.125f32, 0.5f32, 10497u64, 33071u64, 9728u64, 9728u64)
+    assert q0.0 == 10u8 && q0.1 == 20u8 && q0.2 == 30u8 && q0.3 == 255u8
+    // u beyond 1 wraps back to T0 (REPEAT), NOT clamped to T3.
+    let q1 = sw_tex_rgba(tex.view_of(), 4u64, 1u64, 1.125f32, 0.5f32, 10497u64, 33071u64, 9728u64, 9728u64)
+    assert q1.0 == 10u8 && q1.1 == 20u8 && q1.2 == 30u8 && q1.3 == 255u8
+    // Negative u wraps forward to T3.
+    let q2 = sw_tex_rgba(tex.view_of(), 4u64, 1u64, -0.125f32, 0.5f32, 10497u64, 33071u64, 9728u64, 9728u64)
+    assert q2.0 == 100u8 && q2.1 == 110u8 && q2.2 == 120u8 && q2.3 == 255u8
+    // u = 1.625 wraps to T2.
+    let q3 = sw_tex_rgba(tex.view_of(), 4u64, 1u64, 1.625f32, 0.5f32, 10497u64, 33071u64, 9728u64, 9728u64)
+    assert q3.0 == 70u8 && q3.1 == 80u8 && q3.2 == 90u8 && q3.3 == 255u8
+    // TEETH direction: the SAME u = 1.125 under CLAMP lands on T3 (edge clamp),
+    // proving the wrap enum - not the coordinate - drives the difference.
+    let qc = sw_tex_rgba(tex.view_of(), 4u64, 1u64, 1.125f32, 0.5f32, 33071u64, 33071u64, 9728u64, 9728u64)
+    assert qc.0 == 100u8 && qc.1 == 110u8 && qc.2 == 120u8 && qc.3 == 255u8
+    let qcn = sw_tex_rgba(tex.view_of(), 4u64, 1u64, -0.125f32, 0.5f32, 33071u64, 33071u64, 9728u64, 9728u64)
+    assert qcn.0 == 10u8 && qcn.1 == 20u8 && qcn.2 == 30u8 && qcn.3 == 255u8
+}
+
+test "sw3d-sampler: MIRRORED_REPEAT triangle-wave exactness (pure oracle)" {
+    // Same 4x1 texture. wrap_s = MIRRORED_REPEAT (33648): triangle-wave fold
+    // into [0, size] (period = 2*size = 8). Hand-computed:
+    //   u = 0.125 -> px = 0.5  -> m=0.5 < 4  -> c=0.5        -> ix 0 -> T0
+    //   u = 1.125 -> px = 4.5  -> m=4.5 >= 4 -> c=8-4.5=3.5  -> ix 3 -> T3 (MIRRORED)
+    //   u = -0.125 -> px = -0.5 -> m=7.5 >= 4 -> c=8-7.5=0.5 -> ix 0 -> T0 (symmetry)
+    //   u = 1.625 -> px = 6.5  -> m=6.5 >= 4 -> c=8-6.5=1.5  -> ix 1 -> T1
+    let tex = Vec.filled<u8>(16u64, 0u8)
+    tex[0u64] = 10u8
+    tex[1u64] = 20u8
+    tex[2u64] = 30u8
+    tex[3u64] = 255u8
+    tex[4u64] = 40u8
+    tex[5u64] = 50u8
+    tex[6u64] = 60u8
+    tex[7u64] = 255u8
+    tex[8u64] = 70u8
+    tex[9u64] = 80u8
+    tex[10u64] = 90u8
+    tex[11u64] = 255u8
+    tex[12u64] = 100u8
+    tex[13u64] = 110u8
+    tex[14u64] = 120u8
+    tex[15u64] = 255u8
+    let q0 = sw_tex_rgba(tex.view_of(), 4u64, 1u64, 0.125f32, 0.5f32, 33648u64, 33071u64, 9728u64, 9728u64)
+    assert q0.0 == 10u8 && q0.1 == 20u8 && q0.2 == 30u8 && q0.3 == 255u8
+    // Mirrored: u = 1.125 folds back onto T3 (REPEAT would have given T0).
+    let q1 = sw_tex_rgba(tex.view_of(), 4u64, 1u64, 1.125f32, 0.5f32, 33648u64, 33071u64, 9728u64, 9728u64)
+    assert q1.0 == 100u8 && q1.1 == 110u8 && q1.2 == 120u8 && q1.3 == 255u8
+    // Triangle-wave symmetry: u = -0.125 mirrors onto T0 (same as u = +0.125).
+    let q2 = sw_tex_rgba(tex.view_of(), 4u64, 1u64, -0.125f32, 0.5f32, 33648u64, 33071u64, 9728u64, 9728u64)
+    assert q2.0 == 10u8 && q2.1 == 20u8 && q2.2 == 30u8 && q2.3 == 255u8
+    let q3 = sw_tex_rgba(tex.view_of(), 4u64, 1u64, 1.625f32, 0.5f32, 33648u64, 33071u64, 9728u64, 9728u64)
+    assert q3.0 == 40u8 && q3.1 == 50u8 && q3.2 == 60u8 && q3.3 == 255u8
+}
+
+test "sw3d-sampler: LINEAR bilinear exactness (pure oracle, dyadic)" {
+    // 2x1 texture T0 = (100,100,100), T1 = (200,200,200), alpha 255. LINEAR/LINEAR
+    // (mag = min = 9985), CLAMP wrap. v = 0.5 -> py = 0.5 -> single row (ths = 1,
+    // y-neighbors both row 0, so the blend reduces to the x axis). Weights are
+    // dyadic, texels dyadic -> every product/sum is EXACT in f32.
+    //   u = 0.25 -> px = 0.5 -> ix0=0 fx=0.5 ix1=1 -> 100*.5 + 200*.5 = 150
+    //   u = 0.125 -> px = 0.25 -> fx=0.25 -> 100*.75 + 200*.25 = 125
+    //   u = 0.75 -> px = 1.5 -> ix0=1 fx=0.5 ix1=1 (clamped) -> flat T1 = 200
+    //   u = 1.25 -> px clamped to 2 -> edge -> flat T1 = 200
+    let tex = Vec.filled<u8>(8u64, 0u8)
+    tex[0u64] = 100u8
+    tex[1u64] = 100u8
+    tex[2u64] = 100u8
+    tex[3u64] = 255u8
+    tex[4u64] = 200u8
+    tex[5u64] = 200u8
+    tex[6u64] = 200u8
+    tex[7u64] = 255u8
+    // Midpoint between T0 and T1: exact 150.
+    let q0 = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 0.25f32, 0.5f32, 33071u64, 33071u64, 9985u64, 9985u64)
+    assert q0.0 == 150u8 && q0.1 == 150u8 && q0.2 == 150u8 && q0.3 == 255u8
+    // Quarter point: exact 125.
+    let q1 = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 0.125f32, 0.5f32, 33071u64, 33071u64, 9985u64, 9985u64)
+    assert q1.0 == 125u8 && q1.1 == 125u8 && q1.2 == 125u8 && q1.3 == 255u8
+    // Past the last texel center: edge-clamped flat T1.
+    let q2 = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 0.75f32, 0.5f32, 33071u64, 33071u64, 9985u64, 9985u64)
+    assert q2.0 == 200u8 && q2.1 == 200u8 && q2.2 == 200u8 && q2.3 == 255u8
+    let q3 = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 1.25f32, 0.5f32, 33071u64, 33071u64, 9985u64, 9985u64)
+    assert q3.0 == 200u8 && q3.1 == 200u8 && q3.2 == 200u8 && q3.3 == 255u8
+    // TEETH direction: the SAME u = 0.25 under NEAREST lands on T0 = 100 (no
+    // interpolation), proving the filter enum drives the blend.
+    let qn = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 0.25f32, 0.5f32, 33071u64, 33071u64, 9728u64, 9728u64)
+    assert qn.0 == 100u8 && qn.1 == 100u8 && qn.2 == 100u8 && qn.3 == 255u8
+}
+
+test "sw3d-sampler: MIPMAP degradation + filter AND-rule (pure oracle)" {
+    // 2x1 texture T0 = 100, T1 = 200 (as the LINEAR witness). The lane has no
+    // mipmaps, so MIPMAP minFilter variants degrade to their base filter
+    // (sw_mip_degrade): 9984 -> 9728, 9986 -> 9985, 9987 -> 9985. The filter
+    // rule is LINEAR iff BOTH mag AND degraded-min equal 9985 (AND). Sample at
+    // u = 0.25 (px = 0.5): LINEAR -> 150, NEAREST -> 100.
+    let tex = Vec.filled<u8>(8u64, 0u8)
+    tex[0u64] = 100u8
+    tex[1u64] = 100u8
+    tex[2u64] = 100u8
+    tex[3u64] = 255u8
+    tex[4u64] = 200u8
+    tex[5u64] = 200u8
+    tex[6u64] = 200u8
+    tex[7u64] = 255u8
+    // Degradation: 9986 (LINEAR_MIPMAP_NEAREST) and 9987 (LINEAR_MIPMAP_LINEAR)
+    // both degrade to LINEAR -> identical bytes to min = 9985.
+    let qa = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 0.25f32, 0.5f32, 33071u64, 33071u64, 9986u64, 9985u64)
+    let qb = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 0.25f32, 0.5f32, 33071u64, 33071u64, 9987u64, 9985u64)
+    let qc = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 0.25f32, 0.5f32, 33071u64, 33071u64, 9985u64, 9985u64)
+    assert qa.0 == 150u8 && qb.0 == 150u8 && qc.0 == 150u8
+    // Degradation: 9984 (NEAREST_MIPMAP_NEAREST) degrades to NEAREST -> identical
+    // bytes to min = 9728 (NOT 150: the AND rule keeps it sharp despite mag LINEAR).
+    let qd = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 0.25f32, 0.5f32, 33071u64, 33071u64, 9984u64, 9985u64)
+    let qe = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 0.25f32, 0.5f32, 33071u64, 33071u64, 9728u64, 9985u64)
+    assert qd.0 == 100u8 && qe.0 == 100u8
+    // AND rule: mag LINEAR + min NEAREST -> NEAREST (100), NOT 150.
+    let qf = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 0.25f32, 0.5f32, 33071u64, 33071u64, 9728u64, 9985u64)
+    assert qf.0 == 100u8
+    // AND rule: mag NEAREST + min LINEAR -> NEAREST (100), NOT 150.
+    let qg = sw_tex_rgba(tex.view_of(), 2u64, 1u64, 0.25f32, 0.5f32, 33071u64, 33071u64, 9985u64, 9728u64)
+    assert qg.0 == 100u8
+    // Both LINEAR -> 150 (the qc above); the pair closes the AND truth table.
+    assert qc.0 == 150u8
+}
+
+test "sw3d-sampler: draw entries consume the wrap/filter fields (rasterizer)" {
+    // RASTERIZER consumption proof (the R135/R136/R137 isolation pattern): the
+    // Sw3DMat sampler fields REACH the generalized sw_tex_rgba inside
+    // fb_draw_mesh_3d_sw_mat. Geometry + atlas mirror the existing CLAMP
+    // witness (swmq_uv(-2,3) routes u across [-2,3]; 2x1 atlas [RED, GREEN]);
+    // white albedo + ambient 1 pin k = 1 so out = texel bytes exactly. The
+    // existing test documents the sampled u values (x=6 ~ -1.49, x=32 ~ 0.54,
+    // x=57 ~ 2.49); under REPEAT those wrap to GREEN / GREEN / RED respectively.
+    let m = swmq_uv(-2.0f32, 3.0f32)
+    let atlas = Vec.filled<u8>(8u64, 0u8)
+    atlas[0u64] = 255u8
+    atlas[3u64] = 255u8
+    atlas[5u64] = 255u8
+    atlas[7u64] = 255u8
+    let ident = swmq_ident()
+    // WRAP leg: REPEAT vs the default CLAMP must diverge (x=6 and x=57 flip).
+    let mat_rep = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    mat_rep.wrap_s = 10497u64
+    let fb_rep = fb_new(64u64, 64u64)
+    let d_rep = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let n_rep = fb_draw_mesh_3d_sw_mat(mut fb_rep, m, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut d_rep, atlas.view_of(), 2u64, 1u64, mat_rep)
+    assert n_rep == 2u64
+    // x=6 (u ~ -1.49): REPEAT wraps to GREEN (CLAMP keeps RED).
+    assert swpix(fb_rep, 6u64, 32u64, 0u64) == 0u8
+    assert swpix(fb_rep, 6u64, 32u64, 1u64) == 255u8
+    assert swpix(fb_rep, 6u64, 32u64, 2u64) == 0u8
+    // x=32 (u ~ 0.54): in-range GREEN under both wraps.
+    assert swpix(fb_rep, 32u64, 32u64, 1u64) == 255u8
+    // x=57 (u ~ 2.49): REPEAT wraps to RED (CLAMP keeps GREEN).
+    assert swpix(fb_rep, 57u64, 32u64, 0u64) == 255u8
+    assert swpix(fb_rep, 57u64, 32u64, 1u64) == 0u8
+    // The CLAMP twin (defaults) renders the historical bytes - divergence proof.
+    let mat_clamp = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    let fb_clamp = fb_new(64u64, 64u64)
+    let d_clamp = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_clamp, m, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut d_clamp, atlas.view_of(), 2u64, 1u64, mat_clamp)
+    assert swpix(fb_clamp, 6u64, 32u64, 0u64) == 255u8
+    assert swpix(fb_clamp, 57u64, 32u64, 0u64) == 0u8
+    let wdiff = 0u64
+    let wi = 0u64
+    while wi < fb_rep.px.len() {
+        if fb_rep.px[wi] != fb_clamp.px[wi] { wdiff = wdiff + 1u64 }
+        wi = wi + 1u64
+    }
+    assert wdiff > 0u64
+    // FILTER leg: LINEAR/LINEAR vs the default NEAREST must diverge (boundary
+    // pixels blend). The exact bilinear math is pinned by the pure oracle above;
+    // this leg proves the filter fields reach the sampler through the entry.
+    let mat_lin = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    mat_lin.mag_filter = 9985u64
+    mat_lin.min_filter = 9985u64
+    let fb_lin = fb_new(64u64, 64u64)
+    let d_lin = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_lin, m, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut d_lin, atlas.view_of(), 2u64, 1u64, mat_lin)
+    let fdiff = 0u64
+    let fi = 0u64
+    while fi < fb_lin.px.len() {
+        if fb_lin.px[fi] != fb_clamp.px[fi] { fdiff = fdiff + 1u64 }
+        fi = fi + 1u64
+    }
+    assert fdiff > 0u64
+}
+
+test "sw3d-sampler: absent-sampler byte-identity (regression guard, extended triple)" {
+    // Extends the R136 triple-witness pattern to the sampler fields. THREE
+    // renders must agree byte-for-byte: (a) the bare literal (sampler fields
+    // defaulted - every pre-existing test in this file is this shape), (b) the
+    // literal with ALL FOUR sampler fields EXPLICITLY at their absent defaults
+    // (CLAMP/CLAMP/NEAREST/NEAREST), (c) a record wired by gltf_mat_slots_wire
+    // from a base GltfTex declaring CLAMP_TO_EDGE + NEAREST (resolver-supplied
+    // records with the lane convention are inert). A REPEAT twin MUST diverge
+    // (the fields are load-bearing, not vacuous). Geometry mirrors the CLAMP
+    // witness so u leaves [0,1] and the wrap is observable.
+    let m = swmq_uv(-2.0f32, 3.0f32)
+    let atlas = Vec.filled<u8>(8u64, 0u8)
+    atlas[0u64] = 255u8
+    atlas[3u64] = 255u8
+    atlas[5u64] = 255u8
+    atlas[7u64] = 255u8
+    let ident = swmq_ident()
+    // (a) bare literal.
+    let mat_a = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    let fb_a = fb_new(64u64, 64u64)
+    let da = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let na = fb_draw_mesh_3d_sw_mat(mut fb_a, m, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut da, atlas.view_of(), 2u64, 1u64, mat_a)
+    assert na == 2u64
+    assert swpix(fb_a, 6u64, 32u64, 0u64) == 255u8
+    // (b) explicit absent defaults.
+    let mat_b = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true, wrap_s: 33071u64, wrap_t: 33071u64, min_filter: 9728u64, mag_filter: 9728u64 }
+    let fb_b = fb_new(64u64, 64u64)
+    let db = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_b, m, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut db, atlas.view_of(), 2u64, 1u64, mat_b)
+    // (c) wired from a CLAMP/NEAREST base GltfTex.
+    let t_clamp = GltfTex { w: 2u64, h: 1u64, rgba: atlas.clone(), wrap_s: 33071i64, wrap_t: 33071i64, min_filter: 9728i64, mag_filter: 9728i64 }
+    let gm = GltfMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, base_tex: 0i64, unlit: false }
+    let mats = Vec.new<GltfMat>()
+    mats.push(gm)
+    let texs = Vec.new<GltfTex>()
+    texs.push(t_clamp)
+    let slots = Vec.new<GltfSlot>()
+    let imp = GltfImport { ok: true, err: 0u64, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: mats, reports: Vec.new<GltfReport>(), texs: texs, mat_slots: slots, skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+    let mat_c = gltf_mat_slots_wire(mat_a.clone(), imp, 0i64)
+    assert mat_c.wrap_s == 33071u64 && mat_c.min_filter == 9728u64
+    let fb_c = fb_new(64u64, 64u64)
+    let dc = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_c, m, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut dc, atlas.view_of(), 2u64, 1u64, mat_c)
+    let i = 0u64
+    while i < fb_a.px.len() {
+        assert fb_a.px[i] == fb_b.px[i]
+        assert fb_a.px[i] == fb_c.px[i]
+        i = i + 1u64
+    }
+    // TEETH: a REPEAT twin diverges (the wired/bare fields are load-bearing).
+    let mat_r = mat_a.clone()
+    mat_r.wrap_s = 10497u64
+    let fb_r = fb_new(64u64, 64u64)
+    let dr = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_r, m, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut dr, atlas.view_of(), 2u64, 1u64, mat_r)
+    let rdiff = 0u64
+    let ri = 0u64
+    while ri < fb_a.px.len() {
+        if fb_a.px[ri] != fb_r.px[ri] { rdiff = rdiff + 1u64 }
+        ri = ri + 1u64
+    }
+    assert rdiff > 0u64
+}
+
+test "sw3d-sampler: gltf_mat_slots_wire wires the base sampler element-wise (accessor)" {
+    // The part-14 wire extension: the resolved baseColorTexture's sampler enums
+    // land on the record element-wise. A distinctive base texture (MIRRORED /
+    // REPEAT / 9986 / 9985) pins each field; skip faces pin the graceful
+    // no-wire (base_tex = -1 and mid out of range keep today's-convention
+    // defaults). Slot wiring is untouched (empty mat_slots here).
+    let t_base = GltfTex { w: 2u64, h: 2u64, rgba: Vec.filled<u8>(16u64, 111u8), wrap_s: 33648i64, wrap_t: 10497i64, min_filter: 9986i64, mag_filter: 9985i64 }
+    let gm = GltfMat { albedo_r: 0.25f32, albedo_g: 0.5f32, albedo_b: 0.75f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, base_tex: 0i64, unlit: false }
+    let mats = Vec.new<GltfMat>()
+    mats.push(gm)
+    let texs = Vec.new<GltfTex>()
+    texs.push(t_base)
+    let slots = Vec.new<GltfSlot>()
+    let imp = GltfImport { ok: true, err: 0u64, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: mats, reports: Vec.new<GltfReport>(), texs: texs.clone(), mat_slots: slots, skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+    let base = Sw3DMat { albedo_r: 0.25f32, albedo_g: 0.5f32, albedo_b: 0.75f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    let out = gltf_mat_slots_wire(base.clone(), imp, 0i64)
+    assert out.wrap_s == 33648u64
+    assert out.wrap_t == 10497u64
+    assert out.min_filter == 9986u64
+    assert out.mag_filter == 9985u64
+    // The input record stays at its defaults (clone semantics).
+    assert base.wrap_s == 33071u64 && base.min_filter == 9728u64
+    // Skip face 1: base_tex = -1 keeps the defaults (no texture, no sampler).
+    let gm_x = GltfMat { albedo_r: 0.25f32, albedo_g: 0.5f32, albedo_b: 0.75f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, base_tex: -1i64, unlit: false }
+    let mats_x = Vec.new<GltfMat>()
+    mats_x.push(gm_x)
+    let imp_x = GltfImport { ok: true, err: 0u64, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: mats_x, reports: Vec.new<GltfReport>(), texs: texs.clone(), mat_slots: Vec.new<GltfSlot>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+    let out_x = gltf_mat_slots_wire(base.clone(), imp_x, 0i64)
+    assert out_x.wrap_s == 33071u64 && out_x.wrap_t == 33071u64 && out_x.min_filter == 9728u64 && out_x.mag_filter == 9728u64
+    // Skip face 2: mid out of range leaves the record alone.
+    let out_oob = gltf_mat_slots_wire(base.clone(), imp, 5i64)
+    assert out_oob.wrap_s == 33071u64 && out_oob.min_filter == 9728u64
+}
+
+test "sw3d-sampler: sampler renders are byte-deterministic" {
+    // Double-render with REPEAT wrap + LINEAR filter active (the full sampler
+    // surface exercised): element-wise identical framebuffer bytes + real
+    // painted coverage. Determinism is paramount; the sampler path adds no
+    // state, so two runs agree exactly.
+    let m = swmq_uv(-2.0f32, 3.0f32)
+    let atlas = Vec.filled<u8>(8u64, 0u8)
+    atlas[0u64] = 200u8
+    atlas[1u64] = 100u8
+    atlas[2u64] = 50u8
+    atlas[3u64] = 255u8
+    atlas[4u64] = 50u8
+    atlas[5u64] = 150u8
+    atlas[6u64] = 220u8
+    atlas[7u64] = 255u8
+    let mat = Sw3DMat { albedo_r: 0.75f32, albedo_g: 0.5f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.5f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    mat.wrap_s = 10497u64
+    mat.mag_filter = 9985u64
+    mat.min_filter = 9985u64
+    let fa = fb_new(48u64, 48u64)
+    let da = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_mat(mut fa, m, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut da, atlas.view_of(), 2u64, 1u64, mat)
+    assert n == 2u64
+    let fb2 = fb_new(48u64, 48u64)
+    let db = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb2, m, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut db, atlas.view_of(), 2u64, 1u64, mat)
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == fb2.px[i]
+        i = i + 1u64
+    }
+    let painted = 0u64
+    let j = 0u64
+    while j < fa.px.len() {
+        if fa.px[j + 3u64] == 255u8 && (fa.px[j] != 0u8 || fa.px[j + 1u64] != 0u8 || fa.px[j + 2u64] != 0u8) {
+            painted = painted + 1u64
+        }
+        j = j + 4u64
+    }
+    assert painted > 100u64
+}

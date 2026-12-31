@@ -2770,6 +2770,65 @@ pub fn se_anim_blend_clear(mut s: EditorSession, move node: str, move clip_a: st
     return true
 }
 
+/// Edit an EXISTING blend descriptor's transition window (Arc D deepening
+/// part 18 - drag completion): move `start` / `duration` of the blend with
+/// the exact triple (node, clip_a, clip_b) IN PLACE. This is the applier the
+/// blend-window EDGE-DRAG surface (the app's SE_APP_DRAG_* dispatch) routes
+/// through; like se_anim_key_retime (the R134 drag precedent) there is NO
+/// grammar opcode this round - the drag hook is the scripted surface that
+/// witnesses it end-to-end (a scripted `animblendedit` twin is a documented
+/// follow-up). Targeting mirrors the handle/ease ops' exact-target rule: the
+/// FIRST blend whose (node, clip_a, clip_b) matches (authoring refuses
+/// duplicate triples, so at most ONE match exists through the grammar; a
+/// hand-edited duplicate list edits the first match).
+///
+/// Validation mirrors se_anim_blend's gates exactly: `start` must be >= 0 and
+/// finite; `duration` must be > 0 and finite (a non-positive duration
+/// degenerates the weight ramp - se_blend_weight's division guard refuses
+/// such descriptors downstream, so the edit refuses them here fail-closed
+/// rather than writing a state play would reject). The ease mode rides
+/// UNCHANGED (this op never touches it - the window shape and the ramp shape
+/// are orthogonal axes).
+///
+/// Idempotence: `start == old.start && duration == old.duration` returns true
+/// WITHOUT mutating or recording history (a no-op edit is not an undo step -
+/// the se_anim_key_retime idempotence precedent; the marker witnesses print
+/// the applied transition, and a zero-length one adds journal noise). Refuses
+/// (false): empty names, unknown triple, negative/non-finite `start`,
+/// non-positive/non-finite `duration`, history capacity. Records ONE snapshot
+/// entry per applied edit (undo restores the prior window byte-exactly). Pure
+/// over data otherwise.
+pub fn se_blend_edit(mut s: EditorSession, move node: str, move clip_a: str, move clip_b: str, start: f32, duration: f32) -> bool {
+    if node.len() == 0u64 || clip_a.len() == 0u64 || clip_b.len() == 0u64 { return false }
+    if start < 0.0f32 || !se_anim_finite(start) { return false }
+    if !(duration > 0.0f32) || !se_anim_finite(duration) { return false }
+    let bi = 0u64
+    let found = false
+    let found_bi = 0u64
+    while bi < s.doc.blends.len() {
+        let bl = s.doc.blends[bi]
+        if !found && bl.node == node && bl.clip_a == clip_a && bl.clip_b == clip_b {
+            found = true
+            found_bi = bi
+        }
+        bi = bi + 1u64
+    }
+    if !found { return false }
+    // Idempotent no-op: same window -> true, NO mutation, NO history entry.
+    let ob = s.doc.blends[found_bi]
+    if ob.start == start && ob.duration == duration { return true }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    s.doc.blends[found_bi].start = start
+    s.doc.blends[found_bi].duration = duration
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
 /// Create an ADDITIVE LAYER descriptor (Arc D deepening part 9): compose the
 /// layer clip ONTO the base clip on one node as base + weight * (layer -
 /// reference), the reference clip sampling at the PINNED ref_time (the
@@ -3588,6 +3647,192 @@ pub fn se_tl_marker_hit(l: SeLayout, row: u64, mx: u64, x: u64, y: u64) -> bool 
     let y0 = se_tl_marker_y0(l, row)
     if mx < SE_TL_MARKER_HALF { return false }
     return x >= mx - SE_TL_MARKER_HALF && x < mx + SE_TL_MARKER_HALF && y >= y0 && y < y0 + SE_TL_MARKER_H
+}
+
+// Blend-window edge drag targets (Arc D deepening part 18): the violet shade
+// region (render.blood pass 1b) paints across [start, start+duration] mapped
+// onto the active clip's axis - the SAME rounded/clamped mapping as the key
+// markers (se_tl_marker_x), so the shade's edges sit exactly at the marker x
+// positions of times `start` and `start+duration` (pinned element-wise against
+// it below). The drag targets are two EDGE BANDS straddling those edges: a few
+// pixels of grab zone on each side, NEAREST-EDGE-WINS (the painted-footprint
+// discipline extended from the marker grabs). The WINDOW BODY is deliberately
+// NOT a target this round (a documented follow-up alongside the rot-lane
+// marker walk): the two edges cover the move-start / move-duration edits the
+// drag story needs.
+//
+// CONVENTION (decided + documented, the Godot edge-drag convention): dragging
+// an edge moves THAT edge; the OTHER edge ANCHORS. The START-edge drag keeps
+// the window end fixed (duration = end - new_start); the END-edge drag keeps
+// the window start fixed (duration = new_end - start). The app's dispatch
+// composes this with se_timeline_time_at (the pointer-x -> time inverse) and
+// commits at gesture-end through se_blend_edit (ONE snapshot per gesture).
+
+/// Blend-edge identifiers (the drag dispatch maps them to the anchor rule; the
+/// marker witnesses print the WORDS via the app's label helper). Pure.
+pub const SE_BLEND_EDGE_NONE: u64 = 0u64
+/// The window's START edge (drag moves start, the end anchors). Pure.
+pub const SE_BLEND_EDGE_START: u64 = 1u64
+/// The window's END edge (drag moves the end, the start anchors). Pure.
+pub const SE_BLEND_EDGE_END: u64 = 2u64
+/// Edge-band grab half-width in pixels: the band straddling each edge spans
+/// [edge - GRAB, edge + GRAB) on x (the painted shade is the backdrop; the
+/// band is the grab zone). A narrow shade (< 2*GRAB wide) collapses to its
+/// nearer edge (nearest-edge-wins below). Pure.
+pub const SE_BLEND_EDGE_GRAB: u64 = 3u64
+
+/// Absolute pixel distance between the point x and the edge position e (i64
+/// arithmetic guards the subtraction against underflow). Pure.
+fn se_blend_edge_dist(x: u64, e: u64) -> u64 {
+    let d = x.to_i64() - e.to_i64()
+    if d < 0i64 { return (0i64 - d).to_u64() }
+    return d.to_u64()
+}
+
+/// The painted x of the shade's START edge: the blend window start `start`
+/// mapped onto the active clip's time axis (dur). Identical to the marker
+/// mapping se_tl_marker_x(l, start, dur) BY CONSTRUCTION (the shade pass
+/// reuses the markers' rounded/clamped formula - consistency by construction,
+/// pinned element-wise against it). Pure.
+pub fn se_blend_shade_x0(l: SeLayout, start: f32, dur: f32) -> u64 {
+    return se_tl_marker_x(l, start, dur)
+}
+
+/// The painted x of the shade's END edge: the window end `start + duration`
+/// mapped onto the time axis (the se_blend_shade_x0 twin). Pure.
+pub fn se_blend_shade_x1(l: SeLayout, start: f32, duration: f32, dur: f32) -> u64 {
+    return se_tl_marker_x(l, start + duration, dur)
+}
+
+/// Which blend-window edge (if any) the window-space point (x, y) grabs: the
+/// y band is the painted shade's row band [row_y, row_y + band_h) (half-open,
+/// the paint's fill_rect extent); within it, the NEAREST edge inside the grab
+/// half-width wins (START checked first on an exact tie - deterministic for
+/// the narrow-shade collapse). Points outside the band or beyond both edges'
+/// grab zones return SE_BLEND_EDGE_NONE (fail-closed). Pure.
+pub fn se_blend_edge_at(l: SeLayout, start: f32, duration: f32, dur: f32, row_y: u64, band_h: u64, x: u64, y: u64) -> u64 {
+    if y < row_y || y >= row_y + band_h { return SE_BLEND_EDGE_NONE }
+    let x0 = se_blend_shade_x0(l, start, dur)
+    let x1 = se_blend_shade_x1(l, start, duration, dur)
+    let d0 = se_blend_edge_dist(x, x0)
+    let d1 = se_blend_edge_dist(x, x1)
+    if d0 <= SE_BLEND_EDGE_GRAB && d0 <= d1 { return SE_BLEND_EDGE_START }
+    if d1 <= SE_BLEND_EDGE_GRAB { return SE_BLEND_EDGE_END }
+    return SE_BLEND_EDGE_NONE
+}
+
+// Curve-view coordinate bridge (Arc D deepening part 18): the Bezier-handle
+// direct-drag surface's pixel <-> TIME/VALUE inversion. The R131 handle glyphs
+// paint at CURVE-MAPPED positions (render.blood's se_r_glyph: time -> interior
+// column, value -> interior row, both clamped + rounded); the stored handle
+// offsets live in TIME/VALUE units. Dragging a glyph needs the FORWARD map
+// restated as pure getters (se_curve_glyph_x/y - the paint's own formulas, so
+// the grab footprint and the painted glyph can never diverge) AND its INVERSE
+// (pixel -> fraction -> time/value). The inverse is the load-bearing piece:
+// the app's dispatch maps the pointer through it to a target offset and
+// commits at gesture-end through the core handle ops (ONE snapshot per
+// gesture).
+//
+// Forward map (time -> column), restating se_r_glyph EXACTLY:
+//   tf   = clamp(t_g / dur, 0, 1)             (dur <= 0 pins tf = 0)
+//   gx   = tx0 + 1 + round(tf * (cv_nc - 1))   clamped to <= tx1 - 1
+// Forward map (value -> row):
+//   frac = clamp((v_g - lo) / (hi - lo), 0, 1)  (hi == lo pins frac = 0)
+//   gy   = (cv_y1 - 1) - round(frac * (cv_y1 - cv_y0 - 2))
+// Inverse map (column -> time fraction): j = gx - (tx0 + 1), clamped into
+//   [0, cv_nc - 1]; tf = j / (cv_nc - 1).
+// Inverse map (row -> value fraction): rv = (cv_y1 - 1) - gy, clamped into
+//   [0, cv_y1 - cv_y0 - 2]; frac = rv / (cv_y1 - cv_y0 - 2).
+// The forward map ROUNDS, so the round trip pixel -> offset -> pixel lands
+// within one pixel (the oracle suite pins dyadic-exact round trips and the
+// sub-pixel tolerance); the inverse clamps fail-closed at the frame edges.
+
+/// Handle-glyph footprint half-width: the 3x3 control-point square spans
+/// [gx - 1, gx + 2) x [gy - 1, gy + 2) (the se_r_glyph fill_rect extent).
+/// Pure.
+pub const SE_HANDLE_GLYPH_HALF: u64 = 1u64
+
+/// The painted column x of a glyph at time `t_g` (the se_r_glyph forward map's
+/// x half, restated EXACTLY - render.blood composes this getter, so paint and
+/// grab footprint share ONE source of truth). Pure.
+pub fn se_curve_glyph_x(l: SeLayout, t_g: f32, dur: f32) -> u64 {
+    let tx0 = se_layout_tx0(l)
+    let tx1 = se_layout_tx1(l)
+    let cv_nc = se_layout_cv_nc(l)
+    let tf = 0.0f32
+    if dur > 0.0f32 { tf = t_g / dur }
+    if tf < 0.0f32 { tf = 0.0f32 }
+    if tf > 1.0f32 { tf = 1.0f32 }
+    let gx = tx0 + 1u64 + (tf * (cv_nc - 1u64).to_f32() + 0.5f32).to_u64()
+    if gx > tx1 - 1u64 { gx = tx1 - 1u64 }
+    return gx
+}
+
+/// The painted row y of a glyph at value `v_g` (the se_r_glyph forward map's
+/// y half, restated EXACTLY). Pure.
+pub fn se_curve_glyph_y(l: SeLayout, v_g: f32, lo: f32, hi: f32) -> u64 {
+    let cv_y0 = se_layout_cv_y0(l)
+    let cv_y1 = se_layout_cv_y1(l)
+    let vspan = hi - lo
+    let frac = 0.0f32
+    if vspan > 0.0f32 { frac = (v_g - lo) / vspan }
+    if frac < 0.0f32 { frac = 0.0f32 }
+    if frac > 1.0f32 { frac = 1.0f32 }
+    return (cv_y1 - 1u64) - ((frac * (cv_y1 - cv_y0 - 2u64).to_f32()) + 0.5f32).to_u64()
+}
+
+/// True when the window-space point (x, y) lands on the 3x3 glyph footprint
+/// centered on the painted (gx, gy): the half-open square [gx-1, gx+2) x
+/// [gy-1, gy+2) (the se_r_glyph fill_rect extent; the marker-footprint
+/// discipline). Pure.
+pub fn se_curve_glyph_hit(l: SeLayout, gx: u64, gy: u64, x: u64, y: u64) -> bool {
+    if gx < SE_HANDLE_GLYPH_HALF { return false }
+    if gy < SE_HANDLE_GLYPH_HALF { return false }
+    return x >= gx - SE_HANDLE_GLYPH_HALF && x < gx + SE_HANDLE_GLYPH_HALF + 1u64
+        && y >= gy - SE_HANDLE_GLYPH_HALF && y < gy + SE_HANDLE_GLYPH_HALF + 1u64
+}
+
+/// The time fraction (0..1) a curve-frame column x corresponds to: the
+/// INVERSE of se_curve_glyph_x's unrounded interior map. j = x - (tx0 + 1),
+/// clamped into [0, cv_nc - 1]; tf = j / (cv_nc - 1). Fail-closed at the
+/// frame edges (the forward map clamps too, so the round trip is stable).
+/// Pure.
+pub fn se_curve_x_to_frac(l: SeLayout, x: u64) -> f32 {
+    let cv_nc = se_layout_cv_nc(l)
+    let denom = (cv_nc - 1u64).to_f32()
+    if denom <= 0.0f32 { return 0.0f32 }
+    let j = x.to_i64() - (se_layout_tx0(l) + 1u64).to_i64()
+    let hi = (cv_nc - 1u64).to_i64()
+    let jj = if j < 0i64 { 0i64 } else { if j > hi { hi } else { j } }
+    return jj.to_f32() / denom
+}
+
+/// The value fraction (0..1) a curve-frame row y corresponds to: the INVERSE
+/// of se_curve_glyph_y's unrounded interior map. rv = (cv_y1 - 1) - y, clamped
+/// into [0, cv_y1 - cv_y0 - 2]; frac = rv / (cv_y1 - cv_y0 - 2). Pure.
+pub fn se_curve_y_to_frac(l: SeLayout, y: u64) -> f32 {
+    let cv_y0 = se_layout_cv_y0(l)
+    let cv_y1 = se_layout_cv_y1(l)
+    let h = cv_y1 - cv_y0 - 2u64
+    let denom = h.to_f32()
+    if denom <= 0.0f32 { return 0.0f32 }
+    let rv = (cv_y1 - 1u64).to_i64() - y.to_i64()
+    let hi = h.to_i64()
+    let rr = if rv < 0i64 { 0i64 } else { if rv > hi { hi } else { rv } }
+    return rr.to_f32() / denom
+}
+
+/// Full curve-view unprojection: the window-space point (x, y) -> the
+/// (time, value) pair it addresses, through the inverse column/row maps and
+/// the track's time axis (dur) + value range [lo, hi]. This is the coordinate
+/// bridge the handle drag composes: target glyph position = unproj(pointer),
+/// target offset = (t - key_t, v - key_value). Pure.
+pub fn se_curve_unproj(l: SeLayout, x: u64, y: u64, dur: f32, lo: f32, hi: f32) -> (f32, f32) {
+    let tf = se_curve_x_to_frac(l, x)
+    let vf = se_curve_y_to_frac(l, y)
+    let t_g = tf * dur
+    let v_g = lo + vf * (hi - lo)
+    return (t_g, v_g)
 }
 
 // ------------------------------------------------- Menu chrome (part 15) ---

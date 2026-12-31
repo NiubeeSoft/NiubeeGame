@@ -6431,6 +6431,17 @@ pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
 /// Import-level contracts are UNTOUCHED (GLTF_R_SLOT_*_STORED reports,
 /// gt_resolve_textures dedup, parse validation): wiring is a render-path
 /// decision - the stored-not-consumed precedent's next step, not a shift.
+///
+/// PART 14 (sampler application CPU arm): this accessor ALSO wires the resolved
+/// baseColorTexture's SAMPLER enums (wrap_s/wrap_t/min_filter/mag_filter) onto
+/// the record's sampler fields, derived from imp.mats[mid].base_tex ->
+/// imp.texs[base_tex]. The base PIXELS remain caller-resolved (the draw's atlas
+/// argument); only the sampler rides the record, because the material-aware
+/// sw3d entries read their sampling parameters from it. Graceful no-wire on an
+/// absent/out-of-range base texture (fields keep today's-convention defaults).
+/// SCOPE: the BASE texture's sampler only - the SLOT textures keep the sw3d
+/// fixed convention (per-slot sampler application is a documented deferral;
+/// see sw3d.blood's part-14 banner).
 pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
     // Rebuild the record field-wise (the input is a read borrow; the Vec
     // fields clone) so every exit path returns an owned value.
@@ -6464,8 +6475,33 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
         nrm_w: mat.nrm_w,
         nrm_h: mat.nrm_h,
         nrm_scale: mat.nrm_scale,
+        wrap_s: mat.wrap_s,
+        wrap_t: mat.wrap_t,
+        min_filter: mat.min_filter,
+        mag_filter: mat.mag_filter,
     }
     if mid >= 0i64 && mid.to_u64() < imp.mats.len() {
+        // Part 14 (sampler application CPU arm): wire the resolved
+        // baseColorTexture's SAMPLER enums onto the record. The base PIXELS
+        // stay caller-resolved (the draw's atlas argument); the SAMPLER rides
+        // the record because the material-aware sw3d entries read their
+        // sampling parameters from it. Derives base_tex from the material
+        // table (the same index the caller resolves the atlas against) and
+        // copies the GltfTex enums verbatim - gt_wrapf/gt_minf/gt_magf
+        // validated them at parse to the spec sets (all positive), so the
+        // i64 -> u64 cast is range-safe. Graceful no-wire on an absent or
+        // out-of-range base texture: the fields keep today's-convention
+        // defaults (NEAREST + CLAMP-to-edge), byte-identical to the pre-part-14
+        // lane. Independent of the slot span below (a material with no slots
+        // still wires its base sampler).
+        let bt = imp.mats[mid.to_u64()].base_tex
+        if bt >= 0i64 && bt.to_u64() < imp.texs.len() {
+            let t = imp.texs[bt.to_u64()]
+            out.wrap_s = t.wrap_s.to_u64()
+            out.wrap_t = t.wrap_t.to_u64()
+            out.min_filter = t.min_filter.to_u64()
+            out.mag_filter = t.mag_filter.to_u64()
+        }
         let s0 = mid.to_u64() * 4u64
         if s0 + 4u64 <= imp.mat_slots.len() {
             // Positional slots (GLTF_SLOT_MR/NRM/OCC/EMI order; kind mirrors

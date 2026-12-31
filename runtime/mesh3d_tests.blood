@@ -206,6 +206,84 @@ test "mesh3d: flatten SKIPS tangents (stride-32 GPU-layout regression guard)" {
     assert b.verts[0].tan_w == 1.0f32
 }
 
+// ---------------------------------------------------------------------------
+// GPU TANGENT-LANE STREAM witnesses (Arc C part 12): mesh_flatten_tan's
+// stride-48 output - the prefix identity against mesh_flatten (the host's
+// split-when-inert contract) + the tangent fields riding verbatim.
+// ---------------------------------------------------------------------------
+
+test "mesh3d: flatten_tan emits stride-48 with a byte-identical stride-32 prefix" {
+    // The twin pair: `a` carries tangents, `b` is its tangent-less twin
+    // (same pos/nrm/uv). mesh_flatten_tan(a)'s first 8 floats per vertex must
+    // equal mesh_flatten(a)'s output element-wise AND mesh_flatten(b)'s
+    // (the prefix identity the host's split path relies on); the trailing 4
+    // floats per vertex carry the tangent frame verbatim (the guard
+    // discriminates - a lane dropping the tan fields would fail here).
+    let a = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let b = mesh_new()
+    let i = 0u64
+    while i < a.vert_n {
+        let vt = a.verts[i]
+        assert mesh_add_vert_tan(mut b, vt.pos, vt.normal, vt.u, vt.v, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32)
+        i = i + 1u64
+    }
+    let oa = Vec.new<f32>()
+    let ot = Vec.new<f32>()
+    let ob = Vec.new<f32>()
+    let na = mesh_flatten(a, mut oa)
+    let nt = mesh_flatten_tan(b, mut ot)
+    let nb = mesh_flatten(b, mut ob)
+    assert na == 24u64 * 8u64
+    assert nt == 24u64 * 12u64
+    assert nb == na
+    assert ot.len() == nt && oa.len() == na && ob.len() == nb
+    // Prefix identity PER VERTEX: the tan stream's first 8 floats of each
+    // vertex equal BOTH flatten outputs' vertex block (stride 12 vs stride 8
+    // - a flat stream comparison would misalign after vertex 0).
+    let k = 0u64
+    while k < 24u64 {
+        let j = 0u64
+        while j < 8u64 {
+            assert ot[k * 12u64 + j] == oa[k * 8u64 + j]
+            assert ot[k * 12u64 + j] == ob[k * 8u64 + j]
+            j = j + 1u64
+        }
+        k = k + 1u64
+    }
+    // The tangent fields ride verbatim (element-wise, never folded).
+    let j = 0u64
+    while j < 24u64 {
+        let vt = b.verts[j]
+        assert ot[j * 12u64 + 8u64] == vt.tan_x
+        assert ot[j * 12u64 + 9u64] == vt.tan_y
+        assert ot[j * 12u64 + 10u64] == vt.tan_z
+        assert ot[j * 12u64 + 11u64] == vt.tan_w
+        j = j + 1u64
+    }
+    // And the twin really differs in the tan lanes (discrimination).
+    assert oa[0] == ot[0]
+    assert ot[8] == 1.0f32 && ot[11] == 1.0f32
+}
+
+test "mesh3d: flatten_tan of a tangent-less mesh keeps the ABSENT sentinel" {
+    // A plain cube (no mesh_add_vert_tan anywhere) flattens through the tan
+    // lane with tan_w == 0.0 everywhere - the host's per-draw gate reads the
+    // ABSENT sentinel and the split path renders the stride-32 prefix
+    // byte-identically.
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let ot = Vec.new<f32>()
+    let n = mesh_flatten_tan(m, mut ot)
+    assert n == 24u64 * 12u64
+    let j = 0u64
+    while j < 24u64 {
+        assert ot[j * 12u64 + 8u64] == 0.0f32
+        assert ot[j * 12u64 + 9u64] == 0.0f32
+        assert ot[j * 12u64 + 10u64] == 0.0f32
+        assert ot[j * 12u64 + 11u64] == 0.0f32
+        j = j + 1u64
+    }
+}
+
 test "mesh3d: transform carries tangents through the linear part" {
     // Yaw +90deg maps +X onto -Z (the engine's rotation convention, the
     // importer's rot90 witness twin). Tangents follow the linear part and
@@ -235,3 +313,5 @@ test "mesh3d: transform carries tangents through the linear part" {
         i = i + 1u64
     }
 }
+
+

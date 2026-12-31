@@ -135,6 +135,16 @@ namespace rigid.demo
 //   re-convergence): MEASURED settle 14 / iters 661 / perp 14 micro-rad/s (the
 //   pre-fix premium was settle 16 / iters 923 / perp 34 milli). The re-based
 //   bands pin the closure - a phase-3b revert fires them.
+//   The R138 posload witness joins it too: posload_collapse (the five-box
+//   exact-contact column's SETTLED penetration profile under the box-lane
+//   position-projection split - partially undamped cyclic projection
+//   (RIGID_POS_BETA_BOX=0.6) + the state-invariant early exit; MEASURED
+//   worst 12 / bottom 12 / top 10 milli vs the pre-R138 worst ~15 / bottom
+//   18 / top 12 - the chain-compliance gradient flattens and the bottom
+//   contact's excess over slop drops 8 -> 2 milli; the ok band pins the
+//   tightening so a damped-factor revert fires it; the full-magnitude 1.0
+//   variant was measured and rejected on realization-dependent scatter risk
+//   - the R138 stage banner carries the record).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
 
@@ -507,6 +517,48 @@ fn rmd_tower_ground_pen(w: niubee.runtime.RigidWorld) -> f32 {
         i = i + 1u64
     }
     return worst
+}
+
+/// R138 posload witness runner: the five-box exact-contact column stepped to
+/// full sleep, then the SETTLED penetration profile reported - worst over
+/// every pair + ground (the column is axis-aligned, so the y-interval overlap
+/// is the exact penetration), plus the bottom pair and the top pair (the
+/// gradient face). Returns (settled_at, worst, bottom_pair, top_pair); 0.0
+/// values when the scene never settled (the ok band catches it). MEASURED at
+/// the shipped RIGID_POS_BETA_BOX=0.6: settled 11, worst 12 / bottom 12 /
+/// top 10 milli - the pre-R138 profile was worst ~15 / bottom 18 / top 12
+/// (the gradient flattens; the bottom contact's excess over slop drops
+/// 8 -> 2 milli). Settle tick + velocity iterations are UNCHANGED by the
+/// position scheme (the pass injects NO velocity - the R131 convention).
+fn rmd_run_posload(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, f32, f32, f32) {
+    let settled_at = 0u64
+    let t = 0u64
+    while (t < 300u64) && (settled_at == 0u64) {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let all_s = true
+        let j = 0u64
+        while j < w.bodies.len() {
+            if !w.bodies[j].sleeping { all_s = false }
+            j = j + 1u64
+        }
+        if all_s { settled_at = t + 1u64 }
+        t = t + 1u64
+    }
+    if settled_at == 0u64 { return (0u64, 0.0f32, 0.0f32, 0.0f32) }
+    let worst = rmd_tower_ground_pen(w)
+    let bot = 0.0f32
+    let top = 0.0f32
+    let i = 0u64
+    while i + 1u64 < 5u64 {
+        let bi = w.bodies[i]
+        let bj = w.bodies[i + 1u64]
+        let pen = (bi.pos.y + bi.half_extents.y) - (bj.pos.y - bj.half_extents.y)
+        if pen > worst { worst = pen }
+        if i == 0u64 { bot = pen }
+        if i == 3u64 { top = pen }
+        i = i + 1u64
+    }
+    return (settled_at, worst, bot, top)
 }
 
 /// CCD bullet world (B6): thin static wall at x in [10, 10.1], box bullet
@@ -1834,6 +1886,25 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_ang = (aw_settle > 0u64) && (aw_settle <= 20u64) && (aw_iters <= 900u64) && (aw_perp < 0.01f32)
     say("[rigid] merged_angular settle=${aw_settle} iters=${aw_iters} perp_micro=${(aw_perp * 1000000.0f32).to_i64()} ok=${ok_ang}\n")?
 
+    // 28. R138 posload witness: the five-box exact-contact column's SETTLED
+    //     penetration profile under the box-lane position-projection split
+    //     (RIGID_POS_BETA_BOX = 0.6 - partially undamped cyclic projection +
+    //     the state-invariant early exit). The chain-compliance class the
+    //     damped beta=0.2 pass left accumulating toward the stack bottom
+    //     collapses: MEASURED worst 12 / bottom 12 / top 10 milli (pre-R138:
+    //     worst ~15 / bottom 18 / top 12 - the gradient flattens and the
+    //     bottom contact's excess over slop drops 8 -> 2 milli). The ok band
+    //     pins the tightening (worst <= slop + 5 milli; bottom within 4
+    //     milli of top) so a revert to the damped factor FIRES this witness
+    //     (the teeth mutation records it). Settle tick UNCHANGED (the
+    //     position pass injects NO velocity). The full-magnitude 1.0 variant
+    //     was measured and REJECTED on realization-dependent scatter risk -
+    //     the R138 stage banner + the constant's doc carry the record.
+    let plw = rmd_box_tower_warm_world()
+    let (pl_settled, pl_worst, pl_bot, pl_top) = rmd_run_posload(mut plw, dt, g_down)
+    let ok_pl = (pl_settled > 0u64) && (pl_settled <= 40u64) && (pl_worst <= niubee.runtime.RIGID_SLOP + 0.005f32) && ((pl_bot - pl_top) < 0.004f32) && (plw.last_contacts > 0u64)
+    say("[rigid] posload_collapse settled_at=${pl_settled} worst_milli=${rmd_milli(pl_worst)} bot_milli=${rmd_milli(pl_bot)} top_milli=${rmd_milli(pl_top)} ok=${ok_pl}\n")?
+
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
     //    twins run the same runners (same break/stop points by determinism);
@@ -1938,6 +2009,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     // same settle + disturb + re-settle windows under the shipped policy).
     let isw2 = rmd_island_wake_world()
     let (_is2s, _is2u, _is2w, _is2r) = rmd_run_island_sleep(mut isw2, dt, g_down)
+    // The R138 posload twin follows the identical schedule (same builder,
+    // same settle-break runner - determinism makes the paths match).
+    let plw2 = rmd_box_tower_warm_world()
+    let (_pl2s, _pl2w, _pl2b, _pl2t) = rmd_run_posload(mut plw2, dt, g_down)
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
@@ -1968,6 +2043,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(mw, mw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(mhw, mhw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(isw, isw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(plw, plw2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -1983,7 +2059,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

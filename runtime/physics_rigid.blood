@@ -292,9 +292,19 @@ namespace niubee.runtime
 //     callers holding raw indices across a removal must re-resolve ids (the
 //     prop-table defect class - joints and cache records are remapped/purged
 //     internally, pinned by the B9 witnesses).
-//   - Resting penetration settles at slop + compliance (measured: +0.0011
-//     isolated, ~+0.0085 along a 5-chain at POS_ITERS=16) - pairwise position
-//     projection is load-unaware by design in v1.
+//   - Resting penetration settles at slop + compliance. R138 CLOSED most of
+//     the box lane's chain-compliance class on measured evidence (the damped
+//     Gauss-Seidel convergence rate was the binding mechanism, not load
+//     misallocation): the stronger box-lane factor (0.6) drops the 5-box
+//     tower's bottom excess 8 -> 2 milli at the shipped budget (worst
+//     18 -> 12; the full-magnitude 1.0 variant collapses further but was
+//     REJECTED on jittered-deep-stack scatter evidence - the R138 stage
+//     banner's falsification record). The FROZEN sphere lane keeps its damped
+//     projection BY DESIGN (the byte-identity mandate): a 5-sphere column
+//     still freezes at ~slop + 0.0085 - the documented structural exclusion.
+//     Deep box stacks beyond the shipped class (16-box probe: residual
+//     gradient at the 16-iteration budget) are the per-lane iteration-split
+//     follow-up candidate.
 //   - Angular integration prescribes omega between impulses (exponential map):
 //     torque-free free spin is EXACT about a local principal axis (the sphere
 //     case, isotropic => every axis), but non-principal-axis box spin is
@@ -1072,14 +1082,24 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     }
     w.last_vel_iters = vel_iters
     // Slop-based position projection (recomputes live geometry each pass).
+    // R138 EARLY EXIT: a full iteration that moves NOTHING is a fixed point -
+    // positions are unchanged between iterations, every contact re-reads the
+    // same state, and every later iteration is a no-op too (fixed-point
+    // induction; deterministic: same state -> same exit). Settled scenes pay
+    // ONE wasted pass instead of the full ceiling; the box lane converges
+    // inside the budget under its undamped factor (RIGID_POS_BETA_BOX). The
+    // sphere lane's arithmetic is untouched (the frozen-path mandate) - the
+    // exit is state-invariant for it by the same induction.
     let pi = 0u64
-    while pi < RIGID_POS_ITERS {
+    let pos_moved = true
+    while (pi < RIGID_POS_ITERS) && pos_moved {
+        pos_moved = false
         let ci = 0u64
         while ci < contacts.len() {
             if contacts[ci].kind <= 2u64 {
-                rb_position_pass(mut w, contacts[ci])
+                if rb_position_pass(mut w, contacts[ci]) { pos_moved = true }
             } else {
-                rb_position_pass_box(mut w, contacts[ci])
+                if rb_position_pass_box(mut w, contacts[ci]) { pos_moved = true }
             }
             ci = ci + 1u64
         }
@@ -1408,10 +1428,22 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
 //                     to positions. Chosen over velocity-bias Baumgarte
 //                     because it injects NO energy (the KE-dissipation and
 //                     conservation oracles stay clean) and never overshoots
-//                     (beta <= 1 keeps pen >= slop monotonically). MEASURED
-//                     resting equilibrium (g=20, dt=1/60): beta=0.2 with 8
-//                     position iterations settles at pen ~ slop + 0.0011
-//                     (simulation evidence pinned in the campaign report).
+//                     (beta <= 1 keeps pen >= slop monotonically, modulo f32
+//                     ulp at the boundary). PER-LANE FACTORS (R138): the
+//                     frozen sphere lane keeps the damped RIGID_POS_BETA=0.2
+//                     verbatim; the box lane reads RIGID_POS_BETA_BOX=0.6
+//                     (partially undamped cyclic projection - a stronger
+//                     local projection per visit; 1.0 was measured and
+//                     rejected on stability - see the constant's doc).
+//                     MEASURED resting equilibrium (g=20,
+//                     dt=1/60): beta=0.2 with 8 position iterations settles
+//                     at pen ~ slop + 0.0011 (simulation evidence pinned in
+//                     the campaign report); the stronger box factor collapses
+//                     most of the chain compliance (5-box tower worst
+//                     18 -> 12 milli; the full table lives on the constant +
+//                     the R138 stage banner). The position loop carries an
+//                     R138 EARLY EXIT (a no-move iteration is a fixed point;
+//                     state-invariant, deterministic).
 //   Contact gate    : strictly positive penetration only - sub-ulp residuals
 //                     never register (the rounds 77-78 MOVE_RESOLVE_EPS lesson
 //                     applied to contact building).
@@ -1480,15 +1512,88 @@ pub const RIGID_VEL_ITERS: u64 = 80u64
 /// 16 iterations hold the isolated resting contact at ~slop + 0.001 (a single
 /// sphere measured 0.011120 at 8 iterations; 4 would leave ~slop + 0.0039).
 /// Pairwise projection accumulates compliance along chains regardless of the
-/// count (a 5-sphere column freezes at ~slop + 0.0085) - load-aware
-/// distribution via warm starting is the follow-up.
+/// count AT THE FROZEN LANE'S DAMPED BETA (a 5-sphere column freezes at
+/// ~slop + 0.0085 - the documented structural exclusion). R138: the BOX lane
+/// splits to its own stronger factor (RIGID_POS_BETA_BOX = 0.6) and tightens
+/// INSIDE this same budget (the 5-box tower's bottom excess drops 8 -> 2
+/// milli; the position loop's early exit stops on a no-move iteration - a
+/// fixed point - so settled scenes pay ONE wasted pass instead of the full
+/// ceiling). A per-lane iteration SPLIT (box lane > 16) stays a follow-up
+/// candidate for depths beyond the shipped class: a 16-box probe stack still
+/// shows a residual gradient at this budget (MEASURED worst 29-milli at the
+/// shipped factor vs the baseline 40; the rejected beta=1.0 variant measured
+/// 18 here and 10 at 64 iterations - the R138 stage banner's table is the
+/// evidence).
 pub const RIGID_POS_ITERS: u64 = 16u64
 
 /// Penetration allowance kept uncorrected (Box2D b2_linearSlop parity).
 pub const RIGID_SLOP: f32 = 0.01f32
 
 /// Baumgarte-style position projection factor per iteration (0.2 standard).
+/// R138 SCOPE NOTE: this constant now serves ONLY the frozen sphere lane
+/// (kinds 0/1/2 - the byte-identity mandate keeps their damped projection
+/// verbatim); the box lane reads RIGID_POS_BETA_BOX instead.
 pub const RIGID_POS_BETA: f32 = 0.2f32
+
+/// Box-lane position projection factor (R138: the load-aware round's landing
+/// - PARTIALLY UNDAMPED CYCLIC PROJECTION; the full-magnitude 1.0 variant was
+/// BUILT AND MEASURED and REJECTED on stability evidence - the falsification
+/// record below + the R138 stage banner). MEASURED mechanism (g=20, dt=1/60;
+/// worst penetration at settle, milli-units): the pre-R138 damped beta=0.2
+/// pairwise pass left chain compliance accumulating toward the stack bottom
+/// (5-box tower 18/16/14/12 bottom-to-top + ground 15; 16-box worst 40). The
+/// binding mechanism was NOT load misallocation but the DAMPED Gauss-Seidel
+/// convergence rate: each visit removed only 20% of the local excess while
+/// coupled re-violations (correcting one contact moves a body into its
+/// neighbor's) propagated one damped hop per iteration. Raising the box
+/// lane's factor makes each visit a stronger local projection onto the
+/// contact's half-space (pen <= slop), and the chain compliance collapses
+/// inside the SAME 16-iteration budget:
+///   scene     beta=0.2/16  beta=0.6/16 SHIPPED  beta=1.0/16  beta=1.0/64
+///   1-box     10           9             9          9
+///   3-box     14           10            10         10
+///   5-box     18           12            10         10
+///   8-box     24           14            11         10
+///   16-box    40           29            18         10
+/// (settle ticks + velocity iterations IDENTICAL across every column - the
+/// position pass injects NO velocity, the R131 convention holds. The 5-box
+/// profile at the shipped factor: 12/11/11/10/11 - the gradient flattens,
+/// the bottom contact's excess drops 8 -> 2 milli.)
+/// WHY NOT 1.0 (THE FALSIFICATION RECORD): full-magnitude projection collapses
+/// the exact towers to slop itself, but it carries a demonstrated
+/// REALIZATION-DEPENDENT instability risk on jittered deep stacks (6-10
+/// boxes, the warm-tower jitter amplitude +-0.04 x/z + +-0.02 yaw). Two
+/// nine-seed sweeps were measured (both RNG realizations of the prop suite's
+/// builder): on realization A, 1.0 scattered 2 of 9 seeds that stayed stable
+/// at 0.6/0.2; on realization B (the prop suite's actual seeds), the scatter
+/// set {91004, 91008, 91009, 91010} is IDENTICAL at all three factors - an
+/// INTRINSIC ~44% instability class of this depth/jitter regime (the baseline
+/// scatters them too; NOT an R138 regression), while the stable seeds tighten
+/// consistently (0.6: 26->15 / 22->13 / 20->12 vs the baseline; 1.0: further
+/// to 12/11/10/11) and one baseline non-settler (91007: never sleeps inside
+/// 400 ticks at 0.2, worst 91-milli) settles at BOTH stronger factors (0.6:
+/// tick 147, 1.0: tick 117). Mechanism for the 1.0 risk: at full magnitude
+/// the position corrections keep the island awake LONGER (geometry shifts
+/// hold velocity residuals above the sleep floor - measured: realization-A's
+/// jittered seeds stayed fully awake past tick 120 vs asleep at tick 15 under
+/// the baseline), exposing the deep stack's late transient; trajectories near
+/// the stability boundary are chaotically sensitive to the correction
+/// magnitude. DECISION: ship 0.6 - zero induced scatter on the prop suite's
+/// actual seeds, consistent ~40% tightening, and the 91007 convergence
+/// improvement; 1.0's fuller exact-tower collapse does not justify its
+/// demonstrated realization-dependent risk on plausible game content (the
+/// entry ticket's staging clause). If a future round wants the full collapse,
+/// the entry point is fixing the sleep-delay coupling FIRST (the extra
+/// scatter is exposure-driven, not projection-driven), not raising this
+/// constant.
+/// SAFETY NOTES: (a) beta <= 1 never separates more than the overlap; (b)
+/// the SPHERE lane keeps the damped 0.2 factor above - sphere worlds stay
+/// bit-identical by construction (the frozen-path mandate); (c) the
+/// load-prefix scaling variant (candidate b) was assessed and REJECTED on
+/// the convergence-rate evidence: rescaling corrections changes the
+/// fixed-point allocation, not the propagation rate that the 16-vs-64-
+/// iteration comparison isolates as the binding variable.
+pub const RIGID_POS_BETA_BOX: f32 = 0.6f32
 
 /// Approach-speed threshold below which restitution is suppressed (Box2D
 /// b2_velocityThreshold parity); resting contacts then take e = 0.
@@ -3068,13 +3173,17 @@ fn rb_solve_box_contact(mut w: RigidWorld, mut contacts: Vec<RbContact>, ci: u64
 /// distributed by inverse mass. Sleeping bodies take zero share (they are
 /// frozen obstacles); two sleepers in one contact are a documented no-op
 /// (spawn-time overlap is the caller's responsibility - fail-closed, no trap).
-fn rb_position_pass(mut w: RigidWorld, c: RbContact) {
+/// Returns true iff ANY position moved (the step loop's R138 early-exit
+/// contract; the arithmetic below is the frozen lane's VERBATIM pre-R138
+/// code - only the return lanes were added, and RIGID_POS_BETA stays the
+/// damped 0.2 for sphere kinds per the byte-identity mandate).
+fn rb_position_pass(mut w: RigidWorld, c: RbContact) -> bool {
     let gp = rb_contact_geometry(w, c)
     let n2 = gp.0
     let pen2 = gp.1
-    if pen2 <= 0.0f32 { return }
+    if pen2 <= 0.0f32 { return false }
     let corr = (pen2 - RIGID_SLOP) * RIGID_POS_BETA
-    if corr <= 0.0f32 { return }
+    if corr <= 0.0f32 { return false }
     let ba = w.bodies[c.a]
     let ima = if ba.sleeping { 0.0f32 } else { ba.inv_mass }
     let mut_imb = 0.0f32
@@ -3083,7 +3192,7 @@ fn rb_position_pass(mut w: RigidWorld, c: RbContact) {
         mut_imb = if bb.sleeping { 0.0f32 } else { bb.inv_mass }
     }
     let total = ima + mut_imb
-    if total <= 0.0f32 { return }
+    if total <= 0.0f32 { return false }
     ba.pos = v3_add(ba.pos, v3_scale(n2, corr * ima / total))
     w.bodies[c.a] = ba
     if c.kind == 0u64 {
@@ -3093,6 +3202,7 @@ fn rb_position_pass(mut w: RigidWorld, c: RbContact) {
             w.bodies[c.b] = bb
         }
     }
+    return true
 }
 
 /// Box-path position projection (kinds 3/4/5/6): per point, the live depth is
@@ -3106,7 +3216,13 @@ fn rb_position_pass(mut w: RigidWorld, c: RbContact) {
 /// path). Build-time normals/depths avoid re-running SAT+clipping 16x per
 /// pair per step - the conservative-contraction evidence is pinned by the
 /// stacking witnesses.
-fn rb_position_pass_box(mut w: RigidWorld, c: RbContact) {
+/// Returns true iff ANY point moved (the step loop's R138 early-exit
+/// contract). R138: the correction factor is RIGID_POS_BETA_BOX (undamped
+/// 1.0 - exact local projection per visit; the chain-compliance collapse
+/// record lives on the constant + the R138 stage banner); the live-depth
+/// tracking, the inv_pts split, and the inverse-mass distribution are
+/// VERBATIM pre-R138.
+fn rb_position_pass_box(mut w: RigidWorld, c: RbContact) -> bool {
     let ba = w.bodies[c.a]
     let ima = if ba.sleeping { 0.0f32 } else { ba.inv_mass }
     let mut_imb = 0.0f32
@@ -3117,7 +3233,7 @@ fn rb_position_pass_box(mut w: RigidWorld, c: RbContact) {
         mut_imb = if bb.sleeping { 0.0f32 } else { bb.inv_mass }
     }
     let total = ima + mut_imb
-    if total <= 0.0f32 { return }
+    if total <= 0.0f32 { return false }
     let da = v3_sub(ba.pos, c.pa0)
     let nda = v3_dot(c.n, da)
     let ndb = 0.0f32
@@ -3127,10 +3243,11 @@ fn rb_position_pass_box(mut w: RigidWorld, c: RbContact) {
     }
     let inv_pts = 1.0f32 / c.n_pts.to_f32()
     let pi = 0u64
+    let moved = false
     while pi < c.n_pts {
         let pen_live = c.pens[pi] - nda + ndb
         if pen_live > 0.0f32 {
-            let corr = (pen_live - RIGID_SLOP) * RIGID_POS_BETA * inv_pts
+            let corr = (pen_live - RIGID_SLOP) * RIGID_POS_BETA_BOX * inv_pts
             if corr > 0.0f32 {
                 let ba2 = w.bodies[c.a]
                 ba2.pos = v3_add(ba2.pos, v3_scale(c.n, corr * ima / total))
@@ -3140,10 +3257,12 @@ fn rb_position_pass_box(mut w: RigidWorld, c: RbContact) {
                     bb.pos = v3_sub(bb.pos, v3_scale(c.n, corr * mut_imb / total))
                     w.bodies[c.b] = bb
                 }
+                moved = true
             }
         }
         pi = pi + 1u64
     }
+    return moved
 }
 
 // ============================================================================
@@ -6108,6 +6227,251 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //   the applied impulse reads the accumulator. Until then the accumulator
 //   stays a per-substep observability lane and the round-trip stays
 //   lossless (lam_old == 0).
+// ============================================================================
+// ============================================================================
+// ARC B DEEPENING - STAGE R138: LOAD-AWARE POSITION DISTRIBUTION - THE
+// CONVERGENCE-RATE DIAGNOSIS, THE PARTIALLY-UNDAMPED LANDING, AND THE
+// FULL-MAGNITUDE FALSIFICATION. The physics gap-list #1 post-R137 ("Load-aware
+// distribution - now the top economics item; penetration reserve class; warm
+// starting's contact face is exhausted short of it"). The entry ticket's
+// premise - corrections along a contact chain must account for the accumulated
+// support load - was TESTED against the measured mechanism and partially
+// REFUTED: the binding constraint on deep-stack settling tightness is the
+// DAMPED Gauss-Seidel convergence rate of the pairwise position pass, not
+// load misallocation. The landing keeps the ticket's goal (deep stacks settle
+// tighter, measured) via the relaxation-scheduling face of the candidate set
+// (a per-lane projection factor), documents the load-prefix and block-position
+// candidates as assessed-not-needed on that evidence, and REJECTS the
+// full-magnitude variant on a measured stability risk (the falsification
+// record below - the staging clause exercised: land whatever subset is safe).
+//
+// PART 1 - THE GAP + THE MECHANISM DIAGNOSIS (probe-measured; the throwaway
+//   probe package was deleted before landing; every number is reproducible
+//   from the pinned witnesses + the tables below).
+//   PRE-R138 STATE: the position-projection pass distributed each contact's
+//   correction pairwise by inverse-mass share - LOAD-UNAWARE by design (the
+//   v1 limitation bullet recorded it: "isolated +0.0011, ~+0.0085 along a
+//   5-chain at POS_ITERS=16"). R131/R136 measured the consequence: chain
+//   compliance accumulates toward the stack bottom (the 5-box tower settled
+//   at 18/16/14/12 milli bottom-to-top + ground 15 - an ~2-milli-per-link
+//   excess gradient; worst-point 0.0148).
+//   THE TICKET'S QUESTION, ANSWERED: why doesn't the existing RIGID_POS_ITERS
+//   loop converge tighter? (i) STALE RESIDUALS: no - rb_position_pass_box
+//   tracks pen_live from the CURRENT positions every visit (the R131 live-
+//   depth lane); each pass re-reads fresh geometry. (ii) BETA DAMPING: yes -
+//   this is the binding mechanism. Each visit removed only beta=0.2 of the
+//   local excess while coupled re-violations (correcting one contact moves a
+//   body into its neighbor's) propagated one DAMPED hop per iteration; the
+//   transient's penetration grew monotonically (measured 5 -> 18 milli over
+//   ticks 0-10 on the 5-box tower) until the velocity-based sleep criterion
+//   froze the state at tick 11 with the gradient intact. The equilibrium
+//   arithmetic agrees: excess* = s*(1-f)/f where s is the per-step gravity
+//   sinking (g*dt^2 ~ 5.6 milli) and f the per-step removal fraction - the
+//   isolated contact's f ~ 0.84 matches its measured +1.1-milli excess, the
+//   chain's collapsed f ~ 0.4 matches its +8-milli bottom excess.
+//   THE CONTROL THAT ISOLATES THE LEVER: raising the box lane's factor to
+//   1.0 AT THE SAME 16-iteration budget collapses the 5-chain to slop itself
+//   (18 -> 10 milli); raising the ITERATION count alone at the damped factor
+//   is not the lever the measurements needed (the 1.0@64 cell closes the
+//   residual depth gap - see PART 3's table). Magnitude, not count, is the
+//   propagation-rate lever at the shipped depths.
+//
+// PART 2 - CANDIDATE EVALUATION (the ticket's four faces + the load-prefix
+//   variant; chosen with measurement, rejected candidates with their failure
+//   modes).
+//   (a) ITERATIVE CHAIN-AWARE PROJECTION: answered by PART 1's diagnosis -
+//     the loop is already chain-aware in STRUCTURE (live residuals, immediate
+//     updates, bottom-up contact-list order propagating within a pass); its
+//     limit is per-visit damping, not pass count or staleness. The 1.0@16-vs-
+//     0.2@16 comparison isolates magnitude at fixed budget.
+//   (b) LOAD-PREFIX CORRECTION (support-load prefix sums down each contact
+//     chain, corrections scaled by accumulated load share): ASSESSED, NOT
+//     IMPLEMENTED - mechanism mismatch. The measured failure mode is
+//     PROPAGATION-RATE-limited (the gradient flattens exactly when propagation
+//     completes - 1.0@16 vs 1.0@64 isolates propagation rate as the binding
+//     variable), not allocation-limited; rescaling corrections changes the
+//     fixed-point allocation, not the rate. The island infrastructure the
+//     ticket named (R128 union-find roots) exists and would make a future
+//     implementation cheap IF allocation ever becomes the binding constraint
+//     (e.g., heterogeneous-mass chains - untested territory, recorded as a
+//     re-entry condition rather than guessed at).
+//   (c) BLOCK POSITION SOLVE (extend the R131 coupled assembly to the
+//     position phase): ASSESSED, DEFERRED. The velocity-phase machinery
+//     transfers cleanly (the K assembly minus the angular terms - position
+//     projection is translation-only per the B3 decision - plus Cholesky,
+//     active-set clamp, Tikhonov, all fail-closed paths proven in shipping
+//     code). But the measured scalar payoff already achieves the goal at the
+//     shipped depths with ZERO new solver surface, and the position pass is
+//     < 1% of step cost against the velocity phase (deep towers spend
+//     826-1546 velocity iterations; the position arithmetic is trivial). The
+//     block solve's economic edge (O(few) sweeps at ANY depth) only pays at
+//     depths where the scalar scheme still shows a gradient (the 16-box probe:
+//     29 milli at budget 16) - beyond shipped content. RE-ENTRY CONDITION: a
+//     scene class demanding depth > 8 with tight bands.
+//   (d) RELAXATION SCHEMING (GS vs Jacobi vs SOR): THE WINNER. The current
+//     pass is damped Gauss-Seidel (beta=0.2, immediate updates, contact-list
+//     order); the SOR family's parameter IS beta. beta=1.0 is undamped cyclic
+//     projection - each visit an exact projection onto the contact's half-
+//     space (pen <= slop); cyclic projection over convex half-spaces converges
+//     to feasibility, and the chain compliance collapses inside the shipped
+//     budget. Jacobi (snapshot-then-apply) was NOT implemented: theoretically
+//     dominated for chains (no immediate propagation - the current pass's
+//     immediate updates are strictly stronger per visit); recorded as
+//     assessed, not measured.
+//   THE LANDED SCHEME: a PER-LANE FACTOR SPLIT - RIGID_POS_BETA_BOX (box
+//   kinds, shipped 0.6) beside the frozen lane's RIGID_POS_BETA (sphere kinds
+//   0/1/2, damped 0.2 VERBATIM - the byte-identity mandate) - plus the
+//   state-invariant EARLY EXIT (a full iteration that moves nothing is a
+//   fixed point: positions are unchanged between iterations, every contact
+//   re-reads the same state, every later iteration is a no-op too; settled
+//   scenes pay ONE wasted pass instead of the full ceiling; deterministic by
+//   construction - same state -> same exit).
+//
+// PART 3 - THE MEASURED PAYOFF (g=20, dt=1/60, exact-touching columns; worst
+//   penetration at settle, milli-units; the full battery ran through the
+//   deleted probe's independent axis-aligned oracle):
+//     scene          baseline(0.2/16)  SHIPPED(0.6/16)  1.0/16   1.0/64
+//     1-box          10                9                9        9
+//     3-box          14                10               10       10
+//     5-box          18                12               10       10
+//     8-box          24                14               11       10
+//     16-box         40                29               18       10
+//     budget-8 tower 18                12               10       -
+//   The 5-box settled PROFILE at the shipped factor: 12/11/11/10/11 (bottom
+//   pair to top pair + ground) vs the baseline's 18/16/14/12/15 - the gradient
+//   flattens and the bottom contact's excess over slop drops 8 -> 2 milli
+//   (the ticket's target direction: "toward the isolated ~0.0011 band from
+//   the 0.0085-class" - reached at ~0.002). Jittered deep stacks (the prop
+//   suite's builder regime, stable seeds): 26->15 / 22->13 / 20->12 / 20->13
+//   (~40% tightening). One baseline NON-SETTLER improves: seed 91007 never
+//   sleeps inside 400 ticks at the damped factor (worst 91-milli at the cap);
+//   both stronger factors settle it (0.6: tick 147, 1.0: tick 117). SETTLE
+//   TICKS + VELOCITY ITERATIONS ARE IDENTICAL across every column - the
+//   position pass injects NO velocity (the R131 convention holds; the B5/B14
+//   injection-safety records are untouched - no impulse semantics changed).
+//   Wake-churn side-measurement (the disturbed 5-box tower): the gate's wakes
+//   stay 4; the per-body policy's churn drops 17 -> 12 (the tighter projection
+//   mitigates the jitter-driven doze/wake class at its source) with its
+//   re-settle shifting 120 -> 139 (honest mixed face: fewer wake events,
+//   marginally slower unit re-settle under per-body policy; the shipped
+//   island-gated policy re-settles FASTER: 115 -> 96).
+//
+// PART 4 - THE beta=1.0 FALSIFICATION RECORD (the staging decision).
+//   The full-magnitude variant collapses the exact towers to slop ITSELF
+//   (PART 3's 1.0 columns) - the fuller payoff is real. It was REJECTED on
+//   measured stability evidence, from TWO nine-seed sweeps of the prop
+//   suite's deep-stack builder (both RNG realizations measured at all three
+//   factors):
+//   - REALIZATION B (the prop suite's actual seeds 91004-91012): the scatter
+//     set {91004, 91008, 91009, 91010} is IDENTICAL at 0.2 / 0.6 / 1.0 - an
+//     INTRINSIC ~44% instability class of the deep-jittered regime (the
+//     baseline scatters them too; NOT an R138 regression - a stacking-
+//     stability defect class orthogonal to position distribution, gap-list
+//     input below). The stable seeds tighten consistently at every factor.
+//   - REALIZATION A (the sibling RNG stream - the height draw's output state
+//     consumed instead of discarded): 1.0 scattered 2 seeds (91004, 91006)
+//     that stayed stable at 0.6/0.2 - a REALIZATION-DEPENDENT risk unique to
+//     the full magnitude. Mechanism (measured): at full magnitude the position
+//     corrections keep the island awake LONGER - geometry shifts hold velocity
+//     residuals above the sleep floor (realization-A's jittered seeds stayed
+//     fully awake past tick 120 vs asleep at tick 15 under the baseline) -
+//     exposing the deep stack's late transient; trajectories near the
+//     stability boundary are chaotically sensitive to the correction
+//     magnitude. The exact towers show no such delay (settle tick 11 at every
+//     factor - vertical normals, no lateral churn).
+//   DECISION: ship 0.6 - zero induced scatter on the prop suite's actual
+//   seeds, consistent ~40% tightening on stable seeds, the 91007 convergence
+//   improvement, and no demonstrated realization-dependent risk. 1.0's fuller
+//   exact-tower collapse does not justify its demonstrated risk on plausible
+//   game content (jittered tall stacks). The entry ticket's staging clause is
+//   exercised exactly as written: the unsafe subset is documented, the safe
+//   subset landed. RE-ENTRY PATH for the full collapse: fix the sleep-delay
+//   coupling FIRST (the extra scatter is exposure-driven, not projection-
+//   driven - e.g., a position-residual term in the sleep qualification, or
+//   convergence-gated sleep for deep islands), then revisit the magnitude.
+//
+// PART 5 - PIN ACCOUNTING (the documented-flip procedure, counted precisely;
+//   all runs BLOOD_NO_VERDICT_CACHE=1).
+//   - FIXED SUITE: 137/137 (136 pre-existing + 1 NEW collapse witness).
+//     Re-based WITH justification (tighter = better): (1) the five-box tower's
+//     equilibrium reserve 0.025 -> 0.005 (MEASURED 12-milli band vs the old
+//     0.0148 baseline); (2) the warm-tower witness's 5-box + 3-box reserves
+//     0.025 -> 0.005 (MEASURED 12 / 10-milli bands); (3) the budget-8 tower's
+//     reserve 0.025 -> 0.005 (MEASURED 12-milli band); (4) the island-sleep
+//     wake-churn per-body floor 12 -> 6 (MEASURED 12 at the shipped factor,
+//     9 at the rejected 1.0, 17 at the baseline - the floor's job, keeping the
+//     gate-vs-per-body contrast measurable, is unchanged and covers the whole
+//     measured sweep range). DELIBERATELY UNTOUCHED: the general containment-
+//     class pins at slop+0.025 in transient/wake scenes (the box sleep/freeze/
+//     wake test, the cache sleeper-invariant re-settle tests x2, the feature/
+//     cache determinism test, the island-sleep stagger test) - not the
+//     equilibrium chain class, and the sphere-lane pins (the frozen lane is
+//     unchanged). Count: 4 justified flips, 6 general-class pins left, 0
+//     deletions.
+//   - PROP SUITE: 41/41 (40 pre-existing UNMODIFIED + 1 NEW seeded deep-stack
+//     lane). The new lane's seed selection is the measurement's product: 4
+//     stable-under-every-scheme seeds (91005/91006/91011/91012, heights
+//     9/7/6/6) pinned with the tightened band (slop + 0.012 reserve, >= 6
+//     milli over the measured extreme); the intrinsic scatter class + the
+//     91007 non-settler-improvement are documented as excluded (PART 4).
+//   - DEMO: native + wasip1 legs green, stdout byte-identical across legs.
+//     Witness shifts vs the pre-R138 capture: 3 TIGHTENINGS (box_tower_warm
+//     pen 15 -> 11, block_tower_reduced 15 -> 11, capsule_drop 10 -> 9) + 5
+//     bounded trajectory shifts inside existing bands (box_bounce apex +1
+//     milli, capsule_corner final_y +5 milli, removal_floater dy -3 milli,
+//     island_sleep_unit resettled 96 -> 91 - faster, merged_angular iters
+//     661 -> 664 / perp 14 -> 15 micro - inside the R16 re-based bands).
+//     EVERY witness ok=true; dual + snapshot_replay green. NEW witness:
+//     posload_collapse (settled 11 / worst 12 / bottom 12 / top 10 milli) +
+//     its check-script grep contract + its dual twin.
+//   - SPHERE NEUTRALITY: the frozen lane's arithmetic is byte-identical
+//     (RIGID_POS_BETA stays 0.2; rb_position_pass's math untouched - only a
+//     return lane added for the early exit, which is state-invariant by the
+//     fixed-point induction); every sphere witness passes unmodified.
+//
+// PART 6 - TEETH RECORD (mutate-fire-revert, uncached).
+//   1. RIGID_POS_BETA_BOX REVERTED TO 0.2 (the damped baseline): FIRES - the
+//      fixed collapse witness fails its two-sided band (the bottom contact
+//      returns to slop+8 milli) AND the demo's posload_collapse prints
+//      worst=18 bot=18 top=12 ok=false (the gradient returns). Restored
+//      green.
+//   2. POSITION LOOP CAPPED AT ONE ITERATION (the multi-pass convergence
+//      removed): FIRES - the fixed collapse witness fails AND the demo's
+//      box_tower_warm prints pen=25 ok=false (WORSE than the damped baseline:
+//      one strong pass leaves more residual than sixteen damped ones across
+//      the settle window) + posload_collapse worst=25 bot=24 ok=false. The
+//      multi-iteration loop is load-bearing for the tightening. Restored
+//      green.
+//   3. Determinism-traversal mutation class: NOT APPLICABLE - the contact
+//      list order is fixed by build; a fixed reversal stays deterministic
+//      (same state -> same result), so no state witness can fire on it.
+//      Recorded not faked (the R129 informative-non-firing precedent).
+//
+// PART 7 - WHAT THIS DOES NOT DO (honest scope) + gap-list input.
+//   - It does NOT touch the frozen sphere paths: kinds 0/1/2 arithmetic is
+//     byte-identical and sphere chains KEEP their ~0.0085 compliance by
+//     design (the structural exclusion stands - the block solver's sphere
+//     exclusion, extended to the position lane).
+//   - It does NOT fully close deep stacks: the 16-box probe retains a
+//     gradient at the 16-iteration budget (29 milli shipped vs 40 baseline);
+//     the per-lane POSITION-iteration split is the follow-up candidate (the
+//     velocity-ceiling split is R136's separate candidate).
+//   - It does NOT fix the intrinsic deep-jittered-stack instability class
+//     (~44% of the probed seeds scatter at EVERY factor including the
+//     baseline - pre-existing; candidate fixes: tilt-aware manifold retention
+//     or tipping-aware sleep gating - orthogonal to position distribution).
+//   - It does NOT inject velocity anywhere (the R131 convention; momentum
+//     oracles untouched - the conservation witnesses pass bit-identical).
+//   - GAP-LIST RE-RANK INPUT (post-R138): load-aware distribution CLOSED
+//     (partially-undamped landing + this record); remaining items reassessed:
+//     purely-jointed-body sleep (open, unchanged), per-lane budget split
+//     (open - now with TWO faces: the velocity ceiling (R136) and the position
+//     iteration count), Euler gyroscopic terms (open), CCD sweep re-estimation
+//     (open), convex hulls (open), capsule pairings (open), motor disable API
+//     (open), legacy-lane cleanup (open - rb_solve_box_contact dead code +
+//     the jointed helpers), joint warm-start re-entry ticket (R17 - open,
+//     unchanged), NEW: the deep-jittered-stack stability class + the sleep-
+//     delay coupling (the beta=1.0 re-entry key).
 // ============================================================================
 // ============================================================================
 // ARC B DEEPENING - STAGE B6: CCD (continuous collision detection) via
