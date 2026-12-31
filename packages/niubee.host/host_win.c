@@ -1432,8 +1432,8 @@ int nh3d_postfx_depth_fog_3d(float density, float fog_z_near, float fog_z_far,
     h.light_view = g_ctx.ltview;
     h.atlas_view = g_ctx.aview;
     h.sampler = g_ctx.asamp;
-    h.width = (uint32_t)g_ctx.ow;
-    h.height = (uint32_t)g_ctx.oh;
+    h.width = (uint32_t)g_ctx.client_w;
+    h.height = (uint32_t)g_ctx.client_h;
     return nh3d_postfx_depth_fog(&h, density, fog_z_near, fog_z_far,
                                  proj_z_near, proj_z_far, fog_rgb);
 }
