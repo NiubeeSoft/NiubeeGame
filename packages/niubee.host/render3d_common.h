@@ -53,7 +53,12 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
 ///              post-FX depth input / PBR depth can consume it; the sampling
 ///              pipeline itself is created lazily by nh3d_depth_sample and
 ///              fails closed THERE if a device rejects it);
-///   bit2 (4) = reserved, future round: depth copy-readback (needs CopySrc).
+///   bit2 (4) = depth copy-readback live (round 99 U2 sign-off: the texture
+///              carries CopySrc usage alongside RenderAttachment|TextureBinding,
+///              so nh3d_depth_readback can copy it into a staging buffer and
+///              hand the caller exact f32 depths - no 8-bit quantization; the
+///              staging buffer is created lazily by nh3d_depth_readback and
+///              fails closed THERE if a device rejects it).
 /// PRECONDITION: call AFTER host init and atlas upload - the depth-tested
 /// pipeline binds the atlas texture, so before an atlas exists this returns
 /// 0 (fail closed) exactly like a draw would refuse.
@@ -101,5 +106,43 @@ int nh3d_draw_mesh_list(const Nh3dHost *h, const float *verts, uint64_t nv,
 /// gains no new failure modes. Returns 0 on success, 1 on failure or unready
 /// host (fail closed).
 int nh3d_depth_sample(const Nh3dHost *h);
+
+/// U2 depth-readback sign-off (round 99): copies the shared depth texture
+/// (created with CopySrc usage since round 99 - cap bit2) into a lazily
+/// created MAP_READ staging buffer and hands the caller EXACT f32 depth
+/// values (WebGPU NDC-z, [0,1]; cleared background reads exactly 1.0) - no
+/// 8-bit BGRA quantization, unlike the nh3d_depth_sample grayscale path.
+/// COPY GEOMETRY (documented): ALWAYS the FULL texture (mip 0, origin 0,
+/// depth aspect, full extent) copied row-major into the staging buffer with
+/// bytesPerRow rounded up to the WebGPU COPY_BYTES_PER_ROW_ALIGNMENT (256)
+/// requirement; `max_samples` only LIMITS how many row-major samples are
+/// exposed to the caller (a truncation guard, never a sub-rect copy). The
+/// caller's array must hold at least `max_samples` floats.
+/// WAITING: submit + wgpuDevicePoll(wait=true) fence the copy before mapping
+/// (no instance handle is available here, so the queue-work-done callback
+/// path cannot be pumped; DevicePoll blocks the device's queues directly).
+/// ERROR HANDLING (documented assumptions, probed on macOS arm64 /
+/// wgpu-native v29 during the round): the copy geometry is derived 1:1 from
+/// the depth texture's own dimensions at lazy-ensure time, so a validation
+/// failure would require device loss or a backend bug; such errors surface
+/// through wgpu-native's uncaptured error handler (default: log to stderr -
+/// the WGSL-parse-abort trap does not apply here because this entry adds NO
+/// shaders). NOTE: TWO abort-trap classes were found and probed during the
+/// round: (1) wgpuBufferGetMappedRange on an UNMAPPED buffer panics and
+/// aborts ("Buffer is not mapped"); (2) a command touching a STILL-MAPPED
+/// buffer panics and aborts at submit ("Buffer ... is still mapped"). This
+/// entry follows the host.m nh_draw_offscreen ordering - submit the copy
+/// FIRST, then mapAsync(Read), then one blocking DevicePoll(wait=true) that
+/// resolves both the copy and the map - so neither trap is reachable. A NULL
+/// mapped range is still caught and returned as failure rc.
+/// RETURN FORM (this file's mixed convention, documented): POSITIVE = number
+/// of samples written (min(max_samples, width*height)); 0 = failure or
+/// refusal (NULL/unready host, out == NULL, max_samples == 0, or a copy/map
+/// failure) - callers MUST treat 0 as closed (fail closed; 0 samples never
+/// means success because max_samples == 0 is refused). Total-sample counts
+/// above INT32_MAX are refused (the i32 return form cannot represent them).
+/// REQUIRES caps bit2 (HD_CAP_DEPTH_READBACK). Single-threaded-main
+/// assumption matches the rest of the module.
+int nh3d_depth_readback(const Nh3dHost *h, float *out, uint64_t max_samples);
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

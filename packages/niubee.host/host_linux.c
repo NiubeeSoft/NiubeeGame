@@ -932,6 +932,26 @@ int nh3d_depth_sample_3d(void) {
     return nh3d_depth_sample(&h);
 }
 
+/// U2 depth-readback sign-off, round 99: exact f32 depth copy-readback (see
+/// render3d_common.h nh3d_depth_readback). Returns the number of samples
+/// written (>0) on success, 0 on failure/refusal (fail closed). Mirrors the
+/// mac wrapper's g_ctx fill shape (win/linux mirrors are UNVERIFIED here -
+/// only the macOS leg runs in scripts/host-depth-check.sh).
+int nh3d_depth_readback_3d(float *out, uint64_t max_samples) {
+    if (!g_ctx.ready) return 0;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_depth_readback(&h, out, max_samples);
+}
+
 // ---- Deferred-scope stubs (windowing / input / audio / gamepad) ----
 // Each returns "unavailable" so callers degrade explicitly instead of crashing.
 int nh_draw_offscreen(const float *v, uint64_t n) { (void)v; (void)n; return 1; }

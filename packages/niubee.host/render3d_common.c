@@ -1,5 +1,10 @@
 #include "render3d_common.h"
+// wgpu.h carries the wgpu-native extensions (wgpuDevicePoll) that the
+// round-99 depth-readback entry needs; every native host TU already includes
+// both headers in this order (host.m / host_linux.c / host_win.c).
+#include <webgpu/wgpu.h>
 #include <string.h>
+#include <stdint.h>
 
 // Local string-view helper (same shape as the hosts' internal sv()).
 static WGPUStringView sv3(const char *s) {
@@ -48,6 +53,25 @@ static WGPUBindGroup g_3d_bg = NULL;
 static WGPURenderPipeline g_3d_pipe = NULL;
 static WGPUTexture g_3d_depth = NULL;
 static WGPUTextureView g_3d_dview = NULL;
+
+// ---- U2 depth-readback sign-off (round 99) module state -------------------
+// All lazily created by nh3d_dreadback_ensure on the first nh3d_depth_readback
+// call: the existing init path (nh3d_ensure) gains no new failure modes beyond
+// the sanctioned COPY_SRC usage bit on the depth texture itself (a device
+// rejecting the combined usage fails ensure closed, exactly like any other
+// creation error), so a device that rejects the staging buffer fails ONLY the
+// readback entry (rc 0, fail closed) and never the pre-existing lanes.
+static int g_3d_dr_ready = 0;
+static WGPUBuffer g_3d_drb = NULL;   // MAP_READ|COPY_DST staging buffer
+static uint32_t g_3d_dr_bpr = 0;     // bytesPerRow used at creation time
+static uint64_t g_3d_dr_size = 0;    // staging buffer size in bytes
+
+// WebGPU spec COPY_BYTES_PER_ROW_ALIGNMENT (the default limit value). The
+// vendored wgpu-native v29 header does not expose copyBytesPerRowAlignment as
+// a queryable WGPULimits field, so the spec constant is used directly: it is
+// the minimum alignment any conformant backend enforces (Metal's actual
+// requirement is lower), making every bytesPerRow we compute safe everywhere.
+#define NH3D_COPY_BYTES_PER_ROW_ALIGN 256u
 
 // ---- U2 sampleable-depth sign-off (round 98) module state -----------------
 // All lazily created by nh3d_dsample_ensure on the first nh3d_depth_sample
@@ -104,10 +128,15 @@ static int nh3d_ensure(const Nh3dHost *h) {
     td.format = WGPUTextureFormat_Depth32Float;
     // Round 98 (U2 sampleable-depth sign-off): TextureBinding added so the
     // depth texture is sampleable by shaders (cap bit1). RENDER_ATTACHMENT
-    // stays, so the existing attachment path is unaffected; wgpu validates
-    // the combined usage at creation (a device rejecting it fails ensure
-    // closed, exactly like any other creation error).
-    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+    // stays, so the existing attachment path is unaffected. Round 99 (U2
+    // depth-readback sign-off): CopySrc added so the texture can be copied
+    // into a staging buffer for exact f32 readback (cap bit2) - the same
+    // sanctioned usage-addition class as round 98's TextureBinding; wgpu
+    // validates the combined usage at creation (a device rejecting it fails
+    // ensure closed, exactly like any other creation error). Verified on
+    // macOS arm64 / wgpu-native v29: Depth32Float + RenderAttachment|
+    // TextureBinding|CopySrc is accepted (scripts/host-depth-check.sh leg 3).
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
     g_3d_depth = wgpuDeviceCreateTexture(h->device, &td);
     if (g_3d_depth == NULL) return 0;
     g_3d_dview = wgpuTextureCreateView(g_3d_depth, NULL);
@@ -345,6 +374,114 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     return 0;
 }
 
+// ---- U2 depth-readback sign-off (round 99): the readback entry ------------
+// See render3d_common.h for the sign-off contract (copy geometry, waiting,
+// error handling, return form). Additive: reuses the module's depth texture
+// (now CopySrc) and adds one lazily created staging buffer; no existing code
+// path changes behavior. Single-threaded-main assumption matches the rest of
+// the module.
+
+/// U2 bit2 readback, round 99: lazy one-time setup of the staging buffer
+/// (MAP_READ|COPY_DST, sized from the depth texture's own dimensions with
+/// bytesPerRow rounded up to NH3D_COPY_BYTES_PER_ROW_ALIGN). Idempotent;
+/// returns 0 only when a resource creation failed (caller fails closed).
+/// g_3d_dr_ready is set LAST so a partial failure can never expose a
+/// half-built state on a later call. PRECONDITION: same host dimensions as
+/// the core init (module-internal statics, one renderer per process).
+static int nh3d_dreadback_ensure(const Nh3dHost *h) {
+    if (g_3d_dr_ready) return 1;
+    if (!nh3d_ensure(h)) return 0;
+    if (g_3d_depth == NULL || h->width == 0 || h->height == 0) return 0;
+    uint32_t bpr = ((h->width * 4u + NH3D_COPY_BYTES_PER_ROW_ALIGN - 1u) / NH3D_COPY_BYTES_PER_ROW_ALIGN) * NH3D_COPY_BYTES_PER_ROW_ALIGN;
+    uint64_t size = (uint64_t)bpr * (uint64_t)h->height;
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = size;
+    bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    g_3d_drb = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_drb == NULL) return 0;
+    g_3d_dr_bpr = bpr;
+    g_3d_dr_size = size;
+    g_3d_dr_ready = 1;
+    return 1;
+}
+
+/// U2 bit2 readback, round 99: no-op map callback. The staging buffer is
+/// mapped with WGPUCallbackMode_AllowSpontaneous, so this fires spontaneously
+/// inside the wgpuDevicePoll(wait=true) below (probed on macOS arm64 /
+/// wgpu-native v29); the entry does NOT depend on it - the poll is what
+/// fences the map. Kept non-NULL because wgpuBufferMapAsync expects a
+/// callback slot.
+static void nh3d_dmap_cb(WGPUMapAsyncStatus status, WGPUStringView message,
+                         void *userdata1, void *userdata2) {
+    (void)status; (void)message; (void)userdata1; (void)userdata2;
+}
+
+int nh3d_depth_readback(const Nh3dHost *h, float *out, uint64_t max_samples) {
+    // Fail-closed refusals BEFORE any GPU work (documented return form: 0 =
+    // failure/refusal, positive = samples written).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 0;
+    if (out == NULL || max_samples == 0) return 0;
+    if (h->width == 0 || h->height == 0) return 0;
+    uint64_t total = (uint64_t)h->width * (uint64_t)h->height;
+    // The i32 return form cannot represent counts above INT32_MAX; refuse
+    // rather than truncate (fail closed).
+    if (total > 0x7FFFFFFFu) return 0;
+    if (!nh3d_dreadback_ensure(h)) return 0;
+    uint64_t n = max_samples < total ? max_samples : total;
+    // COPY GEOMETRY (documented in the header): always the FULL texture -
+    // mip 0, origin 0, default aspect (All -> DepthOnly for this depth-only
+    // texture), full extent - row-major into the staging buffer with the
+    // 256-aligned bytesPerRow computed at ensure time; rowsPerImage = height.
+    // Buffer offset 0 (spec-aligned trivially). max_samples only truncates
+    // what is exposed to the caller below.
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 0;
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = g_3d_depth;
+    src.mipLevel = 0;
+    src.origin = (WGPUOrigin3D){ 0, 0, 0 };
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.buffer = g_3d_drb;
+    dst.layout.offset = 0;
+    dst.layout.bytesPerRow = g_3d_dr_bpr;
+    dst.layout.rowsPerImage = h->height;
+    WGPUExtent3D extent = { .width = h->width, .height = h->height, .depthOrArrayLayers = 1 };
+    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    if (cmd == NULL) return 0;
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    // MAP AFTER SUBMIT (the host.m nh_draw_offscreen ordering), NOT before:
+    // wgpu-native v29 PANICS AND ABORTS the process when a command touches a
+    // buffer that is STILL MAPPED ("Buffer with '' label is still mapped" at
+    // submit - probed during the round, the second abort-trap class found).
+    // The map request below parks on the submitted copy; the blocking
+    // DevicePoll immediately after resolves BOTH the copy and the map
+    // (probed: the AllowSpontaneous no-op callback fires spontaneously
+    // inside the poll), so GetMappedRange never sees an unmapped buffer
+    // either (first trap class: "Buffer is not mapped" -> abort).
+    WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mi.mode = WGPUCallbackMode_AllowSpontaneous;
+    mi.callback = nh3d_dmap_cb;
+    wgpuBufferMapAsync(g_3d_drb, WGPUMapMode_Read, 0, (size_t)g_3d_dr_size, mi);
+    // FENCE: block until the device's queues drain so the mapped range holds
+    // the copied depths AND the pending map resolves (no instance handle is
+    // available here to pump callbacks; DevicePoll(wait=true) is the direct
+    // route - the same call host.m's atlas-upload path already uses, and
+    // probed to resolve a pending mapAsync spontaneously).
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    // CPU copy -> unmap (the host.m nh_draw_offscreen pattern). The buffer
+    // is mapped by construction above, so GetMappedRange cannot hit the
+    // unmapped-buffer abort trap; a NULL range would be a capturable
+    // failure (uncaptured handler logs, no abort - no shaders involved).
+    const float *mapped = (const float *)wgpuBufferGetMappedRange(g_3d_drb, 0, (size_t)g_3d_dr_size);
+    if (mapped == NULL) { wgpuBufferUnmap(g_3d_drb); return 0; }
+    memcpy(out, mapped, (size_t)n * sizeof(float));
+    wgpuBufferUnmap(g_3d_drb);
+    return (int)n;
+}
+
 // ---- U2 route B signed-off depth API (round 96) ---------------------------
 // See render3d_common.h for the sign-off contract. Both entries are purely
 // additive: they reuse the module's existing static state (depth texture,
@@ -361,9 +498,14 @@ int nh3d_depth_caps(const Nh3dHost *h) {
     // texture is created with TextureBinding usage alongside
     // RenderAttachment, so shaders can sample it - nh3d_depth_sample
     // consumes it (the sampling pipeline itself is created lazily there and
-    // fails closed if a device rejects it). bit2 stays 0 until a future
-    // round adds CopySrc depth readback.
-    if (g_3d_depth != NULL && g_3d_dview != NULL && g_3d_pipe != NULL) return 3;
+    // fails closed if a device rejects it).
+    // bit2 (round 99): the depth texture carries CopySrc usage alongside
+    // RenderAttachment|TextureBinding, so nh3d_depth_readback can copy it
+    // into its lazily created staging buffer (that buffer's own creation
+    // fails closed inside the readback entry, not here - caps reports the
+    // texture-side capability only, mirroring how bit1 reports the
+    // sampleable texture regardless of the lazy sampling pipeline).
+    if (g_3d_depth != NULL && g_3d_dview != NULL && g_3d_pipe != NULL) return 7;
     return 0;
 }
 

@@ -22,6 +22,14 @@
 #          composite/copy-pixels path - near-quad center depth STRICTLY
 #          smaller than far-quad ring depth (absolute ordering teeth), both
 #          inside (0,1), cleared background exactly 1.0.
+#          ROUND 99 EXTENSION (U2 depth-readback sign-off): cap bit2 must
+#          report CopySrc depth readback live, and nh3d_depth_readback_3d
+#          must hand back EXACT f32 depths: (a) ordering near<far<bg still
+#          holds, (b) PRECISION WITNESS - the f32 readback differs from the
+#          8-bit BGRA round-trip at the near probe AND sits off the 8-bit
+#          grid (rn*255 fractional), (c) every sample within [0,1],
+#          background exactly 1.0, (d) refusal forms (max_samples=0 / NULL
+#          out -> 0) and the truncation count form.
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -32,6 +40,10 @@
 #          ROUND 98 EXTENSION: the same depth-sampling chain through
 #          hd_depth_sampleable / hd_depth_sample with absolute near<far
 #          depth-ordering asserts at probe pixels.
+#          ROUND 99 EXTENSION: the same chain through
+#          hd_depth_readback_available / hd_depth_readback with ordering,
+#          bounds, projection-matched value and precision-witness asserts
+#          (f32 readback vs the 8-bit round-trip byte).
 #
 # WHY NATIVE-ONLY (documented gaps, do NOT fake these legs):
 #   - Windows: the win host lacks the offscreen readback family
@@ -70,6 +82,17 @@
 # (B) inverting the Blood leg's ordering assert (dn >= df -> df >= dn) made
 # the check FAIL (exit 1 at leg 4, near=221 far=241) before reverting - both
 # depth-ordering asserts have teeth.
+# Teeth record (round 99, U2 depth-readback): four independent mutations,
+# each confirmed firing before reverting - (A) leg-3 ordering inverted
+# (rn < rf -> rn > rf): FAIL exit 1 at leg 3 ("readback ordering
+# near<far<bg"); (B) leg-3 precision witness flipped to EXPECT the quantized
+# value (dq > 1e-6 -> dq <= 1e-6): FAIL exit 1 at leg 3 ("f32 readback
+# differs from 8-bit quantized value") - a full-precision readback cannot
+# satisfy a quantization expectation; (C) leg-4 ordering inverted (rn >= rf
+# -> rn <= rf): FAIL exit 1 at leg 4 (near=0.8685352 far=0.944802);
+# (D) leg-4 precision witness flipped (dqn <= 1e-6 -> dqn > 1e-6): FAIL
+# exit 1 at leg 4 (dqn=0.001868546). Both the ordering and the precision
+# witness have teeth on BOTH legs.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -128,6 +151,11 @@ cat > "$WORK/hd_check.c" << 'CEOF'
 //   F. U2 sampleable-depth sign-off (round 98): cap bit1 live, the
 //      nh3d_depth_sample_3d pass readable through composite/copy-pixels, and
 //      absolute depth-ordering asserts (near < far at probe pixels).
+//   G. U2 depth-readback sign-off (round 99): cap bit2 live, exact f32
+//      readback via nh3d_depth_readback_3d - ordering near<far<bg, values
+//      matching the scene projection, PRECISION WITNESS vs the 8-bit
+//      round-trip (differs from dn/255 AND off the 8-bit grid), all samples
+//      within [0,1], background exactly 1.0, refusal/truncation forms.
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -145,6 +173,7 @@ extern int nh3d_draw_mesh_list_3d(const float *verts, uint64_t nv, const uint16_
                                   const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
                                   const float *view_proj, const float *light, float ambient, int clear_first);
 extern int nh3d_depth_sample_3d(void);
+extern int nh3d_depth_readback_3d(float *out, uint64_t max_samples);
 
 #define W 64
 #define H 64
@@ -295,6 +324,58 @@ int main(void) {
     CHECK(dn > 0 && dn < 255, "near depth inside (0,1)");
     CHECK(df > 0 && df < 255, "far depth inside (0,1)");
     CHECK(db == 255, "background depth reads cleared 1.0");
+    // G. U2 depth-readback sign-off (round 99): cap bit2 must report the
+    // CopySrc readback lane live, and nh3d_depth_readback_3d must hand back
+    // EXACT f32 depths. Re-render the occlusion scene first for determinism
+    // (the sample pass left the depth texture untouched, but a fresh
+    // clear+draw makes the geometry below unambiguous). Count-form rc:
+    // positive = samples written, 0 = closed (documented in render3d_common.h).
+    CHECK((nh3d_depth_probe() & 4) != 0, "readback bit set (round 99)");
+    CHECK(nh3d_draw_mesh_list_3d(verts, 16, idx, 12, voff, vn, ioff, inn, 2, vp, light, 1.0f, 1) == 0, "re-draw rc");
+    static float dr[W * H];
+    int nr = nh3d_depth_readback_3d(dr, (uint64_t)(W * H));
+    CHECK(nr == W * H, "readback sample count");
+    // Refusal forms (fail closed: 0 = closed, never partial garbage).
+    CHECK(nh3d_depth_readback_3d(dr, 0) == 0, "max_samples=0 refused");
+    CHECK(nh3d_depth_readback_3d(NULL, (uint64_t)(W * H)) == 0, "null out refused");
+    CHECK(nh3d_depth_readback_3d(dr, 16) == 16, "truncated readback count");
+    // Expected NDC-z from the scene projection (mirrors the shader's f32
+    // math; view = identity, quad at constant view z): clip_z = m10*(-zc)
+    // + m14, w = zc, NDC-z = clip_z / w (WebGPU z range [0,1]).
+    float m10 = (100.0f + 0.1f) / (0.1f - 100.0f);
+    float m14 = (2.0f * 100.0f * 0.1f) / (0.1f - 100.0f);
+    float en = (m10 * -2.0f + m14) / 2.0f;   // near quad, z=-2 (~0.9019019)
+    float ef = (m10 * -6.0f + m14) / 6.0f;   // far quad, z=-6  (~0.9686353)
+    float rn = dr[32 * 64 + 32];             // near probe (quad center)
+    float rf = dr[32 * 64 + 50];             // far probe (ring pixel)
+    float rb = dr[2 * 64 + 2];               // background probe (cleared)
+    printf("[hdcheck] readback near=%.9f want=%.9f far=%.9f want=%.9f bg=%.9f (8bit near=%u)\n",
+           (double)rn, (double)en, (double)rf, (double)ef, (double)rb, (unsigned)dn);
+    CHECK(fabsf(rn - en) <= 0.0002f, "near readback matches projection");
+    CHECK(fabsf(rf - ef) <= 0.0002f, "far readback matches projection");
+    // (a) ORDERING still holds through the exact path: near < far < bg.
+    CHECK(rn < rf && rf < rb, "readback ordering near<far<bg");
+    // (b) FULL-PRECISION WITNESS: the f32 readback differs from the 8-bit
+    // BGRA round-trip at the near probe (dn = round(depth*255) from the
+    // grayscale path above), and rn*255 sits OFF the 8-bit grid - neither
+    // is possible for a quantized value.
+    float qn = (float)dn / 255.0f;
+    float dq = fabsf(rn - qn);
+    // Distance to the NEAREST 1/255 grid point, in quantization-step units:
+    // any 8-bit-quantized value sits exactly ON the grid (distance 0); the
+    // calibrated scene's true depth (~229.985 steps) sits ~0.015 steps off.
+    // Threshold 0.001 keeps a wide margin below the scene's value while
+    // staying orders above the exact-zero a quantized value would give.
+    float frac = fabsf(rn * 255.0f - rintf(rn * 255.0f));
+    printf("[hdcheck] witness |f32-8bit|=%.9f grid-dist=%.6f\n", (double)dq, (double)frac);
+    CHECK(dq > 0.000001f, "f32 readback differs from 8-bit quantized value");
+    CHECK(frac > 0.001f, "readback off the 8-bit quantization grid");
+    // (c) BOUNDS: every sample within [0,1]; the background probe reads the
+    // cleared depth exactly 1.0.
+    int oob = 0;
+    for (int k = 0; k < W * H; k++) { if (dr[k] < 0.0f || dr[k] > 1.0f) oob++; }
+    CHECK(oob == 0, "all readback depths within [0,1]");
+    CHECK(rb == 1.0f, "background readback exactly 1.0");
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -529,6 +610,79 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
     }
     if dn == 0u8 || dn == 255u8 || df == 0u8 || df == 255u8 {
         dbg("hdcheck: depth bounds broken near=${dn} far=${df}")
+        return 1u8
+    }
+    // ---- U2 depth-readback sign-off leg (round 99) ----
+    // The wrapper refuses closed without cap bit2; the readback hands back
+    // EXACT f32 depths (no 8-bit quantization). Assert: count form, ordering
+    // near<far (cube scene - see note below), every sample within [0,1],
+    // values matching the scene projection, and the PRECISION WITNESS
+    // against the 8-bit round-trip byte dn from the sample pass above (the
+    // f32 must differ from dn/255 by more than float noise - a quantized
+    // value could not). Count-form rc: positive = samples written, 0 =
+    // closed.
+    if !niubee.host.hd_depth_readback_available() {
+        dbg("hdcheck: readback bit missing")
+        return 1u8
+    }
+    let dr = Vec.filled<f32>(4096u64, 0.0f32)
+    let nr = niubee.host.hd_depth_readback(mut dr, 4096u64)
+    if nr != 4096 {
+        dbg("hdcheck: readback count broken nr=${nr}")
+        return 1u8
+    }
+    // Refusal form: max_samples=0 refuses closed BEFORE FFI (rc 0).
+    let r0 = niubee.host.hd_depth_readback(mut dr, 0u64)
+    if r0 != 0 {
+        dbg("hdcheck: max_samples=0 not refused r0=${r0}")
+        return 1u8
+    }
+    let rn = dr[32u64 * 64u64 + 32u64]
+    let rf = dr[32u64 * 64u64 + 50u64]
+    dbg("[hdcheck-blood] readback near=${rn} far=${rf}")
+    // (a) ORDERING + (c) BOUNDS (element-wise scan, never a folded hash).
+    // NOTE: this leg's scene is CUBES, not the C harness's quads - the far
+    // cube's front face (half-size 2.5 at distance 3.5) covers the WHOLE
+    // viewport, so there is no cleared-background pixel here (the
+    // background-exactly-1.0 check lives in the C harness leg, whose far
+    // quad leaves (2,2) uncovered). Ordering is therefore near < far only.
+    if rn >= rf {
+        dbg("hdcheck: readback ordering broken near=${rn} far=${rf}")
+        return 1u8
+    }
+    let oob_n = 0u64
+    let q = 0u64
+    while q < 4096u64 {
+        if dr[q] < 0.0f32 || dr[q] > 1.0f32 { oob_n = oob_n + 1u64 }
+        q = q + 1u64
+    }
+    if oob_n != 0u64 {
+        dbg("hdcheck: readback out-of-bounds samples=${oob_n}")
+        return 1u8
+    }
+    // Expected NDC-z from the scene projection (view = identity): the
+    // probes hit the cubes' CAMERA-FACING faces - near cube center z=-2
+    // half-size 0.5 -> front face z=-1.5; far cube center z=-6 half-size
+    // 2.5 -> front face z=-3.5. clip_z = m10*(-zc) + m14, w = -zc,
+    // NDC-z = clip_z/w.
+    let m10 = (100.0f32 + 0.1f32) / (0.1f32 - 100.0f32)
+    let m14 = (2.0f32 * 100.0f32 * 0.1f32) / (0.1f32 - 100.0f32)
+    let en = (m10 * -1.5f32 + m14) / 1.5f32
+    let ef = (m10 * -3.5f32 + m14) / 3.5f32
+    let den = if rn > en { rn - en } else { en - rn }
+    let def = if rf > ef { rf - ef } else { ef - rf }
+    if den > 0.0002f32 || def > 0.0002f32 {
+        dbg("hdcheck: readback off projection near=${rn} want=${en} far=${rf} want=${ef}")
+        return 1u8
+    }
+    // (b) FULL-PRECISION WITNESS: the f32 readback differs from the 8-bit
+    // round-trip value (dn/255, dn from the grayscale sample pass above) by
+    // more than float noise - impossible for a quantized value.
+    let qn = dn.to_f32() / 255.0f32
+    let dqn = if rn > qn { rn - qn } else { qn - rn }
+    dbg("[hdcheck-blood] witness |f32-8bit|=${dqn} (8bit=${qn})")
+    if dqn <= 0.000001f32 {
+        dbg("hdcheck: precision witness broken (readback looks quantized) dqn=${dqn}")
         return 1u8
     }
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")

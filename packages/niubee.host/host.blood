@@ -89,8 +89,10 @@ extern service NiubeeDepth3d {
     /// depth-stencil path live (depth-tested draws work), bit1 (2) = depth
     /// texture sampleable (round 98 U2 sign-off: the texture carries
     /// TextureBinding usage; the sampling pipeline is created lazily by
-    /// nh3d_depth_sample_3d and fails closed there), bit2 (4) reserved for a
-    /// future readback round. 0 = unavailable on this host/device - callers
+    /// nh3d_depth_sample_3d and fails closed there), bit2 (4) = depth
+    /// copy-readback live (round 99 U2 sign-off: the texture carries CopySrc
+    /// usage; the staging buffer is created lazily by nh3d_depth_readback_3d
+    /// and fails closed there). 0 = unavailable on this host/device - callers
     /// MUST fail closed. PRECONDITION: call after host init AND atlas upload
     /// (the depth-tested pipeline binds the atlas; pre-atlas it correctly
     /// reports 0). First successful call creates the depth resources (init
@@ -123,6 +125,21 @@ extern service NiubeeDepth3d {
     /// bit1; prefer the hd_depth_sample wrapper (validates the bit first).
     /// Returns 0 on success, 1 on failure or unready host.
     fn nh3d_depth_sample_3d() -> i32 = "nh3d_depth_sample_3d"
+    /// U2 depth-readback sign-off (round 99): copies the shared depth texture
+    /// (CopySrc usage since round 99 - cap bit2) into a staging buffer and
+    /// writes EXACT f32 depths (WebGPU NDC-z, [0,1]; cleared background reads
+    /// exactly 1.0) into `out` - no 8-bit quantization, unlike
+    /// nh3d_depth_sample_3d's grayscale path. COPY GEOMETRY: always the FULL
+    /// texture row-major (mip 0, origin 0); `max_samples` only limits how
+    /// many samples are exposed (`out` must hold at least that many floats).
+    /// Blocks until the copy completes (device poll), then maps/reads/unmaps.
+    /// RETURN FORM: positive = number of samples written
+    /// (min(max_samples, width*height)); 0 = failure/refusal (unready host,
+    /// out == NULL, max_samples == 0, copy/map failure, or a total count
+    /// above INT32_MAX) - callers MUST treat 0 as closed (fail closed).
+    /// Requires cap bit2; prefer the hd_depth_readback wrapper (validates the
+    /// bit first). Single-threaded-main assumption matches the host lane.
+    fn nh3d_depth_readback_3d(@ptr mut out: [f32], max_samples: u64) -> i32 = "nh3d_depth_readback_3d"
 }
 
 extern service NiubeePad {

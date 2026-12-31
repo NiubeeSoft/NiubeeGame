@@ -1345,6 +1345,25 @@ int nh3d_depth_sample_3d(void) {
     return nh3d_depth_sample(&h);
 }
 
+/// U2 depth-readback sign-off, round 99: exact f32 depth copy-readback (see
+/// render3d_common.h nh3d_depth_readback). Returns the number of samples
+/// written (>0) on success, 0 on failure/refusal (fail closed). Same g_ctx
+/// fill shape as the R96/R98 wrappers.
+int nh3d_depth_readback_3d(float *out, uint64_t max_samples) {
+    if (!g_ctx.ready) return 0;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_depth_readback(&h, out, max_samples);
+}
+
 /// Present the most recently composited pool frame into the window surface.
 /// Blocks only until a drawable is available (compositor pace); returns 1 when
 /// nothing can be presented (occluded window etc.) - callers ignore the rc.

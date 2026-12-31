@@ -29,9 +29,11 @@ namespace niubee.host
 // (HD_CAP_DEPTH_SAMPLED) = depth texture sampleable (live since the round-98
 // U2 sign-off: the texture carries TextureBinding usage alongside
 // RenderAttachment, consumed by hd_depth_sample); bit2 (HD_CAP_DEPTH_READBACK)
-// stays reserved for a future copy-readback round and is ALWAYS 0 today - see
-// the round-96/98 gap analysis before building depth-readback consumers on
-// this surface.
+// = depth copy-readback live (round 99 U2 sign-off: the texture carries
+// CopySrc usage alongside RenderAttachment|TextureBinding, consumed by
+// hd_depth_readback). NOTE: the READBACK entry uses a COUNT-form rc (see
+// hd_depth_readback), not the 0/1 form above - do not route its result
+// through hd_rc_ok.
 //
 // THREADING: single-threaded-main assumption, matching the rest of the host
 // lane (the C core keeps module-internal static state; one renderer per
@@ -46,7 +48,12 @@ pub const HD_CAP_DEPTH_TESTING: i32 = 1
 /// RenderAttachment; hd_depth_sample consumes it. The sampling pipeline is
 /// created lazily C-side and fails closed there if a device rejects it.
 pub const HD_CAP_DEPTH_SAMPLED: i32 = 2
-/// Reserved capability bit (future round): depth copy-readback. Always 0 today.
+/// Capability bit: depth copy-readback live (round 99 U2 sign-off): the
+/// depth texture carries CopySrc usage alongside RenderAttachment|
+/// TextureBinding; hd_depth_readback copies it into a lazily created staging
+/// buffer and hands back exact f32 depths (no 8-bit quantization). The
+/// staging buffer is created lazily C-side and fails closed there if a
+/// device rejects it.
 pub const HD_CAP_DEPTH_READBACK: i32 = 4
 
 /// Documented rc form: success.
@@ -146,4 +153,32 @@ pub fn hd_depth_sample() -> bool needs { niubee.host.NiubeeDepth3d } {
     if !hd_depth_sampleable() { return false }
     let rc = NiubeeDepth3d.nh3d_depth_sample_3d()
     hd_rc_ok(rc)
+}
+
+/// Live signed-off depth-readback probe (round 99): true when the host
+/// reports the copy-readback capability bit. Fail closed - 0 (unavailable
+/// host/device, pre-init) and bit0/bit1-only results are both false. Same
+/// PRECONDITION as hd_depth_available (after init + atlas upload).
+pub fn hd_depth_readback_available() -> bool needs { niubee.host.NiubeeDepth3d } {
+    let caps = NiubeeDepth3d.nh3d_depth_probe()
+    (caps & HD_CAP_DEPTH_READBACK) != 0
+}
+
+/// Live signed-off full-precision depth readback (round 99): refuses closed
+/// BEFORE crossing FFI unless the readback capability bit is set, submits
+/// through the service, and returns the C entry's COUNT-form rc UNCHANGED:
+/// positive = number of exact f32 depth samples written (min(max_samples,
+/// width*height), row-major, WebGPU NDC-z in [0,1], cleared background
+/// exactly 1.0); 0 = refusal/failure (bit unset, unready host, empty output,
+/// or a C-side copy/map failure) - callers MUST treat 0 as closed. Do NOT
+/// route the result through hd_rc_ok (this entry's 0 means failure, not
+/// success). COPY GEOMETRY (mirrors nh3d_depth_readback): always the FULL
+/// texture; max_samples only truncates what is exposed - `out` must hold at
+/// least max_samples floats. PRECONDITION: call AFTER the depth-tested draws
+/// whose depth you want to read (the depth texture holds the last drawn
+/// frame's depth). Blocks until the copy completes (C-side device poll).
+pub fn hd_depth_readback(mut out: Vec<f32>, max_samples: u64) -> i32 needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_readback_available() { return 0 }
+    if max_samples == 0u64 || out.len() < max_samples { return 0 }
+    NiubeeDepth3d.nh3d_depth_readback_3d(mut out.view_of_mut(), max_samples)
 }
