@@ -29,7 +29,11 @@ like orb conservation, finite state, shortest-path optimality and bit-identical 
   (coyote time, jump buffering, variable jump height), moving platforms, bounce pads, crates,
   sleep/wake optimisation.
 - **Rendering** — a CPU software renderer (flat rects + additive global-illumination glow +
-  atlas texture sampling) *and* a wgpu-native GPU path (Direct3D12 / Metal).
+  atlas texture sampling) *and* a wgpu-native GPU path (Direct3D12 / Metal) carrying the full
+  effects lane: shadow maps with PCF soft shadows, cascades, multi-light slots, depth-fog
+  post-processing, and opt-in PBR GGX — every stage oracle-verified against the CPU-lane
+  implementations. Bitmap text covers Latin/Latin-1 plus a CJK subset (top-1000-frequency
+  hanzi at 16×16 with mixed-script layout).
 - **Audio** — chip-style synthesis, mixing, WAV encoding, and a note sequencer.
 - **Content** — seeded procedural level generation, a Scene↔World asset pipeline (JSON),
   deterministic replay, and an xorshift64 RNG.
@@ -44,7 +48,8 @@ like orb conservation, finite state, shortest-path optimality and bit-identical 
 - **3D & 2.5D** — Vec3/Mat4 math with WebGPU-convention projection, fixed-copy meshes and
   primitives, camera-facing billboard sprites, a CPU software rasterizer fallback for
   GPU-less paths, AABB/ray collision with move-resolve, and a GPU 3D pipeline (perspective +
-  depth + Lambert) shared across mac/Windows/Linux hosts via `render3d_common`. Verified by
+  depth-tested rendering with shadow maps, PCF, cascades, multi-light, depth fog, and opt-in
+  PBR GGX) shared across mac/Windows/Linux hosts via `render3d_common`. Verified by
   `experiments/demo3d`, `demo25d`, `sw3d-demo`, `collide3d-demo` and the playable **CS-style
   FPS slice** (`experiments/cs-game`: mouse-look, WASD, hitscan, navigating bots, rounds).
 - **Tilemaps** — 64×64 grids with run-merged collision rects, atlas blitting with camera
@@ -71,6 +76,7 @@ tests, and whole pipelines are asserted reproducible across dual worlds.
 | World & tiles | `tilemap` | TileMap/TileMapLayer, RLE save format, neighborhood masks + auto-tile variants, AABB collision bridge into character worlds, fixed-step ray march for bullets and line-of-sight |
 | Assets & persistence | `resource`, `game_save` | ResourceLoader (with dependency graph + idle unload), GameSave |
 | Replay & verification | `replay`, `replay_comp`, wasm-probe gates | Deterministic simulation recording, cross-platform bit-identity CI |
+| Netcode | `net_lockstep`, `net_rollback`, `net_statesync`, `net_session`, `net_beat`, `net_codec`, `net_state` | MultiplayerAPI/MultiplayerPeer — deterministic lockstep frame-sync, rollback re-sim, state-sync interpolation reconciliation, session lifecycle (join/leave/reconnect with statesync-history catch-up), beat-tracker desync localization, codec |
 | Tooling | `scripts/gen_api_doc.py`, `experiments/scene-tool`, `experiments/comp-smoke` | Self-generated API reference, CLI scene editor with undo, three-toolchain host smoke |
 
 A second campaign (UI-render-domain deepening) is underway: rounds 1-15 pixelize the state-only UI kernels - tree, tab,
