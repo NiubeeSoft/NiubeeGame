@@ -293,3 +293,33 @@ test "scene: node paths resolve through the parent chain" {
     // A trailing slash misses rather than matching an empty segment.
     assert path_lookup(d, "Root/") == miss
 }
+
+test "scene instantiate: hand-edited docs missing props/boxes keep later fields" {
+    // The lenient decoder stops at the first missing field WITHOUT a declared
+    // default and drops every later field. SceneDoc.props and SceneDoc.boxes
+    // historically lacked defaults despite their "empty by default" comments,
+    // so a hand-edited v3 doc missing "props" silently lost its anims (bisected
+    // defect — dock arc R132 report). Declared defaults close the class for
+    // both fields; nodes/statics remain strict-required per the original
+    // doctrine (a doc missing them is malformed, not merely partial).
+    let text = "{\"version\":3,\"nodes\":[],\"statics\":[],\"anims\":[{\"node\":\"n\",\"name\":\"c\",\"duration\":1.0,\"is_loop\":false,\"tracks\":[]}]}"
+    let d: SceneDoc = si_load(text)?
+    assert d.anims.len() == 1u64
+    assert d.anims[0].name == "c"
+    assert d.props.len() == 0u64
+    assert d.boxes.len() == 0u64
+    // Missing "boxes" too: everything after boxes survives now.
+    let text2 = "{\"version\":3,\"nodes\":[],\"statics\":[],\"anims\":[{\"node\":\"n\",\"name\":\"k\",\"duration\":2.0,\"is_loop\":true,\"tracks\":[]}]}"
+    let d2: SceneDoc = si_load(text2)?
+    assert d2.anims.len() == 1u64
+    assert d2.anims[0].name == "k"
+    assert d2.anims[0].is_loop
+    assert d2.boxes.len() == 0u64
+    // A full-key doc decodes identically (regression guard).
+    let doc = si_demo_doc()
+    let t3 = si_save(doc)
+    let d3: SceneDoc = si_load(t3)?
+    assert d3.nodes.len() == doc.nodes.len()
+    assert d3.statics.len() == doc.statics.len()
+    assert d3.props.len() == doc.props.len()
+}

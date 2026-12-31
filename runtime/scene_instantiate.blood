@@ -399,13 +399,23 @@ pub const SE_EASE_MAX: u64 = 4u64
     pub version: u64 = 2u64
     pub nodes: Vec<SiNode>
     pub statics: Vec<SiStatic>
-    /// Full-extent static boxes (round 25 addition; empty by default).
-    pub boxes: Vec<SiBox>
+    /// Full-extent static boxes (round 25 addition; empty by default). The
+    /// declared default matters beyond convenience: std.json.decode's lenient
+    /// path STOPS at the first missing field WITHOUT a default and drops every
+    /// later field — a hand-edited doc missing "boxes" would silently lose
+    /// name/notes/props/anims/blends/addlayers (the defect class bisected for
+    /// "props" by the dock arc's R132 report). Declared defaults keep
+    /// hand-edited docs whole. nodes/statics remain strict-required per the
+    /// original doctrine (a doc missing them is malformed, not merely partial).
+    pub boxes: Vec<SiBox> = Vec.new<SiBox>()
     /// Scene name / author notes (editor metadata; empty by default).
     pub name: str = ""
     pub notes: str = ""
-    /// Node property panel data (round 38; empty by default).
-    pub props: Vec<SiProp>
+    /// Node property panel data (round 38; empty by default). Same declared-
+    /// default rationale as boxes above: without it a hand-edited doc missing
+    /// "props" silently loses anims/blends/addlayers (bisected defect — the
+    /// lenient decoder dropped every field past the first missing non-default).
+    pub props: Vec<SiProp> = Vec.new<SiProp>()
     /// Animation clips (Arc D deepening part 4; empty by default). Declared
     /// default => old documents decode leniently with empty animation (see
     /// the migration note above); si_doc_new / the v1/v2 upgrade paths need
@@ -810,9 +820,18 @@ fn si_upgrade_v1(move d: SceneDocV1) -> SceneDoc {
 /// legacy shapes to the current one. Returns None only when the text parses
 /// as none of the known schemas.
 pub fn si_load_migrated(text: str) -> Option<SceneDoc> {
-    // Current schema first (fast path, no upgrade).
+    // Current schema first (fast path, no upgrade). VERSION GATE: since the
+    // R132 fix gave boxes/props declared defaults, the lenient decoder COMPLETES
+    // legacy v1/v2 text as a current-shape decode (every field either present
+    // or defaulted) — without the gate, v1/v2 docs would be accepted here with
+    // their ORIGINAL version numbers instead of being upgraded (the migration
+    // tests pin the upgrade contract: loaded version == SI_VER_CURRENT). The
+    // gate restores it: only docs declaring the current schema take the fast
+    // path; legacy shapes fall through to the upgrade machinery below.
     let cur: Option<SceneDoc> = try { let d: SceneDoc = std.json.decode(text)?; .Some(d) } catch { _ => .None }
-    if cur is .Some(_) { return cur }
+    if cur is .Some(d0) {
+        if d0.version == SI_VER_CURRENT { return cur }
+    }
     // v2 (pre name/notes/props).
     let v2: Option<SceneDoc> = try { let d: SceneDocV2 = std.json.decode(text)?; .Some(si_upgrade_v2(d)) } catch { _ => .None }
     if v2 is .Some(_) { return v2 }
