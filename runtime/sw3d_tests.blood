@@ -1724,8 +1724,15 @@ test "sw3d-slot: gltf_mat_slots_wire maps slots element-wise (accessor)" {
     assert !out_x.occ_on
     assert !out_x.emi_on
     assert out_x.mr_rgba.len() == 0u64
-    // Skip face 2: tex_coord = 1 stays unwired even with a resolved tex (the
-    // GD7 witness asset's OCC shape - TEXCOORD_0-only mesh lane).
+    // Skip face 2 FLIPPED in part 15 (TEXCOORD_1 plumbing): a tex_coord = 1
+    // slot now WIRES - the second UV set landed (MeshVert carries uv1 fed by
+    // the importer's TEXCOORD_1 lane), so the record gains the slot pixels +
+    // the uv1 ROUTING flag (occ_uv1), and the sw3d fragment stage samples the
+    // slot from the interpolated uv1 stream (gated per-triangle on mesh
+    // presence). The pre-part-15 refusal ("tex_coord > 0 stays unwired -
+    // TEXCOORD_0-only mesh lane") rested on a premise this arc retired; the
+    // flip is the R136/R137 pin-flip precedent with the justification recorded
+    // here. MR/OCC/EMI routing flags stay false for the unrouted slots.
     let slots_tc = Vec.new<GltfSlot>()
     slots_tc.push(GltfSlot { kind: GLTF_SLOT_MR, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 })
     slots_tc.push(GltfSlot { kind: GLTF_SLOT_NRM, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 })
@@ -1733,8 +1740,32 @@ test "sw3d-slot: gltf_mat_slots_wire maps slots element-wise (accessor)" {
     slots_tc.push(GltfSlot { kind: GLTF_SLOT_EMI, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 })
     let imp_tc = GltfImport { ok: true, err: 0u64, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: mats.clone(), reports: Vec.new<GltfReport>(), texs: texs.clone(), mat_slots: slots_tc, skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
     let out_tc = gltf_mat_slots_wire(base.clone(), imp_tc, 0i64)
-    assert !out_tc.occ_on
-    assert out_tc.occ_rgba.len() == 0u64
+    assert out_tc.occ_on
+    assert out_tc.occ_uv1
+    assert out_tc.occ_w == 2u64
+    assert out_tc.occ_h == 2u64
+    assert out_tc.occ_strength == 0.5f32
+    assert out_tc.occ_rgba.len() == 16u64
+    let tci = 0u64
+    while tci < out_tc.occ_rgba.len() {
+        assert out_tc.occ_rgba[tci] == imp.texs[3].rgba[tci]
+        tci = tci + 1u64
+    }
+    // The unrouted slots keep their routing flags false (default discipline).
+    assert !out_tc.mr_uv1 && !out_tc.emi_uv1 && !out_tc.nrm_uv1
+    // Part 15 BOUNDARY face: tex_coord = 2 stays UNWIRED even with a resolved
+    // tex (structural: the importer refuses TEXCOORD_2+ attributes, so no UV
+    // set above 1 can exist to sample - the stored-but-unwired slot metadata).
+    let slots_t2 = Vec.new<GltfSlot>()
+    slots_t2.push(GltfSlot { kind: GLTF_SLOT_MR, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 })
+    slots_t2.push(GltfSlot { kind: GLTF_SLOT_NRM, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 })
+    slots_t2.push(GltfSlot { kind: GLTF_SLOT_OCC, tex: 3i64, tex_coord: 2u64, scale: 1.0f32, strength: 0.5f32 })
+    slots_t2.push(GltfSlot { kind: GLTF_SLOT_EMI, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 })
+    let imp_t2 = GltfImport { ok: true, err: 0u64, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: mats.clone(), reports: Vec.new<GltfReport>(), texs: texs.clone(), mat_slots: slots_t2, skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+    let out_t2 = gltf_mat_slots_wire(base.clone(), imp_t2, 0i64)
+    assert !out_t2.occ_on
+    assert out_t2.occ_rgba.len() == 0u64
+    assert !out_t2.occ_uv1
     // Skip face 3 FLIPPED in part 13 (TANGENT attribute plumbing): an
     // NRM-only import now WIRES the NRM slot - the tangent prerequisite
     // landed (MeshVert carries tangent frames), so the record gains the slot
@@ -2556,6 +2587,452 @@ test "sw3d-sampler: sampler renders are byte-deterministic" {
             painted = painted + 1u64
         }
         j = j + 4u64
+    }
+    assert painted > 100u64
+}
+
+// ---------------------------------------------------------------------------
+// TEXCOORD_1 SLOT-ROUTING witnesses (Arc A deepening part 15 - CPU-only
+// scope): the uv1-routed slot sampling (discrimination), the per-triangle
+// mesh-presence gate (absent-uv1 byte-identity), the fixed-convention wrap
+// composition under uv1 routing, and determinism. Oracle strategy: hand-
+// computed dyadic trees for the exact faces (the R136 OCC mirrors pin texel
+// 0 -> 127, 64 -> 159, 128 -> 191 at ambient 0.5 / strength 1.0 / white
+// albedo / sl = 1 EXACT) + RELATIONAL identities for the GGX-path faces
+// (the R136 MR precedent: routing-to-the-same-texel renders byte-identically;
+// routing-to-a-different-texel diverges). Every comparison is element-wise.
+// THE GPU MESH LANE IS UNTOUCHED by this arc (mesh_flatten/mesh_flatten_tan
+// skip uv1 - pinned in mesh3d_tests).
+// ---------------------------------------------------------------------------
+
+/// Part-15 test quad: full-screen, normals +Z, CONSTANT uv0 = (u0u, u0v) and
+/// CONSTANT uv1 = (u1u, u1v) on every vertex; tangent direction (1,0,0) with
+/// handedness `tan_w` (0.0 = ABSENT - the sentinel pattern lets ONE helper
+/// serve both lanes; the uv1 lane ALWAYS rides via mesh_add_vert_tan_uv1).
+/// Geometry/winding/index order match swmq_full exactly.
+fn swuv1_quad(u0u: f32, u0v: f32, u1u: f32, u1v: f32, tan_w: f32) -> Mesh {
+    let m = mesh_new()
+    let n = v3(0.0f32, 0.0f32, 1.0f32)
+    let t = v3(1.0f32, 0.0f32, 0.0f32)
+    mesh_add_vert_tan_uv1(mut m, v3(-1.0f32, 1.0f32, 0.0f32), n, u0u, u0v, t, tan_w, u1u, u1v)
+    mesh_add_vert_tan_uv1(mut m, v3(1.0f32, 1.0f32, 0.0f32), n, u0u, u0v, t, tan_w, u1u, u1v)
+    mesh_add_vert_tan_uv1(mut m, v3(1.0f32, -1.0f32, 0.0f32), n, u0u, u0v, t, tan_w, u1u, u1v)
+    mesh_add_vert_tan_uv1(mut m, v3(-1.0f32, -1.0f32, 0.0f32), n, u0u, u0v, t, tan_w, u1u, u1v)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 3u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 1u16)
+    return m
+}
+
+/// Geometric twin WITHOUT the uv1/tangent lanes (plain mesh_add_vert) - the
+/// byte-identity comparison target for the presence-gate faces.
+fn swplain_quad(u0u: f32, u0v: f32) -> Mesh {
+    let m = mesh_new()
+    let n = v3(0.0f32, 0.0f32, 1.0f32)
+    mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 0.0f32), n, u0u, u0v)
+    mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), n, u0u, u0v)
+    mesh_add_vert(mut m, v3(1.0f32, -1.0f32, 0.0f32), n, u0u, u0v)
+    mesh_add_vert(mut m, v3(-1.0f32, -1.0f32, 0.0f32), n, u0u, u0v)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 3u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 1u16)
+    return m
+}
+
+/// 2x2 OCC texture with per-texel values: (0,0)=black, (1,0)=gray128,
+/// (0,1)=white, (1,1)=gray64 (alpha 255 everywhere). Index = (iy*2+ix)*4.
+fn swuv1_occ_tex() -> Vec<u8> {
+    let a = Vec.filled<u8>(16u64, 0u8)
+    let i = 0u64
+    while i < 4u64 {
+        a[i * 4u64 + 3u64] = 255u8
+        i = i + 1u64
+    }
+    a[4u64] = 128u8
+    a[5u64] = 128u8
+    a[6u64] = 128u8
+    a[8u64] = 255u8
+    a[9u64] = 255u8
+    a[10u64] = 255u8
+    a[12u64] = 64u8
+    a[13u64] = 64u8
+    a[14u64] = 64u8
+    return a
+}
+
+test "sw3d-uv1: OCC slot discriminates uv0 vs uv1 sampling (routing witness)" {
+    // The discrimination witness: a two-UV-set mesh whose slot texture samples
+    // DIFFERENTLY under uv0 vs uv1. Legacy entry, white albedo, light (0,0,1)
+    // -> sl = 1.0 EXACT, ambient 0.5, strength 1.0 (the R136 mirror setup):
+    //   uv0 = (0.25,0.25) -> texel(0,0) = 0   -> ao = 0    -> kk = 0.5 -> 127
+    //   uv1 = (0.75,0.75) -> texel(1,1) = 64  -> ao = 64/255 -> kk -> 159
+    //   uv1 = (1.5,0.25)  -> CLAMP folds to texel(1,0) = 128 -> 191
+    //   mesh WITHOUT uv1 + uv1 routing -> slot INERT -> ao = 1 -> 255
+    // (every byte pinned by the existing R136 OCC mirrors or exact arithmetic).
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let ident = swmq_ident()
+    let occ = swuv1_occ_tex()
+    // Face A: unrouted (samples uv0 -> black texel -> 127).
+    let mA = swuv1_quad(0.25f32, 0.25f32, 0.75f32, 0.75f32, 0.0f32)
+    let matA = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    matA.occ_on = true
+    matA.occ_rgba = occ.clone()
+    matA.occ_w = 2u64
+    matA.occ_h = 2u64
+    matA.occ_strength = 1.0f32
+    let fbA = fb_new(64u64, 64u64)
+    let dA = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let nA = fb_draw_mesh_3d_sw_mat(mut fbA, mA, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut dA, white.view_of(), 1u64, 1u64, matA)
+    assert nA == 2u64
+    let i = 0u64
+    while i < fbA.px.len() {
+        assert fbA.px[i] == 127u8
+        assert fbA.px[i + 1u64] == 127u8
+        assert fbA.px[i + 2u64] == 127u8
+        assert fbA.px[i + 3u64] == 255u8
+        i = i + 4u64
+    }
+    // Face B: uv1-routed (samples uv1 -> gray64 texel -> 159). DISCRIMINATION:
+    // the routed face differs from the unrouted face everywhere (a router
+    // miswired onto uv0 collapses B onto A instantly).
+    let matB = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    matB.occ_on = true
+    matB.occ_rgba = occ.clone()
+    matB.occ_w = 2u64
+    matB.occ_h = 2u64
+    matB.occ_strength = 1.0f32
+    matB.occ_uv1 = true
+    let fbB = fb_new(64u64, 64u64)
+    let dB = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbB, mA, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut dB, white.view_of(), 1u64, 1u64, matB)
+    let j = 0u64
+    while j < fbB.px.len() {
+        assert fbB.px[j] == 159u8
+        assert fbB.px[j + 1u64] == 159u8
+        assert fbB.px[j + 2u64] == 159u8
+        assert fbB.px[j + 3u64] == 255u8
+        j = j + 4u64
+    }
+    // Face C (sampler composition): the FIXED convention (CLAMP-to-edge +
+    // NEAREST - per-slot samplers remain deferred) applies to the uv1
+    // coordinates: uv1 = (1.5, 0.25) folds u past the right edge to texel
+    // column 1 -> texel(1,0) = gray128 -> 191 (the R136 mirror byte).
+    let mC = swuv1_quad(0.25f32, 0.25f32, 1.5f32, 0.25f32, 0.0f32)
+    let matC = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    matC.occ_on = true
+    matC.occ_rgba = occ.clone()
+    matC.occ_w = 2u64
+    matC.occ_h = 2u64
+    matC.occ_strength = 1.0f32
+    matC.occ_uv1 = true
+    let fbC = fb_new(64u64, 64u64)
+    let dC = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbC, mC, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut dC, white.view_of(), 1u64, 1u64, matC)
+    let k = 0u64
+    while k < fbC.px.len() {
+        assert fbC.px[k] == 191u8
+        assert fbC.px[k + 1u64] == 191u8
+        assert fbC.px[k + 2u64] == 191u8
+        assert fbC.px[k + 3u64] == 255u8
+        k = k + 4u64
+    }
+    // Face D (the mesh gate / absent-uv1 byte-identity): the SAME uv1-routed
+    // material over a mesh WITHOUT uv1 fails the slot INERT (ao = 1 -> 255) -
+    // byte-identical to the no-OCC twin. Sampling (0,0) for every pixel would
+    // be silently wrong; the gate refuses it structurally.
+    let mD = swplain_quad(0.25f32, 0.25f32)
+    let fbD = fb_new(64u64, 64u64)
+    let dD = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbD, mD, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut dD, white.view_of(), 1u64, 1u64, matB)
+    let l = 0u64
+    while l < fbD.px.len() {
+        assert fbD.px[l] == 255u8
+        assert fbD.px[l + 3u64] == 255u8
+        l = l + 4u64
+    }
+    // The no-OCC twin (the byte-identity target).
+    let matNone = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    let fbN = fb_new(64u64, 64u64)
+    let dN = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbN, mD, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut dN, white.view_of(), 1u64, 1u64, matNone)
+    let m = 0u64
+    while m < fbD.px.len() {
+        assert fbD.px[m] == fbN.px[m]
+        m = m + 1u64
+    }
+}
+
+test "sw3d-uv1: PBR entry routes MR/EMI/NRM slots through uv1 (relational + additive)" {
+    // PBR-entry routing witnesses. MR/NRM use the R136 RELATIONAL pattern
+    // (routing-to-the-same-texel renders BYTE-IDENTICALLY; routing-to-a-
+    // different-texel diverges - no GGX/TBN re-mirror needed); EMI uses the
+    // exact unlit additive face (emission is not a light - it survives).
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let ident = swmq_ident()
+    let vd = v3(0.0f32, 0.0f32, 1.0f32)
+    let lt = v3(0.4f32, 0.7f32, 0.6f32)
+    // ---- MR relational face (the proven R136 setup: albedo 0.5, ambient
+    // 0.25, factors 1.0/1.0). texel(0,0) = (255,128,64) -> met 64/255,
+    // rou 128/255 (the mirror-pinned center (56,75,69)); texel(1,1) =
+    // (0,255,255) -> met 1.0, rou 1.0 (the W1 unit texel).
+    let mr_tex = Vec.filled<u8>(16u64, 0u8)
+    let mi = 0u64
+    while mi < 4u64 {
+        mr_tex[mi * 4u64 + 3u64] = 255u8
+        mi = mi + 1u64
+    }
+    mr_tex[0u64] = 255u8
+    mr_tex[1u64] = 128u8
+    mr_tex[2u64] = 64u8
+    mr_tex[12u64] = 0u8
+    mr_tex[13u64] = 255u8
+    mr_tex[14u64] = 255u8
+    mr_tex[13u64] = 255u8
+    // X: unrouted (uv0 -> texel(0,0)).
+    let mX = swuv1_quad(0.25f32, 0.25f32, 0.25f32, 0.25f32, 0.0f32)
+    let matX = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, metallic: 1.0f32, roughness: 1.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    matX.mr_on = true
+    matX.mr_rgba = mr_tex.clone()
+    matX.mr_w = 2u64
+    matX.mr_h = 2u64
+    let fbX = fb_new(64u64, 64u64)
+    let dX = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbX, mX, ident, lt, 0.25f32, mut dX, white.view_of(), 1u64, 1u64, vd, matX)
+    // The absolute anchor (the R136 numpy mirror): center (56, 75, 69).
+    assert swpix(fbX, 32u64, 32u64, 0u64) == 56u8
+    assert swpix(fbX, 32u64, 32u64, 1u64) == 75u8
+    assert swpix(fbX, 32u64, 32u64, 2u64) == 69u8
+    // Y: uv1-routed with uv1 == the uv0 coordinate -> the SAME texel ->
+    // BYTE-IDENTICAL to X (the routing lands on the correct coordinate).
+    let matY = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, metallic: 1.0f32, roughness: 1.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    matY.mr_on = true
+    matY.mr_rgba = mr_tex.clone()
+    matY.mr_w = 2u64
+    matY.mr_h = 2u64
+    matY.mr_uv1 = true
+    let fbY = fb_new(64u64, 64u64)
+    let dY = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbY, mX, ident, lt, 0.25f32, mut dY, white.view_of(), 1u64, 1u64, vd, matY)
+    let i = 0u64
+    while i < fbX.px.len() {
+        assert fbX.px[i] == fbY.px[i]
+        i = i + 1u64
+    }
+    // Z: uv1-routed with uv1 = (0.75,0.75) -> texel(1,1) (met 1.0, rou 1.0)
+    // -> DIVERGES from X (the kernel sees different inputs).
+    let mZ = swuv1_quad(0.25f32, 0.25f32, 0.75f32, 0.75f32, 0.0f32)
+    let matZ = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, metallic: 1.0f32, roughness: 1.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    matZ.mr_on = true
+    matZ.mr_rgba = mr_tex.clone()
+    matZ.mr_w = 2u64
+    matZ.mr_h = 2u64
+    matZ.mr_uv1 = true
+    let fbZ = fb_new(64u64, 64u64)
+    let dZ = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbZ, mZ, ident, lt, 0.25f32, mut dZ, white.view_of(), 1u64, 1u64, vd, matZ)
+    let diff = 0u64
+    let j = 0u64
+    while j < fbX.px.len() {
+        if fbX.px[j] != fbZ.px[j] { diff = diff + 1u64 }
+        j = j + 1u64
+    }
+    assert diff > 0u64
+    // ---- EMI exact additive face (unlit: out = base + emission; black
+    // albedo -> base 0; factor 1.0 x texel R round-trips at 128/64 per the
+    // R136 EMI mirror). uv0 -> texel(0,0).R = 128; uv1 -> texel(1,1).R = 64.
+    let emi_tex = Vec.filled<u8>(16u64, 0u8)
+    let ei = 0u64
+    while ei < 4u64 {
+        emi_tex[ei * 4u64 + 3u64] = 255u8
+        ei = ei + 1u64
+    }
+    emi_tex[0u64] = 128u8
+    emi_tex[1u64] = 128u8
+    emi_tex[2u64] = 128u8
+    emi_tex[12u64] = 64u8
+    emi_tex[13u64] = 64u8
+    emi_tex[14u64] = 64u8
+    let mE = swuv1_quad(0.25f32, 0.25f32, 0.75f32, 0.75f32, 0.0f32)
+    let matEA = Sw3DMat { albedo_r: 0.0f32, albedo_g: 0.0f32, albedo_b: 0.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 1.0f32, emission_g: 1.0f32, emission_b: 1.0f32, unlit: true, use_tex: false }
+    matEA.emi_on = true
+    matEA.emi_rgba = emi_tex.clone()
+    matEA.emi_w = 2u64
+    matEA.emi_h = 2u64
+    let fbEA = fb_new(64u64, 64u64)
+    let dEA = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbEA, mE, ident, lt, 0.25f32, mut dEA, white.view_of(), 1u64, 1u64, vd, matEA)
+    let ka = 0u64
+    while ka < fbEA.px.len() {
+        assert fbEA.px[ka] == 128u8
+        assert fbEA.px[ka + 1u64] == 128u8
+        assert fbEA.px[ka + 2u64] == 128u8
+        ka = ka + 4u64
+    }
+    let matEB = Sw3DMat { albedo_r: 0.0f32, albedo_g: 0.0f32, albedo_b: 0.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 1.0f32, emission_g: 1.0f32, emission_b: 1.0f32, unlit: true, use_tex: false }
+    matEB.emi_on = true
+    matEB.emi_rgba = emi_tex.clone()
+    matEB.emi_w = 2u64
+    matEB.emi_h = 2u64
+    matEB.emi_uv1 = true
+    let fbEB = fb_new(64u64, 64u64)
+    let dEB = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbEB, mE, ident, lt, 0.25f32, mut dEB, white.view_of(), 1u64, 1u64, vd, matEB)
+    let kb = 0u64
+    while kb < fbEB.px.len() {
+        assert fbEB.px[kb] == 64u8
+        assert fbEB.px[kb + 1u64] == 64u8
+        assert fbEB.px[kb + 2u64] == 64u8
+        kb = kb + 4u64
+    }
+    // ---- NRM relational face (the combined tan+uv1 construction rides
+    // end-to-end). Tangent (1,0,0,+1), normal +Z, light (0.4,0.7,0.6):
+    // texel(0,0) = (128,255,128) perturbs toward +Y (N.L ~ 0.70); texel(1,1)
+    // = (128,128,255) stays near-flat (N.L ~ 0.60) - strongly different
+    // shading. X/Y/Z follow the MR relational pattern.
+    let nrm_tex = Vec.filled<u8>(16u64, 0u8)
+    let ni = 0u64
+    while ni < 4u64 {
+        nrm_tex[ni * 4u64 + 3u64] = 255u8
+        ni = ni + 1u64
+    }
+    nrm_tex[0u64] = 128u8
+    nrm_tex[1u64] = 255u8
+    nrm_tex[2u64] = 128u8
+    nrm_tex[12u64] = 128u8
+    nrm_tex[13u64] = 128u8
+    nrm_tex[14u64] = 255u8
+    let mNX = swuv1_quad(0.25f32, 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+    let matNX = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, metallic: 0.0f32, roughness: 0.5f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    matNX.nrm_on = true
+    matNX.nrm_rgba = nrm_tex.clone()
+    matNX.nrm_w = 2u64
+    matNX.nrm_h = 2u64
+    let fbNX = fb_new(64u64, 64u64)
+    let dNX = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbNX, mNX, ident, lt, 0.25f32, mut dNX, white.view_of(), 1u64, 1u64, vd, matNX)
+    let matNY = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, metallic: 0.0f32, roughness: 0.5f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    matNY.nrm_on = true
+    matNY.nrm_rgba = nrm_tex.clone()
+    matNY.nrm_w = 2u64
+    matNY.nrm_h = 2u64
+    matNY.nrm_uv1 = true
+    let fbNY = fb_new(64u64, 64u64)
+    let dNY = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbNY, mNX, ident, lt, 0.25f32, mut dNY, white.view_of(), 1u64, 1u64, vd, matNY)
+    let ln = 0u64
+    while ln < fbNX.px.len() {
+        assert fbNX.px[ln] == fbNY.px[ln]
+        ln = ln + 1u64
+    }
+    let mNZ = swuv1_quad(0.25f32, 0.25f32, 0.75f32, 0.75f32, 1.0f32)
+    let matNZ = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, metallic: 0.0f32, roughness: 0.5f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    matNZ.nrm_on = true
+    matNZ.nrm_rgba = nrm_tex.clone()
+    matNZ.nrm_w = 2u64
+    matNZ.nrm_h = 2u64
+    matNZ.nrm_uv1 = true
+    let fbNZ = fb_new(64u64, 64u64)
+    let dNZ = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbNZ, mNZ, ident, lt, 0.25f32, mut dNZ, white.view_of(), 1u64, 1u64, vd, matNZ)
+    let ndiff = 0u64
+    let lo = 0u64
+    while lo < fbNX.px.len() {
+        if fbNX.px[lo] != fbNZ.px[lo] { ndiff = ndiff + 1u64 }
+        lo = lo + 1u64
+    }
+    assert ndiff > 0u64
+}
+
+test "sw3d-uv1: absent-uv1 triple-witness byte-identity + routing determinism" {
+    // The R136 triple-witness pattern extended: (a) bare literals, (b)
+    // explicit-defaults records (all new fields spelled), (c) uv1 data
+    // PRESENT but unrouted, (c2) uv1 present + a uv0-routed OCC slot (the
+    // presence must not perturb uv0-routed sampling), (d) determinism under
+    // active uv1 routing (double render element-wise identical).
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let ident = swmq_ident()
+    let occ = swuv1_occ_tex()
+    // (a) baseline: plain mesh + bare-literal material.
+    let m_plain = swplain_quad(0.25f32, 0.25f32)
+    let mat_bare = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    let fb_a = fb_new(64u64, 64u64)
+    let da = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_a, m_plain, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut da, white.view_of(), 1u64, 1u64, mat_bare)
+    // (b) explicit-defaults record: every part-15 field spelled false.
+    let mat_explicit = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false, occ_uv1: false, mr_uv1: false, emi_uv1: false, nrm_uv1: false }
+    let fb_b = fb_new(64u64, 64u64)
+    let db = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_b, m_plain, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut db, white.view_of(), 1u64, 1u64, mat_explicit)
+    let i = 0u64
+    while i < fb_a.px.len() {
+        assert fb_a.px[i] == fb_b.px[i]
+        i = i + 1u64
+    }
+    // (c) uv1 data PRESENT (values set, flag on) but NO routing: the render
+    // stays byte-identical to the baseline (uv1 unused => uv0 verbatim).
+    let m_uv1 = swuv1_quad(0.25f32, 0.25f32, 0.75f32, 0.75f32, 0.0f32)
+    let fb_c = fb_new(64u64, 64u64)
+    let dc = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_c, m_uv1, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut dc, white.view_of(), 1u64, 1u64, mat_bare)
+    let j = 0u64
+    while j < fb_a.px.len() {
+        assert fb_a.px[j] == fb_c.px[j]
+        j = j + 1u64
+    }
+    // (c2) uv1 present + a uv0-ROUTED OCC slot: the uv0-routed sampling is
+    // identical with and without uv1 data on the mesh (presence never
+    // perturbs the unrouted path).
+    let mat_occ0 = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    mat_occ0.occ_on = true
+    mat_occ0.occ_rgba = occ.clone()
+    mat_occ0.occ_w = 2u64
+    mat_occ0.occ_h = 2u64
+    mat_occ0.occ_strength = 1.0f32
+    let fb_c2a = fb_new(64u64, 64u64)
+    let dc2a = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_c2a, m_uv1, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut dc2a, white.view_of(), 1u64, 1u64, mat_occ0)
+    let fb_c2b = fb_new(64u64, 64u64)
+    let dc2b = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_c2b, m_plain, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut dc2b, white.view_of(), 1u64, 1u64, mat_occ0)
+    let k = 0u64
+    while k < fb_c2a.px.len() {
+        assert fb_c2a.px[k] == fb_c2b.px[k]
+        k = k + 1u64
+    }
+    // The uv0-routed OCC face samples texel(0,0) = black -> 127 (the oracle
+    // agrees with the discrimination test's face A).
+    assert swpix(fb_c2a, 32u64, 32u64, 0u64) == 127u8
+    // (d) determinism under ACTIVE uv1 routing: double render element-wise.
+    let mat_rt = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    mat_rt.occ_on = true
+    mat_rt.occ_rgba = occ.clone()
+    mat_rt.occ_w = 2u64
+    mat_rt.occ_h = 2u64
+    mat_rt.occ_strength = 1.0f32
+    mat_rt.occ_uv1 = true
+    let fb_d1 = fb_new(64u64, 64u64)
+    let dd1 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_d1, m_uv1, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut dd1, white.view_of(), 1u64, 1u64, mat_rt)
+    let fb_d2 = fb_new(64u64, 64u64)
+    let dd2 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb_d2, m_uv1, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut dd2, white.view_of(), 1u64, 1u64, mat_rt)
+    let l = 0u64
+    while l < fb_d1.px.len() {
+        assert fb_d1.px[l] == fb_d2.px[l]
+        l = l + 1u64
+    }
+    // Something was actually drawn (not an empty frame).
+    let painted = 0u64
+    let q = 0u64
+    while q < fb_d1.px.len() {
+        if fb_d1.px[q + 3u64] == 255u8 && fb_d1.px[q] == 159u8 { painted = painted + 1u64 }
+        q = q + 4u64
     }
     assert painted > 100u64
 }

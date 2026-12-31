@@ -4698,3 +4698,292 @@ test "gltf: TANGENT rides morph bakes verbatim (base frame survives blending)" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// TEXCOORD_1 ATTRIBUTE witnesses (Arc A deepening part 15 - CPU-only scope).
+// The ignore-with-report bucket flipped to parse-and-store for TEXCOORD_1
+// (the R137 TANGENT precedent); TEXCOORD_2+ refuses at parse time (the lane
+// carries two UV sets). Oracles are hand-computed from the generator's
+// dyadic tables; every comparison is element-wise. THE GPU MESH LANE IS
+// UNTOUCHED by this arc (mesh_flatten/mesh_flatten_tan skip uv1 - pinned in
+// mesh3d_tests).
+// ---------------------------------------------------------------------------
+
+test "gltf: TEXCOORD_1 quad - parse + store element-wise exact" {
+    let imp = gltf_import(GUVC_QUAD_GLB)
+    assert imp.ok
+    // No reports at all: every attribute key recognized, NORMAL present,
+    // no texture/slot lanes involved.
+    assert imp.reports.len() == 0u64
+    assert imp.meshes.len() == 1u64
+    let r = imp.meshes[0]
+    assert r.material == 0i64
+    assert r.node == 0i64
+    assert r.skin == -1i64
+    assert r.mesh.vert_n == 4u64
+    assert r.mesh.idx_n == 6u64
+    // CHUNKER ORDER (the R128 convention the R137 tangent-quad witness pins):
+    // the source index pattern [0,3,2, 0,2,1] makes first-appearance vertex
+    // order [src0, src3, src2, src1], so the output indices are the remapped
+    // [0,1,2, 0,2,3]. The uv1 lane rides the same global-id copy.
+    let want_idx: [u64; 6] = [0u64, 1u64, 2u64, 0u64, 2u64, 3u64]
+    let i = 0u64
+    while i < 6u64 {
+        assert r.mesh.idx[i].to_u64() == want_idx[i]
+        i = i + 1u64
+    }
+    // Per-vertex streams in OUTPUT (chunk-local) order - which is the source
+    // permutation [src0, src3, src2, src1]: positions, normals, uv0 AND uv1,
+    // element-wise (never folded). uv1 is DISTINCT from uv0 per vertex (the
+    // generator's discrimination data): a uv1 lane misrouted onto uv0 (or
+    // zeroed) diverges here instantly.
+    let px: [f32; 4] = [-1.0f32, -1.0f32, 1.0f32, 1.0f32]
+    let py: [f32; 4] = [1.0f32, -1.0f32, -1.0f32, 1.0f32]
+    let uu: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    let vv: [f32; 4] = [0.0f32, 1.0f32, 1.0f32, 0.0f32]
+    // Source uv1: src0=(0.25,0.75) src1=(0.75,0.25) src2=(0.5,0.5)
+    //              src3=(0.125,0.875); output order permutes to:
+    let u1u: [f32; 4] = [0.25f32, 0.125f32, 0.5f32, 0.75f32]
+    let u1v: [f32; 4] = [0.75f32, 0.875f32, 0.5f32, 0.25f32]
+    let k = 0u64
+    while k < 4u64 {
+        let vt = r.mesh.verts[k]
+        assert vt.pos.x == px[k]
+        assert vt.pos.y == py[k]
+        assert vt.pos.z == 0.0f32
+        assert vt.normal.x == 0.0f32
+        assert vt.normal.y == 0.0f32
+        assert vt.normal.z == 1.0f32
+        assert vt.u == uu[k]
+        assert vt.v == vv[k]
+        // The uv1 lane: values + the explicit presence flag.
+        assert vt.uv1_u == u1u[k]
+        assert vt.uv1_v == u1v[k]
+        assert vt.uv1_on
+        // No TANGENT on this asset: the tangent lane stays ABSENT (the
+        // tan_w == 0 sentinel; the pre-part-13 construction path).
+        assert vt.tan_w == 0.0f32
+        k = k + 1u64
+    }
+}
+
+test "gltf: TEXCOORD_1 absent - uv1 defaults stay ABSENT-flagged (byte-neutral)" {
+    // The GTAN quad carries TANGENT but NO TEXCOORD_1: every vertex's uv1
+    // lane must stay at its defaults (uv1_on false, values 0.0) - the
+    // byte-identity gate for meshes without the second set (the sw3d slot
+    // routing fails INERT on these, never onto uv0).
+    let imp = gltf_import(GTAN_QUAD_GLB)
+    assert imp.ok
+    let r = imp.meshes[0]
+    let i = 0u64
+    while i < r.mesh.vert_n {
+        let vt = r.mesh.verts[i]
+        assert !vt.uv1_on
+        assert vt.uv1_u == 0.0f32
+        assert vt.uv1_v == 0.0f32
+        // The tangent lane still works (unchanged by this arc).
+        assert vt.tan_w == 1.0f32
+        i = i + 1u64
+    }
+}
+
+test "gltf: TEXCOORD_1 chunking - boundary duplication carries uv1 verbatim" {
+    // 300-vert grid -> capacity-split chunks (the mirrored greedy chunker
+    // pins the shape; GUVC_GRID_CHUNKS is the independent Python oracle).
+    // Every chunk-local vertex's uv1 must equal its SOURCE global vertex's
+    // uv1: uv1_u encodes the global id dyadic-exactly (k/512, k < 512), so
+    // the test recovers k from uv1_u itself and pins the pos/uv0/uv1 pairing
+    // element-wise. A dropped/misaligned uv1 lane breaks the k-recovery or
+    // the pairing instantly (the R137 tangent-grid witness pattern extended).
+    let imp = gltf_import(GUVC_GRID_GLB)
+    assert imp.ok
+    assert imp.reports.len() == 0u64
+    assert imp.meshes.len() == GUVC_GRID_NCHUNKS
+    // Chunk-shape oracle (vert_n, idx_n per chunk, flat pairs).
+    let total_v = 0u64
+    let c = 0u64
+    while c < imp.meshes.len() {
+        assert imp.meshes[c].mesh.vert_n == GUVC_GRID_CHUNKS[c * 2u64]
+        assert imp.meshes[c].mesh.idx_n == GUVC_GRID_CHUNKS[c * 2u64 + 1u64]
+        assert imp.meshes[c].material == -1i64
+        total_v = total_v + imp.meshes[c].mesh.vert_n
+        c = c + 1u64
+    }
+    // Boundary duplication MUST have occurred (chunked output exceeds the
+    // source vertex count).
+    assert total_v > GUVC_GRID_VN
+    // Per-vertex pairing: recover k from uv1_u, pin pos + uv0 + uv1.
+    let m = 0u64
+    while m < imp.meshes.len() {
+        let r = imp.meshes[m]
+        let vi = 0u64
+        while vi < r.mesh.vert_n {
+            let vt = r.mesh.verts[vi]
+            assert vt.uv1_on
+            let kf = vt.uv1_u * 512.0f32
+            let kk = kf.to_u64()
+            assert kk < GUVC_GRID_VN
+            // Dyadic round-trip: uv1_u == k/512 EXACTLY.
+            assert vt.uv1_u == kk.to_f32() / 512.0f32
+            // uv1_v varies per vertex: ((k*7) % 32)/32 EXACTLY.
+            assert vt.uv1_v == ((kk * 7u64) % 32u64).to_f32() / 32.0f32
+            // Position identifies the same global id (grid geometry).
+            let ex = -1.0f32 + (kk % 20u64).to_f32() * 0.125f32
+            let ey = -1.0f32 + (kk / 20u64).to_f32() * 0.125f32
+            assert vt.pos.x == ex
+            assert vt.pos.y == ey
+            assert vt.pos.z == 0.0f32
+            // uv0 pairing (the sibling lane rides too).
+            assert vt.u == (kk % 20u64).to_f32() / 32.0f32
+            assert vt.v == (kk / 20u64).to_f32() / 32.0f32
+            // No TANGENT on this asset.
+            assert vt.tan_w == 0.0f32
+            vi = vi + 1u64
+        }
+        m = m + 1u64
+    }
+}
+
+test "gltf: TEXCOORD_2+ refuses at parse - the two-UV-set lane boundary" {
+    // THE DOCUMENTED BOUNDARY: the CPU lane carries TEXCOORD_0 + TEXCOORD_1
+    // only; a TEXCOORD_2+ attribute key exceeds the lane capacity and refuses
+    // fail-closed at parse time (GLTF_E_TEXCOORD = 33) - beating silently
+    // dropping a UV set a slot might reference. Empty payloads (zero
+    // partial-state leakage).
+    assert gt_rj_case(GUVC_RJ0_TC2_BYTES, GUVC_RJ0_TC2_CODE, 0u64, GUVC_RJ0_TC2_NAME)
+}
+
+test "gltf: TEXCOORD_1 rejection battery (6 cases, codes + empty payloads)" {
+    // The staged validation classes: the DOMAIN class GLTF_E_TEXCOORD (33)
+    // owns the count gate + the finiteness gate; the ROLE gate mirrors the
+    // TEXCOORD_0 lane's shared classes (E_ATYPE = 10 for the VEC3 role,
+    // E_COMPONENT = 9 for normalized-float); the SPAN gate shares
+    // E_ACCESSOR (8); the OOR accessor ref stays the shared E_INDEX (15)
+    // (the range-check block precedes the domain gates, exactly like every
+    // other attribute).
+    assert gt_rj_case(GUVC_RJ1_COUNT_BYTES, GUVC_RJ1_COUNT_CODE, 0u64, GUVC_RJ1_COUNT_NAME)
+    assert gt_rj_case(GUVC_RJ2_VEC3_BYTES, GUVC_RJ2_VEC3_CODE, 0u64, GUVC_RJ2_VEC3_NAME)
+    assert gt_rj_case(GUVC_RJ3_NORMFLOAT_BYTES, GUVC_RJ3_NORMFLOAT_CODE, 0u64, GUVC_RJ3_NORMFLOAT_NAME)
+    assert gt_rj_case(GUVC_RJ4_NAN_BYTES, GUVC_RJ4_NAN_CODE, 0u64, GUVC_RJ4_NAN_NAME)
+    assert gt_rj_case(GUVC_RJ5_SPAN_BYTES, GUVC_RJ5_SPAN_CODE, 0u64, GUVC_RJ5_SPAN_NAME)
+    assert gt_rj_case(GUVC_RJ6_OOR_BYTES, GUVC_RJ6_OOR_CODE, 0u64, GUVC_RJ6_OOR_NAME)
+}
+
+test "gltf: TEXCOORD_1 determinism - double import element-wise identical" {
+    // Same input -> identical output bytes, uv1 fields included (the
+    // determinism guarantee extends to the new lane).
+    let a = gltf_import(GUVC_GRID_GLB)
+    let b = gltf_import(GUVC_GRID_GLB)
+    assert a.ok && b.ok
+    assert a.meshes.len() == b.meshes.len()
+    let i = 0u64
+    while i < a.meshes.len() {
+        assert a.meshes[i].mesh.vert_n == b.meshes[i].mesh.vert_n
+        let j = 0u64
+        while j < a.meshes[i].mesh.vert_n {
+            let va = a.meshes[i].mesh.verts[j]
+            let vb = b.meshes[i].mesh.verts[j]
+            assert va.uv1_u == vb.uv1_u
+            assert va.uv1_v == vb.uv1_v
+            assert va.uv1_on == vb.uv1_on
+            assert va.pos.x == vb.pos.x
+            assert va.normal.x == vb.normal.x
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+test "gltf: TEXCOORD_1 rides morph bakes verbatim (uv1 survives blending)" {
+    // The morph-bake carry pin: a POSITION-only morph target blends the
+    // positions while BOTH uv sets ride VERBATIM through the delta-blend
+    // kernel (UVs are not spatial vectors - they never ride the linear part).
+    // Chunker order applies ([src0,src3,src2,src1] per the quad pattern).
+    let imp = gltf_import(GUVC_MORPH_GLB)
+    assert imp.ok
+    assert imp.meshes.len() == 1u64
+    let r = imp.meshes[0]
+    assert r.morph_w.len() == 1u64
+    // Base mesh: uv1 in output order (the quad permutation).
+    let u1u: [f32; 4] = [0.25f32, 0.125f32, 0.5f32, 0.75f32]
+    let u1v: [f32; 4] = [0.75f32, 0.875f32, 0.5f32, 0.25f32]
+    let i = 0u64
+    while i < r.mesh.vert_n {
+        assert r.mesh.verts[i].uv1_u == u1u[i]
+        assert r.mesh.verts[i].uv1_v == u1v[i]
+        assert r.mesh.verts[i].uv1_on
+        i = i + 1u64
+    }
+    // Blend at w=1: positions gain the +Z delta (dyadic-exact), uv0 AND uv1
+    // ride verbatim, normals hold the zero-delta fast path.
+    let mm = gltf_morphed_world_meshes(imp, 0i64, Vec.filled<f32>(1u64, 1.0f32))
+    assert mm.is_some()
+    if mm is .Some(m1) {
+        assert m1.vert_n == 4u64
+        let j = 0u64
+        while j < 4u64 {
+            let vt = m1.verts[j]
+            assert vt.pos.z == 1.0f32
+            assert vt.normal.z == 1.0f32
+            assert vt.uv1_u == u1u[j]
+            assert vt.uv1_v == u1v[j]
+            assert vt.uv1_on
+            j = j + 1u64
+        }
+    }
+    // Identity weights: the fast path keeps positions AND uv1 exact.
+    let m0 = gltf_morphed_world_meshes(imp, 0i64, Vec.filled<f32>(1u64, 0.0f32))
+    assert m0.is_some()
+    if m0 is .Some(m2) {
+        let k = 0u64
+        while k < 4u64 {
+            assert m2.verts[k].pos.z == 0.0f32
+            assert m2.verts[k].uv1_u == u1u[k]
+            assert m2.verts[k].uv1_v == u1v[k]
+            assert m2.verts[k].uv1_on
+            k = k + 1u64
+        }
+    }
+}
+
+test "gltf: TEXCOORD_1 slot wire - tex_coord==1 OCC routes through the chain" {
+    // The import-side slot-wire witness: the asset's occlusionTexture declares
+    // texCoord 1 + strength 0.5 and resolves through the texture chain (2x2
+    // PNG payload). The slot stores tex_coord VERBATIM (the R136 decision);
+    // the wire now ACCEPTS tex_coord == 1 (pixels + the occ_uv1 routing flag)
+    // - the R136 refusal premise ("TEXCOORD_0-only mesh lane") retired by
+    // this arc. Reports: the aggregate texture-table diagnostic + the OCC
+    // slot-stored report (counted by kind, order-independent).
+    let imp = gltf_import(GUVC_SLOT_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+    assert gt_count_kind(imp.reports, GLTF_R_SLOT_OCC_STORED) == 1u64
+    // The OCC slot (position 2 in the stride-4 table).
+    let so = imp.mat_slots[2u64]
+    assert so.kind == GLTF_SLOT_OCC
+    assert so.tex >= 0i64
+    assert so.tex_coord == 1u64
+    assert so.strength == 0.5f32
+    // The mesh carries uv1 (the routing target exists).
+    let r = imp.meshes[0]
+    let i = 0u64
+    while i < r.mesh.vert_n {
+        assert r.mesh.verts[i].uv1_on
+        i = i + 1u64
+    }
+    // Wire: pixels + routing flag.
+    let base = gltf_mat_to_sw3d(imp.mats[0])
+    let out = gltf_mat_slots_wire(base, imp, 0i64)
+    assert out.occ_on
+    assert out.occ_uv1
+    assert out.occ_strength == 0.5f32
+    assert out.occ_rgba.len() == imp.texs[0].rgba.len()
+    let oi = 0u64
+    while oi < out.occ_rgba.len() {
+        assert out.occ_rgba[oi] == imp.texs[0].rgba[oi]
+        oi = oi + 1u64
+    }
+    // The unrouted slots keep their routing flags false.
+    assert !out.mr_uv1 && !out.emi_uv1 && !out.nrm_uv1
+}

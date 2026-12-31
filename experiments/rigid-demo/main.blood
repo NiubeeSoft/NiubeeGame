@@ -145,6 +145,16 @@ namespace rigid.demo
 //   tightening so a damped-factor revert fires it; the full-magnitude 1.0
 //   variant was measured and rejected on realization-dependent scatter risk
 //   - the R138 stage banner carries the record).
+//   The R139 stability witness joins it too: deepjitter_stack (the stability
+//   class's canonical scatter seed 91004 - a nine-box deep-jittered column in
+//   the prop suite's exact builder regime; pre-R139 this seed TOPPLED,
+//   scattering ~5 units laterally with unbounded KE and "settling" at tick
+//   183 only as debris; the mechanism was the yawed-pair manifold's asymmetric
+//   first-4 vertex retention resolving a net tilt torque under load - landing
+//   spin-up up to 862 milli-rad/s in one tick + quasi-static creep at ~0.1
+//   rad/s; the R139 stride-2 alternating-vertex retention closes the class at
+//   its source: MEASURED post-fix settle 26 / max tilt 16 / max lateral 6
+//   milli; the ok band pins the containment so a retention revert fires it).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
 
@@ -559,6 +569,76 @@ fn rmd_run_posload(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.
         i = i + 1u64
     }
     return (settled_at, worst, bot, top)
+}
+
+/// R139 deep-jittered-stack world: the stability class's canonical seed
+/// (91004, n=9 drawn) in the prop suite's EXACT builder regime - the draw
+/// order mirrors rpt_deep_tower_build (the height draw first, then per-box
+/// x/z offsets + yaw; the jitter values follow rpt_range's uniform mapping).
+/// Pre-R139 this seed TOPPLED (the yawed-interface manifold's asymmetric
+/// first-4 retention resolved a net tilt torque); post-R139 (stride-2
+/// alternating-vertex retention) it settles contained.
+fn rmd_deepjitter_world() -> niubee.runtime.RigidWorld {
+    let r = niubee.runtime.rng_new(91004u64)
+    let n = 6u64 + niubee.runtime.rng_below(r, 5u64).0
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < n {
+        let (u1, r2) = niubee.runtime.rng_below(r, 1048576u64)
+        let ox = -0.04f32 + 0.08f32 * (u1.to_f32() / 1048576.0f32)
+        let (u2, r3) = niubee.runtime.rng_below(r2, 1048576u64)
+        let oz = -0.04f32 + 0.08f32 * (u2.to_f32() / 1048576.0f32)
+        let (u3, r4) = niubee.runtime.rng_below(r3, 1048576u64)
+        let yaw = -0.02f32 + 0.04f32 * (u3.to_f32() / 1048576.0f32)
+        assert niubee.runtime.rigid_add_box(mut w, i, v3d(ox, 0.5f32 + i.to_f32(), oz), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        w.bodies[i].orient = niubee.runtime.quat_from_axis_angle(v3d(0.0f32, 1.0f32, 0.0f32), yaw)
+        r = r4
+        i = i + 1u64
+    }
+    return w
+}
+
+/// R139 deep-jittered-stack runner: step to full sleep (or the 400-tick cap),
+/// tracking max tilt (the |rotated_up - world_up| sin-metric, monotone in
+/// angle) and max lateral displacement from spawn over EVERY body EVERY tick -
+/// the containment face. Returns (settled_at, max_tilt, max_lat); settled_at
+/// stays 0 when the scene never sleeps (the ok band catches it - pre-R139 the
+/// scatter seed "settled" at 183 only as debris with tilt/lateral in the
+/// thousands of milli).
+fn rmd_run_deepjitter(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, f32, f32) {
+    let spawns: [niubee.runtime.Vec3; 16] = [v3d(0.0f32, 0.0f32, 0.0f32); 16]
+    let si = 0u64
+    while si < w.bodies.len() {
+        spawns[si] = w.bodies[si].pos
+        si = si + 1u64
+    }
+    let settled_at = 0u64
+    let max_tilt = 0.0f32
+    let max_lat = 0.0f32
+    let t = 0u64
+    while (t < 400u64) && (settled_at == 0u64) {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let all_s = true
+        let i = 0u64
+        while i < w.bodies.len() {
+            let b = w.bodies[i]
+            if !b.sleeping { all_s = false }
+            let up = niubee.runtime.quat_rotate(b.orient, v3d(0.0f32, 1.0f32, 0.0f32))
+            let ts = niubee.runtime.v3_len(niubee.runtime.v3_sub(up, v3d(0.0f32, 1.0f32, 0.0f32)))
+            if ts > max_tilt { max_tilt = ts }
+            let dx = std.f32.abs(b.pos.x - spawns[i].x)
+            let dz = std.f32.abs(b.pos.z - spawns[i].z)
+            let lat = if dx > dz { dx } else { dz }
+            if lat > max_lat { max_lat = lat }
+            i = i + 1u64
+        }
+        if all_s { settled_at = t + 1u64 }
+        t = t + 1u64
+    }
+    return (settled_at, max_tilt, max_lat)
 }
 
 /// CCD bullet world (B6): thin static wall at x in [10, 10.1], box bullet
@@ -1905,6 +1985,22 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_pl = (pl_settled > 0u64) && (pl_settled <= 40u64) && (pl_worst <= niubee.runtime.RIGID_SLOP + 0.005f32) && ((pl_bot - pl_top) < 0.004f32) && (plw.last_contacts > 0u64)
     say("[rigid] posload_collapse settled_at=${pl_settled} worst_milli=${rmd_milli(pl_worst)} bot_milli=${rmd_milli(pl_bot)} top_milli=${rmd_milli(pl_top)} ok=${ok_pl}\n")?
 
+    // 29. R139 deep-jittered-stack stability witness: the class's canonical
+    //     scatter seed 91004 (nine-box deep-jittered column, the prop suite's
+    //     exact builder regime) under the stride-2 alternating-vertex manifold
+    //     retention. Pre-R139 this seed TOPPLED: landing spin-up up to 862
+    //     milli-rad/s from the yawed interface's asymmetric first-4 point set,
+    //     ~5 units of lateral scatter, "settle" at tick 183 only as debris.
+    //     Post-R139 MEASURED: settle 26 / max tilt 16 / max lateral 6 milli.
+    //     The ok band pins the containment (settle <= 60, tilt/lateral <= 50
+    //     milli - three-fold margin over the measured values, far below the
+    //     pre-fix thousands) so a retention revert FIRES this witness (the
+    //     teeth mutation records it). Non-vacuity via last_contacts.
+    let djw = rmd_deepjitter_world()
+    let (dj_settled, dj_tilt, dj_lat) = rmd_run_deepjitter(mut djw, dt, g_down)
+    let ok_dj = (dj_settled > 0u64) && (dj_settled <= 60u64) && (dj_tilt <= 0.05f32) && (dj_lat <= 0.05f32) && (djw.last_contacts > 0u64)
+    say("[rigid] deepjitter_stack settled_at=${dj_settled} tilt_milli=${rmd_milli(dj_tilt)} lat_milli=${rmd_milli(dj_lat)} ok=${ok_dj}\n")?
+
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
     //    twins run the same runners (same break/stop points by determinism);
@@ -2013,6 +2109,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     // same settle-break runner - determinism makes the paths match).
     let plw2 = rmd_box_tower_warm_world()
     let (_pl2s, _pl2w, _pl2b, _pl2t) = rmd_run_posload(mut plw2, dt, g_down)
+    // The R139 deep-jitter twin follows the identical schedule (same seeded
+    // builder, same settle-break runner).
+    let djw2 = rmd_deepjitter_world()
+    let (_dj2s, _dj2t, _dj2l) = rmd_run_deepjitter(mut djw2, dt, g_down)
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
@@ -2044,6 +2144,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(mhw, mhw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(isw, isw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(plw, plw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(djw, djw2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -2059,7 +2160,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

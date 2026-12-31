@@ -30,9 +30,13 @@ namespace niubee.runtime
 //      this module (a caller-side helper that pre-inlines data URIs is the
 //      v1 shape and stays the recommended one).
 // PARSED: scenes (default scene selection), nodes (hierarchy + TRS/matrix),
-//      meshes -> primitives -> attributes POSITION/NORMAL/TEXCOORD_0/TANGENT
+//      meshes -> primitives -> attributes POSITION/NORMAL/TEXCOORD_0/
+//      TEXCOORD_1/TANGENT
 //      (part 13: TANGENT parses + validates + stores into MeshVert's tangent
-//      fields - see the TANGENT ATTRIBUTE section below),
+//      fields - see the TANGENT ATTRIBUTE section below; part 15: TEXCOORD_1
+//      parses + validates + stores into MeshVert's uv1 fields - see the
+//      TEXCOORD_1 ATTRIBUTE section below; TEXCOORD_2+ keys REFUSE - the lane
+//      carries two UV sets, GLTF_E_TEXCOORD),
 //      indices (u8/u16/u32 + implicit sequential when absent), accessors
 //      (componentTypes 5120..5126, types SCALAR/VEC2/VEC3/VEC4, normalized
 //      flag, byteStride bufferViews), materials (pbrMetallicRoughness
@@ -114,9 +118,12 @@ namespace niubee.runtime
 //   MR/OCC/EMI slot textures onto Sw3DMat and the material-aware sw3d entries
 //   consume them; part 13 extended the wire to the NRM slot (the tangent
 //   prerequisite landed - see the TANGENT ATTRIBUTE section) and the sw3d PBR
-//   material entry consumes it per-pixel (TBN + Gram-Schmidt). tex_coord > 0
-//   slots stay unwired pending TEXCOORD_n plumbing; the GPU
-//   mesh lane still honors no slot). Slot KHR_texture_transform storage and
+//   material entry consumes it per-pixel (TBN + Gram-Schmidt). Part 15:
+//   tex_coord == 1 slots JOIN the wire (the TEXCOORD_1 prerequisite landed -
+//   MeshVert carries uv1 and the sw3d fragment stage routes them through the
+//   interpolated uv1 stream); tex_coord >= 2 slots stay unwired (structural:
+//   the importer refuses TEXCOORD_2+ attributes); the GPU mesh lane still
+//   honors no slot). Slot KHR_texture_transform storage and
 //   scale/strength RANGE validation are also deferred (MATERIAL SLOTS notes).
 // - Mipmaps: OUT (png_decode is single-level; the host lane samples level 0).
 // ---------------------------------------------------------------------------
@@ -257,9 +264,15 @@ namespace niubee.runtime
 // normal-only spec parameter - rides onto Sw3DMat.nrm_scale) and the sw3d PBR
 // material entry CONSUMES it per-pixel against the interpolated TBN frame
 // (Gram-Schmidt renormalization; composition conventions in sw3d.blood's
-// part-13 banner). tex_coord > 0 slots stay STORED-NOT-CONSUMED (TEXCOORD_0-
-// only mesh lane), as does every slot on the GPU mesh lane. The data exists
-// complete and correct for the remaining renderer seams.
+// part-13 banner). Part 15 moved the tex_coord == 1 half forward: the wire
+// accepts tex_coord 0 OR 1 (a tex_coord == 1 slot wires its pixels AND sets
+// the record's uv1 routing flag; the sw3d fragment stage samples the slot from
+// the interpolated uv1 stream, gated per-triangle on mesh presence - a mesh
+// without uv1 fails the slot INERT, never onto uv0). tex_coord >= 2 slots stay
+// STORED-NOT-CONSUMED (structural boundary: the importer refuses TEXCOORD_2+
+// attributes, so no higher UV set can exist to sample), as does every slot on
+// the GPU mesh lane. The data exists complete and correct for the remaining
+// renderer seams.
 // SCHEMA: GltfImport.mat_slots - flat Vec<GltfSlot>, ALWAYS parallel at stride
 // 4 (material m occupies [m*4, m*4+4) in GLTF_SLOT_MR/NRM/OCC/EMI order;
 // empty iff no materials). GltfSlot { kind, tex, tex_coord, scale, strength }:
@@ -279,13 +292,15 @@ namespace niubee.runtime
 // RANGE validation of scale/strength beyond finiteness is DEFERRED (the spec
 // text could not be web-verified this arc; negative/oversized values store
 // verbatim rather than refuse on an unverified bound - documented residual).
-// texCoord DECISION - STORE, do not refuse: the mesh lane carries TEXCOORD_0
-// only, but refusing texCoord > 0 on a slot would reject assets for a field
-// NOTHING reads yet (the slot is inert data); storing it keeps the record
-// complete for the renderer seam (which will need the UV-set identity). This
-// differs from KHR_texture_transform's texCoord > 0 refusal (E_EXT_PAYLOAD)
-// because that field parameterizes the UV-BAKE MECHANISM the importer cannot
-// run on a slot, whereas a bare slot texCoord is pure reference metadata.
+// texCoord DECISION - STORE, do not refuse: refusing texCoord > 0 on a slot
+// would reject assets for a reference field (the slot's UV-set identity is
+// pure metadata; part 8's rationale, kept). Part 15 made the stored value
+// LOAD-BEARING for tex_coord == 1 (the wire routes it); tex_coord >= 2 stays
+// stored-but-unwired (the attribute side refuses TEXCOORD_2+, so the render
+// side has nothing to sample). This differs from KHR_texture_transform's
+// texCoord > 0 refusal (E_EXT_PAYLOAD) because that field parameterizes the
+// UV-BAKE MECHANISM the importer cannot run on a slot, whereas a bare slot
+// texCoord is pure reference metadata.
 // NOTE: baseColorTexture's OWN texCoord remains a pre-existing silent-ignore
 // residual (gap list) - untouched here (no pinned-behavior shift).
 // DEDUP: gt_resolve_textures resolves all five lanes (baseColor + 4 slots)
@@ -342,6 +357,49 @@ namespace niubee.runtime
 // the perspective-correct interpolated frame (Gram-Schmidt renormalization +
 // handedness-folded bitangent) and perturbs the shading normal per the
 // normalTexture convention (sw3d.blood's part-13 banner).
+// ---------------------------------------------------------------------------
+// TEXCOORD_1 ATTRIBUTE (Arc A deepening part 15 - CPU-only scope)
+// ---------------------------------------------------------------------------
+// The import arc's standing prerequisite "TEXCOORD_n plumbing" LANDED here in
+// its TEXCOORD_1 slice: the importer once ignored TEXCOORD_1 with a
+// GLTF_R_ATTR_IGNORED report; the report code FLIPPED to parse-and-store into
+// MeshVert's uv1 fields (uv1_u/uv1_v + the explicit uv1_on presence flag -
+// the mesh3d.blood header documents why the flag, not a value sentinel: a
+// legitimate uv1 of exactly (0,0) is legal data). SPEC CONVENTION (glTF 2.0
+// spec 3.7.3.1, from the knowledge/spec tables - web verification unavailable
+// per prior arcs): TEXCOORD_n are semantic UV-set indices; a primitive may
+// carry several sets; a textureInfo slot's texCoord field selects WHICH set
+// samples it. THE LANE CARRIES TWO SETS (TEXCOORD_0 + TEXCOORD_1): TEXCOORD_2+
+// attribute keys REFUSE at parse time with GLTF_E_TEXCOORD (fail-closed -
+// exceeding the lane capacity beats silently dropping a UV set a slot might
+// reference; the documented boundary).
+// VALIDATION (staged, evidence-based): role mirrors the TEXCOORD_0 lane EXACTLY
+// (gt_check_attr_role VEC2 - shared E_ATYPE/E_COMPONENT classes; the spec gives
+// every TEXCOORD_n the same component-type flexibility, so a stricter role
+// would refuse spec-legal assets the sibling lane accepts - the tangent domain
+// class exists because TANGENT has a SINGLE legal role, TEXCOORD_n does not);
+// span mirrors TEXCOORD_0 too (gt_check_acc_span - shared E_ACCESSOR/E_STRIDE/
+// E_EMPTY_PRIM classes); an OOR accessor ref stays E_INDEX via the shared
+// range-check block. The DOMAIN class GLTF_E_TEXCOORD (33) owns: count !=
+// POSITION count (the tangent/skin/morph count-gate precedent - a partial UV
+// set is garbage), non-finite decoded components (defense-in-depth: NaN/Inf uv
+// would poison the sw3d wrap-fold arithmetic downstream - the occlusion
+// scale/strength precedent), and the TEXCOORD_2+ boundary above.
+// STORAGE: MeshVert.uv1_u/uv1_v/uv1_on (mesh3d.blood). The stream rides
+// chunking by GLOBAL id (boundary duplication carries it verbatim - the R137
+// tangent-chunking witness precedent) and morph/skin bakes carry it VERBATIM
+// (UVs are not spatial vectors - they never ride the linear part;
+// mesh_transform passes them untouched exactly like uv0). THE GPU MESH LANE IS
+// UNTOUCHED: mesh_flatten (stride-32) AND mesh_flatten_tan (stride-48) BOTH
+// SKIP uv1 (every pre-existing consumer's stream stays byte-identical); GPU
+// multi-UV is a host vertex-layout follow-up. CONSUMPTION:
+// gltf_mat_slots_wire wires tex_coord == 1 slots (pixels + the record's uv1
+// routing flag) and the sw3d material entries sample them from the
+// perspective-correct interpolated uv1 stream, gated per-triangle on mesh
+// presence (a mesh without uv1 fails the slot INERT - factor passthrough -
+// never onto uv0, the silently-wrong class this arc refuses).
+// baseColorTexture's OWN texCoord remains a pre-existing silent-ignore
+// residual (gap list) - the base atlas keeps sampling uv0.
 // - Skins/animations (LANDED in the skin+animation deepening): skins parse,
 //   validate and resolve (joints remapped to OUTPUT-space node indices,
 //   inverseBindMatrices decoded - identity default when absent); animations
@@ -635,6 +693,30 @@ namespace niubee.runtime
 //                         (unit length is a convention, not a MUST; the sw3d
 //                         TBN construction Gram-Schmidt-orthogonalizes and
 //                         renormalizes at the fragment stage).
+//  33  GLTF_E_TEXCOORD    malformed TEXCOORD lane (part 15, the second-UV-set
+//                         DOMAIN class - the tangent/skin/morph precedent: the
+//                         TEXCOORD domain owns ITS violations; container-type
+//                         errors stay E_FIELD, an out-of-range accessor ref
+//                         stays E_INDEX per the shared range-check block, and
+//                         the ROLE/span gates mirror the TEXCOORD_0 lane's
+//                         shared classes - see the TEXCOORD_1 section):
+//                         TEXCOORD_2+ attribute key present (the CPU lane
+//                         carries TWO UV sets - TEXCOORD_0 + TEXCOORD_1 - so
+//                         a third set exceeds the lane capacity; fail-closed
+//                         refusal at parse time, the documented boundary),
+//                         TEXCOORD_1 count != POSITION count (a partial UV set
+//                         is garbage - the tangent/skin/morph count-gate
+//                         precedent), non-finite TEXCOORD_1 component bytes
+//                         (defense-in-depth: NaN/Inf uv would poison the
+//                         sw3d wrap-fold arithmetic downstream - the
+//                         occlusion scale/strength domain-class precedent).
+//                         The TEXCOORD_1 ROLE accepts the same component types
+//                         as TEXCOORD_0 (the spec gives every TEXCOORD_n the
+//                         same flexibility; diverging would refuse spec-legal
+//                         assets) via the shared gt_check_attr_role classes
+//                         (E_ATYPE / E_COMPONENT), and its SPAN via the shared
+//                         gt_check_acc_span classes (E_ACCESSOR / E_STRIDE /
+//                         E_EMPTY_PRIM) - exactly like the sibling lane.
 
 pub const GLTF_OK: u64 = 0u64
 pub const GLTF_E_TRUNCATED: u64 = 1u64
@@ -669,6 +751,9 @@ pub const GLTF_E_EXT_PAYLOAD: u64 = 31u64
 /// Malformed TANGENT attribute (part 13, the tangent DOMAIN class - see the
 /// code table above for the full violation list).
 pub const GLTF_E_TANGENT: u64 = 32u64
+/// Malformed TEXCOORD lane (part 15, the second-UV-set DOMAIN class - see the
+/// code table above for the full violation list).
+pub const GLTF_E_TEXCOORD: u64 = 33u64
 
 /// Morph target capacity cap (morph arc): a primitive declaring more targets
 /// than this refuses GLTF_E_MORPH (fail-closed overflow - the blend cost is
@@ -1050,6 +1135,12 @@ struct GtPrim {
     /// gt_process_prim (GLTF_E_TANGENT domain class); rides through chunking
     /// by global id exactly like pos/nrm/uv.
     pub atan: i64
+    /// TEXCOORD_1 attribute accessor (part 15; -1 = absent). Validated + read
+    /// in gt_process_prim (role/span via the shared TEXCOORD_0-lane classes;
+    /// count/finiteness via the GLTF_E_TEXCOORD domain class); rides through
+    /// chunking by global id exactly like pos/nrm/uv. TEXCOORD_2+ keys refuse
+    /// at parse time (the lane carries two UV sets - GLTF_E_TEXCOORD).
+    pub auv1: i64
     /// Skin attribute accessor indices (-1 = absent; recognized keys since
     /// the skin+animation arc - validated only when the owning node is
     /// skinned, GLTF_E_SKIN class otherwise).
@@ -2540,7 +2631,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                 }
                                 if pen is .Some(pentry) {
                                     if gt_obj_ext_refuse(pentry, mut err) { return .None }
-                                    let prim = GtPrim { mode: 4i64, apos: -1i64, anrm: -1i64, auv: -1i64, atan: -1i64, ajnt: -1i64, awgt: -1i64, ignored: 0u64, idx: -1i64, mat: -1i64, tgts: Vec.new<GtTargetRef>() }
+                                    let prim = GtPrim { mode: 4i64, apos: -1i64, anrm: -1i64, auv: -1i64, atan: -1i64, auv1: -1i64, ajnt: -1i64, awgt: -1i64, ignored: 0u64, idx: -1i64, mat: -1i64, tgts: Vec.new<GtTargetRef>() }
                                     let md = pentry.get("mode")
                                     if md.is_some() {
                                         if md is .Some(mv) {
@@ -2585,6 +2676,24 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                                         prim.anrm = ax
                                                     } else if key == "TEXCOORD_0" {
                                                         prim.auv = ax
+                                                    } else if key == "TEXCOORD_1" {
+                                                        // Part 15: TEXCOORD_1 moved OUT of the
+                                                        // ignored-with-report bucket into the
+                                                        // parse-and-store lane (the second UV
+                                                        // set). Role/span/count/finiteness
+                                                        // validation lives in gt_process_prim
+                                                        // (shared classes + GLTF_E_TEXCOORD).
+                                                        prim.auv1 = ax
+                                                    } else if key.starts_with("TEXCOORD_") {
+                                                        // Part 15 BOUNDARY (fail-closed): the CPU
+                                                        // lane carries TWO UV sets (TEXCOORD_0 +
+                                                        // TEXCOORD_1); a TEXCOORD_2+ attribute
+                                                        // exceeds the lane capacity - refusing
+                                                        // beats silently dropping a UV set a
+                                                        // slot might reference (the documented
+                                                        // boundary; GLTF_E_TEXCOORD domain).
+                                                        err = GLTF_E_TEXCOORD
+                                                        return .None
                                                     } else if key == "TANGENT" {
                                                         // Part 13: TANGENT moved OUT of the
                                                         // ignored-with-report bucket into the
@@ -4155,7 +4264,10 @@ fn gt_read_indices(acc: GtAcc, bv: GtBv, buf: [u8], vert_n: u64, mut out: Vec<u6
 /// streams (part 13: tan direction + tan handedness, GLOBAL-vertex aligned,
 /// EMPTY when the primitive carries no TANGENT) ride the same way - boundary
 /// duplication carries them verbatim. Appends GltfMeshRec records to `out`.
-fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, tan: Vec<Vec3>, tanw: Vec<f32>, idx: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+/// The TEXCOORD_1 stream (part 15: GLOBAL-vertex aligned, EMPTY when the
+/// primitive carries no TEXCOORD_1) rides the same way - boundary duplication
+/// carries it verbatim. Appends GltfMeshRec records to `out`.
+fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, uv1: Vec<Vec3>, tan: Vec<Vec3>, tanw: Vec<f32>, idx: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
     let vert_n = pos.len()
     let tri_n = idx.len() / 3u64
     let map = Vec.filled<i64>(vert_n, -1i64)
@@ -4173,7 +4285,7 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, tan: Vec<Vec3>, 
         let new_n = na + nb + nc
         if cur_v.len() + new_n > MESH_MAX_VERTS || cur_i.len() + 3u64 > MESH_MAX_IDX {
             if cur_v.len() > 0u64 {
-                gt_emit_chunk(pos, nrm, uv, tan, tanw, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
+                gt_emit_chunk(pos, nrm, uv, uv1, tan, tanw, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
                 if gt_fail(err) { return .None }
             }
             cur_v = Vec.new<u64>()
@@ -4201,7 +4313,7 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, tan: Vec<Vec3>, 
         t = t + 1u64
     }
     if cur_v.len() > 0u64 {
-        gt_emit_chunk(pos, nrm, uv, tan, tanw, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
+        gt_emit_chunk(pos, nrm, uv, uv1, tan, tanw, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
         if gt_fail(err) { return .None }
     }
     return .Some(())
@@ -4214,7 +4326,10 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, tan: Vec<Vec3>, 
 /// copy the same way (target-major, chunk-local output layout); the TANGENT
 /// streams (part 13; EMPTY = no tangent attribute) copy by global id the same
 /// way - a duplicated boundary vertex carries its source tangent VERBATIM.
-fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, tan: Vec<Vec3>, tanw: Vec<f32>, cur_v: Vec<u64>, cur_i: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+/// The TEXCOORD_1 stream (part 15; EMPTY = no TEXCOORD_1 attribute) copies by
+/// global id the same way - a duplicated boundary vertex carries its source
+/// uv1 VERBATIM (the R137 tangent-chunking witness precedent extended).
+fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, uv1: Vec<Vec3>, tan: Vec<Vec3>, tanw: Vec<f32>, cur_v: Vec<u64>, cur_i: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
     let m = mesh_new()
     let svs = Vec.new<GltfSkinVert>()
     // Morph streams: target-major flat, chunk-local vertex order (the record
@@ -4236,13 +4351,22 @@ fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, tan: Vec<Vec3>, 
     }
     // Part 13: the tangent lane rides when the primitive carried TANGENT
     // (streams are GLOBAL-vertex aligned; empty => the five-argument form).
+    // Part 15: the uv1 lane routes the SAME way - the four-way construction
+    // selection keeps every pre-existing path byte-identical (no uv1 => the
+    // exact pre-part-15 add-vertex calls; uv1 alone or with tangents adds the
+    // additive siblings).
     let has_tan = tan.len() > 0u64
+    let has_uv1 = uv1.len() > 0u64
     let vi = 0u64
     while vi < cur_v.len() {
         let g = cur_v[vi]
         let ok = false
-        if has_tan {
+        if has_tan && has_uv1 {
+            ok = mesh_add_vert_tan_uv1(mut m, pos[g], nrm[g], uv[g].x, uv[g].y, tan[g], tanw[g], uv1[g].x, uv1[g].y)
+        } else if has_tan {
             ok = mesh_add_vert_tan(mut m, pos[g], nrm[g], uv[g].x, uv[g].y, tan[g], tanw[g])
+        } else if has_uv1 {
+            ok = mesh_add_vert_uv1(mut m, pos[g], nrm[g], uv[g].x, uv[g].y, uv1[g].x, uv1[g].y)
         } else {
             ok = mesh_add_vert(mut m, pos[g], nrm[g], uv[g].x, uv[g].y)
         }
@@ -4582,6 +4706,10 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
         err = GLTF_E_INDEX
         return .None
     }
+    if prim.auv1 >= 0i64 && prim.auv1.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_INDEX
+        return .None
+    }
     if prim.idx >= 0i64 && prim.idx.to_u64() >= parsed.accs.len() {
         err = GLTF_E_INDEX
         return .None
@@ -4628,6 +4756,20 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
     if prim.auv >= 0i64 {
         if !gt_check_attr_role(parsed, prim.auv, 2u64, false, mut err) { return .None }
     }
+    // TEXCOORD_1 (part 15): the ROLE gate mirrors the TEXCOORD_0 lane EXACTLY
+    // (gt_check_attr_role, VEC2, shared E_ATYPE/E_COMPONENT classes) - the
+    // spec gives every TEXCOORD_n the same component-type flexibility, so a
+    // stricter role here would refuse spec-legal assets the sibling lane
+    // accepts (evidence-based staging decision; the tangent domain class
+    // exists because TANGENT has a SINGLE legal role, TEXCOORD_n does not).
+    // The SPAN gate mirrors TEXCOORD_0 too (gt_check_acc_span, shared
+    // E_ACCESSOR/E_STRIDE/E_EMPTY_PRIM classes). The count-alignment +
+    // finiteness gates run below, after the POSITION count is known
+    // (GLTF_E_TEXCOORD domain class - the tangent/skin/morph count-gate
+    // precedent).
+    if prim.auv1 >= 0i64 {
+        if !gt_check_attr_role(parsed, prim.auv1, 2u64, false, mut err) { return .None }
+    }
     // TANGENT (part 13): spec 3.7.3.1 demands NORMAL alongside tangents
     // ("When tangents are specified, normals must also be specified") - a
     // TANGENT-bearing primitive WITHOUT NORMAL refuses here (the zero-padded
@@ -4646,6 +4788,7 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
     if !gt_check_acc_span(parsed, prim.apos, mut err) { return .None }
     if prim.anrm >= 0i64 && !gt_check_acc_span(parsed, prim.anrm, mut err) { return .None }
     if prim.auv >= 0i64 && !gt_check_acc_span(parsed, prim.auv, mut err) { return .None }
+    if prim.auv1 >= 0i64 && !gt_check_acc_span(parsed, prim.auv1, mut err) { return .None }
     if prim.idx >= 0i64 {
         if !gt_check_index_role(parsed, prim.idx, mut err) { return .None }
         if !gt_check_acc_span(parsed, prim.idx, mut err) { return .None }
@@ -4702,6 +4845,33 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
         let bv_t = parsed.bvs[acc_t.bv.to_u64()]
         gt_read_stream4(acc_t, bv_t, parsed.bufs[bv_t.buf.to_u64()].data.view_of(), mut tans, mut tanw, mut err)
         if gt_fail(err) { return .None }
+    }
+    // TEXCOORD_1 stream (part 15): count must align 1:1 with POSITION (the
+    // tangent count-gate precedent - a partial UV set is garbage; unlike the
+    // zero-padded NORMAL/UV0 lanes, whose padding predates this attribute and
+    // stays untouched). Decoded through the SAME gt_read_stream as TEXCOORD_0
+    // (component-type flexibility included); the finiteness scan is the
+    // domain-class defense-in-depth gate (NaN/Inf uv would poison the sw3d
+    // wrap-fold arithmetic downstream). EMPTY stream = no TEXCOORD_1
+    // attribute (the emit path's byte-identity gate).
+    let uv1 = Vec.new<Vec3>()
+    if prim.auv1 >= 0i64 {
+        let acc_u1 = parsed.accs[prim.auv1.to_u64()]
+        if acc_u1.count != vert_n {
+            err = GLTF_E_TEXCOORD
+            return .None
+        }
+        let bv_u1 = parsed.bvs[acc_u1.bv.to_u64()]
+        gt_read_stream(acc_u1, bv_u1, parsed.bufs[bv_u1.buf.to_u64()].data.view_of(), mut uv1, mut err)
+        if gt_fail(err) { return .None }
+        let f1 = 0u64
+        while f1 < uv1.len() {
+            if !gt_finite(uv1[f1].x.to_f64()) || !gt_finite(uv1[f1].y.to_f64()) {
+                err = GLTF_E_TEXCOORD
+                return .None
+            }
+            f1 = f1 + 1u64
+        }
     }
     // KHR_texture_transform bake (curated KHR arc): the owning material's
     // textureInfo transform applies HERE - CPU-side, BEFORE chunking, so
@@ -4904,7 +5074,7 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
         }
     }
     // Chunk + emit records.
-    gt_chunk_prim(pos, nrm, uv, tans, tanw, idx, node_i, prim.mat, sverts, skin_i, mpos, mnrm, mw_def, mut recs, mut err)
+    gt_chunk_prim(pos, nrm, uv, uv1, tans, tanw, idx, node_i, prim.mat, sverts, skin_i, mpos, mnrm, mw_def, mut recs, mut err)
     if gt_fail(err) { return .None }
     return .Some(())
 }
@@ -5979,12 +6149,26 @@ fn gt_bake_skinned_mesh(src: Mesh, svs: Vec<GltfSkinVert>, bones: Vec<Mat4>, bon
         // treatment as normals; handedness is a sign and passes verbatim.
         // Gated on tan_w != 0 so tangent-less meshes bake byte-identically
         // to the pre-part-13 lane (the existing LBS oracles hold).
-        if vt.tan_w != 0.0f32 {
-            let nt = v3_norm(v3(
+        // UVs (both sets) are NOT spatial vectors: uv1 (part 15) passes
+        // VERBATIM through the bake (the same treatment uv0 gets - it is
+        // never written here). The four-way construction selection keeps
+        // every pre-existing path byte-identical (uv1_on false => the exact
+        // pre-part-15 calls; the nt expression tree below is the pre-part-15
+        // one verbatim, gated on tan_w != 0 exactly as before).
+        let nt = if vt.tan_w != 0.0f32 {
+            v3_norm(v3(
                 blend.m[0] * vt.tan_x + blend.m[4] * vt.tan_y + blend.m[8] * vt.tan_z,
                 blend.m[1] * vt.tan_x + blend.m[5] * vt.tan_y + blend.m[9] * vt.tan_z,
                 blend.m[2] * vt.tan_x + blend.m[6] * vt.tan_y + blend.m[10] * vt.tan_z))
+        } else {
+            v3(0.0f32, 0.0f32, 0.0f32)
+        }
+        if vt.tan_w != 0.0f32 && vt.uv1_on {
+            mesh_add_vert_tan_uv1(mut m, np, nn, vt.u, vt.v, nt, vt.tan_w, vt.uv1_u, vt.uv1_v)
+        } else if vt.tan_w != 0.0f32 {
             mesh_add_vert_tan(mut m, np, nn, vt.u, vt.v, nt, vt.tan_w)
+        } else if vt.uv1_on {
+            mesh_add_vert_uv1(mut m, np, nn, vt.u, vt.v, vt.uv1_u, vt.uv1_v)
         } else {
             mesh_add_vert(mut m, np, nn, vt.u, vt.v)
         }
@@ -6052,8 +6236,16 @@ fn gt_morph_local(rec: GltfMeshRec, w: Vec<f32>) -> Mesh {
             // TANGENT deltas stay UNAPPLIED - frame blending is a documented
             // deferral; the base frame survives so NRM keeps working through
             // morphs). Gated on tan_w != 0 for byte-identity.
-            if vt.tan_w != 0.0f32 {
+            // Part 15: uv1 rides the same verbatim treatment (UVs are not
+            // spatial vectors); the four-way selection keeps every
+            // pre-existing path byte-identical (uv1_on false => the exact
+            // pre-part-15 calls).
+            if vt.tan_w != 0.0f32 && vt.uv1_on {
+                mesh_add_vert_tan_uv1(mut m, vt.pos, vt.normal, vt.u, vt.v, v3(vt.tan_x, vt.tan_y, vt.tan_z), vt.tan_w, vt.uv1_u, vt.uv1_v)
+            } else if vt.tan_w != 0.0f32 {
                 mesh_add_vert_tan(mut m, vt.pos, vt.normal, vt.u, vt.v, v3(vt.tan_x, vt.tan_y, vt.tan_z), vt.tan_w)
+            } else if vt.uv1_on {
+                mesh_add_vert_uv1(mut m, vt.pos, vt.normal, vt.u, vt.v, vt.uv1_u, vt.uv1_v)
             } else {
                 mesh_add_vert(mut m, vt.pos, vt.normal, vt.u, vt.v)
             }
@@ -6088,8 +6280,13 @@ fn gt_morph_local(rec: GltfMeshRec, w: Vec<f32>) -> Mesh {
             let np = if dpx == 0.0f32 && dpy == 0.0f32 && dpz == 0.0f32 { vt.pos } else { v3(vt.pos.x + dpx, vt.pos.y + dpy, vt.pos.z + dpz) }
             let nn = if dnx == 0.0f32 && dny == 0.0f32 && dnz == 0.0f32 { vt.normal } else { v3_norm(v3(vt.normal.x + dnx, vt.normal.y + dny, vt.normal.z + dnz)) }
             // Part 13: base tangents verbatim (see the fast-path note).
-            if vt.tan_w != 0.0f32 {
+            // Part 15: uv1 rides verbatim too (see the fast-path note).
+            if vt.tan_w != 0.0f32 && vt.uv1_on {
+                mesh_add_vert_tan_uv1(mut m, np, nn, vt.u, vt.v, v3(vt.tan_x, vt.tan_y, vt.tan_z), vt.tan_w, vt.uv1_u, vt.uv1_v)
+            } else if vt.tan_w != 0.0f32 {
                 mesh_add_vert_tan(mut m, np, nn, vt.u, vt.v, v3(vt.tan_x, vt.tan_y, vt.tan_z), vt.tan_w)
+            } else if vt.uv1_on {
+                mesh_add_vert_uv1(mut m, np, nn, vt.u, vt.v, vt.uv1_u, vt.uv1_v)
             } else {
                 mesh_add_vert(mut m, np, nn, vt.u, vt.v)
             }
@@ -6414,6 +6611,14 @@ pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
 ///   cannot be sampled correctly and stays UNWIRED (the documented TEXCOORD_n
 ///   prerequisite - wrong-UV-set sampling would be silently wrong; the GD7
 ///   witness asset's OCC slot is exactly this case: texCoord 1).
+///   PART 15 UPDATE (TEXCOORD_1 plumbing): tex_coord == 1 slots NOW WIRE -
+///   the mesh lane carries a second UV set (MeshVert.uv1_* fed by the
+///   importer's TEXCOORD_1 lane) and the record gains the slot's uv1 ROUTING
+///   flag (occ_uv1/mr_uv1/emi_uv1/nrm_uv1), so the sw3d fragment stage samples
+///   the slot from the interpolated uv1 stream (with a per-triangle mesh
+///   presence gate - a mesh WITHOUT uv1 fails the slot INERT, never onto uv0).
+///   tex_coord >= 2 slots stay UNWIRED (structural boundary: the importer
+///   refuses TEXCOORD_2+ attributes, so no UV set above 1 can exist to sample).
 /// - Part 13: the NRM slot wires now that the mesh lane carries tangent frames
 ///   (MeshVert.tan_* fed by the importer's TANGENT lane); the record carries
 ///   the slot's `scale` as nrm_scale (spec: normal-only parameter) and the
@@ -6479,6 +6684,10 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
         wrap_t: mat.wrap_t,
         min_filter: mat.min_filter,
         mag_filter: mat.mag_filter,
+        occ_uv1: mat.occ_uv1,
+        mr_uv1: mat.mr_uv1,
+        emi_uv1: mat.emi_uv1,
+        nrm_uv1: mat.nrm_uv1,
     }
     if mid >= 0i64 && mid.to_u64() < imp.mats.len() {
         // Part 14 (sampler application CPU arm): wire the resolved
@@ -6507,15 +6716,22 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
             // Positional slots (GLTF_SLOT_MR/NRM/OCC/EMI order; kind mirrors
             // position by the parse invariant - gt_resolve_textures iterates
             // the same positions).
+            // PART 15: the gate accepts tex_coord 0 OR 1 - a tex_coord == 1
+            // slot wires its pixels AND sets the slot's uv1 routing flag (the
+            // sw3d fragment stage routes the sampling coordinates through the
+            // mesh's uv1 stream, gated per-triangle on mesh presence).
+            // tex_coord >= 2 stays unwired (structural: the importer refuses
+            // TEXCOORD_2+ attributes).
             // MR (position 0): metallicRoughnessTexture.
             let sm = imp.mat_slots[s0]
-            if sm.tex >= 0i64 && sm.tex_coord == 0u64 && sm.tex.to_u64() < imp.texs.len() {
+            if sm.tex >= 0i64 && (sm.tex_coord == 0u64 || sm.tex_coord == 1u64) && sm.tex.to_u64() < imp.texs.len() {
                 let t = imp.texs[sm.tex.to_u64()]
                 if t.w > 0u64 && t.h > 0u64 && t.rgba.len() >= t.w * t.h * 4u64 {
                     out.mr_on = true
                     out.mr_rgba = t.rgba.clone()
                     out.mr_w = t.w
                     out.mr_h = t.h
+                    out.mr_uv1 = sm.tex_coord == 1u64
                 }
             }
             // NRM (position 1): normalTexture - part 13 wires it now that the
@@ -6525,7 +6741,7 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
             // onto the record as nrm_scale; the sw3d PBR material entry
             // consumes it per-pixel against the interpolated TBN frame.
             let sn = imp.mat_slots[s0 + 1u64]
-            if sn.tex >= 0i64 && sn.tex_coord == 0u64 && sn.tex.to_u64() < imp.texs.len() {
+            if sn.tex >= 0i64 && (sn.tex_coord == 0u64 || sn.tex_coord == 1u64) && sn.tex.to_u64() < imp.texs.len() {
                 let t = imp.texs[sn.tex.to_u64()]
                 if t.w > 0u64 && t.h > 0u64 && t.rgba.len() >= t.w * t.h * 4u64 {
                     out.nrm_on = true
@@ -6533,11 +6749,12 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
                     out.nrm_w = t.w
                     out.nrm_h = t.h
                     out.nrm_scale = sn.scale
+                    out.nrm_uv1 = sn.tex_coord == 1u64
                 }
             }
             // OCC (position 2): occlusionTexture (+ strength).
             let so = imp.mat_slots[s0 + 2u64]
-            if so.tex >= 0i64 && so.tex_coord == 0u64 && so.tex.to_u64() < imp.texs.len() {
+            if so.tex >= 0i64 && (so.tex_coord == 0u64 || so.tex_coord == 1u64) && so.tex.to_u64() < imp.texs.len() {
                 let t = imp.texs[so.tex.to_u64()]
                 if t.w > 0u64 && t.h > 0u64 && t.rgba.len() >= t.w * t.h * 4u64 {
                     out.occ_on = true
@@ -6545,17 +6762,19 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
                     out.occ_w = t.w
                     out.occ_h = t.h
                     out.occ_strength = so.strength
+                    out.occ_uv1 = so.tex_coord == 1u64
                 }
             }
             // EMI (position 3): emissiveTexture.
             let se = imp.mat_slots[s0 + 3u64]
-            if se.tex >= 0i64 && se.tex_coord == 0u64 && se.tex.to_u64() < imp.texs.len() {
+            if se.tex >= 0i64 && (se.tex_coord == 0u64 || se.tex_coord == 1u64) && se.tex.to_u64() < imp.texs.len() {
                 let t = imp.texs[se.tex.to_u64()]
                 if t.w > 0u64 && t.h > 0u64 && t.rgba.len() >= t.w * t.h * 4u64 {
                     out.emi_on = true
                     out.emi_rgba = t.rgba.clone()
                     out.emi_w = t.w
                     out.emi_h = t.h
+                    out.emi_uv1 = se.tex_coord == 1u64
                 }
             }
         }

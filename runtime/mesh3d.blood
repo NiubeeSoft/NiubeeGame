@@ -21,6 +21,22 @@ namespace niubee.runtime
 // exactly like normals (renormalized; gated on tan_w != 0 so tangent-less
 // meshes are byte-identical).
 //
+// SECOND UV SET (Arc A deepening part 15, CPU-only scope): MeshVert carries
+// an optional per-vertex TEXCOORD_1 pair (uv1_u/uv1_v) plus an explicit
+// PRESENCE FLAG (uv1_on). The flag is the staging decision here: unlike
+// tangents (where tan_w == 0.0 is an unambiguous ABSENT sentinel because
+// valid tangents carry |w| = 1), a legitimate uv1 of exactly (0,0) is legal
+// data, so value-based absence would be ambiguous - the Sw3DMat occ_on-style
+// explicit on-flag precedent removes the ambiguity (uv1_on == false marks
+// ABSENT regardless of the uv1 values). The importer's TEXCOORD_1 lane feeds
+// it (gltf_import.blood) and the sw3d material entries consume it for
+// tex_coord == 1 slot sampling (sw3d.blood). THE GPU MESH LANE IS UNTOUCHED:
+// mesh_flatten (stride-32) and mesh_flatten_tan (stride-48) BOTH SKIP uv1 -
+// every pre-existing consumer's stream stays byte-identical; GPU multi-UV is
+// a host vertex-layout follow-up. mesh_transform passes uv1 VERBATIM (UVs are
+// not spatial vectors - they never ride the linear part; the same treatment
+// uv0 gets today via the out = m copy).
+//
 // v1 limits (documented): max 256 verts / 256 indices per mesh; mesh_transform
 // rotates normals with the matrix's linear part and renormalizes (exact for
 // rotations/uniform scales; shears are an approximation).
@@ -51,6 +67,17 @@ pub const MESH_MAX_IDX: u64 = 256u64
     pub tan_y: f32 = 0.0f32
     pub tan_z: f32 = 0.0f32
     pub tan_w: f32 = 0.0f32
+    /// Second UV set (part 15, CPU-only): TEXCOORD_1 u/v. uv1_on marks
+    /// PRESENCE explicitly (the Sw3DMat occ_on precedent): a legitimate uv1
+    /// of exactly (0,0) is legal data, so - unlike tan_w == 0.0 (an
+    /// unambiguous ABSENT sentinel for tangents, which always carry |w| = 1)
+    /// - value-based absence would be ambiguous. Defaulted: every
+    /// pre-existing MeshVert literal compiles unchanged and renders
+    /// byte-identically; mesh_flatten AND mesh_flatten_tan SKIP these fields
+    /// (both GPU layouts stay byte-identical - see those functions).
+    pub uv1_u: f32 = 0.0f32
+    pub uv1_v: f32 = 0.0f32
+    pub uv1_on: bool = false
 }
 
 @derive(Copy) pub struct Mesh {
@@ -89,6 +116,28 @@ pub fn mesh_add_vert(mut m: Mesh, p: Vec3, n: Vec3, u: f32, v: f32) -> bool {
 pub fn mesh_add_vert_tan(mut m: Mesh, p: Vec3, n: Vec3, u: f32, v: f32, tan: Vec3, tan_w: f32) -> bool {
     if m.vert_n >= MESH_MAX_VERTS { return false }
     m.verts[m.vert_n] = MeshVert { pos: p, normal: n, u: u, v: v, tan_x: tan.x, tan_y: tan.y, tan_z: tan.z, tan_w: tan_w }
+    m.vert_n = m.vert_n + 1u64
+    true
+}
+
+/// Append a vertex WITH a second UV set (part 15, additive slice - the
+/// mesh_add_vert_tan sibling pattern). Sets uv1_u/uv1_v AND the uv1_on
+/// presence flag; tangents stay ABSENT (tan_w defaults 0.0). Same full-mesh
+/// guard as mesh_add_vert (false when full, no panic, no overwrite).
+pub fn mesh_add_vert_uv1(mut m: Mesh, p: Vec3, n: Vec3, u: f32, v: f32, u1: f32, v1: f32) -> bool {
+    if m.vert_n >= MESH_MAX_VERTS { return false }
+    m.verts[m.vert_n] = MeshVert { pos: p, normal: n, u: u, v: v, uv1_u: u1, uv1_v: v1, uv1_on: true }
+    m.vert_n = m.vert_n + 1u64
+    true
+}
+
+/// Append a vertex WITH BOTH a tangent frame and a second UV set (part 15,
+/// additive slice - the combined construction for primitives carrying
+/// TANGENT + TEXCOORD_1). Same full-mesh guard as mesh_add_vert (false when
+/// full, no panic, no overwrite).
+pub fn mesh_add_vert_tan_uv1(mut m: Mesh, p: Vec3, n: Vec3, u: f32, v: f32, tan: Vec3, tan_w: f32, u1: f32, v1: f32) -> bool {
+    if m.vert_n >= MESH_MAX_VERTS { return false }
+    m.verts[m.vert_n] = MeshVert { pos: p, normal: n, u: u, v: v, tan_x: tan.x, tan_y: tan.y, tan_z: tan.z, tan_w: tan_w, uv1_u: u1, uv1_v: v1, uv1_on: true }
     m.vert_n = m.vert_n + 1u64
     true
 }
@@ -200,6 +249,9 @@ pub fn mesh_plane_tile(s: f32, tile: u64) -> Mesh {
 /// follow the SAME linear-part-plus-renormalize treatment and keep their
 /// handedness verbatim - gated on tan_w != 0 so tangent-less meshes come out
 /// byte-identical to the pre-part-13 lane. Returns a new mesh.
+/// UVs (both sets) are NOT spatial vectors: uv and uv1 (part 15) pass through
+/// VERBATIM - this function never writes them (the out = m copy carries them),
+/// exactly as before part 15.
 pub fn mesh_transform(m: Mesh, xform: Mat4) -> Mesh {
     let out = m
     let i = 0u64
@@ -238,6 +290,11 @@ pub fn mesh_transform(m: Mesh, xform: Mat4) -> Mesh {
 /// (stride-48, the first 8 floats per vertex byte-identical to this function's
 /// output); a mesh WITH tangents flattens via mesh_flatten to the exact same
 /// stream as its tangent-less twin (pinned in mesh3d_tests).
+/// PART 15 EXTENSION (same discipline): uv1 fields are ALSO deliberately
+/// SKIPPED here - a mesh WITH uv1 flattens via mesh_flatten to the exact same
+/// stream as its uv1-less twin (pinned in mesh3d_tests). GPU multi-UV needs a
+/// host vertex-layout change (a documented follow-up); this CPU-only arc does
+/// not touch either GPU layout.
 pub fn mesh_flatten(m: Mesh, mut out: Vec<f32>) -> u64 {
     let i = 0u64
     while i < m.vert_n {
@@ -261,6 +318,9 @@ pub fn mesh_flatten(m: Mesh, mut out: Vec<f32>) -> u64 {
 /// convention verbatim (tan_w == 0.0 marks ABSENT; the host's per-draw gate
 /// reads the w lane). mesh_flatten itself stays UNTOUCHED (every pre-existing
 /// consumer keeps the stride-32 stream byte-identically).
+/// PART 15 EXTENSION (same discipline): uv1 fields are ALSO deliberately
+/// SKIPPED here - the stride-48 layout stays byte-identical for every
+/// pre-existing consumer; GPU multi-UV is a host vertex-layout follow-up.
 pub fn mesh_flatten_tan(m: Mesh, mut out: Vec<f32>) -> u64 {
     let i = 0u64
     while i < m.vert_n {

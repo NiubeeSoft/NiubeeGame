@@ -6894,6 +6894,136 @@ test "scene-editor: blend shade edges sit at the marker mapping, bands half-open
     assert se_blend_edge_at(l1, start, dur_c, axis, se_layout_row_y(l1), bh, x0b, se_layout_row_y(l1) + 4u64) == SE_BLEND_EDGE_START
 }
 
+// ------------------------------------------------ Arc D deepening part 19 ---
+// Drag UX completion: the blend-window BODY drag (translate convention) and the
+// live-preview provisional state. Same discipline as the layers above: the body
+// hit geometry pinned region-by-region and boundary-by-boundary (half-open, the
+// edges-beat-interior priority proven against the edge resolver), the translate
+// applier pinned element-wise against hand-computed values (duration FIXED,
+// start clamped into the axis), and the end-to-end composition through
+// se_blend_edit pinned for exact mutation + one SNAP + undo + refusals.
+
+test "scene-editor: blend body band - interior resolves, edges beat interior, half-open" {
+    // Default geometry: tx0 674, span 272, axis 2.0. start 0.5 -> x0 742;
+    // end 1.5 -> x1 878. Row band [396, 438). GRAB half-width 3, so the START
+    // grab zone is [739, 745] and the END grab zone is [875, 881]; the BODY band
+    // is strictly the interior left after those: [746, 874].
+    let l = se_layout_default()
+    let start = 0.5f32
+    let dur_c = 1.0f32
+    let axis = 2.0f32
+    let ry = se_layout_row_y(l)
+    let bh = 42u64
+    assert ry == 396u64
+    // Interior resolves to the body.
+    assert se_blend_body_at(l, start, dur_c, axis, ry, bh, 800u64, 400u64)
+    assert se_blend_body_at(l, start, dur_c, axis, ry, bh, 746u64, 400u64)  // just past START grab
+    assert se_blend_body_at(l, start, dur_c, axis, ry, bh, 874u64, 400u64)  // just before END grab
+    // EDGES BEAT INTERIOR: every pixel inside an edge grab zone is NOT body,
+    // even though it sits inside [x0, x1). Cross-checked against the edge
+    // resolver so the two predicates are complementary on the band.
+    assert !se_blend_body_at(l, start, dur_c, axis, ry, bh, 742u64, 400u64) // START edge itself
+    assert !se_blend_body_at(l, start, dur_c, axis, ry, bh, 745u64, 400u64) // START grab +3
+    assert !se_blend_body_at(l, start, dur_c, axis, ry, bh, 875u64, 400u64) // END grab -3
+    assert !se_blend_body_at(l, start, dur_c, axis, ry, bh, 878u64, 400u64) // END edge itself
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 745u64, 400u64) == SE_BLEND_EDGE_START
+    assert se_blend_edge_at(l, start, dur_c, axis, ry, bh, 875u64, 400u64) == SE_BLEND_EDGE_END
+    // Beyond the shade (left of x0 - GRAB / right of x1 + GRAB) is NOT body even
+    // though it is beyond both grab zones - the interior check excludes it.
+    assert !se_blend_body_at(l, start, dur_c, axis, ry, bh, 700u64, 400u64)  // far left
+    assert !se_blend_body_at(l, start, dur_c, axis, ry, bh, 741u64, 400u64)  // left of x0, inside START grab
+    assert !se_blend_body_at(l, start, dur_c, axis, ry, bh, 900u64, 400u64)  // far right
+    // y-band boundaries half-open: [ry, ry+bh).
+    assert se_blend_body_at(l, start, dur_c, axis, ry, bh, 800u64, ry)
+    assert se_blend_body_at(l, start, dur_c, axis, ry, bh, 800u64, ry + bh - 1u64)
+    assert !se_blend_body_at(l, start, dur_c, axis, ry, bh, 800u64, ry + bh)
+    assert !se_blend_body_at(l, start, dur_c, axis, ry, bh, 800u64, ry - 1u64)
+    // A degenerate shade (x1 == x0) has NO body anywhere.
+    assert !se_blend_body_at(l, start, 0.0f32, axis, ry, bh, 800u64, 400u64)
+    // A NARROW shade (< 2*GRAB wide) collapses to its edges: every interior
+    // pixel is within GRAB of an edge, so the body band is empty. start 0.5,
+    // duration 0.02 -> x1 = 742 + round(0.01*272) = 745 (width 3 < 6).
+    let x0n = se_blend_shade_x0(l, start, axis)
+    let x1n = se_blend_shade_x1(l, start, 0.02f32, axis)
+    assert x1n - x0n < 2u64 * SE_BLEND_EDGE_GRAB
+    assert !se_blend_body_at(l, start, 0.02f32, axis, ry, bh, 743u64, 400u64)
+    // The body band follows the layout (a resized timeline moves the axis).
+    let l1 = se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_W, 300u64)
+    let x0b = se_blend_shade_x0(l1, start, axis)
+    let x1b = se_blend_shade_x1(l1, start, dur_c, axis)
+    let mid = (x0b + x1b) / 2u64
+    assert se_blend_body_at(l1, start, dur_c, axis, se_layout_row_y(l1), bh, mid, se_layout_row_y(l1) + 4u64)
+}
+
+test "scene-editor: blend body translate applier - duration fixed, start clamped into axis" {
+    // TRANSLATE convention: the whole window slides by dt, duration FIXED.
+    // Hand-computed pins (base [0.5, 1.5], axis 2.0, room = 2.0 - 1.0 = 1.0).
+    let t0 = se_blend_body_shift(0.5f32, 1.0f32, 2.0f32, 0.0f32)
+    assert t0.0 == 0.5f32 && t0.1 == 1.0f32 // identity: no move
+    let t1 = se_blend_body_shift(0.5f32, 1.0f32, 2.0f32, 0.5f32)
+    assert t1.0 == 1.0f32 && t1.1 == 1.0f32 // slide right: [1.0, 2.0]
+    let t2 = se_blend_body_shift(0.5f32, 1.0f32, 2.0f32, -0.25f32)
+    assert t2.0 == 0.25f32 && t2.1 == 1.0f32 // slide left
+    // Clamping: past the axis end pins at room (start 1.0, window [1.0, 2.0]).
+    let t3 = se_blend_body_shift(0.5f32, 1.0f32, 2.0f32, 1.0f32)
+    assert t3.0 == 1.0f32 && t3.1 == 1.0f32
+    // Clamping: past the origin pins at 0.
+    let t4 = se_blend_body_shift(0.5f32, 1.0f32, 2.0f32, -1.0f32)
+    assert t4.0 == 0.0f32 && t4.1 == 1.0f32
+    // An off-scale window (base_dur > dur) has zero room: start pins at 0 and
+    // the duration STILL rides verbatim (the gate duration > 0 survives).
+    let t5 = se_blend_body_shift(0.5f32, 3.0f32, 2.0f32, 0.5f32)
+    assert t5.0 == 0.0f32 && t5.1 == 3.0f32
+    // INVARIANT (the load-bearing composition claim): a translate NEVER violates
+    // se_blend_edit's gates - start >= 0 and duration > 0 hold for EVERY dt.
+    let dts = Vec.new<f32>()
+    dts.push(-5.0f32); dts.push(-1.0f32); dts.push(0.0f32); dts.push(0.5f32); dts.push(2.0f32); dts.push(9.0f32)
+    let di = 0u64
+    while di < dts.len() {
+        let r = se_blend_body_shift(0.5f32, 1.0f32, 2.0f32, dts[di])
+        assert r.0 >= 0.0f32
+        assert r.1 > 0.0f32
+        assert r.1 == 1.0f32 // duration ALWAYS fixed under translate
+        di = di + 1u64
+    }
+}
+
+test "scene-editor: body drag end-to-end - translate mutates, one SNAP, undo, refusals" {
+    // The drag-shaped witness: the app composes se_blend_body_shift (pointer
+    // delta -> pending window) with se_blend_edit (the commit). Pin the exact
+    // mutation, the single snapshot, the undo cascade, and that the shift result
+    // always satisfies the applier's gates (a translate never refuses).
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 2.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 2.0f32, false)
+    assert se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.5f32, 1.0f32, SE_EASE_LINEAR)
+    let pre = se_save_text(s)
+    let hist0 = s.hist.ops.len()
+    // Slide the window right by 0.5s: [0.5, 1.5] -> [1.0, 2.0].
+    let tgt = se_blend_body_shift(0.5f32, 1.0f32, 2.0f32, 0.5f32)
+    assert tgt.0 == 1.0f32 && tgt.1 == 1.0f32
+    assert se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), tgt.0, tgt.1)
+    assert s.doc.blends.len() == 1u64
+    assert s.doc.blends[0].start == 1.0f32 && s.doc.blends[0].duration == 1.0f32
+    assert s.doc.blends[0].ease.is_none() // ease rides unchanged
+    assert s.hist.ops.len() == hist0 + 1u64 // ONE snapshot per gesture
+    assert s.dirty
+    // UNDO CASCADE: the pre-drag window restores byte-for-byte.
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    assert se_redo(mut s)
+    assert s.doc.blends[0].start == 1.0f32
+    // A translate result NEVER trips the applier's domain gates (the composition
+    // claim, exercised through the real applier): sliding to either clamp still
+    // commits (unknown triples still refuse - the gate is about the WINDOW).
+    let left = se_blend_body_shift(0.5f32, 1.0f32, 2.0f32, -9.0f32)
+    assert left.0 == 0.0f32
+    assert se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), left.0, left.1)
+    assert s.doc.blends[0].start == 0.0f32
+    assert !se_blend_edit(mut s, "Ghost".clone(), "alpha".clone(), "beta".clone(), left.0, left.1)
+}
+
 test "scene-editor: curve forward map pins - glyph columns/rows hand-computed" {
     // Default geometry: tx0 674, cv_nc 271 (interior cols [675, 945]); cv_y0
     // 498, cv_y1 554 (row multiplier 54). These restate se_r_glyph EXACTLY.

@@ -2439,6 +2439,12 @@ extern int nh_draw_mesh_tan_3d(const float *verts, uint64_t nv, const uint16_t *
 extern int nh3d_set_material_nrm_scale_3d(float scale);
 extern int nh3d_set_slot_texture_3d(int kind, const uint8_t *px, int w, int h);
 extern int nh3d_clear_slot_texture_3d(int kind);
+// Arc C part 13: the GPU-lane SAMPLER setters (per-texture sampler objects
+// from the stored glTF enums; the core lives in render3d_common.c).
+extern int nh3d_set_atlas_sampler_3d(int wrap_s, int wrap_t, int min_filter, int mag_filter);
+extern int nh3d_clear_atlas_sampler_3d(void);
+extern int nh3d_set_slot_sampler_3d(int kind, int wrap_s, int wrap_t, int min_filter, int mag_filter);
+extern int nh3d_clear_slot_sampler_3d(int kind);
 // Round-136 (Arc C part 10): the SKINNING-lane texture-gate setter (wrapper +
 // NULL-host core form for the refusal test only - the cast-compatible core
 // declaration pattern above).
@@ -2461,6 +2467,12 @@ extern int nh3d_set_slot_texture(const void *h, int kind, const uint8_t *px, uin
 extern int nh3d_clear_slot_texture(const void *h, int kind);
 extern int nh3d_set_material_occ_strength(const void *h, float strength);
 extern int nh3d_set_material_nrm_scale(const void *h, float scale);
+// Arc C part 13: the core sampler entries (NULL-host refusal tests; the
+// wrappers above refuse BEFORE any dereference).
+extern int nh3d_set_atlas_sampler(const void *h, int wrap_s, int wrap_t, int min_filter, int mag_filter);
+extern int nh3d_clear_atlas_sampler(const void *h);
+extern int nh3d_set_slot_sampler(const void *h, int kind, int wrap_s, int wrap_t, int min_filter, int mag_filter);
+extern int nh3d_clear_slot_sampler(const void *h, int kind);
 // Round 108 multi-light shadow slots: the indexed wrapper surface (slot 0 =
 // the former singleton; out-of-range slots refuse closed C-side).
 extern int nh3d_shadow_set_light_at_3d(const float *dir, int slot);
@@ -10166,6 +10178,301 @@ int main(int argc, char **argv) {
         CHECK(nh3d_set_material_unlit_3d(0) == 0, "TG10 unlit restore rc");
         CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "TG10 alpha restore rc");
         CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "TG10 occ strength restore rc");
+    }
+
+    // SECTION SA (Arc C part 13): GPU-lane SAMPLER APPLICATION - the import
+    // arc's top remaining item ("GPU sampler application (host follow-up)":
+    // the R136 CPU arm landed the sampler ENUM consumption vocabulary in sw3d
+    // and this arc mirrors it GPU-side with per-texture sampler objects built
+    // from the stored glTF enums). The mesh lane's layouts carry the slot-
+    // SAMPLER bindings (main/PBR 11/12/13; tan-NRM adds 14) and the atlas
+    // sampler rides binding 2 through the effective-handle shape (the module
+    // override when set, else h->sampler ITSELF - neutrality by construction).
+    // WITNESS CARRIER: UNLIT - the early return sits BEFORE the shadow sample
+    // AND the ambient term, so out = albedo x atlas_texel + emission_factor x
+    // emi_texel EXACTLY (shadow-state-independent: the TG section's shadow
+    // renders leave the map non-default; the unlit path never reads it). White
+    // albedo + zero emission (SA1-SA3) reduces the output to the raw atlas
+    // texel (the MA1 degeneration mirrored); emission (1,1,1) (SA4) adds the
+    // EMI slot texel per channel. SCENE: two custom clip-space quads on the
+    // standing 256x256 tile atlas (8x8 grid of 32px tiles: tile 0 RED
+    // (255,0,0), tile 1 BLUE (0,0,255), the rest GRAY (128,128,128) - the
+    // make_atlas layout): the RP quad's UVs span u in [0, 1.5] (screen x ->
+    // u_tex = 6x, the WRAP REGION beyond the 256-texel edge) and the MIRROR
+    // quad's UVs span u in [-1, 1] (u_tex = 8x - 256, the NEGATIVE region).
+    // Probe placement: >= 2 texels inside the target tile's interior at the
+    // pixel-center rounding scale (+-3 texels at the RP quad's 6-texels/px,
+    // +-4 at the mirror quad's 8) - the bilinear taps never mix tiles and the
+    // backend's half-texel LINEAR convention (the P0 conv/nmap finding) cannot
+    // move a probe out of its tile. EXACT-ORACLE bytes: the tile colors are
+    // pure integers and the unlit composition is addition/clamp only.
+    int sagen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    CHECK(nh3d_shadow_set_light_3d(madeflight) == 0, "SA0 shadow light reset rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SA0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SA0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "SA0 unlit ON (the witness carrier) rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SA0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SA0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SA0 occ strength default rc");
+    // The two witness quads (stride-32: pos3 nrm3 uv2; the SAME clip-space
+    // geometry as maquad - vertices +-1, z = 0.5, identity m, +Z normals).
+    static const float sarq[4 * 8] = {
+        -1.0f,  1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f,
+         1.0f,  1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  1.5f, 0.0f,
+         1.0f, -1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  1.5f, 1.0f,
+        -1.0f, -1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f,
+    };
+    static const float samq[4 * 8] = {
+        -1.0f,  1.0f, 0.5f,  0.0f, 0.0f, 1.0f, -1.0f, 0.0f,
+         1.0f,  1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  1.0f, 0.0f,
+         1.0f, -1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  1.0f, 1.0f,
+        -1.0f, -1.0f, 0.5f,  0.0f, 0.0f, 1.0f, -1.0f, 1.0f,
+    };
+    static const uint16_t saiidx[6] = { 0, 3, 2, 0, 2, 1 };
+    static const uint64_t saov[1] = { 0u };
+    static const uint64_t san[1] = { 4u };
+    static const uint64_t saoff[1] = { 0u };
+    static const uint64_t sanc[1] = { 6u };
+    #define SA_DRAW(quad) \
+        nh3d_draw_mesh_list_3d((quad), 4, saiidx, 6, saov, san, saoff, sanc, 1, \
+                               mavid, malA, 0.5f, 1)
+    // SA0b. BASELINE DEGENERATION under the sampler machinery: the default
+    // state (no overrides) renders the raw texels EXACTLY through the extended
+    // layouts (the harness-level neutrality twin of the demo's sam-neutral).
+    static uint8_t safr0[W * H * 4];
+    {
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "SA0b baseline draw rc");
+        CHECK(nh_composite() == 0, "SA0b baseline composite");
+        CHECK(nh_copy_pixels(safr0, (size_t)(W * H * 4)) == 0, "SA0b baseline copy");
+        CHECK(UPXC(safr0, 4, 4, 2) == 255 && UPXC(safr0, 4, 4, 1) == 0 && UPXC(safr0, 4, 4, 0) == 0 &&
+              UPXC(safr0, 12, 4, 2) == 0 && UPXC(safr0, 12, 4, 1) == 0 && UPXC(safr0, 12, 4, 0) == 255 &&
+              UPXC(safr0, 20, 4, 2) == 128 && UPXC(safr0, 20, 4, 1) == 128 && UPXC(safr0, 20, 4, 0) == 128,
+              "SA0b default-state degeneration: raw texels EXACT under the extended layouts (unlit carrier)");
+    }
+    // SA1. ATLAS REPEAT WRAP (exact): bridge the REPEAT enums (the glTF values
+    // the importer stores verbatim); probe x=4 (u_tex 24 -> tile 0 RED - the
+    // in-domain control), x=44 (u_tex 264 -> REPEAT fold 8 -> tile 0 RED) and
+    // x=52 (u_tex 312 -> fold 56 -> tile 1 BLUE); the CLAMP control sends x=44
+    // to the clamped edge (col 255 -> tile 7 GRAY) - the teeth (a dropped wrap
+    // mapping fires). Every expected byte a pure tile integer.
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9985, 9985) == 0, "SA1 REPEAT bridge rc");
+    {
+        static uint8_t safr1[W * H * 4];
+        CHECK(SA_DRAW(sarq) == 0, "SA1 draw rc");
+        CHECK(nh_composite() == 0, "SA1 composite");
+        CHECK(nh_copy_pixels(safr1, (size_t)(W * H * 4)) == 0, "SA1 copy");
+        CHECK(UPXC(safr1, 4, 4, 2) == 255 && UPXC(safr1, 4, 4, 1) == 0 && UPXC(safr1, 4, 4, 0) == 0 &&
+              UPXC(safr1, 44, 4, 2) == 255 && UPXC(safr1, 44, 4, 1) == 0 && UPXC(safr1, 44, 4, 0) == 0 &&
+              UPXC(safr1, 52, 4, 2) == 0 && UPXC(safr1, 52, 4, 1) == 0 && UPXC(safr1, 52, 4, 0) == 255,
+              "SA1 REPEAT wrap EXACT (in-domain RED / fold-8 RED / fold-56 BLUE)");
+        CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "SA1 CLAMP control rc");
+        static uint8_t safr1c[W * H * 4];
+        CHECK(SA_DRAW(sarq) == 0, "SA1 clamp-control draw rc");
+        CHECK(nh_composite() == 0, "SA1 clamp-control composite");
+        CHECK(nh_copy_pixels(safr1c, (size_t)(W * H * 4)) == 0, "SA1 clamp-control copy");
+        CHECK(UPXC(safr1c, 44, 4, 2) == 128 && UPXC(safr1c, 44, 4, 1) == 128 && UPXC(safr1c, 44, 4, 0) == 128,
+              "SA1 CLAMP control TEETH: the wrap-region probe reads the clamped-edge GRAY (wrap mapping load-bearing)");
+        int sa1d = 0;
+        for (size_t k = 0; k < sizeof(safr1); k++) { if (safr1[k] != safr1c[k]) sa1d++; }
+        printf("[hdcheck] SA1 repeat-vs-clamp framediff=%d\n", sa1d);
+        CHECK(sa1d > 0, "SA1 REPEAT frame DIFFERS from the CLAMP control (wrap consumed)");
+    }
+    // SA2. MIRRORED_REPEAT TRIANGLE-WAVE (exact + swap teeth): the MIRROR
+    // quad's symmetric pair x=27 (u_tex -40 -> fold 40 -> tile 1 BLUE) and
+    // x=37 (u_tex +40 -> fold 40 -> tile 1 BLUE) - p and -p agree (the
+    // triangle wave about 0); the REPEAT swap control breaks the symmetry
+    // (x=27 -> 216 -> tile 6 GRAY vs x=37 -> 40 BLUE) - a dropped MirrorRepeat
+    // mapping fires.
+    CHECK(nh3d_set_atlas_sampler_3d(33648, 33071, 9985, 9985) == 0, "SA2 MIRROR bridge rc");
+    {
+        static uint8_t safr2[W * H * 4];
+        CHECK(SA_DRAW(samq) == 0, "SA2 draw rc");
+        CHECK(nh_composite() == 0, "SA2 composite");
+        CHECK(nh_copy_pixels(safr2, (size_t)(W * H * 4)) == 0, "SA2 copy");
+        CHECK(UPXC(safr2, 27, 4, 2) == 0 && UPXC(safr2, 27, 4, 1) == 0 && UPXC(safr2, 27, 4, 0) == 255 &&
+              UPXC(safr2, 37, 4, 2) == 0 && UPXC(safr2, 37, 4, 1) == 0 && UPXC(safr2, 37, 4, 0) == 255,
+              "SA2 MIRROR triangle-wave pair EXACT (both folds land tile 1 BLUE)");
+        CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9985, 9985) == 0, "SA2 swap-control rc");
+        static uint8_t safr2s[W * H * 4];
+        CHECK(SA_DRAW(samq) == 0, "SA2 swap-control draw rc");
+        CHECK(nh_composite() == 0, "SA2 swap-control composite");
+        CHECK(nh_copy_pixels(safr2s, (size_t)(W * H * 4)) == 0, "SA2 swap-control copy");
+        CHECK(UPXC(safr2s, 27, 4, 2) == 128 && UPXC(safr2s, 27, 4, 1) == 128 && UPXC(safr2s, 27, 4, 0) == 128 &&
+              UPXC(safr2s, 37, 4, 2) == 0 && UPXC(safr2s, 37, 4, 1) == 0 && UPXC(safr2s, 37, 4, 0) == 255,
+              "SA2 REPEAT swap TEETH: the symmetry breaks (GRAY vs BLUE - MirrorRepeat mapping load-bearing)");
+    }
+    // SA3. NEAREST-vs-LINEAR DIVERGENCE (the AND-rule's GPU equivalent) -
+    // CONVENTION-AGNOSTIC STRIPE DESIGN. The backend's LINEAR blend-position
+    // convention measured REGIME-DEPENDENT: the P0 magnification/fixed-coord
+    // probe showed a half-texel offset (LINEAR blending as if sampling at
+    // (texel_coord - 0.5)), while the engine-lane integer-u_tex minification
+    // regime showed NEAREST == LINEAR at integer pixel centers (the first
+    // draft of this witness used the 6-texels/px tile quad - every pixel
+    // center landed at an integer u_tex and the two filter frames came out
+    // IDENTICAL, framediff 0 - the honest negative record that drove the
+    // redesign). The stripe witness removes the convention dependence
+    // ENTIRELY: a 64x64 texture of 1-texel-wide alternating RED/BLUE columns
+    // makes EVERY neighboring texel pair differ, so ANY non-integer effective
+    // sample coordinate diverges from NEAREST under EITHER convention; the RP
+    // quad's 1.5-texels/px mapping puts every pixel center at a non-integer
+    // u_tex (fracs .75/.25 alternating) - divergence is guaranteed under both
+    // conventions. The 64-wide upload is STRUCTURALLY aligned (64*4 = 256
+    // bytes/row - the errrow class). ORDERING-SAFE: nh_upload_atlas replaces
+    // the atlas view WITHOUT a bind-group rebuild (the demo's finding), so the
+    // NEAREST bridge setter immediately follows the upload (its rebuild
+    // recaptures the NEW atlas view) and every draw below runs post-rebuild.
+    // The standing tile atlas is RESTORED at the section's end (make_atlas
+    // re-upload + a rebuild-forcing sampler set + a tile-probe sanity draw)
+    // so SA4/SA5 keep their tile-color oracles.
+    {
+        static uint8_t sastrip[64 * 64 * 4];
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                size_t i = ((size_t)y * 64 + (size_t)x) * 4;
+                if (x % 2 == 0) { sastrip[i] = 255; sastrip[i + 1] = 0; sastrip[i + 2] = 0; }
+                else            { sastrip[i] = 0;   sastrip[i + 1] = 0; sastrip[i + 2] = 255; }
+                sastrip[i + 3] = 255;
+            }
+        }
+        CHECK(nh_upload_atlas(sastrip, 64, 64) == 1, "SA3 stripe upload rc");
+        CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9728, 9728) == 0, "SA3 NEAREST bridge rc");
+        static uint8_t safr3n[W * H * 4], safr3l[W * H * 4];
+        CHECK(SA_DRAW(sarq) == 0, "SA3 nearest draw rc");
+        CHECK(nh_composite() == 0, "SA3 nearest composite");
+        CHECK(nh_copy_pixels(safr3n, (size_t)(W * H * 4)) == 0, "SA3 nearest copy");
+        CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9985, 9985) == 0, "SA3 LINEAR bridge rc");
+        CHECK(SA_DRAW(sarq) == 0, "SA3 linear draw rc");
+        CHECK(nh_composite() == 0, "SA3 linear composite");
+        CHECK(nh_copy_pixels(safr3l, (size_t)(W * H * 4)) == 0, "SA3 linear copy");
+        int sa3d = 0;
+        for (size_t k = 0; k < sizeof(safr3n); k++) { if (safr3n[k] != safr3l[k]) sa3d++; }
+        printf("[hdcheck] SA3 nearest-vs-linear framediff=%d\n", sa3d);
+        CHECK(sa3d > 0, "SA3 filter enums CONSUMED (stripe texture: NEAREST frame differs from LINEAR under either blend convention)");
+        // RESTORE the standing tile atlas for SA4/SA5 (re-upload + the
+        // rebuild-forcing sampler set + the tile-probe sanity draw). The
+        // restore sampler is the REPEAT+LINEAR state SA4's wrap-region probes
+        // expect (the state held constant across SA4's two draws).
+        static uint8_t saatl[256 * 256 * 4];
+        make_atlas(saatl);
+        CHECK(nh_upload_atlas(saatl, 256, 256) == 1, "SA3 atlas restore upload rc");
+        CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9985, 9985) == 0, "SA3 atlas restore sampler rc");
+        static uint8_t safr3r[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "SA3 restore draw rc");
+        CHECK(nh_composite() == 0, "SA3 restore composite");
+        CHECK(nh_copy_pixels(safr3r, (size_t)(W * H * 4)) == 0, "SA3 restore copy");
+        CHECK(UPXC(safr3r, 4, 4, 2) == 255 && UPXC(safr3r, 4, 4, 1) == 0 && UPXC(safr3r, 4, 4, 0) == 0 &&
+              UPXC(safr3r, 12, 4, 2) == 0 && UPXC(safr3r, 12, 4, 1) == 0 && UPXC(safr3r, 12, 4, 0) == 255 &&
+              UPXC(safr3r, 20, 4, 2) == 128 && UPXC(safr3r, 20, 4, 1) == 128 && UPXC(safr3r, 20, 4, 0) == 128,
+              "SA3 standing-atlas restore sanity: tile probes RED/BLUE/GRAY EXACT again");
+    }
+    // SA4. PER-SLOT SAMPLER APPLICATION (the harness-only witness): the EMI
+    // slot carries a half-split texture (left half (64,64,64), right half
+    // (16,16,16)) and its OWN REPEAT sampler (binding 12 - the slot-sampler
+    // path, NOT the atlas sampler); the RP quad's wrap-region probe x=44
+    // (u_tex 264) folds to EMI texel 8 (LEFT half -> (64,64,64)) while the
+    // CLAMP slot-sampler control holds the 255-edge (RIGHT half ->
+    // (16,16,16)). Unlit composition: out = atlas_RED + emi_texel per channel
+    // (R saturates 319 -> 255 EXACT): REPEAT -> (255,64,64); CLAMP ->
+    // (255,16,16). Exact integers; the slot sampler is load-bearing.
+    {
+        static uint8_t saemi[256 * 256 * 4];
+        for (int y = 0; y < 256; y++) {
+            for (int x = 0; x < 256; x++) {
+                size_t i = ((size_t)y * 256 + (size_t)x) * 4;
+                uint8_t v = (x < 128) ? 64 : 16;
+                saemi[i] = v; saemi[i + 1] = v; saemi[i + 2] = v; saemi[i + 3] = 255;
+            }
+        }
+        CHECK(nh3d_set_slot_texture_3d(3, saemi, 256, 256) == 0, "SA4 EMI upload rc");
+        CHECK(nh3d_set_material_emission_3d(1.0f, 1.0f, 1.0f) == 0, "SA4 emission white rc");
+        CHECK(nh3d_set_slot_sampler_3d(3, 10497, 33071, 9985, 9985) == 0, "SA4 EMI REPEAT slot sampler rc");
+        static uint8_t safr4a[W * H * 4];
+        CHECK(SA_DRAW(sarq) == 0, "SA4 repeat draw rc");
+        CHECK(nh_composite() == 0, "SA4 repeat composite");
+        CHECK(nh_copy_pixels(safr4a, (size_t)(W * H * 4)) == 0, "SA4 repeat copy");
+        CHECK(UPXC(safr4a, 44, 4, 2) == 255 && UPXC(safr4a, 44, 4, 1) == 64 && UPXC(safr4a, 44, 4, 0) == 64,
+              "SA4 EMI slot REPEAT wrap EXACT (fold-8 LEFT half -> (255,64,64), R saturated)");
+        CHECK(nh3d_set_slot_sampler_3d(3, 33071, 33071, 9985, 9985) == 0, "SA4 EMI CLAMP control rc");
+        static uint8_t safr4b[W * H * 4];
+        CHECK(SA_DRAW(sarq) == 0, "SA4 clamp-control draw rc");
+        CHECK(nh_composite() == 0, "SA4 clamp-control composite");
+        CHECK(nh_copy_pixels(safr4b, (size_t)(W * H * 4)) == 0, "SA4 clamp-control copy");
+        CHECK(UPXC(safr4b, 44, 4, 2) == 255 && UPXC(safr4b, 44, 4, 1) == 16 && UPXC(safr4b, 44, 4, 0) == 16,
+              "SA4 EMI slot CLAMP control TEETH (255-edge RIGHT half -> (255,16,16) - slot sampler load-bearing)");
+        int sa4d = 0;
+        for (size_t k = 0; k < sizeof(safr4a); k++) { if (safr4a[k] != safr4b[k]) sa4d++; }
+        printf("[hdcheck] SA4 slot-repeat-vs-clamp framediff=%d\n", sa4d);
+        CHECK(sa4d > 0, "SA4 slot sampler CONSUMED (REPEAT frame differs from CLAMP control)");
+        // The atlas sampler state is HELD CONSTANT across both draws (the
+        // SA3 LINEAR bridge) - the discrimination rides the EMI SLOT sampler
+        // ALONE (the per-binding independence pinned).
+    }
+    // SA5. DETERMINISM + refusal battery + unknown-enum fail-safe + the full
+    // clear cycle restoring the baseline frame BYTE-IDENTICALLY (the neutrality
+    // contract closed end-to-end through the whole lifecycle) + terminal
+    // hygiene + the error counter STILL at the baseline.
+    {
+        CHECK(nh3d_set_slot_sampler_3d(3, 10497, 33071, 9985, 9985) == 0, "SA5 EMI sampler restore rc");
+        CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9985, 9985) == 0, "SA5 atlas REPEAT rc");
+        static uint8_t safr5a[W * H * 4], safr5b[W * H * 4];
+        CHECK(SA_DRAW(sarq) == 0, "SA5 twin 1 draw rc");
+        CHECK(nh_composite() == 0, "SA5 twin 1 composite");
+        CHECK(nh_copy_pixels(safr5a, (size_t)(W * H * 4)) == 0, "SA5 twin 1 copy");
+        CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9985, 9985) == 0, "SA5 twin 2 re-bridge rc");
+        CHECK(SA_DRAW(sarq) == 0, "SA5 twin 2 draw rc");
+        CHECK(nh_composite() == 0, "SA5 twin 2 composite");
+        CHECK(nh_copy_pixels(safr5b, (size_t)(W * H * 4)) == 0, "SA5 twin 2 copy");
+        int sa5d = 0;
+        for (size_t k = 0; k < sizeof(safr5a); k++) { if (safr5a[k] != safr5b[k]) sa5d++; }
+        printf("[hdcheck] SA5 determinism framediff=%d\n", sa5d);
+        CHECK(sa5d == 0, "SA5 twin renders byte-identical (determinism under the replace path)");
+        // Refusal battery: unknown kinds refuse closed (rc 1, NO mutation).
+        CHECK(nh3d_set_slot_sampler_3d(4, 10497, 10497, 9985, 9985) == 1, "SA5 kind 4 REFUSED");
+        CHECK(nh3d_set_slot_sampler_3d(-1, 10497, 10497, 9985, 9985) == 1, "SA5 kind -1 REFUSED");
+        CHECK(nh3d_clear_slot_sampler_3d(4) == 1, "SA5 clear kind 4 REFUSED");
+        CHECK(nh3d_set_atlas_sampler(NULL, 10497, 10497, 9985, 9985) == 1, "SA5 NULL atlas core REFUSED");
+        CHECK(nh3d_set_slot_sampler(NULL, 0, 10497, 10497, 9985, 9985) == 1, "SA5 NULL slot core REFUSED");
+        // Clean the EMI contribution FIRST (texture + emission) so the
+        // unknown-enum draw below witnesses the ATLAS sampler alone.
+        CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SA5 EMI texture clear rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SA5 emission zero rc");
+        // Unknown enum VALUES accept (rc 0) and fail safe to the CPU arm's
+        // conventions (wrap -> ClampToEdge, filters -> Nearest).
+        CHECK(nh3d_set_atlas_sampler_3d(12345, 12345, 54321, 777) == 0, "SA5 unknown enums ACCEPTED (fail-safe) rc");
+        {
+            static uint8_t safr5u[W * H * 4];
+            CHECK(SA_DRAW(sarq) == 0, "SA5 unknown-enum draw rc");
+            CHECK(nh_composite() == 0, "SA5 unknown-enum composite");
+            CHECK(nh_copy_pixels(safr5u, (size_t)(W * H * 4)) == 0, "SA5 unknown-enum copy");
+            // The fail-safe CLAMP wrapping sends the wrap-region probe to the
+            // clamped-edge GRAY (the unknown-wrap -> ClampToEdge mirror pinned;
+            // the NEAREST fail-safe filters keep the solid-tile read exact).
+            CHECK(UPXC(safr5u, 44, 4, 2) == 128 && UPXC(safr5u, 44, 4, 1) == 128 && UPXC(safr5u, 44, 4, 0) == 128,
+                  "SA5 unknown wrap fails safe to ClampToEdge (wrap-region probe reads the clamped-edge GRAY)");
+        }
+        // The full clear cycle: every sampler back to the host-owned defaults.
+        CHECK(nh3d_clear_atlas_sampler_3d() == 0, "SA5 atlas clear rc");
+        CHECK(nh3d_clear_slot_sampler_3d(0) == 0, "SA5 slot MR clear idempotent rc");
+        CHECK(nh3d_clear_slot_sampler_3d(1) == 0, "SA5 slot NRM clear idempotent rc");
+        CHECK(nh3d_clear_slot_sampler_3d(2) == 0, "SA5 slot OCC clear idempotent rc");
+        CHECK(nh3d_clear_slot_sampler_3d(3) == 0, "SA5 slot EMI clear rc");
+        // The restore draw runs under the SAME carrier state as the safr0
+        // baseline (unlit ON, emission zero, no slots) -> the comparison is
+        // structural (same pipeline path, same uploads, default samplers).
+        static uint8_t safr5r[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "SA5 restore draw rc");
+        CHECK(nh_composite() == 0, "SA5 restore composite");
+        CHECK(nh_copy_pixels(safr5r, (size_t)(W * H * 4)) == 0, "SA5 restore copy");
+        int sa5r = 0;
+        for (size_t k = 0; k < sizeof(safr0); k++) { if (safr0[k] != safr5r[k]) sa5r++; }
+        printf("[hdcheck] SA5 restore framediff=%d\n", sa5r);
+        CHECK(sa5r == 0, "SA5 full clear cycle restores the baseline frame BYTE-IDENTICALLY");
+        CHECK(nh3d_error_gen() == sagen0, "SA5 error counter unchanged across the whole section");
+        // Terminal hygiene: unlit off + the default material state (the house
+        // convention - the process ends clean).
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "SA5 unlit off rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SA5 material restore rc");
     }
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }

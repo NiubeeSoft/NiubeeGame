@@ -530,6 +530,15 @@ const SE_DRAG_KIND_KEY: u64 = 2u64
 // core applier (ONE snapshot per gesture - the R134 key-drag precedent).
 const SE_DRAG_KIND_HANDLE: u64 = 3u64
 const SE_DRAG_KIND_BLENDEDGE: u64 = 4u64
+// Arc D deepening part 19: the blend-window BODY kind - grabbing the shade
+// INTERIOR between the two edge bands TRANSLATES the whole window (the Godot
+// clip-move idiom; duration fixed, start follows the pointer delta). Edges beat
+// interior in the hit priority (se_blend_body_at refuses any pixel inside an
+// edge grab zone), so this kind only arms on a true interior press. Like the
+// other authoring kinds it commits at gesture-END through se_blend_edit (ONE
+// snapshot per gesture) and rides the same provisional DragState fields for the
+// live-preview render (the renderer paints the shade at p_start/p_dur mid-drag).
+const SE_DRAG_KIND_BLENDBODY: u64 = 5u64
 /// DragEvent kind words (the on_drag handler's mapping input; mirrors
 /// pkg/ui's DragKind Start/Move/End/Cancel order).
 const SE_DRAG_EV_START: u64 = 0u64
@@ -784,6 +793,25 @@ struct DragState {
     b_edge: u64
     b_base_start: f32
     b_base_dur: f32
+    /// Blend-edge / blend-body: the grabbed blend's INDEX into doc.blends (the
+    /// renderer's provisional-shade override matches on it - the document-order
+    /// position is stable because the doc is untouched until END). Part 19.
+    b_idx: u64
+    /// LIVE-PREVIEW provisional state (Arc D deepening part 19): the values the
+    /// renderer paints WHILE the gesture is live, instead of the committed
+    /// document values. The provisional state lives HERE (DragState), NOT in the
+    /// document - session neutrality is structural (the doc is untouched until
+    /// END commits through se_blend_edit / se_anim_handle). p_start/p_dur carry
+    /// the pending blend window (BLENDEDGE edge-drag + BLENDBODY translate);
+    /// p_dx/p_dy carry the pending handle offset for the dragged side (HANDLE).
+    /// At START they hold the BASELINE (so the first painted frame equals the
+    /// committed one - byte-identical); each MOVE overwrites them; END commits
+    /// them and the reset clears them (provisional == committed at END by
+    /// construction - the seamless-transition pin). Unused by the other kinds.
+    p_start: f32
+    p_dur: f32
+    p_dx: f32
+    p_dy: f32
     /// The press point (window space) - the zero-move tap test compares the
     /// End point against it.
     start_x: u64
@@ -791,7 +819,7 @@ struct DragState {
 }
 
 fn drg_new() -> DragState {
-    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, h_side: SE_HEDIT_SIDE_OUT, h_base_v: 0.0f32, h_in_dx: 0.0f32, h_in_dy: 0.0f32, h_out_dx: 0.0f32, h_out_dy: 0.0f32, b_clip_a: "".clone(), b_clip_b: "".clone(), b_edge: niubee.runtime.SE_BLEND_EDGE_NONE, b_base_start: 0.0f32, b_base_dur: 0.0f32, start_x: 0u64, start_y: 0u64 }
+    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, h_side: SE_HEDIT_SIDE_OUT, h_base_v: 0.0f32, h_in_dx: 0.0f32, h_in_dy: 0.0f32, h_out_dx: 0.0f32, h_out_dy: 0.0f32, b_clip_a: "".clone(), b_clip_b: "".clone(), b_edge: niubee.runtime.SE_BLEND_EDGE_NONE, b_base_start: 0.0f32, b_base_dur: 0.0f32, b_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, p_dx: 0.0f32, p_dy: 0.0f32, start_x: 0u64, start_y: 0u64 }
 }
 
 /// Clear a gesture back to its idle shape (End/Cancel commit paths).
@@ -817,6 +845,11 @@ fn drg_reset(mut d: DragState) {
     d.b_edge = niubee.runtime.SE_BLEND_EDGE_NONE
     d.b_base_start = 0.0f32
     d.b_base_dur = 0.0f32
+    d.b_idx = 0u64
+    d.p_start = 0.0f32
+    d.p_dur = 0.0f32
+    d.p_dx = 0.0f32
+    d.p_dy = 0.0f32
     d.start_x = 0u64
     d.start_y = 0u64
 }
@@ -2594,25 +2627,43 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                     eui.drg.h_in_dy = h_in_dy
                     eui.drg.h_out_dx = h_out_dx
                     eui.drg.h_out_dy = h_out_dy
+                    // Part 19 live-preview provisional: the DRAGGED side's captured
+                    // offsets are the baseline the renderer paints until the first
+                    // MOVE overwrites them (provisional == committed at START, so
+                    // the first painted frame is byte-identical to the pre-drag one).
+                    if h_side == SE_HEDIT_SIDE_OUT {
+                        eui.drg.p_dx = h_out_dx
+                        eui.drg.p_dy = h_out_dy
+                    } else {
+                        eui.drg.p_dx = h_in_dx
+                        eui.drg.p_dy = h_in_dy
+                    }
                     eui.drg.start_x = x
                     eui.drg.start_y = y
                     say("[se] drag start kind=handle node=${h_node} clip=${h_clip} ch=${h_chan} t=${niubee.runtime.se_fmt_num(h_t)} side=${se_hedit_side_label(h_side)}\n")?
                     return niubee.runtime.SE_OK
                 }
-                // BLENDEDGE family: each blend owned by the selected node paints
-                // a violet shade across the row band (the renderer's pass 1b);
-                // the drag targets are the two EDGE BANDS straddling its start/end
-                // edges (se_blend_edge_at - nearest-edge-wins, half-open y band).
-                // The window BODY is NOT a target this round (documented follow-up).
-                // The END commit routes through se_blend_edit (ONE snapshot per
-                // gesture) under the Godot edge convention (the dragged edge moves,
-                // the other anchors).
+                // BLENDEDGE / BLENDBODY family (Arc D deepening part 19 extends
+                // R138's edge-only surface): each blend owned by the selected node
+                // paints a violet shade across the row band (the renderer's pass
+                // 1b). TWO target bands, resolved in PRIORITY ORDER: the EDGE BANDS
+                // straddling the start/end edges first (se_blend_edge_at -
+                // nearest-edge-wins, half-open y band), then the shade INTERIOR
+                // (se_blend_body_at - the body band strictly inside both edge grab
+                // zones, so EDGES BEAT INTERIOR globally: every blend's edges are
+                // checked before any body). The END commit routes through
+                // se_blend_edit (ONE snapshot per gesture): the edge kind under the
+                // Godot anchored-edge convention (the dragged edge moves, the other
+                // anchors); the body kind under the TRANSLATE convention (the whole
+                // window slides, duration fixed - the Godot clip-move idiom).
                 let b_node = "".clone()
                 let b_ca = "".clone()
                 let b_cb = "".clone()
                 let b_edge = niubee.runtime.SE_BLEND_EDGE_NONE
                 let b_bs = 0.0f32
                 let b_bd = 0.0f32
+                let b_idx = 0u64
+                let b_kind = SE_DRAG_KIND_BLENDEDGE
                 let bgrab = false
                 if ci >= 0i64 {
                     let nname = sess.doc.nodes[sess.selected].name.clone()
@@ -2622,6 +2673,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                     let rmax = if total_tracks < TL_MAX_ROWS { total_tracks } else { TL_MAX_ROWS }
                     let band_h = if rmax > 0u64 { rmax * TL_ROW_H - 2u64 } else { TL_ROW_H - 2u64 }
                     let row_y = niubee.runtime.se_layout_row_y(eui.layout)
+                    // EDGE pass first (edges beat body globally).
                     let bi = 0u64
                     while bi < bls.len() && !bgrab {
                         let bl = sess.doc.blends[bls[bi]]
@@ -2634,23 +2686,49 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                             b_edge = edge
                             b_bs = bl.start
                             b_bd = bl.duration
+                            b_idx = bls[bi]
+                            b_kind = SE_DRAG_KIND_BLENDEDGE
                         }
                         bi = bi + 1u64
+                    }
+                    // BODY pass (only when NO edge grabbed anywhere): the shade
+                    // interior between the two edge bands.
+                    let bj = 0u64
+                    while bj < bls.len() && !bgrab {
+                        let bl = sess.doc.blends[bls[bj]]
+                        if niubee.runtime.se_blend_body_at(eui.layout, bl.start, bl.duration, dur, row_y, band_h, x, y) {
+                            bgrab = true
+                            b_node = nname.clone()
+                            b_ca = bl.clip_a.clone()
+                            b_cb = bl.clip_b.clone()
+                            b_edge = niubee.runtime.SE_BLEND_EDGE_NONE
+                            b_bs = bl.start
+                            b_bd = bl.duration
+                            b_idx = bls[bj]
+                            b_kind = SE_DRAG_KIND_BLENDBODY
+                        }
+                        bj = bj + 1u64
                     }
                 }
                 if bgrab {
                     drg_reset(mut eui.drg)
                     eui.drg.active = true
-                    eui.drg.kind = SE_DRAG_KIND_BLENDEDGE
+                    eui.drg.kind = b_kind
                     eui.drg.node = b_node.clone()
                     eui.drg.b_clip_a = b_ca.clone()
                     eui.drg.b_clip_b = b_cb.clone()
                     eui.drg.b_edge = b_edge
                     eui.drg.b_base_start = b_bs
                     eui.drg.b_base_dur = b_bd
+                    eui.drg.b_idx = b_idx
+                    // Part 19 live-preview provisional: the baseline window (== the
+                    // committed one) seeds p_start/p_dur so the first painted frame
+                    // is byte-identical; each MOVE overwrites them and END commits.
+                    eui.drg.p_start = b_bs
+                    eui.drg.p_dur = b_bd
                     eui.drg.start_x = x
                     eui.drg.start_y = y
-                    say("[se] drag start kind=blendedge node=${b_node} clips=${b_ca}/${b_cb} edge=${se_blend_edge_label(b_edge)} start=${niubee.runtime.se_fmt_num(b_bs)} dur=${niubee.runtime.se_fmt_num(b_bd)}\n")?
+                    say("[se] drag start kind=${se_drag_kind_label(b_kind)} node=${b_node} clips=${b_ca}/${b_cb} edge=${se_blend_edge_label(b_edge)} start=${niubee.runtime.se_fmt_num(b_bs)} dur=${niubee.runtime.se_fmt_num(b_bd)}\n")?
                     return niubee.runtime.SE_OK
                 }
                 // Nothing grabbed (empty row space / header / unhandled curve
@@ -2724,18 +2802,45 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                     pdx = up.0 - eui.drg.key_t
                     pdy = up.1 - eui.drg.h_base_v
                 }
+                // Part 19 live preview: park the provisional offset in DragState
+                // (NOT the doc) - the renderer paints the glyph at it this frame;
+                // END commits these exact values (provisional == committed).
+                eui.drg.p_dx = pdx
+                eui.drg.p_dy = pdy
                 say("[se] drag move kind=handle node=${eui.drg.node} side=${se_hedit_side_label(eui.drg.h_side)} x=${x} y=${y} pending dx=${niubee.runtime.se_fmt_num(pdx)} dy=${niubee.runtime.se_fmt_num(pdy)}\n")?
                 return niubee.runtime.SE_OK
             }
             if eui.drg.kind == SE_DRAG_KIND_BLENDEDGE {
-                // Blend-edge family: MOVE parks (the window commits at END). The
-                // pending start/duration ride the anchor rule (se_blend_drag_
-                // target) so the mid-gesture marker witnesses the edge tracking
-                // before any mutation.
+                // Blend-edge family: MOVE parks the provisional window (the commit
+                // lands at END). The pending start/duration ride the anchor rule
+                // (se_blend_drag_target) so the mid-gesture marker witnesses the
+                // edge tracking before any mutation; part 19 stores them in
+                // DragState so the renderer paints the shade at the provisional
+                // position THIS frame (live preview, doc untouched until END).
                 let dur = se_active_dur(sess, eui)
                 let new_time = niubee.runtime.se_timeline_time_at(eui.layout, x, dur)
                 let tgt = se_blend_drag_target(eui.drg.b_edge, eui.drg.b_base_start, eui.drg.b_base_dur, new_time)
+                eui.drg.p_start = tgt.0
+                eui.drg.p_dur = tgt.1
                 say("[se] drag move kind=blendedge node=${eui.drg.node} edge=${se_blend_edge_label(eui.drg.b_edge)} x=${x} y=${y} pending start=${niubee.runtime.se_fmt_num(tgt.0)} dur=${niubee.runtime.se_fmt_num(tgt.1)}\n")?
+                return niubee.runtime.SE_OK
+            }
+            if eui.drg.kind == SE_DRAG_KIND_BLENDBODY {
+                // Blend-body family (Arc D deepening part 19): MOVE parks the
+                // provisional TRANSLATED window. The pointer's time-axis delta
+                // since the press (dt = time_at(x) - time_at(start_x)) slides the
+                // whole window through se_blend_body_shift (duration fixed, start
+                // clamped into [0, dur]); the result rides DragState so the
+                // renderer paints the shade at the provisional position THIS frame
+                // and END commits it (the doc stays byte-identical until then).
+                let dur = se_active_dur(sess, eui)
+                let t_now = niubee.runtime.se_timeline_time_at(eui.layout, x, dur)
+                let t_press = niubee.runtime.se_timeline_time_at(eui.layout, eui.drg.start_x, dur)
+                let dt = t_now - t_press
+                let tgt = niubee.runtime.se_blend_body_shift(eui.drg.b_base_start, eui.drg.b_base_dur, dur, dt)
+                eui.drg.p_start = tgt.0
+                eui.drg.p_dur = tgt.1
+                say("[se] drag move kind=blendbody node=${eui.drg.node} clips=${eui.drg.b_clip_a}/${eui.drg.b_clip_b} x=${x} y=${y} pending start=${niubee.runtime.se_fmt_num(tgt.0)} dur=${niubee.runtime.se_fmt_num(tgt.1)}\n")?
                 return niubee.runtime.SE_OK
             }
             // Key family: MOVE parks (the retime commits at END - one SNAP
@@ -2755,25 +2860,31 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             say("[se] drag end kind=splitter zone=${zone} final=${fin}\n")?
             return niubee.runtime.SE_OK
         }
-        // Handle family END (Arc D deepening part 18): commit the dragged
-        // glyph's new offset through the core handle op (exact-time targeting,
-        // ONE snapshot per gesture). The pointer maps through the curve
-        // coordinate bridge (se_curve_unproj) to a target (time, value); the
-        // offset = target - the key's base. ONLY the dragged side changes - the
-        // other side rides verbatim from the START capture (no re-read, no lane
-        // split at commit time). A zero-move tap commits nothing (a tap is not
-        // an edit; the glyph stays put).
+        // Handle family END (Arc D deepening part 18, provisional-commit shape
+        // from part 19): commit the dragged glyph's PENDING offset through the
+        // core handle op (exact-time targeting, ONE snapshot per gesture). The
+        // pending offset is the provisional value the last MOVE parked in
+        // DragState (p_dx/p_dy - the pixel->offset inversion already ran there),
+        // so provisional == committed at END BY CONSTRUCTION (the seamless-
+        // transition pin: the frame painted mid-drag and the post-commit frame
+        // agree). ONLY the dragged side changes - the other side rides verbatim
+        // from the START capture (no re-read, no lane split at commit time). A
+        // zero-move tap commits nothing (a tap is not an edit; the glyph stays
+        // put, and the provisional state still holds the baseline).
         if kind == SE_DRAG_KIND_HANDLE {
             let h_node = eui.drg.node.clone()
             let h_clip = eui.drg.clip.clone()
             let h_chan = eui.drg.chan.clone()
             let h_t = eui.drg.key_t
             let h_side = eui.drg.h_side
-            let h_bv = eui.drg.h_base_v
             let c_in_dx = eui.drg.h_in_dx
             let c_in_dy = eui.drg.h_in_dy
             let c_out_dx = eui.drg.h_out_dx
             let c_out_dy = eui.drg.h_out_dy
+            // Part 19: the provisional offset parked by the last MOVE (== the
+            // START baseline when no MOVE landed) - captured BEFORE the reset.
+            let p_dx = eui.drg.p_dx
+            let p_dy = eui.drg.p_dy
             let s_x = eui.drg.start_x
             let s_y = eui.drg.start_y
             let moved = x != s_x || y != s_y
@@ -2782,31 +2893,24 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                 say("[se] drag end kind=handle tap node=${h_node} t=${niubee.runtime.se_fmt_num(h_t)}\n")?
                 return niubee.runtime.SE_OK
             }
-            let dur = se_active_dur(sess, eui)
             let ok = false
-            let ndx = 0.0f32
-            let ndy = 0.0f32
-            let rg_opt = niubee.runtime.se_anim_curve_range(sess.doc, h_node.clone(), h_clip.clone(), h_chan.clone())
-            if rg_opt is .Some(rg) {
-                let up = niubee.runtime.se_curve_unproj(eui.layout, x, y, dur, rg.lo, rg.hi)
-                ndx = up.0 - h_t
-                ndy = up.1 - h_bv
-                let f_in_dx = c_in_dx
-                let f_in_dy = c_in_dy
-                let f_out_dx = c_out_dx
-                let f_out_dy = c_out_dy
-                if h_side == SE_HEDIT_SIDE_OUT {
-                    f_out_dx = ndx
-                    f_out_dy = ndy
-                } else {
-                    f_in_dx = ndx
-                    f_in_dy = ndy
-                }
-                if h_chan == "rot" {
-                    ok = niubee.runtime.se_anim_qhandle(mut sess, h_node.clone(), h_clip.clone(), h_t, f_in_dx, f_in_dy, f_out_dx, f_out_dy)
-                } else {
-                    ok = niubee.runtime.se_anim_handle(mut sess, h_node.clone(), h_clip.clone(), h_chan.clone(), h_t, f_in_dx, f_in_dy, f_out_dx, f_out_dy)
-                }
+            let ndx = p_dx
+            let ndy = p_dy
+            let f_in_dx = c_in_dx
+            let f_in_dy = c_in_dy
+            let f_out_dx = c_out_dx
+            let f_out_dy = c_out_dy
+            if h_side == SE_HEDIT_SIDE_OUT {
+                f_out_dx = ndx
+                f_out_dy = ndy
+            } else {
+                f_in_dx = ndx
+                f_in_dy = ndy
+            }
+            if h_chan == "rot" {
+                ok = niubee.runtime.se_anim_qhandle(mut sess, h_node.clone(), h_clip.clone(), h_t, f_in_dx, f_in_dy, f_out_dx, f_out_dy)
+            } else {
+                ok = niubee.runtime.se_anim_handle(mut sess, h_node.clone(), h_clip.clone(), h_chan.clone(), h_t, f_in_dx, f_in_dy, f_out_dx, f_out_dy)
             }
             if ok {
                 say("[se] drag end kind=handle node=${h_node} clip=${h_clip} ch=${h_chan} t=${niubee.runtime.se_fmt_num(h_t)} side=${se_hedit_side_label(h_side)} dx=${niubee.runtime.se_fmt_num(ndx)} dy=${niubee.runtime.se_fmt_num(ndy)}\n")?
@@ -2815,35 +2919,41 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             say("[se] refused op=dragend kind=handle node=${h_node} clip=${h_clip} ch=${h_chan} reason=refused\n")?
             return niubee.runtime.SE_REFUSED
         }
-        // Blend-edge family END (Arc D deepening part 18): commit the pending
-        // window through se_blend_edit (ONE snapshot per gesture). The anchor
-        // rule (the dragged edge moves, the other anchors) lives in
-        // se_blend_drag_target; a degenerate window refuses at the applier's
-        // gate (reason=refused). A zero-move tap commits nothing.
-        if kind == SE_DRAG_KIND_BLENDEDGE {
+        // Blend-edge / blend-body family END (Arc D deepening part 18, unified
+        // + provisional-commit shape from part 19): commit the PENDING window
+        // through se_blend_edit (ONE snapshot per gesture). The pending window is
+        // the provisional value the last MOVE parked in DragState (p_start/p_dur)
+        // - the edge kind's anchor rule (se_blend_drag_target) and the body
+        // kind's translate rule (se_blend_body_shift) both ran there - so
+        // provisional == committed at END BY CONSTRUCTION (the seamless-transition
+        // pin). A degenerate window refuses at the applier's gate (reason=
+        // refused); a zero-move tap commits nothing.
+        if kind == SE_DRAG_KIND_BLENDEDGE || kind == SE_DRAG_KIND_BLENDBODY {
             let b_node = eui.drg.node.clone()
             let b_ca = eui.drg.b_clip_a.clone()
             let b_cb = eui.drg.b_clip_b.clone()
             let b_edge = eui.drg.b_edge
             let b_bs = eui.drg.b_base_start
             let b_bd = eui.drg.b_base_dur
+            // Part 19: the provisional window parked by the last MOVE (== the
+            // START baseline when no MOVE landed) - captured BEFORE the reset.
+            let p_s = eui.drg.p_start
+            let p_d = eui.drg.p_dur
             let s_x = eui.drg.start_x
             let s_y = eui.drg.start_y
             let moved = x != s_x || y != s_y
+            let klabel = se_drag_kind_label(kind)
             drg_reset(mut eui.drg)
             if !moved {
-                say("[se] drag end kind=blendedge tap node=${b_node} edge=${se_blend_edge_label(b_edge)}\n")?
+                say("[se] drag end kind=${klabel} tap node=${b_node} edge=${se_blend_edge_label(b_edge)}\n")?
                 return niubee.runtime.SE_OK
             }
-            let dur = se_active_dur(sess, eui)
-            let new_time = niubee.runtime.se_timeline_time_at(eui.layout, x, dur)
-            let tgt = se_blend_drag_target(b_edge, b_bs, b_bd, new_time)
-            let ok = niubee.runtime.se_blend_edit(mut sess, b_node.clone(), b_ca.clone(), b_cb.clone(), tgt.0, tgt.1)
+            let ok = niubee.runtime.se_blend_edit(mut sess, b_node.clone(), b_ca.clone(), b_cb.clone(), p_s, p_d)
             if ok {
-                say("[se] drag end kind=blendedge node=${b_node} clips=${b_ca}/${b_cb} edge=${se_blend_edge_label(b_edge)} from start=${niubee.runtime.se_fmt_num(b_bs)} dur=${niubee.runtime.se_fmt_num(b_bd)} to start=${niubee.runtime.se_fmt_num(tgt.0)} dur=${niubee.runtime.se_fmt_num(tgt.1)}\n")?
+                say("[se] drag end kind=${klabel} node=${b_node} clips=${b_ca}/${b_cb} edge=${se_blend_edge_label(b_edge)} from start=${niubee.runtime.se_fmt_num(b_bs)} dur=${niubee.runtime.se_fmt_num(b_bd)} to start=${niubee.runtime.se_fmt_num(p_s)} dur=${niubee.runtime.se_fmt_num(p_d)}\n")?
                 return niubee.runtime.SE_OK
             }
-            say("[se] refused op=dragend kind=blendedge node=${b_node} clips=${b_ca}/${b_cb} reason=refused\n")?
+            say("[se] refused op=dragend kind=${klabel} node=${b_node} clips=${b_ca}/${b_cb} reason=refused\n")?
             return niubee.runtime.SE_REFUSED
         }
         // Key family END: grab identity + movement decide the outcome.
@@ -3309,6 +3419,7 @@ fn se_drag_kind_label(kind: u64) -> str {
     if kind == SE_DRAG_KIND_KEY { return "key".clone() }
     if kind == SE_DRAG_KIND_HANDLE { return "handle".clone() }
     if kind == SE_DRAG_KIND_BLENDEDGE { return "blendedge".clone() }
+    if kind == SE_DRAG_KIND_BLENDBODY { return "blendbody".clone() }
     return "none".clone()
 }
 
@@ -3338,6 +3449,37 @@ fn se_blend_drag_target(edge: u64, base_start: f32, base_dur: f32, new_time: f32
     }
     let ne = if new_time < base_start { base_start } else { new_time }
     return (base_start, ne - base_start)
+}
+
+/// Build the renderer-facing LIVE-PREVIEW snapshot from the loop-owned DragState
+/// (Arc D deepening part 19): the provisional render state the frame paints while
+/// a blend-edge / blend-body / handle drag is live. Only those three kinds carry
+/// a preview (splitters already paint live geometry through the layout; key drags
+/// keep parking - neither rides this struct). The provisional values are READ
+/// straight from DragState (p_start/p_dur/p_dx/p_dy + the grab identity) - they
+/// were computed and parked by the MOVE dispatch, never re-derived here (the
+/// dispatch's derivation is the single source of truth). `active: false` for every
+/// other gesture shape, so the renderer paints the committed document values and
+/// every pre-part-19 frame stays byte-identical (the additive-witness contract).
+/// Pure over its input.
+fn se_drg_preview(d: DragState) -> SeDragPreview {
+    let p = SeDragPreview { active: false, kind: SE_DRAG_KIND_NONE, blend_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, key_t: 0.0f32, side: SE_HEDIT_SIDE_OUT, p_dx: 0.0f32, p_dy: 0.0f32 }
+    if d.active && (d.kind == SE_DRAG_KIND_BLENDEDGE || d.kind == SE_DRAG_KIND_BLENDBODY) {
+        p.active = true
+        p.kind = d.kind
+        p.blend_idx = d.b_idx
+        p.p_start = d.p_start
+        p.p_dur = d.p_dur
+    }
+    if d.active && d.kind == SE_DRAG_KIND_HANDLE {
+        p.active = true
+        p.kind = d.kind
+        p.key_t = d.key_t
+        p.side = d.h_side
+        p.p_dx = d.p_dx
+        p.p_dy = d.p_dy
+    }
+    return p
 }
 
 /// Menu-item effect table (Arc D deepening part 15): the ONE dispatch table
@@ -3766,7 +3908,7 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         st_sync(mut st, sess)
         // Render the editor frame and upload it through the external slot.
         let pv = se_play_view(eui.play)
-        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
         let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
         let kind = scene.step_with(st, mut sh, text, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -3908,7 +4050,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -3963,7 +4105,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=hover\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4033,7 +4175,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=scroll\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT scroll".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT scroll".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4075,7 +4217,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=key\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4167,7 +4309,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                     say("[se] ok line=${i} op=drag\n")?
                 }
                 let pv = se_play_view(eui.play)
-                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
+                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
                 let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
                 let kind = scene.step_with(st, mut sh, text, draw)
                 let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4196,7 +4338,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=drag\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4226,7 +4368,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st_sync(mut st, sess)
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4239,7 +4381,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
     }
     // BMP witness of the final frame.
     let pv = se_play_view(eui.play)
-    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
     let bmp = niubee.runtime.fb_to_bmp(fb)
     let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
     std.sys.Fs.write(bmp_path, bmp)?

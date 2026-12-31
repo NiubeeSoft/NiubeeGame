@@ -315,3 +315,150 @@ test "mesh3d: transform carries tangents through the linear part" {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// SECOND UV SET witnesses (Arc A deepening part 15 - CPU-only scope):
+// MeshVert uv1 fields, the additive mesh_add_vert_uv1 / mesh_add_vert_tan_uv1
+// entries, the mesh_transform VERBATIM carry (UVs are not spatial vectors),
+// and the GPU-lane neutrality pins (mesh_flatten AND mesh_flatten_tan SKIP
+// uv1 - stride-32/48 layouts byte-identical). The presence flag (uv1_on) is
+// the staging decision: a legitimate uv1 of exactly (0,0) is legal data, so
+// value-based absence would be ambiguous (the tangent tan_w == 0 sentinel
+// works only because valid tangents carry |w| = 1).
+// ---------------------------------------------------------------------------
+
+test "mesh3d: uv1 field round-trip + absent-default + combined construction" {
+    let m = mesh_new()
+    // The five-argument form keeps uv1 ABSENT (the explicit flag, not a value
+    // sentinel: uv1_on false regardless of the uv1 values).
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, 0.5f32)
+    let v0 = m.verts[0]
+    assert !v0.uv1_on
+    assert v0.uv1_u == 0.0f32 && v0.uv1_v == 0.0f32
+    assert v0.tan_w == 0.0f32
+    // The uv1-bearing form stores the pair element-wise + sets the flag;
+    // tangents stay ABSENT (the additive sibling pattern).
+    assert mesh_add_vert_uv1(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32, 0.75f32, 0.125f32)
+    let v1 = m.verts[1]
+    assert v1.uv1_on
+    assert v1.uv1_u == 0.75f32 && v1.uv1_v == 0.125f32
+    assert v1.tan_x == 0.0f32 && v1.tan_y == 0.0f32 && v1.tan_z == 0.0f32 && v1.tan_w == 0.0f32
+    // The COMBINED form (TANGENT + TEXCOORD_1 on one primitive) carries both.
+    assert mesh_add_vert_tan_uv1(mut m, v3(-1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, 0.5f32, v3(1.0f32, 0.0f32, 0.0f32), -1.0f32, 0.0625f32, 0.9375f32)
+    let v2 = m.verts[2]
+    assert v2.uv1_on
+    assert v2.uv1_u == 0.0625f32 && v2.uv1_v == 0.9375f32
+    assert v2.tan_x == 1.0f32 && v2.tan_w == -1.0f32
+    // uv0 rides untouched in every construction.
+    assert v1.u == 0.0f32 && v1.v == 1.0f32
+    assert v2.u == 0.5f32 && v2.v == 0.5f32
+    // Full-mesh guard: the new forms refuse like the existing ones (no panic,
+    // no overwrite).
+    let full = mesh_new()
+    let i = 0u64
+    while i < MESH_MAX_VERTS {
+        assert mesh_add_vert_uv1(mut full, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        i = i + 1u64
+    }
+    assert !mesh_add_vert_uv1(mut full, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert full.vert_n == MESH_MAX_VERTS
+    let full2 = mesh_new()
+    let j = 0u64
+    while j < MESH_MAX_VERTS {
+        assert mesh_add_vert_tan_uv1(mut full2, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, 0.0f32)
+        j = j + 1u64
+    }
+    assert !mesh_add_vert_tan_uv1(mut full2, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, 0.0f32)
+    assert full2.vert_n == MESH_MAX_VERTS
+}
+
+test "mesh3d: flatten SKIPS uv1 (stride-32/48 GPU-layout regression guards)" {
+    // The CPU-only scope's neutrality pins: a mesh WITH uv1 flattens to the
+    // exact same byte streams as its uv1-less twin (same pos/nrm/uv/tan) -
+    // BOTH GPU layouts (mesh_flatten stride-32, mesh_flatten_tan stride-48)
+    // stay byte-identical for every pre-existing consumer. GPU multi-UV needs
+    // a host vertex-layout change (documented follow-up); this arc touches
+    // neither layout.
+    let a = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let b = mesh_new()
+    let i = 0u64
+    while i < a.vert_n {
+        let vt = a.verts[i]
+        assert mesh_add_vert_uv1(mut b, vt.pos, vt.normal, vt.u, vt.v, 0.25f32, 0.75f32)
+        i = i + 1u64
+    }
+    let oa = Vec.new<f32>()
+    let ob = Vec.new<f32>()
+    let na = mesh_flatten(a, mut oa)
+    let nb = mesh_flatten(b, mut ob)
+    assert na == nb && na == a.vert_n * 8u64
+    let k = 0u64
+    while k < na {
+        assert oa[k] == ob[k]
+        k = k + 1u64
+    }
+    // The uv1 twin really carries uv1 (the guard discriminates).
+    assert b.verts[0].uv1_on && b.verts[0].uv1_u == 0.25f32
+    // The stride-48 tangent lane skips uv1 too.
+    let ta_o = Vec.new<f32>()
+    let tb_o = Vec.new<f32>()
+    let ta = mesh_flatten_tan(a, mut ta_o)
+    let tb = mesh_flatten_tan(b, mut tb_o)
+    assert ta == tb && ta == a.vert_n * 12u64
+    let k2 = 0u64
+    while k2 < ta {
+        assert ta_o[k2] == tb_o[k2]
+        k2 = k2 + 1u64
+    }
+    // And the combined construction (tan + uv1) vs its tangent-only twin:
+    // the stride-48 streams stay IDENTICAL (uv1 never leaks into the GPU
+    // stream) while the records differ in the uv1_on flag - the four-way emit
+    // routing's neutrality pin for the combined path.
+    let c = mesh_new()
+    let d = mesh_new()
+    let j = 0u64
+    while j < a.vert_n {
+        let vt = a.verts[j]
+        assert mesh_add_vert_tan_uv1(mut c, vt.pos, vt.normal, vt.u, vt.v, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32, 0.5f32, 0.5f32)
+        assert mesh_add_vert_tan(mut d, vt.pos, vt.normal, vt.u, vt.v, v3(1.0f32, 0.0f32, 0.0f32), 1.0f32)
+        j = j + 1u64
+    }
+    let tc_o = Vec.new<f32>()
+    let td_o = Vec.new<f32>()
+    let tc = mesh_flatten_tan(c, mut tc_o)
+    let td = mesh_flatten_tan(d, mut td_o)
+    assert tc == td
+    let k3 = 0u64
+    while k3 < tc {
+        assert tc_o[k3] == td_o[k3]
+        k3 = k3 + 1u64
+    }
+    assert c.verts[0].uv1_on && c.verts[0].tan_w == 1.0f32
+    assert !d.verts[0].uv1_on && d.verts[0].tan_w == 1.0f32
+}
+
+test "mesh3d: transform passes uv1 VERBATIM (UVs are not spatial vectors)" {
+    // A rotation moves positions + normals + tangents but leaves BOTH uv sets
+    // untouched (the out = m copy carries them - mesh_transform never writes
+    // uv/uv1). Tangent-less/uv1-less meshes stay byte-identical to the
+    // pre-part-15 lane (the gate discipline).
+    let m = mesh_new()
+    assert mesh_add_vert_uv1(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), 0.25f32, 0.5f32, 0.75f32, 0.125f32)
+    assert mesh_add_idx(mut m, 0u16)
+    // 90-degree rotation about Z (column-major): the x-axis column maps to
+    // +Y, the y-axis column to -X - so (1,0,0) -> (0,1,0) (dyadic-exact).
+    let rz = Mat4 { m: [0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                        -1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                        0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    let t = mesh_transform(m, rz)
+    let vt = t.verts[0]
+    // Position rotated (x -> y).
+    assert vt.pos.x == 0.0f32 && vt.pos.y == 1.0f32 && vt.pos.z == 0.0f32
+    // Normal rotated too (linear part; the +X normal lands on +Y).
+    assert vt.normal.x == 0.0f32 && vt.normal.y == 1.0f32 && vt.normal.z == 0.0f32
+    // BOTH uv sets ride VERBATIM (UVs are not spatial vectors).
+    assert vt.u == 0.25f32 && vt.v == 0.5f32
+    assert vt.uv1_u == 0.75f32 && vt.uv1_v == 0.125f32
+    assert vt.uv1_on
+}

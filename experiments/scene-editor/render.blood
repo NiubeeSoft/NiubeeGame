@@ -247,6 +247,34 @@ const HGH_B: u8 = 0u8
     pub y: u64
 }
 
+/// Drag live-preview snapshot (Arc D deepening part 19): the PROVISIONAL render
+/// state a live drag carries into the frame. The dragged element (a blend shade
+/// or a Bezier glyph) paints at these values WHILE the gesture is live, instead
+/// of the committed document values - the continuous-pointer feedback the R138
+/// drag stack parked until END. The provisional state lives in the app's
+/// DragState (NOT the document), so session neutrality is structural: the doc is
+/// untouched until END commits, and `active: false` (no drag / a splitter or key
+/// drag, which keep their own semantics) paints NOTHING extra - every pre-part-
+/// 19 frame stays byte-identical (the additive-witness contract). Copy POD.
+///
+/// Field roles by kind (the app's SE_DRAG_KIND_* words):
+///   BLENDEDGE / BLEND bodies - blend_idx names the grabbed blend's document-order
+///     index; p_start/p_dur are the pending window (pass 1b paints the shade
+///     from them when the index matches).
+///   HANDLE - key_t + side name the grabbed glyph's owning key + side; p_dx/p_dy
+///     are the pending offset (pass 1d paints that glyph at them).
+@derive(Copy) pub struct SeDragPreview {
+    pub active: bool
+    pub kind: u64
+    pub blend_idx: u64
+    pub p_start: f32
+    pub p_dur: f32
+    pub key_t: f32
+    pub side: u64
+    pub p_dx: f32
+    pub p_dy: f32
+}
+
 /// One RGB triple (the curve palette's return shape - Copy POD).
 @derive(Copy) struct SeRgb {
     pub r: u8
@@ -1061,7 +1089,7 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
 /// into [0, se_tl_scroll_max(nrows)] so a stale offset (a selection change
 /// shrinking the track list) can never read past the table. At tl_scroll = 0
 /// every row lands exactly where it did pre-part-16 (byte-identical).
-fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, tl_scroll: u64) {
+fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, tl_scroll: u64, dprev: SeDragPreview) {
     // Layout-derived geometry (Arc D deepening part 12): every band below
     // reads from the layout instead of absolute constants - the DEFAULT
     // layout reproduces the pre-layout values EXACTLY (the neutrality
@@ -1243,16 +1271,30 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // BEFORE the cursor and markers so those stay countable on top. Nodes
     // WITHOUT blends paint NOTHING: every pre-blend frame stays byte-
     // identical (the additive-witness contract).
+    // LIVE PREVIEW (Arc D deepening part 19): while a blend-edge or blend-body
+    // drag is live, the GRABBED blend's shade paints at its PROVISIONAL window
+    // (dprev.p_start/p_dur - the DragState state the MOVE parked), not the
+    // committed document values. The match is on the blend's document-order
+    // index (stable: the doc is untouched until END), so only the dragged shade
+    // moves and every other shade keeps its committed read. dprev.active false
+    // (no drag / a splitter or key drag) paints the committed values exactly -
+    // every pre-part-19 frame stays byte-identical.
     let band_h = if rmax > 0u64 { rmax * TL_ROW_H - 2u64 } else { TL_ROW_H - 2u64 }
     let shi = 0u64
     while shi < blends.len() {
         let bl = d.blends[blends[shi]]
+        let bs = bl.start
+        let bd = bl.duration
+        if dprev.active && (dprev.kind == SE_DRAG_KIND_BLENDEDGE || dprev.kind == SE_DRAG_KIND_BLENDBODY) && dprev.blend_idx == blends[shi] {
+            bs = dprev.p_start
+            bd = dprev.p_dur
+        }
         let f0 = 0.0f32
-        if dur > 0.0f32 { f0 = bl.start / dur }
+        if dur > 0.0f32 { f0 = bs / dur }
         if f0 < 0.0f32 { f0 = 0.0f32 }
         if f0 > 1.0f32 { f0 = 1.0f32 }
         let f1 = 0.0f32
-        if dur > 0.0f32 { f1 = (bl.start + bl.duration) / dur }
+        if dur > 0.0f32 { f1 = (bs + bd) / dur }
         if f1 < 0.0f32 { f1 = 0.0f32 }
         if f1 > 1.0f32 { f1 = 1.0f32 }
         let x0 = tx0 + (f0 * span + 0.5f32).to_u64()
@@ -1364,8 +1406,21 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
                         has_handles = true
                         let sel_out = hedit_active && k.t == hedit_key_t && hedit_side == 0u64
                         let sel_in = hedit_active && k.t == hedit_key_t && hedit_side == 1u64
-                        se_r_glyph(mut fb, lay, k.t + h.out_dx, k.w + h.out_dy, dur, rg.lo, rg.hi, sel_out)
-                        se_r_glyph(mut fb, lay, k.t + h.in_dx, k.w + h.in_dy, dur, rg.lo, rg.hi, sel_in)
+                        // Part 19 live preview: the DRAGGED glyph (matching key
+                        // time + side) paints at its provisional offset (dprev.
+                        // p_dx/p_dy - the DragState state the MOVE parked), not
+                        // the committed handle. The other side keeps its committed
+                        // read; dprev inactive paints both committed (byte-identical).
+                        let o_dx = h.out_dx
+                        let o_dy = h.out_dy
+                        let i_dx = h.in_dx
+                        let i_dy = h.in_dy
+                        if dprev.active && dprev.kind == SE_DRAG_KIND_HANDLE && dprev.key_t == k.t {
+                            if dprev.side == 0u64 { o_dx = dprev.p_dx; o_dy = dprev.p_dy }
+                            else { i_dx = dprev.p_dx; i_dy = dprev.p_dy }
+                        }
+                        se_r_glyph(mut fb, lay, k.t + o_dx, k.w + o_dy, dur, rg.lo, rg.hi, sel_out)
+                        se_r_glyph(mut fb, lay, k.t + i_dx, k.w + i_dy, dur, rg.lo, rg.hi, sel_in)
                     }
                     ki = ki + 1u64
                 }
@@ -1377,8 +1432,19 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
                         has_handles = true
                         let sel_out = hedit_active && k.t == hedit_key_t && hedit_side == 0u64
                         let sel_in = hedit_active && k.t == hedit_key_t && hedit_side == 1u64
-                        se_r_glyph(mut fb, lay, k.t + h.out_dx, k.v + h.out_dy, dur, rg.lo, rg.hi, sel_out)
-                        se_r_glyph(mut fb, lay, k.t + h.in_dx, k.v + h.in_dy, dur, rg.lo, rg.hi, sel_in)
+                        // Part 19 live preview (scalar lane): the dragged glyph
+                        // paints at its provisional offset; the value axis rides
+                        // k.v exactly as the committed glyph does.
+                        let o_dx = h.out_dx
+                        let o_dy = h.out_dy
+                        let i_dx = h.in_dx
+                        let i_dy = h.in_dy
+                        if dprev.active && dprev.kind == SE_DRAG_KIND_HANDLE && dprev.key_t == k.t {
+                            if dprev.side == 0u64 { o_dx = dprev.p_dx; o_dy = dprev.p_dy }
+                            else { i_dx = dprev.p_dx; i_dy = dprev.p_dy }
+                        }
+                        se_r_glyph(mut fb, lay, k.t + o_dx, k.v + o_dy, dur, rg.lo, rg.hi, sel_out)
+                        se_r_glyph(mut fb, lay, k.t + i_dx, k.v + i_dy, dur, rg.lo, rg.hi, sel_in)
                     }
                     ki = ki + 1u64
                 }
@@ -1474,7 +1540,7 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// tl_scroll / prop_scroll (Arc D deepening part 16) carry the wheel-scroll
 /// row windows into the timeline and property panels; at 0 both panels paint
 /// exactly as before (the neutrality contract).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64) -> niubee.runtime.Framebuffer {
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, dprev: SeDragPreview) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed, lay, hov)
@@ -1511,7 +1577,7 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     // but the paint order keeps the read-out layers independent. The hedit
     // parameters (Arc D deepening part 11) carry the window-only handle-edit
     // selection state into the glyph pass (white selected glyph).
-    se_r_timeline(mut fb, d, selected, anim_clip, anim_chan, anim_cursor, hedit_active, hedit_key_t, hedit_side, lay, tl_scroll)
+    se_r_timeline(mut fb, d, selected, anim_clip, anim_chan, anim_cursor, hedit_active, hedit_key_t, hedit_side, lay, tl_scroll, dprev)
     // Resize-mode pane indicator (Arc D deepening part 13): painted above the
     // panes, below the menu bar / status (no overlap either way). Inactive =
     // no pixels (the additive-witness contract).

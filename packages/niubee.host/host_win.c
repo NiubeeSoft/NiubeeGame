@@ -1756,6 +1756,96 @@ int nh3d_clear_slot_texture_3d(int kind) {
     return nh3d_clear_slot_texture(&h, kind);
 }
 
+// Arc C part 13: the GPU-lane ATLAS-SAMPLER setter (module state; the user
+// sampler REPLACES the host's shared sampler at binding 2 of every mesh-lane-
+// family group). Sibling entry (additive-only discipline - the R134/R135/
+// part-11 setter precedents; nh3d_set_slot_texture's signature does NOT grow).
+// ENUMS: the raw glTF sampler values (GltfTex.wrap_s/wrap_t/min_filter/
+// mag_filter pass VERBATIM; unknown fail safe to the CPU arm's conventions at
+// the core's mapping helpers). CONSUMPTION: the atlas texel's wrap/filter on
+// fs_mesh/fs_mesh_alpha/fs_mesh_pbr/fs_mesh_pbr_tbn (and the PCF/cascade/skin
+// lanes' atlas captures). LIFECYCLE: rollback-safe (the old state survives any
+// failure byte-identically); the replaced OVERRIDE sampler releases AFTER the
+// groups swapped (the host-owned default is NEVER released). Same g_ctx fill
+// shape as the R96 wrappers (the per-host field audit - R102: this WINDOWS
+// context carries client_w/client_h as uint32_t - NO cast, the standing
+// lesson). Returns 0 on success, 1 on refusal/failure. See
+// render3d_common.h's ARC-C-PART-13 section.
+int nh3d_set_atlas_sampler_3d(int wrap_s, int wrap_t, int min_filter, int mag_filter) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_atlas_sampler(&h, wrap_s, wrap_t, min_filter, mag_filter);
+}
+
+// Arc C part 13: the GPU-lane ATLAS-SAMPLER clear setter (restore the host's
+// shared sampler; idempotent - clearing the already-default state is rc 0 with
+// NO work). Same g_ctx fill shape as the R96 wrappers (R102 field audit:
+// client_w/client_h, NO cast). Returns 0 on success, 1 on refusal/failure.
+int nh3d_clear_atlas_sampler_3d(void) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_clear_atlas_sampler(&h);
+}
+
+// Arc C part 13: the GPU-lane SLOT-SAMPLER setter (per-kind user sampler
+// REPLACES the host's shared sampler at the kind's slot-sampler binding).
+// KIND mirrors the runtime GLTF_SLOT_* numbering EXACTLY (0 = MR, 1 = NRM,
+// 2 = OCC, 3 = EMI; anything else refuses closed). The sampler lifecycle is
+// INDEPENDENT of the pixel lifecycle (a sampler change never re-uploads
+// pixels). Same g_ctx fill shape as the R96 wrappers (R102 field audit:
+// client_w/client_h, NO cast). Returns 0 on success, 1 on refusal/failure.
+int nh3d_set_slot_sampler_3d(int kind, int wrap_s, int wrap_t, int min_filter, int mag_filter) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_slot_sampler(&h, kind, wrap_s, wrap_t, min_filter, mag_filter);
+}
+
+// Arc C part 13: the GPU-lane SLOT-SAMPLER clear setter (restore the host's
+// shared sampler for one kind; idempotent). Same KIND encoding + validation as
+// nh3d_set_slot_sampler_3d. Same g_ctx fill shape (R102 field audit:
+// client_w/client_h, NO cast). Returns 0 on success, 1 on refusal/failure.
+int nh3d_clear_slot_sampler_3d(int kind) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_clear_slot_sampler(&h, kind);
+}
+
 /// PART 10 (Arc C deepening part 10): the SKINNING-lane TEXTURE gate setter
 /// (module state; DEFAULT OFF = byte-inert). Sibling entry (additive-only
 /// discipline - the R112 emission / R134 unlit / R135 alpha setter precedents).

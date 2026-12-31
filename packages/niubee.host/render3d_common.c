@@ -242,6 +242,16 @@ static const char kMesh3dWgsl[] =
     "@group(0) @binding(7) var mr_tex: texture_2d<f32>;\n"
     "@group(0) @binding(8) var occ_tex: texture_2d<f32>;\n"
     "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    // Arc C part 13 (slot samplers): bindings 11/12/13 carry the MR/OCC/EMI
+    // slot SAMPLERS (the R136 CPU-arm sampler vocabulary mirrored GPU-side:
+    // per-texture wrap/filter from the stored glTF enums). mr_samp stays
+    // DECLARED-UNUSED exactly like mr_tex (layout symmetry across the shared-
+    // layout variants); occ_samp/emi_samp feed the consumption terms below.
+    // The DEFAULT captures bind h->sampler ITSELF (neutrality by construction -
+    // the same handle object the pre-part-13 code sampled through).
+    "@group(0) @binding(11) var mr_samp: sampler;\n"
+    "@group(0) @binding(12) var occ_samp: sampler;\n"
+    "@group(0) @binding(13) var emi_samp: sampler;\n"
     "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
@@ -279,12 +289,12 @@ static const char kMesh3dWgsl[] =
     // declared for layout symmetry).
     "    let texc = textureSample(tex, samp, i.uv);\n"
     "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * texc.rgb;\n"
-    "    let emt = textureSample(emi_tex, samp, i.uv);\n"
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"  // part 13: EMI slot sampler
     "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
     "    if (matu.unlit > 0.5) {\n"
     "        return vec4f(alb + emv, 1.0);\n"
     "    }\n"
-    "    let oct = textureSample(occ_tex, samp, i.uv);\n"
+    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"  // part 13: OCC slot sampler
     "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
@@ -292,7 +302,7 @@ static const char kMesh3dWgsl[] =
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
     "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
-    "}\n";
+"}\n";
 
 // Round-135: the TRANSPARENT-variant WGSL - the production kMesh3dWgsl body
 // with ONE addition: the fs_mesh_alpha fragment entry composes the EFFECTIVE
@@ -350,6 +360,12 @@ static const char kMesh3dAlphaWgsl[] =
     "@group(0) @binding(7) var mr_tex: texture_2d<f32>;\n"
     "@group(0) @binding(8) var occ_tex: texture_2d<f32>;\n"
     "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    // Arc C part 13: the slot SAMPLERS (the main module's declarations
+    // mirrored verbatim - this variant inherits the extended main layout, so
+    // the entries ride along with zero new capture sites).
+    "@group(0) @binding(11) var mr_samp: sampler;\n"
+    "@group(0) @binding(12) var occ_samp: sampler;\n"
+    "@group(0) @binding(13) var emi_samp: sampler;\n"
     "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
@@ -369,13 +385,13 @@ static const char kMesh3dAlphaWgsl[] =
     "@fragment fn fs_mesh_alpha(i: VsOut) -> @location(0) vec4f {\n"
     "    let texc = textureSample(tex, samp, i.uv);\n"
     "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * texc.rgb;\n"
-    "    let emt = textureSample(emi_tex, samp, i.uv);\n"
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"  // part 13: EMI slot sampler
     "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
     "    let ea = clamp(matu.alpha * texc.a, 0.0, 1.0);\n"
     "    if (matu.unlit > 0.5) {\n"
     "        return vec4f(alb + emv, ea);\n"
     "    }\n"
-    "    let oct = textureSample(occ_tex, samp, i.uv);\n"
+    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"  // part 13: OCC slot sampler
     "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
@@ -707,6 +723,104 @@ static WGPUTextureView g_3d_slot_emi_view = NULL;
 // group joins the list for its g_3d_shview capture only - site 14).
 static WGPUTexture g_3d_slot_nrm_tex = NULL;
 static WGPUTextureView g_3d_slot_nrm_view = NULL;
+// Arc C part 13: the GPU SAMPLER APPLICATION handles (the import arc's top
+// remaining item - "GPU sampler application (host follow-up)": the R136 CPU
+// arm landed the sampler ENUM consumption vocabulary in sw3d and this arc
+// mirrors it GPU-side). One ATLAS override (NULL = the host's shared sampler
+// h->sampler - byte-identical by construction, the SAME handle object, not
+// merely an equivalent descriptor) plus one override per slot KIND (NULL =
+// h->sampler). The rebind helpers and every ensure-time bind-group site read
+// these LIVE through nh3d_eff_samp / nh3d_eff_slot_samp - the resolution-
+// STABLE recapture pattern the slot views established (samplers are never
+// touched by the shadow-resolution path, so the resize rebuild list gains NO
+// new capture sites; the P0 rebind probe verified swap+rebuild lands).
+// Single-threaded-main assumption matches the lane.
+static WGPUSampler g_3d_samp_ovr = NULL;       // atlas sampler override (NULL = h->sampler)
+static WGPUSampler g_3d_slot_mr_samp = NULL;   // per-kind slot sampler overrides
+static WGPUSampler g_3d_slot_occ_samp = NULL;
+static WGPUSampler g_3d_slot_emi_samp = NULL;
+static WGPUSampler g_3d_slot_nrm_samp = NULL;
+
+// ---- Arc C part 13: the glTF enum -> WGPU descriptor mapping ----------------
+// The P0 probe verdicts (macOS arm64 / vendored wgpu-native v29 / real Metal,
+// throwaway probe record): (a) every combination below creates cleanly (140
+// combos, zero failures, zero uncaptured errors); (b) the WebGPU C API carries
+// NO combined mipmap filter enums - WGPUFilterMode is Nearest|Linear only and
+// the between-level selection rides the SEPARATE mipmapFilter field - so the
+// glTF minFilter set maps to (minFilter, mipmapFilter) PAIRS: 9984
+// NEAREST_MIPMAP_NEAREST -> (Nearest, Nearest), 9986 LINEAR_MIPMAP_NEAREST ->
+// (Linear, Nearest), 9987 LINEAR_MIPMAP_LINEAR -> (Linear, Linear); the CPU
+// arm's sw_mip_degrade map (9984->9728, 9986/9987->9985) is the WITHIN-LEVEL
+// component of exactly this pair, so the GPU mapping MIRRORS the degradation
+// map rather than diverging from it; (c) mipmapFilter is INERT on a
+// single-level texture (the mip-inert probe: (Linear, Linear) vs (Linear,
+// Nearest) and (Nearest, Linear) vs (Nearest, Nearest) rendered BYTE-
+// IDENTICAL on a 64x64 single-level texture minified to LOD ~3.5 into an 8x8
+// target, zero uncaptured errors) - png_decode uploads no mip chain, so the
+// MIPMAP variants resolve to their base filter's behavior EXACTLY as the CPU
+// lane's degradation predicts, with NO validation-error class; (d) UNKNOWN
+// enums fail safe to the CPU arm's conventions (wrap -> ClampToEdge mirroring
+// sw_wrap_c's unknown branch; filters -> Nearest mirroring the AND-rule's
+// fail-safe-to-sharp outcome) - the importer validates the exact sets at parse
+// (gt_wrapf/gt_minf/gt_magf), so hand-built records are the only source.
+// DOCUMENTED DIVERGENCES (hardware-native semantics, the task brief's
+// anticipation): the GPU switches mag/min filtering by LOD where the CPU
+// AND-rule requires BOTH knobs to agree on LINEAR; the hardware wraps/filters
+// natively where the CPU lane folds coordinates in software. The LINEAR blend
+// weights additionally carry the backend's half-texel convention (the P0 conv/
+// nmap probes measured wgpu-native v29/Metal blending as if sampling at
+// (texel_coord - 0.5) per axis while NEAREST selection follows floor(uv*size)
+// - oracle placement stays convention-robust exactly like the engine's
+// standing witnesses: probes sit deep inside solid texel regions).
+static WGPUAddressMode nh3d_gltf_wrap_to_addr(int e) {
+    if (e == 10497) return WGPUAddressMode_Repeat;        // glTF REPEAT
+    if (e == 33648) return WGPUAddressMode_MirrorRepeat;  // glTF MIRRORED_REPEAT
+    return WGPUAddressMode_ClampToEdge;                   // 33071 + unknown fail-safe
+}
+static WGPUFilterMode nh3d_gltf_mag_to_filter(int e) {
+    return e == 9985 ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest; // unknown -> Nearest
+}
+static WGPUFilterMode nh3d_gltf_min_to_filter(int e) {
+    // Within-level component: 9985/9986/9987 -> Linear; 9728 (+ 9984's within-
+    // level component) and unknown -> Nearest (the sw_mip_degrade mirror).
+    if (e == 9985 || e == 9986 || e == 9987) return WGPUFilterMode_Linear;
+    return WGPUFilterMode_Nearest;
+}
+static WGPUMipmapFilterMode nh3d_gltf_min_to_mipmap(int e) {
+    // Between-level component: only 9987 blends between levels; inert on the
+    // single-level textures this lane uploads (probe-measured).
+    return e == 9987 ? WGPUMipmapFilterMode_Linear : WGPUMipmapFilterMode_Nearest;
+}
+/// Build one sampler from the raw glTF enums (plain creation-error class:
+/// NULL fails closed; the sampler objects themselves carry NO counter-gate -
+/// the existing g_3d_dsamp/g_3d_svsamp/g_3d_pfsamp precedent; the BIND-GROUP
+/// rebuild windows that consume the result stay counter-gated, the R117
+/// contract). The INIT-macro form is load-bearing (the R137 defect lesson:
+/// lodMinClamp/lodMaxClamp/maxAnisotropy carry the sentinel defaults).
+static WGPUSampler nh3d_sampler_from_enums(const Nh3dHost *h, int wrap_s, int wrap_t,
+                                           int min_filter, int mag_filter) {
+    WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    sd.addressModeU = nh3d_gltf_wrap_to_addr(wrap_s);
+    sd.addressModeV = nh3d_gltf_wrap_to_addr(wrap_t);
+    sd.magFilter = nh3d_gltf_mag_to_filter(mag_filter);
+    sd.minFilter = nh3d_gltf_min_to_filter(min_filter);
+    sd.mipmapFilter = nh3d_gltf_min_to_mipmap(min_filter);
+    return wgpuDeviceCreateSampler(h->device, &sd);
+}
+/// The EFFECTIVE atlas sampler for a bind-group entry: the override when set,
+/// else the host's shared sampler (the DEFAULT state binds the SAME handle
+/// object as the pre-part-13 code - neutrality by construction, not by
+/// descriptor equivalence).
+static WGPUSampler nh3d_eff_samp(const Nh3dHost *h) {
+    return g_3d_samp_ovr != NULL ? g_3d_samp_ovr : h->sampler;
+}
+/// The EFFECTIVE slot sampler for one kind (same default-by-handle shape).
+static WGPUSampler nh3d_eff_slot_samp(const Nh3dHost *h, int kind) {
+    WGPUSampler s = (kind == 0) ? g_3d_slot_mr_samp
+                  : ((kind == 1) ? g_3d_slot_nrm_samp
+                  : ((kind == 2) ? g_3d_slot_occ_samp : g_3d_slot_emi_samp));
+    return s != NULL ? s : h->sampler;
+}
 // Round-135: the TRANSPARENT pipeline variant (lazy; the DEFAULT pipeline
 // g_3d_pipe is untouched and its shader module is never recompiled - the
 // round-103 variant-isolation precedent). BIND-GROUP SHARING (documented in
@@ -955,7 +1069,15 @@ static int nh3d_ensure(const Nh3dHost *h) {
     // USER/MRT/alpha variants wrap THIS layout object, so they inherit the
     // extended entries automatically (the round-134 binding-6 inheritance
     // precedent, probe-verified for the alpha variant's consumption).
-    WGPUBindGroupLayoutEntry be[10];
+    // Arc C part 13 adds eleventh through thirteenth entries: the MR/OCC/EMI
+    // slot SAMPLERS (bindings 11/12/13 - Filtering, fragment-only; the SAME
+    // entry shape as binding 2). fs_mesh/fs_mesh_alpha consume occ_samp/emi_samp
+    // (mr_samp stays declared-unused exactly like mr_tex - layout symmetry
+    // across the shared-layout variants); the default captures bind h->sampler
+    // itself (neutrality by construction). User shaders may declare ANY SUBSET
+    // of this layout (the subset-binding precedent the shader arc's P0 probe
+    // verified), so pre-existing user sources keep validating unchanged.
+    WGPUBindGroupLayoutEntry be[13];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -979,8 +1101,16 @@ static int nh3d_ensure(const Nh3dHost *h) {
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
     be[9] = (WGPUBindGroupLayoutEntry){ .binding = 9, .visibility = WGPUShaderStage_Fragment,
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    // Arc C part 13: bindings 11/12/13 - the slot samplers (Filtering,
+    // fragment-only; the binding-2 entry shape verbatim).
+    be[10] = (WGPUBindGroupLayoutEntry){ .binding = 11, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[11] = (WGPUBindGroupLayoutEntry){ .binding = 12, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[12] = (WGPUBindGroupLayoutEntry){ .binding = 13, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 10;
+    bld.entries = be; bld.entryCount = 13;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     // Post-round-104: store the layout for the resize path's bind-group
     // rebuild (g_3d_bg captures g_3d_shview at binding 3).
@@ -1058,10 +1188,14 @@ static int nh3d_ensure(const Nh3dHost *h) {
     // bindings 7/8/9; a bind-group entry cannot be optional - the round-134
     // matub precedent verbatim).
     if (!nh3d_slot_white_ensure(h)) return 0;
-    WGPUBindGroupEntry ge[10];
+    // Arc C part 13: thirteen entries - binding 2 reads the EFFECTIVE atlas
+    // sampler (the override when set, else h->sampler - the default binds the
+    // SAME handle object as the pre-part-13 code) and bindings 11/12/13 the
+    // EFFECTIVE slot samplers (same default-by-handle shape).
+    WGPUBindGroupEntry ge[13];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
-    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     // Round-104 binding 5: the shared BiasU uniform (fragment-only; fs_mesh
@@ -1076,8 +1210,14 @@ static int nh3d_ensure(const Nh3dHost *h) {
     ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
     ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
     ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
+    // Arc C part 13 bindings 11/12/13: the EFFECTIVE MR/OCC/EMI slot samplers
+    // (live reads - a setter before this ensure lands here; the rebind helper
+    // recaptures them on every rebuild).
+    ge[10] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 0) };
+    ge[11] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
+    ge[12] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 10;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 13;
     g_3d_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_bg == NULL) return 0;
     g_3d_ready = 1;
@@ -2687,6 +2827,10 @@ int nh3d_shadow_set_eye_dist_at(const Nh3dHost *h, float dist, int slot) {
 /// - they are resolution-STABLE (never touched by the shadow-resolution path),
 /// so the resize rebuild recaptures the CURRENT handles with NO new capture
 /// sites joining the rebuild list).
+// Arc C part 13: binding 2 reads the EFFECTIVE atlas sampler and bindings
+// 11/12/13 the EFFECTIVE slot samplers (live reads - the same resolution-
+// STABLE recapture shape as the slot views; a sampler setter's rebuild window
+// lands through THIS helper unchanged).
 static WGPUBindGroup nh3d_rebind_main(const Nh3dHost *h, WGPUTextureView nview) {
     if (!g_3d_ready || g_3d_main_blay == NULL) return NULL;
     if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
@@ -2694,10 +2838,10 @@ static WGPUBindGroup nh3d_rebind_main(const Nh3dHost *h, WGPUTextureView nview) 
     // Arc C part 11: the slot views are NEVER NULL after nh3d_ensure's white
     // ensure (defense-in-depth check - a NULL here means core init was bypassed).
     if (g_3d_slot_mr_view == NULL || g_3d_slot_occ_view == NULL || g_3d_slot_emi_view == NULL) return NULL;
-    WGPUBindGroupEntry ge[10];
+    WGPUBindGroupEntry ge[13];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
-    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = nview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
@@ -2712,8 +2856,12 @@ static WGPUBindGroup nh3d_rebind_main(const Nh3dHost *h, WGPUTextureView nview) 
     ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
     ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
     ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
+    // Arc C part 13: the EFFECTIVE slot samplers (live reads).
+    ge[10] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 0) };
+    ge[11] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
+    ge[12] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_main_blay; bgd.entries = ge; bgd.entryCount = 10;
+    bgd.layout = g_3d_main_blay; bgd.entries = ge; bgd.entryCount = 13;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -2742,7 +2890,7 @@ static WGPUBindGroup nh3d_rebind_pcf(const Nh3dHost *h, WGPUTextureView nview) {
     WGPUBindGroupEntry ge[7];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
-    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = nview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_pcfub, .offset = 0, .size = 8 };
@@ -2781,10 +2929,10 @@ static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview) {
     if (nview == NULL || g_3d_svsamp == NULL || g_3d_matub == NULL || g_3d_biasub == NULL) return NULL;
     // Arc C part 11: defense-in-depth (never NULL after nh3d_ensure).
     if (g_3d_slot_mr_view == NULL || g_3d_slot_occ_view == NULL || g_3d_slot_emi_view == NULL) return NULL;
-    WGPUBindGroupEntry ge[10];
+    WGPUBindGroupEntry ge[13];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
-    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = nview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 64 };
@@ -2794,8 +2942,12 @@ static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview) {
     ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
     ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
     ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
+    // Arc C part 13: the EFFECTIVE slot samplers (live reads).
+    ge[10] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 0) };
+    ge[11] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
+    ge[12] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_pbr_blay; bgd.entries = ge; bgd.entryCount = 10;
+    bgd.layout = g_3d_pbr_blay; bgd.entries = ge; bgd.entryCount = 13;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -2828,7 +2980,7 @@ static WGPUBindGroup nh3d_rebind_skin(const Nh3dHost *h, WGPUTextureView nview) 
     if (h->atlas_view == NULL || h->sampler == NULL || g_3d_matub == NULL) return NULL;
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = g_3d_matub, .offset = 0, .size = 64 };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .textureView = h->atlas_view };
-    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = h->sampler };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = g_3d_skinr_bgl; bgd.entries = ge; bgd.entryCount = 7;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
@@ -3758,7 +3910,7 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
     WGPUBindGroupEntry ge[7];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
-    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_pcfub, .offset = 0, .size = 8 };
@@ -4104,6 +4256,14 @@ static const char kMesh3dPbrWgsl[] =
     "@group(0) @binding(7) var mr_tex: texture_2d<f32>;\n"
     "@group(0) @binding(8) var occ_tex: texture_2d<f32>;\n"
     "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    // Arc C part 13 (slot samplers): bindings 11/12/13 carry the MR/OCC/EMI
+    // slot SAMPLERS; fs_mesh_pbr consumes ALL THREE (mr_samp feeds the GGX
+    // entry's per-texel sample, occ_samp the ambient floor, emi_samp the
+    // emission multiply). The DEFAULT captures bind h->sampler ITSELF
+    // (neutrality by construction).
+    "@group(0) @binding(11) var mr_samp: sampler;\n"
+    "@group(0) @binding(12) var occ_samp: sampler;\n"
+    "@group(0) @binding(13) var emi_samp: sampler;\n"
     "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
@@ -4130,7 +4290,7 @@ static const char kMesh3dPbrWgsl[] =
     // pbr_shade which clamps at :121-122, so the clamp stays HERE and the
     // product order matches exactly). The white-default texture (b=g=1)
     // reduces m/r to the flat factors IEEE-exactly (x * 1.0).
-    "    let mrt = textureSample(mr_tex, samp, i.uv);\n"
+    "    let mrt = textureSample(mr_tex, mr_samp, i.uv);\n"  // part 13: MR slot sampler
     "    let m = clamp(matu.metallic * mrt.b, 0.0, 1.0);\n"
     "    let r = clamp(matu.roughness * mrt.g, 0.0, 1.0);\n"
     "    let base = vec3f(matu.ar, matu.ag, matu.ab);\n"
@@ -4143,7 +4303,7 @@ static const char kMesh3dPbrWgsl[] =
     // sample feeds all three channels - the sw3d lane's construction); sampled
     // BEFORE the unlit branch so the multiply rides EVERY return path (emission
     // is not a light - it survives unlit, the established convention).
-    "    let emt = textureSample(emi_tex, samp, i.uv);\n"
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"  // part 13: EMI slot sampler
     "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
     // Round-134 (KHR_materials_unlit on the PBR variant): the flag returns
     // base + emission DIRECTLY - no kernel, no ambient floor, no shadow
@@ -4257,7 +4417,7 @@ static const char kMesh3dPbrWgsl[] =
     // the unlit early return (unlit keeps no ambient term to occlude - the
     // sw3d "AO is inert when unlit" parity). The white-default texel (r=1)
     // reduces ao to 1 and base*(1*ambient) to base*ambient IEEE-exactly.
-    "    let oct = textureSample(occ_tex, samp, i.uv);\n"
+    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"  // part 13: OCC slot sampler
     "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
@@ -4360,7 +4520,10 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
     // Arc C part 11: bindings 7/8/9 extend the layout with the MR/OCC/EMI slot
     // textures (the SAME entry shape as the main layout's - Float sampleType,
     // 2D, fragment-only; fs_mesh_pbr consumes all three).
-    WGPUBindGroupLayoutEntry be[10];
+    // Arc C part 13: bindings 11/12/13 add the MR/OCC/EMI slot SAMPLERS (the
+    // binding-2 entry shape verbatim; fs_mesh_pbr consumes all three through
+    // mr_samp/occ_samp/emi_samp).
+    WGPUBindGroupLayoutEntry be[13];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -4381,8 +4544,14 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
     be[9] = (WGPUBindGroupLayoutEntry){ .binding = 9, .visibility = WGPUShaderStage_Fragment,
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[10] = (WGPUBindGroupLayoutEntry){ .binding = 11, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[11] = (WGPUBindGroupLayoutEntry){ .binding = 12, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[12] = (WGPUBindGroupLayoutEntry){ .binding = 13, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 10;
+    bld.entries = be; bld.entryCount = 13;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     // Store the layout for the resize path's bind-group rebuild (g_3d_pbgb
     // captures g_3d_shview at binding 3 - the round-104 discipline).
@@ -4446,10 +4615,12 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
     // binding 6 the shared BiasU uniform. Arc C part 11: bindings 7/8/9 the
     // CURRENT slot views (white defaults until a setter replaces them; the
     // rebind helper recaptures them live on every resize rebuild).
-    WGPUBindGroupEntry ge[10];
+    // Arc C part 13: binding 2 the EFFECTIVE atlas sampler; bindings 11/12/13
+    // the EFFECTIVE slot samplers (live reads).
+    WGPUBindGroupEntry ge[13];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
-    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 64 };
@@ -4457,8 +4628,11 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
     ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
     ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
     ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
+    ge[10] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 0) };
+    ge[11] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
+    ge[12] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 10;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 13;
     g_3d_pbgb = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_pbgb == NULL) return 0;
     g_3d_pbr_ready = 1;
@@ -4987,6 +5161,245 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     return 0;
 }
 
+// ---- Arc C part 13: GPU SAMPLER APPLICATION (the import arc's top remaining
+// item - "GPU sampler application (host follow-up)": the R136 CPU arm landed
+// the sampler ENUM consumption vocabulary in sw3d - REPEAT/MIRRORED_REPEAT/
+// CLAMP wrap + NEAREST/LINEAR + deterministic MIPMAP degradation + the AND-
+// filter rule - and this section mirrors it GPU-side with per-texture sampler
+// objects built from the stored glTF enums) ----------------------------------
+// See render3d_common.h's ARC-C-PART-13 section for the full sign-off record.
+// The design in one paragraph: the mesh lane's layouts grow slot-SAMPLER
+// bindings beside the slot textures (main/PBR 11/12/13 = MR/OCC/EMI; tan-NRM
+// 11/12/13/14 adds NRM), each binding carrying an EFFECTIVE sampler handle -
+// the module-owned override when a setter installed one, else the host's
+// shared h->sampler ITSELF (the SAME handle object as the pre-part-13 code:
+// neutrality by construction, probe-measured framediff=0 on the standing
+// baselines). The atlas sampler rides binding 2 (main/PBR/PCF/cascade/skin/
+// tan-NRM lanes) through the SAME effective-handle shape via an override
+// global. The enum -> descriptor mapping mirrors the CPU arm's conventions
+// (the P0 probe verdicts recorded at nh3d_sampler_from_enums): wrap fail-safe
+// to ClampToEdge, filters fail-safe to Nearest, and the glTF minFilter set
+// maps to (minFilter, mipmapFilter) PAIRS whose within-level component IS the
+// CPU lane's sw_mip_degrade map - mipmapFilter is probe-measured INERT on the
+// single-level textures png_decode uploads, so the MIPMAP variants resolve to
+// their base filter's behavior EXACTLY as the CPU degradation predicts, with
+// NO validation-error class. Setter architecture: SIBLING entries (additive-
+// only discipline - the R112/R134/R135 precedents: NEW symbols rather than
+// growing nh3d_set_slot_texture's signature, which would break every existing
+// caller); the sampler lifecycle is INDEPENDENT of the pixel lifecycle (a
+// sampler change never re-uploads pixels). LIFECYCLE (the slot-texture
+// setter's shape verbatim): create the sampler FIRST (plain creation-error
+// class - NULL fails closed; the sampler objects carry NO counter-gate, the
+// g_3d_dsamp/g_3d_svsamp precedent); swap the global; rebuild EVERY live
+// capturing group through the GATED helper (the R117 Phase-0 contract: v29 may
+// return NON-NULL handles even on failure - the P0 err-samp probe verified a
+// comparison sampler into a Filtering entry returns NON-NULL with the counter
+// dirty); on ANY failure restore the global, release the rebuilt groups,
+// release the new sampler, and the OLD state survives byte-identically; on
+// success install (release the old groups FIRST), then release the replaced
+// OVERRIDE sampler (NULL = the host-owned default - NEVER released). Samplers
+// are resolution-STABLE like views (the R136 finding generalized): the resize
+// rebuild list gains NO new capture sites - the rebind helpers recapture the
+// CURRENT overrides live. Single-threaded-main assumption matches the lane.
+
+/// Rebuild EVERY live bind group that captures the ATLAS sampler (binding 2
+/// of main/PBR/PCF/cascade/skin/tan-NRM - the viz lanes capture no atlas
+/// sampler and stay excluded). Mirrors the resize path's step-2 skip
+/// conditions exactly (a NULL slot-1 group means that lane never ran; the
+/// cascade groups exist once their draw pipeline ensured). GATED on the
+/// engine-wide error counter (the R117 contract). Returns 1 when every live
+/// group rebuilt; 0 on ANY failure (the out entries hold whatever was built -
+/// the CALLER releases them; the globals were NOT touched by this helper).
+static int nh3d_atlas_samp_rebuild(const Nh3dHost *h, WGPUBindGroup *nb) {
+    for (int k = 0; k < 10; k++) nb[k] = NULL;
+    int gen0 = nh3d_error_gen();
+    int ok = 1;
+    if (g_3d_ready)            { nb[0] = nh3d_rebind_main(h, g_3d_shview); ok = ok && (nb[0] != NULL); }
+    if (ok && g_3d_bg1 != NULL)    { nb[1] = nh3d_rebind_main(h, g_3d_shview1); ok = ok && (nb[1] != NULL); }
+    if (ok && g_3d_pcf_ready)      { nb[2] = nh3d_rebind_pcf(h, g_3d_shview); ok = ok && (nb[2] != NULL); }
+    if (ok && g_3d_pcfbg1 != NULL) { nb[3] = nh3d_rebind_pcf(h, g_3d_shview1); ok = ok && (nb[3] != NULL); }
+    if (ok && g_3d_pbr_ready)      { nb[4] = nh3d_rebind_pbr(h, g_3d_shview); ok = ok && (nb[4] != NULL); }
+    if (ok && g_3d_pbgb1 != NULL)  { nb[5] = nh3d_rebind_pbr(h, g_3d_shview1); ok = ok && (nb[5] != NULL); }
+    if (ok && g_3d_cbgb != NULL)   { nb[6] = nh3d_rebind_casc(h, g_3d_shviewc[0][0], g_3d_shviewc[0][1]); ok = ok && (nb[6] != NULL); }
+    if (ok && g_3d_cbgb1 != NULL)  { nb[7] = nh3d_rebind_casc(h, g_3d_shviewc[1][0], g_3d_shviewc[1][1]); ok = ok && (nb[7] != NULL); }
+    if (ok && g_3d_skinr_ready)    { nb[8] = nh3d_rebind_skin(h, g_3d_shview); ok = ok && (nb[8] != NULL); }
+    if (ok && g_3d_tannrm_ready)   { nb[9] = nh3d_rebind_tannrm(h, g_3d_shview); ok = ok && (nb[9] != NULL); }
+    return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
+}
+
+/// Release the ten rebuilt-or-not group pointers from a FAILED
+/// nh3d_atlas_samp_rebuild (NULL-guarded; the caller's rollback step).
+static void nh3d_atlas_samp_release10(WGPUBindGroup *nb) {
+    for (int k = 0; k < 10; k++) {
+        if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
+    }
+}
+
+/// Arc C part 13: the ATLAS-SAMPLER setter (module state; the user sampler
+/// REPLACES the host's shared sampler at binding 2 of every mesh-lane-family
+/// group). SIBLING ENTRY (additive-only discipline). ENUMS: the raw glTF
+///  sampler values (wrap_s/wrap_t in {10497 repeat, 33071 clamp-to-edge, 33648
+// mirrored repeat}; min_filter in {9728, 9984, 9985, 9986, 9987}; mag_filter
+// in {9728, 9985}) - the GltfTex fields pass VERBATIM (the importer validates
+// the exact sets at parse; UNKNOWN values fail safe to the CPU arm's
+// conventions at the mapping helpers, so hand-built records never crash the
+// lane). VALIDATION (fail-closed BEFORE any state mutation or GPU work): NULL
+// host/device/queue -> rc 1. LIFECYCLE: the slot-texture setter's shape
+// verbatim (create -> swap -> gated rebuild -> install -> release the replaced
+// override; the host-owned default is NEVER released). Returns 0 on success,
+// 1 on refusal/failure. NO invalidation clear (consumption, not contents -
+// the R103/R104 rationale). Single-threaded-main assumption matches the lane.
+int nh3d_set_atlas_sampler(const Nh3dHost *h, int wrap_s, int wrap_t, int min_filter, int mag_filter) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (!nh3d_ensure(h)) return 1;
+    // Step 1: build the replacement (plain creation-error class).
+    WGPUSampler nsamp = nh3d_sampler_from_enums(h, wrap_s, wrap_t, min_filter, mag_filter);
+    if (nsamp == NULL) return 1;
+    // Step 2: swap the override global (the rebind helpers read it live).
+    WGPUSampler osamp = g_3d_samp_ovr;
+    g_3d_samp_ovr = nsamp;
+    // Step 3: rebuild every live capturing group (GATED window).
+    WGPUBindGroup nb[10];
+    if (!nh3d_atlas_samp_rebuild(h, nb)) {
+        // Rollback: restore the global, release the rebuilt groups + the new
+        // sampler; the OLD state was never touched.
+        g_3d_samp_ovr = osamp;
+        nh3d_atlas_samp_release10(nb);
+        wgpuSamplerRelease(nsamp);
+        return 1;
+    }
+    // Step 4: install (release the old groups FIRST - they reference the old
+    // sampler; the dependency order the resize path's step 4 established).
+    if (nb[0] != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb[0]; }
+    if (nb[1] != NULL) { if (g_3d_bg1 != NULL) wgpuBindGroupRelease(g_3d_bg1); g_3d_bg1 = nb[1]; }
+    if (nb[2] != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = nb[2]; }
+    if (nb[3] != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = nb[3]; }
+    if (nb[4] != NULL) { if (g_3d_pbgb != NULL) wgpuBindGroupRelease(g_3d_pbgb); g_3d_pbgb = nb[4]; }
+    if (nb[5] != NULL) { if (g_3d_pbgb1 != NULL) wgpuBindGroupRelease(g_3d_pbgb1); g_3d_pbgb1 = nb[5]; }
+    if (nb[6] != NULL) { if (g_3d_cbgb != NULL) wgpuBindGroupRelease(g_3d_cbgb); g_3d_cbgb = nb[6]; }
+    if (nb[7] != NULL) { if (g_3d_cbgb1 != NULL) wgpuBindGroupRelease(g_3d_cbgb1); g_3d_cbgb1 = nb[7]; }
+    if (nb[8] != NULL) { if (g_3d_skinr_bg != NULL) wgpuBindGroupRelease(g_3d_skinr_bg); g_3d_skinr_bg = nb[8]; }
+    if (nb[9] != NULL) { if (g_3d_tnbgb != NULL) wgpuBindGroupRelease(g_3d_tnbgb); g_3d_tnbgb = nb[9]; }
+    // Step 5: release the replaced OVERRIDE sampler (NULL = the host-owned
+    // default - never released; the groups no longer reference the old
+    // override - step 4 released every capturing group that did).
+    if (osamp != NULL) wgpuSamplerRelease(osamp);
+    return 0;
+}
+
+/// Arc C part 13: the ATLAS-SAMPLER clear setter (restore the host's shared
+/// sampler; idempotent - clearing the already-default state is rc 0 with NO
+/// work, the view-equality short-circuit shape of nh3d_clear_slot_texture).
+/// Same validation + lifecycle as nh3d_set_atlas_sampler. Returns 0 on
+/// success, 1 on refusal/failure.
+int nh3d_clear_atlas_sampler(const Nh3dHost *h) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (!nh3d_ensure(h)) return 1;
+    if (g_3d_samp_ovr == NULL) return 0;   // already default: no-op
+    WGPUSampler osamp = g_3d_samp_ovr;
+    g_3d_samp_ovr = NULL;
+    WGPUBindGroup nb[10];
+    if (!nh3d_atlas_samp_rebuild(h, nb)) {
+        g_3d_samp_ovr = osamp;
+        nh3d_atlas_samp_release10(nb);
+        return 1;
+    }
+    if (nb[0] != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb[0]; }
+    if (nb[1] != NULL) { if (g_3d_bg1 != NULL) wgpuBindGroupRelease(g_3d_bg1); g_3d_bg1 = nb[1]; }
+    if (nb[2] != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = nb[2]; }
+    if (nb[3] != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = nb[3]; }
+    if (nb[4] != NULL) { if (g_3d_pbgb != NULL) wgpuBindGroupRelease(g_3d_pbgb); g_3d_pbgb = nb[4]; }
+    if (nb[5] != NULL) { if (g_3d_pbgb1 != NULL) wgpuBindGroupRelease(g_3d_pbgb1); g_3d_pbgb1 = nb[5]; }
+    if (nb[6] != NULL) { if (g_3d_cbgb != NULL) wgpuBindGroupRelease(g_3d_cbgb); g_3d_cbgb = nb[6]; }
+    if (nb[7] != NULL) { if (g_3d_cbgb1 != NULL) wgpuBindGroupRelease(g_3d_cbgb1); g_3d_cbgb1 = nb[7]; }
+    if (nb[8] != NULL) { if (g_3d_skinr_bg != NULL) wgpuBindGroupRelease(g_3d_skinr_bg); g_3d_skinr_bg = nb[8]; }
+    if (nb[9] != NULL) { if (g_3d_tnbgb != NULL) wgpuBindGroupRelease(g_3d_tnbgb); g_3d_tnbgb = nb[9]; }
+    wgpuSamplerRelease(osamp);
+    return 0;
+}
+
+/// Arc C part 13: the SLOT-SAMPLER setter (per-kind user sampler REPLACES the
+/// host's shared sampler at the kind's slot-sampler binding). KIND mirrors the
+/// runtime GLTF_SLOT_* numbering EXACTLY (the import bridge passes GltfSlot.kind
+/// verbatim, mirroring nh3d_set_slot_texture): 0 = MR, 1 = NRM (the tan-NRM
+/// variant's binding 14), 2 = OCC, 3 = EMI; anything else refuses closed.
+/// ENUMS: the raw glTF values (the GltfTex fields pass verbatim; unknown fail
+///  safe at the mapping helpers). The sampler lifecycle is INDEPENDENT of the
+/// pixel lifecycle (a sampler change never re-uploads pixels - the sibling-
+/// setter architecture's rationale). Same validation + lifecycle shape as
+/// nh3d_set_atlas_sampler (the rebuild rides nh3d_slot_rebuild - the slot
+/// samplers enter ONLY the main/PBR/tan-NRM families). Returns 0 on success,
+/// 1 on refusal/failure. NO invalidation clear. Single-threaded-main.
+int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, int min_filter, int mag_filter) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (kind < 0 || kind > 3) return 1;
+    if (!nh3d_ensure(h)) return 1;
+    // Step 1: build the replacement (plain creation-error class).
+    WGPUSampler nsamp = nh3d_sampler_from_enums(h, wrap_s, wrap_t, min_filter, mag_filter);
+    if (nsamp == NULL) return 1;
+    // Step 2: swap the kind's override global (the rebind helpers read it live).
+    WGPUSampler osamp;
+    if (kind == 0)      { osamp = g_3d_slot_mr_samp;  g_3d_slot_mr_samp = nsamp; }
+    else if (kind == 1) { osamp = g_3d_slot_nrm_samp; g_3d_slot_nrm_samp = nsamp; }
+    else if (kind == 2) { osamp = g_3d_slot_occ_samp; g_3d_slot_occ_samp = nsamp; }
+    else                { osamp = g_3d_slot_emi_samp; g_3d_slot_emi_samp = nsamp; }
+    // Step 3: rebuild every live capturing group (GATED window).
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0)) {
+        if (kind == 0)      { g_3d_slot_mr_samp = osamp; }
+        else if (kind == 1) { g_3d_slot_nrm_samp = osamp; }
+        else if (kind == 2) { g_3d_slot_occ_samp = osamp; }
+        else                { g_3d_slot_emi_samp = osamp; }
+        nh3d_slot_release5(nb0, nb1, np0, np1, nt0);
+        wgpuSamplerRelease(nsamp);
+        return 1;
+    }
+    // Step 4: install (release the old groups FIRST).
+    if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
+    if (nb1 != NULL) { if (g_3d_bg1 != NULL) wgpuBindGroupRelease(g_3d_bg1); g_3d_bg1 = nb1; }
+    if (np0 != NULL) { if (g_3d_pbgb != NULL) wgpuBindGroupRelease(g_3d_pbgb); g_3d_pbgb = np0; }
+    if (np1 != NULL) { if (g_3d_pbgb1 != NULL) wgpuBindGroupRelease(g_3d_pbgb1); g_3d_pbgb1 = np1; }
+    if (nt0 != NULL) { if (g_3d_tnbgb != NULL) wgpuBindGroupRelease(g_3d_tnbgb); g_3d_tnbgb = nt0; }
+    // Step 5: release the replaced OVERRIDE sampler (NULL = host-owned default).
+    if (osamp != NULL) wgpuSamplerRelease(osamp);
+    return 0;
+}
+
+/// Arc C part 13: the SLOT-SAMPLER clear setter (restore the host's shared
+/// sampler for one kind; idempotent - clearing an already-default kind is rc 0
+/// with NO work). Same KIND encoding + validation as nh3d_set_slot_sampler.
+/// Same lifecycle shape (swap -> gated rebuild -> install -> release the
+/// replaced override); on failure the OLD state survives byte-identically.
+/// Returns 0 on success, 1 on refusal/failure.
+int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (kind < 0 || kind > 3) return 1;
+    if (!nh3d_ensure(h)) return 1;
+    WGPUSampler cur = (kind == 0) ? g_3d_slot_mr_samp : ((kind == 1) ? g_3d_slot_nrm_samp
+                    : ((kind == 2) ? g_3d_slot_occ_samp : g_3d_slot_emi_samp));
+    if (cur == NULL) return 0;   // already default: no-op
+    if (kind == 0)      { g_3d_slot_mr_samp = NULL; }
+    else if (kind == 1) { g_3d_slot_nrm_samp = NULL; }
+    else if (kind == 2) { g_3d_slot_occ_samp = NULL; }
+    else                { g_3d_slot_emi_samp = NULL; }
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0)) {
+        if (kind == 0)      { g_3d_slot_mr_samp = cur; }
+        else if (kind == 1) { g_3d_slot_nrm_samp = cur; }
+        else if (kind == 2) { g_3d_slot_occ_samp = cur; }
+        else                { g_3d_slot_emi_samp = cur; }
+        nh3d_slot_release5(nb0, nb1, np0, np1, nt0);
+        return 1;
+    }
+    if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
+    if (nb1 != NULL) { if (g_3d_bg1 != NULL) wgpuBindGroupRelease(g_3d_bg1); g_3d_bg1 = nb1; }
+    if (np0 != NULL) { if (g_3d_pbgb != NULL) wgpuBindGroupRelease(g_3d_pbgb); g_3d_pbgb = np0; }
+    if (np1 != NULL) { if (g_3d_pbgb1 != NULL) wgpuBindGroupRelease(g_3d_pbgb1); g_3d_pbgb1 = np1; }
+    if (nt0 != NULL) { if (g_3d_tnbgb != NULL) wgpuBindGroupRelease(g_3d_tnbgb); g_3d_tnbgb = nt0; }
+    wgpuSamplerRelease(cur);
+    return 0;
+}
+
 // ---- Arc C part 12: GPU TANGENT CONSUMPTION (the import arc's top follow-up
 // - "GPU tangent consumption": the R137 CPU arm plumbed TANGENT through the
 // vertex record + the sw3d PBR entry consumed it for NRM normal mapping with
@@ -5096,6 +5509,14 @@ static const char kMesh3dTanNrmWgsl[] =
     // this variant draws (the white-default sentinel routes elsewhere), so the
     // TBN block never samples the white default.
     "@group(0) @binding(10) var nrm_tex: texture_2d<f32>;\n"
+    // Arc C part 13 (slot samplers): bindings 11/12/13/14 carry the MR/OCC/
+    // EMI/NRM slot SAMPLERS; fs_mesh_pbr_tbn consumes ALL FOUR (the TBN block
+    // samples nrm_tex through nrm_samp). The DEFAULT captures bind h->sampler
+    // ITSELF (neutrality by construction).
+    "@group(0) @binding(11) var mr_samp: sampler;\n"
+    "@group(0) @binding(12) var occ_samp: sampler;\n"
+    "@group(0) @binding(13) var emi_samp: sampler;\n"
+    "@group(0) @binding(14) var nrm_samp: sampler;\n"
     "@vertex fn vs_mesh_tan(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
@@ -5112,14 +5533,14 @@ static const char kMesh3dTanNrmWgsl[] =
     // perturbed normal; a gate failure leaves sn at the geometric normal
     // verbatim - today's expression, byte-identical).
     "@fragment fn fs_mesh_pbr_tbn(i: VsOut) -> @location(0) vec4f {\n"
-    "    let mrt = textureSample(mr_tex, samp, i.uv);\n"
+    "    let mrt = textureSample(mr_tex, mr_samp, i.uv);\n"  // part 13: MR slot sampler
     "    let m = clamp(matu.metallic * mrt.b, 0.0, 1.0);\n"
     "    let r = clamp(matu.roughness * mrt.g, 0.0, 1.0);\n"
     "    let base = vec3f(matu.ar, matu.ag, matu.ab);\n"
-    "    let emt = textureSample(emi_tex, samp, i.uv);\n"
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"  // part 13: EMI slot sampler
     "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
     "    if (matu.unlit > 0.5) {\n"
-    "        return vec4f(base + emv, 1.0);\n"
+        "        return vec4f(base + emv, 1.0);\n"
     "    }\n"
     "    let vraw = vec3f(matu.camx, matu.camy, matu.camz) - i.pos;\n"
     "    let lraw = vp.light;\n"
@@ -5143,8 +5564,8 @@ static const char kMesh3dTanNrmWgsl[] =
     "            let th = normalize(tp);\n"
     "            let hnd = select(1.0, -1.0, i.tan.w < 0.0);\n"
     "            let bh = cross(nh, th) * hnd;\n"
-    "            let nt = textureSample(nrm_tex, samp, i.uv);\n"
-    "            let sc = matu.pad2;\n"
+        "            let nt = textureSample(nrm_tex, nrm_samp, i.uv);\n"  // part 13: NRM slot sampler
+        "            let sc = matu.pad2;\n"
     "            let t = vec3f((2.0 * nt.r - 1.0) * sc, (2.0 * nt.g - 1.0) * sc, 2.0 * nt.b - 1.0);\n"
     "            let np = th * t.x + bh * t.y + nh * t.z;\n"
     "            if (dot(np, np) > 0.0) {\n"
@@ -5203,7 +5624,7 @@ static const char kMesh3dTanNrmWgsl[] =
     "    let sg = d_ggx * g * fg * inv * vp.light.y;\n"
     "    let sb = d_ggx * g * fb * inv * vp.light.z;\n"
     "    let lit = vec3f(dr + sr, dg + sg, db + sb);\n"
-    "    let oct = textureSample(occ_tex, samp, i.uv);\n"
+    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"  // part 13: OCC slot sampler
     "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
@@ -5246,10 +5667,13 @@ static int nh3d_tannrm_ensure(const Nh3dHost *h) {
     if (g_3d_slot_mr_view == NULL || g_3d_slot_occ_view == NULL || g_3d_slot_emi_view == NULL) return 0;
     if (g_3d_slot_nrm_view == NULL) return 0;
     int gen0 = nh3d_error_gen();
-    // 11-entry layout: bindings 0-9 MIRROR nh3d_pbr_ensure's entries exactly
+    // 15-entry layout (Arc C part 13): bindings 0-9 MIRROR nh3d_pbr_ensure's
+    // entries exactly
     // (same types/visibility/order - the standing R107 shape), binding 10 adds
     // the NRM slot texture (the binding-7/8/9 entry shape verbatim).
-    WGPUBindGroupLayoutEntry be[11];
+    // Part 13 adds 11/12/13/14: the MR/OCC/EMI/NRM slot SAMPLERS (the
+    // binding-2 entry shape verbatim; fs_mesh_pbr_tbn consumes all four).
+    WGPUBindGroupLayoutEntry be[15];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -5272,8 +5696,16 @@ static int nh3d_tannrm_ensure(const Nh3dHost *h) {
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
     be[10] = (WGPUBindGroupLayoutEntry){ .binding = 10, .visibility = WGPUShaderStage_Fragment,
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[11] = (WGPUBindGroupLayoutEntry){ .binding = 11, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[12] = (WGPUBindGroupLayoutEntry){ .binding = 12, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[13] = (WGPUBindGroupLayoutEntry){ .binding = 13, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[14] = (WGPUBindGroupLayoutEntry){ .binding = 14, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 11;
+    bld.entries = be; bld.entryCount = 15;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     if (blay == NULL || nh3d_error_gen() != gen0) return 0;
     // Store the layout for the resize path's bind-group rebuild (g_3d_tnbgb
@@ -5345,10 +5777,12 @@ static int nh3d_tannrm_ensure(const Nh3dHost *h) {
     // Bind group: the PBR variant's entries verbatim + binding 10 (the CURRENT
     // NRM view - live read; the rebind helper recaptures it on every resize
     // rebuild).
-    WGPUBindGroupEntry ge[11];
+    // Arc C part 13: binding 2 the EFFECTIVE atlas sampler; bindings
+    // 11/12/13/14 the EFFECTIVE MR/OCC/EMI/NRM slot samplers (live reads).
+    WGPUBindGroupEntry ge[15];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
-    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 64 };
@@ -5357,8 +5791,12 @@ static int nh3d_tannrm_ensure(const Nh3dHost *h) {
     ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
     ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
     ge[10] = (WGPUBindGroupEntry){ .binding = 10, .textureView = g_3d_slot_nrm_view };
+    ge[11] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 0) };
+    ge[12] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
+    ge[13] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
+    ge[14] = (WGPUBindGroupEntry){ .binding = 14, .sampler = nh3d_eff_slot_samp(h, 1) };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 11;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 15;
     int gen2 = nh3d_error_gen();
     g_3d_tnbgb = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_tnbgb == NULL || nh3d_error_gen() != gen2) return 0;
@@ -5377,10 +5815,10 @@ static WGPUBindGroup nh3d_rebind_tannrm(const Nh3dHost *h, WGPUTextureView nview
     if (nview == NULL || g_3d_svsamp == NULL || g_3d_matub == NULL || g_3d_biasub == NULL) return NULL;
     if (g_3d_slot_mr_view == NULL || g_3d_slot_occ_view == NULL || g_3d_slot_emi_view == NULL) return NULL;
     if (g_3d_slot_nrm_view == NULL) return NULL;
-    WGPUBindGroupEntry ge[11];
+    WGPUBindGroupEntry ge[15];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
-    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = nview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 64 };
@@ -5389,8 +5827,13 @@ static WGPUBindGroup nh3d_rebind_tannrm(const Nh3dHost *h, WGPUTextureView nview
     ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
     ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
     ge[10] = (WGPUBindGroupEntry){ .binding = 10, .textureView = g_3d_slot_nrm_view };
+    // Arc C part 13: the EFFECTIVE slot samplers (live reads).
+    ge[11] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 0) };
+    ge[12] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
+    ge[13] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
+    ge[14] = (WGPUBindGroupEntry){ .binding = 14, .sampler = nh3d_eff_slot_samp(h, 1) };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_tannrm_blay; bgd.entries = ge; bgd.entryCount = 11;
+    bgd.layout = g_3d_tannrm_blay; bgd.entries = ge; bgd.entryCount = 15;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -5897,7 +6340,7 @@ static int nh3d_casc_ensure(const Nh3dHost *h) {
     WGPUBindGroupEntry ge[8];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
-    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shviewc[0][0] };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .textureView = g_3d_shviewc[0][1] };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .sampler = g_3d_svsamp };
@@ -5925,7 +6368,7 @@ static WGPUBindGroup nh3d_rebind_casc(const Nh3dHost *h, WGPUTextureView v0, WGP
     WGPUBindGroupEntry ge[8];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
-    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = v0 };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .textureView = v1 };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .sampler = g_3d_svsamp };
@@ -9483,7 +9926,7 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
     rge[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
     rge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = g_3d_matub, .offset = 0, .size = 64 };
     rge[5] = (WGPUBindGroupEntry){ .binding = 5, .textureView = h->atlas_view };
-    rge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = h->sampler };
+    rge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = bgl;
     bgd.entries = rge;

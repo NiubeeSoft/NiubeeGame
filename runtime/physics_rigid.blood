@@ -4169,25 +4169,54 @@ fn rb_manifold_box_pair(ca: Vec3, ha: Vec3, qa: Quat, cb: Vec3, hb: Vec3, qb: Qu
     let iv: [Vec3; 4] = if ref_a { rb_face_verts(cb, hb, axb, ayb, azb, inc_fi) } else { rb_face_verts(ca, ha, axa, aya, aza, inc_fi) }
     let (clip_n, clipped, clip_tags) = rb_clip_incident(iv, rv, fc)
     // Keep strictly-penetrating clipped points (depth below the reference
-    // face plane), capped at 4 in clip order.
+    // face plane), capped at 4. R139 RETENTION RULE: when MORE THAN 4 points
+    // penetrate, retain ALTERNATING vertices (stride 2 over the penetrating
+    // subset) instead of the first 4 in clip order. The rotated-pair
+    // intersection polygon is an octagon (up to 8 vertices); the pre-R139
+    // first-4 rule kept an asymmetric ARC of it, and the asymmetric point set
+    // under load resolves a net tilt torque - the measured generator of the
+    // deep-jittered-stack instability class (R139 stage banner: landing
+    // spin-up up to 862 milli-rad/s in one tick + quasi-static creep at
+    // ~0.1 rad/s). Alternating-vertex retention keeps the point set
+    // centrosymmetric for centrally-symmetric intersections (two equal squares
+    // about a common center => v(k+4) = -v(k)), zeroing the uniform-load net
+    // torque; it also samples BOTH sides of the depth range (a contiguous arc
+    // biases one side). Parallel-face pairs (<= 4 penetrating points) keep the
+    // pre-R139 selection VERBATIM (the stride degenerates) - every exact-tower
+    // witness stays bit-identical by construction. Kinds 3/5 only (this is the
+    // box-manifold builder); the frozen sphere paths never reach it.
     let out_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
     let out_pens: [f32; 4] = [0.0f32; 4]
     let out_feats: [u32; 4] = [RB_FEAT_NONE; 4]
     let cnt = 0u64
+    // Pass 1: count the penetrating points (the stride decision input).
+    let n_pen = 0u64
+    let pi0 = 0u64
+    while pi0 < clip_n {
+        let pen0 = v3_dot(N_ref, v3_sub(fc, clipped[pi0]))
+        if pen0 > 0.0f32 { n_pen = n_pen + 1u64 }
+        pi0 = pi0 + 1u64
+    }
+    let stride2 = n_pen > 4u64
     let pi = 0u64
+    let seen = 0u64
     while (pi < clip_n) && (cnt < 4u64) {
         let p = clipped[pi]
         let pen = v3_dot(N_ref, v3_sub(fc, p))
         if pen > 0.0f32 {
-            out_pts[cnt] = p
-            out_pens[cnt] = pen
-            // B11 pack: reference side (B-reference sets the top bit), the
-            // reference face slot, the incident face slot, clip provenance.
-            // All-u32 arithmetic (the pack's max is 1755 < 2^32 - overflow-
-            // free by the bit layout's construction).
-            let ref_b = if ref_a { 0u32 } else { 1u32 }
-            out_feats[cnt] = ref_b * 1024u32 + rfi.to_u32() * 128u32 + inc_fi.to_u32() * 16u32 + clip_tags[pi]
-            cnt = cnt + 1u64
+            let keep = if stride2 { (seen & 1u64) == 0u64 } else { true }
+            if keep {
+                out_pts[cnt] = p
+                out_pens[cnt] = pen
+                // B11 pack: reference side (B-reference sets the top bit), the
+                // reference face slot, the incident face slot, clip provenance.
+                // All-u32 arithmetic (the pack's max is 1755 < 2^32 - overflow-
+                // free by the bit layout's construction).
+                let ref_b = if ref_a { 0u32 } else { 1u32 }
+                out_feats[cnt] = ref_b * 1024u32 + rfi.to_u32() * 128u32 + inc_fi.to_u32() * 16u32 + clip_tags[pi]
+                cnt = cnt + 1u64
+            }
+            seen = seen + 1u64
         }
         pi = pi + 1u64
     }
@@ -6227,6 +6256,183 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //   the applied impulse reads the accumulator. Until then the accumulator
 //   stays a per-substep observability lane and the round-trip stays
 //   lossless (lam_old == 0).
+// ============================================================================
+// ============================================================================
+// ARC B DEEPENING - STAGE R139: DEEP-JITTERED-STACK STABILITY - THE
+// ASYMMETRIC-MANIFOLD-RETENTION DIAGNOSIS AND THE SYMMETRIC-VERTEX LANDING.
+// The physics gap-list #1 post-R138 ("Deep-jittered-stack stability class -
+// intrinsic ~44%; candidates: tilt-aware manifold retention, tipping-aware
+// sleep gating"). The R138 record left the class open: 4 of 9 seeds in the
+// prop builder's deep-jittered regime (91004/91008/91009/91010) scatter at
+// EVERY position-projection factor including the baseline. This arc CLOSES
+// the class at its measured source - not at either ticket-named candidate,
+// both of which measurement REFUTED for this mechanism (PART 2).
+//
+// PART 1 - CHARACTERIZATION (probe-measured; the throwaway probe package was
+//   deleted before landing; every number reproducible from the pinned
+//   witnesses + the tables below; g=20, dt=1/60, 400-tick budget).
+//   CLASS REPRODUCTION, BOTH RNG REALIZATIONS (R138's quirk record: the
+//   height draw's output state is discarded in realization B / consumed in
+//   realization A - seed numbering does NOT compose across builders):
+//     realization B (the prop suite's builder): scatter {91004, 91008,
+//       91009, 91010} = 4/9 TOPPLE (44% - R138's set exactly) + 91007 a
+//       slow-settler (tick 147); stable {91005, 91006, 91011, 91012}.
+//     realization A (sibling stream): scatter {91005, 91008, 91009, 91010,
+//       91012} = 5/9 (56%) - a DIFFERENT seed set (91004 stable, 91012
+//       topples): the class is realization-dependent, as R138 documented.
+//   FAILURE MODES (two sub-classes, one generator):
+//     (i) IMPULSIVE SPIN-UP (early onset, ticks 10-18): a landing box on a
+//       yawed interface acquires ang_vel up to 862 milli-rad/s IN ONE TICK
+//       (91011 trace, t=4: vy -1000 -> -143 with angL1 0 -> 862 while the
+//       pair's SAT normal is still vertical), then topples within ~20 ticks;
+//       debris scatters 4-12 units laterally, KE grows unbounded (up to
+//       612k milli at 91009).
+//     (ii) QUASI-STATIC CREEP (late onset, tick ~146 at 91009): a persistent
+//       twist at ~0.1 rad/s drives LINEAR tilt accumulation (+1.7 milli/tick)
+//       from early ticks; sleep never qualifies (the creep's linear speed
+//       hovers at the 50-milli floor); collapse when tilt exits the support
+//       basin. No impulsive event - the drive is per-tick and sustained.
+//   JITTER-FACE ISOLATION (nine-seed sweeps): YAW-ONLY jitter (zero x/z
+//   offsets) blows up 9/9 - INCLUDING the realization-B stable seeds 91011/
+//   91012; POSITION-ONLY jitter (zero yaw) stays 9/9 stable. The instability
+//   driver is the YAW asymmetry, not the offset jitter. Yaw scales 0.25x
+//   stable 9/9, 0.5x 5/9, 1x 0/9, 2x/4x mixed - the basin sits between 0.25x
+//   and 0.5x at shipped depth.
+//   KNOB ISOLATION (nine-seed sweeps, all REJECTED as levers): angular
+//   damping 2/8 (no effect - the drive regenerates every tick); friction
+//   0.2/0.8 (no effect; mu=0 is WORSE - 9/9 unsettled with slides to 45
+//   units: friction resists the consequence, never the cause); island_sleep=
+//   false (no effect - generation is awake-side); vel_budget 16/200 (no
+//   effect at shipped depths; budget 1 still fails but that is the
+//   convergence-economics regime, not this class); g=-5 and dt=1/120 partial
+//   only (some seeds survive, 91004/91008/91010 still fail). External
+//   angular-velocity clamping (caps 0.15/0.5 rad/s L1, post-step state clamp)
+//   DELAYS but does not prevent: 4/9 scatter seeds still topple inside 400
+//   ticks - once tilt exits the basin, gravity does the work regardless of
+//   the cap. Ticket candidate (d) rejected on measurement.
+//
+// PART 2 - MECHANISM DIAGNOSIS (why the ticket's two candidates missed).
+//   The generator is the MANIFOLD POINT SET, not the normal prediction and
+//   not the sleep policy:
+//   - Normal prediction is CORRECT: for yawed pairs every SAT cross axis is
+//     parallel to Y (all four horizontal axes lie in the XZ plane), so the
+//     face axes win and the contact normal is +/-Y throughout the transient
+//     (measured: n=(0,-1000,0) at impact; the later normal tilt FOLLOWS the
+//     rotation correctly). Candidate (a)'s "prefer face-contact over
+//     edge-contact" premise does not apply - the normals were already faces.
+//   - The defect is RETENTION: the yawed-pair intersection polygon is an
+//     OCTAGON (up to 8 vertices); the pre-R139 rule kept the FIRST 4
+//     penetrating points in clip order - an asymmetric ARC of the octagon.
+//     Under load the contact pressure is statically indeterminate; the
+//     sequential solver + warm-start memory resolve the asymmetric point set
+//     into an ASYMMETRIC impulse distribution whose net r x n torque is
+//     nonzero: sub-class (i)'s spin-up at impacts and sub-class (ii)'s
+//     sustained creep torque are the same defect at different load states.
+//     The position pass along tilted normals adds a lateral feedback loop
+//     (tilt -> tilted-normal push -> more tilt), amplifying both.
+//   - Sleep gating (candidate b) misses the mechanism twice over: generation
+//     happens fully awake (scattered stacks never slept mid-topple - the
+//     slept_tilted flag fires only on POST-collapse debris), and the creep
+//     bodies never qualify for sleep anyway (speed at the floor). Pinned by
+//     the island_sleep=false sweep: zero effect on the class.
+//   - Ground contacts are UNAFFECTED by yaw (rotation about Y preserves
+//     vertex heights -> the kind-4 manifold stays symmetric): the bottom box
+//     measured pristine (tilt 0, lat 0) through every scatter run - the
+//     defect lives exclusively in the box-box (kind 3) yawed interfaces.
+//
+// PART 3 - THE LANDED SCHEME: STRIDE-2 ALTERNATING-VERTEX RETENTION.
+//   In rb_manifold_box_pair's retention loop: when MORE THAN 4 clipped points
+//   penetrate, keep ALTERNATING vertices (stride 2 over the penetrating
+//   subset) instead of the first 4. Two independent justifications:
+//   - SYMMETRY: for centrally-symmetric intersections (two equal squares
+//     about a common center - the yawed-stack geometry), the octagon satisfies
+//     v(k+4) = -v(k); the alternating subset {v0,v2,v4,v6} = {v0,v2,-v0,-v2}
+//     is centrosymmetric, so the uniform-load net torque sum r_i x n vanishes
+//     IDENTICALLY - the spin-up/creep generator is removed at the source, not
+//     damped downstream.
+//   - DEPTH SAMPLING: alternating vertices span BOTH sides of the penetration
+//     range; a contiguous arc biases one side (a secondary conditioning win).
+//   The stride DEGENERATES for <= 4 penetrating points - parallel-face pairs
+//   (every exact tower, every axis-aligned stack) keep the pre-R139 selection
+//   VERBATIM, so those witnesses stay bit-identical BY CONSTRUCTION (confirmed:
+//   the demo diff shows every exact-tower witness byte-identical). Feature
+//   provenance tags follow the retained points (deterministic functions of the
+//   build-time geometry; the warm cache's (fid, kind, feature) contract is
+//   unchanged). Scope: kinds 3/5 only - the frozen sphere paths (0/1/2) never
+//   reach this builder (the FROZEN SPHERE PATH MANDATE holds: their arithmetic
+//   is byte-identical and sphere chains keep their documented compliance).
+//
+// PART 4 - THE MEASURED PAYOFF (pre -> post; final-state classification:
+//   settled + bounded pen/tilt/lat; 400-tick budget).
+//   Realization B nine-seed sweep: scatter 4/9 -> 0/9. The four scatter seeds
+//   settle at ticks 14-26 with max tilt <= 16 milli, max lat <= 6 milli,
+//   final pen <= 17 milli (inside the tightened slop+12m band); 91007's
+//   settle improves 147 -> 15 ticks (the R138 "improvement class" converges
+//   at full speed now). Realization A: scatter 5/9 -> 0/9 (settle 12-16).
+//   Extreme regimes: yaw-only 9/9 blowup -> 9/9 STABLE; frictionless mu=0
+//   exact 9/9 unsettled -> 9/9 STABLE and yaw-only 9/9 unsettled -> 9/9
+//   STABLE (with symmetric manifolds there is no lateral force to slide
+//   against - static frictionless stacking is neutrally stable). Budget
+//   boundary: budget 16 improves 4/9 -> 7/9 stable (the residual 2 are
+//   convergence-economics failures at a degenerate budget, not this class);
+//   budget 200: 9/9. Basin sweep (heights 6-10 x jitter scales 0-2x, 6 seeds
+//   per cell, 35 cells): 34 cells 6/6 stable; the sole residual is h=10 at
+//   scale 2.0 (+/-0.08 offsets, +/-0.04 yaw - BEYOND the class's original
+//   bounds) at 4/6. The external-clamp prototype is obsolete (nothing left
+//   to clamp in the class regime).
+//
+// PART 5 - PIN ACCOUNTING (documented-flip procedure; all runs
+//   BLOOD_NO_VERDICT_CACHE=1).
+//   - FIXED SUITE: 136/137 pass UNMODIFIED; 1 re-base WITH justification:
+//     the island-sleep wake-churn test's resettled_g band 150 -> 170 (MEASURED
+//     155 under stride-2 vs 115 pre-R139; per-body 129 unchanged-in-band; the
+//     wake-contrast payoff pins untouched - 4 vs 18). Mechanism: the DISTURBED
+//     re-settle transient involves TILTED contacts whose manifolds exceed 4
+//     penetrating points mid-transient - exactly where the retention changes;
+//     the exact-settle phase itself is bit-identical (the demo proves it).
+//   - PROP SUITE: 41/41 pre-existing UNMODIFIED + the new stability-class
+//     lanes (both realizations' former-scatter seeds as containment witnesses).
+//   - DEMO: native + wasip1 legs green; witness shifts: island_sleep_unit
+//     resettled_at 91 -> 88 (TIGHTENING - faster re-settle) + ALL other
+//     witnesses byte-identical; NEW witness deepjitter_stack (the class's
+//     canonical scatter seed 91004 settling contained) + its grep contract.
+//
+// PART 6 - TEETH RECORD (mutate-fire-revert, uncached).
+//   1. RETENTION REVERTED TO FIRST-4 (the pre-R139 arc rule): FIRES - the new
+//      prop stability lane fails (scatter returns: 91004/91008/91009/91010
+//      topple) AND the demo's deepjitter_stack prints ok=false. Restored
+//      green.
+//   2. ODD-INDEX VARIANT (keep seen&1==1 instead of even): DOES NOT FIRE -
+//      stays green across both suites + the demo. Informative non-firing
+//      (the R129 precedent): the mechanism is CENTER-SYMMETRY of the retained
+//      set, not index parity - the odd subset {v1,v3,v5,v7} = {v1,v3,-v1,-v3}
+//      is equally centrosymmetric. Recorded, not faked.
+//
+// PART 7 - WHAT THIS DOES NOT DO (honest scope) + gap-list input.
+//   - It does NOT touch the frozen sphere paths: kinds 0/1/2 arithmetic is
+//     byte-identical; the manifold builder is unreachable from them.
+//   - It does NOT fix degenerate-budget instability: at vel_budget=1 deep
+//     yawed stacks still fail (under-convergence creep - the convergence-
+//     economics item, not the manifold-asymmetry class).
+//   - It does NOT change the sleep system: tipping-aware gating was measured
+//     unnecessary for THIS class (generation is awake-side; creep bodies
+//     never qualify). The sleep-delay coupling stays open as its own item.
+//   - It does NOT revisit RIGID_POS_BETA_BOX: R138's 0.6 stands. Re-entry
+//     input: beta=1.0's rejection rationale included this class's exposure -
+//     with the class closed at its source, the full-magnitude variant merits
+//     a fresh sweep IF tighter deep-stack bands are ever demanded (untested
+//     here; recorded, not claimed).
+//   - Residual boundary recorded: h=10 at jitter scale 2.0 (beyond the
+//     class's bounds) retains 2/6 unsettled seeds.
+//   - GAP-LIST RE-RANK INPUT (post-R139): deep-jittered-stack stability class
+//     CLOSED (symmetric manifold retention); remaining items reassessed:
+//     sleep-delay coupling (open - now the beta=1.0 re-entry key), per-lane
+//     budget split (open - velocity ceiling R136 + position iterations),
+//     purely-jointed-body sleep (open), joint warm-start re-entry ticket
+//     (R17 - open), Euler gyroscopic terms (open), CCD sweep re-estimation
+//     (open), convex hulls (open), capsule pairings (open), motor disable API
+//     (open), legacy-lane cleanup (open), sphere-chain floor (structural
+//     exclusion, stands).
 // ============================================================================
 // ============================================================================
 // ARC B DEEPENING - STAGE R138: LOAD-AWARE POSITION DISTRIBUTION - THE

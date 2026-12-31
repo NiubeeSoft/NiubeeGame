@@ -5365,4 +5365,370 @@ set -e
 cmp "$WORK/runANdrag/scene_editor.bmp" "$WORK/runANdrag2/scene_editor.bmp" || { echo "FAIL: scenario AN BMP not deterministic across runs"; exit 1; }
 echo "scenario AN green (handle glyph drags via the curve coordinate bridge + core handle op, IN side verbatim, undo cascade exact, white glyph moves to the drag endpoint in BMP, fine form identical, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 44 headless scenarios)"
+# Scenario AO (Arc D deepening part 19): WINDOW-BODY DRAG + LIVE PREVIEW - the
+# violet shade's INTERIOR becomes a third drag target (the R138 edge-only
+# surface's documented follow-up). Grabbing the body TRANSLATES the whole window
+# (the Godot clip-move idiom: start follows the pointer delta, duration FIXED);
+# edges beat interior in the hit priority (se_blend_body_at refuses any pixel
+# inside an edge grab zone). The drag rides the part-19 provisional DragState:
+# MOVE parks the translated window (the renderer paints the shade at it THIS
+# frame - LIVE PREVIEW), END commits it through se_blend_edit (ONE snapshot per
+# gesture). Witnesses: the saved document carries the translated window
+# element-wise (duration fixed), undo restores the prior window byte-exactly,
+# the DOC IS UNTOUCHED MID-DRAG (the fine form saves before dragup -> the
+# original window persists - session neutrality), the shade region MOVES in the
+# BMP mid-drag (the CONTINUITY witness: the mid-drag frame differs from the
+# no-drag control - the element is at the provisional position DURING the drag,
+# not parked until release), the END frame's shade bands equal the mid-drag
+# bands (the SEAMLESS pin: provisional == committed at END by construction), the
+# fine-grained multi-line form edits identically, determinism rerun, play-lock
+# refuses mid-play.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {
+    "version": 3,
+    "nodes": [node("Root", "", 0.0, 0.0, 0.0)],
+    "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+    "anims": [
+        {"node": "Root", "name": "alpha", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 4.0)], "qkeys": []},
+                    {"channel": "py", "keys": [skey(0.0, 1.0), skey(2.0, 1.0)], "qkeys": []}]},
+        {"node": "Root", "name": "beta", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 4.0), skey(2.0, 0.0)], "qkeys": []},
+                    {"channel": "py", "keys": [skey(0.0, 1.0), skey(2.0, 1.0)], "qkeys": []}]}
+    ],
+    "blends": [{"node": "Root", "clip_a": "alpha", "clip_b": "beta", "start": 0.5, "duration": 1.0}]
+}
+with open(work + "/seed_ao.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_ao.json written (Root + alpha/beta clips + blend window [0.5, 1.5])")
+PYEOF
+cat > "$WORK/ao_ctrl.script" <<'EOF'
+select 0
+animseek 0
+key 104
+EOF
+# Mid-drag: the fine form stops BEFORE dragup, so the final BMP is the LIVE
+# PREVIEW frame (the shade at the provisional position) and the save witnesses
+# the doc-untouched neutrality (the window is still the original [0.5, 1.0]).
+# Grab the body interior at x=780 (body band [746, 874]), slide to x=848:
+# dt = time(848) - time(780) = 0.5s dyadic-exact -> start 0.5 -> 1.0, dur fixed.
+cat > "$WORK/ao_mid.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 780 400
+dragmove 848 400
+save AO_MID
+EOF
+cat > "$WORK/ao_drag.script" <<'EOF'
+select 0
+animseek 0
+key 104
+drag 780 400 848 400
+save AO_EDITED
+EOF
+cat > "$WORK/ao_undo.script" <<'EOF'
+select 0
+animseek 0
+key 104
+drag 780 400 848 400
+undo
+save AO_UNDONE
+EOF
+cat > "$WORK/ao_fine.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 780 400
+dragmove 848 400
+dragup 848 400
+save AO_FINE
+EOF
+# Placeholder -> absolute path substitution (the scenario A idiom).
+sed -i '' "s|AO_MID|$WORK/runAomid/AO_MID|" "$WORK/ao_mid.script" 2>/dev/null || sed -i "s|AO_MID|$WORK/runAomid/AO_MID|" "$WORK/ao_mid.script"
+sed -i '' "s|AO_EDITED|$WORK/runAodrag/AO_EDITED|" "$WORK/ao_drag.script" 2>/dev/null || sed -i "s|AO_EDITED|$WORK/runAodrag/AO_EDITED|" "$WORK/ao_drag.script"
+sed -i '' "s|AO_UNDONE|$WORK/runAoundo/AO_UNDONE|" "$WORK/ao_undo.script" 2>/dev/null || sed -i "s|AO_UNDONE|$WORK/runAoundo/AO_UNDONE|" "$WORK/ao_undo.script"
+sed -i '' "s|AO_FINE|$WORK/runAofine/AO_FINE|" "$WORK/ao_fine.script" 2>/dev/null || sed -i "s|AO_FINE|$WORK/runAofine/AO_FINE|" "$WORK/ao_fine.script"
+mkdir -p "$WORK/runAoctrl" "$WORK/runAomid" "$WORK/runAodrag" "$WORK/runAoundo" "$WORK/runAodrag2" "$WORK/runAofine"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ao_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAoctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ao.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aoctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ao_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAomid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ao.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aomid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ao_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAodrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ao.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aodrag.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ao_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAoundo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ao.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aoundo.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ao_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAodrag2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ao.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aodrag2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ao_fine.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAofine" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ao.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aofine.out" 2>&1
+for f in aoctrl aomid aodrag aoundo aodrag2 aofine; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AO $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The grab resolved the PAINTED shade INTERIOR under the press (the body kind,
+# not an edge) and the commit TRANSLATED the window (start 0.5 -> 1, duration
+# FIXED at 1 - the Godot clip-move idiom).
+grep -q "^\[se] drag start kind=blendbody node=Root clips=alpha/beta edge=none start=0.5 dur=1" "$WORK/aodrag.out" || { echo "FAIL: AO body-grab marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=blendbody node=Root clips=alpha/beta x=848 y=400 pending start=1 dur=1" "$WORK/aodrag.out" || { echo "FAIL: AO body-move pending marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=blendbody node=Root clips=alpha/beta edge=none from start=0.5 dur=1 to start=1 dur=1" "$WORK/aodrag.out" || { echo "FAIL: AO body-commit marker missing"; exit 1; }
+# The edited window persists ELEMENT-WISE (start 1, duration 1 FIXED; ease
+# rides unchanged). The MID-DRAG save proves the doc was UNTOUCHED mid-gesture
+# (session neutrality: the provisional state lives in DragState, not the doc).
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+d = json.load(open(work + "/runAodrag/AO_EDITED"))
+bl = d["blends"][0]
+assert bl["node"] == "Root" and bl["clip_a"] == "alpha" and bl["clip_b"] == "beta", "blend triple drifted: %s" % (bl,)
+assert bl["start"] == 1.0, "BODY drag did not translate start to 1.0: %s" % (bl["start"],)
+assert bl["duration"] == 1.0, "BODY drag changed the duration (must stay FIXED at 1.0): %s" % (bl["duration"],)
+assert "ease" not in bl, "linear blend emitted an ease field (omit_empty broken): %s" % (bl,)
+# DOC-UNTOUCHED-MID-DRAG: the save before dragup carries the ORIGINAL window.
+m = json.load(open(work + "/runAomid/AO_MID"))
+bm = m["blends"][0]
+assert bm["start"] == 0.5 and bm["duration"] == 1.0, "doc mutated mid-drag (neutrality broken): %s" % (bm,)
+# UNDO CASCADE: the pre-drag window restores byte-for-byte.
+u = json.load(open(work + "/runAoundo/AO_UNDONE"))
+bu = u["blends"][0]
+assert bu["start"] == 0.5 and bu["duration"] == 1.0, "undo did not restore the prior window: %s" % (bu,)
+# The fine-grained multi-line form edits IDENTICALLY.
+f = json.load(open(work + "/runAofine/AO_FINE"))
+bf = f["blends"][0]
+assert bf["start"] == 1.0 and bf["duration"] == 1.0, "fine-form body drag differs: %s" % (bf,)
+print("ao json witnesses ok (translate [1,1], mid-untouched [0.5,1], undo [0.5,1], fine [1,1])")
+PYEOF
+AOP_RC=$?
+set -e
+[ "$AOP_RC" = "0" ] || { echo "FAIL: scenario AO json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+BLEND = (120, 70, 200)  # blend-window shade violet (render.blood BLEND_*)
+ctrl = work + "/runAoctrl/scene_editor.bmp"
+mid = work + "/runAomid/scene_editor.bmp"
+end = work + "/runAodrag/scene_editor.bmp"
+# CONTINUITY WITNESS: the control shade spans [742, 878); the body drag slides
+# it to [810, 946). The LEFT band [742, 810) is FULL in the control and EMPTY
+# mid-drag (the element MOVED during the gesture - live preview, not parked
+# until release); the RIGHT band [878, 946) is EMPTY in the control and FULL
+# mid-drag (the provisional position). This is the witness against the R138
+# "parks until END, snaps at release" defect.
+c_left = count_color(ctrl, *BLEND, y0=396, y1=438, x0=742, x1=810)
+m_left = count_color(mid, *BLEND, y0=396, y1=438, x0=742, x1=810)
+c_right = count_color(ctrl, *BLEND, y0=396, y1=438, x0=878, x1=946)
+m_right = count_color(mid, *BLEND, y0=396, y1=438, x0=878, x1=946)
+print("ao continuity px: left ctrl=%d mid=%d | right ctrl=%d mid=%d" % (c_left, m_left, c_right, m_right))
+assert c_left > 100, "control shade left band empty (shading inert?)"
+assert m_left == 0, "MID-DRAG kept the old shade left band (%d) - live preview NOT firing (parks-until-release defect?)" % m_left
+assert c_right == 0, "control painted the provisional right band (%d)" % c_right
+assert m_right > 100, "mid-drag shade right band empty (provisional position not painted?)"
+# SEAMLESS PIN: the END frame's shade bands EQUAL the mid-drag bands (the
+# committed position == the provisional position - no snap at release). With a
+# seamless commit mid == end by construction; the OLD park-until-END shape would
+# have mid == ctrl and end != ctrl instead.
+e_left = count_color(end, *BLEND, y0=396, y1=438, x0=742, x1=810)
+e_right = count_color(end, *BLEND, y0=396, y1=438, x0=878, x1=946)
+print("ao seamless px: left end=%d right end=%d (mid left=%d right=%d)" % (e_left, e_right, m_left, m_right))
+assert e_left == m_left and e_right == m_right, "END frame shade bands differ from mid-drag (snap at release?)"
+assert e_right > 100, "END frame lost the translated shade (%d)" % e_right
+PYEOF
+AOQ_RC=$?
+set -e
+[ "$AOQ_RC" = "0" ] || { echo "FAIL: scenario AO pixel probe"; exit 1; }
+# DETERMINISM: the body drag rerun byte-identical.
+cmp "$WORK/runAodrag/scene_editor.bmp" "$WORK/runAodrag2/scene_editor.bmp" || { echo "FAIL: scenario AO BMP not deterministic across runs"; exit 1; }
+# PLAY LOCK: the body drag is authoring intent, so mid-play it refuses
+# reason=playing uniformly at the top of the dispatch (the kind-agnostic locked
+# acts cover the new body kind automatically - kind rides the opcode). Armed
+# BEFORE play so the Pass gate still fires; STRICT counts the refusal as a fail
+# (exit 1 expected, the AM pattern).
+cat > "$WORK/ao_playlock.script" <<'EOF'
+select 0
+animseek 0
+key 104
+play
+drag 780 400 848 400
+stop
+EOF
+mkdir -p "$WORK/runAoplaylock"
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ao_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAoplaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ao.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aoplay.out" 2>&1
+AOP_L_RC=$?
+set -e
+[ "$AOP_L_RC" = "1" ] || { echo "FAIL: AO play-lock strict run exit=$AOP_L_RC expected 1"; exit 1; }
+grep -q "^\[se] refused op=dragstart reason=playing" "$WORK/aoplay.out" || { echo "FAIL: AO play-lock refusal missing"; exit 1; }
+echo "scenario AO green (window-body drag translates via se_blend_edit with duration fixed, doc untouched mid-drag, shade moves in BMP mid-drag (continuity), END bands == mid-drag bands (seamless), undo cascade exact, fine form identical, play-lock refuses mid-play, deterministic)"
+
+# Scenario AP (Arc D deepening part 19): LIVE-PREVIEW NEUTRALITY - the part-19
+# provisional-render mechanism is INERT without a live drag, and fires for ALL
+# THREE authoring kinds (blend-edge, blend-body, handle). The no-drag control
+# frames paint the COMMITTED document values exactly (every pre-part-19 frame
+# stays byte-identical - the additive-witness contract); a mid-drag frame paints
+# the PROVISIONAL position instead. Witnesses: the blend control's shade sits at
+# the committed window while the edge-drag mid-drag frame shows it at the
+# provisional window (and the doc is untouched mid-drag); the handle control's
+# white glyph sits at the committed offset while the handle-drag mid-drag frame
+# shows it at the provisional offset (doc untouched). Together with AO's body
+# kind this pins the uniformity claim: all three kinds ride the SAME DragState
+# provisional mechanism.
+# ---------------------------------------------------------------
+cat > "$WORK/ap_blendctrl.script" <<'EOF'
+select 0
+animseek 0
+key 104
+EOF
+cat > "$WORK/ap_edgemid.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 742 400
+dragmove 810 400
+save AP_EDGEMID
+EOF
+sed -i '' "s|AP_EDGEMID|$WORK/runApedgemid/AP_EDGEMID|" "$WORK/ap_edgemid.script" 2>/dev/null || sed -i "s|AP_EDGEMID|$WORK/runApedgemid/AP_EDGEMID|" "$WORK/ap_edgemid.script"
+mkdir -p "$WORK/runApblendctrl" "$WORK/runApedgemid"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ap_blendctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runApblendctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ao.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/apblendctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ap_edgemid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runApedgemid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ao.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/apedgemid.out" 2>&1
+for f in apblendctrl apedgemid; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AP $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# Handle seed (a handled key so the glyph paints): Root + walk clip, t=0 key
+# handled out(0.25,0.5)/in(-0.25,0.5).
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {
+    "version": 3,
+    "nodes": [node("Root", "", 0.0, 0.0, 0.0)],
+    "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+    "anims": [
+        {"node": "Root", "name": "walk", "duration": 2.0, "is_loop": False,
+         "tracks": [
+            {"channel": "px", "keys": [
+                {"t": 0.0, "v": 0.0, "handles": {"in_dx": -0.25, "in_dy": 0.5, "out_dx": 0.25, "out_dy": 0.5}},
+                {"t": 2.0, "v": 4.0}
+            ], "qkeys": []}
+         ]}
+    ]
+}
+with open(work + "/seed_ap.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_ap.json written (Root + walk clip, t=0 key handled)")
+PYEOF
+cat > "$WORK/ap_handctrl.script" <<'EOF'
+select 0
+animseek 0
+key 104
+EOF
+cat > "$WORK/ap_handmid.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 709 546
+dragmove 810 526
+save AP_HANDMID
+EOF
+sed -i '' "s|AP_HANDMID|$WORK/runAphandmid/AP_HANDMID|" "$WORK/ap_handmid.script" 2>/dev/null || sed -i "s|AP_HANDMID|$WORK/runAphandmid/AP_HANDMID|" "$WORK/ap_handmid.script"
+mkdir -p "$WORK/runAphandctrl" "$WORK/runAphandmid"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ap_handctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAphandctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ap.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aphandctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ap_handmid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAphandmid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ap.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aphandmid.out" 2>&1
+for f in aphandctrl aphandmid; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AP $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag move kind=blendedge node=Root edge=start x=810 y=400 pending start=1 dur=0.5" "$WORK/apedgemid.out" || { echo "FAIL: AP edge-move pending marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=handle node=Root side=out x=810 y=526 pending dx=1 dy=2" "$WORK/aphandmid.out" || { echo "FAIL: AP handle-move pending marker missing"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+# Edge-drag mid-drag: the doc is UNTOUCHED (the window is still [0.5, 1.0]).
+m = json.load(open(work + "/runApedgemid/AP_EDGEMID"))
+bm = m["blends"][0]
+assert bm["start"] == 0.5 and bm["duration"] == 1.0, "edge drag mutated the doc mid-gesture: %s" % (bm,)
+# Handle-drag mid-drag: the doc is UNTOUCHED (the OUT offset is still 0.25).
+h = json.load(open(work + "/runAphandmid/AP_HANDMID"))
+hh = h["anims"][0]["tracks"][0]["keys"][0]["handles"]
+assert hh["out_dx"] == 0.25 and hh["out_dy"] == 0.5, "handle drag mutated the doc mid-gesture: %s" % (hh,)
+print("ap json witnesses ok (edge-mid doc untouched [0.5,1], handle-mid doc untouched out(0.25,0.5))")
+PYEOF
+APP_RC=$?
+set -e
+[ "$APP_RC" = "0" ] || { echo "FAIL: scenario AP json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+BLEND = (120, 70, 200)
+SEL = (255, 255, 255)
+# EDGE live preview: the control shade spans [742, 878); the edge drag's
+# provisional window [1.0, 1.5] paints [810, 878). The LEFT band [742, 810) is
+# FULL in the control and EMPTY mid-drag; the provisional band [810, 878) stays
+# shaded in both. (The control's [810,878) is part of its committed shade.)
+bc = work + "/runApblendctrl/scene_editor.bmp"
+em = work + "/runApedgemid/scene_editor.bmp"
+c_left = count_color(bc, *BLEND, y0=396, y1=438, x0=742, x1=810)
+e_left = count_color(em, *BLEND, y0=396, y1=438, x0=742, x1=810)
+e_prov = count_color(em, *BLEND, y0=396, y1=438, x0=810, x1=878)
+print("ap edge px: ctrl-left=%d mid-left=%d mid-provisional=%d" % (c_left, e_left, e_prov))
+assert c_left > 100, "control shade left band empty (preview inert control broken?)"
+assert e_left == 0, "EDGE mid-drag kept the old shade left band (%d) - live preview NOT firing" % e_left
+assert e_prov > 100, "edge mid-drag provisional band empty"
+# HANDLE live preview: the control's white glyph paints at (709, 546); the
+# handle drag's provisional offset (1, 2) lands it at (810, 526). Old footprint
+# [708,711)x[545,548) FULL in control -> EMPTY mid-drag; new footprint
+# [809,812)x[525,528) EMPTY in control -> FULL mid-drag (9px each).
+hc = work + "/runAphandctrl/scene_editor.bmp"
+hm = work + "/runAphandmid/scene_editor.bmp"
+c_old = count_color(hc, *SEL, y0=545, y1=548, x0=708, x1=711)
+m_old = count_color(hm, *SEL, y0=545, y1=548, x0=708, x1=711)
+c_new = count_color(hc, *SEL, y0=525, y1=528, x0=809, x1=812)
+m_new = count_color(hm, *SEL, y0=525, y1=528, x0=809, x1=812)
+print("ap handle px: old ctrl=%d mid=%d | new ctrl=%d mid=%d" % (c_old, m_old, c_new, m_new))
+assert c_old == 9, "control glyph footprint incomplete (%d)" % c_old
+assert m_old == 0, "HANDLE mid-drag kept the old glyph (%d) - live preview NOT firing" % m_old
+assert c_new == 0, "control painted the provisional footprint (%d)" % c_new
+assert m_new == 9, "handle mid-drag provisional footprint incomplete (%d)" % m_new
+PYEOF
+APQ_RC=$?
+set -e
+[ "$APQ_RC" = "0" ] || { echo "FAIL: scenario AP pixel probe"; exit 1; }
+echo "scenario AP green (live preview inert without a drag - control frames paint committed values; edge + handle mid-drag frames paint provisional positions; docs untouched mid-drag - uniformity across all three kinds pinned)"
+
+echo "scene-editor check: all stages green (core oracles + 46 headless scenarios)"

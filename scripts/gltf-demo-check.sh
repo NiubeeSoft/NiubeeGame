@@ -142,6 +142,21 @@
 # and mat-mr (the PBR metallic/roughness crossover: binary-ignore framediff 0 +
 # PBR-consumes framediff > 0). The new greps below are ADDITIVE; ALL standing
 # [gdg] lines stay BYTE-IDENTICAL (measured subsequence check).
+# ARC-C-PART-13 EXTENSION (the import arc's top remaining item - GPU sampler
+# application): the same leg renders two embedded witness GLBs (GDG_RP /
+# GDG_MIRROR - the GD2 quad geometry with UVs spanning u in [0,1.5] / [-1.5,0]
+# and a 64x64 quadrant texture at 256-aligned bytesPerRow) through the
+# per-texture sampler setters: sam-import/sam-mirror-import (shape), sam-enums
+# (the declared glTF sampler enums ride the GltfTex records verbatim),
+# sam-neutral (the explicit CLAMP+LINEAR bridge == today's fixed-convention
+# frame BYTE-IDENTICALLY + determinism under the bridge), sam-repeat (REPEAT
+# wrap at the u>1 probe + the CLAMP control teeth), sam-filter (NEAREST-vs-
+# LINEAR framediff > 0, shell-side re-derived), sam-mirror (MIRRORED_REPEAT
+# triangle-wave pair + the REPEAT swap-control teeth), sam-det (twin-render
+# identity), sam-refuse (kind battery + unknown-enum fail-safe acceptance +
+# the clear cycle restoring the default frame byte-identically). The new
+# greps below are ADDITIVE; ALL standing [gdg] lines stay BYTE-IDENTICAL
+# (measured diff against the pre-change capture: 53/53 lines).
 # Exits non-zero on any mismatch.
 set -eu
 cd "$(dirname "$0")/.."
@@ -565,6 +580,29 @@ NMD=$(sed -nE 's/^\[gdg\] nrm-mirror-oracle=true\/true differs=true framediff=([
 grep -q "\[gdg\] nrm-absent=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg NRM-absent byte-identity"; exit 1; }
 grep -q "\[gdg\] nrm-gate-fallback=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg partial-tangent gate fallback"; exit 1; }
 grep -q "\[gdg\] nrm-det=true vs-n3=true framediff=0 n3-framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg NRM determinism"; exit 1; }
+# ---- Arc C part 13 GPU-lane SAMPLER witnesses (native GPU leg) ----
+# The import arc's top remaining item closed GPU-side: per-texture sampler
+# objects built from the stored glTF enums replace the fixed shared sampler
+# where the enums demand it. EXACT-BYTE oracles (the in-binary design note
+# documents the quadrant-fold derivations; probe placement stays inside solid
+# texel regions so the backend's half-texel LINEAR convention cannot move a
+# probe out of its quadrant); the standing [gdg] lines above stay BYTE-
+# IDENTICAL (measured diff against the pre-change capture: 53/53 lines).
+grep -q "\[gdg\] sam-import=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg sampler scene import shape"; exit 1; }
+grep -q "\[gdg\] sam-mirror-import=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg mirror sampler scene import shape"; exit 1; }
+grep -q "\[gdg\] sam-enums=true rp=(10497,33071,9985,9985) mir=(33648,33071,9985,9985)" "$WORK/gpu.out" || { echo "FAIL: GPU leg declared sampler enum oracle (REPEAT / MIRRORED_REPEAT verbatim)"; exit 1; }
+grep -q "\[gdg\] sam-neutral=true det-framediff=0 restore-framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg sampler neutrality (CLAMP+LINEAR bridge == default frame + determinism)"; exit 1; }
+grep -q "\[gdg\] sam-repeat=true a=(200,40,40) b=(200,40,40) clamp-b=(40,160,60)" "$WORK/gpu.out" || { echo "FAIL: GPU leg REPEAT wrap oracle + CLAMP control teeth"; exit 1; }
+grep -q "\[gdg\] sam-filter=true ndiff=[0-9]\+ nb=(200,40,40) lb=(200,40,40)" "$WORK/gpu.out" || { echo "FAIL: GPU leg NEAREST-vs-LINEAR divergence pair"; exit 1; }
+# Shell-side arithmetic on the filter-divergence framediff (the binary prints
+# it; the >0 claim is re-derived here independently - a zero would mean the
+# filter enums were NOT consumed and the witness vacuous).
+FND=$(sed -nE 's/^\[gdg\] sam-filter=true ndiff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$FND" ] || { echo "FAIL: sam-filter ndiff line missing"; exit 1; }
+[ "$FND" -gt 0 ] || { echo "FAIL: NEAREST-vs-LINEAR divergence vacuous (ndiff $FND)"; exit 1; }
+grep -q "\[gdg\] sam-mirror=true p1=(200,40,40) p2=(40,160,60) swap-p1=(40,160,60) swap-p2=(200,40,40)" "$WORK/gpu.out" || { echo "FAIL: GPU leg MIRRORED_REPEAT triangle-wave pair + REPEAT swap-control teeth"; exit 1; }
+grep -q "\[gdg\] sam-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg sampler determinism"; exit 1; }
+grep -q "\[gdg\] sam-refuse=true k4-rc=1 kneg-rc=1 ck4-rc=1 unk-rc=0 clear-rc=0 restore-framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg sampler refusal battery + unknown-enum fail-safe + clear-cycle restore identity"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse)"

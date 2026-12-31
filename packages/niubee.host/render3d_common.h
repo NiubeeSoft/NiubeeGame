@@ -1873,6 +1873,110 @@ int nh3d_draw_mesh_tan(const Nh3dHost *h, const float *verts, uint64_t nv,
                        const float *light, float ambient, int clear_first);
 int nh3d_set_material_nrm_scale(const Nh3dHost *h, float scale);
 
+// ---- Arc C part 13: GPU SAMPLER APPLICATION (per-texture sampler objects
+// from the stored glTF enums) ------------------------------------------------
+// The import arc's TOP remaining item closed: "GPU sampler application (host
+// follow-up) - the CPU arm now supplies the full consumption vocabulary to
+// mirror (wrap modes, AND-filter rule, MIPMAP-degradation map, byte-domain
+// bilinear + round-half-up quantization). Host still samples fixed
+// LINEAR/LINEAR + repeat via one shared sampler". The R136 CPU arm landed the
+// sampler ENUM consumption in sw3d (REPEAT/MIRRORED_REPEAT/CLAMP wrap +
+// NEAREST/LINEAR + deterministic MIPMAP degradation + the AND-filter rule);
+// this arc brings the GPU lane to parity: per-texture sampler objects built
+// from the stored glTF enums (GltfTex.wrap_s/wrap_t/min_filter/mag_filter,
+// R124 extraction), replacing the fixed shared sampler where the enums demand
+// it.
+//
+// THE P0 PROBE VERDICTS (macOS arm64 / vendored wgpu-native v29.0.1.1 / real
+// Metal; throwaway standalone probe, deleted after landing - the house
+// abort-trap discipline):
+//   (a) ENUM MAPPINGS VALIDATE: every combination of the glTF enum sets
+//       (5 wraps incl. unknown x 7 mins incl. unknown x 4 mags incl. unknown
+//       = 140 combos) creates a sampler cleanly - zero failures, zero
+//       uncaptured errors. The mapping (render3d_common.c's
+//       nh3d_gltf_* helpers): wrap 10497 -> Repeat, 33648 -> MirrorRepeat,
+//       33071 + UNKNOWN -> ClampToEdge (the CPU arm's sw_wrap_c unknown
+//       branch mirrored); mag 9985 -> Linear, else Nearest (the AND-rule's
+//       fail-safe-to-sharp outcome mirrored); min -> (minFilter, mipmapFilter)
+//       PAIRS: 9728/9984 -> (Nearest, Nearest), 9985/9986 -> (Linear,
+//       Nearest), 9987 -> (Linear, Linear), unknown -> (Nearest, Nearest).
+//   (b) MIPMAP-ON-SINGLE-LEVEL HAS NO ERROR CLASS: the WebGPU C API carries
+//       NO combined mipmap filter enums (WGPUFilterMode is Nearest|Linear;
+//       between-level selection rides the SEPARATE mipmapFilter field), so
+//       the CPU lane's sw_mip_degrade map IS the within-level component of
+//       the GPU pair mapping - the GPU mirrors the degradation rather than
+//       diverging from it. The mip-inert probe measured (Linear, Linear) vs
+//       (Linear, Nearest) and (Nearest, Linear) vs (Nearest, Nearest)
+//       BYTE-IDENTICAL on a 64x64 single-level texture minified to LOD ~3.5
+//       into an 8x8 target with zero uncaptured errors: mipmapFilter is INERT
+//       on the single-level textures png_decode uploads, so the MIPMAP
+//       variants resolve to their base filter's behavior EXACTLY as the CPU
+//       degradation predicts. Direct pair mapping chosen (future-proof: a
+//       future mip-chain upload starts honoring the MIPMAP filters with no
+//       code change).
+//   (c) PER-TEXTURE SAMPLERS FEASIBLE: one bind group / layout carrying TWO
+//       texture bindings + TWO sampler bindings with DIFFERENT samplers
+//       renders the REPEAT result on one half and the CLAMP result on the
+//       other at IDENTICAL coordinates (the multi-samp probe); the SAME
+//       sampler handle aliased across two sampler bindings is legal (the
+//       multi-alias probe). Error class: a COMPARISON sampler bound into a
+//       Filtering entry fires the uncaptured callback and returns a NON-NULL
+//       handle with the counter dirty (the err-samp probe - the R117 errbind
+//       class for samplers; the new setters never create comparison samplers,
+//       but the rebuild windows stay counter-gated regardless).
+//   (d) REBIND INTERACTION: sampler swap + group rebuild lands (the rebind
+//       probe: group A captures REPEAT, group B CLAMP, two draws differ
+//       exactly as predicted). Samplers are resolution-STABLE like views (the
+//       R136 finding generalized): the resize rebuild list gains NO new
+//       capture sites - the rebind helpers recapture the CURRENT overrides
+//       live, exactly like the slot views.
+//   (e) BASELINE ADDRESS-MODE CORRECTION: the task brief's "fixed LINEAR/
+//       LINEAR + repeat" premise is WRONG about the address mode - the
+//       WGPU_SAMPLER_DESCRIPTOR_INIT sentinel (Undefined) resolves to
+//       CLAMP_TO_EDGE on v29/Metal (the addr-base/addr-nearest probes: a
+//       u>1 sample reads the CLAMPED edge texel under BOTH filter modes,
+//       matching webgpu.h's sentinel docs). The neutrality contract holds by
+//       CONSTRUCTION regardless: the default state binds h->sampler ITSELF
+//       (the SAME handle object), not merely an equivalent descriptor.
+//   (f) BACKEND CONVENTION NOTE (oracle placement): NEAREST selection follows
+//       floor(uv*size) with the address-mode fold applied first, while LINEAR
+//       blend weights carry the backend's half-texel convention (wgpu-native
+//       v29/Metal blends as if sampling at (texel_coord - 0.5) per axis - the
+//       conv/nmap/scan probes measured it exactly). The engine's standing
+//       witnesses are already convention-robust by design (probes sit deep
+//       inside solid texel regions); the part-13 witnesses follow the same
+//       discipline.
+//
+// THE LANDING: the mesh lane's layouts grow slot-SAMPLER bindings beside the
+// slot textures (main/PBR bindings 11/12/13 = MR/OCC/EMI; tan-NRM adds
+// binding 14 = NRM), each carrying an EFFECTIVE sampler handle - the module-
+// owned override when a setter installed one, else h->sampler ITSELF. The
+// atlas sampler rides binding 2 (main/PBR/PCF/cascade/skin/tan-NRM lanes -
+// twelve capture sites converted to nh3d_eff_samp) through the same effective-
+// handle shape via the override global. The four fragment stages consume the
+// per-slot samplers (fs_mesh/fs_mesh_alpha: occ_samp + emi_samp, mr_samp
+// declared-unused like mr_tex; fs_mesh_pbr: all three; fs_mesh_pbr_tbn: all
+// four). Setter architecture: SIBLING entries (additive-only discipline -
+// nh3d_set_slot_texture's signature does NOT grow, every existing caller
+// keeps compiling; the sampler lifecycle is independent of the pixel
+// lifecycle). Lifecycle: the slot-texture setter's shape verbatim (create ->
+// swap -> GATED rebuild -> install -> release the replaced override; the
+// host-owned default is NEVER released; rollback leaves the old state
+// byte-identically). The legacy 2D instance lane (nh_upload_atlas's own bind
+// group) keeps its shared sampler - documented scope (the mesh-lane family is
+// the import arc's surface). Per-host replication: four _3d wrappers per host
+// (the R102 field audit: mac/linux ow/oh cast, win client_w/client_h no cast);
+// package.blood's ffi.symbols allowlist gains the four symbols (R104).
+// DOCUMENTED DIVERGENCES (hardware-native semantics): the GPU switches mag/
+// min filtering by LOD where the CPU AND-rule requires BOTH knobs to agree on
+// LINEAR; the hardware wraps/filters natively where the CPU lane folds
+// coordinates in software; byte-domain bilinear + round-half-up quantization
+// is a CPU-lane software artifact (the GPU's UNORM path rounds at the store).
+int nh3d_set_atlas_sampler(const Nh3dHost *h, int wrap_s, int wrap_t, int min_filter, int mag_filter);
+int nh3d_clear_atlas_sampler(const Nh3dHost *h);
+int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, int min_filter, int mag_filter);
+int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind);
+
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs
 // through a dedicated pipeline variant of the host mesh lane, with FIXED

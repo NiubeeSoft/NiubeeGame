@@ -3667,6 +3667,25 @@ pub fn se_tl_marker_hit(l: SeLayout, row: u64, mx: u64, x: u64, y: u64) -> bool 
 // the window start fixed (duration = new_end - start). The app's dispatch
 // composes this with se_timeline_time_at (the pointer-x -> time inverse) and
 // commits at gesture-end through se_blend_edit (ONE snapshot per gesture).
+//
+// WINDOW-BODY DRAG (Arc D deepening part 19 - drag UX completion): the shade
+// INTERIOR between the two edge bands becomes a third target (se_blend_body_at).
+// CONVENTION (decided + documented): TRANSLATE - grabbing the body slides the
+// WHOLE window (start follows the pointer delta, duration stays FIXED). This is
+// Godot's AnimationPlayer clip-move idiom (drag the clip body -> translate the
+// clip); the STRETCH alternative was assessed and rejected because it is
+// AMBIGUOUS (which edge anchors while the other follows? a body grab carries no
+// edge preference) and because translate composes cleanly with se_blend_edit's
+// gates (duration > 0 is preserved by translation, so the edit never degenerates
+// the weight ramp). HIT PRIORITY: edges beat interior - a point inside either
+// edge's grab zone resolves to that edge, NEVER to the body (the nearest-edge-
+// wins discipline extended: the body band is strictly the interior left AFTER
+// the edge bands claim their pixels). A narrow shade (< 2*GRAB wide) has NO body
+// band at all (every interior pixel is within GRAB of an edge), so it collapses
+// to its edges exactly as before. The app's dispatch composes the translate with
+// se_timeline_time_at (pointer delta in time units) and commits at gesture-end
+// through se_blend_edit (ONE snapshot per gesture), clamping the slid window
+// into [0, dur] so it never leaves the visible axis.
 
 /// Blend-edge identifiers (the drag dispatch maps them to the anchor rule; the
 /// marker witnesses print the WORDS via the app's label helper). Pure.
@@ -3719,6 +3738,47 @@ pub fn se_blend_edge_at(l: SeLayout, start: f32, duration: f32, dur: f32, row_y:
     if d0 <= SE_BLEND_EDGE_GRAB && d0 <= d1 { return SE_BLEND_EDGE_START }
     if d1 <= SE_BLEND_EDGE_GRAB { return SE_BLEND_EDGE_END }
     return SE_BLEND_EDGE_NONE
+}
+
+/// Which blend-window BODY band (if any) the window-space point (x, y) grabs
+/// (Arc D deepening part 19): true when the point sits inside the painted
+/// shade's row band [row_y, row_y + band_h) (half-open, the paint's fill_rect
+/// extent) AND strictly inside the shade's x span [x0, x1) AND OUTSIDE both
+/// edges' grab zones - the EDGES BEAT INTERIOR priority encoded self-contained
+/// (a point within SE_BLEND_EDGE_GRAB of either edge belongs to that edge, so
+/// the body resolver refuses it; the dispatch tries the edge hit-test FIRST and
+/// only falls through here, but the exclusion makes this predicate correct in
+/// isolation too). A degenerate shade (x1 <= x0) has no body. Points outside the
+/// band, beyond the shade, or inside an edge band return false (fail-closed).
+/// Pure.
+pub fn se_blend_body_at(l: SeLayout, start: f32, duration: f32, dur: f32, row_y: u64, band_h: u64, x: u64, y: u64) -> bool {
+    if y < row_y || y >= row_y + band_h { return false }
+    let x0 = se_blend_shade_x0(l, start, dur)
+    let x1 = se_blend_shade_x1(l, start, duration, dur)
+    if x1 <= x0 { return false }
+    // Edges beat interior: a point inside either grab zone is an edge target.
+    let d0 = se_blend_edge_dist(x, x0)
+    let d1 = se_blend_edge_dist(x, x1)
+    if d0 <= SE_BLEND_EDGE_GRAB { return false }
+    if d1 <= SE_BLEND_EDGE_GRAB { return false }
+    return x >= x0 && x < x1
+}
+
+/// The pending blend window a BODY drag's pointer addresses (Arc D deepening
+/// part 19 - the TRANSLATE applier): the whole window slides by `dt` seconds
+/// (the pointer's time-axis delta since the press), duration stays FIXED at
+/// `base_dur`. The slid start clamps into [0, max(0, dur - base_dur)] so the
+/// window never leaves the visible axis and duration > 0 always survives (the
+/// se_blend_edit gate stays satisfiable by construction). `dt <= 0` slides left
+/// (clamped at 0), `dt` large slides right (clamped at the axis end). The result
+/// feeds se_blend_edit at gesture-END (ONE snapshot per gesture); MOVE prints it
+/// as the mid-gesture witness AND parks it as the provisional render state. Pure.
+pub fn se_blend_body_shift(base_start: f32, base_dur: f32, dur: f32, dt: f32) -> (f32, f32) {
+    let room = dur - base_dur
+    if room < 0.0f32 { room = 0.0f32 }
+    let ns = base_start + dt
+    let cs = if ns < 0.0f32 { 0.0f32 } else { if ns > room { room } else { ns } }
+    return (cs, base_dur)
 }
 
 // Curve-view coordinate bridge (Arc D deepening part 18): the Bezier-handle
