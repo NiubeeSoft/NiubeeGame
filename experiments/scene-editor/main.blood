@@ -250,6 +250,24 @@ namespace scene.editor
 // (the single-window framebuffer architecture is the host pattern; this
 // per-pane state IS the prerequisite - documented).
 //
+// BUTTON DISCRIMINATION (Arc D deepening part 26): pkg/ui's event model
+// DOES carry button identity - EV_DOWN/EV_UP `mods` bits 16..17 (the
+// package's BUTTON_SHIFT/BUTTON_MASK wire contract: 0 = Left, 1 = Right,
+// 2 = Middle) decode into InputKind.Down { button } for every on_input
+// handler, and the routing itself never clicks or drags a control on a
+// non-left press (non-left Downs route to the nearest Flag.Down input
+// handler; right presses continue past .Pass to on_right_click). The editor
+// consumed that identity at last: se_ptr_reply binds the Down's button -
+// LEFT keeps the legacy zone-gate + MenuClickAt path byte-for-byte, while
+// RIGHT/MIDDLE take a distinct branch ahead of the gates and queue .BtnAt
+// (on() maps it onto the SE_APP_BTN_RIGHT/MIDDLE pseudo-ops, which resolve
+// the pane and print "[se] btn <word> x=.. y=.. pane=.. unbound" - the
+// documented hook point for context menus / panning; NO seek/select/drag
+// conflation). The injection hooks grew the optional trailing btn word
+// (pointer/drag/dragdown/dragup; dragmove REFUSES it - EV_MOVE carries no
+// button bits). Play-lock: the btn acts sit under the blanket pseudo-op lock
+// (no router exemption - they are terminal recognizers, not routers).
+//
 // POINTER DRAG OPERATIONS (Arc D deepening part 14): the editor's first
 // continuous-pointer interaction layer, consuming pkg/ui's View.on_drag
 // surface (DragEvent Start/Move/End/Cancel) on the whole-editor image node
@@ -419,7 +437,7 @@ namespace scene.editor
 // mid-play (the pick follows the document's authored pose; the instance's
 // plan may differ).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 } }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 } }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -534,6 +552,17 @@ const SE_APP_DRAG_CANCEL: u64 = 123u64
 // persistence - the layout precedent).
 const SE_APP_SCROLL_TL: u64 = 124u64
 const SE_APP_SCROLL_PROPS: u64 = 125u64
+/// Non-left pointer-button acts (Arc D deepening part 26 - button
+/// discrimination): the kind rides the opcode (the SE_APP_DRAG_* family
+/// precedent); the point rides the ClickAt-style x * 1000 + y payload (the
+/// drain decodes with integer division, exactly like SE_APP_CLICK). Both sit
+/// ABOVE SE_APP_PSEUDO_BASE, so the blanket play-lock covers them WITHOUT a
+/// router exemption: unlike CLICK (a pure router whose resolved op carries
+/// its own lock semantics) these acts are terminal recognizers, and a future
+/// context-menu / pan binding could carry document intent - the conservative
+/// lock stays until that design lands.
+const SE_APP_BTN_RIGHT: u64 = 126u64
+const SE_APP_BTN_MIDDLE: u64 = 127u64
 /// Drag gesture kinds (DragState.kind - the marker witnesses print WORDS via
 /// se_drag_kind_label, never bare numbers).
 const SE_DRAG_KIND_NONE: u64 = 0u64
@@ -1038,6 +1067,8 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_LAYOUT_PANE_CYCLE { return "layoutpanecycle" }
     if op == SE_APP_LAYOUT_RESIZE { return "layoutresize" }
     if op == SE_APP_CLICK { return "click" }
+    if op == SE_APP_BTN_RIGHT { return "btnright" }
+    if op == SE_APP_BTN_MIDDLE { return "btnmiddle" }
     if op == SE_APP_SCROLL_TL { return "scrolltl" }
     if op == SE_APP_SCROLL_PROPS { return "scrollprops" }
     if op == SE_APP_NUDGE_X { return "nudge-x" }
@@ -2265,6 +2296,30 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         say("[se] layout resize pane=${se_pane_label(pane)} dim=${se_dim_label(dim)} from=${from} to=${to}\n")?
         return niubee.runtime.SE_OK
     }
+    // Non-left pointer buttons (Arc D deepening part 26 - button
+    // discrimination): RECOGNIZED distinctly, never conflated with the
+    // left-click family. The press resolves its pane against the layout
+    // mirror and prints the unbound marker - mutating NOTHING (no seek, no
+    // select, no drag grip: se_ptr_reply's distinct branch consumed the
+    // press before the zone gates, and pkg/ui never forms a grip for a
+    // non-left press anyway). This is the documented hook point for the
+    // Godot-class parity items (right -> context menu / property editing,
+    // middle -> pan); until those land the act is a POSITIVE recognition
+    // no-op - SE_OK, not a refusal: a well-formed press on an unbound button
+    // is not malformed input, and strict mode stays green (the K-scenario
+    // discipline keeps refusals for actual fail-closed forms). Play-lock:
+    // the blanket pseudo-op rule covers these (no router exemption - see the
+    // opcode doc); a mid-play right press refuses reason=playing like every
+    // other edit-family pseudo-op. Coordinates ride the ClickAt-style packed
+    // payload (the drain decodes with integer division - exact here).
+    if op == SE_APP_BTN_RIGHT || op == SE_APP_BTN_MIDDLE {
+        let x = cmd.num.to_u64()
+        let y = cmd.py.to_u64()
+        let pane = niubee.runtime.se_layout_hit_test(eui.layout, x, y)
+        let bw = if op == SE_APP_BTN_RIGHT { "right".clone() } else { "middle".clone() }
+        say("[se] btn ${bw} x=${x} y=${y} pane=${se_pane_label(pane)} unbound\n")?
+        return niubee.runtime.SE_OK
+    }
     // Pointer click routing (Arc D deepening part 13): the image node's
     // on_input Down handler queues ONE ClickAt per pointer press (the window
     // path) or a synthetic EV_DOWN through route_event_with (the headless
@@ -3192,16 +3247,36 @@ fn se_clamp_coord(v: f32, hi: u64) -> u64 {
 /// handler path (pkg/ui step routing), so armed drags never interleave hover
 /// acts. The bounds check fails closed as before; the `_ => .Pass` arm keeps
 /// future InputKind variants source-compatible (the package's own contract).
-/// BUTTON DISCRIMINATION (the R134 defect #2 note): this handler stays
-/// button-blind - right/middle presses fire the left-click paths; button
-/// discrimination remains a future pointer-semantics pass (this arc adds
-/// zones, not button semantics - documented choice).
+/// BUTTON DISCRIMINATION (Arc D deepening part 26): the handler binds the
+/// Down event's button (InputKind.Down { button } - pkg/ui decodes it from
+/// the EV_DOWN/EV_UP `mods` bits 16..17, the shell's own packing). LEFT is
+/// the legacy path UNCHANGED (the zone gates + MenuClickAt routing above);
+/// RIGHT/MIDDLE take a DISTINCT branch BEFORE the zone gates: they queue
+/// .BtnAt (on() maps it onto the SE_APP_BTN_* pseudo-ops, which resolve the
+/// pane and print the unbound marker - NO seek/select/drag conflation). The
+/// branch sits ahead of the lmode/hedit Pass gates on purpose: those gates
+/// exist so a LEFT press resumes into drag-grip creation, and pkg/ui never
+/// forms a grip for a non-left press anyway - passing one through would buy
+/// nothing and cost the recognition witness. The reply CONSUMES the press
+/// (.Send latches the engine's capture bookkeeping until the matching Up -
+/// documented engine behavior; the mask does not cover Up, the engine owns
+/// the release). Fail-safe direction: an unrecognized button can NEVER reach
+/// the left-click family; the exhaustive ui.Button match forces a compile-
+/// time decision if pkg/ui ever grows a variant.
 fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool) -> ui.Reply<Msg> {
     match ev.kind {
-        .Down => {
+        .Down { button } => {
             if ev.x >= 0.0f32 && ev.x < SE_WIN_W.to_f32() && ev.y >= 0.0f32 && ev.y < SE_WIN_H.to_f32() {
                 let xi = ev.x.to_u64()
                 let yi = ev.y.to_u64()
+                let bcode = match button {
+                    .Left => niubee.runtime.SE_BTN_LEFT
+                    .Right => niubee.runtime.SE_BTN_RIGHT
+                    .Middle => niubee.runtime.SE_BTN_MIDDLE
+                }
+                if bcode != niubee.runtime.SE_BTN_LEFT {
+                    return ui.Reply.Send(.BtnAt { x: xi, y: yi, btn: bcode })
+                }
                 if lmode && niubee.runtime.se_splitter_at(lay, xi, yi) != niubee.runtime.SE_SPLIT_NONE {
                     return ui.Reply.Pass
                 }
@@ -3803,6 +3878,20 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // SE_ACT_MUL = 1_000_000, so the pair fits exactly). The loop drain
         // decodes with integer division before building the SeCommand.
         .ClickAt { x, y } => { st_push_act(mut s, SE_APP_CLICK, x * 1000u64 + y) }
+        // Non-left pointer button (Arc D deepening part 26): the kind rides
+        // the opcode (the DragEv family precedent - se_ptr_reply's distinct
+        // branch only ever delivers RIGHT/MIDDLE here); the point rides the
+        // ClickAt-style x * 1000 + y payload. A LEFT code would mean the
+        // handler's discrimination regressed - the fail-safe DROP is the
+        // answer (never conflate with the left-click family); unreachable
+        // on the live path by construction.
+        .BtnAt { x, y, btn } => {
+            if btn == niubee.runtime.SE_BTN_RIGHT {
+                st_push_act(mut s, SE_APP_BTN_RIGHT, x * 1000u64 + y)
+            } else if btn == niubee.runtime.SE_BTN_MIDDLE {
+                st_push_act(mut s, SE_APP_BTN_MIDDLE, x * 1000u64 + y)
+            }
+        }
         // Pointer drag (Arc D deepening part 14): the image node's on_drag
         // handler delivers the engine's DragEvent lifecycle; the kind maps to
         // its pseudo-op and the window-space point rides the ClickAt-style
@@ -3926,7 +4015,7 @@ fn drain_acts(mut sess: niubee.runtime.EditorSession, mut meshes: Vec<niubee.run
         let apay = act % SE_ACT_MUL
         let anum = apay.to_f32()
         let apy = 0.0f32
-        if aop == SE_APP_CLICK || (aop >= SE_APP_DRAG_START && aop <= SE_APP_DRAG_CANCEL) {
+        if aop == SE_APP_CLICK || (aop >= SE_APP_DRAG_START && aop <= SE_APP_DRAG_CANCEL) || aop == SE_APP_BTN_RIGHT || aop == SE_APP_BTN_MIDDLE {
             anum = (apay / 1000u64).to_f32()
             apy = (apay % 1000u64).to_f32()
         }
@@ -3982,6 +4071,17 @@ fn se_inject_split(line: str) -> Vec<str> {
 fn se_has_prefix(line: str, pre: str) -> bool {
     let f = try { line.find_from(pre, 0u64)? } catch { _ => line.len() + 1u64 }
     return f == 0u64
+}
+
+/// Injected-event mods packing (Arc D deepening part 26): the button code
+/// rides pkg/ui's EV_DOWN/EV_UP wire contract - bits 16..17 via the package's
+/// own BUTTON_SHIFT constant (the native shells' packing, so an injected
+/// event decodes through input_meta_from_host EXACTLY like a real right/middle
+/// press). EV_MOVE carries NO button bits (its mods bits 16+ are the wheel-
+/// phase space), so move events stay mods 0 and the grammar REFUSES the word
+/// there (fail-closed badline - the arity gate's job). Pure.
+fn se_btn_mods(code: u64) -> u32 {
+    return code.to_u32() << ui.engine.BUTTON_SHIFT
 }
 
 // ------------------------------------------------- Windowed loop ---
@@ -4129,7 +4229,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
         // Arc D deepening part 13: TEST-HOOK line forms that exercise the
         // WINDOW path's input plumbing headlessly - they are NOT core grammar
         // (chrome interaction, like the keyboard twins):
-        //   pointer <x> <y>  synthetic EV_DOWN + EV_UP through the REAL pkg/ui
+        //   pointer <x> <y> [btn]  synthetic EV_DOWN + EV_UP through the REAL pkg/ui
         //                     routing (Window.route_event_with - the
         //                     contract-test mechanism): the image node's
         //                     on_input Down handler queues MenuClickAt (part
@@ -4141,6 +4241,14 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
         //                     engine consumes it for capture bookkeeping).
         //                     Wire coords ride HostEvent.a/b in 1/16 pt (the
         //                     mac shell's convention); mods 0 = left button.
+        //                     Part 26 (button discrimination): the OPTIONAL
+        //                     trailing btn word (left/right/middle - the
+        //                     se_ease_word precedent) packs the pkg/ui wire
+        //                     bits 16..17 into BOTH the Down and the Up (the
+        //                     package's EV_DOWN/EV_UP contract); a non-left
+        //                     press reaches se_ptr_reply's distinct branch
+        //                     (the BtnAt family) instead of the click router.
+        //                     Unknown words fail closed to badline.
         //   hover <x> <y>    synthetic EV_MOVE through the REAL routing (part
         //                     15): the Move-masked handler queues .HoverAt,
         //                     on() records the pointer position into the Copy
@@ -4159,9 +4267,16 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
         // exactly like grammar-command refusals do.
         if se_has_prefix(line, "pointer ") {
             let toks = se_inject_split(line)
-            let x_opt: Option<u64> = if toks.len() == 3u64 { try { .Some(std.num.parse_u64(toks[1])?) } catch { _ => .None } } else { .None }
-            let y_opt: Option<u64> = if toks.len() == 3u64 { try { .Some(std.num.parse_u64(toks[2])?) } catch { _ => .None } } else { .None }
-            if x_opt.is_none() || y_opt.is_none() {
+            // Part 26: the form takes EXACTLY 3 tokens (coords) or 4 (coords
+            // + trailing button word); anything else is a badline (the arity
+            // gate's job - no silent fallback).
+            let has_btn = toks.len() == 4u64
+            let x_opt: Option<u64> = if toks.len() == 3u64 || has_btn { try { .Some(std.num.parse_u64(toks[1])?) } catch { _ => .None } } else { .None }
+            let y_opt: Option<u64> = if toks.len() == 3u64 || has_btn { try { .Some(std.num.parse_u64(toks[2])?) } catch { _ => .None } } else { .None }
+            // The button word parses through the CORE vocabulary (fail-closed:
+            // unknown/case-folded words are None -> badline below).
+            let bcode_opt: Option<u64> = if has_btn { niubee.runtime.se_btn_code(toks[3]) } else { .Some(niubee.runtime.SE_BTN_LEFT) }
+            if x_opt.is_none() || y_opt.is_none() || bcode_opt.is_none() {
                 say("[se] badline line=${i} text=${line}\n")?
                 fails = fails + 1u64
                 i = i + 1u64
@@ -4169,14 +4284,15 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             let px = x_opt ?? 0u64
             let py = y_opt ?? 0u64
+            let bmods = se_btn_mods(bcode_opt ?? 0u64)
             // Present once so the positional event targets PRESENTED geometry
             // (route_event freezes pointer hit-testing on the last presented
             // layout - the engine's contract).
             let kind0 = scene.step_with(st, mut sh, text, draw)
             let _p0 = sh.present_offscreen(mut scene, kind0, scene.wants_frame())
             st.frames += 1u64
-            let evd = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: (px * 16u64).to_i32(), b: (py * 16u64).to_i32(), t_ns: inject_t }
-            let evu = ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: (px * 16u64).to_i32(), b: (py * 16u64).to_i32(), t_ns: inject_t + 1u64 }
+            let evd = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: bmods, a: (px * 16u64).to_i32(), b: (py * 16u64).to_i32(), t_ns: inject_t }
+            let evu = ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: bmods, a: (px * 16u64).to_i32(), b: (py * 16u64).to_i32(), t_ns: inject_t + 1u64 }
             inject_t = inject_t + 2u64
             // route_event_with returns false ONLY on EV_QUIT/w.quit - neither
             // applies to synthetic pointer events (fail-safe ignore, documented).
@@ -4406,31 +4522,50 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
         // (badline - the payload slot holds x * 1000 + y, so the window bounds
         // gate the parse); refusals from the drain count into strict-mode fails
         // exactly like the pointer/key hooks do.
+        // Part 26 (button discrimination): the OPTIONAL trailing btn word
+        // (left/right/middle - the se_ease_word precedent) packs the pkg/ui
+        // wire bits 16..17 into the EV_DOWN/EV_UP events ONLY: `drag` takes
+        // 5 or 6 tokens, `dragdown`/`dragup` take 3 or 4. `dragmove` REFUSES
+        // the word (badline): EV_MOVE carries no button bits - its mods bits
+        // 16+ are the wheel-phase space, so packing there would corrupt the
+        // package's own decoding (fail-closed discipline). A non-left Down
+        // reaches se_ptr_reply's distinct branch (the BtnAt family); pkg/ui
+        // never forms a drag grip for it, so the lifecycle witnesses stay
+        // absent while the recognition marker prints.
         if se_has_prefix(line, "drag ") || se_has_prefix(line, "dragdown ") || se_has_prefix(line, "dragmove ") || se_has_prefix(line, "dragup ") {
             let toks = se_inject_split(line)
             // The FORM is decided by PREFIX + arity together (a bare "drag"
             // line with fine-form arity is a badline, not a silent fallback -
             // the fail-closed discipline): the full gesture takes EXACTLY 5
-            // tokens, each fine form EXACTLY 3.
-            let is_full = se_has_prefix(line, "drag ") && toks.len() == 5u64
-            let is_fine = (se_has_prefix(line, "dragdown ") || se_has_prefix(line, "dragmove ") || se_has_prefix(line, "dragup ")) && toks.len() == 3u64
-            if !(is_full || is_fine) {
+            // tokens (or 6 with the part-26 button word), dragdown/dragup take
+            // EXACTLY 3 (or 4 with the word), dragmove takes EXACTLY 3 (the
+            // word is refused there - see the doc above).
+            let is_full = se_has_prefix(line, "drag ") && (toks.len() == 5u64 || toks.len() == 6u64)
+            let is_fine = (se_has_prefix(line, "dragdown ") || se_has_prefix(line, "dragup ")) && (toks.len() == 3u64 || toks.len() == 4u64)
+            let is_move = se_has_prefix(line, "dragmove ") && toks.len() == 3u64
+            if !(is_full || is_fine || is_move) {
                 say("[se] badline line=${i} text=${line}\n")?
                 fails = fails + 1u64
                 i = i + 1u64
                 continue
             }
             // Parse + bounds-gate every coordinate (fail-closed).
-            let c0_opt: Option<u64> = if is_full || is_fine { try { .Some(std.num.parse_u64(toks[1])?) } catch { _ => .None } } else { .None }
-            let c1_opt: Option<u64> = if is_full || is_fine { try { .Some(std.num.parse_u64(toks[2])?) } catch { _ => .None } } else { .None }
+            let c0_opt: Option<u64> = if is_full || is_fine || is_move { try { .Some(std.num.parse_u64(toks[1])?) } catch { _ => .None } } else { .None }
+            let c1_opt: Option<u64> = if is_full || is_fine || is_move { try { .Some(std.num.parse_u64(toks[2])?) } catch { _ => .None } } else { .None }
             let c2_opt: Option<u64> = if is_full { try { .Some(std.num.parse_u64(toks[3])?) } catch { _ => .None } } else { .None }
             let c3_opt: Option<u64> = if is_full { try { .Some(std.num.parse_u64(toks[4])?) } catch { _ => .None } } else { .None }
+            // The trailing button word (part 26): the full form carries it at
+            // toks[5], dragdown/dragup at toks[3]; absent = LEFT (the declared
+            // default, byte-neutral). Unknown words parse through the CORE
+            // vocabulary to None -> badline below (fail-closed).
+            let bcode_opt: Option<u64> = if is_full && toks.len() == 6u64 { niubee.runtime.se_btn_code(toks[5]) } else { if is_fine && toks.len() == 4u64 { niubee.runtime.se_btn_code(toks[3]) } else { .Some(niubee.runtime.SE_BTN_LEFT) } }
             let bad = false
-            if c0_opt.is_none() || c1_opt.is_none() || (is_full && (c2_opt.is_none() || c3_opt.is_none())) { bad = true }
+            if c0_opt.is_none() || c1_opt.is_none() || (is_full && (c2_opt.is_none() || c3_opt.is_none())) || bcode_opt.is_none() { bad = true }
             let cx0 = c0_opt ?? 0u64
             let cy0 = c1_opt ?? 0u64
             let cx1 = c2_opt ?? 0u64
             let cy1 = c3_opt ?? 0u64
+            let bmods = se_btn_mods(bcode_opt ?? 0u64)
             if !bad && (cx0 >= SE_WIN_W || cy0 >= SE_WIN_H) { bad = true }
             if is_full && (cx1 >= SE_WIN_W || cy1 >= SE_WIN_H) { bad = true }
             if bad {
@@ -4446,9 +4581,12 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             let _p0 = sh.present_offscreen(mut scene, kind0, scene.wants_frame())
             st.frames += 1u64
             if is_full {
-                let evd = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: (cx0 * 16u64).to_i32(), b: (cy0 * 16u64).to_i32(), t_ns: inject_t }
+                // Part 26: the button bits ride the Down/Up wire events ONLY -
+                // the Move keeps mods 0 (EV_MOVE carries no button identity;
+                // its mods bits 16+ are the wheel-phase space).
+                let evd = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: bmods, a: (cx0 * 16u64).to_i32(), b: (cy0 * 16u64).to_i32(), t_ns: inject_t }
                 let evm = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: (cx1 * 16u64).to_i32(), b: (cy1 * 16u64).to_i32(), t_ns: inject_t + 1u64 }
-                let evu = ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: (cx1 * 16u64).to_i32(), b: (cy1 * 16u64).to_i32(), t_ns: inject_t + 2u64 }
+                let evu = ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: bmods, a: (cx1 * 16u64).to_i32(), b: (cy1 * 16u64).to_i32(), t_ns: inject_t + 2u64 }
                 inject_t = inject_t + 3u64
                 let _ad = sh.route_event_with(evd, mut scene, mut st, draw, on)
                 let _am = sh.route_event_with(evm, mut scene, mut st, draw, on)
@@ -4479,7 +4617,10 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             // Fine-grained form: one event per line.
             let evkind = if se_has_prefix(line, "dragdown ") { ui.engine.EV_DOWN } else { if se_has_prefix(line, "dragmove ") { ui.engine.EV_MOVE } else { ui.engine.EV_UP } }
-            let evk = ui.engine.HostEvent { kind: evkind, mods: 0u32, a: (cx0 * 16u64).to_i32(), b: (cy0 * 16u64).to_i32(), t_ns: inject_t }
+            // Part 26: bmods carries the button bits for dragdown/dragup; the
+            // dragmove form never parses the word (badline above), so its
+            // bcode is the declared default LEFT and bmods is 0 by construction.
+            let evk = ui.engine.HostEvent { kind: evkind, mods: bmods, a: (cx0 * 16u64).to_i32(), b: (cy0 * 16u64).to_i32(), t_ns: inject_t }
             inject_t = inject_t + 1u64
             let _ae = sh.route_event_with(evk, mut scene, mut st, draw, on)
             let msgf = "SCRIPT drag".clone()

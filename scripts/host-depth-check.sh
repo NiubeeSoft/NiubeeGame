@@ -12100,6 +12100,324 @@ int main(int argc, char **argv) {
         CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BPX5 shadow all-lit restore rc");
         CHECK(nh3d_error_gen() == bpxgen0, "BPX5 error counter unchanged across the whole section");
     }
+    // SECTION BCA (Arc C part 20): CASCADE+uv1 COMPOSITION - the shader arc's
+    // TIER-1 item post-R145 ("CASCADE+uv1 [heaviest] - probe-verified
+    // mechanically feasible (R144 matrix (d)); the dedicated bind group
+    // captures BOTH slot-0 cascade views -> the new capture site mirrors the
+    // cascade rebind shape across resize sites 11/12 family; the part-19 PCF
+    // landing is the proven re-entry path extended to the cascade rebind").
+    // R145 landed PCF+uv1 via the dedicated 8-entry layout; THIS section
+    // witnesses the CASCADE composition via the DEDICATED 9-entry layout (the
+    // cascade variant's 8 bindings - TWO depth textures + CascU - + UvcU@8) +
+    // its OWN bind group/CascU uniform + the NEW dual-cascade-view resize
+    // capture site (scene-resize nb[] site 18 - the sites 11/12 rebind shape,
+    // each view passed EXPLICITLY from the freshly recreated set - + the
+    // slot-rebuild ninth pointer + the atlas-sampler-rebuild fourteenth entry).
+    // WITNESS CARRIER: the BPX quad family (camera E=(0,0,7); light malA=(0,0,1)
+    // - lam = 1.0 EXACT on the +Z normals; uv0=(0.4,0.4) -> the ATLAS's LEFT
+    // half (RED), uv1=(0.6,0.6) -> its RIGHT half (BLUE)). THE DISCRIMINATION
+    // requires a RENDERED cascade map: a CASTER quad (center (0.3,0,0.5), half
+    // 0.3) renders into the CASCADE maps ALONE (the binary map stays ALL-LIT -
+    // the F2 control); with light L=(0,0,1) the shadow falls straight down
+    // spanning world x in [0, 0.6] on the receiver plane z=0. The receiver sits
+    // at view distance 24 (the documented volume convention: eye 24 / near 8 /
+    // far 40) -> RANGE 1's hard select (the split at blend 0.5: mid ~ 20.94,
+    // band ~ 0.65; span1 starts ~ 20.30). The cascade stage's per-range
+    // comparison is SINGLE-TAP (unlike the PCF stage's box average), so F1
+    // (cascade ON + base ON -> the CASCADE-uv1 composition) and F2 (cascade
+    // OFF + base ON -> the binuv1 fall-through over the all-lit binary map)
+    // differ EXACTLY at the recorded shadow footprint: F1's B channel 0
+    // (deep-shadow) where F2's is 255 (all-lit) - NO penumbra class. The oracle
+    // arithmetic: c = btex * (0 + 1*lam) * sh = btex * sh (ambient 0); the BLUE
+    // texel's B channel carries sh (round(255*sh): deep-lit 255, deep-shadow
+    // 0). BGRA read order: [+0]=B [+1]=G [+2]=R [+3]=A.
+    {
+        int bcagen0 = nh3d_error_gen();
+        nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+        // ---- scene streams: the receiver quad (stride-60) + its uv1-less
+        // gate-failure twin + the caster quad (stride-32, cascade lane) ----
+        static float bcrecv[4 * 15];
+        static float bctw[4 * 15];
+        static float bccst[4 * 8];
+        static uint16_t bcidx[6] = { 0, 1, 2, 0, 2, 3 };
+        {
+            static const float rx[4] = { -2.0f, 2.0f, 2.0f, -2.0f };
+            static const float ry[4] = { -2.0f, -2.0f, 2.0f, 2.0f };
+            for (int k = 0; k < 4; k++) {
+                float *p = bcrecv + k * 15;
+                p[0] = rx[k]; p[1] = ry[k]; p[2] = 0.0f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;          // nrm +Z
+                p[6] = 0.4f; p[7] = 0.4f;                        // uv0 -> RED half
+                p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+                p[12] = 0.6f; p[13] = 0.6f;                      // uv1 -> BLUE half
+                p[14] = 1.0f;                                    // presence flag
+            }
+            memcpy(bctw, bcrecv, sizeof(bcrecv));
+            for (int k = 0; k < 4; k++) bctw[k * 15 + 14] = 0.0f; // gate-failure twin
+            // The caster: center (0.3, 0, 0.5), half 0.3, z=0.5 (BETWEEN the
+            // light and the receiver plane); stride-32 (pos3 nrm3 uv2).
+            static const float cx[4] = { 0.0f, 0.6f, 0.6f, 0.0f };
+            static const float cy[4] = { -0.3f, -0.3f, 0.3f, 0.3f };
+            static const float cuv[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+            for (int k = 0; k < 4; k++) {
+                float *p = bccst + k * 8;
+                p[0] = cx[k]; p[1] = cy[k]; p[2] = 0.5f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+                p[6] = cuv[k][0]; p[7] = cuv[k][1];
+            }
+        }
+        // ---- vp (the BPX on-axis shape) ----
+        static float bcP[16], bcV[16], bcp[16];
+        perspective(bcP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+        q_look_at(bcV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(bcp, bcP, bcV);
+        // ---- Spot probes (inline clip projection through bcp - column-major;
+        // the deep-shadow probe (0.3,0,0) inside the caster footprint, the
+        // deep-lit probe (-1.5,0,0) outside it - both on the receiver plane).
+        int bcsx = 0, bcsy = 0, bclx = 0, bcly = 0;
+        {
+            float cwv = bcp[3] * 0.3f + bcp[15];
+            float cxv = bcp[0] * 0.3f + bcp[12];
+            float cyv = bcp[1] * 0.3f + bcp[13];
+            bcsx = (int)((cxv / cwv * 0.5f + 0.5f) * (float)W);
+            bcsy = (int)((0.5f - cyv / cwv * 0.5f) * (float)H);
+            cwv = bcp[3] * -1.5f + bcp[15];
+            cxv = bcp[0] * -1.5f + bcp[12];
+            cyv = bcp[1] * -1.5f + bcp[13];
+            bclx = (int)((cxv / cwv * 0.5f + 0.5f) * (float)W);
+            bcly = (int)((0.5f - cyv / cwv * 0.5f) * (float)H);
+        }
+        // ---- BCX0 state: PBR OFF + MRT OFF + every route CLEAR + defaults ----
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "BCX0 PBR OFF (the binary lane) rc");
+        CHECK(nh3d_use_mrt_3d(0) == 0, "BCX0 MRT OFF rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "BCX0 unlit OFF rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BCX0 albedo WHITE rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BCX0 emission ZERO rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BCX0 alpha default rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "BCX0 occ strength default rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "BCX0 nrm scale default rc");
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "BCX0 MR route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "BCX0 NRM route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "BCX0 OCC route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "BCX0 EMI route clear rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BCX0 base route clear rc");
+        // The shadow volume resets to the BPX documented convention (half 8 /
+        // near 8 / far 40 / eye 24), the CASCADE knob ON (blend 0.5), and the
+        // map to ALL-LIT (light LAST so it clears whatever the setters touched;
+        // the invalidation policy extends to live cascade textures).
+        CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "BCX0 shadow volume reset rc");
+        CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "BCX0 eye distance reset rc");
+        CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "BCX0 cascade knob ON rc");
+        CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BCX0 shadow all-lit reset rc");
+        // ---- the witness atlas: left RED / right BLUE (the BPX carrier verbatim).
+        static uint8_t bcka[64 * 64 * 4];
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                size_t i = ((size_t)y * 64 + (size_t)x) * 4;
+                if (x < 32) { bcka[i] = 255; bcka[i+1] = 0;   bcka[i+2] = 0; }
+                else        { bcka[i] = 0;   bcka[i+1] = 0;   bcka[i+2] = 255; }
+                bcka[i+3] = 255;
+            }
+        }
+        CHECK(nh_upload_atlas(bcka, 64, 64) == 1, "BCX0 atlas upload rc");
+        // The rebuild trigger (the BPX witness's ordering-safe shape): the neutral
+        // CLAMP+LINEAR enums == today's fixed convention expressed as enums; the
+        // set recaptures the NEW atlas view in every live group.
+        CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "BCX0 atlas-sampler rebuild trigger rc");
+        // ---- the cascade maps: render the CASTER ALONE into BOTH ranges (the
+        // receiver never casts - it is drawn to the scene target AFTER this
+        // pass; the BINARY map stays ALL-LIT - the F2 control). ----
+        static const uint64_t bcvo[1] = { 0u };
+        static const uint64_t bcvn[1] = { 4u };
+        static const uint64_t bcio[1] = { 0u };
+        static const uint64_t bcin[1] = { 6u };
+        CHECK(nh3d_shadow_cascade_render_3d(bccst, 4, bcidx, 6, bcvo, bcvn, bcio, bcin, 1, 1) == 0,
+              "BCX caster cascade render rc");
+        #define BCA_DRAW(stream, amb, clear) \
+            nh_draw_mesh_uv1_3d((stream), 4, bcidx, 6, bcp, malA, (amb), (clear))
+        // ---- BCX1. DISCRIMINATION UNDER RENDERED CASCADE SHADOWING ----
+        // F1: cascade ON + base ON -> the CASCADE-uv1 composition (the gated
+        // uv1 sample modulated by the per-range SINGLE-TAP factor over the
+        // RENDERED caster cascade map). F2: cascade OFF + base ON + alpha 1.0
+        // -> the binuv1 fall-through (the SAME gated sample, the single-tap
+        // binary factor over the ALL-LIT binary map). The frames DIFFER exactly
+        // at the recorded shadow footprint (the cascade stage is single-tap per
+        // range - NO penumbra: F1's B channel is EXTREME everywhere, 0 inside
+        // the footprint and 255 outside; F2 is 255 everywhere on the quad). At
+        // every differing pixel: F2's B channel 255 (all-lit), F1's B channel 0
+        // (deep-shadow), and the hue channels are IDENTICAL (both zero on the
+        // BLUE texel - a uv0 mis-route would flip the R/G pattern).
+        CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "BCX1 base route ON rc");
+        static uint8_t bcf1[W * H * 4];
+        static uint8_t bcf2[W * H * 4];
+        CHECK(BCA_DRAW(bcrecv, 0.0f, 1) == 0, "BCX1 casc-uv1 draw rc");
+        CHECK(nh_composite() == 0, "BCX1 composite");
+        CHECK(nh_copy_pixels(bcf1, (size_t)(W * H * 4)) == 0, "BCX1 copy");
+        CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "BCX1 cascade OFF rc");
+        CHECK(BCA_DRAW(bcrecv, 0.0f, 1) == 0, "BCX1 binuv1 draw rc");
+        CHECK(nh_composite() == 0, "BCX1 composite 2");
+        CHECK(nh_copy_pixels(bcf2, (size_t)(W * H * 4)) == 0, "BCX1 copy 2");
+        int bcdiff = 0, bcdeep = 0, bchue = 0;
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                size_t i = ((size_t)y * W + (size_t)x) * 4;
+                if (bcf1[i] != bcf2[i] || bcf1[i+1] != bcf2[i+1] || bcf1[i+2] != bcf2[i+2]) {
+                    bcdiff++;
+                    if (bcf2[i] == 255 && bcf1[i] == 0) bcdeep++;
+                    if (bcf1[i+1] == bcf2[i+1] && bcf1[i+2] == bcf2[i+2]) bchue++;
+                }
+            }
+        }
+        printf("[hdcheck] BCA1 discrimination diff=%d deep=%d hue=%d\n", bcdiff, bcdeep, bchue);
+        CHECK(bcdiff > 0, "BCX1 the shadow footprint exists (casc-uv1 != binuv1 under rendered cascade shadowing)");
+        CHECK(bcdeep == bcdiff, "BCX1 EVERY differing pixel: F2 B=255 all-lit + F1 B=0 deep-shadow (the single-tap cascade factor is EXTREME)");
+        CHECK(bchue == bcdiff, "BCX1 EVERY differing pixel: hue channels identical (no uv0 mis-route)");
+        // The convergence face (the R103 N3 pattern): deep-extreme pixels are
+        // IDENTICAL across the two stages - count the converged extreme pixels
+        // (the quad's deep-lit regions away from the footprint).
+        int bcconv = 0;
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                size_t i = ((size_t)y * W + (size_t)x) * 4;
+                if (bcf1[i] == bcf2[i] && (bcf1[i] == 0 || bcf1[i] == 255) && bcf1[i+2] == 0 && bcf1[i+1] == 0) bcconv++;
+            }
+        }
+        printf("[hdcheck] BCA1 converged-extreme pixels=%d\n", bcconv);
+        CHECK(bcconv > 0, "BCX1 deep-extreme pixels CONVERGE across the two stages (the R103 N3 pattern)");
+        // The spot oracles: the deep-shadow probe reads BLACK EXACTLY (btex * 0)
+        // in F1 and the deep-lit probe reads BLUE EXACTLY in BOTH frames (the
+        // converged extreme).
+        CHECK(UPXC(bcf1, bcsx, bcsy, 0) == 0 && UPXC(bcf1, bcsx, bcsy, 1) == 0 && UPXC(bcf1, bcsx, bcsy, 2) == 0,
+              "BCX1 deep-shadow spot BLACK EXACT (the cascade map's recorded content consumed)");
+        CHECK(UPXC(bcf1, bclx, bcly, 0) == 255 && UPXC(bcf1, bclx, bcly, 1) == 0 && UPXC(bcf1, bclx, bcly, 2) == 0
+              && UPXC(bcf2, bclx, bcly, 0) == 255 && UPXC(bcf2, bclx, bcly, 1) == 0 && UPXC(bcf2, bclx, bcly, 2) == 0,
+              "BCX1 deep-lit spot BLUE EXACT in BOTH frames (convergence)");
+        // ---- BCX2. MESH-GATE INERTNESS through the CASCADE stage: the uv1-less
+        // twin + base ON -> the gate fails -> INERT-to-factors-only -> the
+        // white-literal btex -> out = white * lam * sh over the ALL-LIT map =
+        // WHITE (255,255,255) EXACTLY (NEVER a uv0 landing - the red-side
+        // bytes would show if the gate leaked; NEVER the blue-side bytes of
+        // BCX1's F1). The shadow state resets to ALL-LIT first (volume + eye +
+        // light LAST - the invalidation policy clears the live cascade maps).
+        CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "BCX2 shadow volume reset rc");
+        CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "BCX2 eye distance reset rc");
+        CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "BCX2 cascade ON rc");
+        CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BCX2 shadow all-lit reset rc");
+        static uint8_t bcf3[W * H * 4];
+        CHECK(BCA_DRAW(bctw, 0.0f, 1) == 0, "BCX2 gate-twin draw rc");
+        CHECK(nh_composite() == 0, "BCX2 composite");
+        CHECK(nh_copy_pixels(bcf3, (size_t)(W * H * 4)) == 0, "BCX2 copy");
+        CHECK(UPXC(bcf3, bcsx, bcsy, 0) == 255 && UPXC(bcf3, bcsx, bcsy, 1) == 255 && UPXC(bcf3, bcsx, bcsy, 2) == 255,
+              "BCX2 gate failure -> INERT factors-only -> white EXACT (never a uv0 landing)");
+        int bcd2 = 0;
+        for (size_t k = 0; k < sizeof(bcf1); k++) { if (bcf1[k] != bcf3[k]) bcd2++; }
+        printf("[hdcheck] BCA2 gate-inert vs-F1 framediff=%d\n", bcd2);
+        CHECK(bcd2 > 0, "BCX2 gate-inert frame differs from the routed frame (the gate is load-bearing)");
+        // ---- BCX3. DETERMINISM: the BCX1 F1 state re-rendered twice (each a
+        // FULL clear_first restart) byte-identical AND equal to F1 (no state
+        // drift across the sub-section). The caster cascade map must be
+        // re-rendered (BCX2's all-lit reset cleared it).
+        CHECK(nh3d_shadow_cascade_render_3d(bccst, 4, bcidx, 6, bcvo, bcvn, bcio, bcin, 1, 1) == 0,
+              "BCX3 caster cascade re-render rc");
+        static uint8_t bcf4a[W * H * 4], bcf4b[W * H * 4];
+        CHECK(BCA_DRAW(bcrecv, 0.0f, 1) == 0, "BCX3 twin 1 draw rc");
+        CHECK(nh_composite() == 0, "BCX3 twin 1 composite");
+        CHECK(nh_copy_pixels(bcf4a, (size_t)(W * H * 4)) == 0, "BCX3 twin 1 copy");
+        CHECK(BCA_DRAW(bcrecv, 0.0f, 1) == 0, "BCX3 twin 2 draw rc");
+        CHECK(nh_composite() == 0, "BCX3 twin 2 composite");
+        CHECK(nh_copy_pixels(bcf4b, (size_t)(W * H * 4)) == 0, "BCX3 twin 2 copy");
+        int bcd3 = 0, bcd4 = 0;
+        for (size_t k = 0; k < sizeof(bcf4b); k++) { if (bcf4a[k] != bcf4b[k]) bcd3++; }
+        for (size_t k = 0; k < sizeof(bcf4a); k++) { if (bcf1[k] != bcf4a[k]) bcd4++; }
+        printf("[hdcheck] BCA3 determinism framediff=%d vs-F1 framediff=%d\n", bcd3, bcd4);
+        CHECK(bcd3 == 0, "BCX3 twin renders byte-identical (determinism)");
+        CHECK(bcd4 == 0, "BCX3 frame matches the BCX1 F1 frame (no state drift)");
+        // ---- BCX4. RESIZE-CAPTURE PARTICIPATION (the part-20 crux): the
+        // DEDICATED bind group joins the scene-resize rebuild list as site 18
+        // (BOTH slot-0 cascade views passed EXPLICITLY from the freshly
+        // recreated set - the sites 11/12 rebind shape). A resize WHILE the
+        // variant is live must rebuild it against the NEW cascade views:
+        // resize to 256, re-render the caster, redraw -> the error counter must
+        // stay CLEAN (a stale capture would sample the destroyed old view: a
+        // validation error at draw time - counter dirty - or wrong-map pixels);
+        // then resize BACK to 512, re-render, redraw -> BYTE-IDENTICAL to F1
+        // (the full round-trip through TWO resize rebuilds of the dedicated
+        // group).
+        CHECK(nh3d_shadow_set_resolution_3d(256) == 0, "BCX4 resize to 256 rc");
+        CHECK(nh3d_shadow_cascade_render_3d(bccst, 4, bcidx, 6, bcvo, bcvn, bcio, bcin, 1, 1) == 0,
+              "BCX4 caster re-render at 256 rc");
+        static uint8_t bcf5[W * H * 4];
+        CHECK(BCA_DRAW(bcrecv, 0.0f, 1) == 0, "BCX4 256 draw rc");
+        CHECK(nh_composite() == 0, "BCX4 composite");
+        CHECK(nh_copy_pixels(bcf5, (size_t)(W * H * 4)) == 0, "BCX4 copy");
+        int bcd5 = 0;
+        for (size_t k = 0; k < sizeof(bcf5); k++) { if (bcf1[k] != bcf5[k]) bcd5++; }
+        printf("[hdcheck] BCA4 256-resize vs-F1 framediff=%d\n", bcd5);
+        CHECK(nh3d_error_gen() == bcagen0, "BCX4 error counter clean after the 256 resize rebuild");
+        CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "BCX4 resize back to 512 rc");
+        CHECK(nh3d_shadow_cascade_render_3d(bccst, 4, bcidx, 6, bcvo, bcvn, bcio, bcin, 1, 1) == 0,
+              "BCX4 caster re-render at 512 rc");
+        static uint8_t bcf6[W * H * 4];
+        CHECK(BCA_DRAW(bcrecv, 0.0f, 1) == 0, "BCX4 512 draw rc");
+        CHECK(nh_composite() == 0, "BCX4 composite 2");
+        CHECK(nh_copy_pixels(bcf6, (size_t)(W * H * 4)) == 0, "BCX4 copy 2");
+        int bcd6 = 0;
+        for (size_t k = 0; k < sizeof(bcf6); k++) { if (bcf1[k] != bcf6[k]) bcd6++; }
+        printf("[hdcheck] BCA4 512-roundtrip vs-F1 framediff=%d\n", bcd6);
+        CHECK(bcd6 == 0, "BCX4 the 512 round-trip frame is BYTE-IDENTICAL to F1 (the dedicated group survived TWO resize rebuilds)");
+        CHECK(nh3d_error_gen() == bcagen0, "BCX4 error counter clean after the 512 resize rebuild");
+        // ---- BCX5. SLOT-REBUILD + ATLAS-SAMPLER PATH PARTICIPATIONS (the
+        // other two rebuild paths): the dedicated group joins nh3d_slot_rebuild
+        // as the ninth pointer + nh3d_atlas_samp_rebuild as the fourteenth
+        // entry. Each path fires WHILE the variant is live with NEUTRAL content
+        // (the same CLAMP+LINEAR enums re-set; a white 4x4 MR slot texture the
+        // casc-uv1 stage reads NO binding of): every redraw must stay
+        // BYTE-IDENTICAL to F1 (the rebuilt group works + the participations
+        // are hygiene-neutral) with the counter clean throughout.
+        CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "BCX5 atlas-sampler re-set rc");
+        static uint8_t bcf7[W * H * 4];
+        CHECK(BCA_DRAW(bcrecv, 0.0f, 1) == 0, "BCX5 post-sampler draw rc");
+        CHECK(nh_composite() == 0, "BCX5 composite");
+        CHECK(nh_copy_pixels(bcf7, (size_t)(W * H * 4)) == 0, "BCX5 copy");
+        int bcd7 = 0;
+        for (size_t k = 0; k < sizeof(bcf7); k++) { if (bcf1[k] != bcf7[k]) bcd7++; }
+        printf("[hdcheck] BCA5 atlas-path vs-F1 framediff=%d\n", bcd7);
+        CHECK(bcd7 == 0, "BCX5 the atlas-sampler-path rebuild keeps the frame BYTE-IDENTICAL (path 3 live)");
+        static uint8_t bcwht[4 * 4 * 4];
+        memset(bcwht, 255, sizeof(bcwht));
+        CHECK(nh3d_set_slot_texture_3d(0, bcwht, 4, 4) == 0, "BCX5 slot-texture set rc");
+        static uint8_t bcf8[W * H * 4];
+        CHECK(BCA_DRAW(bcrecv, 0.0f, 1) == 0, "BCX5 post-slot draw rc");
+        CHECK(nh_composite() == 0, "BCX5 composite 2");
+        CHECK(nh_copy_pixels(bcf8, (size_t)(W * H * 4)) == 0, "BCX5 copy 2");
+        int bcd8 = 0;
+        for (size_t k = 0; k < sizeof(bcf8); k++) { if (bcf1[k] != bcf8[k]) bcd8++; }
+        printf("[hdcheck] BCA5 slot-path vs-F1 framediff=%d\n", bcd8);
+        CHECK(bcd8 == 0, "BCX5 the slot-rebuild-path rebuild keeps the frame BYTE-IDENTICAL (path 2 live; the stage reads no slot binding)");
+        CHECK(nh3d_clear_slot_texture_3d(0) == 0, "BCX5 slot-texture clear rc");
+        static uint8_t bcf9[W * H * 4];
+        CHECK(BCA_DRAW(bcrecv, 0.0f, 1) == 0, "BCX5 post-clear draw rc");
+        CHECK(nh_composite() == 0, "BCX5 composite 3");
+        CHECK(nh_copy_pixels(bcf9, (size_t)(W * H * 4)) == 0, "BCX5 copy 3");
+        int bcd9 = 0;
+        for (size_t k = 0; k < sizeof(bcf9); k++) { if (bcf1[k] != bcf9[k]) bcd9++; }
+        printf("[hdcheck] BCA5 slot-clear vs-F1 framediff=%d\n", bcd9);
+        CHECK(bcd9 == 0, "BCX5 the slot-clear rebuild keeps the frame BYTE-IDENTICAL");
+        CHECK(nh3d_error_gen() == bcagen0, "BCX5 error counter clean across both sampler/slot paths");
+        // ---- BCX6. TERMINAL HYGIENE: cascade OFF + the route/state restored +
+        // the shadow map back to ALL-LIT + the error counter STILL at the
+        // section baseline (the whole section fired ZERO Path-A errors).
+        CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "BCX6 cascade OFF rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BCX6 base route clear rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BCX6 material restore rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BCX6 emission restore rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BCX6 alpha restore rc");
+        CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BCX6 atlas-sampler clear rc");
+        CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "BCX6 shadow volume restore rc");
+        CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "BCX6 eye distance restore rc");
+        CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BCX6 shadow all-lit restore rc");
+        CHECK(nh3d_error_gen() == bcagen0, "BCX6 error counter unchanged across the whole section");
+    }
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

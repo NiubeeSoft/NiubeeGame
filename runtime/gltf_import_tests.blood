@@ -6210,3 +6210,202 @@ test "gltf: WebP decoder rejection battery (9 cases, exact codes + empty payload
     assert gtt_wrj_case(GTT_WRJ7_BYTES, GTT_WRJ7_CODE, GTT_WRJ7_NAME)
     assert gtt_wrj_case(GTT_WRJ8_BYTES, GTT_WRJ8_CODE, GTT_WRJ8_NAME)
 }
+
+// ---------------------------------------------------------------------------
+// PART 22 (Arc A deepening part 22 - VP8 LOSSY texture decode). Oracle
+// constants come from runtime/gltf_tex_test_data.blood (PART 22 ADDITION
+// section, hand-authored via the /tmp generator - provenance comment there).
+// Ground truths are PILLOW'S OWN DECODE of the embedded WebPs (the
+// png_decode/jpeg_decode/webp_decode oracle culture). VP8 is LOSSY, but the
+// decoder transcribes libwebp's exact integer pipeline, so the pixel oracles
+// pin BIT-EXACT agreement (gtt_rgba_eq, tol 0) - the JPEG-style tolerance
+// band is NOT needed here (documented in gltf_import.blood's VP8 banner).
+// Rejections at the decoder level assert the fail-closed VP8_E_* code AND
+// empty payload vectors (w/h zeroed, rgba empty - the png_decode shape).
+// ---------------------------------------------------------------------------
+
+/// vp8_decode-level rejection case: ok=false + the exact VP8_E_* code +
+/// EMPTY payload (w/h zeroed, rgba empty - the png_decode refusal shape).
+fn gtt_vrj_case(bytes: [u8], code: u64, name: str) -> bool {
+    let img = vp8_decode(bytes)
+    if img.ok {
+        dbg("gltf vp8 rj ${name}: unexpectedly ok")
+        return false
+    }
+    if img.err != code {
+        dbg("gltf vp8 rj ${name}: err=${img.err} want=${code}")
+        return false
+    }
+    if img.w != 0u64 || img.h != 0u64 || img.rgba.len() != 0u64 {
+        dbg("gltf vp8 rj ${name}: partial state leaked")
+        return false
+    }
+    return true
+}
+
+test "gltf: VP8 quad decode - BIT-EXACT vs Pillow ground truth (flat-color DC content)" {
+    let img = vp8_decode(GTT_VP8_QUAD_BYTES)
+    assert img.ok
+    assert img.err == VP8_OK
+    assert img.w == GTT_VP8_QUAD_W && img.h == GTT_VP8_QUAD_H
+    assert img.rgba.len() == GTT_VP8_QUAD_W * GTT_VP8_QUAD_H * 4u64
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_VP8_QUAD_RGBA)
+}
+
+test "gltf: VP8 tiny decode - BIT-EXACT (8x8, padded-grid edge behavior)" {
+    let img = vp8_decode(GTT_VP8_TINY_BYTES)
+    assert img.ok
+    assert img.err == VP8_OK
+    assert img.w == GTT_VP8_TINY_W && img.h == GTT_VP8_TINY_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_VP8_TINY_RGBA)
+}
+
+test "gltf: VP8 checker decode - BIT-EXACT (hard edges, loop filter)" {
+    let img = vp8_decode(GTT_VP8_CHECKER_BYTES)
+    assert img.ok
+    assert img.err == VP8_OK
+    assert img.w == GTT_VP8_CHECKER_W && img.h == GTT_VP8_CHECKER_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_VP8_CHECKER_RGBA)
+}
+
+test "gltf: VP8 chroma decode - BIT-EXACT (chroma pipeline stress)" {
+    let img = vp8_decode(GTT_VP8_CHROMA_BYTES)
+    assert img.ok
+    assert img.err == VP8_OK
+    assert img.w == GTT_VP8_CHROMA_W && img.h == GTT_VP8_CHROMA_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_VP8_CHROMA_RGBA)
+}
+
+test "gltf: VP8 odd-size decode - BIT-EXACT (17x13, non-multiple-of-16)" {
+    let img = vp8_decode(GTT_VP8_ODD_BYTES)
+    assert img.ok
+    assert img.err == VP8_OK
+    assert img.w == GTT_VP8_ODD_W && img.h == GTT_VP8_ODD_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_VP8_ODD_RGBA)
+}
+
+test "gltf: VP8 noise decode - BIT-EXACT (dense AC, all intra modes)" {
+    let img = vp8_decode(GTT_VP8_NOISE_BYTES)
+    assert img.ok
+    assert img.err == VP8_OK
+    assert img.w == GTT_VP8_NOISE_W && img.h == GTT_VP8_NOISE_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_VP8_NOISE_RGBA)
+}
+
+test "gltf: VP8 segmented decode - BIT-EXACT (segmentation maps active)" {
+    // cwebp enables segmentation on this asset (measured: use_segment=1,
+    // update_map=1) - the segment tree + per-segment dequant/filter lanes.
+    let img = vp8_decode(GTT_VP8_SEG_BYTES)
+    assert img.ok
+    assert img.err == VP8_OK
+    assert img.w == GTT_VP8_SEG_W && img.h == GTT_VP8_SEG_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_VP8_SEG_RGBA)
+}
+
+test "gltf: VP8 edge decode - BIT-EXACT (multi-MB loop filter stress)" {
+    let img = vp8_decode(GTT_VP8_EDGE_BYTES)
+    assert img.ok
+    assert img.err == VP8_OK
+    assert img.w == GTT_VP8_EDGE_W && img.h == GTT_VP8_EDGE_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_VP8_EDGE_RGBA)
+}
+
+test "gltf: VP8 multi-partition decode - BIT-EXACT (2 partitions, row rotation)" {
+    // The MP asset is a 2-partition stream (forced via the encoder's
+    // partitions config): token reads rotate parts[mb_y & 1] per row.
+    let img = vp8_decode(GTT_VP8_MP_BYTES)
+    assert img.ok
+    assert img.err == VP8_OK
+    assert img.w == GTT_VP8_MP_W && img.h == GTT_VP8_MP_H
+    assert gtt_rgba_eq(img.rgba.view_of(), GTT_VP8_MP_RGBA)
+}
+
+test "gltf: VP8 bare .vp8 form decodes identically to the RIFF form" {
+    // vp8_decode accepts BOTH physical forms: the standalone bitstream
+    // (frame tag first) and the RIFF-wrapped 'VP8 ' chunk.
+    let a = vp8_decode(GTT_VP8_BARE_BYTES)
+    let b = vp8_decode(GTT_VP8_QUAD_BYTES)
+    assert a.ok && b.ok
+    assert a.w == b.w && a.h == b.h
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    assert gtt_rgba_eq(a.rgba.view_of(), GTT_VP8_QUAD_RGBA)
+}
+
+test "gltf: VP8 determinism - double decode element-wise identical" {
+    let a = vp8_decode(GTT_VP8_QUAD_BYTES)
+    let b = vp8_decode(GTT_VP8_QUAD_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = vp8_decode(GTT_VP8_NOISE_BYTES)
+    let d = vp8_decode(GTT_VP8_NOISE_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+    let e = vp8_decode(GTT_VP8_SEG_BYTES)
+    let f = vp8_decode(GTT_VP8_SEG_BYTES)
+    assert e.ok && f.ok
+    assert gtt_rgba_eq(e.rgba.view_of(), f.rgba.view_of())
+    let g = vp8_decode(GTT_VP8_MP_BYTES)
+    let h = vp8_decode(GTT_VP8_MP_BYTES)
+    assert g.ok && h.ok
+    assert gtt_rgba_eq(g.rgba.view_of(), h.rgba.view_of())
+}
+
+test "gltf: VP8 importer integration - bufferView image/webp rides GltfTex + sampler wiring" {
+    // The R141 format-agnosticism proof, part 22 edition: the VP8-lossy
+    // pixels ride the SAME GltfTex record + sampler wiring as PNG/JPEG/
+    // WebP-lossless (the dispatch lives inside gt_resolve_image only:
+    // webp_decode first, then vp8_decode for image/webp). BIT-EXACT pixels.
+    let imp = gltf_import(GTT_VP8_QUAD_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_VP8_QUAD_W && t.h == GTT_VP8_QUAD_H
+    assert gtt_rgba_eq(t.rgba.view_of(), GTT_VP8_QUAD_RGBA)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: VP8 data-URI form decodes identically to the bufferView form" {
+    let a = gltf_import(GTT_VP8_URI_GLB)
+    let b = gltf_import(GTT_VP8_QUAD_GLB)
+    assert a.ok && b.ok
+    assert a.texs.len() == 1u64 && b.texs.len() == 1u64
+    assert a.texs[0].w == b.texs[0].w && a.texs[0].h == b.texs[0].h
+    assert gtt_rgba_eq(a.texs[0].rgba.view_of(), b.texs[0].rgba.view_of())
+    assert gtt_rgba_eq(a.texs[0].rgba.view_of(), GTT_VP8_QUAD_RGBA)
+    assert a.mats[0].base_tex == 0i64
+}
+
+test "gltf: undecodable VP8 payload falls back to factors with reports" {
+    // The part-22 mirror of the undecodable-PNG/JPEG/WebP tests: a
+    // truncated VP8 payload is graceful degradation, NOT a refusal.
+    let imp = gltf_import(GTT_VP8_BAD_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 0u64
+    assert imp.mats.len() == 1u64
+    assert imp.mats[0].base_tex == -1i64
+    assert imp.mats[0].albedo_r == 1.0f32
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 2u64
+    assert imp.meshes.len() == 1u64
+}
+
+test "gltf: VP8 decoder rejection battery (12 cases, exact codes + empty payloads)" {
+    assert gtt_vrj_case(GTT_VRJ0_BYTES, GTT_VRJ0_CODE, GTT_VRJ0_NAME)
+    assert gtt_vrj_case(GTT_VRJ1_BYTES, GTT_VRJ1_CODE, GTT_VRJ1_NAME)
+    assert gtt_vrj_case(GTT_VRJ2_BYTES, GTT_VRJ2_CODE, GTT_VRJ2_NAME)
+    assert gtt_vrj_case(GTT_VRJ3_BYTES, GTT_VRJ3_CODE, GTT_VRJ3_NAME)
+    assert gtt_vrj_case(GTT_VRJ4_BYTES, GTT_VRJ4_CODE, GTT_VRJ4_NAME)
+    assert gtt_vrj_case(GTT_VRJ5_BYTES, GTT_VRJ5_CODE, GTT_VRJ5_NAME)
+    assert gtt_vrj_case(GTT_VRJ6_BYTES, GTT_VRJ6_CODE, GTT_VRJ6_NAME)
+    assert gtt_vrj_case(GTT_VRJ7_BYTES, GTT_VRJ7_CODE, GTT_VRJ7_NAME)
+    assert gtt_vrj_case(GTT_VRJ8_BYTES, GTT_VRJ8_CODE, GTT_VRJ8_NAME)
+    assert gtt_vrj_case(GTT_VRJ9_BYTES, GTT_VRJ9_CODE, GTT_VRJ9_NAME)
+    assert gtt_vrj_case(GTT_VRJ10_BYTES, GTT_VRJ10_CODE, GTT_VRJ10_NAME)
+    assert gtt_vrj_case(GTT_VRJ11_BYTES, GTT_VRJ11_CODE, GTT_VRJ11_NAME)
+}

@@ -1,0 +1,450 @@
+// --------------------------------------------------------------------
+// Arc C part 20 (CASCADE+uv1 composition): the GPU-leg witness suite for
+// experiments/gltf-demo - the shader arc's TIER-1 item post-R145 ("CASCADE+uv1
+// [heaviest] - probe-verified mechanically feasible; the dedicated bind group
+// captures BOTH slot-0 cascade views -> the new capture site mirrors the
+// cascade rebind shape across resize sites 11/12 family"). R145 landed PCF+uv1
+// via the dedicated 8-entry layout; THIS part extends the proven re-entry path
+// to the CASCADE stage: the DEDICATED 9-entry layout (the cascade variant's 8
+// bindings - TWO depth textures + CascU - + UvcU@8) + its OWN bind group/CascU
+// uniform + the stride-60 vertex state sharing the part-14 uv1 resources. The
+// witness FUNCTIONS live in this sibling file under the resolver's cumulative
+// depth budget (the R142-R145 glb_*_data.blood precedent: gpu_main.blood's
+// tail budget is thin; the split gives the suite its own resolution unit).
+// Namespace gltf.demo.gpu VERBATIM (run()'s unqualified calls resolve
+// unchanged). The witness GLB is the R142 GDG_BU asset REUSED (SAME quad
+// geometry: uv0 -> the texture's LEFT half RED, uv1 -> its RIGHT half BLUE;
+// quad x in [-1,1], y in [-0.2,1.8], center (0, 0.8, 0)) - no new asset; the
+// import/flatten oracles for this GLB are pinned by the BU suite, so this
+// suite carries the RENDER core only. SUITE SCOPE NOTE: the resize-capture
+// participation witness (the dedicated bind group surviving TWO scene-resize
+// rebuilds byte-identically) + the slot/atlas-sampler-path participations +
+// the routing-precedence pins are pinned by scripts/host-depth-check.sh's
+// SECTION BCA - the demo leg carries the consumption core (cascade-shadowing
+// discrimination / gate-inertness / determinism) within the budget.
+// THE DISCRIMINATION DESIGN (the R103 N3 pattern over the uv1 lane, cascade
+// flavor): the cascade stage's per-range comparison is SINGLE-TAP (unlike the
+// PCF stage's box average), so F1 (cascade ON + base ON -> the CASCADE-uv1
+// composition over a RENDERED caster map) and F2 (cascade OFF + base ON -> the
+// binuv1 fall-through over the ALL-LIT binary map) differ EXACTLY at the
+// recorded shadow footprint: F1's B channel 0 (deep-shadow) where F2's is 255
+// (all-lit); every differing pixel keeps its hue channels IDENTICAL (both
+// sample the BLUE texel - a uv0 mis-route would flip the R channel). A CASTER
+// quad (center (0.3, 0.8, 0.5), half 0.3) renders into the cascade maps ALONE
+// (the binary map stays all-lit - the F2 control); with light L=(0,0,1) the
+// shadow falls straight down spanning world x in [0, 0.6], y in [0.5, 1.1] on
+// the receiver plane. The receiver sits at view distance 24 (the documented
+// volume convention: eye 24 / near 8 / far 40) -> RANGE 1's hard select (the
+// split at blend 0.5: mid ~ 20.94, band ~ 0.65; span1 starts ~ 20.30). THE
+// ORACLE ARITHMETIC: c = btex * (0 + 1*lam) * sh = btex * sh (ambient 0; lam =
+// 1.0 EXACT on the +Z normals); the BLUE texel's B channel carries sh (deep-
+// lit 255, deep-shadow 0). STYLE NOTE: every boolean aggregate STAGES through
+// intermediate lets at <= 2 clauses per expression (the resolver-depth
+// precedent); element-wise compares only (no folded hashes).
+// --------------------------------------------------------------------
+
+namespace gltf.demo.gpu
+
+/// Arc C part 20: the CASCADE+uv1 composition witness suite entry (ONE call
+/// statement from gpu_main.blood's run() tail - the resolver-budget split; the
+/// gdm_pcfuv1_suite extraction established the pattern). Returns 0 when every
+/// witness passed; 1 on the first failure (fail-closed).
+fn gdm_cascuv1_suite(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    return gdm_cascuv1_render_witnesses(vp, vpv, lv, npb_u)?
+}
+
+/// Arc C part 20: the CASCADE+uv1 composition RENDER witnesses. CARRIER: LIT
+/// under PBR OFF with albedo WHITE + emission ZERO + unlit OFF + mat-alpha
+/// 1.0 - the cascade stage reads NO material fields (out = btex * lam * sh)
+/// and the binuv1 fall-through reduces to the SAME composition at these
+/// defaults. THE GDG_BU asset's imported pixels bridge to the ATLAS (binding
+/// 1; nh_upload_atlas + the sampler-set rebuild trigger, the BPX witness's
+/// ordering-safe shape). THE DISCRIMINATION: F1 (cascade ON + base ON -> the
+/// CASCADE-uv1 composition over the RENDERED caster cascade map) vs F2
+/// (cascade OFF + base ON + alpha 1.0 -> the binuv1 fall-through over the
+/// ALL-LIT binary map): the frames DIFFER exactly at the recorded shadow
+/// footprint (F1 B=0 deep-shadow; F2 B=255 all-lit; hue channels IDENTICAL -
+/// a uv0 mis-route would flip the R pattern). THE GATE-INERTNESS: the uv1-less
+/// twin + base ON -> the gate fails -> INERT-to-factors-only -> the white-
+/// literal btex -> WHITE over the all-lit map EXACTLY (NEVER a uv0 landing).
+fn gdm_cascuv1_render_witnesses(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // Data prep (self-contained re-import of the R142 GDG_BU asset; the
+    // shape/flatten oracles live in the BU suite): the stride-60 stream + the
+    // uv1-less GATE-failure twin (the five-argument form -> flag 0.0).
+    let imp_x = niubee.runtime.gltf_import(gltf.demo.gpu.GDG_BU_SCENE_GLB)
+    if !imp_x.ok {
+        gdg_say("[gdg] FAIL bca import\n")?
+        return 1u8
+    }
+    let wmx = niubee.runtime.gltf_world_meshes(imp_x)
+    if wmx.len() != 1u64 {
+        gdg_say("[gdg] FAIL bca mesh-count=${wmx.len()}\n")?
+        return 1u8
+    }
+    let mx = wmx[0]
+    if mx.vert_n != 4u64 {
+        gdg_say("[gdg] FAIL bca vert-n=${mx.vert_n}\n")?
+        return 1u8
+    }
+    let tx = imp_x.texs[0]
+    let vsx = Vec.new<f32>()
+    let inx = Vec.new<u16>()
+    niubee.runtime.mesh_flatten_uv1(mx, mut vsx)
+    niubee.runtime.mesh_indices_u16(mx, mut inx)
+    let lenx_a = vsx.len() == 60u64 && inx.len() == 6u64
+    let lenx_b = tx.w == 64u64 && tx.h == 64u64
+    let lenx_ok = lenx_a && lenx_b
+    if !lenx_ok {
+        gdg_say("[gdg] FAIL bca flatten (verts=${vsx.len()} idxs=${inx.len()})\n")?
+        return 1u8
+    }
+    // The uv1-less GATE-failure twin (every presence flag 0.0).
+    let mxn = niubee.runtime.mesh_new()
+    let mix = 0u64
+    while mix < mx.vert_n {
+        let vtx = mx.verts[mix]
+        let ok_add = niubee.runtime.mesh_add_vert(mut mxn, vtx.pos, vtx.normal, vtx.u, vtx.v)
+        if !ok_add {
+            gdg_say("[gdg] FAIL bca twin add\n")?
+            return 1u8
+        }
+        mix = mix + 1u64
+    }
+    let vsnx = Vec.new<f32>()
+    niubee.runtime.mesh_flatten_uv1(mxn, mut vsnx)
+    let twinx_ok = vsnx.len() == 60u64
+    let tix = 0u64
+    while tix < 4u64 {
+        let flx = vsnx[tix * 15u64 + 14] == 0.0f32
+        twinx_ok = twinx_ok && flx
+        tix = tix + 1u64
+    }
+    if !twinx_ok {
+        gdg_say("[gdg] FAIL bca twin (presence flags)\n")?
+        return 1u8
+    }
+    // CARRIER STATE: PBR OFF (the binary lane) + MRT OFF + UNLIT OFF + albedo
+    // WHITE + emission ZERO + mat-alpha 1.0 (the cascade stage reads NO
+    // material fields; the binuv1 fall-through reduces to btex * lam * sh at
+    // these defaults); every slot route CLEAR; the base route OFF (the default
+    // - set explicitly for clarity).
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(1i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(2i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32)
+    let mrc_x = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    if mrc_x != 0i32 {
+        gdg_say("[gdg] FAIL bca material reset\n")?
+        return 1u8
+    }
+    let rpc_x = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let mrtn_x = niubee.host.NiubeeDepth3d.nh3d_use_mrt_3d(0)
+    let stx_a = rpc_x == 0i32 && mrtn_x == 0i32
+    if !stx_a {
+        gdg_say("[gdg] FAIL bca knob resets\n")?
+        return 1u8
+    }
+    let srcx_0 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(0i32, 0i32)
+    let srcx_1 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(1i32, 0i32)
+    let srcx_2 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(2i32, 0i32)
+    let srcx_3 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(3i32, 0i32)
+    let srcx_o = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let clrx_a = srcx_0 == 0i32 && srcx_1 == 0i32
+    let clrx_b = srcx_2 == 0i32 && srcx_3 == 0i32
+    let clrx_ab = clrx_a && clrx_b
+    let clrx_ok = clrx_ab && srcx_o == 0i32
+    if !clrx_ok {
+        gdg_say("[gdg] FAIL bca route clears\n")?
+        return 1u8
+    }
+    // SHADOW STATE: the documented volume convention (half 8 / near 8 / far 40
+    // / eye 24) + the light lv LAST (the invalidation policy - the map AND any
+    // live cascade textures clear to ALL-LIT whatever the setters touched).
+    let svx = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let sewx = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let slwx = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    let shx_a = svx == 0i32 && sewx == 0i32
+    let shx_ok = shx_a && slwx == 0i32
+    if !shx_ok {
+        gdg_say("[gdg] FAIL bca shadow reset\n")?
+        return 1u8
+    }
+    // ATLAS BRIDGE: the imported half-split pixels bridge to the ATLAS (binding
+    // 1; 64*4 = 256 bpr structurally aligned; the OPAQUE lane carries the raw
+    // imported pixels - no parity-safe re-value needed); the sampler set forces
+    // the rebuild recapturing the NEW atlas view in every live group (the
+    // neutral CLAMP+LINEAR enums == today's fixed convention).
+    let upx = niubee.host.NiubeeRenderTex.nh_upload_atlas(tx.rgba.view_of(), tx.w.to_i32(), tx.h.to_i32())
+    if upx != 1 {
+        gdg_say("[gdg] FAIL bca atlas upload\n")?
+        return 1u8
+    }
+    let crcx = niubee.host.NiubeeDepth3d.nh3d_set_atlas_sampler_3d(33071i32, 33071i32, 9985i32, 9985i32)
+    if crcx != 0 {
+        gdg_say("[gdg] FAIL bca sampler rebuild\n")?
+        return 1u8
+    }
+    // THE CASTER: a small quad (center (0.3, 0.8, 0.5), half 0.3, z=0.5 -
+    // BETWEEN the light and the receiver plane) rendered into the CASCADE maps
+    // ALONE (the receiver never casts - it is drawn to the scene target AFTER
+    // this pass; the BINARY map stays all-lit - the F2 control). Stride-32
+    // (pos3 nrm3 uv2); with L=(0,0,1) the shadow falls straight down spanning
+    // world x in [0, 0.6], y in [0.5, 1.1].
+    let cvst = Vec.new<f32>()
+    let cvx: [f32; 4] = [0.0f32, 0.6f32, 0.6f32, 0.0f32]
+    let cvy: [f32; 4] = [0.5f32, 0.5f32, 1.1f32, 1.1f32]
+    let cvj = 0u64
+    while cvj < 4u64 {
+        cvst.push(cvx[cvj])
+        cvst.push(cvy[cvj])
+        cvst.push(0.5f32)
+        cvst.push(0.0f32)
+        cvst.push(0.0f32)
+        cvst.push(1.0f32)
+        cvst.push(0.0f32)
+        cvst.push(0.0f32)
+        cvj = cvj + 1u64
+    }
+    let cvidx = Vec.new<u16>()
+    cvidx.push(0u16)
+    cvidx.push(1u16)
+    cvidx.push(2u16)
+    cvidx.push(0u16)
+    cvidx.push(2u16)
+    cvidx.push(3u16)
+    let cvoff = Vec.new<u64>()
+    cvoff.push(0u64)
+    let cvn = Vec.new<u64>()
+    cvn.push(4u64)
+    let cioff = Vec.new<u64>()
+    cioff.push(0u64)
+    let cin = Vec.new<u64>()
+    cin.push(6u64)
+    let rc_cst = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_render_3d(cvst.view_of(), 4u64, cvidx.view_of(), 6u64, cvoff.view_of(), cvn.view_of(), cioff.view_of(), cin.view_of(), 1u64, 1)
+    if rc_cst != 0 {
+        gdg_say("[gdg] FAIL bca caster render\n")?
+        return 1u8
+    }
+    // The probe anchors (world space): the DEEP-SHADOW probe (0.3, 0.8, 0)
+    // inside the caster footprint; the DEEP-LIT probe (-0.7, 0.8, 0) outside
+    // it (x < 0). Both on the receiver plane (view distance 24 -> RANGE 1).
+    let psx = gdg_project(vp, niubee.runtime.v3(0.3f32, 0.8f32, 0.0f32), GDG_W, GDG_H)
+    if !psx.2 {
+        gdg_say("[gdg] FAIL bca shadow projection\n")?
+        return 1u8
+    }
+    let plx = gdg_project(vp, niubee.runtime.v3(-0.7f32, 0.8f32, 0.0f32), GDG_W, GDG_H)
+    let plx_ok = plx.2
+    if !plx_ok {
+        gdg_say("[gdg] FAIL bca lit projection\n")?
+        return 1u8
+    }
+    let ambx = 0.0f32
+    // ---- BCA-D1. DISCRIMINATION UNDER RENDERED CASCADE SHADOWING ----
+    // F1: cascade ON (blend 0.5) + base ON -> the CASCADE-uv1 composition
+    // (the gated uv1 sample modulated by the per-range single-tap factor over
+    // the RENDERED caster cascade map). F2: cascade OFF + base ON + alpha 1.0
+    // -> the binuv1 fall-through (the SAME gated sample, the SINGLE-tap binary
+    // factor over the ALL-LIT binary map). The frames DIFFER exactly at the
+    // recorded shadow footprint (the cascade stage is single-tap per range -
+    // NO penumbra: F1's B channel is EXTREME everywhere, 0 inside the
+    // footprint and 255 outside; F2 is 255 everywhere on the quad).
+    let casx = niubee.host.NiubeeDepth3d.nh3d_shadow_set_cascade_3d(1i32, 0.5f32)
+    let srcxf = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(1i32)
+    let stfx_ok = casx == 0i32 && srcxf == 0i32
+    if !stfx_ok {
+        gdg_say("[gdg] FAIL bca d1 setup\n")?
+        return 1u8
+    }
+    let rcx_f1 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsx.view_of(), mx.vert_n, inx.view_of(), inx.len(), vpv, lv, ambx, 1)
+    if rcx_f1 != 0i32 {
+        gdg_say("[gdg] FAIL bca-d1 draw\n")?
+        return 1u8
+    }
+    let rbx_f1 = gdm_readback(npb_u)
+    if rbx_f1.len() != npb_u {
+        gdg_say("[gdg] FAIL bca-d1 readback\n")?
+        return 1u8
+    }
+    let casx_off = niubee.host.NiubeeDepth3d.nh3d_shadow_set_cascade_3d(0i32, 0.5f32)
+    if casx_off != 0i32 {
+        gdg_say("[gdg] FAIL bca d1 cascade off\n")?
+        return 1u8
+    }
+    let rcx_f2 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsx.view_of(), mx.vert_n, inx.view_of(), inx.len(), vpv, lv, ambx, 1)
+    if rcx_f2 != 0i32 {
+        gdg_say("[gdg] FAIL bca-d1 f2 draw\n")?
+        return 1u8
+    }
+    let rbx_f2 = gdm_readback(npb_u)
+    if rbx_f2.len() != npb_u {
+        gdg_say("[gdg] FAIL bca-d1 f2 readback\n")?
+        return 1u8
+    }
+    // The frame scan (element-wise; no folded hashes): count the differing
+    // pixels + verify EVERY differing pixel's relationship (F2's B channel 255
+    // all-lit, F1's B channel 0 deep-shadow - the single-tap cascade factor is
+    // EXTREME, hue channels IDENTICAL - a uv0 mis-route would flip the R
+    // pattern) + the deep-shadow spot oracle + the deep-lit convergence spot.
+    let npx = GDG_W * GDG_H
+    let sxi = 0u64
+    let diffs = 0u64
+    let hues = 0u64
+    let deeps = 0u64
+    let convs = 0u64
+    while sxi < npx {
+        let i4 = sxi * 4u64
+        let b1 = rbx_f1[i4]
+        let b2 = rbx_f2[i4]
+        let g1 = rbx_f1[i4 + 1u64]
+        let g2 = rbx_f2[i4 + 1u64]
+        let r1 = rbx_f1[i4 + 2u64]
+        let r2 = rbx_f2[i4 + 2u64]
+        let db = b1 != b2
+        let dg = g1 != g2
+        let dif_a = db || dg
+        let dr = r1 != r2
+        let dif = dif_a || dr
+        if dif {
+            diffs = diffs + 1u64
+            let f2l = b2 == 255u8
+            let f1s = b1 == 0u8
+            let rel = f2l && f1s
+            if rel {
+                deeps = deeps + 1u64
+            }
+            let hg = g1 == g2
+            let hr = r1 == r2
+            let hu = hg && hr
+            if hu {
+                hues = hues + 1u64
+            }
+        } else {
+            let bex_a = b1 == 0u8
+            let bex_b = b1 == 255u8
+            let bex = bex_a || bex_b
+            let gro = g1 == 0u8
+            let rro = r1 == 0u8
+            let gr = gro && rro
+            let conv = bex && gr
+            if conv {
+                convs = convs + 1u64
+            }
+        }
+        sxi = sxi + 1u64
+    }
+    let d1a = diffs > 0u64
+    let d1b = deeps == diffs
+    let d1_ab = d1a && d1b
+    let d1c = hues == diffs
+    let disc_ok = d1_ab && d1c
+    gdg_say("[gdg] bca-disc=${disc_ok} diff=${diffs} deep=${deeps} hue=${hues} conv=${convs}\n")?
+    if !disc_ok {
+        gdg_say("[gdg] FAIL bca-disc (shadow footprint / single-tap relationships)\n")?
+        return 1u8
+    }
+    // The spot oracles: the deep-shadow probe reads BLACK EXACTLY (btex * 0)
+    // and the deep-lit probe reads BLUE EXACTLY in BOTH frames (the converged
+    // extreme - the R103 N3 convergence face).
+    let px_s = gdg_bgra(rbx_f1.view_of(), psx.0.to_i64(), psx.1.to_i64())
+    let px_l1 = gdg_bgra(rbx_f1.view_of(), plx.0.to_i64(), plx.1.to_i64())
+    let px_l2 = gdg_bgra(rbx_f2.view_of(), plx.0.to_i64(), plx.1.to_i64())
+    let spx_a = px_s.0 == 0u8 && px_s.1 == 0u8
+    let spx_ok = spx_a && px_s.2 == 0u8
+    let plx_a = px_l1.2 == 255u8 && px_l1.0 == 0u8
+    let plx_b = px_l1.1 == 0u8
+    let plx_c = px_l2.2 == 255u8 && px_l2.0 == 0u8
+    let plx_d = px_l2.1 == 0u8
+    let plx_ab = plx_a && plx_b
+    let plx_cd = plx_c && plx_d
+    let spot_ok = spx_ok && plx_ab && plx_cd
+    gdg_say("[gdg] bca-spots=${spot_ok} shadow=(${px_s.0},${px_s.1},${px_s.2}) lit-f1=(${px_l1.0},${px_l1.1},${px_l1.2}) lit-f2=(${px_l2.0},${px_l2.1},${px_l2.2})\n")?
+    if !spot_ok {
+        gdg_say("[gdg] FAIL bca-spots (deep-shadow/deep-lit spot oracles)\n")?
+        return 1u8
+    }
+    // ---- BCA-D2. MESH-GATE INERTNESS through the CASCADE stage: the uv1-less
+    // twin + base ON -> the gate fails -> INERT-to-factors-only -> the white-
+    // literal btex -> WHITE over the ALL-LIT map EXACTLY (NEVER a uv0 landing).
+    // The shadow state resets to ALL-LIT first (volume + eye + light LAST -
+    // the invalidation policy clears the live cascade textures too).
+    let svx2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let sewx2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let slwx2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    let shx2_a = svx2 == 0i32 && sewx2 == 0i32
+    let shx2_ok = shx2_a && slwx2 == 0i32
+    if !shx2_ok {
+        gdg_say("[gdg] FAIL bca d2 shadow reset\n")?
+        return 1u8
+    }
+    let casx2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_cascade_3d(1i32, 0.5f32)
+    if casx2 != 0i32 {
+        gdg_say("[gdg] FAIL bca d2 cascade on\n")?
+        return 1u8
+    }
+    let rcx_g = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsnx.view_of(), mx.vert_n, inx.view_of(), inx.len(), vpv, lv, ambx, 1)
+    if rcx_g != 0i32 {
+        gdg_say("[gdg] FAIL bca-d2 draw\n")?
+        return 1u8
+    }
+    let rbx_g = gdm_readback(npb_u)
+    if rbx_g.len() != npb_u {
+        gdg_say("[gdg] FAIL bca-d2 readback\n")?
+        return 1u8
+    }
+    let px_g = gdg_bgra(rbx_g.view_of(), psx.0.to_i64(), psx.1.to_i64())
+    let w2a = px_g.0 == 255u8 && px_g.1 == 255u8
+    let inert_ok = w2a && px_g.2 == 255u8
+    let fdx_g = gdm_framediff(rbx_f1.view_of(), rbx_g.view_of(), npb_u)
+    let inert_full = inert_ok && fdx_g > 0u64
+    gdg_say("[gdg] bca-gate-inert=${inert_full} px=(${px_g.0},${px_g.1},${px_g.2}) vs-routed=${fdx_g}\n")?
+    if !inert_full {
+        gdg_say("[gdg] FAIL bca-gate-inert (gate failure not INERT?)\n")?
+        return 1u8
+    }
+    // ---- BCA-D3. DETERMINISM: the BCA-D1 F1 state re-rendered twice (each a
+    // FULL clear_first restart) byte-identical AND equal to F1 (no state drift
+    // across the suite). The caster cascade map must be re-rendered (BCA-D2's
+    // all-lit reset cleared it).
+    let rc_cst2 = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_render_3d(cvst.view_of(), 4u64, cvidx.view_of(), 6u64, cvoff.view_of(), cvn.view_of(), cioff.view_of(), cin.view_of(), 1u64, 1)
+    if rc_cst2 != 0 {
+        gdg_say("[gdg] FAIL bca d3 caster re-render\n")?
+        return 1u8
+    }
+    let rcx_h = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsx.view_of(), mx.vert_n, inx.view_of(), inx.len(), vpv, lv, ambx, 1)
+    let rcx_i = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsx.view_of(), mx.vert_n, inx.view_of(), inx.len(), vpv, lv, ambx, 1)
+    let drewx_ok = rcx_h == 0i32 && rcx_i == 0i32
+    if !drewx_ok {
+        gdg_say("[gdg] FAIL bca-det draws\n")?
+        return 1u8
+    }
+    let rbx_h = gdm_readback(npb_u)
+    let rbx_i = gdm_readback(npb_u)
+    let detx_a = rbx_h.len() == npb_u && rbx_i.len() == npb_u
+    if !detx_a {
+        gdg_say("[gdg] FAIL bca-det readbacks\n")?
+        return 1u8
+    }
+    let fdx_h = gdm_framediff(rbx_h.view_of(), rbx_i.view_of(), npb_u)
+    let fdx_r = gdm_framediff(rbx_f1.view_of(), rbx_h.view_of(), npb_u)
+    let det_ok = fdx_h == 0u64 && fdx_r == 0u64
+    gdg_say("[gdg] bca-det=${det_ok} det-framediff=${fdx_h} vs-route=${fdx_r}\n")?
+    if !det_ok {
+        gdg_say("[gdg] FAIL bca-det (twin renders differ / state drifted)\n")?
+        return 1u8
+    }
+    // Terminal hygiene: cascade OFF + the base route clear + the carrier state
+    // restored + the atlas-sampler override cleared + the shadow map back to
+    // ALL-LIT (the house convention - the process ends clean).
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_cascade_3d(0i32, 0.5f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(0i32)
+    let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_atlas_sampler_3d()
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    gdg_say("[gdg] bca-witnesses green\n")?
+    return 0u8
+}

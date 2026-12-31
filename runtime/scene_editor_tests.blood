@@ -8763,3 +8763,60 @@ test "scene-editor: rot-key drag previews and commits seamlessly through the qke
     if px_post.is_none() { assert false }
     assert (px_post ?? 0.0f32) == (px_committed ?? 0.0f32)
 }
+
+// ------------------------------------------------- Button vocabulary ---
+// Arc D deepening part 26: the pointer-button vocabulary the editor's input
+// discrimination rides. The codes pin pkg/ui's EV_DOWN/EV_UP mods bits 16..17
+// wire contract (0 = Left, 1 = Right, 2 = Middle) so an injected wire event
+// and the decoded InputKind.Down { button } agree 1:1; the words are the
+// injection hooks' trailing token (case folded NEVER, unknown fails closed).
+
+test "scene-editor: button codes mirror the pkg/ui mods-bit wire contract" {
+    // The code VALUES are the wire contract itself (bits 16..17 payloads):
+    // a drift here would desync every injected right/middle event from the
+    // package's own decoder - pinned element-wise, never by construction.
+    assert SE_BTN_LEFT == 0u64
+    assert SE_BTN_RIGHT == 1u64
+    assert SE_BTN_MIDDLE == 2u64
+}
+
+test "scene-editor: se_btn_code maps the hook words, folds no case, refuses unknown" {
+    // The three legal words map onto their codes exactly.
+    assert (se_btn_code("left") ?? 99u64) == SE_BTN_LEFT
+    assert (se_btn_code("right") ?? 99u64) == SE_BTN_RIGHT
+    assert (se_btn_code("middle") ?? 99u64) == SE_BTN_MIDDLE
+    // FAIL-CLOSED forms: casing is NEVER folded (the tokenizer discipline -
+    // the se_ease_word precedent), empty and unknown words refuse at parse.
+    assert se_btn_code("LEFT").is_none()
+    assert se_btn_code("Right").is_none()
+    assert se_btn_code("MIDDLE").is_none()
+    assert se_btn_code("").is_none()
+    assert se_btn_code("bogus").is_none()
+    assert se_btn_code("left ").is_none()
+    assert se_btn_code(" left").is_none()
+}
+
+test "scene-editor: se_btn_label round-trips the codes and fails closed on unknown" {
+    // Every legal code labels back to its word (the marker-word contract:
+    // witnesses print words, never bare numbers).
+    assert se_btn_label(SE_BTN_LEFT) == "left"
+    assert se_btn_label(SE_BTN_RIGHT) == "right"
+    assert se_btn_label(SE_BTN_MIDDLE) == "middle"
+    // Round trip through the code mapper: word -> code -> word is identity
+    // over the whole legal vocabulary (element-wise, not a folded hash).
+    let words = Vec.new<str>()
+    words.push("left")
+    words.push("right")
+    words.push("middle")
+    let i = 0u64
+    while i < words.len() {
+        let w = words[i].clone()
+        let c = se_btn_code(w)
+        if c.is_none() { assert false }
+        assert se_btn_label(c ?? 99u64) == w
+        i = i + 1u64
+    }
+    // Unknown codes fail closed to "?" (the label never invents a name).
+    assert se_btn_label(3u64) == "?"
+    assert se_btn_label(99u64) == "?"
+}

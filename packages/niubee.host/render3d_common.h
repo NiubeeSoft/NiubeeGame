@@ -2439,14 +2439,22 @@ int nh3d_set_material_base_tex_uv1(const Nh3dHost *h, int on);
 //       aggregation teeth r=2 -> 15/25 taps -> sh=0.6 EXACT vs r=0 center-tap)
 //       and the resize extension proved mechanical; see the ARC-C-PART-19
 //       section below for the full sign-off record.
-//   (d) CASCADE (fs_mesh_cascade) - MECHANICALLY FEASIBLE, DEFERRED (heaviest
-//       labor). The stage needs TWO depth textures (the per-range cascade maps)
-//       + CascU + BiasU + UvcU = a 9-entry dedicated layout; the probe verified
-//       the shape end-to-end (module + pipeline + range-0 oracle EXACT). The
-//       blocker compounds (c): the dedicated bind group captures BOTH slot-0
-//       cascade views (recreated at resize sites 11/12), so the new capture
-//       site mirrors the cascade rebind shape - the largest resize-surface
-//       change of the five. Deferred as labor; the probe verdict stands.
+//   (d) CASCADE (fs_mesh_cascade) - MECHANICALLY FEASIBLE, LANDED IN PART 20
+//       (the dedicated-layout approach; the dual-cascade-view resize capture
+//       proved mechanical - the new site mirrors the sites 11/12 cascade rebind
+//       shape across all three rebuild paths). The stage needs TWO depth
+//       textures (the per-range cascade maps) + CascU + BiasU + UvcU = a
+//       9-entry dedicated layout; the probe verified the shape end-to-end
+//       (module + pipeline + range-0 oracle EXACT). The blocker compounded
+//       (c): the dedicated bind group captures BOTH slot-0 cascade views
+//       (recreated at resize sites 11/12), so the new capture site mirrors the
+//       cascade rebind shape - the largest resize-surface change of the five.
+//       Part 20 LANDED it: the P0 probe re-verified the exact shape (module +
+//       9-entry layout + stride-60 + gated sample + pixel oracles GREEN, incl.
+//       the per-view sampling teeth + the crossfade both-view consumption
+//       B=138 vs the closed-form oracle) and the resize extension proved
+//       mechanical; see the ARC-C-PART-20 section below for the full sign-off
+//       record.
 //   (e) USER (the user-shader stage) - DEFERRED (contract-blocked, not
 //       labor-blocked). Two structural reasons: (1) the engine CANNOT inject
 //       the gated-base-sample semantics into user-authored fragment code - the
@@ -2496,24 +2504,20 @@ int nh3d_set_material_base_tex_uv1(const Nh3dHost *h, int on);
 // + determinism; ALL standing legs stay byte-identical (measured diff against
 // the pre-change capture).
 //
-// DOCUMENTED REMAINING GAPS (re-ranked post-part-19): the CASCADE composition
-// (probe-verified mechanically feasible; the heaviest labor - the dedicated
-// bind group captures BOTH slot-0 cascade views, so the new capture site
-// mirrors the cascade rebind shape across the resize sites 11/12 family - the
-// re-entry path is the part-19 PCF landing's shape extended to the cascade
-// rebind); the USER composition (prelude-contract extension + binding-order
-// hazard - needs its own arc); the skinning lane's base-uv1 (its compute lane
-// produces no uv1 data - a deeper seam); per-draw routing granularity (the
-// gate runs at MESH granularity - the R138/R140 precedent); texCoord-0 base
-// sampling on the uv1 variants (W3 - flag 0 = no sampling, unchanged);
-// skinned-lane NRM/base-uv1; skinned-as-caster; skinning PCF/cascade;
-// PBR+translucent composition; user compute WGSL; reduction/atomics; indirect
-// writers; VertexWritableStorage; typed views; limits exposure; threading;
-// storage textures; animation-sampling seam; backend depth portability (part
-// 19's P0 probe added a data point: wgpu-metal v29 does NOT rasterize
-// negative clip-z geometry - the engine's matrices avoid the class);
-// nh_upload_atlas stale-capture notify; resolver depth-limit toolchain
-// ticket; v29 silent format-mismatch pin.
+// DOCUMENTED REMAINING GAPS (re-ranked post-part-20): the USER composition
+// (prelude-contract extension + binding-order hazard - needs its own arc; the
+// last DEFERRED stage-knob composition); the skinning lane's base-uv1 (its
+// compute lane produces no uv1 data - a deeper seam); per-draw routing
+// granularity (the gate runs at MESH granularity - the R138/R140 precedent);
+// texCoord-0 base sampling on the uv1 variants (W3 - flag 0 = no sampling,
+// unchanged); skinned-lane NRM/base-uv1; skinned-as-caster; skinning
+// PCF/cascade; PBR+translucent composition; user compute WGSL; reduction/
+// atomics; indirect writers; VertexWritableStorage; typed views; limits
+// exposure; threading; storage textures; animation-sampling seam; backend
+// depth portability (part 19's P0 probe added a data point: wgpu-metal v29
+// does NOT rasterize negative clip-z geometry - the engine's matrices avoid
+// the class); nh_upload_atlas stale-capture notify; resolver depth-limit
+// toolchain ticket; v29 silent format-mismatch pin.
 
 // ---- Arc C part 19: PCF+uv1 composition (the shader arc's TIER-1 item
 // post-R144) ------------------------------------------------------------------
@@ -2607,6 +2611,90 @@ int nh3d_set_material_base_tex_uv1(const Nh3dHost *h, int on);
 // capture; the BWA5 fall-through witness keeps its EXACT bytes - the oracle
 // point reduces the PCF stage to btex at ambient 0 over the all-lit map -
 // its comment/message updated to the lifted-deferral mechanism).
+
+// ---- Arc C part 20: CASCADE+uv1 composition (the shader arc's TIER-1 item
+// post-R145 - the HEAVIEST remaining composition) ------------------------------------
+// See render3d_common.c's part-20 section for the implementation. The design
+// in one paragraph: R145 landed PCF+uv1 via the dedicated-layout approach; THIS
+// part extends that proven re-entry path to the CASCADE stage - the heaviest
+// composition of the R144 feasibility matrix ((d)): TWO depth textures (the
+// per-range cascade maps) + CascU + BiasU + UvcU = a 9-entry dedicated layout.
+//   - VARIANT: kMesh3dCascUv1Wgsl (SEPARATE source string - the isolation
+//     precedent; the CASCADE DEFAULT stage string kMesh3dCascadeWgsl is NEVER
+//     touched) carrying the fs_mesh_cascade body VERBATIM (op order included -
+//     the range selection + the boundary crossfade) with ONE substitution: the
+//     base-color atlas sample becomes the R142 gated var-btex shape
+//     (white-literal INERT default; uniform-dependent branch - the R143
+//     semantics verbatim). vs_mesh_casc_uv1 is the stride-60 vertex stage
+//     verbatim from the part-17/18/19 variants.
+//   - DEDICATED 9-ENTRY LAYOUT: the cascade variant's 8 bindings (vp@0 V|F,
+//     tex@1, samp@2, shadow_tex0@3, shadow_tex1@4, csamp@5, CascU@6, BiasU@7)
+//     + UvcU@8 (the R144 probe's shape). The bind-group ENTRY ORDER MIRRORS
+//     THE LAYOUT EXACTLY (the R143 MatU@5/BiasU@6 silent-wrong class).
+//   - RESOURCES: the stride-60 vertex buffer (g_3d_uvbuf) + UvcU uniform
+//     (g_3d_uvcub) SHARE the part-14 uv1 resources via nh3d_uv1_ensure (the
+//     binuv1/pcfuv1 DRY precedent); the CascU uniform is a DEDICATED 16-byte
+//     buffer (g_3d_cascuv1_cb - the stride-32 cascade lane's g_3d_cascub stays
+//     untouched; nh3d_casc_ensure is NEVER called from this path).
+//   - RESIZE-CAPTURE PARTICIPATION (the crux the deferral was blocked on):
+//     the dedicated bind group (g_3d_cascuv1_bg) captures BOTH slot-0 cascade
+//     views (bindings 3/4) + the atlas view (binding 1) + the effective atlas
+//     sampler (binding 2), so it JOINS ALL THREE rebuild paths as a NEW
+//     counter-gated capture site: (1) the scene-resize nb[] array grows to 18
+//     entries (site 18 - skip condition g_3d_casc_uv1_ready; the rebuild passes
+//     BOTH freshly recreated cascade views EXPLICITLY - the sites 11/12 cascade
+//     rebind shape, the R105 stale-handle discipline); (2) nh3d_slot_rebuild
+//     gains the NINTH out-pointer (nh3d_slot_release8 -> release9; the four
+//     call sites: set/clear slot texture + set/clear slot sampler); (3)
+//     nh3d_atlas_samp_rebuild grows to 14 entries (nh3d_atlas_samp_release13
+//     -> release14; the two call sites: set/clear atlas sampler). The slot
+//     paths carry NO semantic stake (the dedicated layout captures no slot
+//     view/sampler) - participation there is the stale-atlas-view hygiene every
+//     other mesh-lane family member enjoys (the part-19 rationale verbatim).
+//   - ROUTING: nh3d_draw_mesh_uv1's base-only branch (PBR OFF) splits the
+//     R144 deferred-stage block: USER keeps the R143 fall-through (still
+//     contract-blocked); cascade ON (with no higher knob) routes to
+//     nh3d_draw_mesh_casc_uv1. The main chain's precedence holds: MRT > USER >
+//     cascade > PCF > alpha. The draw helper mirrors nh3d_draw_mesh_pcf_uv1's
+//     shapes with THREE deltas: the CascU upload (nh3d_cascade_params_at(0) -
+//     the split derived from the slot's CURRENT state at call time - into the
+//     dedicated buffer), NO PCFP/MatU upload (fs_mesh_casc_uv1 reads NO
+//     material fields), and the DEDICATED pipeline/bind group objects.
+//   - PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature
+//     changes (the routing is internal to nh3d_draw_mesh_uv1; the new
+//     functions are static; the ffi.symbols allowlist is untouched - the
+//     R102/R104 audits are vacuous here, the part-17/18/19 finding
+//     generalized).
+//
+// P0 PROBE VERDICTS (macOS arm64 / vendored wgpu-native v29 / real Metal;
+// throwaway standalone probe, deleted after the landing - the house abort-trap
+// discipline): the R144 finding RE-VALIDATED end-to-end - module parse + the
+// 9-entry layout + the stride-60 six-attribute vertex state + the depth-stated
+// pipeline + the bind group capturing BOTH cascade views all validate clean;
+// the pixel oracles GREEN (discrimination: BLUE-via-uv1 EXACT at three probes
+// over the all-lit maps; inert: white-literal EXACT - never a uv0 landing;
+// aggregation: deep-shadow B=0 EXACT + deep-lit BLUE EXACT through a RENDERED
+// caster map; per-view sampling teeth: map-0-only content cannot reach a
+// range-1 fragment AND map-1-only content cannot reach the band fragment;
+// crossfade consumption: the band-quad probe lands STRICTLY INTERMEDIATE
+// B=138 matching the closed-form mix oracle t=0.5431 EXACTLY (+-1 UNORM) - a
+// dead mix branch OR a single-texture sampling collapses it). Error classes
+// re-verified on the NEW layout: comparison-sampler-into-Filtering bind groups,
+// depth-view-into-Float bind groups, and bad-entry-point pipelines ALL return
+// NON-NULL handles with the counter dirty - the R117 Phase-0 contract
+// generalized (the counter is the ONLY defense). Split constants measured:
+// near=8/far=40/blend=0.5 -> mid=20.944271, band=0.647214, span0=[8.0,
+// 21.5915], span1=[20.2971, 40.0].
+//
+// WITNESSES (scripts/host-depth-check.sh section BCA + the demo leg's
+// glb_bca_data.blood suite): the CASCADE composition's discrimination under
+// RENDERED cascade shadowing (the shadowed pixel DIFFERS from the binuv1
+// fall-through over the all-lit binary map - the cascade maps' recorded
+// content is the discriminator; the R103 N3 pattern over the uv1 lane), the
+// gate-inertness (white-literal, never a uv0 landing), determinism, and the
+// resize-capture participation (a resize while the variant is live keeps
+// drawing byte-identically through the round-trip); ALL standing legs stay
+// byte-identical (measured diff against the pre-change capture).
 
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs

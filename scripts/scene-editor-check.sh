@@ -8071,3 +8071,230 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ba_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBaCtrl2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bactrl2.out" 2>&1
 cmp "$WORK/runBaCtrl/scene_editor.bmp" "$WORK/runBaCtrl2/scene_editor.bmp" || { echo "FAIL: scenario BA BMP not deterministic across runs"; exit 1; }
 echo "scenario BA green (rot ease pip renders at the eased key, linear key pip-free, pip sibling-isolated under a drag, moved dot vacates + lands seamlessly, ease verbatim in the saved doc, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BB (Arc D deepening part 26): BUTTON DISCRIMINATION - the
+# editor gap list's carried item ("button discrimination": distinguishing
+# left/right/middle mouse buttons in the editor's click/drag handling).
+# THE INPUT-MODEL INVESTIGATION VERDICT: pkg/ui DOES carry button identity -
+# EV_DOWN/EV_UP `mods` bits 16..17 (the package's BUTTON_SHIFT/BUTTON_MASK
+# wire contract: 0 = Left, 1 = Right, 2 = Middle) decode into
+# InputKind.Down { button } for every on_input handler, and the routing
+# itself never clicks or drags a control on a non-left press (non-left Downs
+# route to the nearest Flag.Down input handler; right presses continue past
+# .Pass to on_right_click). The GAP was editor-side: se_ptr_reply stayed
+# button-blind (its own R134 defect-#2 note documented it), so right/middle
+# presses fired the LEFT-click family (MenuClickAt -> CLICK act -> seek/
+# select). This arc lands the discrimination in the editor layer ONLY (no
+# pkg/ui change needed): se_ptr_reply binds the Down's button - LEFT keeps
+# the legacy path byte-for-byte, RIGHT/MIDDLE take a distinct branch ahead
+# of the zone gates and queue .BtnAt -> SE_APP_BTN_RIGHT/MIDDLE pseudo-ops,
+# which resolve the pane and print "[se] btn <word> x=.. y=.. pane=..
+# unbound" (the documented hook point for context menus / panning; NO
+# seek/select/drag conflation). The injection hooks grew the optional
+# trailing btn word (pointer/drag/dragdown/dragup; dragmove REFUSES it -
+# EV_MOVE carries no button bits, its mods bits 16+ are the wheel-phase
+# space). Play-lock: the btn acts sit under the blanket pseudo-op lock (no
+# router exemption - terminal recognizers, not routers).
+# WITNESSES:
+#   - LIVENESS (the left path responds where right/middle do not): bb_ctrl's
+#     left pointer at (810,420) prints click-timeline + anim-seek and MOVES
+#     the content band vs the no-press baseline; bb_right/bb_mid at the SAME
+#     point print the btn marker with NO click/seek marker and the content
+#     band BYTE-IDENTICAL to the baseline (zero visual conflation).
+#   - EXPLICIT-LEFT NEUTRALITY: `pointer 810 420 left` converges on bb_ctrl
+#     (the word path itself is behavior-neutral for the declared default).
+#   - NO-GRIP UNDER HEDIT (the strongest contrast): bb_dragr's
+#     `dragdown 674 406 right` sits at the EXACT coordinate AZ proves grabs
+#     a key marker with the LEFT button - the right press prints the btn
+#     marker, ZERO drag-start/move/end markers appear across the full
+#     down+move+up sequence (pkg/ui never forms a grip for a non-left
+#     press), and the doc + content band stay byte-identical to the hedit
+#     baseline (the right press adds nothing).
+#   - FAIL-CLOSED GRAMMAR: an unknown button word (pointer ... bogus) and
+#     the button word on dragmove both refuse at PARSE (badline; strict mode
+#     exits 1) - the move form's refusal pins the EV_MOVE no-button-bits
+#     contract.
+#   - DOC NEUTRALITY: every right/middle run saves a document byte-identical
+#     to its baseline (the acts mutate nothing).
+#   - STATUS-BAND NOTE (MEASURED): the right/middle runs save under
+#     DIFFERENT names than their baselines, so the status band's plabel is
+#     path-dependent - but under long mktemp paths the visible plabel span
+#     is the shared $WORK prefix and the differing suffix clips past the
+#     window's right edge (IDENTICAL bands; short paths differ - both shapes
+#     observed). The status comparison is therefore INFORMATIONAL; the
+#     content band (y < 588) is the load-bearing equality pin.
+#   - PLAY-LOCK: a mid-play right/middle press refuses reason=playing (the
+#     blanket pseudo-op lock covers the new acts - no router exemption; the
+#     J-scenario idiom witnesses it non-strict).
+#   - TEETH (mutation targets, verified red-then-reverted): (1) drop the
+#     bcode != LEFT branch in se_ptr_reply -> right/middle queue MenuClickAt
+#     -> bb_right fails (btn marker absent + click/seek markers present +
+#     content band drifts); (2) map .BtnAt onto SE_APP_CLICK in on() -> same
+#     failure shape (the recognition collapses into the left router).
+#   - DETERMINISM: the bb_right rerun is byte-identical.
+# ---------------------------------------------------------------
+# Shared document builder (grammar-built; the AB-proven timeline-click
+# geometry: Door selected + spin clip with TWO tracks -> the row band holds
+# y=420, x=810 -> t=1 dyadic-exact). Each run saves under its OWN name (the
+# placeholder -> absolute-path substitution idiom); the per-run save names
+# are the documented plabel path-dependence the pixel probe accounts for.
+bb_build() {
+    cat <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin px 0 0
+animkey Door spin px 1 2
+animkey Door spin py 0 1
+animkey Door spin py 1 1
+EOF
+}
+{ bb_build; echo "save BB_BASE"; } > "$WORK/bb_base.script"
+{ bb_build; echo "pointer 810 420"; echo "save BB_CTRL"; } > "$WORK/bb_ctrl.script"
+{ bb_build; echo "pointer 810 420 right"; echo "save BB_RIGHT"; } > "$WORK/bb_right.script"
+{ bb_build; echo "pointer 810 420 middle"; echo "save BB_MID"; } > "$WORK/bb_mid.script"
+{ bb_build; echo "pointer 810 420 left"; echo "save BB_LWORD"; } > "$WORK/bb_lword.script"
+{ bb_build; echo "key 104"; echo "save BB_DBASE"; } > "$WORK/bb_dbase.script"
+{ bb_build; echo "key 104"; echo "dragdown 674 406 right"; echo "save BB_DRAGR"; } > "$WORK/bb_dragr.script"
+{ bb_build; echo "key 104"; echo "dragdown 674 406 right"; echo "dragmove 742 406"; echo "dragup 742 406"; echo "save BB_DFILL"; } > "$WORK/bb_dfull.script"
+# Play-lock witness (the J-scenario idiom - non-strict, refusals grepped):
+# mid-play right/middle presses refuse reason=playing through the blanket
+# pseudo-op lock (the new acts carry NO router exemption).
+{ bb_build; echo "play"; echo "pointer 810 420 right"; echo "pointer 810 420 middle"; } > "$WORK/bb_playlock.script"
+cat > "$WORK/bb_bad.script" <<'EOF'
+new
+pointer 810 420 bogus
+dragmove 674 406 right
+EOF
+# Placeholder -> absolute path substitution (the scenario A idiom).
+sed -i '' "s|BB_BASE|$WORK/runBbBase/BB_BASE|" "$WORK/bb_base.script" 2>/dev/null || sed -i "s|BB_BASE|$WORK/runBbBase/BB_BASE|" "$WORK/bb_base.script"
+sed -i '' "s|BB_CTRL|$WORK/runBbCtrl/BB_CTRL|" "$WORK/bb_ctrl.script" 2>/dev/null || sed -i "s|BB_CTRL|$WORK/runBbCtrl/BB_CTRL|" "$WORK/bb_ctrl.script"
+sed -i '' "s|BB_RIGHT|$WORK/runBbRight/BB_RIGHT|" "$WORK/bb_right.script" 2>/dev/null || sed -i "s|BB_RIGHT|$WORK/runBbRight/BB_RIGHT|" "$WORK/bb_right.script"
+sed -i '' "s|BB_MID|$WORK/runBbMid/BB_MID|" "$WORK/bb_mid.script" 2>/dev/null || sed -i "s|BB_MID|$WORK/runBbMid/BB_MID|" "$WORK/bb_mid.script"
+sed -i '' "s|BB_LWORD|$WORK/runBbLword/BB_LWORD|" "$WORK/bb_lword.script" 2>/dev/null || sed -i "s|BB_LWORD|$WORK/runBbLword/BB_LWORD|" "$WORK/bb_lword.script"
+sed -i '' "s|BB_DBASE|$WORK/runBbDbase/BB_DBASE|" "$WORK/bb_dbase.script" 2>/dev/null || sed -i "s|BB_DBASE|$WORK/runBbDbase/BB_DBASE|" "$WORK/bb_dbase.script"
+sed -i '' "s|BB_DRAGR|$WORK/runBbDragr/BB_DRAGR|" "$WORK/bb_dragr.script" 2>/dev/null || sed -i "s|BB_DRAGR|$WORK/runBbDragr/BB_DRAGR|" "$WORK/bb_dragr.script"
+sed -i '' "s|BB_DFILL|$WORK/runBbDfull/BB_DFILL|" "$WORK/bb_dfull.script" 2>/dev/null || sed -i "s|BB_DFILL|$WORK/runBbDfull/BB_DFILL|" "$WORK/bb_dfull.script"
+mkdir -p "$WORK/runBbBase" "$WORK/runBbCtrl" "$WORK/runBbRight" "$WORK/runBbMid" "$WORK/runBbLword" "$WORK/runBbDbase" "$WORK/runBbDragr" "$WORK/runBbDfull" "$WORK/runBbPlaylock" "$WORK/runBbBad" "$WORK/runBbRight2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbCtrl" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_right.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbRight" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbright.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbMid" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbmid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_lword.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbLword" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bblword.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_dbase.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbDbase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbdbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_dragr.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbDragr" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbdragr.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_dfull.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbDfull" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbdfull.out" 2>&1
+# The play-lock run is NON-STRICT (the J idiom): the mid-play refusals are
+# the witnesses; strict mode would fail them by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbPlaylock" "$APP" > "$WORK/bbplaylock.out" 2>&1
+for f in bbbase bbctrl bbright bbmid bblword bbdbase bbdragr bbdfull; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BB $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# --- MARKER WITNESSES ---
+# LIVENESS: the left pointer at (810,420) resolves the timeline click + seek.
+grep -q "^\[se] click timeline x=810 y=420 t=1" "$WORK/bbctrl.out" || { echo "FAIL: BB left-click timeline marker missing"; exit 1; }
+grep -q "^\[se] anim seek t=1 from=0" "$WORK/bbctrl.out" || { echo "FAIL: BB inner animseek marker missing"; exit 1; }
+# DISCRIMINATION: right/middle print the btn marker with pane resolution...
+grep -q "^\[se] btn right x=810 y=420 pane=timeline unbound" "$WORK/bbright.out" || { echo "FAIL: BB right-btn marker missing"; exit 1; }
+grep -q "^\[se] btn middle x=810 y=420 pane=timeline unbound" "$WORK/bbmid.out" || { echo "FAIL: BB middle-btn marker missing"; exit 1; }
+# ...and NEVER the left-click family (no conflation).
+for f in bbright bbmid; do
+    grep -q "click timeline" "$WORK/$f.out" && { echo "FAIL: scenario BB $f conflated the right/middle press with the timeline click"; exit 1; }
+    grep -q "anim seek" "$WORK/$f.out" && { echo "FAIL: scenario BB $f conflated the press with animseek"; exit 1; }
+done
+# EXPLICIT-LEFT NEUTRALITY: the word path prints the legacy markers.
+grep -q "^\[se] click timeline x=810 y=420 t=1" "$WORK/bblword.out" || { echo "FAIL: BB explicit-left click marker missing"; exit 1; }
+# NO-GRIP UNDER HEDIT: the right dragdown at AZ's key-marker coordinate prints
+# the btn marker and ZERO drag-lifecycle markers across down+move+up.
+grep -q "^\[se] btn right x=674 y=406 pane=timeline unbound" "$WORK/bbdragr.out" || { echo "FAIL: BB right-dragdown btn marker missing"; exit 1; }
+for f in bbdragr bbdfull; do
+    grep -q "drag start" "$WORK/$f.out" && { echo "FAIL: scenario BB $f formed a drag grip on a right press"; exit 1; }
+    grep -q "drag move" "$WORK/$f.out" && { echo "FAIL: scenario BB $f delivered a drag move on a right press"; exit 1; }
+    grep -q "drag end" "$WORK/$f.out" && { echo "FAIL: scenario BB $f delivered a drag end on a right press"; exit 1; }
+done
+# PLAY-LOCK: mid-play right/middle presses refuse reason=playing (the blanket
+# pseudo-op lock covers the new acts) and NEVER reach the unbound recognizer.
+grep -q "^\[se] refused op=btnright reason=playing" "$WORK/bbplaylock.out" || { echo "FAIL: BB play-lock btnright refusal missing"; exit 1; }
+grep -q "^\[se] refused op=btnmiddle reason=playing" "$WORK/bbplaylock.out" || { echo "FAIL: BB play-lock btnmiddle refusal missing"; exit 1; }
+grep -q "btn right" "$WORK/bbplaylock.out" && { echo "FAIL: scenario BB play-lock run reached the unbound recognizer"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/bbplaylock.out" || { echo "FAIL: scenario BB playlock run not green"; tail -5 "$WORK/bbplaylock.out"; exit 1; }
+# DOC NEUTRALITY: every right/middle run saves byte-identically to its baseline.
+cmp "$WORK/runBbRight/BB_RIGHT" "$WORK/runBbBase/BB_BASE" || { echo "FAIL: BB right press mutated the doc"; exit 1; }
+cmp "$WORK/runBbMid/BB_MID" "$WORK/runBbBase/BB_BASE" || { echo "FAIL: BB middle press mutated the doc"; exit 1; }
+cmp "$WORK/runBbLword/BB_LWORD" "$WORK/runBbCtrl/BB_CTRL" || { echo "FAIL: BB explicit-left doc != left control doc"; exit 1; }
+cmp "$WORK/runBbDragr/BB_DRAGR" "$WORK/runBbDbase/BB_DBASE" || { echo "FAIL: BB right dragdown mutated the doc"; exit 1; }
+cmp "$WORK/runBbDfull/BB_DFILL" "$WORK/runBbDbase/BB_DBASE" || { echo "FAIL: BB right full-drag mutated the doc"; exit 1; }
+# FAIL-CLOSED GRAMMAR: unknown word + the word on dragmove refuse at parse.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_bad.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbBad" "$APP" > "$WORK/bbbad.out" 2>&1
+grep -q "^\[se] badline line=[0-9]* text=pointer 810 420 bogus" "$WORK/bbbad.out" || { echo "FAIL: BB unknown-button-word badline missing"; exit 1; }
+grep -q "^\[se] badline line=[0-9]* text=dragmove 674 406 right" "$WORK/bbbad.out" || { echo "FAIL: BB dragmove-button-word badline missing"; exit 1; }
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_bad.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbBad" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbbadstrict.out" 2>&1
+BBBAD_RC=$?
+set -e
+[ "$BBBAD_RC" = "1" ] || { echo "FAIL: scenario BB strict badline exit=$BBBAD_RC expected 1"; exit 1; }
+grep -q "^\[se] checks failed" "$WORK/bbbadstrict.out" || { echo "FAIL: scenario BB strict summary missing"; exit 1; }
+# --- PIXEL WITNESSES (content band y < 588; the status band carries the
+# documented plabel path-dependence - the save names differ per run) ---
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+CONTENT = (0, 588, 0, 960)   # y < 588 = content; y >= 588 = status band
+base = read_bmp(work + "/runBbBase/scene_editor.bmp")
+ctrl = read_bmp(work + "/runBbCtrl/scene_editor.bmp")
+right = read_bmp(work + "/runBbRight/scene_editor.bmp")
+mid = read_bmp(work + "/runBbMid/scene_editor.bmp")
+lword = read_bmp(work + "/runBbLword/scene_editor.bmp")
+dbase = read_bmp(work + "/runBbDbase/scene_editor.bmp")
+dragr = read_bmp(work + "/runBbDragr/scene_editor.bmp")
+y0, y1, x0, x1 = CONTENT
+# LIVENESS: the left pointer MOVES the content band (the playhead seeks to
+# t=1) - the test point responds to the LEFT button (the neutrality of the
+# right/middle runs below is NOT vacuous).
+assert band(base, y0, y1, x0, x1) != band(ctrl, y0, y1, x0, x1), "BB: left pointer did not move the content band (liveness broken?)"
+# ZERO VISUAL CONFLATION: right/middle presses leave the content band
+# BYTE-IDENTICAL to the no-press baseline.
+assert band(base, y0, y1, x0, x1) == band(right, y0, y1, x0, x1), "BB: right press changed the content band (conflation?)"
+assert band(base, y0, y1, x0, x1) == band(mid, y0, y1, x0, x1), "BB: middle press changed the content band (conflation?)"
+# EXPLICIT-LEFT NEUTRALITY: the word path converges on the bare left control.
+assert band(ctrl, y0, y1, x0, x1) == band(lword, y0, y1, x0, x1), "BB: explicit-left word changed the content band vs bare left"
+# NO-GRIP UNDER HEDIT: the right dragdown adds NOTHING to the hedit baseline.
+assert band(dbase, y0, y1, x0, x1) == band(dragr, y0, y1, x0, x1), "BB: right dragdown changed the content band (grip preview leaked?)"
+# STATUS BAND: informational only - the plabel path-dependence MAY be
+# visible (short paths: the save names differ -> the band differs) or CLIPPED
+# IDENTICAL (long mktemp paths: the visible plabel span is the shared $WORK
+# prefix and the differing suffix falls past the window's right edge - the
+# MEASURED behavior this scenario pinned). Neither shape affects the claim:
+# the content band (y < 588) is the load-bearing equality pin, and the doc
+# witnesses above prove the acts mutate nothing.
+STATUS = (588, 600, 0, 960)
+sb = band(base, *STATUS)
+sr = band(right, *STATUS)
+ndiff = sum(1 for i in range(len(sb)) if sb[i] != sr[i])
+print("bb status band: %d bytes differing (plabel path-dependence; clipped-identical under long temp paths)" % ndiff)
+print("bb px ok (left liveness moves content band; right/middle content bands byte-identical to baseline; explicit-left == bare left; right dragdown == hedit baseline)")
+PYEOF
+BBP_RC=$?
+set -e
+[ "$BBP_RC" = "0" ] || { echo "FAIL: scenario BB pixel probe"; exit 1; }
+# DETERMINISM: the bb_right rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_right.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbRight2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbright2.out" 2>&1
+cmp "$WORK/runBbRight/scene_editor.bmp" "$WORK/runBbRight2/scene_editor.bmp" || { echo "FAIL: scenario BB BMP not deterministic across runs"; exit 1; }
+echo "scenario BB green (button discrimination: right/middle presses resolve distinctly (btn marker + pane) with zero left-click conflation (no seek/select/grip, doc + content band byte-identical), left path unchanged (liveness + explicit-left neutral), no-grip under hedit at AZ's key coordinate, fail-closed grammar (unknown word + dragmove word badline, strict exit 1), deterministic)"

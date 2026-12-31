@@ -4749,3 +4749,152 @@ test "rigid prop: R25 box chains keep the shipped velocity ceiling and tighten (
     assert rpt_r25_box_neutrality_run(93134u64)
     assert rpt_r25_box_neutrality_run(93135u64)
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R26 PROP LANES: the drift class on the seeded face
+// (the gap-list #1 post-R145 closure - the full characterization record lives
+// on the R26 stage banner in the module). One lane:
+//   F. rpt_r26_drift_run (seeds 93151-93155): the d14 hanging chain with a
+//      seed-derived kick (amplitude 1.0-3.0 m/s, horizontal direction angle
+//      0..2pi - axial AND diagonal faces sampled by the seed) - the
+//      bounded-class promise: re-sleep within the window (MEASURED class:
+//      axial 3.0 -> 2639, diagonal 2.83 -> 3170, diagonal 3.54 -> 3839; the
+//      band carries margin over the amplitude range's worst corner),
+//      amplitude-independent stretch containment (< 20 milli - MEASURED 11
+//      at every amplitude/direction), the vi-ceiling neutrality face
+//      (<= 80 - the R25 gate face), per-step determinism through the re-sleep
+//      transition, and the frozen-after face. PLUS the sphere-face regression
+//      guard (lane D's shape on one seed): the R25 closure holds while the
+//      drift class is exercised.
+//      ECONOMICS NOTE: the five seeds ride ONE TEST BLOCK EACH (not one block
+//      calling five runs) - the class's re-sleep window (4500 ticks x two
+//      worlds) exceeds the per-test timeout budget when serialized in a
+//      single block (~75s); per-seed blocks each run ~12-14s inside the
+//      default 30s ceiling and parallelize across tests.
+// ============================================================================
+
+/// R26 lane F builder: the d14 chain (the rbt_kick_chain_world shape) + the
+/// seed-derived kick impulse (amplitude 1.0-3.0 m/s, horizontal direction
+/// angle 0..2pi). Called once per twin (independent constructions, same seed
+/// -> same kick).
+fn rpt_r26_drift_build(seed: u64) -> (RigidWorld, Vec3) {
+    let r = rng_new(seed)
+    let (amp, r2) = rpt_range(r, 1.0f32, 3.0f32)
+    let (ang, _r3) = rpt_range(r2, 0.0f32, 6.2831853f32)
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < 14u64 {
+        assert rigid_add_box(mut w, i, v3(0.0f32, 14.0f32 - i.to_f32(), 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, v3(0.0f32, 15.0f32, 0.0f32), 1.0f32)
+    let j = 0u64
+    while j + 1u64 < 14u64 {
+        assert rigid_add_distance_joint_center(mut w, j, j + 1u64, 1.0f32)
+        j = j + 1u64
+    }
+    let kick = v3(amp * std.f32.cos(ang), 0.0f32, amp * std.f32.sin(ang))
+    return (w, kick)
+}
+
+/// R26 lane F run: the seeded drift class's bounded-promise faces.
+fn rpt_r26_drift_run(seed: u64) -> bool {
+    let (wa, kick) = rpt_r26_drift_build(seed)
+    let (wa2, kick2) = rpt_r26_drift_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let slept_at = 0u64
+    let peak_a = 0.0f32
+    let vi_max = 0u64
+    let maxlin_post = 0.0f32
+    let t = 0u64
+    while t < 4500u64 {
+        if t == 30u64 {
+            assert rigid_apply_impulse(mut wa, 13u64, kick)
+            assert rigid_apply_impulse(mut wa2, 13u64, kick2)
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        // Determinism: the twins stay bit-identical EVERY step through the
+        // re-sleep transition (element-wise, never folded hashes).
+        assert rigid_states_equal(wa, wa2)
+        let st = std.f32.abs(rpt_total_stretch(wa))
+        if st > peak_a { peak_a = st }
+        if wa.last_vel_iters > vi_max { vi_max = wa.last_vel_iters }
+        if t > 30u64 {
+            let bi = 0u64
+            while bi < wa.bodies.len() {
+                let s = rb_speed_l1(wa.bodies[bi].lin_vel)
+                if s > maxlin_post { maxlin_post = s }
+                bi = bi + 1u64
+            }
+        }
+        if slept_at == 0u64 && (t > 40u64) {
+            if rpt_sleep_count(wa) == wa.bodies.len() { slept_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // THE BOUNDED RE-SLEEP PROMISE (measured class: axial <= 2639, diagonal
+    // 2.83 -> 3170, 3.54 -> 3839; the five shipped seeds MEASURED worst
+    // 3039 - the band carries ~25% margin over the amplitude range's
+    // theoretical worst corner and ~38% over the measured worst - a
+    // sleep-criterion break or a stalled decay fires it).
+    assert slept_at > 30u64
+    assert slept_at <= 4200u64
+    // THE AMPLITUDE-INDEPENDENT CONTAINMENT (measured 11 milli at every
+    // amplitude/direction; a factor revert to 0.2 loosens past the band).
+    assert peak_a > RIGID_JOINT_SLOP
+    assert peak_a < 0.020f32
+    // THE VELOCITY-CEILING NEUTRALITY (the R25 gate face: box worlds stay at
+    // the shipped ceiling; a gate leak resolving depth 14 -> 208+ fires it).
+    assert vi_max <= RIGID_VEL_ITERS
+    // NON-VACUITY: the chain genuinely swung (the kick landed; the island
+    // re-activated - 0.5 keeps ~10x margin over the floor-exceeding transient).
+    assert maxlin_post > 0.5f32
+    // THE FROZEN-AFTER FACE: 30 further ticks leave every position
+    // bit-stable with all bodies asleep (the settled-state discipline).
+    let snap = rigid_snapshot(wa)
+    let q = 0u64
+    while q < 30u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        assert rigid_states_equal(wa, wa2)
+        q = q + 1u64
+    }
+    let fi = 0u64
+    while fi < wa.bodies.len() {
+        let b = wa.bodies[fi]
+        let s = snap.bodies[fi]
+        assert (b.pos.x == s.pos.x) && (b.pos.y == s.pos.y) && (b.pos.z == s.pos.z)
+        fi = fi + 1u64
+    }
+    assert rpt_sleep_count(wa) == wa.bodies.len()
+    return true
+}
+
+test "rigid prop: R26 box-chain drift class seed 93151 - bounded re-sleep, contained stretch, deterministic" {
+    assert rpt_r26_drift_run(93151u64)
+}
+
+test "rigid prop: R26 box-chain drift class seed 93152 - bounded re-sleep, contained stretch, deterministic" {
+    assert rpt_r26_drift_run(93152u64)
+}
+
+test "rigid prop: R26 box-chain drift class seed 93153 - bounded re-sleep, contained stretch, deterministic" {
+    assert rpt_r26_drift_run(93153u64)
+}
+
+test "rigid prop: R26 box-chain drift class seed 93154 - bounded re-sleep, contained stretch, deterministic" {
+    assert rpt_r26_drift_run(93154u64)
+}
+
+test "rigid prop: R26 box-chain drift class seed 93155 - bounded re-sleep, contained stretch, deterministic" {
+    assert rpt_r26_drift_run(93155u64)
+}
+
+test "rigid prop: R26 sphere-face regression guard - the R25 closure holds alongside the drift class" {
+    // THE SPHERE-FACE REGRESSION GUARD: the R25 closure holds (unit sleep
+    // within the window) - a future change that un-sleeps the sphere chains
+    // fires this alongside any drift-class regression.
+    assert rpt_r25_sphere_sleep_run(93141u64)
+}

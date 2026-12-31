@@ -8240,3 +8240,123 @@ test "rigid: joint accumulator lane is firewalled per step - external writes can
         li = li + 1u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// R26 AWAKE DRIFT-EQUILIBRIUM CLOSURE WITNESS: the disturbed box chain's
+// characterized behavior (the gap-list #1 post-R145 closure - the full
+// characterization record lives on the R26 stage banner in the module). The
+// kicked depth-14 chain RE-SLEEPS - just past the legacy 500-tick window
+// (MEASURED tick 3170 for the canonical 4 m/s kick) - with its stretch
+// residual pinned at the slop deadband throughout (amplitude-independent
+// stiff-rod containment, MEASURED 11 milli peak). The landing is a negative
+// result with measurement discipline: no solver arithmetic changed; the
+// witness pins the characterized class so future regressions (a factor
+// revert, a velocity-gate leak, a sleep-criterion break, an energy
+// injection) fire it.
+// ---------------------------------------------------------------------------
+
+test "rigid: R26 box-chain awake-drift closure - the kicked deep chain re-sleeps past the legacy window with a slop-deadband residual" {
+    // THE CHARACTERIZATION IN PINS (all MEASURED, probe-swept; see the R26
+    // banner for the mechanism diagnosis):
+    //   - the pre-kick R22 sleep holds (tick 8) and the kick genuinely
+    //     re-activates the island (non-vacuity);
+    //   - the chain GENUINELY SWINGS post-kick (max L1 up to 4.5 m/s - 8-25x
+    //     the sleep floor: real dynamics, not a numerical artifact);
+    //   - the stretch residual stays at the slop-deadband compliance floor
+    //     (peak 11 milli over the WHOLE 3600-tick window - amplitude-
+    //     independent; a RIGID_JOINT_POS_BETA_BOX revert to 0.2 loosens the
+    //     equilibrium to 94 milli and fires the upper bound);
+    //   - the chain RE-SLEEPS past the legacy window (MEASURED 3170; the
+    //     undamped-pendulum timescale - the integrator carries no linear
+    //     damping, the swing decays via the constraint solver's numerical
+    //     dissipation only);
+    //   - the velocity ceiling stays at the shipped 80 (the R25 gate face:
+    //     a box-joint gate leak resolving 208+ fires this);
+    //   - determinism twin bit-identical EVERY step through the re-sleep
+    //     transition; frozen after.
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let wa = rbt_kick_chain_world()
+    let wa2 = rbt_kick_chain_world()
+    let slept_pre = 0u64
+    let woke_post = false
+    let peak_stretch = 0.0f32
+    let max_lin_post = 0.0f32
+    let vi_max_awake = 0u64
+    let slept_after = 0u64
+    let t = 0u64
+    while t < 3600u64 {
+        if t == 30u64 {
+            // The kick: an explicit impulse wakes the sleeper (B10 contract -
+            // a direct lin_vel write on a sleeping body is a no-op).
+            assert rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        // Determinism: the twins stay bit-identical EVERY step through the
+        // re-sleep transition (element-wise, never folded hashes).
+        assert rigid_states_equal(wa, wa2)
+        let sa = rbt_total_stretch(wa)
+        if sa > peak_stretch { peak_stretch = sa }
+        if t > 30u64 {
+            // The genuine-motion face (the non-vacuity of the swing class).
+            let bi = 0u64
+            while bi < wa.bodies.len() {
+                let s = rb_speed_l1(wa.bodies[bi].lin_vel)
+                if s > max_lin_post { max_lin_post = s }
+                bi = bi + 1u64
+            }
+        }
+        if wa.last_vel_iters > vi_max_awake { vi_max_awake = wa.last_vel_iters }
+        // The R22 sleep face PRE-kick (measured tick 8).
+        if t < 28u64 {
+            if (slept_pre == 0u64) && wa.bodies[0].sleeping && wa.bodies[13].sleeping { slept_pre = t + 1u64 }
+        }
+        // Non-vacuity POST-kick: the island is genuinely active again.
+        if t == 40u64 { woke_post = !(wa.bodies[0].sleeping && wa.bodies[13].sleeping) }
+        // THE RE-SLEEP FACE: the first all-asleep tick past the kick.
+        if (slept_after == 0u64) && (t > 40u64) {
+            if rbt_all_sleeping(wa) { slept_after = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // The pre-kick R22 sleep holds (measured tick 8; band keeps margin).
+    assert slept_pre > 0u64
+    assert slept_pre <= 20u64
+    // The wake face: the kicked chain is active post-impulse.
+    assert woke_post
+    // The genuine-motion face: the chain swung hard (measured 4.5 m/s peak;
+    // 1.0 keeps ~4x margin over the floor-exceeding transient while firing
+    // on any scheme that kills the swing prematurely).
+    assert max_lin_post > 1.0f32
+    // THE STRETCH CONTAINMENT (the amplitude-independent stiff-rod face):
+    // peak 11 milli measured over the whole window; the damped-factor
+    // baseline carried 94 milli equilibrium (a revert fires the upper bound).
+    assert peak_stretch > RIGID_JOINT_SLOP
+    assert peak_stretch < 0.020f32
+    // THE RE-SLEEP FACE (the landing's headline): past the legacy 500-tick
+    // window, bounded by the undamped-pendulum timescale (measured 3170;
+    // the band keeps ~26% margin - a sleep-criterion break or an energy
+    // injection that stalls the decay fires it).
+    assert slept_after > 30u64
+    assert slept_after <= 4000u64
+    // THE VELOCITY-CEILING NEUTRALITY (the R25 gate face): the box world
+    // never exceeds the shipped ceiling (measured exactly 80; a box-joint
+    // gate leak resolving the depth-14 component to 208+ fires this).
+    assert vi_max_awake <= RIGID_VEL_ITERS
+    // Frozen after re-sleep: 30 further ticks leave every position
+    // bit-stable with all bodies asleep (the settled-state discipline).
+    let snap = rigid_snapshot(wa)
+    let q = 0u64
+    while q < 30u64 {
+        rigid_step(mut wa, dt, g)
+        q = q + 1u64
+    }
+    let fi = 0u64
+    while fi < wa.bodies.len() {
+        assert rbt_body_frozen(wa.bodies[fi], snap.bodies[fi])
+        fi = fi + 1u64
+    }
+    assert rbt_all_sleeping(wa)
+}

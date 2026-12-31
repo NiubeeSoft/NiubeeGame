@@ -120,6 +120,18 @@
 # and the chain unit-sleeps through the EXISTING R22 joint lane. MEASURED:
 # settled_at=8, stretch_milli=43 (176 -> 43, 4.1x), frozen=true. A
 # velocity-raise revert fires the contract) -
+# PLUS the R26 box-chain drift witness (boxchain_drift: the awake drift-
+# equilibrium closure of the disturbed box chain - the gap-list #1 post-
+# R145. The SAME d14 chain as jointdeep_kick run over its FULL settling
+# timescale: the class does NOT re-sleep inside the legacy 500-tick window -
+# the integrator carries no linear-damping lane, so the kick's swing energy
+# decays only through the constraint solver's numerical dissipation (MEASURED:
+# mechanical energy monotone-decaying, zero sign reversals; the residual
+# stretch stays at the slop-deadband compliance floor throughout). MEASURED:
+# settled_at=3170, peak_milli=11 (amplitude-independent stiff-rod containment),
+# final_milli=11, frozen=true. A factor revert (94 milli), a sleep-criterion
+# break, or an energy injection fires the contract - the lin_damp re-entry
+# ticket lives on the R26 stage banner) -
 # NOTE the R134 motor_hold shape change: the terminal linear velocity is now
 # printed in MICRO units (vmic=) as a bounded residual - the merged block
 # lands the coincidence rows Tikhonov-regularized instead of the sequential
@@ -177,6 +189,15 @@ echo "$OUT" | grep -q "\[rigid\] jointdeep_kick base_milli=31 adaptive_milli=11 
 # stretch band (>20/<60 milli) fires on both a revert (176) and an
 # over-tightening anomaly.
 echo "$OUT" | grep -q "\[rigid\] spherechain_sleep settled_at=[1-9][0-9]* stretch_milli=[0-9]\+ frozen=true ok=true" || { echo "FAIL: R25 sphere-chain sleep witness failed (velocity-budget raise not converging the sphere lane?)"; exit 1; }
+# R26 box-chain drift contract: the kicked d14 chain RE-SLEEPS past the legacy
+# 500-tick window (MEASURED settled_at=3170 - the undamped-pendulum timescale:
+# no linear-damping lane exists, the swing decays via the constraint solver's
+# numerical dissipation only) with the amplitude-independent stiff-rod
+# containment holding (peak_milli=11, final_milli=11 - the residual stays at
+# the slop-deadband floor; a RIGID_JOINT_POS_BETA_BOX revert to 0.2 returns
+# 94 milli and fails this; a sleep-criterion break or an energy injection
+# that stalls the decay returns settled_at=0 and fails it too).
+echo "$OUT" | grep -q "\[rigid\] boxchain_drift settled_at=[1-9][0-9]* peak_milli=[0-9]\+ final_milli=[0-9]\+ frozen=true ok=true" || { echo "FAIL: R26 box-chain drift witness failed (bounded re-sleep / containment not closing?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] merged_chain budget=8 settle=[1-9][0-9]* iters=[0-9]\+ stretch_m=[0-9]\+ ok=true" || { echo "FAIL: R133 merged-block reduced-budget chain witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_roll vx=[0-9]\+ wz_abs=[0-9]\+ roll_res=[0-9]\+ drift=[0-9]\+ ok=true" || { echo "FAIL: capsule roll witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_drop settled_at=[1-9][0-9]* pen=[0-9]\+ frozen=true ok=true" || { echo "FAIL: capsule drop witness failed"; exit 1; }
