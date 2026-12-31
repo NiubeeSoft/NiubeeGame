@@ -1,0 +1,285 @@
+namespace niubee.runtime
+
+// CJK font tests: the lookup contract (included/excluded/boundary/>U+FFFF
+// forms), the mixed-run emit geometry against an independent table walk, the
+// font_emit parity property for ASCII-only runs, determinism, the framebuffer
+// render regions (ASCII cell vs CJK cell vs fail-closed unknown), the
+// punctuation supplement, the i18n zh-locale flow, and BMP export structure.
+// Element-level comparisons throughout (never folded hashes).
+
+/// Independent lit-pixel census of one 5x7 glyph (the emitter's table walked
+/// here, not through the emitter - the geometry test anchors against it).
+fn font_cjk_test_lit_ascii(g: u64) -> u64 {
+    let n = 0u64
+    for row in 0..FONT_H {
+        let bits = FONT_ROWS[g * FONT_H + row]
+        for col in 0..FONT_W {
+            if (bits >> (4u64 - col)) & 1u64 != 0u64 { n = n + 1u64 }
+        }
+    }
+    return n
+}
+
+/// Independent lit-pixel census of one 16x16 CJK glyph.
+fn font_cjk_test_lit_cjk(g: u64) -> u64 {
+    let n = 0u64
+    for row in 0..CJK_GLYPH_H {
+        let bits = CJK_ROWS[g * CJK_GLYPH_H + row]
+        for col in 0..CJK_GLYPH_W {
+            if (bits >> (15u64 - col)) & 1u64 != 0u64 { n = n + 1u64 }
+        }
+    }
+    return n
+}
+
+/// Pure render pass for the BMP test: dark background plus one mixed run.
+fn font_cjk_test_render(w: u64, h: u64) -> Vec<u8> {
+    let fb = fb_new(w, h)
+    fb_clear(mut fb, 16u8, 18u8, 26u8)
+    fb_draw_text_cjk(mut fb, "OK 中文!", 2.0f32, 2.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    return fb_to_bmp(fb)
+}
+
+test "font_cjk: lookup resolves included codepoints with stable indices" {
+    let n = font_cjk_count()
+    assert n > 0u64
+    // Rank spread from the frequency subset (的 rank 1, 一 3, 有 6, 人 9,
+    // 中 39, 民 261) plus three supplement glyphs - every one verified
+    // present at generation time.
+    let cps: [u32; 9] = [
+        0x7684u32, 0x4E00u32, 0x6709u32, 0x4E2Du32, 0x6C11u32,
+        0xFF0Cu32, 0x3002u32, 0x201Cu32, 0x4EBAu32,
+    ]
+    let i = 0u64
+    while i < 9u64 {
+        let g = font_cjk_index(cps[i])
+        assert g.is_some()
+        if g is .Some(v) {
+            assert v < n
+            // Stability: repeated lookup returns the identical index.
+            let g2 = font_cjk_index(cps[i])
+            assert g2.is_some()
+            if g2 is .Some(v2) { assert v2 == v }
+        }
+        i = i + 1u64
+    }
+    // Table invariant behind the binary-search contract: strictly ascending.
+    let j = 1u64
+    while j < n {
+        assert CJK_CPS[j - 1u64] < CJK_CPS[j]
+        j = j + 1u64
+    }
+}
+
+test "font_cjk: lookup refuses excluded codepoints fail-closed" {
+    // Rare hanzi verified ABSENT from the generated subset (龥, 丢).
+    assert font_cjk_index(0x9FA5u32).is_none()
+    assert font_cjk_index(0x4E27u32).is_none()
+    // Boundaries around the hanzi block and the supplement.
+    assert font_cjk_index(0x0u32).is_none()
+    assert font_cjk_index(0x4DFFu32).is_none()   // just below U+4E00
+    assert font_cjk_index(0x3000u32).is_none()   // ideographic space: not supplemented
+    assert font_cjk_index(0xFFFFu32).is_none()   // top of BMP, unassigned here
+    // The two tables stay disjoint: Latin-1-path codepoints are NOT CJK glyphs.
+    assert font_cjk_index(0x41u32).is_none()     // 'A'
+    assert font_cjk_index(0xC9u32).is_none()     // 'É'
+    assert font_cjk_index(0x7Eu32).is_none()     // '~': neither table
+    // Surrogate halves can never be encoded.
+    assert font_cjk_index(0xD800u32).is_none()
+    assert font_cjk_index(0xDFFFu32).is_none()
+    // Above-BMP forms: the u32 parameter accepts them without truncation and
+    // the BMP-only table answers None - the hazard class stays closed.
+    assert font_cjk_index(0x1F600u32).is_none()  // emoji
+    assert font_cjk_index(0x20000u32).is_none()  // CJK extension B start
+    assert font_cjk_index(0x10FFFFu32).is_none() // Unicode maximum
+}
+
+test "font_cjk: emit geometry follows the mixed-run layout model" {
+    // "A中" at scale 2: 'A' through the 5x7 path bottom-aligned (top at
+    // 9*scale = 18), '中' through the 16x16 path at y=0 after the 12.0
+    // ASCII advance. Expected quad population = 9 * (lit pixels in both
+    // glyphs), counted here by an independent walk of the two tables.
+    let scale = 2.0f32
+    let v = Vec.new<f32>()
+    font_cjk_emit("A中", 0.0f32, 0.0f32, scale, mut v)
+    assert v.len() % 9u64 == 0u64
+    let ai = font_index('A')
+    assert ai.is_some()
+    let lit_a = 0u64
+    if ai is .Some(ag) { lit_a = font_cjk_test_lit_ascii(ag) }
+    let zi = font_cjk_index(0x4E2Du32)
+    assert zi.is_some()
+    let lit_z = 0u64
+    if zi is .Some(zg) { lit_z = font_cjk_test_lit_cjk(zg) }
+    assert lit_a > 0u64 && lit_z > 0u64
+    assert v.len() == 9u64 * (lit_a + lit_z)
+    // First quad: 'A' row 0 = 0b01110 -> cols 1..3 lit; bottom-aligned top
+    // = 18, so the first lit pixel centers at (1*2 + 1, 18 + 0 + 1) = (3,19).
+    assert v[0] == 3.0f32
+    assert v[1] == 19.0f32
+    // Per-quad bands: ASCII quads sit in the bottom-aligned band (center y
+    // >= 19, x within the 5-wide cell); CJK quads start at x >= 12 + 1 and
+    // span the unshifted 16-tall cell (center y in [1, 31]).
+    let q = 0u64
+    while q * 9u64 < v.len() {
+        let qx = v[q * 9u64]
+        let qy = v[q * 9u64 + 1u64]
+        if q < lit_a {
+            assert qy >= 19.0f32 && qx <= 9.0f32
+        } else {
+            assert qx >= 13.0f32 && qy >= 1.0f32 && qy <= 31.0f32
+        }
+        q = q + 1u64
+    }
+}
+
+test "font_cjk: ASCII-only runs are bit-identical to font_emit" {
+    // The parity property: with no CJK char in the run, ascii_dy collapses to
+    // zero and the shared quad math reproduces font_emit op-for-op.
+    let v1 = Vec.new<f32>()
+    font_cjk_emit("FPS 42", 1.0f32, 2.0f32, 3.0f32, mut v1)
+    let v2 = Vec.new<f32>()
+    font_emit("FPS 42", 1.0f32, 2.0f32, 3.0f32, mut v2)
+    assert v1.len() == v2.len()
+    assert v1.len() > 0u64
+    let i = 0u64
+    while i < v1.len() {
+        assert v1[i] == v2[i]
+        i = i + 1u64
+    }
+}
+
+test "font_cjk: emit is deterministic and count scale-independent" {
+    let s = "NIUBEE 游戏 V1"
+    let a = Vec.new<f32>()
+    font_cjk_emit(s, 0.0f32, 0.0f32, 1.0f32, mut a)
+    let b = Vec.new<f32>()
+    font_cjk_emit(s, 0.0f32, 0.0f32, 1.0f32, mut b)
+    assert a.len() == b.len()
+    assert a.len() > 0u64
+    assert a.len() % 9u64 == 0u64
+    let i = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i = i + 1u64
+    }
+    // Quad COUNT is scale-independent (the font_tests precedent); positions
+    // scale, populations do not.
+    let c = Vec.new<f32>()
+    font_cjk_emit(s, 0.0f32, 0.0f32, 2.0f32, mut c)
+    assert c.len() == a.len()
+}
+
+test "font_cjk: fb render inks ASCII and CJK cells, excludes unknown CJK" {
+    // Layout at scale 1: 'A' occupies cols 0..4 (bottom-aligned rows 9..15),
+    // advance 6 puts '中' in cols 6..21 (rows 0..15).
+    let fb = fb_new(48u64, 20u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    fb_draw_text_cjk(mut fb, "A中", 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    let ink_ascii = 0u64
+    let ink_cjk = 0u64
+    for y in 0..20u64 {
+        for x in 0..48u64 {
+            let o = fb_offset(48u64, x, y)
+            if fb.px[o] > 0u8 {
+                if x < 6u64 { ink_ascii = ink_ascii + 1u64 }
+                if x >= 6u64 && x < 22u64 { ink_cjk = ink_cjk + 1u64 }
+            }
+        }
+    }
+    // Sane populations (the font_tests Latin-1 test's shape): non-empty,
+    // not a solid block.
+    assert ink_ascii >= 3u64 && ink_ascii <= 35u64
+    assert ink_cjk >= 20u64 && ink_cjk <= 256u64
+    // Fail-closed: a hanzi outside the subset draws nothing at all.
+    let fb2 = fb_new(48u64, 20u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    fb_draw_text_cjk(mut fb2, "龥", 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    let any_ink = false
+    for i in 0..fb2.px.len() {
+        if i % 4u64 != 3u64 && fb2.px[i] != 0u8 { any_ink = true }
+    }
+    assert !any_ink
+}
+
+test "font_cjk: punctuation supplement renders ink per cell" {
+    // "，。" - each glyph lands in its own 17-advanced cell; both carry ink.
+    let fb = fb_new(64u64, 20u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    fb_draw_text_cjk(mut fb, "，。", 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    let ink0 = 0u64
+    let ink1 = 0u64
+    for y in 0..20u64 {
+        for x in 0..64u64 {
+            let o = fb_offset(64u64, x, y)
+            if fb.px[o] > 0u8 {
+                if x < 16u64 { ink0 = ink0 + 1u64 } else if x < 32u64 { ink1 = ink1 + 1u64 }
+            }
+        }
+    }
+    assert ink0 > 0u64
+    assert ink1 > 0u64
+}
+
+test "font_cjk: i18n zh locale flows through the mixed render path" {
+    // The localization surface CJK text rides on: a zh-locale value renders
+    // through fb_draw_text_cjk; the fallback chain's en value (ASCII-only)
+    // renders through the same entry's parity branch.
+    let t = i18n_new()
+    assert i18n_add_locale(mut t, "en")
+    assert i18n_add_locale(mut t, "zh")
+    assert i18n_set(mut t, "en", "demo.title", "NIUBEE")
+    assert i18n_set(mut t, "zh", "demo.title", "牛比")
+    let zh = i18n_lookup(t, "zh", "demo.title")
+    assert zh == "牛比"
+    let fb = fb_new(48u64, 20u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    fb_draw_text_cjk(mut fb, zh, 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    let ink = 0u64
+    for i in 0..fb.px.len() {
+        if i % 4u64 != 3u64 && fb.px[i] > 0u8 { ink = ink + 1u64 }
+    }
+    assert ink > 0u64
+    // Unknown locale + unknown key: the key itself returns (translation-server
+    // convention) and still flows through the draw path without panic.
+    let miss = i18n_lookup(t, "fr", "no.such.key")
+    assert miss == "no.such.key"
+    let fb2 = fb_new(48u64, 20u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    fb_draw_text_cjk(mut fb2, miss, 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    assert fb2.px.len() == 48u64 * 20u64 * 4u64
+}
+
+test "font_cjk: mixed render exports a well-formed deterministic BMP" {
+    let w = 96u64
+    let h = 24u64
+    let bmp = font_cjk_test_render(w, h)
+    // Structure: BM magic, 24bpp, declared dimensions, exact byte count.
+    assert bmp[0] == 66u8
+    assert bmp[1] == 77u8
+    let bw = bmp[18].to_u64() | (bmp[19].to_u64() << 8) | (bmp[20].to_u64() << 16) | (bmp[21].to_u64() << 24)
+    let bh = bmp[22].to_u64() | (bmp[23].to_u64() << 8) | (bmp[24].to_u64() << 16) | (bmp[25].to_u64() << 24)
+    assert bw == w
+    assert bh == h
+    let bpp = bmp[28].to_u64() | (bmp[29].to_u64() << 8) | (bmp[30].to_u64() << 16) | (bmp[31].to_u64() << 24)
+    assert bpp == 24u64
+    let row_pad = (w * 3u64 + 3u64) / 4u64 * 4u64
+    assert bmp.len() == 54u64 + row_pad * h
+    // Non-trivial ink: white text over the dark background lifts the blue
+    // channel above the background level somewhere in the pixel data.
+    let ink = 0u64
+    let i = 54u64
+    while i + 2u64 < bmp.len() {
+        if bmp[i] > 128u8 { ink = ink + 1u64 }
+        i = i + 3u64
+    }
+    assert ink > 0u64
+    // Determinism: a second render is element-wise identical (bytes, not hashes).
+    let bmp2 = font_cjk_test_render(w, h)
+    assert bmp.len() == bmp2.len()
+    let k = 0u64
+    while k < bmp.len() {
+        assert bmp[k] == bmp2[k]
+        k = k + 1u64
+    }
+}
