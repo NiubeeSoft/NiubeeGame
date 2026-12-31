@@ -212,6 +212,29 @@
 #       press still seeks), the play lock refuses every drag act mid-play
 #       (reason=playing - the uniformity precedent, armed BEFORE play so the
 #       Pass gate still fires), and a clean drag run passes STRICT mode.
+#   24. scenario AH (Arc D deepening part 15): MENU-BAR CLICKS - the menu
+#       chrome becomes pointer-addressable through the app-side click router
+#       (no pkg/ui kernel change): a title-band press opens its dropdown (the
+#       SAME State the keyboard f/e/r sets), an item-band press dispatches the
+#       item's command through se_menu_apply - the ONE table the keyboard Enter
+#       path shares - and anything else while open CLOSES the dropdown (the
+#       Godot outside-click-close convention; the press is consumed). The
+#       witnesses pin the open/toggle/switch shapes, the File > Save nopath
+#       refusal through the click path, the outside-click consumption (the
+#       selection stays put), the click-vs-keyboard COMMAND CONVERGENCE
+#       element-wise (byte-identical play markers AND saved documents), the
+#       dropdown region's pixels (the pm_select close-on-choose defect fix made
+#       the list visible for the first time; the anchor correction puts it
+#       under the title), a strict-clean run, and determinism.
+#   25. scenario AI (Arc D deepening part 15): POINTER HOVER STATES - the
+#       `hover <x> <y>` hook injects EV_MOVE through the REAL routing; the
+#       renderer's slate tint (48,58,78) paints on the menu title cell (skipped
+#       while that menu is open), the tree VISIBLE row under the pointer and
+#       the property field row (the edit-overlay box geometry). Witnesses:
+#       countable per-surface tints with the sibling cells/rows clean, the
+#       selection accent winning over the hovered+selected row, gap hover
+#       painting NOTHING (fail-closed), the control frame carrying zero tint
+#       anywhere (the additive-witness contract), and determinism.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -4141,4 +4164,359 @@ grep -q "^\[se] refused op=dragstart reason=playing" "$WORK/agplay.out" || { ech
 grep -q "^\[se] refused line=3 op=drag rc=1" "$WORK/agplay.out" || { echo "FAIL: AG play-lock drag-line refusal count missing"; exit 1; }
 echo "scenario AG green (badline gates fail closed, unarmed drags degrade to R133 clicks, play lock refuses drag acts)"
 
-echo "scene-editor check: all stages green (core oracles + 37 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario AH (Arc D deepening part 15): MENU-BAR CLICKS - the menu
+# chrome becomes pointer-addressable through the app-side click router
+# (no pkg/ui kernel change). The `pointer` hook's EV_DOWN now routes
+# through .MenuClickAt: a title-band press opens its dropdown (the SAME
+# State the keyboard f/e/r sets), an item-band press dispatches the item's
+# command through se_menu_apply - the ONE table the keyboard Enter path
+# shares - and anything else while open CLOSES the dropdown (the Godot
+# outside-click-close convention; the press is consumed). Witnesses:
+#   ah_open   - Edit title click opens the dropdown (the dropdown REGION
+#               paints - the pm_select close-on-choose defect fix made the
+#               list visible for the first time), the Add Node item click
+#               dispatches (edit-open marker), strict-clean;
+#   ah_save   - File > Save on a path-less session refuses nopath through
+#               the click path (the item dispatch converged on the SAVE
+#               command); the menu closed (choosing closes it);
+#   ah_close  - an outside press (tree row 2's band) closes the open File
+#               dropdown AND is consumed: the selection stays 0 (a leaked
+#               click would select B / sel=2); ah_close2 pins the CLOSE half
+#               (a second identical press only reaches the pane if the first
+#               one closed the dropdown);
+#   ah_toggle - clicking the same title twice closes it (the keyboard
+#               f/e/r toggle shape), then a tree click selects (menu gone);
+#   ah_switch - clicking another title while one is open SWITCHES menus
+#               (File open -> Edit title -> the Edit item dispatches);
+#   ah_run vs ah_kbd - COMMAND CONVERGENCE, element-wise: the Run > Play
+#               item clicked vs the keyboard r+Enter produce byte-identical
+#               play-started markers AND byte-identical saved documents;
+#   determinism rerun + pixel probes (dropdown region counts, control clean).
+# Geometry (oracle-pinned in the core suite): cells File [0,23) Edit
+# [23,46) Run [46,65) in the bar band y [0,20); dropdowns open UNDER their
+# title (the part-15 anchor correction): File x [0,27) y [20,76), Edit x
+# [23,90) y [20,90), Run x [46,73) y [20,48); item rows 14px from y=20.
+# ---------------------------------------------------------------
+cat > "$WORK/ah_open.script" <<'EOF'
+select 0
+pointer 30 10
+pointer 30 27
+editcancel
+EOF
+# The dropdown-open PIXEL WITNESS run: ends with the Edit menu OPEN (the
+# ah_open run above closes it again via the item dispatch - choosing an item
+# closes the menu, the pm_select semantic).
+cat > "$WORK/ah_dd.script" <<'EOF'
+select 0
+pointer 30 10
+EOF
+cat > "$WORK/ah_ctrl.script" <<'EOF'
+select 0
+EOF
+cat > "$WORK/ah_save.script" <<'EOF'
+new
+pointer 10 10
+pointer 5 55
+EOF
+cat > "$WORK/ah_close.script" <<'EOF'
+select 0
+pointer 10 10
+pointer 100 70
+EOF
+# The CLOSE-half witness: a SECOND identical outside press - it only reaches
+# the pane if the FIRST one closed the dropdown (a dropped close would leave
+# the menu open and consume both presses; the selection would stay 0).
+cat > "$WORK/ah_close2.script" <<'EOF'
+select 0
+pointer 10 10
+pointer 100 70
+pointer 100 70
+EOF
+cat > "$WORK/ah_toggle.script" <<'EOF'
+select 0
+pointer 10 10
+pointer 10 10
+pointer 100 70
+EOF
+cat > "$WORK/ah_switch.script" <<'EOF'
+select 0
+pointer 10 10
+pointer 30 10
+pointer 30 27
+editcancel
+EOF
+cat > "$WORK/ah_run.script" <<'EOF'
+select 0
+pointer 50 10
+pointer 55 27
+stop
+save AH_RUN_JSON
+EOF
+cat > "$WORK/ah_kbd.script" <<'EOF'
+select 0
+key 114
+key 13
+stop
+save AH_KBD_JSON
+EOF
+sed -i '' "s|AH_RUN_JSON|$WORK/ah_run.json|" "$WORK/ah_run.script" 2>/dev/null || sed -i "s|AH_RUN_JSON|$WORK/ah_run.json|" "$WORK/ah_run.script"
+sed -i '' "s|AH_KBD_JSON|$WORK/ah_kbd.json|" "$WORK/ah_kbd.script" 2>/dev/null || sed -i "s|AH_KBD_JSON|$WORK/ah_kbd.json|" "$WORK/ah_kbd.script"
+mkdir -p "$WORK/runAHopen" "$WORK/runAHctrl" "$WORK/runAHsave" "$WORK/runAHclose" "$WORK/runAHclose2" "$WORK/runAHtoggle" "$WORK/runAHswitch" "$WORK/runAHrun" "$WORK/runAHkbd" "$WORK/runAHopen2" "$WORK/runAHstrict" "$WORK/runAHdd" "$WORK/runAHdd2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_open.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHopen" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahopen.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_close2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHclose2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahclose2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_dd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHdd" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahdd.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_dd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHdd2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahdd2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_save.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHsave" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahsave.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_close.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHclose" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahclose.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_toggle.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHtoggle" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahtoggle.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_switch.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHswitch" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahswitch.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_run.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHrun" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahrun.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_kbd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHkbd" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahkbd.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_open.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHopen2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ahopen2.out" 2>&1
+# STRICT-clean run: the click flow plus a hover line, zero refusals.
+cat > "$WORK/ah_strict.script" <<'EOF'
+select 0
+pointer 30 10
+pointer 30 27
+editcancel
+hover 10 10
+EOF
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ah_strict.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAHstrict" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ahstrict.out" 2>&1
+AHSTRICT_RC=$?
+set -e
+[ "$AHSTRICT_RC" = "0" ] || { echo "FAIL: scenario AH strict run should exit 0"; tail -5 "$WORK/ahstrict.out"; exit 1; }
+grep -q "^\[se] checks green fails=0 strict=true" "$WORK/ahstrict.out" || { echo "FAIL: AH strict not green"; exit 1; }
+for f in ahopen ahdd ahdd2 ahctrl ahsave ahclose ahclose2 ahtoggle ahswitch ahrun ahkbd ahopen2; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AH $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# TITLE CLICK OPENS: the Edit dropdown region paints (backdrop + border + the
+# selected-row accent) where the control paints NOTHING (the pm_select defect
+# fix made the list visible; the anchor correction put it under the title).
+grep -q "^\[se] edit open mode=add parent_sel=0" "$WORK/ahopen.out" || { echo "FAIL: AH Add-Node item-dispatch marker missing"; exit 1; }
+# ITEM DISPATCH REFUSAL FORM: File > Save on the path-less (new) session.
+grep -q "^\[se] refused op=save reason=nopath" "$WORK/ahsave.out" || { echo "FAIL: AH Save-item refusal marker missing"; exit 1; }
+# OUTSIDE-CLICK-CLOSE + CONSUMPTION: the selection stayed 0 (a leaked tree
+# click would have selected B / sel=2)...
+grep -q "sel=0" "$WORK/ahclose.out" || { echo "FAIL: AH outside-close consumption missing (selection leaked?)"; tail -3 "$WORK/ahclose.out"; exit 1; }
+# ...and the CLOSE half: the second identical press reached the pane (the
+# first one closed the dropdown - a dropped close consumes both, sel stays 0).
+grep -q "click tree sel=2 row=2" "$WORK/ahclose2.out" || { echo "FAIL: AH outside-close half missing (menu never closed?)"; tail -3 "$WORK/ahclose2.out"; exit 1; }
+# TOGGLE: the second title click closed the menu, the tree click selected.
+grep -q "click tree sel=2 row=2" "$WORK/ahtoggle.out" || { echo "FAIL: AH toggle-then-tree-click marker missing"; exit 1; }
+# SWITCH: File open -> Edit title -> the EDIT item dispatched (under File the
+# same point would fall outside and just close).
+grep -q "^\[se] edit open mode=add parent_sel=0" "$WORK/ahswitch.out" || { echo "FAIL: AH menu-switch item-dispatch marker missing"; exit 1; }
+# COMMAND CONVERGENCE (element-wise): the clicked and keyboard Run > Play
+# paths produce byte-identical play-started markers AND saved documents.
+grep "^\[se] play started" "$WORK/ahrun.out" > "$WORK/ahrun_play.txt"
+grep "^\[se] play started" "$WORK/ahkbd.out" > "$WORK/ahkbd_play.txt"
+cmp "$WORK/ahrun_play.txt" "$WORK/ahkbd_play.txt" || { echo "FAIL: AH convergence play markers differ"; exit 1; }
+cmp "$WORK/ah_run.json" "$WORK/ah_kbd.json" || { echo "FAIL: AH convergence saved docs differ"; exit 1; }
+# DETERMINISM: the dropdown-open rerun byte-identical.
+cmp "$WORK/runAHdd/scene_editor.bmp" "$WORK/runAHdd2/scene_editor.bmp" || { echo "FAIL: scenario AH BMP not deterministic across runs"; exit 1; }
+# MOTION: the dropdown-open frame differs from the control...
+cmp -s "$WORK/runAHctrl/scene_editor.bmp" "$WORK/runAHdd/scene_editor.bmp" && { echo "FAIL: AH dropdown click changed nothing (witness dead?)"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+DROPBG = (24, 26, 32)   # dropdown backdrop (uir_draw_popmenu)
+BORDER = (90, 90, 90)   # dropdown border / menubar underline rule
+ACCENT = (60, 90, 160)  # selected-row accent
+ctrl = work + "/runAHctrl/scene_editor.bmp"
+open_ = work + "/runAHdd/scene_editor.bmp"
+# CONTROL WITNESS: no dropdown pixels in the Edit dropdown's own window (the
+# tree kernel's (90,90,90) indent guides live at x=13 - outside this window;
+# the backdrop color appears nowhere else in the frame).
+c_bg = count_color(ctrl, *DROPBG, y0=20, y1=90, x0=0, x1=960)
+c_bd = count_color(ctrl, *BORDER, y0=21, y1=90, x0=23, x1=90)
+print("ctrl dropdown px: bg=%d border=%d" % (c_bg, c_bd))
+assert c_bg == 0, "ctrl painted dropdown backdrop (%d px - witness dead?)" % c_bg
+assert c_bd == 0, "ctrl painted dropdown borders in the Edit window (%d px)" % c_bd
+# OPEN WITNESS: the Edit dropdown rect x [23,90) y [20,90) paints its
+# backdrop, its 1px border (perimeter 2*(67+70)-4 = 266 inside the probe
+# window below the shared underline row) and the selected-row accent.
+o_bg = count_color(open_, *DROPBG, y0=21, y1=90, x0=23, x1=90)
+o_bd = count_color(open_, *BORDER, y0=21, y1=90, x0=23, x1=90)
+o_ac = count_color(open_, *ACCENT, y0=21, y1=33, x0=24, x1=89)
+print("open dropdown px: bg=%d border=%d accent=%d" % (o_bg, o_bd, o_ac))
+assert o_bg > 500, "Edit dropdown painted no backdrop (%d px)" % o_bg
+assert o_bd > 100, "Edit dropdown painted no border (%d px)" % o_bd
+assert o_ac > 100, "Edit dropdown painted no selected-row accent (%d px)" % o_ac
+# The dropdown sits UNDER the Edit title (the anchor correction): the File
+# cell's own band (x [0,23)) carries NO dropdown backdrop.
+f_bg = count_color(open_, *DROPBG, y0=21, y1=90, x0=0, x1=23)
+assert f_bg == 0, "dropdown backdrop leaked into the File column (%d px - anchor wrong?)" % f_bg
+PYEOF
+AHP_RC=$?
+set -e
+[ "$AHP_RC" = "0" ] || { echo "FAIL: scenario AH pixel probe"; exit 1; }
+echo "scenario AH green (title clicks open dropdowns, item clicks converge on the keyboard table, outside-click closes+consumes, toggle/switch shapes, click==keyboard element-wise, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AI (Arc D deepening part 15): POINTER HOVER STATES - the
+# `hover <x> <y>` hook injects EV_MOVE through the REAL routing; the
+# Move-masked handler queues .HoverAt and on() records the position into
+# the Copy mirrors. The renderer paints ONE slate tint (48,58,78) across
+# three surfaces: the menu title cell (skipped while that menu is open -
+# the accent fill already marks it), the tree VISIBLE row under the
+# pointer, and the property field row (the edit-overlay box geometry).
+# Witnesses: title-cell tint (countable, other cells clean); tree-row tint
+# with the selection accent intact (selection wins - the hovered+selected
+# row keeps its accent); property-row tint; gap hover paints NOTHING
+# (fail-closed); open-menu title hover skips the tint; control paints zero
+# tint anywhere; determinism rerun.
+# ---------------------------------------------------------------
+cat > "$WORK/ai_ctrl.script" <<'EOF'
+select 0
+EOF
+cat > "$WORK/ai_title.script" <<'EOF'
+select 0
+hover 10 10
+EOF
+cat > "$WORK/ai_tree.script" <<'EOF'
+select 0
+hover 100 70
+EOF
+cat > "$WORK/ai_props.script" <<'EOF'
+select 0
+hover 300 100
+EOF
+cat > "$WORK/ai_gap.script" <<'EOF'
+select 0
+hover 284 300
+EOF
+cat > "$WORK/ai_selhover.script" <<'EOF'
+select 0
+hover 100 50
+EOF
+cat > "$WORK/ai_menuopen.script" <<'EOF'
+select 0
+pointer 30 10
+hover 30 10
+EOF
+mkdir -p "$WORK/runAIctrl" "$WORK/runAItitle" "$WORK/runAItitle2" "$WORK/runAItree" "$WORK/runAIprops" "$WORK/runAIgap" "$WORK/runAIselhover" "$WORK/runAIMenuOpen"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ai_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAIctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/aictrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ai_title.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAItitle" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/aititle.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ai_title.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAItitle2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/aititle2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ai_tree.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAItree" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/aitree.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ai_props.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAIprops" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/aiprops.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ai_gap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAIgap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/aigap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ai_selhover.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAIselhover" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/aiselhover.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ai_menuopen.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAIMenuOpen" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/aimenuopen.out" 2>&1
+for f in aictrl aititle aititle2 aitree aiprops aigap aiselhover aimenuopen; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AI $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] ok line=1 op=hover" "$WORK/aititle.out" || { echo "FAIL: AI hover-hook ok marker missing"; exit 1; }
+# DETERMINISM: the title-hover rerun byte-identical.
+cmp "$WORK/runAItitle/scene_editor.bmp" "$WORK/runAItitle2/scene_editor.bmp" || { echo "FAIL: scenario AI BMP not deterministic across runs"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(path, x, y):
+    data, off, w, h, row = read_bmp(path)
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return data[i + 2], data[i + 1], data[i]
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+HOV = (48, 58, 78)      # hover tint (render.blood HOV_*)
+ACCENT = (60, 90, 160)  # selection / open-menu accent
+ctrl = work + "/runAIctrl/scene_editor.bmp"
+# CONTROL WITNESS: zero tint pixels ANYWHERE (hover-off paints nothing - the
+# additive-witness contract at the hover layer).
+c_all = count_color(ctrl, *HOV, y0=0, y1=600, x0=0, x1=960)
+print("ctrl HOV total:", c_all)
+assert c_all == 0, "ctrl painted hover tint (%d px - witness dead?)" % c_all
+# TITLE TINT: the File cell band [0,23) x [0,20) carries the tint (the glyph
+# re-stamp leaves the band mostly countable - measured ~426 of 460); the
+# Edit/Run cells stay clean (only the resolved cell tints).
+t_file = count_color(work + "/runAItitle/scene_editor.bmp", *HOV, y0=0, y1=20, x0=0, x1=23)
+t_edit = count_color(work + "/runAItitle/scene_editor.bmp", *HOV, y0=0, y1=20, x0=23, x1=46)
+t_run = count_color(work + "/runAItitle/scene_editor.bmp", *HOV, y0=0, y1=20, x0=46, x1=65)
+print("title HOV px: file=%d edit=%d run=%d" % (t_file, t_edit, t_run))
+assert t_file > 200, "File title cell painted no hover tint (%d px)" % t_file
+assert t_edit == 0, "Edit cell tinted while hovering File (%d px - resolution wrong?)" % t_edit
+assert t_run == 0, "Run cell tinted while hovering File (%d px)" % t_run
+# TREE ROW TINT: row 2's band (y [68,80), x inside the panel) carries the
+# tint; row 0 (the SELECTED row) keeps its accent and carries NO tint over
+# it (the selection accent paints over the identical footprint - selection
+# wins); the hovered row's own accent stays absent (it is not selected).
+tr_row2 = count_color(work + "/runAItree/scene_editor.bmp", *HOV, y0=68, y1=80, x0=6, x1=278)
+tr_row0_hov = count_color(work + "/runAItree/scene_editor.bmp", *HOV, y0=44, y1=56, x0=6, x1=278)
+tr_row0_acc = count_color(work + "/runAItree/scene_editor.bmp", *ACCENT, y0=44, y1=56, x0=6, x1=278)
+tr_row2_acc = count_color(work + "/runAItree/scene_editor.bmp", *ACCENT, y0=68, y1=80, x0=6, x1=278)
+print("tree HOV px: row2=%d row0=%d | ACCENT: row0=%d row2=%d" % (tr_row2, tr_row0_hov, tr_row0_acc, tr_row2_acc))
+assert tr_row2 > 100, "tree row 2 painted no hover tint (%d px)" % tr_row2
+assert tr_row0_hov == 0, "selected row 0 painted hover tint over its accent (%d px)" % tr_row0_hov
+assert tr_row0_acc > 50, "selection accent lost while hovering another row (%d px)" % tr_row0_acc
+assert tr_row2_acc == 0, "hovered row 2 gained a selection accent (%d px)" % tr_row2_acc
+# PROP ROW TINT: the px row's edit-overlay box geometry (x [290,630), y
+# [94,106)) carries the tint under the field text.
+pr_row0 = count_color(work + "/runAIprops/scene_editor.bmp", *HOV, y0=94, y1=106, x0=290, x1=630)
+pr_row1 = count_color(work + "/runAIprops/scene_editor.bmp", *HOV, y0=108, y1=120, x0=290, x1=630)
+print("prop HOV px: row0=%d row1=%d" % (pr_row0, pr_row1))
+assert pr_row0 > 100, "property row 0 painted no hover tint (%d px)" % pr_row0
+assert pr_row1 == 0, "property row 1 tinted while hovering row 0 (%d px)" % pr_row1
+# GAP HOVER: the tree|props splitter gap hits NO pane - zero tint anywhere.
+g_all = count_color(work + "/runAIgap/scene_editor.bmp", *HOV, y0=0, y1=600, x0=0, x1=960)
+print("gap HOV total:", g_all)
+assert g_all == 0, "gap hover painted tint (%d px - fail-closed broken?)" % g_all
+# SELECTION-WINS: hovering the SELECTED row (row 0, y [44,56)) keeps the
+# accent fully readable (the tint covers the identical footprint underneath).
+sh_acc = count_color(work + "/runAIselhover/scene_editor.bmp", *ACCENT, y0=44, y1=56, x0=6, x1=278)
+sh_hov = count_color(work + "/runAIselhover/scene_editor.bmp", *HOV, y0=44, y1=56, x0=6, x1=278)
+print("selhover ACCENT row0=%d HOV row0=%d" % (sh_acc, sh_hov))
+assert sh_acc > 50, "hovering the selected row lost the accent (%d px)" % sh_acc
+assert sh_hov == 0, "hover tint shows over the selected row's accent (%d px - paint order wrong?)" % sh_hov
+# OPEN-MENU SKIP: while the Edit menu is open, hovering its title keeps the
+# accent fill (the open marker) and paints NO tint (hover must not
+# masquerade as open state).
+mo_acc = count_color(work + "/runAIMenuOpen/scene_editor.bmp", *ACCENT, y0=0, y1=20, x0=23, x1=46)
+mo_hov = count_color(work + "/runAIMenuOpen/scene_editor.bmp", *HOV, y0=0, y1=20, x0=23, x1=46)
+print("menuopen Edit cell ACCENT=%d HOV=%d" % (mo_acc, mo_hov))
+assert mo_acc > 50, "open Edit title lost its accent fill (%d px)" % mo_acc
+assert mo_hov == 0, "open Edit title painted hover tint (%d px - skip rule broken?)" % mo_hov
+PYEOF
+AIP_RC=$?
+set -e
+[ "$AIP_RC" = "0" ] || { echo "FAIL: scenario AI pixel probe"; exit 1; }
+echo "scenario AI green (title/tree/prop hover tints countable, selection wins, gap fail-closed, open-menu skip, control clean, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 39 headless scenarios)"

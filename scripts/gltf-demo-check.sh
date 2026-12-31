@@ -129,6 +129,19 @@
 # override), mat-unlit (flat oracle + light-direction invariance +
 # flag-consumed control), mat-det (twin-render identity). The standing [gdg]
 # lines stay BYTE-IDENTICAL (measured diff against the pre-change capture).
+# ROUND-135 EXTENSION (the import arc's GPU material completion): the same
+# leg renders a TRANSLUCENT GLB (GDG_T_SCENE_GLB - embedded in gpu_main.blood,
+# factors-only baseColorFactor [1,1,1,0.5], the SAME quad geometry/UVs as GD2)
+# through the transparent pipeline variant (blend state SrcAlpha/OneMinusSrcAlpha/
+# Add + depth-write OFF): mat-alpha-bg (the flat (100,100,100) emission canvas),
+# mat-alpha-import (shape + the imported alpha factor oracle), mat-alpha-oracle
+# (four exact quadrant probes: 0.5*texel + 0.5*canvas - every expected byte an
+# INTEGER result), mat-alpha-opaque (alpha=1.0 takes the OPAQUE path:
+# byte-identical to the degenerate raw-texel frame), mat-alpha-det (twin-render
+# identity), mat-alpha-refuse (NaN/+inf rc 1 + no-mutation redraw identity),
+# and mat-mr (the PBR metallic/roughness crossover: binary-ignore framediff 0 +
+# PBR-consumes framediff > 0). The new greps below are ADDITIVE; ALL standing
+# [gdg] lines stay BYTE-IDENTICAL (measured subsequence check).
 # Exits non-zero on any mismatch.
 set -eu
 cd "$(dirname "$0")/.."
@@ -466,6 +479,23 @@ grep -q "\[gdg\] mat-emissive=true adds=true zero-inert=true framediff=0" "$WORK
 grep -q "\[gdg\] mat-unlit-oracle=true light-inv=true tl=(80,32,8) tr=(16,128,12) bl=(16,64,40) br=(80,144,8)" "$WORK/gpu.out" || { echo "FAIL: GPU leg unlit flat oracle + light invariance"; exit 1; }
 grep -q "\[gdg\] mat-unlit-control=true flag-consumed=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg unlit flag consumption (k=0.5 control differs)"; exit 1; }
 grep -q "\[gdg\] mat-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg material determinism"; exit 1; }
+# ---- Round-135 GPU-lane alpha blending + PBR MR witnesses (native GPU leg) ----
+# EXACT-BYTE oracles (the in-binary design note documents the dyadic-coverage
+# integer-product derivations); the standing [gdg] lines above stay
+# byte-identical (additive-only greps).
+grep -q "\[gdg\] mat-alpha-bg=true px=(100,100,100)" "$WORK/gpu.out" || { echo "FAIL: GPU leg alpha canvas oracle"; exit 1; }
+grep -q "\[gdg\] mat-alpha-import=true af=0.5 af-ok=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg translucent GLB import + alpha factor"; exit 1; }
+grep -q "\[gdg\] mat-alpha-oracle=true tl=(150,70,70) tr=(70,130,80) bl=(70,90,150) br=(150,140,70)" "$WORK/gpu.out" || { echo "FAIL: GPU leg alpha src-over composite oracle"; exit 1; }
+grep -q "\[gdg\] mat-alpha-opaque=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg alpha=1.0 opaque-path parity (degenerate-frame identity)"; exit 1; }
+grep -q "\[gdg\] mat-alpha-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg alpha determinism"; exit 1; }
+grep -q "\[gdg\] mat-alpha-refuse=true nan-rc=1 inf-rc=1 no-mutation framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg alpha refusal battery + no-mutation"; exit 1; }
+grep -q "\[gdg\] mat-mr-binary-ignore=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg binary-stage metallic/roughness ignore pin"; exit 1; }
+# Shell-side arithmetic on the PBR-consumption framediff (the binary prints
+# it; the >0 claim is re-derived here independently - a zero framediff would
+# mean the PBR variant ignored the MR factors).
+PGD=$(sed -nE 's/^\[gdg\] mat-mr-pbr-consumes=true framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$PGD" ] || { echo "FAIL: mat-mr-pbr-consumes framediff line missing"; exit 1; }
+[ "$PGD" -gt 0 ] || { echo "FAIL: PBR variant did not consume metallic/roughness (framediff $PGD)"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes)"

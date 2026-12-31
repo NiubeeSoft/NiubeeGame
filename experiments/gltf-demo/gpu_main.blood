@@ -47,9 +47,106 @@ namespace gltf.demo.gpu
 // invariance + flag-consumed control at k = 0.5), mat-det (twin-render byte
 // identity). The check script greps the [gdg] mat-* lines; the standing
 // [gdg] import/dims/upload/draw/quads lines stay BYTE-IDENTICAL (measured).
+//
+// ROUND-135 ALPHA-BLENDING + PBR-MR WITNESSES (the import arc's GPU material
+// completion): the translucent GLB below (GDG_T_SCENE_GLB - the SAME quad
+// geometry/UVs as GD2 so the standing probe projections carry over, factors-
+// only material baseColorFactor [1,1,1,0.5]) imports, bridges through the
+// setter family INCLUDING albedo_a, and renders through the transparent
+// pipeline variant (blend state SrcAlpha/OneMinusSrcAlpha/Add + depth-write
+// OFF) compositing src-over onto a flat emission background: mat-alpha-bg
+// (the flat (100,100,100) canvas), mat-alpha-import (shape + the imported
+// alpha factor oracle), mat-alpha-oracle (four exact quadrant probes:
+// 0.5*texel + 0.5*bg - every expected byte an INTEGER result, dyadic
+// coverage), mat-alpha-opaque (alpha=1.0 takes the OPAQUE path: byte-
+// identical to the degenerate raw-texel frame - the sw3d a>=1 parity),
+// mat-alpha-det (twin-render identity), mat-alpha-refuse (NaN/+inf rc 1 +
+// no-mutation redraw identity), and mat-mr (the PBR metallic/roughness
+// crossover: the binary stage PROVABLY IGNORES m/r - framediff 0 between an
+// m=0 and m=1 render - while the PBR variant CONSUMES them - framediff > 0;
+// the R133 sw3d metal/dielectric precedent). The check script greps the new
+// [gdg] lines additively; ALL standing [gdg] lines stay BYTE-IDENTICAL
+// (measured diff against the pre-change capture).
 
 const GDG_W: u64 = 448u64
 const GDG_H: u64 = 280u64
+
+// GLB bytes: 1072
+pub const GDG_T_SCENE_GLB: [u8; 1072] = [
+    0x67, 0x6C, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0x30, 0x04, 0x00, 0x00, 0x88, 0x03, 0x00, 0x00, 0x4A, 0x53, 0x4F, 0x4E,
+    0x7B, 0x22, 0x61, 0x73, 0x73, 0x65, 0x74, 0x22, 0x3A, 0x7B, 0x22, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6F, 0x6E, 0x22, 0x3A,
+    0x22, 0x32, 0x2E, 0x30, 0x22, 0x2C, 0x22, 0x67, 0x65, 0x6E, 0x65, 0x72, 0x61, 0x74, 0x6F, 0x72, 0x22, 0x3A, 0x22, 0x6E,
+    0x69, 0x75, 0x62, 0x65, 0x65, 0x2D, 0x63, 0x6F, 0x6D, 0x70, 0x6D, 0x61, 0x74, 0x67, 0x70, 0x75, 0x32, 0x2D, 0x61, 0x6C,
+    0x70, 0x68, 0x61, 0x2D, 0x77, 0x69, 0x74, 0x6E, 0x65, 0x73, 0x73, 0x22, 0x7D, 0x2C, 0x22, 0x73, 0x63, 0x65, 0x6E, 0x65,
+    0x22, 0x3A, 0x30, 0x2C, 0x22, 0x73, 0x63, 0x65, 0x6E, 0x65, 0x73, 0x22, 0x3A, 0x5B, 0x7B, 0x22, 0x6E, 0x6F, 0x64, 0x65,
+    0x73, 0x22, 0x3A, 0x5B, 0x30, 0x5D, 0x7D, 0x5D, 0x2C, 0x22, 0x6E, 0x6F, 0x64, 0x65, 0x73, 0x22, 0x3A, 0x5B, 0x7B, 0x22,
+    0x6E, 0x61, 0x6D, 0x65, 0x22, 0x3A, 0x22, 0x41, 0x6C, 0x70, 0x68, 0x61, 0x51, 0x75, 0x61, 0x64, 0x4E, 0x6F, 0x64, 0x65,
+    0x22, 0x2C, 0x22, 0x6D, 0x65, 0x73, 0x68, 0x22, 0x3A, 0x30, 0x7D, 0x5D, 0x2C, 0x22, 0x6D, 0x65, 0x73, 0x68, 0x65, 0x73,
+    0x22, 0x3A, 0x5B, 0x7B, 0x22, 0x70, 0x72, 0x69, 0x6D, 0x69, 0x74, 0x69, 0x76, 0x65, 0x73, 0x22, 0x3A, 0x5B, 0x7B, 0x22,
+    0x6D, 0x6F, 0x64, 0x65, 0x22, 0x3A, 0x34, 0x2C, 0x22, 0x61, 0x74, 0x74, 0x72, 0x69, 0x62, 0x75, 0x74, 0x65, 0x73, 0x22,
+    0x3A, 0x7B, 0x22, 0x50, 0x4F, 0x53, 0x49, 0x54, 0x49, 0x4F, 0x4E, 0x22, 0x3A, 0x30, 0x2C, 0x22, 0x4E, 0x4F, 0x52, 0x4D,
+    0x41, 0x4C, 0x22, 0x3A, 0x31, 0x2C, 0x22, 0x54, 0x45, 0x58, 0x43, 0x4F, 0x4F, 0x52, 0x44, 0x5F, 0x30, 0x22, 0x3A, 0x32,
+    0x7D, 0x2C, 0x22, 0x69, 0x6E, 0x64, 0x69, 0x63, 0x65, 0x73, 0x22, 0x3A, 0x33, 0x2C, 0x22, 0x6D, 0x61, 0x74, 0x65, 0x72,
+    0x69, 0x61, 0x6C, 0x22, 0x3A, 0x30, 0x7D, 0x5D, 0x7D, 0x5D, 0x2C, 0x22, 0x61, 0x63, 0x63, 0x65, 0x73, 0x73, 0x6F, 0x72,
+    0x73, 0x22, 0x3A, 0x5B, 0x7B, 0x22, 0x62, 0x75, 0x66, 0x66, 0x65, 0x72, 0x56, 0x69, 0x65, 0x77, 0x22, 0x3A, 0x30, 0x2C,
+    0x22, 0x63, 0x6F, 0x6D, 0x70, 0x6F, 0x6E, 0x65, 0x6E, 0x74, 0x54, 0x79, 0x70, 0x65, 0x22, 0x3A, 0x35, 0x31, 0x32, 0x36,
+    0x2C, 0x22, 0x63, 0x6F, 0x75, 0x6E, 0x74, 0x22, 0x3A, 0x34, 0x2C, 0x22, 0x74, 0x79, 0x70, 0x65, 0x22, 0x3A, 0x22, 0x56,
+    0x45, 0x43, 0x33, 0x22, 0x7D, 0x2C, 0x7B, 0x22, 0x62, 0x75, 0x66, 0x66, 0x65, 0x72, 0x56, 0x69, 0x65, 0x77, 0x22, 0x3A,
+    0x31, 0x2C, 0x22, 0x63, 0x6F, 0x6D, 0x70, 0x6F, 0x6E, 0x65, 0x6E, 0x74, 0x54, 0x79, 0x70, 0x65, 0x22, 0x3A, 0x35, 0x31,
+    0x32, 0x36, 0x2C, 0x22, 0x63, 0x6F, 0x75, 0x6E, 0x74, 0x22, 0x3A, 0x34, 0x2C, 0x22, 0x74, 0x79, 0x70, 0x65, 0x22, 0x3A,
+    0x22, 0x56, 0x45, 0x43, 0x33, 0x22, 0x7D, 0x2C, 0x7B, 0x22, 0x62, 0x75, 0x66, 0x66, 0x65, 0x72, 0x56, 0x69, 0x65, 0x77,
+    0x22, 0x3A, 0x32, 0x2C, 0x22, 0x63, 0x6F, 0x6D, 0x70, 0x6F, 0x6E, 0x65, 0x6E, 0x74, 0x54, 0x79, 0x70, 0x65, 0x22, 0x3A,
+    0x35, 0x31, 0x32, 0x36, 0x2C, 0x22, 0x63, 0x6F, 0x75, 0x6E, 0x74, 0x22, 0x3A, 0x34, 0x2C, 0x22, 0x74, 0x79, 0x70, 0x65,
+    0x22, 0x3A, 0x22, 0x56, 0x45, 0x43, 0x32, 0x22, 0x7D, 0x2C, 0x7B, 0x22, 0x62, 0x75, 0x66, 0x66, 0x65, 0x72, 0x56, 0x69,
+    0x65, 0x77, 0x22, 0x3A, 0x33, 0x2C, 0x22, 0x63, 0x6F, 0x6D, 0x70, 0x6F, 0x6E, 0x65, 0x6E, 0x74, 0x54, 0x79, 0x70, 0x65,
+    0x22, 0x3A, 0x35, 0x31, 0x32, 0x33, 0x2C, 0x22, 0x63, 0x6F, 0x75, 0x6E, 0x74, 0x22, 0x3A, 0x36, 0x2C, 0x22, 0x74, 0x79,
+    0x70, 0x65, 0x22, 0x3A, 0x22, 0x53, 0x43, 0x41, 0x4C, 0x41, 0x52, 0x22, 0x7D, 0x5D, 0x2C, 0x22, 0x62, 0x75, 0x66, 0x66,
+    0x65, 0x72, 0x56, 0x69, 0x65, 0x77, 0x73, 0x22, 0x3A, 0x5B, 0x7B, 0x22, 0x62, 0x75, 0x66, 0x66, 0x65, 0x72, 0x22, 0x3A,
+    0x30, 0x2C, 0x22, 0x62, 0x79, 0x74, 0x65, 0x4F, 0x66, 0x66, 0x73, 0x65, 0x74, 0x22, 0x3A, 0x30, 0x2C, 0x22, 0x62, 0x79,
+    0x74, 0x65, 0x4C, 0x65, 0x6E, 0x67, 0x74, 0x68, 0x22, 0x3A, 0x34, 0x38, 0x7D, 0x2C, 0x7B, 0x22, 0x62, 0x75, 0x66, 0x66,
+    0x65, 0x72, 0x22, 0x3A, 0x30, 0x2C, 0x22, 0x62, 0x79, 0x74, 0x65, 0x4F, 0x66, 0x66, 0x73, 0x65, 0x74, 0x22, 0x3A, 0x34,
+    0x38, 0x2C, 0x22, 0x62, 0x79, 0x74, 0x65, 0x4C, 0x65, 0x6E, 0x67, 0x74, 0x68, 0x22, 0x3A, 0x34, 0x38, 0x7D, 0x2C, 0x7B,
+    0x22, 0x62, 0x75, 0x66, 0x66, 0x65, 0x72, 0x22, 0x3A, 0x30, 0x2C, 0x22, 0x62, 0x79, 0x74, 0x65, 0x4F, 0x66, 0x66, 0x73,
+    0x65, 0x74, 0x22, 0x3A, 0x39, 0x36, 0x2C, 0x22, 0x62, 0x79, 0x74, 0x65, 0x4C, 0x65, 0x6E, 0x67, 0x74, 0x68, 0x22, 0x3A,
+    0x33, 0x32, 0x7D, 0x2C, 0x7B, 0x22, 0x62, 0x75, 0x66, 0x66, 0x65, 0x72, 0x22, 0x3A, 0x30, 0x2C, 0x22, 0x62, 0x79, 0x74,
+    0x65, 0x4F, 0x66, 0x66, 0x73, 0x65, 0x74, 0x22, 0x3A, 0x31, 0x32, 0x38, 0x2C, 0x22, 0x62, 0x79, 0x74, 0x65, 0x4C, 0x65,
+    0x6E, 0x67, 0x74, 0x68, 0x22, 0x3A, 0x31, 0x32, 0x7D, 0x5D, 0x2C, 0x22, 0x62, 0x75, 0x66, 0x66, 0x65, 0x72, 0x73, 0x22,
+    0x3A, 0x5B, 0x7B, 0x22, 0x62, 0x79, 0x74, 0x65, 0x4C, 0x65, 0x6E, 0x67, 0x74, 0x68, 0x22, 0x3A, 0x31, 0x34, 0x30, 0x7D,
+    0x5D, 0x2C, 0x22, 0x6D, 0x61, 0x74, 0x65, 0x72, 0x69, 0x61, 0x6C, 0x73, 0x22, 0x3A, 0x5B, 0x7B, 0x22, 0x6E, 0x61, 0x6D,
+    0x65, 0x22, 0x3A, 0x22, 0x41, 0x6C, 0x70, 0x68, 0x61, 0x51, 0x75, 0x61, 0x64, 0x4D, 0x61, 0x74, 0x22, 0x2C, 0x22, 0x70,
+    0x62, 0x72, 0x4D, 0x65, 0x74, 0x61, 0x6C, 0x6C, 0x69, 0x63, 0x52, 0x6F, 0x75, 0x67, 0x68, 0x6E, 0x65, 0x73, 0x73, 0x22,
+    0x3A, 0x7B, 0x22, 0x62, 0x61, 0x73, 0x65, 0x43, 0x6F, 0x6C, 0x6F, 0x72, 0x46, 0x61, 0x63, 0x74, 0x6F, 0x72, 0x22, 0x3A,
+    0x5B, 0x31, 0x2E, 0x30, 0x2C, 0x31, 0x2E, 0x30, 0x2C, 0x31, 0x2E, 0x30, 0x2C, 0x30, 0x2E, 0x35, 0x5D, 0x2C, 0x22, 0x6D,
+    0x65, 0x74, 0x61, 0x6C, 0x6C, 0x69, 0x63, 0x46, 0x61, 0x63, 0x74, 0x6F, 0x72, 0x22, 0x3A, 0x30, 0x2E, 0x30, 0x2C, 0x22,
+    0x72, 0x6F, 0x75, 0x67, 0x68, 0x6E, 0x65, 0x73, 0x73, 0x46, 0x61, 0x63, 0x74, 0x6F, 0x72, 0x22, 0x3A, 0x30, 0x2E, 0x39,
+    0x7D, 0x7D, 0x5D, 0x7D, 0x8C, 0x00, 0x00, 0x00, 0x42, 0x49, 0x4E, 0x00, 0x9A, 0x99, 0x99, 0xBF, 0x00, 0x00, 0x00, 0x40,
+    0x00, 0x00, 0x00, 0x00, 0x9A, 0x99, 0x99, 0x3F, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x9A, 0x99, 0x99, 0x3F,
+    0xCD, 0xCC, 0xCC, 0xBE, 0x00, 0x00, 0x00, 0x00, 0x9A, 0x99, 0x99, 0xBF, 0xCD, 0xCC, 0xCC, 0xBE, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F,
+    0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00,
+]
+
+pub const GDG_T_NODE_N: u64 = 1u64
+pub const GDG_T_MESHREC_N: u64 = 1u64
+pub const GDG_T_MAT_N: u64 = 1u64
+pub const GDG_T_TEX_N: u64 = 0u64
+pub const GDG_T_ALPHA: f32 = 0.5f32
+
+// Generation recipe (the permitted-files list forbids adding generator/data
+// files to experiments/gltf-demo/, so the bytes travel EMBEDDED here): the
+// throwaway generator packed a minimal GLB v2 - one node/mesh/primitive
+// (POSITION + NORMAL + TEXCOORD_0 accessors, SCALAR u16 indices), one
+// factors-only material (baseColorFactor [1,1,1,0.5], metallicFactor 0.0,
+// roughnessFactor 0.9), NO image/texture/sampler - with the EXACT quad
+// geometry + UV layout of gen-textured-glb.py's GD2 scene (center (0, 0.8, 0),
+// half-extent 1.2, XY plane facing +Z, CCW-from-+Z winding {0,3,2, 0,2,1},
+// UVs [0,1]^2 top-left-origin v-down). Regeneration shape: struct.pack the
+// four attribute streams (f32 LE, 4-byte aligned) + u16 indices into the BIN
+// chunk, the JSON document into the JSON chunk, GLB header v2.
+
 
 fn gdg_say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
@@ -243,7 +340,7 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
     }
     let m0 = imp.mats[0]
     let u0: i32 = if m0.unlit { 1i32 } else { 0i32 }
-    let mrc = gdm_set_mat(m0.albedo_r, m0.albedo_g, m0.albedo_b, m0.metallic, m0.roughness, m0.emission_r, m0.emission_g, m0.emission_b, u0)
+    let mrc = gdm_set_mat(m0.albedo_r, m0.albedo_g, m0.albedo_b, m0.metallic, m0.roughness, m0.emission_r, m0.emission_g, m0.emission_b, u0, m0.albedo_a)
     gdg_say("[gdg] mat-bridge-rc=${mrc}\n")?
     if mrc != 0i32 {
         gdg_say("[gdg] FAIL mat-bridge setters\n")?
@@ -267,7 +364,7 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
     }
     // M-h ALBEDO x TEXTURE: factor (0.5, 1.0, 0.25) over the quadrant atlas -
     // the exact integer products (100,40,10)/(20,160,15)/(20,80,50)/(100,180,10).
-    let mrc_h = gdm_set_mat(0.5f32, 1.0f32, 0.25f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32)
+    let mrc_h = gdm_set_mat(0.5f32, 1.0f32, 0.25f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
     if mrc_h != 0i32 {
         gdg_say("[gdg] FAIL mat-albedo setters\n")?
         return 1u8
@@ -301,7 +398,7 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
     let em_r = 51.0f32 / 255.0f32
     let em_g = 63.0f32 / 255.0f32
     let em_b = 51.0f32 / 255.0f32
-    let mrc_i = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, em_r, em_g, em_b, 0i32)
+    let mrc_i = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, em_r, em_g, em_b, 0i32, 1.0f32)
     if mrc_i != 0i32 {
         gdg_say("[gdg] FAIL mat-emissive setters\n")?
         return 1u8
@@ -326,7 +423,7 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
         gdg_say("[gdg] FAIL mat-emissive (addition oracle)\n")?
         return 1u8
     }
-    let mrc_i0 = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32)
+    let mrc_i0 = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
     if mrc_i0 != 0i32 {
         gdg_say("[gdg] FAIL mat-emissive zero-override setters\n")?
         return 1u8
@@ -353,7 +450,7 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
     // the shadow modulation are bypassed), then the flag-OFF control under L2
     // (k = 0.5 exact: lam = 0 -> (40,16,4)/(8,64,6)/(8,32,20)/(40,72,4)) which
     // must DIFFER from the unlit frame (the flag is CONSUMED, not inert).
-    let mrc_j = gdm_set_mat(0.4f32, 0.8f32, 0.2f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1i32)
+    let mrc_j = gdm_set_mat(0.4f32, 0.8f32, 0.2f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1i32, 1.0f32)
     if mrc_j != 0i32 {
         gdg_say("[gdg] FAIL mat-unlit setters\n")?
         return 1u8
@@ -390,7 +487,7 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
         return 1u8
     }
     // Flag-OFF control under L2: k = 0.5 exact (lam = 0) -> the halved oracle.
-    let mrc_j0 = gdm_set_mat(0.4f32, 0.8f32, 0.2f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32)
+    let mrc_j0 = gdm_set_mat(0.4f32, 0.8f32, 0.2f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
     if mrc_j0 != 0i32 {
         gdg_say("[gdg] FAIL mat-unlit control setters\n")?
         return 1u8
@@ -417,7 +514,7 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
         return 1u8
     }
     // M-k DETERMINISM: the unlit pass re-rendered byte-identical.
-    let mrc_k = gdm_set_mat(0.4f32, 0.8f32, 0.2f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1i32)
+    let mrc_k = gdm_set_mat(0.4f32, 0.8f32, 0.2f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1i32, 1.0f32)
     if mrc_k != 0i32 {
         gdg_say("[gdg] FAIL mat-det setters\n")?
         return 1u8
@@ -444,9 +541,277 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
         gdg_say("[gdg] FAIL mat-det (twin renders differ)\n")?
         return 1u8
     }
+    // ---- Round-135 GPU-lane alpha blending + PBR MR witnesses ----
+    // The import arc's GPU material completion (design note in the file
+    // header). EXACT-ORACLE DESIGN (the R134 integer-product discipline
+    // extended): the flat canvas below is (100,100,100) via unlit black
+    // albedo x texel + emission (texel-independent); the translucent quad's
+    // effective coverage is ea = alpha(0.5) x texel_alpha(255/255) = 0.5
+    // EXACTLY (dyadic), and every expected byte is an INTEGER result of
+    // 0.5*texel + 0.5*canvas (the quadrants' channels are all EVEN, the
+    // canvas channel 100 even - no .5 quantization boundary anywhere; ulp
+    // exposure ~1e-4). The canvas draw takes the OPAQUE path (alpha 1.0 ->
+    // binary pipeline, depth write); the translucent quad's vertices carry a
+    // +0.05 world-z offset TOWARD the camera (the engine's depth comparison
+    // is strict Less - coplanar geometry would TIE the canvas's stored depth
+    // and occlude the overlay; the offset is the documented witness remedy,
+    // screen-projection shift ~0.7% keeps every probe 64+ texels inside its
+    // quadrant). Lighting matches the R134 exact design: L1 = (0,0,1) on the
+    // +Z normals -> lam = 1.0 exact; ambient 0.5 -> k = 1.0 exact; no shadow
+    // map rendered -> sh = 1.0.
+    let bg_r = 100.0f32 / 255.0f32
+    let mrc_n0 = gdm_set_mat(0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, bg_r, bg_r, bg_r, 1i32, 1.0f32)
+    gdg_say("[gdg] mat-alpha-bg-rc=${mrc_n0}\n")?
+    if mrc_n0 != 0i32 {
+        gdg_say("[gdg] FAIL mat-alpha-bg setters\n")?
+        return 1u8
+    }
+    let rc_n0 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_n0 != 0i32 {
+        gdg_say("[gdg] FAIL mat-alpha-bg draw\n")?
+        return 1u8
+    }
+    let rb_n0 = gdm_readback(npb_u)
+    if rb_n0.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-alpha-bg readback\n")?
+        return 1u8
+    }
+    let bg_px = gdg_bgra(rb_n0.view_of(), ptl.0.to_i64(), ptl.1.to_i64())
+    let bg_ok = bg_px == (100u8, 100u8, 100u8)
+    gdg_say("[gdg] mat-alpha-bg=${bg_ok} px=(${bg_px.0},${bg_px.1},${bg_px.2})\n")?
+    if !bg_ok {
+        gdg_say("[gdg] FAIL mat-alpha-bg (flat canvas oracle)\n")?
+        return 1u8
+    }
+    // N-b IMPORT: the translucent GLB (GDG_T_SCENE_GLB - factors-only
+    // baseColorFactor [1,1,1,0.5], NO texture) imports with its alpha factor
+    // intact; the mesh record flattens to the standing stride-32 layout.
+    let imp_t = niubee.runtime.gltf_import(gltf.demo.gpu.GDG_T_SCENE_GLB)
+    let ok_t = imp_t.ok && imp_t.nodes.len() == gltf.demo.gpu.GDG_T_NODE_N && imp_t.meshes.len() == gltf.demo.gpu.GDG_T_MESHREC_N && imp_t.mats.len() == gltf.demo.gpu.GDG_T_MAT_N && imp_t.texs.len() == gltf.demo.gpu.GDG_T_TEX_N
+    let mt0 = imp_t.mats[0]
+    let af_ok = mt0.albedo_a == gltf.demo.gpu.GDG_T_ALPHA
+    gdg_say("[gdg] mat-alpha-import=${ok_t} af=${mt0.albedo_a} af-ok=${af_ok}\n")?
+    if !ok_t || !af_ok {
+        gdg_say("[gdg] FAIL mat-alpha-import (shape / imported alpha factor)\n")?
+        return 1u8
+    }
+    let wmt = niubee.runtime.gltf_world_meshes(imp_t)
+    if wmt.len() != 1u64 {
+        gdg_say("[gdg] FAIL mat-alpha mesh-count=${wmt.len()}\n")?
+        return 1u8
+    }
+    let vt = Vec.new<f32>()
+    let it = Vec.new<u16>()
+    niubee.runtime.mesh_flatten(wmt[0], mut vt)
+    niubee.runtime.mesh_indices_u16(wmt[0], mut it)
+    if vt.len() != 32u64 || it.len() != 6u64 {
+        gdg_say("[gdg] FAIL mat-alpha flatten verts=${vt.len()} idxs=${it.len()}\n")?
+        return 1u8
+    }
+    // The +0.05 camera-ward z offset (the strict-Less coplanar-tie remedy
+    // above): element-wise over the four vertices' z components (stride 8).
+    let vz = 0u64
+    while vz < 4u64 {
+        vt[vz * 8u64 + 2u64] = vt[vz * 8u64 + 2u64] + 0.05f32
+        vz = vz + 1u64
+    }
+    // N-c BRIDGE + TRANSLUCENT ORACLE: bridge the imported record through the
+    // setter family INCLUDING albedo_a (0.5), then draw OVER the canvas
+    // (clear_first=0): the transparent pipeline variant composites
+    // src-over per pixel - out = 0.5*texel + 0.5*(100,100,100) at every
+    // quadrant probe (the exact integer tuples below).
+    let ut: i32 = if mt0.unlit { 1i32 } else { 0i32 }
+    let mrc_nc = gdm_set_mat(mt0.albedo_r, mt0.albedo_g, mt0.albedo_b, mt0.metallic, mt0.roughness, mt0.emission_r, mt0.emission_g, mt0.emission_b, ut, mt0.albedo_a)
+    if mrc_nc != 0i32 {
+        gdg_say("[gdg] FAIL mat-alpha bridge setters\n")?
+        return 1u8
+    }
+    let rc_nc = gdm_draw(vt.view_of(), vt.len(), it.view_of(), it.len(), vpv.view_of(), lv1.view_of(), ambx, 0)
+    gdg_say("[gdg] mat-alpha-draw=${rc_nc}\n")?
+    if rc_nc != 0i32 {
+        gdg_say("[gdg] FAIL mat-alpha draw (transparent variant refused?)\n")?
+        return 1u8
+    }
+    let rb_nc = gdm_readback(npb_u)
+    if rb_nc.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-alpha readback\n")?
+        return 1u8
+    }
+    let nc_tl = gdg_bgra(rb_nc.view_of(), ptl.0.to_i64(), ptl.1.to_i64())
+    let nc_tr = gdg_bgra(rb_nc.view_of(), ptr.0.to_i64(), ptr.1.to_i64())
+    let nc_bl = gdg_bgra(rb_nc.view_of(), pbl.0.to_i64(), pbl.1.to_i64())
+    let nc_br = gdg_bgra(rb_nc.view_of(), pbr.0.to_i64(), pbr.1.to_i64())
+    let nc_ok = nc_tl == (150u8, 70u8, 70u8) && nc_tr == (70u8, 130u8, 80u8) && nc_bl == (70u8, 90u8, 150u8) && nc_br == (150u8, 140u8, 70u8)
+    gdg_say("[gdg] mat-alpha-oracle=${nc_ok} tl=(${nc_tl.0},${nc_tl.1},${nc_tl.2}) tr=(${nc_tr.0},${nc_tr.1},${nc_tr.2}) bl=(${nc_bl.0},${nc_bl.1},${nc_bl.2}) br=(${nc_br.0},${nc_br.1},${nc_br.2})\n")?
+    if !nc_ok {
+        gdg_say("[gdg] FAIL mat-alpha (src-over composite oracle)\n")?
+        return 1u8
+    }
+    // N-d OPAQUE-PATH PARITY: alpha back to 1.0 -> the selection rule keeps
+    // the draw on the BINARY pipeline; the fresh-clear redraw must equal the
+    // mat-degenerate raw-texel frame BYTE-IDENTICALLY (rb_a) - the sw3d
+    // "a >= 1 takes the opaque path" parity witnessed live.
+    let mrc_nd = gdm_set_mat(mt0.albedo_r, mt0.albedo_g, mt0.albedo_b, mt0.metallic, mt0.roughness, mt0.emission_r, mt0.emission_g, mt0.emission_b, ut, 1.0f32)
+    if mrc_nd != 0i32 {
+        gdg_say("[gdg] FAIL mat-alpha-opaque setters\n")?
+        return 1u8
+    }
+    let rc_nd = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_nd != 0i32 {
+        gdg_say("[gdg] FAIL mat-alpha-opaque draw\n")?
+        return 1u8
+    }
+    let rb_nd = gdm_readback(npb_u)
+    if rb_nd.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-alpha-opaque readback\n")?
+        return 1u8
+    }
+    let nd = gdm_framediff(rb_a.view_of(), rb_nd.view_of(), npb_u)
+    gdg_say("[gdg] mat-alpha-opaque=${nd == 0u64} framediff=${nd}\n")?
+    if nd != 0u64 {
+        gdg_say("[gdg] FAIL mat-alpha-opaque (alpha=1.0 not on the opaque path?)\n")?
+        return 1u8
+    }
+    // N-e DETERMINISM: the full canvas+translucent sequence rendered twice
+    // byte-identical (each pass restarts from the clear - the twin protocol).
+    let mrc_ne = gdm_set_mat(mt0.albedo_r, mt0.albedo_g, mt0.albedo_b, mt0.metallic, mt0.roughness, mt0.emission_r, mt0.emission_g, mt0.emission_b, ut, mt0.albedo_a)
+    if mrc_ne != 0i32 {
+        gdg_say("[gdg] FAIL mat-alpha-det setters\n")?
+        return 1u8
+    }
+    let rc_ne1 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    let rc_ne2 = gdm_draw(vt.view_of(), vt.len(), it.view_of(), it.len(), vpv.view_of(), lv1.view_of(), ambx, 0)
+    if rc_ne1 != 0i32 || rc_ne2 != 0i32 {
+        gdg_say("[gdg] FAIL mat-alpha-det draws\n")?
+        return 1u8
+    }
+    let rb_ne1 = gdm_readback(npb_u)
+    let rc_ne3 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    let rc_ne4 = gdm_draw(vt.view_of(), vt.len(), it.view_of(), it.len(), vpv.view_of(), lv1.view_of(), ambx, 0)
+    if rc_ne3 != 0i32 || rc_ne4 != 0i32 {
+        gdg_say("[gdg] FAIL mat-alpha-det draws 2\n")?
+        return 1u8
+    }
+    let rb_ne2 = gdm_readback(npb_u)
+    if rb_ne1.len() != npb_u || rb_ne2.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-alpha-det readback\n")?
+        return 1u8
+    }
+    let ned = gdm_framediff(rb_ne1.view_of(), rb_ne2.view_of(), npb_u)
+    gdg_say("[gdg] mat-alpha-det=${ned == 0u64} framediff=${ned}\n")?
+    if ned != 0u64 {
+        gdg_say("[gdg] FAIL mat-alpha-det (twin sequences differ)\n")?
+        return 1u8
+    }
+    // N-f INVALID-INPUT REFUSAL + NO-MUTATION: NaN and +inf refuse closed
+    // (rc 1); the alpha state stays 0.5 (the redraw must equal the det
+    // frame byte-identically - a refusal left NO state mutation).
+    let anan = 0.0f32 / 0.0f32
+    let ainf = 1.0f32 / 0.0f32
+    let r_nan = niubee.host.NiubeeDepth3d.nh3d_set_material_alpha_3d(anan)
+    let r_inf = niubee.host.NiubeeDepth3d.nh3d_set_material_alpha_3d(ainf)
+    let rc_nf1 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    let rc_nf2 = gdm_draw(vt.view_of(), vt.len(), it.view_of(), it.len(), vpv.view_of(), lv1.view_of(), ambx, 0)
+    if rc_nf1 != 0i32 || rc_nf2 != 0i32 {
+        gdg_say("[gdg] FAIL mat-alpha-refuse draws\n")?
+        return 1u8
+    }
+    let rb_nf = gdm_readback(npb_u)
+    if rb_nf.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-alpha-refuse readback\n")?
+        return 1u8
+    }
+    let nfd = gdm_framediff(rb_ne2.view_of(), rb_nf.view_of(), npb_u)
+    let nf_ok = r_nan == 1i32 && r_inf == 1i32 && nfd == 0u64
+    gdg_say("[gdg] mat-alpha-refuse=${nf_ok} nan-rc=${r_nan} inf-rc=${r_inf} no-mutation framediff=${nfd}\n")?
+    if !nf_ok {
+        gdg_say("[gdg] FAIL mat-alpha-refuse (refusal form / no-mutation)\n")?
+        return 1u8
+    }
+    // Restore the default material state before the MR witnesses.
+    let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    // N-g PBR METALLIC/ROUGHNESS CROSSOVER (the R133 sw3d metal/dielectric
+    // precedent, GPU-side): the BINARY stage PROVABLY IGNORES m/r (framediff
+    // 0 between an m=0/r=1 and an m=1/r=0 render - the structural pin), while
+    // the PBR variant CONSUMES them (framediff > 0 under the knob). The
+    // standing Q-section kernel-parity grid pins the fs_mesh_pbr arithmetic
+    // against the CPU oracle; this witness pins the KNOB POLICY end-to-end
+    // through the import bridge's setter family.
+    let mrc_ng0 = gdm_set_mat(0.7f32, 0.2f32, 0.4f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    if mrc_ng0 != 0i32 {
+        gdg_say("[gdg] FAIL mat-mr dielectric setters\n")?
+        return 1u8
+    }
+    let rc_ng0 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_ng0 != 0i32 {
+        gdg_say("[gdg] FAIL mat-mr dielectric draw\n")?
+        return 1u8
+    }
+    let rb_ng0 = gdm_readback(npb_u)
+    let mrc_ng1 = gdm_set_mat(0.7f32, 0.2f32, 0.4f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    if mrc_ng1 != 0i32 {
+        gdg_say("[gdg] FAIL mat-mr metal setters\n")?
+        return 1u8
+    }
+    let rc_ng1 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_ng1 != 0i32 {
+        gdg_say("[gdg] FAIL mat-mr metal draw\n")?
+        return 1u8
+    }
+    let rb_ng1 = gdm_readback(npb_u)
+    if rb_ng0.len() != npb_u || rb_ng1.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-mr readback\n")?
+        return 1u8
+    }
+    let ngd = gdm_framediff(rb_ng0.view_of(), rb_ng1.view_of(), npb_u)
+    gdg_say("[gdg] mat-mr-binary-ignore=${ngd == 0u64} framediff=${ngd}\n")?
+    if ngd != 0u64 {
+        gdg_say("[gdg] FAIL mat-mr (binary stage consumed metallic/roughness?)\n")?
+        return 1u8
+    }
+    let rpc = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(1)
+    if rpc != 0i32 {
+        gdg_say("[gdg] FAIL mat-mr pbr knob on\n")?
+        return 1u8
+    }
+    let mrc_ng2 = gdm_set_mat(0.7f32, 0.2f32, 0.4f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    if mrc_ng2 != 0i32 {
+        gdg_say("[gdg] FAIL mat-mr pbr dielectric setters\n")?
+        return 1u8
+    }
+    let rc_ng2 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_ng2 != 0i32 {
+        gdg_say("[gdg] FAIL mat-mr pbr dielectric draw\n")?
+        return 1u8
+    }
+    let rb_ng2 = gdm_readback(npb_u)
+    let mrc_ng3 = gdm_set_mat(0.7f32, 0.2f32, 0.4f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    if mrc_ng3 != 0i32 {
+        gdg_say("[gdg] FAIL mat-mr pbr metal setters\n")?
+        return 1u8
+    }
+    let rc_ng3 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_ng3 != 0i32 {
+        gdg_say("[gdg] FAIL mat-mr pbr metal draw\n")?
+        return 1u8
+    }
+    let rb_ng3 = gdm_readback(npb_u)
+    if rb_ng2.len() != npb_u || rb_ng3.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-mr pbr readback\n")?
+        return 1u8
+    }
+    let pgd = gdm_framediff(rb_ng2.view_of(), rb_ng3.view_of(), npb_u)
+    gdg_say("[gdg] mat-mr-pbr-consumes=${pgd > 0u64} framediff=${pgd}\n")?
+    if pgd == 0u64 {
+        gdg_say("[gdg] FAIL mat-mr (PBR variant ignored metallic/roughness?)\n")?
+        return 1u8
+    }
+    // Terminal hygiene for the MR witnesses: PBR knob OFF + defaults restored.
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+
     // Terminal hygiene: restore the default material state (white / zero / off)
     // so the process ends clean (the house convention).
-    let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32)
+    let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
     gdg_say("[gdg] mat-witnesses green\n")?
     gdg_say("[gdg] checks green\n")?
     return 0u8
@@ -492,11 +857,11 @@ fn gdm_framediff(a: [u8], b: [u8], n: u64) -> u64 {
     return d
 }
 
-/// The three material setters as ONE unit (albedo/metallic/roughness + the
-/// emission triplet + the unlit flag - the import bridge's consumption
-/// surface). Propagates the first non-zero rc (fail-closed); 0 when all three
-/// accepted.
-fn gdm_set_mat(ar: f32, ag: f32, ab: f32, met: f32, rgh: f32, er: f32, eg: f32, eb: f32, unlit: i32) -> i32 needs { niubee.host.NiubeeDepth3d } {
+/// The FOUR material setters as ONE unit (albedo/metallic/roughness + the
+/// emission triplet + the unlit flag + Round-135's albedo ALPHA factor - the
+/// import bridge's consumption surface). Propagates the first non-zero rc
+/// (fail-closed); 0 when all four accepted.
+fn gdm_set_mat(ar: f32, ag: f32, ab: f32, met: f32, rgh: f32, er: f32, eg: f32, eb: f32, unlit: i32, alpha: f32) -> i32 needs { niubee.host.NiubeeDepth3d } {
     let r1 = niubee.host.NiubeeDepth3d.nh3d_set_material_3d(ar, ag, ab, met, rgh)
     if r1 != 0i32 {
         return r1
@@ -506,5 +871,9 @@ fn gdm_set_mat(ar: f32, ag: f32, ab: f32, met: f32, rgh: f32, er: f32, eg: f32, 
         return r2
     }
     let r3 = niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(unlit)
-    return r3
+    if r3 != 0i32 {
+        return r3
+    }
+    let r4 = niubee.host.NiubeeDepth3d.nh3d_set_material_alpha_3d(alpha)
+    return r4
 }

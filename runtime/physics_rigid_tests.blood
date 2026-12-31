@@ -6472,10 +6472,16 @@ test "rigid: hinge motor holds position against gravity - frozen at the release 
     // Tikhonov-regularized (the B15 machinery, unchanged) and lands with a
     // BOUNDED residual instead: MEASURED 2.23e-5 m/s - the mechanism is the
     // relative regularization bias (kick 1/3 x eps/k ~ 6.7e-5), not noise.
-    // The PHYSICAL hold property is unchanged and still pinned: the angle
-    // drift stays under the reserve (below), and the ANGULAR velocity still
-    // ends BIT-EXACT zero (the angular/motor rows keep their sequential exact
-    // landing - only the block-landed linear lane shifted). The residual is
+    // R135 NOTE: the angular rows joined the block too, and the coupled
+    // landing now absorbs part of the coincidence correction - the measured
+    // residual IMPROVED to ~1.6e-5 m/s (the demo witness prints vmic=16 vs
+    // the pre-R135 22). The PHYSICAL hold property is unchanged and still
+    // pinned: the angle drift stays under the reserve (below), and the
+    // ANGULAR velocity still ends BIT-EXACT zero (the motor row keeps its
+    // sequential exact landing; the block's angular rows land the
+    // perpendicular components below the deadband - the R134 PART 4(c)
+    // prediction that the merge would kill the bit-exact wz class is
+    // REFUTED by measurement, see the R135 banner). The residual is
     // sub-milli and the position-projection lane neutralizes it every step
     // (no creep: drift measured 0 milli-rad over 600 ticks).
     assert max_drift < RBT_TOL_MOTOR_HOLD
@@ -7058,4 +7064,163 @@ test "rigid: island-gated sleep - kind-0 islands keep per-body semantics (sphere
     // neutrality claim is about.
     sp.island_sleep = sg.island_sleep
     assert rigid_states_equal(sp, sg)
+}
+
+// ------------------------------------------------- R135 angular-row merge ---
+
+test "rigid: hinge angular rows join the block with sequential-lane accumulator semantics" {
+    // R135 K-EXTENSION WITNESS (the entry ticket's landing): the hinge's two
+    // angular rows (tangent-basis relative-rate constraints) solve inside the
+    // block system's coupled assembly. This witness pins THREE faces:
+    //   1. ROUTING: the single predicate carries all three bits for a
+    //      non-sphere hinge (BLOCK_LIN | BLOCK_ANG | PHASE4 = 7) - the p2p
+    //      rows and the angular rows are the block's, motor/limit keep phase
+    //      4, and sphere-bodied joints keep PHASE4 only (the frozen-sphere
+    //      mandate, asserted below on a sphere-hinged twin).
+    //   2. LANDING ARITHMETIC (closed form within rounding): a perpendicular
+    //      spin kick through the anchor point (w x r_a = 0 - the linear rows
+    //      stay inert) leaves EXACTLY one angular row loaded: the t2 row's
+    //      rhs is c_dot = (omega_a - omega_b) . t2 = -3 and its effective
+    //      mass is k = t2 . I^-1 t2 = 24 (isotropic box), so the sequential
+    //      lane's lambda = c_dot/k = -0.125 EXACTLY. The merged block
+    //      reproduces that closed form within ~1 ulp in joints[0].lam[4]:
+    //      the cls-2 sign convention matches the sequential lane's -on-a
+    //      delivery (accumulator keeps its pre-merge value AND sign), and
+    //      the multi-pass accumulation lands the correction in two visits -
+    //      pass 1 delivers k/(k+eps) of it (Tikhonov-regularized solve),
+    //      pass 2 delivers the rest down to the deadband floor (MEASURED:
+    //      -0.124999993, |error| 7.5e-9; the 1e-7 band carries ~13x
+    //      margin). The orthogonal tangents + the kick through the anchor
+    //      decouple every other row for this geometry EXACTLY (zero rhs,
+    //      zero K cross terms), so lam[3] and the p2p slots stay BIT-ZERO.
+    //   3. DETERMINISM: fresh twins bit-identical every step.
+    let w = rigid_world_new()
+    let anchor = v3(0.0f32, 5.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, anchor, v3(0.0f32, 0.0f32, 1.0f32))
+    // Face 1a: the route predicate's bits for the merged hinge.
+    assert rb_joint_route(w, 0u64) == 7u64
+    // Face 1b: the frozen-sphere mandate - a sphere-bodied hinge keeps
+    // PHASE4 ONLY (no block bits; kinds 0/1/2 worlds stay bit-identical).
+    let ws = rigid_world_new()
+    assert rigid_add_sphere(mut ws, 1u64, v3(2.0f32, 5.0f32, 0.0f32), 0.25f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut ws, 1u64, anchor, v3(0.0f32, 0.0f32, 1.0f32))
+    assert rb_joint_route(ws, 0u64) == 2u64
+    // Face 2: the kick + the one-step landing.
+    w.bodies[0].ang_vel = v3(3.0f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+    let j = w.joints[0]
+    assert std.f32.abs(j.lam[4] + 0.125f32) < 1.0e-7f32
+    assert j.lam[3] == 0.0f32
+    assert j.lam[0] == 0.0f32 && j.lam[1] == 0.0f32 && j.lam[2] == 0.0f32
+    // Face 3: determinism twins.
+    let ta = rigid_world_new()
+    assert rigid_add_box(mut ta, 1u64, v3(2.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut ta, 1u64, anchor, v3(0.0f32, 0.0f32, 1.0f32))
+    ta.bodies[0].ang_vel = v3(3.0f32, 0.0f32, 0.0f32)
+    let tb = rigid_world_new()
+    assert rigid_add_box(mut tb, 1u64, v3(2.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut tb, 1u64, anchor, v3(0.0f32, 0.0f32, 1.0f32))
+    tb.bodies[0].ang_vel = v3(3.0f32, 0.0f32, 0.0f32)
+    let t = 0u64
+    while t < 30u64 {
+        rigid_step(mut ta, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        rigid_step(mut tb, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        assert rigid_states_equal(ta, tb)
+        t = t + 1u64
+    }
+}
+
+/// R135 bb-kick world builder: two boxes side by side on the ground, hinged
+/// at their shared face (body-body hinge - the angular rows couple BOTH
+/// bodies' rates over the shared endpoints), body B given a PERPENDICULAR
+/// spin kick (omega_x = 2 against the z-axis hinge) while resting near the
+/// ground - the friction-heavy angular transient class. Called once per twin.
+fn rbt_bb_kick_world() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(-0.5f32, 0.55f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.5f32, 0.55f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_hinge_joint(mut w, 1u64, 2u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    w.bodies[1].ang_vel = v3(2.0f32, 0.0f32, 0.0f32)
+    return w
+}
+
+test "rigid: body-body hinge with a perpendicular kick settles contained under the merged angular rows" {
+    // R135 ORDERING-REGRESSION CLASS PIN (the mechanism the staging probe
+    // found): the angular rows now land INSIDE the block sweep (phase 2a),
+    // which runs BEFORE the friction pass (phase 3) - so the friction pass's
+    // angular component is no longer re-converged within the tick by a
+    // post-friction angular lane (pre-merge, phase 4 had the last word). On
+    // a friction-heavy perpendicular-kick transient the merged class pays a
+    // bounded iteration premium (MEASURED: 584 -> 923 iterations-to-settle,
+    // +58%) and an end-of-tick relative-perp-rate residual that the next
+    // tick's block sweep re-converges (MEASURED: 34 milli-rad/s peak at the
+    // impact tick, 0 by tick 5; settle 14 -> 16 ticks). This witness pins
+    // that class so it cannot silently worsen: containment (anchor + perp
+    // residual bands), settling, contact + angular non-vacuity, and
+    // per-step twin determinism. TEETH: breaking the angular K coupling (a
+    // sign flip in the cls-2 gradient extraction) fires the perp-residual
+    // bound - the wrong-sign torque pumps the residual instead of killing it.
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let w = rbt_bb_kick_world()
+    let settle = 0u64
+    let iters = 0u64
+    let max_ae = 0.0f32
+    let max_perp = 0.0f32
+    let late_perp = 0.0f32
+    let saw_contact = false
+    let max_ang_acc = 0.0f32
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, dt, g)
+        if settle == 0u64 { iters = iters + w.last_vel_iters }
+        if w.last_contacts > 0u64 { saw_contact = true }
+        let ae = rbt_joint_err(w, 0u64)
+        if ae > max_ae { max_ae = ae }
+        let b0 = w.bodies[0]
+        let b1 = w.bodies[1]
+        let prx = std.f32.abs(b1.ang_vel.x - b0.ang_vel.x)
+        let pry = std.f32.abs(b1.ang_vel.y - b0.ang_vel.y)
+        let pr = std.f32.max(prx, pry)
+        if pr > max_perp { max_perp = pr }
+        if t >= 20u64 { if pr > late_perp { late_perp = pr } }
+        let aa = std.f32.max(std.f32.abs(w.joints[0].lam[3]), std.f32.abs(w.joints[0].lam[4]))
+        if aa > max_ang_acc { max_ang_acc = aa }
+        if (settle == 0u64) && b0.sleeping && b1.sleeping { settle = t + 1u64 }
+        t = t + 1u64
+    }
+    // Settling + economics band (measured 16 ticks / 923 iterations; the
+    // bounds carry margin over the measured merged class and still fail
+    // loudly on any regression that multiplies the churn).
+    assert settle > 0u64
+    assert settle <= 24u64
+    assert iters <= 1400u64
+    // Containment: the anchor holds at the deadband class...
+    assert max_ae < RBT_TOL_JOINT_LEN
+    // ...and the relative perpendicular rate stays bounded through the
+    // transient (measured peak 34 milli; the bound fails loudly on a
+    // sign-flipped or missing angular coupling - those pump O(1)+).
+    assert max_perp < 0.06f32
+    // Re-convergence: by tick 20 the residual is gone (measured 0 from
+    // tick 5) - the next-tick block sweep closes the friction-ordering gap.
+    assert late_perp < 1.0e-4f32
+    // Non-vacuity: contacts engaged AND the angular rows actually loaded
+    // (the block wrote the accumulator slots during the transient).
+    assert saw_contact
+    assert max_ang_acc > 1.0e-4f32
+    // Determinism: fresh twins bit-identical every step.
+    let ta = rbt_bb_kick_world()
+    let tb = rbt_bb_kick_world()
+    let t2 = 0u64
+    while t2 < 120u64 {
+        rigid_step(mut ta, dt, g)
+        rigid_step(mut tb, dt, g)
+        assert rigid_states_equal(ta, tb)
+        t2 = t2 + 1u64
+    }
 }

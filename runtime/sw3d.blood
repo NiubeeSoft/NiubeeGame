@@ -24,17 +24,27 @@ namespace niubee.runtime
 //   same garbage-in class as the pre-existing no-clipping limitation.
 // - Albedo ALPHA is consumed by the two material entries (part 10): src-over
 //   blending onto the framebuffer content (out = src*a + dst*(1-a), float
-//   domain against the quantized dst bytes). Convention (documented MVP):
-//   transparent fragments blend but do NOT write depth (they never occlude);
-//   the lane draws in submission order, so callers draw transparent surfaces
-//   AFTER opaque ones (painter's-order caveat - no z-sort in this lane).
-//   Effective coverage = albedo factor alpha x texel alpha / 255 (glTF's
-//   baseColorFactor.a * baseColorTexture.a), clamped fail-safe to [0,1].
-//   Each draw call blends each pixel AT MOST ONCE (a fresh per-call coverage
-//   marker): without it, mesh-internal seams - triangle pairs sharing edge
-//   pixels - would double-blend because nothing else stops a second covering
-//   triangle while no depth was written; transparency stacking ACROSS draw
-//   calls stays supported (the marker is per call).
+//   domain against the quantized dst bytes). Convention: transparent
+//   fragments blend but do NOT write depth (they never occlude); opaque
+//   fragments depth-write and overwrite. Effective coverage = albedo factor
+//   alpha x texel alpha / 255 (glTF's baseColorFactor.a *
+//   baseColorTexture.a), clamped fail-safe to [0,1].
+//   Part 11 (transparent z-sort): a transparent-capable draw call sorts its
+//   triangle slots BACK-TO-FRONT by centroid ndc z (STABLE: equal depths
+//   keep submission order) before rasterizing, and the part-10 per-pixel
+//   coverage marker becomes a DEPTH-LAYER marker (blz = the last
+//   contributor's z per pixel, gate z < blz - SW_LAYER_EPS): each distinct
+//   depth layer composites once (stacked transparency WITHIN one mesh now
+//   composes - the part-10 gap), while proper seams (pixels on a shared
+//   edge) stay single-blend because both triangles interpolate the SAME
+//   edge vertices there, so their z agrees to ulp noise regardless of
+//   crease angle. Fully-opaque draw calls (albedo_a >= 1, no texture) skip
+//   the sort and the marker allocation entirely - byte-identical output at
+//   zero sort cost. Cross-draw-call order stays submission-driven: callers
+//   still draw transparent surfaces AFTER opaque ones (the part-10 caveat
+//   witness pins that a later opaque surface overwrites an earlier
+//   transparent blend - the sort is intra-call only). Transparency
+//   stacking ACROSS draw calls stays supported (the marker is per call).
 //   The legacy (non-material) entries stay opaque: they carry no alpha input.
 // - Normals stay in object space (same convention as the GPU path's shader),
 //   so rotate meshes with mesh_transform before drawing for correct shading.
@@ -229,12 +239,18 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
 //   baseColorTexture.a composition) drives src-over blending onto the
 //   framebuffer content (out = src*a + dst*(1-a) in the float domain
 //   against the quantized dst bytes); transparent fragments blend but do
-//   NOT write depth (the documented MVP convention: they never occlude;
-//   callers draw transparent surfaces after opaque ones - submission order
-//   is painter's order in this lane, no z-sort). a >= 1 takes the opaque
-//   path (depth write + full overwrite), byte-identical to the pre-part-10
-//   behavior; the dst alpha channel is left untouched (lane buffers carry
-//   255).
+//   NOT write depth (the documented convention: they never occlude). a >= 1
+//   takes the opaque path (depth write + full overwrite), byte-identical to
+//   the pre-part-10 behavior; the dst alpha channel is left untouched (lane
+//   buffers carry 255).
+// - CONSUMED (part 11): intra-draw-call TRANSPARENT Z-SORT - transparent-
+//   capable calls sort triangle slots back-to-front by centroid ndc z
+//   (stable) and gate blends by depth layer (SW_LAYER_EPS), so stacked
+//   transparency WITHIN one mesh composes and proper seams stay
+//   single-blend; fully-opaque calls skip the sort and marker allocation
+//   entirely (byte-identical, zero sort cost). Cross-call order stays
+//   submission-driven: callers still draw transparent surfaces AFTER opaque
+//   ones (see the file header's part-11 note).
 // - CONSUMED (opt-in PBR entry only): metallic/roughness feed the GGX
 //   kernel pbr_shade; the legacy material entry NEVER reads them (the
 //   MaterialDef placeholder-field precedent), so metallic/roughness edits
@@ -311,6 +327,119 @@ fn sw_tex_rgba(atlas: [u8], tw: u64, th: u64, u: f32, v: f32) -> (u8, u8, u8, u8
     (atlas[i], atlas[i + 1u64], atlas[i + 2u64], atlas[i + 3u64])
 }
 
+/// Part 11 (transparent z-sort): the blend-layer threshold. blz[di] holds
+/// the ndc z of the pixel's last contributor; a transparent fragment blends
+/// only when strictly nearer by MORE than this threshold, so content within
+/// one layer composites once. The value separates the two regimes with
+/// orders of margin: proper-seam z disagreement is ulp noise (~1e-7 for
+/// ndc z in [-1,1]; EXACTLY 0.0 on dyadic grids - the shared-edge vertex
+/// weights vanish in f32), while meaningful layer separation in this lane's
+/// witnesses is >= 5e-5. Coplanar-ish overlaps closer than the threshold
+/// are Z-fighting territory and resolve to the first (farthest-drawn)
+/// layer - deterministic by construction.
+const SW_LAYER_EPS: f32 = 1.0e-4f32
+
+/// Part 11 (transparent z-sort): the draw order for one draw call. Returns
+/// the triangle-slot offsets (t = 0, 3, 6, ... < idx_n) of every VALID slot
+/// (all three vertex indices < n); invalid slots are excluded here (the
+/// caller's loop keeps its own validity check as a fail-safe). With
+/// back_to_front, the slots are sorted by centroid ndc z DESCENDING -
+/// farthest first, because the lane's depth convention is smaller z =
+/// nearer - via a bottom-up STABLE merge sort: equal centroids keep
+/// submission order (the left run wins ties - the ysort_order stability
+/// convention, scene.blood campaign 2 round 61). Metric: the centroid of
+/// the per-vertex ndc z the vertex pass already computed - it IS the
+/// depth-test metric, so the sort order agrees with the depth buffer's
+/// semantics; clip-w (the alternative) collapses to the degenerate guard's
+/// 1.0 for behind-camera vertices and carries no ordering there. Cost:
+/// O(n log n) with a bounded n - Mesh.idx is [u16; 256], so a draw call
+/// holds at most 85 triangles. NaN centroids (degenerate clip-w, the
+/// garbage-in class) compare false against everything and stay put
+/// deterministically. The mesh itself is never mutated: the sort reorders
+/// DRAW ORDER only (no index remapping, no to_output_order interaction -
+/// the R128 convention is untouched).
+fn swtri_order(m: Mesh, n: u64, sz: [f32], back_to_front: bool) -> Vec<u64> {
+    let slots = Vec.new<u64>()
+    let t = 0u64
+    while t + 3u64 <= m.idx_n {
+        let i0 = m.idx[t].to_u64()
+        let i1 = m.idx[t + 1u64].to_u64()
+        let i2 = m.idx[t + 2u64].to_u64()
+        if i0 < n && i1 < n && i2 < n {
+            slots.push(t)
+        }
+        t = t + 3u64
+    }
+    let nn = slots.len()
+    if back_to_front && nn > 1u64 {
+        let sa = Vec.new<u64>()
+        let ka = Vec.new<f32>()
+        let sb = Vec.new<u64>()
+        let kb = Vec.new<f32>()
+        let ci = 0u64
+        while ci < nn {
+            let s0 = slots[ci]
+            sa.push(s0)
+            ka.push((sz[m.idx[s0].to_u64()] + sz[m.idx[s0 + 1u64].to_u64()] + sz[m.idx[s0 + 2u64].to_u64()]) / 3.0f32)
+            sb.push(0u64)
+            kb.push(0.0f32)
+            ci = ci + 1u64
+        }
+        let width = 1u64
+        while width < nn {
+            let lo = 0u64
+            while lo < nn {
+                let mid = if lo + width < nn { lo + width } else { nn }
+                let hi = if lo + 2u64 * width < nn { lo + 2u64 * width } else { nn }
+                let ia = lo
+                let ib = mid
+                let ic = lo
+                while ia < mid && ib < hi {
+                    // Strictly-greater takes the right (FARTHER) run first;
+                    // EQUAL keys take the LEFT run - submission order,
+                    // stable.
+                    if ka[ib] > ka[ia] {
+                        sb[ic] = sa[ib]
+                        kb[ic] = ka[ib]
+                        ib = ib + 1u64
+                    } else {
+                        sb[ic] = sa[ia]
+                        kb[ic] = ka[ia]
+                        ia = ia + 1u64
+                    }
+                    ic = ic + 1u64
+                }
+                while ia < mid {
+                    sb[ic] = sa[ia]
+                    kb[ic] = ka[ia]
+                    ia = ia + 1u64
+                    ic = ic + 1u64
+                }
+                while ib < hi {
+                    sb[ic] = sa[ib]
+                    kb[ic] = ka[ib]
+                    ib = ib + 1u64
+                    ic = ic + 1u64
+                }
+                lo = lo + 2u64 * width
+            }
+            let cj = 0u64
+            while cj < nn {
+                sa[cj] = sb[cj]
+                ka[cj] = kb[cj]
+                cj = cj + 1u64
+            }
+            width = width * 2u64
+        }
+        let ck = 0u64
+        while ck < nn {
+            slots[ck] = sa[ck]
+            ck = ck + 1u64
+        }
+    }
+    return slots
+}
+
 /// Material-aware Lambert rasterizer (part 9): IDENTICAL projection, depth
 /// test and per-vertex Lambert bake as fb_draw_mesh_3d_sw (part 10 upgrades
 /// BOTH lanes to perspective-correct uv/Lambert interpolation), but each
@@ -321,17 +450,23 @@ fn sw_tex_rgba(atlas: [u8], tw: u64, th: u64, u: f32, v: f32) -> (u8, u8, u8, u8
 ///   ea     = albedo_a x texel_alpha / 255  (clamped [0,1]; part 10 blend)
 ///            ea >= 1 -> opaque write (depth + overwrite, pre-part-10 bytes)
 ///            ea <  1 -> src-over blend onto fb content, NO depth write
+/// Part 11: transparent-capable calls sort triangle slots back-to-front
+/// (stable) and gate blends by depth layer (SW_LAYER_EPS); fully-opaque
+/// calls keep submission order with no sort and no marker allocation.
 /// `tw`/`th` are the atlas texture's real dimensions (ignored when
 /// !use_tex). Returns triangles drawn.
 pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], tw: u64, th: u64, mat: Sw3DMat) -> u64 {
     let ln = v3_norm(light)
-    // Per-draw-call coverage marker (part 10): the transparent lane writes
-    // NO depth, so nothing else stops a SECOND triangle covering the same
-    // pixel from blending again - internal mesh seams (triangle pairs
-    // sharing edge pixels) would double-blend into a visible artifact. Each
-    // draw call blends each pixel AT MOST ONCE; the marker is fresh per
-    // call, so transparency stacking ACROSS draw calls stays supported.
-    let cov = Vec.filled<u8>(fb.w * fb.h, 0u8)
+    // Part 11 (transparent z-sort) trigger: this draw call can produce a
+    // transparent fragment iff the factor alpha is < 1 (then ea = albedo_a
+    // x texel_alpha/255 <= albedo_a < 1 GUARANTEES the blend branch) or a
+    // base texture rides along (texel alpha is unknown without scanning the
+    // whole atlas). Fully-opaque calls (albedo_a >= 1, no texture) take the
+    // historical path VERBATIM: submission order, no sort, no marker
+    // allocation - byte-identical output at zero sort cost (the common
+    // case). The blend branch is provably unreachable there (ea clamps to
+    // >= 1), so the layer marker below stays unallocated for them.
+    let has_transparency = mat.albedo_a < 1.0f32 || mat.use_tex
     // Transform every vertex once: screen xy (pixels, y down) + ndc z.
     let n = m.vert_n
     let sx = Vec.new<f32>()
@@ -360,14 +495,33 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
         vlw.push(lamc * iw)
         i = i + 1u64
     }
+    // Part 11 draw order: transparent-capable calls sort triangle slots
+    // BACK-TO-FRONT (centroid ndc z descending, stable); fully-opaque calls
+    // keep submission order (back_to_front = false - the order-array build
+    // is O(triangles), <= 85 entries, and skips the sort entirely).
+    let ord = swtri_order(m, n, sz.view_of(), has_transparency)
+    // Part 11 blend-layer marker (replaces the part-10 per-pixel cov gate):
+    // blz[di] = the ndc z of the most recent fragment that CONTRIBUTED to
+    // this pixel's content this call (opaque overwrite OR transparent
+    // blend). A transparent fragment blends iff its z is strictly nearer
+    // than blz[di] by SW_LAYER_EPS: with the back-to-front order each
+    // distinct depth layer composites once (stacked transparency composes),
+    // while same-layer content blends once - proper seams (pixels on a
+    // shared edge) always fall in one layer because both triangles
+    // interpolate the SAME edge vertices there, so their z agrees to ulp
+    // noise regardless of crease angle. Fresh per call: cross-call stacking
+    // stays supported. Allocated only for transparent-capable calls (the
+    // trigger proof above keeps the blend branch unreachable otherwise).
+    let blz = if has_transparency { Vec.filled<f32>(fb.w * fb.h, 1.0e30f32) } else { Vec.new<f32>() }
     let drawn = 0u64
-    let t = 0u64
-    while t + 3u64 <= m.idx_n {
+    let oi = 0u64
+    while oi < ord.len() {
+        let t = ord[oi]
         let i0 = m.idx[t].to_u64()
         let i1 = m.idx[t + 1u64].to_u64()
         let i2 = m.idx[t + 2u64].to_u64()
         if i0 >= n || i1 >= n || i2 >= n {
-            t = t + 3u64
+            oi = oi + 1u64
             continue
         }
         let ax = sx[i0]
@@ -435,20 +589,36 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
                         let pi = di * 4u64
                         if ea >= 1.0f32 {
                             // Opaque path: byte-identical to the pre-part-10
-                            // lane (depth write + full overwrite).
+                            // lane (depth write + full overwrite). Part 11:
+                            // blz tracks the overwrite too, keeping the
+                            // marker's invariant (blz = the last
+                            // contributor's depth) true even if draw order
+                            // ever stops being strictly back-to-front.
+                            // (Guarded: blz is unallocated for fully-opaque
+                            // calls - the trigger proof keeps the blend
+                            // branch unreachable there, so the tracked
+                            // overwrite only matters when the marker exists.)
                             depth[di] = z
+                            if has_transparency { blz[di] = z }
                             fb.px[pi] = sw_byte(sr)
                             fb.px[pi + 1u64] = sw_byte(sg)
                             fb.px[pi + 2u64] = sw_byte(sb)
                             fb.px[pi + 3u64] = 255u8
                         } else {
-                            // Transparent path (part 10): src-over onto the
-                            // framebuffer content, NO depth write (the
-                            // documented convention: transparent fragments
-                            // never occlude). The dst alpha channel is left
-                            // untouched (lane buffers carry 255).
-                            if cov[di] == 0u8 {
-                                cov[di] = 1u8
+                            // Transparent path (part 11): depth-layered
+                            // src-over onto the framebuffer content, NO
+                            // depth write (convention unchanged: transparent
+                            // fragments never occlude). The layer gate admits
+                            // this fragment iff it is strictly nearer than
+                            // the pixel's last contributor by SW_LAYER_EPS:
+                            // back-to-front order then composites each
+                            // distinct layer once (stacked transparency
+                            // composes - the part-10 gap), while same-layer
+                            // content (proper seams, coplanar overlaps)
+                            // blends once (the part-10 seam dedup survives).
+                            // dst alpha untouched (lane buffers carry 255).
+                            if z < blz[di] - SW_LAYER_EPS {
+                                blz[di] = z
                                 let ia = 1.0f32 - ea
                                 fb.px[pi] = sw_byte(sr * ea + (fb.px[pi].to_f32() / 255.0f32) * ia)
                                 fb.px[pi + 1u64] = sw_byte(sg * ea + (fb.px[pi + 1u64].to_f32() / 255.0f32) * ia)
@@ -462,7 +632,7 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
             py = py + 1u64
         }
         drawn = drawn + 1u64
-        t = t + 3u64
+        oi = oi + 1u64
     }
     return drawn
 }
@@ -478,6 +648,9 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
 ///   ea     = albedo_a x texel_alpha / 255  (clamped [0,1]; part 10 blend -
 ///            same src-over convention and depth rule as the Lambert
 ///            material entry above)
+/// Part 11: transparent-capable calls sort triangle slots back-to-front
+/// (stable) and gate blends by depth layer (SW_LAYER_EPS); fully-opaque
+/// calls keep submission order with no sort and no marker allocation.
 /// The ambient ADDITIVE-floor convention and the emission-after-shade order
 /// match the PBR lane's documented rules (material.blood module note:
 /// "callers add emission"); metallic/roughness come from the material
@@ -485,10 +658,11 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
 pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], tw: u64, th: u64, view_dir: Vec3, mat: Sw3DMat) -> u64 {
     let ln = v3_norm(light)
     let vd = v3_norm(view_dir)
-    // Per-draw-call coverage marker (part 10, same seam-dedup convention as
-    // the Lambert material entry above): one blend per pixel per draw call,
-    // fresh per call (cross-call transparency stacking stays supported).
-    let cov = Vec.filled<u8>(fb.w * fb.h, 0u8)
+    // Part 11 (transparent z-sort), same trigger and proof as the Lambert
+    // material entry above: factor alpha < 1 guarantees the blend branch;
+    // use_tex makes texel alpha a possible transparent source; fully-opaque
+    // calls take the historical path verbatim (no sort, no marker).
+    let has_transparency = mat.albedo_a < 1.0f32 || mat.use_tex
     // Transform every vertex once: screen xy (pixels, y down) + ndc z.
     let n = m.vert_n
     let sx = Vec.new<f32>()
@@ -519,14 +693,20 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
         nzw.push(vt.normal.z * iw)
         i = i + 1u64
     }
+    // Part 11 draw order + blend-layer marker: identical construction to
+    // the Lambert material entry above (see its comments for the full
+    // rationale - trigger proof, stable back-to-front sort, layer gate).
+    let ord = swtri_order(m, n, sz.view_of(), has_transparency)
+    let blz = if has_transparency { Vec.filled<f32>(fb.w * fb.h, 1.0e30f32) } else { Vec.new<f32>() }
     let drawn = 0u64
-    let t = 0u64
-    while t + 3u64 <= m.idx_n {
+    let oi = 0u64
+    while oi < ord.len() {
+        let t = ord[oi]
         let i0 = m.idx[t].to_u64()
         let i1 = m.idx[t + 1u64].to_u64()
         let i2 = m.idx[t + 2u64].to_u64()
         if i0 >= n || i1 >= n || i2 >= n {
-            t = t + 3u64
+            oi = oi + 1u64
             continue
         }
         let ax = sx[i0]
@@ -605,18 +785,23 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         let ea = if ea_raw < 0.0f32 { 0.0f32 } else { if ea_raw > 1.0f32 { 1.0f32 } else { ea_raw } }
                         if ea >= 1.0f32 {
                             // Opaque path: byte-identical to the pre-part-10
-                            // lane (depth write + full overwrite).
+                            // lane (depth write + full overwrite). Part 11:
+                            // blz tracks the overwrite too (same invariant
+                            // as the Lambert material entry above).
                             depth[di] = z
+                            if has_transparency { blz[di] = z }
                             fb.px[pi] = sw_byte(sr)
                             fb.px[pi + 1u64] = sw_byte(sg)
                             fb.px[pi + 2u64] = sw_byte(sb)
                             fb.px[pi + 3u64] = 255u8
                         } else {
-                            // Transparent path (part 10): src-over onto the
-                            // framebuffer content, NO depth write; dst alpha
-                            // untouched (lane buffers carry 255).
-                            if cov[di] == 0u8 {
-                                cov[di] = 1u8
+                            // Transparent path (part 11): depth-layered
+                            // src-over onto the framebuffer content, NO
+                            // depth write; dst alpha untouched (lane buffers
+                            // carry 255). Layer gate: same construction as
+                            // the Lambert material entry above.
+                            if z < blz[di] - SW_LAYER_EPS {
+                                blz[di] = z
                                 let ia = 1.0f32 - ea
                                 fb.px[pi] = sw_byte(sr * ea + (fb.px[pi].to_f32() / 255.0f32) * ia)
                                 fb.px[pi + 1u64] = sw_byte(sg * ea + (fb.px[pi + 1u64].to_f32() / 255.0f32) * ia)
@@ -630,7 +815,7 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
             py = py + 1u64
         }
         drawn = drawn + 1u64
-        t = t + 3u64
+        oi = oi + 1u64
     }
     return drawn
 }

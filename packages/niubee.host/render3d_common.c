@@ -120,6 +120,12 @@ static void nh3d_cascade_params_at(int slot, float *cu);
 // nh3d_draw_mesh_slot needs it for the user opt-in branch (PRECEDENCE over
 // PBR/cascade/PCF - documented in render3d_common.h).
 static int nh3d_user_ensure(const Nh3dHost *h);
+// Round-135 (GPU-lane alpha blending): the gated lazy creation of the
+// TRANSPARENT pipeline variant (blend state + depth-write OFF; defined in the
+// round-135 section after the material setters); nh3d_draw_mesh_slot needs it
+// for the BOTTOM-of-chain transparency selection (material alpha < 1.0 while
+// no higher-priority knob runs - documented in render3d_common.h).
+static int nh3d_alpha_ensure(const Nh3dHost *h);
 // Arc C MRT deepening: the gated lazy creation of the two-target pipeline
 // variant + its auxiliary texture (defined in the MRT section at the file's
 // end); nh3d_draw_mesh_slot needs it for the MRT opt-in branch (TOP
@@ -182,9 +188,12 @@ static const char kMesh3dWgsl[] =
     // exactly). fs_mesh reads ar/ag/ab (the albedo factor), er/eg/eb (the
     // emission triplet) and unlit (the KHR flag, stored as 0.0/1.0 in the
     // former pad4 slot - NO size change anywhere); metallic/roughness/cam*
-    // are PBR-variant fields this stage ignores.
+    // are PBR-variant fields this stage ignores. Round-135: the former pad0
+    // slot (@12) is now the albedo ALPHA factor (fs_mesh still IGNORES it -
+    // only the transparent variant's fs_mesh_alpha consumes it; the rename
+    // is codegen-neutral, probe-measured framediff=0 with a dirty field).
     "struct MatU {\n"
-    "  ar: f32, ag: f32, ab: f32, pad0: f32,\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
     "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
     "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
@@ -228,6 +237,75 @@ static const char kMesh3dWgsl[] =
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
     "    let c = alb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
+    "}\n";
+
+// Round-135: the TRANSPARENT-variant WGSL - the production kMesh3dWgsl body
+// with ONE addition: the fs_mesh_alpha fragment entry composes the EFFECTIVE
+// COVERAGE (the sw3d lane's ea: clamp(albedo_a x texel_alpha, 0, 1) - glTF's
+// baseColorFactor.a x baseColorTexture.a composition, clamped fail-safe) and
+// emits it as the output alpha on EVERY return path (unlit AND lit; emission
+// does NOT touch coverage - the sw3d parity). The hardware blend state on the
+// variant's color target (SrcAlpha / OneMinusSrcAlpha / Add - STRAIGHT alpha,
+// the lane's output is NOT premultiplied) then computes the src-over composite
+// out = src*a + dst*(1-a) per pixel - the sw3d lane's manual src-over formula
+// realized by the fixed-function unit (documented divergence: hardware-fixed-
+// function vs the CPU lane's manual composite; the dst ALPHA channel blends
+// with the same factors on this lane - the sw3d lane leaves it untouched).
+// SEPARATE source string (the kMesh3dPcfWgsl/kMesh3dPbrWgsl isolation
+// precedent): the DEFAULT module string is NEVER touched by this lane, so
+// opaque consumers are byte-identical by construction. PRE-VERIFIED on macOS
+// arm64 / wgpu-native v29 via the standalone real-Metal probe BEFORE wiring
+// (the house abort trap): blend-state pipeline on the mesh-lane shape, the
+// closed-form src-over oracles (unlit + lit paths), the alpha@12 offset
+// end-to-end, the depth convention (write OFF + test retained + stacking),
+// and the old-vs-new framediff=0 rename neutrality - probe record:
+// scripts/host-depth-check.sh header (section MB).
+static const char kMesh3dAlphaWgsl[] =
+    "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f };\n"
+    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f };\n"
+    "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
+    "struct BiasU { bias: f32 };\n"
+    // Round-135: the MatU material uniform with the alpha field CONSUMED (the
+    // former pad0 slot @12 - the same 64B layout, no size change anywhere).
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "@group(0) @binding(0) var<uniform> vp: VP;\n"
+    "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(4) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(5) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+    "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
+    "    o.nrm = i.nrm;\n"
+    "    o.uv = i.uv;\n"
+    "    o.lsp = vp.lvp * vec4f(i.pos, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    // fs_mesh_alpha: the fs_mesh body VERBATIM plus the coverage composition
+    // (ea computed BEFORE the unlit branch so BOTH paths emit it; the lit
+    // path's lighting/shadow terms are UNCHANGED - coverage rides the output
+    // alpha, never the color terms).
+    "@fragment fn fs_mesh_alpha(i: VsOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv);\n"
+    "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * texc.rgb;\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    let ea = clamp(matu.alpha * texc.a, 0.0, 1.0);\n"
+    "    if (matu.unlit > 0.5) {\n"
+    "        return vec4f(alb + emv, ea);\n"
+    "    }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vp.light), 0.0);\n"
+    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
+    "    let c = alb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, ea);\n"
     "}\n";
 
 #define MESH3D_MAX_VERTS 256
@@ -485,6 +563,28 @@ static float g_3d_mat_em[3] = { 0.0f, 0.0f, 0.0f };
 // emission directly (the sw3d lane's fb_draw_mesh_3d_sw_pbr_mat unlit
 // semantics mirrored). Stored as int; uploaded to MatU.unlit as 0.0/1.0 f32.
 static int g_3d_mat_unlit = 0;
+// Round-135: the albedo ALPHA factor state (glTF baseColorFactor[3]; the
+// sw3d lane's Sw3DMat.albedo_a counterpart). DEFAULT 1.0 - byte-inert until
+// a consumer calls nh3d_set_material_alpha (the neutrality mechanism). TWO
+// consumption roles: (1) the SELECTION rule - a draw whose material alpha is
+// BELOW 1.0 (and whose precedence chain lands on the binary default stage)
+// routes through the lazily created TRANSPARENT pipeline variant below;
+// alpha >= 1.0 keeps the opaque path byte-identical (the sw3d lane's
+// "a >= 1 takes the opaque path" parity). (2) the COVERAGE term - the
+// transparent variant's fragment stage composes the effective coverage
+// clamp(albedo_a x texel_alpha, 0, 1) (the sw3d lane's ea composition) and
+// emits it as the output alpha for the hardware src-over blend. Stored as
+// f32; uploaded to MatU.alpha (the former pad0 slot @12 - NO size change).
+static float g_3d_mat_alpha = 1.0f;
+// Round-135: the TRANSPARENT pipeline variant (lazy; the DEFAULT pipeline
+// g_3d_pipe is untouched and its shader module is never recompiled - the
+// round-103 variant-isolation precedent). BIND-GROUP SHARING (documented in
+// render3d_common.h's round-135 section): the variant wraps the SHARED main
+// bind-group layout and binds the BINARY variant's groups (g_3d_bg / g_3d_bg1
+// - the prelude's binding table IS the main layout), so the lane adds ZERO
+// new capture sites - the resize rebuild list is untouched.
+static int g_3d_alpha_ready = 0;              // variant built (set LAST)
+static WGPURenderPipeline g_3d_pipe_alpha = NULL;
 // Main-pipeline PBR variant (lazy; the DEFAULT pipeline g_3d_pipe is untouched
 // and its shader module is never recompiled - the round-103 variant-isolation
 // precedent):
@@ -1045,6 +1145,28 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
         bg = g_3d_bg1;
         if (bg == NULL) return 1;
     }
+    // Round-135: TRANSPARENCY opt-in - the BOTTOM of the precedence chain.
+    // When NO higher-priority knob selected a variant (pipe is still the
+    // binary default - the MRT/USER/PBR/cascade/PCF branches above all
+    // replaced it) AND the material alpha is BELOW 1.0, the draw routes
+    // through the lazily created TRANSPARENT pipeline variant (blend state
+    // SrcAlpha/OneMinusSrcAlpha/Add + depth WRITE disabled, test retained -
+    // the sw3d lane's transparent-does-not-write-depth convention). The bind
+    // group stays the binary variant's (g_3d_bg / g_3d_bg1 - the variant
+    // wraps the SHARED main layout, zero new capture sites). alpha >= 1.0
+    // (the DEFAULT) keeps this draw on the opaque pipeline byte-identically
+    // (the sw3d "a >= 1 takes the opaque path" parity). DOCUMENTED DEFERRALS:
+    // while a higher-priority knob runs, its stage emits alpha 1.0 and the
+    // alpha state is inert (the knob-exclusion pattern; composed PBR+alpha
+    // variants are additive future work - the W4 deferral class); the
+    // skinning lane consumes no materials yet (separate pipeline outside the
+    // chain). A device rejecting the variant fails THIS draw closed (rc 1;
+    // the lazy pipeline never touches the default path - the round-103
+    // variant-isolation precedent).
+    if (pipe == g_3d_pipe && g_3d_mat_alpha < 1.0f) {
+        if (!nh3d_alpha_ensure(h)) return 1;
+        pipe = g_3d_pipe_alpha;
+    }
     // Round-104: upload the CURRENT comparison bias into the shared BiasU
     // buffer (the PCFP per-draw upload pattern). ALL THREE main-pipeline
     // variants carry the BiasU binding (binary: binding 5; PCF: binding 6;
@@ -1072,9 +1194,13 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     // (nh3d_matub_ensure, fail-closed - the BiasU precedent). The DEFAULT
     // module state (white albedo / zero emission / unlit off) makes this
     // upload byte-inert for consumers that never call the material setters
-    // (the measured old-vs-new framediff=0 probe result).
+    // (the measured old-vs-new framediff=0 probe result). Round-135: field 3
+    // (@12, the former pad0) now carries the albedo ALPHA factor (DEFAULT
+    // 1.0 - inert for fs_mesh/fs_mesh_pbr, which ignore the field; consumed
+    // by the transparent variant's fs_mesh_alpha - probe-measured rename
+    // neutrality framediff=0 with a dirty field).
     float mu[16];
-    mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = 0.0f;
+    mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
     mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = 0.0f;             mu[7] = 0.0f;
     mu[8] = mcam[0];          mu[9] = mcam[1];          mu[10] = mcam[2];         mu[11] = 0.0f;
     mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
@@ -3670,8 +3796,12 @@ static const char kMesh3dPbrWgsl[] =
     // + the R112 emission triplet (er/eg/eb - the mat_shade_pbr:199 parity term).
     // Round-134: the former pad4 slot (@60) is now the KHR_materials_unlit
     // flag (0.0/1.0 f32) - NO size change; fs_mesh_pbr consumes it below.
+    // Round-135: the former pad0 slot (@12) is now the albedo ALPHA factor -
+    // fs_mesh_pbr still IGNORES it (the PBR variant emits opaque alpha 1.0;
+    // composed PBR+translucent variants are a documented deferral); the
+    // rename is codegen-neutral (probe-measured framediff=0).
     "struct MatU {\n"
-    "  ar: f32, ag: f32, ab: f32, pad0: f32,\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
     "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
     "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
@@ -4094,6 +4224,168 @@ int nh3d_set_material_unlit(const Nh3dHost *h, int enabled) {
     if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
     if (enabled != 0 && enabled != 1) return 1;
     g_3d_mat_unlit = enabled;
+    return 0;
+}
+
+// ---- Round-135: GPU-lane alpha blending (the transparent pipeline variant) ----
+// See render3d_common.h's ROUND-135 section for the full sign-off contract
+// (blend-state shape, depth convention, selection rule, precedence position,
+// deferred compositions, neutrality). The design in one paragraph: a material
+// with albedo alpha < 1.0 draws through a LAZILY created pipeline variant of
+// the binary default stage - the SAME 7-entry main bind-group layout (the
+// variant binds g_3d_bg / g_3d_bg1 directly: ZERO new capture sites, the
+// USER/MRT bind-group-sharing precedent), a SEPARATE shader module (the
+// kMesh3dAlphaWgsl isolation string - the DEFAULT module is never touched),
+// the fragment entry fs_mesh_alpha (the fs_mesh body plus the coverage
+// composition clamp(albedo_a x texel_alpha, 0, 1) emitted as the output
+// alpha), and a color target carrying the STRAIGHT-alpha src-over blend state
+// (SrcAlpha / OneMinusSrcAlpha / Add) with depth WRITE DISABLED and the Less
+// test RETAINED (the sw3d lane's transparent-does-not-write-depth convention;
+// probe-verified on real Metal v29: no-write, occlusion-retained, stacking).
+// The opaque path (alpha >= 1.0, the DEFAULT) is byte-identical by
+// construction: the selection rule never routes it here and the default
+// module string is untouched. Single-threaded-main assumption matches the
+// module. PRE-VERIFICATION (abort-trap discipline): the standalone probe
+// covered module parse, blend-pipeline creation on the mesh-lane shape, the
+// closed-form src-over oracles (unlit + lit), the alpha@12 offset, the depth
+// convention triple, submission-order painter semantics, and the old-vs-new
+// framediff=0 rename neutrality BEFORE wiring (probe record:
+// scripts/host-depth-check.sh header, section MB).
+
+/// Round-135: lazy one-time setup of the TRANSPARENT pipeline variant.
+/// Idempotent; g_3d_alpha_ready is set LAST so a partial failure can never
+/// expose a half-built state. Module + pipeline creation are GATED on the
+/// engine-wide error counter (the R117 Phase-0 contract: v29 may return
+/// NON-NULL handles even on failure - any Path-A error inside a creation
+/// window fails THIS draw closed, rc 1, and the failed handles are released +
+/// never used). NO dedicated bind group: the variant wraps the SHARED main
+/// layout and the draw path binds the binary variant's groups. PRECONDITION:
+/// nh3d_ensure(h) succeeded. Called ONLY from nh3d_draw_mesh_slot's
+/// transparency selection - the default path never reaches it.
+static int nh3d_alpha_ensure(const Nh3dHost *h) {
+    if (g_3d_alpha_ready) return 1;
+    if (!nh3d_ensure(h)) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_ubuf == NULL || g_3d_shview == NULL || g_3d_svsamp == NULL) return 0;
+    // GATED module creation (the Phase-0 contract; the dirty-window release
+    // is probe-verified safe - the user/mrt lanes' shape verbatim).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kMesh3dAlphaWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-pipeline-alpha");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;
+    }
+    // Pipeline layout: wraps the SHARED main bind-group layout (g_3d_main_blay
+    // - the USER/MRT bind-group-sharing precedent: a dedicated pipeline-layout
+    // object wrapping the shared layout object is legal WebGPU). Layout
+    // creation is CPU-side descriptor validation: NULL checked without a gate.
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_3d_main_blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    if (play == NULL) {
+        wgpuShaderModuleRelease(mod);
+        return 0;
+    }
+    // Vertex state: IDENTICAL to the main pipeline (stride 32, three standing
+    // attributes - vs_mesh is verbatim from kMesh3dAlphaWgsl).
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    // BGRA8Unorm matches the scene target on all current hosts (same
+    // convention as the main pipeline's color target state). THE BLEND STATE
+    // (the arc's core addition): STRAIGHT-alpha src-over - src scales by the
+    // fragment's output alpha (the coverage ea), dst by one-minus-it; the
+    // fragment emits straight (non-premultiplied) color, so SrcAlpha (NOT
+    // One) is the correct src factor (the light-glow pass's premultiplied
+    // One/OneMinusSrcAlpha shape is the OTHER convention - documented
+    // divergence class). Probe-validated on real Metal v29.
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
+    bc.srcFactor = WGPUBlendFactor_SrcAlpha;
+    bc.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    bc.operation = WGPUBlendOperation_Add;
+    WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+    bs.color = bc;
+    bs.alpha = bc;
+    cts.blend = &bs;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_mesh_alpha");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    // GATED pipeline creation (the same Phase-0 contract as the module above).
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-alpha");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    // Depth-stencil state: the STANDING shape (Depth32Float, Less, stencil
+    // explicitly disabled) with ONE change - depth WRITE DISABLED (the sw3d
+    // lane's transparent-does-not-write-depth convention; the TEST stays, so
+    // translucent fragments behind opaque geometry are still occluded - the
+    // probe's T4b/T4c witnesses pin both halves). Probe-validated on real
+    // Metal v29.
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_False;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen0) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;
+    }
+    g_3d_pipe_alpha = pipe;
+    g_3d_alpha_ready = 1;
+    return 1;
+}
+
+int nh3d_set_material_alpha(const Nh3dHost *h, float alpha) {
+    // Round-135: the GPU-lane albedo ALPHA factor setter (module state;
+    // DEFAULT 1.0 = byte-inert). SIBLING ENTRY (additive-only discipline -
+    // the R112 emission / R134 unlit setter precedents: a NEW symbol rather
+    // than growing an existing signature; no call site or ABI changes).
+    // CONSUMPTION: alpha < 1.0 routes the binary-default-stage draws through
+    // the transparent pipeline variant (blend state + depth-write OFF) whose
+    // fragment stage composes the effective coverage clamp(alpha x
+    // texel_alpha, 0, 1) (the sw3d lane's ea); alpha >= 1.0 keeps the opaque
+    // path (the sw3d "a >= 1 takes the opaque path" parity). DOMAIN (documented,
+    // mirroring the sw3d lane's clamp parity): ANY FINITE value accepted -
+    // out-of-domain values are CLAMPED fail-safe in the shader (negative ->
+    // coverage 0 = fully transparent; >1 -> the selection rule already keeps
+    // the opaque path) - the metallic/roughness clamp-deviation precedent
+    // (the parity target's contract IS the clamp). NON-FINITE values refuse
+    // closed (isfinite catches NaN/inf - the house setter convention). FAIL-
+    // CLOSED: NULL host/device/queue or non-finite alpha -> rc 1 with NO
+    // state mutation and NO GPU work. NO invalidation clear (consumption, not
+    // contents - the R103/R104 rationale). Returns 0 on success, 1 on refusal.
+    // Single-threaded-main assumption matches the lane.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (!isfinite(alpha)) return 1;
+    g_3d_mat_alpha = alpha;
     return 0;
 }
 

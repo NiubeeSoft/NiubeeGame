@@ -125,6 +125,13 @@ namespace rigid.demo
 //   folded INTO the block co-converge the coincidence+contact pair in one
 //   assembly per body; the pre-merge two-lane solver spent ~66 iterations
 //   vs the merged ~27).
+//   The R135 merged-angular witness joins it too: merged_angular (two boxes
+//   hinged at their shared face, dropped onto the ground with a PERPENDICULAR
+//   spin kick on one box - the hinge angular rows folded INTO the block's
+//   coupled assembly, exercising the angular-angular coupling over shared
+//   endpoints; the witness pins the friction-ordering transient class the
+//   merge introduces: bounded iteration premium + a perpendicular-rate
+//   residual that re-converges by the next tick).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
 
@@ -164,6 +171,9 @@ const RMD_MERGED_CHAIN_TICKS: u64 = 300u64
 // tick ceiling.
 const RMD_HINGE_BUDGET: u64 = 8u64
 const RMD_HINGE_CONTACT_TICKS: u64 = 600u64
+// R135 merged-angular witness: the body-body hinge + perpendicular-kick
+// scene (the angular-row merge's stress class) + its tick ceiling.
+const RMD_ANGULAR_KICK_TICKS: u64 = 600u64
 
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.of_str(s)
@@ -729,6 +739,56 @@ fn rmd_run_hinge_contact(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.ru
         t = t + 1u64
     }
     return (settled_at, iters, max_ae)
+}
+
+/// R135 merged-angular world: two boxes side by side above the ground, hinged
+/// at their shared face (BODY-BODY hinge - the angular rows couple BOTH
+/// bodies' rates over the shared endpoints, the coupling the K-extension
+/// adds), dropped onto the ground with body B given a PERPENDICULAR spin kick
+/// (omega_x = 2 against the z-axis hinge) - the friction-heavy angular
+/// transient class the merge's phase-ordering shift touches (the angular rows
+/// now land inside the block sweep, BEFORE the friction pass).
+fn rmd_merged_angular_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(-0.5f32, 0.55f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_box(mut w, 2u64, v3d(0.5f32, 0.55f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_hinge_joint(mut w, 1u64, 2u64, v3d(0.0f32, 0.5f32, 0.0f32), v3d(0.0f32, 0.0f32, 1.0f32))
+    w.bodies[1].ang_vel = v3d(2.0f32, 0.0f32, 0.0f32)
+    return w
+}
+
+/// Merged-angular run: steps until both boxes sleep (or the tick ceiling);
+/// returns (settle_tick, total_velocity_iters_until_settle, max relative
+/// perpendicular rate). The perp residual is the merge's ordering-shift face:
+/// MEASURED peak 34 milli-rad/s at the impact tick (the friction pass lands
+/// AFTER the block's angular rows now; the next tick's sweep re-converges it
+/// to 0 by tick 5), settle tick 16, iterations-to-settle 923 (the pre-merge
+/// sequential angular lane spent 584 on this scene - the bounded premium the
+/// fixed suite's witness pins as a class).
+fn rmd_run_merged_angular(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, u64, f32) {
+    let settled_at = 0u64
+    let iters = 0u64
+    let max_perp = 0.0f32
+    let t = 0u64
+    while t < RMD_ANGULAR_KICK_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if settled_at == 0u64 { iters = iters + w.last_vel_iters }
+        let b0 = w.bodies[0]
+        let b1 = w.bodies[1]
+        let prx = std.f32.abs(b1.ang_vel.x - b0.ang_vel.x)
+        let pry = std.f32.abs(b1.ang_vel.y - b0.ang_vel.y)
+        let pr = std.f32.max(prx, pry)
+        if pr > max_perp { max_perp = pr }
+        if settled_at == 0u64 {
+            if b0.sleeping && b1.sleeping { settled_at = t + 1u64 }
+            if settled_at > 0u64 { break }
+        }
+        t = t + 1u64
+    }
+    return (settled_at, iters, max_perp)
 }
 
 /// Conservation run: returns (momentum drift, KE drift) over the budget.
@@ -1714,12 +1774,15 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     //     closes the positional gap: the body holds frozen (no creep, no
     //     oscillation). MEASURED: drift < 0.5 milli-rad over 600 ticks, wz
     //     ends at EXACTLY 0. R134 note: the terminal LINEAR velocity is now a
-    //     bounded residual (vmic below, measured ~22 micro-units) - the
-    //     merged block lands the coincidence rows Tikhonov-regularized instead
-    //     of the sequential lane's bit-exact landing; the physical hold (the
-    //     angle never creeps) is unchanged. Printed in MICRO units because
-    //     the residual is sub-milli by construction (the one witness outside
-    //     the milli idiom - visibility over uniformity).
+    //     bounded residual (vmic below) - the merged block lands the
+    //     coincidence rows Tikhonov-regularized instead of the sequential
+    //     lane's bit-exact landing; the physical hold (the angle never creeps)
+    //     is unchanged. R135 note: the angular rows joined the block too and
+    //     the coupled landing absorbs part of the coincidence correction -
+    //     the residual IMPROVED from 22 to 16 micro-units (vmic=16 measured).
+    //     Printed in MICRO units because the residual is sub-milli by
+    //     construction (the one witness outside the milli idiom - visibility
+    //     over uniformity).
     let mhw = rmd_motor_hold_world()
     let (mh_drift, mh_wz, mh_v) = rmd_run_motor_hold(mut mhw, dt, g_down)
     let ok_mhold = (mh_drift < 0.002f32) && (std.f32.abs(mh_wz) < 1.0e-4f32) && (mh_v < 1.0e-4f32)
@@ -1748,6 +1811,21 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (hc_settle, hc_iters, hc_ae) = rmd_run_hinge_contact(mut hcw, dt, g_down)
     let ok_hc = (hc_settle > 0u64) && (hc_settle <= 12u64) && (hc_iters <= 40u64) && (hc_ae < 0.002f32)
     say("[rigid] hinge_contact budget=${RMD_HINGE_BUDGET} settle=${hc_settle} iters=${hc_iters} anchor_err_m=${rmd_milli(hc_ae)} ok=${ok_hc}\n")?
+
+    // 27. Merged-angular witness (R135): two boxes hinged at their shared
+    //     face, dropped onto the ground with a PERPENDICULAR spin kick on one
+    //     box - the hinge angular rows join the block's coupled assembly (the
+    //     K-extension's entry ticket), exercising the angular-angular coupling
+    //     over shared endpoints AND the phase-ordering shift the merge
+    //     introduces (the angular rows now land BEFORE the friction pass).
+    //     MEASURED: settle tick 16, iterations-to-settle 923 (the pre-merge
+    //     sequential angular lane spent 584 - the bounded premium), peak
+    //     relative perpendicular rate 34 milli-rad/s re-converging to 0 by
+    //     tick 5. The bands pin the class so it cannot silently worsen.
+    let aw = rmd_merged_angular_world()
+    let (aw_settle, aw_iters, aw_perp) = rmd_run_merged_angular(mut aw, dt, g_down)
+    let ok_ang = (aw_settle > 0u64) && (aw_settle <= 24u64) && (aw_iters <= 1400u64) && (aw_perp < 0.06f32)
+    say("[rigid] merged_angular settle=${aw_settle} iters=${aw_iters} perp_micro=${(aw_perp * 1000000.0f32).to_i64()} ok=${ok_ang}\n")?
 
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
@@ -1805,6 +1883,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     // budget, same settle-break runner - determinism makes the paths match).
     let hcw2 = rmd_hinge_contact_world(RMD_HINGE_BUDGET)
     let (_hc2s, _hc2i, _hc2a) = rmd_run_hinge_contact(mut hcw2, dt, g_down)
+    // The R135 merged-angular twin follows the identical schedule (same
+    // builder, same settle-break runner - determinism makes the paths match).
+    let aw2 = rmd_merged_angular_world()
+    let (_aw2s, _aw2i, _aw2p) = rmd_run_merged_angular(mut aw2, dt, g_down)
     // The B8/B9 twins follow the identical schedules (the capsule drop twin
     // gets the same 400 + 30 freeze-tick accounting; the removal twin pair
     // follows the same removal tick).

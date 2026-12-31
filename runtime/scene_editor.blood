@@ -3590,6 +3590,160 @@ pub fn se_tl_marker_hit(l: SeLayout, row: u64, mx: u64, x: u64, y: u64) -> bool 
     return x >= mx - SE_TL_MARKER_HALF && x < mx + SE_TL_MARKER_HALF && y >= y0 && y < y0 + SE_TL_MARKER_H
 }
 
+// ------------------------------------------------- Menu chrome (part 15) ---
+
+// Menu-bar / dropdown geometry (Arc D deepening part 15): the PURE chrome
+// layer the menu-click router and the hover renderer compose with, beside the
+// click hit-test and drag-target layers above. The editor's menu bar is FIXED
+// chrome - three titles (File/Edit/Run) packed left-to-right by the menubar
+// kernel's own cell formula (uitext_width(title, 1) + padding) - and the
+// dropdowns open UNDER their title cell at SE_MENU_ITEM_H row pitch, sized to
+// the widest item. These getters restate the PAINT's formulas so the hit
+// geometry and the painted geometry can never diverge (the R133
+// hit-test-matches-the-paint discipline extended to menu chrome). Boundary
+// convention: HALF-OPEN bands throughout; the menu bar band is y
+// [0, SE_LAYOUT_MENUBAR_H) and the underline-rule row belongs to NO band
+// (fail-closed misses everywhere else).
+//
+// Vocabulary ownership: the titles and item lists live HERE (the core owns
+// the editor's menu vocabulary like it owns the pane vocabulary); the render
+// layer builds its PopMenus from these getters, so paint and hit-test share
+// ONE source of truth by construction.
+
+/// Number of menu-bar titles (File/Edit/Run). Pure.
+pub const SE_MENU_N: u64 = 3u64
+/// Dropdown item row pitch (the renderer's dropdown item_h argument). Pure.
+pub const SE_MENU_ITEM_H: u64 = 14u64
+/// Dropdown box side padding added to the widest item's text width (the
+/// renderer's dropdown sizing formula). Pure.
+pub const SE_MENU_DROP_PAD: u64 = 12u64
+/// Menu-bar cell side padding added to each title's text width (the menubar
+/// kernel's cell formula). Pure.
+pub const SE_MENU_CELL_PAD: u64 = 8u64
+
+/// Title i's label ("File"/"Edit"/"Run"); unknown indices fail closed to "".
+/// Pure.
+pub fn se_menu_title(i: u64) -> str {
+    if i == 0u64 { return "File".clone() }
+    if i == 1u64 { return "Edit".clone() }
+    if i == 2u64 { return "Run".clone() }
+    return "".clone()
+}
+
+/// Item count of menu i (File 4 / Edit 5 / Run 2 - the shapes the keyboard
+/// navigation's per-menu bound has always assumed); unknown menus fail closed
+/// to 0. Pure.
+pub fn se_menu_item_count(mi: u64) -> u64 {
+    if mi == 0u64 { return 4u64 }
+    if mi == 1u64 { return 5u64 }
+    if mi == 2u64 { return 2u64 }
+    return 0u64
+}
+
+/// Item k's label of menu i; out-of-range fails closed to "". Pure.
+pub fn se_menu_item(mi: u64, k: u64) -> str {
+    if mi == 0u64 {
+        if k == 0u64 { return "New".clone() }
+        if k == 1u64 { return "Open".clone() }
+        if k == 2u64 { return "Save".clone() }
+        if k == 3u64 { return "Quit".clone() }
+        return "".clone()
+    }
+    if mi == 1u64 {
+        if k == 0u64 { return "Add Node".clone() }
+        if k == 1u64 { return "Delete Node".clone() }
+        if k == 2u64 { return "Delete Subtree".clone() }
+        if k == 3u64 { return "Undo".clone() }
+        if k == 4u64 { return "Redo".clone() }
+        return "".clone()
+    }
+    if mi == 2u64 {
+        if k == 0u64 { return "Play".clone() }
+        if k == 1u64 { return "Stop".clone() }
+        return "".clone()
+    }
+    return "".clone()
+}
+
+/// Packed cell width of title i: the menubar kernel's formula restated
+/// (uitext_width(title, 1) + SE_MENU_CELL_PAD). Unknown menus fail closed to
+/// 0. Pure.
+pub fn se_menu_cell_w(i: u64) -> u64 {
+    if i >= SE_MENU_N { return 0u64 }
+    return uitext_width(se_menu_title(i), 1u64) + SE_MENU_CELL_PAD
+}
+
+/// Left edge of title i's cell: the prefix sum of the preceding cells (the
+/// kernel packs the cells left-to-right). Pure.
+pub fn se_menu_cell_x0(i: u64) -> u64 {
+    let x = 0u64
+    let k = 0u64
+    while k < i && k < SE_MENU_N {
+        x = x + se_menu_cell_w(k)
+        k = k + 1u64
+    }
+    return x
+}
+
+/// Total packed strip width (the underline rule's span). Pure.
+pub fn se_menu_strip_w() -> u64 {
+    return se_menu_cell_x0(SE_MENU_N)
+}
+
+/// Which menu-bar title contains window-space (x, y), or -1 on a miss. The
+/// bar band is y [0, SE_LAYOUT_MENUBAR_H) (the underline-rule row and below
+/// belong to no title); the x bands are the half-open packed cells. Pure.
+pub fn se_menu_title_at(x: u64, y: u64) -> i64 {
+    if y >= SE_LAYOUT_MENUBAR_H { return -1i64 }
+    let i = 0u64
+    let x0 = 0u64
+    while i < SE_MENU_N {
+        let w = se_menu_cell_w(i)
+        if x >= x0 && x < x0 + w { return i.to_i64() }
+        x0 = x0 + w
+        i = i + 1u64
+    }
+    return -1i64
+}
+
+/// Left edge of menu i's dropdown: the title cell's origin (the part-15
+/// anchor correction - dropdowns open UNDER their title; the pre-part-15
+/// even-split anchor misplaced an Edit dropdown ~300px from its title). Pure.
+pub fn se_menu_dropdown_x0(mi: u64) -> u64 {
+    return se_menu_cell_x0(mi)
+}
+
+/// Width of menu i's dropdown: the widest item's text width + SE_MENU_DROP_PAD
+/// (the renderer's sizing formula restated). Empty/unknown menus fail closed
+/// to 0. Pure.
+pub fn se_menu_dropdown_w(mi: u64) -> u64 {
+    let n = se_menu_item_count(mi)
+    if n == 0u64 { return 0u64 }
+    let bw = 0u64
+    let k = 0u64
+    while k < n {
+        let w = uitext_width(se_menu_item(mi, k), 1u64) + SE_MENU_DROP_PAD
+        if w > bw { bw = w }
+        k = k + 1u64
+    }
+    return bw
+}
+
+/// Which dropdown item of menu i contains window-space (x, y), or -1 on a
+/// miss. The dropdown rect is [x0, x0+w) x [SE_LAYOUT_MENUBAR_H,
+/// SE_LAYOUT_MENUBAR_H + count*SE_MENU_ITEM_H) (half-open); rows resolve
+/// top-to-bottom at SE_MENU_ITEM_H pitch. Pure.
+pub fn se_menu_item_at(mi: u64, x: u64, y: u64) -> i64 {
+    let n = se_menu_item_count(mi)
+    if n == 0u64 { return -1i64 }
+    let x0 = se_menu_dropdown_x0(mi)
+    let w = se_menu_dropdown_w(mi)
+    let y0 = SE_LAYOUT_MENUBAR_H
+    if x < x0 || x >= x0 + w { return -1i64 }
+    if y < y0 || y >= y0 + n * SE_MENU_ITEM_H { return -1i64 }
+    return ((y - y0) / SE_MENU_ITEM_H).to_i64()
+}
+
 // ------------------------------------------------- Orientation extraction ---
 
 /// Basis (axis images as columns) back to a unit quaternion, trace-based

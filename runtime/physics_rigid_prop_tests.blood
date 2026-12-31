@@ -3394,3 +3394,94 @@ test "rigid prop: island-gated sleep over seeded multi-stack scenarios - all-asl
         seeds = seeds + 1u64
     }
 }
+
+// ------------------------------------------------- R135 angular-row merge ---
+
+/// Seeded BODY-BODY hinge kick BUILDER (the R135 angular-merge stress class):
+/// two boxes side by side above the ground, hinged at their shared face (the
+/// angular rows couple BOTH bodies' rates over the shared endpoints - the
+/// coupling the K-extension adds), dropped onto the ground with body B given
+/// a PERPENDICULAR spin kick (omega in the x/y plane against the z-axis
+/// hinge) that the merged angular rows must suppress through the coupled
+/// assembly while friction acts on both boxes. SEEDED: drop gap, kick speed,
+/// kick direction (one of the four in-plane axis signs). The fixed suite's
+/// bb-kick witness pins the single measured scene; this family sweeps the
+/// seeded space around it (containment + determinism + non-vacuity).
+fn rpt_bb_kick_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let (drop, r2) = rpt_range(r, 0.02f32, 0.3f32)
+    let (speed, r3) = rpt_range(r2, 0.5f32, 2.5f32)
+    let dirsel = rng_below(r3, 4u64).0
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(-0.5f32, 0.5f32 + drop, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.5f32, 0.5f32 + drop, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_hinge_joint(mut w, 1u64, 2u64, v3(0.0f32, 0.5f32 + drop, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let kx = if dirsel == 0u64 { speed } else { if dirsel == 1u64 { -speed } else { 0.0f32 } }
+    let ky = if dirsel == 2u64 { speed } else { if dirsel == 3u64 { -speed } else { 0.0f32 } }
+    w.bodies[1].ang_vel = v3(kx, ky, 0.0f32)
+    return w
+}
+
+fn rpt_bb_kick_run(seed: u64) -> bool {
+    let wa = rpt_bb_kick_build(seed)
+    let wb = rpt_bb_kick_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let saw_contact = false
+    let settled = false
+    let max_ae = 0.0f32
+    let max_perp = 0.0f32
+    let late_perp = 0.0f32
+    let max_ang_acc = 0.0f32
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism: twins bit-identical EVERY step (element-wise).
+        assert rigid_states_equal(wa, wb)
+        // Anchor coincidence contained every step (the merged lane's core
+        // invariant - element-wise, never folded).
+        let ae = rpt_joint_err(wa, 0u64)
+        if ae > max_ae { max_ae = ae }
+        assert ae < RPT_TOL_HINGE_ANCHOR
+        // Non-vacuity faces: contacts engaged AND the angular rows loaded
+        // (the block wrote the accumulator slots during the transient).
+        if wa.last_contacts > 0u64 { saw_contact = true }
+        let aa = std.f32.max(std.f32.abs(wa.joints[0].lam[3]), std.f32.abs(wa.joints[0].lam[4]))
+        if aa > max_ang_acc { max_ang_acc = aa }
+        // The relative perpendicular rate stays bounded through the seeded
+        // transient (the fixed suite's single-scene pin measures 34 milli at
+        // kick 2.0; the seeded kicks reach 2.5 and the band carries margin
+        // without approaching the O(1)+ class a broken angular coupling
+        // produces) and re-converges once the transient passes.
+        let b0 = wa.bodies[0]
+        let b1 = wa.bodies[1]
+        let prx = std.f32.abs(b1.ang_vel.x - b0.ang_vel.x)
+        let pry = std.f32.abs(b1.ang_vel.y - b0.ang_vel.y)
+        let pr = std.f32.max(prx, pry)
+        if pr > max_perp { max_perp = pr }
+        if t >= 30u64 { if pr > late_perp { late_perp = pr } }
+        // No explosion: velocities stay bounded.
+        let v2 = b0.lin_vel.x * b0.lin_vel.x + b0.lin_vel.y * b0.lin_vel.y + b0.lin_vel.z * b0.lin_vel.z
+        let w2 = b0.ang_vel.x * b0.ang_vel.x + b0.ang_vel.y * b0.ang_vel.y + b0.ang_vel.z * b0.ang_vel.z
+        assert (v2 < 2500.0f32) && (w2 < 2500.0f32)
+        if (!settled) && b0.sleeping && b1.sleeping { settled = true }
+        t = t + 1u64
+    }
+    // Settling: the squeezed+kicked scene reaches sleep inside the window.
+    assert settled
+    assert saw_contact
+    assert max_ang_acc > 1.0e-3f32
+    assert max_perp < 0.25f32
+    assert late_perp < 1.0e-3f32
+    return true
+}
+
+test "rigid prop: seeded body-body hinge kick scenes settle contained, deterministic, non-vacuous under the merged angular rows" {
+    assert rpt_bb_kick_run(107020u64)
+    assert rpt_bb_kick_run(108021u64)
+    assert rpt_bb_kick_run(109022u64)
+}

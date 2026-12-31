@@ -1596,6 +1596,90 @@ int nh3d_set_material_pbr(const Nh3dHost *h, int enabled);
 /// refusal. Single-threaded-main assumption matches the lane.
 int nh3d_set_material_unlit(const Nh3dHost *h, int enabled);
 
+// ---- Round-135: GPU-lane alpha blending (the transparent pipeline variant) -----
+// The import arc's GPU material story completed: a translucent material
+// (albedo alpha < 1.0) composites src-over onto the scene target through a
+// lazily created TRANSPARENT pipeline variant of the binary default stage.
+//
+// DESIGN (one paragraph): the variant wraps the SHARED main bind-group layout
+// and binds the BINARY variant's groups (g_3d_bg / g_3d_bg1 - ZERO new capture
+// sites, the USER/MRT bind-group-sharing precedent; the round-104 resize
+// rebuild list is untouched), uses a SEPARATE shader module (kMesh3dAlphaWgsl
+// - the DEFAULT module string is NEVER touched, so opaque consumers are
+// byte-identical by construction), runs the fs_mesh_alpha fragment entry (the
+// fs_mesh body plus the EFFECTIVE COVERAGE composition
+// clamp(albedo_a x texel_alpha, 0, 1) - the sw3d lane's ea - emitted as the
+// output alpha on every return path; emission does not touch coverage), and
+// carries a STRAIGHT-alpha src-over blend state on the color target
+// (SrcAlpha / OneMinusSrcAlpha / Add - the hardware computes
+// out = src*a + dst*(1-a), the sw3d lane's manual src-over formula realized
+// by the fixed-function unit).
+//
+// DEPTH CONVENTION (sw3d parity): the variant's depth-stencil state keeps the
+// standing shape (Depth32Float, Less test, stencil disabled) with depth WRITE
+// DISABLED - transparent fragments blend but never occlude (the sw3d
+// lane's transparent-does-not-write-depth convention); the TEST stays, so
+// translucent fragments behind opaque geometry are still occluded. No separate
+// pass is needed (per-pipeline write-mask disable - probe-verified on real
+// Metal v29). DRAW ORDER: submission order IS painter's order (no z-sort in
+// this MVP - the sw3d lane's caveat mirrored verbatim; callers draw opaque
+// surfaces first, then translucent ones back-to-front).
+//
+// SELECTION RULE + PRECEDENCE: BOTTOM of the chain - the transparency variant
+// replaces the BINARY default stage only when no higher-priority knob
+// (MRT > USER > PBR > cascade > PCF) selected a variant AND the material
+// alpha is below 1.0. While a higher knob runs, its stage emits alpha 1.0 and
+// the alpha state is inert (the knob-exclusion pattern; composed PBR+alpha /
+// skinning+alpha variants are additive future work - the W4 deferral class).
+// alpha >= 1.0 (the DEFAULT) keeps every draw on the opaque pipeline
+// byte-identically (the sw3d "a >= 1 takes the opaque path" parity).
+//
+// DOCUMENTED DIVERGENCES from the sw3d lane (hardware-fixed-function vs the
+// CPU lane's manual composite): (1) the dst ALPHA channel blends with the
+// same factors on this lane (the sw3d lane leaves it untouched - lane buffers
+// carry 255); (2) per-fragment opaque/transparent branching is impossible
+// (blend state is per-pipeline): a translucent DRAW whose texels happen to be
+// fully opaque still blends (RGB-equivalent at ea=1, probe-verified) and
+// never writes depth - the sw3d lane's per-fragment a>=1 depth-write path has
+// no GPU equivalent; (3) the sw3d lane's per-draw-call seam-dedup marker
+// (double-blend artifact fix) has NO GPU counterpart needed: rasterization
+// rules cover each pixel at most once per draw call inside one pipeline.
+//
+// MATU EXTENSION: the albedo alpha rides the EXISTING 64B MatU buffer - the
+// former pad0 slot (@12) renamed `alpha` (NO size change anywhere; the R134
+// pad4->unlit rename precedent; probe-measured codegen-neutral framediff=0
+// for fs_mesh/fs_mesh_pbr, which ignore the field).
+//
+// CAP-BIT DECISION (round-101..109 precedent): NO new capability bit. The
+// change adds no new resource/usage SHAPE beyond one lazy pipeline variant
+// (the round-103 variant-isolation precedent).
+//
+// PRE-VERIFICATION (abort-trap discipline): the standalone real-Metal probe
+// validated BEFORE wiring - blend-state pipeline creation on the mesh-lane
+// shape, closed-form src-over oracles (unlit + lit paths, exact integer
+// bytes), the alpha@12 offset end-to-end (pattern upload excludes wrong
+// offsets), the depth-convention triple (no-write f32-exact / test-retained /
+// stacking), submission-order painter semantics, the ea=1 overwrite-
+// equivalence, and the old-vs-new framediff=0 rename neutrality. The probe
+// ALSO caught two live validation classes of its own (COPY_BYTES_PER_ROW_ALIGNMENT
+// on an undersized atlas copy; a mapped buffer used as a copy destination -
+// both production patterns already guard these). Probe record:
+// scripts/host-depth-check.sh header (section MB witnesses).
+/// Round-135: the GPU-lane albedo ALPHA factor setter (module state; DEFAULT
+/// 1.0 = byte-inert). SIBLING ENTRY (additive-only discipline - the R112
+/// emission / R134 unlit setter precedents: no existing signature changes).
+/// CONSUMPTION: alpha < 1.0 routes the binary-default-stage draws through the
+/// transparent pipeline variant (src-over blend + depth-write OFF); the
+/// effective coverage composes clamp(alpha x texel_alpha, 0, 1) per fragment
+/// (the sw3d lane's ea). DOMAIN: ANY finite value accepted - out-of-domain
+/// values clamp fail-safe in the shader (the metallic/roughness clamp-
+/// deviation precedent); NON-FINITE refuses closed. FAIL-CLOSED: NULL
+/// host/device/queue or non-finite alpha -> rc 1 with NO state mutation and
+/// NO GPU work. NO invalidation clear (consumption, not contents). Prefer the
+/// hd_set_material_alpha wrapper. Returns 0 on success, 1 on refusal.
+/// Single-threaded-main assumption matches the lane.
+int nh3d_set_material_alpha(const Nh3dHost *h, float alpha);
+
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs
 // through a dedicated pipeline variant of the host mesh lane, with FIXED

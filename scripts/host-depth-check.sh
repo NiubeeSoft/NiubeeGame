@@ -2127,6 +2127,65 @@
 #          package.blood ffi.symbols allowlist carries the new symbol; they are
 #          NOT compiled on this macOS arm64 machine (the standing cross-platform
 #          gap - the lead's integration loop owns the win/linux legs).
+#          ROUND 135 EXTENSION (GPU-lane alpha blending + PBR MR completion):
+#          section MB runs LAST (R101-R134 neutrality convention). MB1
+#          OPAQUE-PATH NEUTRALITY: alpha explicitly 1.0 keeps the binary
+#          pipeline - the raw-texel degeneration oracle holds. MB2 TRANSLUCENT
+#          SRC-OVER ORACLE: a flat emission canvas (100,100,100) then a
+#          translucent overlay (emission (200,50,150), alpha 0.5 -> ea = 0.5 x
+#          texel_alpha(1.0) exact) composites to (150,75,125) EXACT at every
+#          probe - the hardware SrcAlpha/OneMinusSrcAlpha/Add blend matches
+#          the hand-computed integer src-over. MB3 DEPTH CONVENTION (the sw3d
+#          transparent-does-not-write-depth parity): (a) a lone translucent
+#          draw leaves the cleared depth EXACTLY 1.0 (f32 readback); (b) a FAR
+#          translucent overlay behind a near opaque depth writer is OCCLUDED
+#          (the Less test is RETAINED); (c) two stacked translucent layers
+#          BOTH blend (neither writes depth) to (125,114,163) EXACT. MB4
+#          METALLIC/ROUGHNESS STRUCTURAL PIN (the R133 precedent, GPU side):
+#          the binary stage IGNORES m/r (an m=0/r=1 vs m=1/r=0 render is
+#          BYTE-IDENTICAL, framediff 0; the Q-section grid pins the PBR
+#          variant's kernel arithmetic against the CPU oracle). MB5 ALPHA
+#          SETTER REFUSALS + DOMAIN + NO-MUTATION: NULL/NaN/+-inf refuse
+#          closed (rc 1) with a SHARP single-alpha no-mutation proof (the
+#          reference frame at (101,51,78) rebuilds byte-identically after the
+#          refusals with NO setter call between); finite out-of-domain values
+#          ACCEPT and clamp fail-safe (alpha=-0.5 -> coverage 0 -> the frame
+#          stays the canvas EXACTLY; alpha=1.5 -> the selection rule keeps the
+#          OPAQUE path -> raw overwrite EXACTLY). MB6 DETERMINISM: the full
+#          canvas+fg sequence twice byte-identical AND equal to the MB2
+#          reference (cross-section consistency). MB7 terminal hygiene (error
+#          counter at baseline + defaults restored). The new MatU alpha field
+#          rides the EXISTING 64B buffer (the former pad0 slot @12 renamed -
+#          NO size change; the R134 pad4->unlit precedent).
+#          P0 PROBE RECORD (standalone real-Metal probe, macOS arm64 /
+#          wgpu-native v29, BEFORE wiring - the house abort-trap discipline):
+#          (1) the blend-state pipeline (SrcAlpha/OneMinusSrcAlpha/Add +
+#          depthWriteEnabled FALSE) validates on the mesh-lane shape (7-entry
+#          layout + BGRA8Unorm + Depth32Float stencil-off dss); (2) CLOSED-FORM
+#          src-over oracles exact on BOTH fragment paths (unlit + lit k=1.0);
+#          (3) the alpha@12 offset verified end-to-end (a distinctive per-field
+#          upload pattern excludes every wrong-offset alternative); (4) the
+#          depth-convention triple (no-write f32-exact / test-retained /
+#          stacking); (5) submission order IS painter's order (a swapped
+#          composite differs - framediff > 0; no z-sort in MVP); (6) NEUTRALITY
+#          MEASURED: old-vs-new default module (pad0->alpha rename) framediff
+#          0 even with a DIRTY alpha field uploaded (the field is inert for
+#          fs_mesh/fs_mesh_pbr); (7) ea=1.0 through the transparent pipeline
+#          is RGB overwrite-equivalent (the sw3d a>=1 parity); (8) NO per-draw
+#          blend-enablement API exists in v29 (header audit) - the pipeline-
+#          variant shape is the only option. The probe ALSO caught two live
+#          validation classes of its OWN (COPY_BYTES_PER_ROW_ALIGNMENT on an
+#          undersized atlas copy; a mapped buffer used as a copy destination -
+#          both production patterns already guard these). TEETH (mutate-fire-
+#          revert, recorded): see the final report (drop the blend state ->
+#          MB2 fires; corrupt the alpha upload -> MB2/MB3 fire; depth-write ON
+#          -> MB3c fires). WIN/LINUX STATUS: the three per-host wrappers
+#          (nh3d_set_material_alpha_3d) are PATTERN-VERIFIED against each
+#          file's own nh3d_set_material_unlit_3d sibling incl. the round-102
+#          field audit (mac/linux ow/oh CAST to u32; win client_w/client_h
+#          ALREADY u32 - NO cast) and the R104 package.blood ffi.symbols
+#          allowlist carries the new symbol; they are NOT compiled on this
+#          macOS arm64 machine (the standing cross-platform gap).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -2267,6 +2326,7 @@ extern int nh3d_set_material_emission_3d(float er, float eg, float eb);
 // Round 134 GPU-lane UNLIT flag (the import arc's crossover - the KHR
 // material flag consumed by BOTH main-pipeline fragment stages).
 extern int nh3d_set_material_unlit_3d(int enabled);
+extern int nh3d_set_material_alpha_3d(float alpha);
 // Round 107: CORE entries for the NULL-host refusal test only (cast-compatible
 // declarations - the real parameters are const Nh3dHost*; NULL passes cleanly
 // at the ABI level and the core refuses BEFORE any dereference; the harness
@@ -2275,6 +2335,7 @@ extern int nh3d_set_material(const void *h, float ar, float ag, float ab, float 
 extern int nh3d_set_material_pbr(const void *h, int enabled);
 extern int nh3d_set_material_emission(const void *h, float er, float eg, float eb);
 extern int nh3d_set_material_unlit(const void *h, int enabled);
+extern int nh3d_set_material_alpha(const void *h, float alpha);
 // Round 108 multi-light shadow slots: the indexed wrapper surface (slot 0 =
 // the former singleton; out-of-range slots refuse closed C-side).
 extern int nh3d_shadow_set_light_at_3d(const float *dir, int slot);
@@ -8579,6 +8640,265 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MA7 restore material rc");
     CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MA7 restore emission rc");
     CHECK(nh3d_set_material_unlit_3d(0) == 0, "MA7 restore unlit rc");
+
+    // SECTION MB (Round-135): GPU-lane alpha blending - the transparent
+    // pipeline variant (blend state SrcAlpha/OneMinusSrcAlpha/Add + depth
+    // WRITE disabled, test retained) + the MatU alpha field (@12, the former
+    // pad0). SCENE: the standing MA quad + clip-z variants of it (the engine's
+    // depth comparison is strict Less - overlays sit CLOSER than the canvas
+    // they composite onto; the z values below are chosen so every overlay
+    // passes its test against the canvas's stored depth). EXACT-ORACLE DESIGN:
+    // every asserted byte is an INTEGER result of dyadic src-over composites
+    // (coverage 0.5; source channels chosen parity-safe against the dst - no
+    // .5 quantization boundary anywhere; ulp exposure ~1e-4). The flat
+    // emission sources are texel-independent (unlit black albedo x texel +
+    // emission), so the atlas tiles never enter the color oracles; the tile
+    // ALPHAs (all 255) make ea = alpha x 1.0 exact.
+    int mbgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    CHECK(nh3d_shadow_set_light_3d(madeflight) == 0, "MB0 shadow all-lit reset rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MB0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MB0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MB0 unlit off rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MB0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MB0 alpha default rc");
+    // Clip-z quad variants of the MA quad (same shape, different z).
+    static const float mbq3[4 * 8] = {
+        -1.0f,  1.0f, 0.3f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f,
+         1.0f,  1.0f, 0.3f,  0.0f, 0.0f, 1.0f,  1.0f, 0.0f,
+         1.0f, -1.0f, 0.3f,  0.0f, 0.0f, 1.0f,  1.0f, 1.0f,
+        -1.0f, -1.0f, 0.3f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f,
+    };
+    static const float mbq4[4 * 8] = {
+        -1.0f,  1.0f, 0.4f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f,
+         1.0f,  1.0f, 0.4f,  0.0f, 0.0f, 1.0f,  1.0f, 0.0f,
+         1.0f, -1.0f, 0.4f,  0.0f, 0.0f, 1.0f,  1.0f, 1.0f,
+        -1.0f, -1.0f, 0.4f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f,
+    };
+    static const float mbq6[4 * 8] = {
+        -1.0f,  1.0f, 0.6f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f,
+         1.0f,  1.0f, 0.6f,  0.0f, 0.0f, 1.0f,  1.0f, 0.0f,
+         1.0f, -1.0f, 0.6f,  0.0f, 0.0f, 1.0f,  1.0f, 1.0f,
+        -1.0f, -1.0f, 0.6f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f,
+    };
+    #define MB_DRAW(quad, light3, amb, clear_first) \
+        nh3d_draw_mesh_list_3d(quad, 4, maiidx, 6, mavo, mavn, maioff, macnt, 1, \
+                               mavid, light3, amb, clear_first)
+    // MB1. OPAQUE-PATH NEUTRALITY: alpha EXPLICITLY 1.0 keeps the draw on the
+    // binary pipeline - the raw-texel degeneration oracle holds (the MA1
+    // bytes at the three tile probes).
+    static uint8_t mbfrO[W * H * 4];
+    {
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB1 draw rc");
+        CHECK(nh_composite() == 0, "MB1 composite");
+        CHECK(nh_copy_pixels(mbfrO, (size_t)(W * H * 4)) == 0, "MB1 copy");
+        CHECK(UPXC(mbfrO, 4, 4, 2) == 255 && UPXC(mbfrO, 4, 4, 1) == 0 && UPXC(mbfrO, 4, 4, 0) == 0 &&
+              UPXC(mbfrO, 12, 4, 2) == 0 && UPXC(mbfrO, 12, 4, 1) == 0 && UPXC(mbfrO, 12, 4, 0) == 255 &&
+              UPXC(mbfrO, 20, 4, 2) == 128 && UPXC(mbfrO, 20, 4, 1) == 128 && UPXC(mbfrO, 20, 4, 0) == 128,
+              "MB1 alpha=1.0 opaque path: raw texels EXACT (selection rule keeps the binary pipeline)");
+    }
+    // MB2. TRANSLUCENT SRC-OVER ORACLE: canvas (maquad, opaque binary path,
+    // unlit black albedo + emission (100,100,100)/255 -> flat (100,100,100) +
+    // depth 0.75) then the fg overlay (mbq4, clip z 0.4 -> depth 0.7 < 0.75
+    // passes the canvas's stored depth; unlit black albedo + emission
+    // (200,50,150)/255; alpha 0.5 -> ea = 0.5 x texel_alpha(1.0) = 0.5):
+    // out = 0.5*(200,50,150) + 0.5*(100,100,100) = (150,75,125) EXACT at
+    // every probe (the hardware src-over matches the hand-computed integer).
+    static uint8_t mbfrT[W * H * 4];
+    {
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MB2 canvas albedo rc");
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "MB2 canvas emission rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "MB2 canvas unlit rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MB2 canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB2 canvas draw rc");
+        CHECK(nh3d_set_material_emission_3d(200.0f / 255.0f, 50.0f / 255.0f, 150.0f / 255.0f) == 0, "MB2 fg emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "MB2 fg alpha rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MB2 fg draw rc");
+        CHECK(nh_composite() == 0, "MB2 composite");
+        CHECK(nh_copy_pixels(mbfrT, (size_t)(W * H * 4)) == 0, "MB2 copy");
+        CHECK(UPXC(mbfrT, 4, 4, 2) == 150 && UPXC(mbfrT, 4, 4, 1) == 75 && UPXC(mbfrT, 4, 4, 0) == 125 &&
+              UPXC(mbfrT, 32, 32, 2) == 150 && UPXC(mbfrT, 32, 32, 1) == 75 && UPXC(mbfrT, 32, 32, 0) == 125 &&
+              UPXC(mbfrT, 60, 60, 2) == 150 && UPXC(mbfrT, 60, 60, 1) == 75 && UPXC(mbfrT, 60, 60, 0) == 125,
+              "MB2 translucent src-over oracle (150,75,125) EXACT over the (100,100,100) canvas");
+    }
+    // MB3. DEPTH CONVENTION (the sw3d transparent-does-not-write-depth
+    // parity): (a) NO-WRITE - a lone translucent draw leaves the cleared
+    // depth EXACTLY 1.0 (the f32 readback proves it); (b) TEST-RETAINED - a
+    // FAR translucent overlay (mbq6, depth 0.8) behind the near opaque canvas
+    // (maquad, stored 0.75) is OCCLUDED (strict Less fails): the frame stays
+    // the canvas bytes; (c) STACKING - two translucent layers both CLOSER
+    // than the canvas (mbq3 depth 0.65, then mbq4 depth 0.7, both against the
+    // canvas's 0.75 - neither writes) BOTH blend: the final pixel is the
+    // double composite (125,114,163) EXACT; had the lane written depth, the
+    // second layer would be occluded and the frame would stop at (150,75,125).
+    static float mbdr[W * H];
+    static uint8_t mbfrD[W * H * 4];
+    {
+        // (a) no-write: fresh clear + one translucent draw; depth stays 1.0.
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MB3a albedo rc");
+        CHECK(nh3d_set_material_emission_3d(200.0f / 255.0f, 50.0f / 255.0f, 150.0f / 255.0f) == 0, "MB3a emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "MB3a alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB3a draw rc");
+        int ndr = nh3d_depth_readback_3d(mbdr, (uint64_t)(W * H));
+        CHECK(ndr == W * H, "MB3a depth readback count");
+        int mb3aok = 1;
+        for (int i = 0; i < W * H; i++) { if (mbdr[i] != 1.0f) { mb3aok = 0; break; } }
+        CHECK(mb3aok, "MB3a translucent draw leaves depth EXACTLY 1.0 (no write)");
+        // (b) test-retained: near opaque canvas + far translucent overlay.
+        CHECK(nh3d_set_material_emission_3d(30.0f / 255.0f, 60.0f / 255.0f, 90.0f / 255.0f) == 0, "MB3b canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MB3b canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB3b canvas draw rc");
+        CHECK(nh3d_set_material_emission_3d(200.0f / 255.0f, 50.0f / 255.0f, 150.0f / 255.0f) == 0, "MB3b overlay emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "MB3b overlay alpha rc");
+        CHECK(MB_DRAW(mbq6, malA, 0.5f, 0) == 0, "MB3b overlay draw rc");
+        CHECK(nh_composite() == 0, "MB3b composite");
+        CHECK(nh_copy_pixels(mbfrD, (size_t)(W * H * 4)) == 0, "MB3b copy");
+        CHECK(UPXC(mbfrD, 4, 4, 2) == 30 && UPXC(mbfrD, 4, 4, 1) == 60 && UPXC(mbfrD, 4, 4, 0) == 90 &&
+              UPXC(mbfrD, 32, 32, 2) == 30 && UPXC(mbfrD, 32, 32, 1) == 60 && UPXC(mbfrD, 32, 32, 0) == 90,
+              "MB3b far translucent OCCLUDED by the near opaque depth writer (test RETAINED)");
+        // (c) stacking: canvas + two translucent layers (both pass, neither
+        // writes). Layer 1: (200,50,150) a=0.5 -> (150,75,125); layer 2:
+        // (100,153,201) a=0.5 -> 0.5*(100,153,201) + 0.5*(150,75,125) =
+        // (125,114,163) EXACT integers.
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "MB3c canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MB3c canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB3c canvas draw rc");
+        CHECK(nh3d_set_material_emission_3d(200.0f / 255.0f, 50.0f / 255.0f, 150.0f / 255.0f) == 0, "MB3c layer1 emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "MB3c layer1 alpha rc");
+        CHECK(MB_DRAW(mbq3, malA, 0.5f, 0) == 0, "MB3c layer1 draw rc");
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 153.0f / 255.0f, 201.0f / 255.0f) == 0, "MB3c layer2 emission rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MB3c layer2 draw rc");
+        CHECK(nh_composite() == 0, "MB3c composite");
+        CHECK(nh_copy_pixels(mbfrD, (size_t)(W * H * 4)) == 0, "MB3c copy");
+        CHECK(UPXC(mbfrD, 4, 4, 2) == 125 && UPXC(mbfrD, 4, 4, 1) == 114 && UPXC(mbfrD, 4, 4, 0) == 163 &&
+              UPXC(mbfrD, 32, 32, 2) == 125 && UPXC(mbfrD, 32, 32, 1) == 114 && UPXC(mbfrD, 32, 32, 0) == 163,
+              "MB3c stacked translucent layers BOTH blend -> (125,114,163) EXACT (no depth write between them)");
+    }
+    // MB4. METALLIC/ROUGHNESS STRUCTURAL PIN (the R133 sw3d precedent, GPU
+    // side): the BINARY stage PROVABLY IGNORES m/r - an m=0/r=1 render and an
+    // m=1/r=0 render under the DEFAULT pipeline are BYTE-IDENTICAL (framediff
+    // 0). The standing Q-section grid pins the PBR variant's kernel arithmetic
+    // against the CPU oracle; this section pins the ignore half of the policy
+    // at the harness level (the demo leg carries the consume half end-to-end).
+    {
+        static uint8_t mbfrM0[W * H * 4], mbfrM1[W * H * 4];
+        CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.0f, 1.0f) == 0, "MB4 dielectric set rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB4 dielectric draw rc");
+        CHECK(nh_composite() == 0, "MB4 dielectric composite");
+        CHECK(nh_copy_pixels(mbfrM0, (size_t)(W * H * 4)) == 0, "MB4 dielectric copy");
+        CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 1.0f, 0.0f) == 0, "MB4 metal set rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB4 metal draw rc");
+        CHECK(nh_composite() == 0, "MB4 metal composite");
+        CHECK(nh_copy_pixels(mbfrM1, (size_t)(W * H * 4)) == 0, "MB4 metal copy");
+        int mb4d = 0;
+        for (size_t k = 0; k < sizeof(mbfrM0); k++) { if (mbfrM0[k] != mbfrM1[k]) mb4d++; }
+        printf("[hdcheck] MB4 mr-ignore framediff=%d\n", mb4d);
+        CHECK(mb4d == 0, "MB4 binary stage ignores metallic/roughness (structural pin, exact)");
+    }
+    // MB5. ALPHA SETTER REFUSALS + DOMAIN + NO-MUTATION: NULL host, NaN,
+    // +inf, -inf refuse closed (rc 1) with NO state mutation; finite
+    // OUT-OF-DOMAIN values ACCEPT (rc 0) and clamp fail-safe in the shader
+    // (alpha=-0.5 -> coverage 0 -> the fragment is invisible; alpha=1.5 ->
+    // the selection rule keeps the OPAQUE path -> raw overwrite). The
+    // no-mutation proof is SINGLE-ALPHA and SHARP: the reference frame is
+    // built with alpha 0.5, the refusals fire, then the SAME state redraws
+    // with NO setter call in between - any mutation (a zeros-write, a NaN
+    // store) changes the composite bytes. Parity design: the fg emission
+    // (199,99,150)/255 over the engine clear (3,3,6) at coverage 0.5 gives
+    // (101,51,78) EXACT (every channel sum even - no .5 boundary).
+    {
+        static uint8_t mbfrR[W * H * 4], mbfrR2[W * H * 4];
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MB5 ref albedo rc");
+        CHECK(nh3d_set_material_emission_3d(199.0f / 255.0f, 99.0f / 255.0f, 150.0f / 255.0f) == 0, "MB5 ref emission rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "MB5 ref unlit rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "MB5 ref alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB5 ref draw rc");
+        CHECK(nh_composite() == 0, "MB5 ref composite");
+        CHECK(nh_copy_pixels(mbfrR, (size_t)(W * H * 4)) == 0, "MB5 ref copy");
+        CHECK(UPXC(mbfrR, 32, 32, 2) == 101 && UPXC(mbfrR, 32, 32, 1) == 51 && UPXC(mbfrR, 32, 32, 0) == 78,
+              "MB5 reference frame: 0.5*(199,99,150) + 0.5*clear(3,3,6) = (101,51,78) EXACT");
+        // The refusal battery fires BETWEEN the two frames below.
+        CHECK(nh3d_set_material_alpha(NULL, 0.5f) == 1, "MB5 NULL host refused");
+        CHECK(nh3d_set_material_alpha_3d(0.0f / 0.0f) == 1, "MB5 NaN refused");
+        CHECK(nh3d_set_material_alpha_3d(1.0f / 0.0f) == 1, "MB5 +inf refused");
+        CHECK(nh3d_set_material_alpha_3d(-1.0f / 0.0f) == 1, "MB5 -inf refused");
+        // NO setter call between the refusals and this redraw: the state must
+        // still be the reference state (alpha 0.5 among it).
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB5 post-refusal redraw rc");
+        CHECK(nh_composite() == 0, "MB5 post-refusal composite");
+        CHECK(nh_copy_pixels(mbfrR2, (size_t)(W * H * 4)) == 0, "MB5 post-refusal copy");
+        int mb5d = 0;
+        for (size_t k = 0; k < sizeof(mbfrR); k++) { if (mbfrR[k] != mbfrR2[k]) mb5d++; }
+        printf("[hdcheck] MB5 no-mutation framediff=%d\n", mb5d);
+        CHECK(mb5d == 0, "MB5 refusals left the module state untouched (no-mutation proof)");
+        // Domain: the (100,100,100) canvas rebuilt once, then each domain
+        // probe composites over it. alpha=-0.5 accepted, clamps to coverage 0
+        // -> the fg fragment is INVISIBLE (the frame stays the canvas
+        // (100,100,100) EXACTLY - the sw3d lane's fail-safe clamp parity).
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "MB5 canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MB5 canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB5 canvas draw rc");
+        CHECK(nh3d_set_material_emission_3d(200.0f / 255.0f, 50.0f / 255.0f, 150.0f / 255.0f) == 0, "MB5 neg-alpha fg emission rc");
+        CHECK(nh3d_set_material_alpha_3d(-0.5f) == 0, "MB5 negative alpha accepted rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MB5 neg-alpha fg draw rc");
+        CHECK(nh_composite() == 0, "MB5 neg-alpha composite");
+        CHECK(nh_copy_pixels(mbfrR, (size_t)(W * H * 4)) == 0, "MB5 neg-alpha copy");
+        CHECK(UPXC(mbfrR, 32, 32, 2) == 100 && UPXC(mbfrR, 32, 32, 1) == 100 && UPXC(mbfrR, 32, 32, 0) == 100,
+              "MB5 alpha=-0.5 clamps fail-safe to coverage 0 (frame stays the canvas EXACTLY)");
+        // alpha=1.5 accepted -> the selection rule keeps the OPAQUE path ->
+        // raw overwrite (200,50,150) EXACTLY (the sw3d a>=1 parity).
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB5 >1-alpha canvas redraw rc");
+        CHECK(nh3d_set_material_alpha_3d(1.5f) == 0, "MB5 >1 alpha accepted rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MB5 >1-alpha fg draw rc");
+        CHECK(nh_composite() == 0, "MB5 >1-alpha composite");
+        CHECK(nh_copy_pixels(mbfrR, (size_t)(W * H * 4)) == 0, "MB5 >1-alpha copy");
+        CHECK(UPXC(mbfrR, 32, 32, 2) == 200 && UPXC(mbfrR, 32, 32, 1) == 50 && UPXC(mbfrR, 32, 32, 0) == 150,
+              "MB5 alpha=1.5 takes the OPAQUE path (raw overwrite EXACTLY)");
+    }
+    // MB6. DETERMINISM: the full canvas+fg translucent sequence (self-
+    // contained state setup - MB5 leaves dirty emission state) rendered
+    // twice byte-identical.
+    {
+        static uint8_t mbfrT1[W * H * 4], mbfrT2[W * H * 4];
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MB6 albedo rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "MB6 unlit rc");
+        // Twin pass 1.
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "MB6 t1 canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MB6 t1 canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB6 twin 1 canvas rc");
+        CHECK(nh3d_set_material_emission_3d(200.0f / 255.0f, 50.0f / 255.0f, 150.0f / 255.0f) == 0, "MB6 t1 fg emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "MB6 t1 fg alpha rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MB6 twin 1 fg rc");
+        CHECK(nh_composite() == 0, "MB6 twin 1 composite");
+        CHECK(nh_copy_pixels(mbfrT1, (size_t)(W * H * 4)) == 0, "MB6 twin 1 copy");
+        // Twin pass 2 (identical setup).
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "MB6 t2 canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MB6 t2 canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MB6 twin 2 canvas rc");
+        CHECK(nh3d_set_material_emission_3d(200.0f / 255.0f, 50.0f / 255.0f, 150.0f / 255.0f) == 0, "MB6 t2 fg emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "MB6 t2 fg alpha rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MB6 twin 2 fg rc");
+        CHECK(nh_composite() == 0, "MB6 twin 2 composite");
+        CHECK(nh_copy_pixels(mbfrT2, (size_t)(W * H * 4)) == 0, "MB6 twin 2 copy");
+        int mb6d = 0;
+        for (size_t k = 0; k < sizeof(mbfrT1); k++) { if (mbfrT1[k] != mbfrT2[k]) mb6d++; }
+        printf("[hdcheck] MB6 determinism framediff=%d\n", mb6d);
+        CHECK(mb6d == 0, "MB6 twin sequences byte-identical (determinism)");
+        // The MB6 frame must ALSO equal the MB2 reference frame (the same
+        // sequence, rebuilt from a dirtier starting state) - cross-section
+        // consistency of the oracle.
+        int mb6x = 0;
+        for (size_t k = 0; k < sizeof(mbfrT); k++) { if (mbfrT[k] != mbfrT1[k]) mb6x++; }
+        printf("[hdcheck] MB6 vs MB2 framediff=%d\n", mb6x);
+        CHECK(mb6x == 0, "MB6 frame equals the MB2 reference (cross-section oracle consistency)");
+    }
+    // MB7. terminal hygiene: the counter still at the MB0 baseline (the whole
+    // section fired ZERO Path-A errors) + the default material state restored.
+    CHECK(nh3d_error_gen() == mbgen0, "MB7 error counter STILL at the MB0 baseline");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MB7 restore material rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MB7 restore emission rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MB7 restore unlit rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MB7 restore alpha rc");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

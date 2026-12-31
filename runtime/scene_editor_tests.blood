@@ -6251,3 +6251,141 @@ test "scene-editor: key retime undo restores the prior time exactly" {
     assert se_redo(mut s)
     assert si_save(s.doc.clone()) == post_text // exact re-application
 }
+
+// ------------------------------------------------ Arc D deepening part 15 ---
+// Menu-bar chrome geometry: the title-cell bands, the dropdown rects and the
+// item-row bands the menu-click router and the hover renderer hit-test
+// against. Same discipline as the layers above: pure window-free geometry
+// pinned region-by-region and boundary-by-boundary (half-open, matching the
+// paint), with the vocabulary pinned element-wise against the strings the
+// render layer builds its menus from.
+
+test "scene-editor: menu title cells pack left-to-right at the kernel formula" {
+    // The menubar kernel sizes each cell uitext_width(title, 1) + 8 and packs
+    // them from x=0: File(4ch)=23, Edit(4ch)=23, Run(3ch)=19 -> strip 65.
+    assert se_menu_cell_w(0u64) == 23u64
+    assert se_menu_cell_w(1u64) == 23u64
+    assert se_menu_cell_w(2u64) == 19u64
+    assert se_menu_cell_w(3u64) == 0u64 // unknown menu fails closed
+    // The formula parity: the getter IS uitext_width + padding (never a
+    // divergent hardcoded number).
+    assert se_menu_cell_w(0u64) == uitext_width("File".clone(), 1u64) + SE_MENU_CELL_PAD
+    assert se_menu_cell_w(2u64) == uitext_width("Run".clone(), 1u64) + SE_MENU_CELL_PAD
+    // Prefix-sum origins + the strip span (the underline rule's width).
+    assert se_menu_cell_x0(0u64) == 0u64
+    assert se_menu_cell_x0(1u64) == 23u64
+    assert se_menu_cell_x0(2u64) == 46u64
+    assert se_menu_strip_w() == 65u64
+}
+
+test "scene-editor: menu title bands are half-open inside the bar band only" {
+    // The bar band is y [0, SE_LAYOUT_MENUBAR_H); the x bands are the packed
+    // cells [0,23) [23,46) [46,65). Every edge probes both sides.
+    assert se_menu_title_at(0u64, 0u64) == 0i64   // first px of File
+    assert se_menu_title_at(22u64, 19u64) == 0i64 // last px of File's cell
+    assert se_menu_title_at(23u64, 10u64) == 1i64 // Edit starts
+    assert se_menu_title_at(45u64, 10u64) == 1i64 // last px of Edit
+    assert se_menu_title_at(46u64, 10u64) == 2i64 // Run starts
+    assert se_menu_title_at(64u64, 10u64) == 2i64 // last px of Run
+    assert se_menu_title_at(65u64, 10u64) == -1i64 // past the strip
+    assert se_menu_title_at(100u64, 10u64) == -1i64 // empty bar area (AB's point)
+    // The band bounds: the underline-rule row and below belong to NO title.
+    assert se_menu_title_at(10u64, 19u64) == 0i64
+    assert se_menu_title_at(10u64, 20u64) == -1i64 // MENUBAR_H out
+    assert se_menu_title_at(10u64, 300u64) == -1i64
+}
+
+test "scene-editor: dropdown rects open under their title at the widest-item width" {
+    // The part-15 anchor correction: dropdown_x0 == the title cell's origin.
+    // Widths: File max(New,Open,Save,Quit)=15+12=27; Edit
+    // max(...,"Delete Subtree")=55+12=67; Run max(Play,Stop)=15+12=27.
+    assert se_menu_dropdown_x0(0u64) == 0u64
+    assert se_menu_dropdown_x0(1u64) == 23u64
+    assert se_menu_dropdown_x0(2u64) == 46u64
+    assert se_menu_dropdown_w(0u64) == 27u64
+    assert se_menu_dropdown_w(1u64) == 67u64
+    assert se_menu_dropdown_w(2u64) == 27u64
+    assert se_menu_dropdown_w(9u64) == 0u64 // unknown menu fails closed
+    // The width formula parity (widest item + padding, never hardcoded).
+    assert se_menu_dropdown_w(1u64) == uitext_width("Delete Subtree".clone(), 1u64) + SE_MENU_DROP_PAD
+    // Item counts match the keyboard navigation's per-menu bound shapes.
+    assert se_menu_item_count(0u64) == 4u64
+    assert se_menu_item_count(1u64) == 5u64
+    assert se_menu_item_count(2u64) == 2u64
+    assert se_menu_item_count(9u64) == 0u64
+}
+
+test "scene-editor: dropdown item bands are half-open from the bar bottom" {
+    // Rows resolve top-to-bottom at SE_MENU_ITEM_H from MENUBAR_H (20):
+    // File rows [20,34) [34,48) [48,62) [62,76); the rect x [0,27).
+    assert se_menu_item_at(0u64, 0u64, 20u64) == 0i64  // New: top edge in
+    assert se_menu_item_at(0u64, 26u64, 33u64) == 0i64 // last px of New
+    assert se_menu_item_at(0u64, 5u64, 34u64) == 1i64  // Open starts
+    assert se_menu_item_at(0u64, 5u64, 48u64) == 2i64  // Save
+    assert se_menu_item_at(0u64, 5u64, 62u64) == 3i64  // Quit
+    assert se_menu_item_at(0u64, 5u64, 75u64) == 3i64  // last px of Quit
+    assert se_menu_item_at(0u64, 5u64, 76u64) == -1i64 // past the list
+    assert se_menu_item_at(0u64, 27u64, 30u64) == -1i64 // past the width
+    assert se_menu_item_at(0u64, 10u64, 19u64) == -1i64 // above the rect
+    // Edit: 5 rows over [20,90), x [23,90).
+    assert se_menu_item_at(1u64, 23u64, 20u64) == 0i64
+    assert se_menu_item_at(1u64, 89u64, 89u64) == 4i64 // Redo: last px corner
+    assert se_menu_item_at(1u64, 89u64, 90u64) == -1i64
+    assert se_menu_item_at(1u64, 22u64, 30u64) == -1i64 // left of the rect
+    // Run: 2 rows over [20,48), x [46,73).
+    assert se_menu_item_at(2u64, 46u64, 20u64) == 0i64
+    assert se_menu_item_at(2u64, 72u64, 47u64) == 1i64
+    assert se_menu_item_at(2u64, 72u64, 48u64) == -1i64
+    assert se_menu_item_at(2u64, 73u64, 30u64) == -1i64
+    // Unknown menu fails closed.
+    assert se_menu_item_at(9u64, 10u64, 30u64) == -1i64
+}
+
+test "scene-editor: menu vocabulary matches the painted menus element-wise" {
+    // The strings the render layer builds its PopMenus from, pinned
+    // element-wise (never folded): titles + every item list + the fail-closed
+    // out-of-range forms.
+    assert se_menu_title(0u64) == "File"
+    assert se_menu_title(1u64) == "Edit"
+    assert se_menu_title(2u64) == "Run"
+    assert se_menu_title(9u64) == ""
+    assert se_menu_item(0u64, 0u64) == "New"
+    assert se_menu_item(0u64, 1u64) == "Open"
+    assert se_menu_item(0u64, 2u64) == "Save"
+    assert se_menu_item(0u64, 3u64) == "Quit"
+    assert se_menu_item(0u64, 4u64) == ""
+    assert se_menu_item(1u64, 0u64) == "Add Node"
+    assert se_menu_item(1u64, 1u64) == "Delete Node"
+    assert se_menu_item(1u64, 2u64) == "Delete Subtree"
+    assert se_menu_item(1u64, 3u64) == "Undo"
+    assert se_menu_item(1u64, 4u64) == "Redo"
+    assert se_menu_item(1u64, 5u64) == ""
+    assert se_menu_item(2u64, 0u64) == "Play"
+    assert se_menu_item(2u64, 1u64) == "Stop"
+    assert se_menu_item(2u64, 2u64) == ""
+    assert se_menu_item(9u64, 0u64) == ""
+}
+
+test "scene-editor: menu chrome and pane/splitter hit layers stay disjoint" {
+    // The composition guard: a point in the menu bar band hits NO pane and NO
+    // splitter (the click router's pane resolution never sees menu presses),
+    // and a point below the bar band hits NO title. The dropdown rect MAY
+    // overlap pane rects by design (while a menu is open the app owns every
+    // press - the outside-click-close convention) - that overlap is app-level
+    // semantics, not core geometry, so this test pins only the bar-band
+    // disjointness both routers share.
+    let l = se_layout_default()
+    assert se_layout_hit_test(l, 10u64, 10u64) == SE_PANE_COUNT  // File band
+    assert se_layout_hit_test(l, 30u64, 10u64) == SE_PANE_COUNT  // Edit band
+    assert se_layout_hit_test(l, 50u64, 10u64) == SE_PANE_COUNT  // Run band
+    assert se_splitter_at(l, 10u64, 10u64) == SE_SPLIT_NONE
+    assert se_menu_title_at(10u64, 24u64) == -1i64 // COL_TOP: no title
+    assert se_menu_title_at(10u64, 584u64) == -1i64 // status band: no title
+    // The hover composition points: tree row 2 and property row 0 resolve
+    // through the SAME resolvers the click router uses (the hover pass adds
+    // no new geometry - it composes these two).
+    assert se_layout_hit_test(l, 100u64, 70u64) == SE_PANE_TREE
+    assert se_tree_row_at(3u64, 70u64) == 2i64
+    assert se_layout_hit_test(l, 300u64, 100u64) == SE_PANE_PROPS
+    assert se_prop_row_at(se_field_list().len(), 100u64) == 0i64
+}

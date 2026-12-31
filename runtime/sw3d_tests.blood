@@ -105,6 +105,419 @@ test "sw3d: renders are bit-deterministic" {
 }
 
 // ---------------------------------------------------------------------------
+// TRANSPARENT Z-SORT witnesses (Arc A deepening part 11): intra-draw-call
+// back-to-front sorting of transparent triangles + the depth-layer blend
+// marker. Oracles are hand-computed dyadic f32 trees (coverage 0.5 over a
+// BLACK background - every op exact or mid-bin-truncating, verified against
+// an f32-emulated mirror before pinning). The sort makes submission order
+// IRRELEVANT for distinct-depth transparent layers; equal-depth content
+// keeps submission order (stable tie-break); proper seams stay single-blend
+// (shared-edge pixels fall in one layer: both triangles interpolate the
+// SAME edge vertices, so their z agrees to ulp noise regardless of crease
+// angle). Every comparison is element-wise; the pre-existing witnesses
+// above are untouched (additive slice - all 17 still pass unchanged).
+// ---------------------------------------------------------------------------
+
+/// Part 11 stack witness mesh: TWO full-screen quads in ONE mesh (one draw
+/// call = intra-call sorting). The FAR quad sits at z = -0.25 and routes uv
+/// into the RED texel half (u in [0, 0.4]); the NEAR quad sits at z = near_z
+/// and routes into the GREEN half (u in [0.6, 1.0]) - pair with
+/// swfid_rg_atlas() (2x1 [RED, GREEN]). Callers pass near_z = -0.75 for the
+/// stacking oracle (layer separation 0.5 >> SW_LAYER_EPS) or -0.25005 for
+/// the sub-threshold collapse (separation 5e-5 < SW_LAYER_EPS). Winding
+/// CCW-from-outside like swmq_full. near_first swaps the submission order of
+/// the two triangle pairs - the sort must make it irrelevant.
+fn swsort_stack_mesh(near_first: bool, near_z: f32) -> Mesh {
+    let m = mesh_new()
+    // Far quad (z = -0.25), uv u in [0, 0.4] (red texel).
+    mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, -0.25f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(1.0f32, 1.0f32, -0.25f32), v3(0.0f32, 0.0f32, 1.0f32), 0.4f32, 0.0f32)
+    mesh_add_vert(mut m, v3(1.0f32, -1.0f32, -0.25f32), v3(0.0f32, 0.0f32, 1.0f32), 0.4f32, 1.0f32)
+    mesh_add_vert(mut m, v3(-1.0f32, -1.0f32, -0.25f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+    // Near quad (z = near_z), uv u in [0.6, 1.0] (green texel).
+    mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, near_z), v3(0.0f32, 0.0f32, 1.0f32), 0.6f32, 0.0f32)
+    mesh_add_vert(mut m, v3(1.0f32, 1.0f32, near_z), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(1.0f32, -1.0f32, near_z), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 1.0f32)
+    mesh_add_vert(mut m, v3(-1.0f32, -1.0f32, near_z), v3(0.0f32, 0.0f32, 1.0f32), 0.6f32, 1.0f32)
+    if near_first {
+        // Near pair submitted first (verts 4-7), then far (verts 0-3).
+        mesh_add_idx(mut m, 4u16)
+        mesh_add_idx(mut m, 7u16)
+        mesh_add_idx(mut m, 6u16)
+        mesh_add_idx(mut m, 4u16)
+        mesh_add_idx(mut m, 6u16)
+        mesh_add_idx(mut m, 5u16)
+        mesh_add_idx(mut m, 0u16)
+        mesh_add_idx(mut m, 3u16)
+        mesh_add_idx(mut m, 2u16)
+        mesh_add_idx(mut m, 0u16)
+        mesh_add_idx(mut m, 2u16)
+        mesh_add_idx(mut m, 1u16)
+    } else {
+        mesh_add_idx(mut m, 0u16)
+        mesh_add_idx(mut m, 3u16)
+        mesh_add_idx(mut m, 2u16)
+        mesh_add_idx(mut m, 0u16)
+        mesh_add_idx(mut m, 2u16)
+        mesh_add_idx(mut m, 1u16)
+        mesh_add_idx(mut m, 4u16)
+        mesh_add_idx(mut m, 7u16)
+        mesh_add_idx(mut m, 6u16)
+        mesh_add_idx(mut m, 4u16)
+        mesh_add_idx(mut m, 6u16)
+        mesh_add_idx(mut m, 5u16)
+    }
+    return m
+}
+
+/// Part 11 tie-break witness mesh: TWO COPLANAR full-height quads (all four
+/// triangles' centroid ndc z = 0 EXACTLY: identity vp, z=0 plane) overlapping
+/// in the band ndc x in (-0.2, 0.2). Quad A (x in [-1, 0.2]) routes uv into
+/// the RED texel half (u in [0, 0.4]); quad B (x in [-0.2, 1]) into GREEN
+/// (u in [0.6, 1.0]) - pair with swfid_rg_atlas(). b_first swaps the
+/// submission order: the stable sort preserves it, and the layer gate
+/// composites the FIRST covering quad only (equal z is not strictly nearer
+/// by SW_LAYER_EPS), so the overlap band shows whichever quad went first.
+fn swsort_coplanar_mesh(b_first: bool) -> Mesh {
+    let m = mesh_new()
+    // Quad A: x in [-1, 0.2], uv u in [0, 0.4] (red texel).
+    mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(0.2f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.4f32, 0.0f32)
+    mesh_add_vert(mut m, v3(0.2f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.4f32, 1.0f32)
+    mesh_add_vert(mut m, v3(-1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+    // Quad B: x in [-0.2, 1], uv u in [0.6, 1.0] (green texel).
+    mesh_add_vert(mut m, v3(-0.2f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.6f32, 0.0f32)
+    mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 1.0f32)
+    mesh_add_vert(mut m, v3(-0.2f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.6f32, 1.0f32)
+    if b_first {
+        mesh_add_idx(mut m, 4u16)
+        mesh_add_idx(mut m, 7u16)
+        mesh_add_idx(mut m, 6u16)
+        mesh_add_idx(mut m, 4u16)
+        mesh_add_idx(mut m, 6u16)
+        mesh_add_idx(mut m, 5u16)
+        mesh_add_idx(mut m, 0u16)
+        mesh_add_idx(mut m, 3u16)
+        mesh_add_idx(mut m, 2u16)
+        mesh_add_idx(mut m, 0u16)
+        mesh_add_idx(mut m, 2u16)
+        mesh_add_idx(mut m, 1u16)
+    } else {
+        mesh_add_idx(mut m, 0u16)
+        mesh_add_idx(mut m, 3u16)
+        mesh_add_idx(mut m, 2u16)
+        mesh_add_idx(mut m, 0u16)
+        mesh_add_idx(mut m, 2u16)
+        mesh_add_idx(mut m, 1u16)
+        mesh_add_idx(mut m, 4u16)
+        mesh_add_idx(mut m, 7u16)
+        mesh_add_idx(mut m, 6u16)
+        mesh_add_idx(mut m, 4u16)
+        mesh_add_idx(mut m, 6u16)
+        mesh_add_idx(mut m, 5u16)
+    }
+    return m
+}
+
+test "sw3d-sort: back-to-front stack composites exactly (submission-order invariant)" {
+    // Part 11 oracle, hand-computed dyadic chain (f32-mirror-verified):
+    // FAR quad red-texel @ coverage 0.5 at z=-0.25, NEAR quad green-texel
+    // @ 0.5 at z=-0.75 (smaller z = nearer), both full-screen over BLACK.
+    // Back-to-front draw (far first, whatever the submission order):
+    //   far : out = 0.5*(1,0,0) + 0.5*(0,0,0)       = (0.5, 0, 0) -> (127, 0, 0)
+    //   near: out = 0.5*(0,1,0) + (127/255,0,0)*0.5 = (0.24902, 0.5, 0)
+    //         -> (63, 127, 0)  (trunc 63.5 / 127.5)
+    // The sort makes the SUBMISSION ORDER IRRELEVANT for transparent-vs-
+    // transparent: both orders render BYTE-IDENTICALLY. Teeth: with the
+    // sort disabled the near-first order blends near over black and the
+    // far fragment is then rejected by the layer gate (z=-0.25 is not
+    // strictly nearer than -0.75) -> (0, 127, 0), firing the scan.
+    let mat = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 0.5f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    let atlas = swfid_rg_atlas()
+    let ident = swmq_ident()
+    // Order 1: far pair submitted first.
+    let fa = fb_new(32u64, 32u64)
+    fb_clear(mut fa, 0u8, 0u8, 0u8)
+    let da = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    let na = fb_draw_mesh_3d_sw_mat(mut fa, swsort_stack_mesh(false, -0.75f32), ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut da, atlas.view_of(), 2u64, 1u64, mat)
+    assert na == 4u64
+    // Order 2: near pair submitted first - the sort must canonicalize.
+    let fb2 = fb_new(32u64, 32u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    let d2 = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    let n2 = fb_draw_mesh_3d_sw_mat(mut fb2, swsort_stack_mesh(true, -0.75f32), ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d2, atlas.view_of(), 2u64, 1u64, mat)
+    assert n2 == 4u64
+    // Both orders: EVERY pixel carries the two-layer stack (63, 127, 0).
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == 63u8
+        assert fa.px[i + 1u64] == 127u8
+        assert fa.px[i + 2u64] == 0u8
+        assert fa.px[i + 3u64] == 255u8
+        assert fb2.px[i] == fa.px[i]
+        assert fb2.px[i + 1u64] == fa.px[i + 1u64]
+        assert fb2.px[i + 2u64] == fa.px[i + 2u64]
+        assert fb2.px[i + 3u64] == fa.px[i + 3u64]
+        i = i + 4u64
+    }
+    // The PBR material entry SHARES the sort construction: the same scene
+    // renders byte-identically through fb_draw_mesh_3d_sw_pbr_mat (the
+    // unlit bypass makes the shade tree equal too).
+    let fp = fb_new(32u64, 32u64)
+    fb_clear(mut fp, 0u8, 0u8, 0u8)
+    let dp = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    let np = fb_draw_mesh_3d_sw_pbr_mat(mut fp, swsort_stack_mesh(false, -0.75f32), ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut dp, atlas.view_of(), 2u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat)
+    assert np == 4u64
+    let j = 0u64
+    while j < fp.px.len() {
+        assert fp.px[j] == fa.px[j]
+        assert fp.px[j + 1u64] == fa.px[j + 1u64]
+        assert fp.px[j + 2u64] == fa.px[j + 2u64]
+        assert fp.px[j + 3u64] == fa.px[j + 3u64]
+        j = j + 4u64
+    }
+}
+
+test "sw3d-sort: coplanar seam pixels blend once (diagonal scan)" {
+    // swmq_full's two triangles share the V0-V2 diagonal, which projects
+    // to the screen line y = x (identity vp, 64x64): pixel (32,32)
+    // (center 32.5, 32.5) lies EXACTLY on it and is covered by BOTH
+    // triangles (inclusive edge test - the part-10 seam case). Gray 0.5 at
+    // coverage 0.5 over BLACK: single blend -> trunc(0.5*0.5*255) = 63; a
+    // double blend would quantize to trunc((0.25 + (63/255)*0.5)*255) = 95.
+    // The whole-frame scan admits ONLY {black, 63-gray}: any seam
+    // double-blend (95) fires. This is the part-10 coverage-marker's dedup
+    // surviving the part-11 layer marker: shared-edge pixels fall in ONE
+    // depth layer (both triangles interpolate the same edge vertices, z
+    // agrees to ulp noise) and composite once.
+    let m = swmq_full()
+    let mat = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, albedo_a: 0.5f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let depth = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_mat(mut fb, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut depth, Vec.filled<u8>(4u64, 255u8).view_of(), 1u64, 1u64, mat)
+    assert n == 2u64
+    // The seam pixel itself: single-blended gray, NOT the 95 a double
+    // blend would produce.
+    assert swpix(fb, 32u64, 32u64, 0u64) == 63u8
+    assert swpix(fb, 32u64, 32u64, 1u64) == 63u8
+    assert swpix(fb, 32u64, 32u64, 2u64) == 63u8
+    assert swpix(fb, 32u64, 32u64, 3u64) == 255u8
+    // Whole-frame scan: every pixel is untouched black or single-blend
+    // gray - no third value anywhere.
+    let gray = 0u64
+    let i = 0u64
+    while i < fb.px.len() {
+        if fb.px[i] == 63u8 && fb.px[i + 1u64] == 63u8 && fb.px[i + 2u64] == 63u8 && fb.px[i + 3u64] == 255u8 {
+            gray = gray + 1u64
+        } else {
+            assert fb.px[i] == 0u8 && fb.px[i + 1u64] == 0u8 && fb.px[i + 2u64] == 0u8 && fb.px[i + 3u64] == 255u8
+        }
+        i = i + 4u64
+    }
+    assert gray > 3000u64
+}
+
+test "sw3d-sort: equal-depth overlap keeps submission order (stable tie-break)" {
+    // Two COPLANAR quads (all four triangles' centroid ndc z = 0 EXACTLY)
+    // overlapping in the band ndc x in (-0.2, 0.2): the stable sort
+    // preserves submission order, and the layer gate composites the FIRST
+    // covering quad only (equal z is not strictly nearer by
+    // SW_LAYER_EPS). Quad A routes uv into the RED texel half, quad B into
+    // GREEN - the overlap band therefore shows whichever quad was
+    // submitted FIRST. Coplanar Z-fighting resolves deterministically by
+    // submission order: the part-10 cov marker's first-wins semantics,
+    // extended from seams to coplanar overlaps (documented tie-break).
+    let mat = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 0.5f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    let atlas = swfid_rg_atlas()
+    let ident = swmq_ident()
+    // Order (A, B): overlap shows RED (A first).
+    let fa = fb_new(64u64, 64u64)
+    fb_clear(mut fa, 0u8, 0u8, 0u8)
+    let da = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let na = fb_draw_mesh_3d_sw_mat(mut fa, swsort_coplanar_mesh(false), ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut da, atlas.view_of(), 2u64, 1u64, mat)
+    assert na == 4u64
+    // A-only region: red @ 0.5 over black.
+    assert swpix(fa, 10u64, 32u64, 0u64) == 127u8
+    assert swpix(fa, 10u64, 32u64, 1u64) == 0u8
+    // Overlap band: RED (A submitted first wins the single layer blend).
+    assert swpix(fa, 32u64, 32u64, 0u64) == 127u8
+    assert swpix(fa, 32u64, 32u64, 1u64) == 0u8
+    assert swpix(fa, 32u64, 32u64, 2u64) == 0u8
+    // B-only region: green @ 0.5 over black.
+    assert swpix(fa, 50u64, 32u64, 1u64) == 127u8
+    // Order (B, A): the SAME band now shows GREEN - the stable sort kept
+    // the new submission order (equal centroids), proving the tie-break
+    // discriminates stability rather than always picking one quad.
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    let d2 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let n2 = fb_draw_mesh_3d_sw_mat(mut fb2, swsort_coplanar_mesh(true), ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d2, atlas.view_of(), 2u64, 1u64, mat)
+    assert n2 == 4u64
+    assert swpix(fb2, 32u64, 32u64, 0u64) == 0u8
+    assert swpix(fb2, 32u64, 32u64, 1u64) == 127u8
+    assert swpix(fb2, 32u64, 32u64, 2u64) == 0u8
+    // A-only and B-only regions are order-invariant (single-quad coverage).
+    assert swpix(fb2, 10u64, 32u64, 0u64) == 127u8
+    assert swpix(fb2, 50u64, 32u64, 1u64) == 127u8
+    // Determinism: the (A, B) order double-renders byte-identically.
+    let fb3 = fb_new(64u64, 64u64)
+    fb_clear(mut fb3, 0u8, 0u8, 0u8)
+    let d3 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb3, swsort_coplanar_mesh(false), ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d3, atlas.view_of(), 2u64, 1u64, mat)
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == fb3.px[i]
+        i = i + 1u64
+    }
+}
+
+test "sw3d-sort: creased seam single-blends; sub-threshold layers collapse" {
+    // Pass 1 (CREASED seam): two triangles sharing the edge A-B (screen
+    // (0,0)-(32,32), the main diagonal: pixel (16,16), center (16.5, 16.5),
+    // lies exactly on it) but on DIFFERENT planes - tri2's off-edge vertex
+    // C2 sits at z = -0.5 (a crease). Seam vertices are DUPLICATED (gltf
+    // precedent) so each triangle routes uv into its own texel half: tri1
+    // RED (centroid z 0, drawn first by the descending sort), tri2 GREEN
+    // (centroid z -1/6). At the seam pixel both triangles interpolate the
+    // SAME edge vertices: their z agrees EXACTLY (f32-mirror-verified: the
+    // off-edge vertex weight vanishes - 0.0, not even ulp noise), so the
+    // layer gate suppresses tri2 - the pixel stays tri1's single-blended
+    // (127, 0, 0); a leaked tri2 blend would give (63, 127, 0). The crease
+    // angle does NOT matter: seam z-agreement is structural.
+    let mat = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 0.5f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    let atlas = swfid_rg_atlas()
+    let crease = mesh_new()
+    // tri1 (RED): A(-1,1,0) B(1,-1,0) C1(-1,-1,0), flat z=0.
+    mesh_add_vert(mut crease, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    mesh_add_vert(mut crease, v3(1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.4f32, 0.0f32)
+    mesh_add_vert(mut crease, v3(-1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+    // tri2 (GREEN): duplicated seam verts A2/B2 + C2(1,1,-0.5) (creased).
+    mesh_add_vert(mut crease, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.6f32, 0.0f32)
+    mesh_add_vert(mut crease, v3(1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    mesh_add_vert(mut crease, v3(1.0f32, 1.0f32, -0.5f32), v3(0.0f32, 0.0f32, 1.0f32), 0.6f32, 1.0f32)
+    mesh_add_idx(mut crease, 0u16)
+    mesh_add_idx(mut crease, 1u16)
+    mesh_add_idx(mut crease, 2u16)
+    mesh_add_idx(mut crease, 3u16)
+    mesh_add_idx(mut crease, 4u16)
+    mesh_add_idx(mut crease, 5u16)
+    let fb = fb_new(32u64, 32u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let depth = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_mat(mut fb, crease, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut depth, atlas.view_of(), 2u64, 1u64, mat)
+    assert n == 2u64
+    // Seam pixel: tri1's single-blended red SURVIVES (tri2 suppressed).
+    assert swpix(fb, 16u64, 16u64, 0u64) == 127u8
+    assert swpix(fb, 16u64, 16u64, 1u64) == 0u8
+    assert swpix(fb, 16u64, 16u64, 2u64) == 0u8
+    // tri1-only and tri2-only pixels carry their own single-blend colors
+    // (the triangles ARE drawn and uv-routed - sanity against a wholesale
+    // skip): tri1 side (x < y): (8,20); tri2 side (x > y): (20,8).
+    assert swpix(fb, 8u64, 20u64, 0u64) == 127u8
+    assert swpix(fb, 8u64, 20u64, 1u64) == 0u8
+    assert swpix(fb, 20u64, 8u64, 0u64) == 0u8
+    assert swpix(fb, 20u64, 8u64, 1u64) == 127u8
+    // Pass 2 (THRESHOLD contrast): the stack mesh with the near quad moved
+    // to z = -0.25005 - layer separation 5e-5, BELOW SW_LAYER_EPS (1e-4):
+    // the near quad collapses into the far quad's layer and is suppressed
+    // -> the frame carries ONLY the far quad's (127, 0, 0), where T1's
+    // 0.5-separated stack gave (63, 127, 0). The threshold, pinned.
+    let fb2 = fb_new(32u64, 32u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    let d2 = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    let n2 = fb_draw_mesh_3d_sw_mat(mut fb2, swsort_stack_mesh(false, -0.25005f32), swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d2, atlas.view_of(), 2u64, 1u64, mat)
+    assert n2 == 4u64
+    assert swpix(fb2, 16u64, 16u64, 0u64) == 127u8
+    assert swpix(fb2, 16u64, 16u64, 1u64) == 0u8
+    assert swpix(fb2, 16u64, 16u64, 2u64) == 0u8
+}
+
+test "sw3d-sort: opaque-only material calls are order-invariant (sort skipped)" {
+    // The trigger keeps fully-opaque draws (albedo_a >= 1, no texture) on
+    // the historical path: NO sort, NO marker allocation. This witness pins
+    // the OUTPUT neutrality: the stack mesh under an OPAQUE material renders
+    // byte-identically under BOTH submission orders (the depth test resolves
+    // the layers - the near quad's opaque overwrite wins every pixel), and
+    // equals the exact unlit overwrite bytes (0.25, 0.5, 0.75) -> (63, 127,
+    // 191). HONEST ACCOUNTING: byte-level output cannot distinguish "sort
+    // skipped" from "sort ran but output invariant" - the skip itself is
+    // structural (the trigger guard around swtri_order's merge); what this
+    // witness proves is that the opaque path's BYTES never moved, and the
+    // pre-existing opaque-material tests passing unchanged are the
+    // byte-identity evidence for the historical fixtures.
+    let mat = Sw3DMat { albedo_r: 0.25f32, albedo_g: 0.5f32, albedo_b: 0.75f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let ident = swmq_ident()
+    let fa = fb_new(32u64, 32u64)
+    fb_clear(mut fa, 0u8, 0u8, 0u8)
+    let da = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    let na = fb_draw_mesh_3d_sw_mat(mut fa, swsort_stack_mesh(false, -0.75f32), ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut da, white.view_of(), 1u64, 1u64, mat)
+    assert na == 4u64
+    let fb2 = fb_new(32u64, 32u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    let d2 = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    let n2 = fb_draw_mesh_3d_sw_mat(mut fb2, swsort_stack_mesh(true, -0.75f32), ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d2, white.view_of(), 1u64, 1u64, mat)
+    assert n2 == 4u64
+    // Every pixel: the near quad's opaque overwrite, exact bytes, both
+    // orders byte-identical.
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == 63u8
+        assert fa.px[i + 1u64] == 127u8
+        assert fa.px[i + 2u64] == 191u8
+        assert fa.px[i + 3u64] == 255u8
+        assert fb2.px[i] == fa.px[i]
+        assert fb2.px[i + 1u64] == fa.px[i + 1u64]
+        assert fb2.px[i + 2u64] == fa.px[i + 2u64]
+        assert fb2.px[i + 3u64] == fa.px[i + 3u64]
+        i = i + 4u64
+    }
+}
+
+test "sw3d-sort: sorted multi-layer renders are byte-deterministic" {
+    // Double-render of the two-layer stack scene under a LIT textured
+    // material (the sorted path's read-modify-write chain across TWO blend
+    // layers): element-wise identical framebuffer bytes - the determinism
+    // guarantee extends to the sort + layer-marker path. Per-texel colors
+    // differ so the stack is visible in the bytes (not a uniform wash).
+    let atlas = Vec.filled<u8>(8u64, 0u8)
+    atlas[0u64] = 200u8
+    atlas[1u64] = 100u8
+    atlas[2u64] = 50u8
+    atlas[3u64] = 255u8
+    atlas[4u64] = 50u8
+    atlas[5u64] = 200u8
+    atlas[6u64] = 100u8
+    atlas[7u64] = 255u8
+    let mat = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 0.5f32, metallic: 0.25f32, roughness: 0.5f32, emission_r: 0.125f32, emission_g: 0.0f32, emission_b: 0.0625f32, unlit: false, use_tex: true }
+    let fa = fb_new(48u64, 48u64)
+    fb_clear(mut fa, 0u8, 0u8, 0u8)
+    let da = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_mat(mut fa, swsort_stack_mesh(false, -0.75f32), swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut da, atlas.view_of(), 2u64, 1u64, mat)
+    assert n == 4u64
+    let fb2 = fb_new(48u64, 48u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    let db = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb2, swsort_stack_mesh(false, -0.75f32), swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut db, atlas.view_of(), 2u64, 1u64, mat)
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == fb2.px[i]
+        i = i + 1u64
+    }
+    let painted = 0u64
+    let j = 0u64
+    while j < fa.px.len() {
+        if fa.px[j + 3u64] == 255u8 && (fa.px[j] != 0u8 || fa.px[j + 1u64] != 0u8 || fa.px[j + 2u64] != 0u8) {
+            painted = painted + 1u64
+        }
+        j = j + 4u64
+    }
+    assert painted > 100u64
+}
+
+// ---------------------------------------------------------------------------
 // MATERIAL-AWARE LANE witnesses (Arc A deepening part 9): the additive
 // fb_draw_mesh_3d_sw_mat / fb_draw_mesh_3d_sw_pbr_mat entries consume the
 // imported material knobs - albedo factor x texture, emission ADDED over the
