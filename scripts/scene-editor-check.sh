@@ -7,10 +7,14 @@
 #      (NIUBEE_SCENE_EDITOR_SCRIPT): happy-path editing + save, app-level
 #      undo/redo fidelity, refusal forms with untouched-document proof,
 #      run-to-run determinism (saved JSON + BMP byte identity), legacy v2
-#      seed migration on open, and the glTF import leg (hierarchy.glb ->
+#      seed migration on open, the glTF import leg (hierarchy.glb ->
 #      4 nodes / 3 raw meshes, undoable replace) with a preview-pane pixel
 #      witness (imported-scene BMP differs from empty-scene BMP - the 3D
-#      preview really rasterizes mesh nodes).
+#      preview really rasterizes mesh nodes), the inline-edit commit flow
+#      (editopen/edittypes/editcommit through the line-edit kernels into
+#      plain RENAME/ADD commands), hierarchy-aware navigation (pre-order
+#      vertical walking + collapse/expand with marker-level selection
+#      assertions), and subtree removal.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -250,4 +254,117 @@ if cmp -s "$WORK/runF/scene_editor.bmp" "$WORK/runG/scene_editor.bmp"; then
 fi
 echo "scenario F green (glTF import 4/3, undoable replace, preview pixels differ)"
 
-echo "scene-editor check: all stages green (core oracles + 6 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario H: inline-edit commit flow (stage 2) - the scripted
+# equivalent of typing: editopen prefills from the session,
+# edittypes runs the line-edit kernel (le_type), editcommit
+# translates the buffer into a PLAIN RENAME / ADD command (the
+# exact grammar the keyboard commit path uses). Refusal forms:
+# commit with the field closed, rename collision, and the
+# no-trace proof (collision commit + cancel leave the doc
+# byte-identical).
+# ---------------------------------------------------------------
+cat > "$WORK/h.script" <<'EOF'
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+editopen rename
+editclear
+edittypes Beta
+editcommit
+save SCENE_H1
+editopen add
+editclear
+edittypes Kid
+editcommit
+save SCENE_H2
+editcommit
+select 0
+editopen rename
+editclear
+edittypes Beta
+editcommit
+editopen add
+editcancel
+save SCENE_H3
+EOF
+sed -i '' -e "s|SCENE_H1|$WORK/h1.json|" -e "s|SCENE_H2|$WORK/h2.json|" -e "s|SCENE_H3|$WORK/h3.json|" "$WORK/h.script" 2>/dev/null || sed -i -e "s|SCENE_H1|$WORK/h1.json|" -e "s|SCENE_H2|$WORK/h2.json|" -e "s|SCENE_H3|$WORK/h3.json|" "$WORK/h.script"
+mkdir -p "$WORK/runH"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/h.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runH" "$APP" > "$WORK/h.out" 2>&1
+grep -q "^\[se\] edit open mode=rename node=1" "$WORK/h.out" || { echo "FAIL: scenario H rename-open marker missing"; exit 1; }
+grep -q "^\[se\] edit commit mode=0 rc=0 text=Beta" "$WORK/h.out" || { echo "FAIL: scenario H rename-commit marker missing"; exit 1; }
+grep -q '"name":"Beta","parent":"Root"' "$WORK/h1.json" || { echo "FAIL: rename commit not persisted"; exit 1; }
+grep -q "^\[se\] edit open mode=add parent_sel=1" "$WORK/h.out" || { echo "FAIL: scenario H add-open marker missing"; exit 1; }
+grep -q '"name":"Kid","parent":"Beta"' "$WORK/h2.json" || { echo "FAIL: add commit not persisted under selection"; exit 1; }
+# Refusals: commit with the field closed; rename collision (Beta exists).
+grep -q "^\[se\] refused op=editcommit reason=notopen" "$WORK/h.out" || { echo "FAIL: closed-field commit refusal missing"; exit 1; }
+grep -q "^\[se\] edit commit mode=0 rc=1 text=Beta" "$WORK/h.out" || { echo "FAIL: collision-commit refusal missing"; exit 1; }
+grep -q "^\[se\] edit cancel" "$WORK/h.out" || { echo "FAIL: cancel marker missing"; exit 1; }
+# No-trace proof: the collision commit and the cancel left the document
+# byte-identical to the post-add state.
+cmp "$WORK/h2.json" "$WORK/h3.json" || { echo "FAIL: edit refusals left a trace in the saved document"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/h.out" || { echo "FAIL: scenario H not green"; tail -5 "$WORK/h.out"; exit 1; }
+echo "scenario H green (inline-rename/add commit flow, collision + closed-field refusals pinned)"
+
+# ---------------------------------------------------------------
+# Scenario I: hierarchy-aware navigation (stage 3) - the scripted
+# equivalent of arrow keys through the SAME se_run_cmd dispatch.
+# Forest R>A>C, R>B inserted as R,A,B,C: pre-order rows are
+# R(0),A(1),C(3),B(2), so the down-chain from A must land on C(3)
+# (displayed adjacency), NOT B(2) (insertion adjacency - the old
+# linear-nav behavior). Collapse/expand and parent/child jumps are
+# asserted via marker lines; the final leg proves the no-selection
+# entry point (after removesub clears the selection, navdown
+# re-enters at the first visible row) and the sel= summary state.
+# ---------------------------------------------------------------
+cat > "$WORK/i.script" <<'EOF'
+new
+add R _ 0 0 0
+add A R 0 0 0
+add B R 0 0 0
+add C A 0 0 0
+navup
+navup
+navdown
+navdown
+navdown
+navdown
+navleft
+navright
+navleft
+navdown
+navup
+navleft
+navright
+navright
+navright
+removesub 3
+navdown
+EOF
+mkdir -p "$WORK/runI"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/i.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runI" "$APP" > "$WORK/i.out" 2>&1
+grep -q "^\[se\] nav dir=up from=3 to=1" "$WORK/i.out" || { echo "FAIL: scenario I pre-order up C->A missing"; exit 1; }
+grep -q "^\[se\] nav dir=up from=1 to=0" "$WORK/i.out" || { echo "FAIL: scenario I up A->R missing"; exit 1; }
+grep -q "^\[se\] nav dir=down from=0 to=1" "$WORK/i.out" || { echo "FAIL: scenario I down R->A missing"; exit 1; }
+# The load-bearing assertion: A's displayed next row is C(3), not B(2).
+grep -q "^\[se\] nav dir=down from=1 to=3" "$WORK/i.out" || { echo "FAIL: scenario I pre-order down A->C missing (nav not hierarchy-aware?)"; exit 1; }
+grep -q "^\[se\] nav dir=down from=3 to=2" "$WORK/i.out" || { echo "FAIL: scenario I down C->B missing"; exit 1; }
+grep -q "^\[se\] nav dir=down from=2 to=2" "$WORK/i.out" || { echo "FAIL: scenario I bottom-edge stay missing"; exit 1; }
+grep -q "^\[se\] nav dir=left node=2 act=parent" "$WORK/i.out" || { echo "FAIL: scenario I leaf-parent jump missing"; exit 1; }
+grep -q "^\[se\] nav dir=right node=0 act=child" "$WORK/i.out" || { echo "FAIL: scenario I first-child descent missing"; exit 1; }
+grep -q "^\[se\] nav dir=left node=1 act=collapse" "$WORK/i.out" || { echo "FAIL: scenario I collapse missing"; exit 1; }
+# Collapse-filtered walk: with A collapsed, A's next visible row is B(2).
+grep -q "^\[se\] nav dir=down from=1 to=2" "$WORK/i.out" || { echo "FAIL: scenario I collapse-filtered walk missing"; exit 1; }
+grep -q "^\[se\] nav dir=up from=2 to=1" "$WORK/i.out" || { echo "FAIL: scenario I up B->A missing"; exit 1; }
+grep -q "^\[se\] nav dir=left node=1 act=parent" "$WORK/i.out" || { echo "FAIL: scenario I collapsed-node parent jump missing"; exit 1; }
+grep -q "^\[se\] nav dir=right node=1 act=expand" "$WORK/i.out" || { echo "FAIL: scenario I expand missing"; exit 1; }
+grep -q "^\[se\] nav dir=right node=1 act=child" "$WORK/i.out" || { echo "FAIL: scenario I post-expand descent missing"; exit 1; }
+# No-selection entry: removesub cleared the selection; navdown re-enters at
+# the first visible row (-1 label proves the sentinel formatting).
+grep -q "^\[se\] nav dir=down from=-1 to=0" "$WORK/i.out" || { echo "FAIL: scenario I no-selection entry missing"; exit 1; }
+grep -q "^\[se\] frames=.* sel=0" "$WORK/i.out" || { echo "FAIL: scenario I final selection state missing"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/i.out" || { echo "FAIL: scenario I not green"; tail -5 "$WORK/i.out"; exit 1; }
+echo "scenario I green (pre-order nav + collapse/expand + no-selection entry, markers pinned)"
+
+echo "scene-editor check: all stages green (core oracles + 8 headless scenarios)"

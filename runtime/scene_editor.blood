@@ -62,6 +62,30 @@ pub const SE_OP_IMPORT_GLB: u64 = 11u64
 pub const SE_OP_QUIT: u64 = 12u64
 pub const SE_OP_STATUS: u64 = 13u64
 pub const SE_OP_SETFIELD: u64 = 14u64
+pub const SE_OP_REMOVE_SUBTREE: u64 = 15u64
+// Inline-edit opcodes (Arc D editor-usability cluster, stage 2). These are UI
+// operations: the inline edit BUFFER lives app-side (the pkg/ui State must
+// stay Copy), so se_parse_command accepts them for scripted scenarios but
+// se_apply REFUSES them - the editor app dispatches them through its own
+// se_run_cmd, exactly like the OPEN/SAVE/IMPORT_GLB/QUIT/STATUS family. The
+// COMMITTED operation itself reuses the plain RENAME / ADD commands (no
+// dedicated commit opcode): the inline field's commit path is byte-identical
+// to the script grammar path, which is what the headless scenarios pin.
+pub const SE_OP_EDIT_OPEN: u64 = 20u64
+pub const SE_OP_EDIT_TYPE: u64 = 21u64
+pub const SE_OP_EDIT_CLEAR: u64 = 22u64
+pub const SE_OP_EDIT_COMMIT: u64 = 23u64
+pub const SE_OP_EDIT_CANCEL: u64 = 24u64
+// Hierarchy-navigation opcodes (Arc D editor-usability cluster, stage 3). UI
+// operations like the edit family: parsed here for scripted scenarios,
+// REFUSED by se_apply, dispatched by the editor app (which owns the collapse
+// set and issues the resulting SELECT through se_apply). The pure resolvers
+// (se_visible_rows / se_nav_vertical) live below and are oracle-tested
+// directly; the app composes them.
+pub const SE_OP_NAV_UP: u64 = 16u64
+pub const SE_OP_NAV_DOWN: u64 = 17u64
+pub const SE_OP_NAV_LEFT: u64 = 18u64
+pub const SE_OP_NAV_RIGHT: u64 = 19u64
 
 // se_apply result codes.
 pub const SE_OK: u64 = 0u64
@@ -143,6 +167,37 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         let idx = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
         c.op = if op == "remove" { SE_OP_REMOVE } else { SE_OP_SELECT }
         c.num = idx.to_f32()
+        return .Some(c)
+    }
+    if op == "removesub" {
+        if toks.len() != 2u64 { return .None }
+        let idx = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
+        c.op = SE_OP_REMOVE_SUBTREE
+        c.num = idx.to_f32()
+        return .Some(c)
+    }
+    if op == "editopen" {
+        // Mode word validated at parse time (fail-closed): only rename/add.
+        if toks.len() != 2u64 { return .None }
+        if toks[1] != "rename" && toks[1] != "add" { return .None }
+        c.op = SE_OP_EDIT_OPEN
+        c.a = toks[1].clone()
+        return .Some(c)
+    }
+    if op == "edittypes" {
+        if toks.len() != 2u64 { return .None }
+        c.op = SE_OP_EDIT_TYPE
+        c.a = toks[1].clone()
+        return .Some(c)
+    }
+    if op == "editclear" || op == "editcommit" || op == "editcancel" {
+        if toks.len() != 1u64 { return .None }
+        c.op = if op == "editclear" { SE_OP_EDIT_CLEAR } else { if op == "editcommit" { SE_OP_EDIT_COMMIT } else { SE_OP_EDIT_CANCEL } }
+        return .Some(c)
+    }
+    if op == "navup" || op == "navdown" || op == "navleft" || op == "navright" {
+        if toks.len() != 1u64 { return .None }
+        c.op = if op == "navup" { SE_OP_NAV_UP } else { if op == "navdown" { SE_OP_NAV_DOWN } else { if op == "navleft" { SE_OP_NAV_LEFT } else { SE_OP_NAV_RIGHT } } }
         return .Some(c)
     }
     if op == "rename" {
@@ -441,6 +496,65 @@ pub fn se_tree_rows(d: SceneDoc) -> Vec<SeRow> {
     return rows
 }
 
+/// True when `idx` has a COLLAPSED strict ancestor (the TreeView kernel's
+/// visibility rule: a row shows iff every ancestor is expanded). The collapsed
+/// node ITSELF stays visible - only its descendants hide. Bounded by the
+/// ancestor chain length.
+fn se_row_hidden(d: SceneDoc, collapsed: Vec<u64>, idx: u64) -> bool {
+    let anc = se_ancestors(d, idx)
+    // Skip self (anc[0]): collapsing a node never hides the node itself.
+    let i = 1u64
+    while i < anc.len() {
+        if se_idx_in(collapsed, anc[i]) { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// The DISPLAYED tree rows: the pre-order forest walk (se_tree_rows) minus
+/// rows with a collapsed strict ancestor. This is the row list navigation
+/// must follow - the hierarchy-aware replacement for insertion-order linear
+/// stepping (the stage-3 gap: rows showed pre-order while arrows walked
+/// indices). `collapsed` holds node indices; an empty set shows everything.
+pub fn se_visible_rows(d: SceneDoc, collapsed: Vec<u64>) -> Vec<SeRow> {
+    let all = se_tree_rows(d)
+    let out = Vec.new<SeRow>()
+    let i = 0u64
+    while i < all.len() {
+        if !se_row_hidden(d, collapsed, all[i].node) { out.push(all[i]) }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Vertical navigation over the VISIBLE rows: from no selection, down takes
+/// the first row and up the last; from a selected row, step +/-1 in the
+/// displayed order (pre-order, collapse-filtered). Edges do NOT wrap (Godot
+/// parity): at the boundary the selection stays. A selection that is not
+/// among the visible rows (e.g. hidden by an ancestor collapse after a
+/// structural change) snaps to the first visible row - the recovery form.
+/// Returns the new selection (unchanged on edges / empty forest).
+pub fn se_nav_vertical(d: SceneDoc, collapsed: Vec<u64>, sel: u64, down: bool) -> u64 {
+    let rows = se_visible_rows(d, collapsed)
+    if rows.len() == 0u64 { return sel }
+    if sel == SE_NO_SEL {
+        return if down { rows[0].node } else { rows[rows.len() - 1u64].node }
+    }
+    let i = 0u64
+    while i < rows.len() {
+        if rows[i].node == sel {
+            if down {
+                if i + 1u64 < rows.len() { return rows[i + 1u64].node }
+                return sel
+            }
+            if i > 0u64 { return rows[i - 1u64].node }
+            return sel
+        }
+        i = i + 1u64
+    }
+    return rows[0].node
+}
+
 /// All property records owned by node `idx`, insertion order.
 pub fn se_props_of(d: SceneDoc, idx: u64) -> Vec<SiProp> {
     let out = Vec.new<SiProp>()
@@ -604,7 +718,8 @@ fn se_drop_node_at(mut d: SceneDoc, idx: u64) {
 }
 
 /// Remove a LEAF node (refused while it still has children - the explicit
-/// nt_remove invariant; subtree removal is a deferred follow-up). Repairs the
+/// nt_remove invariant; for Godot-style delete-subtree semantics use
+/// se_remove_subtree, which keeps this conservative form intact). Repairs the
 /// prop table via se_drop_node_at and records a snapshot entry.
 pub fn se_remove(mut s: EditorSession, idx: u64) -> bool {
     if idx >= s.doc.nodes.len() { return false }
@@ -619,6 +734,115 @@ pub fn se_remove(mut s: EditorSession, idx: u64) -> bool {
     }
     if s.selected == idx { s.selected = SE_NO_SEL }
     else if s.selected > idx { s.selected = s.selected - 1u64 }
+    se_sel_clamp(mut s)
+    s.dirty = true
+    return true
+}
+
+/// True when `v` lies in `list` (top level so the subtree walk keeps its
+/// nesting budget free - the nt_in_list precedent).
+fn se_idx_in(list: Vec<u64>, v: u64) -> bool {
+    let i = 0u64
+    while i < list.len() {
+        if list[i] == v { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// True when node `idx`'s parent NAME matches the name of any node in `group`.
+fn se_parent_hit(d: SceneDoc, idx: u64, group: Vec<u64>) -> bool {
+    let pname = d.nodes[idx].parent.clone()
+    if pname.len() == 0u64 { return false }
+    let i = 0u64
+    while i < group.len() {
+        if d.nodes[group[i]].name == pname { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Collect the subtree rooted at `idx`: self plus every node whose parent-name
+/// chain reaches idx. Name-keyed iterative closure (SceneDoc parents are
+/// names), bounded by node count; empty for unknown idx. The nt_remove_subtree
+/// precedent, adapted to the name-keyed document layer.
+fn se_subtree_indices(d: SceneDoc, idx: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if idx >= d.nodes.len() { return out }
+    out.push(idx)
+    let changed = true
+    while changed {
+        changed = false
+        let i = 0u64
+        while i < d.nodes.len() {
+            if !se_idx_in(out, i) && se_parent_hit(d, i, out) {
+                out.push(i)
+                changed = true
+            }
+            i = i + 1u64
+        }
+    }
+    return out
+}
+
+/// Remove a node TOGETHER WITH ITS WHOLE SUBTREE - Godot remove_child parity
+/// (the nt_remove_subtree precedent; se_remove keeps the conservative leaf-only
+/// form). Design decisions (Arc D editor-usability cluster):
+///   - ONE undoable step recording ONE snapshot entry capturing the full
+///     pre-state: undo restores the entire subtree byte-for-byte (the simplest
+///     history-friendly form; detach-children-to-parent is NOT implemented -
+///     Godot's actual behavior is delete-subtree, and detach remains a future
+///     candidate op);
+///   - ROOT removal is ALLOWED (Godot parity: any node may be deleted, scene
+///     root included; the editor can always rebuild via new/add);
+///   - refusal forms: unknown index, history capacity. Nothing else.
+/// Prop repair generalizes se_drop_node_at: records owned by removed nodes
+/// drop, survivors remap through the old-to-new index map, si_validate stays
+/// clean. Selection follows the node it pointed at, or clears when the
+/// selection lay inside the removed subtree.
+pub fn se_remove_subtree(mut s: EditorSession, idx: u64) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let gone = se_subtree_indices(s.doc, idx)
+    let pre = s.doc.clone()
+    // Rebuild the node table keeping survivors in order; old2new maps each
+    // surviving old index to its new position. Entries written for removed
+    // indices are never read: ownership is checked against `gone` first.
+    let n_old = s.doc.nodes.len()
+    let old2new = Vec.new<u64>()
+    let kept = Vec.new<SiNode>()
+    let oi = 0u64
+    while oi < n_old {
+        if se_idx_in(gone, oi) {
+            old2new.push(0u64)
+        } else {
+            old2new.push(kept.len())
+            kept.push(s.doc.nodes[oi].clone())
+        }
+        oi = oi + 1u64
+    }
+    s.doc.nodes = kept
+    let repaired = Vec.new<SiProp>()
+    let p = 0u64
+    while p < s.doc.props.len() {
+        let pr = s.doc.props[p].clone()
+        if se_idx_in(gone, pr.node) {
+            // dropped: the owner left with the subtree
+        } else {
+            repaired.push(SiProp { node: old2new[pr.node], key: pr.key.clone(), value: pr.value })
+        }
+        p = p + 1u64
+    }
+    s.doc.props = repaired
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    if s.selected != SE_NO_SEL && se_idx_in(gone, s.selected) {
+        s.selected = SE_NO_SEL
+    } else if s.selected != SE_NO_SEL {
+        s.selected = old2new[s.selected]
+    }
     se_sel_clamp(mut s)
     s.dirty = true
     return true
@@ -670,6 +894,25 @@ fn se_in_subtree(d: SceneDoc, idx: u64, candidate: u64) -> bool {
 /// SceneDoc requires parents to precede children in record order, so a node
 /// may only move under a parent with a strictly smaller index (documented
 /// MVP limitation; record reordering is a follow-up). Records a snapshot.
+///
+/// Stage-4 investigation (reorder-on-move DEFERRED, decision recorded here):
+/// lifting the forward-reference refusal requires shuffling the record table
+/// so the new parent precedes the moved node. The design is tractable - move
+/// the node's record to just after the parent's, survivors' relative order is
+/// preserved (descendants keep their post-node positions), selection remaps
+/// through the old-to-new index map, and the SNAP undo entry is immune to
+/// index shifts (whole-document restore). It was NOT landed because:
+///   1. NEUTRALITY CONFLICT: the standing oracle test pins the refusal
+///      (se_reparent(0, "S") == false for the forward case) and the shadow
+///      model mirrors it; lifting the refusal necessarily edits a pinned
+///      test, violating this cluster's "existing 17 tests unchanged" rule;
+///   2. si_validate ENFORCES the ordering (the dangling-parent check scans
+///      only k < i), so a reorder bug would surface as validation noise -
+///      real risk for a convenience feature;
+///   3. the refusal is safe-by-design: every legal backward move still works,
+///      and the editor can always rebuild. A future round landing reorder-
+///      on-move should update the pinned test + shadow branch in the same
+///      change (design sketch above is the implementation plan).
 pub fn se_reparent(mut s: EditorSession, idx: u64, move new_parent: str) -> bool {
     if idx >= s.doc.nodes.len() { return false }
     let par = if new_parent == "_" { "" } else { new_parent.clone() }
@@ -881,6 +1124,10 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
     }
     if cmd.op == SE_OP_REMOVE {
         let ok = se_remove(mut s, cmd.num.to_u64())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_REMOVE_SUBTREE {
+        let ok = se_remove_subtree(mut s, cmd.num.to_u64())
         return if ok { SE_OK } else { SE_REFUSED }
     }
     if cmd.op == SE_OP_RENAME {

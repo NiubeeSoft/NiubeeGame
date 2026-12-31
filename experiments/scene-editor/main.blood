@@ -29,20 +29,49 @@ namespace scene.editor
 //   saved-scene files are the element-wise oracle witnesses (compared by
 //   scripts/scene-editor-check.sh, optionally through scene-tool's dump).
 //
-// Interactive keys: ESC quit/close-menu · Up/Down select · Del/Backspace
-// remove · 'a' add node (auto-named under selection) · 'z'/'y' undo/redo ·
-// 's' save · 'n' new · 'o' open (NIUBEE_SCENE_EDITOR_SCENE) · 'f'/'e' File/
-// Edit menus (arrows navigate, Enter runs) · ',' '.' nudge X · '[' ']'
-// nudge Y. Rename/reparent/typed property edits live in the script grammar
-// (no inline text field in the MVP - documented gap).
+// Interactive keys (Arc D editor-usability cluster): ESC quit/close-menu (or
+// cancel an inline edit) · Up/Down HIERARCHY-AWARE tree navigation over the
+// displayed pre-order rows (se_nav_vertical + se_visible_rows; the old
+// insertion-order linear stepping is gone) · Left/Right collapse/expand or
+// parent/child jump (Godot shape) · Del/Backspace remove the selected LEAF
+// (subtree removal lives in the Edit menu / `removesub` grammar) · 'a' opens
+// the add-node inline field · F2 opens the rename inline field (typing goes
+// through the le_type/le_backspace kernels; Enter commits through the plain
+// RENAME/ADD grammar commands, Escape cancels) · 'z'/'y' undo/redo · 's'
+// save · 'n' new · 'o' open (NIUBEE_SCENE_EDITOR_SCENE) · 'f'/'e' File/Edit
+// menus (arrows navigate, Enter runs; Edit carries Delete Subtree) · ','
+// '.' nudge X · '[' ']' nudge Y. Reparent and typed property edits still
+// live in the script grammar (documented gap); reparent reorder-on-move is
+// DEFERRED with the design recorded on se_reparent.
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, Del, Add, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
 /// current value and issues a real SETFIELD instead.
 const SE_APP_NUDGE_X: u64 = 100u64
 const SE_APP_NUDGE_Y: u64 = 101u64
+// Inline-edit pseudo-opcodes (stage 2): the keystroke-driven variants that
+// carry no scripted-grammar form of their own. OPEN_RENAME/OPEN_ADD are the
+// interactive twins of `editopen rename|add`; TYPE_CH types ONE character
+// (the packed action queue carries the scalar); BACKSPACE runs the line-edit
+// kernel's delete. COMMIT/CANCEL reuse the core opcodes (scripted and
+// interactive paths converge on se_run_cmd).
+const SE_APP_EDIT_OPEN_RENAME: u64 = 102u64
+const SE_APP_EDIT_OPEN_ADD: u64 = 103u64
+const SE_APP_EDIT_TYPE_CH: u64 = 104u64
+const SE_APP_EDIT_BACKSPACE: u64 = 105u64
+
+/// Inline edit modes (EditState.mode).
+const SE_EDIT_MODE_RENAME: u64 = 0u64
+const SE_EDIT_MODE_ADD: u64 = 1u64
+
+/// Packed-action queue encoding: act = opcode * 1000 + payload. Payloads stay
+/// below 1000 (ASCII scalars <= 126); opcodes never reach 1000.
+const SE_ACT_MUL: u64 = 1000u64
+/// Action-queue capacity per frame. Overflow drops actions (documented: 16
+/// actions/frame far exceeds human input rates; key auto-repeat included).
+const SE_ACT_CAP: u64 = 16u64
 
 /// Request sentinel (distinct from every opcode).
 const SE_REQ_NONE: u64 = 18446744073709551615u64
@@ -61,6 +90,13 @@ const SE_SLOT: u32 = 1u32
     n_nodes: u64
     dirty: bool
     frames: u64
+    /// Mirror of the loop-owned EditState.active flag: draw() switches its
+    /// key bindings on it (typing keys route to the buffer while editing).
+    editing: bool
+    /// Packed UI action queue (nav + edit), FIFO within a frame; the loop
+    /// drains it through se_run_cmd in order after each poll batch.
+    act_q: [u64; 16]
+    act_qn: u64
 }
 
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -69,7 +105,56 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn st_new() -> State {
-    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64 }
+    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, act_q: [0u64; 16], act_qn: 0u64 }
+}
+
+/// Push one packed action onto the State queue (drop on overflow).
+fn st_push_act(mut s: State, op: u64, pay: u64) {
+    if s.act_qn < SE_ACT_CAP {
+        s.act_q[s.act_qn] = op * SE_ACT_MUL + pay
+        s.act_qn = s.act_qn + 1u64
+    }
+}
+
+/// Loop-owned inline edit state (stage 2). The pkg/ui State must stay Copy
+/// (m2 lesson), so the text BUFFER lives here and the Copy mirror carries only
+/// the active flag for draw()'s binding switch. Typing goes through the
+/// ui_control line-edit kernels (le_type/le_backspace - composed, not
+/// modified); commit translates the buffer into the SAME RENAME / ADD
+/// SeCommands the scripted hook uses, so the committed path is identical to
+/// the script grammar path by construction.
+struct EditState {
+    active: bool
+    mode: u64
+    buf: Vec<u8>
+    cursor: u64
+    /// Rename mode: the node being renamed. Add mode: the parent node index
+    /// the new node sits under (SE_NO_SEL = root).
+    target: u64
+}
+
+fn ed_new() -> EditState {
+    return EditState { active: false, mode: SE_EDIT_MODE_RENAME, buf: Vec.new<u8>(), cursor: 0u64, target: niubee.runtime.SE_NO_SEL }
+}
+
+/// App-side UI state the dispatch needs beyond the session: the inline edit
+/// buffer and (stage 3) the tree collapse set. Passed by mut place through
+/// se_run_cmd so scripted and interactive paths share one handler set.
+struct EditorUi {
+    ed: EditState
+    collapsed: Vec<u64>
+}
+
+fn ui_new() -> EditorUi {
+    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>() }
+}
+
+/// Buffer contents as display text; fail-closed to "" on invalid UTF-8 (the
+/// ASCII-only key bindings make this unreachable interactively; scripted
+/// edittypes tokens are ASCII too).
+fn ed_text(ed: EditState) -> str {
+    let r = try { std.text.from_utf8_slice(ed.buf.view_of())? } catch { _ => "" }
+    return r
 }
 
 /// Sync the Copy mirror from the authoritative session.
@@ -85,6 +170,7 @@ fn se_op_name(op: u64) -> str {
     if op == niubee.runtime.SE_OP_SAVE { return "save" }
     if op == niubee.runtime.SE_OP_ADD { return "add" }
     if op == niubee.runtime.SE_OP_REMOVE { return "remove" }
+    if op == niubee.runtime.SE_OP_REMOVE_SUBTREE { return "removesub" }
     if op == niubee.runtime.SE_OP_RENAME { return "rename" }
     if op == niubee.runtime.SE_OP_REPARENT { return "reparent" }
     if op == niubee.runtime.SE_OP_SETPROP { return "setprop" }
@@ -95,8 +181,21 @@ fn se_op_name(op: u64) -> str {
     if op == niubee.runtime.SE_OP_QUIT { return "quit" }
     if op == niubee.runtime.SE_OP_STATUS { return "status" }
     if op == niubee.runtime.SE_OP_SETFIELD { return "setfield" }
+    if op == niubee.runtime.SE_OP_EDIT_OPEN { return "editopen" }
+    if op == niubee.runtime.SE_OP_EDIT_TYPE { return "edittypes" }
+    if op == niubee.runtime.SE_OP_EDIT_CLEAR { return "editclear" }
+    if op == niubee.runtime.SE_OP_EDIT_COMMIT { return "editcommit" }
+    if op == niubee.runtime.SE_OP_EDIT_CANCEL { return "editcancel" }
+    if op == niubee.runtime.SE_OP_NAV_UP { return "navup" }
+    if op == niubee.runtime.SE_OP_NAV_DOWN { return "navdown" }
+    if op == niubee.runtime.SE_OP_NAV_LEFT { return "navleft" }
+    if op == niubee.runtime.SE_OP_NAV_RIGHT { return "navright" }
     if op == SE_APP_NUDGE_X { return "nudge-x" }
     if op == SE_APP_NUDGE_Y { return "nudge-y" }
+    if op == SE_APP_EDIT_OPEN_RENAME { return "editopen-rename" }
+    if op == SE_APP_EDIT_OPEN_ADD { return "editopen-add" }
+    if op == SE_APP_EDIT_TYPE_CH { return "editchar" }
+    if op == SE_APP_EDIT_BACKSPACE { return "editbackspace" }
     return "?"
 }
 
@@ -108,7 +207,10 @@ fn se_op_name(op: u64) -> str {
 /// importglb APPENDS imported meshes and remaps the document's mesh indices
 /// into the table. Returns the core result code (SE_OK / SE_REFUSED);
 /// internal failures propagate as errors (the caller counts them).
-fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeCommand, mut meshes: Vec<niubee.runtime.Mesh>) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+/// `ui` carries the app-side UI state the dispatch needs beyond the session
+/// (inline edit buffer, tree collapse set) - passed by mut place so the
+/// scripted hook and the keyboard drain share ONE handler set.
+fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeCommand, mut meshes: Vec<niubee.runtime.Mesh>, mut eui: EditorUi) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let op = cmd.op
     if op == niubee.runtime.SE_OP_OPEN {
         let text = std.sys.Fs.read_text(cmd.a.clone())?
@@ -201,6 +303,189 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         let ok = niubee.runtime.se_set_field(mut sess, sess.selected, key, cur + cmd.num)
         return if ok { niubee.runtime.SE_OK } else { niubee.runtime.SE_REFUSED }
     }
+    // ------------------------------------------------ Inline edit ops ---
+    // Scripted grammar forms (editopen/edittypes/editclear/editcommit/
+    // editcancel) and their interactive twins converge here; the core's
+    // se_apply refuses all of them (UI ops), so this is the ONLY dispatch.
+    if op == niubee.runtime.SE_OP_EDIT_OPEN || op == SE_APP_EDIT_OPEN_RENAME || op == SE_APP_EDIT_OPEN_ADD {
+        let mode = if op == SE_APP_EDIT_OPEN_ADD || (op == niubee.runtime.SE_OP_EDIT_OPEN && cmd.a == "add") { SE_EDIT_MODE_ADD } else { SE_EDIT_MODE_RENAME }
+        if mode == SE_EDIT_MODE_RENAME {
+            if sess.selected == niubee.runtime.SE_NO_SEL || sess.selected >= sess.doc.nodes.len() {
+                say("[se] refused op=editopen reason=noselection\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            eui.ed.active = true
+            eui.ed.mode = mode
+            eui.ed.target = sess.selected
+            // Prefill with the current name, cursor at the end (Godot F2
+            // shape; the scripted replace-flow uses editclear first).
+            eui.ed.buf = std.bytes.of_str(sess.doc.nodes[sess.selected].name.clone())
+            eui.ed.cursor = eui.ed.buf.len()
+            say("[se] edit open mode=rename node=${sess.selected}\n")?
+            return niubee.runtime.SE_OK
+        }
+        // Add mode: the new node lands under the selection (or root when
+        // nothing is selected); the buffer prefills with the auto-name
+        // suggestion the old 'a' key used to apply silently.
+        eui.ed.active = true
+        eui.ed.mode = mode
+        eui.ed.target = sess.selected
+        let suggestion = "Node".clone()
+        std.text.push_u64(mut suggestion, sess.doc.nodes.len())
+        eui.ed.buf = std.bytes.of_str(suggestion)
+        eui.ed.cursor = eui.ed.buf.len()
+        say("[se] edit open mode=add parent_sel=${sess.selected}\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == niubee.runtime.SE_OP_EDIT_TYPE {
+        if !eui.ed.active {
+            say("[se] refused op=edittypes reason=notopen\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        // Batch append through the line-edit kernel, one char at a time -
+        // the same path each keystroke takes (cursor advances via le_type).
+        let text = cmd.a
+        let i = 0u64
+        while i < text.len() {
+            let b = text.byte(i)
+            eui.ed.cursor = niubee.runtime.le_type(mut eui.ed.buf, eui.ed.cursor, b)
+            i = i + 1u64
+        }
+        say("[se] edit type text=${text} len=${eui.ed.buf.len()}\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == SE_APP_EDIT_TYPE_CH {
+        if !eui.ed.active {
+            say("[se] refused op=editchar reason=notopen\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let ch = cmd.num.to_u64()
+        if ch > 126u64 {
+            // Fail-closed: the bitmap font is ASCII-only; non-ASCII scalars
+            // would paint as blanks, so they never enter the buffer.
+            say("[se] refused op=editchar reason=nonascii\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        eui.ed.cursor = niubee.runtime.le_type(mut eui.ed.buf, eui.ed.cursor, ch.to_u8())
+        return niubee.runtime.SE_OK
+    }
+    if op == SE_APP_EDIT_BACKSPACE {
+        if !eui.ed.active {
+            say("[se] refused op=editbackspace reason=notopen\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        eui.ed.cursor = niubee.runtime.le_backspace(mut eui.ed.buf, eui.ed.cursor)
+        return niubee.runtime.SE_OK
+    }
+    if op == niubee.runtime.SE_OP_EDIT_CLEAR {
+        if !eui.ed.active {
+            say("[se] refused op=editclear reason=notopen\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        eui.ed.buf.clear()
+        eui.ed.cursor = 0u64
+        say("[se] edit clear\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == niubee.runtime.SE_OP_EDIT_CANCEL {
+        if !eui.ed.active {
+            say("[se] refused op=editcancel reason=notopen\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        eui.ed.active = false
+        say("[se] edit cancel\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == niubee.runtime.SE_OP_EDIT_COMMIT {
+        if !eui.ed.active {
+            say("[se] refused op=editcommit reason=notopen\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        // Buffer -> str (fail-closed), then the committed operation goes
+        // through the PLAIN RENAME / ADD commands - the exact grammar the
+        // scripted hook uses. The field closes regardless of the outcome;
+        // refusals (empty name, collision, missing parent) surface as the
+        // status line's REFUSED form.
+        let text = ed_text(eui.ed)
+        let mode = eui.ed.mode
+        let target = eui.ed.target
+        eui.ed.active = false
+        let commit = niubee.runtime.SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32 }
+        if mode == SE_EDIT_MODE_RENAME {
+            commit.op = niubee.runtime.SE_OP_RENAME
+            commit.num = target.to_f32()
+            commit.a = text.clone()
+        } else {
+            commit.op = niubee.runtime.SE_OP_ADD
+            commit.a = text.clone()
+            if target != niubee.runtime.SE_NO_SEL && target < sess.doc.nodes.len() {
+                commit.b = sess.doc.nodes[target].name.clone()
+            } else {
+                commit.b = "_".clone()
+            }
+        }
+        let rc = niubee.runtime.se_apply(mut sess, commit)
+        say("[se] edit commit mode=${mode} rc=${rc} text=${text}\n")?
+        return rc
+    }
+    // ------------------------------------------------ Hierarchy nav ops ---
+    // Stage 3: arrows walk the DISPLAYED tree rows (pre-order, collapse-
+    // filtered via se_visible_rows / se_nav_vertical - pure core resolvers,
+    // oracle-tested directly). Left/Right collapse/expand or jump parent/
+    // child (Godot shape): Right on a collapsed node with children expands
+    // it, otherwise descends to the first child; Left collapses an expanded
+    // node with children, otherwise jumps to the parent. The collapse set is
+    // app-side UI state (eui.collapsed); the resulting selection goes through
+    // se_select. Vertical nav never refuses (edges are no-ops, Godot parity);
+    // horizontal nav refuses without a selection.
+    if op == niubee.runtime.SE_OP_NAV_UP || op == niubee.runtime.SE_OP_NAV_DOWN {
+        let down = op == niubee.runtime.SE_OP_NAV_DOWN
+        let from = sess.selected
+        let nsel = niubee.runtime.se_nav_vertical(sess.doc, eui.collapsed, from, down)
+        if nsel != from && nsel != niubee.runtime.SE_NO_SEL {
+            let _ok = niubee.runtime.se_select(mut sess, nsel)
+        }
+        let dir = if down { "down".clone() } else { "up".clone() }
+        say("[se] nav dir=${dir} from=${se_sel_label(from)} to=${se_sel_label(nsel)}\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == niubee.runtime.SE_OP_NAV_LEFT || op == niubee.runtime.SE_OP_NAV_RIGHT {
+        if sess.selected == niubee.runtime.SE_NO_SEL || sess.selected >= sess.doc.nodes.len() {
+            say("[se] refused op=nav reason=noselection\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let idx = sess.selected
+        let kids = niubee.runtime.se_children(sess.doc, idx)
+        let act = "none"
+        if op == niubee.runtime.SE_OP_NAV_RIGHT {
+            if kids.len() > 0u64 {
+                if ui_collapsed_has(eui.collapsed, idx) {
+                    eui.collapsed = ui_collapsed_remove(eui.collapsed, idx)
+                    act = "expand"
+                } else {
+                    let _ok = niubee.runtime.se_select(mut sess, kids[0])
+                    act = "child"
+                }
+            }
+        } else {
+            if kids.len() > 0u64 && !ui_collapsed_has(eui.collapsed, idx) {
+                eui.collapsed.push(idx)
+                act = "collapse"
+            } else {
+                let pname = sess.doc.nodes[idx].parent.clone()
+                if pname.len() > 0u64 {
+                    let hit = niubee.runtime.se_find(sess.doc, pname)
+                    if hit is .Some(pidx) {
+                        let _ok = niubee.runtime.se_select(mut sess, pidx)
+                        act = "parent"
+                    }
+                }
+            }
+        }
+        let dir = if op == niubee.runtime.SE_OP_NAV_RIGHT { "right".clone() } else { "left".clone() }
+        say("[se] nav dir=${dir} node=${idx} act=${act}\n")?
+        return niubee.runtime.SE_OK
+    }
     // Pure document ops: core dispatch.
     return niubee.runtime.se_apply(mut sess, cmd)
 }
@@ -208,48 +493,80 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
 // ------------------------------------------------- pkg/ui wiring ---
 
 fn draw(s: State, mut v: ui.View<Msg>) {
-    v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
-    v.key(ui.KeyIn.Up, ui.Mods {}, .NavUp)
-    v.key(ui.KeyIn.Down, ui.Mods {}, .NavDown)
-    v.key(ui.KeyIn.Delete, ui.Mods {}, .Del)
-    v.key(ui.KeyIn.Backspace, ui.Mods {}, .Del)
-    v.key(ui.KeyIn.Enter, ui.Mods {}, .MenuEnter)
-    v.key(ui.KeyIn.Char { ch: 97 }, ui.Mods {}, .Add)      // a
-    v.key(ui.KeyIn.Char { ch: 122 }, ui.Mods {}, .Undo)    // z
-    v.key(ui.KeyIn.Char { ch: 121 }, ui.Mods {}, .Redo)    // y
-    v.key(ui.KeyIn.Char { ch: 115 }, ui.Mods {}, .Save)    // s
-    v.key(ui.KeyIn.Char { ch: 110 }, ui.Mods {}, .New)     // n
-    v.key(ui.KeyIn.Char { ch: 111 }, ui.Mods {}, .Open)    // o
-    v.key(ui.KeyIn.Char { ch: 102 }, ui.Mods {}, .MenuFile) // f
-    v.key(ui.KeyIn.Char { ch: 101 }, ui.Mods {}, .MenuEdit) // e
-    v.key(ui.KeyIn.Char { ch: 44 }, ui.Mods {}, .NudgeXL)  // ,
-    v.key(ui.KeyIn.Char { ch: 46 }, ui.Mods {}, .NudgeXR)  // .
-    v.key(ui.KeyIn.Char { ch: 91 }, ui.Mods {}, .NudgeYL)  // [
-    v.key(ui.KeyIn.Char { ch: 93 }, ui.Mods {}, .NudgeYR)  // ]
+    if s.editing {
+        // Inline edit mode (stage 2): printable ASCII routes to the buffer
+        // through the line-edit kernels; Enter commits, Escape cancels,
+        // Backspace deletes. The normal action keys are NOT bound here, so
+        // they cannot fire while typing - the binding switch is driven by
+        // the Copy State mirror of the loop-owned EditState. Space arrives
+        // as KeyIn.Space (the host names it), hence the extra binding.
+        let c = 32u32
+        while c <= 126u32 {
+            v.key(ui.KeyIn.Char { ch: c }, ui.Mods {}, .EditChar { ch: c })
+            c = c + 1u32
+        }
+        v.key(ui.KeyIn.Space, ui.Mods {}, .EditChar { ch: 32 })
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .EditCommit)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .EditCancel)
+        v.key(ui.KeyIn.Backspace, ui.Mods {}, .EditBackspace)
+    } else {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+        v.key(ui.KeyIn.Up, ui.Mods {}, .NavUp)
+        v.key(ui.KeyIn.Down, ui.Mods {}, .NavDown)
+        v.key(ui.KeyIn.Left, ui.Mods {}, .NavLeft)
+        v.key(ui.KeyIn.Right, ui.Mods {}, .NavRight)
+        v.key(ui.KeyIn.Delete, ui.Mods {}, .Del)
+        v.key(ui.KeyIn.Backspace, ui.Mods {}, .Del)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .MenuEnter)
+        v.key(ui.KeyIn.F { n: 2 }, ui.Mods {}, .EditOpenRename) // F2: rename field
+        v.key(ui.KeyIn.Char { ch: 97 }, ui.Mods {}, .EditOpenAdd) // a: add-node field
+        v.key(ui.KeyIn.Char { ch: 122 }, ui.Mods {}, .Undo)    // z
+        v.key(ui.KeyIn.Char { ch: 121 }, ui.Mods {}, .Redo)    // y
+        v.key(ui.KeyIn.Char { ch: 115 }, ui.Mods {}, .Save)    // s
+        v.key(ui.KeyIn.Char { ch: 110 }, ui.Mods {}, .New)     // n
+        v.key(ui.KeyIn.Char { ch: 111 }, ui.Mods {}, .Open)    // o
+        v.key(ui.KeyIn.Char { ch: 102 }, ui.Mods {}, .MenuFile) // f
+        v.key(ui.KeyIn.Char { ch: 101 }, ui.Mods {}, .MenuEdit) // e
+        v.key(ui.KeyIn.Char { ch: 44 }, ui.Mods {}, .NudgeXL)  // ,
+        v.key(ui.KeyIn.Char { ch: 46 }, ui.Mods {}, .NudgeXR)  // .
+        v.key(ui.KeyIn.Char { ch: 91 }, ui.Mods {}, .NudgeYL)  // [
+        v.key(ui.KeyIn.Char { ch: 93 }, ui.Mods {}, .NudgeYR)  // ]
+    }
     let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 18u8, 28u8, 1.0)), pad: ui.Insets.all(0.0) })
     v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
         v.image("editor", ui.Size { w: SE_WIN_W.to_f32(), h: SE_WIN_H.to_f32() }, ui.ImageId.external(ui.ExternalSlot { raw: SE_SLOT }))
     }
 }
 
-/// Linear selection navigation over insertion-order indices (the tree panel
-/// shows pre-order rows; index navigation is the documented MVP simplification
-/// - hierarchy-aware navigation is a follow-up).
-fn st_nav(mut s: State, dir: i64) {
-    if s.n_nodes == 0u64 { return }
-    let cur = s.sel
-    let next = 0u64
-    if cur == niubee.runtime.SE_NO_SEL {
-        next = if dir > 0i64 { 0u64 } else { s.n_nodes - 1u64 }
-    } else {
-        let cand = cur.to_i64() + dir
-        if cand < 0i64 { next = 0u64 }
-        else if cand.to_u64() >= s.n_nodes { next = s.n_nodes - 1u64 }
-        else { next = cand.to_u64() }
+/// Collapse-set membership (node indices hidden from the tree panel).
+fn ui_collapsed_has(col: Vec<u64>, idx: u64) -> bool {
+    let i = 0u64
+    while i < col.len() {
+        if col[i] == idx { return true }
+        i = i + 1u64
     }
-    s.sel = next
-    s.req = niubee.runtime.SE_OP_SELECT
-    s.arg = next.to_f32()
+    return false
+}
+
+/// Collapse-set removal (expand): rebuild without `idx`; absent idx is a
+/// no-op returning an equal set.
+fn ui_collapsed_remove(col: Vec<u64>, idx: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < col.len() {
+        if col[i] != idx { out.push(col[i]) }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Format a selection index for marker lines (-1 for NO_SEL; the sentinel
+/// itself is 20 digits and unreadable in a grep witness).
+fn se_sel_label(v: u64) -> str {
+    if v == niubee.runtime.SE_NO_SEL { return "-1".clone() }
+    let s = ""
+    std.text.push_u64(mut s, v)
+    return s
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -258,15 +575,28 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             if s.menu_open != SE_MENU_NONE { s.menu_open = SE_MENU_NONE } else { cmds.quit() }
         }
         .NavUp => {
-            if s.menu_open != SE_MENU_NONE { if s.menu_sel > 0u64 { s.menu_sel = s.menu_sel - 1u64 } } else { st_nav(mut s, -1i64) }
+            // Hierarchy-aware nav (stage 3): arrows queue NAV ops that the
+            // loop resolves against the session's VISIBLE tree rows - the
+            // old insertion-order linear stepping is gone.
+            if s.menu_open != SE_MENU_NONE { if s.menu_sel > 0u64 { s.menu_sel = s.menu_sel - 1u64 } } else { st_push_act(mut s, niubee.runtime.SE_OP_NAV_UP, 0u64) }
         }
         .NavDown => {
-            if s.menu_open != SE_MENU_NONE { if s.menu_sel < 3u64 { s.menu_sel = s.menu_sel + 1u64 } } else { st_nav(mut s, 1i64) }
+            // Per-menu item bound: File has 4 items (max index 3), Edit has 5
+            // (max index 4) since the subtree-removal entry landed.
+            if s.menu_open != SE_MENU_NONE { let mmax = if s.menu_open == 0u64 { 3u64 } else { 4u64 }; if s.menu_sel < mmax { s.menu_sel = s.menu_sel + 1u64 } } else { st_push_act(mut s, niubee.runtime.SE_OP_NAV_DOWN, 0u64) }
+        }
+        .NavLeft => {
+            if s.menu_open == SE_MENU_NONE { st_push_act(mut s, niubee.runtime.SE_OP_NAV_LEFT, 0u64) }
+        }
+        .NavRight => {
+            if s.menu_open == SE_MENU_NONE { st_push_act(mut s, niubee.runtime.SE_OP_NAV_RIGHT, 0u64) }
         }
         .Del => {
             if s.sel != niubee.runtime.SE_NO_SEL { s.req = niubee.runtime.SE_OP_REMOVE; s.arg = s.sel.to_f32() }
         }
-        .Add => { s.req = niubee.runtime.SE_OP_ADD }
+        // 'a' opens the inline add-field instead of auto-naming (stage 2):
+        // the committed ADD goes through se_run_cmd's edit-commit handler.
+        .EditOpenAdd => { st_push_act(mut s, SE_APP_EDIT_OPEN_ADD, 0u64) }
         .Undo => { s.req = niubee.runtime.SE_OP_UNDO }
         .Redo => { s.req = niubee.runtime.SE_OP_REDO }
         .Save => { s.req = niubee.runtime.SE_OP_SAVE }
@@ -285,10 +615,11 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                 else if s.menu_sel == 2u64 { s.req = niubee.runtime.SE_OP_SAVE }
                 else if s.menu_sel == 3u64 { cmds.quit() }
             } else if s.menu_open == 1u64 {
-                if s.menu_sel == 0u64 { s.req = niubee.runtime.SE_OP_ADD }
+                if s.menu_sel == 0u64 { st_push_act(mut s, SE_APP_EDIT_OPEN_ADD, 0u64) }
                 else if s.menu_sel == 1u64 { if s.sel != niubee.runtime.SE_NO_SEL { s.req = niubee.runtime.SE_OP_REMOVE; s.arg = s.sel.to_f32() } }
-                else if s.menu_sel == 2u64 { s.req = niubee.runtime.SE_OP_UNDO }
-                else if s.menu_sel == 3u64 { s.req = niubee.runtime.SE_OP_REDO }
+                else if s.menu_sel == 2u64 { if s.sel != niubee.runtime.SE_NO_SEL { s.req = niubee.runtime.SE_OP_REMOVE_SUBTREE; s.arg = s.sel.to_f32() } }
+                else if s.menu_sel == 3u64 { s.req = niubee.runtime.SE_OP_UNDO }
+                else if s.menu_sel == 4u64 { s.req = niubee.runtime.SE_OP_REDO }
             }
             s.menu_open = SE_MENU_NONE
         }
@@ -296,26 +627,24 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .NudgeXR => { s.req = SE_APP_NUDGE_X; s.arg = 0.5f32 }
         .NudgeYL => { s.req = SE_APP_NUDGE_Y; s.arg = -0.5f32 }
         .NudgeYR => { s.req = SE_APP_NUDGE_Y; s.arg = 0.5f32 }
+        // Inline edit actions queue up (ordered, burst-safe) and drain
+        // through se_run_cmd in the loop - the same dispatch the scripted
+        // hook uses.
+        .EditOpenRename => { st_push_act(mut s, SE_APP_EDIT_OPEN_RENAME, 0u64) }
+        .EditChar { ch } => { st_push_act(mut s, SE_APP_EDIT_TYPE_CH, ch.to_u64()) }
+        .EditCommit => { st_push_act(mut s, niubee.runtime.SE_OP_EDIT_COMMIT, 0u64) }
+        .EditCancel => { st_push_act(mut s, niubee.runtime.SE_OP_EDIT_CANCEL, 0u64) }
+        .EditBackspace => { st_push_act(mut s, SE_APP_EDIT_BACKSPACE, 0u64) }
     }
     move cmds
 }
 
-/// Translate a pending State request into a SeCommand (ADD auto-names under
-/// the selection; nudges resolve their field value here).
-fn st_request_cmd(s: State, sess: niubee.runtime.EditorSession) -> niubee.runtime.SeCommand {
+/// Translate a pending State request into a SeCommand. ADD no longer flows
+/// through this path: the 'a' key and the menu entry open the inline add-
+/// field, and the committed ADD command is built inside se_run_cmd's
+/// edit-commit handler (stage 2).
+fn st_request_cmd(s: State) -> niubee.runtime.SeCommand {
     let c = niubee.runtime.SeCommand { op: s.req, a: "", b: "", num: s.arg, py: 0.0f32, pz: 0.0f32 }
-    if s.req == niubee.runtime.SE_OP_ADD {
-        let name = "Node".clone()
-        std.text.push_u64(mut name, sess.doc.nodes.len())
-        let parent = "_"
-        if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
-            c.b = sess.doc.nodes[sess.selected].name.clone()
-        } else {
-            c.b = parent
-        }
-        c.a = name
-        c.num = 0.0f32
-    }
     return c
 }
 
@@ -330,7 +659,8 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
     let sess = niubee.runtime.se_new()
     let meshes = Vec.new<niubee.runtime.Mesh>()
     let st = st_new()
-    let msg = "READY - KEYS: A ADD Z UNDO Y REDO S SAVE F/E MENUS".clone()
+    let eui = ui_new()
+    let msg = "READY - KEYS: A/F2 NAME-EDIT Z UNDO Y REDO S SAVE F/E MENUS".clone()
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let open = true
     while open {
@@ -339,15 +669,36 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         if !open { break }
         // Execute a pending input request against the authoritative session.
         if st.req != SE_REQ_NONE {
-            let cmd = st_request_cmd(st, sess)
-            let rc = se_run_cmd(mut sess, cmd, mut meshes)?
+            let cmd = st_request_cmd(st)
+            let rc = se_run_cmd(mut sess, cmd, mut meshes, mut eui)?
             let opname = se_op_name(cmd.op)
             if rc == niubee.runtime.SE_OK { msg = "OK ${opname}".clone() } else { msg = "REFUSED ${opname}".clone() }
             st.req = SE_REQ_NONE
             st_sync(mut st, sess)
         }
+        // Drain the packed UI action queue (inline edit ops; nav joins in
+        // stage 3) IN ORDER through the same dispatch the script hook uses.
+        let qi = 0u64
+        while qi < st.act_qn {
+            let act = st.act_q[qi]
+            let aop = act / SE_ACT_MUL
+            let apay = act % SE_ACT_MUL
+            let acmd = niubee.runtime.SeCommand { op: aop, a: "", b: "", num: apay.to_f32(), py: 0.0f32, pz: 0.0f32 }
+            let rc = se_run_cmd(mut sess, acmd, mut meshes, mut eui)?
+            // Commit messages name the UNDERLYING op (rename/add), not the
+            // edit wrapper - the status line should read like the document.
+            let opname = if aop == niubee.runtime.SE_OP_EDIT_COMMIT {
+                if eui.ed.mode == SE_EDIT_MODE_ADD { "add".clone() } else { "rename".clone() }
+            } else { se_op_name(aop) }
+            if rc == niubee.runtime.SE_OK { msg = "OK ${opname}".clone() } else { msg = "REFUSED ${opname}".clone() }
+            qi = qi + 1u64
+        }
+        st.act_qn = 0u64
+        // Mirror the edit-active flag for draw()'s binding switch, then sync.
+        st.editing = eui.ed.active
+        st_sync(mut st, sess)
         // Render the editor frame and upload it through the external slot.
-        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone())
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor)
         let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
         let kind = scene.step_with(st, mut sh, text, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -368,13 +719,14 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
     let st = st_new()
     let sess = niubee.runtime.se_new()
     let meshes = Vec.new<niubee.runtime.Mesh>()
+    let eui = ui_new()
     let out_dir = std.sys.Env.var("NIUBEE_SCENE_EDITOR_OUT") ?? "."
     let strict = std.sys.Env.var("NIUBEE_SCENE_EDITOR_STRICT").is_some()
     // Optional seed scene.
     let seed = std.sys.Env.var("NIUBEE_SCENE_EDITOR_SCENE")
     if seed is .Some(p) {
         let cmd = niubee.runtime.SeCommand { op: niubee.runtime.SE_OP_OPEN, a: p.clone(), b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32 }
-        let rc = se_run_cmd(mut sess, cmd, mut meshes)?
+        let rc = se_run_cmd(mut sess, cmd, mut meshes, mut eui)?
         if rc != niubee.runtime.SE_OK {
             say("[se] checks failed fails=1 reason=seed-open\n")?
             return 1u8
@@ -396,7 +748,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
         if line.byte(0u64) == 35u8 { i = i + 1u64; continue } // '#' comment
         let parsed = niubee.runtime.se_parse_command(line)
         if parsed is .Some(cmd) {
-            let rc = se_run_cmd(mut sess, cmd, mut meshes)?
+            let rc = se_run_cmd(mut sess, cmd, mut meshes, mut eui)?
             let opname = se_op_name(cmd.op)
             if rc == niubee.runtime.SE_OK {
                 say("[se] ok line=${i} op=${opname}\n")?
@@ -406,7 +758,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             st_sync(mut st, sess)
             // Exercise the full render+present path once per step (offscreen).
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone())
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor)
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -418,13 +770,15 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
         i = i + 1u64
     }
     // BMP witness of the final frame.
-    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone())
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor)
     let bmp = niubee.runtime.fb_to_bmp(fb)
     let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
     std.sys.Fs.write(bmp_path, bmp)?
     say("[se] bmp=written path=${bmp_path} bytes=${bmp.len()}\n")?
     say("[se] journal ${niubee.runtime.se_journal(sess.hist)}\n")?
-    say("[se] frames=${st.frames} nodes=${sess.doc.nodes.len()} props=${sess.doc.props.len()} valid=${niubee.runtime.se_valid(sess.doc)}\n")?
+    // sel= lands with stage 3 so scripted navigation scenarios can assert the
+    // final selection state headlessly (-1 = none; the sentinel is unreadable).
+    say("[se] frames=${st.frames} nodes=${sess.doc.nodes.len()} props=${sess.doc.props.len()} valid=${niubee.runtime.se_valid(sess.doc)} sel=${se_sel_label(sess.selected)}\n")?
     let effective = if strict { fails } else { 0u64 }
     // Internal errors (IO/parse propagation above) already returned early;
     // refusals count only in strict mode so scenarios can pin refusal forms.

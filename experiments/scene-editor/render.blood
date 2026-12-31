@@ -86,8 +86,14 @@ fn se_text(mut fb: niubee.runtime.Framebuffer, text: str, x: f32, y: f32, sc: f3
 
 /// Build the TreeView for the document: one row per se_tree_rows entry,
 /// parents mapped to their row position (-1 for roots). Rebuilt per frame -
-//  expansion state resets to all-expanded (collapse toggling deferred).
-fn se_build_tree(d: niubee.runtime.SceneDoc, rows: Vec<niubee.runtime.SeRow>, mut tv: niubee.runtime.TreeView) -> Vec<u64> {
+//  expansion state resets from the app-side collapse set every frame.
+///
+/// Stage-3 defect fix: tv_add starts rows COLLAPSED and uir_draw_tree filters
+/// by ancestor expansion - without an expansion pass here the panel painted
+/// ONLY root rows (the old "all-expanded" comment was aspirational; no code
+/// ever expanded). Every row with children is now expanded unless its node
+/// sits in the app-side collapsed set.
+fn se_build_tree(d: niubee.runtime.SceneDoc, rows: Vec<niubee.runtime.SeRow>, mut tv: niubee.runtime.TreeView, collapsed: Vec<u64>) -> Vec<u64> {
     let ids = Vec.new<u64>()
     let i = 0u64
     while i < rows.len() {
@@ -109,20 +115,34 @@ fn se_build_tree(d: niubee.runtime.SceneDoc, rows: Vec<niubee.runtime.SeRow>, mu
         ids.push(id)
         i = i + 1u64
     }
+    // Expansion pass: expand every row that has children, minus the collapsed
+    // set (leaf rows' expansion state is irrelevant - they have no children).
+    let k = 0u64
+    while k < rows.len() {
+        let node = rows[k].node
+        let has_kids = niubee.runtime.se_children(d, node).len() > 0u64
+        if has_kids && !ui_collapsed_has(collapsed, node) {
+            let _t = niubee.runtime.tv_toggle(mut tv, ids[k])
+        }
+        k = k + 1u64
+    }
     return ids
 }
 
 /// Node tree panel: header, selection accent, TreeView kernel rows.
-fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64) {
+fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>) {
     // Panel spans from below the menu bar to above the status line.
     niubee.runtime.fb_fill_rect(mut fb, TREE_X, MENUBAR_H + 4u64, TREE_W, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
     se_text(mut fb, "SCENE HIERARCHY", 10.0f32, 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
     let rows = niubee.runtime.se_tree_rows(d)
-    // Selection accent behind the selected node's row.
+    // Selection accent behind the selected node's row - aligned to the VISIBLE
+    // row layout (stage 3): with collapse active, drawn row positions come
+    // from se_visible_rows, not the full pre-order list.
     if selected != niubee.runtime.SE_NO_SEL {
+        let vrows = niubee.runtime.se_visible_rows(d, collapsed)
         let i = 0u64
-        while i < rows.len() {
-            if rows[i].node == selected {
+        while i < vrows.len() {
+            if vrows[i].node == selected {
                 let ry = 44u64 + i * ROW_H
                 niubee.runtime.fb_fill_rect(mut fb, TREE_X + 2u64, ry, TREE_W - 4u64, ROW_H, ACC_R, ACC_G, ACC_B)
                 break
@@ -131,7 +151,7 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
         }
     }
     let tv = niubee.runtime.tv_new()
-    let _ids = se_build_tree(d, rows, mut tv)
+    let _ids = se_build_tree(d, rows, mut tv, collapsed)
     let _drawn = niubee.runtime.uir_draw_tree(mut fb, tv, 8u64, 44u64, ROW_H, INDENT)
 }
 
@@ -253,8 +273,9 @@ fn se_edit_menu() -> niubee.runtime.PopMenu {
     let m = niubee.runtime.pm_new()
     let _e0 = niubee.runtime.pm_add(mut m, "Add Node")
     let _e1 = niubee.runtime.pm_add(mut m, "Delete Node")
-    let _e2 = niubee.runtime.pm_add(mut m, "Undo")
-    let _e3 = niubee.runtime.pm_add(mut m, "Redo")
+    let _e2 = niubee.runtime.pm_add(mut m, "Delete Subtree")
+    let _e3 = niubee.runtime.pm_add(mut m, "Undo")
+    let _e4 = niubee.runtime.pm_add(mut m, "Redo")
     return m
 }
 
@@ -273,10 +294,42 @@ fn se_r_menubar(mut fb: niubee.runtime.Framebuffer, menu_open: u64, menu_sel: u6
 
 /// Render one full editor frame. Pure over its inputs - the determinism
 /// contract the check script pins (same state -> same BMP bytes).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>) -> niubee.runtime.Framebuffer {
+/// Inline edit field overlay (stage 2): the line-edit buffer painted over the
+/// selected node's tree row, Godot-rename-in-place style. The box spans the
+/// row; the text goes through se_upper like every other label (the bitmap
+/// font has no case folding - DISPLAY is uppercase, the committed buffer keeps
+/// the typed bytes); a 1px caret marks the cursor. Falls back to the first row
+/// position when the selection has no row (add-mode with no selection).
+fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, text: str, cursor: u64) {
+    let ry = 44u64
+    if selected != niubee.runtime.SE_NO_SEL && selected < d.nodes.len() {
+        let rows = niubee.runtime.se_visible_rows(d, collapsed)
+        let i = 0u64
+        while i < rows.len() {
+            if rows[i].node == selected { ry = 44u64 + i * ROW_H; break }
+            i = i + 1u64
+        }
+    }
+    // Field box: accent-dark fill across the tree panel row.
+    niubee.runtime.fb_fill_rect(mut fb, TREE_X + 2u64, ry, TREE_W - 4u64, ROW_H, 40u8, 52u8, 84u8)
+    // Border rule (top + bottom 1px) so the field reads as an input.
+    niubee.runtime.fb_fill_rect(mut fb, TREE_X + 2u64, ry, TREE_W - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
+    niubee.runtime.fb_fill_rect(mut fb, TREE_X + 2u64, ry + ROW_H - 1u64, TREE_W - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
+    // Buffer text + caret. The font step is (FONT_W + 1) = 6px per char at
+    // scale 1 (font.blood), so the caret sits at text_x + len * 6.
+    let tx = TREE_X + 6u64
+    se_text(mut fb, text, tx.to_f32(), (ry + 2u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
+    let cx = tx + cursor * 6u64 + 1u64
+    niubee.runtime.fb_fill_rect(mut fb, cx, ry + 2u64, 1u64, ROW_H - 4u64, 250u8, 250u8, 250u8)
+}
+
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
-    se_r_tree(mut fb, d, selected)
+    se_r_tree(mut fb, d, selected, collapsed)
+    if edit_active {
+        se_r_edit_field(mut fb, d, selected, collapsed, edit_text, edit_cursor)
+    }
     se_r_props(mut fb, d, selected)
     se_r_preview(mut fb, d, meshes)
     se_r_menubar(mut fb, menu_open, menu_sel)

@@ -75,6 +75,41 @@ fn sh_has_children(sh: Shadow, idx: u64) -> bool {
     return false
 }
 
+fn se_t_str_in(list: Vec<str>, v: str) -> bool {
+    let i = 0u64
+    while i < list.len() {
+        if list[i] == v { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Name-keyed subtree collection for the shadow model: the name of the node at
+/// `idx` plus every node whose parent-name chain reaches it. Written straight
+/// from the spec, deliberately NOT sharing the core's index-based walk.
+fn se_t_subtree_names(sh: Shadow, idx: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if idx >= sh.nodes.len() { return out }
+    out.push(sh.nodes[idx].name.clone())
+    let changed = true
+    while changed {
+        changed = false
+        let i = 0u64
+        while i < sh.nodes.len() {
+            let par = sh.nodes[i].parent.clone()
+            if par.len() > 0u64 && se_t_str_in(out, par) {
+                let nm = sh.nodes[i].name.clone()
+                if !se_t_str_in(out, nm) {
+                    out.push(nm)
+                    changed = true
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    return out
+}
+
 /// Apply one op to the shadow; returns false when the shadow predicts a
 /// refusal (the caller asserts the core refused too). `sel` is the selected
 /// node index (-1 = none), used only by setprop.
@@ -103,6 +138,28 @@ fn sh_apply(mut sh: Shadow, op: str, a: str, b: str, num: f32, py: f32, pz: f32,
         let p = 0u64
         while p < sh.props.len() {
             if sh.props[p].owner != nm { kept_p.push(sh.props[p].clone()) }
+            p = p + 1u64
+        }
+        sh.props = kept_p
+        return true
+    }
+    if op == "removesub" {
+        let idx = num.to_u64()
+        if idx >= sh.nodes.len() { return false }
+        // Godot delete-subtree semantics: the whole subtree goes, props keyed
+        // by owner name drop with it (no index repair needed in this model).
+        let gone = se_t_subtree_names(sh, idx)
+        let kept = Vec.new<ShNode>()
+        let i = 0u64
+        while i < sh.nodes.len() {
+            if !se_t_str_in(gone, sh.nodes[i].name.clone()) { kept.push(sh.nodes[i].clone()) }
+            i = i + 1u64
+        }
+        sh.nodes = kept
+        let kept_p = Vec.new<ShProp>()
+        let p = 0u64
+        while p < sh.props.len() {
+            if !se_t_str_in(gone, sh.props[p].owner.clone()) { kept_p.push(sh.props[p].clone()) }
             p = p + 1u64
         }
         sh.props = kept_p
@@ -216,6 +273,21 @@ fn se_t_step(move s: EditorSession, move sh: Shadow, sel: i64, line: str, op: st
     let parsed = se_parse_command(line)
     if parsed is .None { assert false }
     let cmd = parsed ?? se_cmd_new()
+    // removesub selection-mirror inputs captured BEFORE the mutation: the
+    // selected node's pre-removal name and the name-keyed gone-set (computed
+    // independently of the core's index walk). Only fires for removesub steps;
+    // standing sequences never take this branch.
+    let sel_name_pre = ""
+    let gone_names: Vec<str> = Vec.new<str>()
+    if op == "removesub" {
+        let gidx = num.to_u64()
+        if gidx < ssh.nodes.len() {
+            gone_names = se_t_subtree_names(ssh, gidx)
+        }
+        if sel >= 0i64 && sel.to_u64() < ssh.nodes.len() {
+            sel_name_pre = ssh.nodes[sel.to_u64()].name.clone()
+        }
+    }
     let rc = se_apply(mut ss, cmd)
     let ok = sh_apply(mut ssh, op, a, b, num, py, pz, sel)
     assert ok == expect_ok
@@ -232,6 +304,11 @@ fn se_t_step(move s: EditorSession, move sh: Shadow, sel: i64, line: str, op: st
         } else if op == "remove" {
             let ridx = num.to_u64()
             if sel == ridx.to_i64() { nsel = -1i64 } else if sel > ridx.to_i64() { nsel = sel - 1i64 }
+        } else if op == "removesub" {
+            if sel >= 0i64 {
+                if se_t_str_in(gone_names, sel_name_pre.clone()) { nsel = -1i64 }
+                else { nsel = sh_find(ssh, sel_name_pre.clone()) }
+            }
         }
     }
     // The core clamps selection after structural changes; keep both honest.
@@ -699,4 +776,317 @@ test "scene-editor: open migrates legacy schemas and rejects garbage" {
     // Garbage fails closed.
     if se_open_text("not json at all").is_some() { assert false }
     if se_open_text("{ \"version\": 99 }").is_some() { assert false }
+}
+
+// ------------------------------------------------- Stage: subtree removal ---
+
+/// Build a depth-0..3 forest through the public ops so the inputs are produced
+/// by the same code the editor uses:
+///   R(0) > A(1) > B(2) > C(3)   [a depth-3 chain]
+///   R(0) > D(4) > E(5)          [a second branch]
+/// Depths: R=0, A=1, D=1, B=2, E=2, C=3. Props: speed on C (inside every
+/// subtree below A), hp on E, tag on D. Returns the session plus the seed text.
+fn se_t_subtree_seed() -> (EditorSession, str) {
+    let s = se_new()
+    assert se_add(mut s, "R".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "R".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "A".clone(), 2.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "C".clone(), "B".clone(), 3.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "D".clone(), "R".clone(), 0.0f32, 1.0f32, 0.0f32)
+    assert se_add(mut s, "E".clone(), "D".clone(), 0.0f32, 2.0f32, 0.0f32)
+    // Props authored by index (the editor's inspector path goes through the
+    // selection; si_set_prop directly pins the table for the repair oracle).
+    assert si_set_prop(mut s.doc, 3u64, "speed".clone(), 1.5f32)
+    assert si_set_prop(mut s.doc, 5u64, "hp".clone(), 7.0f32)
+    assert si_set_prop(mut s.doc, 4u64, "tag".clone(), 2.0f32)
+    let seed = se_save_text(s)
+    // Re-open from text so the returned session carries NO history: the
+    // undo-fidelity test's undo-all must land on the seed itself instead of
+    // unwinding the seeding adds (the standing fidelity test's open-from-seed
+    // pattern).
+    let opened = se_open_text(seed) ?? se_new()
+    return (opened, seed)
+}
+
+test "scene-editor: subtree removal deletes whole subtrees at depths 0-3 and repairs props" {
+    // Depth 3 (leaf): removing C drops only C and its prop.
+    let r1 = se_t_subtree_seed()
+    let s1 = r1.0
+    assert se_remove_subtree(mut s1, 3u64)
+    assert s1.doc.nodes.len() == 5u64
+    assert se_valid(s1.doc)
+    // The speed prop (owned by C) is gone; hp/tag survive with correct indices.
+    let speed1 = si_get_prop(s1.doc, 3u64, "speed")
+    if speed1 is .Some(_) { assert false }
+    let hp1 = si_get_prop(s1.doc, 4u64, "hp")
+    if hp1 is .Some(v) { assert v == 7.0f32 } else { assert false }
+
+    // Depth 2: removing B takes C with it (both props drop); D/E untouched.
+    let r2 = se_t_subtree_seed()
+    let s2 = r2.0
+    assert se_remove_subtree(mut s2, 2u64)
+    assert s2.doc.nodes.len() == 4u64
+    // Survivors: R(0) A(1) D(2) E(3). E's hp must follow E 5 -> 3.
+    let hp2 = si_get_prop(s2.doc, 3u64, "hp")
+    if hp2 is .Some(v) { assert v == 7.0f32 } else { assert false }
+    let tag2 = si_get_prop(s2.doc, 2u64, "tag")
+    if tag2 is .Some(v) { assert v == 2.0f32 } else { assert false }
+    assert se_valid(s2.doc)
+
+    // Depth 1: removing A takes B and C; R D E remain.
+    let r3 = se_t_subtree_seed()
+    let s3 = r3.0
+    assert se_remove_subtree(mut s3, 1u64)
+    assert s3.doc.nodes.len() == 3u64
+    // Survivors: R(0) D(1) E(2). D tag 4->1, E hp 5->2.
+    let tag3 = si_get_prop(s3.doc, 1u64, "tag")
+    if tag3 is .Some(v) { assert v == 2.0f32 } else { assert false }
+    let hp3 = si_get_prop(s3.doc, 2u64, "hp")
+    if hp3 is .Some(v) { assert v == 7.0f32 } else { assert false }
+    assert se_valid(s3.doc)
+
+    // Depth 0 (root): removing R takes the ENTIRE forest; doc empties.
+    let r4 = se_t_subtree_seed()
+    let s4 = r4.0
+    assert se_remove_subtree(mut s4, 0u64)
+    assert s4.doc.nodes.len() == 0u64
+    assert s4.doc.props.len() == 0u64
+    assert se_valid(s4.doc)
+}
+
+test "scene-editor: subtree removal undo restores the pre-state byte-exactly (SNAP path)" {
+    // One snapshot per removal: undo-all must return the seed EXACTLY, and
+    // redo-all must reproduce the post state EXACTLY (exact-text round trip).
+    let r = se_t_subtree_seed()
+    let s = r.0
+    let seed = r.1
+    // Remove a depth-1 subtree, then a depth-2 subtree from what remains.
+    assert se_remove_subtree(mut s, 1u64)   // A B C gone
+    let mid = se_save_text(s)
+    assert mid != seed
+    assert se_remove_subtree(mut s, 2u64)   // D's child E gone (D now idx 2)
+    let final_text = se_save_text(s)
+    assert final_text != mid
+    // Undo everything back to the seed.
+    let g = 0u64
+    while se_can_undo(s) && g < 16u64 {
+        assert se_undo(mut s)
+        g = g + 1u64
+    }
+    assert !se_can_undo(s)
+    assert se_save_text(s) == seed
+    // The seed's full prop table is restored (three records, right owners).
+    assert s.doc.props.len() == 3u64
+    // Redo everything forward to the final state.
+    let g2 = 0u64
+    while se_can_redo(s) && g2 < 16u64 {
+        assert se_redo(mut s)
+        g2 = g2 + 1u64
+    }
+    assert !se_can_redo(s)
+    assert se_save_text(s) == final_text
+}
+
+test "scene-editor: subtree removal selection follows survivors and clears inside-subtree" {
+    let s = se_new()
+    assert se_add(mut s, "R".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "K".clone(), "A".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "Z".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    // Indices: R=0 A=1 K=2 Z=3. Select Z (below the hole when A's subtree goes).
+    assert se_select(mut s, 3u64)
+    assert se_remove_subtree(mut s, 1u64)   // A K removed; survivors R(0) Z(1); Z 3 -> 1
+    assert s.selected == 1u64
+    // Select a node INSIDE the next removed subtree: selection clears.
+    assert se_select(mut s, 0u64)           // R
+    assert se_remove_subtree(mut s, 0u64)   // whole forest
+    assert s.selected == SE_NO_SEL
+}
+
+test "scene-editor: subtree removal refuses unknown indices and leaves the doc untouched" {
+    let r = se_t_subtree_seed()
+    let s = r.0
+    let seed = r.1
+    // Out-of-range index: refused, document byte-identical afterwards.
+    assert se_remove_subtree(mut s, 99u64) == false
+    assert se_save_text(s) == seed
+    // Grammar form: removesub parses to SE_OP_REMOVE_SUBTREE and applies.
+    let c = se_parse_command("removesub 2")
+    if c is .Some(v) {
+        assert v.op == SE_OP_REMOVE_SUBTREE
+        assert v.num == 2.0f32
+    } else { assert false }
+    let rc = se_apply(mut s, c ?? se_cmd_new())
+    assert rc == SE_OK
+    assert s.doc.nodes.len() == 4u64
+    // Malformed arity is refused by the parser (fail-closed).
+    if se_parse_command("removesub").is_some() { assert false }
+    if se_parse_command("removesub x").is_some() { assert false }
+    if se_parse_command("removesub 1 2").is_some() { assert false }
+}
+
+test "scene-editor: subtree removal shadow-model oracle over a seeded sequence" {
+    // Drives removesub steps through the FULL pipeline against the name-keyed
+    // shadow (element-wise after every step), including refusals and the
+    // selection mirror. The standing 23-step sequence above is unchanged.
+    let r1 = se_t_step(se_new(), se_t_sh_new(), -1i64, "add R _ 0 0 0", "add", "R", "_", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s1, sh1, sel1) = r1
+    let r2 = se_t_step(s1, sh1, sel1, "add A R 1 0 0", "add", "A", "R", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s2, sh2, sel2) = r2
+    let r3 = se_t_step(s2, sh2, sel2, "add B A 2 0 0", "add", "B", "A", 2.0f32, 0.0f32, 0.0f32, true)
+    let (s3, sh3, sel3) = r3
+    let r4 = se_t_step(s3, sh3, sel3, "add C B 3 0 0", "add", "C", "B", 3.0f32, 0.0f32, 0.0f32, true)
+    let (s4, sh4, sel4) = r4
+    let r5 = se_t_step(s4, sh4, sel4, "add D R 0 1 0", "add", "D", "R", 0.0f32, 1.0f32, 0.0f32, true)
+    let (s5, sh5, sel5) = r5
+    // Indices: R=0 A=1 B=2 C=3 D=4. Prop on C (index 3) and on D (index 4)
+    // via the selection path.
+    let r6 = se_t_step(s5, sh5, sel5, "select 3", "select", "", "", 3.0f32, 0.0f32, 0.0f32, true)
+    let (s6, sh6, sel6) = r6
+    let r7 = se_t_step(s6, sh6, sel6, "setprop speed 1.5", "setprop", "speed", "", 1.5f32, 0.0f32, 0.0f32, true)
+    let (s7, sh7, sel7) = r7
+    let r8 = se_t_step(s7, sh7, sel7, "select 4", "select", "", "", 4.0f32, 0.0f32, 0.0f32, true)
+    let (s8, sh8, sel8) = r8
+    let r9 = se_t_step(s8, sh8, sel8, "setprop hp 7", "setprop", "hp", "", 7.0f32, 0.0f32, 0.0f32, true)
+    let (s9, sh9, sel9) = r9
+    // Refusal: out-of-range subtree index.
+    let r10 = se_t_step(s9, sh9, sel9, "removesub 9", "removesub", "", "", 9.0f32, 0.0f32, 0.0f32, false)
+    let (s10, sh10, sel10) = r10
+    // Remove the depth-2 subtree at B (index 2): takes B and C (and speed).
+    let r11 = se_t_step(s10, sh10, sel10, "removesub 2", "removesub", "", "", 2.0f32, 0.0f32, 0.0f32, true)
+    let (s11, sh11, sel11) = r11
+    // Selection was on D (index 4); after removing indices 2,3 it shifts to 2.
+    assert sel11 == 2i64
+    // Remove the depth-1 subtree at A (index 1): nothing left under R but D.
+    let r12 = se_t_step(s11, sh11, sel11, "removesub 1", "removesub", "", "", 1.0f32, 0.0f32, 0.0f32, true)
+    let (_s_final, sh_final, _sel_final) = r12
+    se_t_compare_shadow(_s_final, sh_final)
+    assert se_valid(_s_final.doc)
+    assert _s_final.doc.nodes.len() == 2u64
+}
+
+// ------------------------------------------------- Stage: inline edit grammar ---
+
+test "scene-editor: inline-edit opcodes parse and se_apply refuses them (app dispatches)" {
+    // Grammar forms (stage 2): editopen validates the mode word at parse time;
+    // edittypes carries the batch text; clear/commit/cancel take no args.
+    let c1 = se_parse_command("editopen rename")
+    if c1 is .Some(v) { assert v.op == SE_OP_EDIT_OPEN && v.a == "rename" } else { assert false }
+    let c2 = se_parse_command("editopen add")
+    if c2 is .Some(v) { assert v.op == SE_OP_EDIT_OPEN && v.a == "add" } else { assert false }
+    let c3 = se_parse_command("edittypes Beta")
+    if c3 is .Some(v) { assert v.op == SE_OP_EDIT_TYPE && v.a == "Beta" } else { assert false }
+    let c4 = se_parse_command("editclear")
+    if c4 is .Some(v) { assert v.op == SE_OP_EDIT_CLEAR } else { assert false }
+    let c5 = se_parse_command("editcommit")
+    if c5 is .Some(v) { assert v.op == SE_OP_EDIT_COMMIT } else { assert false }
+    let c6 = se_parse_command("editcancel")
+    if c6 is .Some(v) { assert v.op == SE_OP_EDIT_CANCEL } else { assert false }
+    // Malformed forms fail closed.
+    if se_parse_command("editopen").is_some() { assert false }
+    if se_parse_command("editopen move").is_some() { assert false }
+    if se_parse_command("editopen rename extra").is_some() { assert false }
+    if se_parse_command("edittypes").is_some() { assert false }
+    if se_parse_command("editclear x").is_some() { assert false }
+    if se_parse_command("editcommit x").is_some() { assert false }
+    if se_parse_command("editcancel x").is_some() { assert false }
+    // UI ops: se_apply refuses ALL of them (the app owns the dispatch, like
+    // the OPEN/SAVE family) - the document stays untouched. The committed
+    // operation itself reuses the plain RENAME / ADD commands, which ARE pure
+    // and dispatch through se_apply (pinned by the standing rename/add tests).
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let before = se_save_text(s)
+    assert se_apply(mut s, c1 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c2 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c3 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c4 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c5 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c6 ?? se_cmd_new()) == SE_REFUSED
+    assert se_save_text(s) == before
+}
+
+// ------------------------------------------------- Stage: hierarchy nav ---
+
+test "scene-editor: visible-row navigation follows pre-order with collapse filtering" {
+    // Forest: R(0) > A(1) > C(3); R > B(2). Insertion order R,A,B,C makes the
+    // pre-order rows R,A,C,B - the exact shape where insertion-linear
+    // navigation diverges from the displayed tree (the stage-3 gap).
+    let s = se_new()
+    assert se_add(mut s, "R".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "C".clone(), "A".clone(), 0.0f32, 0.0f32, 0.0f32)
+    // Full pre-order rows: R(0), A(1), C(3), B(2).
+    let rows_all = se_tree_rows(s.doc)
+    assert rows_all.len() == 4u64
+    assert rows_all[0].node == 0u64 && rows_all[1].node == 1u64
+    assert rows_all[2].node == 3u64 && rows_all[3].node == 2u64
+    // No collapse: visible rows == all rows.
+    let col = Vec.new<u64>()
+    let v0 = se_visible_rows(s.doc, col.clone())
+    assert v0.len() == 4u64
+    // Entry from no selection: down takes the first row, up the last.
+    assert se_nav_vertical(s.doc, col.clone(), SE_NO_SEL, true) == 0u64
+    assert se_nav_vertical(s.doc, col.clone(), SE_NO_SEL, false) == 2u64
+    // Down chain follows PRE-ORDER, not insertion order: R->A->C->B. The
+    // insertion-next of A(1) is B(2), but the DISPLAYED next row of A is C(3).
+    let n1 = se_nav_vertical(s.doc, col.clone(), 0u64, true)
+    assert n1 == 1u64
+    let n2 = se_nav_vertical(s.doc, col.clone(), n1, true)
+    assert n2 == 3u64
+    let n3 = se_nav_vertical(s.doc, col.clone(), n2, true)
+    assert n3 == 2u64
+    // Bottom edge: stay (no wrap, Godot parity).
+    let n4 = se_nav_vertical(s.doc, col.clone(), n3, true)
+    assert n4 == 2u64
+    // Up from C lands on A (displayed adjacency), not B.
+    let u1 = se_nav_vertical(s.doc, col.clone(), 3u64, false)
+    assert u1 == 1u64
+    // Top edge: stay.
+    let u2 = se_nav_vertical(s.doc, col.clone(), 0u64, false)
+    assert u2 == 0u64
+    // Collapse A: the collapsed node STAYS visible, its child C hides.
+    // Visible rows: R(0), A(1), B(2).
+    let col2 = Vec.new<u64>()
+    col2.push(1u64)
+    let v2 = se_visible_rows(s.doc, col2.clone())
+    assert v2.len() == 3u64
+    assert v2[0].node == 0u64 && v2[1].node == 1u64 && v2[2].node == 2u64
+    // Nav skips the hidden subtree: A -> B directly.
+    let h1 = se_nav_vertical(s.doc, col2.clone(), 0u64, true)
+    assert h1 == 1u64
+    let h2 = se_nav_vertical(s.doc, col2.clone(), 1u64, true)
+    assert h2 == 2u64
+    // Hidden selection (C, hidden by the ancestor collapse) snaps to the
+    // first visible row - the recovery form after structural changes.
+    let hs = se_nav_vertical(s.doc, col2.clone(), 3u64, true)
+    assert hs == 0u64
+    // Empty forest: nav is a no-op returning the input selection.
+    let empty = se_new()
+    assert se_nav_vertical(empty.doc, col.clone(), SE_NO_SEL, true) == SE_NO_SEL
+}
+
+test "scene-editor: nav opcodes parse and se_apply refuses them (app dispatches)" {
+    let c1 = se_parse_command("navup")
+    if c1 is .Some(v) { assert v.op == SE_OP_NAV_UP } else { assert false }
+    let c2 = se_parse_command("navdown")
+    if c2 is .Some(v) { assert v.op == SE_OP_NAV_DOWN } else { assert false }
+    let c3 = se_parse_command("navleft")
+    if c3 is .Some(v) { assert v.op == SE_OP_NAV_LEFT } else { assert false }
+    let c4 = se_parse_command("navright")
+    if c4 is .Some(v) { assert v.op == SE_OP_NAV_RIGHT } else { assert false }
+    // Malformed arity fails closed.
+    if se_parse_command("navup x").is_some() { assert false }
+    if se_parse_command("navdown extra").is_some() { assert false }
+    // UI ops: se_apply refuses all four (the app owns the dispatch and issues
+    // the resulting SELECT through se_apply); the document stays untouched.
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let before = se_save_text(s)
+    assert se_apply(mut s, c1 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c2 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c3 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c4 ?? se_cmd_new()) == SE_REFUSED
+    assert se_save_text(s) == before
 }
