@@ -129,9 +129,12 @@ namespace rigid.demo
 //   hinged at their shared face, dropped onto the ground with a PERPENDICULAR
 //   spin kick on one box - the hinge angular rows folded INTO the block's
 //   coupled assembly, exercising the angular-angular coupling over shared
-//   endpoints; the witness pins the friction-ordering transient class the
-//   merge introduces: bounded iteration premium + a perpendicular-rate
-//   residual that re-converges by the next tick).
+//   endpoints). R135 pinned the friction-ordering transient class the merge
+//   introduces (a bounded iteration premium + a perpendicular-rate residual);
+//   R16 CLOSED that residue at the source with phase 3b (post-friction block
+//   re-convergence): MEASURED settle 14 / iters 661 / perp 14 micro-rad/s (the
+//   pre-fix premium was settle 16 / iters 923 / perp 34 milli). The re-based
+//   bands pin the closure - a phase-3b revert fires them.
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
 
@@ -762,12 +765,13 @@ fn rmd_merged_angular_world() -> niubee.runtime.RigidWorld {
 
 /// Merged-angular run: steps until both boxes sleep (or the tick ceiling);
 /// returns (settle_tick, total_velocity_iters_until_settle, max relative
-/// perpendicular rate). The perp residual is the merge's ordering-shift face:
-/// MEASURED peak 34 milli-rad/s at the impact tick (the friction pass lands
-/// AFTER the block's angular rows now; the next tick's sweep re-converges it
-/// to 0 by tick 5), settle tick 16, iterations-to-settle 923 (the pre-merge
-/// sequential angular lane spent 584 on this scene - the bounded premium the
-/// fixed suite's witness pins as a class).
+/// perpendicular rate). The perp residual WAS the merge's ordering-shift face:
+/// R135 measured peak 34 milli-rad/s at the impact tick (the friction pass lands
+/// AFTER the block's angular rows; the next tick's sweep re-converged it), settle
+/// 16, iters 923 (the pre-merge sequential lane spent 584 - the bounded premium).
+/// R16 CLOSED the residue with phase 3b (post-friction block re-convergence):
+/// MEASURED settle 14 / iters 661 / peak perp 14 micro-rad/s - the friction
+/// last-delta angular component is now re-converged WITHIN the tick.
 fn rmd_run_merged_angular(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, u64, f32) {
     let settled_at = 0u64
     let iters = 0u64
@@ -1812,19 +1816,22 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_hc = (hc_settle > 0u64) && (hc_settle <= 12u64) && (hc_iters <= 40u64) && (hc_ae < 0.002f32)
     say("[rigid] hinge_contact budget=${RMD_HINGE_BUDGET} settle=${hc_settle} iters=${hc_iters} anchor_err_m=${rmd_milli(hc_ae)} ok=${ok_hc}\n")?
 
-    // 27. Merged-angular witness (R135): two boxes hinged at their shared
-    //     face, dropped onto the ground with a PERPENDICULAR spin kick on one
-    //     box - the hinge angular rows join the block's coupled assembly (the
-    //     K-extension's entry ticket), exercising the angular-angular coupling
-    //     over shared endpoints AND the phase-ordering shift the merge
-    //     introduces (the angular rows now land BEFORE the friction pass).
-    //     MEASURED: settle tick 16, iterations-to-settle 923 (the pre-merge
-    //     sequential angular lane spent 584 - the bounded premium), peak
-    //     relative perpendicular rate 34 milli-rad/s re-converging to 0 by
-    //     tick 5. The bands pin the class so it cannot silently worsen.
+    // 27. Merged-angular witness (R135, closed by R16): two boxes hinged at
+    //     their shared face, dropped onto the ground with a PERPENDICULAR spin
+    //     kick on one box - the hinge angular rows join the block's coupled
+    //     assembly (the K-extension's entry ticket), exercising the angular-
+    //     angular coupling over shared endpoints AND the phase-ordering shift
+    //     the merge introduces (the angular rows land BEFORE the friction pass).
+    //     R135 measured the resulting friction-ordering premium: settle 16 /
+    //     iters 923 / peak perp 34 milli-rad/s. R16 CLOSED it at the source with
+    //     phase 3b (post-friction block re-convergence): MEASURED settle 14 /
+    //     iters 661 / peak perp 14 micro-rad/s - the ordering residue is gone,
+    //     not merely bounded. The bands pin the closure (re-based from the R135
+    //     premium bands) so the fix cannot silently regress: iters <= 900 and
+    //     perp < 0.01 both FIRE on a phase-3b revert (923 / 0.034).
     let aw = rmd_merged_angular_world()
     let (aw_settle, aw_iters, aw_perp) = rmd_run_merged_angular(mut aw, dt, g_down)
-    let ok_ang = (aw_settle > 0u64) && (aw_settle <= 24u64) && (aw_iters <= 1400u64) && (aw_perp < 0.06f32)
+    let ok_ang = (aw_settle > 0u64) && (aw_settle <= 20u64) && (aw_iters <= 900u64) && (aw_perp < 0.01f32)
     say("[rigid] merged_angular settle=${aw_settle} iters=${aw_iters} perp_micro=${(aw_perp * 1000000.0f32).to_i64()} ok=${ok_ang}\n")?
 
     // 5. Double-run identity over the whole battery (element-wise, per world).

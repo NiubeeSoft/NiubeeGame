@@ -75,7 +75,10 @@ const PROP_ROW_H: u64 = niubee.runtime.SE_PROP_ROW_H
 // 12 - see above). Track rows paint top-to-bottom at TL_ROW_H spacing from
 // the layout's first-row y (se_layout_row_y).
 const TL_ROW_H: u64 = niubee.runtime.SE_TL_ROW_H
-const TL_MAX_ROWS: u64 = 7u64
+// Part 16: the cap moved to the CORE (SE_TL_MAX_ROWS) so the scroll-window
+// math (se_tl_scroll_max) and the paint share ONE constant; the value
+// reproduces this file's pre-part-16 literal EXACTLY (byte-neutral swap).
+const TL_MAX_ROWS: u64 = niubee.runtime.SE_TL_MAX_ROWS
 // Curve-view geometry (Arc D deepening part 10; LAYOUT-DERIVED since Arc D
 // deepening part 12): the value-profile graph in the timeline pane's LOWER
 // band - the SAME time axis as the track rows (x = se_layout_tx0..
@@ -446,7 +449,18 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
 /// whitelist exactly - the 12th row shifted the inspector header down 14px,
 /// which every existing BMP assertion tolerates: they are all self-referential
 /// determinism/diff probes, never golden bytes).
-fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, lay: niubee.runtime.SeLayout, hov: SeHover) {
+/// Scroll-aware property panel (Arc D deepening part 16): `scroll` names the
+/// content rows scrolled off the top - the whitelisted-field band, the
+/// INSPECTOR PROPS header and the prop rows ALL shift up by scroll *
+/// PROP_ROW_H as ONE column, and rows that leave the panel's painted band
+/// ([SE_PROP_ROWS_Y0, SE_LAYOUT_STATUS_Y)) clip instead of painting over the
+/// status line (the pre-part-16 overflow drew past the panel edge). At
+/// scroll = 0 every row lands at its pre-part-16 position and the clip never
+/// fires for in-panel content - every prior frame stays byte-identical (the
+/// additive-witness contract). The hover pass reads the SAME scroll offset
+/// through the core's se_prop_row_at_scrolled, so tint and click resolve the
+/// field the pointer actually sees.
+fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, lay: niubee.runtime.SeLayout, scroll: u64, hov: SeHover) {
     let px = (lay.prop_x + 6u64).to_f32()
     niubee.runtime.fb_fill_rect(mut fb, lay.prop_x, MENUBAR_H + 4u64, lay.prop_w, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
     se_text(mut fb, "PROPERTIES", px, 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
@@ -466,38 +480,70 @@ fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
     // "the row under the pointer / being edited". Gated by the pane
     // hit-test + the selection (field rows exist only with one); painted
     // before the field text so the glyphs stay countable on top.
+    // Part 16: the row mapper is the SCROLL-AWARE core form - the absolute
+    // field index the pointer sees includes the scroll offset (at scroll = 0
+    // it reproduces se_prop_row_at EXACTLY).
     if hov.on && niubee.runtime.se_layout_hit_test(lay, hov.x, hov.y) == niubee.runtime.SE_PANE_PROPS {
         let hfl = niubee.runtime.se_field_list()
-        let hri = niubee.runtime.se_prop_row_at(hfl.len(), hov.y)
+        let hri = niubee.runtime.se_prop_row_at_scrolled(hfl.len(), scroll, hov.y)
         if hri >= 0i64 {
-            let hy = PROP_ROW_Y + hri.to_u64() * PROP_ROW_H - 2u64
+            // Part 16: the tint boxes the DISPLAY row (absolute index minus
+            // the scroll offset - hri >= scroll by the mapper's construction,
+            // so the subtraction never underflows); at scroll = 0 it lands
+            // exactly where the pre-part-16 tint did.
+            let hy = PROP_ROW_Y + (hri.to_u64() - scroll) * PROP_ROW_H - 2u64
             niubee.runtime.fb_fill_rect(mut fb, lay.prop_x + 2u64, hy, lay.prop_w - 4u64, PROP_ROW_H - 2u64, HOV_R, HOV_G, HOV_B)
         }
     }
     // Transform + body fields (the FULL whitelisted set, canonical order).
+    // Part 16: rows below the scroll window skip; the column shifts up by
+    // scroll * PROP_ROW_H; rows leaving the panel's bottom band clip.
     let keys = niubee.runtime.se_field_list()
     let y = PROP_ROW_Y.to_f32()
+    let shift = scroll.to_f32() * PROP_ROW_H.to_f32()
     let k = 0u64
     while k < keys.len() {
-        let kname = keys[k].clone()
-        let v_opt = niubee.runtime.se_get_field(d, selected, kname.clone())
-        let vtxt = ""
-        if v_opt is .Some(v) { vtxt.push("${v}") } else { vtxt.push("-") }
-        se_text(mut fb, "${kname}: ${vtxt}", px, y + (k.to_f32() * PROP_ROW_H.to_f32()), 1.0f32, INK_R, INK_G, INK_B)
+        if k >= scroll {
+            let rtop = PROP_ROW_Y + (k - scroll) * PROP_ROW_H
+            if rtop + PROP_ROW_H <= STATUS_Y {
+                let kname = keys[k].clone()
+                let v_opt = niubee.runtime.se_get_field(d, selected, kname.clone())
+                let vtxt = ""
+                if v_opt is .Some(v) { vtxt.push("${v}") } else { vtxt.push("-") }
+                se_text(mut fb, "${kname}: ${vtxt}", px, y + (k.to_f32() * PROP_ROW_H.to_f32()) - shift, 1.0f32, INK_R, INK_G, INK_B)
+            }
+        }
         k = k + 1u64
     }
-    // Inspector properties.
-    let py = y + keys.len().to_f32() * PROP_ROW_H.to_f32() + 8.0f32
-    se_text(mut fb, "INSPECTOR PROPS", px, py, 1.0f32, DIM_R, DIM_G, DIM_B)
+    // Inspector properties. Part 16: the header and the prop rows ride the
+    // SAME column shift and the SAME bottom-band clip as the field rows.
+    let py = y + keys.len().to_f32() * PROP_ROW_H.to_f32() + 8.0f32 - shift
+    let hdri = py.to_i64()
+    if hdri >= PROP_ROW_Y.to_i64() && hdri + PROP_ROW_H.to_i64() <= STATUS_Y.to_i64() {
+        se_text(mut fb, "INSPECTOR PROPS", px, py, 1.0f32, DIM_R, DIM_G, DIM_B)
+    }
     let props = niubee.runtime.se_props_of(d, selected)
     if props.len() == 0u64 {
-        se_text(mut fb, "(NONE)", px, py + 14.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+        let none_top = py + 14.0f32
+        let noti = none_top.to_i64()
+        if noti >= PROP_ROW_Y.to_i64() && noti + PROP_ROW_H.to_i64() <= STATUS_Y.to_i64() {
+            se_text(mut fb, "(NONE)", px, none_top, 1.0f32, DIM_R, DIM_G, DIM_B)
+        }
     }
     let p = 0u64
     while p < props.len() {
-        let pkey = props[p].key.clone()
-        let pval = props[p].value
-        se_text(mut fb, "${pkey}: ${pval}", px, py + 14.0f32 + (p.to_f32() * 14.0f32), 1.0f32, INK_R, INK_G, INK_B)
+        // Part 16 clip: the row must sit INSIDE the panel's painted band -
+        // deep scrolls push early prop rows ABOVE the band top (over the
+        // NODE/NAME/PARENT chrome), which the i64 guard refuses (the display
+        // top can go negative under a deep shift; f32 carries it, u64 would
+        // wrap). At scroll = 0 every in-panel row passes (byte-identical).
+        let rt = py + 14.0f32 + (p.to_f32() * 14.0f32)
+        let rti = rt.to_i64()
+        if rti >= PROP_ROW_Y.to_i64() && rti + PROP_ROW_H.to_i64() <= STATUS_Y.to_i64() {
+            let pkey = props[p].key.clone()
+            let pval = props[p].value
+            se_text(mut fb, "${pkey}: ${pval}", px, rt, 1.0f32, INK_R, INK_G, INK_B)
+        }
         p = p + 1u64
     }
 }
@@ -505,9 +551,13 @@ fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
 /// 3D preview pane: mesh-bearing nodes rasterized through the engine's
 /// software 3D path into a sub-buffer, blitted into the panel region. Nodes
 /// without a mesh entry contribute nothing; an empty scene shows a hint.
+/// The camera comes from the CORE's se_preview_cam (Arc D deepening part 16)
+/// - the ONE source of truth the raycast picker unprojects against, so pick
+/// and paint can never diverge; the values reproduce this file's pre-part-16
+/// inline rcam_new EXACTLY (byte-neutral swap).
 fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>, lay: niubee.runtime.SeLayout) {
     niubee.runtime.fb_fill_rect(mut fb, lay.prev_x, lay.prev_y, lay.prev_w, lay.prev_h, 12u8, 13u8, 18u8)
-    let cam = niubee.runtime.rcam_new(niubee.runtime.v3(0.0f32, 0.0f32, 6.0f32), niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 100.0f32)
+    let cam = niubee.runtime.se_preview_cam()
     let s = niubee.runtime.rscene_new(cam, niubee.runtime.RLight { dir: niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 })
     let used = Vec.new<niubee.runtime.Mesh>()
     let insts = Vec.new<niubee.runtime.RMeshInst>()
@@ -738,7 +788,12 @@ fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDo
 /// box and row stay aligned by construction; an unknown field (unreachable
 /// through the whitelist path) falls back to the first row - on-screen, never
 /// off-panel.
-fn se_r_edit_field_num(mut fb: niubee.runtime.Framebuffer, field: str, text: str, cursor: u64, lay: niubee.runtime.SeLayout) {
+/// Part 16: `scroll` positions the box on the field's DISPLAY row (absolute
+/// - scroll); a field scrolled off the top clamps the box to the first visible
+/// row (the buffer still edits the real field - commit routes by field KEY,
+/// never by row; auto-scroll-to-reveal is a documented follow-up). At
+/// scroll = 0 the box lands exactly where it did pre-part-16 (byte-identical).
+fn se_r_edit_field_num(mut fb: niubee.runtime.Framebuffer, field: str, text: str, cursor: u64, lay: niubee.runtime.SeLayout, scroll: u64) {
     let fl = niubee.runtime.se_field_list()
     let row = 0u64
     let i = 0u64
@@ -746,9 +801,10 @@ fn se_r_edit_field_num(mut fb: niubee.runtime.Framebuffer, field: str, text: str
         if fl[i] == field { row = i }
         i = i + 1u64
     }
+    let disp = if row >= scroll { row - scroll } else { 0u64 }
     // Box the field's panel row: rows paint at PROP_ROW_Y + k * PROP_ROW_H
     // with the text at the row top; the box spans the text line (-2px pad).
-    let ry = PROP_ROW_Y + row * PROP_ROW_H - 2u64
+    let ry = PROP_ROW_Y + disp * PROP_ROW_H - 2u64
     niubee.runtime.fb_fill_rect(mut fb, lay.prop_x + 2u64, ry, lay.prop_w - 4u64, ROW_H, 40u8, 52u8, 84u8)
     niubee.runtime.fb_fill_rect(mut fb, lay.prop_x + 2u64, ry, lay.prop_w - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
     niubee.runtime.fb_fill_rect(mut fb, lay.prop_x + 2u64, ry + ROW_H - 1u64, lay.prop_w - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
@@ -885,7 +941,12 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
 /// (SEL_* - window-only state; no scripted form, so no prior frame witness
 /// moves). Tracks WITHOUT handled keys paint NO glyphs: every pre-handle
 /// frame stays byte-identical (the additive-witness contract).
-fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout) {
+/// Part 16: `tl_scroll` names the first visible track row (the wheel-scroll
+/// window); the row walks read tracks[soff + r] and soff clamps defensively
+/// into [0, se_tl_scroll_max(nrows)] so a stale offset (a selection change
+/// shrinking the track list) can never read past the table. At tl_scroll = 0
+/// every row lands exactly where it did pre-part-16 (byte-identical).
+fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, tl_scroll: u64) {
     // Layout-derived geometry (Arc D deepening part 12): every band below
     // reads from the layout instead of absolute constants - the DEFAULT
     // layout reproduces the pre-layout values EXACTLY (the neutrality
@@ -1036,13 +1097,19 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // Row band geometry (shared by all three passes below).
     let nrows = a.tracks.len()
     let rmax = if nrows < TL_MAX_ROWS { nrows } else { TL_MAX_ROWS }
+    // Part 16 scroll window: the first visible track row, defensively clamped
+    // (the bound proof: soff <= nrows - rmax makes soff + r < nrows for every
+    // r < rmax in BOTH branches - over-cap rows scroll, at-cap rows pin 0).
+    let soff = tl_scroll
+    let smax = niubee.runtime.se_tl_scroll_max(nrows)
+    if soff > smax { soff = smax }
     let span = (tx1 - tx0).to_f32()
     let dur = a.duration
     // Pass 1 - row chrome: active-row background, channel label, time axis,
     // duration tick.
     let r = 0u64
     while r < rmax {
-        let tr = a.tracks[r]
+        let tr = a.tracks[soff + r]
         let ry = row_y + r * TL_ROW_H
         if tr.channel == chan {
             niubee.runtime.fb_fill_rect(mut fb, lay.tl_x + 2u64, ry, lay.tl_w - 4u64, TL_ROW_H - 2u64, 40u8, 52u8, 84u8)
@@ -1219,7 +1286,7 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // the square - same last-paint pass, so pips stay countable like markers.
     let r = 0u64
     while r < rmax {
-        let tr = a.tracks[r]
+        let tr = a.tracks[soff + r]
         let ry = row_y + r * TL_ROW_H
         let k = 0u64
         while k < tr.keys.len() {
@@ -1283,7 +1350,10 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// hov (Arc D deepening part 15) carries the pointer-hover snapshot into the
 /// three hover passes (menu title cell, tree row, property row); `on: false`
 /// paints NOTHING (every pre-part-15 frame stays byte-identical).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover) -> niubee.runtime.Framebuffer {
+/// tl_scroll / prop_scroll (Arc D deepening part 16) carry the wheel-scroll
+/// row windows into the timeline and property panels; at 0 both panels paint
+/// exactly as before (the neutrality contract).
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed, lay, hov)
@@ -1292,13 +1362,13 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
         // the property panel - no overlap (tree vs property regions).
         se_r_edit_field(mut fb, d, selected, collapsed, edit_text, edit_cursor, lay)
     }
-    se_r_props(mut fb, d, selected, lay, hov)
+    se_r_props(mut fb, d, selected, lay, prop_scroll, hov)
     if edit_active && edit_field.len() > 0u64 {
         // Numeric-edit overlay (Arc D deepening part 3): painted AFTER the
         // property panel - se_r_props repaints the whole panel rect, so an
         // earlier pass would be erased (defect caught by the pixel probe
         // before staging).
-        se_r_edit_field_num(mut fb, edit_field, edit_text, edit_cursor, lay)
+        se_r_edit_field_num(mut fb, edit_field, edit_text, edit_cursor, lay, prop_scroll)
     }
     if pv.active {
         se_r_preview_play(mut fb, pv, play_plan, lay)
@@ -1310,7 +1380,7 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     // but the paint order keeps the read-out layers independent. The hedit
     // parameters (Arc D deepening part 11) carry the window-only handle-edit
     // selection state into the glyph pass (white selected glyph).
-    se_r_timeline(mut fb, d, selected, anim_clip, anim_chan, anim_cursor, hedit_active, hedit_key_t, hedit_side, lay)
+    se_r_timeline(mut fb, d, selected, anim_clip, anim_chan, anim_cursor, hedit_active, hedit_key_t, hedit_side, lay, tl_scroll)
     // Resize-mode pane indicator (Arc D deepening part 13): painted above the
     // panes, below the menu bar / status (no overlap either way). Inactive =
     // no pixels (the additive-witness contract).

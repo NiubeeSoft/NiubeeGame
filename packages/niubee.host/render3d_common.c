@@ -2556,22 +2556,33 @@ static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview) {
 /// passed EXPLICITLY (NOT the g_3d_shview global: the caller swaps the globals
 /// only AFTER every rebuild succeeds, so reading the global here would capture
 /// the OLD view - the stale-handle trap family this design exists to avoid).
-/// Mirrors nh3d_skinr_ensure's rge[4] exactly (the skinning lane's bind group
-/// captures g_3d_shview at binding 1, so it JOINS the resize rebuild list as
-/// site 13). The lane-not-live check is the CALLER's (via g_3d_skinr_ready), so
+/// Mirrors nh3d_skinr_ensure's rge[7] exactly (PART 10: the skinning lane's
+/// bind group captures g_3d_shview at binding 1, so it JOINS the resize
+/// rebuild list as site 13; the part-10 material/atlas/sampler handles at
+/// bindings 4/5/6 are resolution-STABLE and recaptured live from h / the
+/// globals). The lane-not-live check is the CALLER's (via g_3d_skinr_ready), so
 /// a NULL from a called helper means creation failure - the caller fails closed
 /// and rolls back.
 static WGPUBindGroup nh3d_rebind_skin(const Nh3dHost *h, WGPUTextureView nview) {
     if (!g_3d_skinr_ready || g_3d_skinr_bgl == NULL) return NULL;
     if (g_3d_skin_vpub == NULL) return NULL;
     if (nview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL) return NULL;
-    WGPUBindGroupEntry ge[4];
+    WGPUBindGroupEntry ge[7];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_skin_vpub, .offset = 0, .size = 176 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = nview };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = g_3d_svsamp };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    // PART 10: the shared material/atlas/sampler handles join the rebuild -
+    // they are STABLE across resolutions (the atlas view + sampler are created
+    // once at host init and never recreated by the shadow-resolution path;
+    // g_3d_matub is create-once), so the rebuild recaptures the CURRENT
+    // handles (read live from h / the globals - never a stale capture).
+    if (h->atlas_view == NULL || h->sampler == NULL || g_3d_matub == NULL) return NULL;
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .textureView = h->atlas_view };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = h->sampler };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_skinr_bgl; bgd.entries = ge; bgd.entryCount = 4;
+    bgd.layout = g_3d_skinr_bgl; bgd.entries = ge; bgd.entryCount = 7;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -7580,17 +7591,47 @@ static const char kSkinVertsWgsl[] =
 //   sh = textureSampleCompare(shadow_tex, csamp, su, lsp.xy remapped, lsp.z - bias)
 // (the su remap + the bias subtraction + the Less comparison are the fs_mesh
 // conventions exactly - one shadow-consumption vocabulary across both lanes).
-// BINDING TABLE (group 0; the part-8 extension of the part-7 single-uniform
-// lane - the skinning pipeline needs its OWN bind-group layout variant because
-// the mesh lane's six-binding layout carries the atlas tex/samp entries this
-// lane does not have, but it binds the SAME shared resource handles):
-//   0: var<uniform> su: SkinU      (Vertex|Fragment) - 176B (part-8 growth):
-//      vp mat4@0, color/albedo vec4@64, light lr/lg/lb f32@80..91 + pad0@92,
-//      ambient f32@96 + pads@100..111, lvp mat4@112..175 (the part-8 field -
-//      the MatU/FogP/SkinU explicit-pad pattern, no padding trap; the C-side
-//      offsets are predictable). lvp rides the STANDING slot-0 shadow state
-//      (nh3d_shadow_viewproj_at(0) - the same builder the shadow pass uploads;
-//      the caller never supplies it, mirroring the mesh lane's VP uniform).
+// PART 10 (Arc C deepening part 10 - the skinning-lane MATERIAL vocabulary,
+// the R135 gap-list item #3): fs_skin now mirrors the mesh lane's R134
+// material composition - albedo-factor x atlas texel (GATED by the texon
+// knob below), emission ADDED LAST (never multiplied), and the KHR
+// unlit flag bypassing the lighting term AND the shadow modulation entirely
+// (the fs_mesh semantics verbatim). The material STATE rides the engine's
+// SHARED MatU uniform (g_3d_matub - binding 4; the SAME buffer object the
+// mesh lane binds at ITS binding 6), so the R107/R112/R134/R135 setter family
+// (nh3d_set_material / _emission / _unlit) spans BOTH lanes with ZERO new
+// state sources - the shadow-resource sharing precedent (part 8) applied to
+// materials. The ALBEDO FACTOR is the render call's `color` parameter (the
+// lane's established per-call albedo channel - the mesh lane carries its
+// albedo in MatU only because it has NO per-draw color parameter; both lanes
+// implement ONE vocabulary "albedo factor x texel + emission + unlit bypass",
+// the factor's SOURCE differs by lane necessity - documented deviation).
+// TEXTURE GATING (the part-10 design call, probe-evidenced): the atlas
+// consumption is GATED by su.texon (the renamed pad0 slot @92 - NO size
+// change; uploaded from the g_3d_skin_tex module state, DEFAULT OFF) because
+// the skinning lane NEVER sampled a texture before this arc - an always-on
+// multiply would NOT be neutral for existing consumers (their witness uv's
+// land on non-white atlas tiles - the harness atlas is RED/BLUE/GRAY with no
+// white tile), whereas the mesh lane's atlas consumption has been unconditional
+// since round 100 (its neutrality came from the default WHITE albedo factor,
+// not from the atlas). DEFAULT-STATE DEGENERACY (the neutrality mechanism,
+// probe-measured framediff=0 old-vs-new on real Metal/v29): texon=0 + zero
+// emission + unlit off reduces the new body to the pre-part-10 computation
+// VALUE-FOR-VALUE (the texon branch skips the multiply; x + vec3f(0,0,0) is
+// IEEE-exact; the unlit branch is not taken). BINDING TABLE (group 0; the
+// part-10 extension of the part-8 four-entry lane - the skinning pipeline
+// keeps its OWN bind-group layout variant but binds the SAME shared resource
+// handles the mesh lane captures - the probe proved cross-bind-group sharing
+// clean on real Metal/v29, including a second group over the same handles):
+//   0: var<uniform> su: SkinU      (Vertex|Fragment) - 176B (UNCHANGED size):
+//      vp mat4@0, color/albedo vec4@64, light lr/lg/lb f32@80..91 + TEXON@92
+//      (the part-10 rename of pad0 - the R134 pad4->unlit / R135 pad0->alpha
+//      precedent, codegen-neutral), ambient f32@96 + pads@100..111, lvp
+//      mat4@112..175 (the part-8 field - the MatU/FogP/SkinU explicit-pad
+//      pattern, no padding trap; the C-side offsets are predictable). lvp
+//      rides the STANDING slot-0 shadow state (nh3d_shadow_viewproj_at(0) -
+//      the same builder the shadow pass uploads; the caller never supplies it,
+//      mirroring the mesh lane's VP uniform).
 //   1: var shadow_tex: texture_depth_2d (Fragment) - the engine's SHARED slot-0
 //      shadow map (g_3d_shview; TextureBinding usage live since R98/R100 - the
 //      R132 probe artifact: a RenderAttachment-only source fails the bind group
@@ -7604,20 +7645,37 @@ static const char kSkinVertsWgsl[] =
 //      carries NO knob of its own - the bias is a property of how the shared
 //      shadow map is CONSUMED, so a separate skinning bias would fork the
 //      convention into two sources of truth for the same comparison).
+//   4: var<uniform> matu: MatU       (Fragment) - the engine's SHARED 64B
+//      material uniform (g_3d_matub - the SAME buffer object the mesh lane
+//      binds at binding 6; fs_skin reads er/eg/eb + unlit ONLY - the ar/ag/ab/
+//      alpha/metallic/roughness/cam* fields are the mesh lane's/PBR's and this
+//      stage ignores them; uploaded per skin-render draw from the SAME module
+//      state the mesh lane uploads from - cam* zeroed, the skin lane consuming
+//      no camera-dependent field).
+//   5: var tex: texture_2d<f32>     (Fragment) - the engine's SHARED atlas view
+//      (h->atlas_view - the SAME handle the mesh lane binds at binding 1;
+//      Float sampleType + 2D, the mesh lane's entry shape verbatim).
+//   6: var samp: sampler            (Fragment) - the engine's SHARED filtering
+//      sampler (h->sampler - the SAME handle the mesh lane binds at binding 2;
+//      Filtering type, the mesh lane's entry shape verbatim).
 // ALWAYS-ON DECISION (the part-8 design call, probe-evidenced): the shadow
 // sampling is UNCONDITIONAL - the faithful analogue of the mesh lane's binary
 // shadow treatment (fs_mesh samples unconditionally since round 100; its
 // neutrality comes from the creation-time all-lit clear, NOT a knob). The
-// skinning lane adds NO knob/signature/symbol: lvp and bias both ride module
-// state, so the landing is purely internal and every existing call site is
-// untouched. NEUTRALITY MECHANISM (two layers): (i) an all-lit shadow map
-// reads factor 1.0 everywhere -> c * 1.0 = c BYTE-EXACT (IEEE multiply by 1.0)
-// -> output identical to the pre-part-7 unshadowed shade (the R132-priced
-// degeneration, probe-verified exact this round); (ii) consumers that never
-// call the part-5 entries are byte-identical by construction (the lane is
-// opt-in by lane usage). The pre-part-7 SK/SL baselines stay byte-identical
-// because the harness's shadow map is all-lit when they run (no shadow render
-// precedes them - verified by the full-run measured diff). The light DIRECTION
+// part-10 material additions follow the SAME philosophy WHEREVER neutral
+// (emission/unlit ride the shared MatU whose DEFAULT state is inert) and the
+// KNOB pattern where neutrality requires it (texon - the atlas multiply cannot
+// be neutral by default-state alone for this lane, see TEXTURE GATING above).
+// NEUTRALITY MECHANISM (three layers): (i) an all-lit shadow map reads factor
+// 1.0 everywhere -> c * 1.0 = c BYTE-EXACT (IEEE multiply by 1.0) -> output
+// identical to the pre-part-7 unshadowed shade (the R132-priced degeneration,
+// probe-verified exact); (ii) texon=0 + zero emission + unlit off (the DEFAULT
+// module state) reduces the part-10 body to the pre-part-10 body value-for-
+// value (probe-measured framediff=0 old-vs-new on real Metal/v29); (iii)
+// consumers that never call the part-5 entries are byte-identical by
+// construction (the lane is opt-in by lane usage). The pre-part-10 SK/SL/SM
+// baselines stay byte-identical because the harness runs them at the default
+// material state (verified by the full-run measured diff). The light DIRECTION
 // is caller-normalized (the fs_mesh vp.light convention). NORMAL HANDLING (the
 // part-7 probe record): the compute kernel keeps the LINEAR-part-only normal
 // (the R130 deviation stands - the readback oracle stays bit-exact) and the
@@ -7633,14 +7691,22 @@ static const char kSkinVertsWgsl[] =
 // lit/unlit quads at EXACT predicted bytes, UNORM store round-to-nearest
 // confirmed: 63.75 -> 64; part 8: the shadow-slot binding shape over the
 // engine's shared resources + the all-lit degeneration + the dyadic-exact
-// shadow witness - the P0 probe record).
+// shadow witness; part 10: the shared-handle material binding + the exact
+// albedo/emission/unlit oracles + the old-vs-new framediff=0 degeneracy +
+// the alpha-variant shape - the P0 probe record, /tmp probe artifact).
 static const char kSkinRenderWgsl[] =
     "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
     "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f };\n"
     "struct SkinU {\n"
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
-    "  lr: f32, lg: f32, lb: f32, pad0: f32,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
     "  ambient: f32, pad1: f32, pad2: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
@@ -7648,6 +7714,9 @@ static const char kSkinRenderWgsl[] =
     "@group(0) @binding(1) var shadow_tex: texture_depth_2d;\n"
     "@group(0) @binding(2) var csamp: sampler_comparison;\n"
     "@group(0) @binding(3) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(4) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(6) var samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -7656,13 +7725,98 @@ static const char kSkinRenderWgsl[] =
     "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
     "    return o;\n"
     "}\n"
+    // PART 10 material composition (the fs_mesh R134 body mirrored onto the
+    // skinning lane): albedo factor x atlas texel WHEN texon (the gate - see
+    // TEXTURE GATING above); emission ADDED LAST (never multiplied); unlit
+    // bypasses the lighting term AND the shadow modulation (early return
+    // BEFORE the shadow sample - the fs_mesh convention verbatim). The
+    // DEFAULT-STATE DEGENERACY (texon=0 / zero emission / unlit off) reduces
+    // the body to the pre-part-10 computation value-for-value (probe-measured
+    // framediff=0 on real Metal/v29).
     "@fragment fn fs_skin(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv);\n"
+    "    var alb = su.color.rgb;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
     "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
     "    let sh = textureSampleCompare(shadow_tex, csamp, suv, i.lsp.z - biasu.bias);\n"
-    "    let c = su.color.rgb * (su.ambient + (1.0 - su.ambient) * lam) * sh;\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, su.color.a);\n"
+    "}\n";
+
+// PART 10 (Arc C deepening part 10): the TRANSPARENT skinning-variant WGSL -
+// the kSkinRenderWgsl body with ONE addition: fs_skin_alpha composes the
+// EFFECTIVE COVERAGE and emits it as the output alpha on EVERY return path
+// (unlit AND lit). Coverage: texon ON -> clamp(su.color.a x texc.a, 0, 1)
+// (the sw3d lane's ea composition / the mesh lane's fs_mesh_alpha formula with
+// the lane's albedo source swapped - su.color.a in place of matu.alpha);
+// texon OFF -> su.color.a (the gate's inert-texel parity). The hardware blend
+// state on the variant's color target (SrcAlpha / OneMinusSrcAlpha / Add -
+// STRAIGHT alpha, the mesh lane's R135 convention verbatim) computes the
+// src-over composite. SEPARATE source string (the kMesh3dAlphaWgsl isolation
+// precedent): the DEFAULT module string is NEVER touched by this lane, so
+// opaque consumers (color.a >= 1.0 - the selection rule below) are
+// byte-identical by construction. PRE-VERIFIED on macOS arm64 / wgpu-native
+// v29 via the standalone real-Metal probe BEFORE wiring (the house abort
+// trap): the variant pipeline over the skinning layout + the SHARED bind
+// group, the closed-form src-over oracles (canvas/overlay/stacking at dyadic
+// coverage), the depth-write-OFF + test-RETAINED pair (color-discriminated -
+// the probe's depth-copy artifact made the readback route unavailable
+// standalone; the ENGINE's nh3d_depth_readback is production-proven and the
+// host-depth-check SC section pins the no-write via it), and the selection-
+// rule neutrality (a=1.0 keeps the opaque path). Probe record: the part-10
+// P0 findings in render3d_common.h's part-10 section.
+static const char kSkinRenderAlphaWgsl[] =
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
+    "  ambient: f32, pad1: f32, pad2: f32, pad3: f32,\n"
+    "  lvp: mat4x4<f32>,\n"
+    "};\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@group(0) @binding(1) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(2) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(3) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(4) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(6) var samp: sampler;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
+    "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    // fs_skin_alpha: the fs_skin body plus the coverage composition (cov
+    // computed BEFORE the unlit branch so BOTH paths emit it; the lit path's
+    // lighting/shadow terms are UNCHANGED - coverage rides the output alpha,
+    // never the color terms - the fs_mesh_alpha convention verbatim).
+    "@fragment fn fs_skin_alpha(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv);\n"
+    "    var alb = su.color.rgb;\n"
+    "    var cov = su.color.a;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, suv, i.lsp.z - biasu.bias);\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, cov);\n"
     "}\n";
 
 // Skinning-lane module state (all DEFAULT to the byte-neutral values: nothing
@@ -7706,6 +7860,20 @@ static WGPUBindGroupLayout g_3d_skinr_bgl = NULL;
 static WGPUPipelineLayout g_3d_skinr_play = NULL;
 static WGPUBindGroup g_3d_skinr_bg = NULL;
 static WGPUBuffer g_3d_skin_vpub = NULL;    // SkinU uniform (PART 8: 176B - vp@0, color@64, light@80..95, ambient@96..111, lvp@112..175)
+// PART 10 (Arc C deepening part 10): the skinning-lane material state. The
+// TEXTURE gate (DEFAULT OFF = byte-inert - the neutrality mechanism for the
+// atlas multiply; see kSkinRenderWgsl's TEXTURE GATING record). The emission/
+// unlit/albedo state is NOT duplicated here - it rides the engine's SHARED
+// MatU module state (g_3d_mat_em / g_3d_mat_unlit - the mesh lane's setter
+// family spans both lanes; one source of truth). The TRANSPARENT variant
+// pipeline (lazy; the binary g_3d_pipe_skin is untouched and its module never
+// recompiled - the round-103/R135 variant-isolation precedent); NO failed
+// latch (the nh3d_alpha_ensure shape: a failed creation fails ONLY the
+// translucent draw closed, rc 1, and retries on the next call - the opaque
+// lane is never poisoned by a variant failure).
+static int g_3d_skin_tex = 0;               // texture gate (0 = off = default)
+static int g_3d_skinalpha_ready = 0;        // variant built (set LAST)
+static WGPURenderPipeline g_3d_pipe_skinalpha = NULL;
 
 /// Arc C part 5: the gated lazy creation of the COMPUTE lane (INTERNAL).
 /// Creates the two shader modules (kSkinPaletteWgsl / kSkinVertsWgsl - ONE
@@ -7966,9 +8134,10 @@ skin_compute_fail:
 }
 
 /// Arc C part 5: the gated lazy creation of the RENDER lane (INTERNAL).
-/// Creates the shader module (kSkinRenderWgsl), the FOUR-entry bind group
-/// layout (PART 8: 0 uniform V|F; 1 depth texture F; 2 comparison sampler F;
-/// 3 bias uniform F), the pipeline layout, the render pipeline (vs_skin/
+/// Creates the shader module (kSkinRenderWgsl), the bind group layout
+/// (PART 10: SEVEN entries - 0 uniform V|F; 1 depth texture F; 2 comparison
+/// sampler F; 3 bias uniform F; 4 MatU material uniform F; 5 atlas texture F;
+/// 6 filtering sampler F), the pipeline layout, the render pipeline (vs_skin/
 /// fs_skin; the stride-32 vertex state - pos Float32x3 @0 loc0, nrm
 /// Float32x3 @12 loc1, uv Float32x2 @24 loc2, the mesh_flatten layout; ONE
 /// BGRA8Unorm target; TriangleList; cull None; PART 7: the standing
@@ -7977,10 +8146,13 @@ skin_compute_fail:
 /// mismatch directions - state-without-attachment and attachment-without-state
 /// - are CAPTURABLE validation errors at Finish, so the encode-window gate in
 /// the render entry covers them), the 176B SkinU uniform (PART 8: vp@0,
-/// color/albedo@64, light@80..95, ambient@96..111, lvp@112..175), and the
-/// stable bind group (PART 8: over the engine's SHARED slot-0 shadow
-/// resources). The shader-sensitive creations (module / pipeline / bind group)
-/// are EACH wrapped in the error-counter gate; the
+/// color/albedo@64, light@80..95, ambient@96..111, lvp@112..175; PART 10: the
+/// pad0 slot @92 renamed texon - NO size change), and the stable bind group
+/// (PART 10: over the engine's SHARED slot-0 shadow resources PLUS the shared
+/// MatU uniform / atlas view / filtering sampler - the same handles the mesh
+/// lane's variants capture; the part-10 P0 probe proved cross-bind-group
+/// sharing clean on real Metal/v29). The shader-sensitive creations (module /
+/// pipeline / bind group) are EACH wrapped in the error-counter gate; the
 /// layout/uniform-buffer creations are CPU-side descriptor validation (fixed
 /// valid entries): a NULL return is a device-loss class failure, checked
 /// without a gate but still LATCHED (the render-lane latch - DISJOINT from
@@ -7988,20 +8160,16 @@ skin_compute_fail:
 /// the globals only on full success. g_3d_skinr_ready is set LAST. Idempotent;
 /// returns 0 on refusal/failure (caller fails closed) or when the lane is
 /// latched-failed. PRECONDITION: the compute lane LIVE (the caller pre-checks
-/// g_3d_skin_vin) and nh3d_ensure(h) succeeded. Called ONLY from
+/// g_3d_skin_vin), nh3d_ensure(h) succeeded, AND the shared material/atlas/
+/// sampler handles are non-NULL (nh3d_ensure guarantees g_3d_matub; the host
+/// provides atlas_view/sampler - the defensive checks below fail closed
+/// anyway, the R103 cross-lane NULL-handle trap class). Called ONLY from
 /// nh3d_compute_skin_render - the default path never reaches it.
-/// PART 8 (shadow-slot variant): the bind group layout grows to FOUR entries
-/// (0 uniform V|F; 1 depth texture F; 2 comparison sampler F; 3 bias uniform
-/// F) and the bind group binds the engine's SHARED slot-0 shadow resources
-/// (g_3d_shview / g_3d_svsamp / g_3d_biasub - the same handles the mesh
-/// lane's variants capture; a buffer may appear in multiple bind groups, the
-/// round-104 precedent). nh3d_ensure GUARANTEES all three non-NULL (it creates
-/// them on its critical path), but the defensive non-NULL checks below fail
-/// closed anyway (the R103 cross-lane NULL-buffer trap class: a NULL textureView
-/// in a bind-group entry is a PATH-B abort, NOT a capturable error - the part-8
-/// probe verified both classes). The layout is stored in g_3d_skinr_bgl so the
-/// resize path can rebuild the capturing bind group (the new site 13 of the
-/// thirteen-site audit in nh3d_shadow_set_resolution).
+/// PART 8 (shadow-slot variant): bindings 1/2/3 capture the engine's SHARED
+/// slot-0 shadow resources (g_3d_shview / g_3d_svsamp / g_3d_biasub - a buffer
+/// may appear in multiple bind groups, the round-104 precedent). The layout is
+/// stored in g_3d_skinr_bgl so the resize path can rebuild the capturing bind
+/// group (the new site 13 of the thirteen-site audit in nh3d_shadow_set_resolution).
 static int nh3d_skinr_ensure(const Nh3dHost *h) {
     if (g_3d_skinr_ready) return 1;
     if (g_3d_skinr_failed) return 0;   // latch: one diagnostic per failure
@@ -8012,6 +8180,11 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
     // defensive fail-closed form - a NULL here would be a Path-B abort at
     // CreateBindGroup, so refuse closed BEFORE the window instead).
     if (g_3d_shview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL) return 0;
+    // PART 10: the shared material/atlas/sampler handles join the precondition
+    // (same fail-closed rationale - a NULL textureView/buffer in a bind-group
+    // entry is a Path-B abort, not a capturable error).
+    if (h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_matub == NULL) return 0;
     // GATED shader-module creation (the naga parse window).
     int gen0 = nh3d_error_gen();
     WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
@@ -8027,14 +8200,17 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
         g_3d_skinr_failed = 1;   // LATCH
         return 0;
     }
-    // Bind group layout (PART 8: FOUR entries - the part-7 single-uniform
-    // entry plus the shadow-slot trio). Binding 0 stays Vertex+Fragment visible
-    // (vp AND lvp ride the vertex stage, the color/light/ambient the fragment
-    // stage); bindings 1/2/3 are Fragment-only (the fs_mesh shadow-slot
-    // visibility convention verbatim). CPU-side descriptor validation (fixed
+    // Bind group layout (PART 10: SEVEN entries - the part-8 shadow-slot trio
+    // plus the shared material/atlas/sampler entries). Binding 0 stays
+    // Vertex+Fragment visible (vp AND lvp ride the vertex stage, the color/
+    // light/ambient/texon the fragment stage); bindings 1-6 are Fragment-only
+    // (the fs_mesh shadow-slot + material visibility conventions verbatim;
+    // binding 5's Float sampleType + binding 6's Filtering sampler type are
+    // the mesh lane's binding-1/2 entry shapes EXACTLY - the shared handles
+    // demand identical entry types). CPU-side descriptor validation (fixed
     // valid entries, probe-verified GREEN on real Metal/v29 over the engine's
     // shared resources): NULL = device-loss class, no gate, but LATCHED.
-    WGPUBindGroupLayoutEntry re[4];
+    WGPUBindGroupLayoutEntry re[7];
     re[0] = (WGPUBindGroupLayoutEntry){ .binding = 0,
         .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
@@ -8044,9 +8220,15 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
     re[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    re[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    re[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    re[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor rbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     rbld.entries = re;
-    rbld.entryCount = 4;
+    rbld.entryCount = 7;
     WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(h->device, &rbld);
     if (bgl == NULL) { wgpuShaderModuleRelease(mod); g_3d_skinr_failed = 1; return 0; }
     // Pipeline layout (CPU-side descriptor validation; NULL = device-loss
@@ -8125,23 +8307,30 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
     }
     // GATED bind-group creation (the usage-validation window - the R126/R127
     // bad-usage finding: CreateBindGroup validates usage + fires the callback;
-    // a dirty window releases + latches). PART 8: FOUR entries - the uniform
+    // a dirty window releases + latches). PART 10: SEVEN entries - the uniform
     // (full 176B) plus the engine's SHARED slot-0 shadow resources (g_3d_shview
-    // / g_3d_svsamp / g_3d_biasub; the non-NULL precondition is checked at the
-    // function top - a NULL textureView here would be a Path-B abort, not a
-    // capturable error). The shared handles are the SAME objects the mesh
-    // lane's variants capture (a buffer may appear in multiple bind groups -
-    // the round-104 precedent); this bind group JOINS the resize rebuild list
-    // as site 13 (it captures g_3d_shview - the stale-handle trap family).
-    WGPUBindGroupEntry rge[4];
+    // / g_3d_svsamp / g_3d_biasub) PLUS the shared material/atlas/sampler
+    // handles (g_3d_matub / h->atlas_view / h->sampler; the non-NULL
+    // precondition is checked at the function top - a NULL textureView here
+    // would be a Path-B abort, not a capturable error). The shared handles are
+    // the SAME objects the mesh lane's variants capture (a buffer/texture may
+    // appear in multiple bind groups - the round-104 precedent; the part-10 P0
+    // probe proved cross-bind-group TEXTURE sharing clean on real Metal/v29);
+    // this bind group JOINS the resize rebuild list as site 13 (it captures
+    // g_3d_shview - the stale-handle trap family; the part-10 handles are
+    // resolution-stable and recaptured live by nh3d_rebind_skin).
+    WGPUBindGroupEntry rge[7];
     rge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = bub, .offset = 0, .size = 176 };
     rge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = g_3d_shview };
     rge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = g_3d_svsamp };
     rge[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    rge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    rge[5] = (WGPUBindGroupEntry){ .binding = 5, .textureView = h->atlas_view };
+    rge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = h->sampler };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = bgl;
     bgd.entries = rge;
-    bgd.entryCount = 4;
+    bgd.entryCount = 7;
     int gen2 = nh3d_error_gen();
     WGPUBindGroup bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (bg == NULL || nh3d_error_gen() != gen2) {
@@ -8161,6 +8350,120 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
     g_3d_skinr_bg = bg;
     wgpuShaderModuleRelease(mod);
     g_3d_skinr_ready = 1;
+    return 1;
+}
+
+/// PART 10 (Arc C deepening part 10): lazy one-time setup of the TRANSPARENT
+/// SKINNING pipeline variant (INTERNAL). Shape: a SEPARATE shader module
+/// (kSkinRenderAlphaWgsl - the DEFAULT module string is NEVER touched by this
+/// lane, the kMesh3dAlphaWgsl isolation precedent), the fragment entry
+/// fs_skin_alpha (the fs_skin body plus the coverage composition), the SAME
+/// stride-32 vertex state + vs_skin entry, ONE BGRA8Unorm target carrying the
+/// STRAIGHT-alpha src-over blend state (SrcAlpha / OneMinusSrcAlpha / Add -
+/// the mesh lane's R135 convention verbatim), and the depth-stencil state with
+/// depth WRITE DISABLED + the Less test RETAINED (the sw3d
+/// transparent-does-not-write-depth convention; the part-10 probe witnessed
+/// both halves). NO dedicated bind group or pipeline layout: the variant wraps
+/// the SHARED g_3d_skinr_play layout, so the draw path binds the binary
+/// variant's g_3d_skinr_bg directly (ZERO new capture sites - the R135 alpha
+/// variant's shape verbatim). Module + pipeline creation are GATED on the
+/// engine-wide error counter (the R117 Phase-0 contract; the part-10 P0 probe
+/// re-proved the counter-gate load-bearing: every capturable validation class
+/// returned a NON-NULL handle). NO failed latch (the nh3d_alpha_ensure shape:
+/// a failed creation fails ONLY the translucent draw closed - rc 1 - and
+/// retries on the next call; the opaque lane is never poisoned). PRECONDITION:
+/// the binary render lane LIVE (g_3d_skinr_ready - the caller ensures it first;
+/// g_3d_skinr_play non-NULL follows from ready). Called ONLY from
+/// nh3d_compute_skin_render's transparency selection - the opaque path never
+/// reaches it. Single-threaded-main assumption matches the module.
+static int nh3d_skinalpha_ensure(const Nh3dHost *h) {
+    if (g_3d_skinalpha_ready) return 1;
+    if (!g_3d_skinr_ready || g_3d_skinr_play == NULL) return 0;   // binary lane not live
+    if (h->device == NULL) return 0;
+    // GATED module creation (the naga parse window).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderAlphaWgsl;
+    wsl.code.length = strlen(kSkinRenderAlphaWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-alpha-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (the nh3d_alpha_ensure shape - retryable)
+    }
+    // Vertex state: IDENTICAL to the binary variant (stride 32, three standing
+    // attributes - vs_skin is verbatim from kSkinRenderAlphaWgsl).
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32;
+    vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3;
+    vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 1;
+    vstate.buffers = &vbl;
+    // THE BLEND STATE (the arc's core addition): STRAIGHT-alpha src-over -
+    // src scales by the fragment's output alpha (the coverage cov), dst by
+    // one-minus-it (the mesh lane's R135 convention verbatim).
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
+    bc.srcFactor = WGPUBlendFactor_SrcAlpha;
+    bc.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    bc.operation = WGPUBlendOperation_Add;
+    WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+    bs.color = bc;
+    bs.alpha = bc;
+    cts.blend = &bs;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin_alpha");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    // GATED pipeline creation (the validation window). Depth-stencil state:
+    // the STANDING shape (Depth32Float, Less, stencil explicitly disabled)
+    // with ONE change - depth WRITE DISABLED (the TEST stays, so translucent
+    // fragments behind opaque geometry are still occluded - the part-10 probe
+    // witnessed both halves, color-discriminated).
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render-alpha");
+    rpd.layout = g_3d_skinr_play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_False;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    // Clean window: commit + release our module handle (the pipeline holds its
+    // own reference). g_3d_skinalpha_ready is set LAST.
+    g_3d_pipe_skinalpha = pipe;
+    wgpuShaderModuleRelease(mod);
+    g_3d_skinalpha_ready = 1;
     return 1;
 }
 
@@ -8392,11 +8695,32 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     if (!nh3d_ensure(h)) return 1;         // standard draw-prerequisite class
     if (g_3d_dview == NULL) return 1;      // part 7: the depth attachment target
     if (!nh3d_skinr_ensure(h)) return 1;   // render lane (gated+latched)
+    // PART 10: TRANSPARENCY selection - the mesh lane's R135 bottom-of-chain
+    // convention applied to the skinning lane: color.a < 1.0 routes THIS draw
+    // through the lazily created TRANSPARENT pipeline variant (blend state
+    // SrcAlpha/OneMinusSrcAlpha/Add + depth WRITE disabled, test retained -
+    // the sw3d transparent-does-not-write-depth convention). The bind group
+    // stays the binary variant's (g_3d_skinr_bg - the variant wraps the SHARED
+    // layout, zero new capture sites). color.a >= 1.0 (the standing consumer
+    // convention) keeps this draw on the opaque pipeline BYTE-IDENTICALLY (the
+    // selection rule never routes it there; the default module string is
+    // untouched - the round-103/R135 variant-isolation precedent). A device
+    // rejecting the variant fails THIS draw closed (rc 1; no latch - the
+    // nh3d_alpha_ensure shape). DOCUMENTED DEFERRAL: the skinning lane sits
+    // OUTSIDE the mesh lane's MRT/USER/PBR/cascade/PCF precedence chain
+    // entirely (a dedicated pipeline), so there are no higher-priority knobs
+    // to exclude here - the selection is purely the alpha factor.
+    WGPURenderPipeline pipe = g_3d_pipe_skin;
+    if (color[3] < 1.0f) {
+        if (!nh3d_skinalpha_ensure(h)) return 1;
+        pipe = g_3d_pipe_skinalpha;
+    }
     // Write the SkinU uniform (PART 8: 176 bytes - vp column-major 16 floats
-    // @0..63, color/albedo 4 floats @64..79, light 3 floats @80..91 + pad
-    // @92, ambient @96 + pads @100..111, lvp 16 floats @112..175 - the WGSL
-    // struct offsets; the view_proj convention). The pad fields are written
-    // ZERO (the MatU/FogP upload pattern - no uninitialized uniform bytes).
+    // @0..63, color/albedo 4 floats @64..79, light 3 floats @80..91 + TEXON
+    // @92 (the part-10 rename of pad0 - NO size change), ambient @96 + pads
+    // @100..111, lvp 16 floats @112..175 - the WGSL struct offsets; the
+    // view_proj convention). The remaining pad fields are written ZERO (the
+    // MatU/FogP upload pattern - no uninitialized uniform bytes).
     // PART 8: lvp rides the STANDING slot-0 shadow state (nh3d_shadow_viewproj_
     // at(0) - the SAME builder the shadow pass uploads; one source of truth,
     // the caller never supplies it, mirroring the mesh lane's VP uniform).
@@ -8406,7 +8730,12 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     vub[20] = light[0];
     vub[21] = light[1];
     vub[22] = light[2];
-    vub[23] = 0.0f;
+    // PART 10: the pad0 slot @92 is now the TEXTURE GATE (the R134 pad4->unlit
+    // / R135 pad0->alpha rename precedent - NO size change): uploaded from the
+    // g_3d_skin_tex module state (DEFAULT 0 = byte-inert - the neutrality
+    // mechanism for the atlas multiply; kSkinRenderWgsl's TEXTURE GATING
+    // record).
+    vub[23] = (float)g_3d_skin_tex;
     vub[24] = ambient;
     vub[25] = 0.0f;
     vub[26] = 0.0f;
@@ -8417,6 +8746,25 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
         for (int i = 0; i < 16; i++) vub[28 + i] = lvp[i];
     }
     wgpuQueueWriteBuffer(h->queue, g_3d_skin_vpub, 0, vub, sizeof(vub));
+    // PART 10: upload the CURRENT material state into the SHARED MatU buffer
+    // (the mesh lane's unconditional per-draw upload pattern verbatim -
+    // nh3d_draw_mesh_slot's mu[16] write; the skinning lane consumes er/eg/eb
+    // + unlit at binding 4 and IGNORES the remaining fields). The upload keeps
+    // the setter family COMPOSING across both lanes regardless of draw order
+    // (a setter followed by a skin-render with no intervening mesh draw still
+    // lands the fresh state - the buffer is never stale at a skin draw). The
+    // cam* triplet is ZEROED (the skin lane consumes no camera-dependent
+    // field; the mesh lane's mcam extraction does not run here). g_3d_matub is
+    // guaranteed non-NULL (nh3d_ensure created it on its critical path;
+    // nh3d_skinr_ensure's top checks fail closed without it). The DEFAULT
+    // module state (white albedo / zero emission / unlit off) makes this
+    // upload byte-inert for consumers that never call the material setters.
+    float mu[16];
+    mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
+    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = 0.0f;             mu[7] = 0.0f;
+    mu[8] = 0.0f;            mu[9] = 0.0f;            mu[10] = 0.0f;            mu[11] = 0.0f;
+    mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     // PART 8: upload the CURRENT slot-0 comparison bias into the SHARED BiasU
     // buffer (the mesh lane's per-draw upload pattern verbatim - nh3d_draw_
     // mesh_slot's bu[2] write). The skinning lane READS the standing knob and
@@ -8482,7 +8830,9 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     rpd.depthStencilAttachment = &dsa;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     if (rp == NULL) { wgpuCommandEncoderRelease(enc); return 1; }
-    wgpuRenderPassEncoderSetPipeline(rp, g_3d_pipe_skin);
+    // PART 10: the selected pipeline (opaque binary by default; the transparent
+    // variant when color.a < 1.0 - the selection above).
+    wgpuRenderPassEncoderSetPipeline(rp, pipe);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_skinr_bg, 0, NULL);
     wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_skin_vout, 0, (size_t)g_3d_skin_nv * 32u);
     wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_skin_ib, WGPUIndexFormat_Uint16, 0, (size_t)g_3d_skin_ni * sizeof(uint16_t));
@@ -8498,5 +8848,32 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
         return 1;
     }
     wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
+
+/// PART 10 (Arc C deepening part 10): the SKINNING-lane TEXTURE gate setter
+/// (module state; DEFAULT OFF = byte-inert). Sibling entry (additive-only
+/// discipline - the R112 emission / R134 unlit / R135 alpha setter precedents:
+/// a NEW symbol rather than growing an existing signature; no call site or ABI
+/// changes). CONSUMPTION: ON makes fs_skin multiply the render call's albedo
+/// factor by the SHARED atlas texel at the skinned vertex's uv (the mesh
+/// lane's R134 material composition's texture term); OFF (the DEFAULT) keeps
+/// the flat-factor path byte-identical to the pre-part-10 stage (the
+/// neutrality mechanism - kSkinRenderWgsl's TEXTURE GATING record: the skinning
+/// lane never sampled a texture before this arc, so an always-on multiply
+/// would NOT be neutral for existing consumers whose witness uv's land on
+/// non-white atlas tiles). The emission/unlit terms are NOT gated here - they
+/// ride the engine's SHARED MatU module state whose DEFAULT state is inert
+/// (nh3d_set_material_emission / nh3d_set_material_unlit span both lanes).
+/// FAIL-CLOSED REFUSALS (documented rc form): NULL host/device/queue, or
+/// `enabled` outside {0, 1} (the nh3d_set_material_pbr convention) -> rc 1
+/// with NO state mutation and NO GPU work. NO invalidation clear (consumption,
+/// not contents - the R103/R104 rationale). Returns 0 on success, 1 on
+/// refusal. Single-threaded-main assumption matches the lane. See
+/// render3d_common.h's PART-10 section for the full sign-off contract.
+int nh3d_set_skin_texture(const Nh3dHost *h, int enabled) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (enabled != 0 && enabled != 1) return 1;
+    g_3d_skin_tex = enabled;
     return 0;
 }

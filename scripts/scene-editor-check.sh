@@ -235,6 +235,30 @@
 #       selection accent winning over the hovered+selected row, gap hover
 #       painting NOTHING (fail-closed), the control frame carrying zero tint
 #       anywhere (the additive-witness contract), and determinism.
+#   26. scenario AJ (Arc D deepening part 16): PREVIEW RAYCAST PICKING - a
+#       click inside the preview pane unprojects through the preview camera
+#       (se_preview_cam - ONE source of truth shared by the paint and the
+#       picker) and intersects the collision kernel's two-sided ray-triangle
+#       machinery (ray3_mesh) against every mesh-bearing node's world-space
+#       geometry; nearest hit wins, exact ties resolve to the earliest
+#       tree-order node. The `pointer <x> <y>` hook injects through the real
+#       routing; witnesses pin the Side/Leaf/Arm selections (the tree accent
+#       MOVES to the picked node's DFS row), the empty-sky noview refusal
+#       form preserved EXACTLY (byte-identical to the pre-part-16 miss), the
+#       clicked frames differing from the control, and determinism.
+#   27. scenario AK (Arc D deepening part 16): WHEEL SCROLL - the overflowing
+#       timeline row window and property field column become navigable. THE
+#       WHEEL VERDICT (investigated, REACHABLE): pkg/ui v0.0.28's mac shell
+#       pushes EV_SCROLL from NSEventTypeScrollWheel with a preceding EV_MOVE
+#       ping, core.blood decodes it into InputKind.Wheel, and step.blood's
+#       wheel probe delivers it to on_input_masked handlers covering
+#       InputMask.Flag.Wheel - so the image-node mask grew the Wheel flag and
+#       the `scroll <x> <y> <dy16>` hook injects EV_MOVE+EV_SCROLL through the
+#       REAL routing. Witnesses: the timeline wheel-down scrolls the row
+#       window (the active-channel highlight leaves the band - countable px to
+#       ZERO), the clamp holds, wheel-up restores, the property wheel prints
+#       the applied offset + cap, the scrolled frame differs from the control,
+#       and determinism.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -4519,4 +4543,214 @@ set -e
 [ "$AIP_RC" = "0" ] || { echo "FAIL: scenario AI pixel probe"; exit 1; }
 echo "scenario AI green (title/tree/prop hover tints countable, selection wins, gap fail-closed, open-menu skip, control clean, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 39 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario AJ (Arc D deepening part 16): PREVIEW RAYCAST PICKING -
+# a click inside the preview pane unprojects through the preview camera
+# and intersects the collision kernel's two-sided ray-triangle machinery
+# against every mesh-bearing node's world-space geometry. The seed is the
+# SAME hierarchy.glb the F/R scenarios import (4 nodes / 3 mesh records:
+# Root, Side, Arm, Leaf in doc order). The tree's DFS pre-order puts the
+# nodes at rows [Root=0, Arm=1, Leaf=2, Side=3]. Witnesses (measured-then-
+# pinned against the app's own pick map): a preview click on the Side
+# pyramid selects it (sel=1, the tree accent MOVES from row 0 to row 3);
+# clicks on the Leaf quad and Arm pyramid select those too (rows 2/1); an
+# empty-sky click keeps the pre-part-16 noview refusal form EXACTLY; the
+# clicked frame differs from the control and the rerun is byte-identical
+# (determinism). The pick reads the SAME (doc, meshes) the renderer does,
+# so pick and paint agree by construction.
+# ---------------------------------------------------------------
+GLB="experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB" || { echo "FAIL: $GLB missing"; exit 1; }
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; } > "$WORK/aj_ctrl.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "pointer 800 130"; } > "$WORK/aj_side.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "pointer 798 68"; } > "$WORK/aj_leaf.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "pointer 738 158"; } > "$WORK/aj_arm.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "pointer 700 100"; } > "$WORK/aj_miss.script"
+mkdir -p "$WORK/runAJctrl" "$WORK/runAJside" "$WORK/runAJleaf" "$WORK/runAJarm" "$WORK/runAJmiss" "$WORK/runAJside2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aj_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAJctrl" "$APP" > "$WORK/ajc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aj_side.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAJside" "$APP" > "$WORK/ajs.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aj_leaf.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAJleaf" "$APP" > "$WORK/ajl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aj_arm.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAJarm" "$APP" > "$WORK/aja.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aj_miss.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAJmiss" "$APP" > "$WORK/ajm.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aj_side.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAJside2" "$APP" > "$WORK/ajs2.out" 2>&1
+for f in ajc ajs ajl aja ajm ajs2; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AJ $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# Pick markers (element-wise): Side/Leaf/Arm selections + the miss refusal.
+grep -q "^\[se] click preview sel=1 x=800 y=130" "$WORK/ajs.out" || { echo "FAIL: AJ side-pick marker missing"; exit 1; }
+grep -q "sel=1" "$WORK/ajs.out" || { echo "FAIL: AJ side-pick final sel missing"; exit 1; }
+grep -q "^\[se] click preview sel=3 x=798 y=68" "$WORK/ajl.out" || { echo "FAIL: AJ leaf-pick marker missing"; exit 1; }
+grep -q "^\[se] click preview sel=2 x=738 y=158" "$WORK/aja.out" || { echo "FAIL: AJ arm-pick marker missing"; exit 1; }
+grep -q "^\[se] refused op=click x=700 y=100 reason=noview" "$WORK/ajm.out" || { echo "FAIL: AJ miss noview refusal missing"; exit 1; }
+# Motion: each clicked BMP differs from the control...
+cmp -s "$WORK/runAJctrl/scene_editor.bmp" "$WORK/runAJside/scene_editor.bmp" && { echo "FAIL: AJ side click changed nothing (witness dead?)"; exit 1; }
+cmp -s "$WORK/runAJctrl/scene_editor.bmp" "$WORK/runAJleaf/scene_editor.bmp" && { echo "FAIL: AJ leaf click changed nothing (witness dead?)"; exit 1; }
+cmp -s "$WORK/runAJctrl/scene_editor.bmp" "$WORK/runAJarm/scene_editor.bmp" && { echo "FAIL: AJ arm click changed nothing (witness dead?)"; exit 1; }
+# ...and the side-click rerun is BYTE-IDENTICAL (determinism).
+cmp "$WORK/runAJside/scene_editor.bmp" "$WORK/runAJside2/scene_editor.bmp" || { echo "FAIL: scenario AJ BMP not deterministic across runs"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+ACCENT = (60, 90, 160)     # tree selection accent (se_r_tree's ACC band)
+ctrl = work + "/runAJctrl/scene_editor.bmp"
+side = work + "/runAJside/scene_editor.bmp"
+leaf = work + "/runAJleaf/scene_editor.bmp"
+arm  = work + "/runAJarm/scene_editor.bmp"
+# TREE ROWS (DFS pre-order): Root=0 (y44-56), Arm=1 (y56-68), Leaf=2
+# (y68-80), Side=3 (y80-92). Control selects Root (row 0); the Side pick
+# moves the accent to row 3; the Leaf pick to row 2; the Arm pick to row 1.
+# Measured: ctrl row0=3206; side row3=3228 (rows 0-2 zero); leaf row2; arm
+# row1 - the thresholds stay well above the glyph-overlap floor.
+c_row0 = count_color(ctrl, *ACCENT, y0=44, y1=56, x0=6, x1=278)
+c_row3 = count_color(ctrl, *ACCENT, y0=80, y1=92, x0=6, x1=278)
+s_row0 = count_color(side, *ACCENT, y0=44, y1=56, x0=6, x1=278)
+s_row3 = count_color(side, *ACCENT, y0=80, y1=92, x0=6, x1=278)
+l_row0 = count_color(leaf, *ACCENT, y0=44, y1=56, x0=6, x1=278)
+l_row2 = count_color(leaf, *ACCENT, y0=68, y1=80, x0=6, x1=278)
+a_row0 = count_color(arm, *ACCENT, y0=44, y1=56, x0=6, x1=278)
+a_row1 = count_color(arm, *ACCENT, y0=56, y1=68, x0=6, x1=278)
+print("AJ accent px: ctrl(row0=%d,row3=%d) side(row0=%d,row3=%d) leaf(row0=%d,row2=%d) arm(row0=%d,row1=%d)" % (c_row0, c_row3, s_row0, s_row3, l_row0, l_row2, a_row0, a_row1))
+assert c_row0 > 50, "ctrl painted no accent on row 0 (control witness dead?)"
+assert c_row3 == 0, "ctrl painted accent on row 3 (%d px)" % c_row3
+assert s_row3 > 50, "side pick painted no accent on row 3 (pick motion dead?)"
+assert s_row0 == 0, "side pick kept accent on row 0 (%d px - accent did not move?)" % s_row0
+assert l_row2 > 50, "leaf pick painted no accent on row 2 (%d px)" % l_row2
+assert l_row0 == 0, "leaf pick kept accent on row 0 (%d px)" % l_row0
+assert a_row1 > 50, "arm pick painted no accent on row 1 (%d px)" % a_row1
+assert a_row0 == 0, "arm pick kept accent on row 0 (%d px)" % a_row0
+PYEOF
+AJ_RC=$?
+set -e
+[ "$AJ_RC" = "0" ] || { echo "FAIL: scenario AJ pixel probe"; exit 1; }
+echo "scenario AJ green (preview raycast pick selects Side/Leaf/Arm, tree accent moves to the picked row, empty-sky noview refusal preserved, control clean, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AK (Arc D deepening part 16): WHEEL SCROLL - the editor's
+# overflowing lists become navigable. THE WHEEL VERDICT (investigated):
+# pkg/ui v0.0.28's mac shell pushes EV_SCROLL (kind 6) from
+# NSEventTypeScrollWheel (shell_mac.m:3699) with a preceding EV_MOVE
+# position ping, window/core.blood decodes it into InputKind.Wheel
+# (viewport sign, +dy = scroll down), and step.blood's wheel probe
+# delivers it to on_input_masked handlers covering InputMask.Flag.Wheel -
+# so the editor's image-node mask grew the Wheel flag and the `scroll
+# <x> <y> <dy16>` hook injects EV_MOVE+EV_SCROLL through the REAL routing
+# (the mac shell's own cadence). The seed carries ONE node with an 8-track
+# clip (TL_MAX_ROWS=7 -> one row of overflow) and 30 inspector props (the
+# property column overflows the panel). Witnesses: a timeline wheel-down
+# scrolls the row window (the active-channel row highlight - track 0's "px"
+# - leaves the band: countable (40,52,84) px go to ZERO), the clamp holds
+# (a second down keeps tl=1), wheel-up restores (tl=0), and the property
+# wheel prints the applied offset + cap (props=2 max=8); the scrolled frame
+# differs from the control and the rerun is byte-identical.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+# 8 tracks (one past the painted cap of 7) + 30 inspector props. The channels
+# stay inside the scalar whitelist {px,py,pz} so the document VALIDATES (the
+# validator gates scalar channels, not duplicates): track 0's "px" is the
+# active channel (se_anim_active_chan falls back to tracks[0]) and is UNIQUE
+# among the 8, so one wheel-down scrolls it out of the band - the binary
+# highlight witness below.
+channels = ["px", "py", "pz", "py", "pz", "py", "pz", "py"]
+tracks = [{"channel": c, "keys": [skey(0.0, 0.0), skey(2.0, 1.0)], "qkeys": []} for c in channels]
+props = [{"node": 0, "key": "p%d" % i, "value": float(i)} for i in range(30)]
+doc = {
+    "version": 3,
+    "nodes": [node("A", "", 0.0, 0.0, 0.0)],
+    "statics": [],
+    "boxes": [],
+    "name": "",
+    "notes": "",
+    "props": props,
+    "anims": [{"node": "A", "name": "walk", "duration": 2.0, "is_loop": False, "tracks": tracks}]
+}
+with open(work + "/seed_ak.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_ak.json written (1 node + 8-track clip + 30 props)")
+PYEOF
+{ echo "select 0"; } > "$WORK/ak_ctrl.script"
+{ echo "select 0"; echo "scroll 800 400 640"; } > "$WORK/ak_scroll.script"
+{ echo "select 0"; echo "scroll 800 400 640"; echo "scroll 800 400 640"; echo "scroll 800 400 -640"; echo "scroll 400 300 640"; } > "$WORK/ak_clamp.script"
+mkdir -p "$WORK/runAKctrl" "$WORK/runAKscroll" "$WORK/runAKclamp" "$WORK/runAKscroll2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ak_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAKctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ak.json" "$APP" > "$WORK/akc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ak_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAKscroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ak.json" "$APP" > "$WORK/aks.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ak_clamp.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAKclamp" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ak.json" "$APP" > "$WORK/akcl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ak_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAKscroll2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ak.json" "$APP" > "$WORK/aks2.out" 2>&1
+for f in akc aks akcl aks2; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AK $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# Scroll markers (element-wise): the timeline window moves, clamps, restores;
+# the property window prints the applied offset + cap.
+grep -q "^\[se] scroll tl=1 max=1" "$WORK/aks.out" || { echo "FAIL: AK timeline-scroll marker missing"; exit 1; }
+grep -q "^\[se] scroll tl=1 max=1" "$WORK/akcl.out" || { echo "FAIL: AK clamp marker missing"; exit 1; }
+grep -q "^\[se] scroll tl=0 max=1" "$WORK/akcl.out" || { echo "FAIL: AK scroll-up restore marker missing"; exit 1; }
+grep -q "^\[se] scroll props=2 max=8" "$WORK/akcl.out" || { echo "FAIL: AK props-scroll marker missing"; exit 1; }
+# Motion: the scrolled frame differs from the control...
+cmp -s "$WORK/runAKctrl/scene_editor.bmp" "$WORK/runAKscroll/scene_editor.bmp" && { echo "FAIL: AK scroll changed nothing (witness dead?)"; exit 1; }
+# ...and the rerun is BYTE-IDENTICAL (determinism).
+cmp "$WORK/runAKscroll/scene_editor.bmp" "$WORK/runAKscroll2/scene_editor.bmp" || { echo "FAIL: scenario AK BMP not deterministic across runs"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+ROWHL = (40, 52, 84)       # timeline active-row highlight (se_r_timeline pass 1)
+ctrl = work + "/runAKctrl/scene_editor.bmp"
+scroll = work + "/runAKscroll/scene_editor.bmp"
+# ACTIVE-ROW HIGHLIGHT WITNESS: the active channel defaults to track 0's "px"
+# (se_anim_active_chan falls back to tracks[0]); at scroll=0 the highlight
+# paints row 0's band (y 396..418). One wheel-down scrolls the window to
+# tracks 1-7, so "px" leaves the band and the highlight DISAPPEARS entirely
+# (countable px go to ZERO - the binary motion witness). Row band y 396..548,
+# x inside the timeline pane (642..954).
+c_hl = count_color(ctrl, *ROWHL, y0=396, y1=548, x0=642, x1=954)
+s_hl = count_color(scroll, *ROWHL, y0=396, y1=548, x0=642, x1=954)
+print("AK row-highlight px: ctrl=%d scrolled=%d" % (c_hl, s_hl))
+assert c_hl > 50, "ctrl painted no active-row highlight (control witness dead?)"
+assert s_hl == 0, "scrolled frame kept the active-row highlight (%d px - window did not move?)" % s_hl
+PYEOF
+AK_RC=$?
+set -e
+[ "$AK_RC" = "0" ] || { echo "FAIL: scenario AK pixel probe"; exit 1; }
+echo "scenario AK green (timeline wheel-scroll moves the row window - active highlight leaves the band, clamp holds, wheel-up restores, props wheel prints offset+cap, control clean, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 41 headless scenarios)"

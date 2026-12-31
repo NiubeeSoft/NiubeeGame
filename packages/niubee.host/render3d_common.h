@@ -3158,6 +3158,13 @@ int nh3d_compute_skin_readback(const Nh3dHost *h, float *out, uint64_t max_f32);
 /// content), a non-finite vp/color/light entry or ambient, or a latched/failed
 /// creation. REQUIRES the standard draw-prerequisite class (nh3d_ensure; the
 /// hd_ wrapper checks cap bit0). Prefer the hd_compute_skin_render wrapper.
+/// PART 10 (the skinning-lane materials arc): `color` is the ALBEDO FACTOR
+/// consumed by fs_skin's material composition (x texel when the texture gate
+/// is ON - nh3d_set_skin_texture); emission/unlit ride the engine's SHARED
+/// MatU state (nh3d_set_material_emission / _unlit span both lanes); color.a
+/// < 1.0 routes the draw through the transparent pipeline variant (src-over
+/// blend + depth-write OFF - the R135 bottom-of-chain convention). See the
+/// part-10 section at the file's end for the full contract + probe record.
 int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *color,
                              const float *light, float ambient, int clear_first);
 
@@ -3585,5 +3592,154 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
 // is zero for every existing leg). The compute kernels/readback are UNTOUCHED
 // (bit-exact oracles stand). The depth attachment / occlusion behaviour is
 // unchanged from part 7.
+
+// ============================================================================
+// Arc C deepening part 10 (post-R135 gap-list item #3): SKINNING-LANE
+// MATERIALS - "the skinning pipeline consumes no materials at all (outside the
+// precedence chain)". The mesh lane got material consumption in R134 (albedo x
+// texel + emission + unlit via the MatU binding 6) and alpha blending in R135
+// (g_3d_pipe_alpha); this arc brings the skinning lane's fragment stage up to
+// material parity. P0-first per house GPU discipline; the standalone real-Metal
+// probe (vendored wgpu-native v29) pre-verified EVERY new shape before wiring
+// (the abort-trap mandate) - findings recorded below.
+//
+// LANDED SCOPE (P0-evidenced):
+//   1. fs_skin material vocabulary (the fs_mesh R134 composition mirrored):
+//      albedo-factor x atlas texel (GATED - see TEXTURE GATING), emission
+//      ADDED LAST (never multiplied), KHR unlit bypassing lighting AND shadow
+//      modulation (early return BEFORE the shadow sample - the fs_mesh
+//      convention verbatim). The lit path's Lambert + shadow-slot math is
+//      UNCHANGED (the part-7/8 composition stands; the probe measured the
+//      default-state old-vs-new framediff=0 - no codegen drift).
+//   2. Shared material STATE: the render lane's bind group grew from FOUR to
+//      SEVEN entries - binding 4 = the engine's SHARED 64B MatU uniform
+//      (g_3d_matub - the SAME buffer object the mesh lane binds at its binding
+//      6; fs_skin reads er/eg/eb + unlit ONLY), binding 5 = the SHARED atlas
+//      view (h->atlas_view - the SAME handle the mesh lane binds at binding 1;
+//      Float sampleType + 2D, the mesh lane's entry shape exactly), binding 6 =
+//      the SHARED filtering sampler (h->sampler - the mesh lane's binding-2
+//      handle; Filtering type). The R107/R112/R134/R135 setter family
+//      (nh3d_set_material / _emission / _unlit) therefore spans BOTH lanes with
+//      ZERO new state sources - the shadow-resource sharing precedent (part 8)
+//      applied to materials. nh3d_compute_skin_render uploads the CURRENT
+//      material state into g_3d_matub per draw (the mesh lane's unconditional
+//      per-draw upload pattern; cam* zeroed - the skin lane consumes no
+//      camera-dependent field), so setters compose across lanes regardless of
+//      draw order.
+//   3. TEXTURE GATING (the design call, probe-evidenced): su.texon rides the
+//      SkinU pad0 slot @92 (the R134 pad4->unlit / R135 pad0->alpha rename
+//      precedent - NO size change; SkinU stays 176B), uploaded from the new
+//      g_3d_skin_tex module state (DEFAULT OFF). WHY A KNOB (documented
+//      deviation from the mesh lane, whose atlas consumption is unconditional
+//      since round 100): the skinning lane NEVER sampled a texture before this
+//      arc - an always-on multiply would NOT be neutral for existing consumers
+//      (their witness uv's land on non-white atlas tiles; the harness atlas is
+//      RED/BLUE/GRAY with no white tile), whereas the mesh lane's neutrality
+//      came from the default WHITE albedo factor, not from the atlas. The knob
+//      keeps the DEFAULT state byte-identical (probe-measured framediff=0).
+//   4. ALBEDO FACTOR SOURCE (documented deviation): the skinning lane's albedo
+//      factor is the render call's `color` parameter (the lane's established
+//      per-call albedo channel); the mesh lane carries its albedo in MatU only
+//      because it has NO per-draw color parameter. Both lanes implement ONE
+//      vocabulary "albedo factor x texel + emission + unlit bypass"; the
+//      factor's SOURCE differs by lane necessity. MatU's ar/ag/ab/alpha/
+//      metallic/roughness/cam* fields are IGNORED by fs_skin (the mesh
+//      lane's/PBR's fields).
+//   5. ALPHA BLENDING (the stretch item - landed on probe evidence): the
+//      TRANSPARENT skinning variant (kSkinRenderAlphaWgsl - a SEPARATE module
+//      string, the kMesh3dAlphaWgsl isolation precedent; fs_skin_alpha emits
+//      the effective coverage clamp(su.color.a x texc.a, 0, 1) when texon, else
+//      su.color.a, on EVERY return path) + a lazily created pipeline variant
+//      (blend SrcAlpha/OneMinusSrcAlpha/Add - STRAIGHT alpha, the R135 mesh
+//      convention; depth WRITE disabled + the Less test RETAINED - the sw3d
+//      transparent-does-not-write-depth convention). The variant wraps the
+//      SHARED g_3d_skinr_play layout -> the draw path binds g_3d_skinr_bg
+//      directly (ZERO new capture sites - the R135 alpha variant's shape).
+//      SELECTION RULE (bottom-of-chain parity): color.a < 1.0 routes the draw
+//      through the variant; color.a >= 1.0 (the standing consumer convention)
+//      keeps the opaque pipeline byte-identically. The skinning lane sits
+//      OUTSIDE the mesh lane's MRT/USER/PBR/cascade/PCF precedence chain
+//      entirely, so there are no higher-priority knobs to exclude.
+//
+// P0 PROBE FINDINGS (standalone real-Metal/v29 artifact; the error matrix):
+//   (a) SHARED-TEXTURE BINDING: CLEAN. The seven-entry skinning layout binds
+//       the mesh lane's atlas view + sampler handles at NEW indices with ZERO
+//       captured errors; a SECOND bind group over the same handles is clean;
+//       cross-bind-group sharing produces no interference (framediff=0).
+//   (b) fs_skin VOCABULARY: CLEAN - albedo x texel / emission / unlit compose
+//       with the existing Lambert + shadow-slot math at EXACT dyadic oracles;
+//       the default-state degeneracy is framediff=0 (no codegen drift).
+//   (c) ALPHA VARIANT: CLEAN - src-over oracles exact (canvas/overlay/
+//       stacking at dyadic coverage); depth-write-OFF + test-RETAINED both
+//       witnessed (color-discriminated in the standalone probe - its depth
+//       COPY truncates at 16 rows, a probe-side artifact; the ENGINE's
+//       nh3d_depth_readback is production-proven and the host-depth-check SC
+//       section pins the no-write via it).
+//   (d) ERROR MATRIX: float-view-into-depth-entry / missing-TextureBinding-
+//       usage / comparison-sampler-into-filtering-entry are ALL CAPTURABLE at
+//       CreateBindGroup with NON-NULL handles (the counter-gate load-bearing -
+//       the R117 contract re-proved); an UNDERSIZED uniform binding is SILENT
+//       at CreateBindGroup (unreachable via the production path - every
+//       uniform entry binds the full buffer size; documented class).
+//   Probe-side artifacts recorded honestly: the standalone depth-texture
+//       CopyTextureToBuffer truncated at 16 rows (deterministic across
+//       retries; the engine's readback path is unaffected - SL2 pins it
+//       byte-exact at row 45); the atlas copy must respect
+//       COPY_BYTES_PER_ROW_ALIGNMENT (the abort trap fired on the probe's own
+//       first attempt - the house trap re-confirmed).
+//
+// RESIZE REBUILD: the skinning bind group (site 13) now ALSO captures the
+// resolution-STABLE material/atlas/sampler handles; nh3d_rebind_skin recaptures
+// them LIVE from h / the globals (never a stale capture - the atlas view +
+// sampler are created once at host init and never recreated by the
+// shadow-resolution path; g_3d_matub is create-once).
+//
+// FAILURE CONTRACT: unchanged house form (rc 0/1; fail-closed validation
+// BEFORE any GPU work; the U2 live-checks; the TWO disjoint skinning latches;
+// counter-gated creation windows; the encode-window gate). NEW refusal forms:
+// the shared atlas/sampler/MatU handles NULL (device-loss class after
+// nh3d_ensure/host-init - the defensive non-NULL checks in nh3d_skinr_ensure
+// fail closed BEFORE the bind-group window); the transparent variant's
+// creation failure fails ONLY the translucent draw closed (NO latch - the
+// nh3d_alpha_ensure retryable shape; the opaque lane is never poisoned).
+//
+// NEUTRALITY (three layers): (i) consumers that never call the part-5 entries
+// remain byte-identical by construction (the lane is opt-in by lane usage);
+// (ii) WITHIN the skinning lane, the DEFAULT material state (texon off / zero
+// emission / unlit off / color.a = 1.0) reduces the part-10 body to the
+// pre-part-10 computation VALUE-FOR-VALUE (probe-measured framediff=0
+// old-vs-new; the selection rule never routes a=1.0 to the variant; the
+// default module string is untouched), so the pre-part-10 SK/SL/SM baselines
+// reproduce EXACTLY (measured: the full-run diff against the pre-change
+// capture is zero for every existing leg); (iii) an all-lit shadow map still
+// degenerates the shadow factor to 1.0 BYTE-EXACTLY (part 8). The compute
+// kernels/readback are UNTOUCHED (bit-exact oracles stand).
+//
+// GAP ITEMS THIS ARC CLOSES / DEFERS: closes "skinning lane materials+alpha"
+// (item #3). STILL OPEN (re-ranked): skinned-as-caster (the shadow pass does
+// not consume skinned geometry); skinning PCF/cascade (slot-0 binary only);
+// PBR+translucent composition on BOTH lanes (the W4 deferral class); per-draw
+// materials (multi-material scenes); the skinning lane's matu.albedo as an
+// ALTERNATIVE albedo source (the per-call color parameter wins today).
+
+/// PART 10: the SKINNING-lane TEXTURE gate setter (module state; DEFAULT OFF =
+/// byte-inert). Sibling entry (additive-only discipline - the R112 emission /
+/// R134 unlit / R135 alpha setter precedents: a NEW symbol rather than growing
+/// an existing signature; no call site or ABI changes). CONSUMPTION: ON makes
+/// fs_skin multiply the render call's albedo factor by the SHARED atlas texel
+/// at the skinned vertex's uv (the mesh lane's R134 material composition's
+/// texture term); OFF (the DEFAULT) keeps the flat-factor path byte-identical
+/// to the pre-part-10 stage (the neutrality mechanism - the TEXTURE GATING
+/// record above: the skinning lane never sampled a texture before this arc, so
+/// an always-on multiply would NOT be neutral for existing consumers). The
+/// emission/unlit terms are NOT gated here - they ride the engine's SHARED
+/// MatU module state whose DEFAULT state is inert (nh3d_set_material_emission
+/// / nh3d_set_material_unlit span both lanes). FAIL-CLOSED REFUSALS (documented
+/// rc form): NULL host/device/queue, or `enabled` outside {0, 1} (the
+/// nh3d_set_material_pbr convention) -> rc 1 with NO state mutation and NO GPU
+/// work. NO invalidation clear (consumption, not contents - the R103/R104
+/// rationale). Returns 0 on success, 1 on refusal. Single-threaded-main
+/// assumption matches the lane. Prefer the hd_set_skin_texture wrapper.
+int nh3d_set_skin_texture(const Nh3dHost *h, int enabled);
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

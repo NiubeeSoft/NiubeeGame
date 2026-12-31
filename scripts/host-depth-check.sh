@@ -2186,6 +2186,52 @@
 #          ALREADY u32 - NO cast) and the R104 package.blood ffi.symbols
 #          allowlist carries the new symbol; they are NOT compiled on this
 #          macOS arm64 machine (the standing cross-platform gap).
+#          ROUND-136 EXTENSION (Arc C deepening part 10 - SKINNING-LANE
+#          MATERIALS, the post-R135 gap-list item #3): fs_skin now mirrors the
+#          mesh lane's R134 material vocabulary - albedo-factor x atlas texel
+#          (GATED by the new nh3d_set_skin_texture knob, DEFAULT OFF), additive
+#          emission + unlit bypass riding the engine's SHARED MatU uniform
+#          (binding 4 of the skinning lane's NEW seven-entry bind-group layout -
+#          the shared g_3d_matub / h->atlas_view / h->sampler handles at
+#          bindings 4/5/6, the shadow-resource sharing precedent applied to
+#          materials), so the R107/R112/R134/R135 setter family spans BOTH
+#          lanes with zero new state sources. The transparent skinning variant
+#          (kSkinRenderAlphaWgsl; color.a < 1.0 selection - src-over blend +
+#          depth-write OFF, test retained) wraps the SHARED layout (zero new
+#          capture sites). SECTION SC witnesses the landing: SC1 default-state
+#          degeneracy (the SL1-F0 flat-albedo bytes reproduce EXACTLY - the
+#          neutrality mechanism measured at the harness level), SC2 albedo x
+#          texture (red (102,0,0) integer-exact; gray (51,102,26) margins
+#          0.2/0.4/0.4), SC3 emission addition (gray (179,191,179) unclamped
+#          EXACT) + zero-inertness framediff=0, SC4 unlit bypass (flat oracle +
+#          LIGHT-DIRECTION INVARIANCE framediff=0 + flag-off control + consumed),
+#          SC5 alpha variant (src-over (150,75,125) EXACT over the (100,100,100)
+#          canvas + the ENGINE-proven depth readback pins the no-write 0.25
+#          EXACT + test-retained occlusion + a=1.0 opaque-path parity), SC6
+#          refusal battery + no-mutation, SC7 determinism, SC8 terminal hygiene.
+#          P0 PROBE (standalone real-Metal/v29 artifact, pre-wiring per the
+#          abort-trap discipline): the shared-handle binding shape validates
+#          with ZERO captured errors (incl. a SECOND group over the same
+#          handles); the material vocabulary composes at exact dyadic oracles;
+#          the default-state old-vs-new degeneracy is framediff=0; the alpha
+#          variant's src-over/no-write/test-retained/stacking all witness
+#          exact; the error matrix re-proved the counter-gate load-bearing
+#          (float-view-into-depth-entry / missing-TextureBinding-usage /
+#          comparison-sampler-into-filtering-entry ALL capturable with NON-NULL
+#          handles; an undersized uniform binding is SILENT at CreateBindGroup -
+#          unreachable via the production path, documented). Probe-side
+#          artifacts recorded honestly: the standalone depth-texture copy
+#          truncated at 16 rows (the ENGINE's nh3d_depth_readback is
+#          production-proven - SL2 pins it byte-exact at row 45 - and SC5c uses
+#          it); COPY_BYTES_PER_ROW_ALIGNMENT fired on the probe's own first
+#          atlas copy (the house trap re-confirmed). TEETH (mutate-fire-revert,
+#          recorded): see the final report. WIN/LINUX STATUS: the new wrapper
+#          (nh3d_set_skin_texture_3d) is PATTERN-VERIFIED against each file's
+#          own nh3d_set_material_alpha_3d sibling incl. the round-102 field
+#          audit (mac/linux ow/oh CAST to u32; win client_w/client_h ALREADY
+#          u32 - NO cast) and the R104 package.blood ffi.symbols allowlist
+#          carries the new symbol; they are NOT compiled on this macOS arm64
+#          machine (the standing cross-platform gap).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -2327,6 +2373,11 @@ extern int nh3d_set_material_emission_3d(float er, float eg, float eb);
 // material flag consumed by BOTH main-pipeline fragment stages).
 extern int nh3d_set_material_unlit_3d(int enabled);
 extern int nh3d_set_material_alpha_3d(float alpha);
+// Round-136 (Arc C part 10): the SKINNING-lane texture-gate setter (wrapper +
+// NULL-host core form for the refusal test only - the cast-compatible core
+// declaration pattern above).
+extern int nh3d_set_skin_texture_3d(int enabled);
+extern int nh3d_set_skin_texture(const void *h, int enabled);
 // Round 107: CORE entries for the NULL-host refusal test only (cast-compatible
 // declarations - the real parameters are const Nh3dHost*; NULL passes cleanly
 // at the ABI level and the core refuses BEFORE any dereference; the harness
@@ -8899,6 +8950,360 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MB7 restore emission rc");
     CHECK(nh3d_set_material_unlit_3d(0) == 0, "MB7 restore unlit rc");
     CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MB7 restore alpha rc");
+
+    // ========================================================================
+    // SECTION SC (Arc C deepening part 10 / ROUND-136): SKINNING-LANE
+    // MATERIALS. Runs LAST (R101-R135 neutrality convention). The R135 lane
+    // rendered FLAT albedo with no material inputs; this section witnesses the
+    // part-10 landing: fs_skin mirrors the mesh lane's R134 material vocabulary
+    // (albedo-factor x atlas texel GATED by nh3d_set_skin_texture, additive
+    // emission, unlit bypass) over the engine's SHARED MatU/atlas/sampler
+    // handles (the seven-entry bind-group layout), plus the transparent variant
+    // (color.a < 1.0 -> src-over blend + depth-write OFF, test retained).
+    // SCENE: the standing 256x256 tile atlas (make_atlas: tile 0 RED
+    // (255,0,0), tile 2 GRAY (128,128,128), all texel alphas 255) - NO second
+    // upload. A two-quad strip (the SL geometry family: 8 verts, perimeter
+    // order, single bone0 w=1, identity pose) whose UVs land INSIDE the tiles:
+    //   LEFT  uv [0.03,0.09]^2 -> tile 0 RED   (bilinear taps stay in cols/
+    //   RIGHT uv [0.27,0.33]^2 -> tile 2 GRAY      rows 7..23 / 68..84 - the
+    //                                          uniform-tile margins documented)
+    // Both normals (0,0,1); z = 0.4 (SC1-SC4) / 0.1 / 0.5 (SC5 variants via
+    // re-setup). The SL scale-only VP (clip.x = 0.4x, clip.y = 0.4y - 0.6):
+    // LEFT px [14,24) py [38,51) -> probe (22,45); RIGHT px [39,49] -> probe
+    // (44,45). EXACT-ORACLE DESIGN: light (0,0,1) on +Z normals -> lam = 1.0
+    // EXACT; the shadow map reset all-lit (SC0) -> sh = 1.0; ambient choices
+    // make k exact (0.25+0.75*1 = 1.0; 0.5+0.5*1 = 1.0). Every asserted byte
+    // is an integer product of dyadic factors; non-integer products sit >= 0.2
+    // from a .5 quantization boundary (margins documented per check).
+    // Schedule: SC0 hygiene. SC1 DEGENERATE NEUTRALITY (the default material
+    //    state reproduces the pre-part-10 flat-albedo stage's bytes EXACTLY -
+    //    THE TEETH: ignore texon (always sample) -> the probes read albedo x
+    //    RED instead). SC2 ALBEDO x TEXTURE (gate ON). SC2b degenerate
+    //    reference frame (white albedo raw texels). SC3 EMISSION ADDITION +
+    //    zero-inertness. SC4 UNLIT BYPASS (flat oracle + light-invariance +
+    //    flag-off control + consumed). SC5 ALPHA VARIANT (canvas + src-over +
+    //    the ENGINE-proven depth readback pins the no-write + test-retained +
+    //    a=1.0 opaque-path parity). SC6 refusal battery + no-mutation.
+    // SC7 determinism. SC8 terminal hygiene (counter at baseline + defaults
+    //    restored).
+    // ========================================================================
+
+    // SC0. hygiene: counter baseline + gi passthrough + the all-lit shadow
+    // reset + the standing bias default + the DEFAULT material state + the
+    // texture gate explicitly OFF (the default - the witness starts from the
+    // documented default regardless of earlier sections' churn).
+    int scgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    static float sclight0[3] = { 0.25f, 0.25f, 1.0f };   // madeflight's value
+    CHECK(nh3d_shadow_set_light_3d(sclight0) == 0, "SC0 shadow all-lit reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SC0 bias default restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SC0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SC0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SC0 unlit off rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SC0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SC0 alpha default rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SC0 texture gate OFF rc");
+
+    // The strip geometry (built once; SC5 re-setups at other z planes by
+    // patching the z column). Single bone0 (w=1 on every vertex), identity
+    // inverse-bind + identity pose.
+    enum { SCNV = 8, SCNI = 12, SCNJ = 1 };
+    static float scverts[SCNV * 8], scattrs[SCNV * 8];
+    static float scinvbind[SCNJ * 16];
+    static uint16_t scidx[SCNI];
+    static float scpose[SCNJ * 16];
+    {
+        static const float scxs[2][2] = { { -1.4f, -0.6f }, { 0.6f, 1.4f } };
+        // UV regions: LEFT -> tile 0 RED [0.03,0.09]; RIGHT -> tile 2 GRAY
+        // [0.27,0.33] (taps stay inside the uniform tiles - documented above).
+        static const float scuvl[2][2] = { { 0.03f, 0.09f }, { 0.27f, 0.33f } };
+        for (int q = 0; q < 2; q++) {
+            for (int p = 0; p < 4; p++) {   // PERIMETER order: BL,BR,TR,TL
+                int vi = q * 4 + p;
+                int cx = (p == 1 || p == 2) ? 1 : 0;
+                int ry = (p >= 2) ? 1 : 0;
+                scverts[vi * 8 + 0] = scxs[q][cx];
+                scverts[vi * 8 + 1] = (float)ry;
+                scverts[vi * 8 + 2] = 0.4f;              // SC1-SC4 plane
+                scverts[vi * 8 + 3] = 0.0f;
+                scverts[vi * 8 + 4] = 0.0f;
+                scverts[vi * 8 + 5] = 1.0f;              // normal (0,0,1)
+                scverts[vi * 8 + 6] = scuvl[q][cx];
+                scverts[vi * 8 + 7] = scuvl[q][ry];
+                memset(scattrs + vi * 8, 0, 8 * sizeof(float));
+                scattrs[vi * 8] = 1.0f;                  // bone0 w=1
+            }
+        }
+        static const uint16_t scsix[2][6] = { { 0, 1, 2, 0, 2, 3 }, { 4, 5, 6, 4, 6, 7 } };
+        for (int q = 0; q < 2; q++) memcpy(scidx + q * 6, scsix[q], 6 * sizeof(uint16_t));
+        memset(scinvbind, 0, sizeof(scinvbind));
+        scinvbind[0] = scinvbind[5] = scinvbind[10] = scinvbind[15] = 1.0f;
+        memset(scpose, 0, sizeof(scpose));
+        scpose[0] = scpose[5] = scpose[10] = scpose[15] = 1.0f;   // identity
+    }
+    // The render params: light (0,0,1) (unit + axis-aligned), the SL scale-only
+    // VP, the two probe albedos.
+    static float sclightZ[3] = { 0.0f, 0.0f, 1.0f };
+    static float sclightX[3] = { 1.0f, 0.0f, 0.0f };
+    static float scvp[16];
+    memset(scvp, 0, sizeof(scvp));
+    scvp[0] = 0.4f; scvp[5] = 0.4f; scvp[10] = 1.0f; scvp[13] = -0.6f; scvp[15] = 1.0f;
+    static float scalbSL[4] = { 1.0f, 0.6f, 0.2f, 1.0f };   // SC1 (the SL1 color)
+    static float scalbF[4] = { 0.4f, 0.8f, 0.2f, 1.0f };    // SC2/SC5e
+    static float scalbW[4] = { 1.0f, 1.0f, 1.0f, 1.0f };    // SC2b/SC3
+    static float scalbU[4] = { 0.4f, 0.4f, 0.4f, 1.0f };    // SC4
+    static float scalbA[4] = { 0.0f, 0.0f, 0.0f, 0.5f };    // SC5b/d (coverage 0.5)
+    // The re-setup pattern (the SL2 precedent): patch the z column, re-seed,
+    // re-pose (a re-setup RESETS the pose state - U2 discipline).
+    #define SC_ZPATCH(z) for (int vi = 0; vi < SCNV; vi++) scverts[vi * 8 + 2] = (z)
+
+    // SC1. DEGENERATE NEUTRALITY: the DEFAULT material state (texture gate OFF
+    // / zero emission / unlit off) reproduces the pre-part-10 flat-albedo
+    // stage's bytes EXACTLY: color (1.0,0.6,0.2) x k=(0.25+0.75*1)=1.0 x sh=1.0
+    // -> (255,153,51) on BOTH quads (both normals +Z under light Z). THE TEETH:
+    // ignore texon (always sample) -> the probes read albedo x RED (255,0,0).
+    static uint8_t scfr1[W * H * 4];
+    CHECK(nh3d_compute_skin_setup_3d(scverts, SCNV, scattrs, scinvbind, SCNJ, scidx, SCNI) == 0, "SC1 setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(scpose, SCNJ) == 0, "SC1 pose rc");
+    CHECK(nh3d_compute_skin_render_3d(scvp, scalbSL, sclightZ, 0.25f, 1) == 0, "SC1 render rc");
+    CHECK(nh_composite() == 0, "SC1 composite");
+    CHECK(nh_copy_pixels(scfr1, (size_t)(W * H * 4)) == 0, "SC1 copy");
+    printf("[hdcheck] SC1 left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(scfr1, 22, 45, 2), UPXC(scfr1, 22, 45, 1), UPXC(scfr1, 22, 45, 0),
+           UPXC(scfr1, 44, 45, 2), UPXC(scfr1, 44, 45, 1), UPXC(scfr1, 44, 45, 0));
+    CHECK(UPXC(scfr1, 22, 45, 2) == 255 && UPXC(scfr1, 22, 45, 1) == 153 && UPXC(scfr1, 22, 45, 0) == 51 &&
+          UPXC(scfr1, 44, 45, 2) == 255 && UPXC(scfr1, 44, 45, 1) == 153 && UPXC(scfr1, 44, 45, 0) == 51,
+          "SC1 default-state degeneracy: the SL1-F0 flat-albedo bytes EXACT (255,153,51) both quads - THE TEETH: ignore texon and these read (255,0,0)");
+
+    // SC2. ALBEDO x TEXTURE: gate ON + factor (0.4,0.8,0.2), light Z, ambient
+    // 0.5 -> k=1.0 EXACT, sh=1.0. LEFT red x factor = (102,0,0) EXACT-integer;
+    // RIGHT gray x factor = (51.2,102.4,25.6) -> (51,102,26) margins
+    // 0.2/0.4/0.4 from the .5 boundaries.
+    CHECK(nh3d_set_skin_texture_3d(1) == 0, "SC2 texture gate ON rc");
+    static uint8_t scfr2[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(scvp, scalbF, sclightZ, 0.5f, 1) == 0, "SC2 render rc");
+    CHECK(nh_composite() == 0, "SC2 composite");
+    CHECK(nh_copy_pixels(scfr2, (size_t)(W * H * 4)) == 0, "SC2 copy");
+    printf("[hdcheck] SC2 left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(scfr2, 22, 45, 2), UPXC(scfr2, 22, 45, 1), UPXC(scfr2, 22, 45, 0),
+           UPXC(scfr2, 44, 45, 2), UPXC(scfr2, 44, 45, 1), UPXC(scfr2, 44, 45, 0));
+    CHECK(UPXC(scfr2, 22, 45, 2) == 102 && UPXC(scfr2, 22, 45, 1) == 0 && UPXC(scfr2, 22, 45, 0) == 0,
+          "SC2 albedo x RED texel EXACT (102,0,0 = 0.4x255 integer-exact)");
+    CHECK(UPXC(scfr2, 44, 45, 2) == 51 && UPXC(scfr2, 44, 45, 1) == 102 && UPXC(scfr2, 44, 45, 0) == 26,
+          "SC2 albedo x GRAY texel (51,102,26; margins 0.2/0.4/0.4)");
+
+    // SC2b. DEGENERATE REFERENCE FRAME: white albedo + zero emission + gate ON
+    // -> the raw texels EXACTLY (the additive-inertness reference for SC3).
+    static uint8_t scfr2b[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(scvp, scalbW, sclightZ, 0.5f, 1) == 0, "SC2b render rc");
+    CHECK(nh_composite() == 0, "SC2b composite");
+    CHECK(nh_copy_pixels(scfr2b, (size_t)(W * H * 4)) == 0, "SC2b copy");
+    CHECK(UPXC(scfr2b, 22, 45, 2) == 255 && UPXC(scfr2b, 22, 45, 1) == 0 && UPXC(scfr2b, 22, 45, 0) == 0 &&
+          UPXC(scfr2b, 44, 45, 2) == 128 && UPXC(scfr2b, 44, 45, 1) == 128 && UPXC(scfr2b, 44, 45, 0) == 128,
+          "SC2b degenerate raw texels EXACT (red/gray tiles)");
+
+    // SC3. EMISSION ADDITION: white albedo + (51,63,51)/255 emission ->
+    // integer byte additions over the lit (= texel at k=1) result. The GRAY
+    // probe is fully unclamped (179,191,179 - the per-channel addition proof);
+    // the RED probe clamps its 255 channel (the documented UNORM clamp class -
+    // the unclamped channels still pin the addition). Then the ZERO override
+    // must equal the SC2b frame BYTE-IDENTICALLY (additive inertness).
+    CHECK(nh3d_set_material_emission_3d(51.0f / 255.0f, 63.0f / 255.0f, 51.0f / 255.0f) == 0, "SC3 emission set rc");
+    static uint8_t scfr3[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(scvp, scalbW, sclightZ, 0.5f, 1) == 0, "SC3 render rc");
+    CHECK(nh_composite() == 0, "SC3 composite");
+    CHECK(nh_copy_pixels(scfr3, (size_t)(W * H * 4)) == 0, "SC3 copy");
+    printf("[hdcheck] SC3 gray=(%u,%u,%u) red=(%u,%u,%u)\n",
+           UPXC(scfr3, 44, 45, 2), UPXC(scfr3, 44, 45, 1), UPXC(scfr3, 44, 45, 0),
+           UPXC(scfr3, 22, 45, 2), UPXC(scfr3, 22, 45, 1), UPXC(scfr3, 22, 45, 0));
+    CHECK(UPXC(scfr3, 44, 45, 2) == 179 && UPXC(scfr3, 44, 45, 1) == 191 && UPXC(scfr3, 44, 45, 0) == 179,
+          "SC3 emission ADDS per channel (gray 179,191,179 unclamped EXACT)");
+    CHECK(UPXC(scfr3, 22, 45, 2) == 255 && UPXC(scfr3, 22, 45, 1) == 63 && UPXC(scfr3, 22, 45, 0) == 51,
+          "SC3 red tile clamp documented (255,63,51)");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SC3 emission zero rc");
+    {
+        static uint8_t scfr3z[W * H * 4];
+        CHECK(nh3d_compute_skin_render_3d(scvp, scalbW, sclightZ, 0.5f, 1) == 0, "SC3 zero-override draw rc");
+        CHECK(nh_composite() == 0, "SC3 zero-override composite");
+        CHECK(nh_copy_pixels(scfr3z, (size_t)(W * H * 4)) == 0, "SC3 zero-override copy");
+        int sc3z = 0;
+        for (size_t k = 0; k < sizeof(scfr3z); k++) { if (scfr3z[k] != scfr2b[k]) sc3z++; }
+        printf("[hdcheck] SC3 zero-emission framediff=%d\n", sc3z);
+        CHECK(sc3z == 0, "SC3 zero-emission override BYTE-IDENTICAL to the SC2b frame (additive inertness)");
+    }
+
+    // SC4. UNLIT BYPASS: albedo (0.4,0.4,0.4) + unlit ON -> the flat
+    // factor x texel oracle under BOTH lights (LIGHT-DIRECTION INVARIANCE:
+    // lighting AND shadow bypassed - framediff 0), then the flag-OFF control
+    // under light X (lam = 0 -> k = 0.5 EXACT: halved products) which must
+    // DIFFER from the unlit frame (the flag is CONSUMED, not inert).
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "SC4 unlit on rc");
+    static uint8_t scfr4a[W * H * 4], scfr4b[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(scvp, scalbU, sclightZ, 0.5f, 1) == 0, "SC4 unlit draw 1 rc");
+    CHECK(nh_composite() == 0, "SC4 unlit composite 1");
+    CHECK(nh_copy_pixels(scfr4a, (size_t)(W * H * 4)) == 0, "SC4 unlit copy 1");
+    CHECK(nh3d_compute_skin_render_3d(scvp, scalbU, sclightX, 0.5f, 1) == 0, "SC4 unlit draw 2 rc");
+    CHECK(nh_composite() == 0, "SC4 unlit composite 2");
+    CHECK(nh_copy_pixels(scfr4b, (size_t)(W * H * 4)) == 0, "SC4 unlit copy 2");
+    int sc4u = 0;
+    for (size_t k = 0; k < sizeof(scfr4a); k++) { if (scfr4a[k] != scfr4b[k]) sc4u++; }
+    printf("[hdcheck] SC4 unlit light-invariance framediff=%d\n", sc4u);
+    CHECK(sc4u == 0, "SC4 unlit LIGHT-DIRECTION INVARIANCE (byte-identical across lights)");
+    printf("[hdcheck] SC4 left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(scfr4a, 22, 45, 2), UPXC(scfr4a, 22, 45, 1), UPXC(scfr4a, 22, 45, 0),
+           UPXC(scfr4a, 44, 45, 2), UPXC(scfr4a, 44, 45, 1), UPXC(scfr4a, 44, 45, 0));
+    CHECK(UPXC(scfr4a, 22, 45, 2) == 102 && UPXC(scfr4a, 22, 45, 1) == 0 && UPXC(scfr4a, 22, 45, 0) == 0 &&
+          UPXC(scfr4a, 44, 45, 2) == 51 && UPXC(scfr4a, 44, 45, 1) == 51 && UPXC(scfr4a, 44, 45, 0) == 51,
+          "SC4 unlit flat albedo x texture EXACT (102,0,0)/(51,51,51; gray margin 0.2)");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SC4 unlit off rc");
+    {
+        static uint8_t scfr4c[W * H * 4];
+        CHECK(nh3d_compute_skin_render_3d(scvp, scalbU, sclightX, 0.5f, 1) == 0, "SC4 control draw rc");
+        CHECK(nh_composite() == 0, "SC4 control composite");
+        CHECK(nh_copy_pixels(scfr4c, (size_t)(W * H * 4)) == 0, "SC4 control copy");
+        CHECK(UPXC(scfr4c, 22, 45, 2) == 51 && UPXC(scfr4c, 22, 45, 1) == 0 && UPXC(scfr4c, 22, 45, 0) == 0 &&
+              UPXC(scfr4c, 44, 45, 2) == 26 && UPXC(scfr4c, 44, 45, 1) == 26 && UPXC(scfr4c, 44, 45, 0) == 26,
+              "SC4 flag-off control k=0.5 EXACT (51,0,0)/(26,26,26; margin 0.4)");
+        int sc4c = 0;
+        for (size_t k = 0; k < sizeof(scfr4a); k++) { if (scfr4a[k] != scfr4c[k]) sc4c++; }
+        CHECK(sc4c > 0, "SC4 FLAG CONSUMED: unlit-on differs from unlit-off under the same light");
+    }
+
+    // SC5. ALPHA VARIANT. SC5a: the mesh-lane full-screen canvas quad at
+    // z=0.25 (opaque binary path - matu alpha 1.0), unlit black albedo +
+    // emission (100,100,100)/255 -> flat (100,100,100) over the whole frame
+    // (the MB2 canvas pattern on the mesh lane). SC5b: the strip RE-SETUP at
+    // z=0.1 (CLOSER than the canvas) rendered through the TRANSPARENT variant
+    // (color.a = 0.5 -> the selection rule routes it) with unlit black albedo
+    // + emission (200,50,150)/255 -> src-over (150,75,125) EXACT-integer over
+    // the canvas (dyadic coverage 0.5; the atlas texel alphas are 255 so
+    // cov = 0.5 x 1.0 EXACT). SC5c: the ENGINE-proven depth readback pins the
+    // NO-WRITE (the overlap depth stays the canvas's 0.25 EXACT - THE TEETH:
+    // a depth-writing variant reads 0.1). SC5d: TEST RETAINED - the strip at
+    // z=0.5 (FARTHER) is rejected by the retained Less test (the frame is
+    // unchanged - self-referential snapshot). SC5e: OPAQUE-PATH PARITY -
+    // color.a = 1.0 keeps the binary pipeline (the SC2 shaded bytes reproduce
+    // on a fresh clear-first draw).
+    static const float scq25[4 * 8] = {
+        -1.0f,  1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f,
+         1.0f,  1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  1.0f, 0.0f,
+         1.0f, -1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  1.0f, 1.0f,
+        -1.0f, -1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f,
+    };
+    static float scvid[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    // SC5a: the canvas (mesh lane; the matu state drives its unlit flat color).
+    CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "SC5a canvas albedo rc");
+    CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "SC5a canvas emission rc");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "SC5a canvas unlit rc");
+    CHECK(nh3d_draw_mesh_list_3d(scq25, 4, maiidx, 6, mavo, mavn, maioff, macnt, 1,
+                                 scvid, sclightZ, 0.5f, 1) == 0, "SC5a canvas draw rc");
+    CHECK(nh_composite() == 0, "SC5a canvas composite");
+    static uint8_t scfr5a[W * H * 4];
+    CHECK(nh_copy_pixels(scfr5a, (size_t)(W * H * 4)) == 0, "SC5a canvas copy");
+    CHECK(UPXC(scfr5a, 32, 32, 2) == 100 && UPXC(scfr5a, 32, 32, 1) == 100 && UPXC(scfr5a, 32, 32, 0) == 100,
+          "SC5a canvas flat (100,100,100) EXACT");
+    // SC5b: the translucent strip over the canvas (clear_first=0 loads).
+    SC_ZPATCH(0.1f);
+    CHECK(nh3d_compute_skin_setup_3d(scverts, SCNV, scattrs, scinvbind, SCNJ, scidx, SCNI) == 0, "SC5b re-setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(scpose, SCNJ) == 0, "SC5b pose rc");
+    CHECK(nh3d_set_material_emission_3d(200.0f / 255.0f, 50.0f / 255.0f, 150.0f / 255.0f) == 0, "SC5b fg emission rc");
+    CHECK(nh3d_compute_skin_render_3d(scvp, scalbA, sclightZ, 0.5f, 0) == 0, "SC5b fg draw rc");
+    CHECK(nh_composite() == 0, "SC5b fg composite");
+    static uint8_t scfr5b[W * H * 4];
+    CHECK(nh_copy_pixels(scfr5b, (size_t)(W * H * 4)) == 0, "SC5b fg copy");
+    printf("[hdcheck] SC5b left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(scfr5b, 22, 45, 2), UPXC(scfr5b, 22, 45, 1), UPXC(scfr5b, 22, 45, 0),
+           UPXC(scfr5b, 44, 45, 2), UPXC(scfr5b, 44, 45, 1), UPXC(scfr5b, 44, 45, 0));
+    CHECK(UPXC(scfr5b, 22, 45, 2) == 150 && UPXC(scfr5b, 22, 45, 1) == 75 && UPXC(scfr5b, 22, 45, 0) == 125 &&
+          UPXC(scfr5b, 44, 45, 2) == 150 && UPXC(scfr5b, 44, 45, 1) == 75 && UPXC(scfr5b, 44, 45, 0) == 125,
+          "SC5b translucent src-over oracle (150,75,125) EXACT over the (100,100,100) canvas (dyadic coverage 0.5)");
+    // SC5c: the depth NO-WRITE pin (the ENGINE's proven readback entry).
+    {
+        static float scdr[W * H];
+        int scnr = nh3d_depth_readback_3d(scdr, (uint64_t)(W * H));
+        CHECK(scnr == W * H, "SC5c depth readback count");
+        printf("[hdcheck] SC5c depth left=%.9g right=%.9g bg=%.9g\n",
+               (double)scdr[45 * W + 22], (double)scdr[45 * W + 44], (double)scdr[2 * W + 2]);
+        CHECK(scdr[45 * W + 22] == 0.25f && scdr[45 * W + 44] == 0.25f && scdr[2 * W + 2] == 0.25f,
+              "SC5c translucent draw leaves depth EXACTLY 0.25 (the canvas's write survived - THE TEETH: a depth-writing variant reads 0.1)");
+    }
+    // SC5d: TEST RETAINED - the strip at z=0.5 (FARTHER than the canvas's
+    // 0.25) is rejected by the retained Less test: the frame is UNCHANGED
+    // (self-referential snapshot vs the SC5b frame).
+    SC_ZPATCH(0.5f);
+    CHECK(nh3d_compute_skin_setup_3d(scverts, SCNV, scattrs, scinvbind, SCNJ, scidx, SCNI) == 0, "SC5d re-setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(scpose, SCNJ) == 0, "SC5d pose rc");
+    CHECK(nh3d_compute_skin_render_3d(scvp, scalbA, sclightZ, 0.5f, 0) == 0, "SC5d far-strip draw rc");
+    CHECK(nh_composite() == 0, "SC5d far-strip composite");
+    {
+        static uint8_t scfr5d[W * H * 4];
+        CHECK(nh_copy_pixels(scfr5d, (size_t)(W * H * 4)) == 0, "SC5d copy");
+        int sc5d = 0;
+        for (size_t k = 0; k < sizeof(scfr5d); k++) { if (scfr5d[k] != scfr5b[k]) sc5d++; }
+        printf("[hdcheck] SC5d far-strip framediff=%d\n", sc5d);
+        CHECK(sc5d == 0, "SC5d far translucent OCCLUDED by the near canvas depth writer (test RETAINED on the variant)");
+    }
+    // SC5e: OPAQUE-PATH PARITY - restore the lit material state, re-setup at
+    // z=0.1, render color.a = 1.0 (the selection rule keeps the BINARY
+    // pipeline): the SC2 shaded bytes reproduce. clear_first=1 (a FRESH strip
+    // draw - the canvas is incidental to the parity claim; the fresh draw also
+    // keeps SC6/SC7's redraws depth-clean: a loaded-depth redraw would have
+    // the strip's own 0.1 write reject its fragments via strict Less).
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SC5e emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SC5e unlit off rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SC5e material defaults rc");
+    SC_ZPATCH(0.1f);
+    CHECK(nh3d_compute_skin_setup_3d(scverts, SCNV, scattrs, scinvbind, SCNJ, scidx, SCNI) == 0, "SC5e re-setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(scpose, SCNJ) == 0, "SC5e pose rc");
+    CHECK(nh3d_compute_skin_render_3d(scvp, scalbF, sclightZ, 0.5f, 1) == 0, "SC5e opaque-parity draw rc");
+    CHECK(nh_composite() == 0, "SC5e opaque-parity composite");
+    static uint8_t scfr5e[W * H * 4];
+    CHECK(nh_copy_pixels(scfr5e, (size_t)(W * H * 4)) == 0, "SC5e copy");
+    CHECK(UPXC(scfr5e, 22, 45, 2) == 102 && UPXC(scfr5e, 22, 45, 1) == 0 && UPXC(scfr5e, 22, 45, 0) == 0 &&
+          UPXC(scfr5e, 44, 45, 2) == 51 && UPXC(scfr5e, 44, 45, 1) == 102 && UPXC(scfr5e, 44, 45, 0) == 26,
+          "SC5e a=1.0 opaque-path parity: the SC2 shaded bytes EXACT (selection rule never routes a=1.0 to the variant)");
+
+    // SC6. REFUSAL BATTERY + behavioral no-mutation: enabled outside {0,1} /
+    // NULL host refuse closed; a refusal mutates nothing (the next draw with
+    // the standing state is byte-identical to the SC5e frame).
+    CHECK(nh3d_set_skin_texture_3d(2) == 1, "SC6 enabled=2 REFUSED");
+    CHECK(nh3d_set_skin_texture_3d(-1) == 1, "SC6 enabled=-1 REFUSED");
+    CHECK(nh3d_set_skin_texture(NULL, 1) == 1, "SC6 NULL host core REFUSED");
+    {
+        static uint8_t scfr6[W * H * 4];
+        CHECK(nh3d_compute_skin_render_3d(scvp, scalbF, sclightZ, 0.5f, 1) == 0, "SC6 post-refusal draw rc");
+        CHECK(nh_composite() == 0, "SC6 post-refusal composite");
+        CHECK(nh_copy_pixels(scfr6, (size_t)(W * H * 4)) == 0, "SC6 post-refusal copy");
+        int sc6 = 0;
+        for (size_t k = 0; k < sizeof(scfr6); k++) { if (scfr6[k] != scfr5e[k]) sc6++; }
+        printf("[hdcheck] SC6 refusal no-mutation framediff=%d\n", sc6);
+        CHECK(sc6 == 0, "SC6 refusals left the render byte-identical (no mutation)");
+    }
+
+    // SC7. DETERMINISM: twin renders of the same state byte-identical.
+    {
+        static uint8_t scfr7a[W * H * 4], scfr7b[W * H * 4];
+        CHECK(nh3d_compute_skin_render_3d(scvp, scalbF, sclightZ, 0.5f, 1) == 0, "SC7 twin 1 rc");
+        CHECK(nh_composite() == 0, "SC7 twin 1 composite");
+        CHECK(nh_copy_pixels(scfr7a, (size_t)(W * H * 4)) == 0, "SC7 twin 1 copy");
+        CHECK(nh3d_compute_skin_render_3d(scvp, scalbF, sclightZ, 0.5f, 1) == 0, "SC7 twin 2 rc");
+        CHECK(nh_composite() == 0, "SC7 twin 2 composite");
+        CHECK(nh_copy_pixels(scfr7b, (size_t)(W * H * 4)) == 0, "SC7 twin 2 copy");
+        int sc7 = 0;
+        for (size_t k = 0; k < sizeof(scfr7a); k++) { if (scfr7a[k] != scfr7b[k]) sc7++; }
+        printf("[hdcheck] SC7 determinism framediff=%d\n", sc7);
+        CHECK(sc7 == 0, "SC7 twin renders byte-identical (determinism)");
+    }
+
+    // SC8. terminal hygiene: the counter still at the SC0 baseline (the whole
+    // section fired ZERO Path-A errors) + the default material state restored
+    // (the texture gate OFF - the documented default).
+    CHECK(nh3d_error_gen() == scgen0, "SC8 error counter STILL at the SC0 baseline");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SC8 restore texture gate rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SC8 restore material rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SC8 restore emission rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SC8 restore unlit rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SC8 restore alpha rc");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

@@ -2338,6 +2338,288 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
         }
     }
 
+    // ---- Skinning-material section (Arc C deepening part 10): the GPU
+    // skinning lane's material witnesses. fs_skin now mirrors the mesh lane's
+    // R134 vocabulary - albedo-factor x atlas texel (GATED by
+    // hd_set_skin_texture, DEFAULT OFF), additive emission + unlit bypass
+    // riding the engine's SHARED MatU state (hd_set_material_emission /
+    // hd_set_material_unlit span BOTH lanes). SCENE: the standing synth atlas
+    // (tile 0 = (232,184,64), tile 8 = (64,200,180), all alphas 255) + a
+    // two-quad strip (LEFT uv -> tile 0, RIGHT uv -> tile 8; both normals
+    // (0,0,1); z = 0.4; single bone0 w=1; identity pose). EXACT-ORACLE DESIGN:
+    // light (0,0,1) on +Z normals -> lam = 1.0 EXACT; the all-lit shadow map
+    // (the SK8 restore above) -> sh = 1.0; ambient 0.5 -> k = 1.0 EXACT. Every
+    // asserted byte is an integer product of dyadic factors (the 0.5 albedo
+    // factor halves the even-channel texels exactly; the emission triplet adds
+    // without clamping - margins documented in the host-depth-check SC record).
+    // The in-binary asserts ride the standing ALL GREEN contract (the check
+    // script's greps stay untouched - additive-only discipline).
+
+    // SMM-0: refusal battery (the enabled-domain validation lives C-side).
+    if niubee.host.hd_set_skin_texture(2) {
+        dbg("compute-demo: skinmat enabled=2 LEAKED (contract broken)")
+        return 1u8
+    }
+    if niubee.host.hd_set_skin_texture(-1) {
+        dbg("compute-demo: skinmat enabled=-1 LEAKED (contract broken)")
+        return 1u8
+    }
+    dbg("compute-demo: skinmat refusals ok")
+
+    // SMM-1: the strip setup (two quads, tile UVs) + the texture gate ON +
+    // the ALBEDO x TEXTURE oracle: factor (0.5,0.5,0.5) halves the even-channel
+    // texels EXACTLY: LEFT (116,92,32), RIGHT (32,100,90).
+    let smmverts = Vec.filled<f32>(8u64 * 8u64, 0.0f32)
+    {
+        let smmqs = Vec.new<f32>()
+        smmqs.push(-1.4f32)
+        smmqs.push(-0.6f32)
+        smmqs.push(0.6f32)
+        smmqs.push(1.4f32)
+        // UV regions: LEFT -> tile 0 [0.03,0.09]^2; RIGHT -> tile 8
+        // u [0.03,0.09], v [0.155,0.215] (rows 39..55 - inside the tile's
+        // [32,64) band; the bilinear taps never mix tiles).
+        let smmu0 = Vec.new<f32>()
+        smmu0.push(0.03f32)
+        smmu0.push(0.09f32)
+        let smmv0 = Vec.new<f32>()
+        smmv0.push(0.03f32)
+        smmv0.push(0.09f32)
+        let smmu8 = Vec.new<f32>()
+        smmu8.push(0.03f32)
+        smmu8.push(0.09f32)
+        let smmv8 = Vec.new<f32>()
+        smmv8.push(0.155f32)
+        smmv8.push(0.215f32)
+        let p = 0u64
+        while p < 8u64 {
+            let q = p / 4u64
+            let r = p % 4u64
+            let cx = if r == 1u64 || r == 2u64 { 1u64 } else { 0u64 }
+            let ry = if r >= 2u64 { 1u64 } else { 0u64 }
+            smmverts[p * 8u64] = smmqs[q * 2u64 + cx]
+            smmverts[p * 8u64 + 1u64] = ry.to_f32()
+            smmverts[p * 8u64 + 2u64] = 0.4f32
+            smmverts[p * 8u64 + 5u64] = 1.0f32
+            if q == 0u64 {
+                smmverts[p * 8u64 + 6u64] = smmu0[cx]
+                smmverts[p * 8u64 + 7u64] = smmv0[ry]
+            } else {
+                smmverts[p * 8u64 + 6u64] = smmu8[cx]
+                smmverts[p * 8u64 + 7u64] = smmv8[ry]
+            }
+            p = p + 1u64
+        }
+    }
+    let smmattrs = Vec.filled<f32>(8u64 * 8u64, 0.0f32)
+    {
+        let p = 0u64
+        while p < 8u64 {
+            smmattrs[p * 8u64] = 1.0f32   // w0 = 1 (bone0)
+            p = p + 1u64
+        }
+    }
+    let smminvbind = sk_ident2()
+    let smmidx = Vec.new<u16>()
+    let smmsix: [u16; 12] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16, 4u16, 5u16, 6u16, 4u16, 6u16, 7u16]
+    let pi = 0u64
+    while pi < 12u64 {
+        smmidx.push(smmsix[pi % 12u64])
+        pi = pi + 1u64
+    }
+    if !niubee.host.hd_compute_skin_setup(smmverts.view_of(), smmattrs.view_of(), smminvbind.view_of(), smmidx.view_of()) {
+        dbg("compute-demo: skinmat setup refused")
+        return 1u8
+    }
+    let smmpose = sk_ident2()
+    if !niubee.host.hd_compute_skin_pose(smmpose.view_of()) {
+        dbg("compute-demo: skinmat pose refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_skin_texture(1) {
+        dbg("compute-demo: skinmat gate-on refused")
+        return 1u8
+    }
+    let smmalbF = Vec.new<f32>()
+    smmalbF.push(0.5f32)
+    smmalbF.push(0.5f32)
+    smmalbF.push(0.5f32)
+    smmalbF.push(1.0f32)
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), smmalbF.view_of(), sklight.view_of(), 0.5f32, 1) {
+        dbg("compute-demo: skinmat albedo render refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skinmat albedo composite failed")
+        return 1u8
+    }
+    let npxsm = niubee.host.NiubeeHost.nh_pixel_bytes()
+    let smmfr1 = Vec.filled<u8>(npxsm, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut smmfr1)
+    let smmlo1 = (45u64 * CI_W + 22u64) * 4u64
+    let smmro1 = (45u64 * CI_W + 44u64) * 4u64
+    dbg("compute-demo: skinmat albedo left=(${smmfr1[smmlo1 + 2u64]},${smmfr1[smmlo1 + 1u64]},${smmfr1[smmlo1]}) right=(${smmfr1[smmro1 + 2u64]},${smmfr1[smmro1 + 1u64]},${smmfr1[smmro1]})")
+    if !(smmfr1[smmlo1 + 2u64] == 116u8 && smmfr1[smmlo1 + 1u64] == 92u8 && smmfr1[smmlo1] == 32u8
+          && smmfr1[smmro1 + 2u64] == 32u8 && smmfr1[smmro1 + 1u64] == 100u8 && smmfr1[smmro1] == 90u8) {
+        dbg("compute-demo: skinmat albedo x texture oracle broken")
+        return 1u8
+    }
+    dbg("compute-demo: skinmat albedo x texture exact (116,92,32)/(32,100,90)")
+
+    // SMM-2: EMISSION ADDITION + zero-inertness. Degenerate reference frame
+    // (white albedo, zero emission -> raw texels), then emission (16,8,4)/255
+    // -> integer additions WITHOUT clamping (248,192,68)/(80,208,184), then
+    // the zero override must equal the reference BYTE-IDENTICALLY.
+    let smmalbW = Vec.new<f32>()
+    smmalbW.push(1.0f32)
+    smmalbW.push(1.0f32)
+    smmalbW.push(1.0f32)
+    smmalbW.push(1.0f32)
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), smmalbW.view_of(), sklight.view_of(), 0.5f32, 1) {
+        dbg("compute-demo: skinmat degenerate render refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skinmat degenerate composite failed")
+        return 1u8
+    }
+    let smmfrD = Vec.filled<u8>(npxsm, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut smmfrD)
+    if !(smmfrD[smmlo1 + 2u64] == 232u8 && smmfrD[smmlo1 + 1u64] == 184u8 && smmfrD[smmlo1] == 64u8
+          && smmfrD[smmro1 + 2u64] == 64u8 && smmfrD[smmro1 + 1u64] == 200u8 && smmfrD[smmro1] == 180u8) {
+        dbg("compute-demo: skinmat degenerate raw-texel oracle broken")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_emission(16.0f32 / 255.0f32, 8.0f32 / 255.0f32, 4.0f32 / 255.0f32) {
+        dbg("compute-demo: skinmat emission set refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), smmalbW.view_of(), sklight.view_of(), 0.5f32, 1) {
+        dbg("compute-demo: skinmat emission render refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skinmat emission composite failed")
+        return 1u8
+    }
+    let smmfrE = Vec.filled<u8>(npxsm, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut smmfrE)
+    dbg("compute-demo: skinmat emission left=(${smmfrE[smmlo1 + 2u64]},${smmfrE[smmlo1 + 1u64]},${smmfrE[smmlo1]}) right=(${smmfrE[smmro1 + 2u64]},${smmfrE[smmro1 + 1u64]},${smmfrE[smmro1]})")
+    if !(smmfrE[smmlo1 + 2u64] == 248u8 && smmfrE[smmlo1 + 1u64] == 192u8 && smmfrE[smmlo1] == 68u8
+          && smmfrE[smmro1 + 2u64] == 80u8 && smmfrE[smmro1 + 1u64] == 208u8 && smmfrE[smmro1] == 184u8) {
+        dbg("compute-demo: skinmat emission addition oracle broken")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_emission(0.0f32, 0.0f32, 0.0f32) {
+        dbg("compute-demo: skinmat emission zero refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), smmalbW.view_of(), sklight.view_of(), 0.5f32, 1) {
+        dbg("compute-demo: skinmat zero-override render refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skinmat zero-override composite failed")
+        return 1u8
+    }
+    let smmfrZ = Vec.filled<u8>(npxsm, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut smmfrZ)
+    let smmzd = sk_frame_diff(smmfrD.view_of(), smmfrZ.view_of(), npxsm)
+    dbg("compute-demo: skinmat zero-emission framediff=${smmzd}")
+    if smmzd != 0u64 {
+        dbg("compute-demo: skinmat zero-emission inertness broken")
+        return 1u8
+    }
+    dbg("compute-demo: skinmat emission exact + zero-inert")
+
+    // SMM-3: UNLIT BYPASS - flat factor x texel under BOTH lights (the
+    // LIGHT-DIRECTION INVARIANCE: lighting AND shadow bypassed - framediff 0).
+    if !niubee.host.hd_set_material_unlit(1) {
+        dbg("compute-demo: skinmat unlit-on refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), smmalbF.view_of(), sklight.view_of(), 0.5f32, 1) {
+        dbg("compute-demo: skinmat unlit render 1 refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skinmat unlit composite 1 failed")
+        return 1u8
+    }
+    let smmfrU1 = Vec.filled<u8>(npxsm, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut smmfrU1)
+    let smmlightX = Vec.new<f32>()
+    smmlightX.push(1.0f32)
+    smmlightX.push(0.0f32)
+    smmlightX.push(0.0f32)
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), smmalbF.view_of(), smmlightX.view_of(), 0.5f32, 1) {
+        dbg("compute-demo: skinmat unlit render 2 refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skinmat unlit composite 2 failed")
+        return 1u8
+    }
+    let smmfrU2 = Vec.filled<u8>(npxsm, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut smmfrU2)
+    let smmud = sk_frame_diff(smmfrU1.view_of(), smmfrU2.view_of(), npxsm)
+    dbg("compute-demo: skinmat unlit light-invariance framediff=${smmud}")
+    if smmud != 0u64 {
+        dbg("compute-demo: skinmat unlit light-invariance broken")
+        return 1u8
+    }
+    if !(smmfrU1[smmlo1 + 2u64] == 116u8 && smmfrU1[smmlo1 + 1u64] == 92u8 && smmfrU1[smmlo1] == 32u8
+          && smmfrU1[smmro1 + 2u64] == 32u8 && smmfrU1[smmro1 + 1u64] == 100u8 && smmfrU1[smmro1] == 90u8) {
+        dbg("compute-demo: skinmat unlit flat oracle broken")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_unlit(0) {
+        dbg("compute-demo: skinmat unlit-off refused")
+        return 1u8
+    }
+    dbg("compute-demo: skinmat unlit exact + light-invariant")
+
+    // SMM-4: DETERMINISM - twin renders byte-identical.
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), smmalbF.view_of(), sklight.view_of(), 0.5f32, 1) {
+        dbg("compute-demo: skinmat twin 1 render refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skinmat twin 1 composite failed")
+        return 1u8
+    }
+    let smmfrT1 = Vec.filled<u8>(npxsm, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut smmfrT1)
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), smmalbF.view_of(), sklight.view_of(), 0.5f32, 1) {
+        dbg("compute-demo: skinmat twin 2 render refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skinmat twin 2 composite failed")
+        return 1u8
+    }
+    let smmfrT2 = Vec.filled<u8>(npxsm, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut smmfrT2)
+    let smmtd = sk_frame_diff(smmfrT1.view_of(), smmfrT2.view_of(), npxsm)
+    dbg("compute-demo: skinmat determinism framediff=${smmtd}")
+    if smmtd != 0u64 {
+        dbg("compute-demo: skinmat determinism broken")
+        return 1u8
+    }
+    dbg("compute-demo: skinmat deterministic")
+
+    // SMM-5: state restore (hygiene): the texture gate OFF (the documented
+    // default) + the default material state.
+    if !niubee.host.hd_set_skin_texture(0) {
+        dbg("compute-demo: skinmat gate-off refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32) {
+        dbg("compute-demo: skinmat material restore refused")
+        return 1u8
+    }
+    dbg("compute-demo: skinmat restored")
+
     // ---- Raw artifact (LE f32 bits of the output buffer; cross-run identity).
     let bytes = Vec.new<u8>()
     let yi = 0u64

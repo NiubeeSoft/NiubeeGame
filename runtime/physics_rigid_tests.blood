@@ -7151,20 +7151,23 @@ fn rbt_bb_kick_world() -> RigidWorld {
 
 test "rigid: body-body hinge with a perpendicular kick settles contained under the merged angular rows" {
     // R135 ORDERING-REGRESSION CLASS PIN (the mechanism the staging probe
-    // found): the angular rows now land INSIDE the block sweep (phase 2a),
-    // which runs BEFORE the friction pass (phase 3) - so the friction pass's
-    // angular component is no longer re-converged within the tick by a
-    // post-friction angular lane (pre-merge, phase 4 had the last word). On
-    // a friction-heavy perpendicular-kick transient the merged class pays a
-    // bounded iteration premium (MEASURED: 584 -> 923 iterations-to-settle,
-    // +58%) and an end-of-tick relative-perp-rate residual that the next
-    // tick's block sweep re-converges (MEASURED: 34 milli-rad/s peak at the
-    // impact tick, 0 by tick 5; settle 14 -> 16 ticks). This witness pins
-    // that class so it cannot silently worsen: containment (anchor + perp
-    // residual bands), settling, contact + angular non-vacuity, and
-    // per-step twin determinism. TEETH: breaking the angular K coupling (a
-    // sign flip in the cls-2 gradient extraction) fires the perp-residual
-    // bound - the wrong-sign torque pumps the residual instead of killing it.
+    // found): the angular rows land INSIDE the block sweep (phase 2a), which
+    // runs BEFORE the friction pass (phase 3) - so the friction pass's angular
+    // component is not re-converged within the tick by a post-friction angular
+    // lane (pre-merge, phase 4 had the last word). On a friction-heavy
+    // perpendicular-kick transient the merged class paid a bounded iteration
+    // premium (MEASURED: 584 -> 923 iterations-to-settle, +58%) and an
+    // end-of-tick relative-perp-rate residual (34 milli-rad/s peak at the
+    // impact tick, 0 by tick 5; settle 14 -> 16 ticks). R16 CLOSED THIS AT THE
+    // SOURCE: phase 3b re-invokes the block sweep after friction (friction_applied-
+    // gated, deadband-no-op when converged), giving the angular rows the last
+    // word within the tick - MEASURED settle 14 / iters 661 / perp ~1.4e-5. This
+    // witness pins the class AND the closure: containment (anchor + perp bands),
+    // settling, contact + angular non-vacuity, per-step twin determinism, and
+    // the re-based economics bands below. TEETH: breaking the angular K coupling
+    // (a sign flip in the cls-2 gradient extraction) fires the perp-residual
+    // bound; REMOVING phase 3b fires the iters/perp bounds (the revert returns
+    // 923 iters / 0.034 perp, both over the re-based bands).
     let dt = 1.0f32 / 60.0f32
     let g = v3(0.0f32, -20.0f32, 0.0f32)
     let w = rbt_bb_kick_world()
@@ -7194,20 +7197,30 @@ test "rigid: body-body hinge with a perpendicular kick settles contained under t
         if (settle == 0u64) && b0.sleeping && b1.sleeping { settle = t + 1u64 }
         t = t + 1u64
     }
-    // Settling + economics band (measured 16 ticks / 923 iterations; the
-    // bounds carry margin over the measured merged class and still fail
-    // loudly on any regression that multiplies the churn).
+    // Settling + economics band - R16 RE-BASE on the phase-3b (post-friction
+    // block re-convergence) improved economics. The PRE-R16 bands encoded the
+    // R135 merge's friction-ordering PREMIUM (measured settle 16 / iters 923 /
+    // perp 34 milli; bounds settle <= 24 / iters <= 1400 / perp < 0.06). Phase
+    // 3b closes that residue at the source (MEASURED: settle 14 / iters 661 /
+    // perp ~1.4e-5), so the bounds re-base to pin the improvement and still fail
+    // loudly on a regression: iters <= 900 FIRES if phase 3b is removed (the
+    // revert returns 923) and max_perp < 0.01 FIRES on the revert too (0.034) -
+    // these are the round's teeth. settle <= 20 keeps margin over the measured
+    // 14 while documenting the -2-tick improvement.
     assert settle > 0u64
-    assert settle <= 24u64
-    assert iters <= 1400u64
+    assert settle <= 20u64
+    assert iters <= 900u64
     // Containment: the anchor holds at the deadband class...
     assert max_ae < RBT_TOL_JOINT_LEN
     // ...and the relative perpendicular rate stays bounded through the
-    // transient (measured peak 34 milli; the bound fails loudly on a
-    // sign-flipped or missing angular coupling - those pump O(1)+).
-    assert max_perp < 0.06f32
-    // Re-convergence: by tick 20 the residual is gone (measured 0 from
-    // tick 5) - the next-tick block sweep closes the friction-ordering gap.
+    // transient. R16: phase 3b ELIMINATES the ordering residue within the tick
+    // (measured peak ~1.4e-5 vs the pre-fix 34 milli), so the bound tightens
+    // from < 0.06 to < 0.01 - it still fails loudly on a sign-flipped or missing
+    // angular coupling (those pump O(1)+) AND on a phase-3b revert (0.034).
+    assert max_perp < 0.01f32
+    // Re-convergence: by tick 20 the residual is gone (measured 0 throughout -
+    // phase 3b closes the friction-ordering gap WITHIN each tick now, not just
+    // by the next tick's sweep).
     assert late_perp < 1.0e-4f32
     // Non-vacuity: contacts engaged AND the angular rows actually loaded
     // (the block wrote the accumulator slots during the transient).

@@ -1645,6 +1645,40 @@ int nh3d_set_material_alpha_3d(float alpha) {
     return nh3d_set_material_alpha(&h, alpha);
 }
 
+/// PART 10 (Arc C deepening part 10): the SKINNING-lane TEXTURE gate setter
+/// (module state; DEFAULT OFF = byte-inert). Sibling entry (additive-only
+/// discipline - the R112 emission / R134 unlit / R135 alpha setter precedents).
+/// CONSUMPTION: ON makes fs_skin multiply the skin-render call's albedo factor
+/// by the SHARED atlas texel at the skinned vertex's uv (the mesh lane's R134
+/// material composition's texture term); OFF (the DEFAULT) keeps the flat-
+/// factor path byte-identical to the pre-part-10 stage (the neutrality
+/// mechanism - the skinning lane never sampled a texture before this arc). The
+/// emission/unlit terms are NOT gated here - they ride the engine's SHARED
+/// MatU module state (nh3d_set_material_emission / _unlit span both lanes).
+/// `enabled`: 0 = off, 1 = on (other values refused - the nh3d_set_material_pbr
+/// convention). NO invalidation clear (consumption, not contents). Returns 0 on
+/// success, 1 on refusal (unready host, out-of-domain enabled). Same g_ctx fill
+/// shape as the round-107 wrappers above (FIELD-NAME NOTE, the round-102
+/// lesson: the Windows context uses client_w/client_h - already u32, NO cast -
+/// while mac/linux carry ow/oh and cast); the sign-off contract lives in
+/// render3d_common.h's PART-10 section. ADDITIVE ONLY - no existing symbol
+/// changes. PATTERN-VERIFIED against host.m/host_linux.c; NOT COMPILED on this
+/// macOS arm64 host (the standing win/linux gap - documented honestly).
+int nh3d_set_skin_texture_3d(int enabled) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_skin_texture(&h, enabled);
+}
+
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // Same g_ctx fill shape as the R96-R112 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson - THE Windows build failure of that round was a fog wrapper

@@ -342,8 +342,46 @@ namespace scene.editor
 // button-blind here too - right/middle presses fire the left-click paths;
 // button discrimination remains a future pointer-semantics pass (documented
 // choice: this arc adds zones, not button semantics).
+//
+// PREVIEW RAYCAST PICKING + WHEEL SCROLL (Arc D deepening part 16): the
+// pointer story's two remaining surfaces land. PICKING: a click inside the
+// PREVIEW pane unprojects the cursor pixel through the preview camera (the
+// core's se_preview_cam - ONE source of truth shared by se_r_preview's paint
+// and the picker's inverse) and intersects the ray against every mesh-bearing
+// node's world-space triangles through the collision kernel's two-sided
+// Möller–Trumbore (ray3_mesh); nearest hit wins, exact ties resolve to the
+// earliest tree-order node, and the 4px blit border band fails closed (a miss
+// keeps the pre-part-16 noview refusal form EXACTLY, so every prior scenario's
+// pixels and markers stay byte-identical). A hit selects the node through the
+// SAME SE_OP_SELECT recursion tree clicks use (view-only, live mid-play per
+// the R133 router exemption). THE WHEEL VERDICT (investigated, REACHABLE):
+// pkg/ui v0.0.28 carries the full scroll pipeline - shell_mac.m pushes
+// EV_SCROLL (kind 6) from NSEventTypeScrollWheel with a preceding EV_MOVE
+// position ping, window/core.blood decodes it into InputKind.Wheel (viewport
+// sign: +dy = scroll down), and step.blood's wheel probe delivers it to
+// on_input_masked handlers covering InputMask.Flag.Wheel (.Pass falling
+// through to scrolling). So the image node's mask grew the Wheel flag (the
+// R135 Move-flag precedent) and se_ptr_reply gained a .Wheel arm queueing
+// .WheelAt; on() resolves the pane against the layout mirror and queues
+// SE_APP_SCROLL_TL / SE_APP_SCROLL_PROPS with the delta packed as mag*2+sign
+// (1/16-pt wire units). The drain converts points to rows at the pane's pitch
+// through a clamped fractional accumulator (se_scroll_acc), and the renderer's
+// row walks read the window (timeline tracks[soff+r], property column shifted
+// + bottom-band clipped). Scroll is VIEW-ONLY chrome state: both ops join the
+// CLICK router's play-lock exemption (selection/nav family contract), no undo
+// (the layout policy), session-only (no persistence). Headless hook:
+// `scroll <x> <y> <dy16>` injects EV_MOVE + EV_SCROLL through the REAL routing
+// (the mac shell's own move-then-scroll cadence). Keyboard alternative NOT
+// needed (the wheel reaches the app); PageUp/PageDown remain unbound
+// (collision-checked free keys, documented option). Stretches assessed and
+// DEFERRED with sketches: preview-hover highlight (a per-frame se_pick_node
+// against the hov mirror - the cost is negligible next to the rasterizer's
+// per-pixel fill, but the highlight SHAPE needs projected-edge overlay
+// machinery); tree-pane scroll (the same window math over se_visible_rows);
+// animated-pose picking mid-play (the pick follows the document's authored
+// pose; the instance's plan may differ).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64 }, HoverAt { x: u64, y: u64 } }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 } }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -444,6 +482,20 @@ const SE_APP_DRAG_START: u64 = 120u64
 const SE_APP_DRAG_MOVE: u64 = 121u64
 const SE_APP_DRAG_END: u64 = 122u64
 const SE_APP_DRAG_CANCEL: u64 = 123u64
+// Wheel-scroll twins (Arc D deepening part 16): the image node's input mask
+// grew the Wheel flag (the R135 Move-flag precedent) and se_ptr_reply's .Wheel
+// arm queues .WheelAt; on() resolves the pane against the layout mirror and
+// queues ONE of these per in-pane wheel event. The payload packs the wheel
+// delta as mag * 2 + sign in 1/16-pt wire units (sign 1 = negative = scroll
+// UP - the pure-u64 packing avoids signed-cast semantics in the act queue);
+// drain_acts decodes it to POINTS and the dispatch converts to rows at the
+// pane's pitch through the clamped accumulator (se_scroll_acc). BOTH are
+// VIEW-ONLY chrome navigation (like the CLICK router they join the play-lock
+// exemption below - selection/nav stay live mid-play, and scrolling the row
+// windows does too); no undo (the layout policy), session-only (no
+// persistence - the layout precedent).
+const SE_APP_SCROLL_TL: u64 = 124u64
+const SE_APP_SCROLL_PROPS: u64 = 125u64
 /// Drag gesture kinds (DragState.kind - the marker witnesses print WORDS via
 /// se_drag_kind_label, never bare numbers).
 const SE_DRAG_KIND_NONE: u64 = 0u64
@@ -720,10 +772,22 @@ struct EditorUi {
     /// the gesture grabbed + its baseline). Loop-owned; the Copy mirror
     /// carries only the active flag.
     drg: DragState
+    /// Wheel-scroll row windows (Arc D deepening part 16): the timeline's
+    /// first visible track row and the property panel's first visible content
+    /// row, plus their fractional accumulators (the wheel delta in points
+    /// converts to rows at each pane's pitch; the clamp keeps the window
+    /// non-sticky after a track-list shrink - the accumulator itself clamps,
+    /// not just the truncated offset). Loop-owned like the layout (the pkg/ui
+    /// State stays Copy - m2 lesson); view-only chrome state (no play lock,
+    /// no undo - the layout policy); session-only (no persistence).
+    tl_scroll: u64
+    prop_scroll: u64
+    tl_acc: f32
+    prop_acc: f32
 }
 
 fn ui_new() -> EditorUi {
-    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new(), layout: niubee.runtime.se_layout_default(), rsz: rsz_new(), drg: drg_new() }
+    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new(), layout: niubee.runtime.se_layout_default(), rsz: rsz_new(), drg: drg_new(), tl_scroll: 0u64, prop_scroll: 0u64, tl_acc: 0.0f32, prop_acc: 0.0f32 }
 }
 
 /// Buffer contents as display text; fail-closed to "" on invalid UTF-8 (the
@@ -810,6 +874,8 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_LAYOUT_PANE_CYCLE { return "layoutpanecycle" }
     if op == SE_APP_LAYOUT_RESIZE { return "layoutresize" }
     if op == SE_APP_CLICK { return "click" }
+    if op == SE_APP_SCROLL_TL { return "scrolltl" }
+    if op == SE_APP_SCROLL_PROPS { return "scrollprops" }
     if op == SE_APP_NUDGE_X { return "nudge-x" }
     if op == SE_APP_NUDGE_Y { return "nudge-y" }
     if op == SE_APP_EDIT_OPEN_RENAME { return "editopen-rename" }
@@ -1032,8 +1098,11 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     // click select stays live mid-play exactly like the keyboard nav; timeline
     // and props clicks refuse reason=playing through the inner recursion). The
     // exclusion keeps the router out of the blanket rule without weakening it:
-    // every resolved family is still checked one level down.
-    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || (op >= SE_APP_PSEUDO_BASE && op != SE_APP_CLICK)) {
+    // every resolved family is still checked one level down. The WHEEL-SCROLL
+    // twins join the exemption too (Arc D deepening part 16): scrolling the row
+    // windows is view-only chrome navigation - the same family contract as
+    // select/nav, which stay live mid-play.
+    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || (op >= SE_APP_PSEUDO_BASE && op != SE_APP_CLICK && op != SE_APP_SCROLL_TL && op != SE_APP_SCROLL_PROPS)) {
         let opname = se_op_name(op)
         say("[se] refused op=${opname} reason=playing\n")?
         return niubee.runtime.SE_REFUSED
@@ -2043,7 +2112,9 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     //   tree row    -> SE_OP_SELECT          (view-only; live mid-play)
     //   props row   -> SE_APP_EDIT_OPEN_NUM  (edit family; locked mid-play)
     //   timeline    -> SE_OP_ANIM_SEEK       (authoring family; locked mid-play)
-    //   preview     -> refused reason=noview (3D raycast picking is a documented follow-up)
+    //   preview     -> raycast pick (part 16): SE_OP_SELECT on a hit (view-
+    //                  only; live mid-play like tree clicks), the pre-part-16
+    //                  noview refusal on a miss (byte-identical form)
     //   gaps/chrome -> refused reason=nopane (fail-closed)
     // Coordinates ride cmd.num (x) / cmd.py (y): the drains decode the packed
     // x*1000+y pair with INTEGER division before building the SeCommand, so
@@ -2066,7 +2137,12 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         }
         if pane == niubee.runtime.SE_PANE_PROPS {
             let fl = niubee.runtime.se_field_list()
-            let ri = niubee.runtime.se_prop_row_at(fl.len(), y)
+            // Part 16: the SCROLL-AWARE mapper - the clicked DISPLAY row
+            // resolves to the ABSOLUTE field index (display + prop_scroll);
+            // at scroll = 0 it reproduces se_prop_row_at EXACTLY (the AB
+            // witness shape), and the editnum payload carries the absolute
+            // index the keyboard twin uses.
+            let ri = niubee.runtime.se_prop_row_at_scrolled(fl.len(), eui.prop_scroll, y)
             if ri < 0i64 {
                 say("[se] refused op=click x=${x} y=${y} reason=norow\n")?
                 return niubee.runtime.SE_REFUSED
@@ -2112,11 +2188,74 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             return se_run_cmd(mut sess, sk, mut meshes, mut eui)?
         }
         if pane == niubee.runtime.SE_PANE_PREVIEW {
-            say("[se] refused op=click x=${x} y=${y} reason=noview\n")?
-            return niubee.runtime.SE_REFUSED
+            // Raycast pick (Arc D deepening part 16): the core's se_pick_node
+            // unprojects the point through the preview camera (the SAME
+            // se_preview_cam se_r_preview paints with) and intersects against
+            // every mesh-bearing node's world-space triangles through the
+            // collision kernel's two-sided Möller–Trumbore. A hit selects the
+            // node through the SAME SE_OP_SELECT recursion tree clicks use
+            // (view-only, live mid-play - the R133 router exemption); a miss
+            // (empty sky, no mesh nodes, or the 4px blit border band) keeps
+            // the pre-part-16 noview refusal form EXACTLY, so every prior
+            // scenario's markers and pixels stay byte-identical (the AB
+            // witness shape). The doc/mesh clones keep the session intact for
+            // the inner recursion (the render path's clone discipline).
+            let picked = niubee.runtime.se_pick_node(sess.doc.clone(), meshes.clone(), eui.layout, x, y)
+            if picked < 0i64 {
+                say("[se] refused op=click x=${x} y=${y} reason=noview\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let node = picked.to_u64()
+            say("[se] click preview sel=${node} x=${x} y=${y}\n")?
+            let sel = niubee.runtime.SeCommand { op: niubee.runtime.SE_OP_SELECT, a: "".clone(), b: "".clone(), num: node.to_f32(), py: 0.0f32, pz: 0.0f32 }
+            return se_run_cmd(mut sess, sel, mut meshes, mut eui)?
         }
         say("[se] refused op=click x=${x} y=${y} reason=nopane\n")?
         return niubee.runtime.SE_REFUSED
+    }
+    // ------------------------------------------------ Wheel scroll (part 16) ---
+    // View-only chrome navigation: cmd.num carries the wheel delta in POINTS
+    // (drain_acts decoded the mag*2+sign payload from 1/16-pt wire units);
+    // the fractional accumulator converts points to rows at the pane's pitch
+    // and clamps into [0, max] BEFORE truncating (the drift guard: an unclamped
+    // accumulator would make the window sticky after a track-list shrink -
+    // e.g. selecting a node with fewer tracks). The offsets are the renderer's
+    // row windows; the marker prints the APPLIED value + the cap (the animseek
+    // clamp precedent). No selection / no clip / no props -> zero cap -> the
+    // event is a clean no-op with the marker (fail-safe, never a refusal).
+    if op == SE_APP_SCROLL_TL || op == SE_APP_SCROLL_PROPS {
+        if op == SE_APP_SCROLL_TL {
+            let nrows = 0u64
+            if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
+                let nname = sess.doc.nodes[sess.selected].name.clone()
+                let active = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+                if active.len() > 0u64 {
+                    let ci = se_clip_index_of(sess, nname, active)
+                    if ci >= 0i64 {
+                        nrows = sess.doc.anims[ci.to_u64()].tracks.len()
+                    }
+                }
+            }
+            let smax = niubee.runtime.se_tl_scroll_max(nrows)
+            eui.tl_acc = eui.tl_acc + cmd.num / niubee.runtime.SE_TL_ROW_H.to_f32()
+            if !(eui.tl_acc > 0.0f32) { eui.tl_acc = 0.0f32 }
+            if eui.tl_acc > smax.to_f32() { eui.tl_acc = smax.to_f32() }
+            eui.tl_scroll = niubee.runtime.se_scroll_acc(eui.tl_acc, smax)
+            say("[se] scroll tl=${eui.tl_scroll} max=${smax}\n")?
+        } else {
+            let nprops = 0u64
+            if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
+                nprops = niubee.runtime.se_props_of(sess.doc, sess.selected).len()
+            }
+            let nfields = niubee.runtime.se_field_list().len()
+            let pmax = niubee.runtime.se_prop_scroll_max(nfields, nprops)
+            eui.prop_acc = eui.prop_acc + cmd.num / niubee.runtime.SE_PROP_ROW_H.to_f32()
+            if !(eui.prop_acc > 0.0f32) { eui.prop_acc = 0.0f32 }
+            if eui.prop_acc > pmax.to_f32() { eui.prop_acc = pmax.to_f32() }
+            eui.prop_scroll = niubee.runtime.se_scroll_acc(eui.prop_acc, pmax)
+            say("[se] scroll props=${eui.prop_scroll} max=${pmax}\n")?
+        }
+        return niubee.runtime.SE_OK
     }
     // ------------------------------------------------ Drag routing ---
     // Pointer drag operations (Arc D deepening part 14): the image node's
@@ -2180,8 +2319,13 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             // Key family: hedit + the timeline pane; resolve the painted
             // marker footprint under the press (the row walk mirrors the
             // renderer's pass 3 exactly - same rmax cap, same mapping).
+            // Part 16: the walk reads the SCROLL window - display row r maps
+            // to track soff + r (soff clamped defensively like the renderer's,
+            // so a stale offset can never read past the table); the marker
+            // footprint stays on the DISPLAY row r (the paint's own band).
             if eui.hnd.active && niubee.runtime.se_layout_hit_test(eui.layout, x, y) == niubee.runtime.SE_PANE_TIMELINE {
                 let nrows = 0u64
+                let total_tracks = 0u64
                 let ci = -1i64
                 if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
                     let nname = sess.doc.nodes[sess.selected].name.clone()
@@ -2191,10 +2335,14 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                         if c2 >= 0i64 {
                             ci = c2
                             let tr = sess.doc.anims[c2.to_u64()].tracks.len()
+                            total_tracks = tr
                             nrows = if tr < TL_MAX_ROWS { tr } else { TL_MAX_ROWS }
                         }
                     }
                 }
+                let smax = niubee.runtime.se_tl_scroll_max(total_tracks)
+                let soff = eui.tl_scroll
+                if soff > smax { soff = smax }
                 let dur = se_active_dur(sess, eui)
                 let g_node = "".clone()
                 let g_clip = "".clone()
@@ -2204,18 +2352,21 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                 let r = 0u64
                 while r < nrows && !grabbed {
                     if ci >= 0i64 {
-                        let tr = sess.doc.anims[ci.to_u64()].tracks[r]
-                        let k = 0u64
-                        while k < tr.keys.len() && !grabbed {
-                            let mx = niubee.runtime.se_tl_marker_x(eui.layout, tr.keys[k].t, dur)
-                            if niubee.runtime.se_tl_marker_hit(eui.layout, r, mx, x, y) {
-                                grabbed = true
-                                g_node = sess.doc.nodes[sess.selected].name.clone()
-                                g_clip = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
-                                g_chan = tr.channel.clone()
-                                g_t = tr.keys[k].t
+                        let ti = soff + r
+                        if ti < total_tracks {
+                            let tr = sess.doc.anims[ci.to_u64()].tracks[ti]
+                            let k = 0u64
+                            while k < tr.keys.len() && !grabbed {
+                                let mx = niubee.runtime.se_tl_marker_x(eui.layout, tr.keys[k].t, dur)
+                                if niubee.runtime.se_tl_marker_hit(eui.layout, r, mx, x, y) {
+                                    grabbed = true
+                                    g_node = sess.doc.nodes[sess.selected].name.clone()
+                                    g_clip = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+                                    g_chan = tr.channel.clone()
+                                    g_t = tr.keys[k].t
+                                }
+                                k = k + 1u64
                             }
-                            k = k + 1u64
                         }
                     }
                     r = r + 1u64
@@ -2431,6 +2582,33 @@ fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, he
             }
             return ui.Reply.Pass
         }
+        // Wheel (Arc D deepening part 16): in-window scrolls queue .WheelAt
+        // with the point + the delta packed as mag*2+sign in 1/16-pt wire
+        // units (the shell's own EV_SCROLL granularity; sign 1 = negative =
+        // scroll UP). on() resolves the pane against the layout mirror and
+        // queues the per-pane scroll act; out-of-window scrolls pass (fail-
+        // safe - the engine does not route them here anyway). The handler
+        // stays pane-blind (the R135 handler-shape precedent: zones resolve
+        // in the dispatch where the session is reachable). The dy payload
+        // binds in the arm pattern (the .EditChar { ch } shape) - viewport
+        // sign: +dy = scroll down.
+        .Wheel { dy } => {
+            if ev.x >= 0.0f32 && ev.x < SE_WIN_W.to_f32() && ev.y >= 0.0f32 && ev.y < SE_WIN_H.to_f32() {
+                let dy16 = (dy * 16.0f32).to_i64()
+                let neg = dy16 < 0i64
+                let mut_mag = if neg { 0i64 - dy16 } else { dy16 }
+                // Payload-slot guard (fail-closed): the act packs the delta as
+                // mag*2+sign, which must stay BELOW SE_ACT_MUL (1_000_000) or
+                // the opcode decode corrupts. Real wheel/trackpad events are
+                // orders of magnitude below this cap (a fast flick is ~hundreds
+                // of 1/16-pt units); the clamp is pure defense for malformed
+                // host input - it never fires on live data.
+                if mut_mag > 499999i64 { mut_mag = 499999i64 }
+                let d = mut_mag.to_u64() * 2u64 + (if neg { 1u64 } else { 0u64 })
+                return ui.Reply.Send(.WheelAt { x: ev.x.to_u64(), y: ev.y.to_u64(), d: d })
+            }
+            return ui.Reply.Pass
+        }
         _ => ui.Reply.Pass
     }
 }
@@ -2618,11 +2796,15 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         // rides the SAME handler - mark_input_last is first-handler-wins per
         // node, so a second masked handler cannot stack on this one; the Move
         // arm queues .HoverAt (view-only) while the Down arm keeps the R133/
-        // R134/R135 routing untouched.
+        // R134/R135 routing untouched. Part 16 grew the Wheel flag the same
+        // way: the .Wheel arm queues .WheelAt (view-only scroll), and the
+        // engine's wheel probe delivers EV_SCROLL to this handler because the
+        // mask covers InputMask.Flag.Wheel (.Pass would fall through to the
+        // toolkit's own scrolling - there is no scroll container here).
         let lay0 = s.lay
         let lmode0 = s.lmode
         let hedit0 = s.hedit
-        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down).with(ui.InputMask.Flag.Move), |move e| se_ptr_reply(e, lay0, lmode0, hedit0))
+        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down).with(ui.InputMask.Flag.Move).with(ui.InputMask.Flag.Wheel), |move e| se_ptr_reply(e, lay0, lmode0, hedit0))
         v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { se_drag_reply(ev, lay0, lmode0, hedit0) })
     }
 }
@@ -2955,6 +3137,23 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             s.hov_x = x
             s.hov_y = y
         }
+        // Wheel (Arc D deepening part 16): resolve the pane against the layout
+        // MIRROR (fresh within a poll batch - acts drain only after every event
+        // routes, so the layout cannot change mid-batch; the R134 batch-shape
+        // lesson) and queue the per-pane scroll act with the packed delta.
+        // Timeline/props panes scroll; every other region (tree, preview, gaps,
+        // chrome) is a view-only no-op that consumes the event (tree scroll is
+        // a documented follow-up). The act rides the FIFO into the drain's
+        // ordered dispatch, where the session is reachable for the row-window
+        // math (the CLICK router's shape).
+        .WheelAt { x, y, d } => {
+            let pane = niubee.runtime.se_layout_hit_test(s.lay, x, y)
+            if pane == niubee.runtime.SE_PANE_TIMELINE {
+                st_push_act(mut s, SE_APP_SCROLL_TL, d)
+            } else if pane == niubee.runtime.SE_PANE_PROPS {
+                st_push_act(mut s, SE_APP_SCROLL_PROPS, d)
+            }
+        }
     }
     move cmds
 }
@@ -2999,6 +3198,14 @@ fn drain_acts(mut sess: niubee.runtime.EditorSession, mut meshes: Vec<niubee.run
         if aop == SE_APP_CLICK || (aop >= SE_APP_DRAG_START && aop <= SE_APP_DRAG_CANCEL) {
             anum = (apay / 1000u64).to_f32()
             apy = (apay % 1000u64).to_f32()
+        }
+        // Wheel-scroll decode (Arc D deepening part 16): the payload packs the
+        // delta as mag * 2 + sign in 1/16-pt wire units (sign 1 = negative =
+        // scroll UP); decode to POINTS (the dispatch converts to rows at the
+        // pane's pitch). Pure-u64 arithmetic - no signed-cast semantics.
+        if aop == SE_APP_SCROLL_TL || aop == SE_APP_SCROLL_PROPS {
+            let sgn = if apay % 2u64 == 1u64 { 0.0f32 - 1.0f32 } else { 1.0f32 }
+            anum = sgn * (apay / 2u64).to_f32() / 16.0f32
         }
         let acmd = niubee.runtime.SeCommand { op: aop, a: "".clone(), b: "".clone(), num: anum, py: apy, pz: 0.0f32 }
         let rc = se_run_cmd(mut sess, acmd, mut meshes, mut eui)?
@@ -3130,7 +3337,7 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         st_sync(mut st, sess)
         // Render the editor frame and upload it through the external slot.
         let pv = se_play_view(eui.play)
-        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y })
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
         let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
         let kind = scene.step_with(st, mut sh, text, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -3272,7 +3479,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -3327,7 +3534,77 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=hover\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
+            let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
+            let kind = scene.step_with(st, mut sh, text, draw)
+            let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+            st.frames += 1u64
+            i = i + 1u64
+            continue
+        }
+        // Scroll hook (Arc D deepening part 16): `scroll <x> <y> <dy16>`
+        // injects EV_MOVE + EV_SCROLL through the REAL routing - the mac
+        // shell's OWN move-then-scroll cadence (shell_mac.m pushes a position
+        // ping before the wheel event, and the engine's wheel probe reads the
+        // tracked pointer position, so the ping is load-bearing headlessly
+        // too). dy16 is the viewport-sign wire delta in 1/16-pt units
+        // (POSITIVE = scroll down); the hook flips it into the content-motion
+        // wire convention EV_SCROLL carries (+b = content down, the decoder
+        // negates it back into the handler's viewport sign). Fail closed on
+        // malformed tokens, out-of-window coordinates, or absurd deltas
+        // (badline - the payload slot's discipline).
+        if se_has_prefix(line, "scroll ") {
+            let toks = se_inject_split(line)
+            let x_opt: Option<u64> = if toks.len() == 4u64 { try { .Some(std.num.parse_u64(toks[1])?) } catch { _ => .None } } else { .None }
+            let y_opt: Option<u64> = if toks.len() == 4u64 { try { .Some(std.num.parse_u64(toks[2])?) } catch { _ => .None } } else { .None }
+            let d_opt: Option<i64> = if toks.len() == 4u64 { try { .Some(std.num.parse_i64(toks[3])?) } catch { _ => .None } } else { .None }
+            let sx = x_opt ?? 0u64
+            let sy = y_opt ?? 0u64
+            let dv = d_opt ?? 0i64
+            let bad = x_opt.is_none() || y_opt.is_none() || d_opt.is_none() || sx >= SE_WIN_W || sy >= SE_WIN_H
+            if !bad {
+                let amag = if dv < 0i64 { 0i64 - dv } else { dv }
+                // Fail-closed on absurd deltas: the act payload packs mag*2+sign
+                // below SE_ACT_MUL, and a real wheel/trackpad event is orders of
+                // magnitude under this cap (6250 points), so the bound only ever
+                // rejects malformed test input.
+                if amag > 100000i64 { bad = true }
+            }
+            if bad {
+                say("[se] badline line=${i} text=${line}\n")?
+                fails = fails + 1u64
+                i = i + 1u64
+                continue
+            }
+            // Present once so the positional events target PRESENTED geometry
+            // (the pointer/hover hooks' cadence).
+            let kind0 = scene.step_with(st, mut sh, text, draw)
+            let _p0 = sh.present_offscreen(mut scene, kind0, scene.wants_frame())
+            st.frames += 1u64
+            // Position ping FIRST (the wheel probe reads the tracked pointer
+            // position), then the wheel event with the wire sign flip.
+            let evm = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: (sx * 16u64).to_i32(), b: (sy * 16u64).to_i32(), t_ns: inject_t }
+            let evs = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: (0i64 - dv).to_i32(), t_ns: inject_t + 1u64 }
+            inject_t = inject_t + 2u64
+            let _am = sh.route_event_with(evm, mut scene, mut st, draw, on)
+            let _as = sh.route_event_with(evs, mut scene, mut st, draw, on)
+            let msgs = "SCRIPT scroll".clone()
+            let dout = drain_acts(mut sess, mut meshes, mut eui, mut st, mut msgs)?
+            st.editing = eui.ed.active
+            st.playing = eui.play.active
+            st.hedit = eui.hnd.active
+            st.lmode = eui.rsz.active
+            st.lay = eui.layout
+            st_sync(mut st, sess)
+            scene.invalidate()
+            if dout.refuses > 0u64 {
+                say("[se] refused line=${i} op=scroll rc=1\n")?
+                fails = fails + 1u64
+            } else {
+                say("[se] ok line=${i} op=scroll\n")?
+            }
+            let pv = se_play_view(eui.play)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT scroll".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -3369,7 +3646,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=key\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -3461,7 +3738,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                     say("[se] ok line=${i} op=drag\n")?
                 }
                 let pv = se_play_view(eui.play)
-                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y })
+                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
                 let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
                 let kind = scene.step_with(st, mut sh, text, draw)
                 let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -3490,7 +3767,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=drag\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -3520,7 +3797,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st_sync(mut st, sess)
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -3533,7 +3810,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
     }
     // BMP witness of the final frame.
     let pv = se_play_view(eui.play)
-    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y })
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll)
     let bmp = niubee.runtime.fb_to_bmp(fb)
     let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
     std.sys.Fs.write(bmp_path, bmp)?

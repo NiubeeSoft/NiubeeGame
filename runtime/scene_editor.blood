@@ -5187,3 +5187,168 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // app pseudo-range) in agreement mid-play.
         || op == SE_OP_LAYOUT_SET
 }
+
+// ------------------------------------------------- Preview picking + scroll (part 16) ---
+
+// Arc D deepening part 16: the two pure interaction layers that complete the
+// pointer story - PREVIEW RAYCAST PICKING (a click inside the preview pane
+// resolves to the mesh node under the cursor) and LIST SCROLL MATH (the
+// wheel-scrollable timeline row window and property field window). Both are
+// pure over data (no host, no clock): the picker is the software rasterizer's
+// own projection inverted, and the scroll layer is the clamp/window
+// arithmetic the renderer's row walks and the app's dispatch share.
+//
+// The pick reuses the EXISTING kernels rather than new math (reuse-first):
+// ray3_mesh / ray3_tri (collide3d - the collision lane's two-sided
+// Möller–Trumbore machinery), rmesh_world (render_comp - the plan compiler's
+// own world-bake), and the rcam_view_proj basis inverted algebraically. The
+// preview camera lives HERE so the paint and the pick can never diverge (the
+// menu-vocabulary ownership precedent, part 15).
+
+/// The preview pane's camera - ONE source of truth shared by the renderer
+/// (se_r_preview builds its draw plan from this) and the picker (unproject
+/// inverts THIS camera's projection). The values reproduce the pre-part-16
+/// se_r_preview inline rcam_new EXACTLY (byte-neutral swap): eye (0,0,6)
+/// looking at the origin, +Y up, fovy 1.0 rad, aspect 1.0, near 0.1, far
+/// 100. Pure.
+pub fn se_preview_cam() -> RCamera {
+    return rcam_new(v3(0.0f32, 0.0f32, 6.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 100.0f32)
+}
+
+/// Unproject a PREVIEW SUB-BUFFER pixel to a world-space ray (origin = the
+/// camera eye; direction normalized). Two conventions make the round trip
+/// exact up to pixel quantization:
+//   - PIXEL CENTER: a pixel covers [i, i+1) with center i+0.5 - the same
+//     sampling point rplan_rasterize fills against (qx = px + 0.5).
+//   - ALGEBRAIC INVERSE: the view-space direction for NDC (nx, ny) is
+//     (nx*aspect*tan(fovy/2), ny*tan(fovy/2), -1) - the exact inverse of
+//     mat4_perspective's clip rows - and the look_at inverse maps it to
+//     world space through the camera basis (f = norm(target-eye),
+//     s = norm(cross(f, up)), u = cross(s, f)): world dir = s*dx + u*dy
+//     - f*dz, with dz = -1 the near-plane depth sign. fw/fh are the
+//     sub-buffer dimensions (prev_w - 8 / prev_h - 8 at any layout); a zero
+//     dimension fails safe to 1 (degenerate-pane guard, unreachable through
+//     the validated layouts). Pure.
+pub fn se_preview_ray(cam: RCamera, px: f32, py: f32, fw: u64, fh: u64) -> (Vec3, Vec3) {
+    let fww = if fw == 0u64 { 1u64 } else { fw }
+    let fhh = if fh == 0u64 { 1u64 } else { fh }
+    let nx = ((px + 0.5f32) / fww.to_f32()) * 2.0f32 - 1.0f32
+    let ny = 1.0f32 - ((py + 0.5f32) / fhh.to_f32()) * 2.0f32
+    let f = v3_norm(v3_sub(cam.target, cam.eye))
+    let s = v3_norm(v3_cross(f, cam.up))
+    let u = v3_cross(s, f)
+    let tf = std.f32.tan(cam.fovy * 0.5f32)
+    let dx = nx * cam.aspect * tf
+    let dy = ny * tf
+    // World direction: s*dx + u*dy - f*dz with dz = -1 (the view-space
+    // near-plane sign), normalized for comparable t semantics.
+    let dir = v3_norm(v3_add(v3_add(v3_scale(s, dx), v3_scale(u, dy)), v3_scale(f, 1.0f32)))
+    return (cam.eye, dir)
+}
+
+/// Raycast pick: the mesh-bearing node under the window-space point (x, y),
+/// or -1 when nothing does (the -1 fail-closed form of the row mappers).
+/// The resolver mirrors the PREVIEW PAINT exactly:
+//   - Pane gate: se_layout_hit_test (half-open); the 4px blit border band
+//     around the sub-buffer fails closed to -1 (the paint's border is
+//     chrome, not canvas - the sub-buffer starts at prev_x+4, prev_y+4).
+//   - Geometry: each node's LOCAL transform composed onto its mesh (the
+//     same flat placement se_r_preview uses - hierarchy-composed transforms
+//     are the documented MVP limitation the paint shares).
+//   - Intersection: ray3_mesh's two-sided Möller–Trumbore - back faces pick
+//     (matching the rasterizer's winding-blind fill), zero-area triangles
+//     refuse (the kernel's |det| < 1e-8 gate), hits behind the eye refuse
+//     (t >= 0).
+//   - Nearest hit wins; EXACT ties (coplanar/duplicate geometry) resolve to
+//     the EARLIEST node in tree order (the strict < comparison keeps the
+//     first - deterministic by construction).
+// Play caveat (documented): the pick resolves against the DOCUMENT's authored
+// pose; mid-play the preview shows the instance's animated plan, which may
+// differ (animated-pose picking is a follow-up). Pure.
+pub fn se_pick_node(d: SceneDoc, meshes: Vec<Mesh>, lay: SeLayout, win_x: u64, win_y: u64) -> i64 {
+    if se_layout_hit_test(lay, win_x, win_y) != SE_PANE_PREVIEW { return -1i64 }
+    if lay.prev_w <= 8u64 || lay.prev_h <= 8u64 { return -1i64 }
+    let fw = lay.prev_w - 8u64
+    let fh = lay.prev_h - 8u64
+    let bx = lay.prev_x + 4u64
+    let by = lay.prev_y + 4u64
+    if win_x < bx || win_x >= bx + fw || win_y < by || win_y >= by + fh { return -1i64 }
+    let ray = se_preview_ray(se_preview_cam(), (win_x - bx).to_f32(), (win_y - by).to_f32(), fw, fh)
+    let ro = ray.0
+    let rd = ray.1
+    let best_t = 1.0e9f32
+    let best_node = -1i64
+    let i = 0u64
+    while i < d.nodes.len() {
+        let n = d.nodes[i]
+        if n.mesh >= 0i64 && n.mesh.to_u64() < meshes.len() {
+            let q = Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
+            let tr = Transform3D { basis: basis_from_quat(q), origin: v3(n.px, n.py, n.pz) }
+            let wm = rmesh_world(meshes[n.mesh.to_u64()], tr)
+            let hit = ray3_mesh(ro, rd, wm)
+            if hit is .Some(pair) {
+                let ht = pair.0
+                if ht < best_t {
+                    best_t = ht
+                    best_node = i.to_i64()
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    return best_node
+}
+
+/// Timeline painted-row cap (the renderer's TL_MAX_ROWS alias - the single
+/// source of truth moved to the core so the scroll-window math and the paint
+/// share one constant; the value reproduces the renderer's literal EXACTLY).
+/// Pure.
+pub const SE_TL_MAX_ROWS: u64 = 7u64
+
+/// Max timeline scroll offset (the first visible track row's index) for
+/// `nrows` tracks: rows beyond the painted cap scroll; at or below the cap
+/// nothing moves (fail-safe 0). Pure.
+pub fn se_tl_scroll_max(nrows: u64) -> u64 {
+    if nrows <= SE_TL_MAX_ROWS { return 0u64 }
+    return nrows - SE_TL_MAX_ROWS
+}
+
+/// Clamp a fractional scroll accumulator into [0, max_rows] and truncate to
+/// the integer row offset (the wheel's row-window read point). Non-positive
+/// AND non-comparable (NaN) accumulators collapse to 0 (fail-safe); the
+/// truncation never skips a row (a partial row stays partial until the next
+/// delta - conservative). Pure.
+pub fn se_scroll_acc(acc: f32, max_rows: u64) -> u64 {
+    if !(acc > 0.0f32) { return 0u64 }
+    if acc > max_rows.to_f32() { return max_rows }
+    return acc.to_u64()
+}
+
+/// Max property-panel scroll offset (content rows scrolled off the top) for
+/// `nfields` whitelisted fields + `nprops` inspector props. The content
+/// column measures: fields at SE_PROP_ROW_H pitch from SE_PROP_ROWS_Y0, the
+/// INSPECTOR PROPS header band (+8 gap + one row), then the prop rows ("(NONE)"
+/// counts as one placeholder row). Overflow pixels floor-divide into whole
+/// rows against the panel's painted bottom band (SE_LAYOUT_STATUS_Y - the
+/// last partial row stays visible, conservative). Pure.
+pub fn se_prop_scroll_max(nfields: u64, nprops: u64) -> u64 {
+    let nrows = if nprops == 0u64 { 1u64 } else { nprops }
+    let content_bottom = SE_PROP_ROWS_Y0 + nfields * SE_PROP_ROW_H + 8u64 + SE_PROP_ROW_H + nrows * SE_PROP_ROW_H
+    if content_bottom <= SE_LAYOUT_STATUS_Y { return 0u64 }
+    return (content_bottom - SE_LAYOUT_STATUS_Y) / SE_PROP_ROW_H
+}
+
+/// Scroll-aware whitelisted-field row mapper: the ABSOLUTE field index under
+/// window-space y given the current scroll offset, or -1 on a miss (above the
+/// field band, past the last field row once scrolled, or zero fields). The
+/// unscrolled form (scroll = 0) reproduces se_prop_row_at EXACTLY (the
+/// neutrality contract); half-open bands at SE_PROP_ROW_H pitch from
+/// SE_PROP_ROWS_Y0. Pure.
+pub fn se_prop_row_at_scrolled(nfields: u64, scroll: u64, y: u64) -> i64 {
+    if nfields == 0u64 { return -1i64 }
+    if y < SE_PROP_ROWS_Y0 { return -1i64 }
+    let i = (y - SE_PROP_ROWS_Y0) / SE_PROP_ROW_H
+    let a = i + scroll
+    if a >= nfields { return -1i64 }
+    return a.to_i64()
+}

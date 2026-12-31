@@ -45,8 +45,9 @@ namespace niubee.runtime
 //      / occlusionTexture / emissiveTexture parse + validate + RESOLVE through
 //      the same chain and the same per-image dedup into GltfImport.mat_slots
 //      (flat, 4 per material, GLTF_SLOT_* order); stored + reported
-//      (GLTF_R_SLOT_*_STORED), honored by NO render path yet - see the
-//      MATERIAL SLOTS section below for the schema + decisions.
+//      (GLTF_R_SLOT_*_STORED); part 12: the sw3d material entries CONSUME
+//      the MR/OCC/EMI slot textures via gltf_mat_slots_wire (NRM deferred -
+//      no tangent frame) - see the MATERIAL SLOTS section below.
 // MORPH TARGETS (morph arc): primitive.targets[] parsed + validated
 //      (per-target POSITION/NORMAL delta accessors applied on demand;
 //      TANGENT deltas are recognized-but-unapplied like the base TANGENT
@@ -67,8 +68,9 @@ namespace niubee.runtime
 //      GLTF_R_UNLIT_STORED - but the render path ignores it today; see the
 //      KHR EXTENSIONS section below for the storage-vs-render honesty note),
 //      NON-BASECOLOR texture slots (part 8: parsed + stored + reported per
-//      material via GLTF_R_SLOT_*_STORED, but NO render path honors them yet
-//      - the unlit precedent: data, not behavior; see MATERIAL SLOTS below).
+//      material via GLTF_R_SLOT_*_STORED; part 12: the sw3d material entries
+//      consume the MR/OCC/EMI slot textures via gltf_mat_slots_wire - NRM
+//      stays stored-not-consumed pending tangents; see MATERIAL SLOTS below).
 // FAIL-CLOSED (refusals): draco/UNCURATED object-level extensions (the
 //      curated KHR set below is accepted; everything else refuses exactly as
 //      before), extensionsRequired, UNCURATED TOP-LEVEL "extensions" OBJECT
@@ -98,9 +100,11 @@ namespace niubee.runtime
 //   normalTexture, occlusionTexture, emissiveTexture): LANDED part 8 as
 //   STORED + REPORTED data (GltfImport.mat_slots + GLTF_R_SLOT_*_STORED; see
 //   the MATERIAL SLOTS section) - the import-side gap is CLOSED. The RENDER-
-//   SIDE honoring (a material-aware render path consuming the slots) remains
-//   a documented follow-up: today NO render path reads them (the unlit
-//   precedent - data, not behavior). Slot KHR_texture_transform storage and
+//   SIDE half landed part 12 on the CPU lane: gltf_mat_slots_wire wires the
+//   MR/OCC/EMI slot textures onto Sw3DMat and the material-aware sw3d entries
+//   consume them (NRM stays stored-not-consumed pending a tangent frame;
+//   tex_coord > 0 slots stay unwired pending TEXCOORD_n plumbing; the GPU
+//   mesh lane still honors no slot). Slot KHR_texture_transform storage and
 //   scale/strength RANGE validation are also deferred (MATERIAL SLOTS notes).
 // - Mipmaps: OUT (png_decode is single-level; the host lane samples level 0).
 // ---------------------------------------------------------------------------
@@ -231,12 +235,15 @@ namespace niubee.runtime
 // pbrMetallicRoughness), normalTexture / occlusionTexture / emissiveTexture
 // (material level; spec 5.5.1) - are parsed, validated, RESOLVED through the
 // baseColorTexture chain and reported per material. SLOT TEXTURES remain
-// STORED-NOT-CONSUMED by every render path (part 9 note: the material-aware
-// sw3d entries consume the FACTOR surface - albedo/emission factors, the
-// unlit flag, metallic/roughness via the GGX kernel - but no slot TEXTURE:
-// the CPU lane has no normal mapping / indirect-light term / per-slot sampler
-// seam, documented in sw3d.blood's consumption-scope note). The data exists
-// complete and correct for the future renderer seam.
+// STORED-NOT-CONSUMED by the GPU mesh lane; part 12 moved the CPU half
+// forward: gltf_mat_slots_wire wires the MR/OCC/EMI slot textures (tex_coord
+// == 0 only) onto Sw3DMat and the material-aware sw3d entries CONSUME them
+// (OCC scales the ambient floor, MR feeds the PBR entry's GGX kernel per
+// texel, EMI multiplies the emission factors - composition conventions in
+// sw3d.blood's part-12 banner). The NRM slot stays STORED-NOT-CONSUMED
+// everywhere (normal mapping needs a tangent frame; the mesh lane carries no
+// tangents), as do tex_coord > 0 slots (TEXCOORD_0-only mesh lane). The data
+// exists complete and correct for the remaining renderer seams.
 // SCHEMA: GltfImport.mat_slots - flat Vec<GltfSlot>, ALWAYS parallel at stride
 // 4 (material m occupies [m*4, m*4+4) in GLTF_SLOT_MR/NRM/OCC/EMI order;
 // empty iff no materials). GltfSlot { kind, tex, tex_coord, scale, strength }:
@@ -688,12 +695,13 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
 /// normal / occlusion / emissive. STORAGE-VS-RENDER HONESTY (the unlit
 /// precedent): the reference is parsed, validated and RESOLVED like
 /// baseColorTexture (same chain, same image dedup, same graceful payload
-/// fallback) and reported per material (GLTF_R_SLOT_*_STORED), but NO render
-/// path honors any slot TEXTURE yet (part 9: the material-aware sw3d entries
-/// consume the FACTOR surface - albedo/emission/unlit/metallic-roughness -
-/// not slot textures; the CPU lane has no normal mapping / indirect term /
-/// per-slot sampler seam - see sw3d.blood), so the data exists complete and
-/// correct for the future renderer seam, nothing more.
+/// fallback) and reported per material (GLTF_R_SLOT_*_STORED). Part 12 moved
+/// the RENDER half forward on the CPU lane: gltf_mat_slots_wire wires the
+/// MR/OCC/EMI slot textures (tex_coord == 0 only) onto Sw3DMat and the
+/// material-aware sw3d entries consume them (composition conventions in
+/// sw3d.blood's part-12 banner); the NRM slot stays stored-not-consumed (no
+/// tangent frame exists on the mesh lane) and the GPU mesh lane still honors
+/// no slot.
 /// Schema (spec 5.5.1 textureInfo objects): kind selects the slot (fixed
 /// table order, GLTF_SLOT_* constants); `tex` indexes GltfImport.texs AFTER
 /// resolution (-1 = absent, source-less, or payload-skipped); `tex_coord`
@@ -877,8 +885,9 @@ pub struct GltfImport {
     /// The four non-baseColor texture slots PER MATERIAL (part 8), flat and
     /// always parallel: material m occupies [m*4, m*4+4) in GLTF_SLOT_* order
     /// (MR, NRM, OCC, EMI). Empty iff there are no materials. STORED +
-    /// REPORTED only - no render path honors a slot today (GLTF_R_SLOT_*_
-    /// STORED; see the MATERIAL SLOTS banner).
+    /// REPORTED (GLTF_R_SLOT_*_STORED; see the MATERIAL SLOTS banner); part
+    /// 12: the MR/OCC/EMI slots reach the sw3d material entries through
+    /// gltf_mat_slots_wire (NRM stays stored-not-consumed - no tangents).
     pub mat_slots: Vec<GltfSlot>
     /// Parsed skins (OUTPUT-space joints), indexed by GltfMeshRec.skin.
     pub skins: Vec<GltfSkin>
@@ -6083,9 +6092,11 @@ pub fn gltf_mat_to_def(m: GltfMat) -> MaterialDef {
 /// (glTF's implicit white baseColorTexture). Metallic/roughness ride along
 /// for the opt-in PBR entry (fb_draw_mesh_3d_sw_pbr_mat); the legacy
 /// material entry never reads them. NOT carried (stored-not-consumed by the
-/// CPU lane, documented in sw3d.blood): the NRM/OCC slots and the MR/EMI
-/// slot textures - no normal mapping / indirect term / per-slot sampler seam
-/// exists there.
+/// CPU lane, documented in sw3d.blood): this converter stays FACTOR-ONLY so
+/// its single-argument signature and every existing caller hold. The SLOT
+/// textures arrive through gltf_mat_slots_wire (part 12), which wires the
+/// MR/OCC/EMI slots onto the record's slot fields; the NRM slot stays
+/// stored-not-consumed (no tangent frame - documented in sw3d.blood).
 pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
     return Sw3DMat {
         albedo_r: m.albedo_r,
@@ -6100,6 +6111,112 @@ pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
         unlit: m.unlit,
         use_tex: m.base_tex >= 0i64,
     }
+}
+
+/// Part 12 (slot-texture CPU arm): wire one material's resolved slots onto a
+/// Sw3DMat record's slot fields - the slot counterpart of the base_tex flow.
+/// gltf_mat_to_sw3d copies the FACTOR surface (and derives use_tex); the
+/// caller resolves GltfMat.base_tex against GltfImport.texs and passes the
+/// pixels as the draw's atlas. THIS resolves the slot references the same way
+/// (slot.tex indexes GltfImport.texs AFTER gt_resolve_textures) and stores the
+/// decoded pixels on the record (cloned - the record owns its buffers), ready
+/// for the material-aware sw3d entries' part-12 consumption. Caller pattern:
+/// `let mat = gltf_mat_slots_wire(gltf_mat_to_sw3d(gm), imp, mid)`.
+///
+/// CONSUMPTION SCOPE (mirrors sw3d.blood's part-12 banner exactly):
+/// - MR / OCC / EMI slots with tex >= 0 AND tex_coord == 0 are wired. The
+///   mesh lane carries TEXCOORD_0 only, so a slot declaring another UV set
+///   cannot be sampled correctly and stays UNWIRED (the documented TEXCOORD_n
+///   prerequisite - wrong-UV-set sampling would be silently wrong; the GD7
+///   witness asset's OCC slot is exactly this case: texCoord 1).
+/// - The NRM slot is NEVER wired: normal mapping needs a tangent frame and
+///   the mesh lane carries no tangents (MeshVert has no tangent field; the
+///   importer ignores TANGENT attributes with a report).
+/// - OCC carries the slot's strength (spec: occlusion-only); MR/EMI carry
+///   none (spec default 1.0; emissive strength lives in the FACTOR, already
+///   baked at parse). `scale` is normal-only per spec and stays unwired with
+///   the NRM slot.
+/// Fail-safe: mid outside the material table or a short mat_slots span leaves
+/// the record UNCHANGED; a slot whose tex index is out of range or whose rgba
+/// buffer does not span w*h*4 stays unwired (graceful - gt_resolve_textures
+/// guarantees both for imported assets; the checks defend hand-built records).
+/// Import-level contracts are UNTOUCHED (GLTF_R_SLOT_*_STORED reports,
+/// gt_resolve_textures dedup, parse validation): wiring is a render-path
+/// decision - the stored-not-consumed precedent's next step, not a shift.
+pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
+    // Rebuild the record field-wise (the input is a read borrow; the Vec
+    // fields clone) so every exit path returns an owned value.
+    let out = Sw3DMat {
+        albedo_r: mat.albedo_r,
+        albedo_g: mat.albedo_g,
+        albedo_b: mat.albedo_b,
+        albedo_a: mat.albedo_a,
+        metallic: mat.metallic,
+        roughness: mat.roughness,
+        emission_r: mat.emission_r,
+        emission_g: mat.emission_g,
+        emission_b: mat.emission_b,
+        unlit: mat.unlit,
+        use_tex: mat.use_tex,
+        occ_on: mat.occ_on,
+        occ_rgba: mat.occ_rgba.clone(),
+        occ_w: mat.occ_w,
+        occ_h: mat.occ_h,
+        occ_strength: mat.occ_strength,
+        mr_on: mat.mr_on,
+        mr_rgba: mat.mr_rgba.clone(),
+        mr_w: mat.mr_w,
+        mr_h: mat.mr_h,
+        emi_on: mat.emi_on,
+        emi_rgba: mat.emi_rgba.clone(),
+        emi_w: mat.emi_w,
+        emi_h: mat.emi_h,
+    }
+    if mid >= 0i64 && mid.to_u64() < imp.mats.len() {
+        let s0 = mid.to_u64() * 4u64
+        if s0 + 4u64 <= imp.mat_slots.len() {
+            // Positional slots (GLTF_SLOT_MR/NRM/OCC/EMI order; kind mirrors
+            // position by the parse invariant - gt_resolve_textures iterates
+            // the same positions).
+            // MR (position 0): metallicRoughnessTexture.
+            let sm = imp.mat_slots[s0]
+            if sm.tex >= 0i64 && sm.tex_coord == 0u64 && sm.tex.to_u64() < imp.texs.len() {
+                let t = imp.texs[sm.tex.to_u64()]
+                if t.w > 0u64 && t.h > 0u64 && t.rgba.len() >= t.w * t.h * 4u64 {
+                    out.mr_on = true
+                    out.mr_rgba = t.rgba.clone()
+                    out.mr_w = t.w
+                    out.mr_h = t.h
+                }
+            }
+            // NRM (position 1): NEVER wired - the tangent-frame prerequisite
+            // (documented above; sw3d.blood's part-12 banner).
+            // OCC (position 2): occlusionTexture (+ strength).
+            let so = imp.mat_slots[s0 + 2u64]
+            if so.tex >= 0i64 && so.tex_coord == 0u64 && so.tex.to_u64() < imp.texs.len() {
+                let t = imp.texs[so.tex.to_u64()]
+                if t.w > 0u64 && t.h > 0u64 && t.rgba.len() >= t.w * t.h * 4u64 {
+                    out.occ_on = true
+                    out.occ_rgba = t.rgba.clone()
+                    out.occ_w = t.w
+                    out.occ_h = t.h
+                    out.occ_strength = so.strength
+                }
+            }
+            // EMI (position 3): emissiveTexture.
+            let se = imp.mat_slots[s0 + 3u64]
+            if se.tex >= 0i64 && se.tex_coord == 0u64 && se.tex.to_u64() < imp.texs.len() {
+                let t = imp.texs[se.tex.to_u64()]
+                if t.w > 0u64 && t.h > 0u64 && t.rgba.len() >= t.w * t.h * 4u64 {
+                    out.emi_on = true
+                    out.emi_rgba = t.rgba.clone()
+                    out.emi_w = t.w
+                    out.emi_h = t.h
+                }
+            }
+        }
+    }
+    return out
 }
 
 /// Basis (axis images as COLUMNS of a Mat4) back to a unit quaternion,

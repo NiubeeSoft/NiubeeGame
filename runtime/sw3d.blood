@@ -46,6 +46,20 @@ namespace niubee.runtime
 //   transparent blend - the sort is intra-call only). Transparency
 //   stacking ACROSS draw calls stays supported (the marker is per call).
 //   The legacy (non-material) entries stay opaque: they carry no alpha input.
+// - Slot TEXTURES (OCC/MR/EMI) are consumed by the two material entries
+//   (Arc A deepening part 12, the slot-texture CPU arm): the Sw3DMat record
+//   carries the resolved slot pixels (gltf_mat_slots_wire in gltf_import.blood
+//   mirrors the base_tex flow), OCC scales the ambient floor (ao = mix(1,
+//   texel.r/255, strength) - glTF's occlusion-affects-global-illumination
+//   convention), MR feeds the PBR entry's GGX kernel per texel (glTF
+//   B=metallic G=roughness, factor x texel composition), EMI multiplies the
+//   emission factors (additive over the lit result, both entries). NRM stays
+//   DEFERRED (normal mapping needs a tangent frame and the mesh lane carries
+//   no tangents) and tex_coord > 0 slots stay unwired (the mesh lane carries
+//   TEXCOORD_0 only). Slot absence is byte-identical to the pre-part-12 lane
+//   (the gate branches reduce to today's expressions verbatim); slot textures
+//   never touch alpha/coverage, so the part-11 transparency trigger is
+//   unchanged. See the MATERIAL-AWARE LANE section below.
 // - Normals stay in object space (same convention as the GPU path's shader),
 //   so rotate meshes with mesh_transform before drawing for correct shading.
 // - Caller supplies the depth buffer: a Vec<f32> of fb.w*fb.h cleared to 1.0
@@ -255,11 +269,34 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
 //   kernel pbr_shade; the legacy material entry NEVER reads them (the
 //   MaterialDef placeholder-field precedent), so metallic/roughness edits
 //   cannot move legacy-material bytes.
-// - STORED-NOT-CONSUMED (documented): the NRM/OCC slots (the CPU lane has no
-//   normal mapping and no indirect-light term for occlusion) and the MR/EMI
-//   slot TEXTURES (per-slot sampler application is the documented host-side
-//   follow-up; a slot texture would need a second texture input the lane's
-//   draw signature does not carry).
+// - CONSUMED (part 12, slot-texture CPU arm): the OCC/MR/EMI slot TEXTURES
+//   ride on the Sw3DMat record (gltf_mat_slots_wire resolves the slot refs
+//   against GltfImport.texs, mirroring the base_tex flow) and the two
+//   material entries consume them where their shading model allows:
+//   OCC scales the ambient floor (ao = mix(1, texel.r/255, strength);
+//   glTF's occlusion-affects-global-illumination convention - the lane's
+//   ambient term IS its global-illumination proxy, the direct-Lambert term
+//   stays unoccluded), MR feeds per-texel metallic/roughness to the PBR
+//   entry's GGX kernel (glTF B=metallic G=roughness, R unused; factor x
+//   texel composition per spec), EMI multiplies the emission factors
+//   (emissiveTexture x emissiveFactor; the KHR strength is already baked
+//   into the factors at parse, so nothing new scales it). Slot absence is
+//   byte-identical to the pre-part-12 lane (every consumption site gates on
+//   the slot flag and its branch reduces to today's expression verbatim).
+//   Slot textures never touch alpha/coverage, so the part-11 transparency
+//   trigger (albedo_a < 1 || use_tex) is UNCHANGED by them - a slot-only
+//   draw keeps its opaque fast path.
+// - STORED-NOT-CONSUMED (documented): the NRM slot (normal mapping needs a
+//   tangent frame; the mesh lane carries NO tangents - MeshVert has no
+//   tangent field and the importer ignores TANGENT attributes with a report.
+//   The prerequisite is TANGENT plumbing (chunker -> MeshVert -> per-pixel
+//   TBN + Gram-Schmidt), NOT a screen-space-derivative approximation: the
+//   CPU lane's perspective-correct premultiplied interpolation makes finite-
+//   difference frames awkward at triangle edges and degenerate-UV-prone,
+//   i.e. faking it would be the silent-wrong class this lane refuses) and
+//   slots declaring tex_coord > 0 (the mesh lane carries TEXCOORD_0 only -
+//   sampling another UV set's texture with TEXCOORD_0 would be silently
+//   wrong; prerequisite: TEXCOORD_n plumbing into MeshVert).
 //
 // SAMPLING: nearest-texel with CLAMP-to-edge on both axes (the R131 lane
 // convention: no REPEAT - sampler application stays a documented deferral);
@@ -276,7 +313,20 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
 /// entry feeds them to pbr_shade). Compose from a GltfMat with
 /// gltf_mat_to_sw3d; `use_tex` derives from base_tex >= 0 (factors-only when
 /// the material resolved no baseColorTexture).
-@derive(Copy) pub struct Sw3DMat {
+///
+/// PART 12 (slot-texture CPU arm): the record gained the OCC/MR/EMI slot
+/// texture fields below (defaulted per the albedo_a precedent - every
+/// pre-existing literal compiles unchanged and renders byte-identically).
+/// The record therefore holds Vec<u8> buffers and DROPPED @derive(Copy):
+/// the compiler refuses Copy over non-Copy fields (invalid_copy), and the
+/// repo precedent is uniform (GltfTex/Mesh/AssetBundle all carry Vec fields
+/// without Copy). Consumer audit at the flip: every Sw3DMat site either
+/// builds a literal, mutates fields of a local, or passes the record ONCE as
+/// a read-borrow parameter (the lane default) - none copies or moves it, so
+/// the affine change is source-compatible repo-wide. Wire the slot fields
+/// with gltf_mat_slots_wire (gltf_import.blood), which resolves the slot
+/// refs against GltfImport.texs exactly like the base_tex flow.
+pub struct Sw3DMat {
     /// Linear albedo factor, multiplied onto the sampled texel (or used
     /// directly when use_tex is false - glTF's implicit white texture).
     pub albedo_r: f32
@@ -302,6 +352,36 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
     /// True = sample `atlas` (the resolved baseColorTexture) and multiply by
     /// the albedo factor; false = factors only (white implicit texture).
     pub use_tex: bool
+    // ---- part 12: slot-texture surface (OCC/MR/EMI; NRM has no field -
+    // the tangent prerequisite defers it structurally). Every group gates
+    // consumption through sw_slot_gate: flag off (the default) = today's
+    // expressions verbatim, byte-identical output. ----
+    /// OCC slot present: sample occ_rgba and scale the ambient floor by
+    /// ao = mix(1, texel.r/255, occ_strength) (glTF occlusion convention).
+    pub occ_on: bool = false
+    /// OCC slot pixels, RGBA8 row-major top-first (the GltfTex.rgba shape).
+    pub occ_rgba: Vec<u8> = Vec.new<u8>()
+    pub occ_w: u64 = 0u64
+    pub occ_h: u64 = 0u64
+    /// glTF occlusionTexture.strength (parse-stored, spec default 1.0):
+    /// mixes the sampled AO toward full occlusion.
+    pub occ_strength: f32 = 1.0f32
+    /// MR slot present: sample mr_rgba and feed per-texel metallic (BLUE
+    /// channel) / roughness (GREEN channel) to the PBR entry's GGX kernel
+    /// (factor x texel composition). The LEGACY entry never reads them
+    /// (the R133 structural-scope pin extends to the texture).
+    pub mr_on: bool = false
+    pub mr_rgba: Vec<u8> = Vec.new<u8>()
+    pub mr_w: u64 = 0u64
+    pub mr_h: u64 = 0u64
+    /// EMI slot present: sample emi_rgba and MULTIPLY the emission factors
+    /// (emissiveTexture x emissiveFactor; additive over the lit result in
+    /// BOTH entries - emission is self-luminance, not lighting, so it
+    /// survives the unlit bypass).
+    pub emi_on: bool = false
+    pub emi_rgba: Vec<u8> = Vec.new<u8>()
+    pub emi_w: u64 = 0u64
+    pub emi_h: u64 = 0u64
 }
 
 /// Sample an RGBA8 texture at absolute uv with EXPLICIT dimensions (unlike
@@ -325,6 +405,18 @@ fn sw_tex_rgba(atlas: [u8], tw: u64, th: u64, u: f32, v: f32) -> (u8, u8, u8, u8
     if iy >= ths { iy = ths - 1u64 }
     let i = (iy * tws + ix) * 4u64
     (atlas[i], atlas[i + 1u64], atlas[i + 2u64], atlas[i + 3u64])
+}
+
+/// Part 12 (slot textures): the consumption gate. A slot rides only when its
+/// flag is set AND the dimensions are positive AND the buffer spans w*h*4
+/// bytes - fail-safe against hand-built records (the resolver
+/// gltf_mat_slots_wire only wires dims whose rgba span was verified at
+/// decode, so resolver-supplied records always pass; a hand-built record
+/// with a wrapped w*h*4 product is caller error outside the lane's contract,
+/// the same class as today's atlas/tw/th caller contract). Gate failure
+/// routes every consumption site to its pre-part-12 expression verbatim.
+fn sw_slot_gate(on: bool, w: u64, h: u64, len: u64) -> bool {
+    on && w > 0u64 && h > 0u64 && len >= w * h * 4u64
 }
 
 /// Part 11 (transparent z-sort): the blend-layer threshold. blz[di] holds
@@ -445,8 +537,13 @@ fn swtri_order(m: Mesh, n: u64, sz: [f32], back_to_front: bool) -> Vec<u64> {
 /// BOTH lanes to perspective-correct uv/Lambert interpolation), but each
 /// fragment shades with the material record:
 ///   base   = (texel/255) * albedo_factor   (texel = white when !use_tex)
-///   k      = unlit ? 1 : ambient + (1 - ambient) * lambert
-///   out    = base * k + emission           (emission ADDITIVE, clamped)
+///   ao     = occ slot ? mix(1, occ_texel.r/255, occ_strength) : 1
+///            (part 12: scales the AMBIENT floor only - glTF occlusion
+///            convention; inert under unlit, which has no ambient term)
+///   k      = unlit ? 1 : ao * ambient + (1 - ambient) * lambert
+///   emis   = emi slot ? emission_factor * (emi_texel.rgb/255) : factor
+///            (part 12: emissiveTexture x emissiveFactor composition)
+///   out    = base * k + emis               (emission ADDITIVE, clamped)
 ///   ea     = albedo_a x texel_alpha / 255  (clamped [0,1]; part 10 blend)
 ///            ea >= 1 -> opaque write (depth + overwrite, pre-part-10 bytes)
 ///            ea <  1 -> src-over blend onto fb content, NO depth write
@@ -455,6 +552,10 @@ fn swtri_order(m: Mesh, n: u64, sz: [f32], back_to_front: bool) -> Vec<u64> {
 /// calls keep submission order with no sort and no marker allocation.
 /// `tw`/`th` are the atlas texture's real dimensions (ignored when
 /// !use_tex). Returns triangles drawn.
+/// Part 12: the MR slot is NEVER read here (the R133 structural scope pin
+/// extends to the texture - metallic/roughness stay PBR-entry-only); OCC and
+/// EMI consume as above. Slot absence is byte-identical to the pre-part-12
+/// lane (every gate branch reduces to today's expression verbatim).
 pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], tw: u64, th: u64, mat: Sw3DMat) -> u64 {
     let ln = v3_norm(light)
     // Part 11 (transparent z-sort) trigger: this draw call can produce a
@@ -576,10 +677,49 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
                         let br = alb.0.to_f32() / 255.0f32 * mat.albedo_r
                         let bg = alb.1.to_f32() / 255.0f32 * mat.albedo_g
                         let bb = alb.2.to_f32() / 255.0f32 * mat.albedo_b
-                        let kk = if mat.unlit { 1.0f32 } else { ambient + (1.0f32 - ambient) * sl }
-                        let sr = br * kk + mat.emission_r
-                        let sg = bg * kk + mat.emission_g
-                        let sb = bb * kk + mat.emission_b
+                        // Part 12 (OCC slot): ao = mix(1, texel.r/255,
+                        // strength) scales the AMBIENT floor only (glTF's
+                        // occlusion-affects-global-illumination convention;
+                        // the direct-Lambert term stays unoccluded). Gate
+                        // failure -> ao = 1.0 EXACTLY (no arithmetic on a
+                        // possibly-malformed strength). Unlit keeps kk = 1:
+                        // there is no ambient term to occlude.
+                        let ao = if sw_slot_gate(mat.occ_on, mat.occ_w, mat.occ_h, mat.occ_rgba.len()) {
+                            let oc = sw_tex_rgba(mat.occ_rgba.view_of(), mat.occ_w, mat.occ_h, su, sv)
+                            1.0f32 + (oc.0.to_f32() / 255.0f32 - 1.0f32) * mat.occ_strength
+                        } else {
+                            1.0f32
+                        }
+                        let kk = if mat.unlit { 1.0f32 } else { ao * ambient + (1.0f32 - ambient) * sl }
+                        // Part 12 (EMI slot): the texture MULTIPLIES the
+                        // emission factors (emissiveTexture x
+                        // emissiveFactor; the KHR strength is already baked
+                        // into the factors at parse). One sample feeds all
+                        // three channels; gate failure passes the factors
+                        // through verbatim (byte-identical addition).
+                        let emi_t = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) {
+                            sw_tex_rgba(mat.emi_rgba.view_of(), mat.emi_w, mat.emi_h, su, sv)
+                        } else {
+                            (255u8, 255u8, 255u8, 255u8)
+                        }
+                        let er = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) {
+                            mat.emission_r * (emi_t.0.to_f32() / 255.0f32)
+                        } else {
+                            mat.emission_r
+                        }
+                        let eg = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) {
+                            mat.emission_g * (emi_t.1.to_f32() / 255.0f32)
+                        } else {
+                            mat.emission_g
+                        }
+                        let eb = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) {
+                            mat.emission_b * (emi_t.2.to_f32() / 255.0f32)
+                        } else {
+                            mat.emission_b
+                        }
+                        let sr = br * kk + er
+                        let sg = bg * kk + eg
+                        let sb = bb * kk + eb
                         // Effective coverage (part 10): glTF's
                         // baseColorFactor.a x baseColorTexture.a composition,
                         // clamped fail-safe into [0,1] (a convex combination
@@ -642,9 +782,17 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
 /// (part 10 upgrades BOTH lanes to perspective-correct uv/normal
 /// interpolation), but the fragment shade consumes the material record:
 ///   base   = (texel/255) * albedo_factor   (texel = white when !use_tex)
-///   unlit  => out = base + emission        (no ambient floor, no GGX)
-///   lit    => out = base * ambient + pbr_shade(base, ..., metallic,
-///            roughness) + emission
+///   met/rou = mr slot ? factor * (mr_texel.B/G / 255) : factor
+///            (part 12: glTF B=metallic G=roughness, R unused; factor x
+///            texel composition per spec)
+///   ao     = occ slot ? mix(1, occ_texel.r/255, occ_strength) : 1
+///            (part 12: scales the additive ambient FLOOR only)
+///   emis   = emi slot ? emission_factor * (emi_texel.rgb/255) : factor
+///            (part 12: emissiveTexture x emissiveFactor)
+///   unlit  => out = base + emis            (no ambient floor, no GGX; AO
+///            inert - no ambient term exists; MR never reaches the kernel)
+///   lit    => out = base * (ao * ambient) + pbr_shade(base, ..., met,
+///            rou) + emis
 ///   ea     = albedo_a x texel_alpha / 255  (clamped [0,1]; part 10 blend -
 ///            same src-over convention and depth rule as the Lambert
 ///            material entry above)
@@ -655,6 +803,10 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
 /// match the PBR lane's documented rules (material.blood module note:
 /// "callers add emission"); metallic/roughness come from the material
 /// record instead of per-draw parameters. Returns triangles drawn.
+/// Part 12: slot absence is byte-identical to the pre-part-12 lane (every
+/// gate branch reduces to today's expression verbatim; the white default MR
+/// texel would also pass the factors through bit-exactly, but the branches
+/// keep the identity structural rather than arithmetic).
 pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], tw: u64, th: u64, view_dir: Vec3, mat: Sw3DMat) -> u64 {
     let ln = v3_norm(light)
     let vd = v3_norm(view_dir)
@@ -762,21 +914,76 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         let br = alb.0.to_f32() / 255.0f32 * mat.albedo_r
                         let bg = alb.1.to_f32() / 255.0f32 * mat.albedo_g
                         let bb = alb.2.to_f32() / 255.0f32 * mat.albedo_b
+                        // Part 12 (MR slot): per-texel metallic/roughness -
+                        // glTF packs metallic in BLUE, roughness in GREEN
+                        // (R unused); factor x texel composition per spec.
+                        // One sample feeds both channels; gate failure
+                        // passes the flat factors through verbatim.
+                        let mr_t = if sw_slot_gate(mat.mr_on, mat.mr_w, mat.mr_h, mat.mr_rgba.len()) {
+                            sw_tex_rgba(mat.mr_rgba.view_of(), mat.mr_w, mat.mr_h, su, sv)
+                        } else {
+                            (255u8, 255u8, 255u8, 255u8)
+                        }
+                        let met = if sw_slot_gate(mat.mr_on, mat.mr_w, mat.mr_h, mat.mr_rgba.len()) {
+                            mat.metallic * (mr_t.2.to_f32() / 255.0f32)
+                        } else {
+                            mat.metallic
+                        }
+                        let rou = if sw_slot_gate(mat.mr_on, mat.mr_w, mat.mr_h, mat.mr_rgba.len()) {
+                            mat.roughness * (mr_t.1.to_f32() / 255.0f32)
+                        } else {
+                            mat.roughness
+                        }
+                        // Part 12 (OCC slot): scales the additive ambient
+                        // FLOOR only (same convention as the Lambert material
+                        // entry above); gate failure -> ao = 1.0 EXACTLY.
+                        let ao = if sw_slot_gate(mat.occ_on, mat.occ_w, mat.occ_h, mat.occ_rgba.len()) {
+                            let oc = sw_tex_rgba(mat.occ_rgba.view_of(), mat.occ_w, mat.occ_h, su, sv)
+                            1.0f32 + (oc.0.to_f32() / 255.0f32 - 1.0f32) * mat.occ_strength
+                        } else {
+                            1.0f32
+                        }
+                        // Part 12 (EMI slot): multiplies the emission factors
+                        // (same construction as the Lambert material entry).
+                        let emi_t = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) {
+                            sw_tex_rgba(mat.emi_rgba.view_of(), mat.emi_w, mat.emi_h, su, sv)
+                        } else {
+                            (255u8, 255u8, 255u8, 255u8)
+                        }
+                        let er = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) {
+                            mat.emission_r * (emi_t.0.to_f32() / 255.0f32)
+                        } else {
+                            mat.emission_r
+                        }
+                        let eg = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) {
+                            mat.emission_g * (emi_t.1.to_f32() / 255.0f32)
+                        } else {
+                            mat.emission_g
+                        }
+                        let eb = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) {
+                            mat.emission_b * (emi_t.2.to_f32() / 255.0f32)
+                        } else {
+                            mat.emission_b
+                        }
                         let pi = di * 4u64
                         let sr = 0.0f32
                         let sg = 0.0f32
                         let sb = 0.0f32
                         if mat.unlit {
                             // Unlit bypass: no ambient floor, no GGX - the
-                            // albedo term plus emission, directly.
-                            sr = br + mat.emission_r
-                            sg = bg + mat.emission_g
-                            sb = bb + mat.emission_b
+                            // albedo term plus emission, directly. Part 12:
+                            // AO is inert here (there is no ambient term to
+                            // occlude) and the MR texture never reaches the
+                            // kernel; EMI still applies (emission is not a
+                            // light - the established unlit convention).
+                            sr = br + er
+                            sg = bg + eg
+                            sb = bb + eb
                         } else {
-                            let lit = pbr_shade(v3(br, bg, bb), v3(snx, sny, snz), vd, ln, light, mat.metallic, mat.roughness)
-                            sr = br * ambient + lit.x + mat.emission_r
-                            sg = bg * ambient + lit.y + mat.emission_g
-                            sb = bb * ambient + lit.z + mat.emission_b
+                            let lit = pbr_shade(v3(br, bg, bb), v3(snx, sny, snz), vd, ln, light, met, rou)
+                            sr = br * (ao * ambient) + lit.x + er
+                            sg = bg * (ao * ambient) + lit.y + eg
+                            sb = bb * (ao * ambient) + lit.z + eb
                         }
                         // Effective coverage (part 10): glTF's
                         // baseColorFactor.a x baseColorTexture.a composition,

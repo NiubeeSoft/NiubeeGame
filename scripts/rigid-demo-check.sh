@@ -62,8 +62,11 @@
 # their shared face dropped onto the ground with a perpendicular spin kick -
 # the hinge angular rows folded INTO the block's coupled assembly, exercising
 # the angular-angular coupling over shared endpoints AND the phase-ordering
-# shift the merge introduces; the contract pins settle/iteration/perp-residual
-# bands so the friction-ordering transient class cannot silently worsen) -
+# shift the merge introduces; R135 pinned the friction-ordering transient class,
+# and R16 CLOSED its residue at the source with phase 3b - post-friction block
+# re-convergence: MEASURED settle 14 / iters 661 / perp 14 micro-rad/s vs the
+# pre-fix premium settle 16 / iters 923 / perp 34 milli; the re-based contract
+# bands pin the closure so a phase-3b revert fires them) -
 # NOTE the R134 motor_hold shape change: the terminal linear velocity is now
 # printed in MICRO units (vmic=) as a bounded residual - the merged block
 # lands the coincidence rows Tikhonov-regularized instead of the sequential

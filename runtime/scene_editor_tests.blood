@@ -6389,3 +6389,239 @@ test "scene-editor: menu chrome and pane/splitter hit layers stay disjoint" {
     assert se_layout_hit_test(l, 300u64, 100u64) == SE_PANE_PROPS
     assert se_prop_row_at(se_field_list().len(), 100u64) == 0i64
 }
+
+// ------------------------------------------------- Part 16: preview picking + scroll ---
+// Arc D deepening part 16 oracles: the raycast-pick math (unproject round
+// trip, nearest-hit resolution, tie-breaks, transform respect, miss forms)
+// and the wheel-scroll window math (clamp bounds, accumulator truncation,
+// scroll-aware row mapping). All PURE over data - no window, no host. The
+// geometry is hand-built dyadic quads/pyramids at known depths so every
+// expectation is computed independently of the implementation (the shadow-
+// model discipline): the quad covers x,y in [-1,1] at z=0, the camera sits
+// at (0,0,6) looking down -z, so the center pixel's ray is ~-z and hits the
+// z=0 quad transversally at t~6.
+
+/// f32 closeness within an absolute tolerance (the element-wise comparison
+/// discipline - never a folded hash).
+fn se_t_close(a: f32, b: f32, tol: f32) -> bool {
+    let d = a - b
+    return std.f32.abs(d) <= tol
+}
+
+/// A unit quad in the z=0 plane: verts (-1,-1),(1,-1),(1,1),(-1,1) with the
+/// two-triangle fan [0,1,2],[0,2,3]. Covers x,y in [-1,1]; normal +z (the
+/// pick is two-sided, so winding is irrelevant).
+fn se_t_quad_mesh() -> Mesh {
+    let m = mesh_new()
+    let _a = mesh_add_vert(mut m, v3(-1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    let _b = mesh_add_vert(mut m, v3(1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    let _c = mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 1.0f32)
+    let _d = mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+    let _i0 = mesh_add_idx(mut m, 0u16)
+    let _i1 = mesh_add_idx(mut m, 1u16)
+    let _i2 = mesh_add_idx(mut m, 2u16)
+    let _i3 = mesh_add_idx(mut m, 0u16)
+    let _i4 = mesh_add_idx(mut m, 2u16)
+    let _i5 = mesh_add_idx(mut m, 3u16)
+    return m
+}
+
+/// A scene doc whose nodes carry (name, px, py, pz, mesh index). mesh < 0 =
+/// no mesh binding (contributes nothing to the pick).
+fn se_t_pick_scene(nodes: Vec<(str, f32, f32, f32, i64)>) -> SceneDoc {
+    let d = si_doc_new()
+    let i = 0u64
+    while i < nodes.len() {
+        let rec = nodes[i]
+        let n = se_t_node(rec.0.clone(), "".clone(), rec.1, rec.2, rec.3)
+        n.mesh = rec.4
+        d.nodes.push(n)
+        i = i + 1u64
+    }
+    return d
+}
+
+test "scene-editor: se_preview_ray center pixel points down -z (the camera axis)" {
+    // The preview camera looks from (0,0,6) at the origin; the sub-buffer
+    // center pixel's ray must be ~-z (tiny tilt from the pixel-center offset
+    // off the exact center). Origin == eye.
+    let cam = se_preview_cam()
+    assert se_t_close(cam.eye.x, 0.0f32, 1.0e-6) && se_t_close(cam.eye.z, 6.0f32, 1.0e-6)
+    let r = se_preview_ray(cam, 154.0f32, 144.0f32, 308u64, 288u64)
+    let ro = r.0
+    let rd = r.1
+    assert se_t_close(ro.x, 0.0f32, 1.0e-6) && se_t_close(ro.y, 0.0f32, 1.0e-6) && se_t_close(ro.z, 6.0f32, 1.0e-6)
+    // Direction is unit and ~-z.
+    let ln = v3_len(rd)
+    assert se_t_close(ln, 1.0f32, 1.0e-5)
+    assert rd.z < -0.99f32
+    assert std.f32.abs(rd.x) < 0.01f32 && std.f32.abs(rd.y) < 0.01f32
+}
+
+test "scene-editor: unproject round-trips a projected world point within a pixel" {
+    // Project P=(1, 0.5, 0) through the SAME view-projection the rasterizer
+    // uses (rcam_view_proj + mat4_xform_ndc), map to a sub-buffer pixel,
+    // unproject it, and require the ray to pass within one pixel of P. The
+    // tolerance is the pixel's world size at P's depth (2*depth*tan(fovy/2)/fw
+    // ~ 0.021) plus f32 slack - tight enough to catch any sign/convention
+    // error (which would be off by whole world units), loose enough for the
+    // pixel-center quantization. Measured error: ~0.0146 (< 1 px).
+    let cam = se_preview_cam()
+    let vp = rcam_view_proj(cam)
+    let p = v3(1.0f32, 0.5f32, 0.0f32)
+    let ndc = mat4_xform_ndc(vp, p)
+    let fw = 308u64
+    let fh = 288u64
+    let sx = (ndc.x * 0.5f32 + 0.5f32) * fw.to_f32()
+    let sy = (1.0f32 - (ndc.y * 0.5f32 + 0.5f32)) * fh.to_f32()
+    let px = sx.to_u64()
+    let py = sy.to_u64()
+    let r = se_preview_ray(cam, px.to_f32(), py.to_f32(), fw, fh)
+    let ro = r.0
+    let rd = r.1
+    // Closest point on the ray to P.
+    let t = v3_dot(v3_sub(p, ro), rd)
+    let q = v3_add(ro, v3_scale(rd, t))
+    let err = v3_len(v3_sub(q, p))
+    assert err < 0.025f32
+    // The hit is in FRONT of the camera (t > 0).
+    assert t > 0.0f32
+}
+
+test "scene-editor: se_pick_node hits the quad under the center pixel" {
+    // One node at the origin bound to the z=0 quad; the center pixel's ray
+    // (~-z from (0,0,6)) hits it at t~6. Window coords: sub-buffer starts at
+    // (prev_x+4, prev_y+4) = (644, 28); center sub-pixel (154,144) -> window
+    // (798, 172).
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Q".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    assert se_pick_node(d, meshes, lay, 798u64, 172u64) == 0i64
+}
+
+test "scene-editor: se_pick_node resolves the NEAREST hit on overlapping nodes" {
+    // Far quad at z=0 (node 0), near quad at z=3 (node 1). The center ray
+    // passes through BOTH (both cover x,y in [-1,1]); the nearer (z=3, t=3)
+    // must win over the farther (z=0, t=6). This is the multi-node pick
+    // resolution the task requires.
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Far".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    rows.push(("Near".clone(), 0.0f32, 0.0f32, 3.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    assert se_pick_node(d, meshes, lay, 798u64, 172u64) == 1i64
+}
+
+test "scene-editor: se_pick_node breaks exact ties to the earliest tree-order node" {
+    // Two IDENTICAL quads at the same position: the center ray hits both at
+    // the same t. The strict < comparison keeps the FIRST (node 0) - the
+    // documented deterministic tie-break.
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("First".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    rows.push(("Second".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    assert se_pick_node(d, meshes, lay, 798u64, 172u64) == 0i64
+}
+
+test "scene-editor: se_pick_node respects the node transform (world placement)" {
+    // A quad translated to (2,0,0) covers x in [1,3]; the CENTER ray (x~0)
+    // must MISS it, while a pixel over the shifted quad HITS. This pins that
+    // the pick composes the node transform onto the mesh (the preview's flat
+    // placement) rather than picking raw local geometry.
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Shifted".clone(), 2.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    // Center pixel: ray at z=0 is x~0.01 -> outside [1,3] -> miss.
+    assert se_pick_node(d, meshes, lay, 798u64, 172u64) == -1i64
+    // The shifted quad's center (2,0,0) projects right of screen center; find
+    // a window pixel over it. World (2,0,0): q=(2,0,-6), vx=2, vy=0, vz=-6;
+    // cx=fp*2, cw=6 -> nx=fp*2/6=0.6102; sx=(0.6102*0.5+0.5)*308=250.2 ->
+    // window x=644+250=894, y=center 172.
+    assert se_pick_node(d, meshes, lay, 894u64, 172u64) == 0i64
+}
+
+test "scene-editor: se_pick_node miss forms (sky, off-pane, border band)" {
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Q".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    // Empty sky: the corner pixel's ray leaves the [-1,1]^2 extent at z=0.
+    assert se_pick_node(d, meshes, lay, 648u64, 32u64) == -1i64
+    // Off-pane (tree region): fail closed.
+    assert se_pick_node(d, meshes, lay, 100u64, 100u64) == -1i64
+    // The 4px blit border band (pane edge, outside the sub-buffer): fail closed.
+    assert se_pick_node(d, meshes, lay, 641u64, 172u64) == -1i64
+    assert se_pick_node(d, meshes, lay, 643u64, 172u64) == -1i64
+    // Just inside the sub-buffer (644,*) is addressable (may hit or miss by
+    // geometry, but must not be a border-band refusal): use the center instead.
+    assert se_pick_node(d, meshes, lay, 798u64, 172u64) == 0i64
+}
+
+test "scene-editor: se_pick_node ignores mesh-less and out-of-range nodes" {
+    // Node 0 has no mesh (mesh=-1), node 1's mesh index is out of range; the
+    // center ray must miss BOTH (fail-safe skips), returning -1.
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("NoMesh".clone(), 0.0f32, 0.0f32, 0.0f32, -1i64))
+    rows.push(("BadMesh".clone(), 0.0f32, 0.0f32, 0.0f32, 5i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    assert se_pick_node(d, meshes, lay, 798u64, 172u64) == -1i64
+}
+
+test "scene-editor: scroll window math - caps, clamps and truncated offsets" {
+    // Timeline cap: at/below the painted max nothing scrolls; beyond it the
+    // overflow scrolls.
+    assert se_tl_scroll_max(0u64) == 0u64
+    assert se_tl_scroll_max(7u64) == 0u64
+    assert se_tl_scroll_max(8u64) == 1u64
+    assert se_tl_scroll_max(15u64) == 8u64
+    // Accumulator clamp + truncation: non-positive collapses to 0, over-cap
+    // clamps to max, fractional truncates (never skips a row).
+    assert se_scroll_acc(0.0f32 - 1.0f32, 5u64) == 0u64
+    assert se_scroll_acc(0.0f32, 5u64) == 0u64
+    assert se_scroll_acc(1.9f32, 5u64) == 1u64
+    assert se_scroll_acc(4.99f32, 5u64) == 4u64
+    assert se_scroll_acc(5.0f32, 5u64) == 5u64
+    assert se_scroll_acc(99.0f32, 5u64) == 5u64
+    // Property cap: 12 whitelisted fields never overflow alone; inspector
+    // props overflow past ~22 (content bottom vs the 584 panel band).
+    assert se_prop_scroll_max(12u64, 0u64) == 0u64
+    assert se_prop_scroll_max(12u64, 22u64) == 0u64
+    assert se_prop_scroll_max(12u64, 23u64) == 1u64
+    assert se_prop_scroll_max(12u64, 30u64) == 8u64
+}
+
+test "scene-editor: scroll-aware property row mapper matches the unscrolled form at 0" {
+    // At scroll=0 the scrolled mapper reproduces se_prop_row_at EXACTLY (the
+    // neutrality contract); with a scroll offset it resolves the ABSOLUTE
+    // field index (display row + offset) and refuses past the last field.
+    let nf = se_field_list().len()
+    assert nf == 12u64
+    // Unscrolled equivalence at several y.
+    assert se_prop_row_at_scrolled(nf, 0u64, 96u64) == se_prop_row_at(nf, 96u64)
+    assert se_prop_row_at_scrolled(nf, 0u64, 110u64) == se_prop_row_at(nf, 110u64)
+    assert se_prop_row_at_scrolled(nf, 0u64, 264u64) == se_prop_row_at(nf, 264u64)
+    assert se_prop_row_at_scrolled(nf, 0u64, 264u64) == -1i64 // past the last field
+    // Scrolled: display row 0 resolves to absolute field 3 at scroll=3.
+    assert se_prop_row_at_scrolled(nf, 3u64, 96u64) == 3i64
+    assert se_prop_row_at_scrolled(nf, 3u64, 110u64) == 4i64
+    // Past the last field once scrolled: display row 9 at scroll=3 -> abs 12 >= 12 -> miss.
+    assert se_prop_row_at_scrolled(nf, 3u64, 96u64 + 9u64 * 14u64) == -1i64
+    // Above the band always misses.
+    assert se_prop_row_at_scrolled(nf, 3u64, 50u64) == -1i64
+}
