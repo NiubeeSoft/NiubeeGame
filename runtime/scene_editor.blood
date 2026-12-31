@@ -1,0 +1,913 @@
+namespace niubee.runtime
+
+// Scene editor core (Arc D): the pure, headless-testable logic layer of the
+// windowed scene editor. It composes the existing scene-document machinery -
+// si_* document operations (scene_instantiate), the undo command data format
+// and semantics (editor_undo) - into full editor operations that those layers
+// do not cover yet: node remove/rename/reparent, selection state, hierarchy
+// queries, snapshot-based undo for operations the two-command undo journal
+// cannot express, and validation surfacing.
+//
+// Composition notes (neutrality: nothing below is modified, only composed):
+//   - Document open/save/new are si_load_migrated / si_save / si_doc_new.
+//   - Property get/set is si_get_prop / si_set_prop (flat f32 records keyed
+//     by node index - the doc's typed scalar property surface).
+//   - Node add and property set record editor_undo UndoCmd entries verbatim
+//     (UC_ADD_NODE / UC_SET_PROP), so se_journal() output replays through
+//     ud_load() exactly like a scene-tool session journal.
+//   - Remove/rename/reparent have no UndoCmd form in editor_undo (which
+//     carries only the two command kinds above), so they record SNAPSHOT
+//     entries: the full pre-op and post-op documents. Snapshots restore the
+//     prior state EXACTLY (the fidelity contract the oracle tests pin), at
+//     the cost of O(doc size) memory per op - acceptable for MVP scene docs.
+//   - The history is ONE linear list mixing both entry kinds, so undo/redo
+//     walk a single timeline; recording truncates the redo tail exactly like
+//     ud_record does.
+//
+// Known upstream gap this layer works around (pinned by tests): ud_remove_node
+// deletes a node WITHOUT remapping or dropping prop records keyed by node
+// index, so removing a middle node silently misattributes later nodes' props.
+// se_remove removes the node AND repairs the prop table (drops owned props,
+// decrements indices above the hole), keeping si_validate clean.
+//
+// All functions are pure over data (no Fs, no clock, no host): deterministic
+// by construction, unit-testable without a window. File I/O lives in the
+// windowed editor app package (scene-editor), which wraps se_open_text /
+// se_save_text with its own Fs glue.
+
+/// Sentinel for "no node selected" (same max-u64 miss sentinel as path_lookup).
+pub const SE_NO_SEL: u64 = 18446744073709551615u64
+
+/// History capacity (mirrors UNDO_MAX_CMDS): recording past it refuses.
+pub const SE_MAX_OPS: u64 = 256u64
+
+// ------------------------------------------------- Command grammar ---
+
+// Operation codes. SE_OP_OPEN / SE_OP_SAVE / SE_OP_IMPORT_GLB / SE_OP_QUIT /
+// SE_OP_STATUS are dispatched by the editor APP (they need the filesystem,
+// the imported-mesh table, or the window); se_apply refuses them with
+// SE_REFUSED so a pure caller can never half-perform an I/O op.
+pub const SE_OP_NEW: u64 = 0u64
+pub const SE_OP_OPEN: u64 = 1u64
+pub const SE_OP_SAVE: u64 = 2u64
+pub const SE_OP_ADD: u64 = 3u64
+pub const SE_OP_REMOVE: u64 = 4u64
+pub const SE_OP_RENAME: u64 = 5u64
+pub const SE_OP_REPARENT: u64 = 6u64
+pub const SE_OP_SETPROP: u64 = 7u64
+pub const SE_OP_SELECT: u64 = 8u64
+pub const SE_OP_UNDO: u64 = 9u64
+pub const SE_OP_REDO: u64 = 10u64
+pub const SE_OP_IMPORT_GLB: u64 = 11u64
+pub const SE_OP_QUIT: u64 = 12u64
+pub const SE_OP_STATUS: u64 = 13u64
+pub const SE_OP_SETFIELD: u64 = 14u64
+
+// se_apply result codes.
+pub const SE_OK: u64 = 0u64
+pub const SE_REFUSED: u64 = 1u64
+pub const SE_BADLINE: u64 = 2u64
+
+/// One parsed editor command: flat and JSON-friendly so scripted scenarios
+/// (headless test hook) and keyboard input feed the same dispatch. `a`/`b`
+/// carry names/paths/keys, `num`/`py`/`pz` carry indices/values/coordinates.
+@derive(std.Json) pub struct SeCommand {
+    pub op: u64
+    pub a: str
+    pub b: str
+    pub num: f32
+    pub py: f32
+    pub pz: f32
+}
+
+fn se_cmd_new() -> SeCommand {
+    SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32 }
+}
+
+/// Split a line on spaces into owned tokens (empty tokens skipped); same
+/// convention as the scene-tool CLI batch grammar.
+fn se_tokenize(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = line.len()
+    let pos = 0u64
+    while pos <= n {
+        let sp = try { line.find_from(" ", pos)? } catch { _ => n }
+        let end = if sp < n { sp } else { n }
+        if end > pos { out.push(line[pos..end].clone()) }
+        if sp >= n { break }
+        pos = end + 1u64
+    }
+    return out
+}
+
+/// Parse one script line into a command. Fail-closed: any malformed line
+/// (unknown opcode, wrong arity, unparsable number) yields None and the
+/// dispatcher reports SE_BADLINE without touching the document.
+pub fn se_parse_command(line: str) -> Option<SeCommand> {
+    let toks = se_tokenize(line)
+    if toks.len() == 0u64 { return .None }
+    let c = se_cmd_new()
+    let op = toks[0]
+    if op == "new" {
+        if toks.len() != 1u64 { return .None }
+        c.op = SE_OP_NEW
+        return .Some(c)
+    }
+    if op == "open" {
+        if toks.len() != 2u64 { return .None }
+        c.op = SE_OP_OPEN
+        c.a = toks[1].clone()
+        return .Some(c)
+    }
+    if op == "save" {
+        if toks.len() != 2u64 { return .None }
+        c.op = SE_OP_SAVE
+        c.a = toks[1].clone()
+        return .Some(c)
+    }
+    if op == "add" {
+        if toks.len() != 6u64 { return .None }
+        let px = try { std.num.parse_f64(toks[3])?.to_f32() } catch { _ => return .None }
+        let py = try { std.num.parse_f64(toks[4])?.to_f32() } catch { _ => return .None }
+        let pz = try { std.num.parse_f64(toks[5])?.to_f32() } catch { _ => return .None }
+        c.op = SE_OP_ADD
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.num = px
+        c.py = py
+        c.pz = pz
+        return .Some(c)
+    }
+    if op == "remove" || op == "select" {
+        if toks.len() != 2u64 { return .None }
+        let idx = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
+        c.op = if op == "remove" { SE_OP_REMOVE } else { SE_OP_SELECT }
+        c.num = idx.to_f32()
+        return .Some(c)
+    }
+    if op == "rename" {
+        if toks.len() != 3u64 { return .None }
+        let idx = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
+        c.op = SE_OP_RENAME
+        c.a = toks[2].clone()
+        c.num = idx.to_f32()
+        return .Some(c)
+    }
+    if op == "reparent" {
+        if toks.len() != 3u64 { return .None }
+        let idx = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
+        c.op = SE_OP_REPARENT
+        c.a = toks[2].clone()
+        c.num = idx.to_f32()
+        return .Some(c)
+    }
+    if op == "setprop" {
+        if toks.len() != 3u64 { return .None }
+        let val = try { std.num.parse_f64(toks[2])?.to_f32() } catch { _ => return .None }
+        c.op = SE_OP_SETPROP
+        c.a = toks[1].clone()
+        c.num = val
+        return .Some(c)
+    }
+    if op == "setfield" {
+        if toks.len() != 4u64 { return .None }
+        let idx = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
+        let val = try { std.num.parse_f64(toks[3])?.to_f32() } catch { _ => return .None }
+        c.op = SE_OP_SETFIELD
+        c.a = toks[2].clone()
+        c.num = idx.to_f32()
+        c.py = val
+        return .Some(c)
+    }
+    if op == "undo" {
+        if toks.len() != 1u64 { return .None }
+        c.op = SE_OP_UNDO
+        return .Some(c)
+    }
+    if op == "redo" {
+        if toks.len() != 1u64 { return .None }
+        c.op = SE_OP_REDO
+        return .Some(c)
+    }
+    if op == "importglb" {
+        if toks.len() != 2u64 { return .None }
+        c.op = SE_OP_IMPORT_GLB
+        c.a = toks[1].clone()
+        return .Some(c)
+    }
+    if op == "quit" {
+        if toks.len() != 1u64 { return .None }
+        c.op = SE_OP_QUIT
+        return .Some(c)
+    }
+    if op == "status" {
+        if toks.len() != 1u64 { return .None }
+        c.op = SE_OP_STATUS
+        return .Some(c)
+    }
+    return .None
+}
+
+// ------------------------------------------------- History ---
+
+/// History entry kinds.
+pub const SE_OPK_CMD: u64 = 0u64
+pub const SE_OPK_SNAP: u64 = 1u64
+
+/// One linear history entry: either an editor_undo-format command (CMD) or a
+/// pre/post document snapshot (SNAP). `cmd` is valid for CMD entries; `pre`/
+/// `post` for SNAP entries.
+pub struct SeOp {
+    pub kind: u64
+    pub cmd: UndoCmd
+    pub pre: SceneDoc
+    pub post: SceneDoc
+}
+
+fn se_empty_cmd() -> UndoCmd {
+    UndoCmd { kind: 0u64, node: 0u64, key: "", value: 0.0f32, prev_value: 0.0f32, name: "", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32 }
+}
+
+fn se_empty_doc() -> SceneDoc {
+    si_doc_new()
+}
+
+pub struct SeHistory {
+    /// Applied entries in order; the redo window is ops[pos..].
+    pub ops: Vec<SeOp>
+    pub pos: u64
+}
+
+pub fn se_hist_new() -> SeHistory {
+    SeHistory { ops: Vec.new<SeOp>(), pos: 0u64 }
+}
+
+fn se_hist_record(mut h: SeHistory, move op: SeOp) -> bool {
+    if h.ops.len() >= SE_MAX_OPS { return false }
+    // Truncate the redo tail, exactly like ud_record.
+    if h.pos < h.ops.len() {
+        let kept = Vec.new<SeOp>()
+        let i = 0u64
+        while i < h.pos {
+            kept.push(se_op_clone(h.ops[i].clone()))
+            i = i + 1u64
+        }
+        h.ops = kept
+    }
+    h.ops.push(op)
+    h.pos = h.pos + 1u64
+    return true
+}
+
+fn se_op_clone(o: SeOp) -> SeOp {
+    SeOp { kind: o.kind, cmd: o.cmd.clone(), pre: o.pre.clone(), post: o.post.clone() }
+}
+
+/// Serialize ONLY the CMD-kind entries as a plain UndoCmd list - the exact
+/// format ud_save writes and ud_load reads, so an editor session journal
+/// interoperates with the scene-tool replay tooling.
+pub fn se_journal(h: SeHistory) -> str {
+    let cmds = Vec.new<UndoCmd>()
+    let i = 0u64
+    while i < h.ops.len() {
+        if h.ops[i].kind == SE_OPK_CMD { cmds.push(h.ops[i].cmd.clone()) }
+        i = i + 1u64
+    }
+    return std.json.encode(cmds)
+}
+
+// ------------------------------------------------- Session ---
+
+/// The editor session: document + linear history + selection + file path +
+/// dirty flag. Selection is UI state and deliberately NOT undoable (like
+/// mainstream editors); everything that mutates the document is.
+pub struct EditorSession {
+    pub doc: SceneDoc
+    pub hist: SeHistory
+    pub selected: u64
+    /// Current file path ("" = never saved); owned by the app glue.
+    pub path: str
+    pub dirty: bool
+}
+
+pub fn se_new() -> EditorSession {
+    EditorSession { doc: si_doc_new(), hist: se_hist_new(), selected: SE_NO_SEL, path: "", dirty: false }
+}
+
+/// Open a document from JSON text of ANY known schema version (migration
+/// path included). None only when the text parses as none of the schemas.
+pub fn se_open_text(text: str) -> Option<EditorSession> {
+    let d_opt = si_load_migrated(text)
+    if d_opt is .None { return .None }
+    let d = si_doc_new()
+    if d_opt is .Some(v) { d = v }
+    return .Some(EditorSession { doc: d, hist: se_hist_new(), selected: SE_NO_SEL, path: "", dirty: false })
+}
+
+/// Serialize the session document (si_save form).
+pub fn se_save_text(s: EditorSession) -> str {
+    return si_save(s.doc)
+}
+
+// ------------------------------------------------- Queries ---
+
+/// First node index whose name matches; None when absent. Names are the
+/// cross-reference identity (parent fields are names too).
+pub fn se_find(d: SceneDoc, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < d.nodes.len() {
+        if d.nodes[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Root-level node indices (parent == ""), insertion order.
+pub fn se_roots(d: SceneDoc) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < d.nodes.len() {
+        if d.nodes[i].parent == "" { out.push(i) }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Direct children of node `idx`, insertion order. Unknown idx: empty.
+pub fn se_children(d: SceneDoc, idx: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if idx >= d.nodes.len() { return out }
+    let pname = d.nodes[idx].name.clone()
+    let i = 0u64
+    while i < d.nodes.len() {
+        if d.nodes[i].parent == pname { out.push(i) }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Ancestor chain: self first, then each parent up to the root (nt_ancestors
+/// order). Unknown idx: empty. Bounded walk guards malformed chains.
+pub fn se_ancestors(d: SceneDoc, idx: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if idx >= d.nodes.len() { return out }
+    let cur = idx
+    let guard = 0u64
+    while guard <= d.nodes.len() {
+        out.push(cur)
+        if cur >= d.nodes.len() { break }
+        let pname = d.nodes[cur].parent.clone()
+        if pname == "" { break }
+        let nxt = se_find(d, pname)
+        let have = false
+        if nxt is .None { break }
+        let nv = 0u64
+        if nxt is .Some(v) { nv = v }
+        if nv == cur { break }
+        cur = nv
+        guard = guard + 1u64
+    }
+    return out
+}
+
+/// Same-parent nodes excluding self (roots' siblings are the other roots),
+/// insertion order. Unknown idx: empty.
+pub fn se_siblings(d: SceneDoc, idx: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if idx >= d.nodes.len() { return out }
+    let pname = d.nodes[idx].parent.clone()
+    let i = 0u64
+    while i < d.nodes.len() {
+        if i != idx && d.nodes[i].parent == pname { out.push(i) }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Size of the subtree rooted at `idx` (including self); 0 for unknown.
+pub fn se_subtree_size(d: SceneDoc, idx: u64) -> u64 {
+    if idx >= d.nodes.len() { return 0u64 }
+    let total = 1u64
+    let kids = se_children(d, idx)
+    let k = 0u64
+    while k < kids.len() {
+        total = total + se_subtree_size(d, kids[k])
+        k = k + 1u64
+    }
+    return total
+}
+
+/// One flattened tree row: depth + node index.
+@derive(Copy)
+pub struct SeRow {
+    pub depth: u64
+    pub node: u64
+}
+
+/// Depth-first pre-order flattening of the whole forest (roots in insertion
+/// order, each subtree's children in insertion order) - the node-tree panel's
+/// row source. Iterative with an explicit stack (reverse-pushed children),
+/// bounded by node count.
+pub fn se_tree_rows(d: SceneDoc) -> Vec<SeRow> {
+    let rows = Vec.new<SeRow>()
+    let stack = Vec.new<SeRow>()
+    let roots = se_roots(d)
+    let r = roots.len()
+    while r > 0u64 {
+        r = r - 1u64
+        stack.push(SeRow { depth: 0u64, node: roots[r] })
+    }
+    let guard = 0u64
+    while stack.len() > 0u64 && guard <= d.nodes.len() * 2u64 + 2u64 {
+        guard = guard + 1u64
+        let last = stack.len() - 1u64
+        let row = stack[last]
+        // Pop by rebuilding without the last element (Vec pop-free style).
+        let kept = Vec.new<SeRow>()
+        let i = 0u64
+        while i < last {
+            kept.push(stack[i])
+            i = i + 1u64
+        }
+        stack = kept
+        rows.push(row)
+        let kids = se_children(d, row.node)
+        let k = kids.len()
+        while k > 0u64 {
+            k = k - 1u64
+            stack.push(SeRow { depth: row.depth + 1u64, node: kids[k] })
+        }
+    }
+    return rows
+}
+
+/// All property records owned by node `idx`, insertion order.
+pub fn se_props_of(d: SceneDoc, idx: u64) -> Vec<SiProp> {
+    let out = Vec.new<SiProp>()
+    let i = 0u64
+    while i < d.props.len() {
+        if d.props[i].node == idx { out.push(d.props[i].clone()) }
+        i = i + 1u64
+    }
+    return out
+}
+
+// ------------------------------------------------- Field editing ---
+
+/// Whitelisted numeric node fields an editor may write (transform components,
+/// body scalars, mesh index). Bool-ish fields take 0.0/1.0. Returns the
+/// current value or None for unknown keys / unknown node.
+pub fn se_get_field(d: SceneDoc, idx: u64, key: str) -> Option<f32> {
+    if idx >= d.nodes.len() { return .None }
+    let n = d.nodes[idx]
+    if key == "px" { return .Some(n.px) }
+    if key == "py" { return .Some(n.py) }
+    if key == "pz" { return .Some(n.pz) }
+    if key == "qx" { return .Some(n.qx) }
+    if key == "qy" { return .Some(n.qy) }
+    if key == "qz" { return .Some(n.qz) }
+    if key == "qw" { return .Some(n.qw) }
+    if key == "body_half" { return .Some(n.body_half) }
+    if key == "body_grav" { return .Some(n.body_grav) }
+    if key == "mesh" { return .Some(n.mesh.to_f32()) }
+    if key == "has_body" { return .Some(if n.has_body { 1.0f32 } else { 0.0f32 }) }
+    if key == "body_trigger" { return .Some(if n.body_trigger { 1.0f32 } else { 0.0f32 }) }
+    return .None
+}
+
+fn se_field_whitelisted(key: str) -> bool {
+    return key == "px" || key == "py" || key == "pz"
+        || key == "qx" || key == "qy" || key == "qz" || key == "qw"
+        || key == "body_half" || key == "body_grav" || key == "mesh"
+        || key == "has_body" || key == "body_trigger"
+}
+
+fn se_write_field(mut n: SiNode, key: str, value: f32) {
+    if key == "px" { n.px = value }
+    else if key == "py" { n.py = value }
+    else if key == "pz" { n.pz = value }
+    else if key == "qx" { n.qx = value }
+    else if key == "qy" { n.qy = value }
+    else if key == "qz" { n.qz = value }
+    else if key == "qw" { n.qw = value }
+    else if key == "body_half" { n.body_half = value }
+    else if key == "body_grav" { n.body_grav = value }
+    else if key == "mesh" { n.mesh = value.to_i64() }
+    else if key == "has_body" { n.has_body = value != 0.0f32 }
+    else if key == "body_trigger" { n.body_trigger = value != 0.0f32 }
+}
+
+// ------------------------------------------------- Mutating ops ---
+
+fn se_sel_clamp(mut s: EditorSession) {
+    if s.selected != SE_NO_SEL && s.selected >= s.doc.nodes.len() {
+        s.selected = SE_NO_SEL
+    }
+}
+
+/// Record a snapshot entry around a mutation already applied to `s.doc`:
+/// captures the pre-state (caller must have cloned before mutating) and the
+/// post-state. Refuses at history capacity - callers check first.
+fn se_snap(mut s: EditorSession, move pre: SceneDoc) -> bool {
+    let op = SeOp { kind: SE_OPK_SNAP, cmd: se_empty_cmd(), pre: pre, post: s.doc.clone() }
+    return se_hist_record(mut s.hist, op)
+}
+
+fn se_record_cmd(mut s: EditorSession, move cmd: UndoCmd) -> bool {
+    let op = SeOp { kind: SE_OPK_CMD, cmd: cmd, pre: se_empty_doc(), post: se_empty_doc() }
+    return se_hist_record(mut s.hist, op)
+}
+
+/// New empty document: resets history, selection and dirty flag. NOT
+/// undoable (mainstream editors treat "new scene" as a fresh start).
+pub fn se_reset(mut s: EditorSession) {
+    s.doc = si_doc_new()
+    s.hist = se_hist_new()
+    s.selected = SE_NO_SEL
+    s.dirty = false
+}
+
+/// Replace the whole document in ONE undoable step - the op behind glTF
+/// import ("open asset as scene") and any future drag-in flow. Records a
+/// snapshot entry, so undo restores the previous document exactly; selection
+/// clears (selection is not part of the document, see the module notes).
+pub fn se_replace_doc(mut s: EditorSession, move d: SceneDoc) -> bool {
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    s.doc = d
+    s.selected = SE_NO_SEL
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Append a node under an existing parent name ("_" or "" = root). Refused on
+/// duplicate name, missing parent, empty name, or capacity; records a
+/// UC_ADD_NODE command (ud_load-replayable) and selects the new node.
+pub fn se_add(mut s: EditorSession, move name: str, move parent: str, px: f32, py: f32, pz: f32) -> bool {
+    if name.len() == 0u64 { return false }
+    if se_find(s.doc, name.clone()) is .Some(_) { return false }
+    let par = if parent == "_" { "" } else { parent.clone() }
+    if par.len() > 0u64 {
+        if se_find(s.doc, par.clone()) is .None { return false }
+    }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let n = SiNode { name: name.clone(), parent: par.clone(), px: px, py: py, pz: pz, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    s.doc.nodes.push(n)
+    let idx = s.doc.nodes.len() - 1u64
+    let cmd = UndoCmd { kind: UC_ADD_NODE, node: idx, key: "", value: 0.0f32, prev_value: 0.0f32, name: name, parent: par, px: px, py: py, pz: pz }
+    if !se_record_cmd(mut s, cmd) {
+        // Capacity refusal must leave the document untouched: roll back.
+        let kept = Vec.new<SiNode>()
+        let i = 0u64
+        while i < idx {
+            kept.push(s.doc.nodes[i].clone())
+            i = i + 1u64
+        }
+        s.doc.nodes = kept
+        return false
+    }
+    s.selected = idx
+    s.dirty = true
+    return true
+}
+
+/// Remove the node AT index `idx` and repair the prop table in the same
+/// pass: props owned by the removed node are dropped, props above the hole
+/// shift down by one. This closes the ud_remove_node prop-blindness gap
+/// (which leaves stale indices that silently misattribute properties).
+fn se_drop_node_at(mut d: SceneDoc, idx: u64) {
+    let kept = Vec.new<SiNode>()
+    let i = 0u64
+    while i < d.nodes.len() {
+        if i != idx { kept.push(d.nodes[i].clone()) }
+        i = i + 1u64
+    }
+    d.nodes = kept
+    let repaired = Vec.new<SiProp>()
+    let p = 0u64
+    while p < d.props.len() {
+        let pr = d.props[p]
+        if pr.node == idx {
+            // dropped: the owner is gone
+        } else if pr.node > idx {
+            repaired.push(SiProp { node: pr.node - 1u64, key: pr.key.clone(), value: pr.value })
+        } else {
+            repaired.push(pr.clone())
+        }
+        p = p + 1u64
+    }
+    d.props = repaired
+}
+
+/// Remove a LEAF node (refused while it still has children - the explicit
+/// nt_remove invariant; subtree removal is a deferred follow-up). Repairs the
+/// prop table via se_drop_node_at and records a snapshot entry.
+pub fn se_remove(mut s: EditorSession, idx: u64) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    let kids = se_children(s.doc, idx)
+    if kids.len() > 0u64 { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    se_drop_node_at(mut s.doc, idx)
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    if s.selected == idx { s.selected = SE_NO_SEL }
+    else if s.selected > idx { s.selected = s.selected - 1u64 }
+    se_sel_clamp(mut s)
+    s.dirty = true
+    return true
+}
+
+/// Rename a node; cascades the rename into every child's parent reference
+/// (SceneDoc parents are names, so a bare rename would orphan the subtree).
+/// Refused on unknown index, empty name, or a name collision with ANY node.
+/// Records a snapshot entry.
+pub fn se_rename(mut s: EditorSession, idx: u64, move new_name: str) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    if new_name.len() == 0u64 { return false }
+    let old_name = s.doc.nodes[idx].name.clone()
+    if old_name == new_name { return false }
+    let hit = se_find(s.doc, new_name.clone())
+    if hit is .Some(_) { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    s.doc.nodes[idx].name = new_name.clone()
+    let c = 0u64
+    while c < s.doc.nodes.len() {
+        if c != idx && s.doc.nodes[c].parent == old_name {
+            s.doc.nodes[c].parent = new_name.clone()
+        }
+        c = c + 1u64
+    }
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// True when `candidate` is `idx` itself or lies inside its subtree.
+fn se_in_subtree(d: SceneDoc, idx: u64, candidate: u64) -> bool {
+    let anc = se_ancestors(d, candidate)
+    let i = 0u64
+    while i < anc.len() {
+        if anc[i] == idx { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Move a node under a new parent name ("_" or "" promotes to root). Refused
+/// on: unknown node, self/ descendant cycles (the SceneDoc analogue of
+/// nt_set_parent's cycle rejection), missing parent, and FORWARD references -
+/// SceneDoc requires parents to precede children in record order, so a node
+/// may only move under a parent with a strictly smaller index (documented
+/// MVP limitation; record reordering is a follow-up). Records a snapshot.
+pub fn se_reparent(mut s: EditorSession, idx: u64, move new_parent: str) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    let par = if new_parent == "_" { "" } else { new_parent.clone() }
+    if par.len() > 0u64 {
+        let hit = se_find(s.doc, par.clone())
+        let have = false
+        if hit is .None { return false }
+        let pv = 0u64
+        if hit is .Some(v) { pv = v }
+        if pv == idx { return false }
+        if pv >= idx { return false }
+        if se_in_subtree(s.doc, idx, pv) { return false }
+    }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    s.doc.nodes[idx].parent = par
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Set a scalar property on the SELECTED node (si_set_prop semantics: replace
+/// per node+key, append otherwise). Refused without a selection or at prop
+/// capacity. History entry depends on the key's prior state:
+///   - key EXISTS: a UC_SET_PROP command carrying the previous value, so
+///     undo restores it exactly and the entry stays ud_load-replayable;
+///   - key is NEW: a SNAPSHOT entry instead - the command log cannot express
+///     record DELETION (its undo would leave a 0.0 record behind, the
+///     scene-tool journal's known gap), so the editor core takes the exact
+///     pre/post documents and undo removes the record completely. Documented
+///     consequence: first-set edits do not appear in se_journal()'s CMD list.
+pub fn se_set_prop(mut s: EditorSession, move key: str, value: f32) -> bool {
+    if s.selected == SE_NO_SEL { return false }
+    if key.len() == 0u64 { return false }
+    if s.doc.props.len() >= SI_MAX_PROPS { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let existing = si_get_prop(s.doc, s.selected, key.clone())
+    let prev = existing ?? 0.0f32
+    let node = s.selected
+    if existing is .None {
+        // First-time key: snapshot path for exact deletion-on-undo.
+        let pre = s.doc.clone()
+        if !si_set_prop(mut s.doc, node, key.clone(), value) { return false }
+        if !se_snap(mut s, pre.clone()) {
+            s.doc = pre
+            return false
+        }
+        s.dirty = true
+        return true
+    }
+    if !si_set_prop(mut s.doc, node, key.clone(), value) { return false }
+    // Rollback key captured BEFORE the command moves its own copy into the
+    // history (the defensive branch below is unreachable while the capacity
+    // guards above hold, but must stay correct).
+    let rollback_key = key.clone()
+    let cmd = UndoCmd { kind: UC_SET_PROP, node: node, key: key, value: value, prev_value: prev, name: "", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32 }
+    if !se_record_cmd(mut s, cmd) {
+        // Roll the property back so a refused record leaves no trace.
+        si_set_prop(mut s.doc, node, rollback_key, prev)
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Get a property of the selected node.
+pub fn se_get_prop(s: EditorSession, key: str) -> Option<f32> {
+    if s.selected == SE_NO_SEL { return .None }
+    return si_get_prop(s.doc, s.selected, key)
+}
+
+/// Write a whitelisted numeric field of a node (transform/body/mesh). Refused
+/// on unknown node or non-whitelisted key. Records a snapshot entry.
+pub fn se_set_field(mut s: EditorSession, idx: u64, move key: str, value: f32) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    if !se_field_whitelisted(key) { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    se_write_field(mut s.doc.nodes[idx], key, value)
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Select a node by index; refused out of range.
+pub fn se_select(mut s: EditorSession, idx: u64) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    s.selected = idx
+    return true
+}
+
+pub fn se_deselect(mut s: EditorSession) {
+    s.selected = SE_NO_SEL
+}
+
+// ------------------------------------------------- Undo / redo ---
+
+pub fn se_can_undo(s: EditorSession) -> bool {
+    return s.hist.pos > 0u64
+}
+
+pub fn se_can_redo(s: EditorSession) -> bool {
+    return s.hist.pos < s.hist.ops.len()
+}
+
+/// Undo the last applied entry IN PLACE. CMD entries mirror ud_undo's inverse
+/// application exactly (setprop restores prev_value; addnode removes the node
+/// by name - safe because linear undo unwinds later adds first); SNAP entries
+/// restore the pre-operation document byte-for-byte.
+pub fn se_undo(mut s: EditorSession) -> bool {
+    if s.hist.pos == 0u64 { return false }
+    s.hist.pos = s.hist.pos - 1u64
+    // Clone the entry out before touching the document: the history and the
+    // doc are fields of one session, and an indexed read tied to s.hist
+    // would otherwise block `mut s.doc` borrows below.
+    let op = se_op_clone(s.hist.ops[s.hist.pos].clone())
+    if op.kind == SE_OPK_CMD {
+        let c = op.cmd
+        if c.kind == UC_SET_PROP {
+            si_set_prop(mut s.doc, c.node, c.key.clone(), c.prev_value)
+        } else if c.kind == UC_ADD_NODE {
+            let hit = se_find(s.doc, c.name.clone())
+            if hit is .Some(v) {
+                // Prop-aware removal (ud_remove_node's inverse ignores props;
+                // the editor core keeps the prop table consistent instead).
+                se_drop_node_at(mut s.doc, v)
+            }
+        }
+    } else if op.kind == SE_OPK_SNAP {
+        s.doc = op.pre.clone()
+    }
+    se_sel_clamp(mut s)
+    s.dirty = true
+    return true
+}
+
+/// Redo the next undone entry IN PLACE; mirrors ud_redo for CMD entries and
+/// applies the recorded post-document for SNAP entries.
+pub fn se_redo(mut s: EditorSession) -> bool {
+    if s.hist.pos >= s.hist.ops.len() { return false }
+    let op = se_op_clone(s.hist.ops[s.hist.pos].clone())
+    if op.kind == SE_OPK_CMD {
+        let c = op.cmd.clone()
+        if c.kind == UC_SET_PROP {
+            si_set_prop(mut s.doc, c.node, c.key.clone(), c.value)
+        } else if c.kind == UC_ADD_NODE {
+            let n = SiNode { name: c.name.clone(), parent: c.parent.clone(), px: c.px, py: c.py, pz: c.pz, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+            s.doc.nodes.push(n)
+        }
+    } else if op.kind == SE_OPK_SNAP {
+        s.doc = op.post.clone()
+    }
+    s.hist.pos = s.hist.pos + 1u64
+    se_sel_clamp(mut s)
+    s.dirty = true
+    return true
+}
+
+// ------------------------------------------------- Validation ---
+
+/// Human-readable diagnostic lines (one per diagnostic; "clean" when the
+/// document is instantiable). Mirrors the scene-tool report mapping:
+/// 0 dangling parent, 1 duplicate name, 2 bad mesh, 3 bad prop ref.
+pub fn se_diag_text(d: SceneDoc) -> str {
+    let diags = si_validate(d)
+    if diags.len() == 0u64 {
+        return "clean\n"
+    }
+    let out = ""
+    let i = 0u64
+    while i < diags.len() {
+        let code = if diags[i].code == 0u64 { "dangling-parent" } else { if diags[i].code == 1u64 { "duplicate-name" } else { if diags[i].code == 2u64 { "bad-mesh" } else { "bad-prop-ref" } } }
+        out.push(code)
+        out.push(" node=")
+        std.text.push_u64(mut out, diags[i].node)
+        out.push("\n")
+        i = i + 1u64
+    }
+    return out
+}
+
+/// True when the document carries no diagnostics (instantiable).
+pub fn se_valid(d: SceneDoc) -> bool {
+    return si_validate(d).len() == 0u64
+}
+
+// ------------------------------------------------- Dispatch ---
+
+/// Apply a parsed command to the session. Pure document operations only;
+/// I/O-bound opcodes (OPEN/SAVE/IMPORT_GLB/QUIT/STATUS) are refused here and
+/// dispatched by the editor app, which owns the filesystem and mesh tables.
+/// Returns SE_OK / SE_REFUSED; SE_BADLINE is produced by the caller when
+/// se_parse_command returned None.
+pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
+    if cmd.op == SE_OP_NEW {
+        se_reset(mut s)
+        s.path = ""
+        return SE_OK
+    }
+    if cmd.op == SE_OP_ADD {
+        let ok = se_add(mut s, cmd.a.clone(), cmd.b.clone(), cmd.num, cmd.py, cmd.pz)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_REMOVE {
+        let ok = se_remove(mut s, cmd.num.to_u64())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_RENAME {
+        let ok = se_rename(mut s, cmd.num.to_u64(), cmd.a.clone())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_REPARENT {
+        let ok = se_reparent(mut s, cmd.num.to_u64(), cmd.a.clone())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_SETPROP {
+        let ok = se_set_prop(mut s, cmd.a.clone(), cmd.num)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_SETFIELD {
+        let ok = se_set_field(mut s, cmd.num.to_u64(), cmd.a.clone(), cmd.py)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_SELECT {
+        let ok = se_select(mut s, cmd.num.to_u64())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_UNDO {
+        return if se_undo(mut s) { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_REDO {
+        return if se_redo(mut s) { SE_OK } else { SE_REFUSED }
+    }
+    return SE_REFUSED
+}

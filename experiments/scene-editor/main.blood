@@ -1,0 +1,448 @@
+namespace scene.editor
+
+// NiubeeGame Scene Editor (Arc D, stage 2): a functional scene-editor MVP
+// windowed app composing the engine's OWN kernels - the runtime UI widgets
+// (render.blood: TreeView/MenuBar/PopMenu/framebuffer text/software 3D
+// raster) driven by the pure editor core (niubee.runtime se_* operations +
+// si_* document layer + editor_undo command format).
+//
+// Architecture (m0/m2-window host pattern, with m2's external-slot display):
+//   - the loop owns the AUTHORITATIVE EditorSession (not Copy, too big for
+//     pkg/ui State);
+//   - every frame renders the whole editor into one niubee.runtime
+//     Framebuffer and uploads it as a BGRA... Rgba8 external image slot;
+//     pkg/ui only hosts the window and routes keys (this also sidesteps the
+//     documented pkg/ui limitation that dynamic text nodes freeze under the
+//     manual loop - all dynamic content lives in the uploaded image);
+//   - input arrives as Msg -> State requests (Copy-safe opcode + f32 arg);
+//     the loop executes each request through the SAME se_run_cmd dispatch
+//     the headless hook uses.
+//
+// Headless test hook (the load-bearing verification path):
+//   NIUBEE_SCENE_EDITOR_SCRIPT=<file>  run one command per line (the
+//       se_parse_command grammar plus app-level open/save/importglb/status),
+//       rendering + presenting offscreen after every step, then exit.
+//   NIUBEE_SCENE_EDITOR_SCENE=<file>   open this scene before the script.
+//   NIUBEE_SCENE_EDITOR_OUT=<dir>      artifact directory (BMP witness).
+//   NIUBEE_SCENE_EDITOR_STRICT=1       any refused/bad line fails the run.
+//   Every step prints "[se] ..." marker lines the check script greps; the
+//   saved-scene files are the element-wise oracle witnesses (compared by
+//   scripts/scene-editor-check.sh, optionally through scene-tool's dump).
+//
+// Interactive keys: ESC quit/close-menu · Up/Down select · Del/Backspace
+// remove · 'a' add node (auto-named under selection) · 'z'/'y' undo/redo ·
+// 's' save · 'n' new · 'o' open (NIUBEE_SCENE_EDITOR_SCENE) · 'f'/'e' File/
+// Edit menus (arrows navigate, Enter runs) · ',' '.' nudge X · '[' ']'
+// nudge Y. Rename/reparent/typed property edits live in the script grammar
+// (no inline text field in the MVP - documented gap).
+
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, Del, Add, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR }
+
+/// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
+/// NAME, which the Copy-safe State cannot carry - the loop resolves the
+/// current value and issues a real SETFIELD instead.
+const SE_APP_NUDGE_X: u64 = 100u64
+const SE_APP_NUDGE_Y: u64 = 101u64
+
+/// Request sentinel (distinct from every opcode).
+const SE_REQ_NONE: u64 = 18446744073709551615u64
+
+/// External image slot carrying the editor framebuffer (m2-window pattern).
+const SE_SLOT: u32 = 1u32
+
+/// Compact Copy mirror of session state for pkg/ui (m2's lesson: the UI-side
+/// State must stay small and Copy; the loop owns the authoritative session).
+@derive(Copy) struct State {
+    req: u64
+    arg: f32
+    menu_open: u64
+    menu_sel: u64
+    sel: u64
+    n_nodes: u64
+    dirty: bool
+    frames: u64
+}
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+fn st_new() -> State {
+    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64 }
+}
+
+/// Sync the Copy mirror from the authoritative session.
+fn st_sync(mut s: State, sess: niubee.runtime.EditorSession) {
+    s.sel = sess.selected
+    s.n_nodes = sess.doc.nodes.len()
+    s.dirty = sess.dirty
+}
+
+fn se_op_name(op: u64) -> str {
+    if op == niubee.runtime.SE_OP_NEW { return "new" }
+    if op == niubee.runtime.SE_OP_OPEN { return "open" }
+    if op == niubee.runtime.SE_OP_SAVE { return "save" }
+    if op == niubee.runtime.SE_OP_ADD { return "add" }
+    if op == niubee.runtime.SE_OP_REMOVE { return "remove" }
+    if op == niubee.runtime.SE_OP_RENAME { return "rename" }
+    if op == niubee.runtime.SE_OP_REPARENT { return "reparent" }
+    if op == niubee.runtime.SE_OP_SETPROP { return "setprop" }
+    if op == niubee.runtime.SE_OP_SELECT { return "select" }
+    if op == niubee.runtime.SE_OP_UNDO { return "undo" }
+    if op == niubee.runtime.SE_OP_REDO { return "redo" }
+    if op == niubee.runtime.SE_OP_IMPORT_GLB { return "importglb" }
+    if op == niubee.runtime.SE_OP_QUIT { return "quit" }
+    if op == niubee.runtime.SE_OP_STATUS { return "status" }
+    if op == niubee.runtime.SE_OP_SETFIELD { return "setfield" }
+    if op == SE_APP_NUDGE_X { return "nudge-x" }
+    if op == SE_APP_NUDGE_Y { return "nudge-y" }
+    return "?"
+}
+
+// ------------------------------------------------- Command dispatch ---
+
+/// Run one command against the session: I/O-bound opcodes (open/save/
+/// importglb/status) dispatch here; pure document ops delegate to the core's
+/// se_apply. `meshes` is the editor mesh table (preview + glTF import);
+/// importglb APPENDS imported meshes and remaps the document's mesh indices
+/// into the table. Returns the core result code (SE_OK / SE_REFUSED);
+/// internal failures propagate as errors (the caller counts them).
+fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeCommand, mut meshes: Vec<niubee.runtime.Mesh>) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let op = cmd.op
+    if op == niubee.runtime.SE_OP_OPEN {
+        let text = std.sys.Fs.read_text(cmd.a.clone())?
+        let opened = niubee.runtime.se_open_text(text)
+        if opened is .None {
+            say("[se] refused op=open path=${cmd.a} reason=unparseable\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let ns = opened ?? niubee.runtime.se_new()
+        sess = ns
+        sess.path = cmd.a.clone()
+        sess.dirty = false
+        say("[se] opened nodes=${sess.doc.nodes.len()} props=${sess.doc.props.len()} path=${cmd.a}\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == niubee.runtime.SE_OP_SAVE {
+        let path = if cmd.a.len() > 0u64 { cmd.a.clone() } else { sess.path.clone() }
+        if path.len() == 0u64 {
+            say("[se] refused op=save reason=nopath\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let text = niubee.runtime.se_save_text(sess)
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        sess.path = path.clone()
+        sess.dirty = false
+        say("[se] saved path=${path} nodes=${sess.doc.nodes.len()} props=${sess.doc.props.len()} bytes=${text.len()}\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == niubee.runtime.SE_OP_IMPORT_GLB {
+        let raw = std.sys.Fs.read(cmd.a.clone())?
+        let imp_opt = niubee.runtime.gltf_import_option(raw.view_of())
+        if imp_opt is .Some(imp) {
+            // Extract per-node mesh-record bindings and the RAW local-space
+            // geometries BEFORE the doc conversion consumes the import. Raw
+            // (not world-baked) geometry keeps the preview live: instances
+            // are placed at each node's editable local transform, so px/py/
+            // pz/quaternion edits move the rendered geometry. Hierarchy-
+            // composed transforms are a documented MVP limitation (flat
+            // application only). gltf_to_scene_doc preserves node order 1:1,
+            // so doc node i corresponds to imp node i.
+            let binds = Vec.new<i64>()
+            let bi = 0u64
+            while bi < imp.nodes.len() {
+                binds.push(imp.nodes[bi].mesh)
+                bi = bi + 1u64
+            }
+            let raws = Vec.new<niubee.runtime.Mesh>()
+            let ri = 0u64
+            while ri < imp.meshes.len() {
+                raws.push(imp.meshes[ri].mesh.clone())
+                ri = ri + 1u64
+            }
+            let doc = niubee.runtime.gltf_to_scene_doc(imp)
+            let offset = meshes.len()
+            let i = 0u64
+            while i < doc.nodes.len() && i < binds.len() {
+                if binds[i] >= 0i64 {
+                    doc.nodes[i].mesh = offset.to_i64() + binds[i]
+                }
+                i = i + 1u64
+            }
+            let m = 0u64
+            while m < raws.len() {
+                meshes.push(raws[m].clone())
+                m = m + 1u64
+            }
+            let ok = niubee.runtime.se_replace_doc(mut sess, doc)
+            if !ok {
+                say("[se] refused op=importglb reason=history-full\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            say("[se] imported glb path=${cmd.a} nodes=${sess.doc.nodes.len()} meshes_appended=${raws.len()} offset=${offset}\n")?
+            return niubee.runtime.SE_OK
+        }
+        say("[se] refused op=importglb path=${cmd.a} reason=bad-glb\n")?
+        return niubee.runtime.SE_REFUSED
+    }
+    if op == niubee.runtime.SE_OP_STATUS {
+        let report = niubee.runtime.se_diag_text(sess.doc)
+        say("[se] status ${report}")?
+        return niubee.runtime.SE_OK
+    }
+    if op == SE_APP_NUDGE_X || op == SE_APP_NUDGE_Y {
+        if sess.selected == niubee.runtime.SE_NO_SEL {
+            say("[se] refused op=${op} reason=noselection\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let key = if op == SE_APP_NUDGE_X { "px".clone() } else { "py".clone() }
+        let cur = niubee.runtime.se_get_field(sess.doc, sess.selected, key.clone()) ?? 0.0f32
+        let ok = niubee.runtime.se_set_field(mut sess, sess.selected, key, cur + cmd.num)
+        return if ok { niubee.runtime.SE_OK } else { niubee.runtime.SE_REFUSED }
+    }
+    // Pure document ops: core dispatch.
+    return niubee.runtime.se_apply(mut sess, cmd)
+}
+
+// ------------------------------------------------- pkg/ui wiring ---
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+    v.key(ui.KeyIn.Up, ui.Mods {}, .NavUp)
+    v.key(ui.KeyIn.Down, ui.Mods {}, .NavDown)
+    v.key(ui.KeyIn.Delete, ui.Mods {}, .Del)
+    v.key(ui.KeyIn.Backspace, ui.Mods {}, .Del)
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .MenuEnter)
+    v.key(ui.KeyIn.Char { ch: 97 }, ui.Mods {}, .Add)      // a
+    v.key(ui.KeyIn.Char { ch: 122 }, ui.Mods {}, .Undo)    // z
+    v.key(ui.KeyIn.Char { ch: 121 }, ui.Mods {}, .Redo)    // y
+    v.key(ui.KeyIn.Char { ch: 115 }, ui.Mods {}, .Save)    // s
+    v.key(ui.KeyIn.Char { ch: 110 }, ui.Mods {}, .New)     // n
+    v.key(ui.KeyIn.Char { ch: 111 }, ui.Mods {}, .Open)    // o
+    v.key(ui.KeyIn.Char { ch: 102 }, ui.Mods {}, .MenuFile) // f
+    v.key(ui.KeyIn.Char { ch: 101 }, ui.Mods {}, .MenuEdit) // e
+    v.key(ui.KeyIn.Char { ch: 44 }, ui.Mods {}, .NudgeXL)  // ,
+    v.key(ui.KeyIn.Char { ch: 46 }, ui.Mods {}, .NudgeXR)  // .
+    v.key(ui.KeyIn.Char { ch: 91 }, ui.Mods {}, .NudgeYL)  // [
+    v.key(ui.KeyIn.Char { ch: 93 }, ui.Mods {}, .NudgeYR)  // ]
+    let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 18u8, 28u8, 1.0)), pad: ui.Insets.all(0.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
+        v.image("editor", ui.Size { w: SE_WIN_W.to_f32(), h: SE_WIN_H.to_f32() }, ui.ImageId.external(ui.ExternalSlot { raw: SE_SLOT }))
+    }
+}
+
+/// Linear selection navigation over insertion-order indices (the tree panel
+/// shows pre-order rows; index navigation is the documented MVP simplification
+/// - hierarchy-aware navigation is a follow-up).
+fn st_nav(mut s: State, dir: i64) {
+    if s.n_nodes == 0u64 { return }
+    let cur = s.sel
+    let next = 0u64
+    if cur == niubee.runtime.SE_NO_SEL {
+        next = if dir > 0i64 { 0u64 } else { s.n_nodes - 1u64 }
+    } else {
+        let cand = cur.to_i64() + dir
+        if cand < 0i64 { next = 0u64 }
+        else if cand.to_u64() >= s.n_nodes { next = s.n_nodes - 1u64 }
+        else { next = cand.to_u64() }
+    }
+    s.sel = next
+    s.req = niubee.runtime.SE_OP_SELECT
+    s.arg = next.to_f32()
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Quit => {
+            if s.menu_open != SE_MENU_NONE { s.menu_open = SE_MENU_NONE } else { cmds.quit() }
+        }
+        .NavUp => {
+            if s.menu_open != SE_MENU_NONE { if s.menu_sel > 0u64 { s.menu_sel = s.menu_sel - 1u64 } } else { st_nav(mut s, -1i64) }
+        }
+        .NavDown => {
+            if s.menu_open != SE_MENU_NONE { if s.menu_sel < 3u64 { s.menu_sel = s.menu_sel + 1u64 } } else { st_nav(mut s, 1i64) }
+        }
+        .Del => {
+            if s.sel != niubee.runtime.SE_NO_SEL { s.req = niubee.runtime.SE_OP_REMOVE; s.arg = s.sel.to_f32() }
+        }
+        .Add => { s.req = niubee.runtime.SE_OP_ADD }
+        .Undo => { s.req = niubee.runtime.SE_OP_UNDO }
+        .Redo => { s.req = niubee.runtime.SE_OP_REDO }
+        .Save => { s.req = niubee.runtime.SE_OP_SAVE }
+        .New => { s.req = niubee.runtime.SE_OP_NEW }
+        .Open => { s.req = niubee.runtime.SE_OP_OPEN }
+        .MenuFile => {
+            if s.menu_open == 0u64 { s.menu_open = SE_MENU_NONE } else { s.menu_open = 0u64; s.menu_sel = 0u64 }
+        }
+        .MenuEdit => {
+            if s.menu_open == 1u64 { s.menu_open = SE_MENU_NONE } else { s.menu_open = 1u64; s.menu_sel = 0u64 }
+        }
+        .MenuEnter => {
+            if s.menu_open == 0u64 {
+                if s.menu_sel == 0u64 { s.req = niubee.runtime.SE_OP_NEW }
+                else if s.menu_sel == 1u64 { s.req = niubee.runtime.SE_OP_OPEN }
+                else if s.menu_sel == 2u64 { s.req = niubee.runtime.SE_OP_SAVE }
+                else if s.menu_sel == 3u64 { cmds.quit() }
+            } else if s.menu_open == 1u64 {
+                if s.menu_sel == 0u64 { s.req = niubee.runtime.SE_OP_ADD }
+                else if s.menu_sel == 1u64 { if s.sel != niubee.runtime.SE_NO_SEL { s.req = niubee.runtime.SE_OP_REMOVE; s.arg = s.sel.to_f32() } }
+                else if s.menu_sel == 2u64 { s.req = niubee.runtime.SE_OP_UNDO }
+                else if s.menu_sel == 3u64 { s.req = niubee.runtime.SE_OP_REDO }
+            }
+            s.menu_open = SE_MENU_NONE
+        }
+        .NudgeXL => { s.req = SE_APP_NUDGE_X; s.arg = -0.5f32 }
+        .NudgeXR => { s.req = SE_APP_NUDGE_X; s.arg = 0.5f32 }
+        .NudgeYL => { s.req = SE_APP_NUDGE_Y; s.arg = -0.5f32 }
+        .NudgeYR => { s.req = SE_APP_NUDGE_Y; s.arg = 0.5f32 }
+    }
+    move cmds
+}
+
+/// Translate a pending State request into a SeCommand (ADD auto-names under
+/// the selection; nudges resolve their field value here).
+fn st_request_cmd(s: State, sess: niubee.runtime.EditorSession) -> niubee.runtime.SeCommand {
+    let c = niubee.runtime.SeCommand { op: s.req, a: "", b: "", num: s.arg, py: 0.0f32, pz: 0.0f32 }
+    if s.req == niubee.runtime.SE_OP_ADD {
+        let name = "Node".clone()
+        std.text.push_u64(mut name, sess.doc.nodes.len())
+        let parent = "_"
+        if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
+            c.b = sess.doc.nodes[sess.selected].name.clone()
+        } else {
+            c.b = parent
+        }
+        c.a = name
+        c.num = 0.0f32
+    }
+    return c
+}
+
+// ------------------------------------------------- Windowed loop ---
+
+fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let sh = ui.Window.open(SE_WIN_W.to_f32(), SE_WIN_H.to_f32(), "NiubeeGame Scene Editor", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(64, SE_WIN_W.to_f32(), SE_WIN_H.to_f32())
+    let text = ui.OutlineText { advance: 8.5 }
+    let sess = niubee.runtime.se_new()
+    let meshes = Vec.new<niubee.runtime.Mesh>()
+    let st = st_new()
+    let msg = "READY - KEYS: A ADD Z UNDO Y REDO S SAVE F/E MENUS".clone()
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let open = true
+    while open {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+        open = sh.poll_inputs_with(2u64, mut into, mut scene, mut st, text, draw, on)
+        if !open { break }
+        // Execute a pending input request against the authoritative session.
+        if st.req != SE_REQ_NONE {
+            let cmd = st_request_cmd(st, sess)
+            let rc = se_run_cmd(mut sess, cmd, mut meshes)?
+            let opname = se_op_name(cmd.op)
+            if rc == niubee.runtime.SE_OK { msg = "OK ${opname}".clone() } else { msg = "REFUSED ${opname}".clone() }
+            st.req = SE_REQ_NONE
+            st_sync(mut st, sess)
+        }
+        // Render the editor frame and upload it through the external slot.
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone())
+        let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
+        let kind = scene.step_with(st, mut sh, text, draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+            st.frames += 1u64
+        }
+    }
+    say("[se] window closed frames=${st.frames}\n")?
+    0u8
+}
+
+// ------------------------------------------------- Headless hook ---
+
+fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let scene = ui.Scene.open<Msg>(64, SE_WIN_W.to_f32(), SE_WIN_H.to_f32())
+    let text = ui.OutlineText { advance: 8.5 }
+    let st = st_new()
+    let sess = niubee.runtime.se_new()
+    let meshes = Vec.new<niubee.runtime.Mesh>()
+    let out_dir = std.sys.Env.var("NIUBEE_SCENE_EDITOR_OUT") ?? "."
+    let strict = std.sys.Env.var("NIUBEE_SCENE_EDITOR_STRICT").is_some()
+    // Optional seed scene.
+    let seed = std.sys.Env.var("NIUBEE_SCENE_EDITOR_SCENE")
+    if seed is .Some(p) {
+        let cmd = niubee.runtime.SeCommand { op: niubee.runtime.SE_OP_OPEN, a: p.clone(), b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32 }
+        let rc = se_run_cmd(mut sess, cmd, mut meshes)?
+        if rc != niubee.runtime.SE_OK {
+            say("[se] checks failed fails=1 reason=seed-open\n")?
+            return 1u8
+        }
+        st_sync(mut st, sess)
+    }
+    let script_path = std.sys.Env.var("NIUBEE_SCENE_EDITOR_SCRIPT") ?? ""
+    if script_path.len() == 0u64 {
+        say("[se] checks failed fails=1 reason=no-script\n")?
+        return 1u8
+    }
+    let script = std.sys.Fs.read_text(script_path)?
+    let lines = script.lines()
+    let fails = 0u64
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 { i = i + 1u64; continue }
+        if line.byte(0u64) == 35u8 { i = i + 1u64; continue } // '#' comment
+        let parsed = niubee.runtime.se_parse_command(line)
+        if parsed is .Some(cmd) {
+            let rc = se_run_cmd(mut sess, cmd, mut meshes)?
+            let opname = se_op_name(cmd.op)
+            if rc == niubee.runtime.SE_OK {
+                say("[se] ok line=${i} op=${opname}\n")?
+            } else {
+                say("[se] refused line=${i} op=${opname} rc=${rc}\n")?
+                fails = fails + 1u64
+            }
+            st_sync(mut st, sess)
+            // Exercise the full render+present path once per step (offscreen).
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone())
+            let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
+            let kind = scene.step_with(st, mut sh, text, draw)
+            let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+            st.frames += 1u64
+        } else {
+            say("[se] badline line=${i} text=${line}\n")?
+            fails = fails + 1u64
+        }
+        i = i + 1u64
+    }
+    // BMP witness of the final frame.
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone())
+    let bmp = niubee.runtime.fb_to_bmp(fb)
+    let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
+    std.sys.Fs.write(bmp_path, bmp)?
+    say("[se] bmp=written path=${bmp_path} bytes=${bmp.len()}\n")?
+    say("[se] journal ${niubee.runtime.se_journal(sess.hist)}\n")?
+    say("[se] frames=${st.frames} nodes=${sess.doc.nodes.len()} props=${sess.doc.props.len()} valid=${niubee.runtime.se_valid(sess.doc)}\n")?
+    let effective = if strict { fails } else { 0u64 }
+    // Internal errors (IO/parse propagation above) already returned early;
+    // refusals count only in strict mode so scenarios can pin refusal forms.
+    if effective == 0u64 {
+        say("[se] checks green fails=0 strict=${strict}\n")?
+        return 0u8
+    }
+    say("[se] checks failed fails=${fails} strict=${strict}\n")?
+    1u8
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    // Headless scripted mode: the check hook drives the SAME dispatch and
+    // render path without a display (m0-window's headless precedent).
+    if std.sys.Env.var("NIUBEE_SCENE_EDITOR_SCRIPT").is_some() {
+        let r = provide { ui.WindowHost } { run_headless()? }
+        return r
+    }
+    let r = provide { ui.WindowHost } { run_window()? }
+    return r
+}

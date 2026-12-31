@@ -1,0 +1,285 @@
+namespace scene.editor
+
+// Scene editor frame renderer (Arc D, stage 2): composes the engine's OWN UI
+// kernels into the editor window's pixels - every panel is drawn from
+// niubee.runtime primitives, nothing here invents a rendering path:
+//
+//   node tree panel   -> TreeView kernel (tv_add/tv_toggle + uir_draw_tree)
+//                        over se_tree_rows, selection accent behind the row
+//   menu bar          -> MenuBar kernel (mb_add_menu + uir_draw_menubar),
+//                        open dropdown through PopMenu (pm_select +
+//                        uir_draw_popmenu)
+//   property panel    -> framebuffer font text (fb_draw_text) over
+//                        se_get_field/se_props_of data
+//   status line       -> fb_draw_text over se_diag_text (validation)
+//   3D preview pane   -> mesh-node rasterization (rcam_new/rscene_new/
+//                        rscene_compile/rplan_rasterize) into a sub-buffer,
+//                        blitted through fb_blit_region (scene-tool's
+//                        picture-in-picture precedent)
+//
+// Pure functions of session state: identical state renders identical pixels
+// (the determinism contract the check script pins at the BMP level). The
+// bitmap font is uppercase-only (font.blood CHARSET has no case folding),
+// so all painted text goes through se_upper first.
+
+/// Window size (pixels == points; the editor fills the window with one
+/// uploaded framebuffer image, m2-window's external-slot pattern).
+pub const SE_WIN_W: u64 = 960u64
+pub const SE_WIN_H: u64 = 600u64
+
+/// Menu-bar sentinel: no menu open.
+pub const SE_MENU_NONE: u64 = 18446744073709551615u64
+
+// Panel geometry (pixels).
+const MENUBAR_H: u64 = 20u64
+const TREE_X: u64 = 4u64
+const TREE_W: u64 = 276u64
+const PROP_X: u64 = 288u64
+const PROP_W: u64 = 344u64
+const PREV_X: u64 = 640u64
+const PREV_W: u64 = 316u64
+const PREV_Y: u64 = 24u64
+const PREV_H: u64 = 296u64
+const ROW_H: u64 = 12u64
+const INDENT: u64 = 10u64
+const STATUS_Y: u64 = 584u64
+
+// Palette (dark editor chrome).
+const BG_R: u8 = 22u8
+const BG_G: u8 = 24u8
+const BG_B: u8 = 30u8
+const PANEL_R: u8 = 30u8
+const PANEL_G: u8 = 33u8
+const PANEL_B: u8 = 42u8
+const INK_R: u8 = 225u8
+const INK_G: u8 = 228u8
+const INK_B: u8 = 235u8
+const DIM_R: u8 = 130u8
+const DIM_G: u8 = 136u8
+const DIM_B: u8 = 150u8
+const ACC_R: u8 = 60u8
+const ACC_G: u8 = 90u8
+const ACC_B: u8 = 160u8
+const WARN_R: u8 = 220u8
+const WARN_G: u8 = 120u8
+const WARN_B: u8 = 60u8
+
+/// Uppercase ASCII for the case-insensitive bitmap font (font.blood's
+/// charset has no folding; lowercase would paint as blanks). Fail-closed:
+/// unparseable byte conversions fall back to the original text.
+fn se_upper(text: str) -> str {
+    let src = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < src.len() {
+        let b = src[i]
+        let folded = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        out.push_byte(folded)
+        i = i + 1u64
+    }
+    return try { out.to_str()? } catch { _ => text }
+}
+
+fn se_text(mut fb: niubee.runtime.Framebuffer, text: str, x: f32, y: f32, sc: f32, r: u8, g: u8, b: u8) {
+    niubee.runtime.fb_draw_text(mut fb, se_upper(text), x, y, sc, r, g, b)
+}
+
+/// Build the TreeView for the document: one row per se_tree_rows entry,
+/// parents mapped to their row position (-1 for roots). Rebuilt per frame -
+//  expansion state resets to all-expanded (collapse toggling deferred).
+fn se_build_tree(d: niubee.runtime.SceneDoc, rows: Vec<niubee.runtime.SeRow>, mut tv: niubee.runtime.TreeView) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    let i = 0u64
+    while i < rows.len() {
+        let row = rows[i]
+        let parent_row = -1i64
+        let n = d.nodes[row.node]
+        if n.parent.len() > 0u64 {
+            // Locate the parent node's row position.
+            let pidx = niubee.runtime.se_find(d, n.parent.clone())
+            if pidx is .Some(pi) {
+                let j = 0u64
+                while j < rows.len() {
+                    if rows[j].node == pi { parent_row = j.to_i64(); break }
+                    j = j + 1u64
+                }
+            }
+        }
+        let id = niubee.runtime.tv_add(mut tv, parent_row, d.nodes[row.node].name.clone())
+        ids.push(id)
+        i = i + 1u64
+    }
+    return ids
+}
+
+/// Node tree panel: header, selection accent, TreeView kernel rows.
+fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64) {
+    // Panel spans from below the menu bar to above the status line.
+    niubee.runtime.fb_fill_rect(mut fb, TREE_X, MENUBAR_H + 4u64, TREE_W, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
+    se_text(mut fb, "SCENE HIERARCHY", 10.0f32, 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+    let rows = niubee.runtime.se_tree_rows(d)
+    // Selection accent behind the selected node's row.
+    if selected != niubee.runtime.SE_NO_SEL {
+        let i = 0u64
+        while i < rows.len() {
+            if rows[i].node == selected {
+                let ry = 44u64 + i * ROW_H
+                niubee.runtime.fb_fill_rect(mut fb, TREE_X + 2u64, ry, TREE_W - 4u64, ROW_H, ACC_R, ACC_G, ACC_B)
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    let tv = niubee.runtime.tv_new()
+    let _ids = se_build_tree(d, rows, mut tv)
+    let _drawn = niubee.runtime.uir_draw_tree(mut fb, tv, 8u64, 44u64, ROW_H, INDENT)
+}
+
+/// Property panel: selected node's identity, whitelisted fields and its
+/// inspector properties (key: value lines - the font has no '=' glyph).
+fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64) {
+    niubee.runtime.fb_fill_rect(mut fb, PROP_X, MENUBAR_H + 4u64, PROP_W, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
+    se_text(mut fb, "PROPERTIES", 294.0f32, 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+    if selected == niubee.runtime.SE_NO_SEL || selected >= d.nodes.len() {
+        se_text(mut fb, "NO NODE SELECTED", 294.0f32, 48.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+        return
+    }
+    let nname = d.nodes[selected].name.clone()
+    let nparent = d.nodes[selected].parent.clone()
+    se_text(mut fb, "NODE ${selected}", 294.0f32, 46.0f32, 1.0f32, INK_R, INK_G, INK_B)
+    se_text(mut fb, "NAME: ${nname}", 294.0f32, 60.0f32, 1.0f32, INK_R, INK_G, INK_B)
+    let plabel = if nparent.len() == 0u64 { "-" } else { nparent }
+    se_text(mut fb, "PARENT: ${plabel}", 294.0f32, 74.0f32, 1.0f32, INK_R, INK_G, INK_B)
+    // Transform + body fields (whitelisted editor-editable set).
+    let keys = Vec.new<str>()
+    keys.push("px".clone()); keys.push("py".clone()); keys.push("pz".clone())
+    keys.push("qx".clone()); keys.push("qy".clone()); keys.push("qz".clone()); keys.push("qw".clone())
+    keys.push("body_half".clone()); keys.push("body_grav".clone())
+    keys.push("mesh".clone()); keys.push("has_body".clone())
+    let y = 96.0f32
+    let k = 0u64
+    while k < keys.len() {
+        let kname = keys[k].clone()
+        let v_opt = niubee.runtime.se_get_field(d, selected, kname.clone())
+        let vtxt = ""
+        if v_opt is .Some(v) { vtxt.push("${v}") } else { vtxt.push("-") }
+        se_text(mut fb, "${kname}: ${vtxt}", 294.0f32, y + (k.to_f32() * 14.0f32), 1.0f32, INK_R, INK_G, INK_B)
+        k = k + 1u64
+    }
+    // Inspector properties.
+    let py = y + 11.0f32 * 14.0f32 + 8.0f32
+    se_text(mut fb, "INSPECTOR PROPS", 294.0f32, py, 1.0f32, DIM_R, DIM_G, DIM_B)
+    let props = niubee.runtime.se_props_of(d, selected)
+    if props.len() == 0u64 {
+        se_text(mut fb, "(NONE)", 294.0f32, py + 14.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+    }
+    let p = 0u64
+    while p < props.len() {
+        let pkey = props[p].key.clone()
+        let pval = props[p].value
+        se_text(mut fb, "${pkey}: ${pval}", 294.0f32, py + 14.0f32 + (p.to_f32() * 14.0f32), 1.0f32, INK_R, INK_G, INK_B)
+        p = p + 1u64
+    }
+}
+
+/// 3D preview pane: mesh-bearing nodes rasterized through the engine's
+/// software 3D path into a sub-buffer, blitted into the panel region. Nodes
+/// without a mesh entry contribute nothing; an empty scene shows a hint.
+fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>) {
+    niubee.runtime.fb_fill_rect(mut fb, PREV_X, PREV_Y, PREV_W, PREV_H, 12u8, 13u8, 18u8)
+    let cam = niubee.runtime.rcam_new(niubee.runtime.v3(0.0f32, 0.0f32, 6.0f32), niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 100.0f32)
+    let s = niubee.runtime.rscene_new(cam, niubee.runtime.RLight { dir: niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 })
+    let used = Vec.new<niubee.runtime.Mesh>()
+    let insts = Vec.new<niubee.runtime.RMeshInst>()
+    let i = 0u64
+    while i < d.nodes.len() {
+        let n = d.nodes[i]
+        if n.mesh >= 0i64 && n.mesh.to_u64() < meshes.len() {
+            // Place the instance at the node's local transform; the mesh
+            // table entry carries geometry only.
+            let q = niubee.runtime.Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
+            let t = niubee.runtime.Transform3D { basis: niubee.runtime.basis_from_quat(q), origin: niubee.runtime.v3(n.px, n.py, n.pz) }
+            insts.push(niubee.runtime.RMeshInst { mesh: used.len(), t: t })
+            used.push(meshes[n.mesh.to_u64()])
+        }
+        i = i + 1u64
+    }
+    if used.len() == 0u64 {
+        se_text(mut fb, "PREVIEW: NO MESH NODES", 648.0f32, 32.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+        se_text(mut fb, "IMPORT A GLB OR SET MESH IDX", 648.0f32, 46.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+        return
+    }
+    s.insts = insts
+    let plan = niubee.runtime.rscene_compile(s, used)
+    let sub = niubee.runtime.fb_new(PREV_W - 8u64, PREV_H - 8u64)
+    niubee.runtime.fb_clear(mut sub, 12u8, 13u8, 18u8)
+    let _px = niubee.runtime.rplan_rasterize(mut sub, plan)
+    let _blit = niubee.runtime.fb_blit_region(mut fb, sub, 0u64, 0u64, PREV_W - 8u64, PREV_H - 8u64, PREV_X + 4u64, PREV_Y + 4u64)
+    se_text(mut fb, "PREVIEW (MESH NODES: ${used.len()})", 648.0f32, (PREV_Y + PREV_H).to_f32() + 6.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+}
+
+/// Status line: validation diagnostics (first line), last message, and the
+/// dirty / undo / redo indicators.
+fn se_r_status(mut fb: niubee.runtime.Framebuffer, msg: str, d: niubee.runtime.SceneDoc, dirty: bool, can_undo: bool, can_redo: bool, path: str) {
+    niubee.runtime.fb_fill_rect(mut fb, 0u64, STATUS_Y, SE_WIN_W, SE_WIN_H - STATUS_Y, PANEL_R, PANEL_G, PANEL_B)
+    let diags = niubee.runtime.si_validate(d)
+    if diags.len() > 0u64 {
+        se_text(mut fb, "INVALID: ${diags.len()} DIAG(S) - ${msg}", 8.0f32, 588.0f32, 1.0f32, WARN_R, WARN_G, WARN_B)
+    } else {
+        se_text(mut fb, "VALID - ${msg}", 8.0f32, 588.0f32, 1.0f32, INK_R, INK_G, INK_B)
+    }
+    let flags = if dirty { "*" } else { "" }
+    let undol = if can_undo { "U" } else { "-" }
+    let redol = if can_redo { "R" } else { "-" }
+    let plabel = if path.len() == 0u64 { "UNSAVED" } else { path.clone() }
+    se_text(mut fb, "[${flags}] UNDO:${undol} REDO:${redol} ${plabel}", 560.0f32, 588.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+}
+
+/// Menu bar + optional open dropdown. menu_open: SE_MENU_NONE or a menu
+/// index; menu_sel: highlighted item within the open menu.
+/// The File dropdown's items (built fresh for the bar and for the dropdown
+/// draw - PopMenu is owned by whoever adds it last).
+fn se_file_menu() -> niubee.runtime.PopMenu {
+    let m = niubee.runtime.pm_new()
+    let _f0 = niubee.runtime.pm_add(mut m, "New")
+    let _f1 = niubee.runtime.pm_add(mut m, "Open")
+    let _f2 = niubee.runtime.pm_add(mut m, "Save")
+    let _f3 = niubee.runtime.pm_add(mut m, "Quit")
+    return m
+}
+
+/// The Edit dropdown's items.
+fn se_edit_menu() -> niubee.runtime.PopMenu {
+    let m = niubee.runtime.pm_new()
+    let _e0 = niubee.runtime.pm_add(mut m, "Add Node")
+    let _e1 = niubee.runtime.pm_add(mut m, "Delete Node")
+    let _e2 = niubee.runtime.pm_add(mut m, "Undo")
+    let _e3 = niubee.runtime.pm_add(mut m, "Redo")
+    return m
+}
+
+fn se_r_menubar(mut fb: niubee.runtime.Framebuffer, menu_open: u64, menu_sel: u64) {
+    let mb = niubee.runtime.mb_new()
+    let _mf = niubee.runtime.mb_add_menu(mut mb, "File", se_file_menu())
+    let _me = niubee.runtime.mb_add_menu(mut mb, "Edit", se_edit_menu())
+    niubee.runtime.uir_draw_menubar(mut fb, mb, 0u64, 0u64, MENUBAR_H)
+    if menu_open != SE_MENU_NONE && menu_open < 2u64 {
+        let open_menu = if menu_open == 0u64 { se_file_menu() } else { se_edit_menu() }
+        let _sel = niubee.runtime.pm_select(mut open_menu, menu_sel)
+        let tx = niubee.runtime.mb_title_x(mb, menu_open, SE_WIN_W.to_f32())
+        let _dr = niubee.runtime.uir_draw_popmenu(mut fb, open_menu, tx.to_u64(), MENUBAR_H, 14u64)
+    }
+}
+
+/// Render one full editor frame. Pure over its inputs - the determinism
+/// contract the check script pins (same state -> same BMP bytes).
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>) -> niubee.runtime.Framebuffer {
+    let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
+    niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
+    se_r_tree(mut fb, d, selected)
+    se_r_props(mut fb, d, selected)
+    se_r_preview(mut fb, d, meshes)
+    se_r_menubar(mut fb, menu_open, menu_sel)
+    se_r_status(mut fb, msg, d, dirty, can_undo, can_redo, path)
+    return fb
+}

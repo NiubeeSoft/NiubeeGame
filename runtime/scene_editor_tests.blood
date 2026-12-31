@@ -1,0 +1,702 @@
+namespace niubee.runtime
+
+// Oracle tests for the scene editor core (Arc D, stage 1). Discipline:
+//   - seeded operation sequences driven through the FULL pipeline
+//     (se_parse_command -> se_apply) compared element-wise against an
+//     independent shadow model (name-keyed, written straight from the spec,
+//     deliberately NOT sharing code paths with the core);
+//   - undo/redo fidelity by exact-text round trips: undo-all must restore
+//     the initial document byte-for-byte, redo-all must restore the final
+//     one (si_save is deterministic serialization, so text equality is an
+//     element-wise claim - never a folded hash);
+//   - every refusal form pinned, with the document proven untouched;
+//   - determinism: the same seeded sequence run twice yields identical text.
+
+fn se_t_node(move name: str, move parent: str, px: f32, py: f32, pz: f32) -> SiNode {
+    return SiNode { name: name, parent: parent, px: px, py: py, pz: pz, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+}
+
+fn se_t_seed_text() -> str {
+    // Root(0) with children A(1) and B(2); one prop on B (index 2).
+    let d = si_doc_new()
+    d.nodes.push(se_t_node("Root".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    d.nodes.push(se_t_node("A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32))
+    d.nodes.push(se_t_node("B".clone(), "Root".clone(), -1.0f32, 2.0f32, 0.0f32))
+    let ok = si_set_prop(mut d, 2u64, "speed".clone(), 3.5f32)
+    assert ok
+    return si_save(d)
+}
+
+// ------------------------------------------------- Shadow model ---
+// Independent, name-keyed representation written directly from the editor
+// spec. Props are keyed by OWNER NAME, so index shifts need no repair here -
+// the structural difference from the core's index-keyed table is the point:
+// agreement between the two is evidence, not tautology.
+
+struct ShNode {
+    name: str
+    parent: str
+    px: f32
+    py: f32
+    pz: f32
+}
+
+struct ShProp {
+    owner: str
+    key: str
+    value: f32
+}
+
+struct Shadow {
+    nodes: Vec<ShNode>
+    props: Vec<ShProp>
+}
+
+fn se_t_sh_new() -> Shadow {
+    return Shadow { nodes: Vec.new<ShNode>(), props: Vec.new<ShProp>() }
+}
+
+fn sh_find(sh: Shadow, name: str) -> i64 {
+    let i = 0u64
+    while i < sh.nodes.len() {
+        if sh.nodes[i].name == name { return i.to_i64() }
+        i = i + 1u64
+    }
+    return -1i64
+}
+
+fn sh_has_children(sh: Shadow, idx: u64) -> bool {
+    let nm = sh.nodes[idx].name.clone()
+    let i = 0u64
+    while i < sh.nodes.len() {
+        if sh.nodes[i].parent == nm { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Apply one op to the shadow; returns false when the shadow predicts a
+/// refusal (the caller asserts the core refused too). `sel` is the selected
+/// node index (-1 = none), used only by setprop.
+fn sh_apply(mut sh: Shadow, op: str, a: str, b: str, num: f32, py: f32, pz: f32, sel: i64) -> bool {
+    if op == "add" {
+        if a.len() == 0u64 { return false }
+        if sh_find(sh, a.clone()) >= 0i64 { return false }
+        let par = if b == "_" { "" } else { b.clone() }
+        if par.len() > 0u64 && sh_find(sh, par.clone()) < 0i64 { return false }
+        sh.nodes.push(ShNode { name: a.clone(), parent: par, px: num, py: py, pz: pz })
+        return true
+    }
+    if op == "remove" {
+        let idx = num.to_u64()
+        if idx >= sh.nodes.len() { return false }
+        if sh_has_children(sh, idx) { return false }
+        let nm = sh.nodes[idx].name.clone()
+        let kept = Vec.new<ShNode>()
+        let i = 0u64
+        while i < sh.nodes.len() {
+            if i != idx { kept.push(sh.nodes[i].clone()) }
+            i = i + 1u64
+        }
+        sh.nodes = kept
+        let kept_p = Vec.new<ShProp>()
+        let p = 0u64
+        while p < sh.props.len() {
+            if sh.props[p].owner != nm { kept_p.push(sh.props[p].clone()) }
+            p = p + 1u64
+        }
+        sh.props = kept_p
+        return true
+    }
+    if op == "rename" {
+        let idx = num.to_u64()
+        if idx >= sh.nodes.len() { return false }
+        if a.len() == 0u64 { return false }
+        if sh_find(sh, a.clone()) >= 0i64 { return false }
+        let old = sh.nodes[idx].name.clone()
+        sh.nodes[idx].name = a.clone()
+        let c = 0u64
+        while c < sh.nodes.len() {
+            if sh.nodes[c].parent == old { sh.nodes[c].parent = a.clone() }
+            c = c + 1u64
+        }
+        // Props belong to the node: ownership follows the rename (the core's
+        // index-keyed table gets this for free; the name-keyed model must
+        // cascade explicitly).
+        let p = 0u64
+        while p < sh.props.len() {
+            if sh.props[p].owner == old { sh.props[p].owner = a.clone() }
+            p = p + 1u64
+        }
+        return true
+    }
+    if op == "reparent" {
+        let idx = num.to_u64()
+        if idx >= sh.nodes.len() { return false }
+        let par = if a == "_" { "" } else { a.clone() }
+        if par.len() > 0u64 {
+            let pi = sh_find(sh, par.clone())
+            if pi < 0i64 { return false }
+            if pi.to_u64() == idx { return false }
+            if pi.to_u64() >= idx { return false }
+            // Cycle: walking up from the proposed parent must never reach idx.
+            let cur = pi.to_u64()
+            let guard = 0u64
+            while guard <= sh.nodes.len() {
+                if cur == idx { return false }
+                let pn = sh.nodes[cur].parent.clone()
+                if pn.len() == 0u64 { break }
+                let nx = sh_find(sh, pn)
+                if nx < 0i64 { break }
+                cur = nx.to_u64()
+                guard = guard + 1u64
+            }
+        }
+        sh.nodes[idx].parent = par
+        return true
+    }
+    if op == "setprop" {
+        if sel < 0i64 { return false }
+        let owner = sh.nodes[sel.to_u64()].name.clone()
+        let i = 0u64
+        while i < sh.props.len() {
+            if sh.props[i].owner == owner && sh.props[i].key == a {
+                sh.props[i].value = num
+                return true
+            }
+            i = i + 1u64
+        }
+        sh.props.push(ShProp { owner: owner, key: a.clone(), value: num })
+        return true
+    }
+    if op == "select" {
+        return num.to_u64() < sh.nodes.len()
+    }
+    return false
+}
+
+/// Element-wise shadow-vs-core comparison: node count, per-index identity
+/// fields, and every prop resolved through the CORE's index table against
+/// the shadow's owner-name table.
+fn se_t_compare_shadow(s: EditorSession, sh: Shadow) {
+    assert s.doc.nodes.len() == sh.nodes.len()
+    let i = 0u64
+    while i < sh.nodes.len() {
+        let cn = s.doc.nodes[i].clone()
+        let sn = sh.nodes[i].clone()
+        assert cn.name == sn.name
+        assert cn.parent == sn.parent
+        assert cn.px == sn.px
+        assert cn.py == sn.py
+        assert cn.pz == sn.pz
+        i = i + 1u64
+    }
+    assert s.doc.props.len() == sh.props.len()
+    let p = 0u64
+    while p < sh.props.len() {
+        let cp = s.doc.props[p].clone()
+        let sp = sh.props[p].clone()
+        assert cp.node < s.doc.nodes.len()
+        assert s.doc.nodes[cp.node].name == sp.owner
+        assert cp.key == sp.key
+        assert cp.value == sp.value
+        p = p + 1u64
+    }
+}
+
+/// Drive one scripted step through BOTH models and compare. The script line
+/// goes through se_parse_command + se_apply (the exact path the headless test
+/// hook and the windowed app use); the shadow receives the same semantics as
+/// explicit arguments. Selection bookkeeping mirrors the core's UI-state
+/// adjustment (selection is not document state, so mirroring it here does not
+/// weaken the document oracle).
+fn se_t_step(move s: EditorSession, move sh: Shadow, sel: i64, line: str, op: str, a: str, b: str, num: f32, py: f32, pz: f32, expect_ok: bool) -> (EditorSession, Shadow, i64) {
+    let ss = s
+    let ssh = sh
+    let parsed = se_parse_command(line)
+    if parsed is .None { assert false }
+    let cmd = parsed ?? se_cmd_new()
+    let rc = se_apply(mut ss, cmd)
+    let ok = sh_apply(mut ssh, op, a, b, num, py, pz, sel)
+    assert ok == expect_ok
+    if expect_ok {
+        assert rc == SE_OK
+    } else {
+        assert rc == SE_REFUSED
+    }
+    // Selection mirror (UI state only).
+    let nsel = sel
+    if expect_ok {
+        if op == "select" {
+            nsel = num.to_i64()
+        } else if op == "remove" {
+            let ridx = num.to_u64()
+            if sel == ridx.to_i64() { nsel = -1i64 } else if sel > ridx.to_i64() { nsel = sel - 1i64 }
+        }
+    }
+    // The core clamps selection after structural changes; keep both honest.
+    if ss.selected == SE_NO_SEL { nsel = -1i64 }
+    se_t_compare_shadow(ss, ssh)
+    assert se_valid(ss.doc)
+    return (ss, ssh, nsel)
+}
+
+// ------------------------------------------------- Tests ---
+
+test "scene-editor: add refuses duplicates, missing parents, empty names - doc untouched" {
+    let s = se_new()
+    let base = se_save_text(s)
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "Root".clone(), "_".clone(), 1.0f32, 0.0f32, 0.0f32) == false
+    assert se_add(mut s, "Orphan".clone(), "Ghost".clone(), 0.0f32, 0.0f32, 0.0f32) == false
+    assert se_add(mut s, "".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32) == false
+    // Exactly one node survived the three refusals.
+    assert s.doc.nodes.len() == 1u64
+    assert s.selected == 0u64
+    // The refusals left no trace beyond the single accepted add.
+    let after = se_save_text(s)
+    assert base != after
+    let back = se_open_text(after)
+    if back is .Some(v) { assert v.doc.nodes.len() == 1u64 } else { assert false }
+}
+
+test "scene-editor: add records a ud_load-replayable UC_ADD_NODE and selects the node" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "Kid".clone(), "Root".clone(), 1.5f32, 0.0f32, -2.0f32)
+    assert s.selected == 1u64
+    let jtext = se_journal(s.hist)
+    let cmds: Vec<UndoCmd> = ud_load(jtext)?
+    assert cmds.len() == 2u64
+    assert cmds[1].kind == UC_ADD_NODE
+    assert cmds[1].name == "Kid" && cmds[1].parent == "Root"
+    assert cmds[1].px == 1.5f32 && cmds[1].py == 0.0f32 && cmds[1].pz == -2.0f32
+}
+
+test "scene-editor: remove refuses non-leaves and repairs the prop table on leaves" {
+    // Seed: Root(0) A(1) B(2) with prop speed on B; add X under A.
+    let text = se_t_seed_text()
+    let opened = se_open_text(text) ?? se_new()
+    let s = opened
+    assert se_add(mut s, "X".clone(), "A".clone(), 0.5f32, 0.5f32, 0.0f32)
+    // Indices now: Root=0 A=1 B=2 X=3. Add a prop on X for the repair test.
+    assert si_set_prop(mut s.doc, 3u64, "hp".clone(), 7.0f32)
+    // Refusal: A has child X.
+    assert se_remove(mut s, 1u64) == false
+    // Accept: remove B (leaf, index 2). X shifts 3 -> 2; its props must follow.
+    assert se_remove(mut s, 2u64)
+    assert s.doc.nodes.len() == 3u64
+    assert s.doc.nodes[2].name == "X"
+    let hp = si_get_prop(s.doc, 2u64, "hp")
+    if hp is .Some(v) { assert v == 7.0f32 } else { assert false }
+    // No dangling prop refs: validation stays clean.
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: defect witness - index-blind removal misattributes props (why se_drop_node_at repairs)" {
+    // Mechanism repro of the ud_remove_node gap: a prop authored for the LAST
+    // node, then a node ABOVE it removed without index repair. With one more
+    // node below the hole, the stale record silently points at the WRONG node
+    // (no diagnostic fires); se_drop_node_at keeps the prop with its owner.
+    let s2 = se_new()
+    assert se_add(mut s2, "R".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "M".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "L".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "Z".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    // Prop authored for L (index 2).
+    assert si_set_prop(mut s2.doc, 2u64, "last".clone(), 9.0f32)
+    // Naive removal of M (index 1): drop the node, leave props alone.
+    let kept3 = Vec.new<SiNode>()
+    let k = 0u64
+    while k < s2.doc.nodes.len() {
+        if k != 1u64 { kept3.push(s2.doc.nodes[k].clone()) }
+        k = k + 1u64
+    }
+    s2.doc.nodes = kept3
+    // Nodes now R L Z; the stale prop (node 2) now reads as owned by Z -
+    // SILENT misattribution: the value belongs to L, the record says Z.
+    assert s2.doc.nodes[2].name == "Z"
+    let stolen = si_get_prop(s2.doc, 2u64, "last")
+    if stolen is .Some(v) { assert v == 9.0f32 } else { assert false }
+    // The editor core's removal keeps the prop with its true owner instead.
+    let s3 = se_new()
+    assert se_add(mut s3, "R".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s3, "M".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s3, "L".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s3, "Z".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s3, 2u64)
+    assert se_set_prop(mut s3, "last".clone(), 9.0f32)
+    assert se_remove(mut s3, 1u64)
+    let keptv = si_get_prop(s3.doc, 1u64, "last")
+    if keptv is .Some(v) { assert v == 9.0f32 } else { assert false }
+    assert s3.doc.nodes[1].name == "L"
+    assert se_valid(s3.doc)
+}
+
+test "scene-editor: rename cascades to children and refuses collisions or empties" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "Kid".clone(), "A".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let before = se_save_text(s)
+    assert se_rename(mut s, 1u64, "".clone()) == false
+    assert se_rename(mut s, 1u64, "Root".clone()) == false
+    assert se_save_text(s) == before
+    assert se_rename(mut s, 1u64, "Alpha".clone())
+    assert s.doc.nodes[1].name == "Alpha"
+    // The child followed its parent's rename.
+    assert s.doc.nodes[2].parent == "Alpha"
+    assert se_valid(s.doc)
+    // Undo restores the old name AND the child reference.
+    assert se_undo(mut s)
+    assert s.doc.nodes[1].name == "A"
+    assert s.doc.nodes[2].parent == "A"
+}
+
+test "scene-editor: reparent refuses self, cycles, missing parents and forward references" {
+    // Chain R(0) > A(1) > B(2); sibling S(3) under R.
+    let s = se_new()
+    assert se_add(mut s, "R".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "A".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "S".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let before = se_save_text(s)
+    assert se_reparent(mut s, 1u64, "B".clone()) == false     // B is A's descendant: cycle
+    assert se_reparent(mut s, 1u64, "A".clone()) == false     // self
+    assert se_reparent(mut s, 1u64, "Ghost".clone()) == false // missing parent
+    assert se_reparent(mut s, 0u64, "S".clone()) == false     // forward ref (parent idx 3 >= 0)
+    assert se_save_text(s) == before
+    // Correct backward move: S (idx 3) under B (idx 2) is legal.
+    assert se_reparent(mut s, 3u64, "B".clone())
+    assert s.doc.nodes[3].parent == "B"
+    assert se_valid(s.doc)
+    // Promote to root.
+    assert se_reparent(mut s, 3u64, "_".clone())
+    assert s.doc.nodes[3].parent == ""
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: setprop requires a selection; capacity refusal leaves no trace" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    // Selection exists after add; clear it explicitly and retry.
+    s.selected = SE_NO_SEL
+    assert se_set_prop(mut s, "speed".clone(), 1.0f32) == false
+    assert s.doc.props.len() == 0u64
+    assert se_select(mut s, 0u64)
+    assert se_set_prop(mut s, "speed".clone(), 2.5f32)
+    // Op budget: add(1) + speed(1) consumed; fill the rest of the history
+    // with distinct-key setprops, then refuse one more (history full).
+    let k = 0u64
+    while k < SE_MAX_OPS - 2u64 {
+        let key = "k".clone()
+        std.text.push_u64(mut key, k)
+        assert se_set_prop(mut s, key, k.to_f32())
+        k = k + 1u64
+    }
+    let before = se_save_text(s)
+    assert se_set_prop(mut s, "overflow".clone(), 0.0f32) == false
+    assert se_save_text(s) == before
+}
+
+test "scene-editor: undo/redo fidelity - mixed sequence restores exact prior states" {
+    let text = se_t_seed_text()
+    let opened = se_open_text(text) ?? se_new()
+    let s = opened
+    let initial = se_save_text(s)
+    // Seeded mixed sequence exercising both entry kinds.
+    assert se_add(mut s, "C".clone(), "Root".clone(), 0.0f32, 0.0f32, 1.5f32)
+    let cidx = s.doc.nodes.len() - 1u64
+    assert se_select(mut s, cidx)
+    assert se_set_prop(mut s, "speed".clone(), 3.5f32)
+    assert se_set_field(mut s, cidx, "px".clone(), 2.25f32)
+    assert se_rename(mut s, cidx, "C2".clone())
+    assert se_reparent(mut s, cidx, "A".clone())
+    assert se_remove(mut s, cidx)
+    // A trailing add makes the final state differ from the seed (without it
+    // the sequence would be net-neutral and the != check below vacuous).
+    assert se_add(mut s, "D".clone(), "A".clone(), 0.0f32, 0.0f32, 0.5f32)
+    let final_text = se_save_text(s)
+    assert final_text != initial
+    // Undo everything: the document must return to the seed EXACTLY.
+    let guard = 0u64
+    while se_can_undo(s) && guard < 32u64 {
+        assert se_undo(mut s)
+        guard = guard + 1u64
+    }
+    assert !se_can_undo(s)
+    assert se_save_text(s) == initial
+    // The seed's prop table is restored EXACTLY: one record, speed on B.
+    // (First-set edits take the snapshot path, so undoing "setprop speed"
+    // on C removes the record completely instead of leaving a 0.0 behind.)
+    assert s.doc.props.len() == 1u64
+    let sp = si_get_prop(s.doc, 2u64, "speed")
+    if sp is .Some(v) { assert v == 3.5f32 } else { assert false }
+    // Redo everything: the document must reach the final state EXACTLY.
+    let guard2 = 0u64
+    while se_can_redo(s) && guard2 < 32u64 {
+        assert se_redo(mut s)
+        guard2 = guard2 + 1u64
+    }
+    assert !se_can_redo(s)
+    assert se_save_text(s) == final_text
+    // Interleaved walk: partial undo/redo, then undo all again (7 recorded
+    // ops: two adds + five snapshots; net -7 restores the seed).
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_redo(mut s)
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert !se_can_undo(s)
+    assert se_save_text(s) == initial
+}
+
+test "scene-editor: shadow-model oracle over a seeded command sequence (full pipeline)" {
+    // Every step goes through se_parse_command + se_apply - the same path the
+    // headless test hook and the windowed app use - and the resulting document
+    // is compared element-wise against the shadow after EVERY step (not just
+    // at the end), so divergence pins to one op.
+    let r1 = se_t_step(se_new(), se_t_sh_new(), -1i64, "add Root _ 0 0 0", "add", "Root", "_", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s1, sh1, sel1) = r1
+    let r2 = se_t_step(s1, sh1, sel1, "add A Root 1 0 0", "add", "A", "Root", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s2, sh2, sel2) = r2
+    let r3 = se_t_step(s2, sh2, sel2, "add B Root -1 2 0", "add", "B", "Root", -1.0f32, 2.0f32, 0.0f32, true)
+    let (s3, sh3, sel3) = r3
+    let r4 = se_t_step(s3, sh3, sel3, "add Root _ 5 5 5", "add", "Root", "_", 5.0f32, 5.0f32, 5.0f32, false)
+    let (s4, sh4, sel4) = r4
+    let r5 = se_t_step(s4, sh4, sel4, "add C Ghost 0 0 0", "add", "C", "Ghost", 0.0f32, 0.0f32, 0.0f32, false)
+    let (s5, sh5, sel5) = r5
+    let r6 = se_t_step(s5, sh5, sel5, "add X A 0.5 0.5 0", "add", "X", "A", 0.5f32, 0.5f32, 0.0f32, true)
+    let (s6, sh6, sel6) = r6
+    let r7 = se_t_step(s6, sh6, sel6, "select 1", "select", "", "", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s7, sh7, sel7) = r7
+    let r8 = se_t_step(s7, sh7, sel7, "setprop speed 4.5", "setprop", "speed", "", 4.5f32, 0.0f32, 0.0f32, true)
+    let (s8, sh8, sel8) = r8
+    let r9 = se_t_step(s8, sh8, sel8, "setprop speed 9", "setprop", "speed", "", 9.0f32, 0.0f32, 0.0f32, true)
+    let (s9, sh9, sel9) = r9
+    let r10 = se_t_step(s9, sh9, sel9, "setprop hp 10", "setprop", "hp", "", 10.0f32, 0.0f32, 0.0f32, true)
+    let (s10, sh10, sel10) = r10
+    let r11 = se_t_step(s10, sh10, sel10, "select 9", "select", "", "", 9.0f32, 0.0f32, 0.0f32, false)
+    let (s11, sh11, sel11) = r11
+    let r12 = se_t_step(s11, sh11, sel11, "rename 1 Beta", "rename", "Beta", "", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s12, sh12, sel12) = r12
+    let r13 = se_t_step(s12, sh12, sel12, "rename 1 Root", "rename", "Root", "", 1.0f32, 0.0f32, 0.0f32, false)
+    let (s13, sh13, sel13) = r13
+    let r14 = se_t_step(s13, sh13, sel13, "reparent 2 X", "reparent", "X", "", 2.0f32, 0.0f32, 0.0f32, false)
+    let (s14, sh14, sel14) = r14
+    let r15 = se_t_step(s14, sh14, sel14, "remove 1", "remove", "", "", 1.0f32, 0.0f32, 0.0f32, false)
+    let (s15, sh15, sel15) = r15
+    let r16 = se_t_step(s15, sh15, sel15, "select 3", "select", "", "", 3.0f32, 0.0f32, 0.0f32, true)
+    let (s16, sh16, sel16) = r16
+    let r17 = se_t_step(s16, sh16, sel16, "setprop mass 2.5", "setprop", "mass", "", 2.5f32, 0.0f32, 0.0f32, true)
+    let (s17, sh17, sel17) = r17
+    let r18 = se_t_step(s17, sh17, sel17, "remove 3", "remove", "", "", 3.0f32, 0.0f32, 0.0f32, true)
+    let (s18, sh18, sel18) = r18
+    let r19 = se_t_step(s18, sh18, sel18, "reparent 2 _", "reparent", "_", "", 2.0f32, 0.0f32, 0.0f32, true)
+    let (s19, sh19, sel19) = r19
+    let r20 = se_t_step(s19, sh19, sel19, "select 0", "select", "", "", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s20, sh20, sel20) = r20
+    let r21 = se_t_step(s20, sh20, sel20, "setprop grav 1.5", "setprop", "grav", "", 1.5f32, 0.0f32, 0.0f32, true)
+    let (s21, sh21, sel21) = r21
+    let r22 = se_t_step(s21, sh21, sel21, "add Y Beta 0 0 0.5", "add", "Y", "Beta", 0.0f32, 0.0f32, 0.5f32, true)
+    let (s22, sh22, sel22) = r22
+    let r23 = se_t_step(s22, sh22, sel22, "remove 1", "remove", "", "", 1.0f32, 0.0f32, 0.0f32, false)
+    let (s_final, sh_final, _sel_final) = r23
+    // Final element-wise comparison (also asserted after every step above).
+    se_t_compare_shadow(s_final, sh_final)
+    assert se_valid(s_final.doc)
+}
+
+test "scene-editor: hierarchy queries against hand-computed expectations" {
+    // Forest: R1(0) > A(1) > X(2); R1 > B(3); R2(4) > Y(5) - built through
+    // the public ops so the query inputs are produced by the same code the
+    // editor uses, then checked against hand-computed answers.
+    let s = se_new()
+    assert se_add(mut s, "R1".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "R1".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "X".clone(), "A".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "R1".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "R2".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "Y".clone(), "R2".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let roots = se_roots(s.doc)
+    assert roots.len() == 2u64 && roots[0] == 0u64 && roots[1] == 4u64
+    let kids = se_children(s.doc, 0u64)
+    assert kids.len() == 2u64 && kids[0] == 1u64 && kids[1] == 3u64
+    let anc = se_ancestors(s.doc, 2u64)
+    assert anc.len() == 3u64 && anc[0] == 2u64 && anc[1] == 1u64 && anc[2] == 0u64
+    let sib = se_siblings(s.doc, 1u64)
+    assert sib.len() == 1u64 && sib[0] == 3u64
+    let sib2 = se_siblings(s.doc, 0u64)
+    assert sib2.len() == 1u64 && sib2[0] == 4u64
+    assert se_subtree_size(s.doc, 0u64) == 4u64
+    assert se_subtree_size(s.doc, 1u64) == 2u64
+    assert se_subtree_size(s.doc, 9u64) == 0u64
+    // Tree rows: pre-order forest walk.
+    let rows = se_tree_rows(s.doc)
+    assert rows.len() == 6u64
+    assert rows[0].node == 0u64 && rows[0].depth == 0u64
+    assert rows[1].node == 1u64 && rows[1].depth == 1u64
+    assert rows[2].node == 2u64 && rows[2].depth == 2u64
+    assert rows[3].node == 3u64 && rows[3].depth == 1u64
+    assert rows[4].node == 4u64 && rows[4].depth == 0u64
+    assert rows[5].node == 5u64 && rows[5].depth == 1u64
+    // Find + props_of.
+    let hit = se_find(s.doc, "Y")
+    if hit is .Some(v) { assert v == 5u64 } else { assert false }
+    assert se_props_of(s.doc, 5u64).len() == 0u64
+    // Unknown-index safety: queries degrade to empty, never panic.
+    assert se_children(s.doc, 99u64).len() == 0u64
+    assert se_ancestors(s.doc, 99u64).len() == 0u64
+    assert se_siblings(s.doc, 99u64).len() == 0u64
+}
+
+test "scene-editor: parse grammar refusals and field round-trips" {
+    if se_parse_command("").is_some() { assert false }
+    if se_parse_command("bogus").is_some() { assert false }
+    if se_parse_command("add").is_some() { assert false }
+    if se_parse_command("add n").is_some() { assert false }
+    if se_parse_command("add n p 1 2").is_some() { assert false }
+    if se_parse_command("add n p 1 2 z").is_some() { assert false }
+    if se_parse_command("undo extra").is_some() { assert false }
+    if se_parse_command("select x").is_some() { assert false }
+    let c = se_parse_command("add Kid Root 1.5 -2 0.5")
+    if c is .Some(v) {
+        assert v.op == SE_OP_ADD
+        assert v.a == "Kid" && v.b == "Root"
+        assert v.num == 1.5f32 && v.py == -2.0f32 && v.pz == 0.5f32
+    } else { assert false }
+    let c2 = se_parse_command("setprop speed 4.5")
+    if c2 is .Some(v) {
+        assert v.op == SE_OP_SETPROP && v.a == "speed" && v.num == 4.5f32
+    } else { assert false }
+    let c3 = se_parse_command("open scenes/demo.json")
+    if c3 is .Some(v) {
+        assert v.op == SE_OP_OPEN && v.a == "scenes/demo.json"
+    } else { assert false }
+    // I/O-bound opcodes parse but se_apply refuses them (app dispatches).
+    let s = se_new()
+    let rc = se_apply(mut s, c3 ?? se_cmd_new())
+    assert rc == SE_REFUSED
+}
+
+test "scene-editor: validation surfacing matches si_validate codes" {
+    // Clean document.
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_valid(s.doc)
+    assert se_diag_text(s.doc) == "clean\n"
+    // Hand-built invalid document: duplicate name + dangling parent.
+    let d = si_doc_new()
+    d.nodes.push(se_t_node("Dup".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    d.nodes.push(se_t_node("Dup".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    d.nodes.push(se_t_node("Kid".clone(), "Ghost".clone(), 0.0f32, 0.0f32, 0.0f32))
+    assert !se_valid(d)
+    let report = se_diag_text(d)
+    // One line per diagnostic: dup-name node=1, dangling-parent node=2.
+    assert report == "duplicate-name node=1\ndangling-parent node=2\n"
+}
+
+test "scene-editor: history capacity refuses past SE_MAX_OPS with doc untouched" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s, 0u64)
+    // Fill the history with setprop commands (each records one CMD entry).
+    let k = 0u64
+    while k < SE_MAX_OPS - 1u64 {
+        let key = "k".clone()
+        std.text.push_u64(mut key, k)
+        assert se_set_prop(mut s, key, k.to_f32())
+        k = k + 1u64
+    }
+    let before = se_save_text(s)
+    // History is full: the next mutating op refuses and leaves no trace.
+    assert se_set_prop(mut s, "boom".clone(), 1.0f32) == false
+    assert se_save_text(s) == before
+    // Undo still works down to empty.
+    let g = 0u64
+    while se_can_undo(s) && g < 512u64 {
+        assert se_undo(mut s)
+        g = g + 1u64
+    }
+    assert !se_can_undo(s)
+}
+
+test "scene-editor: reset clears document, history, selection and dirty flag" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert s.dirty
+    assert se_can_undo(s)
+    se_reset(mut s)
+    assert s.doc.nodes.len() == 0u64
+    assert s.selected == SE_NO_SEL
+    assert !s.dirty
+    assert !se_can_undo(s) && !se_can_redo(s)
+    assert se_save_text(s) == se_save_text(se_new())
+}
+
+test "scene-editor: determinism - identical seeded sequences save identical text" {
+    // Run the same mixed sequence twice from the same seed; the serialized
+    // documents must be byte-identical (exact serialization, not a hash).
+    let text = se_t_seed_text()
+    let o1 = se_open_text(text) ?? se_new()
+    let s1 = o1
+    assert se_add(mut s1, "C".clone(), "Root".clone(), 0.0f32, 0.0f32, 1.5f32)
+    let c1 = s1.doc.nodes.len() - 1u64
+    assert se_select(mut s1, c1)
+    assert se_set_prop(mut s1, "speed".clone(), 3.5f32)
+    assert se_set_field(mut s1, c1, "px".clone(), 2.25f32)
+    assert se_rename(mut s1, c1, "C2".clone())
+    assert se_reparent(mut s1, c1, "A".clone())
+    let out1 = se_save_text(s1)
+    let o2 = se_open_text(text) ?? se_new()
+    let s2 = o2
+    assert se_add(mut s2, "C".clone(), "Root".clone(), 0.0f32, 0.0f32, 1.5f32)
+    let c2 = s2.doc.nodes.len() - 1u64
+    assert se_select(mut s2, c2)
+    assert se_set_prop(mut s2, "speed".clone(), 3.5f32)
+    assert se_set_field(mut s2, c2, "px".clone(), 2.25f32)
+    assert se_rename(mut s2, c2, "C2".clone())
+    assert se_reparent(mut s2, c2, "A".clone())
+    let out2 = se_save_text(s2)
+    assert out1 == out2
+    assert out1.len() > 0u64
+    // The journal of both runs is identical too (CMD entries in order).
+    assert se_journal(s1.hist) == se_journal(s2.hist)
+}
+
+test "scene-editor: replace-doc is undoable (glTF import shape)" {
+    let s = se_new()
+    assert se_add(mut s, "Old".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let before = se_save_text(s)
+    // Import shape: a wholly new document replaces the old one.
+    let incoming = si_doc_new()
+    incoming.nodes.push(se_t_node("Imported".clone(), "".clone(), 1.0f32, 2.0f32, 3.0f32))
+    assert se_replace_doc(mut s, incoming)
+    assert s.doc.nodes.len() == 1u64
+    assert s.doc.nodes[0].name == "Imported"
+    assert s.selected == SE_NO_SEL
+    assert s.dirty
+    // Undo restores the prior document EXACTLY.
+    assert se_undo(mut s)
+    assert se_save_text(s) == before
+    // Redo reapplies the import.
+    assert se_redo(mut s)
+    assert s.doc.nodes.len() == 1u64
+    assert s.doc.nodes[0].name == "Imported"
+}
+
+test "scene-editor: open migrates legacy schemas and rejects garbage" {
+    // Current schema round-trips through open/save text.
+    let text = se_t_seed_text()
+    let o = se_open_text(text)
+    if o is .None { assert false }
+    let s = o ?? se_new()
+    assert se_save_text(s) == text
+    // Garbage fails closed.
+    if se_open_text("not json at all").is_some() { assert false }
+    if se_open_text("{ \"version\": 99 }").is_some() { assert false }
+}
