@@ -801,3 +801,887 @@ test "rigid: state vec mirrors the engine idiom - identical lanes, layout, diver
     let fp_c = seq_checksum(v3v)
     assert fp_a != fp_c
 }
+
+test "rigid: state vec appends box shape lanes while sphere-only worlds keep the pinned layout" {
+    // Sphere-only world: the pinned 8 + 27/body + 6/static layout holds.
+    let ws = rbt_demo_world()
+    let vs = rigid_state_vec(ws)
+    assert vs.len() == 8u64 + 27u64 * ws.bodies.len() + 6u64 * ws.statics.len()
+    // Box world: each box body APPENDS 4 shape lanes (flag + milli half-extents).
+    let wb = rigid_world_new()
+    rigid_set_ground(mut wb, 0.0f32)
+    assert rigid_add_static(mut wb, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(0.5f32, 0.25f32, 0.75f32), 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut wb, 2u64, v3(1.0f32, 1.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let vb = rigid_state_vec(wb)
+    // 8 header + (27 + 4) box + 27 sphere + 6 static.
+    assert vb.len() == 8u64 + 31u64 + 27u64 + 6u64
+    // Identical worlds emit identical lanes (element-wise).
+    let wb2 = rigid_world_new()
+    rigid_set_ground(mut wb2, 0.0f32)
+    assert rigid_add_static(mut wb2, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert rigid_add_box(mut wb2, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(0.5f32, 0.25f32, 0.75f32), 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut wb2, 2u64, v3(1.0f32, 1.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let vb2 = rigid_state_vec(wb2)
+    assert vb.len() == vb2.len()
+    let same = true
+    let i = 0u64
+    while i < vb.len() {
+        if vb[i] != vb2[i] { same = false }
+        i = i + 1u64
+    }
+    assert same
+    // The box shape lanes carry the flag + milli half-extents (hand-pinned
+    // milli values: v*1000 + 10^7 truncation - independent of the kernel's
+    // quantizer). Body 1 (the box) starts at lane 8 + 27 = 35.
+    assert vb[35u64] == 1u64
+    assert vb[36u64] == 10000500u64
+    assert vb[37u64] == 10000250u64
+    assert vb[38u64] == 10000750u64
+    // Divergence detection still works element-wise on box worlds.
+    rigid_step(mut wb, 1.0f32 / 60.0f32, v3(0.0f32, -9.8f32, 0.0f32))
+    let vb3 = rigid_state_vec(wb)
+    let diff_lane = -1i64
+    let di = 0u64
+    while di < vb.len() && diff_lane < 0i64 {
+        if vb[di] != vb3[di] { diff_lane = di.to_i64() }
+        di = di + 1u64
+    }
+    assert diff_lane >= 0i64
+}
+
+// ============================================================================
+// STAGE B1 fixed examples: BOX shape + inertia tensor (Arc B deepening).
+// ============================================================================
+
+test "rigid: add_box derives inverse mass and diagonal box inertia" {
+    let w = rigid_world_new()
+    // Cube witness: m=1, h=(1,1,1) => full sides (2,2,2): Ixx = 1/12*(4+4) = 2/3
+    // => inv_I = 3/2 uniform (the isotropic fast path fires for cubes too).
+    assert rigid_add_box(mut w, 7u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let b = w.bodies[0]
+    assert b.shape == RB_SHAPE_BOX
+    assert b.radius == 0.0f32
+    assert b.half_extents.x == 1.0f32 && b.half_extents.y == 1.0f32 && b.half_extents.z == 1.0f32
+    assert b.inv_mass == 1.0f32
+    assert b.inv_inertia.x == 1.5f32 && b.inv_inertia.y == 1.5f32 && b.inv_inertia.z == 1.5f32
+    assert rigid_index_of(w, 7u64) is .Some(0u64)
+    // Non-cube witness via an INDEPENDENT test-side formula (the FULL-SIDE-
+    // LENGTH form I = m/12*(b^2+c^2), a different derivation path than the
+    // kernel's half-extent form - a factor-of-4 mixup fails here):
+    // m=2, h=(1,2,3) => sides (2,4,6): Ixx = 2/12*(16+36) = 26/3,
+    // Iyy = 2/12*(4+36) = 20/3, Izz = 2/12*(4+16) = 10/3.
+    let w2 = rigid_world_new()
+    assert rigid_add_box(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 2.0f32, 3.0f32), 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let m = 2.0f32
+    let hx = 1.0f32
+    let hy = 2.0f32
+    let hz = 3.0f32
+    let ixx = m / 12.0f32 * ((2.0f32 * hy) * (2.0f32 * hy) + (2.0f32 * hz) * (2.0f32 * hz))
+    let iyy = m / 12.0f32 * ((2.0f32 * hx) * (2.0f32 * hx) + (2.0f32 * hz) * (2.0f32 * hz))
+    let izz = m / 12.0f32 * ((2.0f32 * hx) * (2.0f32 * hx) + (2.0f32 * hy) * (2.0f32 * hy))
+    let b2 = w2.bodies[0]
+    assert rbt_close(b2.inv_inertia.x, 1.0f32 / ixx, 1.0e-6f32)
+    assert rbt_close(b2.inv_inertia.y, 1.0f32 / iyy, 1.0e-6f32)
+    assert rbt_close(b2.inv_inertia.z, 1.0f32 / izz, 1.0e-6f32)
+    // Hand-pinned decimals (catch a swapped-axis formula too): 3/26, 3/20, 3/10.
+    assert rbt_close(b2.inv_inertia.x, 3.0f32 / 26.0f32, 1.0e-6f32)
+    assert rbt_close(b2.inv_inertia.y, 3.0f32 / 20.0f32, 1.0e-6f32)
+    assert rbt_close(b2.inv_inertia.z, 3.0f32 / 10.0f32, 1.0e-6f32)
+}
+
+test "rigid: add_box refuses degenerate inputs, duplicate ids, and capacity overflow" {
+    let w = rigid_world_new()
+    // Zero/negative/NaN half-extent components and non-positive mass refused
+    // fail-closed (`!(x > 0)` gates NaN too, mirroring the sphere gate).
+    assert !rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, -1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32 / 0.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert w.bodies.len() == 0u64
+    // Duplicate ids refused; BOTH shape families share one id space.
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Body capacity is shared across shapes.
+    let big = rigid_world_new()
+    let i = 0u64
+    while i < RIGID_MAX_BODIES - 1u64 {
+        assert rigid_add_box(mut big, i, v3(i.to_f32(), 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_sphere(mut big, 999u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_box(mut big, 1000u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+test "rigid: box angular impulse uses the diagonal tensor exactly" {
+    let w = rigid_world_new()
+    // m=2, h=(1,2,3): inv_I = (3/26, 3/20, 3/10) diagonal-local. Identity
+    // orientation => world = local: L=(0,20,0) gives delta_omega_y = 20*3/20 = 3.
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 2.0f32, 3.0f32), 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_apply_ang_impulse(mut w, 1u64, v3(0.0f32, 20.0f32, 0.0f32))
+    let b = w.bodies[0]
+    assert b.ang_vel.y == 3.0f32
+    assert b.ang_vel.x == 0.0f32 && b.ang_vel.z == 0.0f32
+    // Rotated body exercises the rotate-to-local/scale/rotate-back path: yaw
+    // 90deg about Y maps world X onto the local Z principal slot (either sign
+    // convention lands the same because the axis maps onto itself), so
+    // L=(10,0,0) gives delta_omega_x = 10 * inv_izz = 10 * 3/10 = 3 exactly.
+    let w2 = rigid_world_new()
+    assert rigid_add_box(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 2.0f32, 3.0f32), 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    w2.bodies[0].orient = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 1.5707963f32)
+    assert rigid_apply_ang_impulse(mut w2, 1u64, v3(10.0f32, 0.0f32, 0.0f32))
+    let b2 = w2.bodies[0]
+    assert rbt_close(b2.ang_vel.x, 3.0f32, 1.0e-6f32)
+    assert rbt_close(b2.ang_vel.y, 0.0f32, 1.0e-6f32)
+    assert rbt_close(b2.ang_vel.z, 0.0f32, 1.0e-6f32)
+}
+
+test "rigid: box kinetic energy matches the hand computation" {
+    let w = rigid_world_new()
+    // m=2, h=(1,2,3), v=(3,4,0) => KE_trans = 25; omega=(0,0,2) at identity
+    // orientation => KE_rot = 0.5*omega_z^2/inv_izz = 0.5*4/(3/10) = 20/3.
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 2.0f32, 3.0f32), 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(3.0f32, 4.0f32, 0.0f32)
+    w.bodies[0].ang_vel = v3(0.0f32, 0.0f32, 2.0f32)
+    let ke = rigid_kinetic_energy(w)
+    assert rbt_close(ke, 25.0f32 + 20.0f32 / 3.0f32, 1.0e-4f32)
+    // Consistently rotated body: omega follows the orientation (the LOCAL
+    // omega is unchanged) => identical rotational energy through the general
+    // diagonal path (a box tensor is NOT rotation-invariant like a sphere's,
+    // so the world omega must rotate with the body - pinned here).
+    let q = quat_from_axis_angle(v3(0.3f32, 0.5f32, -0.8f32), 1.1f32)
+    w.bodies[0].orient = q
+    w.bodies[0].ang_vel = quat_rotate(q, v3(0.0f32, 0.0f32, 2.0f32))
+    let ke2 = rigid_kinetic_energy(w)
+    assert rbt_close(ke2, ke, 1.0e-4f32)
+}
+
+test "rigid: box free spin about a principal axis conserves angular momentum and matches the analytic exponential" {
+    let w = rigid_world_new()
+    // m=1 cube: I = 2/3 uniform. Identity orientation, omega = (0,3,0): spin
+    // about the local Y principal axis => torque-free motion is EXACT for the
+    // prescribed-omega scheme (rotation about the spin axis leaves I_world
+    // invariant, so L = I*omega is conserved component-wise). NOTE: non-
+    // principal-axis box spin is kinematic, not true Euler dynamics (documented
+    // v1 limitation - no gyroscopic term); this witness pins the physical regime.
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    w.bodies[0].ang_vel = v3(0.0f32, 3.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let k = 0u64
+    while k <= 240u64 {
+        let b = w.bodies[0]
+        // Angular momentum lane: L_y = omega_y / inv_Iyy = 3/(3/2) = 2 exactly.
+        let ly = b.ang_vel.y / b.inv_inertia.y
+        assert rbt_close(ly, 2.0f32, 1.0e-6f32)
+        assert b.ang_vel.x == 0.0f32 && b.ang_vel.z == 0.0f32
+        // Analytic exponential shadow (single-shot over total time, LEFT
+        // composition): pure Y spin keeps x/z lanes at exact zero.
+        let half = 0.5f32 * 3.0f32 * (k.to_f32() * dt)
+        let s = std.f32.sin(half)
+        let c = std.f32.cos(half)
+        assert rbt_close(b.orient.x, 0.0f32, 1.0e-7f32)
+        assert rbt_close(b.orient.z, 0.0f32, 1.0e-7f32)
+        assert rbt_close(b.orient.y, s, RBT_TOL_QUAT)
+        assert rbt_close(b.orient.w, c, RBT_TOL_QUAT)
+        if k < 240u64 {
+            rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        }
+        k = k + 1u64
+    }
+    // Non-vacuity: the box actually turned.
+    assert std.f32.abs(w.bodies[0].orient.y) > 0.1f32
+}
+
+// ============================================================================
+// STAGE B3/B4 fixed examples: manifolds, multi-point resolution, stacking,
+// sleeping - with a BOX-AWARE containment oracle (test-side geometry written
+// independently of the kernel: explicit face loop + 3x3 cross double loop for
+// the SAT oracle instead of the kernel's candidate-array control flow, and an
+// inlined quaternion conjugate; shared code would copy bugs, not catch them).
+// ============================================================================
+
+/// Oracle-side OBB vertices (sign combinations, fixed order).
+fn rbt_box_verts_oracle(c: Vec3, h: Vec3, q: Quat) -> [Vec3; 8] {
+    let out: [Vec3; 8] = [v3(0.0f32, 0.0f32, 0.0f32); 8]
+    let i = 0u64
+    while i < 8u64 {
+        let sx = if (i & 1u64) == 0u64 { -h.x } else { h.x }
+        let sy = if (i & 2u64) == 0u64 { -h.y } else { h.y }
+        let sz = if (i & 4u64) == 0u64 { -h.z } else { h.z }
+        out[i] = v3_add(c, quat_rotate(q, v3(sx, sy, sz)))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Oracle-side OBB overlap depth: the minimum overlap over all 15 SAT axes
+/// (0 when any axis separates). Independent control flow from the kernel
+/// (see the section header).
+fn rbt_obb_pen_oracle(ca: Vec3, ha: Vec3, qa: Quat, cb: Vec3, hb: Vec3, qb: Quat) -> f32 {
+    let axa = quat_rotate(qa, v3(1.0f32, 0.0f32, 0.0f32))
+    let aya = quat_rotate(qa, v3(0.0f32, 1.0f32, 0.0f32))
+    let aza = quat_rotate(qa, v3(0.0f32, 0.0f32, 1.0f32))
+    let axb = quat_rotate(qb, v3(1.0f32, 0.0f32, 0.0f32))
+    let ayb = quat_rotate(qb, v3(0.0f32, 1.0f32, 0.0f32))
+    let azb = quat_rotate(qb, v3(0.0f32, 0.0f32, 1.0f32))
+    let d = v3_sub(ca, cb)
+    let best = 1.0e30f32
+    let fi = 0u64
+    while fi < 6u64 {
+        let L = if fi == 0u64 { axa } else { if fi == 1u64 { aya } else { if fi == 2u64 { aza } else { if fi == 3u64 { axb } else { if fi == 4u64 { ayb } else { azb } } } } }
+        let ra = std.f32.abs(v3_dot(axa, L)) * ha.x + std.f32.abs(v3_dot(aya, L)) * ha.y + std.f32.abs(v3_dot(aza, L)) * ha.z
+        let rb2 = std.f32.abs(v3_dot(axb, L)) * hb.x + std.f32.abs(v3_dot(ayb, L)) * hb.y + std.f32.abs(v3_dot(azb, L)) * hb.z
+        let ov = ra + rb2 - std.f32.abs(v3_dot(d, L))
+        if ov <= 0.0f32 { return 0.0f32 }
+        if ov < best { best = ov }
+        fi = fi + 1u64
+    }
+    let i = 0u64
+    while i < 3u64 {
+        let j = 0u64
+        while j < 3u64 {
+            let ai = if i == 0u64 { axa } else { if i == 1u64 { aya } else { aza } }
+            let bj = if j == 0u64 { axb } else { if j == 1u64 { ayb } else { azb } }
+            let cr = v3_cross(ai, bj)
+            let rl = v3_len(cr)
+            if rl >= 1.0e-6f32 {
+                let L = v3_scale(cr, 1.0f32 / rl)
+                let ra = std.f32.abs(v3_dot(axa, L)) * ha.x + std.f32.abs(v3_dot(aya, L)) * ha.y + std.f32.abs(v3_dot(aza, L)) * ha.z
+                let rb2 = std.f32.abs(v3_dot(axb, L)) * hb.x + std.f32.abs(v3_dot(ayb, L)) * hb.y + std.f32.abs(v3_dot(azb, L)) * hb.z
+                let ov = ra + rb2 - std.f32.abs(v3_dot(d, L))
+                if ov <= 0.0f32 { return 0.0f32 }
+                if ov < best { best = ov }
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return best
+}
+
+/// Oracle-side sphere-vs-OBB penetration (closest-point; inside case:
+/// shallowest-face escape - written independently of the kernel query).
+fn rbt_sphere_box_pen_oracle(sp: Vec3, sr: f32, bc: Vec3, bh: Vec3, bq: Quat) -> f32 {
+    let cq = Quat { x: -bq.x, y: -bq.y, z: -bq.z, w: bq.w }
+    let dl = quat_rotate(cq, v3_sub(sp, bc))
+    let cx = if dl.x < -bh.x { -bh.x } else { if dl.x > bh.x { bh.x } else { dl.x } }
+    let cy = if dl.y < -bh.y { -bh.y } else { if dl.y > bh.y { bh.y } else { dl.y } }
+    let cz = if dl.z < -bh.z { -bh.z } else { if dl.z > bh.z { bh.z } else { dl.z } }
+    let dx = dl.x - cx
+    let dy = dl.y - cy
+    let dz = dl.z - cz
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 > sr * sr { return 0.0f32 }
+    if d2 > 0.0f32 { return sr - std.f32.sqrt(d2) }
+    let ex = sr + bh.x - std.f32.abs(dl.x)
+    let ey = sr + bh.y - std.f32.abs(dl.y)
+    let ez = sr + bh.z - std.f32.abs(dl.z)
+    let best = ex
+    if ey < best { best = ey }
+    if ez < best { best = ez }
+    return best
+}
+
+/// Oracle-side box-vs-AABB penetration: deepest vertex-in-box escape depth,
+/// checked BOTH directions (box vertices inside the static; static corners
+/// inside the box) - catches every resting/transient configuration the
+/// scenarios produce.
+fn rbt_box_aabb_pen_oracle(b: RbBody, st: AABB3) -> f32 {
+    let worst = 0.0f32
+    let vs = rbt_box_verts_oracle(b.pos, b.half_extents, b.orient)
+    let i = 0u64
+    while i < 8u64 {
+        let p = vs[i]
+        if (p.x >= st.min.x) && (p.x <= st.max.x) && (p.y >= st.min.y) && (p.y <= st.max.y) && (p.z >= st.min.z) && (p.z <= st.max.z) {
+            let dx = std.f32.min(p.x - st.min.x, st.max.x - p.x)
+            let dy = std.f32.min(p.y - st.min.y, st.max.y - p.y)
+            let dz = std.f32.min(p.z - st.min.z, st.max.z - p.z)
+            let depth = std.f32.min(dx, std.f32.min(dy, dz))
+            if depth > worst { worst = depth }
+        }
+        i = i + 1u64
+    }
+    let cq = Quat { x: -b.orient.x, y: -b.orient.y, z: -b.orient.z, w: b.orient.w }
+    let corners: [Vec3; 8] = [v3(st.min.x, st.min.y, st.min.z), v3(st.max.x, st.min.y, st.min.z), v3(st.min.x, st.max.y, st.min.z), v3(st.max.x, st.max.y, st.min.z), v3(st.min.x, st.min.y, st.max.z), v3(st.max.x, st.min.y, st.max.z), v3(st.min.x, st.max.y, st.max.z), v3(st.max.x, st.max.y, st.max.z)]
+    let k = 0u64
+    while k < 8u64 {
+        let ul = quat_rotate(cq, v3_sub(corners[k], b.pos))
+        if (std.f32.abs(ul.x) <= b.half_extents.x) && (std.f32.abs(ul.y) <= b.half_extents.y) && (std.f32.abs(ul.z) <= b.half_extents.z) {
+            let dx = b.half_extents.x - std.f32.abs(ul.x)
+            let dy = b.half_extents.y - std.f32.abs(ul.y)
+            let dz = b.half_extents.z - std.f32.abs(ul.z)
+            let depth = std.f32.min(dx, std.f32.min(dy, dz))
+            if depth > worst { worst = depth }
+        }
+        k = k + 1u64
+    }
+    return worst
+}
+
+/// Box-aware worst-case penetration across ground/statics/pairs (the sphere
+/// oracle extended: box-ground vertex depths, box-box oracle SAT, sphere-box
+/// closest-point, box-static vertex sampling).
+fn rbt_box_max_penetration(w: RigidWorld) -> f32 {
+    let worst = 0.0f32
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        if w.has_ground {
+            let pen = if b.shape == RB_SHAPE_SPHERE {
+                w.ground_y - (b.pos.y - b.radius)
+            } else {
+                let vs = rbt_box_verts_oracle(b.pos, b.half_extents, b.orient)
+                let mut_g = 0.0f32
+                let vi = 0u64
+                while vi < 8u64 {
+                    let p = w.ground_y - vs[vi].y
+                    if p > mut_g { mut_g = p }
+                    vi = vi + 1u64
+                }
+                mut_g
+            }
+            if pen > worst { worst = pen }
+        }
+        let s = 0u64
+        while s < w.statics.len() {
+            let pen = if b.shape == RB_SHAPE_SPHERE {
+                let st = w.statics[s]
+                let cx = if b.pos.x < st.min.x { st.min.x } else { if b.pos.x > st.max.x { st.max.x } else { b.pos.x } }
+                let cy = if b.pos.y < st.min.y { st.min.y } else { if b.pos.y > st.max.y { st.max.y } else { b.pos.y } }
+                let cz = if b.pos.z < st.min.z { st.min.z } else { if b.pos.z > st.max.z { st.max.z } else { b.pos.z } }
+                let dx = b.pos.x - cx
+                let dy = b.pos.y - cy
+                let dz = b.pos.z - cz
+                let dd = dx * dx + dy * dy + dz * dz
+                if dd > b.radius * b.radius { 0.0f32 } else { if dd > 0.0f32 { b.radius - std.f32.sqrt(dd) } else {
+                    // Center inside: shallowest-face escape + radius.
+                    let ex = std.f32.min(b.pos.x - st.min.x, st.max.x - b.pos.x)
+                    let ey = std.f32.min(b.pos.y - st.min.y, st.max.y - b.pos.y)
+                    let ez = std.f32.min(b.pos.z - st.min.z, st.max.z - b.pos.z)
+                    b.radius + std.f32.min(ex, std.f32.min(ey, ez))
+                } }
+            } else {
+                rbt_box_aabb_pen_oracle(b, w.statics[s])
+            }
+            if pen > worst { worst = pen }
+            s = s + 1u64
+        }
+        let j = i + 1u64
+        while j < w.bodies.len() {
+            let o = w.bodies[j]
+            let pen = if (b.shape == RB_SHAPE_SPHERE) && (o.shape == RB_SHAPE_SPHERE) {
+                let dx = b.pos.x - o.pos.x
+                let dy = b.pos.y - o.pos.y
+                let dz = b.pos.z - o.pos.z
+                let dd = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                b.radius + o.radius - dd
+            } else if (b.shape == RB_SHAPE_BOX) && (o.shape == RB_SHAPE_BOX) {
+                rbt_obb_pen_oracle(b.pos, b.half_extents, b.orient, o.pos, o.half_extents, o.orient)
+            } else {
+                let (sb, ob) = if b.shape == RB_SHAPE_SPHERE { (b, o) } else { (o, b) }
+                rbt_sphere_box_pen_oracle(sb.pos, sb.radius, ob.pos, ob.half_extents, ob.orient)
+            }
+            if pen > worst { worst = pen }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return worst
+}
+
+test "rigid: head-on box-box collision matches the closed-form 1D solution" {
+    // The sphere restitution witness replayed with BOXES: zero gravity,
+    // frictionless pair, approach speed 4 m/s > threshold, flat face-to-face
+    // manifold (4 points). Closed form: m1=2 v1=+3; m2=1 v2=-1; e=0.8 =>
+    // v1'=0.6, v2'=3.8 (momentum 5 conserved). MEASURED residuals: v1 off by
+    // 1.5e-7, v2 exact, angular residuals +-6e-4 (f32 rounding breaks the
+    // manifold's left/right symmetry - the impulse solver itself is
+    // momentum-exact by construction), momentum drift 3e-7.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(-1.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 2.0f32, 0.8f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(1.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.8f32, 0.0f32, 0.0f32)
+    w.bodies[0].lin_vel = v3(3.0f32, 0.0f32, 0.0f32)
+    w.bodies[1].lin_vel = v3(-1.0f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, 0.0f32, 0.0f32)
+    let hit = false
+    let steps = 0u64
+    while !hit && steps < 60u64 {
+        rigid_step(mut w, dt, g)
+        if w.last_contacts > 0u64 { hit = true }
+        steps = steps + 1u64
+    }
+    assert hit
+    let b1 = w.bodies[0]
+    let b2 = w.bodies[1]
+    assert rbt_close(b1.lin_vel.x, 0.6f32, 1.0e-5f32)
+    assert rbt_close(b2.lin_vel.x, 3.8f32, 1.0e-5f32)
+    let p_after = b1.mass * b1.lin_vel.x + b2.mass * b2.lin_vel.x
+    assert rbt_close(p_after, 5.0f32, 1.0e-5f32)
+    // Symmetry-residual spin stays tiny (measured 6e-4; 2e-3 keeps ~3x).
+    assert std.f32.abs(b1.ang_vel.x) < 2.0e-3f32 && std.f32.abs(b1.ang_vel.z) < 2.0e-3f32
+    assert std.f32.abs(b2.ang_vel.x) < 2.0e-3f32 && std.f32.abs(b2.ang_vel.z) < 2.0e-3f32
+    assert b2.lin_vel.x > b1.lin_vel.x
+    // Non-vacuity: ONE box-box manifold registered (4 points inside it).
+    assert w.last_contacts == 1u64
+    // No adhesion: after 30 more steps the pair is separated and quiet.
+    let k = 0u64
+    while k < 30u64 {
+        rigid_step(mut w, dt, g)
+        k = k + 1u64
+    }
+    assert w.last_contacts == 0u64
+    assert w.bodies[0].pos.x < w.bodies[1].pos.x
+}
+
+test "rigid: box drop bounce obeys restitution and rests within the slop reserve" {
+    // Sphere-pattern replay with boxes: e=1 apex near the start height
+    // (MEASURED 4.822 vs the sphere's 4.816 - the symplectic-loss character
+    // carries over), e=0.5 apex ~ e^2-scaled (MEASURED 1.544 vs sphere 1.538),
+    // e=0 rests at slop + measured 0.0002 penetration (tighter than the
+    // sphere's isolated 0.0111 - the 4-point manifold spreads the correction).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // --- e = 1.0: elastic bounce.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 1.0f32
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 1.0f32, 0.0f32, 1.0f32)
+    let apex = 0.0f32
+    let rising = false
+    let i = 0u64
+    while i < 400u64 {
+        rigid_step(mut w, dt, g)
+        let b = w.bodies[0]
+        if !rising {
+            if b.lin_vel.y > 0.0f32 { rising = true; apex = b.pos.y }
+        } else {
+            if b.pos.y > apex { apex = b.pos.y }
+            if b.lin_vel.y <= 0.0f32 { break }
+        }
+        i = i + 1u64
+    }
+    assert rising
+    assert apex > 4.6f32 && apex < 5.1f32
+    // --- e = 0.5: apex ratio ~ e^2.
+    let w2 = rigid_world_new()
+    rigid_set_ground(mut w2, 0.0f32)
+    w2.static_restitution = 0.5f32
+    assert rigid_add_box(mut w2, 1u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    let apex2 = 0.0f32
+    let rising2 = false
+    let j = 0u64
+    while j < 400u64 {
+        rigid_step(mut w2, dt, g)
+        let b = w2.bodies[0]
+        if !rising2 {
+            if b.lin_vel.y > 0.0f32 { rising2 = true; apex2 = b.pos.y }
+        } else {
+            if b.pos.y > apex2 { apex2 = b.pos.y }
+            if b.lin_vel.y <= 0.0f32 { break }
+        }
+        j = j + 1u64
+    }
+    assert rising2
+    assert apex2 > 1.45f32 && apex2 < 1.85f32
+    // --- e = 0.0: rest position + containment reserve.
+    let w3 = rigid_world_new()
+    rigid_set_ground(mut w3, 0.0f32)
+    w3.static_restitution = 0.0f32
+    w3.static_friction = 0.5f32
+    assert rigid_add_box(mut w3, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w3, dt, g)
+        t = t + 1u64
+    }
+    let b3 = w3.bodies[0]
+    // MEASURED rest center 0.48984 (penetration 0.01016 = slop + 0.0002).
+    assert b3.pos.y > 0.47f32 && b3.pos.y <= 0.5f32
+    assert std.f32.abs(b3.lin_vel.y) < 0.01f32
+    assert std.f32.abs(b3.ang_vel.x) < 1.0e-3f32 && std.f32.abs(b3.ang_vel.z) < 1.0e-3f32
+    assert rbt_box_max_penetration(w3) <= RIGID_SLOP + 0.005f32
+}
+
+test "rigid: corner-first box collision lands stably without torque explosion" {
+    // Deliberate corner contact: A slides +x at 4 m/s into B (yawed 30deg).
+    // MEASURED: contact registers, x-momentum conserved to f32 rounding
+    // (1.778 + 2.222 = 4.000), peak spin 0.42 rad/s (bounded - no spurious
+    // torque), ordering preserved (no tunneling), clean separation after.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(-1.2f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.4f32, 0.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.6f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.4f32, 0.0f32)
+    w.bodies[1].orient = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.5235988f32)
+    w.bodies[0].lin_vel = v3(4.0f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, 0.0f32, 0.0f32)
+    let p0 = w.bodies[0].mass * w.bodies[0].lin_vel.x + w.bodies[1].mass * w.bodies[1].lin_vel.x
+    let saw_contact = false
+    let t = 0u64
+    while t < 240u64 {
+        rigid_step(mut w, dt, g)
+        if w.last_contacts > 0u64 { saw_contact = true }
+        // No-explosion guard throughout: bounded spin, bounded penetration.
+        assert std.f32.abs(w.bodies[0].ang_vel.x) < 1.0f32 && std.f32.abs(w.bodies[1].ang_vel.x) < 1.0f32
+        assert rbt_box_max_penetration(w) <= 0.3f32
+        t = t + 1u64
+    }
+    assert saw_contact
+    let p1 = w.bodies[0].mass * w.bodies[0].lin_vel.x + w.bodies[1].mass * w.bodies[1].lin_vel.x
+    assert std.f32.abs(p1 - p0) < 1.0e-5f32
+    // Ordering preserved (A stayed behind B - no pass-through) + separating.
+    assert w.bodies[0].pos.x < w.bodies[1].pos.x
+    assert w.bodies[1].lin_vel.x >= w.bodies[0].lin_vel.x - 1.0e-3f32
+}
+
+test "rigid: edge-first box collision lands stably" {
+    // B yawed 85deg presents an EDGE to A's face at 4 m/s. MEASURED: contact
+    // registers, momentum conserved (both end at 2.0 - the e=0 edge contact
+    // couples them laterally via friction), peak spin 0.59 rad/s bounded.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(-1.2f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.4f32, 0.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.6f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.4f32, 0.0f32)
+    w.bodies[1].orient = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 1.4835299f32)
+    w.bodies[0].lin_vel = v3(4.0f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, 0.0f32, 0.0f32)
+    let p0 = w.bodies[0].mass * w.bodies[0].lin_vel.x + w.bodies[1].mass * w.bodies[1].lin_vel.x
+    let saw_contact = false
+    let t = 0u64
+    while t < 240u64 {
+        rigid_step(mut w, dt, g)
+        if w.last_contacts > 0u64 { saw_contact = true }
+        assert std.f32.abs(w.bodies[0].ang_vel.z) < 1.5f32 && std.f32.abs(w.bodies[1].ang_vel.z) < 1.5f32
+        assert rbt_box_max_penetration(w) <= 0.3f32
+        t = t + 1u64
+    }
+    assert saw_contact
+    let p1 = w.bodies[0].mass * w.bodies[0].lin_vel.x + w.bodies[1].mass * w.bodies[1].lin_vel.x
+    assert std.f32.abs(p1 - p0) < 1.0e-5f32
+    assert w.bodies[0].pos.x < w.bodies[1].pos.x
+    // No adhesion reversal: B never ends up moving toward A faster than A.
+    assert w.bodies[1].lin_vel.x >= w.bodies[0].lin_vel.x - 1.0e-3f32
+}
+
+test "rigid: mixed sphere-box pairs contact, settle, and stay stable" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // --- Sphere dropped onto a box resting on the ground (kind-6 single
+    // point): MEASURED both asleep by tick 30, sphere supported at y~1.478
+    // (box top ~0.99 + radius), lateral drift 0.286 (single-point contacts
+    // are laterally soft - documented; it stays on the box top).
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 2.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let slept_both = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, g)
+        assert rbt_box_max_penetration(w) <= 0.3f32
+        if slept_both == 0u64 && w.bodies[0].sleeping && w.bodies[1].sleeping { slept_both = t + 1u64 }
+        t = t + 1u64
+    }
+    assert slept_both > 0u64
+    assert w.bodies[1].pos.y > 1.2f32
+    assert std.f32.abs(w.bodies[1].pos.x) < 0.6f32
+    assert w.bodies[0].pos.y > 0.45f32 && w.bodies[0].pos.y <= 0.55f32
+    // --- Box balanced on a sphere (unstable equilibrium by design): the
+    // witness is NO explosion/tunneling and a stable symmetric rest.
+    // MEASURED: 300 ticks, no escape, box rests at y~1.478 x=0.0.
+    let w2 = rigid_world_new()
+    rigid_set_ground(mut w2, 0.0f32)
+    w2.static_restitution = 0.0f32
+    w2.static_friction = 0.5f32
+    assert rigid_add_sphere(mut w2, 1u64, v3(0.0f32, 0.5f32, 0.0f32), 0.5f32, 2.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w2, 2u64, v3(0.0f32, 2.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 300u64 {
+        rigid_step(mut w2, dt, g)
+        assert std.f32.abs(w2.bodies[1].pos.x) < 3.0f32 && w2.bodies[1].pos.y < 4.0f32
+        assert rbt_box_max_penetration(w2) <= 0.3f32
+        t2 = t2 + 1u64
+    }
+    assert w2.bodies[1].pos.y > 1.2f32
+    assert std.f32.abs(w2.bodies[1].pos.x) < 0.6f32
+}
+
+/// Mixed-shape determinism world (ground + static + 2 boxes + 1 sphere) with
+/// fixed nonzero states: integration AND every box contact kind exercised.
+fn rbt_box_det_world() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.3f32
+    w.static_friction = 0.5f32
+    assert rigid_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert rigid_add_box(mut w, 1u64, v3(-0.6f32, 2.0f32, 0.0f32), v3(0.4f32, 0.5f32, 0.6f32), 1.5f32, 0.2f32, 0.4f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.6f32, 4.0f32, 0.2f32), v3(0.5f32, 0.5f32, 0.5f32), 2.0f32, 0.4f32, 0.3f32, 0.8f32)
+    assert rigid_add_sphere(mut w, 3u64, v3(0.0f32, 6.0f32, -0.3f32), 0.4f32, 1.0f32, 0.5f32, 0.5f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(1.0f32, 0.5f32, 0.0f32)
+    w.bodies[0].ang_vel = v3(0.0f32, 1.0f32, 0.0f32)
+    w.bodies[1].lin_vel = v3(-0.5f32, 0.0f32, 0.3f32)
+    w.bodies[1].orient = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.4f32)
+    w.bodies[2].lin_vel = v3(0.2f32, -1.0f32, 0.0f32)
+    return w
+}
+
+test "rigid: box-world determinism - double runs bit-identical every step" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -9.8f32, 0.0f32)
+    let wa = rbt_box_det_world()
+    let wb = rbt_box_det_world()
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        t = t + 1u64
+    }
+    assert wa.last_contacts > 0u64
+    // Snapshot mid-flight replays identically.
+    let snap = rigid_snapshot(wa)
+    let wc = rigid_world_new()
+    rigid_restore(mut wc, snap)
+    let t2 = 0u64
+    while t2 < 30u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wc, dt, g)
+        assert rigid_states_equal(wa, wc)
+        t2 = t2 + 1u64
+    }
+}
+
+test "rigid: five-box tower settles to a frozen sleep without jitter" {
+    // Settling criterion mirrors the five-sphere precedent (PINNED): every
+    // body asleep within 300 ticks, bit-frozen for 30 further ticks, no
+    // penetration beyond slop + reserve. MEASURED: the 5-box column freezes
+    // at tick 17 (the sphere 5-tower's tick-18 precedent carries over) with
+    // worst penetration 0.0148 (chain compliance accumulates like the
+    // spheres': isolated 0.0102, chain ~0.012-0.015 per contact).
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < 5u64 {
+        // Exact-touching vertical column: centers at hy + i*2hy.
+        assert rigid_add_box(mut w, i, v3(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled_at = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, g)
+        assert rbt_box_max_penetration(w) <= 0.3f32
+        if settled_at == 0u64 {
+            let all_s = true
+            let j = 0u64
+            while j < w.bodies.len() {
+                if !w.bodies[j].sleeping { all_s = false }
+                j = j + 1u64
+            }
+            if all_s { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    assert settled_at > 0u64
+    // Frozen phase: capture, advance 30 ticks, require bit-identical bodies.
+    let snap = rigid_snapshot(w)
+    let f = 0u64
+    while f < 30u64 {
+        rigid_step(mut w, dt, g)
+        f = f + 1u64
+    }
+    let bi = 0u64
+    while bi < w.bodies.len() {
+        let a = w.bodies[bi]
+        let s = snap.bodies[bi]
+        assert a.pos.x == s.pos.x && a.pos.y == s.pos.y && a.pos.z == s.pos.z
+        assert a.orient.x == s.orient.x && a.orient.y == s.orient.y && a.orient.z == s.orient.z && a.orient.w == s.orient.w
+        assert a.lin_vel.x == 0.0f32 && a.lin_vel.y == 0.0f32 && a.lin_vel.z == 0.0f32
+        assert a.ang_vel.x == 0.0f32 && a.ang_vel.y == 0.0f32 && a.ang_vel.z == 0.0f32
+        assert a.sleeping
+        bi = bi + 1u64
+    }
+    // Equilibrium containment: MEASURED worst 0.0148; reserve 0.025 (~1.7x).
+    assert rbt_box_max_penetration(w) <= RIGID_SLOP + 0.025f32
+    // Column geometry sanity: the top box's CENTER starts at 4.5 and rests
+    // minus the accumulated chain compression. MEASURED 4.4348.
+    let top_y = w.bodies[4].pos.y
+    assert top_y > 4.35f32 && top_y <= 4.5f32
+}
+
+test "rigid: box sleeps, freezes, and wakes on impulse or contact" {
+    // The sphere sleep/wake lifecycle replayed with a box: sleep engagement,
+    // bit-freeze, wake-on-impulse, re-settle, wake-on-contact from a dropped
+    // partner, mutual re-settle. MEASURED: the isolated box sleeps at tick 37
+    // (fall ~22 + 8 quiet + landing transient margin).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let slept_at = 0u64
+    let t = 0u64
+    while t < 300u64 && slept_at == 0u64 {
+        rigid_step(mut w, dt, g)
+        if w.bodies[0].sleeping { slept_at = t + 1u64 }
+        t = t + 1u64
+    }
+    assert slept_at > 0u64
+    // Frozen: 50 more ticks leave every lane untouched.
+    let p0 = w.bodies[0].pos
+    let o0 = w.bodies[0].orient
+    let f = 0u64
+    while f < 50u64 {
+        rigid_step(mut w, dt, g)
+        f = f + 1u64
+    }
+    assert w.bodies[0].pos.x == p0.x && w.bodies[0].pos.y == p0.y && w.bodies[0].pos.z == p0.z
+    assert w.bodies[0].orient.w == o0.w
+    assert w.bodies[0].lin_vel.y == 0.0f32
+    assert w.bodies[0].ang_vel.x == 0.0f32
+    assert w.bodies[0].sleeping
+    // Wake-on-impulse from a real sleeper.
+    assert rigid_apply_impulse(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32))
+    assert !w.bodies[0].sleeping
+    assert w.bodies[0].lin_vel.y == 3.0f32
+    // Re-settle, then wake-on-contact: a second box dropped onto the sleeper
+    // rouses it (kind-3 contacts participate in the wake pass).
+    let t2 = 0u64
+    while t2 < 300u64 && !w.bodies[0].sleeping {
+        rigid_step(mut w, dt, g)
+        t2 = t2 + 1u64
+    }
+    assert w.bodies[0].sleeping
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 4.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let woke = false
+    let t3 = 0u64
+    while t3 < 120u64 {
+        rigid_step(mut w, dt, g)
+        if !w.bodies[0].sleeping { woke = true }
+        t3 = t3 + 1u64
+    }
+    assert woke
+    // Both settle again (the wake did not destabilize the pair).
+    let t4 = 0u64
+    while t4 < 400u64 && !(w.bodies[0].sleeping && w.bodies[1].sleeping) {
+        rigid_step(mut w, dt, g)
+        t4 = t4 + 1u64
+    }
+    assert w.bodies[0].sleeping && w.bodies[1].sleeping
+    assert rbt_box_max_penetration(w) <= RIGID_SLOP + 0.025f32
+}
+
+// ============================================================================
+// STAGE B2 fixed examples: OBB SAT detection (hand-computed witnesses).
+// ============================================================================
+
+test "rigid: SAT separates disjoint boxes per axis and treats exact touching as separated" {
+    let id = quat_identity()
+    let ha = v3(0.5f32, 0.5f32, 0.5f32)
+    let hb = v3(0.5f32, 0.5f32, 0.5f32)
+    // X-separated (gap 0.2): the x face axis separates.
+    let r1 = rigid_obb_sat(v3(0.0f32, 0.0f32, 0.0f32), ha, id, v3(1.2f32, 0.0f32, 0.0f32), hb, id)
+    assert r1.0
+    // Y-separated: the y face axis separates.
+    let r2 = rigid_obb_sat(v3(0.0f32, 0.0f32, 0.0f32), ha, id, v3(0.0f32, 1.2f32, 0.0f32), hb, id)
+    assert r2.0
+    // Z-separated.
+    let r3 = rigid_obb_sat(v3(0.0f32, 0.0f32, 0.0f32), ha, id, v3(0.0f32, 0.0f32, -1.2f32), hb, id)
+    assert r3.0
+    // EXACT touching (centers 1.0 apart = sum of half-extents): the strict
+    // gate keeps touching out of the contact set (sphere-path parity).
+    let r4 = rigid_obb_sat(v3(0.0f32, 0.0f32, 0.0f32), ha, id, v3(1.0f32, 0.0f32, 0.0f32), hb, id)
+    assert r4.0
+}
+
+test "rigid: SAT head-on overlap matches the hand-computed MTV normal and depth" {
+    let id = quat_identity()
+    let h = v3(0.5f32, 0.5f32, 0.5f32)
+    // A at origin, B at +0.8x: x-axis overlap = 0.5+0.5-0.8 = 0.2 (y/z give
+    // 1.0); min axis = x, oriented FROM B TOWARD A => (-1, 0, 0).
+    let r = rigid_obb_sat(v3(0.0f32, 0.0f32, 0.0f32), h, id, v3(0.8f32, 0.0f32, 0.0f32), h, id)
+    assert !r.0
+    assert rbt_close(r.1.x, -1.0f32, 1.0e-5f32)
+    assert rbt_close(r.1.y, 0.0f32, 1.0e-5f32)
+    assert rbt_close(r.1.z, 0.0f32, 1.0e-5f32)
+    assert rbt_close(r.2, 0.2f32, 1.0e-5f32)
+    // Role swap: the normal flips, the depth is unchanged (consistency).
+    let s = rigid_obb_sat(v3(0.8f32, 0.0f32, 0.0f32), h, id, v3(0.0f32, 0.0f32, 0.0f32), h, id)
+    assert !s.0
+    assert rbt_close(s.1.x, 1.0f32, 1.0e-5f32)
+    assert rbt_close(s.2, 0.2f32, 1.0e-5f32)
+}
+
+test "rigid: SAT yawed-box overlap matches the hand-computed rotated radius projection" {
+    let id = quat_identity()
+    let h = v3(0.5f32, 0.5f32, 0.5f32)
+    // B yawed 45deg about Y at +0.9x. Hand computation: B's radius along x is
+    // 0.5*(cos45 + sin45) = 0.70710678; A's is 0.5; |dot(d,x)| = 0.9 =>
+    // x-axis overlap = 0.30710678. Every other candidate axis (B's own faces
+    // give 0.57071068; the crosses project onto y/z lines with >= 1.0) is
+    // deeper, so the min axis is A's +X face, oriented (-1, 0, 0). This
+    // witnesses the rotated-radius formula AND face-vs-cross axis selection.
+    let qb = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.7853982f32)
+    let r = rigid_obb_sat(v3(0.0f32, 0.0f32, 0.0f32), h, id, v3(0.9f32, 0.0f32, 0.0f32), h, qb)
+    assert !r.0
+    assert rbt_close(r.1.x, -1.0f32, 1.0e-5f32)
+    assert rbt_close(r.1.y, 0.0f32, 1.0e-5f32)
+    assert rbt_close(r.1.z, 0.0f32, 1.0e-5f32)
+    let expect = 0.5f32 + 0.5f32 * (0.70710678f32 + 0.70710678f32) - 0.9f32
+    assert rbt_close(r.2, expect, 1.0e-5f32)
+}
+
+test "rigid: SAT box-vs-static-AABB reuses the kernel via the identity-rotation conversion" {
+    // Static AABB (-1..1)^3 converts to center (0,0,0), half-extents (1,1,1).
+    // Box at +1.4x with half-extent 0.5: x-overlap = 0.5 + 1.0 - 1.4 = 0.1,
+    // normal FROM the static TOWARD the box => (+1, 0, 0).
+    let stat = AABB3 { min: v3(-1.0f32, -1.0f32, -1.0f32), max: v3(1.0f32, 1.0f32, 1.0f32) }
+    let (sc, sh) = rb_aabb_to_obb(stat)
+    assert sc.x == 0.0f32 && sc.y == 0.0f32 && sc.z == 0.0f32
+    assert sh.x == 1.0f32 && sh.y == 1.0f32 && sh.z == 1.0f32
+    let r = rigid_obb_sat(v3(1.4f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), quat_identity(), sc, sh, quat_identity())
+    assert !r.0
+    assert rbt_close(r.1.x, 1.0f32, 1.0e-5f32)
+    assert rbt_close(r.2, 0.1f32, 1.0e-5f32)
+    // Invalid (inverted) extents clamp to zero - slab-like, never traps.
+    let bad = AABB3 { min: v3(1.0f32, 0.0f32, 0.0f32), max: v3(-1.0f32, 2.0f32, 0.0f32) }
+    let (bc, bh) = rb_aabb_to_obb(bad)
+    assert bc.x == 0.0f32
+    assert bh.x == 0.0f32 && bh.y == 1.0f32 && bh.z == 0.0f32
+}
+
+test "rigid: SAT near-parallel edge sweep is stable across the cross-product epsilon gate" {
+    // MEASURED epsilon-policy evidence (pins RB_SAT_CROSS_EPS = 1e-6): a box
+    // yawed by tiny angles over B produces cross magnitudes straddling the
+    // gate (1e-9 .. 1e-3 rad). At EVERY angle the min axis must stay A's +X
+    // face with depth ~0.1 (the theta=0 value 0.5+0.5-0.9): skipped noise
+    // axes cannot corrupt the result, and included near-parallel axes cannot
+    // either (their projections are deep). No NaN/garbage anywhere.
+    let id = quat_identity()
+    let h = v3(0.5f32, 0.5f32, 0.5f32)
+    let thetas: [f32; 5] = [0.0f32, 0.000000001f32, 0.0000001f32, 0.00001f32, 0.001f32]
+    let ti = 0u64
+    while ti < 5u64 {
+        let qb = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), thetas[ti])
+        let r = rigid_obb_sat(v3(0.0f32, 0.0f32, 0.0f32), h, id, v3(0.9f32, 0.0f32, 0.0f32), h, qb)
+        assert !r.0
+        assert rbt_close(r.1.x, -1.0f32, 1.0e-3f32)
+        assert rbt_close(r.1.y, 0.0f32, 1.0e-3f32)
+        assert rbt_close(r.1.z, 0.0f32, 1.0e-3f32)
+        assert rbt_close(r.2, 0.1f32, 1.0e-3f32)
+        ti = ti + 1u64
+    }
+    // Fully concentric degenerate: first-axis tie-break, depth = radius sums,
+    // deterministic (no NaN, no trap).
+    let cc = rigid_obb_sat(v3(0.0f32, 0.0f32, 0.0f32), h, id, v3(0.0f32, 0.0f32, 0.0f32), h, id)
+    assert !cc.0
+    assert rbt_close(cc.2, 1.0f32, 1.0e-5f32)
+}

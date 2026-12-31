@@ -9,14 +9,21 @@ namespace niubee.runtime
 // response. The two modules share no state; this file owns RigidWorld/RbBody
 // exclusively.
 //
-// SHAPE SUPPORT MATRIX (v1, documented decision):
-//   dynamic bodies : SPHERE only (radius > 0, mass > 0, enforced at add time).
-//                    The inverse-inertia tensor is stored as a diagonal
-//                    Vec3 in the body-local frame; a solid sphere's tensor is
-//                    isotropic, inv_I = 5/(2*m*r^2) on every diagonal slot,
-//                    so v1 fills all three slots identically. A future BOX
-//                    shape would fill the diagonal with 12/(m*(hy^2+hz^2))
-//                    style terms - a data-only change plus contact dispatch.
+// SHAPE SUPPORT MATRIX (v1 + Arc B deepening, documented decisions):
+//   dynamic bodies : SPHERE (radius > 0) | BOX (half-extents > 0), mass > 0,
+//                    all validated fail-closed at add time. The inverse-
+//                    inertia tensor is stored as a diagonal Vec3 in the
+//                    body-local frame; a solid sphere's tensor is isotropic,
+//                    inv_I = 5/(2*m*r^2) on every diagonal slot, so v1 fills
+//                    all three slots identically. The BOX shape fills the
+//                    diagonal with the solid-box terms (see rigid_add_box:
+//                    inv_Ixx = 3/(m*(hy^2+hz^2)) and cyclic - the earlier
+//                    sketch's "12/(...)" factor was wrong by 4x: the full-
+//                    side-length form I = m/12*(b^2+c^2) substituted with
+//                    b=2hy, c=2hz gives m/3*(hy^2+hz^2), hence 3/(...)).
+//                    Shape dispatch: sphere contact/solver paths are FROZEN
+//                    (byte-identical guarantee); box kinds get their own
+//                    manifold + accumulated-impulse solver (stage blocks below).
 //   static geometry: AABB3 boxes (reused from collide3d.blood) + one optional
 //                    horizontal ground plane (has_ground/ground_y).
 //   NOT in v1      : dynamic boxes (OBB SAT), capsules, convex hulls, joints,
@@ -58,7 +65,7 @@ namespace niubee.runtime
 // quantization), which is what the bit-identity oracles need; the lossy
 // milli-unit state-vec idiom is deliberately NOT used for determinism proofs.
 //
-// STAGE STATUS (all five landed green, each verified before the next):
+// STAGE STATUS - v1 (all five landed green, each verified before the next):
 //   1 rotational dynamics core (this file's top half)   - LANDED
 //   2 collision detection + impulse response            - LANDED (stage 2 block)
 //   3 sleeping + stacking stability                     - LANDED (stage 3 block)
@@ -67,24 +74,38 @@ namespace niubee.runtime
 //     the demo consumer suffices for v1)                    consumer proves it
 //   5 state serialization: snapshot/restore + state vec - LANDED (stage 5 block)
 //
+// STAGE STATUS - ARC B DEEPENING (OBB boxes; each stage landed green with
+// the v1 sphere suite byte-identical before the next):
+//   B1 box shape + diagonal inertia tensor              - LANDED (rigid_add_box)
+//   B2 OBB SAT detection (15-axis kernel + AABB reuse)  - LANDED (B2 block)
+//   B3 contact manifolds + multi-point accumulated-impulse
+//      resolution (kinds 3/4/5/6, sphere paths frozen)  - LANDED (B3 block)
+//   B4 stacking + sleeping integration for boxes        - LANDED (wake-pass
+//      extension + settling witnesses; the sleeper-leak fix lives in
+//      rb_solve_box_contact's doc)
+//   Stretch (capsules/CCD/removal): DEFERRED - see the campaign gap list and
+//   the final report's re-ranking rationale.
+//
 // KNOWN V1 LIMITATIONS (follow-up candidates, documented not hidden):
-//   - No dynamic boxes / OBB SAT (sphere-only dynamic shapes; the inverse-
-//     inertia tensor is stored diagonal-local precisely so BOX is a data-only
-//     future change plus contact dispatch).
 //   - No capsules, convex hulls, joints, kinematic bodies.
-//   - Discrete collision detection only: fast thin obstacles can tunnel
-//     (continuous collision detection is a follow-up).
-//   - No cross-step warm starting / contact cache: deep chains pay the full
-//     Gauss-Seidel iteration ceiling (RIGID_VEL_ITERS) to settle; a contact
-//     cache would remove that dependence and stiffen stacks.
+//   - No continuous collision detection: fast thin obstacles can tunnel.
+//   - No cross-step warm starting / contact cache: contact feature ids ARE
+//     persisted per point (RbContact.fid + slot) so a future warm-start arc
+//     can match them, but this arc relies on the iteration ceiling + early
+//     exit instead; deep chains pay the full RIGID_VEL_ITERS to settle.
 //   - Sleep wake propagation is contact-local (no island solver): a struck
 //     stack wakes gradually, one real-motion hop per step.
-//   - No body/static REMOVAL API yet (physics_comp has one; rigid v1 does
-//     not - adding it must invalidate nothing else since contacts rebuild
-//     every step, but the sleep/frozen-obstacle semantics need a decision).
+//   - No body/static REMOVAL API yet (contacts rebuild every step, so removal
+//     itself invalidates nothing, but the sleep/frozen-obstacle semantics
+//     need a decision).
 //   - Resting penetration settles at slop + compliance (measured: +0.0011
 //     isolated, ~+0.0085 along a 5-chain at POS_ITERS=16) - pairwise position
 //     projection is load-unaware by design in v1.
+//   - Angular integration prescribes omega between impulses (exponential map):
+//     torque-free free spin is EXACT about a local principal axis (the sphere
+//     case, isotropic => every axis), but non-principal-axis box spin is
+//     kinematic rather than true Euler dynamics (no gyroscopic I^-1(L x w)
+//     term). Follow-up candidate: full Euler equations for free spin.
 // ============================================================================
 
 /// Capacity ceiling for dynamic bodies (mirrors PHY_MAX_BODIES discipline).
@@ -93,10 +114,19 @@ pub const RIGID_MAX_BODIES: u64 = 64u64
 /// Capacity ceiling for static AABB colliders (mirrors PHY_MAX_STATICS).
 pub const RIGID_MAX_STATICS: u64 = 128u64
 
-/// One rigid body: sphere shape (v1), full 6-DoF state, material response.
-/// Bodies must come from rigid_add_sphere - the derived inverse-mass and
-/// inverse-inertia fields assume positive mass/radius (direct construction
-/// with degenerate values divides by zero loudly, fail-closed).
+/// Dynamic shape discriminator: sphere (the `radius` lane carries the size;
+/// `half_extents` stays zero). v1's original and frozen contact path.
+pub const RB_SHAPE_SPHERE: u64 = 0u64
+
+/// Dynamic shape discriminator: oriented box (the `half_extents` lane carries
+/// the local-frame half-extents; `radius` stays zero). Box contact kinds get
+/// their own manifold + accumulated-impulse solver (stage blocks below).
+pub const RB_SHAPE_BOX: u64 = 1u64
+
+/// One rigid body: SPHERE or BOX shape, full 6-DoF state, material response.
+/// Bodies must come from rigid_add_sphere / rigid_add_box - the derived
+/// inverse-mass and inverse-inertia fields assume positive mass/size (direct
+/// construction with degenerate values divides by zero loudly, fail-closed).
 @derive(Copy) pub struct RbBody {
     /// Stable caller-chosen id (duplicate ids refused at add time).
     pub id: u64
@@ -108,8 +138,15 @@ pub const RIGID_MAX_STATICS: u64 = 128u64
     pub lin_vel: Vec3
     /// Angular velocity, world frame, rad/s.
     pub ang_vel: Vec3
-    /// Sphere radius (v1's only dynamic shape; see the matrix above).
+    /// Sphere radius (sphere bodies; box bodies keep this at 0 - see `shape`).
     pub radius: f32
+    /// Shape discriminator (RB_SHAPE_SPHERE / RB_SHAPE_BOX); the contact
+    /// dispatch reads this. Defaults to SPHERE so legacy constructions stay
+    /// sphere bodies bit-for-bit.
+    pub shape: u64 = 0u64
+    /// Box half-extents in the BODY-LOCAL frame (zero for spheres; validated
+    /// > 0 per component at add time). The sphere lane keeps `radius`.
+    pub half_extents: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
     /// Mass (> 0, enforced at add time).
     pub mass: f32
     /// Cached 1/mass; 0 would mean infinite mass (not produced by v1 adds).
@@ -217,6 +254,43 @@ pub fn rigid_add_sphere(mut w: RigidWorld, id: u64, pos: Vec3, radius: f32, mass
     // Solid-sphere inertia: I = (2/5)*m*r^2, isotropic => inverse is uniform.
     let inv_i = 2.5f32 / (mass * radius * radius)
     w.bodies.push(RbBody { id: id, pos: pos, orient: quat_identity(), lin_vel: v3(0.0f32, 0.0f32, 0.0f32), ang_vel: v3(0.0f32, 0.0f32, 0.0f32), radius: radius, mass: mass, inv_mass: 1.0f32 / mass, inv_inertia: v3(inv_i, inv_i, inv_i), restitution: restitution, friction: friction, gravity_scale: gravity_scale, ang_damp: 0.0f32 })
+    return true
+}
+
+/// Add a dynamic oriented-box body. Fails on capacity, duplicate id, non-
+/// positive mass, or any non-positive half-extent component (fail-closed:
+/// `!(x > 0)` also refuses NaN, mirroring the sphere gate). Zero velocities;
+/// identity orientation; the `radius` lane stays 0 (shape discriminates).
+///
+/// INERTIA FORMULA (pinned; derivation documented): a solid box of FULL side
+/// lengths (a, b, c) has principal moments Ixx = m/12*(b^2 + c^2) (cyclic).
+/// With half-extents hx = a/2, hy = b/2, hz = c/2 this becomes
+///   Ixx = m/3 * (hy^2 + hz^2),  Iyy = m/3 * (hx^2 + hz^2),  Izz = m/3 * (hx^2 + hy^2)
+/// so the stored diagonal inverse tensor is
+///   inv_Ixx = 3 / (m * (hy^2 + hz^2))   (and cyclic).
+/// Cube witness (fixed suite): m=1, h=(1,1,1) => I = 2/3, inv_I = 3/2 uniform.
+/// The diagonal-local storage is exactly what rb_inv_inertia_apply already
+/// consumes (rotate to local, scale, rotate back) - no integrator change; the
+/// isotropic fast path still fires for CUBES (all slots equal => mathematically
+/// exact scalar shortcut), and only for cubes (a non-cube box never trips it).
+pub fn rigid_add_box(mut w: RigidWorld, id: u64, pos: Vec3, half: Vec3, mass: f32, restitution: f32, friction: f32, gravity_scale: f32) -> bool {
+    if w.bodies.len() >= RIGID_MAX_BODIES { return false }
+    if !(mass > 0.0f32) { return false }
+    if !(half.x > 0.0f32) { return false }
+    if !(half.y > 0.0f32) { return false }
+    if !(half.z > 0.0f32) { return false }
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id { return false }
+        i = i + 1u64
+    }
+    let hx2 = half.x * half.x
+    let hy2 = half.y * half.y
+    let hz2 = half.z * half.z
+    let inv_ixx = 3.0f32 / (mass * (hy2 + hz2))
+    let inv_iyy = 3.0f32 / (mass * (hx2 + hz2))
+    let inv_izz = 3.0f32 / (mass * (hx2 + hy2))
+    w.bodies.push(RbBody { id: id, pos: pos, orient: quat_identity(), lin_vel: v3(0.0f32, 0.0f32, 0.0f32), ang_vel: v3(0.0f32, 0.0f32, 0.0f32), radius: 0.0f32, shape: RB_SHAPE_BOX, half_extents: half, mass: mass, inv_mass: 1.0f32 / mass, inv_inertia: v3(inv_ixx, inv_iyy, inv_izz), restitution: restitution, friction: friction, gravity_scale: gravity_scale, ang_damp: 0.0f32 })
     return true
 }
 
@@ -333,7 +407,14 @@ pub fn rigid_step(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         let applied = false
         let ci = 0u64
         while ci < contacts.len() {
-            if rb_solve_contact_velocity(mut w, contacts[ci]) { applied = true }
+            let ck = contacts[ci].kind
+            let did = false
+            if ck <= 2u64 {
+                did = rb_solve_contact_velocity(mut w, contacts[ci])
+            } else {
+                did = rb_solve_box_contact(mut w, mut contacts, ci)
+            }
+            if did { applied = true }
             ci = ci + 1u64
         }
         if !applied { it = RIGID_VEL_ITERS }
@@ -344,7 +425,11 @@ pub fn rigid_step(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     while pi < RIGID_POS_ITERS {
         let ci = 0u64
         while ci < contacts.len() {
-            rb_position_pass(mut w, contacts[ci])
+            if contacts[ci].kind <= 2u64 {
+                rb_position_pass(mut w, contacts[ci])
+            } else {
+                rb_position_pass_box(mut w, contacts[ci])
+            }
             ci = ci + 1u64
         }
         pi = pi + 1u64
@@ -469,6 +554,8 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
         if ba.lin_vel.x != bb.lin_vel.x || ba.lin_vel.y != bb.lin_vel.y || ba.lin_vel.z != bb.lin_vel.z { return false }
         if ba.ang_vel.x != bb.ang_vel.x || ba.ang_vel.y != bb.ang_vel.y || ba.ang_vel.z != bb.ang_vel.z { return false }
         if ba.radius != bb.radius || ba.mass != bb.mass || ba.inv_mass != bb.inv_mass { return false }
+        if ba.shape != bb.shape { return false }
+        if ba.half_extents.x != bb.half_extents.x || ba.half_extents.y != bb.half_extents.y || ba.half_extents.z != bb.half_extents.z { return false }
         if ba.inv_inertia.x != bb.inv_inertia.x || ba.inv_inertia.y != bb.inv_inertia.y || ba.inv_inertia.z != bb.inv_inertia.z { return false }
         if ba.restitution != bb.restitution || ba.friction != bb.friction || ba.gravity_scale != bb.gravity_scale || ba.ang_damp != bb.ang_damp { return false }
         if ba.sleeping != bb.sleeping || ba.sleep_ticks != bb.sleep_ticks || ba.had_contact != bb.had_contact { return false }
@@ -571,8 +658,23 @@ pub const RIGID_REST_THRESH: f32 = 1.0f32
 pub const RIGID_TANG_EPS: f32 = 1.0e-4f32
 
 /// One detected contact for the step. kind: 0 = sphere-sphere (b indexes the
-/// partner body), 1 = sphere-ground, 2 = sphere-static (s indexes the AABB).
-/// n points FROM the partner TOWARD body a; pen is the build-time depth.
+/// partner body), 1 = sphere-ground, 2 = sphere-static (s indexes the AABB) -
+/// the frozen legacy single-point kinds (n_pts = 0: the implicit point is the
+/// center-offset along n, exactly as v1 computed it). Kinds 3 = box-box,
+/// 4 = box-ground, 5 = box-static, 6 = sphere-box carry an explicit manifold:
+/// n_pts in 1..4 points (world anchors at build time), per-point penetration
+/// depths and restitution biases, and within-step impulse accumulators.
+/// n points FROM the partner TOWARD body a in EVERY kind; pen is the
+/// build-time maximum point depth (diagnostic lane).
+///
+/// CONTACT IDENTITY (forward-looking, documented): fid + the point's slot
+/// index identify a contact point ACROSS STEPS (bodies are never removed in
+/// v1, so indices are insertion-stable; fid packs the pair as
+/// a_idx*1024 + partner_code with partner_code = b_idx for dynamic pairs,
+/// 128 + s_idx for statics, 254 for the ground - all < 1024, overflow-free).
+/// This arc does NOT warm-start from them (no cross-step cache: the follow-up
+/// that removes the iteration-count dependence consumes these ids); they are
+/// persisted now so the matching key exists when warm starting lands.
 @derive(Copy) pub struct RbContact {
     pub a: u64
     pub b: u64
@@ -580,6 +682,34 @@ pub const RIGID_TANG_EPS: f32 = 1.0e-4f32
     pub kind: u64
     pub n: Vec3
     pub pen: f32
+    /// Manifold point count (legacy kinds 0/1/2 keep 0; box kinds 1..4).
+    pub n_pts: u64 = 0u64
+    /// World-space contact anchors at build time (slot-indexed by point).
+    pub pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+    /// Per-point build-time penetration depths.
+    pub pens: [f32; 4] = [0.0f32; 4]
+    /// Per-point restitution bias: e_pair * (-vn0) when the build-time
+    /// approach exceeded RIGID_REST_THRESH, else 0 (Box2D initial-relative-
+    /// velocity parity; the accumulated solver targets post-impulse vn = bias).
+    pub bias: [f32; 4] = [0.0f32; 4]
+    /// Within-step accumulated normal impulses (clamped >= 0; reset per step
+    /// because the contact list rebuilds - no cross-step warm starting).
+    pub pn: [f32; 4] = [0.0f32; 4]
+    /// Within-step accumulated tangent impulses (cone-clamped to mu*pn).
+    pub pt1: [f32; 4] = [0.0f32; 4]
+    pub pt2: [f32; 4] = [0.0f32; 4]
+    /// Orthonormal tangent basis perpendicular to n (reference-face in-plane
+    /// axes for box kinds; world X/Z for box-ground; smallest-axis cross for
+    /// sphere-box). Deterministic per contact.
+    pub t1: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
+    pub t2: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
+    /// Build-time centers of a and the partner (position-pass live-depth
+    /// tracking: pen_live = pens - dot(n, da) + dot(n, db)).
+    pub pa0: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
+    pub pb0: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
+    /// Cross-step contact identity (see the struct doc; unused by this arc's
+    /// solver - the warm-start follow-up's matching key).
+    pub fid: u64 = 0u64
 }
 
 /// Sphere vs static AABB: (normal from box toward sphere center, penetration)
@@ -640,26 +770,139 @@ fn rb_contact_geometry(w: RigidWorld, c: RbContact) -> (Vec3, f32) {
     return (v3_scale(d, 1.0f32 / dist), rsum - dist)
 }
 
+/// World-space vertex `vi` (0..7; bit order x=bit0, y=bit1, z=bit2) of a box
+/// body - the fixed enumeration order behind deterministic manifolds.
+fn rb_box_vertex(b: RbBody, vi: u64) -> Vec3 {
+    let sx = if (vi & 1u64) == 0u64 { -b.half_extents.x } else { b.half_extents.x }
+    let sy = if (vi & 2u64) == 0u64 { -b.half_extents.y } else { b.half_extents.y }
+    let sz = if (vi & 4u64) == 0u64 { -b.half_extents.z } else { b.half_extents.z }
+    return v3_add(b.pos, quat_rotate(b.orient, v3(sx, sy, sz)))
+}
+
+/// Maximum of the first `n` point depths (the diagnostic `pen` lane).
+fn rb_max_pen4(pens: [f32; 4], n: u64) -> f32 {
+    let worst = 0.0f32
+    let i = 0u64
+    while i < n {
+        if pens[i] > worst { worst = pens[i] }
+        i = i + 1u64
+    }
+    return worst
+}
+
+/// Deterministic orthonormal tangent basis perpendicular to `n` (sphere-box
+/// mixed pairs): the world axis least parallel to n seeds the cross (fixed
+/// x<y<z tie order), t2 completes the right-handed pair. Well-conditioned by
+/// construction (the seed is the MOST perpendicular axis).
+fn rb_tangent_basis(n: Vec3) -> (Vec3, Vec3) {
+    let ax = std.f32.abs(n.x)
+    let ay = std.f32.abs(n.y)
+    let az = std.f32.abs(n.z)
+    let seed = if (ax <= ay) && (ax <= az) { v3(1.0f32, 0.0f32, 0.0f32) } else { if (ay <= az) { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
+    let t1 = v3_norm(v3_cross(n, seed))
+    let t2 = v3_cross(n, t1)
+    return (t1, t2)
+}
+
+/// Sphere-vs-OBB closest-feature query (mixed pairs, kind 6). Returns
+/// (separated, n, pen, point): n points FROM the box TOWARD the sphere center
+/// (outside case: surface-to-center direction; inside case: shallowest-face
+/// escape - pen_i = sr + h_i - |u_i| minimized over axes, strict < keeps the
+/// x-first tie order, sphere-AABB degenerate parity), pen the overlap depth,
+/// point the world anchor (closest point; the sphere CENTER for the inside
+/// degenerate - r_a = 0 gives a pure translation push, documented
+/// spawn-overlap territory). Distances are rotation-invariant, so the local
+/// frame answers the outside case exactly.
+fn rb_sphere_box_pen(sp: Vec3, sr: f32, bc: Vec3, bh: Vec3, bq: Quat) -> (bool, Vec3, f32, Vec3) {
+    let d = v3_sub(sp, bc)
+    let dl = quat_rotate(rb_conj(bq), d)
+    let cx = if dl.x < -bh.x { -bh.x } else { if dl.x > bh.x { bh.x } else { dl.x } }
+    let cy = if dl.y < -bh.y { -bh.y } else { if dl.y > bh.y { bh.y } else { dl.y } }
+    let cz = if dl.z < -bh.z { -bh.z } else { if dl.z > bh.z { bh.z } else { dl.z } }
+    let cl = v3(cx, cy, cz)
+    let diff = v3_sub(dl, cl)
+    let dist2 = v3_dot(diff, diff)
+    if dist2 > sr * sr { return (true, v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, sp) }
+    if dist2 > 0.0f32 {
+        let dist = std.f32.sqrt(dist2)
+        let nl = v3_scale(diff, 1.0f32 / dist)
+        let pw = v3_add(bc, quat_rotate(bq, cl))
+        return (false, quat_rotate(bq, nl), sr - dist, pw)
+    }
+    // Center inside: shallowest-face escape.
+    let px = sr + bh.x - std.f32.abs(dl.x)
+    let py = sr + bh.y - std.f32.abs(dl.y)
+    let pz = sr + bh.z - std.f32.abs(dl.z)
+    let bx = if dl.x >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let by = if dl.y >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let bz = if dl.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let best = px
+    let bdir = v3(bx, 0.0f32, 0.0f32)
+    if py < best { best = py; bdir = v3(0.0f32, by, 0.0f32) }
+    if pz < best { best = pz; bdir = v3(0.0f32, 0.0f32, bz) }
+    return (false, quat_rotate(bq, bdir), best, sp)
+}
+
 /// Build this step's contact list in deterministic order: per body (insertion
 /// order) ground then statics, then all dynamic pairs i<j. Marks had_contact
-/// on every involved body (the sleep gate reads it after the solve).
+/// on every involved body (the sleep gate reads it after the solve). SHAPE
+/// DISPATCH: the sphere lanes (kinds 0/1/2) are the frozen v1 code paths -
+/// byte-identical for sphere-only worlds; box lanes (3/4/5) and the mixed
+/// lane (6) add manifolds on top.
 fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
     let i = 0u64
     while i < w.bodies.len() {
         let b = w.bodies[i]
         if w.has_ground {
-            let pen = w.ground_y - (b.pos.y - b.radius)
-            if pen > 0.0f32 {
-                w.bodies[i].had_contact = true
-                out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 1u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: pen })
+            if b.shape == RB_SHAPE_SPHERE {
+                let pen = w.ground_y - (b.pos.y - b.radius)
+                if pen > 0.0f32 {
+                    w.bodies[i].had_contact = true
+                    out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 1u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: pen })
+                }
+            } else {
+                // Kind 4 (box-ground): penetrating vertices in fixed order,
+                // capped at 4 (documented; aligned rests never reach the cap).
+                let gp_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+                let gp_pens: [f32; 4] = [0.0f32; 4]
+                let gp_n = 0u64
+                let vi = 0u64
+                while (vi < 8u64) && (gp_n < 4u64) {
+                    let v = rb_box_vertex(b, vi)
+                    let pen = w.ground_y - v.y
+                    if pen > 0.0f32 {
+                        gp_pts[gp_n] = v
+                        gp_pens[gp_n] = pen
+                        gp_n = gp_n + 1u64
+                    }
+                    vi = vi + 1u64
+                }
+                if gp_n > 0u64 {
+                    w.bodies[i].had_contact = true
+                    let gnd_c = v3(0.0f32, w.ground_y, 0.0f32)
+                    let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), gnd_c, v3(0.0f32, 1.0f32, 0.0f32), gp_pts, gp_n, w.static_restitution)
+                    out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 4u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: rb_max_pen4(gp_pens, gp_n), n_pts: gp_n, pts: gp_pts, pens: gp_pens, bias: bias, t1: v3(1.0f32, 0.0f32, 0.0f32), t2: v3(0.0f32, 0.0f32, 1.0f32), pa0: b.pos, pb0: gnd_c, fid: i * 1024u64 + 254u64 })
+                }
             }
         }
         let s = 0u64
         while s < w.statics.len() {
-            let np = rb_sphere_aabb_pen(b.pos, b.radius, w.statics[s])
-            if np.1 > 0.0f32 {
-                w.bodies[i].had_contact = true
-                out.push(RbContact { a: i, b: 0u64, s: s, kind: 2u64, n: np.0, pen: np.1 })
+            if b.shape == RB_SHAPE_SPHERE {
+                let np = rb_sphere_aabb_pen(b.pos, b.radius, w.statics[s])
+                if np.1 > 0.0f32 {
+                    w.bodies[i].had_contact = true
+                    out.push(RbContact { a: i, b: 0u64, s: s, kind: 2u64, n: np.0, pen: np.1 })
+                }
+            } else {
+                // Kind 5 (box-static): the AABB converts to an identity-rotation
+                // OBB and the shared manifold kernel runs (reuse, documented).
+                let (sc, sh) = rb_aabb_to_obb(w.statics[s])
+                let m = rb_manifold_box_pair(b.pos, b.half_extents, b.orient, sc, sh, quat_identity())
+                if m.0 > 0u64 {
+                    w.bodies[i].had_contact = true
+                    let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), sc, m.3, m.1, m.0, w.static_restitution)
+                    out.push(RbContact { a: i, b: 0u64, s: s, kind: 5u64, n: m.3, pen: rb_max_pen4(m.2, m.0), n_pts: m.0, pts: m.1, pens: m.2, bias: bias, t1: m.4, t2: m.5, pa0: b.pos, pb0: sc, fid: i * 1024u64 + 128u64 + s })
+                }
             }
             s = s + 1u64
         }
@@ -671,20 +914,59 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
         while k < w.bodies.len() {
             let bj = w.bodies[j]
             let bk = w.bodies[k]
-            let d = v3_sub(bj.pos, bk.pos)
-            let rsum = bj.radius + bk.radius
-            let d2 = v3_dot(d, d)
-            if d2 < rsum * rsum {
-                let np = if d2 <= 0.0f32 {
-                    // Concentric degenerate: fixed +Y normal, full radius sum.
-                    (v3(0.0f32, 1.0f32, 0.0f32), rsum)
-                } else {
-                    let dist = std.f32.sqrt(d2)
-                    (v3_scale(d, 1.0f32 / dist), rsum - dist)
+            if (bj.shape == RB_SHAPE_SPHERE) && (bk.shape == RB_SHAPE_SPHERE) {
+                let d = v3_sub(bj.pos, bk.pos)
+                let rsum = bj.radius + bk.radius
+                let d2 = v3_dot(d, d)
+                if d2 < rsum * rsum {
+                    let np = if d2 <= 0.0f32 {
+                        // Concentric degenerate: fixed +Y normal, full radius sum.
+                        (v3(0.0f32, 1.0f32, 0.0f32), rsum)
+                    } else {
+                        let dist = std.f32.sqrt(d2)
+                        (v3_scale(d, 1.0f32 / dist), rsum - dist)
+                    }
+                    w.bodies[j].had_contact = true
+                    w.bodies[k].had_contact = true
+                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 0u64, n: np.0, pen: np.1 })
                 }
-                w.bodies[j].had_contact = true
-                w.bodies[k].had_contact = true
-                out.push(RbContact { a: j, b: k, s: 0u64, kind: 0u64, n: np.0, pen: np.1 })
+            } else if (bj.shape == RB_SHAPE_BOX) && (bk.shape == RB_SHAPE_BOX) {
+                // Kind 3 (box-box): shared manifold kernel; n FROM bk TOWARD bj.
+                let m = rb_manifold_box_pair(bj.pos, bj.half_extents, bj.orient, bk.pos, bk.half_extents, bk.orient)
+                if m.0 > 0u64 {
+                    w.bodies[j].had_contact = true
+                    w.bodies[k].had_contact = true
+                    let e_pair = std.f32.max(bj.restitution, bk.restitution)
+                    let bias = rb_fill_bias(bj.lin_vel, bj.ang_vel, bj.pos, bk.lin_vel, bk.ang_vel, bk.pos, m.3, m.1, m.0, e_pair)
+                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 3u64, n: m.3, pen: rb_max_pen4(m.2, m.0), n_pts: m.0, pts: m.1, pens: m.2, bias: bias, t1: m.4, t2: m.5, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k })
+                }
+            } else {
+                // Kind 6 (mixed sphere-box): single-point closest-feature
+                // contact; n always oriented FROM the partner TOWARD a.
+                let (sb_idx, bb_idx) = if bj.shape == RB_SHAPE_SPHERE { (j, k) } else { (k, j) }
+                let sb = w.bodies[sb_idx]
+                let bb = w.bodies[bb_idx]
+                let q = rb_sphere_box_pen(sb.pos, sb.radius, bb.pos, bb.half_extents, bb.orient)
+                if !q.0 {
+                    w.bodies[j].had_contact = true
+                    w.bodies[k].had_contact = true
+                    let cn = if j == sb_idx { q.1 } else { v3_scale(q.1, -1.0f32) }
+                    let tb = rb_tangent_basis(cn)
+                    let e_pair = std.f32.max(sb.restitution, bb.restitution)
+                    let one_pt: [Vec3; 4] = [q.3, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
+                    let one_pen: [f32; 4] = [q.2, 0.0f32, 0.0f32, 0.0f32]
+                    // Bias ordering must match the solver's v_rel = (a - partner)
+                    // convention (a = body j, which may be EITHER shape).
+                    let a_is_sphere = j == sb_idx
+                    let va0 = if a_is_sphere { sb.lin_vel } else { bb.lin_vel }
+                    let wa0 = if a_is_sphere { sb.ang_vel } else { bb.ang_vel }
+                    let ca0 = if a_is_sphere { sb.pos } else { bb.pos }
+                    let vb0 = if a_is_sphere { bb.lin_vel } else { sb.lin_vel }
+                    let wb0 = if a_is_sphere { bb.ang_vel } else { sb.ang_vel }
+                    let cb0 = if a_is_sphere { bb.pos } else { sb.pos }
+                    let bias = rb_fill_bias(va0, wa0, ca0, vb0, wb0, cb0, cn, one_pt, 1u64, e_pair)
+                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 6u64, n: cn, pen: q.2, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k })
+                }
             }
             k = k + 1u64
         }
@@ -782,6 +1064,140 @@ fn rb_solve_contact_velocity(mut w: RigidWorld, c: RbContact) -> bool {
     return true
 }
 
+/// Box-path velocity solver (kinds 3/4/5/6): multi-point accumulated-impulse
+/// Gauss-Seidel over ONE contact's manifold. Per point per call:
+///   normal   : lambda = (bias - vn)/k_n; pn = max(pn + lambda, 0); the delta
+///              is applied (Box2D accumulated-clamp scheme - see the B3 header
+///              for why accumulation replaces the frozen path's fresh-recompute
+///              restitution gate once impulses persist across iterations).
+///   friction : per tangent t1/t2, lambda_t = -vt/k_t accumulated and clamped
+///              to [-mu*pn, mu*pn] independently (2D cone approximation),
+///              RIGID_TANG_EPS direction-noise gate as the frozen path.
+/// Body state is re-read PER POINT so earlier points' impulses feed later
+/// points' relative velocities (sequential within the manifold). SLEEPING
+/// BODIES ON EITHER SIDE ACT AS FULL FROZEN OBSTACLES (zero linear AND angular
+/// inverse-mass share, zero impulse received): the position path already gives
+/// sleepers zero share, and the wake pass is the designated wake mechanism -
+/// this closes the sub-threshold sleeper-impulse leak a MEASURED three-box
+/// tower exposed (a sleeper carrying +-1e-6 rad/s forever after a slow awake
+/// neighbor touched it; the frozen sphere path keeps its v1 structure for the
+/// byte-identity guarantee and its stacking tests never trip the leak).
+/// Statics (kinds 4/5) always contribute zero partner state. Returns true iff
+/// any accumulator moved (the early-exit contract).
+fn rb_solve_box_contact(mut w: RigidWorld, mut contacts: Vec<RbContact>, ci: u64) -> bool {
+    let c = contacts[ci]
+    // Body/partner state constants (sleep state cannot change mid-solve; the
+    // wake pass ran before the iteration loop).
+    let awake_a = !w.bodies[c.a].sleeping
+    let ima_a = if awake_a { w.bodies[c.a].inv_mass } else { 0.0f32 }
+    let awake_b = false
+    let mu = 0.0f32
+    let imb = 0.0f32
+    if (c.kind == 3u64) || (c.kind == 6u64) {
+        let bb0 = w.bodies[c.b]
+        awake_b = !bb0.sleeping
+        if awake_b { imb = bb0.inv_mass }
+        mu = std.f32.sqrt(w.bodies[c.a].friction * bb0.friction)
+    } else {
+        mu = w.static_friction
+    }
+    let applied = false
+    let pi = 0u64
+    while pi < c.n_pts {
+        let ba = w.bodies[c.a]
+        let p = c.pts[pi]
+        let r_a = v3_sub(p, ba.pos)
+        let vb = v3(0.0f32, 0.0f32, 0.0f32)
+        let wb = v3(0.0f32, 0.0f32, 0.0f32)
+        let orient_b = quat_identity()
+        let inv_ib = v3(0.0f32, 0.0f32, 0.0f32)
+        let r_b = v3(0.0f32, 0.0f32, 0.0f32)
+        if awake_b {
+            let bb = w.bodies[c.b]
+            vb = bb.lin_vel
+            wb = bb.ang_vel
+            orient_b = bb.orient
+            inv_ib = bb.inv_inertia
+            r_b = v3_sub(p, bb.pos)
+        }
+        let v_rel = v3_sub(v3_add(ba.lin_vel, v3_cross(ba.ang_vel, r_a)), v3_add(vb, v3_cross(wb, r_b)))
+        let vn = v3_dot(v_rel, c.n)
+        let ang_a_n = if awake_a { rb_ang_term(ba.orient, ba.inv_inertia, r_a, c.n) } else { 0.0f32 }
+        let k_n = ima_a + imb + ang_a_n + rb_ang_term(orient_b, inv_ib, r_b, c.n)
+        if k_n > 0.0f32 {
+            let lambda = (c.bias[pi] - vn) / k_n
+            let pn_old = c.pn[pi]
+            let pn_new = std.f32.max(pn_old + lambda, 0.0f32)
+            let delta = pn_new - pn_old
+            if delta != 0.0f32 {
+                let jv = v3_scale(c.n, delta)
+                if awake_a {
+                    ba.lin_vel = v3_add(ba.lin_vel, v3_scale(jv, ba.inv_mass))
+                    ba.ang_vel = v3_add(ba.ang_vel, rb_inv_inertia_apply(ba.orient, ba.inv_inertia, v3_cross(r_a, jv)))
+                    w.bodies[c.a] = ba
+                }
+                contacts[ci].pn[pi] = pn_new
+                if awake_b {
+                    let bb = w.bodies[c.b]
+                    bb.lin_vel = v3_sub(bb.lin_vel, v3_scale(jv, bb.inv_mass))
+                    bb.ang_vel = v3_sub(bb.ang_vel, rb_inv_inertia_apply(bb.orient, bb.inv_inertia, v3_cross(r_b, jv)))
+                    w.bodies[c.b] = bb
+                }
+                applied = true
+            }
+            // Friction: both tangents, sequential (velocity re-read after each
+            // impulse), accumulated + cone-clamped against the CURRENT pn.
+            let ti = 0u64
+            while ti < 2u64 {
+                let vt_dir = if ti == 0u64 { c.t1 } else { c.t2 }
+                // Re-read BOTH bodies: the normal impulse (and any earlier
+                // tangent impulse) moved their velocities.
+                let ba_t = w.bodies[c.a]
+                let vb_t = v3(0.0f32, 0.0f32, 0.0f32)
+                let wb_t = v3(0.0f32, 0.0f32, 0.0f32)
+                if awake_b {
+                    let bb_t = w.bodies[c.b]
+                    vb_t = bb_t.lin_vel
+                    wb_t = bb_t.ang_vel
+                }
+                let v_rel2 = v3_sub(v3_add(ba_t.lin_vel, v3_cross(ba_t.ang_vel, r_a)), v3_add(vb_t, v3_cross(wb_t, r_b)))
+                let vt = v3_dot(v_rel2, vt_dir)
+                if std.f32.abs(vt) > RIGID_TANG_EPS {
+                    let ang_a_t = if awake_a { rb_ang_term(ba_t.orient, ba_t.inv_inertia, r_a, vt_dir) } else { 0.0f32 }
+                    let k_t = ima_a + imb + ang_a_t + rb_ang_term(orient_b, inv_ib, r_b, vt_dir)
+                    if k_t > 0.0f32 {
+                        let lt = -vt / k_t
+                        let lim = mu * contacts[ci].pn[pi]
+                        let pt_old = if ti == 0u64 { c.pt1[pi] } else { c.pt2[pi] }
+                        let raw = pt_old + lt
+                        let pt_new = if raw < -lim { -lim } else { if raw > lim { lim } else { raw } }
+                        let dt = pt_new - pt_old
+                        if dt != 0.0f32 {
+                            let jv = v3_scale(vt_dir, dt)
+                            if awake_a {
+                                ba_t.lin_vel = v3_add(ba_t.lin_vel, v3_scale(jv, ba_t.inv_mass))
+                                ba_t.ang_vel = v3_add(ba_t.ang_vel, rb_inv_inertia_apply(ba_t.orient, ba_t.inv_inertia, v3_cross(r_a, jv)))
+                                w.bodies[c.a] = ba_t
+                            }
+                            if ti == 0u64 { contacts[ci].pt1[pi] = pt_new } else { contacts[ci].pt2[pi] = pt_new }
+                            if awake_b {
+                                let bb = w.bodies[c.b]
+                                bb.lin_vel = v3_sub(bb.lin_vel, v3_scale(jv, bb.inv_mass))
+                                bb.ang_vel = v3_sub(bb.ang_vel, rb_inv_inertia_apply(bb.orient, bb.inv_inertia, v3_cross(r_b, jv)))
+                                w.bodies[c.b] = bb
+                            }
+                            applied = true
+                        }
+                    }
+                }
+                ti = ti + 1u64
+            }
+        }
+        pi = pi + 1u64
+    }
+    return applied
+}
+
 /// One position-projection iteration over one contact: recompute live
 /// geometry, push the pair apart beyond the slop by beta of the excess,
 /// distributed by inverse mass. Sleeping bodies take zero share (they are
@@ -811,6 +1227,57 @@ fn rb_position_pass(mut w: RigidWorld, c: RbContact) {
             bb.pos = v3_sub(bb.pos, v3_scale(n2, corr * mut_imb / total))
             w.bodies[c.b] = bb
         }
+    }
+}
+
+/// Box-path position projection (kinds 3/4/5/6): per point, the live depth is
+/// tracked as pens - dot(n, da) + dot(n, db) (build-time geometry plus the
+// pair's relative displacement along n since build; rotation during the
+/// projection is ignored - documented B3 decision), corrected by
+/// (depth - slop) * beta SPLIT BY 1/n_pts so an n-point manifold applies the
+/// same TOTAL push as the single-point frozen path (no n-fold overshoot),
+/// distributed by inverse mass exactly like the frozen path. Sleeping bodies
+/// take zero share; two sleepers are a no-op (same contract as the frozen
+/// path). Build-time normals/depths avoid re-running SAT+clipping 16x per
+/// pair per step - the conservative-contraction evidence is pinned by the
+/// stacking witnesses.
+fn rb_position_pass_box(mut w: RigidWorld, c: RbContact) {
+    let ba = w.bodies[c.a]
+    let ima = if ba.sleeping { 0.0f32 } else { ba.inv_mass }
+    let mut_imb = 0.0f32
+    let dyn_partner = false
+    if (c.kind == 3u64) || (c.kind == 6u64) {
+        dyn_partner = true
+        let bb = w.bodies[c.b]
+        mut_imb = if bb.sleeping { 0.0f32 } else { bb.inv_mass }
+    }
+    let total = ima + mut_imb
+    if total <= 0.0f32 { return }
+    let da = v3_sub(ba.pos, c.pa0)
+    let nda = v3_dot(c.n, da)
+    let ndb = 0.0f32
+    if dyn_partner {
+        let db = v3_sub(w.bodies[c.b].pos, c.pb0)
+        ndb = v3_dot(c.n, db)
+    }
+    let inv_pts = 1.0f32 / c.n_pts.to_f32()
+    let pi = 0u64
+    while pi < c.n_pts {
+        let pen_live = c.pens[pi] - nda + ndb
+        if pen_live > 0.0f32 {
+            let corr = (pen_live - RIGID_SLOP) * RIGID_POS_BETA * inv_pts
+            if corr > 0.0f32 {
+                let ba2 = w.bodies[c.a]
+                ba2.pos = v3_add(ba2.pos, v3_scale(c.n, corr * ima / total))
+                w.bodies[c.a] = ba2
+                if dyn_partner && mut_imb > 0.0f32 {
+                    let bb = w.bodies[c.b]
+                    bb.pos = v3_sub(bb.pos, v3_scale(c.n, corr * mut_imb / total))
+                    w.bodies[c.b] = bb
+                }
+            }
+        }
+        pi = pi + 1u64
     }
 }
 
@@ -887,7 +1354,9 @@ fn rb_wake_pass(mut w: RigidWorld, contacts: Vec<RbContact>, gravity: Vec3, dt: 
     let i = 0u64
     while i < contacts.len() {
         let c = contacts[i]
-        if c.kind == 0u64 {
+        // Dynamic-dynamic kinds only (sphere-sphere, box-box, mixed): statics
+        // and the ground never sleep and never wake anyone.
+        if (c.kind == 0u64) || (c.kind == 3u64) || (c.kind == 6u64) {
             let ba = w.bodies[c.a]
             let bb = w.bodies[c.b]
             if ba.sleeping && rb_wake_source_active(w.bodies[c.b], gravity, dt, awake_mask, c.b) {
@@ -949,6 +1418,433 @@ fn rb_sleep_bookkeeping(mut w: RigidWorld) {
 }
 
 // ============================================================================
+// ARC B DEEPENING - STAGE B2: OBB SAT detection (oriented-box collision).
+//
+// ALGORITHM (pinned; the full Separating Axis Theorem candidate set):
+//   Two oriented boxes overlap iff NO candidate axis separates their
+//   projections. Candidate axes (15 axis-LINES, sign-insensitive):
+//     - 6 face normals: the 3 local axes of each box rotated to world;
+//     - 9 edge-edge cross products: every (A axis i) x (B axis j) pair.
+//       (The brief's "8" counts unique lines up to sign in the generic case;
+//       all 9 pairs are tested as axis lines - a sign-superset, deterministic,
+//       and it costs one redundant projection at most.)
+//   For axis L (unit): project radius rA = sum_i |A_axis_i . L| * hA_i (and
+//   cyclically for B); overlap depth ov = rA + rB - |dot(cA - cB, L)|. Any
+//   ov <= 0 separates (the STRICT gate mirrors the contact gate: exact
+//   touching does NOT register, matching the sphere paths' `d2 >= rsum^2`).
+//   Otherwise the MINIMUM ov over all axes is the MTV depth and its axis is
+//   the contact normal, oriented FROM box B TOWARD box A (flip when
+//   dot(cA - cB, L) < 0). Tie-breaks: fixed evaluation order (A faces, B
+//   faces, then crosses in (i,j) order) with strict `<` - first minimum wins,
+//   deterministic by construction.
+//
+// DEGENERATE HANDLING (epsilon policy MEASURED, not guessed - see the fixed
+// suite's near-parallel witness for the pinned evidence):
+//   - Near-parallel edges: |cross| of unit axes equals sin(angle); below
+//     RB_SAT_CROSS_EPS the cross direction is noise-dominated, so the axis is
+//     SKIPPED. The false-positive window this opens (disjoint boxes separated
+//     ONLY by that cross) is O(eps) wide and requires near-parallel edges;
+//     face axes catch those configurations at every measured angle in the
+//     sweep witness.
+//   - Fully concentric boxes (d = 0): every axis overlaps; the result is the
+//     FIRST axis (A's +X face) with depth rA + rB - documented spawn-overlap
+//     territory (the caller's responsibility, same contract as the sphere
+//     concentric degenerate).
+//   - Zero half-extents: refused at add time for dynamic boxes; static AABBs
+//     clamp extents at zero on conversion (slab-like statics stay valid, never
+//     trap - the sphere-static path shares this caller-validated contract).
+//
+// OBB-VS-STATIC-AABB: an AABB IS an OBB with identity rotation, so the SAME
+// kernel serves both (rb_aabb_to_obb converts; reuse chosen over a dedicated
+// path - one geometry truth, zero divergence risk). The conversion clamps
+// negative extents to zero (invalid statics degrade, never trap).
+// ============================================================================
+
+/// SAT cross-product degeneracy gate: |cross| of unit axes equals the sine of
+/// the edge angle; below this the cross direction is noise-dominated and the
+/// axis is skipped. MEASURED policy: the near-parallel sweep witness (yaw
+/// offsets 1e-9 .. 1e-3 rad) shows identical MTV results with and without the
+/// gate at every angle, and no NaN/garbage axes; 1e-6 sits six orders below
+/// the smallest physically meaningful yaw difference in these scenes while
+/// staying far above f32 noise (~1e-7 on unit-vector rotations).
+pub const RB_SAT_CROSS_EPS: f32 = 1.0e-6f32
+
+/// Projection radius of one box along axis L: sum_i |axis_i . L| * h_i.
+fn rb_obb_radius(ax1: Vec3, ax2: Vec3, ax3: Vec3, h: Vec3, L: Vec3) -> f32 {
+    return std.f32.abs(v3_dot(ax1, L)) * h.x + std.f32.abs(v3_dot(ax2, L)) * h.y + std.f32.abs(v3_dot(ax3, L)) * h.z
+}
+
+/// Oriented-box overlap query (full 15-axis SAT). Returns
+/// (separated, n, pen): n points FROM box B TOWARD box A along the
+/// minimum-penetration axis; pen is that axis's overlap depth (> 0 whenever
+/// not separated). Pure geometry - deterministic, stateless, the shared
+/// detection truth for box-box AND box-static contacts (statics convert via
+/// rb_aabb_to_obb; an AABB is an OBB with identity rotation).
+pub fn rigid_obb_sat(ca: Vec3, ha: Vec3, qa: Quat, cb: Vec3, hb: Vec3, qb: Quat) -> (bool, Vec3, f32) {
+    let axa = quat_rotate(qa, v3(1.0f32, 0.0f32, 0.0f32))
+    let aya = quat_rotate(qa, v3(0.0f32, 1.0f32, 0.0f32))
+    let aza = quat_rotate(qa, v3(0.0f32, 0.0f32, 1.0f32))
+    let axb = quat_rotate(qb, v3(1.0f32, 0.0f32, 0.0f32))
+    let ayb = quat_rotate(qb, v3(0.0f32, 1.0f32, 0.0f32))
+    let azb = quat_rotate(qb, v3(0.0f32, 0.0f32, 1.0f32))
+    let d = v3_sub(ca, cb)
+    // Candidate axis lines in FIXED order (A faces, B faces, 9 crosses):
+    // evaluation order is the deterministic tie-break (first minimum wins).
+    let cand: [Vec3; 15] = [v3(0.0f32, 1.0f32, 0.0f32); 15]
+    cand[0] = axa
+    cand[1] = aya
+    cand[2] = aza
+    cand[3] = axb
+    cand[4] = ayb
+    cand[5] = azb
+    cand[6] = v3_cross(axa, axb)
+    cand[7] = v3_cross(axa, ayb)
+    cand[8] = v3_cross(axa, azb)
+    cand[9] = v3_cross(aya, axb)
+    cand[10] = v3_cross(aya, ayb)
+    cand[11] = v3_cross(aya, azb)
+    cand[12] = v3_cross(aza, axb)
+    cand[13] = v3_cross(aza, ayb)
+    cand[14] = v3_cross(aza, azb)
+    let best_pen = 1.0e30f32
+    let best_n = v3(0.0f32, 1.0f32, 0.0f32)
+    let separated = false
+    let i = 0u64
+    while (i < 15u64) && (!separated) {
+        let raw = cand[i]
+        let L = raw
+        if i < 6u64 {
+            // Face axes: unit up to quat_rotate rounding - normalize for
+            // projection accuracy (cheap, deterministic).
+            L = v3_norm(raw)
+        } else {
+            let rl = v3_len(raw)
+            if rl < RB_SAT_CROSS_EPS {
+                // Near-parallel edges: noise-dominated direction - skip (policy
+                // above; measured by the sweep witness).
+                i = i + 1u64
+                continue
+            }
+            L = v3_scale(raw, 1.0f32 / rl)
+        }
+        let ra = rb_obb_radius(axa, aya, aza, ha, L)
+        let rb2 = rb_obb_radius(axb, ayb, azb, hb, L)
+        let ov = ra + rb2 - std.f32.abs(v3_dot(d, L))
+        if ov <= 0.0f32 {
+            separated = true
+        } else {
+            if ov < best_pen {
+                best_pen = ov
+                // Orient FROM B TOWARD A: flip when the center offset points
+                // against the axis line (d == 0 keeps L as-is: documented
+                // concentric degenerate, first-axis tie-break).
+                let dd = v3_dot(d, L)
+                if dd < 0.0f32 { best_n = v3_scale(L, -1.0f32) } else { best_n = L }
+            }
+        }
+        i = i + 1u64
+    }
+    if separated { return (true, v3(0.0f32, 1.0f32, 0.0f32), 0.0f32) }
+    return (false, best_n, best_pen)
+}
+
+/// Convert a static AABB3 to the OBB query form (center, half-extents): an
+/// AABB IS an OBB with identity rotation - the SAT kernel is reused whole.
+/// Negative/invalid extents clamp to zero (slab-like statics stay valid, never
+/// trap; NaN statics are caller-validated territory, same contract as the
+/// sphere-static path).
+fn rb_aabb_to_obb(b: AABB3) -> (Vec3, Vec3) {
+    let cx = (b.min.x + b.max.x) * 0.5f32
+    let cy = (b.min.y + b.max.y) * 0.5f32
+    let cz = (b.min.z + b.max.z) * 0.5f32
+    let ex = (b.max.x - b.min.x) * 0.5f32
+    let ey = (b.max.y - b.min.y) * 0.5f32
+    let ez = (b.max.z - b.min.z) * 0.5f32
+    let hx = if ex > 0.0f32 { ex } else { 0.0f32 }
+    let hy = if ey > 0.0f32 { ey } else { 0.0f32 }
+    let hz = if ez > 0.0f32 { ez } else { 0.0f32 }
+    return (v3(cx, cy, cz), v3(hx, hy, hz))
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B3: contact manifolds + multi-point resolution.
+//
+// MANIFOLD CHOICE (pinned; documented decision): INCIDENT-FACE CLIPPING in
+// the Box2D polygon-polygon tradition, generalized to 3D boxes:
+//   1. Full-SAT quick reject (the B2 kernel is the detection truth).
+//   2. Reference-face selection: for each box, the least-penetrating face is
+//      the one maximizing separation = min-over-incident-support minus the
+//      face plane height (the FindLeastPenetrationFace analogue, computed
+//      closed-form via support radii - no vertex enumeration). The winner is
+//      A's face unless B's best separation exceeds it by RB_REF_FACE_TOL
+//      (Box2D's 0.1*linearSlop-style tolerance scaled to our slop; ties go to
+//      A - deterministic and stack-stable: either face is a valid reference).
+//   3. Incident face: the other box's face whose outward normal is MOST
+//      ANTI-PARALLEL to the reference normal (min dot; first-index tie-break).
+//   4. Sutherland-Hodgman clip of the incident quad against the reference
+//      face's four side planes (inward normals from edge midpoints toward the
+//      face center); kept points with build-time depth > 0 (the STRICT
+//      positive-penetration gate, sphere-path parity) form the manifold,
+//      capped at 4 points in clip order (deep crossed-box transients can
+//      produce up to 8 clipped corners; first-4 is the documented cap -
+//      aligned stacking never reaches it).
+//   When the SAT minimum axis is an EDGE-EDGE cross (neither box has a face
+//   perpendicular to it), the reference face falls back to the best face
+//   normal - a valid (if non-minimal) separation direction; the corner/edge
+//   witnesses pin the resulting behavior. Documented approximation.
+//
+// MULTI-POINT RESOLUTION (how the existing GS structure extends):
+//   The velocity solver grows a box path (rb_solve_box_contact) beside the
+//   FROZEN sphere path (kinds 0/1/2 stay byte-identical): per point, per
+//   iteration, lambda = (bias - vn)/k_n with WITHIN-STEP ACCUMULATED clamping
+//   (pn = max(pn + lambda, 0); delta = pn_new - pn_old applied) - Box2D's
+//   accumulated-impulse scheme. Friction runs per point along BOTH stored
+//   tangents, accumulated and cone-clamped to mu*pn independently (the 2D
+//   friction-cone approximation). The outer Gauss-Seidel loop, the fixed
+//   iteration ceiling, and the deterministic early exit are UNCHANGED: a
+//   contact contributes "applied" iff any point moved an accumulator, so
+//   settled scenes still exit in a handful of passes (sleep-zeroed velocities
+//   make every lambda exactly 0). Restitution targets the build-time approach
+//   velocity (per-point bias lane) instead of the current vn - required once
+//   impulses accumulate across iterations (re-applying e against a moving vn
+//   would pump energy). No warm starting this arc (documented follow-up):
+//   accumulators reset every step because the contact list rebuilds.
+//   Position projection (box path): per point, live depth tracked as
+//   pens - dot(n, da) + dot(n, db) (build-time geometry plus relative
+//   displacement along n; rotation during projection ignored - documented),
+//   correction split by 1/n_pts so an n-point manifold applies the same total
+//   push as the single-point sphere path (no n-fold overshoot), distributed by
+//   inverse mass exactly like the frozen path.
+// ============================================================================
+
+/// Reference-face tolerance (Box2D's 0.1*b2_linearSlop precedent scaled to
+/// RIGID_SLOP): B's face wins the reference only when its best separation
+/// beats A's by more than this; ties go to A. MEASURED policy: the stacking
+// witnesses pin identical settling with 1e-3 (0.1 * RIGID_SLOP); the value
+/// only biases tie-breaks between equally-penetrating faces (both valid).
+pub const RB_REF_FACE_TOL: f32 = 0.001f32
+
+/// Outward normal of face `fi` (0..5 = +x,-x,+y,-y,+z,-z) of a box with the
+/// given world axes.
+fn rb_face_normal(ex: Vec3, ey: Vec3, ez: Vec3, fi: u64) -> Vec3 {
+    let s = fi >> 1u64
+    let ax = if s == 0u64 { ex } else { if s == 1u64 { ey } else { ez } }
+    return if (fi & 1u64) == 1u64 { v3_scale(ax, -1.0f32) } else { ax }
+}
+
+/// Half-extent carried by face slot s (0=x, 1=y, 2=z).
+fn rb_half_slot(h: Vec3, s: u64) -> f32 {
+    return if s == 0u64 { h.x } else { if s == 1u64 { h.y } else { h.z } }
+}
+
+/// First/second in-plane axis of face slot s (ascending slots != s).
+fn rb_face_tangent1(ex: Vec3, ey: Vec3, ez: Vec3, s: u64) -> Vec3 {
+    return if s == 0u64 { ey } else { if s == 1u64 { ez } else { ex } }
+}
+fn rb_face_tangent2(ex: Vec3, ey: Vec3, ez: Vec3, s: u64) -> Vec3 {
+    return if s == 0u64 { ez } else { if s == 1u64 { ex } else { ey } }
+}
+
+/// The 4 world-space vertices of face `fi` of an OBB in cyclic order
+/// ((+,+), (-,+), (-,-), (+,-) over the two in-plane axes) - consecutive
+/// pairs are face edges (the clipping side planes).
+fn rb_face_verts(c: Vec3, h: Vec3, ex: Vec3, ey: Vec3, ez: Vec3, fi: u64) -> [Vec3; 4] {
+    let s = fi >> 1u64
+    let N = rb_face_normal(ex, ey, ez, fi)
+    let fc = v3_add(c, v3_scale(N, rb_half_slot(h, s)))
+    let e1 = rb_face_tangent1(ex, ey, ez, s)
+    let e2 = rb_face_tangent2(ex, ey, ez, s)
+    let h1 = rb_half_slot(h, if s == 0u64 { 1u64 } else { if s == 1u64 { 2u64 } else { 0u64 } })
+    let h2 = rb_half_slot(h, if s == 0u64 { 2u64 } else { if s == 1u64 { 0u64 } else { 1u64 } })
+    let out: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+    out[0] = v3_add(fc, v3_add(v3_scale(e1, h1), v3_scale(e2, h2)))
+    out[1] = v3_add(fc, v3_add(v3_scale(e1, -h1), v3_scale(e2, h2)))
+    out[2] = v3_add(fc, v3_add(v3_scale(e1, -h1), v3_scale(e2, -h2)))
+    out[3] = v3_add(fc, v3_add(v3_scale(e1, h1), v3_scale(e2, -h2)))
+    return out
+}
+
+/// Sutherland-Hodgman clip of the incident quad `iv` against the reference
+/// face's four side planes (each plane contains one reference edge and the
+/// face normal; the kept half-space points from the edge midpoint toward the
+/// face center `fc`). Returns (count <= 8, polygon) - convex-in/convex-out,
+/// each pass adds at most one vertex (4 seeds + 4 passes <= 8, array-sized).
+fn rb_clip_incident(iv: [Vec3; 4], rv: [Vec3; 4], fc: Vec3) -> (u64, [Vec3; 8]) {
+    let poly: [Vec3; 8] = [v3(0.0f32, 0.0f32, 0.0f32); 8]
+    let n = 4u64
+    let i = 0u64
+    while i < 4u64 {
+        poly[i] = iv[i]
+        i = i + 1u64
+    }
+    let k = 0u64
+    while k < 4u64 {
+        let e0 = rv[k]
+        let kn = if k == 3u64 { 0u64 } else { k + 1u64 }
+        let e1 = rv[kn]
+        let mid = v3_scale(v3_add(e0, e1), 0.5f32)
+        let inward = v3_norm(v3_sub(fc, mid))
+        let tmp: [Vec3; 8] = [v3(0.0f32, 0.0f32, 0.0f32); 8]
+        let m = 0u64
+        let j = 0u64
+        while j < n {
+            let cur = poly[j]
+            let jn = if j + 1u64 == n { 0u64 } else { j + 1u64 }
+            let nxt = poly[jn]
+            let wc = v3_dot(v3_sub(cur, mid), inward)
+            let wn = v3_dot(v3_sub(nxt, mid), inward)
+            let cur_in = wc >= 0.0f32
+            let nxt_in = wn >= 0.0f32
+            if cur_in && nxt_in {
+                tmp[m] = nxt
+                m = m + 1u64
+            } else {
+                if cur_in {
+                    // cur inside, nxt outside: emit the crossing.
+                    let den = wc - wn
+                    let tt = if den != 0.0f32 { wc / den } else { 0.0f32 }
+                    tmp[m] = v3_add(cur, v3_scale(v3_sub(nxt, cur), tt))
+                    m = m + 1u64
+                } else {
+                    if nxt_in {
+                        // cur outside, nxt inside: emit crossing then nxt.
+                        let den = wc - wn
+                        let tt = if den != 0.0f32 { wc / den } else { 0.0f32 }
+                        tmp[m] = v3_add(cur, v3_scale(v3_sub(nxt, cur), tt))
+                        m = m + 1u64
+                        tmp[m] = nxt
+                        m = m + 1u64
+                    }
+                    // both outside: emit nothing.
+                }
+            }
+            j = j + 1u64
+        }
+        let j2 = 0u64
+        while j2 < m {
+            poly[j2] = tmp[j2]
+            j2 = j2 + 1u64
+        }
+        n = m
+        k = k + 1u64
+    }
+    return (n, poly)
+}
+
+/// Core box-pair manifold (reference-face selection + incident-face
+/// clipping). Returns (n_pts, pts, pens, n, t1, t2): n_pts = 0 when the SAT
+/// quick-reject separates OR no clipped point penetrates (grazing - the
+/// strict gate drops it). n points FROM box B TOWARD box A (module
+/// convention); t1/t2 are the reference face's in-plane axes. Stateless pure
+// geometry - shared by the box-box (kind 3) and box-static (kind 5) builders.
+fn rb_manifold_box_pair(ca: Vec3, ha: Vec3, qa: Quat, cb: Vec3, hb: Vec3, qb: Quat) -> (u64, [Vec3; 4], [f32; 4], Vec3, Vec3, Vec3) {
+    let zero_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+    let zero_f: [f32; 4] = [0.0f32; 4]
+    let sat = rigid_obb_sat(ca, ha, qa, cb, hb, qb)
+    if sat.0 { return (0u64, zero_pts, zero_f, v3(0.0f32, 1.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32)) }
+    let axa = quat_rotate(qa, v3(1.0f32, 0.0f32, 0.0f32))
+    let aya = quat_rotate(qa, v3(0.0f32, 1.0f32, 0.0f32))
+    let aza = quat_rotate(qa, v3(0.0f32, 0.0f32, 1.0f32))
+    let axb = quat_rotate(qb, v3(1.0f32, 0.0f32, 0.0f32))
+    let ayb = quat_rotate(qb, v3(0.0f32, 1.0f32, 0.0f32))
+    let azb = quat_rotate(qb, v3(0.0f32, 0.0f32, 1.0f32))
+    let d = v3_sub(ca, cb)
+    // Best (max-separation = least-penetrating) face per box, closed-form via
+    // support radii: sepA(fi) = -dot(d, N) - radius_B(N) - hA_slot(fi) and
+    // sepB(fi) = dot(d, N) - radius_A(N) - hB_slot(fi) (derivation: the
+    // separation is the incident box's anti-parallel support minus the face
+    // plane height; see the stage header).
+    let best_sep_a = -1.0e30f32
+    let best_fi_a = 0u64
+    let fai = 0u64
+    while fai < 6u64 {
+        let N = rb_face_normal(axa, aya, aza, fai)
+        let sep = -v3_dot(d, N) - rb_obb_radius(axb, ayb, azb, hb, N) - rb_half_slot(ha, fai >> 1u64)
+        if sep > best_sep_a {
+            best_sep_a = sep
+            best_fi_a = fai
+        }
+        fai = fai + 1u64
+    }
+    let best_sep_b = -1.0e30f32
+    let best_fi_b = 0u64
+    let fbi = 0u64
+    while fbi < 6u64 {
+        let N = rb_face_normal(axb, ayb, azb, fbi)
+        let sep = v3_dot(d, N) - rb_obb_radius(axa, aya, aza, ha, N) - rb_half_slot(hb, fbi >> 1u64)
+        if sep > best_sep_b {
+            best_sep_b = sep
+            best_fi_b = fbi
+        }
+        fbi = fbi + 1u64
+    }
+    // Winner: A unless B beats it by more than the tolerance (ties -> A).
+    let ref_a = !(best_sep_b > best_sep_a + RB_REF_FACE_TOL)
+    let rfi = if ref_a { best_fi_a } else { best_fi_b }
+    let N_ref = if ref_a { rb_face_normal(axa, aya, aza, rfi) } else { rb_face_normal(axb, ayb, azb, rfi) }
+    let rv: [Vec3; 4] = if ref_a { rb_face_verts(ca, ha, axa, aya, aza, rfi) } else { rb_face_verts(cb, hb, axb, ayb, azb, rfi) }
+    let fc = v3_scale(v3_add(v3_add(rv[0], rv[1]), v3_add(rv[2], rv[3])), 0.25f32)
+    // Contact normal FROM partner (b) TOWARD a: A-reference flips the outward
+    // normal (it points a->b); B-reference keeps it (b->a).
+    let cn = if ref_a { v3_scale(N_ref, -1.0f32) } else { N_ref }
+    // Incident face: the other box's most anti-parallel face (first-index tie).
+    let best_idot = 1.0e30f32
+    let inc_fi = 0u64
+    let iii = 0u64
+    while iii < 6u64 {
+        let Ni = if ref_a { rb_face_normal(axb, ayb, azb, iii) } else { rb_face_normal(axa, aya, aza, iii) }
+        let dd = v3_dot(Ni, N_ref)
+        if dd < best_idot {
+            best_idot = dd
+            inc_fi = iii
+        }
+        iii = iii + 1u64
+    }
+    let iv: [Vec3; 4] = if ref_a { rb_face_verts(cb, hb, axb, ayb, azb, inc_fi) } else { rb_face_verts(ca, ha, axa, aya, aza, inc_fi) }
+    let (clip_n, clipped) = rb_clip_incident(iv, rv, fc)
+    // Keep strictly-penetrating clipped points (depth below the reference
+    // face plane), capped at 4 in clip order.
+    let out_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+    let out_pens: [f32; 4] = [0.0f32; 4]
+    let cnt = 0u64
+    let pi = 0u64
+    while (pi < clip_n) && (cnt < 4u64) {
+        let p = clipped[pi]
+        let pen = v3_dot(N_ref, v3_sub(fc, p))
+        if pen > 0.0f32 {
+            out_pts[cnt] = p
+            out_pens[cnt] = pen
+            cnt = cnt + 1u64
+        }
+        pi = pi + 1u64
+    }
+    let rs = rfi >> 1u64
+    let t1 = if ref_a { rb_face_tangent1(axa, aya, aza, rs) } else { rb_face_tangent1(axb, ayb, azb, rs) }
+    let t2 = if ref_a { rb_face_tangent2(axa, aya, aza, rs) } else { rb_face_tangent2(axb, ayb, azb, rs) }
+    return (cnt, out_pts, out_pens, cn, t1, t2)
+}
+
+/// Per-point restitution biases from build-time states: bias_i =
+/// e_pair * (-vn0_i) when the approach exceeded RIGID_REST_THRESH else 0
+/// (threshold parity with the frozen sphere path; the accumulated solver
+/// targets post-impulse vn = bias). Static partners contribute vb = wb = 0.
+fn rb_fill_bias(va: Vec3, wa: Vec3, ca: Vec3, vb: Vec3, wb: Vec3, cb: Vec3, cn: Vec3, pts: [Vec3; 4], n_pts: u64, e_pair: f32) -> [f32; 4] {
+    let out: [f32; 4] = [0.0f32; 4]
+    let i = 0u64
+    while i < n_pts {
+        let r_a = v3_sub(pts[i], ca)
+        let r_b = v3_sub(pts[i], cb)
+        let v_rel = v3_sub(v3_add(va, v3_cross(wa, r_a)), v3_add(vb, v3_cross(wb, r_b)))
+        let vn0 = v3_dot(v_rel, cn)
+        if -vn0 > RIGID_REST_THRESH {
+            out[i] = e_pair * (-vn0)
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+// ============================================================================
 // STAGE 5 - state serialization surface (complete).
 //
 // PRIMARY path (landed with stage 1): rigid_snapshot/rigid_restore - exact
@@ -984,6 +1880,9 @@ fn rb_state_flag(b: bool) -> u64 {
 ///                  milli(inv_mass), milli(inv_inertia.xyz), milli(restitution),
 ///                  milli(friction), milli(gravity_scale), milli(ang_damp),
 ///                  sleeping flag, sleep_ticks, had_contact flag
+///                  BOX bodies APPEND 4 shape lanes after the 27: shape flag,
+///                  milli(half_extents.xyz) - sphere-only worlds keep the
+///                  pinned 27-lane layout exactly (the fixed suite pins it).
 ///   per static (6): milli(min.xyz), milli(max.xyz)
 /// Insertion order throughout. LOSSY (milli grid) - desync diagnosis and
 /// fingerprint comparison only; never use for bit-identity proofs.
@@ -1027,6 +1926,12 @@ pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
         out.push(rb_state_flag(b.sleeping))
         out.push(b.sleep_ticks)
         out.push(rb_state_flag(b.had_contact))
+        if b.shape == RB_SHAPE_BOX {
+            out.push(b.shape)
+            out.push(rb_state_milli(b.half_extents.x))
+            out.push(rb_state_milli(b.half_extents.y))
+            out.push(rb_state_milli(b.half_extents.z))
+        }
         i = i + 1u64
     }
     let s = 0u64

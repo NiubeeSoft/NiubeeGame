@@ -16,6 +16,14 @@ namespace rigid.demo
 //   5. dual        - double-run bit-identity over the whole battery
 //                    (element-wise, rigid_states_equal - never folded hashes);
 //   6. snapshot    - mid-flight snapshot restore replays identically.
+// BOX STAGING (Arc B deepening consumer proof - the same witness shapes on
+// oriented-box dynamics):
+//   5. box_bounce    - e=0.8 box dropped onto the ground: rebound apex band;
+//   6. box_collision - head-on box pair reproducing the closed-form 1D
+//                      restitution solution + momentum drift (tight);
+//   7. box_stack     - three-box tower settling to frozen sleep (settle tick
+//                      reported; freeze verified bit-wise);
+//   the dual battery (5) now covers the box worlds too (identical schedules).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
 
@@ -23,6 +31,9 @@ const RMD_BOUNCE_TICKS: u64 = 400u64
 const RMD_COLLISION_TICKS: u64 = 60u64
 const RMD_STACK_TICKS: u64 = 400u64
 const RMD_CONSERVATION_TICKS: u64 = 120u64
+const RMD_BOX_BOUNCE_TICKS: u64 = 400u64
+const RMD_BOX_COLLISION_TICKS: u64 = 60u64
+const RMD_BOX_STACK_TICKS: u64 = 400u64
 
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.of_str(s)
@@ -90,6 +101,44 @@ fn rmd_conservation_world() -> niubee.runtime.RigidWorld {
     return w
 }
 
+/// Box bounce world: ground at y=0, e=0.8 box dropped from center y=5 (the
+/// sphere bounce witness replayed on oriented-box dynamics).
+fn rmd_box_bounce_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.8f32
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(0.0f32, 5.0f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.8f32, 0.0f32, 1.0f32)
+    return w
+}
+
+/// Box collision world: head-on box pair, frictionless, zero gravity - the
+/// closed-form 1D restitution witness (m1=2 v1=+3; m2=1 v2=-1; e=0.8 =>
+/// 0.6 / 3.8, identical numbers to the sphere pair: the flat face manifold
+/// reproduces the 1D solution exactly in the impulse limit).
+fn rmd_box_collision_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(-1.0f32, 0.0f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 2.0f32, 0.8f32, 0.0f32, 0.0f32)
+    assert niubee.runtime.rigid_add_box(mut w, 2u64, v3d(1.0f32, 0.0f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.8f32, 0.0f32, 0.0f32)
+    w.bodies[0].lin_vel = v3d(3.0f32, 0.0f32, 0.0f32)
+    w.bodies[1].lin_vel = v3d(-1.0f32, 0.0f32, 0.0f32)
+    return w
+}
+
+/// Box stack world: three touching boxes in a column on the ground.
+fn rmd_box_stack_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < 3u64 {
+        // Exact-touching vertical column: centers at hy + i*2hy.
+        assert niubee.runtime.rigid_add_box(mut w, i, v3d(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    return w
+}
+
 // ------------------------------------------------------------- runners -----
 
 /// Bounce run: returns the measured rebound apex (first rising-phase max).
@@ -135,6 +184,63 @@ fn rmd_run_stack(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Ve
     let settled_at = 0u64
     let t = 0u64
     while t < RMD_STACK_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if settled_at == 0u64 {
+            let all_s = true
+            let j = 0u64
+            while j < w.bodies.len() {
+                if !w.bodies[j].sleeping { all_s = false }
+                j = j + 1u64
+            }
+            if all_s { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    return settled_at
+}
+
+/// Box bounce run: the sphere runner is shape-agnostic (reads only
+/// bodies[0].lin_vel.y / pos.y), reused verbatim.
+fn rmd_run_box_bounce(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> f32 {
+    let apex = 0.0f32
+    let rising = false
+    let t = 0u64
+    while t < RMD_BOX_BOUNCE_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let b = w.bodies[0]
+        if !rising {
+            if b.lin_vel.y > 0.0f32 {
+                rising = true
+                apex = b.pos.y
+            }
+        } else {
+            if b.pos.y > apex { apex = b.pos.y }
+            if b.lin_vel.y <= 0.0f32 { break }
+        }
+        t = t + 1u64
+    }
+    return apex
+}
+
+/// Box collision run: shape-agnostic (mass/lin_vel.x lanes only), reused.
+fn rmd_run_box_collision(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (f32, f32, f32) {
+    let p0 = w.bodies[0].mass * w.bodies[0].lin_vel.x + w.bodies[1].mass * w.bodies[1].lin_vel.x
+    let t = 0u64
+    while t < RMD_BOX_COLLISION_TICKS && w.last_contacts == 0u64 {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    let v1 = w.bodies[0].lin_vel.x
+    let v2 = w.bodies[1].lin_vel.x
+    let p1 = w.bodies[0].mass * v1 + w.bodies[1].mass * v2
+    return (v1, v2, std.f32.abs(p1 - p0))
+}
+
+/// Box stack run: the all-sleeping criterion is shape-agnostic, reused.
+fn rmd_run_box_stack(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> u64 {
+    let settled_at = 0u64
+    let t = 0u64
+    while t < RMD_BOX_STACK_TICKS {
         niubee.runtime.rigid_step(mut w, dt, g)
         if settled_at == 0u64 {
             let all_s = true
@@ -222,12 +328,52 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_cons = (dmom < 1.0e-3f32) && (dke < 1.0e-2f32)
     say("[rigid] conservation mom_drift=${rmd_milli(dmom)} ke_drift=${rmd_milli(dke)} ok=${ok_cons}\n")?
 
+    // 5. Box bounce witness (loose demo band; tight tolerances live in the
+    //    suite). Expectation mirrors the sphere bounce: 0.5 + 0.64*4.5 = 3.38
+    //    continuum; the discrete integrator lands lower.
+    let bxw = rmd_box_bounce_world()
+    let bapex = rmd_run_box_bounce(mut bxw, dt, g_down)
+    let ok_box_bounce = (bapex > 3.0f32) && (bapex < 3.6f32)
+    say("[rigid] box_bounce apex=${rmd_milli(bapex)} ok=${ok_box_bounce}\n")?
+
+    // 6. Box collision witness: closed-form 1D restitution solution, tight
+    //    (same numbers as the sphere pair - the flat face manifold reproduces
+    //    the 1D solution in the impulse limit).
+    let bcx = rmd_box_collision_world()
+    let (bcv1, bcv2, bcmom) = rmd_run_box_collision(mut bcx, dt, g_zero)
+    let ok_box_coll = rmd_close(bcv1, 0.6f32, 1.0e-4f32) && rmd_close(bcv2, 3.8f32, 1.0e-4f32) && bcmom < 1.0e-4f32
+    say("[rigid] box_collision v1=${rmd_milli(bcv1)} v2=${rmd_milli(bcv2)} mom_drift=${rmd_milli(bcmom)} ok=${ok_box_coll}\n")?
+
+    // 7. Box stack witness: settle tick + bit-wise freeze over 30 further
+    //    ticks (step accounting mirrors the sphere stack section for the dual
+    //    battery: bsx ends at 430 ticks and is not stepped again).
+    let bsx = rmd_box_stack_world()
+    let bsettled = rmd_run_box_stack(mut bsx, dt, g_down)
+    let bsnap_mid = niubee.runtime.rigid_snapshot(bsx)
+    let bfrozen = true
+    let bfi = 0u64
+    while bfi < 30u64 {
+        niubee.runtime.rigid_step(mut bsx, dt, g_down)
+        bfi = bfi + 1u64
+    }
+    let bbi = 0u64
+    while bbi < bsx.bodies.len() {
+        let a = bsx.bodies[bbi]
+        let s = bsnap_mid.bodies[bbi]
+        if a.pos.x != s.pos.x || a.pos.y != s.pos.y || a.pos.z != s.pos.z { bfrozen = false }
+        if a.lin_vel.y != 0.0f32 { bfrozen = false }
+        bbi = bbi + 1u64
+    }
+    let ok_box_stack = (bsettled > 0u64) && bfrozen
+    say("[rigid] box_stack settled_at=${bsettled} frozen=${bfrozen} ok=${ok_box_stack}\n")?
+
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
     //    twins run the same runners (same break/stop points by determinism);
     //    the stack twin gets the same 400-tick run PLUS the 30 freeze ticks
     //    (430 total, matching sw's pinned accounting). The freeze ticks are
     //    sleep-frozen no-ops, which is itself part of what this pins.
+    //    The BOX twins (sections 5-7) follow the same identical-schedule rule.
     let dual = true
     let bw2 = rmd_bounce_world()
     let _a2 = rmd_run_bounce(mut bw2, dt, g_down)
@@ -242,10 +388,24 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
     let kw2 = rmd_conservation_world()
     let _k2 = rmd_run_conservation(mut kw2, dt, g_zero)
+    let bxw2 = rmd_box_bounce_world()
+    let _ba2 = rmd_run_box_bounce(mut bxw2, dt, g_down)
+    let bcx2 = rmd_box_collision_world()
+    let _bc2 = rmd_run_box_collision(mut bcx2, dt, g_zero)
+    let bsx2 = rmd_box_stack_world()
+    let _bs2 = rmd_run_box_stack(mut bsx2, dt, g_down)
+    let bsi = 0u64
+    while bsi < 30u64 {
+        niubee.runtime.rigid_step(mut bsx2, dt, g_down)
+        bsi = bsi + 1u64
+    }
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(kw, kw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(bxw, bxw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(bcx, bcx2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(bsx, bsx2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -261,7 +421,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

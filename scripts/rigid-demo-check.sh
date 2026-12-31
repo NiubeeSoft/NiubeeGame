@@ -3,8 +3,10 @@
 # builds twice (native + wasip1 dual, rb-demo precedent) and requires the
 # in-binary witness contract - bounce apex band, closed-form 1D collision
 # velocities with momentum drift, stack settle-to-frozen-sleep, elastic
-# conservation drift bounds, element-wise double-run identity, and snapshot
-# replay identity - with the wasip1 leg BYTE-IDENTICAL to the native one
+# conservation drift bounds, element-wise double-run identity, snapshot
+# replay identity, AND the Arc B deepening box witnesses (box bounce apex
+# band, closed-form box-box collision, box-stack settle-to-frozen-sleep) -
+# with the wasip1 leg BYTE-IDENTICAL to the native one
 # (pure computation: no clock, no filesystem, no argv; the minimal WASI shim
 # runner scripts/run-wasm.js imports only fd_write + proc_exit). Exits
 # non-zero on any mismatch.
@@ -24,6 +26,9 @@ echo "$OUT" | grep -q "\[rigid\] bounce apex=[0-9]\+ ok=true" || { echo "FAIL: b
 echo "$OUT" | grep -q "\[rigid\] collision v1=[0-9]\+ v2=[0-9]\+ mom_drift=[0-9]\+ ok=true" || { echo "FAIL: closed-form collision witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] stack settled_at=[1-9][0-9]* frozen=true ok=true" || { echo "FAIL: stack did not settle to frozen sleep"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] conservation mom_drift=[0-9]\+ ke_drift=[0-9]\+ ok=true" || { echo "FAIL: conservation drift out of bounds"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] box_bounce apex=[0-9]\+ ok=true" || { echo "FAIL: box bounce apex outside band"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] box_collision v1=[0-9]\+ v2=[0-9]\+ mom_drift=[0-9]\+ ok=true" || { echo "FAIL: closed-form box-box collision witness failed"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] box_stack settled_at=[1-9][0-9]* frozen=true ok=true" || { echo "FAIL: box stack did not settle to frozen sleep"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
 
