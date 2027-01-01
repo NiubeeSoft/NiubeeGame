@@ -910,6 +910,31 @@ SKEABSDIFF=$(sed -nE 's/^.*skecons-absent=true.*framediff=([0-9]+).*$/\1/p' "$WO
 [ "$SKEABSDIFF" -gt 0 ] || { echo "FAIL: cascade reset did not remove the skinned caster's shadow (diff $SKEABSDIFF)"; exit 1; }
 grep -q "\[gdg\] skecons-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-cascade-consumption determinism"; exit 1; }
 grep -q "\[gdg\] skecons-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-cascade-consumption suite not green"; exit 1; }
+# ARC C PART 28 (skinned CASCADE consumption - the skinned RECEIVER side): the
+# GPU-leg witness of the capability the R153 gap-list TOP item deferred - the
+# skin RENDER lane now CONSUMES the cascade shadow maps when the slot-0 cascade
+# knob is ON (the per-range selection + crossfade mirroring fs_mesh_cascade
+# VERBATIM over the DEDICATED 9-entry layout lane; the binary lane stays
+# byte-identical with the knob OFF). The suite mirrors the SKE carrier with the
+# RECEIVER moved from the MESH lane to the SKIN lane: a SKINNED mesh CASTS into
+# the cascade range maps AND a SKINNED RECEIVER samples them through fs_skin_casc
+# via nh3d_compute_skin_render_3d. The discrimination (deep-shadow probe BLACK
+# EXACT = the skinned caster's cascade shadow reached the SKINNED receiver;
+# deep-lit probe BLUE EXACT - CROSS-LEG IDENTITY with host-depth-check.sh
+# SECTION SKL2: shadowed=(0,0,0) lit=(0,0,255) on both legs) / absent byte-
+# identity (the cascade reset flips the deep-shadow probe to BLUE while the
+# deep-lit probe stays identical + the frame diff is nonzero) / determinism
+# claims are asserted in-binary; the absent-framediff > 0 claim is re-derived
+# here independently (shell-side arithmetic - a zero diff would mean the cascade
+# reset did not remove the skinned caster's contribution). The standing [gdg]
+# lines above stay BYTE-IDENTICAL (additive-only greps; measured diff vs the
+# pre-change capture).
+grep -q "\[gdg\] sklcons-disc=true shadow=(0,0,0) lit=(0,0,255)" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-cascade-consumption (skin receiver) discrimination (the skinned caster's cascade shadow did not reach the SKINNED receiver)"; exit 1; }
+SKLABSDIFF=$(sed -nE 's/^.*sklcons-absent=true.*framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$SKLABSDIFF" ] || { echo "FAIL: sklcons-absent framediff line missing"; exit 1; }
+[ "$SKLABSDIFF" -gt 0 ] || { echo "FAIL: cascade reset did not remove the skinned caster's shadow (diff $SKLABSDIFF)"; exit 1; }
+grep -q "\[gdg\] sklcons-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-cascade-consumption (skin receiver) determinism"; exit 1; }
+grep -q "\[gdg\] sklcons-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-cascade-consumption (skin receiver) suite not green"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
 echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det + ARC-C-PART-20 CASCADE+UV1 COMPOSITION witnesses: disc-shadow-footprint/spots/gate-inert-white/det + ARC-C-PART-21 USER+UV1 PRELUDE-CONTRACT witnesses: default-red/route-blue/parity-byte-identical/gate-inert-white/det)"

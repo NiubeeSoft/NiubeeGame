@@ -7465,9 +7465,19 @@ test "gltf: arithmetic JPEG 4:2:0 stripes (SOF9) - measured-divergence witness" 
     assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA9_420_RGBA, GTT_JA_TOL_420)
 }
 
-test "gltf: arithmetic JPEG restart-interval (SOF9 + DRI) decode" {
+test "gltf: arithmetic JPEG restart-interval (SOF9 + DRI=1, 15 RSTs) decode" {
     // The restart path: RST seek at MCU boundaries + statistics/predictor
     // re-init (process_restart's conditionals) + QM cursor re-prime.
+    // PART 30 RE-BASE: the asset now carries REAL RST boundaries (the R151
+    // original had DRI=4 but ZERO RSTs - plain `-restart 4` sets MCU ROWS,
+    // and 4 rows on its 2-row 16x16-MCU grid produced no internal boundary;
+    // the resync path below NEVER EXECUTED on it). Regenerated with
+    // `cjpeg -arithmetic -restart 1B` on a 4:4:4 grid: DRI=1, 15 RSTs over
+    // a 16-MCU grid -> 15 resync events per decode. Band (3) = the
+    // arithmetic 4:4:4 lane's structural divergence (== GTT_JA_TOL_444);
+    // the restart mechanism adds nothing (the PART 30 byte-exact
+    // restart==control witness below pins that). Provenance: PART 30
+    // ADDITION section of runtime/gltf_tex_test_data.blood.
     let img = jpeg_decode(GTT_JA9_RST_BYTES)
     assert img.ok
     assert img.err == JPEG_OK
@@ -7511,6 +7521,9 @@ test "gltf: arithmetic progressive==sequential byte-exact cross-check" {
 }
 
 test "gltf: arithmetic JPEG determinism - double decode element-wise identical" {
+    // The JA9_RST pair rides the PART 30 real-RST regeneration automatically
+    // (same constant names): its double-decode below now pins determinism
+    // ACROSS 15 resync events per decode, not just DRI parse.
     let a = jpeg_decode(GTT_JA9_GRAY_BYTES)
     let b = jpeg_decode(GTT_JA9_GRAY_BYTES)
     assert a.ok && b.ok
@@ -8007,4 +8020,111 @@ test "gltf: JPEG restart rejection battery (4 cases, exact codes + empty payload
     assert gtt_jrj_case(GTT_JRSTJ1_BYTES, GTT_JRSTJ1_CODE, GTT_JRSTJ1_NAME)
     assert gtt_jrj_case(GTT_JRSTJ2_BYTES, GTT_JRSTJ2_CODE, GTT_JRSTJ2_NAME)
     assert gtt_jrj_case(GTT_JRSTJ3_BYTES, GTT_JRSTJ3_CODE, GTT_JRSTJ3_NAME)
+}
+
+// ---------------------------------------------------------------------------
+// PART 30 (Arc A deepening part 30 - JA9_RST arithmetic-restart VACUITY FIX).
+// Oracle constants come from runtime/gltf_tex_test_data.blood (PART 30
+// ADDITION section + the in-place JA9_RST re-base in PART 27; provenance
+// comments there - the cjpeg `-restart NB` toolchain finding and the
+// vacuity diagnosis live there too).
+// The R151 JA9_RST asset carried DRI=4 but ZERO RST markers (plain
+// `-restart 4` = MCU ROWS; 4 rows on its 2-row 16x16-MCU grid produced no
+// internal boundary), so the arithmetic lane's resync path (ja_restart_seek
+// + statistics/predictor re-init + QM cursor re-prime) NEVER EXECUTED in
+// the shipped suite - a DRI-parse-only witness. The R153 arc proved the
+// path sound via an informational probe but deliberately left the asset
+// unfixed (R151 lane); THIS arc fixes it: the asset is regenerated with
+// `cjpeg -arithmetic -restart 1B` (BLOCK units -> REAL RSTs: DRI=1, 15 RSTs
+// over a 16-MCU 4:4:4 grid -> 15 resync events per decode) and paired with
+// a NON-restart control of the same source at the same quality (the R153
+// Huffman-restart asset discipline). The witnesses below pin the resync
+// path itself - they could NOT exist before the fix (there were no RSTs to
+// resync on):
+//   (a) restart==control BYTE-EXACT identity (gtt_rgba_eq) - THE
+//       arithmetic-lane restart witness: a missing QM cursor re-prime
+//       (jas.c/a/ct) or statistics/predictor zeroing at an RST boundary
+//       corrupts every block after it, breaking the identity at every
+//       boundary. Pillow AND djpeg agree across each pair (generation-time
+//       verified), so the reference decoders concur.
+//   (b) RST-number leniency: the flattened-RST0 variant (byte surgery,
+//       same length) decodes byte-identically - the decoder validates the
+//       marker RANGE but not the sequence (libjpeg-turbo process_restart
+//       semantics).
+//   (c) determinism across 15 resync events (the part-27 test's JA9_RST
+//       double-decode rides the regenerated asset automatically).
+//   (d) importer integration: the restart payload rides a GLB bufferView
+//       image/jpeg through the SAME GltfTex + sampler wiring (the dispatch
+//       lives inside gt_resolve_image only - the part-27/29 precedent).
+//   (e) rejection: JA9RJ0 truncates the span just before the LAST RST -
+//       every retained MCU complete, so the seek before MCU 15 finds
+//       rst_i exhausted -> JPEG_E_TRUNC (ja_restart_seek's exhaustion
+//       branch; the arithmetic analog of the Huffman lane's JRST_RSTMIS).
+// ---------------------------------------------------------------------------
+
+test "gltf: arithmetic JPEG restart==non-restart byte-exact cross-check (QM cursor re-prime witness)" {
+    // THE arithmetic-lane restart-specific witness. The pair is the SAME
+    // source at the SAME quality, one with DRI=1 + 15 real RSTs, one
+    // without: coefficients are invariant under restart insertion (djpeg
+    // PPMs byte-identical, Pillow decodes identical - both verified at
+    // generation time), so the two decodes MUST be byte-identical. A
+    // missing QM cursor re-prime (jas.c/a/ct reset in ja_restart_seek) or
+    // missing statistics/predictor zeroing at the call site corrupts every
+    // block after the first boundary - banding that breaks this identity at
+    // every RST. Before the PART 30 regeneration this witness was
+    // IMPOSSIBLE (the restart asset had no RSTs, so both sides decoded the
+    // same single-segment stream trivially). This is the arithmetic-lane
+    // analog of the progressive==baseline and Huffman restart==control
+    // byte-exact checks.
+    let rr = jpeg_decode(GTT_JA9_RST_BYTES)
+    let rc = jpeg_decode(GTT_JA9_RST_CTL_BYTES)
+    assert rr.ok && rc.ok
+    assert gtt_rgba_eq(rr.rgba.view_of(), rc.rgba.view_of())
+}
+
+test "gltf: arithmetic JPEG RST-number leniency - flattened-RST0 stream decodes identically" {
+    // T.81 B.2.3 puts the RSTn cycling obligation on the ENCODER; the
+    // decoder validates the marker RANGE (D0-D7) but not the sequence -
+    // matching libjpeg-turbo's process_restart. The asset is the restart
+    // file with every RSTn flattened to RST0 (same length, entropy data
+    // untouched): it must decode byte-identically to the cycling-number
+    // original. A future hardening that enforces cycling fires here
+    // (conscious re-base).
+    let a = jpeg_decode(GTT_JA9_RST_NUM0_BYTES)
+    let b = jpeg_decode(GTT_JA9_RST_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+}
+
+test "gltf: arithmetic restart-interval importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // End-to-end: the arithmetic RESTART payload as a bufferView image/jpeg
+    // rides the SAME GltfTex record + sampler wiring as every other format
+    // (the dispatch lives inside gt_resolve_image only - the part-27/29
+    // precedent). The resync path now executes inside the importer too.
+    let imp = gltf_import(GTT_JA9_RST_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JA9_RST_W && t.h == GTT_JA9_RST_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JA9_RST_RGBA, GTT_JA_TOL_RST)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: arithmetic restart rejection battery (1 case, exact code + empty payload)" {
+    // JA9RJ0 - the entropy span truncated just before the LAST RST + EOI
+    // appended: every retained MCU (0..14) holds COMPLETE data (each
+    // restart segment is self-contained; the 14 earlier RSTs are present),
+    // so the failure is exactly the documented "expected RST missing at a
+    // restart boundary" class - the seek before MCU 15 finds rst_i
+    // exhausted -> JPEG_E_TRUNC (ja_restart_seek's exhaustion branch; the
+    // arithmetic analog of the Huffman lane's JRST_RSTMIS, whose truncation
+    // point was chosen the same way).
+    assert gtt_jrj_case(GTT_JA9RJ0_BYTES, GTT_JA9RJ0_CODE, GTT_JA9RJ0_NAME)
 }

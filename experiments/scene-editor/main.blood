@@ -599,8 +599,48 @@ namespace scene.editor
 // scroll twins (mid-play paging works; the DBLCLICK act itself stays under
 // the blanket lock per its established semantics). DOC NEUTRALITY: witnessed
 // on every run. Scenarios BL/BM/BN witness all three panes.
+//
+// SCROLLBAR KEYBOARD PAGE-STEP (Arc D deepening part 34): the KEYBOARD twin
+// of the R153 track-band gesture - PageUp/PageDown page-scroll the FOCUSED
+// pane by one viewport (the gap list's "keyboard PageUp/PageDown" item; the
+// part-16 note had already recorded both keys as collision-checked free).
+// THE INPUT PATH (investigated): pkg/ui v0.0.28 carries the full key pipeline
+// - the mac shell pushes EV_KEY (kind 7) with the HOST_KEY_* wire codes
+// (PAGE_UP = 63276, PAGE_DOWN = 63277), window/core.blood decodes them
+// through mac_key into ui.KeyIn.PageUp/PageDown (variants the enum carried
+// all along), and the v.key bindings deliver them as Msgs through the SAME
+// route_event path every other key rides - the headless `key <scalar>` hook
+// drives them through the REAL routing with no new plumbing. FOCUS MODEL
+// (documented decision): State.kbd_pane - the LAST pane the pointer
+// EXPLICITLY interacted with (a click-degrade or a wheel event; on() owns it
+// at route time like every other State field, the R147 batch-shape owner).
+// Default TREE (arrow-key tree nav is the established keyboard target); only
+// the three row-window panes are ever adopted (the core's se_kbd_scrollable
+// gate - preview/gap/chrome fail closed); hover does NOT move the focus
+// (pass-through mouse motion must not steal it). HOME/END SIBLINGS DEFERRED:
+// both keys already carry the anim-seek family's clip-bound jumps (part 5,
+// witnessed) - the scroll top/bottom jump would steal an established
+// binding, so repeated PageUp/PageDown reach both ends through the clamp
+// instead (the bo_floor witness pins the return-to-top). ACT SHAPE: three
+// new pseudo-ops (KBD_PAGE_TL/KBD_PAGE_PROPS/KBD_PAGE_TREE = 134/135/136,
+// the pane rides the opcode per the PAGE_* family precedent), the direction
+// rides the payload (0 = up, 1 = down - the same bare-direction slot); the
+// dispatch prints the RECOGNITION marker ("[se] kbd page ..." - specific,
+// never substring-matching the inner "page <pane>=" form) and recurses
+// DIRECTLY into the matching PAGE_* op (never re-queues - the R153 click
+// router's shape), so the page size, the clamp, the stale-offset guard and
+// the ACCUMULATOR MIRROR all stay on the ONE core path (se_sb_page_rows /
+// se_sb_page_offset + acc = ns.to_f32() - the R148-R153 one-page-step-source-
+// of-truth invariant). BINDING SWITCH: the two keys bind in the DEFAULT
+// branch only (editing/hedit/lmode own every key - the bo_edit witness pins
+// the drop). PLAY-LOCK: pure view state (mutates eui.*_scroll/*_acc through
+// the inner dispatch, never the doc) - joins the exemption with the click
+// twins (the bq_playlock run pins mid-play paging on two panes). DOC
+// NEUTRALITY: witnessed on every run. Scenarios BO/BP/BQ witness the tree
+// paging chain, the focus model across all three panes, and the mid-play
+// exemption.
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 } }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -788,6 +828,27 @@ const SE_APP_DBLCLICK: u64 = 130u64
 const SE_APP_PAGE_TL: u64 = 131u64
 const SE_APP_PAGE_PROPS: u64 = 132u64
 const SE_APP_PAGE_TREE: u64 = 133u64
+// Keyboard scrollbar page-step acts (Arc D deepening part 34): the KEYBOARD
+// twin of the track-band click gesture - PageUp/PageDown page-scroll the
+// FOCUSED pane by one viewport (the R153 gap list's "keyboard PageUp/
+// PageDown" item). The pane rides the opcode (the PAGE_* family precedent),
+// the direction rides the payload (0 = up, 1 = down - the same bare-
+// direction slot, drain passes it through - no decode arm needed). The drain
+// handler prints the RECOGNITION marker ("[se] kbd page ..." - specific,
+// never substring-matching the inner "page <pane>=" form) and then recurses
+// DIRECTLY into the matching PAGE_* op (never re-queues - the R153 click
+// router's direct-recursion shape), so the page size, the clamp, the stale-
+// offset guard and the accumulator mirror all stay on the ONE core path
+// (se_sb_page_rows / se_sb_page_offset + acc = ns.to_f32() - the R148-R153
+// one-page-step-source-of-truth invariant). The focus mirror (State.kbd_pane)
+// resolves WHICH pane the act names at ROUTE time (on()'s WheelAt/click-
+// degrade arms own it; default TREE - the se_kbd_scrollable gate). All three
+// are PURE VIEW operations (they mutate eui.*_scroll/*_acc through the inner
+// PAGE_* dispatch, never the doc): they join the play-lock exemption with
+// their click twins.
+const SE_APP_KBD_PAGE_TL: u64 = 134u64
+const SE_APP_KBD_PAGE_PROPS: u64 = 135u64
+const SE_APP_KBD_PAGE_TREE: u64 = 136u64
 /// Drag gesture kinds (DragState.kind - the marker witnesses print WORDS via
 /// se_drag_kind_label, never bare numbers).
 const SE_DRAG_KIND_NONE: u64 = 0u64
@@ -950,6 +1011,17 @@ const SE_SLOT: u32 = 1u32
     /// (the AH ah_close2 shape) would misfire as a double-click. All POD -
     /// State stays Copy (the m2 lesson).
     dbl_pair: bool
+    /// Keyboard-scroll focus (Arc D deepening part 34): the pane PageUp/
+    /// PageDown pages - the LAST pane the pointer explicitly interacted
+    /// with (a click-degrade or a wheel event; on() owns it at ROUTE time
+    /// like every other State field - the R147 batch-shape owner). Defaults
+    /// to TREE (arrow-key tree nav is the established keyboard target); ONLY
+    /// the three row-window panes are ever adopted (the core's
+    /// se_kbd_scrollable gate), so preview/gap/bar presses never move the
+    /// focus. View-only chrome state (the scroll family contract): no doc
+    /// mutation, no undo, live mid-play. All POD - State stays Copy (the m2
+    /// lesson).
+    kbd_pane: u64
     /// Packed UI action queue (nav + edit), FIFO within a frame; the loop
     /// drains it through se_run_cmd in order after each poll batch.
     act_q: [u64; 16]
@@ -962,7 +1034,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn st_new() -> State {
-    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, ctx_pane: 0u64, ctx_x: 0u64, ctx_y: 0u64, pan_active: false, pan_x: 0i64, pan_y: 0i64, pan_lx: 0u64, pan_ly: 0u64, dbl_pair: false, act_q: [0u64; 16], act_qn: 0u64 }
+    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, ctx_pane: 0u64, ctx_x: 0u64, ctx_y: 0u64, pan_active: false, pan_x: 0i64, pan_y: 0i64, pan_lx: 0u64, pan_ly: 0u64, dbl_pair: false, kbd_pane: niubee.runtime.SE_PANE_TREE, act_q: [0u64; 16], act_qn: 0u64 }
 }
 
 /// Push one packed action onto the State queue (drop on overflow).
@@ -1368,6 +1440,9 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_PAGE_TL { return "pagetl" }
     if op == SE_APP_PAGE_PROPS { return "pageprops" }
     if op == SE_APP_PAGE_TREE { return "pagetree" }
+    if op == SE_APP_KBD_PAGE_TL { return "kbdpagetl" }
+    if op == SE_APP_KBD_PAGE_PROPS { return "kbdpageprops" }
+    if op == SE_APP_KBD_PAGE_TREE { return "kbdpagetree" }
     if op == SE_APP_NUDGE_X { return "nudge-x" }
     if op == SE_APP_NUDGE_Y { return "nudge-y" }
     if op == SE_APP_EDIT_OPEN_RENAME { return "editopen-rename" }
@@ -1636,7 +1711,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     // stands documented: the play pane renders through the play plan's OWN vp
     // (se_r_preview_play), so a mid-play pan arms/persists but only reaches
     // the STATIC preview raster after STOP.
-    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || (op >= SE_APP_PSEUDO_BASE && op != SE_APP_CLICK && op != SE_APP_SCROLL_TL && op != SE_APP_SCROLL_PROPS && op != SE_APP_SCROLL_TREE && op != SE_APP_PAGE_TL && op != SE_APP_PAGE_PROPS && op != SE_APP_PAGE_TREE && op != SE_APP_BTN_RIGHT && op != SE_APP_BTN_MIDDLE && op != SE_APP_PAN_END)) {
+    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || (op >= SE_APP_PSEUDO_BASE && op != SE_APP_CLICK && op != SE_APP_SCROLL_TL && op != SE_APP_SCROLL_PROPS && op != SE_APP_SCROLL_TREE && op != SE_APP_PAGE_TL && op != SE_APP_PAGE_PROPS && op != SE_APP_PAGE_TREE && op != SE_APP_KBD_PAGE_TL && op != SE_APP_KBD_PAGE_PROPS && op != SE_APP_KBD_PAGE_TREE && op != SE_APP_BTN_RIGHT && op != SE_APP_BTN_MIDDLE && op != SE_APP_PAN_END)) {
         let opname = se_op_name(op)
         say("[se] refused op=${opname} reason=playing\n")?
         return niubee.runtime.SE_REFUSED
@@ -3087,6 +3162,33 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         }
         return niubee.runtime.SE_OK
     }
+    // ------------------------------------------------ Keyboard page step (part 34) ---
+    // View-only chrome navigation (the PAGE_* family contract extended): the
+    // KEYBOARD twin - PageUp/PageDown pages the FOCUSED pane by one viewport
+    // (on() resolved the focus mirror at route time and queued the act with
+    // the bare direction; 0 = page up, 1 = page down). The handler prints the
+    // RECOGNITION marker (the "[se] kbd page ..." form - specific, never
+    // substring-matching the inner "page <pane>=" marker) and then recurses
+    // DIRECTLY into the matching PAGE_* op (never re-queues - the R153 click
+    // router's direct-recursion shape), so the page size, the clamp, the
+    // stale-offset guard and the accumulator mirror all stay on the ONE core
+    // path (se_sb_page_rows / se_sb_page_offset + acc = ns.to_f32() - the
+    // R148-R153 one-page-step-source-of-truth invariant). The inner dispatch's
+    // own "page <pane>=..." marker prints the APPLIED value + the cap (the
+    // scroll marker's shape). No selection / no clip / no props -> zero cap
+    // -> a clean no-op with BOTH markers (fail-safe, never a refusal - the
+    // PAGE_* discipline). Pure view state (mutates eui.*_scroll/*_acc through
+    // the inner dispatch, never the doc): joins the play-lock exemption with
+    // the click twins.
+    if op == SE_APP_KBD_PAGE_TL || op == SE_APP_KBD_PAGE_PROPS || op == SE_APP_KBD_PAGE_TREE {
+        let dir = if cmd.num >= 0.5f32 { 1u64 } else { 0u64 }
+        let pword = "?".clone()
+        let inner = SE_APP_PAGE_TREE
+        if op == SE_APP_KBD_PAGE_TL { pword = "tl".clone(); inner = SE_APP_PAGE_TL } else { if op == SE_APP_KBD_PAGE_PROPS { pword = "props".clone(); inner = SE_APP_PAGE_PROPS } else { pword = "tree".clone() } }
+        say("[se] kbd page ${pword} dir=${dir}\n")?
+        let pg = niubee.runtime.SeCommand { op: inner, a: "".clone(), b: "".clone(), num: dir.to_f32(), py: 0.0f32, pz: 0.0f32 }
+        return se_run_cmd(mut sess, pg, mut meshes, mut eui)?
+    }
     // ------------------------------------------------ Drag routing ---
     // Pointer drag operations (Arc D deepening part 14): the image node's
     // on_drag surface delivers the engine's DragEvent lifecycle as packed acts
@@ -4168,6 +4270,19 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         // enters the resize mode; the grammar twin is `layoutset <pane>
         // <dim> <value>`; both converge on the core layout applier.
         v.key(ui.KeyIn.Char { ch: 103 }, ui.Mods {}, .LayoutToggle) // g: resize mode
+        // Scrollbar keyboard page-step (Arc D deepening part 34): PageUp/
+        // PageDown page-scroll the FOCUSED pane by one viewport (the track-
+        // band click's KEYBOARD twin - the R153 gap list item). COLLISION
+        // INVESTIGATION: the part-16 note already recorded PageUp/PageDown as
+        // "collision-checked free keys, documented option"; Home/End are
+        // NOT free - they carry the anim-seek family's clip-bound jumps
+        // (part 5, witnessed), so the scroll top/bottom jump siblings stay
+        // DEFERRED rather than steal an established binding (repeated
+        // PageUp/PageDown reach both ends through the clamp). Binding
+        // switch: UNBOUND in the editing/hedit/lmode branches (those modes
+        // own every key - the bo_edit witness pins the drop).
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, .KbdPageUp)
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, .KbdPageDown)
     }
     let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 18u8, 28u8, 1.0)), pad: ui.Insets.all(0.0) })
     v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
@@ -4747,6 +4862,15 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             // gate above): then the DBLCLICK act takes the point (its dispatch
             // routes tree rows to select + rename-open, other panes to the
             // unbound recognition marker).
+            // Keyboard-focus adoption (Arc D deepening part 34): the LEFT
+            // press that degrades to a pane click IS an explicit pane
+            // interaction - the focused pane follows (the three row-window
+            // panes only; the core se_kbd_scrollable gate fails preview/gap/
+            // chrome closed). BOTH degrade forms adopt (a single click AND a
+            // pair's second press - the dblclick's sub-actions ride the same
+            // pane). Route-time State mutation (the R147 batch-shape owner).
+            let fpane = niubee.runtime.se_layout_hit_test(s.lay, x, y)
+            if niubee.runtime.se_kbd_scrollable(fpane) { s.kbd_pane = fpane }
             if cl >= 2u64 && was_pair {
                 st_push_act(mut s, SE_APP_DBLCLICK, x * 1000u64 + y)
             } else {
@@ -4814,6 +4938,13 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // row-window math (the CLICK router's shape).
         .WheelAt { x, y, d } => {
             let pane = niubee.runtime.se_layout_hit_test(s.lay, x, y)
+            // Keyboard-focus adoption (Arc D deepening part 34): the wheel IS
+            // an explicit pane interaction - the focused pane follows (the
+            // three row-window panes only; preview/gap/chrome fail closed
+            // through the core se_kbd_scrollable gate). Route-time State
+            // mutation (the R147 batch-shape owner - fresh within the poll
+            // batch like every other on()-owned field).
+            if niubee.runtime.se_kbd_scrollable(pane) { s.kbd_pane = pane }
             if pane == niubee.runtime.SE_PANE_TIMELINE {
                 st_push_act(mut s, SE_APP_SCROLL_TL, d)
             } else if pane == niubee.runtime.SE_PANE_PROPS {
@@ -4821,6 +4952,28 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             } else if pane == niubee.runtime.SE_PANE_TREE {
                 st_push_act(mut s, SE_APP_SCROLL_TREE, d)
             }
+        }
+        // Keyboard scrollbar page-step (Arc D deepening part 34): PageUp/
+        // PageDown queue the FOCUSED pane's KBD_PAGE act with the bare
+        // direction (0 = up, 1 = down - the PAGE_* payload slot; the drain
+        // passes it through untouched). The focus mirror resolves against
+        // the layout-free State field at ROUTE time (fresh within the batch);
+        // an unknown focus pane queues NOTHING (fail-safe - unreachable by
+        // construction: the mirror only ever holds the three scrollable
+        // panes, the se_kbd_scrollable gate at both adoption sites). The
+        // dispatch-side handler recurses into the matching PAGE_* op (the
+        // ONE page-math core path).
+        .KbdPageUp => {
+            let pane = s.kbd_pane
+            if pane == niubee.runtime.SE_PANE_TREE { st_push_act(mut s, SE_APP_KBD_PAGE_TREE, 0u64) }
+            else if pane == niubee.runtime.SE_PANE_PROPS { st_push_act(mut s, SE_APP_KBD_PAGE_PROPS, 0u64) }
+            else if pane == niubee.runtime.SE_PANE_TIMELINE { st_push_act(mut s, SE_APP_KBD_PAGE_TL, 0u64) }
+        }
+        .KbdPageDown => {
+            let pane = s.kbd_pane
+            if pane == niubee.runtime.SE_PANE_TREE { st_push_act(mut s, SE_APP_KBD_PAGE_TREE, 1u64) }
+            else if pane == niubee.runtime.SE_PANE_PROPS { st_push_act(mut s, SE_APP_KBD_PAGE_PROPS, 1u64) }
+            else if pane == niubee.runtime.SE_PANE_TIMELINE { st_push_act(mut s, SE_APP_KBD_PAGE_TL, 1u64) }
         }
     }
     move cmds

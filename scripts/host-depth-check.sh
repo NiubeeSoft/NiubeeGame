@@ -13984,6 +13984,262 @@ int main(int argc, char **argv) {
     CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKE6 cascade off restore rc");
     CHECK(nh3d_error_gen() == skegen0, "SKE6 error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION SKL (Arc C deepening part 28): SKINNED CASCADE CONSUMPTION - the
+    // skinned RECEIVER side. THE CAPABILITY (the R153 gap-list TOP item, landed
+    // here): the skin RENDER lane (nh3d_compute_skin_render's fs_skin family)
+    // now CONSUMES the cascade shadow maps when the slot-0 cascade knob is ON -
+    // the per-range selection + boundary crossfade mirroring fs_mesh_cascade
+    // VERBATIM (the dedicated 9-entry layout lane; the binary lane stays
+    // byte-identical with the knob OFF). Post-R153 the standing gap was: "a
+    // SKINNED RECEIVER gets NO cascade modulation at all - all four skin RENDER
+    // variants sample the shared slot-0 BINARY shadow map exclusively" (R151
+    // skinned-as-caster; R152 skinned CASCADE caster; R153 closed the STATIC-
+    // receiver consumption seam as a witness arc and deferred THIS capability).
+    // SHAPE: the SKE scene (the J occluder CASTS through the skin lane into BOTH
+    // cascade ranges + the J receiver quad RECEIVES through the SKIN lane -
+    // nh3d_compute_skin_render with the cascade knob ON routes it through
+    // fs_skin_casc over the skinned-cast cascade maps). Identity pose -> vout ==
+    // the stream BIT-EXACT (dyadic-exact LBS, identity palette). LIGHT
+    // CONVENTION: the documented default (L = normalize(0.25,0.25,1) toward the
+    // light, eye L*24 -> origin, ortho half 8 / near 8 / far 40); SKL0 restores
+    // the standing knob defaults defensively AND pins the cascade blend to the
+    // engine default 0.5 (the split the census bands derive from). EXACT ORACLE:
+    // flat blue albedo (0,0,1) via su.color (texon OFF - the defensive restore
+    // below; the atlas is NOT sampled) + ambient 1.0 passthrough (SKE2's exact-
+    // oracle conditions verbatim: c = alb * (amb + (1-amb)*lam) * sh reduces to
+    // alb * sh - the draw-light irrelevant). The expected bytes are therefore
+    // SKE2's figures VERBATIM: shadowed (34,38) EXACT black, lit (50,18) EXACT
+    // blue (0,0,255) - CROSS-SECTION IDENTITY (the static-receiver SKE2 frame and
+    // the skinned-receiver SKL2 frame carry the same oracle bytes). Material
+    // state: the emission/unlit MatU fields the skin stage consumes are restored
+    // ZERO/OFF defensively (the SKC0/SKD0/SKE0 routing-restore discipline
+    // extended to the skin lane's MatU consumption). Schedule: SKL0 hygiene +
+    //    defensive restore + the INDEPENDENT closed-form cascade-split port.
+    //    SKL1 SKINNED CASCADE CAST (the J occluder into BOTH ranges; the two-
+    //    range census: range 1 records the occluder at its band-extended oracle
+    //    depth, range 0 clips it ENTIRELY -> all-lit EXACTLY - TEETH: a shared/
+    //    wrong view-proj would draw the occluder into range 0). SKL2 SKINNED-
+    //    RECEIVER CONSUMPTION (THE CAPABILITY: the receiver draws through
+    //    nh3d_compute_skin_render with the knob ON -> fs_skin_casc over the
+    //    skinned-cast maps: shadowed (34,38) EXACT black, lit (50,18) EXACT blue
+    //    - TEETH: a wrong routing (the binary pipeline over the unrendered
+    //    binary map) leaves the shadowed pixel UNshadowed -> the black assert
+    //    fires; a wrong range sampling / a dead mix branch breaks the oracle
+    //    bytes). SKL3 ABSENT BYTE-IDENTITY (the cascade maps reset ALL-LIT via
+    //    the invalidation clear -> the receiver re-draws: the shadowed probe
+    //    FLIPS to the blue tile AND the lit probe stays BYTE-IDENTICAL across the
+    //    two frames - the caster's contribution is absent away from the
+    //    footprint). SKL4 DETERMINISM (the FULL chain re-run - re-cast + re-setup
+    //    receiver + re-render - element-wise identical to SKL2's frame). SKL5
+    //    refusal battery (NULL host / pre-pose U2 with the knob ON / counter
+    //    unchanged). SKL6 terminal hygiene (the resolution restore exercises the
+    //    resize path's NEW site-19 rebind of the dedicated cascade bind group
+    //    while the lane is live - the stale-handle discipline proven live).
+    // ========================================================================
+
+    // SKL0. hygiene: counter baseline + gi passthrough + the DEFENSIVE default
+    // restore (slot 0's light/volume/bias/resolution - idempotent same-value
+    // sets; the set_light invalidation clear is harmless: SKL1 renders with
+    // clear_first=1 anyway) + the ROUTING hygiene (the SKE0 shape: PBR/pcf/user/
+    // mrt all OFF) + the cascade knob ON at the engine default blend 0.5 + the
+    // SKIN-LANE material hygiene (texon OFF - the flat-albedo oracle; emission
+    // ZERO / unlit OFF - the MatU fields the skin stage consumes).
+    int sklegen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    float skel_nrm = sqrtf(0.0625f + 0.0625f + 1.0f);
+    const float skel_L[3] = { 0.25f / skel_nrm, 0.25f / skel_nrm, 1.0f / skel_nrm };
+    CHECK(nh3d_shadow_set_light_3d(skel_L) == 0, "SKL0 light default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "SKL0 volume default restore rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKL0 bias default restore rc");
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SKL0 resolution default restore rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKL0 PBR off rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKL0 pcf off rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "SKL0 cascade ON + blend 0.5 rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "SKL0 user off rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "SKL0 mrt off rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKL0 skin texon off rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKL0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKL0 unlit off rc");
+
+    // The INDEPENDENT closed-form cascade-split port (the SKE0 shape: nh3d_
+    // cascade_split's n=2 formula). With near=8, far=40, blend=0.5 the figures
+    // are printed below (measured-then-pinned; the SKE0 figures verbatim).
+    float sklemid, skelband;
+    {
+        float skelzn = 8.0f, skelfz = 40.0f, skelblend = 0.5f;
+        float skelsuni = skelzn + (skelfz - skelzn) * 0.5f;
+        float skellg = skelzn * sqrtf(skelfz / skelzn);
+        float skelsm = skelsuni + (skellg - skelsuni) * skelblend;
+        float skelss0 = skelsm - skelzn, skelss1 = skelfz - skelsm;
+        float skelsmn = (skelss0 < skelss1) ? skelss0 : skelss1;
+        sklemid = skelsm;
+        skelband = 0.05f * skelsmn;   // NH3D_CASCADE_BLEND_FRAC
+    }
+    float skelrzn0 = 8.0f, skelrzf0 = sklemid + skelband;
+    float skelrzn1 = sklemid - skelband, skelrzf1 = 40.0f;
+    printf("[hdcheck] SKL0 split mid=%.6f band=%.6f r0=[%.6f,%.6f] r1=[%.6f,%.6f]\n",
+           (double)sklemid, (double)skelband, (double)skelrzn0, (double)skelrzf0,
+           (double)skelrzn1, (double)skelrzf1);
+
+    // The SKL geometry: the SKE scene. The CASTER (skin lane): the J occluder
+    // quad centered (1,0,-3), half-size 0.5 (add_quad_at: CCW seen from +Z,
+    // front face - the shadow pipeline's Back/CCW cull keeps it a caster).
+    // Single bone0 w=1, identity inverse-bind, IDENTITY pose (vout == vin
+    // bit-exact). The RECEIVER (skin lane): the J mesh-1 quad centered (0,0,-6),
+    // half 2.5 - flat blue albedo (0,0,1) via su.color (texon OFF; the atlas is
+    // NOT sampled).
+    enum { SKL_NV = 4, SKL_NI = 6, SKL_NJ = 1 };
+    static float sklcverts[SKL_NV * 8], sklcattrs[SKL_NV * 8], sklinbind[SKL_NJ * 16];
+    static uint16_t sklcidx[SKL_NI];
+    static float sklpose_id[SKL_NJ * 16];
+    add_quad_at(sklcverts, sklcidx, 0, 0, 1.0f, 0.0f, -3.0f, 0.5f, 0);   // J's occluder (caster)
+    memset(sklcattrs, 0, sizeof(sklcattrs));
+    for (int k = 0; k < SKL_NV; k++) sklcattrs[k * 8] = 1.0f;   // bone0 w=1
+    memset(sklinbind, 0, sizeof(sklinbind));
+    sklinbind[0] = sklinbind[5] = sklinbind[10] = sklinbind[15] = 1.0f;
+    memset(sklpose_id, 0, sizeof(sklpose_id));
+    sklpose_id[0] = sklpose_id[5] = sklpose_id[10] = sklpose_id[15] = 1.0f;
+
+    // SKL1. SKINNED CASCADE CAST: render BOTH ranges (clear_first=1), read each
+    // back. The J occluder (view depth ~26.6 under the default light) lands in
+    // RANGE 1 ([mid-band, far] = [~20.30, 40]); range 0 ([near, mid+band] =
+    // [8, ~21.59]) clips it ENTIRELY. Range 1's OWN center texel must match the
+    // RANGE-1 band-extended oracle; range 1's footprint non-trivial but small;
+    // range 0 all-lit EXACTLY (the per-range band mapping's discrimination teeth
+    // - a shared/wrong view-proj would draw the occluder into range 0). The
+    // figures are SKE1's verbatim (the same scene + cast - cross-section
+    // identity).
+    CHECK(nh3d_compute_skin_setup_3d(sklcverts, SKL_NV, sklcattrs, sklinbind, SKL_NJ, sklcidx, SKL_NI) == 0, "SKL1 setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(sklpose_id, SKL_NJ) == 0, "SKL1 pose id rc");
+    CHECK(nh3d_shadow_cascade_render_skin_3d(1) == 0, "SKL1 skin cascade render rc");
+    static float sklr0[512 * 512], sklr1[512 * 512];
+    int skln0 = nh3d_shadow_cascade_readback_3d(sklr0, (uint64_t)(512 * 512), 0);
+    int skln1 = nh3d_shadow_cascade_readback_3d(sklr1, (uint64_t)(512 * 512), 1);
+    CHECK(skln0 == 512 * 512, "SKL1 range 0 readback count");
+    CHECK(skln1 == 512 * 512, "SKL1 range 1 readback count");
+    int sklc1 = sh_texel_v(skel_L, 1.0f, 0.0f, -3.0f, 8.0f);
+    float sklk_e1 = sh_expected_depth_v(skel_L, 1.0f, 0.0f, -3.0f, skelrzn1, skelrzf1);
+    int sklnon1 = 0;
+    for (int i = 0; i < 512 * 512; i++) { if (sklr1[i] < 1.0f) sklnon1++; }
+    int sklnon0 = 0;
+    for (int i = 0; i < 512 * 512; i++) { if (sklr0[i] < 1.0f) sklnon0++; }
+    printf("[hdcheck] SKL1 r1center=%.9f want=%.9f r1nonlit=%d r0nonlit=%d\n",
+           (double)sklr1[sklc1], (double)sklk_e1, sklnon1, sklnon0);
+    CHECK(fabsf(sklr1[sklc1] - sklk_e1) <= 0.002f, "SKL1 range 1: center texel matches the band-extended oracle");
+    CHECK(sklnon1 > 0 && sklnon1 < 512 * 512 / 4, "SKL1 range 1 footprint non-trivial but small (a single quad)");
+    CHECK(sklnon0 == 0, "SKL1 range 0: the occluder clips out ENTIRELY (per-range band mapping; a shared view-proj would fire this)");
+
+    // SKL2. SKINNED-RECEIVER CONSUMPTION (THE CAPABILITY): the RECEIVER re-seeds
+    // the skin lane (the J receiver quad) + identity pose, then draws through
+    // nh3d_compute_skin_render with the cascade knob ON -> the routing selects
+    // fs_skin_casc over the skinned-cast cascade maps. The shadowed receiver
+    // pixel (34,38) reads EXACT black (flat blue x factor 0 - the skinned
+    // caster's cascade shadow reached the SKINNED receiver); the lit pixel
+    // (50,18) reads EXACT blue (0,0,255 - factor 1). TEETH: a wrong routing (the
+    // binary pipeline over the unrendered binary map) leaves the shadowed pixel
+    // UNshadowed -> the black assert fires; a wrong range sampling / a dead mix
+    // branch breaks the oracle bytes. Ambient 1.0 passthrough (SKE2's exact-
+    // oracle conditions verbatim - the draw-light irrelevant).
+    static float sklvverts[SKL_NV * 8], sklvattrs[SKL_NV * 8];
+    static uint16_t sklvidx[SKL_NI];
+    static float sklvcol[4];
+    add_quad_at(sklvverts, sklvidx, 0, 0, 0.0f, 0.0f, -6.0f, 2.5f, 1);   // J's receiver
+    memset(sklvattrs, 0, sizeof(sklvattrs));
+    for (int k = 0; k < SKL_NV; k++) sklvattrs[k * 8] = 1.0f;   // bone0 w=1
+    sklvcol[0] = 0.0f; sklvcol[1] = 0.0f; sklvcol[2] = 1.0f; sklvcol[3] = 1.0f;   // flat blue
+    CHECK(nh3d_compute_skin_setup_3d(sklvverts, SKL_NV, sklvattrs, sklinbind, SKL_NJ, sklvidx, SKL_NI) == 0, "SKL2 receiver setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(sklpose_id, SKL_NJ) == 0, "SKL2 receiver pose rc");
+    CHECK(nh3d_compute_skin_render_3d(vp, sklvcol, light, 1.0f, 1) == 0, "SKL2 skinned receiver render rc");
+    CHECK(nh_composite() == 0, "SKL2 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKL2 copy rc");
+    uint8_t skl_s_b = PXC(34, 38, 0), skl_s_g = PXC(34, 38, 1), skl_s_r = PXC(34, 38, 2);
+    uint8_t skl_l_b = PXC(50, 18, 0), skl_l_g = PXC(50, 18, 1), skl_l_r = PXC(50, 18, 2);
+    printf("[hdcheck] SKL2 shadowed=(%u,%u,%u) lit=(%u,%u,%u)\n",
+           (unsigned)skl_s_r, (unsigned)skl_s_g, (unsigned)skl_s_b,
+           (unsigned)skl_l_r, (unsigned)skl_l_g, (unsigned)skl_l_b);
+    CHECK(skl_s_b == 0 && skl_s_g == 0 && skl_s_r == 0, "SKL2: the skinned caster's CASCADE shadow darkens the SKINNED receiver pixel EXACT black (factor 0)");
+    CHECK(skl_l_b == 255 && skl_l_g == 0 && skl_l_r == 0, "SKL2: the lit receiver pixel reads EXACT blue (0,0,255 - factor 1; SKE2's figure verbatim)");
+    // Snapshot SKL2's frame (the determinism anchor).
+    static uint8_t sklf1[W * H * 4];
+    memcpy(sklf1, px, sizeof(sklf1));
+
+    // SKL3. ABSENT BYTE-IDENTITY: reset the cascade maps ALL-LIT via the
+    // invalidation clear (set_light with the SAME value still clears - the
+    // documented predictable full reset; the policy extends to live cascade
+    // textures). The receiver re-draws through fs_skin_casc over the ALL-LIT
+    // maps -> factor 1.0 EVERYWHERE -> the shadowed probe (34,38) FLIPS to the
+    // blue tile (the skinned caster's contribution is GONE), while the lit probe
+    // (50,18) stays BYTE-IDENTICAL across the two frames (absent away from the
+    // footprint). TEETH: if the cascade maps still held the skinned caster's
+    // shadow, the shadowed probe would stay black -> the flip assert fires.
+    CHECK(nh3d_shadow_set_light_3d(skel_L) == 0, "SKL3 cascade all-lit reset rc");
+    CHECK(nh3d_compute_skin_render_3d(vp, sklvcol, light, 1.0f, 1) == 0, "SKL3 receiver re-render rc");
+    CHECK(nh_composite() == 0, "SKL3 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKL3 copy rc");
+    uint8_t skla_b = PXC(34, 38, 0), skla_g = PXC(34, 38, 1), skla_r = PXC(34, 38, 2);
+    printf("[hdcheck] SKL3 absent-shadowed=(%u,%u,%u)\n",
+           (unsigned)skla_r, (unsigned)skla_g, (unsigned)skla_b);
+    CHECK(skla_b == 255 && skla_g == 0 && skla_r == 0, "SKL3 absent: the shadowed probe FLIPS to the blue tile (the skinned caster's cascade shadow is gone)");
+    // The lit probe byte-identical across SKL2/SKL3 (absent away from the footprint).
+    CHECK(PXC(50, 18, 0) == skl_l_b && PXC(50, 18, 1) == skl_l_g && PXC(50, 18, 2) == skl_l_r,
+          "SKL3 absent: the lit probe is BYTE-IDENTICAL across the two frames (no shadow away from the footprint)");
+    // The whole-frame diff SKL2-vs-SKL3 is NONZERO exactly at the shadow footprint
+    // (the caster's contribution) - element-wise, never a folded hash.
+    int skl3diff = 0;
+    for (size_t k = 0; k < sizeof(sklf1); k++) { if (sklf1[k] != px[k]) skl3diff++; }
+    printf("[hdcheck] SKL3 framediff vs-SKL2=%d\n", skl3diff);
+    CHECK(skl3diff > 0, "SKL3 the all-lit frame differs from the shadowed frame (the skinned caster's cascade contribution is real)");
+
+    // SKL4. DETERMINISM: the FULL chain re-run - re-cast the occluder (re-setup
+    // + identity pose) + re-draw the skinned receiver (re-setup + pose + render)
+    // -> BYTE-IDENTICAL to SKL2's frame (one writer per element, fixed loop
+    // order, no atomics - the compute lane's determinism contract; the full
+    // clear_first restart reproduces the frame exactly).
+    CHECK(nh3d_compute_skin_setup_3d(sklcverts, SKL_NV, sklcattrs, sklinbind, SKL_NJ, sklcidx, SKL_NI) == 0, "SKL4 re-setup caster rc");
+    CHECK(nh3d_compute_skin_pose_3d(sklpose_id, SKL_NJ) == 0, "SKL4 re-pose caster rc");
+    CHECK(nh3d_shadow_cascade_render_skin_3d(1) == 0, "SKL4 re-cast rc");
+    CHECK(nh3d_compute_skin_setup_3d(sklvverts, SKL_NV, sklvattrs, sklinbind, SKL_NJ, sklvidx, SKL_NI) == 0, "SKL4 re-setup receiver rc");
+    CHECK(nh3d_compute_skin_pose_3d(sklpose_id, SKL_NJ) == 0, "SKL4 re-pose receiver rc");
+    CHECK(nh3d_compute_skin_render_3d(vp, sklvcol, light, 1.0f, 1) == 0, "SKL4 receiver re-render rc");
+    CHECK(nh_composite() == 0, "SKL4 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKL4 copy rc");
+    int skl4diff = 0;
+    for (size_t k = 0; k < sizeof(sklf1); k++) { if (sklf1[k] != px[k]) skl4diff++; }
+    printf("[hdcheck] SKL4 determinism framediff=%d\n", skl4diff);
+    CHECK(skl4diff == 0, "SKL4 determinism: full chain re-run BYTE-IDENTICAL to SKL2's frame");
+
+    // SKL5. refusal battery + no-mutation (counter must not move): the NULL-host
+    // core form + the PRE-POSE U2 form WITH THE KNOB ON (a re-setup resets the
+    // pose state -> the entry refuses until a fresh pose; it never draws
+    // undefined skinned content through the cascade lane either).
+    int sklegen5 = nh3d_error_gen();
+    CHECK(nh3d_compute_skin_render(NULL, vp, sklvcol, light, 1.0f, 1) == 1, "SKL5 NULL host refused (core)");
+    CHECK(nh3d_compute_skin_setup_3d(sklvverts, SKL_NV, sklvattrs, sklinbind, SKL_NJ, sklvidx, SKL_NI) == 0, "SKL5 re-setup rc");
+    CHECK(nh3d_compute_skin_render_3d(vp, sklvcol, light, 1.0f, 1) == 1, "SKL5 pre-pose refused with knob ON (U2 form)");
+    CHECK(nh3d_compute_skin_pose_3d(sklpose_id, SKL_NJ) == 0, "SKL5 re-pose rc");
+    CHECK(nh3d_compute_skin_render_3d(vp, sklvcol, light, 1.0f, 1) == 0, "SKL5 post-re-pose accepted");
+    CHECK(nh3d_error_gen() == sklegen5, "SKL5 refusals left the counter unchanged");
+
+    // SKL6. terminal hygiene: the standing knob defaults restored (the SKE6
+    // shape - idempotent) + the cascade knob back OFF (the engine default
+    // routing; the knob setter carries NO invalidation clear) + the skin-lane
+    // material hygiene restored + the RESOLUTION restore while the dedicated
+    // cascade bind group is LIVE (the resize path's NEW site-19 rebind of
+    // g_3d_skinr_bg_casc with the freshly recreated cascade views - the
+    // stale-handle discipline proven live) + the counter still at the SKL0
+    // baseline (the whole section's GPU windows left it untouched on the clean
+    // path).
+    CHECK(nh3d_shadow_set_light_3d(skel_L) == 0, "SKL6 light restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "SKL6 volume restore rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKL6 bias restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKL6 cascade off restore rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKL6 skin texon off restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKL6 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKL6 unlit off restore rc");
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SKL6 resolution restore (site-19 rebind live) rc");
+    CHECK(nh3d_error_gen() == sklegen0, "SKL6 error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

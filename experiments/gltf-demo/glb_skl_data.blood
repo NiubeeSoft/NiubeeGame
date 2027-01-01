@@ -1,0 +1,401 @@
+// --------------------------------------------------------------------
+// Arc C part 28 (skinned CASCADE consumption - the skinned RECEIVER side):
+// the GPU-leg witness suite for experiments/gltf-demo - the capability the
+// R153 gap-list TOP item deferred and THIS arc lands: the skin RENDER lane
+// (nh3d_compute_skin_render's fs_skin family) now CONSUMES the cascade shadow
+// maps when the slot-0 cascade knob is ON - the per-range selection + boundary
+// crossfade mirroring fs_mesh_cascade VERBATIM (the dedicated 9-entry layout
+// lane; the binary lane stays byte-identical with the knob OFF). Post-R153 the
+// standing gap was: "a SKINNED RECEIVER gets NO cascade modulation at all - all
+// four skin RENDER variants sample the shared slot-0 BINARY shadow map
+// exclusively" (R151 skinned-as-caster; R152 skinned CASCADE caster; R153
+// closed the STATIC-receiver consumption seam as a witness arc - the demo's
+// gdm_skecons_suite - and deferred THIS capability). THIS suite witnesses the
+// FULL skinned-shadow pipeline end-to-end on the demo leg with the SKINNED
+// RECEIVER: a SKINNED mesh CASTS into the cascade range maps (the R152 entry
+// nh3d_shadow_cascade_render_skin_3d over the compute-written vout) AND a
+// SKINNED RECEIVER samples those cascade shadow maps through fs_skin_casc (the
+// part-28 cascade variant of the skin stage) - the skinned-caster -> skinned-
+// receiver modulation, directly observed for the first time.
+// THE DESIGN (the part-28 dedicated-layout precedent): the receiver draws
+// through nh3d_compute_skin_render_3d with the cascade knob ON -> the routing
+// selects the DEDICATED cascade lane (the 9-entry layout + g_3d_skinr_bg_casc +
+// the lazy fs_skin_casc pipeline) over the skinned-cast cascade maps; the
+// CascU upload carries the split derived from the slot's CURRENT near/far +
+// blend at call time. The EXACT ORACLE: flat blue albedo (0,0,1) via su.color
+// (texon OFF - the defensive restore below; the atlas is NOT sampled - the
+// suite is SELF-CONTAINED, no GDG_BU import needed) + ambient 0.0 with L=(0,0,1)
+// on the +Z-normal quad (lam = 1.0 exact - the M-g exact-design convention):
+// c = alb * (amb + (1-amb)*lam) * sh reduces to alb * sh. The expected bytes
+// are therefore INTEGER results: deep-shadow probe BLACK EXACTLY (factor 0),
+// deep-lit probe BLUE EXACTLY (0,0,255 - factor 1) - CROSS-LEG IDENTITY with
+// host-depth-check.sh SECTION SKL2 (shadowed=(0,0,0) lit=(0,0,255) on both
+// legs; the static-receiver SKE2 frame carries the same oracle bytes).
+// SUITE SHAPE (the gdm_skecons_suite carrier with the RECEIVER moved from the
+// MESH lane to the SKIN lane): the SAME quad geometry family as the SKE suite
+// (the caster: the SKEC quad verbatim - centered (0.3,0.8,0.5), half-size 0.3,
+// with L=(0,0,1) the shadow falls straight down spanning world x in [0, 0.6],
+// y in [0.5, 1.1] on the receiver plane z=0); the RECEIVER is a HAND-AUTHORED
+// stride-8 quad on plane z=0 centered (-0.2,0.8,0), half-size 1.0 (covering
+// both probes with margin), re-seeded into the skin lane after the cast (the
+// skin lane holds ONE mesh at a time - the cast completes BEFORE the receiver
+// re-seeds; the cascade TEXTURES are independent of the vout buffer, so the
+// re-seed cannot disturb the cast's output - the setup path never touches
+// shadow state). THE DISCRIMINATION: the DEEP-SHADOW probe (0.3,0.8,0 - inside
+// the caster footprint) reads BLACK EXACTLY (alb * factor 0) and the DEEP-LIT
+// probe (-0.7,0.8,0 - outside it) reads BLUE EXACTLY (factor 1). THE ABSENT
+// CONTROL: the cascade maps reset ALL-LIT (the set_light invalidation clear) ->
+// the receiver re-draws -> the deep-shadow probe FLIPS to BLUE (the skinned
+// caster's contribution is gone) while the deep-lit probe stays BYTE-IDENTICAL
+// and the whole-frame diff is NONZERO. THE DETERMINISM: the FULL chain re-run
+// (re-cast + re-setup receiver + re-pose + re-render) byte-identical to the
+// discriminated frame. Namespace gltf.demo.gpu VERBATIM (run()'s unqualified
+// calls resolve unchanged); the resolver-budget split follows the R142-R152
+// glb_*_data.blood precedent (gpu_main.blood carries ONE call statement).
+// HAND-AUTHORED (not generated): every constant below is a dyadic-exact value
+// derived inline (the caster mirrors the SKEC quad verbatim; the receiver is a
+// half-1.0 quad at (-0.2,0.8,0); the pose is identity - the SK/SKC/SKCD family
+// shape).
+// --------------------------------------------------------------------
+
+namespace gltf.demo.gpu
+
+// The skinned caster's bind-pose vertex stream (stride 8 f32: pos3/nrm3/uv2 -
+// the mesh_flatten format / the skinning lane's vin layout): ONE quad centered
+// (0.3, 0.8, 0.5), half-size 0.3 in x/y, normal +Z, CCW winding seen from +Z
+// (the shadow pipeline's Back/CCW cull keeps it a caster). IDENTICAL world
+// geometry to the SKE suite's caster (SKEC_VERTS verbatim) - with L=(0,0,1) the
+// shadow falls straight down spanning world x in [0, 0.6], y in [0.5, 1.1] on
+// the receiver plane z=0.
+pub const SKLC_VERTS: [f32; 32] = [
+    0.0f32, 0.5f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.6f32, 0.5f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.6f32, 1.1f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.1f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32
+]
+
+// The skinned RECEIVER's bind-pose vertex stream (stride 8 f32): ONE quad on
+// the receiver plane z=0 centered (-0.2, 0.8), half-size 1.0 in x/y (corners
+// x [-1.2, 0.8], y [-0.2, 1.8] - covering BOTH probes with margin: the deep-
+// shadow probe (0.3,0.8) and the deep-lit probe (-0.7,0.8)), normal +Z, CCW
+// winding seen from +Z (the render lane's cull is None - the winding is
+// consistent with the caster's convention regardless).
+pub const SKLR_VERTS: [f32; 32] = [
+    -1.2f32, -0.2f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.8f32, -0.2f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.8f32, 1.8f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    -1.2f32, 1.8f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32
+]
+
+// The per-vertex skin attributes (stride 8 f32: w0..w3 then b0..b3): bone0 w=1
+// on every vertex, rigid single-joint weights (the SKEC_ATTRS shape verbatim).
+pub const SKL_ATTRS: [f32; 32] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32
+]
+
+// The single joint's inverse-bind matrix (column-major 16 f32): identity.
+pub const SKL_INVBIND: [f32; 16] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 1.0f32
+]
+
+// The index stream (two triangles, BL-BR-TR / BL-TR-TL - the SKEC_IDX winding
+// verbatim; shared by the caster and the receiver streams).
+pub const SKL_IDX: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+
+// Pose: identity (vout == vin bit-exact - dyadic-exact LBS with an identity
+// palette; the SKEC_POSE_ID shape verbatim). The skinned caster renders
+// EXACTLY the bind geometry, so the cascade maps hold what the static cascade
+// cast would; the skinned receiver renders EXACTLY the bind quad.
+pub const SKL_POSE_ID: [f32; 16] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 1.0f32
+]
+
+// Arc C part 28: the SKINNED CASCADE CONSUMPTION (skinned RECEIVER) witness
+// suite. Schedule:
+//   SKL0 the documented default shadow state (volume half 8 / near 8 / far 40 /
+//        eye 24; light lv LAST so the invalidation clear lands whatever the
+//        setters touched) + the carrier state (PBR OFF / MRT OFF / unlit OFF /
+//        albedo WHITE / emission ZERO / mat-alpha 1.0 / every slot route CLEAR /
+//        base_tex_uv1 OFF) + the SKIN-LANE hygiene (texon OFF - the flat-albedo
+//        oracle; the atlas is NOT sampled) + the cascade knob ON at the engine
+//        default blend 0.5 (the split the census derives from).
+//   SKL1 the SKINNED CASCADE CAST: seed the skinning lane with the stride-8
+//        caster stream + bone0-w=1 attrs + identity inverse-bind + identity pose
+//        -> nh3d_shadow_cascade_render_skin_3d(1) renders BOTH cascade ranges
+//        from the compute-written vout (the R152 entry).
+//   SKL2 SKINNED-RECEIVER CONSUMPTION (THE CAPABILITY): re-seed the skin lane
+//        with the RECEIVER quad + identity pose, then nh3d_compute_skin_render_
+//        3d with the cascade knob ON routes the draw through fs_skin_casc over
+//        the RENDERED skinned-caster cascade map. The DEEP-SHADOW probe (0.3,
+//        0.8, 0 - inside the caster footprint) reads BLACK EXACTLY (alb * factor
+//        0); the DEEP-LIT probe (-0.7, 0.8, 0 - outside it) reads BLUE EXACTLY
+//        (factor 1). THE TEETH: a wrong routing (the binary pipeline over the
+//        unrendered binary map) leaves the deep-shadow probe UNshadowed (blue)
+//        -> the black oracle fires; a wrong range sampling / a dead mix branch
+//        breaks the oracle bytes.
+//   SKL3 ABSENT BYTE-IDENTITY: the cascade maps reset ALL-LIT (the set_light
+//        invalidation clear) -> the receiver re-draws -> the deep-shadow probe
+//        FLIPS to BLUE (the skinned caster's cascade contribution is gone) AND
+//        the deep-lit probe stays BYTE-IDENTICAL AND the whole-frame diff is
+//        NONZERO (the footprint really changed).
+//   SKL4 DETERMINISM: the FULL chain re-run (re-cast + re-setup receiver +
+//        re-pose + re-render) -> byte-identical to SKL2's frame (no state
+//        drift; the full clear_first restart reproduces the frame exactly).
+fn gdm_sklcons_suite(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // ---- SKL0a. carrier state (the SKE suite verbatim): PBR OFF + MRT OFF +
+    // UNLIT OFF + albedo WHITE + emission ZERO + mat-alpha 1.0; every slot
+    // route CLEAR; base_tex_uv1 OFF (the skin receiver rides the BINARY cascade
+    // variant - no uv1). ----
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(1i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(2i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32)
+    let mrc_l = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    if mrc_l != 0i32 {
+        gdg_say("[gdg] FAIL sklcons material reset\n")?
+        return 1u8
+    }
+    let rpc_l = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let mrtn_l = niubee.host.NiubeeDepth3d.nh3d_use_mrt_3d(0)
+    let st_l_a = rpc_l == 0i32 && mrtn_l == 0i32
+    if !st_l_a {
+        gdg_say("[gdg] FAIL sklcons knob resets\n")?
+        return 1u8
+    }
+    let src_l_0 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(0i32, 0i32)
+    let src_l_1 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(1i32, 0i32)
+    let src_l_2 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(2i32, 0i32)
+    let src_l_3 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(3i32, 0i32)
+    let src_l_o = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let src_l_ab = src_l_0 == 0i32 && src_l_1 == 0i32
+    let src_l_cd = src_l_2 == 0i32 && src_l_3 == 0i32
+    let src_l_e = src_l_ab && src_l_cd
+    let src_l_ok = src_l_e && src_l_o == 0i32
+    if !src_l_ok {
+        gdg_say("[gdg] FAIL sklcons route clears\n")?
+        return 1u8
+    }
+    // ---- SKL0b. SKIN-LANE hygiene (the part-28 exact-oracle preconditions):
+    // texon OFF (the flat-albedo path - the atlas is NOT sampled; the suite is
+    // self-contained) + the MatU fields the skin stage consumes restored
+    // (emission ZERO / unlit OFF - the SKC0/SKD0/SKE0 routing-restore discipline
+    // extended to the skin lane's MatU consumption). ----
+    let stx_l = niubee.host.NiubeeDepth3d.nh3d_set_skin_texture_3d(0i32)
+    let unl_l = niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(0i32)
+    let stx_l_ok = stx_l == 0i32 && unl_l == 0i32
+    if !stx_l_ok {
+        gdg_say("[gdg] FAIL sklcons skin hygiene\n")?
+        return 1u8
+    }
+    // ---- SKL0c. shadow state (the documented volume convention; the light lv
+    // LAST so the invalidation clear lands the map AND any live cascade
+    // textures ALL-LIT whatever the setters touched) + the cascade knob ON at
+    // the engine default blend 0.5 (the split the census derives from; the knob
+    // setter carries NO invalidation clear - a consumption knob, the PCF
+    // precedent). ----
+    let sv_l = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let sew_l = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let slw_l = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    let cas_l = niubee.host.NiubeeDepth3d.nh3d_shadow_set_cascade_3d(1i32, 0.5f32)
+    let sh_l_a = sv_l == 0i32 && sew_l == 0i32
+    let sh_l_b = slw_l == 0i32 && cas_l == 0i32
+    let sh_l_ok = sh_l_a && sh_l_b
+    if !sh_l_ok {
+        gdg_say("[gdg] FAIL sklcons shadow reset\n")?
+        return 1u8
+    }
+    // ---- SKL1. THE SKINNED CASCADE CAST: seed the skinning lane with the
+    // stride-8 caster stream + bone0-w=1 attrs + identity inverse-bind, pose
+    // identity (vout == vin bit-exact), then render BOTH cascade ranges from the
+    // compute-written vout (the R152 entry - the per-range band view-proj + the
+    // vout vertex source). The J occluder (view depth ~23.5 under the default
+    // light) lands in RANGE 1; range 0 clips it ENTIRELY (the per-range band
+    // mapping - the SKE1 census shape). ----
+    let sk_setup_l = niubee.host.NiubeeDepth3d.nh3d_compute_skin_setup_3d(gltf.demo.gpu.SKLC_VERTS, 4u64, gltf.demo.gpu.SKL_ATTRS, gltf.demo.gpu.SKL_INVBIND, 1u64, gltf.demo.gpu.SKL_IDX, 6u64)
+    if sk_setup_l != 0i32 {
+        gdg_say("[gdg] FAIL sklcons skin setup\n")?
+        return 1u8
+    }
+    let sk_pose_l = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKL_POSE_ID, 1u64)
+    if sk_pose_l != 0i32 {
+        gdg_say("[gdg] FAIL sklcons skin pose\n")?
+        return 1u8
+    }
+    let sk_cast_l = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_render_skin_3d(1i32)
+    if sk_cast_l != 0i32 {
+        gdg_say("[gdg] FAIL sklcons skinned cascade cast\n")?
+        return 1u8
+    }
+    // ---- SKL2. SKINNED-RECEIVER CONSUMPTION (THE CAPABILITY): re-seed the skin
+    // lane with the RECEIVER quad (the cast completed - the cascade TEXTURES are
+    // independent of the vout buffer, so the re-seed cannot disturb the cast's
+    // output) + identity pose, then nh3d_compute_skin_render_3d with the cascade
+    // knob ON routes the draw through fs_skin_casc over the RENDERED skinned-
+    // caster cascade map. Ambient 0.0 + L=(0,0,1) on the +Z-normal quad -> lam =
+    // 1.0 exact -> c = alb * sh (the M-g exact-design convention). ----
+    let rv_setup_l = niubee.host.NiubeeDepth3d.nh3d_compute_skin_setup_3d(gltf.demo.gpu.SKLR_VERTS, 4u64, gltf.demo.gpu.SKL_ATTRS, gltf.demo.gpu.SKL_INVBIND, 1u64, gltf.demo.gpu.SKL_IDX, 6u64)
+    if rv_setup_l != 0i32 {
+        gdg_say("[gdg] FAIL sklcons receiver setup\n")?
+        return 1u8
+    }
+    let rv_pose_l = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKL_POSE_ID, 1u64)
+    if rv_pose_l != 0i32 {
+        gdg_say("[gdg] FAIL sklcons receiver pose\n")?
+        return 1u8
+    }
+    let cols_l = Vec.new<f32>()
+    cols_l.push(0.0f32)
+    cols_l.push(0.0f32)
+    cols_l.push(1.0f32)
+    cols_l.push(1.0f32)
+    let amb_l = 0.0f32
+    let rc_l_f1 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_render_3d(vpv, cols_l.view_of(), lv, amb_l, 1i32)
+    if rc_l_f1 != 0i32 {
+        gdg_say("[gdg] FAIL sklcons-d2 draw\n")?
+        return 1u8
+    }
+    let rb_l_f1 = gdm_readback(npb_u)
+    if rb_l_f1.len() != npb_u {
+        gdg_say("[gdg] FAIL sklcons-d2 readback\n")?
+        return 1u8
+    }
+    // The probe anchors (world space): the DEEP-SHADOW probe (0.3, 0.8, 0)
+    // inside the caster footprint; the DEEP-LIT probe (-0.7, 0.8, 0) outside it
+    // (x < 0). Both on the receiver plane (view distance 24 -> RANGE 1).
+    let ps_l = gdg_project(vp, niubee.runtime.v3(0.3f32, 0.8f32, 0.0f32), GDG_W, GDG_H)
+    if !ps_l.2 {
+        gdg_say("[gdg] FAIL sklcons shadow projection\n")?
+        return 1u8
+    }
+    let pl_l = gdg_project(vp, niubee.runtime.v3(-0.7f32, 0.8f32, 0.0f32), GDG_W, GDG_H)
+    let pl_l_ok = pl_l.2
+    if !pl_l_ok {
+        gdg_say("[gdg] FAIL sklcons lit projection\n")?
+        return 1u8
+    }
+    // The spot oracles (gdg_bgra returns (r, g, b)): the deep-shadow probe reads
+    // BLACK EXACTLY (alb * factor 0) and the deep-lit probe reads BLUE EXACTLY
+    // (0,0,255 - alb * factor 1). CROSS-LEG IDENTITY: host-depth-check.sh
+    // SECTION SKL2 carries the same oracle bytes (shadowed=(0,0,0)
+    // lit=(0,0,255)).
+    let px_l_s = gdg_bgra(rb_l_f1.view_of(), ps_l.0.to_i64(), ps_l.1.to_i64())
+    let px_l_l = gdg_bgra(rb_l_f1.view_of(), pl_l.0.to_i64(), pl_l.1.to_i64())
+    let sp_l_a = px_l_s.0 == 0u8 && px_l_s.1 == 0u8
+    let sp_l_ok = sp_l_a && px_l_s.2 == 0u8
+    let pl_l_a = px_l_l.2 == 255u8 && px_l_l.0 == 0u8
+    let pl_l_ok2 = pl_l_a && px_l_l.1 == 0u8
+    let spot_l_ok = sp_l_ok && pl_l_ok2
+    gdg_say("[gdg] sklcons-disc=${spot_l_ok} shadow=(${px_l_s.0},${px_l_s.1},${px_l_s.2}) lit=(${px_l_l.0},${px_l_l.1},${px_l_l.2})\n")?
+    if !spot_l_ok {
+        gdg_say("[gdg] FAIL sklcons-disc (the skinned caster's cascade shadow did not reach the SKINNED receiver)\n")?
+        return 1u8
+    }
+    // ---- SKL3. ABSENT BYTE-IDENTITY: the cascade maps reset ALL-LIT (the
+    // set_light invalidation clear - the SAME value still clears; the policy
+    // extends to live cascade textures). The receiver re-draws over the ALL-LIT
+    // maps -> factor 1.0 EVERYWHERE -> the deep-shadow probe FLIPS to BLUE (the
+    // skinned caster's cascade contribution is GONE) while the deep-lit probe
+    // stays BYTE-IDENTICAL and the whole-frame diff is NONZERO (the footprint
+    // really changed). THE TEETH: if the cascade maps still held the skinned
+    // caster's shadow, the deep-shadow probe would stay black -> the flip oracle
+    // fires. ----
+    let slw_l2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    if slw_l2 != 0i32 {
+        gdg_say("[gdg] FAIL sklcons d3 cascade reset\n")?
+        return 1u8
+    }
+    let rc_l_f2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_render_3d(vpv, cols_l.view_of(), lv, amb_l, 1i32)
+    if rc_l_f2 != 0i32 {
+        gdg_say("[gdg] FAIL sklcons-d3 draw\n")?
+        return 1u8
+    }
+    let rb_l_f2 = gdm_readback(npb_u)
+    if rb_l_f2.len() != npb_u {
+        gdg_say("[gdg] FAIL sklcons-d3 readback\n")?
+        return 1u8
+    }
+    let px_l_a2 = gdg_bgra(rb_l_f2.view_of(), ps_l.0.to_i64(), ps_l.1.to_i64())
+    let px_l_l2 = gdg_bgra(rb_l_f2.view_of(), pl_l.0.to_i64(), pl_l.1.to_i64())
+    let flip_l_a = px_l_a2.2 == 255u8 && px_l_a2.0 == 0u8
+    let flip_l_ok = flip_l_a && px_l_a2.1 == 0u8
+    let lit_same_l_a = px_l_l2.2 == px_l_l.2 && px_l_l2.0 == px_l_l.0
+    let lit_same_l = lit_same_l_a && px_l_l2.1 == px_l_l.1
+    let fd_l = gdm_framediff(rb_l_f1.view_of(), rb_l_f2.view_of(), npb_u)
+    let absent_l_ab = flip_l_ok && lit_same_l
+    let absent_l_ok = absent_l_ab && fd_l > 0u64
+    gdg_say("[gdg] sklcons-absent=${absent_l_ok} flipped=(${px_l_a2.0},${px_l_a2.1},${px_l_a2.2}) lit-same=${lit_same_l} framediff=${fd_l}\n")?
+    if !absent_l_ok {
+        gdg_say("[gdg] FAIL sklcons-absent (the cascade reset did not remove the skinned caster's shadow)\n")?
+        return 1u8
+    }
+    // ---- SKL4. DETERMINISM: the FULL chain re-run - re-cast the occluder
+    // (re-setup + identity pose) + re-draw the skinned receiver (re-setup +
+    // pose + render) -> BYTE-IDENTICAL to SKL2's frame (the full clear_first
+    // restart reproduces the frame exactly; no state drift). ----
+    let sk_setup_l2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_setup_3d(gltf.demo.gpu.SKLC_VERTS, 4u64, gltf.demo.gpu.SKL_ATTRS, gltf.demo.gpu.SKL_INVBIND, 1u64, gltf.demo.gpu.SKL_IDX, 6u64)
+    if sk_setup_l2 != 0i32 {
+        gdg_say("[gdg] FAIL sklcons d4 re-setup\n")?
+        return 1u8
+    }
+    let sk_pose_l2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKL_POSE_ID, 1u64)
+    if sk_pose_l2 != 0i32 {
+        gdg_say("[gdg] FAIL sklcons d4 re-pose\n")?
+        return 1u8
+    }
+    let sk_cast_l2 = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_render_skin_3d(1i32)
+    if sk_cast_l2 != 0i32 {
+        gdg_say("[gdg] FAIL sklcons d4 re-cast\n")?
+        return 1u8
+    }
+    let rv_setup_l2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_setup_3d(gltf.demo.gpu.SKLR_VERTS, 4u64, gltf.demo.gpu.SKL_ATTRS, gltf.demo.gpu.SKL_INVBIND, 1u64, gltf.demo.gpu.SKL_IDX, 6u64)
+    if rv_setup_l2 != 0i32 {
+        gdg_say("[gdg] FAIL sklcons d4 receiver re-setup\n")?
+        return 1u8
+    }
+    let rv_pose_l2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKL_POSE_ID, 1u64)
+    if rv_pose_l2 != 0i32 {
+        gdg_say("[gdg] FAIL sklcons d4 receiver re-pose\n")?
+        return 1u8
+    }
+    let rc_l_h = niubee.host.NiubeeDepth3d.nh3d_compute_skin_render_3d(vpv, cols_l.view_of(), lv, amb_l, 1i32)
+    if rc_l_h != 0i32 {
+        gdg_say("[gdg] FAIL sklcons-d4 draw\n")?
+        return 1u8
+    }
+    let rb_l_h = gdm_readback(npb_u)
+    if rb_l_h.len() != npb_u {
+        gdg_say("[gdg] FAIL sklcons-d4 readback\n")?
+        return 1u8
+    }
+    let fd_l_det = gdm_framediff(rb_l_f1.view_of(), rb_l_h.view_of(), npb_u)
+    let det_l_ok = fd_l_det == 0u64
+    gdg_say("[gdg] sklcons-det=${det_l_ok} framediff=${fd_l_det}\n")?
+    if !det_l_ok {
+        gdg_say("[gdg] FAIL sklcons-det (the full chain re-run drifted from the discriminated frame)\n")?
+        return 1u8
+    }
+    // ---- Terminal hygiene (the SKE suite verbatim): cascade OFF + the base
+    // route clear + the carrier state restored + the skin-lane hygiene restored
+    // + the shadow map back to ALL-LIT (the house convention - the process ends
+    // clean). ----
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_cascade_3d(0i32, 0.5f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(0i32)
+    let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_skin_texture_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    gdg_say("[gdg] sklcons-witnesses green\n")?
+    return 0u8
+}

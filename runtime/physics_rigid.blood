@@ -1405,6 +1405,14 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     // lane adds no world state). Filled by rb_chain_pos_direct_solve at the
     // loop head each pass; read by the ownership skip below.
     let chain_pos_skip = Vec.filled<u64>(w.bodies.len(), 0u64)
+    // R34 HINGE POSITION-LANE DIRECT-SOLVE SCRATCH (the per-substep skip map;
+    // the R32 chain_pos_skip lifecycle mirrored - pure scratch, never persisted,
+    // never snapshotted, the R149 observability discipline: the lane adds no
+    // world state). A DEDICATED map (the distance position lane's chain_pos_skip
+    // is untouched; the two lanes' row sets are disjoint by construction). Filled
+    // by rb_hinge_chain_pos_direct_solve at the loop head each pass; read by the
+    // kind-checked ownership skip below.
+    let chain_hpos_skip = Vec.filled<u64>(w.bodies.len(), 0u64)
     let pj = 0u64
     let jpos_moved = true
     while jpos_moved && (pj < RIGID_JOINT_POS_ITERS || pj < jb) {
@@ -1422,6 +1430,15 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         // component gate's row-set narrowing excludes them wholesale).
         if box_live {
             if rb_chain_pos_direct_solve(mut w, contacts, mut chain_pos_skip) { jpos_moved = true }
+            // R34 PHASE HEAD (the hinge face): the hinge-chain POSITION-lane
+            // direct tridiagonal solve runs next (gated; fail-closed) and marks
+            // its solved members in chain_hpos_skip - the DEDICATED hinge-position
+            // map (the distance lane's chain_pos_skip is untouched; the ownership
+            // skip kind-checks, so neither lane misfires the other). Gated on
+            // box_live so the budget contract holds (box joints never solve past
+            // their resolved budget). Sphere-bodied hinges NEVER enter (the
+            // row-set narrowing excludes them wholesale - the R23 PART 4 mandate).
+            if rb_hinge_chain_pos_direct_solve(mut w, contacts, mut chain_hpos_skip) { jpos_moved = true }
         }
         let pji = 0u64
         while pji < w.joints.len() {
@@ -1437,7 +1454,23 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
                 // shallow class / spring / sphere / hinge) solves here
                 // verbatim - the pre-R32 path.
                 let jj = w.joints[pji]
-                let owned = (jj.kind == RB_JOINT_DISTANCE) && (chain_pos_skip[jj.a] == 1u64)
+                // R34 KIND-CHECKED OWNERSHIP SKIP (the velocity lane's phase-4
+                // skip twin, extended to the hinge face): a directly-solved joint
+                // stands down here. The distance rows check the R32 chain_pos_skip
+                // map; the hinge rows check the R34 chain_hpos_skip map (a
+                // DEDICATED map - neither lane misfires the other's marks; the two
+                // lanes' row sets are disjoint by construction, the isolation gates
+                // carrying the disjointness). A skip-CLEAR joint (gate miss / solve
+                // failure / shallow class / spring / sphere / limited hinge) solves
+                // here verbatim - the pre-R34 path.
+                let owned = false
+                if jj.kind == RB_JOINT_DISTANCE {
+                    owned = chain_pos_skip[jj.a] == 1u64
+                } else {
+                    if jj.kind == RB_JOINT_HINGE {
+                        owned = chain_hpos_skip[jj.a] == 1u64
+                    }
+                }
                 if !owned {
                     if rb_project_joint_position(mut w, pji) { jpos_moved = true }
                 }
@@ -4053,6 +4086,486 @@ fn rb_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut ch
                                 chain_pos_skip[members[ski]] = 1u64
                                 ski = ski + 1u64
                             }
+                        }
+                    }
+                }
+            }
+            // Clear the per-component scratch marks for the NEXT component.
+            let cli = lo
+            while cli < hi {
+                in_comp[members[cli]] = 0u64
+                cli = cli + 1u64
+            }
+            let clj = 0u64
+            while clj < row_list.len() {
+                is_row[row_list[clj]] = 0u64
+                let jcx = w.joints[row_list[clj]]
+                degree[jcx.a] = degree[jcx.a] - 1u64
+                if jcx.b != RIGID_JOINT_WORLD { degree[jcx.b] = degree[jcx.b] - 1u64 }
+                clj = clj + 1u64
+            }
+        }
+        r2 = r2 + 1u64
+    }
+    return applied
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R34 (part 34): THE HINGE-CHAIN POSITION-LANE
+// DIRECT SOLVER (the physics gap-list #1 post-R153 - the fully-characterized
+// PART 4 successor the R153 hinge-velocity arc recorded on its banner). The
+// R150/R151/R152/R153 direct-solve line collapsed the VELOCITY lane for
+// distance joints (box 26.3x + sphere 69x), the POSITION lane for distance
+// joints (box 23.5x), and the VELOCITY lane for hinge joints (banded LDL^T,
+// 11-16x). The hinge POSITION lane is this stage's landing. STAGING AUTHORITY
+// exercised: the structure does NOT resist - the R153 PART 4 probe PROVED the
+// hinge coincidence system DECOMPOSES INTO THREE INDEPENDENT PATH-
+// TRIDIAGONAL SYSTEMS (one per world axis), so the solver LANDS.
+//
+// PART 0 - THE STRUCTURE (the R153 PART 4 characterization, reproduced):
+//   The hinge COINCIDENCE constraint (zero relative translation at the hinge
+//   point) is THREE scalar rows per hinge along the FIXED WORLD AXES (never
+//   degenerate - the p2p rows run along the axes, not an anchor direction).
+//   The translation-only projection has NO cross-axis inertia term, so the
+//   three axes decouple COMPLETELY: the shared-body coupling is axis-diagonal
+//   (a row's gradient is +/- the axis unit vector, and distinct axes are
+//   orthogonal, so cross-axis K entries vanish identically). Each axis system
+//   is EXACTLY tridiagonal in hinge-insertion order for a path chain (consecutive
+//   hinges share one body; non-adjacent hinges share none). The endpoint-sign
+//   product is +1 at the world-anchor junction / -1 at the body-body interior -
+//   which EMERGES from the four-term shared-endpoint assembly (no manual sign
+//   handling): the world hinge's row carries the body as its a-endpoint (+1) and
+//   the adjacent body-body hinge also carries that body as its a-endpoint (+1),
+//   product +1; an interior body is the b-endpoint of one hinge (-1) and the
+//   a-endpoint of the next (+1), product -1. rb_chain_thomas applies VERBATIM
+//   per axis (the SAME solver the R152 distance position lane uses) - the
+//   position lane's hinge face is NARROWER than the velocity lane's (no banded
+//   factorization needed). The per-axis matrix is AXIS-INDEPENDENT (the row
+//   directions are orthonormal unit vectors, dd = 1 throughout), so it is
+//   assembled + band-verified ONCE and re-solved per axis against that axis's
+//   rhs.
+//
+// PART 1 - THE APPLICATION SHAPE (the falsification guard - CRITICAL):
+//   The correct W J^T application is the R32 distance-lane shape,
+//   SHARE-NORMALIZED PER-BODY inverse-mass weights:
+//       dp_a = -dir * x_i * w_a        dp_b = +dir * x_i * w_b
+//   where dir is the axis unit vector and w_a/w_b the endpoint inv_mass shares.
+//   For an isolated row x_i = err/(w_a + w_b), so dp_a reproduces
+//   rb_project_joint_position's beta_box=1.0 coincidence update verbatim (the
+//   direct solve generalizes the landed box factor, it does not replace a
+//   different scheme). The WRONG shape is the coupled-system share-split
+//   x*w/total applied ON TOP of the already-solved x - that DOUBLE-normalizes
+//   the system; the R153 probe's first-run axis-1 blowup (50 -> 6300 milli
+//   anchor error) is the recorded falsification. This implementation applies the
+//   R32 shape ONLY (no second normalization anywhere).
+//
+// PART 2 - THE GATE (conservative by construction - the R32 position gates
+//   mirrored, the hinge lane's own faces documented):
+//   A component takes the direct lane ONLY when ALL hold:
+//   - union-find component of BODY-BODY hinge joints (cycle-flagging,
+//     union-by-min - the R150 detection verbatim; world hinges do NOT merge but
+//     join the row set below and satisfy the anchor gate);
+//   - ACYCLIC AND path-shaped (every member carries <= 2 hinges) AND
+//     off-band-verified at assembly (fail-closed) - the R32 gates verbatim;
+//   - > RB_JPOS_DEPTH_FLOOR (8) members - the R32 depth floor's promise extended
+//     to the hinge face: the component must exceed the joint-position budget
+//     curve's activation point (the SAME vdepth > FLOOR condition that resolves
+//     the adaptive budget). Shallow components converge inside the shipped
+//     16-pass ceiling, so the floor keeps them BIT-IDENTICAL;
+//   - every member AWAKE, non-kinematic, inv_mass > 0 - the R32 gate verbatim;
+//   - WORLD-ANCHORED (>= 1 world hinge touching a member) - the R32 gate verbatim
+//     (the PD requirement: the anchor pins the chain's root and removes the
+//     uniform-translation null mode);
+//   - ISOLATED: no contact of ANY kind touches a member AND no joint OUTSIDE the
+//     row set touches a member - the R32 gates verbatim. The row-set narrowing
+//     below makes this gate carry the exclusions for free: a DISTANCE/SPRING
+//     joint or a SPHERE-BODIED joint or a LIMITED hinge touching a member falls
+//     outside the row set and disqualifies the component wholesale;
+//   - ROW SET (the hinge lane's narrowing): only NON-SPHERE-GATED, NON-LIMIT
+//     hinge joints join (the R153 PART 4 successor record's "rigid/non-sphere/
+//     NON-LIMIT" narrowing). The LIMIT exclusion is structural: a limited hinge's
+//     limit-angle lane MOVES POSITIONS/ORIENTATIONS (rb_project_joint_position's
+//     hinge branch) and the coincidence-only direct solve does not model it, so
+//     a limited hinge MUST keep its sequential visit. Sphere-bodied hinges stay
+//     phase-4 (the R23 PART 4 mandate parity). MOTORS are ALLOWED in the row set
+//     (a motor acts on VELOCITIES - phase-4 - never on the position projection,
+//     so it cannot conflict with the coincidence solve).
+//   NO degenerate-direction gate exists (unlike the distance lane's
+//   dist <= RB_JOINT_DIST_EPS refusal): the coincidence rows run along the FIXED
+//   WORLD AXES (never degenerate). Numerical surprises ride the Thomas pivot
+//   guard + the fail-closed contract.
+//   Any gate miss or solve failure: fail-closed SKIP (chain_hpos_skip stays clear
+//   for the component's members - the sequential projection handles them
+//   verbatim, the pre-R34 path).
+//
+// PART 3 - THE MATRIX (the per-axis tridiagonal form): A = J W J^T with
+//   W = diag(inv_mass) over awake bodies (the projection's own share gates:
+//   sleeping sides take zero share). Row i's gradient: +axis_unit at body a,
+//   -axis_unit at body b (world anchors contribute nothing). Diagonal w_a + w_b;
+//   off-diagonal sign_product * w_shared on the first off-band only (path
+//   topology; the sign product emerges from the four-term assembly - PART 0).
+//   Relative Tikhonov RB_CHAIN_REG_REL (the R30 PART 4 regularization class
+//   carried over; the anchor gate excludes the translation null mode, NOT the eps
+//   term). The rhs is the constraint ERROR e = pa - pb's k-component (coincidence
+//   drives e -> 0; sign matches the distance lane's dist - rest convention).
+//
+// PART 4 - THE ECONOMICS + THE FIXED POINT: the direct solve targets the SAME
+//   system the sequential projection iterates, landing its exact solution instead
+//   of its one-hop-per-pass geometric approximation (the R150/R32 criterion
+//   verbatim). Settled states shift from the deadband-compliance floor to the
+//   Tikhonov floor (the R150/R152 conscious-shift class - documented, NOT chased
+//   to bit-identity). The application deadband RB_POS_CHAIN_DELTA_EPS collects
+//   the f32 noise-floor residue so the fixed-point exit fires (the R32 churn
+//   collector); the value is the R32 position-lane band (measured transferable -
+//   the coincidence rhs is a direct subtraction, no sqrt cancellation).
+//
+// NEUTRALITY FACES (the regression discipline): sphere CONTACT kinds 0/1/2
+//   byte-identical (contacts never enter this joint system - the isolation gate
+//   excludes contact-touching components); shallow hinge classes byte-identical
+//   (the depth floor misses them); limited/sphere/motor-only hinge scenes
+//   byte-identical (the row-set narrowing + isolation gates miss them); the
+//   R150/R151/R152 distance lanes byte-identical (disjoint row sets - a distance
+//   joint touching a hinge component member disqualifies it wholesale, and vice
+//   versa); the R153 velocity lane untouched (different phase, different skip
+//   map); determinism twins bit-identical (fixed-order loops, no hash
+//   dependence); wasip1 byte-identical (pure computation).
+// ============================================================================
+
+/// R34 ONE direct-solve attempt over this step's pure hinge-chain components'
+/// POSITION rows (the joint-position-loop head; the R32 distance position lane's
+/// hinge sibling; called EVERY pass - the detection is O(n + joints + contacts)
+/// and the solve O(H) Thomas per axis, cheaper than the capped sequential
+/// descent it replaces; after the first exact solve the later passes find the
+/// quadratic-convergence residue and the application deadband + the fixed-point
+/// exit collect them). Fills chain_hpos_skip[body] = 1 for every member of every
+/// SOLVED component - a DEDICATED map (the distance position lane's chain_pos_skip
+/// is untouched; the joint loop's ownership skip kind-checks, so neither lane
+/// misfires the other). Returns true iff any row's position delta passed the
+/// application deadband (the moved-flag contract's input). Deterministic:
+/// components in min-member ascending order, axes x/y/z, rows in joint insertion
+/// order, applications in row order. Fail-closed at every gate miss / off-band hit
+/// / degenerate pivot: the component is skipped wholesale (chain_hpos_skip stays
+/// clear for its members - the pre-R34 sequential path handles them verbatim).
+fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut chain_hpos_skip: Vec<u64>) -> bool {
+    let applied = false
+    let nj = w.joints.len()
+    if nj < 2u64 { return applied }
+    let n = w.bodies.len()
+    // --- Detection: union-find over the BODY-BODY hinge joints (the R150/R32
+    // detection verbatim - cycle-flagging, union-by-min; world hinges do NOT
+    // merge - they join the row set below and satisfy the anchor gate).
+    let parent = Vec.filled<u64>(n, 0u64)
+    let pi = 0u64
+    while pi < n {
+        parent[pi] = pi
+        pi = pi + 1u64
+    }
+    let cyclic = Vec.filled<u64>(n, 0u64)
+    let ji = 0u64
+    while ji < nj {
+        let j = w.joints[ji]
+        if (j.kind == RB_JOINT_HINGE) && (j.b != RIGID_JOINT_WORLD) {
+            let ra = rb_island_find(mut parent, j.a)
+            let rb2 = rb_island_find(mut parent, j.b)
+            if ra == rb2 {
+                cyclic[ra] = 1u64
+            } else {
+                let cy = cyclic[ra]
+                let cy2 = cyclic[rb2]
+                let cy_merge = if (cy > 0u64) || (cy2 > 0u64) { 1u64 } else { 0u64 }
+                if ra < rb2 {
+                    parent[rb2] = ra
+                    cyclic[ra] = cy_merge
+                } else {
+                    parent[ra] = rb2
+                    cyclic[rb2] = cy_merge
+                }
+            }
+        }
+        ji = ji + 1u64
+    }
+    // --- Component bucketing (counting sort by root - O(n), deterministic;
+    // the R32 shape verbatim).
+    let root_of = Vec.filled<u64>(n, 0u64)
+    let ri = 0u64
+    while ri < n {
+        root_of[ri] = rb_island_find(mut parent, ri)
+        ri = ri + 1u64
+    }
+    let counts = Vec.filled<u64>(n, 0u64)
+    let ci = 0u64
+    while ci < n {
+        counts[root_of[ci]] = counts[root_of[ci]] + 1u64
+        ci = ci + 1u64
+    }
+    let offs = Vec.filled<u64>(n, 0u64)
+    let running = 0u64
+    let oi = 0u64
+    while oi < n {
+        offs[oi] = running
+        running = running + counts[oi]
+        oi = oi + 1u64
+    }
+    let members = Vec.filled<u64>(running, 0u64)
+    let fill = Vec.filled<u64>(n, 0u64)
+    let mi = 0u64
+    while mi < n {
+        let r = root_of[mi]
+        members[offs[r] + fill[r]] = mi
+        fill[r] = fill[r] + 1u64
+        mi = mi + 1u64
+    }
+    // --- Per-component processing (root ascending).
+    let in_comp = Vec.filled<u64>(n, 0u64)
+    let is_row = Vec.filled<u64>(nj, 0u64)
+    let degree = Vec.filled<u64>(n, 0u64)
+    let r2 = 0u64
+    while r2 < n {
+        if counts[r2] == 0u64 {
+            r2 = r2 + 1u64
+            continue
+        }
+        let lo = offs[r2]
+        let hi = offs[r2] + counts[r2]
+        // Gate: acyclic + DEPTH-FLOOR member count + member responsiveness.
+        let eligible = (cyclic[r2] == 0u64) && (counts[r2] > RB_JPOS_DEPTH_FLOOR)
+        let gi = lo
+        while eligible && (gi < hi) {
+            let mb = w.bodies[members[gi]]
+            if mb.sleeping || mb.kinematic || !(mb.inv_mass > 0.0f32) { eligible = false }
+            gi = gi + 1u64
+        }
+        if eligible {
+            // Gather the component's rows (joint insertion order): every HINGE
+            // joint with a member endpoint - body-body AND world-body (the world
+            // hinge joins the row set as the frozen-endpoint anchor). The row-set
+            // narrowing (NON-SPHERE + NON-LIMIT) excludes sphere-bodied and
+            // limited hinges; a joint outside the row set touching a member
+            // disqualifies the component via the isolation gate below. Distance/
+            // spring joints never join (the row-set narrowing - the isolation gate
+            // carries the exclusion).
+            let mki = lo
+            while mki < hi {
+                in_comp[members[mki]] = 1u64
+                mki = mki + 1u64
+            }
+            let row_list = Vec.new<u64>()
+            let rji = 0u64
+            while rji < nj {
+                let j = w.joints[rji]
+                if j.kind == RB_JOINT_HINGE {
+                    let touches = in_comp[j.a] == 1u64
+                    let touches_b = false
+                    if j.b != RIGID_JOINT_WORLD {
+                        touches_b = in_comp[j.b] == 1u64
+                    }
+                    if touches || touches_b {
+                        let no_limits = !j.has_limits
+                        let boxy = !rb_joint_sphere_gated(w, rji)
+                        if no_limits && boxy {
+                            is_row[rji] = 1u64
+                            row_list.push(rji)
+                            degree[j.a] = degree[j.a] + 1u64
+                            if j.b != RIGID_JOINT_WORLD { degree[j.b] = degree[j.b] + 1u64 }
+                        }
+                    }
+                }
+                rji = rji + 1u64
+            }
+            // Anchor presence (recomputed from the row list - deterministic).
+            let has_anchor = false
+            let rli = 0u64
+            while rli < row_list.len() {
+                if w.joints[row_list[rli]].b == RIGID_JOINT_WORLD { has_anchor = true }
+                rli = rli + 1u64
+            }
+            // Gate: path shape (<= 2 hinges per member) + anchored + isolation
+            // (no contact of ANY kind, no joint outside the row set - the latter
+            // carrying the sphere/limit/distance exclusions).
+            let shape_ok = has_anchor
+            let di = lo
+            while shape_ok && (di < hi) {
+                if degree[members[di]] > 2u64 { shape_ok = false }
+                di = di + 1u64
+            }
+            let contact_free = true
+            let cti = 0u64
+            while shape_ok && (cti < contacts.len()) {
+                let cc = contacts[cti]
+                if (in_comp[cc.a] == 1u64) || (in_comp[cc.b] == 1u64) { contact_free = false }
+                cti = cti + 1u64
+            }
+            let joint_isolated = true
+            let oji = 0u64
+            while shape_ok && (oji < nj) {
+                if is_row[oji] == 0u64 {
+                    let oj = w.joints[oji]
+                    let touches_a = in_comp[oj.a] == 1u64
+                    let touches_bb = false
+                    if oj.b != RIGID_JOINT_WORLD {
+                        touches_bb = in_comp[oj.b] == 1u64
+                    }
+                    if touches_a || touches_bb { joint_isolated = false }
+                }
+                oji = oji + 1u64
+            }
+            let go = shape_ok && contact_free && joint_isolated
+            if go {
+                // --- Assembly: the per-axis tridiagonal coincidence system
+                // (PART 0/3). The matrix is AXIS-INDEPENDENT (orthonormal row
+                // directions, dd = 1), so it is assembled + band-verified ONCE
+                // and re-solved per axis. Dense H x H; the off-band verification
+                // fail-closes on any unexpected structure (the R32 belt-and-braces
+                // verbatim - a non-path insertion order lands here).
+                let H = row_list.len()
+                let ea = Vec.new<u64>()
+                let eb = Vec.new<u64>()
+                let Wa = Vec.new<f32>()
+                let Wb = Vec.new<f32>()
+                let gli = 0u64
+                while gli < H {
+                    let j = w.joints[row_list[gli]]
+                    ea.push(j.a)
+                    eb.push(j.b)
+                    let ba = w.bodies[j.a]
+                    Wa.push(if ba.sleeping { 0.0f32 } else { ba.inv_mass })
+                    let imb = 0.0f32
+                    if j.b != RIGID_JOINT_WORLD {
+                        let bb2 = w.bodies[j.b]
+                        if !bb2.sleeping { imb = bb2.inv_mass }
+                    }
+                    Wb.push(imb)
+                    gli = gli + 1u64
+                }
+                let A = Vec.filled<f32>(H * H, 0.0f32)
+                let asm_i = 0u64
+                while asm_i < H {
+                    let asm_j = 0u64
+                    while asm_j < H {
+                        let kjk = 0.0f32
+                        if ea[asm_i] == ea[asm_j] { kjk = kjk + Wa[asm_i] }
+                        if (eb[asm_j] != RIGID_JOINT_WORLD) && (ea[asm_i] == eb[asm_j]) { kjk = kjk - Wa[asm_i] }
+                        if (eb[asm_i] != RIGID_JOINT_WORLD) && (eb[asm_i] == ea[asm_j]) { kjk = kjk - Wb[asm_i] }
+                        if (eb[asm_i] != RIGID_JOINT_WORLD) && (eb[asm_i] == eb[asm_j]) { kjk = kjk + Wb[asm_i] }
+                        A[asm_i * H + asm_j] = kjk
+                        asm_j = asm_j + 1u64
+                    }
+                    asm_i = asm_i + 1u64
+                }
+                // Off-band verification (the PART 0d confirmation's
+                // belt-and-braces): any |i-j| > 1 entry non-zero = unexpected
+                // structure -> fail-closed skip.
+                let offband_ok = true
+                let vi = 0u64
+                while offband_ok && (vi < H) {
+                    let vk = 0u64
+                    while offband_ok && (vk < H) {
+                        let span = if vi > vk { vi - vk } else { vk - vi }
+                        if (span > 1u64) && (A[vi * H + vk] != 0.0f32) { offband_ok = false }
+                        vk = vk + 1u64
+                    }
+                    vi = vi + 1u64
+                }
+                if offband_ok {
+                    // Relative Tikhonov (RB_CHAIN_REG_REL - the R30 PART 4
+                    // regularization class carried over) + the bands.
+                    let trace = 0.0f32
+                    let ti = 0u64
+                    while ti < H {
+                        trace = trace + A[ti * H + ti]
+                        ti = ti + 1u64
+                    }
+                    let eps = RB_CHAIN_REG_REL * trace / H.to_f32()
+                    let aa = Vec.filled<f32>(H, 0.0f32)
+                    let bb = Vec.filled<f32>(H, 0.0f32)
+                    let cc = Vec.filled<f32>(H, 0.0f32)
+                    let bi2 = 0u64
+                    while bi2 < H {
+                        bb[bi2] = A[bi2 * H + bi2] + eps
+                        if bi2 > 0u64 { aa[bi2] = A[bi2 * H + (bi2 - 1u64)] }
+                        if bi2 + 1u64 < H { cc[bi2] = A[bi2 * H + (bi2 + 1u64)] }
+                        bi2 = bi2 + 1u64
+                    }
+                    // --- Per-axis solve + apply (the three independent systems).
+                    // The bands are read-borrowed by rb_chain_thomas (the caller
+                    // keeps them), so all three axes re-use them. The axes are
+                    // DECOUPLED under both the matrix AND the application (an
+                    // axis-k correction moves positions along axis k only, leaving
+                    // the other axes' rhs e[other] untouched), so solving+applying
+                    // each axis in sequence is exact.
+                    let all_solved = true
+                    let axis = 0u64
+                    while axis < 3u64 {
+                        let dir = if axis == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if axis == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
+                        let rhs = Vec.filled<f32>(H, 0.0f32)
+                        let rhi = 0u64
+                        while rhi < H {
+                            let j = w.joints[row_list[rhi]]
+                            let (pa, pb, _, _) = rb_joint_anchors(w, j)
+                            let evec = v3_sub(pa, pb)
+                            let ek = if axis == 0u64 { evec.x } else { if axis == 1u64 { evec.y } else { evec.z } }
+                            rhs[rhi] = ek
+                            rhi = rhi + 1u64
+                        }
+                        let x = Vec.filled<f32>(H, 0.0f32)
+                        let solved = rb_chain_thomas(aa, bb, cc, H, rhs, mut x)
+                        if solved {
+                            // --- Application: mirror the R32 distance-lane shape
+                            // EXACTLY (dp_a = -dir * x_i * w_a, dp_b = +dir * x_i
+                            // * w_b - share-normalized per-body inverse-mass
+                            // weights, NO second normalization - PART 1's
+                            // falsification guard). The application deadband
+                            // (RB_POS_CHAIN_DELTA_EPS on the position-delta
+                            // magnitude - the R32 churn collector) collects the
+                            // quadratic-convergence residue; awake-gated
+                            // defensively (the component gate already requires
+                            // awake members). Translation-only (the coincidence
+                            // rows never rotate).
+                            let app_i = 0u64
+                            while app_i < H {
+                                let xi = x[app_i]
+                                if xi != 0.0f32 {
+                                    let jidx = row_list[app_i]
+                                    let j = w.joints[jidx]
+                                    let wa = Wa[app_i]
+                                    let wb = Wb[app_i]
+                                    let dpa = v3_scale(dir, -xi * wa)
+                                    let dpb = v3_scale(dir, xi * wb)
+                                    let da_len = v3_len(dpa)
+                                    let db_len = v3_len(dpb)
+                                    if (da_len >= RB_POS_CHAIN_DELTA_EPS) || (db_len >= RB_POS_CHAIN_DELTA_EPS) {
+                                        let ba = w.bodies[j.a]
+                                        if !ba.sleeping {
+                                            let ba2 = w.bodies[j.a]
+                                            ba2.pos = v3_add(ba2.pos, dpa)
+                                            w.bodies[j.a] = ba2
+                                        }
+                                        if j.b != RIGID_JOINT_WORLD {
+                                            if !w.bodies[j.b].sleeping {
+                                                let bb2 = w.bodies[j.b]
+                                                bb2.pos = v3_add(bb2.pos, dpb)
+                                                w.bodies[j.b] = bb2
+                                            }
+                                        }
+                                        applied = true
+                                    }
+                                }
+                                app_i = app_i + 1u64
+                            }
+                        } else {
+                            all_solved = false
+                        }
+                        axis = axis + 1u64
+                    }
+                    if all_solved {
+                        // Solve succeeded: the component's rows are owned by the
+                        // direct lane for this substep (skip-mark regardless of
+                        // the deadband outcome - a converged component's sequential
+                        // descent would be a no-op too; the R32 placement verbatim).
+                        let ski = lo
+                        while ski < hi {
+                            chain_hpos_skip[members[ski]] = 1u64
+                            ski = ski + 1u64
                         }
                     }
                 }

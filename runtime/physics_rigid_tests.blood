@@ -9019,3 +9019,88 @@ test "rigid: R33 hinge-chain banded direct solver collapses the deep-chain swing
         si = si + 1u64
     }
 }
+
+test "rigid: R34 hinge-chain position-lane direct solver collapses the deep-chain swing-regime position tail" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Twin A: the witness schedule (settle, kick at window tick 30 - the
+    // jointdeep/hingechain disturbance idiom). Twin A2: its determinism twin
+    // (element-wise identity every step - the house discipline).
+    let wa = rbt_hinge_chain_world()
+    let wa2 = rbt_hinge_chain_world()
+    // Settle phase: the equilibrium spawn sleeps; the kick re-enters the awake
+    // swing regime the position lane governs.
+    let ts = 0u64
+    let settled0 = false
+    while (ts < 600u64) && !settled0 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        assert rigid_states_equal(wa, wa2)
+        if wa.bodies[0].sleeping { settled0 = true }
+        ts = ts + 1u64
+    }
+    let max_jpos = 0u64
+    let jpos_total = 0u64
+    let anchor_max = 0.0f32
+    let contacts_max = 0u64
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        // Determinism paramount: element-wise every step.
+        assert rigid_states_equal(wa, wa2)
+        let jp = wa.last_jpos_iters
+        jpos_total = jpos_total + jp
+        if jp > max_jpos { max_jpos = jp }
+        if wa.last_contacts > contacts_max { contacts_max = wa.last_contacts }
+        // Anchor-coincidence containment (the position lane's landing face).
+        let ji = 0u64
+        while ji < wa.joints.len() {
+            let j = wa.joints[ji]
+            let ba = wa.bodies[j.a]
+            let pa = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+            let var_pb = v3(0.0f32, 0.0f32, 0.0f32)
+            if j.b == RIGID_JOINT_WORLD {
+                var_pb = j.lb
+            } else {
+                let bb = wa.bodies[j.b]
+                var_pb = v3_add(bb.pos, quat_rotate(bb.orient, j.lb))
+            }
+            let ae = v3_len(v3_sub(pa, var_pb))
+            if ae > anchor_max { anchor_max = ae }
+            ji = ji + 1u64
+        }
+        t = t + 1u64
+    }
+    // Collapse face: the per-tick position-pass ceiling. MEASURED max 3 (the
+    // one-shot tridiagonal solve lands the component's three per-axis systems
+    // exactly; the application deadband + the fixed-point exit collect the
+    // residue - the loop settles at ~2 passes/tick, jpos_total 972 over the
+    // 500-tick window). The bound carries ~2.7x margin over the measured
+    // extreme AND fires loudly on a revert (the sequential propagation-limited
+    // tail returns the depth-14 resolved budget's ~52 passes/tick).
+    assert max_jpos <= 8u64
+    // Containment face: the anchor coincidence stays contained through the
+    // swing (MEASURED max 0.2 milli - the Tikhonov floor, tighter than the
+    // sequential lane's slop-deadband compliance; the band carries ~25x margin).
+    assert anchor_max < 0.005f32
+    // Scene invariant: the chain stays AIRBORNE (the isolation gate's
+    // contact-free face; a ground touch would disqualify the component).
+    assert contacts_max == 0u64
+    // The snapshot-lane face: replay identity (the R30 template verbatim).
+    let snap = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap)
+    assert rigid_states_equal(wr, wa)
+    let si = 0u64
+    while si < 5u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wr, dt, g)
+        assert rigid_states_equal(wa, wr)
+        si = si + 1u64
+    }
+}

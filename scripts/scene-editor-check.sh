@@ -10852,3 +10852,571 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_pagedown.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnPagedown2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bn.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bnpagedown2.out" 2>&1
 cmp "$WORK/runBnPagedown/scene_editor.bmp" "$WORK/runBnPagedown2/scene_editor.bmp" || { echo "FAIL: scenario BN BMP not deterministic across runs"; exit 1; }
 echo "scenario BN green (props-pane track-band page-step: page-down one viewport (thumb 96->325), cap clamp (y=353 bottom-flush), partial page-up (y=123), floor clamp + return-to-top, accumulator mirror (wheel continues 34->35), thumb fall-through (edit-open body_half), small-seed bar-free + content frames identical (norow fall-through), cross-pane gates, mid-play exemption, doc-neutral on every run, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BO (Arc D deepening part 34): TREE-PANE KEYBOARD PAGE-STEP -
+# the editor gap list's post-R153 item ("keyboard PageUp/PageDown - the
+# page-step math is landed, keyboard twin is a dispatch alias away") lands
+# on the tree pane first. THE DESIGN (documented decisions): (a) INPUT PATH
+# - pkg/ui v0.0.28 already carries the full key pipeline (the mac shell
+# pushes EV_KEY with HOST_KEY_PAGE_UP = 63276 / HOST_KEY_PAGE_DOWN = 63277;
+# window/core.blood decodes them through mac_key into ui.KeyIn.PageUp/
+# PageDown - variants the enum carried all along); the two keys bind in
+# draw()'s DEFAULT branch and queue .KbdPageUp/.KbdPageDown through the SAME
+# route_event path every other key rides - NO new plumbing (the headless
+# `key <scalar>` hook drives them through the REAL routing). (b) FOCUS MODEL
+# - State.kbd_pane: the LAST pane the pointer EXPLICITLY interacted with (a
+# click-degrade or a wheel event; on() owns it at route time, the R147
+# batch-shape owner), default TREE (arrow-key tree nav is the established
+# keyboard target); only the three row-window panes are ever adopted (the
+# core's se_kbd_scrollable gate - preview/gap/chrome fail closed); hover does
+# NOT move the focus (pass-through mouse motion must not steal it). (c) ACT
+# SHAPE - SE_APP_KBD_PAGE_TREE (136; the pane rides the opcode per the PAGE_*
+# family precedent), the direction rides the payload (0 = up, 1 = down - the
+# same bare-direction slot); the dispatch prints the RECOGNITION marker
+# ("[se] kbd page tree dir=..." - specific, never substring-matching the
+# inner "page tree=" form) and recurses DIRECTLY into SE_APP_PAGE_TREE (never
+# re-queues - the R153 click router's shape), so the page size, the clamp,
+# the stale-offset guard and the accumulator mirror all stay on the ONE core
+# path (se_sb_page_rows / se_sb_page_offset + acc = ns.to_f32() - the R148-
+# R153 one-page-step-source-of-truth invariant). (d) HOME/END SIBLINGS
+# DEFERRED - both keys already carry the anim-seek family's clip-bound jumps
+# (part 5, witnessed); the scroll top/bottom jump would steal an established
+# binding, so repeated PageUp/PageDown reach both ends through the clamp
+# instead (the bo_floor witness pins the return-to-top). (e) BINDING SWITCH -
+# the two keys bind in the DEFAULT branch only (editing/hedit/lmode own every
+# key; the bo_edit witness pins the drop in BOTH modes). PLAY-LOCK: pure view
+# state - joins the exemption with the click twins (scenario BQ pins mid-play
+# paging). DOC NEUTRALITY: every run saves byte-identically. SEED: 100 flat
+# roots (the BL shape: smax 55 -> thumb 243px; step 45 < smax: clean pages
+# AND clamps both witness). Small seed (5 roots) witnesses the zero-cap
+# no-op. WITNESSES:
+#   - TOP POSITION (bo_base): at scroll = 0 the thumb occupies y 44..286
+#     (243px) and the track the rest (297px) - position-pinned column probes
+#     + exact pixel counts across ALL SIX bar columns (272..277).
+#   - PAGE-DOWN (bo_pagedown): one PageDown pages DOWN by one viewport:
+#     "kbd page tree dir=1" + "page tree=45 max=55" and the thumb top jumps
+#     44 -> 287 EXACTLY (44 + 297*45/55) - the pinned pixel above the new
+#     top is TRACK, the one at the new top is THUMB.
+#   - CAP CLAMP (bo_cap): a second PageDown pages again and CLAMPS at smax:
+#     "page tree=55 max=55", thumb bottom flush with the status line
+#     (y 341..583).
+#   - PAGE-UP PARTIAL (bo_pageup): from the cap, a PageUp pages UP by one
+#     viewport: "kbd page tree dir=0" + "page tree=10 max=55" (55 - 45 = 10,
+#     the partial-page remainder), thumb top 341 -> 98 (44 + 297*10/55).
+#   - FLOOR CLAMP + RETURN-TO-TOP (bo_floor): a second PageUp floors at 0:
+#     "page tree=0 max=55", the frame returns to the top-pinned thumb
+#     (y 44 THUMB again) - the deferred Home/End siblings' reachable end.
+#   - ACCUMULATOR MIRROR (bo_acc): PageDown to 45 THEN one wheel-down:
+#     "scroll tree=46 max=55" (NOT 1 - the paged offset rides the
+#     accumulator; the teeth mutation "drop the mirror" fires THIS marker),
+#     thumb top 292 (44 + 297*46/55).
+#   - ZERO-CAP NO-OP (bo_small_ctrl vs bo_small_key): the 5-root tree keeps
+#     max = 0 - the PageDown is a clean no-op with BOTH markers ("kbd page
+#     tree dir=1" + "page tree=0 max=0", fail-safe, never a refusal), zero
+#     THUMB/TRACK pixels ANYWHERE in the content band (y < 588) in BOTH
+#     runs, and the two frames are BYTE-IDENTICAL there.
+#   - BINDING SWITCH (bo_edit): with the numeric field OPEN ('p') and inside
+#     the resize mode ('g'), PageDown is UNBOUND (those branches own every
+#     key) - ZERO "kbd page" markers in the run, the tree stays top-pinned,
+#     and the document saves byte-identically (the edit cancel + layout
+#     toggle mutate nothing).
+#   - DOC NEUTRALITY + DETERMINISM: every run saves byte-identically; the
+#     bo_pagedown rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) disable the
+#   keyboard dispatch (drop the .KbdPageDown on() arm) -> bo_pagedown fires
+#   (NO "kbd page tree" marker; the thumb never moves - the pixel probe
+#   fires); (2) invert the KBD handler's direction decode (dir always 1) ->
+#   bo_pageup fires ("page tree=55" instead of 10 - the up-page from the cap
+#   clamps back onto 55); (3) drop the accumulator mirror (the inner
+#   PAGE_TREE handler's acc assignment) -> bo_acc fires ("scroll tree=1"
+#   instead of 46 - the wheel snaps back). Restore -> green.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def node(name, parent):
+    return {"name": name, "parent": parent, "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+# Large: 100 flat roots (the BL shape: capacity 45 -> smax 55; thumb
+# floor(540*45/100) = 243; page step 45 < smax: clean pages AND clamps both
+# witness). Small: 5 roots (zero cap - the no-op witness).
+large = {"version": 3, "nodes": [node("N%03d" % i, "") for i in range(100)], "statics": [], "boxes": [], "name": "", "notes": "", "props": [], "anims": []}
+with open(work + "/seed_bo.json", "w") as f:
+    json.dump(large, f, separators=(",", ":"))
+small = {"version": 3, "nodes": [node("N%02d" % i, "") for i in range(5)], "statics": [], "boxes": [], "name": "", "notes": "", "props": [], "anims": []}
+with open(work + "/seed_bos.json", "w") as f:
+    json.dump(small, f, separators=(",", ":"))
+print("seed_bo.json (100 roots) + seed_bos.json (5 roots) written")
+PYEOF
+{ echo "save $WORK/runBoBase/BO_BASE"; } > "$WORK/bo_base.script"
+{ echo "key 63277"; echo "save $WORK/runBoPagedown/BO_PAGEDOWN"; } > "$WORK/bo_pagedown.script"
+{ echo "key 63277"; echo "key 63277"; echo "save $WORK/runBoCap/BO_CAP"; } > "$WORK/bo_cap.script"
+{ echo "key 63277"; echo "key 63277"; echo "key 63276"; echo "save $WORK/runBoPageup/BO_PAGEUP"; } > "$WORK/bo_pageup.script"
+{ echo "key 63277"; echo "key 63277"; echo "key 63276"; echo "key 63276"; echo "save $WORK/runBoFloor/BO_FLOOR"; } > "$WORK/bo_floor.script"
+{ echo "key 63277"; echo "scroll 100 300 192"; echo "save $WORK/runBoAcc/BO_ACC"; } > "$WORK/bo_acc.script"
+{ echo "save $WORK/runBoSmallCtrl/BO_SCTRL"; } > "$WORK/bo_small_ctrl.script"
+{ echo "key 63277"; echo "save $WORK/runBoSmallKey/BO_SKEY"; } > "$WORK/bo_small_key.script"
+{ echo "select 0"; echo "key 112"; echo "key 63277"; echo "key 27"; echo "key 103"; echo "key 63277"; echo "key 103"; echo "save $WORK/runBoEdit/BO_EDIT"; } > "$WORK/bo_edit.script"
+mkdir -p "$WORK/runBoBase" "$WORK/runBoPagedown" "$WORK/runBoCap" "$WORK/runBoPageup" "$WORK/runBoFloor" "$WORK/runBoAcc" "$WORK/runBoSmallCtrl" "$WORK/runBoSmallKey" "$WORK/runBoEdit" "$WORK/runBoPagedown2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bo_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBoBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bo.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bobase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bo_pagedown.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBoPagedown" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bo.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bopagedown.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bo_cap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBoCap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bo.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bocap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bo_pageup.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBoPageup" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bo.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bopageup.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bo_floor.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBoFloor" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bo.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bofloor.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bo_acc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBoAcc" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bo.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/boacc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bo_small_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBoSmallCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bos.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bosmallctrl.out" 2>&1
+# The small-page run is STRICT too: the zero-cap page is a clean no-op with
+# the markers (fail-safe, never a refusal - the PAGE_* discipline).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bo_small_key.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBoSmallKey" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bos.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bosmallkey.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bo_edit.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBoEdit" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bo.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/boedit.out" 2>&1
+for f in bobase bopagedown bocap bopageup bofloor boacc bosmallctrl bosmallkey boedit; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BO $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# --- MARKER WITNESSES ---
+# PAGE-DOWN: recognition marker + the applied value (one viewport, 45 rows).
+grep -q "^\[se] kbd page tree dir=1" "$WORK/bopagedown.out" || { echo "FAIL: BO kbd page-down recognition marker missing"; exit 1; }
+grep -q "^\[se] page tree=45 max=55" "$WORK/bopagedown.out" || { echo "FAIL: BO page-down marker missing"; exit 1; }
+# CAP CLAMP: the second page clamps at smax.
+grep -q "^\[se] page tree=55 max=55" "$WORK/bocap.out" || { echo "FAIL: BO cap marker missing"; exit 1; }
+# PAGE-UP PARTIAL: 55 - 45 = 10 (the partial-page remainder) + dir=0 form.
+grep -q "^\[se] kbd page tree dir=0" "$WORK/bopageup.out" || { echo "FAIL: BO kbd page-up recognition marker missing"; exit 1; }
+grep -q "^\[se] page tree=10 max=55" "$WORK/bopageup.out" || { echo "FAIL: BO page-up partial marker missing"; exit 1; }
+# FLOOR CLAMP: 10 - 45 floors at 0 (the return-to-top - the deferred
+# Home/End siblings' reachable end).
+grep -q "^\[se] page tree=0 max=55" "$WORK/bofloor.out" || { echo "FAIL: BO floor marker missing"; exit 1; }
+# ACCUMULATOR MIRROR: the wheel continues from the PAGED offset (46, not 1).
+grep -q "^\[se] page tree=45 max=55" "$WORK/boacc.out" || { echo "FAIL: BO acc page marker missing"; exit 1; }
+grep -q "^\[se] scroll tree=46 max=55" "$WORK/boacc.out" || { echo "FAIL: BO acc mirror marker missing (wheel snapped back?)"; exit 1; }
+# ZERO-CAP NO-OP: BOTH markers fire, the offset stays 0 (fail-safe shape).
+grep -q "^\[se] kbd page tree dir=1" "$WORK/bosmallkey.out" || { echo "FAIL: BO small kbd marker missing"; exit 1; }
+grep -q "^\[se] page tree=0 max=0" "$WORK/bosmallkey.out" || { echo "FAIL: BO small zero-cap marker missing"; exit 1; }
+# BINDING SWITCH: editing + lmode own every key - PageDown drops in BOTH.
+grep -q "kbd page" "$WORK/boedit.out" && { echo "FAIL: BO edit run leaked a kbd page marker (binding switch regressed?)"; exit 1; }
+grep -q "^\[se] edit open mode=num node=0 field=px" "$WORK/boedit.out" || { echo "FAIL: BO edit-open marker missing"; exit 1; }
+grep -q "^\[se] layout mode on pane=timeline" "$WORK/boedit.out" || { echo "FAIL: BO lmode-on marker missing"; exit 1; }
+# --- DOC NEUTRALITY (the keyboard page is a view op) ---
+cmp "$WORK/runBoBase/BO_BASE" "$WORK/runBoPagedown/BO_PAGEDOWN" || { echo "FAIL: BO page-down mutated the doc"; exit 1; }
+cmp "$WORK/runBoBase/BO_BASE" "$WORK/runBoCap/BO_CAP" || { echo "FAIL: BO cap run mutated the doc"; exit 1; }
+cmp "$WORK/runBoBase/BO_BASE" "$WORK/runBoPageup/BO_PAGEUP" || { echo "FAIL: BO page-up run mutated the doc"; exit 1; }
+cmp "$WORK/runBoBase/BO_BASE" "$WORK/runBoFloor/BO_FLOOR" || { echo "FAIL: BO floor run mutated the doc"; exit 1; }
+cmp "$WORK/runBoBase/BO_BASE" "$WORK/runBoAcc/BO_ACC" || { echo "FAIL: BO acc run mutated the doc"; exit 1; }
+cmp "$WORK/runBoBase/BO_BASE" "$WORK/runBoEdit/BO_EDIT" || { echo "FAIL: BO edit run mutated the doc"; exit 1; }
+cmp "$WORK/runBoSmallCtrl/BO_SCTRL" "$WORK/runBoSmallKey/BO_SKEY" || { echo "FAIL: BO small-key mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bo_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+base = read_bmp(work + "/runBoBase/scene_editor.bmp")
+pagedown = read_bmp(work + "/runBoPagedown/scene_editor.bmp")
+cap = read_bmp(work + "/runBoCap/scene_editor.bmp")
+pageup = read_bmp(work + "/runBoPageup/scene_editor.bmp")
+floor = read_bmp(work + "/runBoFloor/scene_editor.bmp")
+acc = read_bmp(work + "/runBoAcc/scene_editor.bmp")
+edit = read_bmp(work + "/runBoEdit/scene_editor.bmp")
+sctrl = read_bmp(work + "/runBoSmallCtrl/scene_editor.bmp")
+skey = read_bmp(work + "/runBoSmallKey/scene_editor.bmp")
+# TOP POSITION (scroll = 0): thumb y 44..286 (243px), track y 287..583 (297px).
+assert px(base, 274, 44) == THUMB, "BO: thumb missing at the band top (scroll=0)"
+assert px(base, 274, 286) == THUMB, "BO: thumb bottom missing at y=286"
+assert px(base, 274, 287) == TRACK, "BO: track missing below the thumb (scroll=0)"
+assert px(base, 274, 583) == TRACK, "BO: track missing at the band bottom (scroll=0)"
+nthb = sum(1 for y in range(44, 584) if px(base, 274, y) == THUMB)
+ntrk = sum(1 for y in range(44, 584) if px(base, 274, y) == TRACK)
+assert nthb == 243, "BO: thumb height wrong at scroll=0 (%d != 243)" % nthb
+assert ntrk == 297, "BO: track height wrong at scroll=0 (%d != 297)" % ntrk
+# FULL-COLUMN consistency: all six bar columns (272..277) carry the same thumb.
+for xx in range(272, 278):
+    c = sum(1 for y in range(44, 584) if px(base, xx, y) == THUMB)
+    assert c == 243, "BO: bar column %d thumb count %d != 243" % (xx, c)
+# PAGE-DOWN CONTINUITY (scroll = 45): the thumb top jumps 44 -> 287 EXACTLY.
+assert px(pagedown, 274, 287) == THUMB, "BO: thumb did not land at y=287 (scroll=45)"
+assert px(pagedown, 274, 286) == TRACK, "BO: track missing above the moved thumb"
+assert px(pagedown, 274, 529) == THUMB, "BO: thumb bottom missing at y=529"
+assert px(pagedown, 274, 530) == TRACK, "BO: track missing below the moved thumb"
+# CAP CLAMP (scroll = 55): thumb bottom flush with the status line.
+assert px(cap, 274, 341) == THUMB, "BO: thumb did not land at y=341 (scroll=55)"
+assert px(cap, 274, 340) == TRACK, "BO: track missing above the bottom-flush thumb"
+assert px(cap, 274, 583) == THUMB, "BO: thumb not flush with the status line"
+# PAGE-UP PARTIAL (scroll = 10): thumb top 341 -> 98 (44 + 297*10/55).
+assert px(pageup, 274, 98) == THUMB, "BO: thumb did not land at y=98 (scroll=10)"
+assert px(pageup, 274, 97) == TRACK, "BO: track missing above the partial-page thumb"
+assert px(pageup, 274, 340) == THUMB, "BO: thumb bottom missing at y=340"
+assert px(pageup, 274, 341) == TRACK, "BO: track missing below the partial-page thumb"
+# FLOOR CLAMP + RETURN-TO-TOP (scroll = 0): the top-pinned thumb is back.
+assert px(floor, 274, 44) == THUMB, "BO: thumb did not return to the band top"
+assert px(floor, 274, 286) == THUMB, "BO: returned thumb bottom missing at y=286"
+assert px(floor, 274, 287) == TRACK, "BO: track missing below the returned thumb"
+# ACCUMULATOR MIRROR (scroll = 46): thumb top 292 (44 + 297*46/55).
+assert px(acc, 274, 292) == THUMB, "BO: thumb did not land at y=292 (scroll=46)"
+assert px(acc, 274, 291) == TRACK, "BO: track missing above the acc thumb"
+assert px(acc, 274, 534) == THUMB, "BO: acc thumb bottom missing at y=534"
+assert px(acc, 274, 535) == TRACK, "BO: track missing below the acc thumb"
+# BINDING SWITCH: the edit/lmode run leaves the tree top-pinned (no scroll).
+assert px(edit, 274, 44) == THUMB, "BO: edit run moved the thumb (binding leak?)"
+assert px(edit, 274, 287) == TRACK, "BO: edit run track missing below the top thumb"
+# OVERFLOW GATE: the 5-root tree paints NO bar in either small run - zero
+# THUMB/TRACK pixels ANYWHERE in the content band (y < 588), and the two
+# frames are BYTE-IDENTICAL there (the zero-cap page engages nothing).
+for tag, t in (("ctrl", sctrl), ("key", skey)):
+    for yy in range(0, 588):
+        for xx in range(0, 960):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BO: small %s painted bar colors at (%d,%d)" % (tag, xx, yy)
+for yy in range(0, 588):
+    for xx in range(0, 960):
+        assert px(sctrl, xx, yy) == px(skey, xx, yy), \
+            "BO: small-run PageDown changed the content frame at (%d,%d)" % (xx, yy)
+print("bo px ok (thumb 243px top-pinned at scroll=0 across all 6 columns, page-down to y=287, cap-flush y=341, partial-page-up y=98, return-to-top y=44, acc-mirror y=292; edit run top-pinned; small-seed bar-free + content frames identical)")
+PYEOF
+python3 "$WORK/bo_px.py" "$WORK"
+BOP_RC=$?
+set -e
+[ "$BOP_RC" = "0" ] || { echo "FAIL: scenario BO pixel probe"; exit 1; }
+# DETERMINISM: the bo_pagedown rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bo_pagedown.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBoPagedown2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bo.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bopagedown2.out" 2>&1
+cmp "$WORK/runBoPagedown/scene_editor.bmp" "$WORK/runBoPagedown2/scene_editor.bmp" || { echo "FAIL: scenario BO BMP not deterministic across runs"; exit 1; }
+echo "scenario BO green (tree-pane keyboard page-step: page-down one viewport (thumb 44->287), cap clamp (y=341 bottom-flush), partial page-up (y=98), floor clamp + return-to-top, accumulator mirror (wheel continues 45->46), zero-cap no-op with both markers (small seed), binding-switch drop in edit+lmode modes, doc-neutral on every run, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BP (Arc D deepening part 34): THE FOCUS MODEL - keyboard paging
+# follows the pointer's EXPLICIT pane interactions across all three panes.
+# THE MODEL (documented decision): State.kbd_pane names the pane PageUp/
+# PageDown pages; on() owns it at ROUTE time (the R147 batch-shape owner) at
+# exactly TWO adoption sites - a LEFT press that degrades to a pane click
+# (MenuClickAt's degrade path; BOTH the single-click and the pair's second
+# press adopt) and a wheel event (WheelAt). Default TREE (arrow-key tree nav
+# is the established keyboard target). The core's se_kbd_scrollable gate
+# admits ONLY the three row-window panes (preview/gap/chrome fail closed);
+# HOVER does NOT move the focus (pass-through mouse motion must not steal
+# it - documented decision). WITNESSES (each run is a fresh process, so the
+# default focus is provable per run):
+#   - BASE (bp_base): all THREE bars paint at scroll = 0 in the combined
+#     seed - tree thumb y 44..286 (243px, cols 272..277), props thumb
+#     y 96..326 (231px, cols 624..629), timeline thumb y 396..448 (53px,
+#     cols 952..955). Position-pinned column probes + exact counts.
+#   - WHEEL-SET FOCUS, PROPS (bp_wheelprops): one wheel-down over the props
+#     pane ("scroll props=1 max=38") adopts the focus, then PageDown pages
+#     PROPS from the wheel offset: "kbd page props dir=1" + "page props=35
+#     max=38" (1 + 34 = 35 - the page rides the ONE core path from a NONZERO
+#     offset), props thumb top 96 -> 332 (96 + 257*35/38); the tree +
+#     timeline thumbs stay TOP-PINNED (single-pane paging - the focused pane
+#     alone moves).
+#   - WHEEL-SET FOCUS, TIMELINE (bp_wheeltl): one wheel-down over the
+#     timeline pane ("scroll tl=1 max=13"), then PageDown: "kbd page tl
+#     dir=1" + "page tl=8 max=13" (1 + 7 = 8), timeline thumb top 396 -> 458
+#     (396 + 101*8/13); tree + props stay top-pinned.
+#   - CLICK-SET FOCUS OVERRIDES (bp_clicktree): the wheel adopts PROPS
+#     first ("scroll props=1 max=38"), then a tree-row click (row 1: "click
+#     tree sel=1 row=1") re-adopts the focus to TREE, then PageDown pages
+#     TREE: "kbd page tree dir=1" + "page tree=45 max=55", tree thumb top
+#     287 - and the props thumb sits at 102 (scroll 1 - the WHEEL offset the
+#     selection change preserved; NOT 332, the page target: props did NOT
+#     page). The timeline band paints NO bar (node 1 carries no clip - the
+#     selection change emptied it). This run is the DISCRIMINATING witness:
+#     if the click failed to re-adopt, the same keypress would page props
+#     (thumb 332) instead of tree.
+#   - PREVIEW/GAP NEVER ADOPT (bp_preview): wheels over the preview pane AND
+#     over the menu-bar gap queue NOTHING (no scroll marker) and leave the
+#     focus at the default TREE - PageDown pages tree ("kbd page tree dir=1"
+#     + "page tree=45 max=55", thumb 287); props + timeline stay top-pinned.
+#   - HOME/END COLLISION DECISION (bp_home): Home (63273) still routes to the
+#     anim-seek family ("anim seek t=0 from=0" - the part-5 binding intact)
+#     with ZERO "kbd page" markers (the scroll jump did NOT steal the key -
+#     the documented deferral's empirical proof).
+#   - ZERO-CAP NO-OPS (bp_small_ctrl vs bp_small_key): the small seed (5
+#     roots + 2 props + 3 tracks) overflows NOTHING - wheels adopt the focus
+#     anyway (focus is interaction-based, overflow-independent) and both
+#     PageDowns are clean no-ops with BOTH markers ("page props=0 max=0" +
+#     "page tl=0 max=0", fail-safe, never refusals), zero THUMB/TRACK pixels
+#     ANYWHERE in the content band (y < 588) in BOTH runs, frames BYTE-
+#     IDENTICAL there.
+#   - DOC NEUTRALITY + DETERMINISM: every run saves byte-identically; the
+#     bp_wheelprops rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) drop the
+#   WheelAt focus adoption -> bp_wheelprops fires ("kbd page tree" instead
+#   of "kbd page props" - the wheel-set focus never moved); (2) drop the
+#   click-degrade focus adoption -> bp_clicktree fires (the keypress pages
+#   PROPS - thumb 332 - instead of tree); (3) make the gate admit PREVIEW
+#   (se_kbd_scrollable returns true for preview) -> the oracle test fires
+#   (element-wise pin) AND bp_preview's focus would move off tree. Restore
+#   -> green.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def node(name, parent):
+    return {"name": name, "parent": parent, "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+def skey(t, v):
+    return {"t": t, "v": v}
+# Combined seed: 100 flat roots (tree smax 55) + nodes 0 AND 1 carrying 60
+# props each (props smax 38 for either selection - the clicktree witness
+# needs the clicked row's node to KEEP the props overflow) + node 0 owning a
+# 20-track clip (timeline smax 13 - the BM shape). Small seed: 5 roots + 2
+# props + 3 tracks (zero cap everywhere).
+channels = ["px", "py", "pz"]
+tracks = [{"channel": channels[i % 3], "keys": [skey(0.0, 0.0), skey(2.0, float(i))], "qkeys": []} for i in range(20)]
+props = []
+for ni in (0, 1):
+    for i in range(60):
+        props.append({"node": ni, "key": "p%d" % i, "value": float(i)})
+nodes = [node("N%03d" % i, "") for i in range(100)]
+doc = {"version": 3, "nodes": nodes, "statics": [], "boxes": [], "name": "", "notes": "", "props": props,
+       "anims": [{"node": "N000", "name": "walk", "duration": 2.0, "is_loop": False, "tracks": tracks}]}
+with open(work + "/seed_bp.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+stracks = [{"channel": c, "keys": [skey(0.0, 0.0)], "qkeys": []} for c in channels]
+sprops = [{"node": 0, "key": "p%d" % i, "value": float(i)} for i in range(2)]
+snodes = [node("N%02d" % i, "") for i in range(5)]
+sdoc = {"version": 3, "nodes": snodes, "statics": [], "boxes": [], "name": "", "notes": "", "props": sprops,
+        "anims": [{"node": "N00", "name": "walk", "duration": 2.0, "is_loop": False, "tracks": stracks}]}
+with open(work + "/seed_bps.json", "w") as f:
+    json.dump(sdoc, f, separators=(",", ":"))
+print("seed_bp.json (100 roots + 2x60 props + 20-track clip) + seed_bps.json (small) written")
+PYEOF
+{ echo "select 0"; echo "save $WORK/runBpBase/BP_BASE"; } > "$WORK/bp_base.script"
+{ echo "select 0"; echo "scroll 400 300 224"; echo "key 63277"; echo "save $WORK/runBpWheelProps/BP_WHEELPROPS"; } > "$WORK/bp_wheelprops.script"
+{ echo "select 0"; echo "scroll 800 400 352"; echo "key 63277"; echo "save $WORK/runBpWheelTl/BP_WHEELTL"; } > "$WORK/bp_wheeltl.script"
+{ echo "select 0"; echo "scroll 400 300 224"; echo "pointer 274 66"; echo "key 63277"; echo "save $WORK/runBpClickTree/BP_CLICKTREE"; } > "$WORK/bp_clicktree.script"
+{ echo "select 0"; echo "scroll 800 200 224"; echo "scroll 480 20 224"; echo "key 63277"; echo "save $WORK/runBpPreview/BP_PREVIEW"; } > "$WORK/bp_preview.script"
+{ echo "select 0"; echo "key 63273"; echo "save $WORK/runBpHome/BP_HOME"; } > "$WORK/bp_home.script"
+{ echo "select 0"; echo "save $WORK/runBpSmallCtrl/BP_SCTRL"; } > "$WORK/bp_small_ctrl.script"
+{ echo "select 0"; echo "scroll 400 300 224"; echo "key 63277"; echo "scroll 800 400 352"; echo "key 63277"; echo "save $WORK/runBpSmallKey/BP_SKEY"; } > "$WORK/bp_small_key.script"
+mkdir -p "$WORK/runBpBase" "$WORK/runBpWheelProps" "$WORK/runBpWheelTl" "$WORK/runBpClickTree" "$WORK/runBpPreview" "$WORK/runBpHome" "$WORK/runBpSmallCtrl" "$WORK/runBpSmallKey" "$WORK/runBpWheelProps2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bp_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBpBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bpbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bp_wheelprops.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBpWheelProps" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bpwheelprops.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bp_wheeltl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBpWheelTl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bpwheeltl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bp_clicktree.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBpClickTree" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bpclicktree.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bp_preview.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBpPreview" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bppreview.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bp_home.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBpHome" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bphome.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bp_small_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBpSmallCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bps.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bpsmallctrl.out" 2>&1
+# The small-key run is STRICT too: the zero-cap pages are clean no-ops with
+# the markers (fail-safe, never refusals - the PAGE_* discipline).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bp_small_key.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBpSmallKey" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bps.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bpsmallkey.out" 2>&1
+for f in bpbase bpwheelprops bpwheeltl bpclicktree bppreview bphome bpsmallctrl bpsmallkey; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BP $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# --- MARKER WITNESSES ---
+# WHEEL-SET FOCUS, PROPS: the wheel adopts, the PageDown pages PROPS from
+# the wheel offset (1 + 34 = 35).
+grep -q "^\[se] scroll props=1 max=38" "$WORK/bpwheelprops.out" || { echo "FAIL: BP wheelprops pre-marker missing"; exit 1; }
+grep -q "^\[se] kbd page props dir=1" "$WORK/bpwheelprops.out" || { echo "FAIL: BP wheelprops kbd marker missing"; exit 1; }
+grep -q "^\[se] page props=35 max=38" "$WORK/bpwheelprops.out" || { echo "FAIL: BP wheelprops page marker missing"; exit 1; }
+# WHEEL-SET FOCUS, TIMELINE: 1 + 7 = 8.
+grep -q "^\[se] scroll tl=1 max=13" "$WORK/bpwheeltl.out" || { echo "FAIL: BP wheeltl pre-marker missing"; exit 1; }
+grep -q "^\[se] kbd page tl dir=1" "$WORK/bpwheeltl.out" || { echo "FAIL: BP wheeltl kbd marker missing"; exit 1; }
+grep -q "^\[se] page tl=8 max=13" "$WORK/bpwheeltl.out" || { echo "FAIL: BP wheeltl page marker missing"; exit 1; }
+# CLICK-SET FOCUS OVERRIDES: the tree click re-adopts; the keypress pages
+# TREE (not props - the discriminating half).
+grep -q "^\[se] click tree sel=1 row=1" "$WORK/bpclicktree.out" || { echo "FAIL: BP clicktree select marker missing"; exit 1; }
+grep -q "^\[se] kbd page tree dir=1" "$WORK/bpclicktree.out" || { echo "FAIL: BP clicktree kbd marker missing"; exit 1; }
+grep -q "^\[se] page tree=45 max=55" "$WORK/bpclicktree.out" || { echo "FAIL: BP clicktree page marker missing"; exit 1; }
+grep -q "^\[se] page props=" "$WORK/bpclicktree.out" && { echo "FAIL: BP clicktree leaked a props page (focus override regressed?)"; exit 1; }
+# PREVIEW/GAP NEVER ADOPT: zero scroll markers (both wheels consumed), the
+# focus stays at the default tree.
+grep -q "^\[se] scroll " "$WORK/bppreview.out" && { echo "FAIL: BP preview run queued a scroll act (preview/gap adopted?)"; exit 1; }
+grep -q "^\[se] kbd page tree dir=1" "$WORK/bppreview.out" || { echo "FAIL: BP preview kbd marker missing"; exit 1; }
+grep -q "^\[se] page tree=45 max=55" "$WORK/bppreview.out" || { echo "FAIL: BP preview page marker missing"; exit 1; }
+# HOME/END COLLISION: Home still anim-seeks; zero kbd markers.
+grep -q "^\[se] anim seek t=0 from=0" "$WORK/bphome.out" || { echo "FAIL: BP home anim-seek marker missing"; exit 1; }
+grep -q "kbd page" "$WORK/bphome.out" && { echo "FAIL: BP home run leaked a kbd page marker (Home stole the scroll jump?)"; exit 1; }
+# ZERO-CAP NO-OPS: BOTH markers fire on the small seed (props + timeline).
+grep -q "^\[se] kbd page props dir=1" "$WORK/bpsmallkey.out" || { echo "FAIL: BP small props kbd marker missing"; exit 1; }
+grep -q "^\[se] page props=0 max=0" "$WORK/bpsmallkey.out" || { echo "FAIL: BP small props zero-cap marker missing"; exit 1; }
+grep -q "^\[se] kbd page tl dir=1" "$WORK/bpsmallkey.out" || { echo "FAIL: BP small tl kbd marker missing"; exit 1; }
+grep -q "^\[se] page tl=0 max=0" "$WORK/bpsmallkey.out" || { echo "FAIL: BP small tl zero-cap marker missing"; exit 1; }
+# --- DOC NEUTRALITY (the focus model + keyboard page are view ops) ---
+cmp "$WORK/runBpBase/BP_BASE" "$WORK/runBpWheelProps/BP_WHEELPROPS" || { echo "FAIL: BP wheelprops mutated the doc"; exit 1; }
+cmp "$WORK/runBpBase/BP_BASE" "$WORK/runBpWheelTl/BP_WHEELTL" || { echo "FAIL: BP wheeltl mutated the doc"; exit 1; }
+cmp "$WORK/runBpBase/BP_BASE" "$WORK/runBpClickTree/BP_CLICKTREE" || { echo "FAIL: BP clicktree mutated the doc"; exit 1; }
+cmp "$WORK/runBpBase/BP_BASE" "$WORK/runBpPreview/BP_PREVIEW" || { echo "FAIL: BP preview mutated the doc"; exit 1; }
+cmp "$WORK/runBpBase/BP_BASE" "$WORK/runBpHome/BP_HOME" || { echo "FAIL: BP home mutated the doc"; exit 1; }
+cmp "$WORK/runBpSmallCtrl/BP_SCTRL" "$WORK/runBpSmallKey/BP_SKEY" || { echo "FAIL: BP small-key mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bp_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+base = read_bmp(work + "/runBpBase/scene_editor.bmp")
+wprops = read_bmp(work + "/runBpWheelProps/scene_editor.bmp")
+wtl = read_bmp(work + "/runBpWheelTl/scene_editor.bmp")
+ctree = read_bmp(work + "/runBpClickTree/scene_editor.bmp")
+prev = read_bmp(work + "/runBpPreview/scene_editor.bmp")
+home = read_bmp(work + "/runBpHome/scene_editor.bmp")
+sctrl = read_bmp(work + "/runBpSmallCtrl/scene_editor.bmp")
+skey = read_bmp(work + "/runBpSmallKey/scene_editor.bmp")
+# BASE: all THREE bars paint at scroll = 0 - position-pinned + exact counts.
+assert px(base, 274, 44) == THUMB and px(base, 274, 286) == THUMB and px(base, 274, 287) == TRACK, "BP: tree thumb wrong at scroll=0"
+assert px(base, 626, 96) == THUMB and px(base, 626, 326) == THUMB and px(base, 626, 327) == TRACK, "BP: props thumb wrong at scroll=0"
+assert px(base, 953, 396) == THUMB and px(base, 953, 448) == THUMB and px(base, 953, 449) == TRACK, "BP: timeline thumb wrong at scroll=0"
+for xx in range(272, 278):
+    assert sum(1 for y in range(44, 584) if px(base, xx, y) == THUMB) == 243, "BP: tree column %d count wrong" % xx
+for xx in range(624, 630):
+    assert sum(1 for y in range(96, 584) if px(base, xx, y) == THUMB) == 231, "BP: props column %d count wrong" % xx
+for xx in range(952, 956):
+    assert sum(1 for y in range(396, 550) if px(base, xx, y) == THUMB) == 53, "BP: tl column %d count wrong" % xx
+# WHEEL-SET FOCUS, PROPS (scroll = 35): props thumb top 332 (96 + 257*35/38);
+# tree + timeline stay TOP-PINNED (single-pane paging).
+assert px(wprops, 626, 332) == THUMB, "BP: props thumb did not land at y=332 (scroll=35)"
+assert px(wprops, 626, 331) == TRACK, "BP: track missing above the props page thumb"
+assert px(wprops, 626, 562) == THUMB, "BP: props thumb bottom missing at y=562"
+assert px(wprops, 626, 563) == TRACK, "BP: track missing below the props page thumb"
+assert px(wprops, 274, 44) == THUMB and px(wprops, 274, 287) == TRACK, "BP: tree thumb moved during a props page"
+assert px(wprops, 953, 396) == THUMB and px(wprops, 953, 449) == TRACK, "BP: timeline thumb moved during a props page"
+# WHEEL-SET FOCUS, TIMELINE (scroll = 8): tl thumb top 458 (396 + 101*8/13);
+# tree + props stay top-pinned.
+assert px(wtl, 953, 458) == THUMB, "BP: tl thumb did not land at y=458 (scroll=8)"
+assert px(wtl, 953, 457) == TRACK, "BP: track missing above the tl page thumb"
+assert px(wtl, 953, 510) == THUMB, "BP: tl thumb bottom missing at y=510"
+assert px(wtl, 953, 511) == TRACK, "BP: track missing below the tl page thumb"
+assert px(wtl, 274, 44) == THUMB and px(wtl, 274, 287) == TRACK, "BP: tree thumb moved during a tl page"
+assert px(wtl, 626, 96) == THUMB and px(wtl, 626, 327) == TRACK, "BP: props thumb moved during a tl page"
+# CLICK-SET FOCUS OVERRIDES: tree paged to 45 (thumb 287); props keeps the
+# WHEEL offset 1 (thumb 102 - NOT 332, the page target: props did NOT page);
+# the timeline band paints NO bar (node 1 carries no clip).
+assert px(ctree, 274, 287) == THUMB, "BP: tree thumb did not land at y=287 (scroll=45)"
+assert px(ctree, 274, 286) == TRACK, "BP: track missing above the tree page thumb"
+assert px(ctree, 626, 102) == THUMB, "BP: props thumb not at the wheel offset y=102 (scroll=1)"
+assert px(ctree, 626, 101) == TRACK, "BP: track missing above the wheel-offset props thumb"
+assert px(ctree, 626, 333) == TRACK, "BP: props thumb reached the page target y=332 (focus override regressed?)"
+for yy in range(396, 550):
+    for xx in range(952, 956):
+        p = px(ctree, xx, yy)
+        assert p != THUMB and p != TRACK, "BP: clicktree tl band painted bar at (%d,%d)" % (xx, yy)
+# PREVIEW/GAP NEVER ADOPT: tree paged to 45; props + timeline top-pinned.
+assert px(prev, 274, 287) == THUMB, "BP: preview run did not page the default-focus tree"
+assert px(prev, 626, 96) == THUMB and px(prev, 626, 327) == TRACK, "BP: preview run moved the props thumb"
+assert px(prev, 953, 396) == THUMB and px(prev, 953, 449) == TRACK, "BP: preview run moved the tl thumb"
+# HOME/END COLLISION: every bar stays top-pinned (the anim seek scrolls nothing).
+assert px(home, 274, 44) == THUMB and px(home, 274, 287) == TRACK, "BP: home run moved the tree thumb"
+assert px(home, 626, 96) == THUMB and px(home, 626, 327) == TRACK, "BP: home run moved the props thumb"
+assert px(home, 953, 396) == THUMB and px(home, 953, 449) == TRACK, "BP: home run moved the tl thumb"
+# ZERO-CAP: the small seed paints NO bar in either run - zero THUMB/TRACK
+# pixels ANYWHERE in the content band (y < 588), frames BYTE-IDENTICAL.
+for tag, t in (("ctrl", sctrl), ("key", skey)):
+    for yy in range(0, 588):
+        for xx in range(0, 960):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BP: small %s painted bar colors at (%d,%d)" % (tag, xx, yy)
+for yy in range(0, 588):
+    for xx in range(0, 960):
+        assert px(sctrl, xx, yy) == px(skey, xx, yy), \
+            "BP: small-run PageDown changed the content frame at (%d,%d)" % (xx, yy)
+print("bp px ok (three bars base-pinned 44/96/396; wheel-props to y=332 with tree+tl pinned; wheel-tl to y=458 with tree+props pinned; clicktree tree y=287 + props wheel-offset y=102 + tl bar-free; preview tree y=287 + props/tl pinned; home all pinned; small-seed bar-free + frames identical)")
+PYEOF
+python3 "$WORK/bp_px.py" "$WORK"
+BPP_RC=$?
+set -e
+[ "$BPP_RC" = "0" ] || { echo "FAIL: scenario BP pixel probe"; exit 1; }
+# DETERMINISM: the bp_wheelprops rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bp_wheelprops.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBpWheelProps2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bpwheelprops2.out" 2>&1
+cmp "$WORK/runBpWheelProps/scene_editor.bmp" "$WORK/runBpWheelProps2/scene_editor.bmp" || { echo "FAIL: scenario BP BMP not deterministic across runs"; exit 1; }
+echo "scenario BP green (focus model: wheel-set focus pages props 1->35 (thumb 96->332, tree+tl pinned), wheel-set focus pages tl 1->8 (thumb 396->458), click-set focus overrides the wheel (tree pages 45, props keeps wheel offset 1 - thumb 102 not 332, tl bar-free), preview+gap never adopt (default tree pages), Home stays anim-seek (zero kbd markers), small-seed zero-cap no-ops on props+tl (bar-free, frames identical), doc-neutral on every run, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BQ (Arc D deepening part 34): MID-PLAY KEYBOARD PAGING - the
+# play-lock exemption witness for the KBD_PAGE family. The keyboard page-step
+# is PURE view state (it mutates eui.*_scroll/*_acc through the inner PAGE_*
+# dispatch, never the doc - the SCROLL_*/PAGE_* exemption family contract per
+# R147/R148): the three KBD_PAGE ops join the exemption list beside their
+# click twins, so mid-play paging works exactly like mid-play wheel scrolling
+# and track-band clicks. THE RUN (bq_play, NON-STRICT per the J/BE idiom -
+# mid-play exemptions are the witnesses; strict mode would fail any
+# unexpected refusal by design): select node 0, PLAY, PageDown (pages the
+# default-focus TREE: "kbd page tree dir=1" + "page tree=45 max=55"), one
+# wheel-down over the timeline pane (adopts the focus mid-play + scrolls:
+# "scroll tl=1 max=13"), PageDown again (pages the TIMELINE: "kbd page tl
+# dir=1" + "page tl=8 max=13"), STOP, save. WITNESSES:
+#   - ZERO "refused op=kbdpage*" markers (the exemption holds on BOTH opcodes
+#     witnessed - tree + timeline; the props twin shares the identical
+#     dispatch shape).
+#   - PIXELS: the tree thumb lands at y 287..529 (scroll 45) and the timeline
+#     thumb at y 458..510 (scroll 8) INSIDE the play frame (the chrome bars
+#     render identically mid-play - the play plan owns only the preview
+#     pane's raster); the props thumb stays top-pinned (y 96..326 - the wheel
+#     rode the timeline, not props).
+#   - DOC NEUTRALITY: the post-play save is BYTE-IDENTICAL to bp_base's save
+#     (the load-bearing J/BE idiom: the play instance captured the doc by
+#     clone; the keyboard pages touched nothing but the scroll state).
+# TEETH (mutation targets, verified red-then-reverted): remove the three
+#   KBD_PAGE ops from the play-lock exemption -> bq_play fires ("refused
+#   op=kbdpagetree reason=playing" + NO page markers; the thumbs never move -
+#   the pixel probe fires). Restore -> green.
+# ---------------------------------------------------------------
+{ echo "select 0"; echo "play"; echo "key 63277"; echo "scroll 800 400 352"; echo "key 63277"; echo "stop"; echo "save $WORK/runBqPlay/BQ_PLAY"; } > "$WORK/bq_play.script"
+mkdir -p "$WORK/runBqPlay"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bq_play.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBqPlay" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" "$APP" > "$WORK/bqplay.out" 2>&1
+grep -q "^\[se] checks green" "$WORK/bqplay.out" || { echo "FAIL: scenario BQ not green"; tail -5 "$WORK/bqplay.out"; exit 1; }
+# --- MARKER WITNESSES ---
+grep -q "^\[se] play started" "$WORK/bqplay.out" || { echo "FAIL: BQ play marker missing"; exit 1; }
+grep -q "^\[se] kbd page tree dir=1" "$WORK/bqplay.out" || { echo "FAIL: BQ mid-play tree kbd marker missing"; exit 1; }
+grep -q "^\[se] page tree=45 max=55" "$WORK/bqplay.out" || { echo "FAIL: BQ mid-play tree page marker missing"; exit 1; }
+grep -q "^\[se] scroll tl=1 max=13" "$WORK/bqplay.out" || { echo "FAIL: BQ mid-play wheel marker missing"; exit 1; }
+grep -q "^\[se] kbd page tl dir=1" "$WORK/bqplay.out" || { echo "FAIL: BQ mid-play tl kbd marker missing"; exit 1; }
+grep -q "^\[se] page tl=8 max=13" "$WORK/bqplay.out" || { echo "FAIL: BQ mid-play tl page marker missing"; exit 1; }
+grep -q "^\[se] stopped ticks=" "$WORK/bqplay.out" || { echo "FAIL: BQ stop marker missing"; exit 1; }
+# The exemption holds: ZERO kbd-page refusals mid-play.
+grep -q "refused op=kbdpage" "$WORK/bqplay.out" && { echo "FAIL: BQ mid-play run refused a kbd page act (exemption regressed?)"; exit 1; }
+# --- DOC NEUTRALITY (the J/BE idiom: post-play save == pre-play save) ---
+cmp "$WORK/runBpBase/BP_BASE" "$WORK/runBqPlay/BQ_PLAY" || { echo "FAIL: BQ mid-play paging mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bq_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+play = read_bmp(work + "/runBqPlay/scene_editor.bmp")
+# MID-PLAY PAGING PIXELS: tree thumb at scroll 45 (y 287..529), timeline
+# thumb at scroll 8 (y 458..510), props top-pinned (y 96..326).
+assert px(play, 274, 287) == THUMB, "BQ: tree thumb did not land at y=287 mid-play (scroll=45)"
+assert px(play, 274, 286) == TRACK, "BQ: track missing above the mid-play tree thumb"
+assert px(play, 274, 529) == THUMB, "BQ: tree thumb bottom missing at y=529"
+assert px(play, 953, 458) == THUMB, "BQ: tl thumb did not land at y=458 mid-play (scroll=8)"
+assert px(play, 953, 457) == TRACK, "BQ: track missing above the mid-play tl thumb"
+assert px(play, 953, 510) == THUMB, "BQ: tl thumb bottom missing at y=510"
+assert px(play, 626, 96) == THUMB and px(play, 626, 327) == TRACK, "BQ: props thumb moved mid-play (wheel rode the timeline)"
+print("bq px ok (mid-play: tree thumb y=287..529, tl thumb y=458..510, props top-pinned)")
+PYEOF
+python3 "$WORK/bq_px.py" "$WORK"
+BQP_RC=$?
+set -e
+[ "$BQP_RC" = "0" ] || { echo "FAIL: scenario BQ pixel probe"; exit 1; }
+echo "scenario BQ green (mid-play keyboard paging: tree pages 45 + timeline pages 8 under the exemption (zero refused markers), props top-pinned, post-play save byte-identical to the pre-play base (doc-neutral), pixels pinned in the play frame)"

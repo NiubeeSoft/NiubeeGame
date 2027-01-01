@@ -88,6 +88,13 @@ static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview);
 // as site 13; this helper mirrors nh3d_skinr_ensure's entries exactly but reads
 // the CURRENT shadow view passed EXPLICITLY (the R105 stale-handle discipline).
 static WGPUBindGroup nh3d_rebind_skin(const Nh3dHost *h, WGPUTextureView nview);
+// Arc C deepening part 28 (skinned CASCADE consumption): the skinning lane's
+// DEDICATED cascade bind group (g_3d_skinr_bg_casc - the 9-entry cascade
+// layout, bindings 1/2 = slot 0's TWO cascade range views) JOINS the resize
+// rebuild list as site 19; this helper mirrors nh3d_skinr_casc_ensure's entries
+// exactly but reads the CURRENT cascade views passed EXPLICITLY (the R105
+// stale-handle discipline - the nh3d_rebind_casc dual-view form).
+static WGPUBindGroup nh3d_rebind_skin_casc(const Nh3dHost *h, WGPUTextureView v0, WGPUTextureView v1);
 // Arc C part 8: TENTATIVE forward declarations of the skinning render lane's
 // globals - nh3d_rebind_skin and the resize rebuild list (site 13) reference
 // them BEFORE the skinning section's real definitions (this file's single-TU
@@ -99,6 +106,15 @@ static int g_3d_skinr_ready;
 static WGPUBindGroupLayout g_3d_skinr_bgl;
 static WGPUBindGroup g_3d_skinr_bg;
 static WGPUBuffer g_3d_skin_vpub;
+// Arc C deepening part 28: the skinning lane's DEDICATED cascade-lane globals
+// (the same tentative-def merge pattern - the resize rebuild list (site 19),
+// the slot-rebuild helper and the atlas-sampler rebuild reference them BEFORE
+// the skinning section's real definitions).
+static int g_3d_skinr_casc_ready;
+static WGPUBindGroupLayout g_3d_skinr_casc_blay;
+static WGPUPipelineLayout g_3d_skinr_casc_play;
+static WGPUBindGroup g_3d_skinr_bg_casc;
+static WGPUBuffer g_3d_skinr_cascub;
 static int nh3d_pcf_ensure(const Nh3dHost *h);
 static int nh3d_pbr_ensure(const Nh3dHost *h);
 static int nh3d_vp_cam(const float *vp, float *out);
@@ -3230,6 +3246,37 @@ static WGPUBindGroup nh3d_rebind_skin(const Nh3dHost *h, WGPUTextureView nview) 
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
+/// Arc C deepening part 28 (skinned CASCADE consumption): rebuild the skinning
+/// lane's DEDICATED cascade bind group (g_3d_skinr_bg_casc) capturing `v0` and
+/// `v1` - the NEW slot-0 cascade range views passed EXPLICITLY (the R105
+/// stale-handle discipline: the caller swaps the globals only AFTER every
+/// rebuild succeeds, so reading the un-swapped globals here would capture the
+/// OLD views). Mirrors nh3d_skinr_casc_ensure's cge[9] exactly (the entry order
+/// MIRRORS THE LAYOUT - the R143 silent-wrong class). The material/atlas/
+/// sampler handles are recaptured LIVE from h / the globals (resolution- and
+/// sampler-stable, the nh3d_rebind_skin precedent). The lane-not-live check is
+/// the CALLER's (via g_3d_skinr_casc_ready), so a NULL from a called helper
+/// means creation failure - the caller fails closed and rolls back.
+static WGPUBindGroup nh3d_rebind_skin_casc(const Nh3dHost *h, WGPUTextureView v0, WGPUTextureView v1) {
+    if (!g_3d_skinr_casc_ready || g_3d_skinr_casc_blay == NULL) return NULL;
+    if (g_3d_skin_vpub == NULL) return NULL;
+    if (v0 == NULL || v1 == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL || g_3d_matub == NULL) return NULL;
+    if (h->atlas_view == NULL || h->sampler == NULL || g_3d_skinr_cascub == NULL) return NULL;
+    WGPUBindGroupEntry ge[9];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_skin_vpub, .offset = 0, .size = 176 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = v0 };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .textureView = v1 };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .sampler = g_3d_svsamp };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .textureView = h->atlas_view };
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .buffer = g_3d_skinr_cascub, .offset = 0, .size = 16 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_skinr_casc_blay; bgd.entries = ge; bgd.entryCount = 9;
+    return wgpuDeviceCreateBindGroup(h->device, &bgd);
+}
+
 /// Post-round-104: configure the SHADOW MAP RESOLUTION (module state; square
 /// extent in texels per side). See render3d_common.h for the full contract.
 /// Fail-closed validation BEFORE any state mutation or GPU work: a refusal
@@ -3416,7 +3463,12 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // binding 3 + the slot views at 7/8/9 exactly like the main layout - the
     // nh3d_rebind_main entry shape + UvcU@15; rebuilt only when that variant
     // is live - g_3d_user_uv1_ready - else skipped like any non-live lane).
-    WGPUBindGroup nb[19] = { NULL };
+    // Arc C deepening part 28: the SKINNING lane's DEDICATED cascade bind group
+    // joins as site 19 (it captures BOTH slot-0 cascade views at bindings 1/2 -
+    // the sites 11/12 cascade rebind shape, each view passed EXPLICITLY from
+    // the freshly recreated set; rebuilt only when that lane is live -
+    // g_3d_skinr_casc_ready - else skipped like any non-live lane).
+    WGPUBindGroup nb[20] = { NULL };
     int ok = 1;
     if (g_3d_ready)          { nb[0] = nh3d_rebind_main(h, nview);   ok = ok && (nb[0] != NULL); }
     if (ok && g_3d_sv_ready) { nb[1] = nh3d_rebind_sviz(h, nview);   ok = ok && (nb[1] != NULL); }
@@ -3460,11 +3512,15 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // the user-uv1 entry has no indexed-slot form; rebuilt only when that
     // variant is live).
     if (ok && g_3d_user_uv1_ready) { nb[18] = nh3d_rebind_useruv1(h, nview); ok = ok && (nb[18] != NULL); }
+    // Arc C deepening part 28: the skinning lane's DEDICATED cascade bind group
+    // (BOTH slot-0 cascade views from the freshly recreated set - the sites
+    // 11/12 rebind shape; rebuilt only when that lane is live).
+    if (ok && g_3d_skinr_casc_ready) { nb[19] = nh3d_rebind_skin_casc(h, ncview[0][0], ncview[0][1]); ok = ok && (nb[19] != NULL); }
     if (!ok) {
         // Rollback: release everything built during this call; the old
         // texture / view / bind groups were never touched; restore the
         // recorded resolution (fail closed: NO mutation on failure).
-        for (int k = 0; k < 19; k++) {
+        for (int k = 0; k < 20; k++) {
             if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
         }
         nh3d_resize_cascade_undo(nctex[0], ncview[0], NH3D_CASCADE_RANGES);
@@ -3479,10 +3535,11 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     }
     // Step 3: swap the globals (textures, views, resolution) and install the
     // rebuilt bind groups. From here on every consumer reads the new state.
-    WGPUBindGroup olds[19] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb,
+    WGPUBindGroup olds[20] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb,
                                g_3d_bg1, g_3d_svbg1, g_3d_pcfbg1, g_3d_svpbg1, g_3d_pbgb1,
                                g_3d_cbgb, g_3d_cbgb1, g_3d_skinr_bg, g_3d_tnbgb, g_3d_uvbg,
-                               g_3d_tbn_uvbg, g_3d_pcfuv1_bg, g_3d_cascuv1_bg, g_3d_useruv1_bg };
+                               g_3d_tbn_uvbg, g_3d_pcfuv1_bg, g_3d_cascuv1_bg, g_3d_useruv1_bg,
+                               g_3d_skinr_bg_casc };
     WGPUTexture otex = g_3d_shtex;
     WGPUTextureView oview = g_3d_shview;
     WGPUTexture otex1 = g_3d_shtex1;
@@ -3544,6 +3601,10 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // where it was live (the ready-flag check mirrors step 2's site-19 skip
     // condition exactly; a non-live lane keeps its NULL group).
     if (g_3d_user_uv1_ready) g_3d_useruv1_bg = nb[18];
+    // Arc C deepening part 28: the skinning lane's DEDICATED cascade bind group
+    // swaps in ONLY where it was live (the ready-flag check mirrors step 2's
+    // site-19 skip condition exactly; a non-live lane keeps its NULL group).
+    if (g_3d_skinr_casc_ready) g_3d_skinr_bg_casc = nb[19];
     for (int s = 0; s < 2; s++) {
         if (!g_3d_casc_ready[s]) continue;
         for (int r = 0; r < NH3D_CASCADE_RANGES; r++) {
@@ -3556,7 +3617,7 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // textures. wgpu refcounts keep any in-flight submitted work safe (command
     // buffers hold their own references until execution completes);
     // single-threaded-main guarantees no encoder is mid-build here.
-    for (int k = 0; k < 19; k++) {
+    for (int k = 0; k < 20; k++) {
         if (olds[k] != NULL) wgpuBindGroupRelease(olds[k]);
     }
     // Round 109: the old cascade views/textures (same dependency order;
@@ -5342,8 +5403,8 @@ static int nh3d_slot_upload(const Nh3dHost *h, const uint8_t *px, uint32_t w, ui
 static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGroup *nb1,
                              WGPUBindGroup *np0, WGPUBindGroup *np1, WGPUBindGroup *nt0,
                              WGPUBindGroup *nu0, WGPUBindGroup *ntu0, WGPUBindGroup *npc0,
-                             WGPUBindGroup *ncu0, WGPUBindGroup *nuu0) {
-    *nb0 = NULL; *nb1 = NULL; *np0 = NULL; *np1 = NULL; *nt0 = NULL; *nu0 = NULL; *ntu0 = NULL; *npc0 = NULL; *ncu0 = NULL; *nuu0 = NULL;
+                             WGPUBindGroup *ncu0, WGPUBindGroup *nuu0, WGPUBindGroup *nsc0) {
+    *nb0 = NULL; *nb1 = NULL; *np0 = NULL; *np1 = NULL; *nt0 = NULL; *nu0 = NULL; *ntu0 = NULL; *npc0 = NULL; *ncu0 = NULL; *nuu0 = NULL; *nsc0 = NULL;
     int gen0 = nh3d_error_gen();
     int ok = 1;
     if (g_3d_ready) { *nb0 = nh3d_rebind_main(h, g_3d_shview); ok = ok && (*nb0 != NULL); }
@@ -5365,6 +5426,14 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
     // the user-uv1 entry has no indexed-slot form; skip condition
     // g_3d_user_uv1_ready - a non-live lane keeps its NULL group).
     if (ok && g_3d_user_uv1_ready) { *nuu0 = nh3d_rebind_useruv1(h, g_3d_shview); ok = ok && (*nuu0 != NULL); }
+    // Arc C deepening part 28: the skinning lane's DEDICATED cascade bind group
+    // joins as the ELEVENTH out-pointer (BOTH slot-0 cascade views passed
+    // EXPLICITLY - the sites 11/12 rebind shape; skip condition
+    // g_3d_skinr_casc_ready - a non-live lane keeps its NULL group). The
+    // dedicated layout captures no slot view/sampler - participation here is
+    // the stale-atlas-view hygiene every other family member enjoys (the
+    // part-19 rationale verbatim).
+    if (ok && g_3d_skinr_casc_ready) { *nsc0 = nh3d_rebind_skin_casc(h, g_3d_shviewc[0][0], g_3d_shviewc[0][1]); ok = ok && (*nsc0 != NULL); }
     return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
 }
 
@@ -5376,9 +5445,11 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
 // Arc C part 19: the eighth pointer (the PCF-uv1 group) joins.
 // Arc C part 20: the ninth pointer (the CASCADE-uv1 group) joins.
 // Arc C part 21: the tenth pointer (the USER+uv1 group) joins.
-static void nh3d_slot_release10(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
+// Arc C deepening part 28: the eleventh pointer (the skinning cascade group)
+// joins (the name tracks the count - the part-21 precedent).
+static void nh3d_slot_release11(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
                                 WGPUBindGroup e, WGPUBindGroup f, WGPUBindGroup g, WGPUBindGroup hh,
-                                WGPUBindGroup ii, WGPUBindGroup jj) {
+                                WGPUBindGroup ii, WGPUBindGroup jj, WGPUBindGroup kk) {
     if (a != NULL) wgpuBindGroupRelease(a);
     if (b != NULL) wgpuBindGroupRelease(b);
     if (c != NULL) wgpuBindGroupRelease(c);
@@ -5389,6 +5460,7 @@ static void nh3d_slot_release10(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup 
     if (hh != NULL) wgpuBindGroupRelease(hh);
     if (ii != NULL) wgpuBindGroupRelease(ii);
     if (jj != NULL) wgpuBindGroupRelease(jj);
+    if (kk != NULL) wgpuBindGroupRelease(kk);
 }
 
 /// Arc C part 11: the SLOT-TEXTURE setter (module state; the per-kind user
@@ -5436,15 +5508,15 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     else if (kind == 2) { otext = g_3d_slot_occ_tex; oview = g_3d_slot_occ_view; g_3d_slot_occ_tex = ntex; g_3d_slot_occ_view = nview; }
     else                { otext = g_3d_slot_emi_tex; oview = g_3d_slot_emi_view; g_3d_slot_emi_tex = ntex; g_3d_slot_emi_view = nview; }
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0)) {
         // Rollback: restore the globals, release the rebuilt groups + the new
         // texture/view; the OLD state was never touched.
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release10(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0);
+        nh3d_slot_release11(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0);
         wgpuTextureViewRelease(nview);
         wgpuTextureDestroy(ntex);
         wgpuTextureRelease(ntex);
@@ -5464,6 +5536,9 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
     // its siblings (NULL = the lane was not live during this rebuild).
     if (nuu0 != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nuu0; }
+    // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nsc0 != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nsc0; }
     // Step 5: release the replaced USER texture/view (the white default is
     // module-owned and NEVER released; the groups no longer reference the old
     // view - step 4 released every capturing group that did).
@@ -5500,12 +5575,13 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     WGPUBindGroup npc0 = NULL;
     WGPUBindGroup ncu0 = NULL;
     WGPUBindGroup nuu0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0)) {
+    WGPUBindGroup nsc0 = NULL;   // Arc C deepening part 28: the skinning cascade group
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0)) {
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release10(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0);
+        nh3d_slot_release11(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -5520,6 +5596,9 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
     // its siblings (NULL = the lane was not live during this rebuild).
     if (nuu0 != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nuu0; }
+    // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nsc0 != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nsc0; }
     // Release the replaced user texture (the white default persists).
     if (oview != NULL) {
         wgpuTextureViewRelease(oview);
@@ -5599,7 +5678,12 @@ static int nh3d_atlas_samp_rebuild(const Nh3dHost *h, WGPUBindGroup *nb) {
     // FIFTEENTH entry (nb[14]; skip condition: g_3d_user_uv1_ready - a non-
     // live lane keeps its NULL group; it captures the effective atlas sampler
     // at binding 2 exactly like every other mesh-lane family member).
-    for (int k = 0; k < 15; k++) nb[k] = NULL;
+    // Arc C deepening part 28: the skinning lane's DEDICATED cascade group joins
+    // as the SIXTEENTH entry (nb[15]; skip condition: g_3d_skinr_casc_ready - a
+    // non-live lane keeps its NULL group; it captures BOTH slot-0 cascade views
+    // at bindings 1/2 + the effective atlas sampler at binding 7 - the rebind
+    // helper reads the CURRENT overrides live).
+    for (int k = 0; k < 16; k++) nb[k] = NULL;
     int gen0 = nh3d_error_gen();
     int ok = 1;
     if (g_3d_ready)            { nb[0] = nh3d_rebind_main(h, g_3d_shview); ok = ok && (nb[0] != NULL); }
@@ -5620,6 +5704,11 @@ static int nh3d_atlas_samp_rebuild(const Nh3dHost *h, WGPUBindGroup *nb) {
     // the user-uv1 entry has no indexed-slot form; skip condition
     // g_3d_user_uv1_ready - a non-live lane keeps its NULL group).
     if (ok && g_3d_user_uv1_ready) { nb[14] = nh3d_rebind_useruv1(h, g_3d_shview); ok = ok && (nb[14] != NULL); }
+    // Arc C deepening part 28: the skinning lane's DEDICATED cascade bind group
+    // (BOTH slot-0 cascade views + the effective atlas sampler recaptured live -
+    // skip condition g_3d_skinr_casc_ready - a non-live lane keeps its NULL
+    // group).
+    if (ok && g_3d_skinr_casc_ready) { nb[15] = nh3d_rebind_skin_casc(h, g_3d_shviewc[0][0], g_3d_shviewc[0][1]); ok = ok && (nb[15] != NULL); }
     return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
 }
 
@@ -5630,8 +5719,10 @@ static int nh3d_atlas_samp_rebuild(const Nh3dHost *h, WGPUBindGroup *nb) {
 // Arc C part 19: the thirteenth pointer (the PCF-uv1 group) joins.
 // Arc C part 20: the fourteenth pointer (the CASCADE-uv1 group) joins.
 // Arc C part 21: the fifteenth pointer (the USER+uv1 group) joins.
-static void nh3d_atlas_samp_release15(WGPUBindGroup *nb) {
-    for (int k = 0; k < 15; k++) {
+// Arc C deepening part 28: the sixteenth pointer (the skinning cascade group)
+// joins (the name tracks the count - the part-21 precedent).
+static void nh3d_atlas_samp_release16(WGPUBindGroup *nb) {
+    for (int k = 0; k < 16; k++) {
         if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
     }
 }
@@ -5660,12 +5751,12 @@ int nh3d_set_atlas_sampler(const Nh3dHost *h, int wrap_s, int wrap_t, int min_fi
     WGPUSampler osamp = g_3d_samp_ovr;
     g_3d_samp_ovr = nsamp;
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb[15];
+    WGPUBindGroup nb[16];
     if (!nh3d_atlas_samp_rebuild(h, nb)) {
         // Rollback: restore the global, release the rebuilt groups + the new
         // sampler; the OLD state was never touched.
         g_3d_samp_ovr = osamp;
-        nh3d_atlas_samp_release15(nb);
+        nh3d_atlas_samp_release16(nb);
         wgpuSamplerRelease(nsamp);
         return 1;
     }
@@ -5688,6 +5779,9 @@ int nh3d_set_atlas_sampler(const Nh3dHost *h, int wrap_s, int wrap_t, int min_fi
     // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
     // its siblings (NULL = the lane was not live during this rebuild).
     if (nb[14] != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nb[14]; }
+    // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nb[15] != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nb[15]; }
     // Step 5: release the replaced OVERRIDE sampler (NULL = the host-owned
     // default - never released; the groups no longer reference the old
     // override - step 4 released every capturing group that did).
@@ -5706,10 +5800,10 @@ int nh3d_clear_atlas_sampler(const Nh3dHost *h) {
     if (g_3d_samp_ovr == NULL) return 0;   // already default: no-op
     WGPUSampler osamp = g_3d_samp_ovr;
     g_3d_samp_ovr = NULL;
-    WGPUBindGroup nb[15];
+    WGPUBindGroup nb[16];
     if (!nh3d_atlas_samp_rebuild(h, nb)) {
         g_3d_samp_ovr = osamp;
-        nh3d_atlas_samp_release15(nb);
+        nh3d_atlas_samp_release16(nb);
         return 1;
     }
     if (nb[0] != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb[0]; }
@@ -5729,6 +5823,9 @@ int nh3d_clear_atlas_sampler(const Nh3dHost *h) {
     // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
     // its siblings (NULL = the lane was not live during this rebuild).
     if (nb[14] != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nb[14]; }
+    // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nb[15] != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nb[15]; }
     wgpuSamplerRelease(osamp);
     return 0;
 }
@@ -5759,13 +5856,13 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     else if (kind == 2) { osamp = g_3d_slot_occ_samp; g_3d_slot_occ_samp = nsamp; }
     else                { osamp = g_3d_slot_emi_samp; g_3d_slot_emi_samp = nsamp; }
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0)) {
         if (kind == 0)      { g_3d_slot_mr_samp = osamp; }
         else if (kind == 1) { g_3d_slot_nrm_samp = osamp; }
         else if (kind == 2) { g_3d_slot_occ_samp = osamp; }
         else                { g_3d_slot_emi_samp = osamp; }
-        nh3d_slot_release10(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0);
+        nh3d_slot_release11(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0);
         wgpuSamplerRelease(nsamp);
         return 1;
     }
@@ -5782,6 +5879,9 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
     // its siblings (NULL = the lane was not live during this rebuild).
     if (nuu0 != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nuu0; }
+    // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nsc0 != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nsc0; }
     // Step 5: release the replaced OVERRIDE sampler (NULL = host-owned default).
     if (osamp != NULL) wgpuSamplerRelease(osamp);
     return 0;
@@ -5804,13 +5904,13 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     else if (kind == 1) { g_3d_slot_nrm_samp = NULL; }
     else if (kind == 2) { g_3d_slot_occ_samp = NULL; }
     else                { g_3d_slot_emi_samp = NULL; }
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0)) {
         if (kind == 0)      { g_3d_slot_mr_samp = cur; }
         else if (kind == 1) { g_3d_slot_nrm_samp = cur; }
         else if (kind == 2) { g_3d_slot_occ_samp = cur; }
         else                { g_3d_slot_emi_samp = cur; }
-        nh3d_slot_release10(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0);
+        nh3d_slot_release11(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -5825,6 +5925,9 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
     // its siblings (NULL = the lane was not live during this rebuild).
     if (nuu0 != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nuu0; }
+    // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nsc0 != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nsc0; }
     wgpuSamplerRelease(cur);
     return 0;
 }
@@ -13714,6 +13817,315 @@ static const char kSkinRenderAlphaUv1Wgsl[] =
     "    return vec4f(c, cov);\n"
     "}\n";
 
+// ---- Arc C deepening part 28 (skinned CASCADE consumption): the FOUR cascade
+// skin RENDER variants. THE DESIGN (the mesh lane's part-20 dedicated-layout
+// precedent applied to the skinning lane): a PARALLEL cascade lane - these
+// SEPARATE source strings (the round-103/R135 variant-isolation precedent: the
+// four BINARY module strings above are NEVER touched by this lane, so every
+// knob-OFF consumer stays byte-identical BY CONSTRUCTION) over a DEDICATED
+// 9-entry bind-group layout (g_3d_skinr_casc_blay) + a DEDICATED bind group
+// (g_3d_skinr_bg_casc) + a DEDICATED 16B CascU uniform (g_3d_skinr_cascub -
+// the stride-32 cascade lane's g_3d_cascub stays untouched). BINDING TABLE
+// (the layout's single source of truth - the entry order MIRRORS it EXACTLY,
+// the R143 silent-wrong class): 0 su (V|F - vp AND lvp ride the vertex stage),
+// 1 shadow_tex0 (cascade RANGE-0 view), 2 shadow_tex1 (cascade RANGE-1 view),
+// 3 csamp (comparison), 4 biasu, 5 matu, 6 tex (atlas), 7 samp (filtering),
+// 8 casc (CascU). The BINARY map is NOT bound here (the cascade stage samples
+// ONLY the two range maps - the fs_mesh_cascade convention verbatim). THE
+// SHADOW BLOCK: the fs_mesh_cascade selection + crossfade VERBATIM (op order
+// included - the per-range rz mappings, the biased reference per range, the
+// boundary crossfade); vd = casc.near + lsp.z * (casc.far - casc.near) rides
+// the slot's FULL-RANGE lvp AFFINE-EXACTLY under the ortho projection (the
+// binary lane's vs_skin already carries the full-range lvp - UNCHANGED, the
+// R153 feasibility point-1 confirmation). Everything ELSE (material
+// composition / unlit bypass / coverage / uv routing) is VERBATIM from the
+// corresponding binary variant - ONE shading vocabulary across all eight skin
+// pipelines. SELECTION (the render entry): the cascade dimension rides the
+// engine's SHARED slot-0 cascade knob g_3d_shl_casc_on[0] (the skin lane READS
+// the standing knob and carries NO knob of its own - the bias-knob policy
+// verbatim); DEFAULT OFF -> the binary lane BYTE-IDENTICAL.
+static const char kSkinRenderCascWgsl[] =
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  lvp: mat4x4<f32>,\n"
+    "};\n"
+    // CascU: four plain f32 fields (the FogP/MatU no-padding-trap pattern;
+    // offsets 0..12, size 16 - the C-side upload order matches exactly):
+    // near/far = the slot's FULL-RANGE view distances (the routing
+    // linearization), mid = the split distance, band = the blend-band
+    // half-width (all derived from the slot's CURRENT state at upload time).
+    "struct CascU { near: f32, far: f32, mid: f32, band: f32 };\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@group(0) @binding(1) var shadow_tex0: texture_depth_2d;\n"
+    "@group(0) @binding(2) var shadow_tex1: texture_depth_2d;\n"
+    "@group(0) @binding(3) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(4) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(5) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(6) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(7) var samp: sampler;\n"
+    "@group(0) @binding(8) var<uniform> casc: CascU;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
+    "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    // fs_skin_casc: the fs_skin body with the single binary textureSampleCompare
+    // replaced by the fs_mesh_cascade selection + crossfade (the material
+    // composition / unlit bypass / output alpha VERBATIM - the lit path's
+    // lighting term unchanged).
+    "@fragment fn fs_skin_casc(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv);\n"
+    "    var alb = su.color.rgb;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let vd = casc.near + i.lsp.z * (casc.far - casc.near);\n"
+    "    var sh = 0.0;\n"
+    "    if (vd < casc.mid - casc.band) {\n"
+    "        let rz = (vd - casc.near) / (casc.mid + casc.band - casc.near);\n"
+    "        sh = textureSampleCompare(shadow_tex0, csamp, suv, rz - biasu.bias);\n"
+    "    } else if (vd > casc.mid + casc.band) {\n"
+    "        let rz = (vd - (casc.mid - casc.band)) / (casc.far - (casc.mid - casc.band));\n"
+    "        sh = textureSampleCompare(shadow_tex1, csamp, suv, rz - biasu.bias);\n"
+    "    } else {\n"
+    "        let t = clamp((vd - (casc.mid - casc.band)) / (2.0 * casc.band), 0.0, 1.0);\n"
+    "        let rz0 = (vd - casc.near) / (casc.mid + casc.band - casc.near);\n"
+    "        let rz1 = (vd - (casc.mid - casc.band)) / (casc.far - (casc.mid - casc.band));\n"
+    "        let s0 = textureSampleCompare(shadow_tex0, csamp, suv, rz0 - biasu.bias);\n"
+    "        let s1 = textureSampleCompare(shadow_tex1, csamp, suv, rz1 - biasu.bias);\n"
+    "        sh = s0 + (s1 - s0) * t;\n"
+    "    }\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, su.color.a);\n"
+    "}\n";
+
+// PART 28: the TRANSPARENT cascade variant - the kSkinRenderAlphaWgsl body with
+// the SAME cascade substitution (fs_skin_alpha_casc: the coverage composition
+// rides the output alpha on EVERY return path EXACTLY as fs_skin_alpha does;
+// the lit path's shadow term becomes the cascade selection + crossfade).
+static const char kSkinRenderAlphaCascWgsl[] =
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  lvp: mat4x4<f32>,\n"
+    "};\n"
+    "struct CascU { near: f32, far: f32, mid: f32, band: f32 };\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@group(0) @binding(1) var shadow_tex0: texture_depth_2d;\n"
+    "@group(0) @binding(2) var shadow_tex1: texture_depth_2d;\n"
+    "@group(0) @binding(3) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(4) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(5) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(6) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(7) var samp: sampler;\n"
+    "@group(0) @binding(8) var<uniform> casc: CascU;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
+    "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    // fs_skin_alpha_casc: the fs_skin_alpha body with the cascade substitution
+    // (the coverage composition + both return paths VERBATIM).
+    "@fragment fn fs_skin_alpha_casc(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv);\n"
+    "    var alb = su.color.rgb;\n"
+    "    var cov = su.color.a;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let vd = casc.near + i.lsp.z * (casc.far - casc.near);\n"
+    "    var sh = 0.0;\n"
+    "    if (vd < casc.mid - casc.band) {\n"
+    "        let rz = (vd - casc.near) / (casc.mid + casc.band - casc.near);\n"
+    "        sh = textureSampleCompare(shadow_tex0, csamp, suv, rz - biasu.bias);\n"
+    "    } else if (vd > casc.mid + casc.band) {\n"
+    "        let rz = (vd - (casc.mid - casc.band)) / (casc.far - (casc.mid - casc.band));\n"
+    "        sh = textureSampleCompare(shadow_tex1, csamp, suv, rz - biasu.bias);\n"
+    "    } else {\n"
+    "        let t = clamp((vd - (casc.mid - casc.band)) / (2.0 * casc.band), 0.0, 1.0);\n"
+    "        let rz0 = (vd - casc.near) / (casc.mid + casc.band - casc.near);\n"
+    "        let rz1 = (vd - (casc.mid - casc.band)) / (casc.far - (casc.mid - casc.band));\n"
+    "        let s0 = textureSampleCompare(shadow_tex0, csamp, suv, rz0 - biasu.bias);\n"
+    "        let s1 = textureSampleCompare(shadow_tex1, csamp, suv, rz1 - biasu.bias);\n"
+    "        sh = s0 + (s1 - s0) * t;\n"
+    "    }\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, cov);\n"
+    "}\n";
+
+// PART 28: the OPAQUE uv1 cascade variant - the kSkinRenderUv1Wgsl body with
+// the SAME cascade substitution (fs_skin_uv1_casc: the gated atlas sample
+// riding i.uv1 + the cascade shadow block; everything else VERBATIM).
+static const char kSkinRenderUv1CascWgsl[] =
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f, @location(3) uv1: vec2f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  lvp: mat4x4<f32>,\n"
+    "};\n"
+    "struct CascU { near: f32, far: f32, mid: f32, band: f32 };\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@group(0) @binding(1) var shadow_tex0: texture_depth_2d;\n"
+    "@group(0) @binding(2) var shadow_tex1: texture_depth_2d;\n"
+    "@group(0) @binding(3) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(4) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(5) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(6) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(7) var samp: sampler;\n"
+    "@group(0) @binding(8) var<uniform> casc: CascU;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
+    "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
+    "    o.uv1 = uv1;\n"
+    "    return o;\n"
+    "}\n"
+    // fs_skin_uv1_casc: the fs_skin_uv1 body with the cascade substitution (the
+    // uv1-routed atlas sample VERBATIM).
+    "@fragment fn fs_skin_uv1_casc(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv1);\n"
+    "    var alb = su.color.rgb;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let vd = casc.near + i.lsp.z * (casc.far - casc.near);\n"
+    "    var sh = 0.0;\n"
+    "    if (vd < casc.mid - casc.band) {\n"
+    "        let rz = (vd - casc.near) / (casc.mid + casc.band - casc.near);\n"
+    "        sh = textureSampleCompare(shadow_tex0, csamp, suv, rz - biasu.bias);\n"
+    "    } else if (vd > casc.mid + casc.band) {\n"
+    "        let rz = (vd - (casc.mid - casc.band)) / (casc.far - (casc.mid - casc.band));\n"
+    "        sh = textureSampleCompare(shadow_tex1, csamp, suv, rz - biasu.bias);\n"
+    "    } else {\n"
+    "        let t = clamp((vd - (casc.mid - casc.band)) / (2.0 * casc.band), 0.0, 1.0);\n"
+    "        let rz0 = (vd - casc.near) / (casc.mid + casc.band - casc.near);\n"
+    "        let rz1 = (vd - (casc.mid - casc.band)) / (casc.far - (casc.mid - casc.band));\n"
+    "        let s0 = textureSampleCompare(shadow_tex0, csamp, suv, rz0 - biasu.bias);\n"
+    "        let s1 = textureSampleCompare(shadow_tex1, csamp, suv, rz1 - biasu.bias);\n"
+    "        sh = s0 + (s1 - s0) * t;\n"
+    "    }\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, su.color.a);\n"
+    "}\n";
+
+// PART 28: the TRANSPARENT uv1 cascade variant - the kSkinRenderAlphaUv1Wgsl
+// body with the SAME cascade substitution (fs_skin_alpha_uv1_casc: the coverage
+// composition + the uv1-routed base sample VERBATIM).
+static const char kSkinRenderAlphaUv1CascWgsl[] =
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f, @location(3) uv1: vec2f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  lvp: mat4x4<f32>,\n"
+    "};\n"
+    "struct CascU { near: f32, far: f32, mid: f32, band: f32 };\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@group(0) @binding(1) var shadow_tex0: texture_depth_2d;\n"
+    "@group(0) @binding(2) var shadow_tex1: texture_depth_2d;\n"
+    "@group(0) @binding(3) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(4) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(5) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(6) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(7) var samp: sampler;\n"
+    "@group(0) @binding(8) var<uniform> casc: CascU;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
+    "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
+    "    o.uv1 = uv1;\n"
+    "    return o;\n"
+    "}\n"
+    // fs_skin_alpha_uv1_casc: the fs_skin_alpha_uv1 body with the cascade
+    // substitution (the coverage composition + the uv1-routed base sample
+    // VERBATIM).
+    "@fragment fn fs_skin_alpha_uv1_casc(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv1);\n"
+    "    var alb = su.color.rgb;\n"
+    "    var cov = su.color.a;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let vd = casc.near + i.lsp.z * (casc.far - casc.near);\n"
+    "    var sh = 0.0;\n"
+    "    if (vd < casc.mid - casc.band) {\n"
+    "        let rz = (vd - casc.near) / (casc.mid + casc.band - casc.near);\n"
+    "        sh = textureSampleCompare(shadow_tex0, csamp, suv, rz - biasu.bias);\n"
+    "    } else if (vd > casc.mid + casc.band) {\n"
+    "        let rz = (vd - (casc.mid - casc.band)) / (casc.far - (casc.mid - casc.band));\n"
+    "        sh = textureSampleCompare(shadow_tex1, csamp, suv, rz - biasu.bias);\n"
+    "    } else {\n"
+    "        let t = clamp((vd - (casc.mid - casc.band)) / (2.0 * casc.band), 0.0, 1.0);\n"
+    "        let rz0 = (vd - casc.near) / (casc.mid + casc.band - casc.near);\n"
+    "        let rz1 = (vd - (casc.mid - casc.band)) / (casc.far - (casc.mid - casc.band));\n"
+    "        let s0 = textureSampleCompare(shadow_tex0, csamp, suv, rz0 - biasu.bias);\n"
+    "        let s1 = textureSampleCompare(shadow_tex1, csamp, suv, rz1 - biasu.bias);\n"
+    "        sh = s0 + (s1 - s0) * t;\n"
+    "    }\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, cov);\n"
+    "}\n";
+
 // Skinning-lane module state (all DEFAULT to the byte-neutral values: nothing
 // compiled, no buffers - consumers that never call the part-5 entries are
 // byte-identical by construction; the lane has NO draw-path interaction until
@@ -13760,6 +14172,26 @@ static WGPUBindGroup g_3d_skinr_bg = NULL;
 static WGPURenderPipeline g_3d_pipe_skinuv1 = NULL;        // Arc C part 24: opaque base-uv1 variant (lazy; retryable - no latch, the nh3d_skinalpha_ensure shape)
 static WGPURenderPipeline g_3d_pipe_skinuv1alpha = NULL;   // Arc C part 24: transparent base-uv1 variant (lazy; retryable)
 static WGPUBuffer g_3d_skin_vpub = NULL;    // SkinU uniform (PART 8: 176B - vp@0, color@64, light@80..95, ambient@96..111, lvp@112..175)
+// ---- Arc C deepening part 28 (skinned CASCADE consumption): the skinning
+// lane's DEDICATED cascade-lane resources. Shape: the mesh lane's part-20
+// casc_uv1 dedicated-layout precedent - a SEPARATE layout + bind group +
+// CascU buffer over the skinning lane's own resource set (the stride-32
+// cascade lane's g_3d_cascub stays untouched; nh3d_casc_ensure is NEVER called
+// from this path). The four pipeline variants are lazy + retryable (NO failed
+// latch - the nh3d_skinalpha_ensure shape: a failed creation fails ONLY the
+// cascade draw closed, rc 1, and retries on the next call; the binary lane is
+// never poisoned by a cascade-lane failure). g_3d_skinr_casc_ready is set LAST
+// inside nh3d_skinr_casc_ensure so a partial failure can never expose a
+// half-built state.
+static WGPUBindGroupLayout g_3d_skinr_casc_blay = NULL;    // dedicated 9-entry cascade layout (resize site 19 / slot-rebuild 11th / atlas-sampler-rebuild 16th)
+static WGPUPipelineLayout g_3d_skinr_casc_play = NULL;     // single-group pipeline layout over the dedicated layout
+static WGPUBindGroup g_3d_skinr_bg_casc = NULL;            // shared cascade bind group (ALL FOUR cascade variants wrap it)
+static WGPUBuffer g_3d_skinr_cascub = NULL;                // DEDICATED 16B CascU uniform {near, far, mid, band} (per-draw upload)
+static int g_3d_skinr_casc_ready = 0;                      // layout/play/cascub/bg built (set LAST)
+static WGPURenderPipeline g_3d_pipe_skincasc = NULL;       // opaque binary cascade variant (lazy; retryable)
+static WGPURenderPipeline g_3d_pipe_skincascalpha = NULL;  // transparent binary cascade variant (lazy; retryable)
+static WGPURenderPipeline g_3d_pipe_skincascuv1 = NULL;    // opaque uv1 cascade variant (lazy; retryable)
+static WGPURenderPipeline g_3d_pipe_skincascuv1alpha = NULL; // transparent uv1 cascade variant (lazy; retryable)
 // PART 10 (Arc C deepening part 10): the skinning-lane material state. The
 // TEXTURE gate (DEFAULT OFF = byte-inert - the neutrality mechanism for the
 // atlas multiply; see kSkinRenderWgsl's TEXTURE GATING record). The emission/
@@ -14616,6 +15048,474 @@ static int nh3d_skinuv1alpha_ensure(const Nh3dHost *h) {
     return 1;
 }
 
+/// Arc C deepening part 28 (skinned CASCADE consumption): lazy one-time setup
+/// of the skinning lane's DEDICATED cascade resources (INTERNAL). Shape: the
+/// mesh lane's part-20 nh3d_casc_uv1_ensure dedicated-layout precedent over the
+/// skinning lane's own resource set - the DEDICATED 16B CascU uniform buffer
+/// (g_3d_skinr_cascub; the stride-32 cascade lane's g_3d_cascub stays
+/// untouched), the DEDICATED 9-entry bind-group layout (g_3d_skinr_casc_blay:
+/// 0 su uniform V|F; 1/2 the TWO cascade depth views F; 3 comparison sampler F;
+/// 4 BiasU F; 5 MatU F; 6 atlas texture F; 7 filtering sampler F; 8 CascU F),
+/// the pipeline layout, and the shared cascade bind group (g_3d_skinr_bg_casc)
+/// that ALL FOUR cascade pipeline variants wrap (the binary lane's
+/// g_3d_skinr_play/g_3d_skinr_bg sharing shape extended to the cascade
+/// dimension). THE ENTRY ORDER MIRRORS THE LAYOUT EXACTLY (the R143 silent-wrong
+/// class: the layout above is the single source of truth). PRECONDITION: the
+/// binary render lane LIVE (g_3d_skinr_ready - the caller ensures it first) AND
+/// slot 0's cascade resources exist (nh3d_shadow_ensure_cascade - the bind group
+/// captures BOTH views; the same precondition shape as nh3d_casc_ensure). Every
+/// shader-sensitive creation is GATED on the engine-wide error counter (the
+/// R117 Phase-0 contract); the buffer/layout creations are CPU-side descriptor
+/// validation (NULL = device-loss class, checked without a gate but still
+/// failing closed). NO failed latch (the nh3d_skinalpha_ensure shape: a failed
+/// creation fails ONLY the cascade draw closed - rc 1 - and retries on the next
+/// call; the binary lane is never poisoned). Called ONLY from the four cascade
+/// pipeline ensures - the default path never reaches it. Single-threaded-main
+/// assumption matches the module.
+static int nh3d_skinr_casc_ensure(const Nh3dHost *h) {
+    if (g_3d_skinr_casc_ready) return 1;
+    if (!g_3d_skinr_ready || g_3d_skinr_play == NULL) return 0;   // binary lane not live
+    if (h->device == NULL) return 0;
+    if (g_3d_skin_vpub == NULL) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_svsamp == NULL || g_3d_biasub == NULL || g_3d_matub == NULL) return 0;
+    // Slot 0's cascade resource set must exist (the bind group captures BOTH
+    // views - the nh3d_casc_ensure precondition verbatim).
+    if (!nh3d_shadow_ensure_cascade(h, 0)) return 0;
+    if (g_3d_shviewc[0][0] == NULL || g_3d_shviewc[0][1] == NULL) return 0;
+    int gen0 = nh3d_error_gen();
+    // The DEDICATED CascU uniform buffer (16B: four plain f32 fields - no
+    // padding trap; the C-side upload order matches exactly - the
+    // g_3d_cascuv1_cb shape verbatim, counter-gated).
+    WGPUBufferDescriptor cbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    cbd.size = 16;
+    cbd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    WGPUBuffer cub = wgpuDeviceCreateBuffer(h->device, &cbd);
+    if (cub == NULL || nh3d_error_gen() != gen0) {
+        if (cub != NULL) wgpuBufferRelease(cub);
+        return 0;   // NO latch (retryable)
+    }
+    // The DEDICATED 9-entry layout (the binding table documented at
+    // kSkinRenderCascWgsl's header - the single source of truth for the entry
+    // order below; binding 0 keeps Vertex|Fragment because vs_skin AND the
+    // fragment stage both read the SkinU uniform).
+    WGPUBindGroupLayoutEntry ce[9];
+    ce[0] = (WGPUBindGroupLayoutEntry){ .binding = 0,
+        .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    ce[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    ce[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    ce[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
+    ce[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    ce[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    ce[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    ce[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    ce[8] = (WGPUBindGroupLayoutEntry){ .binding = 8, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor cbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    cbld.entries = ce;
+    cbld.entryCount = 9;
+    WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &cbld);
+    if (blay == NULL || nh3d_error_gen() != gen0) {
+        if (blay != NULL) wgpuBindGroupLayoutRelease(blay);
+        wgpuBufferRelease(cub);
+        return 0;   // NO latch (retryable)
+    }
+    WGPUPipelineLayoutDescriptor cplld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    cplld.bindGroupLayoutCount = 1;
+    cplld.bindGroupLayouts = &blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &cplld);
+    if (play == NULL || nh3d_error_gen() != gen0) {
+        if (play != NULL) wgpuPipelineLayoutRelease(play);
+        wgpuBindGroupLayoutRelease(blay);
+        wgpuBufferRelease(cub);
+        return 0;   // NO latch (retryable)
+    }
+    // GATED bind-group creation (the usage-validation window - the R126/R127
+    // bad-usage finding). NINE entries - the entry order MIRRORS THE LAYOUT
+    // EXACTLY (the R143 silent-wrong class). The material/atlas/sampler handles
+    // are recaptured LIVE (resolution- and sampler-stable, the nh3d_rebind_skin
+    // precedent); the non-NULL precondition is checked at the function top.
+    WGPUBindGroupEntry cge[9];
+    cge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_skin_vpub, .offset = 0, .size = 176 };
+    cge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = g_3d_shviewc[0][0] };
+    cge[2] = (WGPUBindGroupEntry){ .binding = 2, .textureView = g_3d_shviewc[0][1] };
+    cge[3] = (WGPUBindGroupEntry){ .binding = 3, .sampler = g_3d_svsamp };
+    cge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    cge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    cge[6] = (WGPUBindGroupEntry){ .binding = 6, .textureView = h->atlas_view };
+    cge[7] = (WGPUBindGroupEntry){ .binding = 7, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
+    cge[8] = (WGPUBindGroupEntry){ .binding = 8, .buffer = cub, .offset = 0, .size = 16 };
+    WGPUBindGroupDescriptor cbgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    cbgd.layout = blay;
+    cbgd.entries = cge;
+    cbgd.entryCount = 9;
+    int gen2 = nh3d_error_gen();
+    WGPUBindGroup bgc = wgpuDeviceCreateBindGroup(h->device, &cbgd);
+    if (bgc == NULL || nh3d_error_gen() != gen2) {
+        if (bgc != NULL) wgpuBindGroupRelease(bgc);
+        wgpuPipelineLayoutRelease(play);
+        wgpuBindGroupLayoutRelease(blay);
+        wgpuBufferRelease(cub);
+        return 0;   // NO latch (retryable)
+    }
+    // Clean window: commit the locals to the globals. g_3d_skinr_casc_ready is
+    // set LAST so a partial failure can never expose a half-built state.
+    g_3d_skinr_casc_blay = blay;
+    g_3d_skinr_casc_play = play;
+    g_3d_skinr_cascub = cub;
+    g_3d_skinr_bg_casc = bgc;
+    g_3d_skinr_casc_ready = 1;
+    return 1;
+}
+
+/// Arc C deepening part 28: rebuild helper is nh3d_rebind_skin_casc (defined
+/// near nh3d_rebind_skin - the resize/slot/atlas-sampler rebuild paths reach it
+/// through the forward declaration at the file's top). The FOUR cascade pipeline
+/// ensures below each mirror their BINARY sibling's shape VERBATIM (vertex
+/// state / blend / depth-stencil / cull) with THREE changes: the cascade module
+/// string + fragment entry, the DEDICATED g_3d_skinr_casc_play layout, and the
+/// nh3d_skinr_casc_ensure precondition. Each is lazy + retryable (NO failed
+/// latch - the nh3d_skinalpha_ensure shape); g_3d_pipe_skin* is committed LAST.
+/// Called ONLY from nh3d_compute_skin_render's cascade routing - the default
+/// path never reaches them.
+
+/// PART 28: lazy one-time setup of the OPAQUE binary cascade variant. Vertex
+/// state IDENTICAL to the binary variant (stride 32, three standing attributes
+/// - vs_skin is verbatim from kSkinRenderCascWgsl); NO blend state (the opaque
+/// convention); depth WRITE ENABLED + Less (the binary variant's shape
+/// verbatim); cull None (the witness strip may flip winding under rotation).
+static int nh3d_skincasc_ensure(const Nh3dHost *h) {
+    if (g_3d_pipe_skincasc != NULL) return 1;
+    if (!nh3d_skinr_casc_ensure(h)) return 0;
+    if (h->device == NULL) return 0;
+    // GATED module creation (the naga parse window).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderCascWgsl;
+    wsl.code.length = strlen(kSkinRenderCascWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-casc-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32;
+    vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3;
+    vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 1;
+    vstate.buffers = &vbl;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin_casc");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render-casc");
+    rpd.layout = g_3d_skinr_casc_play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    // Clean window: commit + release our module handle (the pipeline holds its
+    // own reference).
+    g_3d_pipe_skincasc = pipe;
+    wgpuShaderModuleRelease(mod);
+    return 1;
+}
+
+/// PART 28: lazy one-time setup of the TRANSPARENT binary cascade variant - the
+/// nh3d_skinalpha_ensure shape with the cascade module: STRAIGHT-alpha src-over
+/// blend (SrcAlpha / OneMinusSrcAlpha / Add) + depth WRITE DISABLED (the TEST
+/// retained - the sw3d transparent-does-not-write-depth convention).
+static int nh3d_skincascalpha_ensure(const Nh3dHost *h) {
+    if (g_3d_pipe_skincascalpha != NULL) return 1;
+    if (!nh3d_skinr_casc_ensure(h)) return 0;
+    if (h->device == NULL) return 0;
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderAlphaCascWgsl;
+    wsl.code.length = strlen(kSkinRenderAlphaCascWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-casc-alpha-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32;
+    vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3;
+    vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 1;
+    vstate.buffers = &vbl;
+    // THE BLEND STATE (the binary alpha variant's shape verbatim): STRAIGHT-
+    // alpha src-over.
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
+    bc.srcFactor = WGPUBlendFactor_SrcAlpha;
+    bc.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    bc.operation = WGPUBlendOperation_Add;
+    WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+    bs.color = bc;
+    bs.alpha = bc;
+    cts.blend = &bs;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin_alpha_casc");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render-casc-alpha");
+    rpd.layout = g_3d_skinr_casc_play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_False;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    g_3d_pipe_skincascalpha = pipe;
+    wgpuShaderModuleRelease(mod);
+    return 1;
+}
+
+/// PART 28: lazy one-time setup of the OPAQUE uv1 cascade variant - the
+/// nh3d_skinuv1_ensure shape with the cascade module: TWO-buffer vertex state
+/// (buffer 0: the standing stride-32 vout layout; buffer 1: the stride-8 vout1
+/// layout - uv1 Float32x2 @0 -> shader location 3), NO blend state, depth WRITE
+/// ENABLED + Less.
+static int nh3d_skincascuv1_ensure(const Nh3dHost *h) {
+    if (g_3d_pipe_skincascuv1 != NULL) return 1;
+    if (!nh3d_skinr_casc_ensure(h)) return 0;
+    if (h->device == NULL) return 0;
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderUv1CascWgsl;
+    wsl.code.length = strlen(kSkinRenderUv1CascWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-casc-uv1-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexAttribute vb1[1];
+    vb1[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 3 };
+    WGPUVertexBufferLayout vbl[2];
+    vbl[0].arrayStride = 32;
+    vbl[0].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[0].attributeCount = 3;
+    vbl[0].attributes = va;
+    vbl[1].arrayStride = 8;
+    vbl[1].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[1].attributeCount = 1;
+    vbl[1].attributes = vb1;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 2;
+    vstate.buffers = vbl;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin_uv1_casc");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render-casc-uv1");
+    rpd.layout = g_3d_skinr_casc_play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    g_3d_pipe_skincascuv1 = pipe;
+    wgpuShaderModuleRelease(mod);
+    return 1;
+}
+
+/// PART 28: lazy one-time setup of the TRANSPARENT uv1 cascade variant - the
+/// nh3d_skinuv1alpha_ensure shape with the cascade module: the SAME two-buffer
+/// vertex state, STRAIGHT-alpha src-over blend, depth WRITE DISABLED + Less
+/// retained.
+static int nh3d_skincascuv1alpha_ensure(const Nh3dHost *h) {
+    if (g_3d_pipe_skincascuv1alpha != NULL) return 1;
+    if (!nh3d_skinr_casc_ensure(h)) return 0;
+    if (h->device == NULL) return 0;
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderAlphaUv1CascWgsl;
+    wsl.code.length = strlen(kSkinRenderAlphaUv1CascWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-casc-uv1-alpha-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexAttribute vb1[1];
+    vb1[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 3 };
+    WGPUVertexBufferLayout vbl[2];
+    vbl[0].arrayStride = 32;
+    vbl[0].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[0].attributeCount = 3;
+    vbl[0].attributes = va;
+    vbl[1].arrayStride = 8;
+    vbl[1].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[1].attributeCount = 1;
+    vbl[1].attributes = vb1;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 2;
+    vstate.buffers = vbl;
+    // THE BLEND STATE (the binary alpha variant's shape verbatim): STRAIGHT-
+    // alpha src-over.
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
+    bc.srcFactor = WGPUBlendFactor_SrcAlpha;
+    bc.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    bc.operation = WGPUBlendOperation_Add;
+    WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+    bs.color = bc;
+    bs.alpha = bc;
+    cts.blend = &bs;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin_alpha_uv1_casc");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render-casc-uv1-alpha");
+    rpd.layout = g_3d_skinr_casc_play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_False;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    g_3d_pipe_skincascuv1alpha = pipe;
+    wgpuShaderModuleRelease(mod);
+    return 1;
+}
+
 int nh3d_compute_skin_setup(const Nh3dHost *h, const float *verts, uint64_t nv,
                             const float *attrs, const float *invbind, uint64_t ninv,
                             const uint16_t *idx, uint64_t ni) {
@@ -14917,9 +15817,52 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     // uv1 variant fails THIS draw closed (rc 1; no latch - the
     // nh3d_skinalpha_ensure shape).
     int base_uv1_eff = (g_3d_base_tex_uv1 != 0) && g_3d_skin_uv1_present;
+    // Arc C deepening part 28 (skinned CASCADE consumption): the CASCADE
+    // dimension - the engine's SHARED slot-0 cascade knob g_3d_shl_casc_on[0]
+    // (the skin lane READS the standing knob and carries NO knob of its own -
+    // the bias-knob policy verbatim; the lane's slot scope is slot 0, matching
+    // the binary shadow-slot variant's scope). When ON, THIS draw routes through
+    // the DEDICATED cascade lane (the 9-entry layout + g_3d_skinr_bg_casc + the
+    // four lazy cascade pipeline variants - the fs_mesh_cascade selection +
+    // crossfade over the slot's TWO cascade range maps); when OFF (the DEFAULT),
+    // the binary lane runs BYTE-IDENTICALLY (the selection rule never routes it
+    // to the cascade lane; the cascade module strings are NEVER compiled unless
+    // the knob is first enabled with a skin render - the round-103 variant-
+    // isolation precedent). The CascU upload carries the split DERIVED from the
+    // slot's CURRENT near/far + blend at call time (one source of truth - a
+    // later volume set retunes it automatically; the mesh lane's cascade branch
+    // convention verbatim). A device rejecting a cascade resource fails THIS
+    // draw closed (rc 1; no latch - the nh3d_skinalpha_ensure shape). The eight-
+    // way selection: (alpha < 1.0 ? transparent : opaque) x (base_uv1_eff ? uv1
+    // : binary) x (casc_eff ? cascade : binary).
+    int casc_eff = g_3d_shl_casc_on[0];
     WGPURenderPipeline pipe = g_3d_pipe_skin;
     int use_uv1buf = 0;
-    if (color[3] < 1.0f) {
+    if (casc_eff) {
+        if (!nh3d_skinr_casc_ensure(h)) return 1;
+        float scu[4];
+        nh3d_cascade_params_at(0, scu);
+        wgpuQueueWriteBuffer(h->queue, g_3d_skinr_cascub, 0, scu, 16u);
+        if (color[3] < 1.0f) {
+            if (base_uv1_eff) {
+                if (!nh3d_skincascuv1alpha_ensure(h)) return 1;
+                pipe = g_3d_pipe_skincascuv1alpha;
+                use_uv1buf = 1;
+            } else {
+                if (!nh3d_skincascalpha_ensure(h)) return 1;
+                pipe = g_3d_pipe_skincascalpha;
+            }
+        } else {
+            if (base_uv1_eff) {
+                if (!nh3d_skincascuv1_ensure(h)) return 1;
+                pipe = g_3d_pipe_skincascuv1;
+                use_uv1buf = 1;
+            } else {
+                if (!nh3d_skincasc_ensure(h)) return 1;
+                pipe = g_3d_pipe_skincasc;
+            }
+        }
+    } else if (color[3] < 1.0f) {
         if (base_uv1_eff) {
             if (!nh3d_skinuv1alpha_ensure(h)) return 1;
             pipe = g_3d_pipe_skinuv1alpha;
@@ -15067,7 +16010,12 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     // PART 10: the selected pipeline (opaque binary by default; the transparent
     // variant when color.a < 1.0 - the selection above).
     wgpuRenderPassEncoderSetPipeline(rp, pipe);
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_skinr_bg, 0, NULL);
+    // Arc C deepening part 28: the cascade routing binds the DEDICATED cascade
+    // bind group (g_3d_skinr_bg_casc - the 9-entry layout); the binary routing
+    // binds the STANDING group BYTE-IDENTICALLY (the selection mirrors the
+    // pipeline selection exactly - casc_eff was computed by the SAME routing
+    // above).
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, casc_eff ? g_3d_skinr_bg_casc : g_3d_skinr_bg, 0, NULL);
     wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_skin_vout, 0, (size_t)g_3d_skin_nv * 32u);
     // Arc C part 24: the SECOND vertex buffer (the stride-8 vout1 passthrough
     // output) rides ONLY the uv1 variants - the binary pipelines declare ONE

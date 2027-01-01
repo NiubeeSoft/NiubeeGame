@@ -5028,4 +5028,76 @@ int nh3d_shadow_render_skin_at(const Nh3dHost *h, int clear_first, int slot);
 int nh3d_shadow_cascade_render_skin(const Nh3dHost *h, int clear_first);
 int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int slot);
 
+// ---- Arc C deepening part 28: SKINNED CASCADE CONSUMPTION (the skinned
+// RECEIVER side) -------------------------------------------------------------
+// The capability this section lands: the SKIN RENDER lane (nh3d_compute_skin_
+// render's fs_skin family) now CONSUMES the engine's cascade shadow maps when
+// the slot-0 cascade knob is ON - the per-range selection + boundary crossfade
+// mirroring the static lane's fs_mesh_cascade VERBATIM. Post-R153 the standing
+// gap was: "a SKINNED RECEIVER gets NO cascade modulation at all - all four
+// skin RENDER variants sample the shared slot-0 BINARY shadow map exclusively"
+// (R151 landed skinned-as-caster single-map; R152 the skinned CASCADE caster;
+// R153 closed the skinned-CASCADE-consumption SEAM for STATIC receivers as a
+// witness arc and deferred THIS capability gap to its own arc).
+//
+// DESIGN (the mesh lane's part-20 dedicated-layout precedent applied to the
+// skinning lane - a PARALLEL cascade lane, NOT an in-place extension): four
+// NEW WGSL source strings (kSkinRenderCascWgsl / kSkinRenderAlphaCascWgsl /
+// kSkinRenderUv1CascWgsl / kSkinRenderAlphaUv1CascWgsl - the round-103/R135
+// variant-isolation precedent: the four BINARY module strings are NEVER touched
+// by this lane) over a DEDICATED 9-entry bind-group layout (g_3d_skinr_casc_
+// blay: 0 su V|F; 1/2 the TWO cascade range views F; 3 comparison sampler F;
+// 4 BiasU F; 5 MatU F; 6 atlas texture F; 7 filtering sampler F; 8 CascU F), a
+// DEDICATED bind group (g_3d_skinr_bg_casc - ALL FOUR cascade pipeline variants
+// wrap it, the binary lane's sharing shape extended), a DEDICATED 16B CascU
+// uniform (g_3d_skinr_cascub - the stride-32 cascade lane's g_3d_cascub stays
+// untouched; nh3d_casc_ensure is NEVER called from this path) and four lazy
+// retryable pipeline variants. The BINARY map is NOT bound on the cascade lane
+// (the cascade stage samples ONLY the two range maps - the fs_mesh_cascade
+// convention verbatim). The fragment shadow block is the fs_mesh_cascade
+// selection + crossfade VERBATIM (op order included); vd = casc.near + lsp.z *
+// (casc.far - casc.near) rides the slot's FULL-RANGE lvp AFFINE-EXACTLY under
+// the ortho projection (the binary lane's vs_skin already carries the full-
+// range lvp - UNCHANGED). Everything else (material composition / unlit bypass
+// / coverage / uv routing) is VERBATIM from the corresponding binary variant.
+//
+// ROUTING: nh3d_compute_skin_render's selection grows a THIRD dimension -
+// (alpha < 1.0 ? transparent : opaque) x (base_uv1_eff ? uv1 : binary) x
+// (casc_eff ? cascade : binary) - where casc_eff = the engine's SHARED slot-0
+// cascade knob g_3d_shl_casc_on[0] (the skin lane READS the standing knob and
+// carries NO knob of its own - the bias-knob policy verbatim; the lane's slot
+// scope is slot 0, matching the binary shadow-slot variant's scope). When ON,
+// the draw routes through the dedicated cascade lane AND the CascU upload
+// carries the split derived from the slot's CURRENT near/far + blend at call
+// time (one source of truth - the mesh lane's cascade branch convention). The
+// skin lane sits OUTSIDE the mesh lane's MRT/USER/PBR precedence chain
+// entirely (a dedicated pipeline), so the cascade knob is the ONLY additional
+// dimension here (no higher-priority knobs to exclude - the part-10 documented
+// deferral's rationale carries over).
+//
+// REBUILD PARTICIPATION (the twelve-site audit family extended): the dedicated
+// cascade bind group captures BOTH slot-0 cascade views, so it JOINS all three
+// rebuild paths exactly like the mesh lane's part-20 casc_uv1 group: scene-
+// resize site 19 + the slot-rebuild eleventh out-pointer + the atlas-sampler-
+// rebuild sixteenth entry (each view passed EXPLICITLY from the freshly
+// recreated set - the R105 stale-handle discipline; the rebind helper
+// nh3d_rebind_skin_casc mirrors the ensure's entries EXACTLY - the entry order
+// MIRRORS THE LAYOUT, the R143 silent-wrong class).
+//
+// NEUTRALITY: knob-gated DEFAULT OFF + absolute by construction - consumers
+// that never enable the cascade knob with a skin render run the binary lane
+// BYTE-IDENTICALLY (the selection rule never routes them to the cascade lane;
+// the cascade module strings are NEVER compiled unless the knob is first
+// enabled with a skin render; the existing 7-entry layout / rebind sites /
+// resize slots are UNTOUCHED for the binary lane). NO new public symbols
+// (internal-only routing - the R102/R104 per-host field-audit family is not
+// triggered; host.m/host_linux.c/host_win.c/host.blood/package.blood carry NO
+// change). All-lit degeneration: an all-lit cascade map reads factor 1.0 ->
+// c * 1.0 = c (the pre-part-28 unshadowed shade value-for-value). Single-
+// threaded-main assumption matches the module. Witness: scripts/host-depth-
+// check.sh SECTION SKL (split oracle + range discrimination + shadowed-vs-lit
+// pixel discrimination + absent-shadow reset + determinism) + the demo leg's
+// glb_skl_data.blood suite (cross-leg oracle identity: shadowed BLACK EXACT /
+// lit BLUE EXACT on both legs).
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */
