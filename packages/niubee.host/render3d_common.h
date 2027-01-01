@@ -161,6 +161,10 @@ int nh3d_depth_caps(const Nh3dHost *h);
 /// the per-mesh builders in runtime/mesh3d.blood produce - every mesh's
 /// indices start at 0). Absolute stream-wide indices would reference the
 /// wrong buffer slots. vert_n/idx_n must be the EXACT per-mesh counts.
+/// Arc C part 55 ENFORCES the contract C-side: any index value >= vert_n[i]
+/// refuses the WHOLE call closed (rc 1, frame untouched, BEFORE any GPU work)
+/// - the former silent rc-0-empty-draw fail-open for out-of-range index
+/// VALUES is closed (nh3d_draw_mesh_list_at inherits the enforcement).
 /// Returns 0 when all meshes drew, 1 on the first failure (remaining meshes
 /// are skipped).
 int nh3d_draw_mesh_list(const Nh3dHost *h, const float *verts, uint64_t nv,

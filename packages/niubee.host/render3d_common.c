@@ -3906,12 +3906,27 @@ int nh3d_draw_mesh_list_at(const Nh3dHost *h, const float *verts, uint64_t nv,
     // Validate every descriptor before drawing anything: fail closed means a
     // bad range must not leave a half-drawn frame on screen. The subtraction
     // guards run only after the offset <= length checks, so no underflow.
+    // Arc C part 55 (INDEX VALUE validation - the R183-reported fail-open
+    // candidate): the INDEX CONTRACT (render3d_common.h + host.blood) requires
+    // every index inside a mesh's idx sub-range to be 0-BASED RELATIVE to that
+    // sub-range (the core copies the sub-range to buffer offset 0). An
+    // out-of-range VALUE previously passed silently: the native layer dropped
+    // the whole draw (rc 0 + nothing rendered - the draft witness the R183
+    // hostmultimat arc recorded). Fail closed HERE, in the same pre-dispatch
+    // class as the range checks above: any index value >= vert_n[i] refuses
+    // the WHOLE call (rc 1, frame untouched, BEFORE any GPU work - no partial
+    // draws; no bind-group/layout change). Element-wise scan (no folded
+    // hashes); worst case NH3D_MAX_LIST_MESHES * MESH3D_MAX_IDX reads, trivial
+    // next to the per-mesh submits this validation precedes.
     uint64_t i = 0;
     while (i < nmesh) {
         if (vert_n[i] == 0 || vert_n[i] > MESH3D_MAX_VERTS) return 1;
         if (vert_off[i] > nv || vert_n[i] > nv - vert_off[i]) return 1;
         if (idx_n[i] == 0 || idx_n[i] > MESH3D_MAX_IDX) return 1;
         if (idx_off[i] > ni || idx_n[i] > ni - idx_off[i]) return 1;
+        for (uint64_t j = 0; j < idx_n[i]; j++) {
+            if ((uint64_t)idx[idx_off[i] + j] >= vert_n[i]) return 1;
+        }
         i = i + 1;
     }
     if (!nh3d_ensure(h)) return 1;

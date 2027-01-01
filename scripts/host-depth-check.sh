@@ -22563,6 +22563,210 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MMAT2 emission zero restore rc");
     CHECK(nh3d_error_gen() == mmatgen0, "MMAT error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION IDXV (Arc C deepening part 55): FAIL-CLOSED INDEX VALUE
+    // VALIDATION IN nh3d_draw_mesh_list_at - THE R183-REPORTED FAIL-OPEN
+    // CANDIDATE'S CLOSURE WITNESS. WHAT IT PINS: the INDEX CONTRACT
+    // (render3d_common.h + host.blood: every index inside a mesh's idx
+    // sub-range is 0-BASED RELATIVE to that sub-range - the core copies the
+    // sub-range to buffer offset 0) was DOCUMENTED but UNENFORCED on the
+    // index VALUES: the pre-part-55 validation checked only the offset/COUNT
+    // ranges, so an out-of-range index value passed silently and the native
+    // layer dropped the whole draw (rc 0 + NOTHING rendered - exactly the
+    // draft witness the R183 hostmultimat arc recorded in the MMAT section
+    // note above). Part 55 closes it fail-closed in nh3d_draw_mesh_list_at's
+    // PRE-DISPATCH validation loop: any index value >= vert_n[i] refuses the
+    // WHOLE call (rc 1, frame untouched, BEFORE any GPU work). This section
+    // pins BOTH sides of the boundary: refusals (rc 1 + frame-unchanged) AND
+    // acceptance of the contract's max legal index (vert_n - 1), so an
+    // over-strict or under-strict mutation fires.
+    // SCENE: the MMAT geometry shape verbatim - two half-screen clip-space
+    // quads (LEFT x in [-1,0], RIGHT x in [0,1]; identity VP; z=0.5; +Z
+    // normals; CCW-from-+Z winding; UVs in the uniform GRAY atlas region
+    // [0.25,0.375]^2) sharing ONE stride-32 vertex stream (LEFT = vertices
+    // 0..3, RIGHT = vertices 4..7) and ONE 12-entry index stream whose BOTH
+    // meshes use the SAME 0-based local indices {0,1,2,0,2,3} (the contract:
+    // each mesh's indices are relative to ITS OWN sub-range). Descriptors:
+    // vert_off={0,4}, vert_n={4,4}, idx_off={0,6}, idx_n={6,6}, nmesh=2.
+    // Fresh idxv* names: collision-scanned zero over the idxv prefix (case-
+    // insensitive) repo-wide before the first run.
+    // SEQUENCE + EXACT ORACLES:
+    //   IDXV1 baseline VALID draw (nmesh=2, all indices 0..3 < 4) -> rc 0;
+    //     composite + copy -> snapshot F0. NON-VACUITY leg: F0 must contain
+    //     >= 1 pixel differing from the scene clear color (BGRA (6,3,3,255)
+    //     = clear (0.012,0.012,0.024,1) rounded) - the unchanged-frame
+    //     oracle below is only meaningful if SOMETHING rendered.
+    //   IDXV2 CORRUPTION at mesh-1's sub-range FIRST position: idx[6] = 4
+    //     (== vert_n[1], ONE PAST the last valid vertex 3) + clear_first=1 ->
+    //     rc 1 EXACTLY, then FULL-FRAME ELEMENT-WISE compare vs F0 (NO folded
+    //     hashes): mismatch count asserted 0. The clear_first=1 flag is the
+    //     discrimination amplifier: a fail-open implementation would CLEAR
+    //     the frame and render nothing (the R183 draft behavior) -> every
+    //     pixel mismatches -> FIRES.
+    //   IDXV3 BOUNDARY-VALID: restore idx[6] = 3 (== vert_n[1] - 1, the
+    //     contract's MAX legal index) -> rc 0. Pins the refusal as
+    //     >= vert_n (not over-strict): an off-by-one mutation (`>` instead
+    //     of `>=`) accepts IDXV2's value 4 -> IDXV2's rc oracle FIRES; an
+    //     over-strict mutation rejects 3 -> IDXV3 FIRES.
+    //   IDXV4 TAIL-POSITION corruption: idx[11] (mesh-1's LAST index) = 5
+    //     (> vert_n) -> rc 1. Pins the FULL element-wise scan (a
+    //     check-only-first-index mutation returns rc 0 here -> FIRES).
+    //   IDXV5 SLOT-INDEPENDENT PRE-DISPATCH via the DIRECT indexed entry
+    //     nh3d_draw_mesh_list_at_3d: (a) control - VALID indices + slot 1 ->
+    //     rc 0 (the entry itself works in this state; without this control an
+    //     always-refusing mutation would pass vacuously); (b) corrupted
+    //     idx[6] = 4 + slot 1 -> rc 1 (validation precedes slot handling /
+    //     any slot-1 lazy bind-group work).
+    //   IDXV6 counter hygiene: nh3d_error_gen() unchanged across the section
+    //     (argument refusals do NOT touch the device error counter - the
+    //     existing convention: the range refusals never did either).
+    // DISCRIMINATION SUMMARY: missing validation -> IDXV2 rc + framediff
+    //     FIRES (clear + empty draw); clamp/skip mutations -> IDXV2 framediff
+    //     FIRES (frame changes); off-by-one `>` -> IDXV2 rc FIRES;
+    //     check-first-only -> IDXV4 FIRES; over-strict -> IDXV3 FIRES;
+    //     post-slot validation -> IDXV5b does not discriminate alone but the
+    //     control IDXV5a keeps the leg honest.
+    // SCOPE: nh3d_draw_mesh_list_at ONLY (the R183-reported candidate + the
+    //     slot-0 wrapper nh3d_draw_mesh_list inheriting it, exercised through
+    //     nh3d_draw_mesh_list_3d). The TWO SHADOW-RENDER SIBLINGS carrying
+    //     the same validation loop and the same documented contract
+    //     (nh3d_shadow_render_at, nh3d_shadow_cascade_render_at) are REPORTED
+    //     candidates, NOT fixed here - a shared-path behavior change owes its
+    //     own arc (the MMAT note's discipline). The Blood-side hd_list_valid
+    //     mirror keeps its range-only shape (it does not receive the idx
+    //     array); the C core is the authoritative enforcement boundary.
+    // STATE DEPENDENCIES: runs immediately after MMAT2, which restored the
+    //     material defaults; MMAT0 restored the standing atlas + sampler and
+    //     reset the light all-lit; no section between them re-enabled MRT /
+    //     USER / PBR / PCF / cascade. IDXV0 defensively re-establishes the
+    //     few knobs this section's draws depend on. Slot-1 shadow resources
+    //     exist from section R3 onward (IDXV5a's control).
+    // TEETH (mutation plan, fired + reverted during the arc - recorded here
+    //     per the house discipline): (A) delete the new index-value inner
+    //     loop -> IDXV2's rc + framediff oracles FIRE (the R183 fail-open
+    //     returns); (B) `>=` -> `>` (off-by-one) -> IDXV2's rc oracle FIRES
+    //     (value 4 == vert_n accepted); revert -> md5-verified byte-identical
+    //     -> green.
+    // NEUTRALITY: a NEW section appended AFTER MMAT2 (the previous LAST
+    //     section) - zero pre-existing legs touched; the baseline-vs-post
+    //     diff carries ONLY the added IDXV printf lines (every shipped
+    //     witness passes contract-valid indices - audited: all list-draw
+    //     datasets use base_v=0 per mesh, values 0..3 against vert_n=4).
+    // WIN/LINUX STATUS: NONE - internal-only (harness-script + C-core change;
+    //     no public symbol/signature changes; host.m/host_linux.c/
+    //     host_win.c/host.blood/package.blood carry NO change - the part-17..
+    //     54 finding generalized; the C-side enforcement rides the EXISTING
+    //     wrappers on every platform).
+    // ========================================================================
+
+    // ---- IDXV0. Hygiene (slim, scoped): counter baseline + the knobs this
+    // section's draws depend on re-established defensively (MMAT0/2 already
+    // left the lane clean; the oracles below are rc/diff-based, not
+    // byte-exact, so no atlas/sampler rebuild is needed).
+    int idxvgen0 = nh3d_error_gen();
+    static float idxvlA[3] = { 0.0f, 0.0f, 1.0f };   // lam = 1.0 EXACT (+Z normals)
+    CHECK(nh3d_shadow_set_light_3d(idxvlA) == 0, "IDXV0 shadow all-lit reset rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "IDXV0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "IDXV0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "IDXV0 unlit off rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "IDXV0 PBR off rc");
+
+    // The geometry: the MMAT shape verbatim (two half-screen quads, one
+    // stride-32 stream, one shared 0-based local index pattern per mesh).
+    static float idxvverts[8 * 8];
+    static uint16_t idxvidx[12];
+    {
+        static const float lx[4] = { -1.0f,  0.0f,  0.0f, -1.0f };
+        static const float rx[4] = {  0.0f,  1.0f,  1.0f,  0.0f };
+        static const float qy[4] = { -1.0f, -1.0f,  1.0f,  1.0f };
+        static const float qu[4] = { 0.25f, 0.375f, 0.375f, 0.25f };
+        static const float qv[4] = { 0.25f, 0.25f, 0.375f, 0.375f };
+        for (int k = 0; k < 4; k++) {
+            float *pl = idxvverts + k * 8;
+            pl[0] = lx[k]; pl[1] = qy[k]; pl[2] = 0.5f;
+            pl[3] = 0.0f; pl[4] = 0.0f; pl[5] = 1.0f;   // nrm +Z
+            pl[6] = qu[k]; pl[7] = qv[k];               // uv0 -> GRAY region
+            float *pr = idxvverts + (4 + k) * 8;
+            pr[0] = rx[k]; pr[1] = qy[k]; pr[2] = 0.5f;
+            pr[3] = 0.0f; pr[4] = 0.0f; pr[5] = 1.0f;
+            pr[6] = qu[k]; pr[7] = qv[k];
+        }
+        // BOTH meshes use the SAME 0-based local indices (the INDEX CONTRACT:
+        // each mesh's indices are relative to ITS OWN vertex sub-range).
+        idxvidx[0] = 0; idxvidx[1] = 1; idxvidx[2] = 2;
+        idxvidx[3] = 0; idxvidx[4] = 2; idxvidx[5] = 3;
+        idxvidx[6] = 0; idxvidx[7] = 1; idxvidx[8] = 2;
+        idxvidx[9] = 0; idxvidx[10] = 2; idxvidx[11] = 3;
+    }
+    static float idxvvp[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    const uint64_t idxvo2[2] = { 0u, 4u }, idxvn2[2] = { 4u, 4u };
+    const uint64_t idxio2[2] = { 0u, 6u }, idxin2[2] = { 6u, 6u };
+
+    // ---- IDXV1. BASELINE: the valid two-mesh draw renders (rc 0) and the
+    // snapshot carries non-clear content (the non-vacuity guard for the
+    // unchanged-frame oracle).
+    CHECK(nh3d_draw_mesh_list_3d(idxvverts, 8, idxvidx, 12, idxvo2, idxvn2, idxio2, idxin2, 2,
+                                 idxvvp, idxvlA, 0.5f, 1) == 0, "IDXV1 baseline valid draw rc");
+    CHECK(nh_composite() == 0, "IDXV1 composite");
+    static uint8_t idxvfr0[W * H * 4];
+    CHECK(nh_copy_pixels(idxvfr0, (size_t)(W * H * 4)) == 0, "IDXV1 copy");
+    int idxvnc = 0;
+    for (int k = 0; k < W * H; k++) {
+        if (idxvfr0[k * 4 + 0] != 6 || idxvfr0[k * 4 + 1] != 3 ||
+            idxvfr0[k * 4 + 2] != 3 || idxvfr0[k * 4 + 3] != 255) {
+            idxvnc++;
+        }
+    }
+    printf("[hdcheck] IDXV1 baseline non-clear pixels=%d (want > 0)\n", idxvnc);
+    CHECK(idxvnc > 0, "IDXV1 baseline draw rendered SOMETHING (non-vacuity for the unchanged-frame oracle)");
+
+    // ---- IDXV2. THE REFUSAL: mesh-1's sub-range FIRST index corrupted to
+    // vert_n[1] (ONE PAST the last valid vertex) + clear_first=1 -> rc 1 and
+    // the frame BYTE-IDENTICAL to F0 (no clear, no partial draw: the whole
+    // call refused pre-dispatch).
+    idxvidx[6] = 4;
+    CHECK(nh3d_draw_mesh_list_3d(idxvverts, 8, idxvidx, 12, idxvo2, idxvn2, idxio2, idxin2, 2,
+                                 idxvvp, idxvlA, 0.5f, 1) == 1, "IDXV2 out-of-range index value (== vert_n) REFUSED closed (rc 1)");
+    CHECK(nh_composite() == 0, "IDXV2 composite");
+    static uint8_t idxvfr1[W * H * 4];
+    CHECK(nh_copy_pixels(idxvfr1, (size_t)(W * H * 4)) == 0, "IDXV2 copy");
+    int idxvbad = 0;
+    for (int k = 0; k < W * H * 4; k++) { if (idxvfr1[k] != idxvfr0[k]) idxvbad++; }
+    printf("[hdcheck] IDXV2 refused-draw framediff=%d (want 0 - frame untouched)\n", idxvbad);
+    CHECK(idxvbad == 0, "IDXV2 FRAME UNTOUCHED: the refused call left NO GPU trace (pre-dispatch validation; a fail-open impl would clear + draw nothing here)");
+    idxvidx[6] = 0;   // restore the contract-valid value
+
+    // ---- IDXV3. BOUNDARY-VALID: the contract's MAX legal index (vert_n - 1)
+    // is ACCEPTED (the refusal is >= vert_n, not over-strict).
+    idxvidx[6] = 3;
+    CHECK(nh3d_draw_mesh_list_3d(idxvverts, 8, idxvidx, 12, idxvo2, idxvn2, idxio2, idxin2, 2,
+                                 idxvvp, idxvlA, 0.5f, 1) == 0, "IDXV3 boundary-valid index (vert_n - 1) ACCEPTED (rc 0)");
+    idxvidx[6] = 0;   // restore
+
+    // ---- IDXV4. TAIL-POSITION corruption: mesh-1's LAST index past vert_n
+    // -> rc 1 (the FULL element-wise scan, not just the first entry).
+    idxvidx[11] = 5;
+    CHECK(nh3d_draw_mesh_list_3d(idxvverts, 8, idxvidx, 12, idxvo2, idxvn2, idxio2, idxin2, 2,
+                                 idxvvp, idxvlA, 0.5f, 1) == 1, "IDXV4 tail-position out-of-range index REFUSED (full element scan)");
+    idxvidx[11] = 3;  // restore
+
+    // ---- IDXV5. SLOT-INDEPENDENT PRE-DISPATCH via the DIRECT indexed entry:
+    // (a) the control - a VALID slot-1 draw works in this state (rc 0; without
+    // it an always-refusing mutation would pass vacuously); (b) the corrupted
+    // index + slot 1 -> rc 1 (validation precedes slot handling).
+    CHECK(nh3d_draw_mesh_list_at_3d(idxvverts, 8, idxvidx, 12, idxvo2, idxvn2, idxio2, idxin2, 2,
+                                    idxvvp, idxvlA, 0.5f, 1, 1) == 0, "IDXV5a slot-1 valid control draw rc");
+    idxvidx[6] = 4;
+    CHECK(nh3d_draw_mesh_list_at_3d(idxvverts, 8, idxvidx, 12, idxvo2, idxvn2, idxio2, idxin2, 2,
+                                    idxvvp, idxvlA, 0.5f, 1, 1) == 1, "IDXV5b slot-1 indexed entry refuses out-of-range index BEFORE slot work");
+    idxvidx[6] = 0;   // restore
+
+    // ---- IDXV6. TERMINAL HYGIENE: the counter STILL at the IDXV0 baseline
+    // (argument refusals never touch the device error counter - the existing
+    // convention). The material/light state stays at the defaults IDXV0 set
+    // (no toggle beyond the defensive resets needs restoring).
+    CHECK(nh3d_error_gen() == idxvgen0, "IDXV error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

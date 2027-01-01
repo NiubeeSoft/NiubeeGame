@@ -162,8 +162,10 @@ namespace niubee.runtime
 //   tex_coord == 1 slots JOIN the wire (the TEXCOORD_1 prerequisite landed -
 //   MeshVert carries uv1 and the sw3d fragment stage routes them through the
 //   interpolated uv1 stream); tex_coord >= 2 slots stay unwired (structural:
-//   the importer refuses TEXCOORD_2+ attributes); the GPU mesh lane still
-//   honors no slot). Slot KHR_texture_transform LANDED part 18 for
+//   the importer refuses TEXCOORD_2+ attributes); the GPU mesh lane consumes
+//   slots since Arc C parts 11-16 - nh3d_set_slot_texture_3d binding +
+//   fs_mesh_pbr/_tbn consumption; see the MATERIAL SLOTS banner).
+//   Slot KHR_texture_transform LANDED part 18 for
 //   tex_coord == 1 slots (the uv1 bake at import; transforms on
 //   tex_coord != 1 slots stay inert - MATERIAL SLOTS notes). The base
 //   lane's texCoord == 1 transform CLOSED part 19 (the cross-lane
@@ -331,8 +333,8 @@ namespace niubee.runtime
 // remaining textureInfo slots - metallicRoughnessTexture (inside
 // pbrMetallicRoughness), normalTexture / occlusionTexture / emissiveTexture
 // (material level; spec 5.5.1) - are parsed, validated, RESOLVED through the
-// baseColorTexture chain and reported per material. SLOT TEXTURES remain
-// STORED-NOT-CONSUMED by the GPU mesh lane; part 12 moved the CPU half
+// baseColorTexture chain and reported per material. SLOT TEXTURES are CONSUMED
+// on the GPU mesh lane since Arc C parts 11-16; part 12 moved the CPU half
 // forward: gltf_mat_slots_wire wires the MR/OCC/EMI slot textures (tex_coord
 // == 0 only) onto Sw3DMat and the material-aware sw3d entries CONSUME them
 // (OCC scales the ambient floor, MR feeds the PBR entry's GGX kernel per
@@ -348,9 +350,10 @@ namespace niubee.runtime
 // the interpolated uv1 stream, gated per-triangle on mesh presence - a mesh
 // without uv1 fails the slot INERT, never onto uv0). tex_coord >= 2 slots stay
 // STORED-NOT-CONSUMED (structural boundary: the importer refuses TEXCOORD_2+
-// attributes, so no higher UV set can exist to sample), as does every slot on
-// the GPU mesh lane. The data exists complete and correct for the remaining
-// renderer seams.
+// attributes, so no higher UV set can exist to sample). The GPU mesh lane's
+// slot consumption LANDED since (Arc C parts 11-16: nh3d_set_slot_texture_3d
+// binding + fs_mesh_pbr/_tbn consumption + the parts 14/15 uv1 routing). The
+// data exists complete and correct for the remaining renderer seams.
 // SCHEMA: GltfImport.mat_slots - flat Vec<GltfSlot>, ALWAYS parallel at stride
 // 4 (material m occupies [m*4, m*4+4) in GLTF_SLOT_MR/NRM/OCC/EMI order;
 // empty iff no materials). GltfSlot { kind, tex, tex_coord, scale, strength }:
@@ -589,11 +592,17 @@ namespace niubee.runtime
 //   linear-blend skinning baked into the mesh buffer path. Morph targets
 //   LANDED in the morph deepening (see the morph section below); part 26 added
 //   the TANGENT delta lane (see the Morph tangent treatment below). STILL OUT:
-//   GPU morphing/skinning (CPU bake only; a GPU path would need host changes -
+//   GPU morphing (CPU bake only; a GPU path would need host changes -
 //   zero-host is this arc's contract). GPU TANGENT consumption LEFT this list
 //   afterwards - it LANDED host-side (Arc C part 12: nh_draw_mesh_tan_3d +
 //   fs_mesh_pbr_tbn consume the stride-48 tangent stream; see the TANGENT
-//   ATTRIBUTE banner above for the full record).
+//   ATTRIBUTE banner above for the full record). GPU SKINNING LEFT this list
+//   afterwards too - it LANDED host-side (Arc C part 5: the compute-skin lane
+//   nh3d_compute_skin_setup_3d / _pose_3d / _readback_3d / _render_3d; the
+//   palette + vertex-skin compute kernels write the skinned stream the
+//   dedicated skin-render pipeline consumes). The importer's own path stays
+//   CPU-baked (gltf_skinned_world_meshes); wiring the GPU lane is the
+//   consumer's job (this file cannot call host setters by design).
 // - Morph scope decisions (morph arc, documented): POSITION + NORMAL + TANGENT
 //   delta application (part 26 added TANGENT); target capacity cap
 //   GLTF_MORPH_MAX_TARGETS (64) with
@@ -1135,8 +1144,8 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
 /// material-aware sw3d entries consume them (composition conventions in
 /// sw3d.blood's part-12 banner); part 13 extended the wire to the NRM slot
 /// (the tangent prerequisite landed - MeshVert carries tangent frames) and
-/// the sw3d PBR material entry consumes it per-pixel; the GPU mesh lane still
-/// honors no slot.
+/// the sw3d PBR material entry consumes it per-pixel; the GPU mesh lane
+/// honors slots too since Arc C parts 11-16.
 /// Schema (spec 5.5.1 textureInfo objects): kind selects the slot (fixed
 /// table order, GLTF_SLOT_* constants); `tex` indexes GltfImport.texs AFTER
 /// resolution (-1 = absent, source-less, or payload-skipped); `tex_coord`
