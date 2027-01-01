@@ -29,9 +29,11 @@ namespace niubee.runtime
 //     kind-11 had_contact lane and wakes on impulse.
 //   - KINEMATIC PARITY: a kinematic sphere passes through hull statics
 //     bit-identically to AABB statics (zero-share structural).
-//   - SCOPE PINS (part 64 INVERSION): box bodies rest on hull statics through
-//     kind 12 (the inverted original sphere-only scope pin) and capsule bodies
-//     build no hull contacts (the honest remainder - the R198 kernel unwired).
+//   - SCOPE PINS (part 65 INVERSION): box bodies rest on hull statics through
+//     kind 12 (the part-64 inversion of the original sphere-only scope pin)
+//     and capsule bodies rest on hull statics through kind 13 (the part-65
+//     inversion of the part-64 honest-remainder pin - the static-collider
+//     story complete for all three primitive shapes).
 //   - NEUTRALITY CONTROL: a far-away hull static leaves stepping BIT-IDENTICAL
 //     to the hull-less control (the additive-by-construction mandate pinned
 //     in-suite, complementing the repo-wide demo byte-diff).
@@ -384,9 +386,10 @@ test "rigid hull: box bodies build kind-12 contacts and rest on the hull (scope 
     // the scope boundary observable, not silent"). Wave 2 legitimately MOVED
     // that seam: the hull-vs-box kernel (R197) is now WIRED as kind 12, so the
     // same drop now builds contacts and rests at the expected height. The
-    // honest remainder (capsules still build no hull contacts - the R198
-    // kernel stays unwired) gets its OWN pin below, preserving the witness's
-    // original property (the scope boundary observable, not silent).
+    // honest remainder (capsules building no hull contacts - the R198 kernel
+    // unwired AT THE TIME) got its OWN pin below, preserving the witness's
+    // original property (the scope boundary observable, not silent); part 65
+    // inverted THAT pin the same way (kind 13 landed).
     let w = rigid_world_new()
     rht_add_cube_hull(mut w)
     assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
@@ -408,12 +411,15 @@ test "rigid hull: box bodies build kind-12 contacts and rest on the hull (scope 
     assert std.f32.abs(b.lin_vel.x) < 0.05f32 && std.f32.abs(b.lin_vel.y) < 0.05f32 && std.f32.abs(b.lin_vel.z) < 0.05f32
 }
 
-test "rigid hull: capsule bodies build no hull contacts (capsule scope pin - the honest remainder)" {
-    // The honest-remainder observability face of the part-64 inversion (R197
-    // section-5 D0): the hull-vs-capsule kernel EXISTS (R198) but stays
-    // UNWIRED - a capsule body near a hull static builds NOTHING and free-
-    // falls, exactly like the pre-part-64 box pin. When kind 13 lands, THIS
-    // pin inverts the same way ⑩ did (the scope-marker property preserved).
+test "rigid hull: capsule bodies build kind-13 contacts and rest on the hull (scope pin INVERTED by part 65)" {
+    // Scope-pin INVERSION (part 65, mirroring R197 section-5 D0's kind-12
+    // inversion): this witness ORIGINALLY pinned the honest remainder - the
+    // hull-vs-capsule kernel (R198) stayed UNWIRED and a capsule body near a
+    // hull static built NOTHING and free-fell ("When kind 13 lands, THIS pin
+    // inverts the same way ⑩ did" - its own comment). Part 65 legitimately
+    // MOVED that seam: the kernel is now WIRED as kind 13, so the same drop
+    // now builds contacts and rests at the expected height. The scope-marker
+    // property survives the inversion (the boundary observable, not silent).
     let w = rigid_world_new()
     rht_add_cube_hull(mut w)
     assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.0f32, 0.5f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
@@ -424,10 +430,19 @@ test "rigid hull: capsule bodies build no hull contacts (capsule scope pin - the
         if w.last_contacts > 0u64 { any_contact = true }
         t = t + 1u64
     }
-    assert !any_contact
-    // Free fall for 2s: y = 3 - 4.9*4 = -16.6 (the capsule fell THROUGH/PAST
-    // the hull's location untouched).
-    assert w.bodies[0].pos.y < -5.0f32
+    assert any_contact
+    // Rest band: the vertical segment (half-extent 0.5) + cap radius 0.5 put
+    // the capsule's lowest point at pos.y - 1.0; resting on the hull top face
+    // y = 1.0 gives the tangency center 2.0, and the position pass converges
+    // to the ~5-milli slop residual the box witness shows (1.495 = 1.5 -
+    // 0.005) -> center ~1.99 (MEASURED 1990 milli). The drop stays exactly on
+    // the axis (the winning kernel feature is the axis-aligned top face ->
+    // n.x/n.z are exact zeros -> zero tangential push, the sphere/box
+    // witnesses' on-axis argument carrying over).
+    let b = w.bodies[0]
+    assert rht_close(b.pos.y, 1.99f32, 0.03f32)
+    assert b.pos.x == 0.0f32 && b.pos.z == 0.0f32
+    assert std.f32.abs(b.lin_vel.x) < 0.05f32 && std.f32.abs(b.lin_vel.y) < 0.05f32 && std.f32.abs(b.lin_vel.z) < 0.05f32
 }
 
 test "rigid hull: a far-away hull static leaves stepping bit-identical to the hull-less control" {
