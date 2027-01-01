@@ -317,16 +317,19 @@ pub const UITEXT_FONT_C_CEDILLA: [u8; 5] = [6u8, 1u8, 1u8, 6u8, 2u8]
 // observation; the CL "A+B#C!" and CM "A(B)=C" renames paint blank tree cells
 // today). TWENTY-FOUR chars join the charset APPENDED LAST (indices 64..87) -
 // legacy indices 0..63 stay bit-identical (the R42 charset-append pattern).
-// SIX chars are deliberately NOT appended because they do not compress
+// SIX chars were deliberately NOT appended because they did not compress
 // legibly to 3x5: '%' (font.blood's two-dot-diagonal needs 20 px over 7
 // rows; the 3x5 skeleton is ambiguous), '@' (ring + inner blob, 20 px), '&'
 // (loop + splayed legs, 15 px), '{' '}' (tip/spine/tick structure collapses
 // into ambiguity with '(' ')' and '[' ']'), and '~' (the 5-column wave has no
 // 3-column analogue). Each deferral is a documented follow-up, not an
-// oversight. Latin-1 ¡ ¿ also stay OUT (no tree-copy incidence; font.blood
-// carries them). Resolution rides the cp path ONLY - the frozen u8 path keeps
-// serving space/A-Z/0-9 (the Latin-1 precedent: uitext_glyph(0xB7) is None
-// while uitext_glyph_cp(0xB7) resolves). ---
+// oversight. PART 55 SUPERSESSIONS: '%' is revisited and LANDED below (the
+// two-dot-diagonal DOES decompose at 3x5 - see UITEXT_FONT_PERCENT), and the
+// Latin-1 ¡ ¿ pair joins below too (completing the Latin-1 parity with
+// font.blood); '@' '&' '{' '}' '~' stay deferred with per-glyph reasons at
+// UITEXT_EXT_CODES. Resolution rides the cp path ONLY - the frozen u8 path
+// keeps serving space/A-Z/0-9 (the Latin-1 precedent: uitext_glyph(0xB7) is
+// None while uitext_glyph_cp(0xB7) resolves). ---
 pub const UITEXT_FONT_COLON: [u8; 5] = [0u8, 2u8, 0u8, 2u8, 0u8] // : colon (2 px, centred dot pair rows 1/3)
 pub const UITEXT_FONT_PERIOD: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 2u8] // . period (1 px, baseline dot)
 pub const UITEXT_FONT_MINUS: [u8; 5] = [0u8, 0u8, 7u8, 0u8, 0u8] // - hyphen (3 px, midline bar)
@@ -351,6 +354,22 @@ pub const UITEXT_FONT_BACKSLASH: [u8; 5] = [1u8, 1u8, 2u8, 4u8, 4u8] // \ backsl
 pub const UITEXT_FONT_LPAREN: [u8; 5] = [4u8, 2u8, 2u8, 2u8, 4u8] // ( open paren (5 px, arc opening right - angular vs the bracket spines)
 pub const UITEXT_FONT_RPAREN: [u8; 5] = [1u8, 2u8, 2u8, 2u8, 1u8] // ) close paren (the ( mirror)
 pub const UITEXT_FONT_EQUALS: [u8; 5] = [0u8, 7u8, 0u8, 7u8, 0u8] // = equals (6 px, bars straddle the midline rows 1/3)
+// --- Arc D deepening part 55: the Latin-1 inverted pair + the percent
+// re-attempt, appended LAST (indices 88..90) - legacy indices 0..87 stay
+// bit-identical (the R42/R54 charset-append pattern). ¡ ¿ complete the
+// Latin-1 parity with font.blood (which has carried both since round 42):
+// each is the EXACT VERTICAL MIRROR of its upright counterpart here - the
+// same construction font.blood uses for its own pair (! row-reversed -> ¡
+// dot-over-gap-over-stem; ? row-reversed -> ¿). % revisits part 54's
+// deferral: font.blood's two-dot-diagonal DOES decompose at 3x5 - top-left
+// dot + top-right-to-bottom-left diagonal (the SLASH compression) +
+// bottom-right dot - bitmap-unique against all 88 legacy entries, with no
+// false-positive neighbour (no served glyph carries corner dots + a
+// diagonal; the nearest Z/N/K/X lack them). The five still-deferred chars
+// (@ & { } ~) keep their documented reasons at UITEXT_EXT_CODES. ---
+pub const UITEXT_FONT_IEXCL: [u8; 5] = [2u8, 0u8, 2u8, 2u8, 2u8] // ¡ inverted exclamation (4 px, ! mirrored vertically - dot over gap over stem)
+pub const UITEXT_FONT_IQUEST: [u8; 5] = [2u8, 0u8, 2u8, 4u8, 3u8] // ¿ inverted question (5 px, ? mirrored vertically - dot over gap over stem + bottom hook)
+pub const UITEXT_FONT_PERCENT: [u8; 5] = [1u8, 4u8, 2u8, 1u8, 4u8] // % percent (5 px, top-left dot + TR-to-BL diagonal + bottom-right dot - the font.blood structure compressed)
 
 /// Glyph rows for one character; None for unsupported characters (the caller
 /// skips them, keeping rendering deterministic).
@@ -378,9 +397,10 @@ pub fn uitext_glyph(ch: u8) -> Option<[u8; 5]> {
 /// font_index_cp - a codepoint above U+00FF resolves to none instead of wrapping
 /// onto a low byte - then the appended Latin-1 punctuation codes resolve through
 /// the extended table, then (part 54) the ASCII punctuation class resolves
-/// through its own appended entries, and everything else falls through to the
-/// frozen u8 path (arithmetic ASCII ranges + case folding) so legacy behavior
-/// is untouched.
+/// through its own appended entries, then (part 55) the extended class
+/// (¡ ¿ %) resolves through its own appended entries, and everything else
+/// falls through to the frozen u8 path (arithmetic ASCII ranges + case
+/// folding) so legacy behavior is untouched.
 pub fn uitext_glyph_cp(ch: u32) -> Option<[u8; 5]> {
     if ch > 0xFFu32 { return .None }
     let b = ch.to_u8()
@@ -420,6 +440,20 @@ pub fn uitext_glyph_cp(ch: u32) -> Option<[u8; 5]> {
         }
         p = p + 1u64
     }
+    // Arc D deepening part 55: the extended class (the Latin-1 inverted pair
+    // + the percent re-attempt) resolves through its own appended entries
+    // (index 88+), the same batch-scoped code-array pattern as the two
+    // scans above - a SEPARATE array because the 37+i / 64+p arithmetic of
+    // the existing arrays would point an append at the part-54 entries (the
+    // R174 misalignment lesson: codes and table entries stay index-aligned).
+    let q = 0u64
+    while q < UITEXT_EXT_CODES.len() {
+        if UITEXT_EXT_CODES[q] == b {
+            let table = UITEXT_FONT_TABLE
+            return .Some(table[88u64 + q])
+        }
+        q = q + 1u64
+    }
     return uitext_glyph(b)
 }
 
@@ -452,8 +486,9 @@ pub fn uitext_cells_span(text: str, from: u64, to: u64) -> u64 {
 
 /// The full font table in index order: 0 = space, 1..26 = A-Z, 27..36 = 0-9,
 /// 37..63 = the Latin-1 subset (R44/R45), 64..87 = the part-54 ASCII
-/// punctuation class. Appended-last discipline: every legacy range stays put.
-pub const UITEXT_FONT_TABLE: [[u8; 5]; 88] = [
+/// punctuation class, 88..90 = the part-55 extended class (¡ ¿ %).
+/// Appended-last discipline: every legacy range stays put.
+pub const UITEXT_FONT_TABLE: [[u8; 5]; 91] = [
     UITEXT_GLYPH_SPACE,
     UITEXT_FONT_A, UITEXT_FONT_B, UITEXT_FONT_C, UITEXT_FONT_D, UITEXT_FONT_E,
     UITEXT_FONT_F, UITEXT_FONT_G, UITEXT_FONT_H, UITEXT_FONT_I, UITEXT_FONT_J,
@@ -476,6 +511,8 @@ pub const UITEXT_FONT_TABLE: [[u8; 5]; 88] = [
     UITEXT_FONT_EXCLAIM, UITEXT_FONT_QUESTION, UITEXT_FONT_HASH, UITEXT_FONT_APOSTROPHE,
     UITEXT_FONT_DQUOTE, UITEXT_FONT_SEMICOLON, UITEXT_FONT_PIPE, UITEXT_FONT_CARET,
     UITEXT_FONT_BACKSLASH, UITEXT_FONT_LPAREN, UITEXT_FONT_RPAREN, UITEXT_FONT_EQUALS,
+    // Part 55 (Latin-1 parity + percent re-attempt), appended last - indices 88..90.
+    UITEXT_FONT_IEXCL, UITEXT_FONT_IQUEST, UITEXT_FONT_PERCENT,
 ]
 
 /// Latin-1 codepoints served by the appended table entries (index-aligned).
@@ -494,9 +531,31 @@ pub const UITEXT_LATIN1_CODES: [u8; 27] = [0xB7u8, 0xB0u8, 0xB1u8, 0xD7u8, 0xF7u
 
 /// ASCII punctuation codepoints served by the part-54 appended table entries
 /// (index-aligned with UITEXT_FONT_TABLE[64..88]); uitext_glyph_cp resolves
-/// them ahead of the frozen u8 fallthrough. The six deferred chars (% @ &
-/// { } ~) have NO entry here - they stay refused (documented non-compressibles).
+/// them ahead of the frozen u8 fallthrough. The part-54 deferred chars have
+/// NO entry here - '%' moved to UITEXT_EXT_CODES (part 55 landed it), and
+/// '@' '&' '{' '}' '~' stay refused (documented non-compressibles).
 pub const UITEXT_PUNCT_CODES: [u8; 24] = [0x3A, 0x2E, 0x2D, 0x2F, 0x2A, 0x3C, 0x3E, 0x5B, 0x5D, 0x5F, 0x2B, 0x2C, 0x21, 0x3F, 0x23, 0x27, 0x22, 0x3B, 0x7C, 0x5E, 0x5C, 0x28, 0x29, 0x3D]
+
+/// Part-55 extended codepoints served by the appended table entries
+/// (index-aligned with UITEXT_FONT_TABLE[88..91]): ¡ (U+00A1) and ¿ (U+00BF)
+/// complete the Latin-1 parity with font.blood, and % (U+0025) revisits and
+/// lands part 54's first deferral. uitext_glyph_cp resolves them ahead of the
+/// frozen u8 fallthrough. A SEPARATE array from the two above by
+/// index-alignment arithmetic: those resolve through table[37+i] / table[64+
+/// p], so appending there would point at the part-54 entries - each append
+/// batch carries its own code array keyed to its own base index (the R174
+/// misalignment lesson). STILL DEFERRED (no entry, refused): '@' (the inner
+/// counter has no 3x5 analogue - the 1x3 interior admits only a bar, a theta
+/// reading, or a solid fill), '&' (the crossing diagonal - the identifying
+/// stroke - collapses; the loop-preserving variant false-positives onto
+/// B/8), '{' '}' (a revised spine+tick design exists and is bitmap-unique,
+/// but the tick necessarily breaks the spine at 3x5 and the residual glyph
+/// false-positives onto the '(' '<' '[' family in code-like copy; zero
+/// tree-copy incidence - the design is recorded here for a future
+/// incidence-driven arc), and '~' (the two-bend S-wave needs four or more
+/// columns; every three-column candidate is a single-bend zigzag -
+/// font.blood needed five columns for its part-53 wave).
+pub const UITEXT_EXT_CODES: [u8; 3] = [0xA1u8, 0xBF, 0x25]
 
 /// Popcount of a glyph's set pixels - the per-character pixel contract.
 pub fn uitext_glyph_pixels(g: [u8; 5]) -> u64 {

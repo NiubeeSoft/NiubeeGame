@@ -20571,6 +20571,248 @@ int main(int argc, char **argv) {
     CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MCAF5 PCF off restore rc");
     CHECK(nh3d_error_gen() == mcagen0, "MCAF error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION SAM (Arc C deepening part 46): PER-SLOT SAMPLER APPLICATION
+    // DEEPENING - the OCC kind's SINGLE-LEVEL wrap + within-level filter
+    // discrimination on the mesh lane's main stage (fs_mesh: occ_tex binding
+    // 8 sampled through occ_samp binding 12 - the nh3d_eff_slot_samp(h, 2)
+    // effective handle). The MECHANISM landed in Arc C part 13 (the per-kind
+    // override globals + nh3d_sampler_from_enums' glTF enum mapping + the LIVE
+    // consumption at every bind-group site); its witness coverage stood at
+    // SA1-SA3 (atlas wrap REPEAT/CLAMP/MIRROR + atlas within-level
+    // NEAREST-vs-LINEAR), SA4 (the EMI kind's wrap discrimination) and SKI1-3
+    // (the per-kind MIPMAP-CHAIN LOD/pair discrimination). What NO witness
+    // pinned before this section: (a) the OCC kind's WRAP consumption on a
+    // SINGLE-LEVEL texture (binding 12's wiring stayed unpinned for the kind),
+    // and (b) WITHIN-LEVEL filter discrimination (minFilter/magFilter
+    // Nearest-vs-Linear) on ANY slot kind - SA3's stripe technique ran on the
+    // ATLAS binding only, and SKI's pair discrimination rides the
+    // between-level mipmapFilter component. THIS SECTION closes both on the
+    // OCC kind (the simplest slot kind - ambient-floor scaling, no tangent
+    // plumbing like NRM, no metallic/roughness split like MR): the task
+    // brief's "honor the filter mode for one slot kind" minimal slice.
+    // CARRIER (the ST/MCO lit discipline): fs_mesh consumes OCC AFTER the
+    // unlit early-return, so the carrier is LIT: light (0,0,1) -> lam = 1.0
+    // EXACT (the flat +Z quad normal) over the all-lit maps (sh = 1.0 - the
+    // SAM0 reset clears the shadow map; NO caster renders during SAM) +
+    // ambient 0.5 + emission 0 + occ_strength 1.0 + a SOLID GRAY atlas (the
+    // albedo term reduces to the uniform byte 128 - every oracle an exact
+    // integer: ao=1 -> (128,128,128); ao=0 -> (64,64,64); the LINEAR blends
+    // land strictly between). GEOMETRY: the RP quad (sarq - the SA-section
+    // asset, reused in scope: uv 0..1.5, identity VP): the pixel-center u_tex
+    // on a W-wide slot texture = (x+0.5)*1.5*W/64 - EXACT dyadic f32 (no fp
+    // uncertainty in the fold/clamp arithmetic). SAM1's 256-wide half-split
+    // puts the probes deep inside one half under EVERY pixel-center convention
+    // (the 6-texels/px regime: fold AND clamp neighbors sit inside one half -
+    // the discrimination is filter-convention-independent); SAM2's 64-wide
+    // stripe puts every pixel center at a non-integer coordinate (the SA3
+    // stripe design - ANY non-integer coordinate diverges from NEAREST under
+    // EITHER blend convention). ORDERING: the gray-atlas upload rides NO
+    // rebuild (the SA3 finding) - the FIRST sampler bridge immediately follows
+    // it (its gated rebuild recaptures the NEW atlas view); every slot-texture
+    // upload is followed by its sampler bridge BEFORE its draws (the SMI
+    // ordering discipline). Runs LAST (R101-R117 neutrality convention).
+    // ========================================================================
+    int samgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    // SAM0. HYGIENE (the SKI0 discipline): every knob this section's legs touch
+    // returns to its default; all four slot kinds start from the cleared
+    // (white-default) texture + sampler state; the shadow map resets all-lit.
+    CHECK(nh3d_shadow_set_light_3d(madeflight) == 0, "SAM0 shadow all-lit reset rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "SAM0 pcf off rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.75f) == 0, "SAM0 cascade off rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "SAM0 user off rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "SAM0 mrt off rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SAM0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SAM0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SAM0 unlit off (the LIT carrier) rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SAM0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SAM0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SAM0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "SAM0 nrm scale default rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SAM0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "SAM0 slot MR clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "SAM0 slot NRM clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "SAM0 slot OCC clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SAM0 slot EMI clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(0) == 0, "SAM0 slot MR sampler clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(1) == 0, "SAM0 slot NRM sampler clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(2) == 0, "SAM0 slot OCC sampler clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(3) == 0, "SAM0 slot EMI sampler clear rc");
+    // The SOLID GRAY atlas (the uniform-albedo carrier - every oracle an exact
+    // integer). 256*4 = 1024 bytes/row - structurally aligned (the errrow class).
+    static uint8_t samgray[256 * 256 * 4];
+    for (int y = 0; y < 256; y++) {
+        for (int x = 0; x < 256; x++) {
+            size_t i = ((size_t)y * 256 + (size_t)x) * 4;
+            samgray[i] = 128; samgray[i + 1] = 128; samgray[i + 2] = 128; samgray[i + 3] = 255;
+        }
+    }
+    CHECK(nh_upload_atlas(samgray, 256, 256) > 0, "SAM0 gray atlas upload rc");
+    // SAM1. OCC-KIND WRAP DISCRIMINATION on a SINGLE-LEVEL texture (binding 12
+    // occ_samp - the slot-sampler path, NOT the atlas sampler): the half-split
+    // OCC texture (left half r=255 WHITE -> ao=1 -> (128,128,128); right half
+    // r=0 BLACK -> ao=0 -> (64,64,64)) under the RP quad's u 0..1.5 span. The
+    // wrap-region probes x=44 (nominal u_tex 264) and x=52 (nominal 312):
+    // REPEAT folds them into texels 8/56 (LEFT half -> (128,128,128)); CLAMP
+    // holds the 255-edge (RIGHT half -> (64,64,64)). The in-domain control
+    // x=4 (nominal u_tex 24, LEFT half) reads (128,128,128) under BOTH wraps.
+    // Every expected byte an exact integer; the probes sit >= 8 texels from
+    // the half boundary under EVERY pixel-center convention (the corner-to-
+    // corner u_tex span of one pixel is 6 texels at the 6-texels/px regime),
+    // so the discrimination is filter-convention-independent.
+    static uint8_t samhalf[256 * 256 * 4];
+    for (int y = 0; y < 256; y++) {
+        for (int x = 0; x < 256; x++) {
+            size_t i = ((size_t)y * 256 + (size_t)x) * 4;
+            uint8_t v = (x < 128) ? 255 : 0;
+            samhalf[i] = v; samhalf[i + 1] = v; samhalf[i + 2] = v; samhalf[i + 3] = 255;
+        }
+    }
+    CHECK(nh3d_set_slot_texture_3d(2, samhalf, 256, 256) == 0, "SAM1 OCC half-split upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(2, 10497, 33071, 9985, 9985) == 0, "SAM1 OCC REPEAT bridge rc");
+    {
+        static uint8_t samfr1[W * H * 4];
+        CHECK(SA_DRAW(sarq) == 0, "SAM1 repeat draw rc");
+        CHECK(nh_composite() == 0, "SAM1 composite");
+        CHECK(nh_copy_pixels(samfr1, (size_t)(W * H * 4)) == 0, "SAM1 copy");
+        CHECK(UPXC(samfr1, 4, 4, 2) == 128 && UPXC(samfr1, 4, 4, 1) == 128 && UPXC(samfr1, 4, 4, 0) == 128 &&
+              UPXC(samfr1, 44, 4, 2) == 128 && UPXC(samfr1, 44, 4, 1) == 128 && UPXC(samfr1, 44, 4, 0) == 128 &&
+              UPXC(samfr1, 52, 4, 2) == 128 && UPXC(samfr1, 52, 4, 1) == 128 && UPXC(samfr1, 52, 4, 0) == 128,
+              "SAM1 OCC slot REPEAT wrap EXACT (in-domain + fold-8 + fold-56 all LEFT half -> (128,128,128))");
+        CHECK(nh3d_set_slot_sampler_3d(2, 33071, 33071, 9985, 9985) == 0, "SAM1 OCC CLAMP control rc");
+        static uint8_t samfr1c[W * H * 4];
+        CHECK(SA_DRAW(sarq) == 0, "SAM1 clamp-control draw rc");
+        CHECK(nh_composite() == 0, "SAM1 clamp-control composite");
+        CHECK(nh_copy_pixels(samfr1c, (size_t)(W * H * 4)) == 0, "SAM1 clamp-control copy");
+        CHECK(UPXC(samfr1c, 4, 4, 2) == 128 && UPXC(samfr1c, 4, 4, 1) == 128 && UPXC(samfr1c, 4, 4, 0) == 128 &&
+              UPXC(samfr1c, 44, 4, 2) == 64 && UPXC(samfr1c, 44, 4, 1) == 64 && UPXC(samfr1c, 44, 4, 0) == 64 &&
+              UPXC(samfr1c, 52, 4, 2) == 64 && UPXC(samfr1c, 52, 4, 1) == 64 && UPXC(samfr1c, 52, 4, 0) == 64,
+              "SAM1 OCC slot CLAMP control TEETH (255-edge RIGHT half -> (64,64,64) - slot wrap mapping load-bearing)");
+        int samd1 = 0;
+        for (size_t k = 0; k < sizeof(samfr1); k++) { if (samfr1[k] != samfr1c[k]) samd1++; }
+        printf("[hdcheck] SAM1 slot-wrap repeat-vs-clamp framediff=%d\n", samd1);
+        CHECK(samd1 > 0, "SAM1 OCC slot sampler CONSUMED (REPEAT frame differs from the CLAMP control)");
+        // The atlas sampler state is HELD CONSTANT across both draws (the gray
+        // atlas is uniform - the discrimination rides the OCC SLOT sampler
+        // ALONE; the gray upload's rebuild rode the REPEAT bridge above).
+    }
+    // SAM2. OCC-KIND WITHIN-LEVEL FILTER DISCRIMINATION (the minFilter/magFilter
+    // Nearest-vs-Linear pair on binding 12 - the path SA3 ran on the ATLAS
+    // binding only): the 64x64 stripe OCC texture (1-texel-wide alternating
+    // WHITE r=255 / BLACK r=0 columns) makes EVERY neighboring texel pair
+    // differ, so ANY non-integer effective sample coordinate diverges from
+    // NEAREST under EITHER blend convention (the SA3 stripe design). The RP
+    // quad's 1.5-texels/px mapping puts every pixel center at a non-integer
+    // u_tex ((x+0.5)*1.5 - exact dyadic); the REPEAT wrap keeps every folded
+    // coordinate non-integer too past the fold. 64*4 = 256 bytes/row -
+    // structurally aligned (the errrow class). ORACLES: the NEAREST frame's G
+    // channel carries ONLY the pure-selection bytes {64,128} (ao in {0,1} - a
+    // silently-LINEAR or unconsumed binding fires); the LINEAR frame carries
+    // strictly-intermediate G bytes (the blends land at 80/112 under either
+    // convention - NON-VACUOUS); the two frames differ (the filter enums
+    // consumed on the slot binding).
+    static uint8_t samstripe[64 * 64 * 4];
+    for (int y = 0; y < 64; y++) {
+        for (int x = 0; x < 64; x++) {
+            size_t i = ((size_t)y * 64 + (size_t)x) * 4;
+            uint8_t v = (x % 2 == 0) ? 255 : 0;
+            samstripe[i] = v; samstripe[i + 1] = v; samstripe[i + 2] = v; samstripe[i + 3] = 255;
+        }
+    }
+    CHECK(nh3d_set_slot_texture_3d(2, samstripe, 64, 64) == 0, "SAM2 OCC stripe upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(2, 10497, 33071, 9728, 9728) == 0, "SAM2 NEAREST bridge rc");
+    static uint8_t samfr2n[W * H * 4], samfr2l[W * H * 4];
+    CHECK(SA_DRAW(sarq) == 0, "SAM2 nearest draw rc");
+    CHECK(nh_composite() == 0, "SAM2 nearest composite");
+    CHECK(nh_copy_pixels(samfr2n, (size_t)(W * H * 4)) == 0, "SAM2 nearest copy");
+    CHECK(nh3d_set_slot_sampler_3d(2, 10497, 33071, 9985, 9985) == 0, "SAM2 LINEAR bridge rc");
+    CHECK(SA_DRAW(sarq) == 0, "SAM2 linear draw rc");
+    CHECK(nh_composite() == 0, "SAM2 linear composite");
+    CHECK(nh_copy_pixels(samfr2l, (size_t)(W * H * 4)) == 0, "SAM2 linear copy");
+    {
+        int sampn = 0, samtint = 0;
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                int vn = UPXC(samfr2n, x, y, 1);
+                int vl = UPXC(samfr2l, x, y, 1);
+                if (vn != 64 && vn != 128) sampn++;
+                if (vl > 64 && vl < 128) samtint++;
+            }
+        }
+        printf("[hdcheck] SAM2 purity (impure=%d inter=%d)\n", sampn, samtint);
+        CHECK(sampn == 0, "SAM2 NEAREST pure-selection (the G channel carries ONLY {64,128} - no blended texel)");
+        CHECK(samtint >= 1024, "SAM2 LINEAR blend NON-VACUOUS (>= 1024 strictly-intermediate G bytes)");
+        int samd2 = 0;
+        for (size_t k = 0; k < sizeof(samfr2n); k++) { if (samfr2n[k] != samfr2l[k]) samd2++; }
+        printf("[hdcheck] SAM2 slot-filter nearest-vs-linear framediff=%d\n", samd2);
+        CHECK(samd2 > 0, "SAM2 filter enums CONSUMED on the slot binding (NEAREST frame differs from LINEAR)");
+    }
+    // SAM3. NEUTRALITY + DETERMINISM through the slot-sampler lifecycle: the
+    // default-sampler baseline (the cleared kinds -> the white-default OCC view
+    // -> ao=1 -> the uniform (128,128,128) frame), the ACTIVE state (CLAMP +
+    // half-split - differs from the baseline: the wrap region flips), the twin
+    // determinism under the active state, and the full clear cycle restoring
+    // the baseline frame BYTE-IDENTICALLY (the neutrality contract closed
+    // end-to-end through the whole lifecycle - the SA5 shape extended to the
+    // OCC kind).
+    CHECK(nh3d_clear_slot_sampler_3d(2) == 0, "SAM3 OCC sampler clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "SAM3 OCC texture clear rc");
+    static uint8_t samfr3b[W * H * 4], samfr3a[W * H * 4], samfr3t[W * H * 4], samfr3r[W * H * 4];
+    CHECK(SA_DRAW(sarq) == 0, "SAM3 baseline draw rc");
+    CHECK(nh_composite() == 0, "SAM3 baseline composite");
+    CHECK(nh_copy_pixels(samfr3b, (size_t)(W * H * 4)) == 0, "SAM3 baseline copy");
+    CHECK(UPXC(samfr3b, 4, 4, 2) == 128 && UPXC(samfr3b, 44, 4, 2) == 128 && UPXC(samfr3b, 60, 4, 2) == 128,
+          "SAM3 baseline degeneration (white-default OCC -> uniform (128,128,128))");
+    CHECK(nh3d_set_slot_texture_3d(2, samhalf, 256, 256) == 0, "SAM3 half-split re-upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(2, 33071, 33071, 9985, 9985) == 0, "SAM3 CLAMP active rc");
+    CHECK(SA_DRAW(sarq) == 0, "SAM3 active draw rc");
+    CHECK(nh_composite() == 0, "SAM3 active composite");
+    CHECK(nh_copy_pixels(samfr3a, (size_t)(W * H * 4)) == 0, "SAM3 active copy");
+    int samd3a = 0;
+    for (size_t k = 0; k < sizeof(samfr3b); k++) { if (samfr3a[k] != samfr3b[k]) samd3a++; }
+    printf("[hdcheck] SAM3 active-vs-baseline framediff=%d\n", samd3a);
+    CHECK(samd3a > 0, "SAM3 active state DIFFERS from the default-sampler baseline (non-inert)");
+    CHECK(SA_DRAW(sarq) == 0, "SAM3 twin draw rc");
+    CHECK(nh_composite() == 0, "SAM3 twin composite");
+    CHECK(nh_copy_pixels(samfr3t, (size_t)(W * H * 4)) == 0, "SAM3 twin copy");
+    int samd3t = 0;
+    for (size_t k = 0; k < sizeof(samfr3a); k++) { if (samfr3a[k] != samfr3t[k]) samd3t++; }
+    printf("[hdcheck] SAM3 determinism framediff=%d\n", samd3t);
+    CHECK(samd3t == 0, "SAM3 twin renders byte-identical (determinism under the replace path)");
+    CHECK(nh3d_clear_slot_sampler_3d(2) == 0, "SAM3 OCC sampler clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "SAM3 OCC texture clear restore rc");
+    CHECK(SA_DRAW(sarq) == 0, "SAM3 restore draw rc");
+    CHECK(nh_composite() == 0, "SAM3 restore composite");
+    CHECK(nh_copy_pixels(samfr3r, (size_t)(W * H * 4)) == 0, "SAM3 restore copy");
+    int samd3r = 0;
+    for (size_t k = 0; k < sizeof(samfr3b); k++) { if (samfr3r[k] != samfr3b[k]) samd3r++; }
+    printf("[hdcheck] SAM3 restore framediff=%d\n", samd3r);
+    CHECK(samd3r == 0, "SAM3 full clear cycle restores the baseline frame BYTE-IDENTICALLY");
+    // SAM4. TERMINAL HYGIENE: the standing tile atlas restored (re-upload +
+    // the rebuild-forcing sampler set + the tile-probe sanity draw - the SA3
+    // restore discipline; the sanity draw runs under the SAME lit carrier -
+    // ao=1 + sh=1 reduce the composition to the raw tile bytes) + every knob
+    // back to its default + the error counter STILL at the SAM0 baseline.
+    {
+        static uint8_t samatl[256 * 256 * 4];
+        make_atlas(samatl);
+        CHECK(nh_upload_atlas(samatl, 256, 256) > 0, "SAM4 atlas restore upload rc");
+        CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9985, 9985) == 0, "SAM4 atlas restore sampler rc");
+        static uint8_t samfr4[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "SAM4 restore draw rc");
+        CHECK(nh_composite() == 0, "SAM4 restore composite");
+        CHECK(nh_copy_pixels(samfr4, (size_t)(W * H * 4)) == 0, "SAM4 restore copy");
+        CHECK(UPXC(samfr4, 4, 4, 2) == 255 && UPXC(samfr4, 4, 4, 1) == 0 && UPXC(samfr4, 4, 4, 0) == 0 &&
+              UPXC(samfr4, 12, 4, 2) == 0 && UPXC(samfr4, 12, 4, 1) == 0 && UPXC(samfr4, 12, 4, 0) == 255 &&
+              UPXC(samfr4, 20, 4, 2) == 128 && UPXC(samfr4, 20, 4, 1) == 128 && UPXC(samfr4, 20, 4, 0) == 128,
+              "SAM4 standing-atlas restore sanity: tile probes RED/BLUE/GRAY EXACT again");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SAM4 material defaults restore rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SAM4 emission zero restore rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "SAM4 unlit off restore rc");
+        CHECK(nh3d_error_gen() == samgen0, "SAM4 error counter unchanged across the whole section");
+    }
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

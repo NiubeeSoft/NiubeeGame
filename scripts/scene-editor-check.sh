@@ -15556,3 +15556,109 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cn.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCn2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cn2.out" 2>&1
 cmp "$WORK/runCn/scene_editor.bmp" "$WORK/runCn2/scene_editor.bmp" || { echo "FAIL: scenario CN BMP not deterministic across runs"; exit 1; }
 echo "scenario CN green (tree-label charset-completion glyph witness: node renamed A+B#C!-D.E renders '+' (7 px), '#' (12 px), '!' (4 px), '-' (3 px) and '.' (1 px) in the TREE row label via the part-54 appended 3x5 glyphs - the CL/CM punctuation class that rendered blank in the tree pane now paints, legacy 'A'(10)/'B'(10)/'C'(7)/'D'(10)/'E'(10) anchors pin the cell geometry, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario CO (Arc D deepening part 55): LATIN-1 PARITY + PERCENT RE-ATTEMPT
+# TREE-LABEL GLYPH WITNESS - the CN counterpart on the part-55 append. Part
+# 55 appended THREE glyphs to UITEXT_FONT_TABLE (indices 88..90, append-only,
+# legacy 0..87 bit-identical): ¡ ¿ complete the Latin-1 parity with
+# font.blood (each the EXACT VERTICAL MIRROR of the shipped !/? - the same
+# construction font.blood uses for its own pair), and % revisits part 54's
+# first deferral (font.blood's two-dot-diagonal DOES decompose at 3x5: top-
+# left dot + TR-to-BL diagonal + bottom-right dot). This scenario witnesses
+# all three IN THE TREE PANE ITSELF: a node renamed "A¡B¿C%" carries the
+# inverted pair and the percent into the tree row label through
+# se_r_tree_label -> uitext_glyph_cp. Geometry (the CN derivation, shipped
+# constants): tree_x=4 -> x0=tree_x+4=8, INDENT=10, depth-1 marker
+# mx=x0+INDENT=18, label tx=mx+8=26; row 1 at ry=TREE_ROWS_Y0+1*ROW_H=44+12=56,
+# glyphs at ry+2 -> y=58; the 3x5 cell advances 4px (CELL_W+TRACKING), ink
+# (235,235,235). Expected ink: ¡ 4 px ([2,0,2,2,2] dot-over-gap-over-stem),
+# ¿ 5 px ([2,0,2,4,3] mirror of ?), % 5 px ([1,4,2,1,4] dot+diagonal+dot);
+# anchors 'A' 10 / 'B' 10 / 'C' 7 px (the PRE-EXISTING 3x5 bitmaps pin the
+# cell geometry - a wrong x-derivation fails loudly, never masks a charset
+# gap). The PROPS pane also renders the name via font.blood (which has
+# carried ¡ ¿ % since round 42) - unchanged by this landing (font.blood
+# untouched), so only the TREE cells repaint blank->ink here.
+# TEETH: zero any new glyph's rows in ui_text.blood (single-line mutation,
+# the R172 discipline) or drop its char from UITEXT_EXT_CODES and its cell
+# count falls - the mutation fires here.
+# NEUTRALITY: no OTHER scenario string contains ¡ ¿ or % (verified by grep
+# over every heredoc script body + the editor sources; the only repo-wide
+# '%' strings are bot-playtest console text and a wasm-probe hash fixture -
+# neither renders via uitext), so every other frame is byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/co.script" <<'EOF'
+new
+add Root _ 0 0 0
+add N Root 1 0 0
+select 1
+rename 1 A¡B¿C%
+save CO_TREE
+EOF
+sed -i '' "s|CO_TREE|$WORK/runCo/CO_TREE|" "$WORK/co.script" 2>/dev/null || sed -i "s|CO_TREE|$WORK/runCo/CO_TREE|" "$WORK/co.script"
+# BOTH run dirs pre-created (the CK idiom): the rerun's OUT dir must exist
+# or the app's BMP dump fails with IoError under set -e (silent abort).
+mkdir -p "$WORK/runCo" "$WORK/runCo2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/co.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCo" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/co.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/co.out" || { echo "FAIL: scenario CO not green"; tail -5 "$WORK/co.out"; exit 1; }
+OKN=$(grep -c "^\[se\] ok line=" "$WORK/co.out")
+[ "$OKN" = "6" ] || { echo "FAIL: scenario CO expected 6 ok lines, got $OKN"; exit 1; }
+test -s "$WORK/runCo/CO_TREE" || { echo "FAIL: scenario CO save missing"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-J capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import sys
+work = sys.argv[1]
+data = open(work + "/runCo/scene_editor.bmp", "rb").read()
+assert data[0:2] == b"BM", "CO: not a BMP"
+off = int.from_bytes(data[10:14], "little")
+w = int.from_bytes(data[18:22], "little")
+h = int.from_bytes(data[22:26], "little")
+row = ((w * 3 + 3) // 4) * 4
+def px(x, y):
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+TREE_INK_BGR = (235, 235, 235)  # se_r_tree_label INK RGB (235,235,235), BGR-identical
+def cell_ink(cx0, cy0):
+    n = 0
+    for yy in range(cy0, cy0 + 5):
+        for xx in range(cx0, cx0 + 3):
+            if px(xx, yy) == TREE_INK_BGR:
+                n += 1
+    return n
+# Geometry: tree_x=4 -> x0=8, INDENT=10, depth-1 label tx=26; row 1 glyphs
+# at y=58 (ry=44+12, +2 offset); 4px cell pitch, 3x5 windows.
+Y = 58
+TX = 26
+# Legacy anchors FIRST: 'A' (cell 0), 'B' (cell 2), 'C' (cell 4) carry the
+# PRE-EXISTING 3x5 bitmaps - their exact counts (10/10/7 px) pin the cell
+# geometry. If these miss, the probe's x-derivation is wrong, not the font
+# (a wrong derivation must fail loudly, never mask a charset gap).
+a = cell_ink(TX + 0*4, Y)
+b = cell_ink(TX + 2*4, Y)
+c = cell_ink(TX + 4*4, Y)
+assert a == 10, "CO: 'A' anchor cell ink=%d != 10 (geometry derivation wrong?)" % a
+assert b == 10, "CO: 'B' anchor cell ink=%d != 10 (geometry derivation wrong?)" % b
+assert c == 7, "CO: 'C' anchor cell ink=%d != 7 (geometry derivation wrong?)" % c
+# The part-55 witnesses: ¡ ¿ % in the NEW tree-label charset.
+iexcl = cell_ink(TX + 1*4, Y)
+iquest = cell_ink(TX + 3*4, Y)
+pct = cell_ink(TX + 5*4, Y)
+assert iexcl == 4, ("CO: '¡' glyph missing in the TREE label (part-55 charset "
+    "gap reopened? '¡' cell ink=%d, expected 4)" % iexcl)
+assert iquest == 5, ("CO: '¿' glyph missing in the TREE label (part-55 charset "
+    "gap reopened? '¿' cell ink=%d, expected 5)" % iquest)
+assert pct == 5, ("CO: '%' glyph missing in the TREE label (part-55 percent "
+    "re-attempt reverted? '%' cell ink=%d, expected 5)" % pct)
+print("co tree glyph witness ok ('¡' 4 / '¿' 5 / '%' 5 px; anchors 'A' 10 / 'B' 10 / 'C' 7 - latin-1 parity + percent re-attempt rendered)")
+PYEOF
+COP_RC=$?
+set -e
+[ "$COP_RC" = "0" ] || { echo "FAIL: scenario CO pixel probe"; exit 1; }
+# DETERMINISM: the same-script rerun byte-identical (the house idiom; the
+# save path is baked into the script, so the status-bar label stays
+# identical at any WORK length - the R166 discipline).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/co.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCo2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/co2.out" 2>&1
+cmp "$WORK/runCo/scene_editor.bmp" "$WORK/runCo2/scene_editor.bmp" || { echo "FAIL: scenario CO BMP not deterministic across runs"; exit 1; }
+echo "scenario CO green (latin-1 parity + percent re-attempt glyph witness: node renamed A¡B¿C% renders '¡' (4 px), '¿' (5 px) and '%' (5 px) in the TREE row label via the part-55 appended 3x5 glyphs - the ¡ ¿ pair mirrors the shipped !/? exactly like font.blood's own pair and % compresses font.blood's two-dot-diagonal, legacy 'A'(10)/'B'(10)/'C'(7) anchors pin the cell geometry, deterministic)"

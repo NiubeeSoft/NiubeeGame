@@ -8560,3 +8560,118 @@ test "rigid prop: D2 energy contract - zero-g, static-hang and free-fall control
 // the shipped safety net; the gap-list entry stays "characterized + contracted",
 // now with the cure's measured counterfactual on record.
 // ============================================================================
+
+// ============================================================================
+// R175 FREE-FLOATING DEEP-CHAIN PROPERTY SUITE (the seeded sweep of the
+// depth-gated direct lane's prize class - the R174 PART 5 re-entry path (a)'s
+// robustness face): free-floating chains (NO ground, NO world anchor) at
+// seeded depths 4..=8 with seeded position/mass jitter and a seeded tip kick,
+// under ZERO-G - the clean regime for the structural momentum face (the R174
+// PART 2 finding: the constraint impulse space is orthogonal to uniform
+// translation, so the total is conserved structurally). The suite pins that
+// the lane holds across the seeded space: per-step twin determinism, joint-
+// error containment, linear-momentum conservation, bounded dissipative KE,
+// and joint-impulse non-vacuity. The pre-R175 sequential lane ALSO contained
+// these scenes (the anchor gate merely left them sequential); the economics
+// collapse face is pinned by the fixed-suite R175 witness - this suite covers
+// the seeded invariant space the gate change rides through.
+// ============================================================================
+
+/// R175 seeded free-floating chain builder: n = 4..=8 boxes (seeded) in a
+/// vertical column at nominal rest spacing 1.0, seeded x/z jitter + masses,
+/// center distance joints, NO ground, NO world anchor, seeded lateral kick on
+/// the tip body (the joint-loading mechanism, the rpt_joint_chain precedent).
+fn rpt_freefloat_chain_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let (nd, r2) = rng_below(r, 5u64)
+    let n = 4u64 + nd
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < n {
+        let (jx, r3) = rpt_range(r2, -0.05f32, 0.05f32)
+        let (jz, r4) = rpt_range(r3, -0.05f32, 0.05f32)
+        let (mass, r5) = rpt_range(r4, 0.5f32, 2.0f32)
+        assert rigid_add_box(mut w, i, v3(jx, n.to_f32() - i.to_f32(), jz), v3(0.25f32, 0.25f32, 0.25f32), mass, 0.0f32, 0.5f32, 1.0f32)
+        r2 = r5
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j + 1u64 < n {
+        assert rigid_add_distance_joint_center(mut w, j, j + 1u64, 1.0f32)
+        j = j + 1u64
+    }
+    let (kick, _r6) = rpt_range(r2, 1.0f32, 3.0f32)
+    w.bodies[n - 1u64].lin_vel = v3(kick, 0.0f32, 0.0f32)
+    return w
+}
+
+/// R175 seeded free-floating runner: 150 ticks, ZERO-G, twins in lockstep.
+/// MEASURED bands (seeds 84004/85005/86006, depths 8/8/7): max_err ~1.0e-3
+/// (the jitter load + kick whip at the slop floor), p_dev <= 9.5e-7 (f32
+/// rounding on |p| ~ 3.7), ke_max <= 4.05 (the kick's injected energy, the
+/// parameter-space ceiling 0.5*2*3^2 = 9), max_lam >= 0.027.
+fn rpt_freefloat_chain_run(seed: u64) -> bool {
+    let wa = rpt_freefloat_chain_build(seed)
+    let wb = rpt_freefloat_chain_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+    let n = wa.bodies.len()
+    let m_tip = wa.bodies[n - 1u64].mass
+    let px_target = m_tip * wa.bodies[n - 1u64].lin_vel.x
+    let max_err = 0.0f32
+    let max_lam = 0.0f32
+    let ke_max = 0.0f32
+    let p_dev_max = 0.0f32
+    let t = 0u64
+    while t < 150u64 {
+        rigid_step(mut wa, dt, g_zero)
+        rigid_step(mut wb, dt, g_zero)
+        // Determinism paramount: element-wise every step.
+        assert rigid_states_equal(wa, wb)
+        let ji = 0u64
+        while ji < wa.joints.len() {
+            let e = rpt_joint_err(wa, ji)
+            if e > max_err { max_err = e }
+            let j = wa.joints[ji]
+            let li = 0u64
+            while li < 5u64 {
+                let al = std.f32.abs(j.lam[li])
+                if al > max_lam { max_lam = al }
+                li = li + 1u64
+            }
+            ji = ji + 1u64
+        }
+        let ke = rigid_kinetic_energy(wa)
+        if ke > ke_max { ke_max = ke }
+        // Structural momentum face: the constrained lane's impulses are
+        // equal-and-opposite, so the total x-momentum holds at the kick value.
+        let px = 0.0f32
+        let bi = 0u64
+        while bi < wa.bodies.len() {
+            px = px + wa.bodies[bi].mass * wa.bodies[bi].lin_vel.x
+            bi = bi + 1u64
+        }
+        let dev = std.f32.abs(px - px_target)
+        if dev > p_dev_max { p_dev_max = dev }
+        t = t + 1u64
+    }
+    // Constraint contained element-wise every step (measured ~1.0e-3 vs the
+    // suite's 50-milli band - 50x margin).
+    assert max_err < RPT_TOL_JOINT_ERR
+    // Structural momentum conservation (measured <= 9.5e-7; the band keeps
+    // ~10x margin and fires on a non-conserving application scheme).
+    assert p_dev_max < 1.0e-5f32
+    // Stability: KE bounded by the parameter-space kick-energy ceiling
+    // (measured <= 4.05; the band fires on an injecting scheme).
+    assert ke_max < 12.0f32
+    // Non-vacuity: the joints actually loaded (measured >= 0.027; the band
+    // keeps ~2.6x margin - a vacuous run would show max_lam ~ 0).
+    assert max_lam > 0.01f32
+    return true
+}
+
+test "rigid prop: R175 seeded free-floating deep chains hold containment, structural momentum conservation, determinism and non-vacuity over the seeded space" {
+    assert rpt_freefloat_chain_run(84004u64)
+    assert rpt_freefloat_chain_run(85005u64)
+    assert rpt_freefloat_chain_run(86006u64)
+}

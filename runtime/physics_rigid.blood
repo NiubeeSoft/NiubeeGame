@@ -3348,6 +3348,83 @@ fn rb_chol_solve(kmat: Vec<f32>, m: u64, rhs: Vec<f32>, mut lam: Vec<f32>) -> bo
 //   unmeasured - rotational coupling may differ; measure before extending).
 // ============================================================================
 
+// ============================================================================
+// ARC B DEEPENING - STAGE R175 (part 55): JOINT-LANE FREE-FLOATING RE-ENTRY
+// VIA THE DEPTH THRESHOLD (the R174 PART 5 re-entry path (a) LANDED).
+// - THE FREE-FLOATING FACE OF THE ANCHOR GATE, DEPTH-GATED -
+// The R174 deferral's collision is RESOLVED at its source: the distance
+// VELOCITY lane's direct solve now admits an UNANCHORED component only at
+// RB_FREEFLOAT_MIN_MEMBERS (4) or deeper (the shape gate's free-floating
+// face - one constant, one disjunction; the anchored gate stays verbatim).
+// The kernel is NOT comment-only this round - the gate is live - but every
+// shipped witness is neutral BY MEASUREMENT (PART 4) and the demo stdout is
+// BYTE-IDENTICAL to the clean-HEAD worktree build (merged_chain iters=43,
+// native + wasip1 legs green).
+//
+// PART 1 - THE THRESHOLD STUDY (the principled value, MEASURED with a
+//   throwaway probe deleted before landing). The depth sweep: free-floating
+//   path chains (no ground, no anchor) n = 3..=16, tip kicked at tick 30,
+//   90 post-kick ticks, the sequential baseline (HEAD) vs the gated lane:
+//     ZERO-G (the clean regime): the depth-3 class ALREADY converges under
+//       the sequential lane in <= 3 passes/tick (vel_total 270/90, max 3) -
+//       the direct lane's O(1) regime has NO headroom left at that depth.
+//       Depth >= 4 carries the live diffusion tail: sequential max passes
+//       grow ~linearly with depth (8 at n=4, 27 at n=8, 72 at n=14, budget-
+//       capped from n=15); the gated lane collapses ALL of them to 2-4
+//       passes/tick (n=14: vel_total 4485 -> 218, a 20.6x collapse; n=16:
+//       5671 -> 230, capped 9 -> 0). The threshold sits exactly at the
+//       measured crossover: 4 = one above the shallow class (< 3, excluded
+//       by design) AND one above the depth-3 ground-chain class (no
+//       headroom), so nothing measurable is lost by excluding it.
+//     GRAVITY (the f32-floor regime): d14 capped 58/90 -> 26/90 (the R174
+//       PART 2 figure reproduced EXACTLY), vel_total 6323 -> 2334 (2.7x);
+//       the residual capped ticks are the PART 3 f32 velocity-ulp floor
+//       (PART 5 below) - no-regression vs sequential (the same 80 passes).
+//
+// PART 2 - THE COLLISION RESOLUTION (the R174 PART 4 bar). merged_chain IS
+//   the depth-3 class (3 boxes, no world anchor, airborne initial phase over
+//   the ground, vel_budget=8): below the threshold it stays SEQUENTIAL and
+//   its printed economics are untouched - the demo stdout is byte-identical
+//   (settle 13 / iters 43) on BOTH legs. The full audit of shipped
+//   free-floating distance chains found NO other collider: rpt_joint_chain_
+//   build (the rigid-prop seeded twin, 3 boxes) is the same depth-3 class;
+//   the RIGID_MAX_JOINTS capacity test's 64-member chain is NEVER stepped;
+//   the two-mass / zero-g rotating pairs are 2-member (below the shallow
+//   class's MIN_MEMBERS eligibility floor). Every other shipped chain is
+//   world-anchored (direct since R30) or a hinge-lane component (untouched).
+//
+// PART 3 - THE SCOPE (the R174 PART 5 directive verbatim). ONLY the distance
+//   VELOCITY lane's gate moved. The position lane's and the hinge/weld/
+//   prismatic lanes' anchor gates stay verbatim (the position lane converges
+//   fine sequentially at 10 passes; the hinge lanes' free-floating
+//   conditioning remains unmeasured - a future arc measures before extending).
+//
+// PART 4 - THE NEUTRALITY BATTERY (all uncached). Rigid fixed 179 -> 181
+//   (two new R175 witnesses: the prize-class convergence + structural
+//   momentum + determinism face, and the threshold-boundary face pinning the
+//   merged_chain economics settle 13 / iters 43 EXACTLY - a threshold
+//   removal fires it at suite level too); rigid prop 90 -> 91 (the seeded
+//   free-floating sweep, depths 4..=8); phys prop 7, collide3d 9, quat 8 all
+//   pass UNMODIFIED. Demo: native + wasip1 green, stdout BYTE-IDENTICAL vs
+//   the clean-HEAD worktree build. Determinism twins element-wise every step
+//   in every new witness. TEETH recorded: gate revert (anchor-only) fires
+//   the fixed witness's max/vi_total bands (72/tick, 4485 return); threshold
+//   = 3 fires the boundary witness (iters 42); threshold above the prize
+//   depth (15) fires the fixed witness via the same sequential return.
+//
+// PART 5 - THE f32 VELOCITY-ULP FLOOR (the R174 PART 3 bound, documented -
+//   NOT landed here). In the long-free-fall regime (|vy| ~ 30 m/s) the
+//   relaxed lane's per-pass correction rides ulp(30) ~ 2e-6, ABOVE the
+//   1e-6 application deadband, so the no-op exit never fires and the late
+//   window grinds the full 80 passes - the SAME cost as the sequential
+//   fallback (no regression; the early-window collapse still lands, capped
+//   58 -> 26/90 at d14). A velocity-magnitude-aware deadband would bound it
+//   but shifts EVERY direct-lane solve's application face (anchored included)
+//   - not cheap, not neutral by construction; it stays the dedicated f32-
+//   floor arc's subject (the co-moving-frame projection alternative rides
+//   the same ticket).
+// ============================================================================
+
 /// R30 chain-lane Tikhonov term (relative to the K trace mean - the block
 /// lane's FORM, 100x tighter; the PART 4 grounds: the chain's K has no
 /// rank-deficient manifold class, the anchor gate excludes the translation
@@ -3360,6 +3437,24 @@ const RB_CHAIN_REG_REL: f32 = 1.0e-6f32
 /// the whole system) and its pinned witnesses stay bit-identical; the prize
 /// class is the deep chain (depth >= 3).
 const RB_CHAIN_MIN_MEMBERS: u64 = 3u64
+
+/// R175 free-floating minimum member count: the DEPTH THRESHOLD gating the
+/// free-floating face of the direct VELOCITY lane (the R174 PART 5 re-entry
+/// path (a)). An UNANCHORED component engages the direct lane only at this
+/// depth or deeper; anchored components keep the verbatim RB_CHAIN_MIN_MEMBERS
+/// gate. GROUND (MEASURED, the R175 depth sweep - free-floating path chains,
+/// bottom-box kick, 90 post-kick ticks): the depth-3 class (the merged_chain /
+/// rpt_joint_chain ground-chain idiom) ALREADY converges under the sequential
+/// lane at ZERO-G in <= 3 passes/tick (vel_total 270/90) - the direct lane's
+/// O(1) regime has NO headroom left to collapse at that depth, while the
+/// depth >= 4 class carries the live diffusion tail (sequential max passes
+/// grow ~linearly with depth: 8 at n=4, 72 at n=14, budget-capped from n=15;
+/// gravity d14 capped 58/90 - the R174 PART 1 figure reproduced exactly). The
+/// threshold therefore sits at the MEASURED crossover: 4 = one above the
+/// shallow class AND one above the depth-3 ground-chain class, so the shallow
+/// and ground-chain witnesses stay sequential (byte-identical) while the deep
+/// free-floating prize class engages the collapse.
+const RB_FREEFLOAT_MIN_MEMBERS: u64 = 4u64
 
 /// R32 position-lane APPLICATION deadband (LENGTH units - the churn collector
 /// for the direct solve's quadratic-convergence residue; the velocity lane's
@@ -3564,7 +3659,12 @@ fn rb_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut chain_
             }
             // Gate: path shape (<= 2 rows per member) + anchored + isolation
             // (no contact of ANY kind, no joint outside the row set).
-            let shape_ok = has_anchor
+            // R175: the anchor gate's free-floating face - an UNANCHORED
+            // component engages only at RB_FREEFLOAT_MIN_MEMBERS or deeper
+            // (the measured depth-3 class has no convergence headroom and
+            // stays sequential; see the constant's ground); anchored
+            // components keep the verbatim gate.
+            let shape_ok = has_anchor || (counts[r2] >= RB_FREEFLOAT_MIN_MEMBERS)
             let di = lo
             while shape_ok && (di < hi) {
                 if degree[members[di]] > 2u64 { shape_ok = false }

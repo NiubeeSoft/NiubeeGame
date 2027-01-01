@@ -6157,4 +6157,165 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // identically - their shadow paths differ only under non-uniform maps, out
 // of the pins' scope). Single-threaded-main assumption matches the module.
 
+// ---- ARC C DEEPENING PART 46: PER-SLOT SAMPLER APPLICATION - THE STUDY RECORD
+// + THE OCC-KIND SINGLE-LEVEL WITNESS EXTENSION --------------------------------
+// The capability this section records: the post-R174 gap-list item "per-slot
+// sampler application (honor glTF per-texture sampler definitions instead of
+// the fixed shared sampler)" - studied to its ACTUAL state, found ALREADY
+// LANDED functionally (Arc C part 13), and deepened on the witness side only.
+// NO C behavior change; NO new public symbol; the landing is the harness
+// SECTION SAM + this record.
+//
+// THE STUDY FINDINGS (the mechanism inventory, verified site-by-site):
+// (1) HOST MECHANISM - COMPLETE since part 13: the per-kind override globals
+//     (g_3d_slot_mr_samp / g_3d_slot_nrm_samp / g_3d_slot_occ_samp /
+//     g_3d_slot_emi_samp, NULL = the host's shared h->sampler), the glTF enum
+//     -> WGPU descriptor mapping (nh3d_sampler_from_enums + the nh3d_gltf_*
+//     helpers: wrap 10497/33648/33071 -> Repeat/MirrorRepeat/ClampToEdge;
+//     mag 9985 -> Linear else Nearest; min -> the (minFilter, mipmapFilter)
+//     pairs 9728/9984 -> (Nearest, Nearest), 9985/9986 -> (Linear, Nearest),
+//     9987 -> (Linear, Linear), unknown fail-safe), and the LIVE consumption
+//     at EVERY bind-group site via nh3d_eff_slot_samp(h, kind) - audited:
+//     ZERO direct h->sampler slot-sampler bind entries remain (main/PBR/
+//     tan-NRM/uv1/tbnuv1/useruv1/cascade/PCF stride-32 + uv1 siblings + the
+//     skin base/casc/pcf families all read the effective handle; the ensure
+//     AND rebind sites move in lockstep). The setters (nh3d_set_slot_sampler
+//     / nh3d_clear_slot_sampler + the four _3d wrappers per host - host.m /
+//     host_linux.c / host_win.c all carry them; package.blood's ffi.symbols
+//     allowlist carries both symbols) run the create -> swap -> GATED rebuild
+//     -> install -> release-replaced lifecycle with rollback.
+// (2) CPU-ARM PARITY - COMPLETE: the importer stores the per-texture enums
+//     (GltfTex.wrap_s/wrap_t/min_filter/mag_filter, R124 extraction; spec
+//     defaults REPEAT/9987/9985 when a texture references no sampler) and
+//     gltf_mat_slots_wire (PART 17 accessor) wires each slot's OWN sampler
+//     quad from the GltfTex record its tex references; sw3d consumes them
+//     (R141: wrap fold + AND-filter rule + MIPMAP degradation). Base and slot
+//     samplers are independent sources (the glTF convention).
+// (3) THE ONE UNWIRED LINK - OUT OF THIS ARC'S DOMAIN: the demo's import
+//     bridge (gdg_slot_bridge, experiments/gltf-demo/gpu_main.blood) uploads
+//     the slot PIXELS via nh3d_set_slot_texture_3d but never calls
+//     nh3d_set_slot_sampler_3d with the referenced texture's enums - the GPU
+//     demo renders every slot through the shared sampler unless a witness
+//     section sets one manually (SA4/SKI do). The bridge wiring lives in the
+//     experiments/ domain (the arc's permitted-files constraint excludes it);
+//     recorded as the remaining true plumbing gap, NOT blocked at the host
+//     level (the data IS available at the Blood level - the bridge reads
+//     imp.texs[] which carries the enum quads).
+// (4) THE TASK BRIEF'S BASELINE PREMISE ("the host sampler stays fixed
+//     LINEAR/LINEAR") DESCRIBES THE PRE-PART-13 STATE - corrected here so the
+//     gap list stops carrying it (the part-32 audit snapshot's phrasing was
+//     already stale when written; the part-45 deferral list inherited it).
+//
+// THE WITNESS COVERAGE INVENTORY (pre-part-46): SA1-SA3 (atlas wrap
+// REPEAT/CLAMP/MIRROR + atlas within-level NEAREST-vs-LINEAR), SA4 (the EMI
+// kind's wrap discrimination), SA5 (lifecycle: refusal battery + unknown-enum
+// fail-safe + determinism + full clear-cycle neutrality), SKI1-3 (the per-kind
+// MIPMAP-CHAIN LOD-selection + (minFilter, mipmapFilter) pair discrimination
+// for OCC/MR/NRM). What NO witness pinned: (a) the OCC kind's WRAP consumption
+// on a SINGLE-LEVEL texture (binding 12's wiring), and (b) WITHIN-LEVEL filter
+// discrimination (minFilter/magFilter Nearest-vs-Linear) on ANY slot kind -
+// SA3's stripe technique ran on the ATLAS binding only and SKI's pair
+// discrimination rides the between-level component.
+//
+// THE LANDING (harness-only): scripts/host-depth-check.sh SECTION SAM - the
+// OCC kind's single-level wrap + within-level filter discrimination on the
+// mesh lane's main stage (fs_mesh: occ_tex binding 8 through occ_samp binding
+// 12), the task brief's "honor the filter mode for one slot kind" minimal
+// slice. CARRIER: the ST/MCO lit discipline (fs_mesh consumes OCC AFTER the
+// unlit early-return): light (0,0,1) -> lam = 1.0 EXACT + ambient 0.5 +
+// emission 0 + occ_strength 1.0 + a SOLID GRAY atlas (uniform albedo byte
+// 128 - every oracle an exact integer: ao=1 -> (128,128,128); ao=0 ->
+// (64,64,64)) over the all-lit maps (sh = 1.0). GEOMETRY: the RP quad (uv
+// 0..1.5): the pixel-center u_tex on a W-wide slot texture = (x+0.5)*1.5*W/64
+// (exact dyadic f32). SAM1: the 256-wide half-split OCC (left WHITE / right
+// BLACK) under REPEAT vs CLAMP - the wrap-region probes x=44/52 fold into
+// texels 8/56 (LEFT -> (128,128,128)) vs holding the 255-edge (RIGHT ->
+// (64,64,64)); the probes sit >= 8 texels from the half boundary under EVERY
+// pixel-center convention (filter-convention-independent). SAM2: the 64x64
+// stripe OCC (1-texel alternating WHITE/BLACK columns - the SA3 stripe design:
+// every pixel center at a non-integer coordinate diverges from NEAREST under
+// EITHER blend convention) under (9728, 9728) vs (9985, 9985): the NEAREST
+// frame's G channel carries ONLY the pure-selection bytes {64,128} and the
+// LINEAR frame strictly-intermediate bytes (80/112 under either convention).
+// SAM3: the neutrality + determinism contract through the whole lifecycle
+// (default-sampler baseline -> active CLAMP+half-split state -> twin -> full
+// clear cycle restoring the baseline BYTE-IDENTICALLY). SAM4: terminal hygiene
+// (the standing tile atlas restored + the tile-probe sanity draw + the error
+// counter unchanged). MEASURED FIGURES (first-run green): SAM1 repeat-vs-clamp
+// framediff=4032 (= the 21 wrap-region columns x 64 rows x 3 channels - the
+// closed form EXACT); SAM2 impure=0 inter=4096 + framediff=12288 (= 3 x 4096
+// - every pixel diverges, the closed form EXACT); SAM3 active-vs-baseline
+// framediff=8256 (= the 43 flipped columns x 64 x 3 - the closed form EXACT),
+// determinism framediff=0, restore framediff=0.
+//
+// THE SAMPLER-CACHE ASSESSMENT (the task brief's "cache/reuse samplers by
+// descriptor to avoid churn"): CONSIDERED, NOT LANDED. The current lifecycle
+// (create-per-set -> release-replaced) churns ONE sampler object per setter
+// call - the entire witness battery plus every demo run issues a handful of
+// calls per process, so the measured churn is nil. A descriptor-keyed cache
+// would add a lifetime question the module has no answer for today (who
+// releases cached entries; how the cache interacts with the clear setter's
+// rollback path; whether a cached handle may outlive the group that used it)
+// for ZERO measured gain - the house minimal-slice discipline declines it.
+// Revisit only if a measured churn class appears (e.g., a per-frame material
+// rebinder).
+//
+// NEUTRALITY (measured, not assumed): (a) BY CONSTRUCTION - the default state
+// binds h->sampler ITSELF (the SAME handle object, the part-13 contract), and
+// this arc changes NO C behavior (render3d_common.c untouched; the header
+// change is comment-only). (b) MEASURED - the full host-depth suite ran
+// pre/post with the baseline-vs-post-change log diff carrying ONLY the six
+// additive SAM printf lines (+ the temp-dir names): every PRE-EXISTING witness
+// value byte-identical (leg-3 caps/red/blue, leg-4 near/far, leg-5 texels/
+// pcf-inter/fog-shift, leg-6 pbr-dmax/inf/casc/ml figures all unchanged).
+// (c) The demo suite (native + wasip1 + GPU) ran green post-change with the
+// BMP byte-identity legs intact. SAM3 measures the slot-sampler lifecycle
+// neutrality END-TO-END at the harness level (restore framediff=0).
+//
+// TEETH (mutation checks, fired + reverted during the arc - three distinct
+// cruxes, each recorded via the leg-3 harness run): (A) nh3d_gltf_wrap_to_addr's
+// REPEAT arm reverted to ClampToEdge -> SAM1's REPEAT-wrap EXACT assertion fires
+// (the fold probes read the RIGHT-half (64,64,64) instead of (128,128,128)) +
+// SAM1's CONSUMED framediff collapses to 0; collateral: SA1/SA2/SA4 fire too
+// (the shared mapping - expected). (B) nh3d_gltf_min_to_filter's 9985/9986/9987
+// arm reverted to Nearest -> SAM2's LINEAR NON-VACUOUS assertion fires (inter
+// collapses 4096 -> 0) + SAM2's CONSUMED framediff collapses to 0; collateral:
+// SA3 fires (the shared mapping); SAM1/SAM3 stay green (the wrap path intact -
+// the crux isolates). (C) nh3d_eff_slot_samp's kind-2 dispatch bypassed (the
+// OCC override ignored, h->sampler bound instead) -> SAM1's EXACT + CONSUMED
+// AND SAM2's pure-selection + CONSUMED assertions ALL fire (impure 0 -> 2688:
+// the shared LINEAR sampler blends even under the NEAREST bridge); collateral:
+// SKI1b fires (the OCC mipmapFilter consumption); SAM3's texture-path legs
+// stay green (the view swap is independent machinery - the crux isolates the
+// SAMPLER dispatch specifically). All three mutations reverted; the tree
+// returns byte-identical to HEAD for render3d_common.c after each.
+//
+// PER-HOST REPLICATION: NONE REQUIRED - zero new public symbols or signature
+// changes (the landing is harness-script + header-comment only; the part-13
+// _3d wrappers + allowlist entries pre-exist). host.m/host_linux.c/
+// host_win.c/host.blood/package.blood carry NO change (the R102/R104 audits
+// are vacuous here - the part-17..45 finding generalized). WIN/Linux status:
+// NONE - internal-only.
+//
+// CORRECTED RE-RANKED GAP LIST (post-part-46): (1) the demo bridge's per-texture
+// sampler wiring (gdg_slot_bridge - the ONLY unwired link in the glTF -> GPU
+// sampler chain; experiments/ domain, a separate arc); (2) MR (kind 0) + NRM
+// (kind 1, tangent plumbing) consumption on the cascade/PCF stages incl. the
+// uv1 siblings (carried from part-45); (3) the fs_skin family's albedo-factor
+// class + fs_mrt's factor composition (carried from part-45); (4) multi-
+// material per-draw binding (the R107 decision stands - it is also the
+// prerequisite for TRUE per-texture sampler granularity: the per-kind override
+// model mirrors the per-scene module-state architecture exactly like the
+// per-kind slot VIEWS, so a scene with two materials whose OCC textures carry
+// DIFFERENT sampler definitions cannot express both simultaneously today -
+// the same limitation the slot-texture model carries, by design); (5) the
+// casc_uv1-vs-pcf_uv1 byte-identity under the PIN carrier (carried from
+// part-45). REMOVED from the list: "per-slot sampler application" (landed -
+// part 13 mechanism + SA/SKI witnesses + this arc's SAM extension). The
+// within-level filter discrimination for the MR/NRM kinds stays covered by
+// SKI's mip-chain pair witnesses only (the mapping helper is shared code -
+// SAM2's OCC pin covers the field-mapping path; a per-kind single-level
+// filter battery for MR/NRM would re-pin shared code and is declined as
+// redundant). Single-threaded-main assumption matches the module.
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

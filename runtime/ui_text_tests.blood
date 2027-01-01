@@ -739,9 +739,11 @@ test "ui render cp: fr-style label paints over the baseline" {
 // ---------------------------------------------------------------------------
 // Arc D deepening part 54 (tree-label charset completion): the ASCII
 // punctuation class resolves through the appended table entries (indices
-// 64..87), the six documented non-compressibles stay refused, the frozen u8
-// path keeps its unsupported-char contract, and the Latin-1 code-alignment
-// repair serves every table entry through its own codepoint.
+// 64..87), five of the six documented non-compressibles stay refused ('%'
+// was revisited and landed by part 55 - pinned by the dedicated test
+// below), the frozen u8 path keeps its unsupported-char contract, and the
+// Latin-1 code-alignment repair serves every table entry through its own
+// codepoint.
 
 test "ui text cp: ascii punctuation resolves through the appended table" {
     // Spot pins: the designed bitmaps themselves (not just alignment).
@@ -764,23 +766,24 @@ test "ui text cp: ascii punctuation resolves through the appended table" {
         assert g.unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[64u64 + i]
         i = i + 1u64
     }
-    // The six documented non-compressibles stay refused (deferred, not lost).
-    assert uitext_glyph_cp(0x25u32).is_none() // %
+    // Five of the six part-54 non-compressibles stay refused (deferred, not
+    // lost; '%' was revisited and landed by part 55 - pinned below).
     assert uitext_glyph_cp(0x40u32).is_none() // @
     assert uitext_glyph_cp(0x26u32).is_none() // &
     assert uitext_glyph_cp(0x7Bu32).is_none() // {
     assert uitext_glyph_cp(0x7Du32).is_none() // }
     assert uitext_glyph_cp(0x7Eu32).is_none() // ~
-    // ¡ ¿ also stay out (no tree-copy incidence; font.blood carries them).
-    assert uitext_glyph_cp(0xA1u32).is_none()
-    assert uitext_glyph_cp(0xBFu32).is_none()
+    // Part 55 supersedes the part-54 ¡ ¿ deferral: both now resolve through
+    // the appended extended entries (the dedicated test pins bitmaps + alignment).
+    assert uitext_glyph_cp(0xA1u32).is_some()
+    assert uitext_glyph_cp(0xBFu32).is_some()
     // The frozen u8 path is untouched: extended chars live in the cp path
     // only (the Latin-1 precedent - uitext_glyph(0xB7) was already None).
     assert uitext_glyph(43u8).is_none() // '+' still None through the u8 path
     assert uitext_glyph(35u8).is_none() // '#' still None (the legacy contract)
     // Legacy anchors: the table head is bit-identical.
     assert uitext_glyph('A').unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[1]
-    assert UITEXT_FONT_TABLE.len() == 88u64
+    assert UITEXT_FONT_TABLE.len() == 91u64
     assert UITEXT_PUNCT_CODES.len() == 24u64
 }
 
@@ -829,6 +832,82 @@ test "ui render cp: ascii punctuation label paints over the baseline" {
     ui_render_draw_state(mut fb, w, t, 2u64, false, false)
     assert uit_lit_pixels(fb) > base_lit
     // Double-run identity on the punctuation label.
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb2, w, t, 2u64, false, false)
+    let i = 0u64
+    while i < fb.px.len() {
+        assert fb.px[i] == fb2.px[i]
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arc D deepening part 55 (Latin-1 parity + percent re-attempt): the inverted
+// pair ¡ ¿ (exact vertical mirrors of the shipped !/?, the font.blood
+// construction for its own pair) and the percent re-attempt (two-dot-diagonal
+// compressed to dot + diagonal + dot) resolve through the appended extended
+// entries (indices 88..90, UITEXT_EXT_CODES index-aligned); the five
+// remaining non-compressibles stay refused; the frozen u8 path keeps its
+// unsupported-char contract.
+
+test "ui text cp: part-55 inverted pair and percent resolve through the appended entries" {
+    // Spot pins: the designed bitmaps themselves (not just alignment).
+    assert uitext_glyph_cp(0xA1u32).unwrap_or([0u8; 5]) == [2u8, 0u8, 2u8, 2u8, 2u8] // ¡ = ! mirrored vertically
+    assert uitext_glyph_cp(0xBFu32).unwrap_or([0u8; 5]) == [2u8, 0u8, 2u8, 4u8, 3u8] // ¿ = ? mirrored vertically
+    assert uitext_glyph_cp(0x25u32).unwrap_or([0u8; 5]) == [1u8, 4u8, 2u8, 1u8, 4u8] // % = dot + diagonal + dot
+    // Mirror identity: ¡/¿ are the EXACT vertical mirrors of the shipped !/?
+    // (row-reversal equality - the font.blood construction for its own pair).
+    let exc = uitext_glyph_cp(0x21u32).unwrap_or([0u8; 5])
+    let iex = uitext_glyph_cp(0xA1u32).unwrap_or([0u8; 5])
+    assert iex[0] == exc[4]
+    assert iex[1] == exc[3]
+    assert iex[2] == exc[2]
+    assert iex[3] == exc[1]
+    assert iex[4] == exc[0]
+    let qm = uitext_glyph_cp(0x3Fu32).unwrap_or([0u8; 5])
+    let iq = uitext_glyph_cp(0xBFu32).unwrap_or([0u8; 5])
+    assert iq[0] == qm[4]
+    assert iq[1] == qm[3]
+    assert iq[2] == qm[2]
+    assert iq[3] == qm[1]
+    assert iq[4] == qm[0]
+    // Alignment invariant (the R174 lesson): every extended code resolves to
+    // its OWN appended entry (index 88+i) - a shifted table or a misaligned
+    // code fails here.
+    let i = 0u64
+    while i < UITEXT_EXT_CODES.len() {
+        let g = uitext_glyph_cp(UITEXT_EXT_CODES[i].to_u32())
+        assert g.is_some()
+        assert g.unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[88u64 + i]
+        i = i + 1u64
+    }
+    // The frozen u8 path is untouched: the extended chars live in the cp path
+    // only (the Latin-1 precedent - uitext_glyph(0xB7) was already None).
+    assert uitext_glyph(0xA1u8).is_none()
+    assert uitext_glyph(0xBFu8).is_none()
+    assert uitext_glyph(37u8).is_none() // '%' still None through the u8 path
+    // Legacy stability: the table head and byte metric untouched.
+    assert uitext_glyph('A').unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[1]
+    assert UITEXT_FONT_TABLE.len() == 91u64
+    assert UITEXT_EXT_CODES.len() == 3u64
+}
+
+test "ui render cp: inverted-pair label paints over the baseline" {
+    let t = uit_theme()
+    let wb = uit_label_world("")
+    let fb_base = fb_new(64u64, 64u64)
+    fb_clear(mut fb_base, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb_base, wb, t, 2u64, false, false)
+    let base_lit = uit_lit_pixels(fb_base)
+    // An inverted-pair label adds lit pixels over the baseline (the Latin-1
+    // parity closes through the renderer's cp path too).
+    let w = uit_label_world("¡¿")
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb, w, t, 2u64, false, false)
+    assert uit_lit_pixels(fb) > base_lit
+    // Double-run identity.
     let fb2 = fb_new(64u64, 64u64)
     fb_clear(mut fb2, 0u8, 0u8, 0u8)
     ui_render_draw_state(mut fb2, w, t, 2u64, false, false)

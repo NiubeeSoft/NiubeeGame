@@ -11614,3 +11614,219 @@ test "rigid: R167 deep weld chain - the owned component's angular alignment lane
     // nudge is anchor-preserving; the direct lane lands any residue).
     assert max_ae_after < RBT_TOL_JOINT_LEN
 }
+
+// ============================================================================
+// R175 FREE-FLOATING DEPTH-THRESHOLD DIRECT-SOLVE WITNESSES (the re-entry of
+// the R174 deferred relaxation via its path (a): the free-floating face of
+// the distance VELOCITY lane's anchor gate now admits UNANCHORED components
+// at RB_FREEFLOAT_MIN_MEMBERS (4) or deeper. The measured depth-3 class (the
+// merged_chain / rpt_joint_chain ground-chain idiom) has NO convergence
+// headroom - sequential ZERO-G converges it in <= 3 passes/tick - and stays
+// sequential; the deep free-floating prize class collapses its diffusion
+// tail (MEASURED d14 ZERO-G: max 72 -> 3 passes/tick, vi_total 4485 -> 218,
+// a 20.6x collapse; gravity d14 capped 58 -> 26/90 with the residual grind
+// the documented f32 velocity-ulp floor - no-regression vs sequential).
+// ============================================================================
+
+/// R175 free-floating chain world: n boxes in a vertical column at EXACT rest
+/// spacing (1.0), center distance joints, NO ground, NO world anchor - the
+/// pure prize class (isolated, acyclic, path-shaped, unanchored).
+fn rbt_freefloat_chain_world(n: u64) -> RigidWorld {
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < n {
+        assert rigid_add_box(mut w, i, v3(0.0f32, n.to_f32() - i.to_f32(), 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j + 1u64 < n {
+        assert rigid_add_distance_joint_center(mut w, j, j + 1u64, 1.0f32)
+        j = j + 1u64
+    }
+    return w
+}
+
+test "rigid: R175 free-floating deep chain - the depth-gated direct lane collapses the ZERO-G kicked velocity tail with structural momentum conservation" {
+    let dt = 1.0f32 / 60.0f32
+    let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+    // Twin A: the witness schedule with the observer ON. Twin A2: its
+    // determinism twin. Twin B: the observer OFF - the neutrality face (the
+    // recording reads state only; stepping must stay bit-identical). The kick
+    // rides at tick 30 on the tip body (the warm_econ/jointdeep schedule
+    // verbatim - 4 m/s class); the window runs 120 ticks (90 post-kick, the
+    // R174 measurement frame). ZERO-G keeps the regime clean of the f32
+    // velocity-ulp floor (the gravity variant's late-window grind is the
+    // documented no-regression bound, not this witness's subject).
+    let wa = rbt_freefloat_chain_world(14u64)
+    let wa2 = rbt_freefloat_chain_world(14u64)
+    let wb = rbt_freefloat_chain_world(14u64)
+    wa.vel_corr_watch = true
+    wa2.vel_corr_watch = true
+    let capped = 0u64
+    let max_viters = 0u64
+    let vi_total = 0u64
+    let corr_max = 0.0f32
+    let ke_max = 0.0f32
+    let lam_max = 0.0f32
+    let stretch_max = 0.0f32
+    let p_dev_max = 0.0f32
+    let neutral = true
+    let t = 0u64
+    while t < 120u64 {
+        if t == 30u64 {
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            let _k3 = rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g_zero)
+        rigid_step(mut wa2, dt, g_zero)
+        rigid_step(mut wb, dt, g_zero)
+        // Determinism paramount: element-wise every step (house discipline).
+        assert rigid_states_equal(wa, wa2)
+        // Neutrality face: the observer changes NO solver state.
+        if !rbt_bodies_same(wa, wb) { neutral = false }
+        if t >= 30u64 {
+            vi_total = vi_total + wa.last_vel_iters
+            if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+            if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+            let c = wa.last_vel_corr
+            if c > corr_max { corr_max = c }
+            let ke = rigid_kinetic_energy(wa)
+            if ke > ke_max { ke_max = ke }
+            // Structural momentum face: the post-kick total x-momentum is 4.0
+            // (impulse 4 on the mass-1 tip); the free-floating lane's
+            // constraint impulses are equal-and-opposite at each row's two
+            // endpoints (the R174 PART 2 finding - uniform translation is
+            // orthogonal to the constraint-force space), so the total stays
+            // there to f32 rounding.
+            let px = 0.0f32
+            let bi = 0u64
+            while bi < wa.bodies.len() {
+                px = px + wa.bodies[bi].mass * wa.bodies[bi].lin_vel.x
+                bi = bi + 1u64
+            }
+            let dev = std.f32.abs(px - 4.0f32)
+            if dev > p_dev_max { p_dev_max = dev }
+            let ji = 0u64
+            while ji < wa.joints.len() {
+                let e = rbt_joint_err(wa, ji)
+                if e > stretch_max { stretch_max = e }
+                let j = wa.joints[ji]
+                let li = 0u64
+                while li < 6u64 {
+                    let al = std.f32.abs(j.lam[li])
+                    if al > lam_max { lam_max = al }
+                    li = li + 1u64
+                }
+                ji = ji + 1u64
+            }
+        }
+        t = t + 1u64
+    }
+    // Collapse face 1: NO tick runs the ceiling anywhere in the window
+    // (MEASURED 0/90 post-kick).
+    assert capped == 0u64
+    // Collapse face 2: the per-tick iteration ceiling. MEASURED max 3 (the
+    // one-shot + residue-collection + no-op-exit regime). Pre-R175 the
+    // sequential lane grinds 72 passes/tick at this depth - the bound carries
+    // 2x margin over the measured extreme and FIRES loudly on a gate revert
+    // (teeth T-A/T-C).
+    assert max_viters <= 6u64
+    // Collapse face 3: the aggregate. MEASURED vi_total 218 vs the sequential
+    // 4485 - the 20.6x collapse; the band keeps ~2.7x margin.
+    assert vi_total <= 600u64
+    // No plateau: the final-pass correction stays sub-deadband every tick
+    // (MEASURED 0.0 - the geometric tail's churn collector never engages).
+    assert corr_max < 1.0e-6f32
+    // Structural momentum conservation (MEASURED drift 4.8e-7 - f32 rounding;
+    // the band keeps ~20x margin and fires on an injecting/non-conserving
+    // application scheme).
+    assert p_dev_max < 1.0e-5f32
+    // Constraint containment at the slop deadband every step (MEASURED peak
+    // 1.0e-3 - the kick transient's whip; RBT_TOL_JOINT_LEN keeps 2x margin).
+    assert stretch_max < RBT_TOL_JOINT_LEN
+    // Stability face: KE stays bounded by the kick energy (MEASURED peak 7.97
+    // < the 8.0 injected - dissipative; the band keeps 2x margin and fires on
+    // an injecting scheme).
+    assert ke_max < 16.0f32
+    // Non-vacuity: the accumulator genuinely loaded under the kick transient
+    // (MEASURED peak 0.246 impulse units).
+    assert lam_max > 1.0e-3f32
+    // The neutrality face held every step.
+    assert neutral
+    // The snapshot-lane face: the observer config + reading ride
+    // snapshot/restore (replay identity - the R30/R160 template verbatim).
+    let snap = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap)
+    assert rigid_states_equal(wr, wa)
+    let si = 0u64
+    while si < 5u64 {
+        rigid_step(mut wa, dt, g_zero)
+        rigid_step(mut wr, dt, g_zero)
+        assert rigid_states_equal(wa, wr)
+        si = si + 1u64
+    }
+}
+
+test "rigid: R175 threshold boundary - the depth-3 free-floating ground chain stays sequential (merged_chain economics pinned)" {
+    // The THRESHOLD-BOUNDARY guard (the R174 PART 4 collision's suite-level
+    // face): the R133 demo witness's EXACT shape - 3 boxes on the ground with
+    // NO world anchor, airborne initial phase (bottom face 0.1 above ground),
+    // vel_budget=8, middle box kicked - must stay SEQUENTIAL under the R175
+    // depth gate (3 < RB_FREEFLOAT_MIN_MEMBERS = 4). Its printed iteration
+    // economics ARE the demo stdout's byte-identity bar (settle 13 / iters 43
+    // at HEAD); the R174 experiment's full anchor-gate removal engages the
+    // direct lane during the airborne transient and shifts iters to 42. This
+    // witness pins the boundary so the gate cannot be removed without firing
+    // here AND in the demo contract together. TEETH (T-B): setting the
+    // threshold to 3 shifts iters to 42 and FIRES this.
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Twin A: the witness run. Twin B: the determinism twin (independently
+    // built, stepped in lockstep, element-wise equality every step).
+    let wa = rigid_world_new()
+    rigid_set_ground(mut wa, 0.0f32)
+    wa.static_restitution = 0.0f32
+    wa.static_friction = 0.5f32
+    wa.vel_budget = 8u64
+    let wb = rigid_world_new()
+    rigid_set_ground(mut wb, 0.0f32)
+    wb.static_restitution = 0.0f32
+    wb.static_friction = 0.5f32
+    wb.vel_budget = 8u64
+    let i = 0u64
+    while i < 3u64 {
+        assert rigid_add_box(mut wa, i, v3(i.to_f32(), 0.5f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        assert rigid_add_box(mut wb, i, v3(i.to_f32(), 0.5f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center(mut wa, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut wa, 1u64, 2u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut wb, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut wb, 1u64, 2u64, 1.0f32)
+    wa.bodies[1].lin_vel = v3(2.0f32, 0.0f32, 0.0f32)
+    wb.bodies[1].lin_vel = v3(2.0f32, 0.0f32, 0.0f32)
+    let settled_at = 0u64
+    let iters = 0u64
+    let t = 0u64
+    while t < 500u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step (house discipline).
+        assert rigid_states_equal(wa, wb)
+        if settled_at == 0u64 { iters = iters + wa.last_vel_iters }
+        if settled_at == 0u64 {
+            let all_s = wa.bodies[0].sleeping && wa.bodies[1].sleeping && wa.bodies[2].sleeping
+            if all_s { settled_at = t + 1u64 }
+        }
+        if settled_at > 0u64 { break }
+        t = t + 1u64
+    }
+    // The boundary face: settle 13 / iters 43 EXACTLY - the demo stdout's
+    // byte-identity figures (the R133 merged economics at the reduced budget).
+    // A threshold removal (3) engages the direct lane during the airborne
+    // transient and shifts iters to 42 - FIRES (teeth T-B).
+    assert settled_at == 13u64
+    assert iters == 43u64
+}
