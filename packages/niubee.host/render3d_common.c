@@ -89,19 +89,25 @@ static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview);
 // the CURRENT shadow view passed EXPLICITLY (the R105 stale-handle discipline).
 static WGPUBindGroup nh3d_rebind_skin(const Nh3dHost *h, WGPUTextureView nview);
 // Arc C deepening part 28 (skinned CASCADE consumption): the skinning lane's
-// DEDICATED cascade bind group (g_3d_skinr_bg_casc - the 9-entry cascade
+// DEDICATED cascade bind group (g_3d_skinr_bg_casc - the ELEVEN-entry cascade
 // layout, bindings 1/2 = slot 0's TWO cascade range views) JOINS the resize
 // rebuild list as site 19; this helper mirrors nh3d_skinr_casc_ensure's entries
 // exactly but reads the CURRENT cascade views passed EXPLICITLY (the R105
 // stale-handle discipline - the nh3d_rebind_casc dual-view form).
+// Arc C deepening part 35 (CASCADE EMI consumption): bindings 9/10 = the EMI
+// slot view + effective EMI slot sampler join the layout (the nh3d_rebind_skin
+// part-33 precedent extended to the dedicated cascade layout).
 static WGPUBindGroup nh3d_rebind_skin_casc(const Nh3dHost *h, WGPUTextureView v0, WGPUTextureView v1);
 // Arc C deepening part 29 (skin-lane PCF consumption): the skinning lane's
-// DEDICATED PCF bind group (g_3d_skinr_bg_pcf - the 8-entry PCF layout,
+// DEDICATED PCF bind group (g_3d_skinr_bg_pcf - the TEN-entry PCF layout,
 // binding 1 = slot 0's BINARY shadow view + binding 7 = the PCFP uniform)
 // JOINS the resize rebuild list as site 20; this helper mirrors
 // nh3d_skinr_pcf_ensure's entries exactly but reads the CURRENT shadow view
 // passed EXPLICITLY (the R105 stale-handle discipline - the nh3d_rebind_skin
 // single-view form).
+// Arc C deepening part 35 (PCF EMI consumption): bindings 8/9 = the EMI slot
+// view + effective EMI slot sampler join the layout (the nh3d_rebind_skin
+// part-33 precedent extended to the dedicated PCF layout).
 static WGPUBindGroup nh3d_rebind_skin_pcf(const Nh3dHost *h, WGPUTextureView nview);
 // Arc C part 8: TENTATIVE forward declarations of the skinning render lane's
 // globals - nh3d_rebind_skin and the resize rebuild list (site 13) reference
@@ -3283,12 +3289,23 @@ static WGPUBindGroup nh3d_rebind_skin(const Nh3dHost *h, WGPUTextureView nview) 
 /// sampler-stable, the nh3d_rebind_skin precedent). The lane-not-live check is
 /// the CALLER's (via g_3d_skinr_casc_ready), so a NULL from a called helper
 /// means creation failure - the caller fails closed and rolls back.
+/// Arc C deepening part 35 (CASCADE EMI consumption): the layout/gate extension
+/// extended this helper's entries to ELEVEN - bindings 9/10 recapture the EMI
+/// slot view + the EFFECTIVE EMI slot sampler (nh3d_eff_slot_samp kind 3) LIVE,
+/// so every rebuild site (resize 19 / slot-rebuild 11th / atlas-sampler-
+/// rebuild 16th) lands the CURRENT EMI handles (the nh3d_rebind_skin part-33
+/// precedent extended to the dedicated cascade layout).
 static WGPUBindGroup nh3d_rebind_skin_casc(const Nh3dHost *h, WGPUTextureView v0, WGPUTextureView v1) {
     if (!g_3d_skinr_casc_ready || g_3d_skinr_casc_blay == NULL) return NULL;
     if (g_3d_skin_vpub == NULL) return NULL;
     if (v0 == NULL || v1 == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL || g_3d_matub == NULL) return NULL;
     if (h->atlas_view == NULL || h->sampler == NULL || g_3d_skinr_cascub == NULL) return NULL;
-    WGPUBindGroupEntry ge[9];
+    // Arc C deepening part 35: the EMI slot view joins the precondition (the
+    // rebuild recaptures it LIVE at binding 9 - the slot-rebuild caller swaps
+    // the view global BEFORE this helper runs, so reading it here lands the NEW
+    // handle; a NULL would be a Path-B abort, refuse closed instead).
+    if (g_3d_slot_emi_view == NULL) return NULL;
+    WGPUBindGroupEntry ge[11];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_skin_vpub, .offset = 0, .size = 176 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = v0 };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .textureView = v1 };
@@ -3298,8 +3315,12 @@ static WGPUBindGroup nh3d_rebind_skin_casc(const Nh3dHost *h, WGPUTextureView v0
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .textureView = h->atlas_view };
     ge[7] = (WGPUBindGroupEntry){ .binding = 7, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
     ge[8] = (WGPUBindGroupEntry){ .binding = 8, .buffer = g_3d_skinr_cascub, .offset = 0, .size = 16 };
+    // Arc C deepening part 35: the EMI slot view + effective EMI slot sampler
+    // recaptured LIVE (the entry order MIRRORS THE LAYOUT - the R143 class).
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };  // part 35: EMI slot view
+    ge[10] = (WGPUBindGroupEntry){ .binding = 10, .sampler = nh3d_eff_slot_samp(h, 3) };  // part 35: effective EMI slot sampler
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_skinr_casc_blay; bgd.entries = ge; bgd.entryCount = 9;
+    bgd.layout = g_3d_skinr_casc_blay; bgd.entries = ge; bgd.entryCount = 11;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -3314,12 +3335,23 @@ static WGPUBindGroup nh3d_rebind_skin_casc(const Nh3dHost *h, WGPUTextureView v0
 /// nh3d_rebind_skin precedent). The lane-not-live check is the CALLER's (via
 /// g_3d_skinr_pcf_ready), so a NULL from a called helper means creation
 /// failure - the caller fails closed and rolls back.
+/// Arc C deepening part 35 (PCF EMI consumption): the layout/gate extension
+/// extended this helper's entries to TEN - bindings 8/9 recapture the EMI slot
+/// view + the EFFECTIVE EMI slot sampler (nh3d_eff_slot_samp kind 3) LIVE, so
+/// every rebuild site (resize 20 / slot-rebuild 12th / atlas-sampler-rebuild
+/// 17th) lands the CURRENT EMI handles (the nh3d_rebind_skin part-33 precedent
+/// extended to the dedicated PCF layout).
 static WGPUBindGroup nh3d_rebind_skin_pcf(const Nh3dHost *h, WGPUTextureView nview) {
     if (!g_3d_skinr_pcf_ready || g_3d_skinr_pcf_blay == NULL) return NULL;
     if (g_3d_skin_vpub == NULL) return NULL;
     if (nview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL) return NULL;
     if (h->atlas_view == NULL || h->sampler == NULL || g_3d_matub == NULL || g_3d_skinr_pcfub == NULL) return NULL;
-    WGPUBindGroupEntry ge[8];
+    // Arc C deepening part 35: the EMI slot view joins the precondition (the
+    // rebuild recaptures it LIVE at binding 8 - the slot-rebuild caller swaps
+    // the view global BEFORE this helper runs, so reading it here lands the NEW
+    // handle; a NULL would be a Path-B abort, refuse closed instead).
+    if (g_3d_slot_emi_view == NULL) return NULL;
+    WGPUBindGroupEntry ge[10];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_skin_vpub, .offset = 0, .size = 176 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = nview };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = g_3d_svsamp };
@@ -3328,8 +3360,12 @@ static WGPUBindGroup nh3d_rebind_skin_pcf(const Nh3dHost *h, WGPUTextureView nvi
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .textureView = h->atlas_view };
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
     ge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = g_3d_skinr_pcfub, .offset = 0, .size = 8 };
+    // Arc C deepening part 35: the EMI slot view + effective EMI slot sampler
+    // recaptured LIVE (the entry order MIRRORS THE LAYOUT - the R143 class).
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_emi_view };  // part 35: EMI slot view
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .sampler = nh3d_eff_slot_samp(h, 3) };  // part 35: effective EMI slot sampler
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_skinr_pcf_blay; bgd.entries = ge; bgd.entryCount = 8;
+    bgd.layout = g_3d_skinr_pcf_blay; bgd.entries = ge; bgd.entryCount = 10;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -5626,22 +5662,31 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
     // joins as the ELEVENTH out-pointer (BOTH slot-0 cascade views passed
     // EXPLICITLY - the sites 11/12 rebind shape; skip condition
     // g_3d_skinr_casc_ready - a non-live lane keeps its NULL group). The
-    // dedicated layout captures no slot view/sampler - participation here is
-    // the stale-atlas-view hygiene every other family member enjoys (the
-    // part-19 rationale verbatim).
+    // dedicated layout captured no slot view/sampler until Arc C deepening
+    // part 35 (CASCADE EMI consumption) extended it with the EMI slot view +
+    // effective EMI slot sampler at bindings 9/10 - so this is now REAL slot-
+    // view participation too (the caller swaps the per-kind view global BEFORE
+    // this helper runs; nh3d_rebind_skin_casc reads it LIVE and lands the NEW
+    // handle); the stale-atlas-view hygiene of the part-19 rationale stands.
     if (ok && g_3d_skinr_casc_ready) { *nsc0 = nh3d_rebind_skin_casc(h, g_3d_shviewc[0][0], g_3d_shviewc[0][1]); ok = ok && (*nsc0 != NULL); }
     // Arc C deepening part 29: the skinning lane's DEDICATED PCF bind group
     // (slot-0 BINARY view + the effective atlas sampler recaptured live - skip
     // condition g_3d_skinr_pcf_ready - a non-live lane keeps its NULL group).
+    // Arc C deepening part 35 (PCF EMI consumption) extended the dedicated
+    // layout with the EMI slot view + effective EMI slot sampler at bindings
+    // 8/9 - REAL slot-view participation (nh3d_rebind_skin_pcf reads the view
+    // global LIVE after the caller's swap).
     if (ok && g_3d_skinr_pcf_ready) { *nsp0 = nh3d_rebind_skin_pcf(h, g_3d_shview); ok = ok && (*nsp0 != NULL); }
     // Arc C deepening part 33: the skinning lane's BASE bind group (g_3d_skinr_bg)
-    // joins as the THIRTEENTH out-pointer. Unlike the cascade/PCF siblings (whose
-    // dedicated layouts capture no slot view), the base layout NOW captures the
-    // EMI slot view at binding 7 - so this is REAL slot-view participation (the
-    // caller swaps the per-kind view global BEFORE this helper runs; nh3d_rebind_
-    // skin reads it LIVE and lands the NEW handle). Skip condition g_3d_skinr_ready
-    // - a non-live lane keeps its NULL group. The slot-0 BINARY shadow view is
-    // passed EXPLICITLY (the sites 11/12 rebind shape).
+    // joins as the THIRTEENTH out-pointer. The base layout captures the EMI
+    // slot view at binding 7 - REAL slot-view participation (the caller swaps
+    // the per-kind view global BEFORE this helper runs; nh3d_rebind_skin reads
+    // it LIVE and lands the NEW handle). Since Arc C deepening part 35 the
+    // cascade/PCF siblings ALSO carry REAL slot-view participation (their
+    // dedicated layouts capture the EMI slot view at bindings 9/10 and 8/9).
+    // Skip condition g_3d_skinr_ready - a non-live lane keeps its NULL group.
+    // The slot-0 BINARY shadow view is passed EXPLICITLY (the sites 11/12
+    // rebind shape).
     if (ok && g_3d_skinr_ready) { *nsb0 = nh3d_rebind_skin(h, g_3d_shview); ok = ok && (*nsb0 != NULL); }
     return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
 }
@@ -14291,15 +14336,18 @@ static const char kSkinRenderAlphaUv1Wgsl[] =
 // SEPARATE source strings (the round-103/R135 variant-isolation precedent: the
 // four BINARY module strings above are NEVER touched by this lane, so every
 // knob-OFF consumer stays byte-identical BY CONSTRUCTION) over a DEDICATED
-// 9-entry bind-group layout (g_3d_skinr_casc_blay) + a DEDICATED bind group
+// ELEVEN-entry bind-group layout (g_3d_skinr_casc_blay - part 35 extended it
+// with the EMI pair; the pre-part-35 shape was 9 entries) + a DEDICATED bind group
 // (g_3d_skinr_bg_casc) + a DEDICATED 16B CascU uniform (g_3d_skinr_cascub -
 // the stride-32 cascade lane's g_3d_cascub stays untouched). BINDING TABLE
 // (the layout's single source of truth - the entry order MIRRORS it EXACTLY,
 // the R143 silent-wrong class): 0 su (V|F - vp AND lvp ride the vertex stage),
 // 1 shadow_tex0 (cascade RANGE-0 view), 2 shadow_tex1 (cascade RANGE-1 view),
 // 3 csamp (comparison), 4 biasu, 5 matu, 6 tex (atlas), 7 samp (filtering),
-// 8 casc (CascU). The BINARY map is NOT bound here (the cascade stage samples
-// ONLY the two range maps - the fs_mesh_cascade convention verbatim). THE
+// 8 casc (CascU), 9 emi_tex (EMI slot view - part 35), 10 emi_samp (effective
+// EMI slot sampler - part 35). The BINARY map is NOT bound here (the cascade
+// stage samples ONLY the two range maps - the fs_mesh_cascade convention
+// verbatim). THE
 // SHADOW BLOCK: the fs_mesh_cascade selection + crossfade VERBATIM (op order
 // included - the per-range rz mappings, the biased reference per range, the
 // boundary crossfade); vd = casc.near + lsp.z * (casc.far - casc.near) rides
@@ -14312,6 +14360,17 @@ static const char kSkinRenderAlphaUv1Wgsl[] =
 // engine's SHARED slot-0 cascade knob g_3d_shl_casc_on[0] (the skin lane READS
 // the standing knob and carries NO knob of its own - the bias-knob policy
 // verbatim); DEFAULT OFF -> the binary lane BYTE-IDENTICAL.
+// Arc C deepening part 35 (CASCADE EMI consumption): the FOUR fragment stages
+// below consume the EMI slot - the emission factor triplet (MatU er/eg/eb) x
+// the EMI slot texel UNDER the su.emislot gate (the renamed SkinU pad2 slot
+// @104, DEFAULT OFF via nh3d_set_skin_emi_slot; the R162/R163 base/binary-
+// sibling construction verbatim - ONE sample feeds all three channels, the
+// sample rides EVERY return path). The EMI UV route is i.uv (the base
+// coordinate - the R163 sibling decision; the uv1 variants' base-atlas uv1
+// routing is the base_uv1 semantic, which does NOT extend to the EMI channel).
+// NEUTRALITY: the gate skips the sample ENTIRELY when OFF (zero new GPU work,
+// value-for-value the pre-part-35 body); the white-default EMI texel reduces
+// the multiply to emv IEEE-exactly even when ON.
 static const char kSkinRenderCascWgsl[] =
     "struct BiasU { bias: f32 };\n"
     "struct MatU {\n"
@@ -14325,7 +14384,7 @@ static const char kSkinRenderCascWgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     // CascU: four plain f32 fields (the FogP/MatU no-padding-trap pattern;
@@ -14343,6 +14402,11 @@ static const char kSkinRenderCascWgsl[] =
     "@group(0) @binding(6) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(7) var samp: sampler;\n"
     "@group(0) @binding(8) var<uniform> casc: CascU;\n"
+    // Arc C deepening part 35: bindings 9/10 carry the EMI slot texture + sampler
+    // (the R162/R163 base/binary-sibling extension pattern - consumed ONLY under
+    // the su.emislot gate; DEFAULT OFF = never sampled).
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(10) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -14359,7 +14423,12 @@ static const char kSkinRenderCascWgsl[] =
     "    let texc = textureSample(tex, samp, i.uv);\n"
     "    var alb = su.color.rgb;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 35 (EMI slot consumption): the emission factor triplet
+    // x the EMI slot texel UNDER the su.emislot gate (the R162/R163 pattern - ONE
+    // sample feeds all three channels; DEFAULT OFF = never sampled; the multiplied
+    // emv rides EVERY return path - the sample sits BEFORE the unlit early return).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
@@ -14401,7 +14470,7 @@ static const char kSkinRenderAlphaCascWgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "struct CascU { near: f32, far: f32, mid: f32, band: f32 };\n"
@@ -14414,6 +14483,11 @@ static const char kSkinRenderAlphaCascWgsl[] =
     "@group(0) @binding(6) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(7) var samp: sampler;\n"
     "@group(0) @binding(8) var<uniform> casc: CascU;\n"
+    // Arc C deepening part 35: bindings 9/10 carry the EMI slot texture + sampler
+    // (the R162/R163 base/binary-sibling extension pattern - consumed ONLY under
+    // the su.emislot gate; DEFAULT OFF = never sampled).
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(10) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -14429,7 +14503,12 @@ static const char kSkinRenderAlphaCascWgsl[] =
     "    var alb = su.color.rgb;\n"
     "    var cov = su.color.a;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 35 (EMI slot consumption): the emission factor triplet
+    // x the EMI slot texel UNDER the su.emislot gate (the R162/R163 pattern - ONE
+    // sample feeds all three channels; DEFAULT OFF = never sampled; the multiplied
+    // emv rides EVERY return path - the sample sits BEFORE the unlit early return).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
@@ -14470,7 +14549,7 @@ static const char kSkinRenderUv1CascWgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "struct CascU { near: f32, far: f32, mid: f32, band: f32 };\n"
@@ -14483,6 +14562,11 @@ static const char kSkinRenderUv1CascWgsl[] =
     "@group(0) @binding(6) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(7) var samp: sampler;\n"
     "@group(0) @binding(8) var<uniform> casc: CascU;\n"
+    // Arc C deepening part 35: bindings 9/10 carry the EMI slot texture + sampler
+    // (the R162/R163 base/binary-sibling extension pattern - consumed ONLY under
+    // the su.emislot gate; DEFAULT OFF = never sampled).
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(10) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -14498,7 +14582,12 @@ static const char kSkinRenderUv1CascWgsl[] =
     "    let texc = textureSample(tex, samp, i.uv1);\n"
     "    var alb = su.color.rgb;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 35 (EMI slot consumption): the emission factor triplet
+    // x the EMI slot texel UNDER the su.emislot gate (the R162/R163 pattern - ONE
+    // sample feeds all three channels; DEFAULT OFF = never sampled; the multiplied
+    // emv rides EVERY return path - the sample sits BEFORE the unlit early return).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
@@ -14539,7 +14628,7 @@ static const char kSkinRenderAlphaUv1CascWgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "struct CascU { near: f32, far: f32, mid: f32, band: f32 };\n"
@@ -14552,6 +14641,11 @@ static const char kSkinRenderAlphaUv1CascWgsl[] =
     "@group(0) @binding(6) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(7) var samp: sampler;\n"
     "@group(0) @binding(8) var<uniform> casc: CascU;\n"
+    // Arc C deepening part 35: bindings 9/10 carry the EMI slot texture + sampler
+    // (the R162/R163 base/binary-sibling extension pattern - consumed ONLY under
+    // the su.emislot gate; DEFAULT OFF = never sampled).
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(10) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -14569,7 +14663,12 @@ static const char kSkinRenderAlphaUv1CascWgsl[] =
     "    var alb = su.color.rgb;\n"
     "    var cov = su.color.a;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 35 (EMI slot consumption): the emission factor triplet
+    // x the EMI slot texel UNDER the su.emislot gate (the R162/R163 pattern - ONE
+    // sample feeds all three channels; DEFAULT OFF = never sampled; the multiplied
+    // emv rides EVERY return path - the sample sits BEFORE the unlit early return).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
@@ -14608,8 +14707,11 @@ static const char kSkinRenderAlphaUv1CascWgsl[] =
 // single source of truth - the entry order MIRRORS it EXACTLY, the R143
 // silent-wrong class): 0 su (V|F), 1 shadow_tex (BINARY depth view), 2 csamp
 // (comparison), 3 biasu, 4 matu, 5 tex (atlas), 6 samp (filtering), 7 pcf
-// (PCFP uniform) - the binary lane's 7 entries PLUS binding 7 (the PCFP
-// uniform; the mesh lane's binding-5 shape). SELECTION (the render entry): the
+// (PCFP uniform), 8 emi_tex (EMI slot view - part 35), 9 emi_samp (effective
+// EMI slot sampler - part 35) - the pre-part-35 shape was the binary lane's 7
+// entries PLUS binding 7 (the PCFP uniform; the mesh lane's binding-5 shape);
+// part 35 extended it with the EMI pair (the nh3d_skinr_ensure part-33
+// precedent). SELECTION (the render entry): the
 // PCF dimension rides the engine's SHARED PCF knob g_3d_pcf_on (the skin lane
 // READS the standing knob and carries NO knob of its own - the bias/cascade-
 // knob policy verbatim); the effective radius g_3d_pcf_r + the texel size
@@ -14618,6 +14720,17 @@ static const char kSkinRenderAlphaUv1CascWgsl[] =
 // BYTE-IDENTICAL (the selection rule never routes it to the PCF lane; the PCF
 // module strings are NEVER compiled unless the knob is first enabled with a
 // skin render - the round-103 variant-isolation precedent).
+// Arc C deepening part 35 (PCF EMI consumption): the FOUR fragment stages
+// below consume the EMI slot - the emission factor triplet (MatU er/eg/eb) x
+// the EMI slot texel UNDER the su.emislot gate (the renamed SkinU pad2 slot
+// @104, DEFAULT OFF via nh3d_set_skin_emi_slot; the R162/R163 base/binary-
+// sibling construction verbatim - ONE sample feeds all three channels, the
+// sample rides EVERY return path). The EMI UV route is i.uv (the base
+// coordinate - the R163 sibling decision; the uv1 variants' base-atlas uv1
+// routing is the base_uv1 semantic, which does NOT extend to the EMI channel).
+// NEUTRALITY: the gate skips the sample ENTIRELY when OFF (zero new GPU work,
+// value-for-value the pre-part-35 body); the white-default EMI texel reduces
+// the multiply to emv IEEE-exactly even when ON.
 static const char kSkinRenderPcfWgsl[] =
     "struct BiasU { bias: f32 };\n"
     "struct MatU {\n"
@@ -14631,7 +14744,7 @@ static const char kSkinRenderPcfWgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     // PCFP: two plain f32 fields (the mesh lane's PCFP shape; offsets 0..4,
@@ -14646,6 +14759,11 @@ static const char kSkinRenderPcfWgsl[] =
     "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(6) var samp: sampler;\n"
     "@group(0) @binding(7) var<uniform> pcf: PCFP;\n"
+    // Arc C deepening part 35: bindings 8/9 carry the EMI slot texture + sampler
+    // (the R162/R163 base/binary-sibling extension pattern - consumed ONLY under
+    // the su.emislot gate; DEFAULT OFF = never sampled).
+    "@group(0) @binding(8) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -14668,7 +14786,12 @@ static const char kSkinRenderPcfWgsl[] =
     "    let texc = textureSample(tex, samp, i.uv);\n"
     "    var alb = su.color.rgb;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 35 (EMI slot consumption): the emission factor triplet
+    // x the EMI slot texel UNDER the su.emislot gate (the R162/R163 pattern - ONE
+    // sample feeds all three channels; DEFAULT OFF = never sampled; the multiplied
+    // emv rides EVERY return path - the sample sits BEFORE the unlit early return).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
@@ -14709,7 +14832,7 @@ static const char kSkinRenderAlphaPcfWgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "struct PCFP { radius: f32, texel: f32 };\n"
@@ -14721,6 +14844,11 @@ static const char kSkinRenderAlphaPcfWgsl[] =
     "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(6) var samp: sampler;\n"
     "@group(0) @binding(7) var<uniform> pcf: PCFP;\n"
+    // Arc C deepening part 35: bindings 8/9 carry the EMI slot texture + sampler
+    // (the R162/R163 base/binary-sibling extension pattern - consumed ONLY under
+    // the su.emislot gate; DEFAULT OFF = never sampled).
+    "@group(0) @binding(8) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -14736,7 +14864,12 @@ static const char kSkinRenderAlphaPcfWgsl[] =
     "    var alb = su.color.rgb;\n"
     "    var cov = su.color.a;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 35 (EMI slot consumption): the emission factor triplet
+    // x the EMI slot texel UNDER the su.emislot gate (the R162/R163 pattern - ONE
+    // sample feeds all three channels; DEFAULT OFF = never sampled; the multiplied
+    // emv rides EVERY return path - the sample sits BEFORE the unlit early return).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
@@ -14776,7 +14909,7 @@ static const char kSkinRenderUv1PcfWgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "struct PCFP { radius: f32, texel: f32 };\n"
@@ -14788,6 +14921,11 @@ static const char kSkinRenderUv1PcfWgsl[] =
     "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(6) var samp: sampler;\n"
     "@group(0) @binding(7) var<uniform> pcf: PCFP;\n"
+    // Arc C deepening part 35: bindings 8/9 carry the EMI slot texture + sampler
+    // (the R162/R163 base/binary-sibling extension pattern - consumed ONLY under
+    // the su.emislot gate; DEFAULT OFF = never sampled).
+    "@group(0) @binding(8) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -14803,7 +14941,12 @@ static const char kSkinRenderUv1PcfWgsl[] =
     "    let texc = textureSample(tex, samp, i.uv1);\n"
     "    var alb = su.color.rgb;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 35 (EMI slot consumption): the emission factor triplet
+    // x the EMI slot texel UNDER the su.emislot gate (the R162/R163 pattern - ONE
+    // sample feeds all three channels; DEFAULT OFF = never sampled; the multiplied
+    // emv rides EVERY return path - the sample sits BEFORE the unlit early return).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
@@ -14843,7 +14986,7 @@ static const char kSkinRenderAlphaUv1PcfWgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "struct PCFP { radius: f32, texel: f32 };\n"
@@ -14855,6 +14998,11 @@ static const char kSkinRenderAlphaUv1PcfWgsl[] =
     "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(6) var samp: sampler;\n"
     "@group(0) @binding(7) var<uniform> pcf: PCFP;\n"
+    // Arc C deepening part 35: bindings 8/9 carry the EMI slot texture + sampler
+    // (the R162/R163 base/binary-sibling extension pattern - consumed ONLY under
+    // the su.emislot gate; DEFAULT OFF = never sampled).
+    "@group(0) @binding(8) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -14872,7 +15020,12 @@ static const char kSkinRenderAlphaUv1PcfWgsl[] =
     "    var alb = su.color.rgb;\n"
     "    var cov = su.color.a;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 35 (EMI slot consumption): the emission factor triplet
+    // x the EMI slot texel UNDER the su.emislot gate (the R162/R163 pattern - ONE
+    // sample feeds all three channels; DEFAULT OFF = never sampled; the multiplied
+    // emv rides EVERY return path - the sample sits BEFORE the unlit early return).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
@@ -14953,7 +15106,7 @@ static WGPUBuffer g_3d_skin_vpub = NULL;    // SkinU uniform (PART 8: 176B - vp@
 // never poisoned by a cascade-lane failure). g_3d_skinr_casc_ready is set LAST
 // inside nh3d_skinr_casc_ensure so a partial failure can never expose a
 // half-built state.
-static WGPUBindGroupLayout g_3d_skinr_casc_blay = NULL;    // dedicated 9-entry cascade layout (resize site 19 / slot-rebuild 11th / atlas-sampler-rebuild 16th)
+static WGPUBindGroupLayout g_3d_skinr_casc_blay = NULL;    // dedicated ELEVEN-entry cascade layout, part 35 added the EMI pair at 9/10 (resize site 19 / slot-rebuild 11th / atlas-sampler-rebuild 16th)
 static WGPUPipelineLayout g_3d_skinr_casc_play = NULL;     // single-group pipeline layout over the dedicated layout
 static WGPUBindGroup g_3d_skinr_bg_casc = NULL;            // shared cascade bind group (ALL FOUR cascade variants wrap it)
 static WGPUBuffer g_3d_skinr_cascub = NULL;                // DEDICATED 16B CascU uniform {near, far, mid, band} (per-draw upload)
@@ -14974,7 +15127,7 @@ static WGPURenderPipeline g_3d_pipe_skincascuv1alpha = NULL; // transparent uv1 
 // on the next call; the binary lane is never poisoned by a PCF-lane failure).
 // g_3d_skinr_pcf_ready is set LAST inside nh3d_skinr_pcf_ensure so a partial
 // failure can never expose a half-built state.
-static WGPUBindGroupLayout g_3d_skinr_pcf_blay = NULL;     // dedicated 8-entry PCF layout (resize site 20 / slot-rebuild 12th / atlas-sampler-rebuild 17th)
+static WGPUBindGroupLayout g_3d_skinr_pcf_blay = NULL;     // dedicated TEN-entry PCF layout, part 35 added the EMI pair at 8/9 (resize site 20 / slot-rebuild 12th / atlas-sampler-rebuild 17th)
 static WGPUPipelineLayout g_3d_skinr_pcf_play = NULL;      // single-group pipeline layout over the dedicated layout
 static WGPUBindGroup g_3d_skinr_bg_pcf = NULL;             // shared PCF bind group (ALL FOUR PCF variants wrap it)
 static WGPUBuffer g_3d_skinr_pcfub = NULL;                 // DEDICATED 8B PCFP uniform {radius, texel} (per-draw upload)
@@ -15877,9 +16030,11 @@ static int nh3d_skinuv1alpha_ensure(const Nh3dHost *h) {
 /// mesh lane's part-20 nh3d_casc_uv1_ensure dedicated-layout precedent over the
 /// skinning lane's own resource set - the DEDICATED 16B CascU uniform buffer
 /// (g_3d_skinr_cascub; the stride-32 cascade lane's g_3d_cascub stays
-/// untouched), the DEDICATED 9-entry bind-group layout (g_3d_skinr_casc_blay:
+/// untouched), the DEDICATED ELEVEN-entry bind-group layout (g_3d_skinr_casc_blay:
 /// 0 su uniform V|F; 1/2 the TWO cascade depth views F; 3 comparison sampler F;
-/// 4 BiasU F; 5 MatU F; 6 atlas texture F; 7 filtering sampler F; 8 CascU F),
+/// 4 BiasU F; 5 MatU F; 6 atlas texture F; 7 filtering sampler F; 8 CascU F;
+/// 9 EMI slot texture F + 10 effective EMI slot sampler F - Arc C deepening
+/// part 35's extension, the nh3d_skinr_ensure part-33 entry shapes verbatim),
 /// the pipeline layout, and the shared cascade bind group (g_3d_skinr_bg_casc)
 /// that ALL FOUR cascade pipeline variants wrap (the binary lane's
 /// g_3d_skinr_play/g_3d_skinr_bg sharing shape extended to the cascade
@@ -15903,6 +16058,13 @@ static int nh3d_skinr_casc_ensure(const Nh3dHost *h) {
     if (g_3d_skin_vpub == NULL) return 0;
     if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
     if (g_3d_svsamp == NULL || g_3d_biasub == NULL || g_3d_matub == NULL) return 0;
+    // Arc C deepening part 35: the EMI slot view joins the precondition (the
+    // bind group captures it at binding 9 - a NULL textureView would be a
+    // Path-B abort). nh3d_ensure creates the white-default view EAGERLY and
+    // seeds g_3d_slot_emi_view with it, so this is the defensive fail-closed
+    // form (never NULL in practice; the check mirrors the nh3d_skinr_ensure
+    // part-33 precedent).
+    if (g_3d_slot_emi_view == NULL) return 0;
     // Slot 0's cascade resource set must exist (the bind group captures BOTH
     // views - the nh3d_casc_ensure precondition verbatim).
     if (!nh3d_shadow_ensure_cascade(h, 0)) return 0;
@@ -15919,11 +16081,14 @@ static int nh3d_skinr_casc_ensure(const Nh3dHost *h) {
         if (cub != NULL) wgpuBufferRelease(cub);
         return 0;   // NO latch (retryable)
     }
-    // The DEDICATED 9-entry layout (the binding table documented at
+    // The DEDICATED ELEVEN-entry layout (the binding table documented at
     // kSkinRenderCascWgsl's header - the single source of truth for the entry
     // order below; binding 0 keeps Vertex|Fragment because vs_skin AND the
-    // fragment stage both read the SkinU uniform).
-    WGPUBindGroupLayoutEntry ce[9];
+    // fragment stage both read the SkinU uniform). Arc C deepening part 35:
+    // bindings 9/10 join (the EMI slot texture + sampler - the nh3d_skinr_ensure
+    // part-33 binding-7/8 entry shapes verbatim: Float sampleType + 2D /
+    // Filtering sampler).
+    WGPUBindGroupLayoutEntry ce[11];
     ce[0] = (WGPUBindGroupLayoutEntry){ .binding = 0,
         .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
@@ -15943,9 +16108,13 @@ static int nh3d_skinr_casc_ensure(const Nh3dHost *h) {
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     ce[8] = (WGPUBindGroupLayoutEntry){ .binding = 8, .visibility = WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    ce[9] = (WGPUBindGroupLayoutEntry){ .binding = 9, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    ce[10] = (WGPUBindGroupLayoutEntry){ .binding = 10, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor cbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     cbld.entries = ce;
-    cbld.entryCount = 9;
+    cbld.entryCount = 11;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &cbld);
     if (blay == NULL || nh3d_error_gen() != gen0) {
         if (blay != NULL) wgpuBindGroupLayoutRelease(blay);
@@ -15963,11 +16132,18 @@ static int nh3d_skinr_casc_ensure(const Nh3dHost *h) {
         return 0;   // NO latch (retryable)
     }
     // GATED bind-group creation (the usage-validation window - the R126/R127
-    // bad-usage finding). NINE entries - the entry order MIRRORS THE LAYOUT
+    // bad-usage finding). ELEVEN entries - the entry order MIRRORS THE LAYOUT
     // EXACTLY (the R143 silent-wrong class). The material/atlas/sampler handles
     // are recaptured LIVE (resolution- and sampler-stable, the nh3d_rebind_skin
     // precedent); the non-NULL precondition is checked at the function top.
-    WGPUBindGroupEntry cge[9];
+    // Arc C deepening part 35: bindings 9/10 capture the EMI slot view + the
+    // EFFECTIVE EMI slot sampler (nh3d_eff_slot_samp kind 3 - the override when
+    // set, else the host's shared sampler; the DEFAULT binds the SAME handle
+    // object as the pre-part-35 code would - neutrality by construction). The
+    // white-default EMI view is bound until a consumer calls nh3d_set_slot_
+    // texture(kind 3); the emislot gate (DEFAULT OFF) keeps the sample
+    // unreachable regardless.
+    WGPUBindGroupEntry cge[11];
     cge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_skin_vpub, .offset = 0, .size = 176 };
     cge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = g_3d_shviewc[0][0] };
     cge[2] = (WGPUBindGroupEntry){ .binding = 2, .textureView = g_3d_shviewc[0][1] };
@@ -15977,10 +16153,12 @@ static int nh3d_skinr_casc_ensure(const Nh3dHost *h) {
     cge[6] = (WGPUBindGroupEntry){ .binding = 6, .textureView = h->atlas_view };
     cge[7] = (WGPUBindGroupEntry){ .binding = 7, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
     cge[8] = (WGPUBindGroupEntry){ .binding = 8, .buffer = cub, .offset = 0, .size = 16 };
+    cge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };  // part 35: EMI slot view
+    cge[10] = (WGPUBindGroupEntry){ .binding = 10, .sampler = nh3d_eff_slot_samp(h, 3) };  // part 35: effective EMI slot sampler
     WGPUBindGroupDescriptor cbgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     cbgd.layout = blay;
     cbgd.entries = cge;
-    cbgd.entryCount = 9;
+    cbgd.entryCount = 11;
     int gen2 = nh3d_error_gen();
     WGPUBindGroup bgc = wgpuDeviceCreateBindGroup(h->device, &cbgd);
     if (bgc == NULL || nh3d_error_gen() != gen2) {
@@ -16004,10 +16182,12 @@ static int nh3d_skinr_casc_ensure(const Nh3dHost *h) {
 /// the skinning lane's DEDICATED PCF resources (INTERNAL). Shape: the part-28
 /// nh3d_skinr_casc_ensure precedent over the BINARY shadow dimension - a
 /// DEDICATED 8B PCFP uniform buffer (g_3d_skinr_pcfub; the mesh lane's
-/// g_3d_pcfub stays untouched), the DEDICATED 8-entry bind-group layout
+/// g_3d_pcfub stays untouched), the DEDICATED TEN-entry bind-group layout
 /// (g_3d_skinr_pcf_blay: 0 su uniform V|F; 1 the slot-0 BINARY depth view F;
 /// 2 comparison sampler F; 3 BiasU F; 4 MatU F; 5 atlas texture F; 6 filtering
-/// sampler F; 7 PCFP F), the pipeline layout, and the shared PCF bind group
+/// sampler F; 7 PCFP F; 8 EMI slot texture F + 9 effective EMI slot sampler F
+/// - Arc C deepening part 35's extension, the nh3d_skinr_ensure part-33 entry
+/// shapes verbatim), the pipeline layout, and the shared PCF bind group
 /// (g_3d_skinr_bg_pcf) that ALL FOUR PCF pipeline variants wrap (the cascade
 /// lane's g_3d_skinr_bg_casc sharing shape extended to the PCF dimension). THE
 /// ENTRY ORDER MIRRORS THE LAYOUT EXACTLY (the R143 silent-wrong class: the
@@ -16033,6 +16213,13 @@ static int nh3d_skinr_pcf_ensure(const Nh3dHost *h) {
     if (g_3d_skin_vpub == NULL) return 0;
     if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
     if (g_3d_shview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL || g_3d_matub == NULL) return 0;
+    // Arc C deepening part 35: the EMI slot view joins the precondition (the
+    // bind group captures it at binding 8 - a NULL textureView would be a
+    // Path-B abort). nh3d_ensure creates the white-default view EAGERLY and
+    // seeds g_3d_slot_emi_view with it, so this is the defensive fail-closed
+    // form (never NULL in practice; the check mirrors the nh3d_skinr_ensure
+    // part-33 precedent).
+    if (g_3d_slot_emi_view == NULL) return 0;
     int gen0 = nh3d_error_gen();
     // The DEDICATED PCFP uniform buffer (8B: radius + texel, two plain f32
     // fields - no padding trap; the C-side upload order matches exactly - the
@@ -16045,11 +16232,14 @@ static int nh3d_skinr_pcf_ensure(const Nh3dHost *h) {
         if (pub != NULL) wgpuBufferRelease(pub);
         return 0;   // NO latch (retryable)
     }
-    // The DEDICATED 8-entry layout (the binding table documented at
+    // The DEDICATED TEN-entry layout (the binding table documented at
     // kSkinRenderPcfWgsl's header - the single source of truth for the entry
     // order below; binding 0 keeps Vertex|Fragment because vs_skin AND the
-    // fragment stage both read the SkinU uniform).
-    WGPUBindGroupLayoutEntry pe[8];
+    // fragment stage both read the SkinU uniform). Arc C deepening part 35:
+    // bindings 8/9 join (the EMI slot texture + sampler - the nh3d_skinr_ensure
+    // part-33 binding-7/8 entry shapes verbatim: Float sampleType + 2D /
+    // Filtering sampler).
+    WGPUBindGroupLayoutEntry pe[10];
     pe[0] = (WGPUBindGroupLayoutEntry){ .binding = 0,
         .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
@@ -16067,9 +16257,13 @@ static int nh3d_skinr_pcf_ensure(const Nh3dHost *h) {
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     pe[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    pe[8] = (WGPUBindGroupLayoutEntry){ .binding = 8, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    pe[9] = (WGPUBindGroupLayoutEntry){ .binding = 9, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor pbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     pbld.entries = pe;
-    pbld.entryCount = 8;
+    pbld.entryCount = 10;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &pbld);
     if (blay == NULL || nh3d_error_gen() != gen0) {
         if (blay != NULL) wgpuBindGroupLayoutRelease(blay);
@@ -16087,11 +16281,18 @@ static int nh3d_skinr_pcf_ensure(const Nh3dHost *h) {
         return 0;   // NO latch (retryable)
     }
     // GATED bind-group creation (the usage-validation window - the R126/R127
-    // bad-usage finding). EIGHT entries - the entry order MIRRORS THE LAYOUT
+    // bad-usage finding). TEN entries - the entry order MIRRORS THE LAYOUT
     // EXACTLY (the R143 silent-wrong class). The material/atlas/sampler handles
     // are recaptured LIVE (resolution- and sampler-stable, the nh3d_rebind_skin
     // precedent); the non-NULL precondition is checked at the function top.
-    WGPUBindGroupEntry pge[8];
+    // Arc C deepening part 35: bindings 8/9 capture the EMI slot view + the
+    // EFFECTIVE EMI slot sampler (nh3d_eff_slot_samp kind 3 - the override when
+    // set, else the host's shared sampler; the DEFAULT binds the SAME handle
+    // object as the pre-part-35 code would - neutrality by construction). The
+    // white-default EMI view is bound until a consumer calls nh3d_set_slot_
+    // texture(kind 3); the emislot gate (DEFAULT OFF) keeps the sample
+    // unreachable regardless.
+    WGPUBindGroupEntry pge[10];
     pge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_skin_vpub, .offset = 0, .size = 176 };
     pge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = g_3d_shview };
     pge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = g_3d_svsamp };
@@ -16100,10 +16301,12 @@ static int nh3d_skinr_pcf_ensure(const Nh3dHost *h) {
     pge[5] = (WGPUBindGroupEntry){ .binding = 5, .textureView = h->atlas_view };
     pge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
     pge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = pub, .offset = 0, .size = 8 };
+    pge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_emi_view };  // part 35: EMI slot view
+    pge[9] = (WGPUBindGroupEntry){ .binding = 9, .sampler = nh3d_eff_slot_samp(h, 3) };  // part 35: effective EMI slot sampler
     WGPUBindGroupDescriptor pbgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     pbgd.layout = blay;
     pbgd.entries = pge;
-    pbgd.entryCount = 8;
+    pbgd.entryCount = 10;
     int gen2 = nh3d_error_gen();
     WGPUBindGroup bgp = wgpuDeviceCreateBindGroup(h->device, &pbgd);
     if (bgp == NULL || nh3d_error_gen() != gen2) {
@@ -17109,7 +17312,8 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     // (the skin lane READS the standing knob and carries NO knob of its own -
     // the bias-knob policy verbatim; the lane's slot scope is slot 0, matching
     // the binary shadow-slot variant's scope). When ON, THIS draw routes through
-    // the DEDICATED cascade lane (the 9-entry layout + g_3d_skinr_bg_casc + the
+    // the DEDICATED cascade lane (the ELEVEN-entry layout - part 35 added the
+    // EMI pair - + g_3d_skinr_bg_casc + the
     // four lazy cascade pipeline variants - the fs_mesh_cascade selection +
     // crossfade over the slot's TWO cascade range maps); when OFF (the DEFAULT),
     // the binary lane runs BYTE-IDENTICALLY (the selection rule never routes it
@@ -17132,7 +17336,7 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     // cascade lane runs and PCF is NOT consulted (the mesh lane's routing
     // places cascade above PCF; there is NO cascade+PCF composition on either
     // lane). PCF ON (with cascade OFF) routes THIS draw through the DEDICATED
-    // PCF lane (the 8-entry layout + g_3d_skinr_bg_pcf + the four lazy PCF
+    // PCF lane (the TEN-entry layout - part 35 added the EMI pair - + g_3d_skinr_bg_pcf + the four lazy PCF
     // pipeline variants - the fs_mesh_pcf tap model over the slot-0 BINARY
     // shadow map); both OFF (the DEFAULT) keeps the binary lane BYTE-IDENTICAL
     // (the selection rule never routes it to the PCF lane; the PCF module
@@ -17354,12 +17558,14 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     // variant when color.a < 1.0 - the selection above).
     wgpuRenderPassEncoderSetPipeline(rp, pipe);
     // Arc C deepening part 28: the cascade routing binds the DEDICATED cascade
-    // bind group (g_3d_skinr_bg_casc - the 9-entry layout); the binary routing
+    // bind group (g_3d_skinr_bg_casc - the ELEVEN-entry layout, part 35's EMI
+    // pair included); the binary routing
     // binds the STANDING group BYTE-IDENTICALLY (the selection mirrors the
     // pipeline selection exactly - casc_eff was computed by the SAME routing
     // above).
     // Arc C deepening part 29: the PCF routing binds the DEDICATED PCF bind
-    // group (g_3d_skinr_bg_pcf - the 8-entry layout); the three-way selection
+    // group (g_3d_skinr_bg_pcf - the TEN-entry layout, part 35's EMI pair
+    // included); the three-way selection
     // mirrors the pipeline selection exactly (casc_eff / pcf_eff were computed
     // by the SAME routing above - precedence cascade > pcf > binary).
     wgpuRenderPassEncoderSetBindGroup(rp, 0, casc_eff ? g_3d_skinr_bg_casc : (pcf_eff ? g_3d_skinr_bg_pcf : g_3d_skinr_bg), 0, NULL);

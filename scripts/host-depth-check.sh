@@ -17038,6 +17038,420 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKR5 base_tex_uv1 OFF restore rc");
     CHECK(nh3d_error_gen() == skrgen0, "SKR error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION SKS (Arc C deepening part 35): CASCADE/PCF SKIN-VARIANT EMI-SLOT
+    // CONSUMPTION - the dedicated-layout extension closing the post-R163 gap
+    // items #1/#2 (the R162/R163 base+binary-sibling slice's follow-up). THE
+    // GAP ITEM: the CASCADE family (kSkinRender{,Alpha}{,Uv1}CascWgsl) and the
+    // PCF family (kSkinRender{,Alpha}{,Uv1}PcfWgsl) carried DEDICATED layouts
+    // (the 9-entry g_3d_skinr_casc_blay / the 8-entry g_3d_skinr_pcf_blay)
+    // WITHOUT emi bindings - unlike the binary siblings (which SHARE the base
+    // layout, R163's WGSL-only extension), each family's extension is a REAL
+    // LAYOUT EXTENSION: the cascade layout 9 -> ELEVEN entries (the EMI pair at
+    // bindings 9/10), the PCF layout 8 -> TEN (the EMI pair at bindings 8/9),
+    // the initial bind groups + BOTH rebind helpers extended in lockstep (the
+    // entry order MIRRORS THE LAYOUT - the R143 silent-wrong class), and every
+    // rebuild site of both families (resize 19/20, slot-rebuild 11th/12th,
+    // atlas-sampler-rebuild 16th/17th) recaptures the EMI handles LIVE through
+    // the two helpers (REAL slot-view participation for both dedicated layouts
+    // since part 35). THE FEASIBILITY POINT (the R162 tractability note was
+    // about the MESH lane's cascade/PCF stages - NO MatU there): the SKIN
+    // lane's dedicated layouts BOTH carry the shared MatU (cascade binding 5 /
+    // PCF binding 4) with the er/eg/eb emission factors, so the EMI factor
+    // source EXISTS - the extension is binding-addition + the gated WGSL term,
+    // NO new uniform, NO new public symbol (the R162 nh3d_set_skin_emi_slot
+    // setter + the g_3d_slot_emi_view / nh3d_eff_slot_samp(kind 3) handles are
+    // REUSED verbatim). THE KNOB: the SAME su.emislot gate (the renamed SkinU
+    // pad2 slot @104, DEFAULT OFF). NEUTRALITY (two layers, the R162/R163
+    // mechanism): (i) the gate skips the EMI sample ENTIRELY when OFF (zero new
+    // GPU work, value-for-value the pre-part-35 body); (ii) the white-default
+    // EMI texel reduces the multiply to emv IEEE-exactly even when ON. THE EMI
+    // UV ROUTE: i.uv (the base coordinate - the R163 sibling decision; the uv1
+    // variants' base-atlas uv1 routing does NOT extend to the EMI channel).
+    // CARRIER per variant: UNLIT + BLACK su.color factor + texon OFF -> the
+    // fragment RGB = emv (algebraically isolated; the cascade/PCF shadow blocks
+    // are BYPASSED by the unlit early return - the oracle is routing-
+    // independent, but the ROUTING itself is pinned by the knob state + the
+    // dedicated bind group's layout mismatch failing SetBindGroup closed).
+    // OPAQUE variants: out = emv EXACTLY. TRANSPARENT variants: src-over blend
+    // over the standing clear (0.012,0.012,0.024) at coverage 0.9375 (15/16) ->
+    // closed-form float blend then UNORM RN (the SKR2 precedent; every asserted
+    // byte >= 0.19 from a .5 quantization boundary). GEOMETRY: the SKQ
+    // full-screen quad (z=0.25, identity VP, single bone0 identity) covers the
+    // whole 64x64 frame -> probe (32,32) is always on-quad. Schedule: SKS0
+    // hygiene + lane priming + red EMI upload (AFTER the base lane is live -
+    // the kind-3 swap exercises the thirteenth slot-rebuild site); SKS1 CASCADE
+    // family four-way routing + multiply discrimination; SKS2 CASCADE rebuild
+    // participation (the green swap WHILE the cascade lane is live - the
+    // rebind-helper teeth); SKS3 PCF family four-way routing + multiply
+    // discrimination; SKS4 PCF rebuild participation; SKS5 NEUTRALITY (gate
+    // OFF + red EMI == gate OFF + white-default EMI, byte-identical, per
+    // family); SKS6 terminal hygiene. Runs LAST (after SKR).
+    // ========================================================================
+
+    // SKS0. hygiene: counter baseline + gi passthrough + the all-lit shadow
+    // reset + the standing bias default + the DEFAULT material state + the
+    // carrier state (unlit ON / black albedo factor rides the render call /
+    // texon OFF) + the EMI-slot consumption gate explicitly OFF (the default -
+    // the witness starts from the documented default regardless of earlier
+    // sections' churn) + the cascade/PCF knobs defensively OFF (the binary
+    // lane) + base_tex_uv1 explicitly OFF (the default).
+    int sksgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float skslight0[3] = { 0.25f, 0.25f, 1.0f };   // madeflight's value
+    CHECK(nh3d_shadow_set_light_3d(skslight0) == 0, "SKS0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKS0 bias default restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKS0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKS0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "SKS0 unlit ON (the witness carrier) rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKS0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SKS0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SKS0 occ strength default rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKS0 texture gate OFF rc");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS0 EMI gate OFF (default) rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKS0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKS0 cascade off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKS0 base_tex_uv1 OFF rc");
+
+    // The SKQ full-screen quad geometry (stride-8 pos3/nrm3/uv2; z=0.25 covers
+    // the whole frame under the identity VP). Single bone0 (w=1 on every
+    // vertex), identity inverse-bind + identity pose. The uv1 stream (for the
+    // uv1 routes) mirrors the uv coordinates (the EMI oracle is uv-inert under
+    // the uniform EMI texel - the route is a design choice, not an oracle
+    // discriminator; the uv1 dimension is pinned by the presence latch).
+    enum { SKSNV = 4, SKSNI = 6, SKSNJ = 1 };
+    static float sksverts[SKSNV * 8], sksattrs[SKSNV * 8];
+    static float sksuv1[SKSNV * 2];
+    static float sksinvbind[SKSNJ * 16];
+    static float skspose[SKSNJ * 16];
+    static uint16_t sksidx[SKSNI];
+    {
+        static const float sksquad[4 * 8] = {
+            -1.0f,  1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f,
+             1.0f,  1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  1.0f, 0.0f,
+             1.0f, -1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  1.0f, 1.0f,
+            -1.0f, -1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f,
+        };
+        memcpy(sksverts, sksquad, sizeof(sksquad));
+        memset(sksattrs, 0, sizeof(sksattrs));
+        for (int vi = 0; vi < SKSNV; vi++) sksattrs[vi * 8] = 1.0f;   // bone0 w=1
+        for (int vi = 0; vi < SKSNV; vi++) { sksuv1[vi * 2 + 0] = sksverts[vi * 8 + 6]; sksuv1[vi * 2 + 1] = sksverts[vi * 8 + 7]; }
+        static const uint16_t skssix[6] = { 0, 1, 2, 0, 2, 3 };
+        memcpy(sksidx, skssix, sizeof(skssix));
+        memset(sksinvbind, 0, sizeof(sksinvbind));
+        sksinvbind[0] = sksinvbind[5] = sksinvbind[10] = sksinvbind[15] = 1.0f;
+        memset(skspose, 0, sizeof(skspose));
+        skspose[0] = skspose[5] = skspose[10] = skspose[15] = 1.0f;   // identity
+    }
+    static float sksvid[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };   // identity VP
+    static float skscolK[4] = { 0.0f, 0.0f, 0.0f, 1.0f };      // BLACK albedo, opaque carrier (out = emv)
+    static float skscolT[4] = { 0.0f, 0.0f, 0.0f, 0.9375f };   // BLACK albedo + coverage 15/16 (transparent carrier)
+    static float skslightZ[3] = { 0.0f, 0.0f, 1.0f };          // light IRRELEVANT under unlit (bypassed)
+    // The setup+pose pair macro + the render+composite+copy cycle macro (the
+    // SKQ/SKR discipline; the label parameter keeps the CHECK messages unique
+    // per site; ambient 0.0 - IRRELEVANT under unlit, the early return precedes
+    // the ambient floor).
+    #define SKS_SETUP(label) \
+        do { \
+            CHECK(nh3d_compute_skin_setup_3d(sksverts, SKSNV, sksattrs, sksinvbind, SKSNJ, sksidx, SKSNI) == 0, label " setup rc"); \
+            CHECK(nh3d_compute_skin_pose_3d(skspose, SKSNJ) == 0, label " pose rc"); \
+        } while (0)
+    #define SKS_FRAME(label, col, frame) \
+        do { \
+            CHECK(nh3d_compute_skin_render_3d(sksvid, (col), skslightZ, 0.0f, 1) == 0, label " render rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+    // The uniform 4x4 RED + GREEN EMI textures (every texel (255,0,0,255) /
+    // (0,255,0,255) - the filtering-inert uniform carriers; the slot upload is
+    // RGBA per the glTF convention, the SKQ shape verbatim).
+    static uint8_t sksemi_red[4 * 4 * 4];
+    static uint8_t sksemi_green[4 * 4 * 4];
+    {
+        for (int t = 0; t < 16; t++) {
+            sksemi_red[t * 4 + 0] = 255;   sksemi_red[t * 4 + 1] = 0;   sksemi_red[t * 4 + 2] = 0;   sksemi_red[t * 4 + 3] = 255;
+            sksemi_green[t * 4 + 0] = 0;   sksemi_green[t * 4 + 1] = 255;   sksemi_green[t * 4 + 2] = 0;   sksemi_green[t * 4 + 3] = 255;
+        }
+    }
+
+    // SKS0 cont.: prime the render lane (the first render creates the base
+    // stage + the shared 9-entry bind group) + upload the red EMI texture AFTER
+    // the lane is live (the kind-3 swap exercises the thirteenth nh3d_slot_
+    // rebuild site - the base group's binding-7 EMI view recapture; the
+    // cascade/PCF lanes are NOT live yet, so their groups skip).
+    CHECK(nh3d_set_material_emission_3d(1.0f, 1.0f, 1.0f) == 0, "SKS0 emission (1,1,1) rc");
+    SKS_SETUP("SKS0");
+    {
+        static uint8_t sksprime[W * H * 4];
+        SKS_FRAME("SKS0-prime", skscolK, sksprime);   // binary variant, gate OFF (the lane goes live)
+    }
+    CHECK(nh3d_set_slot_texture_3d(3, sksemi_red, 4, 4) == 0, "SKS0 red EMI upload rc");
+
+    // SKS1. CASCADE FAMILY (the knob ON routes the draw through the DEDICATED
+    // cascade lane - the ELEVEN-entry layout + g_3d_skinr_bg_casc; the FIRST
+    // cascade render creates the lane, its bind group capturing the CURRENT
+    // (red) EMI view at binding 9). Carrier: unlit + BLACK albedo + texon OFF
+    // -> out = emv (the cascade shadow block is bypassed by the unlit early
+    // return). Gate OFF -> WHITE (factor); gate ON + red EMI -> RED (factor x
+    // texel). THE TEETH: a variant that did NOT consume EMI (the pre-part-35
+    // state) would read WHITE under the gate ON too - the gate-ON RED assertion
+    // fires; a layout/bind-group entry mismatch fails the lane ensure closed
+    // (render rc 1) - the render rc CHECK fires.
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "SKS1 cascade ON rc");
+    // (a) OPAQUE variant.
+    static uint8_t sksf1a[W * H * 4];   // gate OFF + red EMI
+    SKS_FRAME("SKS1-casc-opaque-off", skscolK, sksf1a);
+    CHECK(UPXC(sksf1a, 32, 32, 2) == 255 && UPXC(sksf1a, 32, 32, 1) == 255 && UPXC(sksf1a, 32, 32, 0) == 255,
+          "SKS1 cascade opaque gate OFF: out = factor = WHITE (255,255,255) EXACTLY (the sample is skipped)");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS1 EMI gate ON rc");
+    static uint8_t sksf1b[W * H * 4];
+    SKS_FRAME("SKS1-casc-opaque-on", skscolK, sksf1b);
+    CHECK(UPXC(sksf1b, 32, 32, 2) == 255 && UPXC(sksf1b, 32, 32, 1) == 0 && UPXC(sksf1b, 32, 32, 0) == 0,
+          "SKS1 cascade opaque CONSUMPTION: gate ON + red EMI reads RED (255,0,0) EXACTLY (out = factor x texel)");
+    int sks1d = 0;
+    for (size_t k = 0; k < sizeof(sksf1b); k++) { if (sksf1b[k] != sksf1a[k]) sks1d++; }
+    printf("[hdcheck] SKS1 cascade gate-on-vs-off framediff=%d\n", sks1d);
+    CHECK(sks1d > 0, "SKS1 the gate-ON frame DIFFERS from the gate-OFF frame (the cascade opaque variant consumes EMI)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS1 EMI gate OFF rc");
+    // (b) ALPHA variant (transparent - the blend oracle; the SKR2 closed form:
+    // gate OFF (239,239,239), gate ON (239,0,0)).
+    static uint8_t sksf1c[W * H * 4];
+    SKS_FRAME("SKS1-casc-alpha-off", skscolT, sksf1c);
+    CHECK(UPXC(sksf1c, 32, 32, 2) == 239 && UPXC(sksf1c, 32, 32, 1) == 239 && UPXC(sksf1c, 32, 32, 0) == 239,
+          "SKS1 cascade alpha gate OFF: src-over (239,239,239) EXACTLY (emv x 15/16 + clear x 1/16)");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS1 EMI gate ON rc (alpha)");
+    static uint8_t sksf1d[W * H * 4];
+    SKS_FRAME("SKS1-casc-alpha-on", skscolT, sksf1d);
+    CHECK(UPXC(sksf1d, 32, 32, 2) == 239 && UPXC(sksf1d, 32, 32, 1) == 0 && UPXC(sksf1d, 32, 32, 0) == 0,
+          "SKS1 cascade alpha CONSUMPTION: gate ON + red EMI reads (239,0,0) EXACTLY (green/blue zeroed by the texel)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS1 EMI gate OFF rc (alpha)");
+    // (c) UV1 variant (opaque + uv1 routing; the EMI sample rides i.uv - the
+    // base coordinate - and the uniform texel makes the oracle identical to the
+    // opaque binary case; the route is pinned by the presence latch).
+    CHECK(nh3d_compute_skin_uv1_3d(sksuv1, SKSNV) == 0, "SKS1 uv1 upload rc");
+    CHECK(nh3d_compute_skin_pose_3d(skspose, SKSNJ) == 0, "SKS1 re-pose rc (the uv1 upload reset the pose state)");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "SKS1 base_tex_uv1 ON rc");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS1 EMI gate ON rc (uv1)");
+    static uint8_t sksf1e[W * H * 4];
+    SKS_FRAME("SKS1-casc-uv1-on", skscolK, sksf1e);
+    CHECK(UPXC(sksf1e, 32, 32, 2) == 255 && UPXC(sksf1e, 32, 32, 1) == 0 && UPXC(sksf1e, 32, 32, 0) == 0,
+          "SKS1 cascade uv1 CONSUMPTION: gate ON + red EMI reads RED (255,0,0) EXACTLY");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS1 EMI gate OFF rc (uv1)");
+    // (d) ALPHA-UV1 variant (transparent + uv1 routing; the SKR2 blend oracle).
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS1 EMI gate ON rc (alpha-uv1)");
+    static uint8_t sksf1f[W * H * 4];
+    SKS_FRAME("SKS1-casc-alphauv1-on", skscolT, sksf1f);
+    CHECK(UPXC(sksf1f, 32, 32, 2) == 239 && UPXC(sksf1f, 32, 32, 1) == 0 && UPXC(sksf1f, 32, 32, 0) == 0,
+          "SKS1 cascade alpha-uv1 CONSUMPTION: gate ON + red EMI reads (239,0,0) EXACTLY");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS1 EMI gate OFF rc (alpha-uv1)");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKS1 base_tex_uv1 OFF rc");
+    // (e) MULTIPLY DISCRIMINATION (the factor x texel product, not a bare texel
+    // pass-through - the SKQ2 shape): factor (0.25,0.25,0.25) x red texel ->
+    // gate ON reads (0.25,0,0) = (64,0,0) bytes. The THREE candidate paths
+    // separate: the CORRECT multiply reads (64,0,0); a BARE-TEXEL pass-through
+    // (emv = emt.rgb, no factor) reads (255,0,0) - the RED-channel assertion
+    // fires; a BARE-FACTOR path (no sample at all) reads (64,64,64) - the
+    // GREEN/BLUE assertions fire. The RED channel reads 64 (0.25 x 255 = 63.75,
+    // round-to-nearest, 0.25 from the .5 boundary - documented). Gate OFF reads
+    // (64,64,64) (the bare factor).
+    CHECK(nh3d_set_material_emission_3d(0.25f, 0.25f, 0.25f) == 0, "SKS1 emission (0.25,0.25,0.25) rc");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS1 EMI gate ON rc (multiply)");
+    static uint8_t sksf1g[W * H * 4];
+    SKS_FRAME("SKS1-casc-multiply-on", skscolK, sksf1g);
+    CHECK(UPXC(sksf1g, 32, 32, 1) == 0 && UPXC(sksf1g, 32, 32, 0) == 0,
+          "SKS1 cascade MULTIPLY: gate ON green/blue channels read 0 EXACTLY (the texel zeroes them; a bare-factor no-sample path would read 64)");
+    CHECK(UPXC(sksf1g, 32, 32, 2) == 64,
+          "SKS1 cascade MULTIPLY red channel 64 (0.25 x 255 = 63.75 round-to-nearest; margin 0.2; a bare-texel pass-through would read 255)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS1 EMI gate OFF rc (multiply)");
+    static uint8_t sksf1h[W * H * 4];
+    SKS_FRAME("SKS1-casc-multiply-off", skscolK, sksf1h);
+    CHECK(UPXC(sksf1h, 32, 32, 2) == 64 && UPXC(sksf1h, 32, 32, 1) == 64 && UPXC(sksf1h, 32, 32, 0) == 64,
+          "SKS1 cascade multiply gate OFF reads the bare factor (64,64,64; 63.75 round-to-nearest)");
+    int sks1m = 0;
+    for (size_t k = 0; k < sizeof(sksf1g); k++) { if (sksf1g[k] != sksf1h[k]) sks1m++; }
+    printf("[hdcheck] SKS1 cascade multiply framediff=%d\n", sks1m);
+    CHECK(sks1m > 0, "SKS1 the multiply gate-ON frame DIFFERS from the gate-OFF frame (the factor x texel multiply is real)");
+    CHECK(nh3d_set_material_emission_3d(1.0f, 1.0f, 1.0f) == 0, "SKS1 emission (1,1,1) restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKS1 cascade OFF rc");
+
+    // SKS2. CASCADE REBUILD PARTICIPATION (the rebind-helper teeth): the kind-3
+    // swaps run WHILE the cascade lane is LIVE, so every swap MUST recapture
+    // the dedicated cascade group's binding-9 EMI view through nh3d_rebind_skin_
+    // casc (the slot-rebuild 11th-site path). Sequence: clear the EMI slot to
+    // the white default (recapture -> white) + gate ON -> WHITE (a stale RED
+    // capture would read RED); then upload GREEN (recapture -> green) + gate ON
+    // -> GREEN (a stale WHITE capture would read WHITE; a rebind helper missing
+    // the EMI entries fails CreateBindGroup validation -> the swap refuses rc 1
+    // -> the upload rc CHECK fires). THE TEETH: the stale-handle class + the
+    // entry-mirror class, both fired here.
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "SKS2 cascade ON rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SKS2 EMI clear-to-white rc (cascade lane live)");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS2 EMI gate ON rc (white)");
+    static uint8_t sksf2a[W * H * 4];
+    SKS_FRAME("SKS2-casc-white-on", skscolK, sksf2a);
+    CHECK(UPXC(sksf2a, 32, 32, 2) == 255 && UPXC(sksf2a, 32, 32, 1) == 255 && UPXC(sksf2a, 32, 32, 0) == 255,
+          "SKS2 cascade rebuild: clear-to-white + gate ON reads WHITE (the recapture landed the NEW view; a stale red capture reads RED)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS2 EMI gate OFF rc (white)");
+    CHECK(nh3d_set_slot_texture_3d(3, sksemi_green, 4, 4) == 0, "SKS2 green EMI upload rc (cascade lane live)");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS2 EMI gate ON rc (green)");
+    static uint8_t sksf2b[W * H * 4];
+    SKS_FRAME("SKS2-casc-green-on", skscolK, sksf2b);
+    CHECK(UPXC(sksf2b, 32, 32, 1) == 255 && UPXC(sksf2b, 32, 32, 2) == 0 && UPXC(sksf2b, 32, 32, 0) == 0,
+          "SKS2 cascade rebuild: green upload + gate ON reads GREEN (0,255,0) EXACTLY (the recapture landed the NEW view; a stale white capture reads WHITE)");
+    int sks2d = 0;
+    for (size_t k = 0; k < sizeof(sksf2b); k++) { if (sksf2b[k] != sksf2a[k]) sks2d++; }
+    printf("[hdcheck] SKS2 cascade rebuild framediff=%d\n", sks2d);
+    CHECK(sks2d > 0, "SKS2 the green frame DIFFERS from the white frame (the cascade group's EMI view recapture is real)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS2 EMI gate OFF rc (green)");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKS2 cascade OFF rc");
+
+    // SKS3. PCF FAMILY (the knob ON with cascade OFF routes the draw through the
+    // DEDICATED PCF lane - the TEN-entry layout + g_3d_skinr_bg_pcf; the FIRST
+    // PCF render creates the lane, its bind group capturing the CURRENT EMI
+    // view at binding 8). The red EMI is re-uploaded FIRST (the SKS2 green swap
+    // left green live; the upload ALSO recaptures the base + cascade groups -
+    // harmless). Carrier/oracles: the SKS1 shape verbatim (the PCF tap model is
+    // bypassed by the unlit early return - the oracle is routing-independent).
+    CHECK(nh3d_set_slot_texture_3d(3, sksemi_red, 4, 4) == 0, "SKS3 red EMI re-upload rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 1.0f) == 0, "SKS3 PCF ON rc");
+    // (a) OPAQUE variant.
+    static uint8_t sksf3a[W * H * 4];   // gate OFF + red EMI
+    SKS_FRAME("SKS3-pcf-opaque-off", skscolK, sksf3a);
+    CHECK(UPXC(sksf3a, 32, 32, 2) == 255 && UPXC(sksf3a, 32, 32, 1) == 255 && UPXC(sksf3a, 32, 32, 0) == 255,
+          "SKS3 pcf opaque gate OFF: out = factor = WHITE (255,255,255) EXACTLY (the sample is skipped)");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS3 EMI gate ON rc");
+    static uint8_t sksf3b[W * H * 4];
+    SKS_FRAME("SKS3-pcf-opaque-on", skscolK, sksf3b);
+    CHECK(UPXC(sksf3b, 32, 32, 2) == 255 && UPXC(sksf3b, 32, 32, 1) == 0 && UPXC(sksf3b, 32, 32, 0) == 0,
+          "SKS3 pcf opaque CONSUMPTION: gate ON + red EMI reads RED (255,0,0) EXACTLY (out = factor x texel)");
+    int sks3d = 0;
+    for (size_t k = 0; k < sizeof(sksf3b); k++) { if (sksf3b[k] != sksf3a[k]) sks3d++; }
+    printf("[hdcheck] SKS3 pcf gate-on-vs-off framediff=%d\n", sks3d);
+    CHECK(sks3d > 0, "SKS3 the gate-ON frame DIFFERS from the gate-OFF frame (the pcf opaque variant consumes EMI)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS3 EMI gate OFF rc");
+    // (b) ALPHA variant (the SKS2 blend oracle).
+    static uint8_t sksf3c[W * H * 4];
+    SKS_FRAME("SKS3-pcf-alpha-off", skscolT, sksf3c);
+    CHECK(UPXC(sksf3c, 32, 32, 2) == 239 && UPXC(sksf3c, 32, 32, 1) == 239 && UPXC(sksf3c, 32, 32, 0) == 239,
+          "SKS3 pcf alpha gate OFF: src-over (239,239,239) EXACTLY (emv x 15/16 + clear x 1/16)");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS3 EMI gate ON rc (alpha)");
+    static uint8_t sksf3d[W * H * 4];
+    SKS_FRAME("SKS3-pcf-alpha-on", skscolT, sksf3d);
+    CHECK(UPXC(sksf3d, 32, 32, 2) == 239 && UPXC(sksf3d, 32, 32, 1) == 0 && UPXC(sksf3d, 32, 32, 0) == 0,
+          "SKS3 pcf alpha CONSUMPTION: gate ON + red EMI reads (239,0,0) EXACTLY (green/blue zeroed by the texel)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS3 EMI gate OFF rc (alpha)");
+    // (c) UV1 variant (opaque + uv1 routing).
+    CHECK(nh3d_compute_skin_uv1_3d(sksuv1, SKSNV) == 0, "SKS3 uv1 upload rc");
+    CHECK(nh3d_compute_skin_pose_3d(skspose, SKSNJ) == 0, "SKS3 re-pose rc (the uv1 upload reset the pose state)");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "SKS3 base_tex_uv1 ON rc");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS3 EMI gate ON rc (uv1)");
+    static uint8_t sksf3e[W * H * 4];
+    SKS_FRAME("SKS3-pcf-uv1-on", skscolK, sksf3e);
+    CHECK(UPXC(sksf3e, 32, 32, 2) == 255 && UPXC(sksf3e, 32, 32, 1) == 0 && UPXC(sksf3e, 32, 32, 0) == 0,
+          "SKS3 pcf uv1 CONSUMPTION: gate ON + red EMI reads RED (255,0,0) EXACTLY");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS3 EMI gate OFF rc (uv1)");
+    // (d) ALPHA-UV1 variant (transparent + uv1 routing).
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS3 EMI gate ON rc (alpha-uv1)");
+    static uint8_t sksf3f[W * H * 4];
+    SKS_FRAME("SKS3-pcf-alphauv1-on", skscolT, sksf3f);
+    CHECK(UPXC(sksf3f, 32, 32, 2) == 239 && UPXC(sksf3f, 32, 32, 1) == 0 && UPXC(sksf3f, 32, 32, 0) == 0,
+          "SKS3 pcf alpha-uv1 CONSUMPTION: gate ON + red EMI reads (239,0,0) EXACTLY");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS3 EMI gate OFF rc (alpha-uv1)");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKS3 base_tex_uv1 OFF rc");
+    // (e) MULTIPLY DISCRIMINATION (the SKS1e shape).
+    CHECK(nh3d_set_material_emission_3d(0.25f, 0.25f, 0.25f) == 0, "SKS3 emission (0.25,0.25,0.25) rc");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS3 EMI gate ON rc (multiply)");
+    static uint8_t sksf3g[W * H * 4];
+    SKS_FRAME("SKS3-pcf-multiply-on", skscolK, sksf3g);
+    CHECK(UPXC(sksf3g, 32, 32, 1) == 0 && UPXC(sksf3g, 32, 32, 0) == 0,
+          "SKS3 pcf MULTIPLY: gate ON green/blue channels read 0 EXACTLY (the texel zeroes them; a bare-factor no-sample path would read 64)");
+    CHECK(UPXC(sksf3g, 32, 32, 2) == 64,
+          "SKS3 pcf MULTIPLY red channel 64 (0.25 x 255 = 63.75 round-to-nearest; margin 0.2; a bare-texel pass-through would read 255)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS3 EMI gate OFF rc (multiply)");
+    static uint8_t sksf3h[W * H * 4];
+    SKS_FRAME("SKS3-pcf-multiply-off", skscolK, sksf3h);
+    CHECK(UPXC(sksf3h, 32, 32, 2) == 64 && UPXC(sksf3h, 32, 32, 1) == 64 && UPXC(sksf3h, 32, 32, 0) == 64,
+          "SKS3 pcf multiply gate OFF reads the bare factor (64,64,64; 63.75 round-to-nearest)");
+    int sks3m = 0;
+    for (size_t k = 0; k < sizeof(sksf3g); k++) { if (sksf3g[k] != sksf3h[k]) sks3m++; }
+    printf("[hdcheck] SKS3 pcf multiply framediff=%d\n", sks3m);
+    CHECK(sks3m > 0, "SKS3 the multiply gate-ON frame DIFFERS from the gate-OFF frame (the factor x texel multiply is real)");
+    CHECK(nh3d_set_material_emission_3d(1.0f, 1.0f, 1.0f) == 0, "SKS3 emission (1,1,1) restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKS3 PCF OFF rc");
+
+    // SKS4. PCF REBUILD PARTICIPATION (the SKS2 shape applied to the dedicated
+    // PCF group - the slot-rebuild 12th-site path through nh3d_rebind_skin_pcf):
+    // clear-to-white + gate ON -> WHITE (a stale GREEN capture reads GREEN);
+    // green upload + gate ON -> GREEN (a stale WHITE capture reads WHITE; a
+    // rebind helper missing the EMI entries refuses the swap rc 1).
+    CHECK(nh3d_shadow_set_pcf_3d(1, 1.0f) == 0, "SKS4 PCF ON rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SKS4 EMI clear-to-white rc (pcf lane live)");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS4 EMI gate ON rc (white)");
+    static uint8_t sksf4a[W * H * 4];
+    SKS_FRAME("SKS4-pcf-white-on", skscolK, sksf4a);
+    CHECK(UPXC(sksf4a, 32, 32, 2) == 255 && UPXC(sksf4a, 32, 32, 1) == 255 && UPXC(sksf4a, 32, 32, 0) == 255,
+          "SKS4 pcf rebuild: clear-to-white + gate ON reads WHITE (the recapture landed the NEW view; a stale green capture reads GREEN)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS4 EMI gate OFF rc (white)");
+    CHECK(nh3d_set_slot_texture_3d(3, sksemi_green, 4, 4) == 0, "SKS4 green EMI upload rc (pcf lane live)");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKS4 EMI gate ON rc (green)");
+    static uint8_t sksf4b[W * H * 4];
+    SKS_FRAME("SKS4-pcf-green-on", skscolK, sksf4b);
+    CHECK(UPXC(sksf4b, 32, 32, 1) == 255 && UPXC(sksf4b, 32, 32, 2) == 0 && UPXC(sksf4b, 32, 32, 0) == 0,
+          "SKS4 pcf rebuild: green upload + gate ON reads GREEN (0,255,0) EXACTLY (the recapture landed the NEW view; a stale white capture reads WHITE)");
+    int sks4d = 0;
+    for (size_t k = 0; k < sizeof(sksf4b); k++) { if (sksf4b[k] != sksf4a[k]) sks4d++; }
+    printf("[hdcheck] SKS4 pcf rebuild framediff=%d\n", sks4d);
+    CHECK(sks4d > 0, "SKS4 the green frame DIFFERS from the white frame (the pcf group's EMI view recapture is real)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS4 EMI gate OFF rc (green)");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKS4 PCF OFF rc");
+
+    // SKS5. NEUTRALITY (the gate-skips-sample proof, the SKR4 discipline applied
+    // to BOTH dedicated lanes): each family's OPAQUE variant under gate OFF reads
+    // BYTE-IDENTICALLY with a NON-WHITE (red) EMI slot present vs the white-
+    // default EMI slot - the gate skips the sample ENTIRELY, so the EMI texture
+    // content is invisible under gate OFF. Sequence per family: clear the EMI
+    // slot to the white default + render (gate OFF) + re-upload the red EMI +
+    // render (gate OFF) + compare. THE TEETH: a gate that sampled even when OFF
+    // (or a white-default coincidence) would diverge here.
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "SKS5 cascade ON rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SKS5 EMI clear-to-white rc");
+    static uint8_t sksf5a[W * H * 4];   // gate OFF + white-default EMI
+    SKS_FRAME("SKS5-casc-white", skscolK, sksf5a);
+    CHECK(nh3d_set_slot_texture_3d(3, sksemi_red, 4, 4) == 0, "SKS5 red EMI re-upload rc");
+    static uint8_t sksf5b[W * H * 4];   // gate OFF + red EMI
+    SKS_FRAME("SKS5-casc-red", skscolK, sksf5b);
+    int sks5n = 0;
+    for (size_t k = 0; k < sizeof(sksf5b); k++) { if (sksf5b[k] != sksf5a[k]) sks5n++; }
+    printf("[hdcheck] SKS5 cascade neutrality framediff=%d\n", sks5n);
+    CHECK(sks5n == 0, "SKS5 cascade NEUTRALITY: gate OFF + red EMI == gate OFF + white-default EMI BYTE-IDENTICALLY (the gate skips the sample)");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKS5 cascade OFF rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 1.0f) == 0, "SKS5 PCF ON rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SKS5 EMI clear-to-white rc (pcf)");
+    static uint8_t sksf5c[W * H * 4];   // gate OFF + white-default EMI
+    SKS_FRAME("SKS5-pcf-white", skscolK, sksf5c);
+    CHECK(nh3d_set_slot_texture_3d(3, sksemi_red, 4, 4) == 0, "SKS5 red EMI re-upload rc (pcf)");
+    static uint8_t sksf5d[W * H * 4];   // gate OFF + red EMI
+    SKS_FRAME("SKS5-pcf-red", skscolK, sksf5d);
+    int sks5p = 0;
+    for (size_t k = 0; k < sizeof(sksf5d); k++) { if (sksf5d[k] != sksf5c[k]) sks5p++; }
+    printf("[hdcheck] SKS5 pcf neutrality framediff=%d\n", sks5p);
+    CHECK(sks5p == 0, "SKS5 pcf NEUTRALITY: gate OFF + red EMI == gate OFF + white-default EMI BYTE-IDENTICALLY (the gate skips the sample)");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKS5 PCF OFF rc");
+
+    // ---- SKS6. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The carrier/knob/material defaults back + the EMI slot cleared to the white
+    // default + base_tex_uv1 OFF + the counter STILL at the SKS0 baseline.
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKS6 EMI gate OFF restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SKS6 EMI clear restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKS6 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKS6 unlit off restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKS6 material defaults restore rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKS6 texture gate OFF restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKS6 base_tex_uv1 OFF restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKS6 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKS6 PCF off restore rc");
+    CHECK(nh3d_error_gen() == sksgen0, "SKS error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

@@ -14044,3 +14044,406 @@ cmp "$WORK/ch1_run1.json" "$WORK/ch1.json" || { echo "FAIL: scenario CH saved JS
 cmp "$WORK/runCH/scene_editor.bmp" "$WORK/runCHb/scene_editor.bmp" || { echo "FAIL: scenario CH BMP not deterministic across runs"; exit 1; }
 cmp "$WORK/runCHmoved/scene_editor.bmp" "$WORK/runCHmoved2/scene_editor.bmp" || { echo "FAIL: scenario CH-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario CH green (blend-window SHAPE grammar twin: animblendedit rides the existing se_blend_edit applier - grammar commit + undo byte-exact, idempotent no-op save-identical, refusal battery (semantic rc=1 x5/badline x3/play-lock) doc-untouched + strict exit, neutrality control, CUR readout pixel probe (93-byte diff, V:3 vs V:4), violet shade shifted exactly 68 px on both edges (x[810,945]->x[742,877]), full-frame diff confined to the CUR+shade bands (8229 bytes), determinism (JSON + BMP))"
+
+# ---------------------------------------------------------------
+# Scenario CI (Arc D deepening part 44): BLEND-WINDOW SHAPE KEYBOARD TWIN -
+# the editblendshape gap-list item #3 post-R163 ("Shape-edit KEYBOARD twin
+# (like 'b' for ease) ... a nudge-style twin is optional polish, not a gap
+# blocker") landing as the nudge-style complement to the drag + grammar
+# paths. CG landed the EASE keyboard twin ('b'); CH landed the SHAPE grammar
+# twin (animblendedit); CI lands the SHAPE keyboard twin: TWO new keys - 'q'
+# (113) walks the targeted blend window's START later by SE_BLEND_SHAPE_STEP
+# (0.25s, dyadic-exact; the body-translate convention), 'd' (100) grows its
+# DURATION (the end-edge convention). TARGETING rides the SAME closed-window
+# rule 'b' uses (the FIRST document-order blend whose CLOSED window
+# [start, start+duration] contains the scrub cursor - display and edit agree
+# by construction); the commit rides the EXISTING se_blend_edit applier with
+# the FULL pair (read-rewrite-both at the app layer - the applier's
+# one-snapshot contract untouched, no core surface added, the partial-edit
+# grammar stays deferred per gap item #4). ONE new pseudo-opcode (139,
+# payload 0=start/1=duration - the AnimHandleNudge direction-payload shape),
+# two Msg variants, two default-branch bindings; UNBOUND in the
+# editing/hedit/lmode branches (the editing branch's catch-all routes them
+# into the buffer instead - cidrop witnesses the drop). Play-lock: the
+# blanket pseudo-range lock covers the op (no exemption - the 'b' uniformity
+# precedent). CI1: the interactive start-nudge moves the window (JSON
+# fragment witness start=0.75), undo restores byte-exactly. CI2: grammar
+# CONVERGENCE - the q-nudge save cmps byte-identically against animblendedit
+# setting the SAME pair (interactive == scripted path). CI3: the duration
+# nudge (key 100) grows the window (duration=1.25), undo restores. CI4: the
+# three-press walk (start 0.5 -> 1.25) + three undos return the save
+# byte-identically to the seed. CI5: the refusal battery - noselection
+# (empty doc), noblend x2 (blend-free node selected), nowin (cursor outside
+# every window), play-lock x2 (mid-play) - every refusal leaves the doc
+# untouched (pre == post cmp) and strict mode turns them into a failing exit
+# code. CIDROP: the binding-switch drop witness - with a numeric field open
+# (editing mode), key 113 types into the buffer instead of nudging (save
+# cmps against the no-key control; zero blendshape markers). CI-pixels: TWO
+# position-pinned probes, every number MEASURED on the binary first then
+# pinned. S-leg (start nudge, window [0.5,1.5] clipped at the 1.0s document
+# end): the CUR readout reads V:3 vs V:2.5 (105-byte row diff), the violet
+# shade's LEFT edge shifts exactly 68 px right (x[810,945] -> x[878,945],
+# the right edge clip-pinned), the full-frame diff (4185 bytes) is confined
+# to the CUR-digit band y[380,386] + the shade band y[396,415]. D-leg
+# (duration nudge, window [0,0.5]): the CUR readout V:3 vs V:2.66667 (276-
+# byte row diff), the shade's RIGHT edge extends exactly 68 px (x[674,809]
+# -> x[674,877], pixel count 2692 -> 4052 = +68x20 exact), full-frame diff
+# 4356 bytes, same confinement. NEUTRALITY: the control run (seed + select +
+# seek, zero nudge keys) saves byte-identically to the seed-only state; the
+# new keys are previously-unbound in the default branch (no existing
+# scenario injects 113/100 - verified) and unreachable from every pre-CI
+# script; HEAD-vs-current binary diffs on the representative CG/CH/CE
+# scenarios stay byte-identical (the feature is additive by construction).
+# TEETH (mutation targets, verified red-then-reverted): (1) drop the
+# SE_APP_ANIM_BLENDSHAPE_NUDGE dispatch arm in se_run_cmd -> ci's nudge
+# markers vanish and ci1 diverges from the seed (rc=1 fires); (2) break the
+# targeting (target blends[0] unconditionally, no window-containment walk)
+# -> ciref's nowin refusal vanishes (the press nudges the wrong blend) -
+# both restored green.
+# ---------------------------------------------------------------
+cat > "$WORK/ci.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save $WORK/ci_pre.json
+select 0
+animseek 1.0
+key 113
+save $WORK/ci1.json
+undo
+save $WORK/ci_undo.json
+EOF
+cat > "$WORK/cigram.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+animblendedit Box walk run 0.75 1.0
+save $WORK/ci_gram.json
+EOF
+cat > "$WORK/cidur.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save $WORK/cidur_pre.json
+select 0
+animseek 1.0
+key 100
+save $WORK/cidur.json
+undo
+save $WORK/cidur_undo.json
+EOF
+cat > "$WORK/ciwalk.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save $WORK/ciwalk_pre.json
+select 0
+animseek 1.0
+key 113
+key 113
+key 113
+save $WORK/ciwalk.json
+undo
+undo
+undo
+save $WORK/ciwalk_undo.json
+EOF
+cat > "$WORK/ciref.script" <<EOF
+new
+key 113
+add Box _ 0 0 0
+add Box2 _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save $WORK/ciref_pre.json
+key 113
+select 1
+key 113
+select 0
+animseek 0.0
+key 113
+play
+key 113
+key 100
+stop
+save $WORK/ciref.json
+EOF
+cat > "$WORK/cictrl.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+save $WORK/cictrl.json
+EOF
+cat > "$WORK/cidrop.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+key 112
+key 113
+save $WORK/cidrop.json
+EOF
+cat > "$WORK/cidropctrl.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+save $WORK/cidropctrl.json
+EOF
+mkdir -p "$WORK/runCI" "$WORK/runCIgram" "$WORK/runCIdur" "$WORK/runCIwalk" "$WORK/runCIref" "$WORK/runCIctrl" "$WORK/runCIdrop" "$WORK/runCIdropctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ci.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCI" "$APP" > "$WORK/ci.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cigram.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIgram" "$APP" > "$WORK/cigram.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cidur.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIdur" "$APP" > "$WORK/cidur.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ciwalk.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIwalk" "$APP" > "$WORK/ciwalk.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ciref.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIref" "$APP" > "$WORK/ciref.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cictrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIctrl" "$APP" > "$WORK/cictrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cidrop.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIdrop" "$APP" > "$WORK/cidrop.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cidropctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIdropctrl" "$APP" > "$WORK/cidropctrl.out" 2>&1
+# CI1: the interactive start-nudge moves the window; undo restores byte-exactly.
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.5,"duration":1.0}\]' "$WORK/ci_pre.json" || { echo "FAIL: scenario CI pre-nudge blend not persisted at the seed window"; cat "$WORK/ci_pre.json"; exit 1; }
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.75,"duration":1.0}\]' "$WORK/ci1.json" || { echo "FAIL: q-nudge commit not persisted at start=0.75 duration=1.0"; cat "$WORK/ci1.json"; exit 1; }
+grep -q "^\[se\] anim blendshape node=Box clips=walk/run prop=start from=0.5 to=0.75" "$WORK/ci.out" || { echo "FAIL: scenario CI start-nudge marker missing"; grep "\[se\] anim" "$WORK/ci.out"; exit 1; }
+cmp "$WORK/ci_pre.json" "$WORK/ci_undo.json" || { echo "FAIL: scenario CI undo did not restore the pre-nudge document byte-exactly"; exit 1; }
+# CI2: grammar CONVERGENCE - the q-nudge save cmps byte-identically against
+# animblendedit setting the SAME pair (interactive == scripted path).
+cmp "$WORK/ci1.json" "$WORK/ci_gram.json" || { echo "FAIL: interactive q-nudge commit != grammar animblendedit path (byte mismatch)"; exit 1; }
+# CI3: the duration nudge grows the window; undo restores.
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.5,"duration":1.25}\]' "$WORK/cidur.json" || { echo "FAIL: d-nudge commit not persisted at start=0.5 duration=1.25"; cat "$WORK/cidur.json"; exit 1; }
+grep -q "^\[se\] anim blendshape node=Box clips=walk/run prop=duration from=1 to=1.25" "$WORK/cidur.out" || { echo "FAIL: scenario CI duration-nudge marker missing"; exit 1; }
+cmp "$WORK/cidur_pre.json" "$WORK/cidur_undo.json" || { echo "FAIL: scenario CI duration undo did not restore byte-exactly"; exit 1; }
+# CI4: the three-press walk (0.5 -> 1.25) + three undos return to the seed.
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":1.25,"duration":1.0}\]' "$WORK/ciwalk.json" || { echo "FAIL: three-press walk not persisted at start=1.25"; cat "$WORK/ciwalk.json"; exit 1; }
+[ "$(grep -c '^\[se\] anim blendshape node=Box clips=walk/run prop=start from=' "$WORK/ciwalk.out")" = "3" ] || { echo "FAIL: scenario CI walk expected 3 start-nudge markers"; exit 1; }
+cmp "$WORK/ciwalk_pre.json" "$WORK/ciwalk_undo.json" || { echo "FAIL: three undos did not restore the pre-walk document byte-exactly"; exit 1; }
+# CI5: the refusal battery - forms witnessed, doc untouched, strict exit.
+grep -q "^\[se\] refused op=animblendshape reason=noselection" "$WORK/ciref.out" || { echo "FAIL: scenario CI noselection refusal missing"; exit 1; }
+[ "$(grep -c '^\[se\] refused op=animblendshape node=Box2 reason=noblend' "$WORK/ciref.out")" = "2" ] || { echo "FAIL: scenario CI expected 2 noblend refusals, got $(grep -c '^\[se\] refused op=animblendshape node=Box2 reason=noblend' "$WORK/ciref.out")"; exit 1; }
+grep -q "^\[se\] refused op=animblendshape node=Box t=0 reason=nowin" "$WORK/ciref.out" || { echo "FAIL: scenario CI nowin refusal missing"; exit 1; }
+[ "$(grep -c '^\[se\] refused op=animblendshape reason=playing' "$WORK/ciref.out")" = "2" ] || { echo "FAIL: scenario CI expected 2 play-lock refusals (q + d), got $(grep -c '^\[se\] refused op=animblendshape reason=playing' "$WORK/ciref.out")"; exit 1; }
+cmp "$WORK/ciref_pre.json" "$WORK/ciref.json" || { echo "FAIL: scenario CI refusals left a trace in the saved document"; exit 1; }
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ciref.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIref" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cirefstrict.out" 2>&1
+CISTRICT_RC=$?
+set -e
+[ "$CISTRICT_RC" != "0" ] || { echo "FAIL: scenario CI strict mode did not fail on refusals"; exit 1; }
+# CIDROP: the binding-switch drop witness - with a numeric field open
+# (editing mode owns every key), key 113 types into the buffer instead of
+# nudging: the save cmps against the no-key control and ZERO blendshape
+# markers fire (if the nudge fired, the doc would move and the marker would
+# print). The hedit/lmode drops are structural (those branches bind neither
+# key - no Msg ever queues).
+cmp "$WORK/cidrop.json" "$WORK/cidropctrl.json" || { echo "FAIL: CIDROP editing-mode drop diverged (q leaked into the document?)"; exit 1; }
+if grep -q "blendshape" "$WORK/cidrop.out"; then echo "FAIL: CIDROP blendshape output fired in editing mode (binding switch broken?)"; exit 1; fi
+grep -q "^\[se\] ok line=[0-9]* op=key" "$WORK/cidrop.out" || { echo "FAIL: CIDROP key hook did not report ok"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/ci.out" || { echo "FAIL: scenario CI not green"; tail -5 "$WORK/ci.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cigram.out" || { echo "FAIL: scenario CI-gram leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cidur.out" || { echo "FAIL: scenario CI-dur leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/ciwalk.out" || { echo "FAIL: scenario CI-walk leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cidrop.out" || { echo "FAIL: scenario CI-drop leg not green"; exit 1; }
+# Neutrality: the control run (zero nudge keys) saves byte-identically to
+# the seed-only state (select/seek never touch the blend list).
+cmp "$WORK/ci_pre.json" "$WORK/cictrl.json" || { echo "FAIL: CI control run diverged from the seed state (select/seek leaked?)"; exit 1; }
+# CI-pixels: the TWO position-pinned probes (S-leg start nudge, D-leg
+# duration nudge). Every number MEASURED on the binary first, then pinned.
+cat > "$WORK/cistart_a.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+EOF
+cat > "$WORK/cistart_b.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+key 113
+EOF
+cat > "$WORK/cidurpx_a.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0 0.5
+select 0
+animseek 0.25
+EOF
+cat > "$WORK/cidurpx_b.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0 0.5
+select 0
+animseek 0.25
+key 100
+EOF
+mkdir -p "$WORK/runCIsa" "$WORK/runCisb" "$WORK/runCIDa" "$WORK/runCIdb"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cistart_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIsa" "$APP" > "$WORK/cista.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cistart_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCisb" "$APP" > "$WORK/cisb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cidurpx_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIDa" "$APP" > "$WORK/cida.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cidurpx_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIdb" "$APP" > "$WORK/cidb.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cista.out" || { echo "FAIL: scenario CI-pixels S-seed leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cisb.out" || { echo "FAIL: scenario CI-pixels S-nudged leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cida.out" || { echo "FAIL: scenario CI-pixels D-seed leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cidb.out" || { echo "FAIL: scenario CI-pixels D-nudged leg not green"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def load(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    rowlen = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, rowlen
+def rows(data, off, w, h, rowlen, y0, y1, x0, x1):
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * rowlen
+        out += data[base + x0*3 : base + x1*3]
+    return bytes(out)
+V = (200, 70, 120)  # BLEND violet (120,70,200) RGB in BMP BGR order
+def shade_xrange(data, off, w, h, rowlen):
+    xs = []
+    for y in range(396, 416):
+        base = off + (h - 1 - y) * rowlen
+        for x in range(w):
+            p = base + x * 3
+            if (data[p], data[p+1], data[p+2]) == V:
+                xs.append(x)
+    return (min(xs), max(xs), len(xs)) if xs else None
+# --- S-leg: start nudge, window [0.5,1.5] clipped at the 1.0s document end.
+fa, off, w, h, rowlen = load(work + "/runCIsa/scene_editor.bmp")
+fb = open(work + "/runCisb/scene_editor.bmp", 'rb').read()
+cur_a = rows(fa, off, w, h, rowlen, 378, 390, 640, 956)
+cur_b = rows(fb, off, w, h, rowlen, 378, 390, 640, 956)
+assert cur_a != cur_b, "S-leg CUR readout identical across nudge states (override inert?)"
+row_diff = sum(1 for i in range(len(cur_a)) if cur_a[i] != cur_b[i])
+full_diff = sum(1 for i in range(min(len(fa), len(fb))) if fa[i] != fb[i])
+print("CI-S CUR row diff=%d full-frame diff=%d" % (row_diff, full_diff))
+assert row_diff == 105, "S-leg CUR row diff wrong (expected the measured 105, got %d)" % row_diff
+assert full_diff == 4185, "S-leg full-frame diff wrong (expected the measured 4185, got %d)" % full_diff
+for y in range(h):
+    ba = off + (h - 1 - y) * rowlen
+    d = sum(1 for i in range(w * 3) if fa[ba + i] != fb[ba + i])
+    if d and not ((380 <= y <= 386) or (396 <= y <= 415)):
+        assert False, "S-leg diff escaped the expected bands at row %d (%d bytes)" % (y, d)
+sl = shade_xrange(fa, off, w, h, rowlen)
+sm = shade_xrange(fb, off, w, h, rowlen)
+assert sl is not None and sm is not None, "S-leg violet shade missing in a state"
+print("CI-S shade a=%s b=%s" % (str(sl), str(sm)))
+assert sl == (810, 945, 2712), "S-leg seed shade extent wrong (expected (810, 945, 2712), got %s)" % (sl,)
+assert sm == (878, 945, 1352), "S-leg nudged shade extent wrong (expected (878, 945, 1352), got %s)" % (sm,)
+assert sm[0] - sl[0] == 68 and sm[1] == sl[1], "S-leg shade shift wrong (expected left edge +68 px, right edge clip-pinned)"
+# --- D-leg: duration nudge, window [0,0.5] fully inside the document.
+fa, off, w, h, rowlen = load(work + "/runCIDa/scene_editor.bmp")
+fb = open(work + "/runCIdb/scene_editor.bmp", 'rb').read()
+cur_a = rows(fa, off, w, h, rowlen, 378, 390, 640, 956)
+cur_b = rows(fb, off, w, h, rowlen, 378, 390, 640, 956)
+assert cur_a != cur_b, "D-leg CUR readout identical across nudge states (override inert?)"
+row_diff = sum(1 for i in range(len(cur_a)) if cur_a[i] != cur_b[i])
+full_diff = sum(1 for i in range(min(len(fa), len(fb))) if fa[i] != fb[i])
+print("CI-D CUR row diff=%d full-frame diff=%d" % (row_diff, full_diff))
+assert row_diff == 276, "D-leg CUR row diff wrong (expected the measured 276, got %d)" % row_diff
+assert full_diff == 4356, "D-leg full-frame diff wrong (expected the measured 4356, got %d)" % full_diff
+for y in range(h):
+    ba = off + (h - 1 - y) * rowlen
+    d = sum(1 for i in range(w * 3) if fa[ba + i] != fb[ba + i])
+    if d and not ((380 <= y <= 386) or (396 <= y <= 415)):
+        assert False, "D-leg diff escaped the expected bands at row %d (%d bytes)" % (y, d)
+sl = shade_xrange(fa, off, w, h, rowlen)
+sm = shade_xrange(fb, off, w, h, rowlen)
+assert sl is not None and sm is not None, "D-leg violet shade missing in a state"
+print("CI-D shade a=%s b=%s" % (str(sl), str(sm)))
+assert sl == (674, 809, 2692), "D-leg seed shade extent wrong (expected (674, 809, 2692), got %s)" % (sl,)
+assert sm == (674, 877, 4052), "D-leg nudged shade extent wrong (expected (674, 877, 4052), got %s)" % (sm,)
+assert sl[0] == sm[0] and sm[1] - sl[1] == 68, "D-leg shade grow wrong (expected right edge +68 px, left edge pinned)"
+assert sm[2] - sl[2] == 68 * 20, "D-leg shade pixel delta wrong (expected +68x20, got %d)" % (sm[2] - sl[2])
+PYEOF
+CIP_RC=$?
+set -e
+[ "$CIP_RC" = "0" ] || { echo "FAIL: scenario CI-pixels probe"; exit 1; }
+# Determinism: the CI1 + pixel-leg reruns byte-identical (JSON + BMP).
+cp "$WORK/ci1.json" "$WORK/ci1_run1.json"
+mkdir -p "$WORK/runCIb" "$WORK/runCisb2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ci.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCIb" "$APP" > "$WORK/cib.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cistart_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCisb2" "$APP" > "$WORK/cisb2.out" 2>&1
+cmp "$WORK/ci1_run1.json" "$WORK/ci1.json" || { echo "FAIL: scenario CI saved JSON not deterministic across runs"; exit 1; }
+cmp "$WORK/runCI/scene_editor.bmp" "$WORK/runCIb/scene_editor.bmp" || { echo "FAIL: scenario CI BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/runCisb/scene_editor.bmp" "$WORK/runCisb2/scene_editor.bmp" || { echo "FAIL: scenario CI-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario CI green (blend-window SHAPE keyboard twin: q/d nudge the cursor-contained blend's start/duration by 0.25 riding se_blend_edit - interactive commit + undo byte-exact, grammar convergence byte-identical, three-press walk + triple undo, refusal battery (noselection/noblend x2/nowin/play-lock x2) doc-untouched + strict exit, editing-mode binding-switch drop witness, S-leg pixel probe (105-byte CUR diff, shade left edge +68 px clip-pinned right, 4185-byte confined diff), D-leg pixel probe (276-byte CUR diff, shade right edge +68 px, 4356-byte confined diff), neutrality control, determinism (JSON + BMP))"

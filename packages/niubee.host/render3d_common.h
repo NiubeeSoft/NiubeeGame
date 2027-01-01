@@ -5053,9 +5053,21 @@ int nh3d_set_skin_texture(const Nh3dHost *h, int enabled);
 /// skin bind group captures the EMI slot view at binding 7 + the effective EMI
 /// slot sampler at binding 8 and JOINS nh3d_slot_rebuild as the thirteenth
 /// capture site (REAL slot-view participation - a kind-3 swap recaptures it).
-/// The alpha/uv1 sibling variants SHARE the extended layout but declare only
-/// bindings 0-6 (the extra entries are unused-by-those-shaders legal WebGPU, the
-/// PBR lane's 13-entry precedent). FAIL-CLOSED REFUSALS (documented rc form):
+/// Arc C deepening part 34 extended the SAME gate to the three BINARY siblings
+/// (alpha/uv1/alpha-uv1 - they SHARE the base layout, so that extension was
+/// WGSL-only with zero new capture sites). Arc C deepening part 35 extended it
+/// to the CASCADE and PCF skin variants: their DEDICATED layouts (the cascade
+/// 9 -> ELEVEN entries, the EMI pair at bindings 9/10; the PCF 8 -> TEN
+/// entries, the EMI pair at bindings 8/9) gained the EMI slot texture + the
+/// effective EMI slot sampler, the four fragment stages of EACH family consume
+/// the slot under the SAME su.emislot gate (the EMI UV route is i.uv - the
+/// base coordinate, the part-34 sibling decision), and every rebuild site of
+/// both families (resize 19/20, slot-rebuild 11th/12th, atlas-sampler-rebuild
+/// 16th/17th) recaptures the EMI handles LIVE through the two rebind helpers
+/// (REAL slot-view participation for both dedicated layouts since part 35).
+/// NO new public symbol: the SAME nh3d_set_skin_emi_slot gate + the SAME
+/// g_3d_slot_emi_view / nh3d_eff_slot_samp(kind 3) handles serve all twelve
+/// skin pipelines. FAIL-CLOSED REFUSALS (documented rc form):
 /// NULL host/device/queue, or `enabled` outside {0, 1} (the nh3d_set_material_pbr
 /// convention) -> rc 1 with NO state mutation and NO GPU work. NO invalidation
 /// clear (consumption, not contents - the R103/R104 rationale). Returns 0 on

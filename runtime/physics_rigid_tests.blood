@@ -10915,3 +10915,183 @@ test "rigid: prismatic slide-limit setter validates fail-closed and accepts the 
     let j1 = w.joints[1]
     assert !j1.has_limits
 }
+
+// ============================================================================
+// R164 PRISMATIC-CHAIN DIRECT-SOLVE WITNESS (the physics gap-list #2 post-
+// R163 closure's VELOCITY half - the banded direct solver's slider integration).
+// The characterization record lives on the R164 stage banner in
+// physics_rigid.blood; this test pins the ENGINE-level collapse on the prize
+// class: the depth-14 hanging PRISMATIC chain under PERPENDICULAR gravity load
+// (slide axis x, gravity y - the coincidence rows lock the vertical translations
+// and the angular rows lock all rotation, so the chain is a STRESSED constraint
+// system fighting gravity every step) - MEASURED pre-R164: the velocity lane ran
+// the 80-pass cap EVERY tick through the whole window (vi_max 80, vi_total 40000
+// over 500 ticks, capped 500/500 - the R149/R150/R33 propagation-rate-limited
+// plateau band, the SAME signature the ball/hinge/distance chains carried).
+// Post-R164: the banded Cholesky lands the component's FIVE-row-per-slider
+// system (two tangent-basis coincidence + three world-axis angular) exactly at
+// the phase-2a head - MEASURED: vi_max 9, vi_total 2314 (a 17x ceiling collapse
+// with the tick-30 kick; 76x un-kicked), capped 0, corr 0.0 on EVERY tick (the
+// plateau is gone), perpendicular anchor error AND angular-alignment error held
+// inside the milli floor every step (the exact solve lands the constraints), KE
+// bounded (no energy injection - the R157/R158 concern's velocity-lane face),
+// and the accumulator genuinely loaded (lam peaks ~33.75 impulse units under the
+// sustained gravity lever). THE POSITION LANE STAYS SEQUENTIAL for the slider
+// (the full rotational lock has no position-side direct-solve machinery - the
+// R157/R158 rotation-subsystem findings govern it): the kicked transient's
+// position tail (jpos_total ~22568) is the DOCUMENTED deferred half, NOT pinned
+// as collapsed here. TEETH (recorded, mutate-fire-revert, uncached - BOTH
+// VERIFIED THIS STAGE): (T-A) reverting the velocity lane's union-find detection
+// to hinge/ball-only (the slider excluded from the component structure) leaves
+// the slider chain component-less - the 80-cap sequential tail returns and the
+// collapse faces FIRE (MEASURED capped 0 -> 500, the assert's 500 != 0); (T-B)
+// skipping the prismatic angular rows in the row assembly (the rotational lock
+// unenforced while the phase-4 visit stands down for the owned component) lets
+// the relative-orientation error wind up and the angular-containment face FIRES
+// (MEASURED ang_max < 1 milli -> 1.32e-2, over the RBT_TOL_JOINT_LEN bound).
+// ============================================================================
+
+/// R164 prismatic-chain world builder: a depth-14 hanging chain (world anchor +
+/// 14 boxes at exact rest spacing - the jointdeep/ballchain geometry verbatim)
+/// joined by PRISMATIC joints with a HORIZONTAL slide axis (x - gravity y is
+/// PERPENDICULAR to it, so the coincidence rows lock the vertical translations
+/// and the chain is a stressed constraint system under gravity). World prismatic
+/// above body 0 (anchor 0.5 above its center), body-body prismatic at the shared-
+/// face midpoints below. NO ground: the chain stays AIRBORNE through the window
+/// (MEASURED contacts_max=0), so the isolation gate's contact-free face holds and
+/// the component takes the banded velocity lane every tick. The union-find
+/// component spans all 14 members (>= RB_HINGE_CHAIN_MIN_MEMBERS), world-anchored,
+/// path-shaped (<= 2 joints per member) - the R33 gate's prize class widened to
+/// the slider kind. ALL sliders UNLIMITED (the banded lane's row-set gate
+/// excludes has_limits, keeping the slide-limit kill sequential).
+fn rbt_prism_chain_world() -> RigidWorld {
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < 14u64 {
+        assert rigid_add_box(mut w, i, v3(0.0f32, 15.0f32 - i.to_f32(), 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_prismatic_joint_world(mut w, 0u64, v3(0.0f32, 15.5f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    let j = 1u64
+    while j < 14u64 {
+        assert rigid_add_prismatic_joint(mut w, j - 1u64, j, v3(0.0f32, 15.5f32 - j.to_f32(), 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+        j = j + 1u64
+    }
+    return w
+}
+
+test "rigid: R164 prismatic-chain banded direct solver collapses the deep-chain loaded-regime velocity tail" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Twin A: the witness schedule with the observer ON. Twin A2: its
+    // determinism twin (the equality below covers the corr lane too). Twin B:
+    // the observer OFF - the neutrality face (the recording reads state only;
+    // stepping must stay bit-identical). The window runs FROM SPAWN: the chain
+    // is a stressed gravity-loaded constraint system from tick 0 (the velocity
+    // tail is sustained, not a one-shot transient), and the tick-30 kick tests
+    // the banded lane's response to an out-of-plane excitation (the z component
+    // loads the coincidence rows; the x component rides the free slide DOF).
+    let wa = rbt_prism_chain_world()
+    let wa2 = rbt_prism_chain_world()
+    let wb = rbt_prism_chain_world()
+    wa.vel_corr_watch = true
+    wa2.vel_corr_watch = true
+    let capped = 0u64
+    let max_viters = 0u64
+    let vi_total = 0u64
+    let corr_max = 0.0f32
+    let contacts_max = 0u64
+    let perp_max = 0.0f32
+    let ang_max = 0.0f32
+    let ke_max = 0.0f32
+    let lam_max = 0.0f32
+    let neutral = true
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+            let _k3 = rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step (house discipline).
+        assert rigid_states_equal(wa, wa2)
+        // Neutrality face: the observer changes NO solver state.
+        if !rbt_bodies_same(wa, wb) { neutral = false }
+        if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+        if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+        vi_total = vi_total + wa.last_vel_iters
+        let c = wa.last_vel_corr
+        if c > corr_max { corr_max = c }
+        if wa.last_contacts > contacts_max { contacts_max = wa.last_contacts }
+        let ke = rigid_kinetic_energy(wa)
+        if ke > ke_max { ke_max = ke }
+        // Containment + non-vacuity faces (every joint, every step).
+        let ji = 0u64
+        while ji < wa.joints.len() {
+            let pe = rbt_slider_perp_err(wa, ji)
+            if pe > perp_max { perp_max = pe }
+            let ae = rbt_weld_ang_err(wa, ji)
+            if ae > ang_max { ang_max = ae }
+            let j = wa.joints[ji]
+            let li = 0u64
+            while li < 6u64 {
+                let al = std.f32.abs(j.lam[li])
+                if al > lam_max { lam_max = al }
+                li = li + 1u64
+            }
+            ji = ji + 1u64
+        }
+        t = t + 1u64
+    }
+    // Collapse face 1 (velocity): NO tick runs the ceiling anywhere in the
+    // window (pre-R164: EVERY tick capped at 80 - vi_total 40000; post-R164:
+    // the one-shot banded solve converges inside any sane budget and the
+    // EXISTING no-op exit collects the surplus - MEASURED vi_total 2314).
+    assert capped == 0u64
+    // Collapse face 2 (velocity): the per-tick iteration ceiling. MEASURED max
+    // 9 (the kick transient resolves in the one-shot + residue-collection +
+    // no-op-exit regime). The bound carries margin over the measured extreme
+    // and fires loudly on a revert (the geometric tail returns 80 - teeth T-A).
+    assert max_viters <= 12u64
+    // Collapse face 3 (velocity): the plateau is GONE. MEASURED final-pass
+    // correction 0.0 on EVERY tick (pre-R164: the R149/R150/R33 plateau band).
+    // Anything at or above 1e-6 here means the geometric tail is back.
+    assert corr_max < 1.0e-6f32
+    // Containment face 1 (coincidence): the perpendicular anchor error stays
+    // inside the milli floor every step (MEASURED < 1 milli - the exact solve
+    // lands the two tangent coincidence rows; the band keeps RBT_TOL_JOINT_LEN).
+    assert perp_max < RBT_TOL_JOINT_LEN
+    // Containment face 2 (angular alignment): the relative-orientation error
+    // stays inside the milli floor every step (MEASURED < 1 milli-rad - the
+    // three world-axis angular rows land the full rotational lock).
+    assert ang_max < RBT_TOL_JOINT_LEN
+    // Stability face (the R157/R158 concern's velocity-lane face): KE stays
+    // BOUNDED across the whole window - no energy injection (MEASURED peak 8.0;
+    // the band carries ~2.5x margin and fires on an injecting scheme).
+    assert ke_max < 20.0f32
+    // Scene invariant: the chain stays AIRBORNE (the isolation gate's
+    // contact-free face; a ground touch would disqualify the component and
+    // shift the window's economics - the witness pins the measured scene).
+    assert contacts_max == 0u64
+    // Non-vacuity: the banded lane genuinely loaded the accumulator slots under
+    // the sustained gravity lever (MEASURED peak ~33.75 impulse units).
+    assert lam_max > 1.0e-3f32
+    // The neutrality face held every step.
+    assert neutral
+    // The snapshot-lane face: the observer config + reading ride
+    // snapshot/restore (replay identity - the R30/R160 template verbatim).
+    let snap = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap)
+    assert rigid_states_equal(wr, wa)
+    let si = 0u64
+    while si < 5u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wr, dt, g)
+        assert rigid_states_equal(wa, wr)
+        si = si + 1u64
+    }
+}

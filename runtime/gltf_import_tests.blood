@@ -9991,3 +9991,422 @@ test "gltf: JPEG exotic Y(1,2)/XMIX progressive quadrant == baseline quadrant BI
     assert gtt_rgba_eq(amix.rgba.view_of(), pamix.rgba.view_of())
     assert gtt_rgba_eq(pmix.rgba.view_of(), pamix.rgba.view_of())
 }
+// ---------------------------------------------------------------------------
+// PART 40 (Arc A deepening part 40 - R161 DOCUMENTED-NOT-LANDED EXOTIC MIXES,
+// LANE-COVERAGE EXTENSION: the import gap-list item post-R163, importdefectb's
+// gap #3). The R161 PART 37 arc witnessed X31/X12/XMIX on the baseline and
+// DOCUMENTED-NOT-LANDED four more divisor-LEGAL mixes (Y(3,2), the inverse
+// 4:4:0, Y(4,2), Y(2,1)+Cb(2,1)+Cr(1,1)); this section lands their witnesses -
+// baseline (SOF0) for ALL FOUR (quadrant + flat + determinism + GLB integration)
+// and the SOF2 progressive lane for the THREE vy>=2 mixes (the Defect-B
+// regression check: they would have carried the R162 Defect B pre-R163-fix).
+// Oracle constants come from runtime/gltf_tex_test_data.blood (PART 40 ADDITION
+// section, hand-authored via the /tmp generator - provenance comment there).
+// Ground truths are PILLOW'S OWN DECODE; the cross-lane GT identity (Pillow
+// byte-identical across lanes, measured) lets the lane tests assert against the
+// baseline GT constants. HEADLINE: the three vy>=2 mixes decode BIT-EXACTLY
+// equal on the progressive lane as on the baseline (the Defect-B visit-order
+// fix generalizes); runtime/gltf_import.blood stays BYTE-IDENTICAL.
+// ---------------------------------------------------------------------------
+
+test "gltf: JPEG exotic Y(3,2) decode (quadrants) - measured-divergence witness" {
+    // the hx=3 ratio's NEAREST fallback (no fancy filter - the 3-component overrides any sy=2 vertical blend; measured djpeg fancy == nosmooth byte-identical), so deviations are ROUNDING NOISE ONLY: 771/4096 bytes differ, max 2 - the Y(3,2) band matches X31's Y(3,1) band exactly. The vy=2 luma adds NO structural blend. This mix ALSO carries the Defect-A clipped 24x16 MCU grid (hx=3 -> 32px width clips a partial second column) on the progressive lane.
+    // Pinned as GTT_JPG_TOL_X32E against the Pillow GT.
+    let img = jpeg_decode(GTT_JPG_X32_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_X32_W && img.h == GTT_JPG_X32_H
+    assert img.rgba.len() == GTT_JPG_X32_W * GTT_JPG_X32_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X32_RGBA, GTT_JPG_TOL_X32E)
+}
+
+test "gltf: JPEG exotic Y(3,2) decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma Y(3,2) face: neutral (flat 128) chroma makes fancy ==
+    // nearest trivially at ANY ratio - the only divergence sources left are
+    // IDCT + color-conversion rounding, measured ZERO deviation (tol 0, the
+    // GTT_JPG_TOL_GRAY precedent). Pins the X32 MCU layout, divisor
+    // computation, replication and YCbCr merge under exact agreement.
+    let img = jpeg_decode(GTT_JPG_X32F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_X32F_W && img.h == GTT_JPG_X32F_H
+    assert img.rgba.len() == GTT_JPG_X32F_W * GTT_JPG_X32F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X32F_RGBA, GTT_JPG_TOL_X32F)
+}
+
+test "gltf: JPEG exotic Y(3,2) determinism - double decode element-wise identical" {
+    // DETERMINISM IS PARAMOUNT: same input -> identical output bytes. Each
+    // X32 asset is decoded twice and compared element-wise (gtt_rgba_eq,
+    // the exact lane - never a folded hash).
+    let a = jpeg_decode(GTT_JPG_X32_BYTES)
+    let b = jpeg_decode(GTT_JPG_X32_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_X32F_BYTES)
+    let d = jpeg_decode(GTT_JPG_X32F_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+test "gltf: JPEG exotic Y(3,2) importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // The R141 format-agnosticism proof extended to the X32 exotic mix: the
+    // JPEG pixels ride the SAME GltfTex record + sampler wiring as every
+    // prior family (the dispatch lives inside gt_resolve_image only -
+    // sampling factors never reach the texture layer).
+    let imp = gltf_import(GTT_JPG_X32_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_X32_W && t.h == GTT_JPG_X32_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_X32_RGBA, GTT_JPG_TOL_X32E)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: JPEG exotic inverse 4:4:0 decode (quadrants) - measured-divergence witness" {
+    // the STRUCTURAL fancy-VERTICAL blend of the LUMA plane (the inverse 4:4:0's luma sy=2 replication - Pillow blends vertically across the y=12 edge while Blood replicates nearest): 576/4096 bytes differ, max 19 (the max-18 fancy-vs-nosmooth vertical blend plus one rounding unit). NARROWER than X12's 75 because the blended plane is the smoother luma and only ONE axis blends (X12 blends the chroma planes).
+    // Pinned as GTT_JPG_TOL_XINVE against the Pillow GT.
+    let img = jpeg_decode(GTT_JPG_XINV_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_XINV_W && img.h == GTT_JPG_XINV_H
+    assert img.rgba.len() == GTT_JPG_XINV_W * GTT_JPG_XINV_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_XINV_RGBA, GTT_JPG_TOL_XINVE)
+}
+
+test "gltf: JPEG exotic inverse 4:4:0 decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma inverse 4:4:0 face: neutral (flat 128) chroma makes fancy ==
+    // nearest trivially at ANY ratio - the only divergence sources left are
+    // IDCT + color-conversion rounding, measured ZERO deviation (tol 0, the
+    // GTT_JPG_TOL_GRAY precedent). Pins the XINV MCU layout, divisor
+    // computation, replication and YCbCr merge under exact agreement.
+    let img = jpeg_decode(GTT_JPG_XINVF_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_XINVF_W && img.h == GTT_JPG_XINVF_H
+    assert img.rgba.len() == GTT_JPG_XINVF_W * GTT_JPG_XINVF_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_XINVF_RGBA, GTT_JPG_TOL_XINVF)
+}
+
+test "gltf: JPEG exotic inverse 4:4:0 determinism - double decode element-wise identical" {
+    // DETERMINISM IS PARAMOUNT: same input -> identical output bytes. Each
+    // XINV asset is decoded twice and compared element-wise (gtt_rgba_eq,
+    // the exact lane - never a folded hash).
+    let a = jpeg_decode(GTT_JPG_XINV_BYTES)
+    let b = jpeg_decode(GTT_JPG_XINV_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_XINVF_BYTES)
+    let d = jpeg_decode(GTT_JPG_XINVF_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+test "gltf: JPEG exotic inverse 4:4:0 importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // The R141 format-agnosticism proof extended to the XINV exotic mix: the
+    // JPEG pixels ride the SAME GltfTex record + sampler wiring as every
+    // prior family (the dispatch lives inside gt_resolve_image only -
+    // sampling factors never reach the texture layer).
+    let imp = gltf_import(GTT_JPG_XINV_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_XINV_W && t.h == GTT_JPG_XINV_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_XINV_RGBA, GTT_JPG_TOL_XINVE)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: JPEG exotic Y(4,2) decode (quadrants) - measured-divergence witness" {
+    // the hx=4 ratio's NEAREST fallback (no fancy filter - the 4-component overrides; measured djpeg fancy == nosmooth byte-identical), so ROUNDING NOISE ONLY: 760/4096 bytes differ, max 2. The FIRST hx=4-with-vy=2 geometry; its 32x16 MCU grid is a MULTIPLE of the 32px width (NO Defect-A exposure, unlike X32's clipped 24x16 grid).
+    // Pinned as GTT_JPG_TOL_X42E against the Pillow GT.
+    let img = jpeg_decode(GTT_JPG_X42_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_X42_W && img.h == GTT_JPG_X42_H
+    assert img.rgba.len() == GTT_JPG_X42_W * GTT_JPG_X42_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X42_RGBA, GTT_JPG_TOL_X42E)
+}
+
+test "gltf: JPEG exotic Y(4,2) decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma Y(4,2) face: neutral (flat 128) chroma makes fancy ==
+    // nearest trivially at ANY ratio - the only divergence sources left are
+    // IDCT + color-conversion rounding, measured ZERO deviation (tol 0, the
+    // GTT_JPG_TOL_GRAY precedent). Pins the X42 MCU layout, divisor
+    // computation, replication and YCbCr merge under exact agreement.
+    let img = jpeg_decode(GTT_JPG_X42F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_X42F_W && img.h == GTT_JPG_X42F_H
+    assert img.rgba.len() == GTT_JPG_X42F_W * GTT_JPG_X42F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X42F_RGBA, GTT_JPG_TOL_X42F)
+}
+
+test "gltf: JPEG exotic Y(4,2) determinism - double decode element-wise identical" {
+    // DETERMINISM IS PARAMOUNT: same input -> identical output bytes. Each
+    // X42 asset is decoded twice and compared element-wise (gtt_rgba_eq,
+    // the exact lane - never a folded hash).
+    let a = jpeg_decode(GTT_JPG_X42_BYTES)
+    let b = jpeg_decode(GTT_JPG_X42_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_X42F_BYTES)
+    let d = jpeg_decode(GTT_JPG_X42F_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+test "gltf: JPEG exotic Y(4,2) importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // The R141 format-agnosticism proof extended to the X42 exotic mix: the
+    // JPEG pixels ride the SAME GltfTex record + sampler wiring as every
+    // prior family (the dispatch lives inside gt_resolve_image only -
+    // sampling factors never reach the texture layer).
+    let imp = gltf_import(GTT_JPG_X42_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_X42_W && t.h == GTT_JPG_X42_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_X42_RGBA, GTT_JPG_TOL_X42E)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: JPEG exotic asymmetric Y(2,1)+Cb(2,1)+Cr(1,1) decode (quadrants) - measured-divergence witness" {
+    // the STRUCTURAL dual-axis blend (Y(2,1)+Cb(2,1) share sx=2 horizontal replication, Cr(1,1) full-res): 262/4096 bytes differ, max 82 - the Cb sx=2 horizontal blend at the x=16 edge dominates. NARROWER than XMIX's 122 because Cr is full-res here (XMIX's Cr carried sy=2 vertical blending too); this mix is all-vy=1 so it carries NO Defect-B exposure.
+    // Pinned as GTT_JPG_TOL_XMIX2E against the Pillow GT.
+    let img = jpeg_decode(GTT_JPG_XMIX2_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_XMIX2_W && img.h == GTT_JPG_XMIX2_H
+    assert img.rgba.len() == GTT_JPG_XMIX2_W * GTT_JPG_XMIX2_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_XMIX2_RGBA, GTT_JPG_TOL_XMIX2E)
+}
+
+test "gltf: JPEG exotic asymmetric Y(2,1)+Cb(2,1)+Cr(1,1) decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma asymmetric Y(2,1)+Cb(2,1)+Cr(1,1) face: neutral (flat 128) chroma makes fancy ==
+    // nearest trivially at ANY ratio - the only divergence sources left are
+    // IDCT + color-conversion rounding, measured ZERO deviation (tol 0, the
+    // GTT_JPG_TOL_GRAY precedent). Pins the XMIX2 MCU layout, divisor
+    // computation, replication and YCbCr merge under exact agreement.
+    let img = jpeg_decode(GTT_JPG_XMIX2F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_XMIX2F_W && img.h == GTT_JPG_XMIX2F_H
+    assert img.rgba.len() == GTT_JPG_XMIX2F_W * GTT_JPG_XMIX2F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_XMIX2F_RGBA, GTT_JPG_TOL_XMIX2F)
+}
+
+test "gltf: JPEG exotic asymmetric Y(2,1)+Cb(2,1)+Cr(1,1) determinism - double decode element-wise identical" {
+    // DETERMINISM IS PARAMOUNT: same input -> identical output bytes. Each
+    // XMIX2 asset is decoded twice and compared element-wise (gtt_rgba_eq,
+    // the exact lane - never a folded hash).
+    let a = jpeg_decode(GTT_JPG_XMIX2_BYTES)
+    let b = jpeg_decode(GTT_JPG_XMIX2_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_XMIX2F_BYTES)
+    let d = jpeg_decode(GTT_JPG_XMIX2F_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+test "gltf: JPEG exotic asymmetric Y(2,1)+Cb(2,1)+Cr(1,1) importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // The R141 format-agnosticism proof extended to the XMIX2 exotic mix: the
+    // JPEG pixels ride the SAME GltfTex record + sampler wiring as every
+    // prior family (the dispatch lives inside gt_resolve_image only -
+    // sampling factors never reach the texture layer).
+    let imp = gltf_import(GTT_JPG_XMIX2_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_XMIX2_W && t.h == GTT_JPG_XMIX2_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_XMIX2_RGBA, GTT_JPG_TOL_XMIX2E)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+// ---- X32 PROGRESSIVE (SOF2) lane extension: Defect-B regression (Y(3,2), vy>=2) ----
+test "gltf: JPEG exotic Y(3,2) progressive (SOF2) decode (quadrants) - Defect-B regression witness" {
+    // The Y(3,2) quadrant asset through cjpeg -progressive. DEFECT-B REGRESSION:
+    // Y(3,2) carries vy >= 2, so it WOULD HAVE carried the R162 Defect B
+    // (frame-MCU-interleaved vs natural-raster single-component progressive AC
+    // visit order) pre-R163-fix. Post-fix the progressive decode is BIT-EXACTLY
+    // equal to the baseline-lane decode (pinned by the dedicated cross-lane
+    // convergence tooth below); the band equals the baseline's exactly
+    // (2, 771/4096 - measured). Pinned as GTT_JPG_PROG_TOL_X32E
+    // against the baseline GT (byte-identical across lanes - measured).
+    let img = jpeg_decode(GTT_JPG_PROG_X32_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_X32_W && img.h == GTT_JPG_PROG_X32_H
+    assert img.rgba.len() == GTT_JPG_PROG_X32_W * GTT_JPG_PROG_X32_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X32_RGBA, GTT_JPG_PROG_TOL_X32E)
+}
+
+test "gltf: JPEG exotic Y(3,2) progressive (SOF2) decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma Y(3,2) face through the multi-scan structure: neutral
+    // chroma, measured ZERO deviation (tol 0). Pins the progressive scan-
+    // accumulation path under the X32 MCU layout + replication.
+    let img = jpeg_decode(GTT_JPG_PROG_X32F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_X32F_W && img.h == GTT_JPG_PROG_X32F_H
+    assert img.rgba.len() == GTT_JPG_PROG_X32F_W * GTT_JPG_PROG_X32F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X32F_RGBA, GTT_JPG_PROG_TOL_X32F)
+}
+
+test "gltf: JPEG exotic Y(3,2) progressive (SOF2) determinism - double decode element-wise identical" {
+    // Each X32 progressive asset decoded twice, element-wise identical.
+    let a = jpeg_decode(GTT_JPG_PROG_X32_BYTES)
+    let b = jpeg_decode(GTT_JPG_PROG_X32_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_PROG_X32F_BYTES)
+    let d = jpeg_decode(GTT_JPG_PROG_X32F_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+// ---- XINV PROGRESSIVE (SOF2) lane extension: Defect-B regression (inverse 4:4:0 (luma-replicated), vy>=2) ----
+test "gltf: JPEG exotic inverse 4:4:0 progressive (SOF2) decode (quadrants) - Defect-B regression witness" {
+    // The inverse 4:4:0 quadrant asset through cjpeg -progressive. DEFECT-B REGRESSION:
+    // inverse 4:4:0 (luma-replicated) carries vy >= 2, so it WOULD HAVE carried the R162 Defect B
+    // (frame-MCU-interleaved vs natural-raster single-component progressive AC
+    // visit order) pre-R163-fix. Post-fix the progressive decode is BIT-EXACTLY
+    // equal to the baseline-lane decode (pinned by the dedicated cross-lane
+    // convergence tooth below); the band equals the baseline's exactly
+    // (19, 576/4096 - measured). Pinned as GTT_JPG_PROG_TOL_XINVE
+    // against the baseline GT (byte-identical across lanes - measured).
+    let img = jpeg_decode(GTT_JPG_PROG_XINV_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_XINV_W && img.h == GTT_JPG_PROG_XINV_H
+    assert img.rgba.len() == GTT_JPG_PROG_XINV_W * GTT_JPG_PROG_XINV_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_XINV_RGBA, GTT_JPG_PROG_TOL_XINVE)
+}
+
+test "gltf: JPEG exotic inverse 4:4:0 progressive (SOF2) decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma inverse 4:4:0 face through the multi-scan structure: neutral
+    // chroma, measured ZERO deviation (tol 0). Pins the progressive scan-
+    // accumulation path under the XINV MCU layout + replication.
+    let img = jpeg_decode(GTT_JPG_PROG_XINVF_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_XINVF_W && img.h == GTT_JPG_PROG_XINVF_H
+    assert img.rgba.len() == GTT_JPG_PROG_XINVF_W * GTT_JPG_PROG_XINVF_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_XINVF_RGBA, GTT_JPG_PROG_TOL_XINVF)
+}
+
+test "gltf: JPEG exotic inverse 4:4:0 progressive (SOF2) determinism - double decode element-wise identical" {
+    // Each XINV progressive asset decoded twice, element-wise identical.
+    let a = jpeg_decode(GTT_JPG_PROG_XINV_BYTES)
+    let b = jpeg_decode(GTT_JPG_PROG_XINV_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_PROG_XINVF_BYTES)
+    let d = jpeg_decode(GTT_JPG_PROG_XINVF_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+// ---- X42 PROGRESSIVE (SOF2) lane extension: Defect-B regression (Y(4,2), vy>=2) ----
+test "gltf: JPEG exotic Y(4,2) progressive (SOF2) decode (quadrants) - Defect-B regression witness" {
+    // The Y(4,2) quadrant asset through cjpeg -progressive. DEFECT-B REGRESSION:
+    // Y(4,2) carries vy >= 2, so it WOULD HAVE carried the R162 Defect B
+    // (frame-MCU-interleaved vs natural-raster single-component progressive AC
+    // visit order) pre-R163-fix. Post-fix the progressive decode is BIT-EXACTLY
+    // equal to the baseline-lane decode (pinned by the dedicated cross-lane
+    // convergence tooth below); the band equals the baseline's exactly
+    // (2, 760/4096 - measured). Pinned as GTT_JPG_PROG_TOL_X42E
+    // against the baseline GT (byte-identical across lanes - measured).
+    let img = jpeg_decode(GTT_JPG_PROG_X42_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_X42_W && img.h == GTT_JPG_PROG_X42_H
+    assert img.rgba.len() == GTT_JPG_PROG_X42_W * GTT_JPG_PROG_X42_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X42_RGBA, GTT_JPG_PROG_TOL_X42E)
+}
+
+test "gltf: JPEG exotic Y(4,2) progressive (SOF2) decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma Y(4,2) face through the multi-scan structure: neutral
+    // chroma, measured ZERO deviation (tol 0). Pins the progressive scan-
+    // accumulation path under the X42 MCU layout + replication.
+    let img = jpeg_decode(GTT_JPG_PROG_X42F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_X42F_W && img.h == GTT_JPG_PROG_X42F_H
+    assert img.rgba.len() == GTT_JPG_PROG_X42F_W * GTT_JPG_PROG_X42F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X42F_RGBA, GTT_JPG_PROG_TOL_X42F)
+}
+
+test "gltf: JPEG exotic Y(4,2) progressive (SOF2) determinism - double decode element-wise identical" {
+    // Each X42 progressive asset decoded twice, element-wise identical.
+    let a = jpeg_decode(GTT_JPG_PROG_X42_BYTES)
+    let b = jpeg_decode(GTT_JPG_PROG_X42_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_PROG_X42F_BYTES)
+    let d = jpeg_decode(GTT_JPG_PROG_X42F_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+test "gltf: JPEG exotic vy>=2 mixes progressive quadrant == baseline quadrant BIT-EXACT - Defect-B fix generalization tooth (part 40)" {
+    // THE DEFECT-B GENERALIZATION TOOTH (Arc A part 40). The R163 Defect-B fix
+    // rasterized the single-component progressive AC visit order; it was witnessed
+    // on X12 (Y 1x2) / XMIX (Cb 1x2) in part 39. This witness extends it to the
+    // THREE OTHER vy>=2 exotic mixes landed this arc: X32 (Y 3x2), XINV (Cb/Cr
+    // 1x2) and X42 (Y 4x2) - each would have carried the Defect B pre-fix. The
+    // consequence at the strongest available precision: the progressive lanes'
+    // quadrant decodes are BIT-EXACT equal to the single-scan baseline decodes on
+    // ALL THREE mixes (gtt_rgba_eq - element-wise, never a folded hash), and the
+    // flat faces converge too. TEETH: any regression of the visit order (e.g.
+    // restoring the MCU-interleaved enumeration) re-introduces the misassignment
+    // and fires this witness - the wide tolerance bands alone would NOT catch it.
+    let b32 = jpeg_decode(GTT_JPG_X32_BYTES)
+    let p32 = jpeg_decode(GTT_JPG_PROG_X32_BYTES)
+    assert b32.ok && p32.ok
+    assert gtt_rgba_eq(b32.rgba.view_of(), p32.rgba.view_of())
+    let bi = jpeg_decode(GTT_JPG_XINV_BYTES)
+    let pi = jpeg_decode(GTT_JPG_PROG_XINV_BYTES)
+    assert bi.ok && pi.ok
+    assert gtt_rgba_eq(bi.rgba.view_of(), pi.rgba.view_of())
+    let b4 = jpeg_decode(GTT_JPG_X42_BYTES)
+    let p4 = jpeg_decode(GTT_JPG_PROG_X42_BYTES)
+    assert b4.ok && p4.ok
+    assert gtt_rgba_eq(b4.rgba.view_of(), p4.rgba.view_of())
+    // the flat faces converge bit-exactly on every lane too
+    let bf = jpeg_decode(GTT_JPG_X32F_BYTES)
+    let pf = jpeg_decode(GTT_JPG_PROG_X32F_BYTES)
+    assert gtt_rgba_eq(bf.rgba.view_of(), pf.rgba.view_of())
+    let bfi = jpeg_decode(GTT_JPG_XINVF_BYTES)
+    let pfi = jpeg_decode(GTT_JPG_PROG_XINVF_BYTES)
+    assert gtt_rgba_eq(bfi.rgba.view_of(), pfi.rgba.view_of())
+    let b4f = jpeg_decode(GTT_JPG_X42F_BYTES)
+    let p4f = jpeg_decode(GTT_JPG_PROG_X42F_BYTES)
+    assert gtt_rgba_eq(b4f.rgba.view_of(), p4f.rgba.view_of())
+}

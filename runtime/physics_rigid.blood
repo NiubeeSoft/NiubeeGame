@@ -1300,7 +1300,16 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
                 // velocity). A chain_skip-CLEAR ball (gate miss / solve failure /
                 // shallow class / sphere-bodied) solves here verbatim - the
                 // pre-R160 sequential path.
-                let direct_kinded = (jj.kind == RB_JOINT_DISTANCE) || (jj.kind == RB_JOINT_BALL)
+                // R164 PRISMATIC OWNERSHIP SKIP (the ball face's twin): an owned
+                // UNLIMITED slider's FIVE velocity rows (two tangent coincidence +
+                // three world-axis angular) took the banded solve - and that IS
+                // the slider's WHOLE velocity visit (no motor; the slide-limit kill
+                // exists only for has_limits, which the banded lane's row-set gate
+                // excludes, so a solved component never carries one). An owned
+                // slider stands down ENTIRELY here; a chain_skip-CLEAR slider (gate
+                // miss / solve failure / shallow class / LIMITED / sphere-bodied)
+                // solves here verbatim - the pre-R164 sequential path.
+                let direct_kinded = (jj.kind == RB_JOINT_DISTANCE) || (jj.kind == RB_JOINT_BALL) || (jj.kind == RB_JOINT_PRISMATIC)
                 let chain_owned = direct_kinded && (chain_skip[jj.a] == 1u64)
                 if !chain_owned {
                     // R156+: the limit-ownership skip (the chain_skip twin on
@@ -5473,9 +5482,10 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
     let nj = w.joints.len()
     if nj < 2u64 { return applied }
     let n = w.bodies.len()
-    // --- Detection: union-find over the BODY-BODY hinge AND ball joints (the
-    // R150 detection verbatim - cycle-flagging, union-by-min; world anchors do
-    // NOT merge - they join the row set below and satisfy the anchor gate).
+    // --- Detection: union-find over the BODY-BODY hinge AND ball AND prismatic
+    // joints (the R150 detection verbatim - cycle-flagging, union-by-min; world
+    // anchors do NOT merge - they join the row set below and satisfy the anchor
+    // gate).
     // R160 BALL EXTENSION: the ball joint joins the HINGE component structure -
     // its three p2p coincidence rows are the SAME constraint class the hinge's
     // rows 0..2 carry (the R159 sharing: a ball IS the hinge's p2p part without
@@ -5483,6 +5493,16 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
     // anchor presence, isolation) applies unchanged; the row gather below
     // narrows the ball's rows to the p2p trio (the angular-row kind gate keeps
     // the rotational DOF free by contract, not by the zero-axis degeneracy).
+    // R164 PRISMATIC EXTENSION: the slider joins the SAME component structure -
+    // its TWO tangent-basis coincidence rows + THREE world-axis angular rows are
+    // the weld's row set minus one coincidence row, a FIVE-row block the banded
+    // Cholesky's envelope covers (the R33 five-row hinge block's twin). The
+    // component analysis applies unchanged; the row gather below carries the
+    // slider's dedicated five-row branch, and the LIMITED-slider exclusion (the
+    // slide-limit kill stays sequential - a solved component never carries one)
+    // rides the row-set gate, NOT the detection (a limited slider still merges
+    // its bodies, so a mixed component is disqualified wholesale by the
+    // isolation gate rather than half-solved).
     let parent = Vec.filled<u64>(n, 0u64)
     let pi = 0u64
     while pi < n {
@@ -5493,7 +5513,7 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
     let ji = 0u64
     while ji < nj {
         let j = w.joints[ji]
-        if ((j.kind == RB_JOINT_HINGE) || (j.kind == RB_JOINT_BALL)) && (j.b != RIGID_JOINT_WORLD) {
+        if ((j.kind == RB_JOINT_HINGE) || (j.kind == RB_JOINT_BALL) || (j.kind == RB_JOINT_PRISMATIC)) && (j.b != RIGID_JOINT_WORLD) {
             let ra = rb_island_find(mut parent, j.a)
             let rb2 = rb_island_find(mut parent, j.b)
             if ra == rb2 {
@@ -5591,6 +5611,13 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                 let j = w.joints[rji]
                 // R160 ROW-SET WIDENING (the ball face): nested kind gates -
                 // hinges join as before; balls join only when NOT sphere-gated.
+                // R164 PRISMATIC ROW-SET WIDENING: UNLIMITED, NON-SPHERE-GATED
+                // sliders join (the five-row block below); a LIMITED slider stays
+                // OUT - its slide-limit kill is a sequential-only velocity row the
+                // banded system does not carry, and a limited slider touching a
+                // member falls on the "outside the row set" side of the isolation
+                // gate below, disqualifying the component wholesale (the
+                // fail-closed parity the sphere-bodied ball carries).
                 let kind_ok = false
                 if j.kind == RB_JOINT_HINGE {
                     kind_ok = true
@@ -5598,6 +5625,13 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                 if j.kind == RB_JOINT_BALL {
                     if !rb_joint_sphere_gated(w, rji) {
                         kind_ok = true
+                    }
+                }
+                if j.kind == RB_JOINT_PRISMATIC {
+                    if !j.has_limits {
+                        if !rb_joint_sphere_gated(w, rji) {
+                            kind_ok = true
+                        }
                     }
                 }
                 if kind_ok {
@@ -5754,9 +5788,63 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                     let j = w.joints[row_list[gli]]
                     let (_, _, ra, rb) = rb_joint_anchors(w, j)
                     let e1 = if j.b != RIGID_JOINT_WORLD { j.b } else { RB_BLOCK_NO_PARTNER }
-                    // p2p rows: the fixed world axes (slots 0/1/2).
+                    // R164 PRISMATIC rows: TWO tangent-basis coincidence rows
+                    // (slots 0/1 - the two constrained translations perpendicular
+                    // to the slide axis, the hinge basis machinery with the slide
+                    // axis playing the axis role) PLUS THREE world-axis angular
+                    // alignment rows (slots 3/4/5 - the weld's full relative
+                    // rotational lock verbatim). The slide axis carries NO row
+                    // (the free DOF); accumulator slot 2 stays unused for the
+                    // kind. The FIVE-row block rides the SAME cls-1/cls-2 K
+                    // assembly + application as the hinge's five (the band
+                    // envelope covers the mixed span; the fail-closed band
+                    // verification below catches any unexpected structure).
+                    // Gated PRISMATIC-only - provably neutral for every hinge/ball
+                    // (the kind check is false for them).
+                    if j.kind == RB_JOINT_PRISMATIC {
+                        let (pt1, pt2) = rb_tangent_basis(j.axis)
+                        let ci = 0u64
+                        while ci < 2u64 {
+                            let cdir = if ci == 0u64 { pt1 } else { pt2 }
+                            dir.push(cdir)
+                            cls.push(1u64)
+                            e0l.push(j.a)
+                            e1l.push(e1)
+                            slotl.push(ci)
+                            r0l.push(ra)
+                            r1l.push(rb)
+                            Lg.push(cdir)
+                            Ag0.push(v3_cross(ra, cdir))
+                            Ag1.push(v3_cross(rb, cdir))
+                            jxl.push(row_list[gli])
+                            axl.push(0u64)
+                            ci = ci + 1u64
+                        }
+                        let fi2 = 0u64
+                        while fi2 < 3u64 {
+                            let fdir = if fi2 == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if fi2 == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
+                            let ngtf = v3_scale(fdir, -1.0f32)
+                            dir.push(fdir)
+                            cls.push(2u64)
+                            e0l.push(j.a)
+                            e1l.push(e1)
+                            slotl.push(3u64 + fi2)
+                            r0l.push(v3(0.0f32, 0.0f32, 0.0f32))
+                            r1l.push(v3(0.0f32, 0.0f32, 0.0f32))
+                            Lg.push(v3(0.0f32, 0.0f32, 0.0f32))
+                            Ag0.push(ngtf)
+                            Ag1.push(ngtf)
+                            jxl.push(row_list[gli])
+                            axl.push(0u64)
+                            fi2 = fi2 + 1u64
+                        }
+                    }
+                    // p2p rows: the fixed world axes (slots 0/1/2). R164: gated
+                    // OFF for the slider (its TWO tangent coincidence rows above
+                    // replace this trio - the slide axis is free there by
+                    // contract); TRUE for every hinge/ball (provably neutral).
                     let ri2 = 0u64
-                    while ri2 < 3u64 {
+                    while (ri2 < 3u64) && (j.kind != RB_JOINT_PRISMATIC) {
                         let dx = if ri2 == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if ri2 == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
                         dir.push(dx)
                         cls.push(1u64)

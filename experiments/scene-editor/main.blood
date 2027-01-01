@@ -91,6 +91,12 @@ namespace scene.editor
 // the scripted commit path converge on ONE core surface; start/duration had
 // ridden the edge/body drags since parts 18/19 but were drag-only until
 // then) - scenario CH. The identity triple stays create/clear-only by design.
+// The window SHAPE lane's KEYBOARD twin landed in part 44: 'q'/'d' nudge the
+// blend under the scrub cursor's START / DURATION by SE_BLEND_SHAPE_STEP
+// (0.25s) - the nudge-style complement to the drags and the grammar (the gap
+// list's post-R163 item #3, "optional polish"). Same closed-window targeting
+// as 'b', same se_blend_edit commit (read-rewrite-both at the app layer),
+// same play-lock; scenario CI.
 // QUIT GRAMMAR CLOSURE (Arc D deepening part 3): `quit` parsed but dispatched
 // NOWHERE until now (the flagged dead opcode). It now exits cleanly through
 // the app dispatch: headless scripts stop at the quit line and complete the
@@ -785,7 +791,7 @@ namespace scene.editor
 // highlights (start/mid/end lifecycle, cross-pane isolation, mid-play
 // exemption, determinism).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimBlendEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimBlendEaseCycle, AnimBlendNudgeStart, AnimBlendNudgeDur, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -1014,6 +1020,23 @@ const SE_APP_ANIM_KEYVAL_OPEN: u64 = 137u64
 // `animblendease` (core opcode SE_OP_ANIM_BLENDEASE, exact-triple
 // addressing); both converge on the core applier se_blend_ease.
 const SE_APP_ANIM_BLENDEASE_CYCLE: u64 = 138u64
+// Blend-window SHAPE-nudge entry (Arc D deepening part 44): 'q'/'d' nudge the
+// window SHAPE (start / duration) of the blend whose window contains the scrub
+// cursor - the keyboard twin of the edge/body drags' surface (the gap list's
+// post-R163 item #3). Targeting rides the SAME closed-window rule the 'b'
+// ease cycle uses; the commit rides the EXISTING se_blend_edit applier with
+// the full pair (read-rewrite-both at the app layer - no new core surface).
+// Sits ABOVE SE_APP_PSEUDO_BASE, so the blanket play-lock covers it by
+// default (the edit-family contract). The grammar twin is `animblendedit`
+// (core opcode SE_OP_ANIM_BLENDEDIT); the drags, the grammar and this key
+// family all converge on the same applier BY CONSTRUCTION.
+const SE_APP_ANIM_BLENDSHAPE_NUDGE: u64 = 139u64
+// Blend-shape nudge step (Arc D deepening part 44): 0.25s - the
+// SE_ANIM_SEEK_STEP granularity (dyadic-exact accumulation, the
+// SE_HANDLE_STEP discipline). App-local by decision: the step is an
+// interaction quantum, not a core invariant, so the core files stay
+// byte-identical this arc.
+const SE_BLEND_SHAPE_STEP: f32 = 0.25f32
 /// Drag gesture kinds (DragState.kind - the marker witnesses print WORDS via
 /// se_drag_kind_label, never bare numbers).
 const SE_DRAG_KIND_NONE: u64 = 0u64
@@ -1714,6 +1737,7 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_ANIM_SEEK { return "animseek" }
     if op == SE_APP_ANIM_EASE_CYCLE { return "animease" }
     if op == SE_APP_ANIM_BLENDEASE_CYCLE { return "animblendease" }
+    if op == SE_APP_ANIM_BLENDSHAPE_NUDGE { return "animblendshape" }
     if op == niubee.runtime.SE_OP_ANIM_HANDLE { return "animhandle" }
     if op == niubee.runtime.SE_OP_ANIM_HANDLE_CLEAR { return "animhandleclear" }
     if op == SE_APP_ANIM_HANDLE_TOGGLE { return "animhandletoggle" }
@@ -2856,6 +2880,78 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             return niubee.runtime.SE_OK
         }
         say("[se] refused op=animblendease node=${node} clips=${b_ca}/${b_cb} reason=refused\n")?
+        return niubee.runtime.SE_REFUSED
+    }
+    // Blend-window SHAPE nudge (Arc D deepening part 44): 'q'/'d' nudge the
+    // window SHAPE of the blend whose window contains the scrub cursor - the
+    // keyboard twin of the edge/body drags' start/duration surface (the gap
+    // list's post-R163 item #3). TARGETING: the FIRST descriptor in document
+    // order whose CLOSED window [start, start+duration] contains the cursor -
+    // the SAME rule the 'b' ease cycle rides (and the CUR readout's blend
+    // override), so display and edit agree by construction. PROPERTY (payload:
+    // 0=start, 1=duration - the AnimSeek/AnimHandle direction-payload shape):
+    // the start nudge slides the whole window later by SE_BLEND_SHAPE_STEP
+    // (duration fixed - the body-translate convention), the duration nudge
+    // grows the window (start fixed - the end-edge convention); BOTH ride
+    // se_blend_edit with the FULL pair (read-rewrite-both at the app layer -
+    // the applier's one-snapshot contract untouched; the partial-edit grammar
+    // stays deferred, gap item #4). Every press records ONE snapshot (undo
+    // restores the prior window byte-exactly; the positive-only walk reverses
+    // through z - drag and the animblendedit grammar cover the negative
+    // direction). The marker prints the property WORD + plain-decimal from/to
+    // (deterministic, grep-friendly witnesses).
+    if op == SE_APP_ANIM_BLENDSHAPE_NUDGE {
+        if sess.selected == niubee.runtime.SE_NO_SEL || sess.selected >= sess.doc.nodes.len() {
+            say("[se] refused op=animblendshape reason=noselection\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let node = sess.doc.nodes[sess.selected].name.clone()
+        let bls = niubee.runtime.se_blends_of(sess.doc, node.clone())
+        if bls.len() == 0u64 {
+            say("[se] refused op=animblendshape node=${node} reason=noblend\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let t = eui.anim_cursor
+        let found_b = false
+        let found_bi = 0u64
+        let bi = 0u64
+        while bi < bls.len() && !found_b {
+            let bl = sess.doc.blends[bls[bi]]
+            if t >= bl.start && t <= bl.start + bl.duration {
+                found_b = true
+                found_bi = bls[bi]
+            }
+            bi = bi + 1u64
+        }
+        if !found_b {
+            say("[se] refused op=animblendshape node=${node} t=${niubee.runtime.se_fmt_num(t)} reason=nowin\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let bl = sess.doc.blends[found_bi]
+        // Owned copies BEFORE the mut-session commit (the 'b' handler's
+        // field-extract shape - the borrow ends at the last read).
+        let b_ca = bl.clip_a.clone()
+        let b_cb = bl.clip_b.clone()
+        let b_os = bl.start
+        let b_od = bl.duration
+        let pay = cmd.num.to_u64()
+        let n_start = b_os
+        let n_dur = b_od
+        let prop = "start".clone()
+        if pay == 0u64 {
+            n_start = b_os + SE_BLEND_SHAPE_STEP
+        } else {
+            n_dur = b_od + SE_BLEND_SHAPE_STEP
+            prop = "duration".clone()
+        }
+        let b_from = if pay == 0u64 { b_os } else { b_od }
+        let b_to = if pay == 0u64 { n_start } else { n_dur }
+        let ok = niubee.runtime.se_blend_edit(mut sess, node.clone(), b_ca.clone(), b_cb.clone(), n_start, n_dur)
+        if ok {
+            say("[se] anim blendshape node=${node} clips=${b_ca}/${b_cb} prop=${prop} from=${niubee.runtime.se_fmt_num(b_from)} to=${niubee.runtime.se_fmt_num(b_to)}\n")?
+            return niubee.runtime.SE_OK
+        }
+        say("[se] refused op=animblendshape node=${node} clips=${b_ca}/${b_cb} reason=refused\n")?
         return niubee.runtime.SE_REFUSED
     }
     // ------------------------------------------------ Handle-edit twins ---
@@ -5168,6 +5264,20 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         // editing/hedit/lmode branches (those modes own every key - the
         // bo_edit witness pins the drop).
         v.key(ui.KeyIn.Char { ch: 98 }, ui.Mods {}, .AnimBlendEaseCycle) // b: cycle blend ease at cursor
+        // Blend-window SHAPE nudge (Arc D deepening part 44): 'q' (113) and
+        // 'd' (100 - both free: the standing bindings are a/z/y/s/n/o/f/e/r/
+        // p/k/c/t/,/./[/]/-=/+ plus m/v/h/g/b; j=106 stays reserved for the
+        // hedit side flip WHILE that mode is active, investigated, no
+        // collision) nudge the window SHAPE of the blend whose window contains
+        // the scrub cursor (the SAME closed-window targeting rule 'b' rides).
+        // 'q' walks the window's START later by SE_BLEND_SHAPE_STEP (the
+        // body-translate twin); 'd' grows the window's DURATION (the end-edge
+        // twin). Both ride the core applier se_blend_edit with the full pair
+        // (read-rewrite-both at the app layer). UNBOUND in the editing/hedit/
+        // lmode branches (those modes own every key - the editing branch's
+        // catch-all routes them into the buffer instead).
+        v.key(ui.KeyIn.Char { ch: 113 }, ui.Mods {}, .AnimBlendNudgeStart) // q: nudge blend start later
+        v.key(ui.KeyIn.Char { ch: 100 }, ui.Mods {}, .AnimBlendNudgeDur)   // d: nudge blend duration grow
         // Handle-edit entry (Arc D deepening part 11): 'h' (104 - free: the
         // standing bindings above plus m; j=106 stays free for the side flip
         // WHILE the mode is active) toggles the handle-edit mode on the owning
@@ -5620,6 +5730,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // Blend-window EASE cycle queues through the SAME packed FIFO into
         // the same se_run_cmd dispatch (Arc D deepening part 42).
         .AnimBlendEaseCycle => { st_push_act(mut s, SE_APP_ANIM_BLENDEASE_CYCLE, 0u64) }
+        // Blend-window SHAPE nudge queues through the SAME packed FIFO into
+        // the same se_run_cmd dispatch (Arc D deepening part 44): the
+        // property rides the payload (0=start, 1=duration - the
+        // AnimHandleNudge direction-payload shape).
+        .AnimBlendNudgeStart => { st_push_act(mut s, SE_APP_ANIM_BLENDSHAPE_NUDGE, 0u64) }
+        .AnimBlendNudgeDur => { st_push_act(mut s, SE_APP_ANIM_BLENDSHAPE_NUDGE, 1u64) }
         // Handle-edit actions queue through the SAME packed FIFO into the
         // same se_run_cmd dispatch (Arc D deepening part 11): TOGGLE enters/
         // leaves the mode, SIDE flips the selected handle, NUDGE carries the
