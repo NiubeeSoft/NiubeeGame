@@ -6522,6 +6522,171 @@ test "rigid prop: R156 divergence-regime limited chains stay finite, contained, 
 }
 
 // ============================================================================
+// ARC B DEEPENING - STAGE R46 (part 46) PROP LANE: THE LIMIT-MACHINERY
+// INJECTION CURE TOOTH - the R157/R158 residual energy-injection class's
+// regression face. The P46 diagnosis (throwaway A/B gates + offline rotation-
+// subsystem duplication, deleted before landing): the residual injection is
+// NOT a K-conditioning artifact (K measures cond ~3.0 - uniform-Laplacian
+// spectrum, pivots 36-48 vs the 4.8e-5 Tikhonov eps - at EVERY geometry; the
+// huge lambdas are rhs-driven geometric windings), and NOT the rotation
+// subsystem itself (the injection survives its replacement by the sequential
+// limit lane - ROTFAIL +3.07 MJ single-tick). The injector is the phase-4
+// SEQUENTIAL limit kill x the position lane's angle teleport: the kill<->
+// block-reconvergence cycle GAINS against the teleported state (the R156
+// mechanism, still live in the single-bound window the >= 2 ownership gate
+// left open). The cure: RB_VDIV_AXROW_MIN_ACTIVE 2 -> 1 - first-contact
+// ownership universalizes the simultaneous axial stop for every component
+// limited hinge, the kill naturally stands down for them, and the kill stays
+// verbatim for shallow/non-component hinges (B13 class - bit-identical by
+// construction). MEASURED at the pre-P46 HEAD: corner A (kick 8/bound 0.20)
+// injects +3.71 MJ in one tick (vi=80 cap, every body gaining KE, PE flat)
+// and stays hot (KE 1.7-3.7 MJ, atb climbing to 11, never settling); corner
+// B (kick 5/bound 0.20) EJECTS bodies as NaN by tick 25. MEASURED post-cure
+// (300-tick windows): corner A max single-tick dKE 1.07 J, corner B 0.56 J
+// (vs ~32/12.5 J kick energies), ZERO limit violations, both settle cold
+// (KE ~2 J). TEETH: mutating the gate back to 2 returns corner A's MJ-scale
+// injection (fires the dke cap) and corner B's NaN ejection (fires the
+// velocity bound) - recorded here so the revert fires loudly.
+// ============================================================================
+
+/// P46 injection-cure corner BUILDER: the R35/R156 geometry verbatim (depth-
+/// 12 hanging chain, world anchor + body-body hinges at the shared-face
+/// midpoints, NO ground - the airborne invariant the isolation gate needs),
+/// PLANAR all-Z axes, EVERY hinge limited [-bnd, bnd], mass 1.0. SEEDED
+/// kick velocity (the builder returns impulse = vel * mass so delta_v IS the
+/// seeded velocity); the runner applies it at tick 5 via rigid_apply_impulse
+/// (the wake-on-impulse contract).
+fn rpt_p46_inject_corner_build(kick_vel: f32, bnd: f32) -> (RigidWorld, f32) {
+    let w = rigid_world_new()
+    let n = 12u64
+    let i = 0u64
+    while i < n {
+        assert rigid_add_box(mut w, i, v3(0.0f32, n.to_f32() + 1.0f32 - i.to_f32(), 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_hinge_joint_world(mut w, 0u64, v3(0.0f32, n.to_f32() + 1.5f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let j = 1u64
+    while j < n {
+        assert rigid_add_hinge_joint(mut w, j - 1u64, j, v3(0.0f32, n.to_f32() + 1.5f32 - j.to_f32(), 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+        j = j + 1u64
+    }
+    assert rigid_set_hinge_limits(mut w, 0u64, -bnd, bnd)
+    let j2 = 1u64
+    while j2 < n {
+        assert rigid_set_hinge_limits(mut w, j2, -bnd, bnd)
+        j2 = j2 + 1u64
+    }
+    return (w, kick_vel * 1.0f32)
+}
+
+/// P46 injection-cure corner RUNNER: 300 ticks, per-tick determinism twin +
+/// anchor/limit containment + the no-explosion velocity bound (the NaN
+/// ejection class fires it loudly), post-kick per-tick dKE cap (the MJ-scale
+/// injection class fires it), end-of-window KE cap + the R35 position-lane
+/// collapse band + non-vacuity (the limits genuinely engaged AND the kick
+/// re-entered the transient). Bands: the dke cap 5.0 J carries ~4.7x margin
+/// over the MEASURED post-cure worst (1.07 J) while sitting ~740x BELOW the
+/// pre-cure corner A event (3712 J); the KE cap 20.0 J carries ~9.5x margin
+/// over the MEASURED post-cure end states (~2.1 J) while the pre-cure corner
+/// A ends at 25.6 J (fires).
+fn rpt_p46_inject_corner_run(kick_vel: f32, bnd: f32) -> bool {
+    let (built_a, impulse) = rpt_p46_inject_corner_build(kick_vel, bnd)
+    let (built_b, _impulse2) = rpt_p46_inject_corner_build(kick_vel, bnd)
+    let wa = built_a
+    let wb = built_b
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let nj = wa.joints.len()
+    let ke_prev = rigid_kinetic_energy(wa)
+    let max_dke = 0.0f32
+    let max_ae = 0.0f32
+    let max_excess = 0.0f32
+    let n_at_bound = 0u64
+    let max_atb = 0u64
+    let max_speed = 0.0f32
+    let t = 0u64
+    while t < 300u64 {
+        if t == 5u64 {
+            assert rigid_apply_impulse(mut wa, 11u64, v3(impulse, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wb, 11u64, v3(impulse, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step through the window.
+        assert rigid_states_equal(wa, wb)
+        let ke = rigid_kinetic_energy(wa)
+        let dke = ke - ke_prev
+        if (t > 6u64) && (dke > max_dke) { max_dke = dke }
+        // Per-step containment (the R35/R156 faces verbatim) + the no-
+        // explosion velocity bound (the NaN ejection class fires it loudly).
+        let atb = 0u64
+        let ji = 0u64
+        while ji < nj {
+            let ae = rpt_joint_err(wa, ji)
+            if ae > max_ae { max_ae = ae }
+            assert ae < RPT_TOL_HINGE_ANCHOR
+            let jj = wa.joints[ji]
+            if jj.has_limits {
+                let theta = rpt_hinge_theta(jj, wa.bodies[jj.a], wa)
+                let excess_hi = theta - jj.lim_hi
+                let excess_lo = jj.lim_lo - theta
+                if excess_hi > max_excess { max_excess = excess_hi }
+                if excess_lo > max_excess { max_excess = excess_lo }
+                if (theta <= jj.lim_lo + RPT_TOL_LIMIT_CONTAIN) || (theta >= jj.lim_hi - RPT_TOL_LIMIT_CONTAIN) {
+                    atb = atb + 1u64
+                }
+                // Containment EVERY step (the seeded bound +/- the tolerance).
+                assert (theta <= jj.lim_hi + RPT_TOL_LIMIT_CONTAIN) && (theta >= jj.lim_lo - RPT_TOL_LIMIT_CONTAIN)
+            }
+            ji = ji + 1u64
+        }
+        if atb > max_atb { max_atb = atb }
+        n_at_bound = n_at_bound + atb
+        let bi = 0u64
+        while bi < wa.bodies.len() {
+            let b = wa.bodies[bi]
+            let v2 = b.lin_vel.x * b.lin_vel.x + b.lin_vel.y * b.lin_vel.y + b.lin_vel.z * b.lin_vel.z
+            let w2 = b.ang_vel.x * b.ang_vel.x + b.ang_vel.y * b.ang_vel.y + b.ang_vel.z * b.ang_vel.z
+            assert (v2 < 2500.0f32) && (w2 < 2500.0f32)
+            let s = rb_speed_l1(b.lin_vel)
+            if s > max_speed { max_speed = s }
+            bi = bi + 1u64
+        }
+        ke_prev = ke
+        t = t + 1u64
+    }
+    // THE CURE FACES: the per-tick injection cap + the end-of-window KE cap.
+    assert max_dke < 5.0f32
+    let ke_end = rigid_kinetic_energy(wa)
+    assert ke_end < 20.0f32
+    // The position-lane ECONOMICS band ([2, 8]) is deliberately NOT pinned
+    // here - it is the R35/R156 lanes' contract over THEIR seed families;
+    // this corner class's shifted trajectory runs a wider transient (MEASURED
+    // jp_max 11 at corner A's limit-engagement transient, inside the depth-
+    // 12 resolved budget of 40, dissipative and cold - the one-shot profile
+    // holds, the sequential-revert 28+ class stays fired by the R35/R156
+    // lanes' own caps).
+    // Containment peaks (the per-step asserts above; the peaks pin the
+    // window's extremes).
+    assert max_ae < RPT_TOL_HINGE_ANCHOR
+    assert max_excess < RPT_TOL_LIMIT_CONTAIN
+    // Non-vacuity: the limits genuinely engaged (bounds reached - the owned
+    // regime had work to do) AND the kick re-entered the transient.
+    assert n_at_bound > 0u64
+    assert max_atb >= 2u64
+    assert max_speed > 1.0f32
+    return true
+}
+
+test "rigid prop: P46 limit-machinery injection cure - the deep limited chain stays cold and contained through the kill x teleport battery (a gate revert to 2 fires this)" {
+    // Corner A: the bounded-injection class (pre-P46: +3.71 MJ single-tick,
+    // vi=80, sustained hot state). Corner B: the NaN-ejection class
+    // (pre-P46: bodies ejected by tick 25).
+    assert rpt_p46_inject_corner_run(8.0f32, 0.20f32)
+    assert rpt_p46_inject_corner_run(5.0f32, 0.20f32)
+}
+
+// ============================================================================
 // R159 BALL (SPHERICAL) JOINT PROPERTY SUITE: seeded ball-jointed box pairs
 // in zero gravity - the coincidence constraint's solver-agnostic invariants
 // over a seeded scenario space (masses, extents, anchor lever arms, launch

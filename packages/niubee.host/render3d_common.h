@@ -1804,12 +1804,15 @@ int nh3d_set_material_alpha(const Nh3dHost *h, float alpha);
 // 33/34 - R162/R163) and its CASCADE/PCF variants (part 35 - R164); the MESH
 // lane's stride-32 CASCADE stage (fs_mesh_cascade) landed EMI consumption in
 // Arc C deepening part 36 (see the ARC-C-DEEPENING-PART-36 section at the
-// file's end). STILL DEFERRED post-part-36: the mesh lane's PCF stage
-// (fs_mesh_pcf / fs_mesh_pcf_uv1) + the cascade uv1 sibling (fs_mesh_casc_uv1)
+// file's end); the MESH lane's stride-32 PCF stage (fs_mesh_pcf) landed EMI
+// consumption in Arc C deepening part 37 (see the ARC-C-DEEPENING-PART-37
+// section at the file's end). STILL DEFERRED post-part-37: the mesh lane's
+// PCF-uv1 sibling (fs_mesh_pcf_uv1 - its draw helper uploads NO MatU today,
+// the casc_uv1 deferral shape) + the cascade uv1 sibling (fs_mesh_casc_uv1)
 // slot consumption, OCC/MR/NRM consumption on every previously-deferred lane,
-// and the albedo-factor composition on the mesh cascade stage (its MatU ar/
-// ag/ab stay IGNORED - landing them would change existing renders whose albedo
-// factor differs from white).
+// and the albedo-factor composition on the mesh cascade/PCF stages (their
+// MatU ar/ag/ab stay IGNORED - landing them would change existing renders
+// whose albedo factor differs from white).
 //
 // PRE-VERIFICATION RECORD (the standalone real-Metal probe, /tmp throwaway -
 // deleted after landing): (a) the 10-entry layout + bind groups + pipelines on
@@ -5334,5 +5337,94 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // cascade stage (output-changing for non-white factors - needs its own
 // neutrality design); per-slot sampler application; multi-material per-draw
 // binding. Single-threaded-main assumption matches the module.
+
+// ---- ARC C DEEPENING PART 37: MESH-lane PCF EMI-SLOT CONSUMPTION -----------
+// The capability this section lands: the MESH lane's stride-32 PCF stage
+// (fs_mesh_pcf, kMesh3dPcfWgsl) now CONSUMES the EMI slot texture - the
+// post-R165 gap-list #1 item's second slice ("Mesh-lane PCF EMI ... same
+// part-36 shape"). The part-36 cascade landing is the precedent verbatim:
+// the PCF layout lacked the material uniform entirely (7 entries, no MatU),
+// so this part adds it rather than riding an existing binding.
+//
+// THE LANDING (the part-36 cascade extension pattern over the MESH lane's
+// dedicated PCF resources):
+//   - WGSL: kMesh3dPcfWgsl gains the MatU struct (kMesh3dWgsl's verbatim -
+//     the SAME 64B layout; fs_mesh_pcf reads ONLY er/eg/eb) + bindings
+//     7/8/9 (matu uniform / emi_tex / emi_samp) + the emission term
+//     (emv = vec3f(er,eg,eb) x emt.rgb sampled at i.uv BEFORE the shadow
+//     block; the final output ADDS emv LAST - the fs_mesh op order verbatim).
+//     The DEFAULT module string's isolation precedent holds for the SIBLINGS:
+//     kMesh3dPcfUv1Wgsl (fs_mesh_pcf_uv1) is NEVER touched by this part (its
+//     own follow-up), so the uv1 variant stays byte-identical.
+//   - LAYOUT: the PCF draw layout grows 7 -> TEN entries (binding 7 MatU
+//     uniform F; binding 8 EMI slot texture Float/2D F; binding 9 effective
+//     EMI slot sampler Filtering F - the main lane's binding 6 / 7-9 / 11-13
+//     entry shapes verbatim). nh3d_pcf_ensure's bind group + nh3d_rebind_pcf
+//     extend IN LOCKSTEP (the entry order MIRRORS THE LAYOUT EXACTLY - the
+//     R143 silent-wrong class; the R165 TEETH-C type-mismatch abort proves
+//     the discipline load-bearing on this lane family).
+//   - RESOURCES: NO new buffers/uniforms - the bind group captures the SHARED
+//     g_3d_matub (64B; the per-draw upload in nh3d_draw_mesh_slot feeds it
+//     UNCONDITIONALLY on EVERY variant branch including the PCF one - NO new
+//     upload site, the part-36 finding), the EMI slot view (g_3d_slot_emi_view
+//     - the white default until a setter replaces it) and the EFFECTIVE EMI
+//     slot sampler (nh3d_eff_slot_samp kind 3). The MatU buffer + EMI view
+//     join nh3d_pcf_ensure / nh3d_rebind_pcf's fail-closed precondition (the
+//     part-36 cascade shape).
+//   - REBUILD PARTICIPATION: the mesh PCF groups (g_3d_pcfbg / g_3d_pcfbg1)
+//     JOIN nh3d_slot_rebuild as the SIXTEENTH/SEVENTEENTH out-pointers (skip
+//     conditions g_3d_pcfbg != NULL / g_3d_pcfbg1 != NULL - the atlas-sampler-
+//     rebuild sites 2/3 shape verbatim); nh3d_slot_release15 -> release17; the
+//     five call sites (set/clear slot texture, set slot texture chain, set/
+//     clear slot sampler) gain the two locals + install blocks. REAL slot-view
+//     participation: a kind-3 swap recaptures the EMI view live through
+//     nh3d_rebind_pcf (the part-36 cascade precedent). The resize path
+//     (sites 2/7) + the atlas-sampler rebuild (sites 2/3) ALREADY rode
+//     nh3d_rebind_pcf and pick up the new handles automatically (ZERO new
+//     capture sites there). NOTE the asymmetry vs part 36: the PCF lane is
+//     typically ALREADY LIVE by the time a consumer reaches this code (any
+//     earlier PCF-knob draw ensures it), so the rebuild site is the PRIMARY
+//     recapture path for it (the MPE witness rides exactly that path).
+//   - ROUTING: UNCHANGED - the knob precedence (MRT > USER > PBR > cascade >
+//     PCF > binary) + the draw dispatch are untouched; the MatU upload already
+//     rides every nh3d_draw_mesh_slot draw.
+//   - KNOB/GATING DESIGN DECISION (the part-36 deviation generalized): NO new
+//     gate. The MESH lane's established neutrality mechanism is the part-11
+//     WHITE-DEFAULT DEGENERACY: the zero-default emission factors reduce emv
+//     to 0.0 IEEE-exactly (x + 0.0 == x for every non-negative x - the PCF
+//     output is never -0.0: albedo/lam/sh >= 0), and the white-default EMI
+//     texel reduces the multiply to emv even when factors are non-zero. A
+//     gate would ripple further than the feature (the part-36 rationale
+//     verbatim). Neutrality is therefore MEASURED (the full-suite pre/post
+//     byte-diff = 0), not gated.
+//   - PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature
+//     changes (internal-only: the WGSL string + ensure/rebind/rebuild helpers
+//     are static; the ffi.symbols allowlist is untouched - the part-17..36
+//     finding generalized). host.m/host_linux.c/host_win.c/host.blood/
+//     package.blood carry NO change.
+//
+// NEUTRALITY (two layers, the part-11/36 mechanism): (i) the DEFAULT material
+// state (zero emission) makes emv 0.0 IEEE-exactly on EVERY pixel - the stage
+// output is value-for-value the pre-part-37 body; (ii) the white-default EMI
+// texel reduces the multiply to emv IEEE-exactly even with non-zero factors.
+// Codegen drift is measured, not assumed (the part-11 framediff=0 precedent
+// for this exact class): the full host-depth + demo suites run pre/post with
+// a byte-identical result (witness: scripts/host-depth-check.sh SECTION MPE).
+// Static-audit support: every pre-existing mesh-PCF-ON window (sections N/P/
+// R3/BWA5/BPX) runs with ZERO emission (the emission setters all sit after
+// those sections and restore to zero), and every non-zero-emission section
+// runs the mesh-PCF knob OFF or draws through the skin/PBR lanes only (the
+// SKM/SKN/SKS shared-knob windows draw via nh3d_compute_skin_render_3d - the
+// skin pipeline, untouched here).
+//
+// REMAINING DEFERRALS (re-ranked post-part-37): the mesh lane's PCF-uv1
+// sibling (fs_mesh_pcf_uv1 - nh3d_draw_mesh_pcf_uv1 uploads NO MatU today,
+// so the extension needs a NEW upload site + the 8 -> 11 layout growth; the
+// casc_uv1 deferral shape verbatim); the cascade uv1 sibling (fs_mesh_casc_uv1
+// - same upload-site need); OCC/MR/NRM consumption on the PCF/cascade stages;
+// the albedo-factor composition (ar/ag/ab) on the cascade/PCF stages
+// (output-changing for non-white factors - needs its own neutrality design);
+// per-slot sampler application; multi-material per-draw binding.
+// Single-threaded-main assumption matches the module.
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

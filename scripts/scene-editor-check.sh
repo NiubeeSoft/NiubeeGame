@@ -6736,27 +6736,12 @@ dragdown 780 400
 dragmove 814 400
 save AV_MID
 EOF
-cat > "$WORK/av_mid2.script" <<'EOF'
-select 0
-key 104
-animseek 1
-dragdown 780 400
-dragmove 814 400
-save AV_MID2
-EOF
 cat > "$WORK/av_drag.script" <<'EOF'
 select 0
 key 104
 animseek 1
 drag 780 400 814 400
 save AV_EDITED
-EOF
-cat > "$WORK/av_drag2.script" <<'EOF'
-select 0
-key 104
-animseek 1
-drag 780 400 814 400
-save AV_EDITED2
 EOF
 cat > "$WORK/av_undo.script" <<'EOF'
 select 0
@@ -6777,17 +6762,28 @@ save AV_FINE
 EOF
 # Placeholder -> absolute path substitution (the scenario A idiom).
 sed -i '' "s|AV_MID|$WORK/runAvmid/AV_MID|" "$WORK/av_mid.script" 2>/dev/null || sed -i "s|AV_MID|$WORK/runAvmid/AV_MID|" "$WORK/av_mid.script"
-sed -i '' "s|AV_MID2|$WORK/runAvmid2/AV_MID2|" "$WORK/av_mid2.script" 2>/dev/null || sed -i "s|AV_MID2|$WORK/runAvmid2/AV_MID2|" "$WORK/av_mid2.script"
 sed -i '' "s|AV_EDITED|$WORK/runAvdrag/AV_EDITED|" "$WORK/av_drag.script" 2>/dev/null || sed -i "s|AV_EDITED|$WORK/runAvdrag/AV_EDITED|" "$WORK/av_drag.script"
-sed -i '' "s|AV_EDITED2|$WORK/runAvdrag2/AV_EDITED2|" "$WORK/av_drag2.script" 2>/dev/null || sed -i "s|AV_EDITED2|$WORK/runAvdrag2/AV_EDITED2|" "$WORK/av_drag2.script"
 sed -i '' "s|AV_UNDONE|$WORK/runAvundo/AV_UNDONE|" "$WORK/av_undo.script" 2>/dev/null || sed -i "s|AV_UNDONE|$WORK/runAvundo/AV_UNDONE|" "$WORK/av_undo.script"
 sed -i '' "s|AV_FINE|$WORK/runAvfine/AV_FINE|" "$WORK/av_fine.script" 2>/dev/null || sed -i "s|AV_FINE|$WORK/runAvfine/AV_FINE|" "$WORK/av_fine.script"
 mkdir -p "$WORK/runAvctrl" "$WORK/runAvmid" "$WORK/runAvmid2" "$WORK/runAvdrag" "$WORK/runAvdrag2" "$WORK/runAvundo" "$WORK/runAvfine"
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avctrl.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvmid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avmid.out" 2>&1
-NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_mid2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avmid2.out" 2>&1
+# Part 46 (binding/render audit): the rerun leg re-executes av_mid.script
+# itself (the AQ/AR/AT/CJ same-script idiom) instead of a paired av_mid2
+# script with a DIFFERENT save path. The status bar paints the session save
+# path (render.blood se_r_status, x=560), so cross-path reruns compared BMPs
+# whose path label differed - latent non-determinism whenever WORK is short
+# enough for the label to fit the pane (mktemp's long path clips it away,
+# which masked the artifact in production; MEASURED: 474 differing bytes on
+# rows 588-594 under a 6-char WORK dir, byte-identical under the long one).
+# Same script -> same save path -> the label stays identical at ANY WORK
+# length. The rerun overwrites runAvmid/AV_MID with byte-identical content
+# (the doc is deterministic across runs - the JSON witness below still reads
+# the original absolute path).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avmid2.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvdrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avdrag.out" 2>&1
-NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_drag2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvdrag2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avdrag2.out" 2>&1
+# Same-script rerun (the part-46 determinism idiom - see the av_mid leg above).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvdrag2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avdrag2.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvundo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avundo.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_fine.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvfine" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avfine.out" 2>&1
 for f in avctrl avmid avmid2 avdrag avdrag2 avundo avfine; do
@@ -6908,7 +6904,11 @@ PYEOF
 AVP_RC=$?
 set -e
 [ "$AVP_RC" = "0" ] || { echo "FAIL: scenario AV pixel probe"; exit 1; }
-# DETERMINISM: the mid-drag and END reruns byte-identical.
+# DETERMINISM: the mid-drag and END reruns byte-identical (part 46: the rerun
+# legs re-execute the SAME script files - same save path -> the status-bar
+# path label stays identical at any WORK length; the paired-script form this
+# replaces compared cross-path BMPs, latent non-deterministic under short
+# WORK dirs).
 cmp "$WORK/runAvmid/scene_editor.bmp" "$WORK/runAvmid2/scene_editor.bmp" || { echo "FAIL: scenario AV mid BMP not deterministic across runs"; exit 1; }
 cmp "$WORK/runAvdrag/scene_editor.bmp" "$WORK/runAvdrag2/scene_editor.bmp" || { echo "FAIL: scenario AV end BMP not deterministic across runs"; exit 1; }
 # PLAY LOCK: the body drag is authoring intent - mid-play it refuses
@@ -6931,7 +6931,7 @@ AVP_L_RC=$?
 set -e
 [ "$AVP_L_RC" = "1" ] || { echo "FAIL: AV play-lock strict run exit=$AVP_L_RC expected 1"; exit 1; }
 grep -q "^\[se] refused op=dragstart reason=playing" "$WORK/avplay.out" || { echo "FAIL: AV play-lock refusal missing"; exit 1; }
-echo "scenario AV green (blend-weight readout previews the provisional window mid-drag - digit cell 3->2 position-pinned, dot/five cells light, shade continuity intact, doc untouched mid-drag, END [0.75,1] exact with mid==end bands (seamless), full-frame diff confined to the status chrome, undo cascade exact, fine form identical, play-lock refuses, deterministic)"
+echo "scenario AV green (blend-weight readout previews the provisional window mid-drag - digit cell 3->2 position-pinned, dot/five cells light, shade continuity intact, doc untouched mid-drag, END [0.75,1] exact with mid==end bands (seamless), full-frame diff confined to the status chrome, undo cascade exact, fine form identical, play-lock refuses, deterministic via SAME-SCRIPT reruns - part 46 cross-save-path determinism fix)"
 
 # ---------------------------------------------------------------
 # Scenario AW (Arc D deepening part 23): the readout override's ISOLATION -
@@ -6996,14 +6996,6 @@ dragdown 780 400
 dragmove 814 400
 save AW_MID
 EOF
-cat > "$WORK/aw_mid2.script" <<'EOF'
-select 0
-key 104
-animseek 2
-dragdown 780 400
-dragmove 814 400
-save AW_MID2
-EOF
 cat > "$WORK/aw_drag.script" <<'EOF'
 select 0
 key 104
@@ -7020,13 +7012,16 @@ undo
 save AW_UNDONE
 EOF
 sed -i '' "s|AW_MID|$WORK/runAwmid/AW_MID|" "$WORK/aw_mid.script" 2>/dev/null || sed -i "s|AW_MID|$WORK/runAwmid/AW_MID|" "$WORK/aw_mid.script"
-sed -i '' "s|AW_MID2|$WORK/runAwmid2/AW_MID2|" "$WORK/aw_mid2.script" 2>/dev/null || sed -i "s|AW_MID2|$WORK/runAwmid2/AW_MID2|" "$WORK/aw_mid2.script"
 sed -i '' "s|AW_EDITED|$WORK/runAwdrag/AW_EDITED|" "$WORK/aw_drag.script" 2>/dev/null || sed -i "s|AW_EDITED|$WORK/runAwdrag/AW_EDITED|" "$WORK/aw_drag.script"
 sed -i '' "s|AW_UNDONE|$WORK/runAwundo/AW_UNDONE|" "$WORK/aw_undo.script" 2>/dev/null || sed -i "s|AW_UNDONE|$WORK/runAwundo/AW_UNDONE|" "$WORK/aw_undo.script"
 mkdir -p "$WORK/runAwctrl" "$WORK/runAwmid" "$WORK/runAwmid2" "$WORK/runAwdrag" "$WORK/runAwundo"
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aw_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAwctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aw.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/awctrl.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aw_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAwmid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aw.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/awmid.out" 2>&1
-NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aw_mid2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAwmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aw.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/awmid2.out" 2>&1
+# Part 46 (binding/render audit): same-script rerun (the AV leg's determinism
+# idiom) - the paired aw_mid2 script carried a DIFFERENT save path, and the
+# status bar paints it, so the cross-path BMP comparison was latent
+# non-deterministic under short WORK dirs.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aw_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAwmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aw.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/awmid2.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aw_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAwdrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aw.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/awdrag.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aw_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAwundo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aw.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/awundo.out" 2>&1
 for f in awctrl awmid awmid2 awdrag awundo; do
@@ -7122,7 +7117,8 @@ PYEOF
 AWP_RC=$?
 set -e
 [ "$AWP_RC" = "0" ] || { echo "FAIL: scenario AW pixel probe"; exit 1; }
-# DETERMINISM: the mid-drag rerun byte-identical.
+# DETERMINISM: the mid-drag rerun byte-identical (part 46: SAME-script rerun -
+# the status-bar path label stays identical at any WORK length).
 cmp "$WORK/runAwmid/scene_editor.bmp" "$WORK/runAwmid2/scene_editor.bmp" || { echo "FAIL: scenario AW BMP not deterministic across runs"; exit 1; }
 echo "scenario AW green (sibling-blend readout isolation: dragged blend's provisional window never leaks (readout band byte-identical ctrl==mid==end), dragged shade moves while sibling band stays pinned, doc untouched mid-drag, END [0.75,1] exact + sibling verbatim, undo cascade exact, deterministic)"
 
@@ -7216,14 +7212,6 @@ dragdown 674 406
 dragmove 810 406
 save AX_MID
 EOF
-cat > "$WORK/ax_mid2.script" <<'EOF'
-select 0
-animseek 1
-key 104
-dragdown 674 406
-dragmove 810 406
-save AX_MID2
-EOF
 cat > "$WORK/ax_drag.script" <<'EOF'
 select 0
 animseek 1
@@ -7232,15 +7220,6 @@ dragdown 674 406
 dragmove 810 406
 dragup 810 406
 save AX_EDITED
-EOF
-cat > "$WORK/ax_drag2.script" <<'EOF'
-select 0
-animseek 1
-key 104
-dragdown 674 406
-dragmove 810 406
-dragup 810 406
-save AX_EDITED2
 EOF
 cat > "$WORK/ax_undo.script" <<'EOF'
 select 0
@@ -7263,17 +7242,20 @@ save AX_FINE
 EOF
 # Placeholder -> absolute path substitution (the scenario A idiom).
 sed -i '' "s|AX_MID|$WORK/runAxmid/AX_MID|" "$WORK/ax_mid.script" 2>/dev/null || sed -i "s|AX_MID|$WORK/runAxmid/AX_MID|" "$WORK/ax_mid.script"
-sed -i '' "s|AX_MID2|$WORK/runAxmid2/AX_MID2|" "$WORK/ax_mid2.script" 2>/dev/null || sed -i "s|AX_MID2|$WORK/runAxmid2/AX_MID2|" "$WORK/ax_mid2.script"
 sed -i '' "s|AX_EDITED|$WORK/runAxdrag/AX_EDITED|" "$WORK/ax_drag.script" 2>/dev/null || sed -i "s|AX_EDITED|$WORK/runAxdrag/AX_EDITED|" "$WORK/ax_drag.script"
-sed -i '' "s|AX_EDITED2|$WORK/runAxdrag2/AX_EDITED2|" "$WORK/ax_drag2.script" 2>/dev/null || sed -i "s|AX_EDITED2|$WORK/runAxdrag2/AX_EDITED2|" "$WORK/ax_drag2.script"
 sed -i '' "s|AX_UNDONE|$WORK/runAxundo/AX_UNDONE|" "$WORK/ax_undo.script" 2>/dev/null || sed -i "s|AX_UNDONE|$WORK/runAxundo/AX_UNDONE|" "$WORK/ax_undo.script"
 sed -i '' "s|AX_FINE|$WORK/runAxfine/AX_FINE|" "$WORK/ax_fine.script" 2>/dev/null || sed -i "s|AX_FINE|$WORK/runAxfine/AX_FINE|" "$WORK/ax_fine.script"
 mkdir -p "$WORK/runAxctrl" "$WORK/runAxmid" "$WORK/runAxmid2" "$WORK/runAxdrag" "$WORK/runAxdrag2" "$WORK/runAxundo" "$WORK/runAxfine"
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axctrl.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxmid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axmid.out" 2>&1
-NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_mid2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axmid2.out" 2>&1
+# Part 46 (binding/render audit): same-script rerun (the AV leg's determinism
+# idiom) - the paired ax_mid2/ax_drag2 scripts carried DIFFERENT save paths,
+# and the status bar paints them, so the cross-path BMP comparisons were
+# latent non-deterministic under short WORK dirs.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axmid2.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxdrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axdrag.out" 2>&1
-NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_drag2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxdrag2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axdrag2.out" 2>&1
+# Same-script rerun (the part-46 determinism idiom - see the ax_mid leg above).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxdrag2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axdrag2.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxundo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axundo.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ax_fine.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAxfine" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ax.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/axfine.out" 2>&1
 for f in axctrl axmid axmid2 axdrag axdrag2 axundo axfine; do
@@ -7410,7 +7392,8 @@ PYEOF
 AXP_RC=$?
 set -e
 [ "$AXP_RC" = "0" ] || { echo "FAIL: scenario AX pixel probe"; exit 1; }
-# DETERMINISM: the mid-drag and END reruns byte-identical.
+# DETERMINISM: the mid-drag and END reruns byte-identical (part 46: SAME-script
+# reruns - the status-bar path label stays identical at any WORK length).
 cmp "$WORK/runAxmid/scene_editor.bmp" "$WORK/runAxmid2/scene_editor.bmp" || { echo "FAIL: scenario AX mid BMP not deterministic across runs"; exit 1; }
 cmp "$WORK/runAxdrag/scene_editor.bmp" "$WORK/runAxdrag2/scene_editor.bmp" || { echo "FAIL: scenario AX end BMP not deterministic across runs"; exit 1; }
 # PLAY LOCK: the key drag is authoring intent - mid-play it refuses
@@ -7512,14 +7495,6 @@ dragdown 674 428
 dragmove 810 428
 save AY_MID
 EOF
-cat > "$WORK/ay_mid2.script" <<'EOF'
-select 0
-animseek 1
-key 104
-dragdown 674 428
-dragmove 810 428
-save AY_MID2
-EOF
 cat > "$WORK/ay_drag.script" <<'EOF'
 select 0
 animseek 1
@@ -7541,13 +7516,16 @@ save AY_UNDONE
 EOF
 # Placeholder -> absolute path substitution (the scenario A idiom).
 sed -i '' "s|AY_MID|$WORK/runAyMid/AY_MID|" "$WORK/ay_mid.script" 2>/dev/null || sed -i "s|AY_MID|$WORK/runAyMid/AY_MID|" "$WORK/ay_mid.script"
-sed -i '' "s|AY_MID2|$WORK/runAyMid2/AY_MID2|" "$WORK/ay_mid2.script" 2>/dev/null || sed -i "s|AY_MID2|$WORK/runAyMid2/AY_MID2|" "$WORK/ay_mid2.script"
 sed -i '' "s|AY_EDITED|$WORK/runAyDrag/AY_EDITED|" "$WORK/ay_drag.script" 2>/dev/null || sed -i "s|AY_EDITED|$WORK/runAyDrag/AY_EDITED|" "$WORK/ay_drag.script"
 sed -i '' "s|AY_UNDONE|$WORK/runAyUndo/AY_UNDONE|" "$WORK/ay_undo.script" 2>/dev/null || sed -i "s|AY_UNDONE|$WORK/runAyUndo/AY_UNDONE|" "$WORK/ay_undo.script"
 mkdir -p "$WORK/runAyCtrl" "$WORK/runAyMid" "$WORK/runAyMid2" "$WORK/runAyDrag" "$WORK/runAyUndo"
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ay_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAyCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ay.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ayctrl.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ay_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAyMid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ay.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aymid.out" 2>&1
-NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ay_mid2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAyMid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ay.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aymid2.out" 2>&1
+# Part 46 (binding/render audit): same-script rerun (the AV leg's determinism
+# idiom) - the paired ay_mid2 script carried a DIFFERENT save path, and the
+# status bar paints it, so the cross-path BMP comparison was latent
+# non-deterministic under short WORK dirs.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ay_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAyMid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ay.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aymid2.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ay_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAyDrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ay.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aydrag.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ay_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAyUndo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ay.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ayundo.out" 2>&1
 for f in ayctrl aymid aymid2 aydrag ayundo; do
@@ -7676,7 +7654,8 @@ AYP_RC=$?
 set -e
 [ "$AYP_RC" = "0" ] || { echo "FAIL: scenario AY pixel probe"; exit 1; }
 # DETERMINISM: the mid-drag rerun byte-identical (the provisional frame carries
-# the live state - the interesting rerun).
+# the live state - the interesting rerun). Part 46: SAME-script rerun - the
+# status-bar path label stays identical at any WORK length.
 cmp "$WORK/runAyMid/scene_editor.bmp" "$WORK/runAyMid2/scene_editor.bmp" || { echo "FAIL: scenario AY mid BMP not deterministic across runs"; exit 1; }
 echo "scenario AY green (non-participating-track drag isolation: readout band byte-identical ctrl==mid==end while the py marker moves (liveness - neutrality not vacuous), px row + siblings pinned, curve band identical, doc untouched mid-drag, END retimes ONLY py with px verbatim, undo cascade exact, deterministic)"
 
@@ -12800,7 +12779,6 @@ print("seed_cbrot.json written (Root + px track + rot qkey track)")
 PYEOF
 { echo "select 0"; echo "save $WORK/runCbBase/CB_BASE"; } > "$WORK/cb_base.script"
 { echo "select 0"; echo "pointer 810 420"; echo "pointer 810 420"; echo "save $WORK/runCbIns/CB_INS"; } > "$WORK/cb_ins.script"
-{ echo "select 0"; echo "pointer 810 420"; echo "pointer 810 420"; echo "save $WORK/runCbIns2/CB_INS2"; } > "$WORK/cb_ins2.script"
 { echo "select 0"; echo "pointer 810 420"; echo "pointer 810 420"; echo "save $WORK/runCbUndo/CB_INS3"; echo "undo"; echo "save $WORK/runCbUndo/CB_UNDO"; } > "$WORK/cb_undo.script"
 { echo "select 0"; echo "pointer 810 420"; echo "save $WORK/runCbSgl/CB_SGL"; } > "$WORK/cb_sgl.script"
 { echo "select 0"; echo "pointer 675 406"; echo "pointer 675 406"; echo "save $WORK/runCbSnap/CB_SNAP"; } > "$WORK/cb_snap.script"
@@ -12812,7 +12790,15 @@ PYEOF
 mkdir -p "$WORK/runCbBase" "$WORK/runCbIns" "$WORK/runCbIns2" "$WORK/runCbUndo" "$WORK/runCbSgl" "$WORK/runCbSnap" "$WORK/runCbRot" "$WORK/runCbNozone" "$WORK/runCbTblBase" "$WORK/runCbTbl" "$WORK/runCbPlaylock"
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbbase.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_ins.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbIns" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbins.out" 2>&1
-NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_ins2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbIns2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbins2.out" 2>&1
+# Part 46 (binding/render audit): the rerun leg re-executes cb_ins.script
+# itself (the CJ snapshot idiom) instead of a paired cb_ins2 script with a
+# DIFFERENT save path - the status bar paints the session save path, so the
+# cross-path BMP comparison was latent non-deterministic under short WORK
+# dirs (MEASURED: the suite fails here under a 6-char WORK dir). The snapshot
+# preserves the first run's save bytes for the save-determinism claim; the
+# rerun overwrites runCbIns/CB_INS with byte-identical content.
+cp "$WORK/runCbIns/CB_INS" "$WORK/runCbIns/CB_INS_RUN1"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_ins.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbIns2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbins2.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbUndo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbundo.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_sgl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbSgl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbsgl.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_snap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbSnap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbsnap.out" 2>&1
@@ -12864,8 +12850,11 @@ cmp "$WORK/runCbTblBase/CB_TBLBASE" "$WORK/runCbTbl/CB_TBL" || { echo "FAIL: CB 
 # INSERT mutates and UNDO restores byte-exactly (the SNAP history).
 cmp "$WORK/runCbBase/CB_BASE" "$WORK/runCbIns/CB_INS" >/dev/null 2>&1 && { echo "FAIL: CB insert did not mutate the doc"; exit 1; }
 cmp "$WORK/runCbBase/CB_BASE" "$WORK/runCbUndo/CB_UNDO" || { echo "FAIL: CB insert undo did not restore the baseline"; exit 1; }
-# DETERMINISM: the insert rerun is byte-identical (save + BMP).
-cmp "$WORK/runCbIns/CB_INS" "$WORK/runCbIns2/CB_INS2" || { echo "FAIL: CB insert rerun save differs"; exit 1; }
+# DETERMINISM: the insert rerun is byte-identical (save + BMP). Part 46: the
+# save claim compares the pre-rerun SNAPSHOT against the rerun's overwrite
+# (same-script rerun - the status-bar path label stays identical at any WORK
+# length); the BMP claim compares the two OUT dirs' frames.
+cmp "$WORK/runCbIns/CB_INS_RUN1" "$WORK/runCbIns/CB_INS" || { echo "FAIL: CB insert rerun save differs"; exit 1; }
 cmp "$WORK/runCbIns/scene_editor.bmp" "$WORK/runCbIns2/scene_editor.bmp" || { echo "FAIL: CB insert rerun BMP differs"; exit 1; }
 # Element-wise: the insert grows the px track only; the undone doc verbatim-restores.
 python3 - "$WORK" <<'PYEOF'
@@ -13042,10 +13031,17 @@ grep -q "^\[se] edit open mode=num node=0 field=py$" "$WORK/cdsl.out" || { echo 
 # not a commit).
 cmp "$WORK/runCdBase/CD_BASE" "$WORK/runCdNosel/CD_NOSSEL" || { echo "FAIL: CD nosel run mutated the doc"; exit 1; }
 cmp "$WORK/runCdBase/CD_BASE" "$WORK/runCdSel/CD_SEL" || { echo "FAIL: CD sel run mutated the doc"; exit 1; }
-# DETERMINISM: the nosel rerun is byte-identical (save + BMP).
-{ echo "pointer 400 110"; echo "save $WORK/runCdNosel2/CD_NOSSEL2"; } > "$WORK/cd_nosel2.script"
-NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cd_nosel2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCdNosel2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/cdns2.out" 2>&1
-cmp "$WORK/runCdNosel/CD_NOSSEL" "$WORK/runCdNosel2/CD_NOSSEL2" || { echo "FAIL: CD nosel rerun save differs"; exit 1; }
+# DETERMINISM: the nosel rerun is byte-identical (save + BMP). Part 46 (the
+# binding/render audit): the rerun leg re-executes cd_nosel.script itself (the
+# CJ snapshot idiom) instead of a paired cd_nosel2 script with a DIFFERENT
+# save path - the status bar paints the session save path, so the cross-path
+# BMP comparison was latent non-deterministic under short WORK dirs (the same
+# class AV/AW/AX/AY/CB carried). The snapshot preserves the first run's save
+# bytes for the save-determinism claim; the rerun overwrites
+# runCdNosel/CD_NOSSEL with byte-identical content.
+cp "$WORK/runCdNosel/CD_NOSSEL" "$WORK/runCdNosel/CD_NOSSEL_RUN1"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cd_nosel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCdNosel2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/cdns2.out" 2>&1
+cmp "$WORK/runCdNosel/CD_NOSSEL_RUN1" "$WORK/runCdNosel/CD_NOSSEL" || { echo "FAIL: CD nosel rerun save differs"; exit 1; }
 cmp "$WORK/runCdNosel/scene_editor.bmp" "$WORK/runCdNosel2/scene_editor.bmp" || { echo "FAIL: CD nosel rerun BMP differs"; exit 1; }
 # --- PIXEL PROBE (the paint half of the consistency claim; position-pinned) ---
 # The props field band ([SE_PROP_ROWS_Y0, +12 fields x SE_PROP_ROW_H) x the
@@ -14945,8 +14941,9 @@ set -e
 [ "$CJP_RC" = "0" ] || { echo "FAIL: scenario CJ-pixels probe"; exit 1; }
 # Determinism: the CJ1 + pixel-leg reruns byte-identical (JSON + BMP). Same
 # script -> same save path -> the status-bar path label stays identical (the
-# AV scenario's cross-path BMP comparison is a separate latent artifact,
-# documented in the part-45 report - NOT this scenario's concern).
+# cross-path BMP comparison this idiom avoids was a latent artifact in AV/
+# AW/AX/AY until part 46 fixed those legs to the same-script rerun form -
+# the part-45 report documented it; NOT this scenario's concern).
 cp "$WORK/cj1.json" "$WORK/cj1_run1.json"
 mkdir -p "$WORK/runCJb" "$WORK/runCJsb2"
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cj.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJb" "$APP" > "$WORK/cjb.out" 2>&1
@@ -14955,3 +14952,96 @@ cmp "$WORK/cj1_run1.json" "$WORK/cj1.json" || { echo "FAIL: scenario CJ saved JS
 cmp "$WORK/runCJ/scene_editor.bmp" "$WORK/runCJb/scene_editor.bmp" || { echo "FAIL: scenario CJ BMP not deterministic across runs"; exit 1; }
 cmp "$WORK/runCJsb/scene_editor.bmp" "$WORK/runCJsb2/scene_editor.bmp" || { echo "FAIL: scenario CJ-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario CJ green (blend-window SHAPE keyboard twin NEGATIVE direction: w/x nudge the cursor-contained blend's start/duration by -0.25 riding se_blend_edit - interactive commit + undo byte-exact, grammar convergence byte-identical, three-press walk landing EXACTLY on the start=0 boundary + third press refused + double undo, boundary battery (start=0 refusal + duration->0 refusal each doc-untouched + strict exit), just-above-boundary success (gate strictly > 0), mixed-direction composition nets to zero, refusal battery (noselection/noblend x2/nowin/play-lock x2) doc-untouched + strict exit, editing-mode binding-switch drop witness, S-leg pixel probe (63-byte CUR diff, shade left edge -68 px clip-pinned right, +1360=68x20 delta, 4143-byte confined diff), D-leg pixel probe (153-byte CUR diff, shade right edge -68 px, 1340-byte delta with playhead-column mechanism, 4173-byte confined diff), neutrality control, determinism (JSON + BMP))"
+
+# ---------------------------------------------------------------
+# Scenario CK (Arc D deepening part 46): '+'(43) BINDING MODS AUDIT -
+# the binding half of the binding/render audit arc (the editor gap-list
+# item post-R165). The '+' binding (timeline cursor forward, the part-5
+# seek family) was registered with EMPTY Mods only, but pkg/ui's matcher
+# requires EXACT mods equality (bound_owned_key_slot / bound_scope_key_slot),
+# and the native mac shell delivers shift+= through its typed-text branch as
+# EV_TEXT naming the SHIFTED glyph with the shift bit set - decoding to
+# Char{43} + Mods{shift:true}. The single empty-mods arm NEVER matched that
+# delivery: a headless-only phantom (the `key <scalar>` hook injects mods 0,
+# so it matched there while the primary native shape stayed dead; the mac
+# numeric-keypad '+' - unshifted - was the only native shape that fired).
+# Part 46 registers a SECOND arm with the shift mod (the empty arm stays for
+# the unshifted delivery shapes) and extends the key hook with an optional
+# trailing mod word (shift/ctrl/alt/cmd - the part-26 button-word precedent)
+# so the shifted shape is witnessable headlessly.
+# WITNESSES (marker chain - each firing press moves the cursor by exactly one
+# SE_ANIM_SEEK_STEP = 0.25, and the from= field chains the presses in order):
+#   - `key 43`       -> "anim seek t=0.25 from=0"    (empty-mods arm: the
+#                       headless-hook + numeric-keypad delivery shape)
+#   - `key 43 shift` -> "anim seek t=0.5 from=0.25"  (the part-46 shift arm:
+#                       the native shift+= decode shape - THE FIXED PATH;
+#                       without the new arm this press emits NOTHING and the
+#                       chain breaks here - the mutate-fire tooth)
+#   - `key 43 cmd`   -> NO marker (exact-mods semantics: a registered char
+#                       under a DIFFERENT mod must not fire - negative control)
+#   - `key 61`       -> "anim seek t=0.75 from=0.5"  ('=' bare: the same
+#                       AnimSeekR opcode - the family control)
+#   - `key 104 shift`-> NO "anim hedit" marker (negative control: the bare-
+#                       letter bindings stay empty-mods-only; a shifted 'h'
+#                       must NOT toggle handle mode)
+# Exactly THREE anim-seek markers total (the two negative controls emit none).
+# DOC NEUTRALITY: the witness run's save equals a no-keys control run's save
+# byte-for-byte (seek is app-side view state; the keys never touched the doc).
+# DETERMINISM: the same-script rerun BMP is byte-identical (the part-46
+# idiom - same save path -> the status-bar label stays identical at any WORK
+# length). NATIVE-SHELL EMISSION REMAINS UNVERIFIED (cua sessionLocked, the
+# R133-R165 pattern): the witness pins the headless decode of the native
+# shape (EV_KEY + shift bit decodes through mac_mods to the SAME Input.Key
+# the native EV_TEXT path produces - window/core.blood's event_input); the
+# native emission itself stays a documented expectation.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v): return {"t": t, "v": v}
+def node(name, parent):
+    return {"name": name, "parent": parent, "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {"version": 3, "nodes": [node("Root", "")], "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+       "anims": [{"node": "Root", "name": "walk", "duration": 2.0, "is_loop": False,
+                  "tracks": [{"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 4.0)], "qkeys": []}]}]}
+with open(work + "/seed_ck.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_ck.json written (Root + walk clip duration 2.0)")
+PYEOF
+cat > "$WORK/ck.script" <<'EOF'
+select 0
+key 43
+key 43 shift
+key 43 cmd
+key 61
+key 104 shift
+save CK_SAVE
+EOF
+cat > "$WORK/ck_ctrl.script" <<'EOF'
+select 0
+save CK_CTRL
+EOF
+sed -i '' "s|CK_SAVE|$WORK/runCk/CK_SAVE|" "$WORK/ck.script" 2>/dev/null || sed -i "s|CK_SAVE|$WORK/runCk/CK_SAVE|" "$WORK/ck.script"
+sed -i '' "s|CK_CTRL|$WORK/runCkctrl/CK_CTRL|" "$WORK/ck_ctrl.script" 2>/dev/null || sed -i "s|CK_CTRL|$WORK/runCkctrl/CK_CTRL|" "$WORK/ck_ctrl.script"
+mkdir -p "$WORK/runCk" "$WORK/runCkctrl" "$WORK/runCk2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ck.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCk" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ck.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ck.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ck_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCkctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ck.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ckctrl.out" 2>&1
+for f in ck ckctrl; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario CK $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# Marker chain: exactly three anim-seek markers (the cmd / shifted-h negative
+# controls emit NONE), chained by from= (each firing press adds one
+# SE_ANIM_SEEK_STEP = 0.25).
+[ "$(grep -c '^\[se\] anim seek' "$WORK/ck.out")" = "3" ] || { echo "FAIL: scenario CK expected exactly 3 anim-seek markers (a negative control leaked?)"; grep '^\[se\]' "$WORK/ck.out"; exit 1; }
+grep -q "^\[se\] anim seek t=0.25 from=0$" "$WORK/ck.out" || { echo "FAIL: CK bare '+' press did not fire (empty-mods arm broken?)"; exit 1; }
+grep -q "^\[se\] anim seek t=0.5 from=0.25$" "$WORK/ck.out" || { echo "FAIL: CK shifted '+' press did not fire (part-46 shift arm missing - the native shift+= shape is dead?)"; exit 1; }
+grep -q "^\[se\] anim seek t=0.75 from=0.5$" "$WORK/ck.out" || { echo "FAIL: CK '=' press did not fire (AnimSeekR family regressed?)"; exit 1; }
+grep -q "^\[se\] anim hedit" "$WORK/ck.out" && { echo "FAIL: CK shifted 'h' toggled handle mode (exact-mods matcher leak?)"; exit 1; }
+# DOC NEUTRALITY: the witness run's save equals the no-keys control's save
+# byte-for-byte (the seek ops are app-side view state).
+cmp "$WORK/runCk/CK_SAVE" "$WORK/runCkctrl/CK_CTRL" || { echo "FAIL: scenario CK keys mutated the document"; exit 1; }
+# DETERMINISM: the same-script rerun byte-identical (part-46 idiom).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ck.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCk2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ck.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ck2.out" 2>&1
+grep -q "^\[se] checks green" "$WORK/ck2.out" || { echo "FAIL: scenario CK rerun not green"; tail -5 "$WORK/ck2.out"; exit 1; }
+cmp "$WORK/runCk/scene_editor.bmp" "$WORK/runCk2/scene_editor.bmp" || { echo "FAIL: scenario CK BMP not deterministic across runs"; exit 1; }
+echo "scenario CK green ('+'(43) binding mods audit: bare '+' fires the empty-mods arm (t=0.25 from=0 - headless/numeric-keypad shape), shifted '+' fires the part-46 shift arm (t=0.5 from=0.25 - the native shift+= decode shape, THE FIXED PATH), '=' family control (t=0.75 from=0.5), cmd-mod negative control silent (exact-mods matcher), shifted 'h' does NOT toggle hedit, exactly 3 chained seek markers, doc-neutral vs no-keys control, deterministic)"

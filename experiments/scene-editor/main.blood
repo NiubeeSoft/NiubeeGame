@@ -5261,7 +5261,24 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 116 }, ui.Mods {}, .AnimTrackCycle) // t: cycle active channel
         v.key(ui.KeyIn.Char { ch: 45 }, ui.Mods {}, .AnimSeekL)      // -: cursor back
         v.key(ui.KeyIn.Char { ch: 61 }, ui.Mods {}, .AnimSeekR)      // =: cursor forward
-        v.key(ui.KeyIn.Char { ch: 43 }, ui.Mods {}, .AnimSeekR)      // + (shift-=): cursor forward
+        // '+'(43) carries TWO arms (Arc D deepening part 46, the binding/render
+        // audit). pkg/ui's matcher requires EXACT mods equality (step.blood's
+        // bound_owned_key_slot / bound_scope_key_slot), and the native mac shell
+        // delivers shift+= through its typed-text branch as EV_TEXT naming the
+        // SHIFTED glyph with the shift bit set - decoding to Char{43} +
+        // Mods{shift:true}. The single empty-mods arm below NEVER matched that
+        // delivery (a headless-only phantom: the `key <scalar>` hook injects
+        // mods 0, so it matched there while the primary native shape stayed
+        // dead). The empty arm stays for the two shapes that deliver '+'
+        // UNSHIFTED (the headless hook and the mac numeric-keypad '+'); the new
+        // shift arm matches the main-keyboard shape. Each event carries ONE
+        // (key, mods) pair, so the arms are mutually exclusive - no double-fire;
+        // View.key derives the binding id from key.hash() + mods.hash(), so the
+        // pair registers as two distinct bindings. Witness: scenario CK (`key
+        // 43` + `key 43 shift` marker chain - the hook's optional mod word is
+        // part 46 too).
+        v.key(ui.KeyIn.Char { ch: 43 }, ui.Mods {}, .AnimSeekR)               // + (numeric keypad / headless): cursor forward
+        v.key(ui.KeyIn.Char { ch: 43 }, ui.Mods { shift: true }, .AnimSeekR)  // + (shift+=, the native main-keyboard shape): cursor forward
         v.key(ui.KeyIn.Home, ui.Mods {}, .AnimSeekHome)              // Home: cursor to 0
         v.key(ui.KeyIn.End, ui.Mods {}, .AnimSeekEnd)                // End: cursor to duration
         // Ease-cycle (Arc D deepening part 10): 'm' cycles the ease mode of
@@ -6405,9 +6422,14 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
         //                     refusals never fire; only badline can fail it).
         //   key <scalar>     one synthetic EV_KEY (named HOST_KEY_* codes or
         //                     lowercase ASCII scalars - the shell's wire
-        //                     convention) -> the v.key bindings -> the SAME
+        //                     convention; part 46: plus an OPTIONAL trailing mod
+        //                     word - shift/ctrl/alt/cmd - packing the pkg/ui wire
+        //                     mod bits into the event, the part-26 button-word
+        //                     precedent) -> the v.key bindings -> the SAME
         //                     drain. Used by the resize-indicator scenario to
-        //                     drive 'g'/Tab without a display.
+        //                     drive 'g'/Tab without a display; the mod word makes
+        //                     the shifted-punctuation delivery shape witnessable
+        //                     (scenario CK pins the '+'(43) binding arms).
         // All fail closed on malformed coordinates (badline, the grammar
         // form's responsibility split); refusals count into strict-mode fails
         // exactly like grammar-command refusals do.
@@ -6610,9 +6632,24 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
         }
         if se_has_prefix(line, "key ") {
             let toks = se_inject_split(line)
-            let k_opt: Option<u64> = if toks.len() == 2u64 { try { .Some(std.num.parse_u64(toks[1])?) } catch { _ => .None } } else { .None }
+            let k_opt: Option<u64> = if toks.len() == 2u64 || toks.len() == 3u64 { try { .Some(std.num.parse_u64(toks[1])?) } catch { _ => .None } } else { .None }
             let kv = k_opt ?? 0u64
-            if k_opt.is_none() || kv >= 1000000u64 {
+            // Part 46 (the binding/render audit): the OPTIONAL trailing mod word
+            // (the part-26 button-word precedent) packs the pkg/ui wire mod bits
+            // (cmd=1, shift=2, alt/opt=4, ctrl=8 - the translate_mods convention
+            // that mac_mods decodes) into the EV_KEY mods slot, so the shifted-
+            // punctuation delivery shape (native shift+= decodes to Char +
+            // Mods{shift}) is witnessable headlessly. Fail-closed: unknown words
+            // badline. The bare 2-token form keeps mods 0 - every pre-part-46
+            // script keeps its exact semantics.
+            let m_opt: Option<u64> = if toks.len() == 2u64 { .Some(0u64) } else if toks.len() == 3u64 {
+                if toks[2] == "shift" { .Some(2u64) }
+                else if toks[2] == "ctrl" { .Some(8u64) }
+                else if toks[2] == "alt" { .Some(4u64) }
+                else if toks[2] == "cmd" { .Some(1u64) }
+                else { .None }
+            } else { .None }
+            if k_opt.is_none() || m_opt.is_none() || kv >= 1000000u64 {
                 say("[se] badline line=${i} text=${line}\n")?
                 fails = fails + 1u64
                 i = i + 1u64
@@ -6622,7 +6659,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             let kind0 = scene.step_with(st, mut sh, text, draw)
             let _p0 = sh.present_offscreen(mut scene, kind0, scene.wants_frame())
             st.frames += 1u64
-            let evk = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: kv.to_i32(), b: 0, t_ns: inject_t }
+            let evk = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: (m_opt ?? 0u64).to_u32(), a: kv.to_i32(), b: 0, t_ns: inject_t }
             inject_t = inject_t + 1u64
             let _ak = sh.route_event_with(evk, mut scene, mut st, draw, on)
             let msgk = "SCRIPT key".clone()

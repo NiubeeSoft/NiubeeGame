@@ -17684,6 +17684,255 @@ int main(int argc, char **argv) {
     CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCE4 PCF off restore rc");
     CHECK(nh3d_error_gen() == mcegen0, "MCE error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION MPE (Arc C deepening part 37): MESH-lane PCF EMI-SLOT
+    // CONSUMPTION - the second slice of the post-R165 gap-list #1 item (the
+    // mesh lane's stride-32 PCF stage consumed NO slot textures - its
+    // dedicated 7-entry layout lacked MatU entirely, the part-36 cascade
+    // shape verbatim). THE LANDING: kMesh3dPcfWgsl gains the MatU struct
+    // (kMesh3dWgsl verbatim; fs_mesh_pcf reads ONLY er/eg/eb) + bindings
+    // 7/8/9 (matu uniform / emi_tex / emi_samp) + the emission term (emv =
+    // vec3f(er,eg,eb) x emt.rgb sampled at i.uv BEFORE the shadow block; the
+    // output ADDS emv LAST - the fs_mesh op order verbatim); the PCF draw
+    // layout grows 7 -> TEN entries; nh3d_pcf_ensure + nh3d_rebind_pcf extend
+    // IN LOCKSTEP (the entry order MIRRORS THE LAYOUT - the R143 silent-wrong
+    // class); the mesh PCF groups (g_3d_pcfbg / g_3d_pcfbg1) JOIN
+    // nh3d_slot_rebuild as the SIXTEENTH/SEVENTEENTH out-pointers (REAL
+    // slot-view participation - a kind-3 swap recaptures binding 8 live
+    // through nh3d_rebind_pcf; the resize sites 2/7 + the atlas-sampler sites
+    // 2/3 already rode the helper and pick up the new handles automatically).
+    // NO new public symbol / NO new gate (the part-11 WHITE-DEFAULT DEGENERACY
+    // neutrality mechanism: the zero-default emission factors reduce emv to
+    // 0.0 IEEE-exactly - x + 0.0 == x for every non-negative x, and the PCF
+    // output is never -0.0: albedo/lam/sh are all >= 0; the white-default EMI
+    // texel reduces the multiply to emv even with non-zero factors -
+    // NEUTRALITY MEASURED via the full-suite pre/post byte-diff, the part-36
+    // precedent for this exact class).
+    // THE DEFERRAL (the part-36 casc_uv1 shape verbatim): fs_mesh_pcf_uv1
+    // (the 8-entry stride-60 sibling) stays UNCONSUMED - its draw helper
+    // (nh3d_draw_mesh_pcf_uv1) uploads NO MatU today (its documented delta
+    // (2)), so the extension would need a NEW upload site + the 8 -> 11
+    // layout growth; deferred with the same verdict R165 gave casc_uv1.
+    // THE CARRIER (the mesh PCF stage has NO unlit bypass): the ISO legs run
+    // ambient 0.0 + light (0,0,0) -> lam = 0 -> the albedo term vanishes ->
+    // out = emv EXACTLY (the tap loop runs but its factor multiplies zero -
+    // routing-independent, the MCE pure-factor-readout convention). THE PIN
+    // leg runs ambient 1.0 + light (0,0,0) + albedo factor 0.5 + the GRAY
+    // atlas tile over the all-lit maps (sh = 1.0 EXACT - every tap compares
+    // against the cleared 1.0 depth): the PCF stage reads texel x sh + emv
+    // (NO albedo-factor composition - the documented deferral, the part-36
+    // cascade-stage precedent) = (228,128,128) while the binary stage
+    // composes the factor: 0.5 x texel x sh + emv = (164,64,64) - the two
+    // stages' outputs DIFFER at the SAME state, pinning the stage routing (a
+    // fall-through to binary under PCF ON would collapse the framediff to 0
+    // AND read the binary bytes). GEOMETRY: the add_quad camera-facing quad
+    // (zc=-6, half 2.5, GRAY tile 2) covers probe (32,32) under the standing
+    // 60-degree VP. Schedule: MPE0 hygiene (counter baseline + gi passthrough
+    // + the light/bias/volume reset - the volume setter clears BOTH slots'
+    // maps all-lit + the FULL default material/routing state + ALL FOUR slot
+    // kinds cleared to the white default + the cascade/PCF knobs defensively
+    // OFF) + the red EMI upload + emission E BEFORE the PCF knob turns ON.
+    // LANE-LIVENESS NOTE (the MCE contrast): unlike the cascade lane (never
+    // ensured before MCE), the stride-32 PCF lane IS ALREADY LIVE by MPE
+    // (sections N/P/R3/BWA5/BPX ensured it) - so the MPE0 red upload rides
+    // the NEW npf0 slot-rebuild site (white->red recapture through
+    // nh3d_rebind_pcf's LIVE view read), making MPE a REBUILD-PATH witness
+    // by construction; the creation-time capture branch stays covered
+    // symmetrically (a lane-not-live run creates at the first PCF-ON draw,
+    // capturing the CURRENT view - the MCE0 shape). MPE1 ISO multiply
+    // discrimination (factor x red texel = (100,0,0) EXACT - a bare-texel
+    // pass-through reads (255,0,0), a bare-factor no-sample path reads
+    // (100,50,25)) + determinism + the zero-factor neutrality leg (emission 0
+    // + red EMI set reads BLACK EXACTLY - the pre-part-37 degeneracy
+    // preserved); MPE2 REBUILD PARTICIPATION teeth (the red->green swap + the
+    // clear-to-white WHILE the PCF lane is live - the stale-capture class
+    // fires: a missing npf0 rebuild site keeps the OLD view and reads the
+    // previous texel's bytes); MPE3 PIN (PCF ON reads (228,128,128) EXACT =
+    // texel + emv; PCF OFF reads (164,64,64) EXACT = 0.5 x texel + emv; the
+    // framediff > 0 pins the routing); MPE4 terminal hygiene. Runs LAST
+    // (after MCE). TEETH (mutation checks, fired + reverted during the arc -
+    // recorded here per the house discipline): (A) the WGSL's "+ emv" removed
+    // -> MPE1a's (100,0,0) assertion fires (the ISO frame reads BLACK);
+    // (B) the slot-rebuild's npf0 site removed -> MPE2a's green-swap
+    // assertion fires (the stale capture reads the previous texel's bytes
+    // instead of the new one); (C) the bind-group entry order broken (emi_samp
+    // captured at binding 8, emi_tex at binding 9 - the type mismatch) -> the
+    // PCF ensure/rebind's CreateBindGroup fails validation -> MPE1's draw rc
+    // CHECK fires (the R117 counter-gate class; the R165 TEETH-C proved this
+    // lane aborts the process on the type mismatch - exit 134 SIGABRT).
+    // WIN/LINUX STATUS: NONE - the landing is internal-only (no public
+    // symbol/signature changes; host.m/host_linux.c/host_win.c/host.blood/
+    // package.blood carry NO change - the R102/R104 audits are vacuous here,
+    // the part-17..36 finding generalized).
+    // ========================================================================
+
+    // MPE0. hygiene: counter baseline + gi passthrough + the light/bias/volume
+    // reset (the volume setter's invalidation policy clears BOTH slots' maps -
+    // binary + cascade - all-lit; NO caster renders during MPE, so the maps
+    // stay all-lit through the PIN leg) + the FULL default material/routing
+    // state + ALL FOUR slot kinds cleared to the white default + the cascade/
+    // PCF knobs defensively OFF + base_tex_uv1 explicitly OFF.
+    int mpegen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mpelight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mpelight0) == 0, "MPE0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MPE0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MPE0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MPE0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MPE0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MPE0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MPE0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MPE0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MPE0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MPE0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MPE0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MPE0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MPE0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MPE0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MPE0 cascade off defensive rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MPE0 PCF off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MPE0 base_tex_uv1 OFF rc");
+
+    // The carrier geometry: the camera-facing quad (normal +Z, zc=-6, half
+    // 2.5) on the GRAY atlas tile 2 (uniform 128,128,128 texels - the UVs
+    // cover exactly one tile). Single-mesh list form (the S-section convention).
+    static float mpeverts[4 * 8];
+    static uint16_t mpeidx[6];
+    add_quad(mpeverts, mpeidx, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mpevoff[1] = { 0 }, mpevn[1] = { 4 };
+    const uint64_t mpeioff[1] = { 0 }, mpein[1] = { 6 };
+    static float mpevp[16];
+    perspective(mpevp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mpelightZ[3] = { 0.0f, 0.0f, 0.0f };      // the pure-factor readout light (lam = 0)
+    // The emission factor triplet E = (100,50,25)/255 (every product lands on
+    // an integer byte - no .5 quantization boundary within 0.2 of any assert).
+    static const float mpeE[3] = { 100.0f / 255.0f, 50.0f / 255.0f, 25.0f / 255.0f };
+    // The uniform 4x4 RED + GREEN EMI textures (every texel (255,0,0,255) /
+    // (0,255,0,255) - the filtering-inert uniform carriers; the MCE shape).
+    static uint8_t mpered[4 * 4 * 4];
+    static uint8_t mpegreen[4 * 4 * 4];
+    {
+        for (int t = 0; t < 16; t++) {
+            mpered[t * 4 + 0] = 255;   mpered[t * 4 + 1] = 0;   mpered[t * 4 + 2] = 0;   mpered[t * 4 + 3] = 255;
+            mpegreen[t * 4 + 0] = 0;   mpegreen[t * 4 + 1] = 255;   mpegreen[t * 4 + 2] = 0;   mpegreen[t * 4 + 3] = 255;
+        }
+    }
+    // The render+composite+copy cycle macro (the MCE_FRAME discipline; the
+    // light is the fixed pure-factor readout (0,0,0); the ambient rides the
+    // parameter - 0.0 isolates emv on the ISO legs, 1.0 feeds the PIN leg's
+    // albedo term).
+    #define MPE_FRAME(label, amb, frame) \
+        do { \
+            CHECK(nh3d_draw_mesh_list_3d(mpeverts, 4, mpeidx, 6, mpevoff, mpevn, mpeioff, mpein, 1, mpevp, mpelightZ, (amb), 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MPE0 cont.: the emission factor E + the red EMI upload. The stride-32
+    // PCF lane is ALREADY LIVE by this point (sections N/P/R3/BWA5/BPX
+    // ensured it), so this kind-3 swap rides the NEW npf0 slot-rebuild site
+    // (white->red recapture through nh3d_rebind_pcf's LIVE view read - the
+    // REBUILD-PATH witness); the lane-not-live branch stays covered
+    // symmetrically (the first PCF-ON draw below creates the lane, capturing
+    // the CURRENT red view at creation - the MCE0 shape).
+    CHECK(nh3d_set_material_emission_3d(mpeE[0], mpeE[1], mpeE[2]) == 0, "MPE0 emission E rc");
+    CHECK(nh3d_set_slot_texture_3d(3, mpered, 4, 4) == 0, "MPE0 red EMI upload rc (pre-knob)");
+
+    // MPE1. ISO legs (the emv isolation: ambient 0.0 + light (0,0,0) -> the
+    // albedo term vanishes -> out = emv EXACTLY; the tap loop runs over the
+    // all-lit maps but its factor multiplies zero - routing-independent).
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MPE1 PCF ON r=2 rc");
+    // (a) MULTIPLY DISCRIMINATION: factor E x red texel -> (100,0,0) EXACTLY.
+    // The THREE candidate paths separate: the CORRECT multiply reads (100,0,0);
+    // a BARE-TEXEL pass-through (emv = emt.rgb, no factor) reads (255,0,0) -
+    // the RED-channel assertion fires; a BARE-FACTOR path (no sample at all)
+    // reads (100,50,25) - the GREEN/BLUE assertions fire.
+    static uint8_t mpef1a[W * H * 4];
+    MPE_FRAME("MPE1-iso-red", 0.0f, mpef1a);
+    CHECK(UPXC(mpef1a, 32, 32, 2) == 100 && UPXC(mpef1a, 32, 32, 1) == 0 && UPXC(mpef1a, 32, 32, 0) == 0,
+          "MPE1 ISO multiply: out = factor x red texel = (100,0,0) EXACTLY (bare-texel reads 255; bare-factor reads (100,50,25))");
+    // (b) DETERMINISM: the re-render is byte-identical.
+    static uint8_t mpef1b[W * H * 4];
+    MPE_FRAME("MPE1-det", 0.0f, mpef1b);
+    int mpe1d = 0;
+    for (size_t k = 0; k < sizeof(mpef1a); k++) { if (mpef1a[k] != mpef1b[k]) mpe1d++; }
+    printf("[hdcheck] MPE1 determinism framediff=%d\n", mpe1d);
+    CHECK(mpe1d == 0, "MPE1 determinism: re-render byte-identical");
+    // (c) ZERO-FACTOR NEUTRALITY: emission 0 + the red EMI STILL uploaded ->
+    // out = BLACK EXACTLY (the zero-default degeneracy that keeps every
+    // existing render byte-identical - the pre-part-37 stage read the same
+    // black in this state).
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MPE1 emission zero rc");
+    static uint8_t mpef1c[W * H * 4];
+    MPE_FRAME("MPE1-zeroE", 0.0f, mpef1c);
+    CHECK(UPXC(mpef1c, 32, 32, 2) == 0 && UPXC(mpef1c, 32, 32, 1) == 0 && UPXC(mpef1c, 32, 32, 0) == 0,
+          "MPE1 zero-factor neutrality: emission 0 + red EMI set reads BLACK EXACTLY (the pre-part-37 degeneracy preserved)");
+    CHECK(nh3d_set_material_emission_3d(mpeE[0], mpeE[1], mpeE[2]) == 0, "MPE1 emission E restore rc");
+
+    // MPE2. REBUILD PARTICIPATION teeth (the rebind-helper discipline): the
+    // kind-3 swaps run WHILE the PCF lane is LIVE (g_3d_pcfbg created by the
+    // earlier PCF sections), so every swap MUST recapture the PCF group's
+    // binding-8 EMI view through the NEW 16th/17th nh3d_slot_rebuild sites
+    // (nh3d_rebind_pcf reads the view global LIVE after the caller's swap).
+    // (a) red -> green: the frame reads (0,50,0); a MISSING rebuild site keeps
+    // the stale RED capture and reads (100,0,0) - the assertion fires.
+    CHECK(nh3d_set_slot_texture_3d(3, mpegreen, 4, 4) == 0, "MPE2 green EMI swap rc (PCF lane live)");
+    static uint8_t mpef2a[W * H * 4];
+    MPE_FRAME("MPE2-green", 0.0f, mpef2a);
+    CHECK(UPXC(mpef2a, 32, 32, 1) == 50 && UPXC(mpef2a, 32, 32, 2) == 0 && UPXC(mpef2a, 32, 32, 0) == 0,
+          "MPE2 rebuild teeth: green swap reads (0,50,0) EXACTLY (a stale RED capture would read (100,0,0))");
+    // (b) clear-to-white: the frame reads (100,50,25); a stale GREEN capture
+    // reads (0,50,0) - the assertion fires.
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MPE2 EMI clear-to-white rc (PCF lane live)");
+    static uint8_t mpef2b[W * H * 4];
+    MPE_FRAME("MPE2-white", 0.0f, mpef2b);
+    CHECK(UPXC(mpef2b, 32, 32, 2) == 100 && UPXC(mpef2b, 32, 32, 1) == 50 && UPXC(mpef2b, 32, 32, 0) == 25,
+          "MPE2 rebuild teeth: white-default clear reads (100,50,25) EXACTLY (a stale GREEN capture would read (0,50,0))");
+    // (c) red re-upload (the symmetry leg - repeated swaps stay coherent).
+    CHECK(nh3d_set_slot_texture_3d(3, mpered, 4, 4) == 0, "MPE2 red EMI re-upload rc");
+    static uint8_t mpef2c[W * H * 4];
+    MPE_FRAME("MPE2-red2", 0.0f, mpef2c);
+    CHECK(UPXC(mpef2c, 32, 32, 2) == 100 && UPXC(mpef2c, 32, 32, 1) == 0 && UPXC(mpef2c, 32, 32, 0) == 0,
+          "MPE2 rebuild symmetry: red re-upload reads (100,0,0) EXACTLY");
+
+    // MPE3. PIN (the stage-routing discrimination): albedo factor 0.5 +
+    // ambient 1.0 + light (0,0,0) over the all-lit maps (sh = 1.0 EXACT). The
+    // PCF STAGE reads texel x sh + emv (NO albedo-factor composition - the
+    // documented deferral) = (128+100, 128, 128) = (228,128,128); the BINARY
+    // stage composes the factor: 0.5 x texel x sh + emv = (64+100, 64, 64) =
+    // (164,64,64). A fall-through to binary under PCF ON would read the
+    // BINARY bytes AND collapse the framediff to 0 - both assertions fire.
+    CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MPE3 albedo factor 0.5 rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MPE3 PCF ON rc");
+    static uint8_t mpef3a[W * H * 4];
+    MPE_FRAME("MPE3-pin-on", 1.0f, mpef3a);
+    CHECK(UPXC(mpef3a, 32, 32, 2) == 228 && UPXC(mpef3a, 32, 32, 1) == 128 && UPXC(mpef3a, 32, 32, 0) == 128,
+          "MPE3 PIN PCF ON: out = texel x 1 + emv = (228,128,128) EXACTLY (a binary fall-through reads (164,64,64))");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MPE3 PCF OFF rc");
+    static uint8_t mpef3b[W * H * 4];
+    MPE_FRAME("MPE3-pin-off", 1.0f, mpef3b);
+    CHECK(UPXC(mpef3b, 32, 32, 2) == 164 && UPXC(mpef3b, 32, 32, 1) == 64 && UPXC(mpef3b, 32, 32, 0) == 64,
+          "MPE3 PIN binary OFF: out = 0.5 x texel x 1 + emv = (164,64,64) EXACTLY (the binary stage's factor composition - unchanged behavior)");
+    int mpe3d = 0;
+    for (size_t k = 0; k < sizeof(mpef3a); k++) { if (mpef3a[k] != mpef3b[k]) mpe3d++; }
+    printf("[hdcheck] MPE3 pin pcf-on-vs-off framediff=%d\n", mpe3d);
+    CHECK(mpe3d > 0, "MPE3 PIN: the PCF-ON frame DIFFERS from the PCF-OFF frame (the draw routed through fs_mesh_pcf - a fall-through collapses the diff to 0)");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MPE3 PCF ON restore rc");
+
+    // ---- MPE4. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob defaults back + ALL FOUR slot kinds cleared to the white
+    // default + the counter STILL at the MPE0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MPE4 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MPE4 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MPE4 unlit off restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MPE4 EMI clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MPE4 MR clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MPE4 NRM clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MPE4 OCC clear restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MPE4 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MPE4 PCF off restore rc");
+    CHECK(nh3d_error_gen() == mpegen0, "MPE error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

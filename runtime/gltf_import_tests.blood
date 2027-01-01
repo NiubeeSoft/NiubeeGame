@@ -10887,3 +10887,149 @@ test "gltf: JPEG exotic four-mix four-way cross-lane convergence - SOF0/SOF2/SOF
     assert gtt_rgba_eq(bmf.rgba.view_of(), amf.rgba.view_of())
     assert gtt_rgba_eq(bmf.rgba.view_of(), qmf.rgba.view_of())
 }
+
+// ---------------------------------------------------------------------------
+// PART 42 (Arc A deepening part 42 - exotic-mix RESTART-interval variants;
+// the restart x exotic chroma-subsampling NEW dimension). Oracle constants
+// come from runtime/gltf_tex_test_data.blood (PART 42 ADDITION section; the
+// emitter-feasibility sweep, source-parity proof, control-reuse economy and
+// ground-truth-invariance measurements live in its provenance header).
+//
+// THE GAP THIS CLOSES: restart intervals were witnessed ONLY on standard
+// families (R153/R155/R156 gray/444/420 + JA9/JA10 4:4:4; R160 progressive-
+// Huffman 4:4:4). NO exotic chroma mix carried a restart witness on any lane.
+// This section combines the two ORTHOGONAL dimensions - exotic sampling AND
+// restart intervals - on X12 = Y(1,2) (4:4:0 vertical-only, the vy>=2 mix the
+// R163 Defect-B visit-order fix interacts with):
+//   GTT_JPG_X12RST_BYTES   baseline (SOF0) quadrant restart, DRI=1 + 7 RSTs.
+//   GTT_JPG_X12RSTF_BYTES  baseline (SOF0) flat-chroma ramp restart, 7 RSTs.
+//   GTT_JA10_X12RST_BYTES  progressive-arithmetic (SOF10) quadrant restart,
+//                          DRI=1 + 102 RSTs across 10 scans + DAC.
+// The LANDED exotic assets are the natural non-restart controls (same source,
+// same quality, no -restart; regeneration verified byte-identical), so each
+// restart asset pairs with an EXISTING control/GT/band - no duplicate data.
+// HEADLINE MEASUREMENTS (all vs Pillow 12.3.0 ground truth):
+//   (a) bands IDENTICAL to the control bands - quadrant 75, ramp 0 (bit-
+//       exact), SOF10 quadrant 75 - because restart==control is BYTE-EXACT
+//       below, the restart mechanism adds NOTHING beyond the exotic fancy-V
+//       structural divergence (the reconstruction kernel is lane/mix-shared).
+//   (b) restart==control BYTE-EXACT identity (gtt_rgba_eq) - THE exotic-mix
+//       resync witness: a missing DC-predictor reset / bit-buffer re-prime at
+//       an RST boundary corrupts every block after it on the exotic MCU grid.
+//   (c) SOF10 restart converges to the SOF0 X12 truth - the R163 Defect-B
+//       visit-order fix generalizes to the restart path on a vy>=2 exotic mix.
+//   (d) determinism across 7 / 7 / 102 resync events.
+// runtime/gltf_import.blood stays BYTE-IDENTICAL: the generic restart + exotic
+// paths compose correctly; the gap was pure witness coverage.
+// ---------------------------------------------------------------------------
+
+test "gltf: JPEG exotic X12 restart (SOF0 + DRI=1, 7 RSTs) decode (quadrants) - measured-divergence witness" {
+    // The restart x exotic headline: the 4:4:0 vertical-only quadrant asset
+    // (Y 1x2 - luma defines Vmax, chroma vertically subsampled) THROUGH the
+    // restart path (DRI=1, 7 real RST boundaries on the 8-MCU 16px-tall grid).
+    // The band equals the control quadrant band GTT_JPG_TOL_X12E = 75: the
+    // divergence source is the shared fancy-vertical-upsample reconstruction
+    // (Blood replicates nearest where Pillow blends at the y=12 chroma edge),
+    // NOT the entropy lane - restart==control byte-exactness (below) proves the
+    // restart mechanism contributes nothing. The 16px-tall MCUs put restart
+    // boundaries at different offsets than the standard 8px grids, exercising
+    // the resync path on the exotic geometry.
+    let img = jpeg_decode(GTT_JPG_X12RST_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_X12RST_W && img.h == GTT_JPG_X12RST_H
+    assert img.rgba.len() == GTT_JPG_X12RST_W * GTT_JPG_X12RST_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X12_RGBA, GTT_JPG_X12RST_TOL)
+}
+
+test "gltf: JPEG exotic X12 restart (SOF0 + DRI=1, 7 RSTs) decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma face under restarts: neutral (flat 128) chroma makes
+    // fancy == nearest trivially, so the only divergence sources left are IDCT
+    // + color-conversion rounding - measured ZERO even WITH 7 restart
+    // boundaries (tol 0, the GTT_JPG_TOL_X12F / R161 ramp-face precedent).
+    // Pins the X12 MCU layout + sx/sy replication + YCbCr merge under the
+    // restart resync path bit-exactly.
+    let img = jpeg_decode(GTT_JPG_X12RSTF_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_X12RSTF_W && img.h == GTT_JPG_X12RSTF_H
+    assert img.rgba.len() == GTT_JPG_X12RSTF_W * GTT_JPG_X12RSTF_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X12F_RGBA, GTT_JPG_X12RSTF_TOL)
+}
+
+test "gltf: JPEG exotic X12 restart (SOF10 + DRI=1, 102 RSTs) decode (quadrants) - Defect-B interaction witness" {
+    // THE Defect-B regression check: progressive-arithmetic (SOF10) multi-scan
+    // + restart + vy>=2 exotic in ONE asset (DRI=1, 102 real RSTs across 10
+    // scans, DAC present). The R163 fix guards the three progressive AC walks
+    // against out-of-image DCT blocks (natural-raster AC visit); here restart
+    // boundaries interrupt those multi-scan visits on the 16px-tall X12 MCU
+    // grid. The decode converges to the SAME SOF0 X12 truth (band 75 = the
+    // SOF10 control band GTT_JA10_TOL_X12E), proving the visit-order fix
+    // generalizes to the restart path on an exotic mix (the R165 cross-lane
+    // convergence extended one dimension further).
+    let img = jpeg_decode(GTT_JA10_X12RST_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA10_X12RST_W && img.h == GTT_JA10_X12RST_H
+    assert img.rgba.len() == GTT_JA10_X12RST_W * GTT_JA10_X12RST_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X12_RGBA, GTT_JA10_X12RST_TOL)
+}
+
+test "gltf: JPEG exotic-mix restart==non-restart byte-exact cross-check (DC predictor reset witness)" {
+    // THE exotic-mix resync witness. Each pair is the SAME source at the SAME
+    // quality, one with DRI=1 + real RSTs, one without (the landed exotic
+    // control): coefficients are invariant under restart insertion (Pillow
+    // decodes both bit-identically, verified at generation time), so the two
+    // decodes MUST be byte-identical. A missing DC-predictor reset or
+    // bit-buffer re-prime at an RST boundary corrupts every block after it on
+    // the exotic MCU grid - banding that breaks this identity at every RST.
+    // The cross-lane leg (SOF0 restart == SOF10 restart) extends the R156
+    // three-way convergence identity to the restart x exotic dimension.
+    let qr = jpeg_decode(GTT_JPG_X12RST_BYTES)
+    let qc = jpeg_decode(GTT_JPG_X12_BYTES)
+    assert qr.ok && qc.ok
+    assert gtt_rgba_eq(qr.rgba.view_of(), qc.rgba.view_of())
+    let fr = jpeg_decode(GTT_JPG_X12RSTF_BYTES)
+    let fc = jpeg_decode(GTT_JPG_X12F_BYTES)
+    assert fr.ok && fc.ok
+    assert gtt_rgba_eq(fr.rgba.view_of(), fc.rgba.view_of())
+    let pr = jpeg_decode(GTT_JA10_X12RST_BYTES)
+    let pc = jpeg_decode(GTT_JA10_X12_BYTES)
+    assert pr.ok && pc.ok
+    assert gtt_rgba_eq(pr.rgba.view_of(), pc.rgba.view_of())
+    // Cross-lane: the SOF0 and SOF10 restart decodes of the same source agree.
+    assert gtt_rgba_eq(qr.rgba.view_of(), pr.rgba.view_of())
+}
+
+test "gltf: JPEG exotic-mix restart determinism - double decode element-wise identical" {
+    // The exotic restart assets join the determinism contract across 7 / 7 /
+    // 102 resync events (the part-20 test covers the non-restart assets;
+    // existing tests stay untouched).
+    let a = jpeg_decode(GTT_JPG_X12RST_BYTES)
+    let b = jpeg_decode(GTT_JPG_X12RST_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_X12RSTF_BYTES)
+    let d = jpeg_decode(GTT_JPG_X12RSTF_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+    let e = jpeg_decode(GTT_JA10_X12RST_BYTES)
+    let f = jpeg_decode(GTT_JA10_X12RST_BYTES)
+    assert e.ok && f.ok
+    assert gtt_rgba_eq(e.rgba.view_of(), f.rgba.view_of())
+}
+
+test "gltf: JPEG exotic-mix restart rejection battery (2 cases, exact codes + empty payloads)" {
+    // Restart-path refusals on the exotic grid (byte surgery on the X12 SOF0
+    // restart asset; the gates fire at the DRI-parse / span-scan level BEFORE
+    // any entropy decode, so they are sampling-factor-independent - this proves
+    // that on the new geometry rather than assuming it):
+    //   JXRST_DRI0   - DRI interval zeroed in place: JPEG_E_FORMAT (the DRI
+    //                  parse gate, "DRI interval 0").
+    //   JXRST_NODRI  - the DRI segment deleted, leaving the 7 RSTs inside the
+    //                  span with no DRI: JPEG_E_MARKER (the span scanner's
+    //                  RST-without-DRI placement gate).
+    // Both refuse with the exact code AND an empty payload (no partial state).
+    assert gtt_jrj_case(GTT_JXRSTJ0_BYTES, GTT_JXRSTJ0_CODE, GTT_JXRSTJ0_NAME)
+    assert gtt_jrj_case(GTT_JXRSTJ1_BYTES, GTT_JXRSTJ1_CODE, GTT_JXRSTJ1_NAME)
+}

@@ -3165,12 +3165,17 @@ static WGPUBindGroup nh3d_rebind_sviz(const Nh3dHost *h, WGPUTextureView nview) 
 
 /// Post-round-104: rebuild the PCF main pipeline's bind group (g_3d_pcfbg)
 /// capturing `nview` (explicit - see nh3d_rebind_main's note). Mirrors
-/// nh3d_pcf_ensure's ge[7] exactly.
+/// nh3d_pcf_ensure's ge[10] exactly (Arc C deepening part 37 extended it from
+/// ge[7]: bindings 7/8/9 = the shared MatU buffer + the LIVE EMI slot view +
+/// the effective EMI slot sampler - the part-36 cascade-rebind shape).
 static WGPUBindGroup nh3d_rebind_pcf(const Nh3dHost *h, WGPUTextureView nview) {
     if (!g_3d_pcf_ready || g_3d_pcf_blay == NULL) return NULL;
     if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
     if (nview == NULL || g_3d_svsamp == NULL || g_3d_pcfub == NULL || g_3d_biasub == NULL) return NULL;
-    WGPUBindGroupEntry ge[7];
+    // Arc C deepening part 37: the MatU buffer + the EMI slot view join the
+    // precondition (the entries below capture them - the fail-closed shape).
+    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL) return NULL;
+    WGPUBindGroupEntry ge[10];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
@@ -3178,8 +3183,11 @@ static WGPUBindGroup nh3d_rebind_pcf(const Nh3dHost *h, WGPUTextureView nview) {
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_pcfub, .offset = 0, .size = 8 };
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = g_3d_matub, .offset = 0, .size = 64 };   // part 37: shared MatU (live)
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_emi_view };               // part 37: EMI slot view (LIVE - the kind-3 swap lands here)
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .sampler = nh3d_eff_slot_samp(h, 3) };           // part 37: effective EMI slot sampler (live)
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_pcf_blay; bgd.entries = ge; bgd.entryCount = 7;
+    bgd.layout = g_3d_pcf_blay; bgd.entries = ge; bgd.entryCount = 10;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -4170,6 +4178,22 @@ static const char kMesh3dPcfWgsl[] =
     // (binding 6) instead of the baked 0.002 literal - DEFAULT module state
     // IS 0.002, byte-neutral for consumers that never call nh3d_shadow_set_bias.
     "struct BiasU { bias: f32 };\n"
+    // Arc C deepening part 37 (MESH-lane PCF EMI consumption): the MatU
+    // material uniform joins the PCF stage - the SAME 64B layout the main
+    // lane declares (kMesh3dWgsl's struct verbatim; the shared g_3d_matub
+    // buffer object, uploaded UNCONDITIONALLY per draw by nh3d_draw_mesh_slot
+    // - NO new upload site). fs_mesh_pcf reads ONLY er/eg/eb (the emission
+    // triplet); ar/ag/ab/metallic/roughness/cam*/unlit stay IGNORED here (the
+    // albedo-factor composition is a SEPARATE feature - landing it would
+    // change every existing PCF render whose albedo factor differs from
+    // white, breaking the neutrality mandate; documented deferral - the
+    // part-36 cascade-stage precedent).
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
@@ -4177,6 +4201,19 @@ static const char kMesh3dPcfWgsl[] =
     "@group(0) @binding(4) var csamp: sampler_comparison;\n"
     "@group(0) @binding(5) var<uniform> pcf: PCFP;\n"
     "@group(0) @binding(6) var<uniform> biasu: BiasU;\n"
+    // Arc C deepening part 37: bindings 7/8/9 carry the MatU uniform + the
+    // EMI slot texture/sampler (the part-36 cascade extension pattern over
+    // the MESH lane's dedicated PCF layout). The DEFAULT captures bind the
+    // module-owned white-default EMI view + the effective EMI slot sampler
+    // (nh3d_eff_slot_samp kind 3 - the host's shared sampler until a setter
+    // replaces it); the zero-default emission factors reduce emv to 0.0
+    // IEEE-exactly (x + 0.0 == x for every non-negative x - the PCF output
+    // is never -0.0: albedo/lam/sh are all >= 0), so the DEFAULT state is
+    // byte-identical to the pre-part-37 stage (the part-11 white-default
+    // degeneracy mechanism, probe-measured framediff=0 for this exact class).
+    "@group(0) @binding(7) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(8) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_samp: sampler;\n"
     "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
@@ -4197,6 +4234,15 @@ static const char kMesh3dPcfWgsl[] =
     // is safe.
     "@fragment fn fs_mesh_pcf(i: VsOut) -> @location(0) vec4f {\n"
     "    let albedo = textureSample(tex, samp, i.uv);\n"
+    // Arc C deepening part 37 (EMI slot consumption): the emission factor
+    // triplet x the EMI slot texel (the fs_mesh op order verbatim - ONE sample
+    // feeds all three channels; the sample sits BEFORE the shadow block so the
+    // multiplied emv rides EVERY path - the stage has NO early return). The
+    // WHITE-default EMI texel reduces the multiply to emv IEEE-exactly; the
+    // zero-default emission factors reduce emv to 0.0 (the neutrality
+    // mechanism above).
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
@@ -4215,7 +4261,10 @@ static const char kMesh3dPcfWgsl[] =
     "        }\n"
     "    }\n"
     "    let sh = acc / cnt;\n"
-    "    let c = albedo.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    // Part 37: the emission term ADDS LAST (never multiplied - the fs_mesh
+    // op order verbatim); the default-state degeneracy (+ 0.0) is the
+    // neutrality mechanism documented at the binding table above.
+    "    let c = albedo.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
     "}\n";
 
@@ -4285,6 +4334,12 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
     // Round-104: the shared BiasU buffer must exist before the bind group
     // references it (fail closed on creation failure - same class as above).
     if (!nh3d_biasub_ensure(h)) return 0;
+    // Arc C deepening part 37: the MatU buffer + the EMI slot view join the
+    // precondition (the bind group captures them at bindings 7/8 - a NULL
+    // textureView would be a Path-B abort; nh3d_ensure creates BOTH on its
+    // critical path - the matub/slot-white precedents - so this is the
+    // defensive fail-closed check, the nh3d_casc_ensure part-36 shape).
+    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL) return 0;
     // PCFP uniform buffer (8B: radius + texel, two plain f32 fields - no
     // padding trap; the C-side upload order matches exactly).
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -4297,7 +4352,11 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
     // AND fs_mesh_pcf both read the VP uniform), binding 5 adds the PCFP
     // uniform (fragment-only), and round-104 binding 6 adds the shared BiasU
     // uniform (fragment-only; fs_mesh_pcf reads biasu.bias for the reference).
-    WGPUBindGroupLayoutEntry be[7];
+    // Arc C deepening part 37: bindings 7/8/9 add the MatU uniform + the EMI
+    // slot texture/sampler (fragment-only; the entry shapes mirror the main
+    // lane's binding 6 / 7-9 / 11-13 entries exactly - the R143 silent-wrong
+    // class: the bind-group ENTRY ORDER below MIRRORS THIS LAYOUT EXACTLY).
+    WGPUBindGroupLayoutEntry be[10];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -4312,8 +4371,14 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[8] = (WGPUBindGroupLayoutEntry){ .binding = 8, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[9] = (WGPUBindGroupLayoutEntry){ .binding = 9, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 7;
+    bld.entries = be; bld.entryCount = 10;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     // Post-round-104: store the layout for the resize path's bind-group
     // rebuild (g_3d_pcfbg captures g_3d_shview at binding 3).
@@ -4377,7 +4442,10 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
     // Bind group: bindings 0-4 bind the SAME core resources as the main
     // pipeline's g_3d_bg (same offsets/sizes), binding 5 the PCFP uniform.
     // Round-104: binding 6 binds the shared BiasU uniform.
-    WGPUBindGroupEntry ge[7];
+    // Arc C deepening part 37: bindings 7/8/9 bind the shared MatU buffer +
+    // the LIVE EMI slot view + the effective EMI slot sampler (the part-36
+    // cascade-ensure shape - the entry order MIRRORS THE LAYOUT EXACTLY).
+    WGPUBindGroupEntry ge[10];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
@@ -4385,8 +4453,11 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_pcfub, .offset = 0, .size = 8 };
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = g_3d_matub, .offset = 0, .size = 64 };   // part 37: shared MatU (live)
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_emi_view };               // part 37: EMI slot view (LIVE - the kind-3 swap lands here)
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .sampler = nh3d_eff_slot_samp(h, 3) };           // part 37: effective EMI slot sampler (live)
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 7;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 10;
     g_3d_pcfbg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_pcfbg == NULL) return 0;
     g_3d_pcf_ready = 1;
@@ -5642,14 +5713,27 @@ int nh3d_upload_atlas_chain(const Nh3dHost *h, const uint8_t *px, uint64_t px_le
 // the caller's swap - the part-33 skin-base precedent); the stale-atlas-view
 // hygiene of the part-19 rationale rides along (the resize path's sites 10/11
 // already rode the same helper for the cascade views).
+// Arc C deepening part 37 (MESH-lane PCF EMI consumption): the mesh lane's
+// stride-32 PCF groups join as the SIXTEENTH/SEVENTEENTH out-pointers (skip
+// conditions: g_3d_pcfbg != NULL / g_3d_pcfbg1 != NULL - the atlas-sampler
+// rebuild's sites 2/3 skip shape verbatim; a NULL group means that slot's PCF
+// lane never ran). REAL slot-view participation: the PCF layout now captures
+// the EMI slot view at binding 8 + the effective EMI slot sampler at binding 9
+// (part 37's extension), so a kind-3 swap MUST recapture them through
+// nh3d_rebind_pcf (which reads the view/sampler globals LIVE after the caller's
+// swap - the part-36 cascade precedent); the stale-atlas-view hygiene of the
+// part-19 rationale rides along (the resize path's sites 2/7 + the
+// atlas-sampler rebuild's sites 2/3 already rode the same helper for the PCF
+// views).
 static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGroup *nb1,
                              WGPUBindGroup *np0, WGPUBindGroup *np1, WGPUBindGroup *nt0,
                              WGPUBindGroup *nu0, WGPUBindGroup *ntu0, WGPUBindGroup *npc0,
                              WGPUBindGroup *ncu0, WGPUBindGroup *nuu0, WGPUBindGroup *nsc0,
                              WGPUBindGroup *nsp0, WGPUBindGroup *nsb0,
-                             WGPUBindGroup *ncb0, WGPUBindGroup *ncb1) {
+                             WGPUBindGroup *ncb0, WGPUBindGroup *ncb1,
+                             WGPUBindGroup *npf0, WGPUBindGroup *npf1) {
     *nb0 = NULL; *nb1 = NULL; *np0 = NULL; *np1 = NULL; *nt0 = NULL; *nu0 = NULL; *ntu0 = NULL; *npc0 = NULL; *ncu0 = NULL; *nuu0 = NULL; *nsc0 = NULL; *nsp0 = NULL; *nsb0 = NULL;
-    *ncb0 = NULL; *ncb1 = NULL;
+    *ncb0 = NULL; *ncb1 = NULL; *npf0 = NULL; *npf1 = NULL;
     int gen0 = nh3d_error_gen();
     int ok = 1;
     if (g_3d_ready) { *nb0 = nh3d_rebind_main(h, g_3d_shview); ok = ok && (*nb0 != NULL); }
@@ -5706,6 +5790,12 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
     // shape; the rebind helper recaptures the EMI view/sampler LIVE).
     if (ok && g_3d_cbgb != NULL)  { *ncb0 = nh3d_rebind_casc(h, g_3d_shviewc[0][0], g_3d_shviewc[0][1]); ok = ok && (*ncb0 != NULL); }
     if (ok && g_3d_cbgb1 != NULL) { *ncb1 = nh3d_rebind_casc(h, g_3d_shviewc[1][0], g_3d_shviewc[1][1]); ok = ok && (*ncb1 != NULL); }
+    // Arc C deepening part 37: the mesh lane's stride-32 PCF groups join
+    // (slot-0 BINARY view + slot-1 BINARY view passed EXPLICITLY - the
+    // atlas-sampler rebuild's sites 2/3 shape; the rebind helper recaptures
+    // the EMI view/sampler LIVE).
+    if (ok && g_3d_pcfbg != NULL)  { *npf0 = nh3d_rebind_pcf(h, g_3d_shview); ok = ok && (*npf0 != NULL); }
+    if (ok && g_3d_pcfbg1 != NULL) { *npf1 = nh3d_rebind_pcf(h, g_3d_shview1); ok = ok && (*npf1 != NULL); }
     return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
 }
 
@@ -5728,10 +5818,15 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
 // stride-32 cascade groups - REAL slot-view participation now that the cascade
 // layout captures the EMI slot view at binding 9) join (the name tracks the
 // count - the part-33 precedent).
-static void nh3d_slot_release15(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
+// Arc C deepening part 37: the sixteenth/seventeenth pointers (the mesh-lane
+// stride-32 PCF groups - REAL slot-view participation now that the PCF layout
+// captures the EMI slot view at binding 8) join (the name tracks the count -
+// the part-36 precedent).
+static void nh3d_slot_release17(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
                                 WGPUBindGroup e, WGPUBindGroup f, WGPUBindGroup g, WGPUBindGroup hh,
                                 WGPUBindGroup ii, WGPUBindGroup jj, WGPUBindGroup kk, WGPUBindGroup ll,
-                                WGPUBindGroup mm, WGPUBindGroup nn, WGPUBindGroup oo) {
+                                WGPUBindGroup mm, WGPUBindGroup nn, WGPUBindGroup oo,
+                                WGPUBindGroup pp, WGPUBindGroup qq) {
     if (a != NULL) wgpuBindGroupRelease(a);
     if (b != NULL) wgpuBindGroupRelease(b);
     if (c != NULL) wgpuBindGroupRelease(c);
@@ -5747,6 +5842,8 @@ static void nh3d_slot_release15(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup 
     if (mm != NULL) wgpuBindGroupRelease(mm);
     if (nn != NULL) wgpuBindGroupRelease(nn);
     if (oo != NULL) wgpuBindGroupRelease(oo);
+    if (pp != NULL) wgpuBindGroupRelease(pp);
+    if (qq != NULL) wgpuBindGroupRelease(qq);
 }
 
 /// Arc C part 11: the SLOT-TEXTURE setter (module state; the per-kind user
@@ -5796,14 +5893,15 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     // Step 3: rebuild every live capturing group (GATED window).
     WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
     WGPUBindGroup ncb0 = NULL, ncb1 = NULL;   // Arc C deepening part 36: the mesh-lane stride-32 cascade groups (EMI slot view)
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1)) {
+    WGPUBindGroup npf0 = NULL, npf1 = NULL;   // Arc C deepening part 37: the mesh-lane stride-32 PCF groups (EMI slot view)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
         // Rollback: restore the globals, release the rebuilt groups + the new
         // texture/view; the OLD state was never touched.
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release15(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1);
+        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
         wgpuTextureViewRelease(nview);
         wgpuTextureDestroy(ntex);
         wgpuTextureRelease(ntex);
@@ -5841,6 +5939,13 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     // it (the stale-view discipline; the part-33 skin-base precedent).
     if (ncb0 != NULL) { if (g_3d_cbgb != NULL) wgpuBindGroupRelease(g_3d_cbgb); g_3d_cbgb = ncb0; }
     if (ncb1 != NULL) { if (g_3d_cbgb1 != NULL) wgpuBindGroupRelease(g_3d_cbgb1); g_3d_cbgb1 = ncb1; }
+    // Arc C deepening part 37: the mesh lane's stride-32 PCF groups install
+    // alongside their siblings (NULL = that slot's PCF lane was not live
+    // during this rebuild). REAL slot-view participation - the PCF layout
+    // captures the EMI slot view at binding 8, so a kind-3 swap MUST recapture
+    // it (the stale-view discipline; the part-36 cascade precedent).
+    if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
+    if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
     // Step 5: release the replaced USER texture/view (the white default is
     // module-owned and NEVER released; the groups no longer reference the old
     // view - step 4 released every capturing group that did).
@@ -5920,14 +6025,15 @@ int nh3d_set_slot_texture_chain(const Nh3dHost *h, int kind, const uint8_t *px, 
     // Step 3: rebuild every live capturing group (GATED window).
     WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
     WGPUBindGroup ncb0 = NULL, ncb1 = NULL;   // Arc C deepening part 36: the mesh-lane stride-32 cascade groups (EMI slot view)
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1)) {
+    WGPUBindGroup npf0 = NULL, npf1 = NULL;   // Arc C deepening part 37: the mesh-lane stride-32 PCF groups (EMI slot view)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
         // Rollback: restore the globals, release the rebuilt groups + the new
         // texture/view; the OLD state was never touched.
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release15(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1);
+        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
         wgpuTextureViewRelease(nview);
         wgpuTextureDestroy(ntex);
         wgpuTextureRelease(ntex);
@@ -5959,6 +6065,13 @@ int nh3d_set_slot_texture_chain(const Nh3dHost *h, int kind, const uint8_t *px, 
     // it (the stale-view discipline; the part-33 skin-base precedent).
     if (ncb0 != NULL) { if (g_3d_cbgb != NULL) wgpuBindGroupRelease(g_3d_cbgb); g_3d_cbgb = ncb0; }
     if (ncb1 != NULL) { if (g_3d_cbgb1 != NULL) wgpuBindGroupRelease(g_3d_cbgb1); g_3d_cbgb1 = ncb1; }
+    // Arc C deepening part 37: the mesh lane's stride-32 PCF groups install
+    // alongside their siblings (NULL = that slot's PCF lane was not live
+    // during this rebuild). REAL slot-view participation - the PCF layout
+    // captures the EMI slot view at binding 8, so a kind-3 swap MUST recapture
+    // it (the stale-view discipline; the part-36 cascade precedent).
+    if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
+    if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
     // Step 5: release the replaced USER texture/view (the white default is
     // module-owned and NEVER released; the groups no longer reference the old
     // view - step 4 released every capturing group that did).
@@ -5999,12 +6112,13 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     WGPUBindGroup nsp0 = NULL;   // Arc C deepening part 29: the skinning PCF group
     WGPUBindGroup nsb0 = NULL;   // Arc C deepening part 33: the skinning BASE group (EMI slot view)
     WGPUBindGroup ncb0 = NULL, ncb1 = NULL;   // Arc C deepening part 36: the mesh-lane stride-32 cascade groups (EMI slot view)
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1)) {
+    WGPUBindGroup npf0 = NULL, npf1 = NULL;   // Arc C deepening part 37: the mesh-lane stride-32 PCF groups (EMI slot view)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release15(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1);
+        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -6037,6 +6151,13 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     // it (the stale-view discipline; the part-33 skin-base precedent).
     if (ncb0 != NULL) { if (g_3d_cbgb != NULL) wgpuBindGroupRelease(g_3d_cbgb); g_3d_cbgb = ncb0; }
     if (ncb1 != NULL) { if (g_3d_cbgb1 != NULL) wgpuBindGroupRelease(g_3d_cbgb1); g_3d_cbgb1 = ncb1; }
+    // Arc C deepening part 37: the mesh lane's stride-32 PCF groups install
+    // alongside their siblings (NULL = that slot's PCF lane was not live
+    // during this rebuild). REAL slot-view participation - the PCF layout
+    // captures the EMI slot view at binding 8, so a kind-3 swap MUST recapture
+    // it (the stale-view discipline; the part-36 cascade precedent).
+    if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
+    if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
     // Release the replaced user texture (the white default persists).
     if (oview != NULL) {
         wgpuTextureViewRelease(oview);
@@ -6313,12 +6434,13 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     // Step 3: rebuild every live capturing group (GATED window).
     WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
     WGPUBindGroup ncb0 = NULL, ncb1 = NULL;   // Arc C deepening part 36: the mesh-lane stride-32 cascade groups (EMI slot view)
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1)) {
+    WGPUBindGroup npf0 = NULL, npf1 = NULL;   // Arc C deepening part 37: the mesh-lane stride-32 PCF groups (EMI slot view)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
         if (kind == 0)      { g_3d_slot_mr_samp = osamp; }
         else if (kind == 1) { g_3d_slot_nrm_samp = osamp; }
         else if (kind == 2) { g_3d_slot_occ_samp = osamp; }
         else                { g_3d_slot_emi_samp = osamp; }
-        nh3d_slot_release15(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1);
+        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
         wgpuSamplerRelease(nsamp);
         return 1;
     }
@@ -6353,6 +6475,13 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     // it (the stale-view discipline; the part-33 skin-base precedent).
     if (ncb0 != NULL) { if (g_3d_cbgb != NULL) wgpuBindGroupRelease(g_3d_cbgb); g_3d_cbgb = ncb0; }
     if (ncb1 != NULL) { if (g_3d_cbgb1 != NULL) wgpuBindGroupRelease(g_3d_cbgb1); g_3d_cbgb1 = ncb1; }
+    // Arc C deepening part 37: the mesh lane's stride-32 PCF groups install
+    // alongside their siblings (NULL = that slot's PCF lane was not live
+    // during this rebuild). REAL slot-view participation - the PCF layout
+    // captures the EMI slot view at binding 8, so a kind-3 swap MUST recapture
+    // it (the stale-view discipline; the part-36 cascade precedent).
+    if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
+    if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
     // Step 5: release the replaced OVERRIDE sampler (NULL = host-owned default).
     if (osamp != NULL) wgpuSamplerRelease(osamp);
     return 0;
@@ -6377,12 +6506,13 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     else                { g_3d_slot_emi_samp = NULL; }
     WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
     WGPUBindGroup ncb0 = NULL, ncb1 = NULL;   // Arc C deepening part 36: the mesh-lane stride-32 cascade groups (EMI slot view)
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1)) {
+    WGPUBindGroup npf0 = NULL, npf1 = NULL;   // Arc C deepening part 37: the mesh-lane stride-32 PCF groups (EMI slot view)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
         if (kind == 0)      { g_3d_slot_mr_samp = cur; }
         else if (kind == 1) { g_3d_slot_nrm_samp = cur; }
         else if (kind == 2) { g_3d_slot_occ_samp = cur; }
         else                { g_3d_slot_emi_samp = cur; }
-        nh3d_slot_release15(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1);
+        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -6415,6 +6545,13 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     // it (the stale-view discipline; the part-33 skin-base precedent).
     if (ncb0 != NULL) { if (g_3d_cbgb != NULL) wgpuBindGroupRelease(g_3d_cbgb); g_3d_cbgb = ncb0; }
     if (ncb1 != NULL) { if (g_3d_cbgb1 != NULL) wgpuBindGroupRelease(g_3d_cbgb1); g_3d_cbgb1 = ncb1; }
+    // Arc C deepening part 37: the mesh lane's stride-32 PCF groups install
+    // alongside their siblings (NULL = that slot's PCF lane was not live
+    // during this rebuild). REAL slot-view participation - the PCF layout
+    // captures the EMI slot view at binding 8, so a kind-3 swap MUST recapture
+    // it (the stale-view discipline; the part-36 cascade precedent).
+    if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
+    if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
     wgpuSamplerRelease(cur);
     return 0;
 }
