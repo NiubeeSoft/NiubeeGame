@@ -5846,16 +5846,44 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
 //     has an MCU-multiple grid, so the gate never fires for them (suite-
 //     verified neutrality). Post-fix X31 decodes on all four lanes at the
 //     baseline band with bit-exact flat faces + four-way cross-lane identity.
-//     (B) DEFECT B - FOUND, DOCUMENTED, NOT FIXED (follow-up item): the X12/
-//     XMIX progressive lanes (SOF2/SOF10) carry a coefficient-level deviation
-//     from the NEAREST-neighbor ground truth (djpeg -nosmooth: max 65/156 vs
-//     <=2 on baseline/SOF9), localized to AC coefficients near the chroma
-//     edges in the MCU-row-0 region, visit-order-independent, DC-exact,
-//     ABSENT from the standard families (4:2:0 within max 1 of its nosmooth
-//     reference; 4:1:1 BASE==PROG byte-identical - measured); the SOF2/SOF10
-//     quadrant bands (77/156 vs baseline 75/122) include it - a future fix
-//     should collapse them toward the baseline bands (re-base then). Full
-//     mechanism notes: the test-data PART 38 banner.
+//     (B) DEFECT B - FOUND (part 38) + FIXED HERE (part 39; the second code
+//     change of this part, flagged loudly): the X12/XMIX progressive lanes
+//     (SOF2/SOF10) carried a coefficient-level deviation from the
+//     NEAREST-neighbor ground truth (djpeg -nosmooth: max 65/156 vs <=2 on
+//     baseline/SOF9), localized to AC coefficients near the chroma edges in the
+//     MCU-row-0 region, visit-order-independent, DC-exact, ABSENT from the
+//     standard families. MECHANISM (identified part 39 via a faithful walk
+//     simulation cross-checked coefficient-by-coefficient against libjpeg's own
+//     jpeg_read_coefficients dump): Blood's three progressive AC walks visited
+//     a single-component scan's blocks in FRAME-MCU-INTERLEAVED order, while
+//     libjpeg-turbo's per_scan_setup (jdinput.c/jcmaster.c - identical encoder
+//     and decoder sides) gives single-component scans ONE BLOCK per "MCU"
+//     (MCU_width = MCU_height = 1, MCUs_per_row = width_in_blocks) in NATURAL
+//     RASTER order over the component's own grid. The orders coincide for every
+//     vy = 1 component but diverge for vy >= 2 (X12's Y(1,2), XMIX's Cb(1,2)):
+//     Blood grouped the block rows two-per-frame-MCU-row while the encoder
+//     emitted them one-row-at-a-time across the full grid width, misassigning
+//     AC coefficients between blocks (measured: exactly the MCU<->raster
+//     permutation on 5 X12 Y-blocks / 2 XMIX Cb-blocks; every part-38
+//     localization fact - DC-exact, edge-localized, MCU-row-0, order-independent,
+//     multi-scan-only, standard-families-clean - follows). FIX: the three
+//     progressive AC walk sites enumerate single-component scans in natural
+//     raster order (block row outer, column inner), Defect-A guards keep their
+//     exact formulas (monotone suffixes preserved), restart cadence moves to
+//     per-BLOCK (libjpeg's restarts_to_go decrements per decode_mcu call = per
+//     block; pvisit == the old counter for the 1x1 witnesses). Interleaved
+//     scans keep the frame-MCU order (the reference order for them). Measured:
+//     post-fix coefficients equal libjpeg's EXACTLY (0 devs, was 20/8) and the
+//     pixels fall to the baseline lane's statistics (X12 912/4096 max 75, XMIX
+//     899/4096 max 122 - the baseline bands; the four progressive quadrant tol
+//     constants re-based 77->75 / 156->122); neutrality measured coefficient-
+//     level across all 21 progressive+baseline witness assets (only the two
+//     defect assets change; every other prog_blocks AND pixels byte-identical)
+//     + suite-verified (322/322 + the new cross-lane quadrant-convergence tooth).
+//     Known remaining divergence class (documented, emitter-unreachable): a
+//     hand-crafted single-component progressive DC scan or single-component
+//     SOF9 with hx/vy > 1 would still use the frame-MCU order there - cjpeg
+//     never emits either shape. Full notes: the test-data PART 39 banner.
 //   - Restart-interval oracle coverage: CLOSED on every lane (the earlier
 //     "NO ground-truth witness on the HUFFMAN lane" framing that used to sit
 //     here was STALE - it predated part 29's landing; comment-only correction,
@@ -7845,10 +7873,13 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                         pmcu = pmcu + 1u64
                     }
                 } else if aah == 0u64 {
-                    // ---- AC_first (single component): MCU-interleaved block
-                    // order (decode_mcu_AC_first). NOTE: unlike the Huffman
-                    // progressive lane there is NO EOBRUN run-compression -
-                    // each block's EOB is a single decision. ----
+                    // ---- AC_first (single component): NATURAL-RASTER block
+                    // order over the component's own block grid (row-major) -
+                    // the libjpeg-turbo per_scan_setup geometry (PART 39
+                    // DEFECT-B FIX; full mechanism note at the Huffman lane's
+                    // AC branch). NOTE: unlike the Huffman progressive lane
+                    // there is NO EOBRUN run-compression - each block's EOB is
+                    // a single decision. ----
                     let cidx = asel_c[0]
                     let comp = comps[cidx]
                     let atbl = comp.ta.to_u64()
@@ -7874,127 +7905,128 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                     // for them (suite-verified neutrality).
                     let psx = hmax / comp.hx
                     let psy = vmax / comp.vy
-                    let pmcu = 0u64
-                    while pmcu < atot_mcu {
-                        if dri > 0u64 && pmcu > 0u64 && pmcu % dri == 0u64 {
-                            rst_i = ja_restart_seek(bytes, rst_pos, rst_i, mut jpos, mut jzf, mut jas, mut err)
-                            if gt_fail(err) {
-                                return .None
-                            }
-                            ja_zero_stats(mut ac_stats, atbl, 256u64)
+                    let gbx = prog_bx[cidx]
+                    let gby = prog_by[cidx]
+                    let pvisit = 0u64
+                    let pby = 0u64
+                    while pby < gby {
+                        if pby * 8u64 * psy >= fh {
+                            break
                         }
-                        let pmx = pmcu % amxn
-                        let pmy = pmcu / amxn
-                        let pbr = 0u64
-                        while pbr < comp.vy {
-                            if (pmy * comp.vy + pbr) * 8u64 * psy >= fh {
+                        let pbx = 0u64
+                        while pbx < gbx {
+                            if pbx * 8u64 * psx >= fw {
                                 break
                             }
-                            let pbc = 0u64
-                            while pbc < comp.hx {
-                                if (pmx * comp.hx + pbc) * 8u64 * psx >= fw {
+                            // PART 39: per-BLOCK restart cadence (see the
+                            // Huffman lane's AC branch note).
+                            if dri > 0u64 && pvisit > 0u64 && pvisit % dri == 0u64 {
+                                rst_i = ja_restart_seek(bytes, rst_pos, rst_i, mut jpos, mut jzf, mut jas, mut err)
+                                if gt_fail(err) {
+                                    return .None
+                                }
+                                ja_zero_stats(mut ac_stats, atbl, 256u64)
+                            }
+                            let boff = prog_off[cidx] + (pby * gbx + pbx) * 64u64
+                            let k = ass
+                            while k <= ase {
+                                let sbase = atbl * 256u64 + 3u64 * (k - 1u64)
+                                let eob = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, sbase, 4096u64, aritab, mut err)
+                                if gt_fail(err) {
+                                    return .None
+                                }
+                                if eob != 0u64 {
                                     break
                                 }
-                                let pbx = pmx * comp.hx + pbc
-                                let pby = pmy * comp.vy + pbr
-                                let boff = prog_off[cidx] + (pby * prog_bx[cidx] + pbx) * 64u64
-                                let k = ass
-                                while k <= ase {
-                                    let sbase = atbl * 256u64 + 3u64 * (k - 1u64)
-                                    let eob = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, sbase, 4096u64, aritab, mut err)
+                                while true {
+                                    let rz = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, sbase + 1u64, 4096u64, aritab, mut err)
                                     if gt_fail(err) {
                                         return .None
                                     }
-                                    if eob != 0u64 {
+                                    if rz != 0u64 {
                                         break
                                     }
-                                    while true {
-                                        let rz = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, sbase + 1u64, 4096u64, aritab, mut err)
-                                        if gt_fail(err) {
-                                            return .None
-                                        }
-                                        if rz != 0u64 {
-                                            break
-                                        }
-                                        sbase = sbase + 3u64
-                                        k = k + 1u64
-                                        if k > ase {
-                                            err = JPEG_E_ARITH
-                                            return .None
-                                        }
-                                    }
-                                    let sign = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut fixed_bin, 0u64, 1u64, aritab, mut err)
-                                    if gt_fail(err) {
-                                        return .None
-                                    }
-                                    let cbase = sbase + 2u64
-                                    let m = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, cbase, 4096u64, aritab, mut err)
-                                    if gt_fail(err) {
-                                        return .None
-                                    }
-                                    let moff_base = cbase
-                                    if m != 0u64 {
-                                        let g2 = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, cbase, 4096u64, aritab, mut err)
-                                        if gt_fail(err) {
-                                            return .None
-                                        }
-                                        if g2 != 0u64 {
-                                            m = m << 1u64
-                                            let eoff = atbl * 256u64
-                                            if k <= ack[atbl] {
-                                                eoff = eoff + 189u64
-                                            } else {
-                                                eoff = eoff + 217u64
-                                            }
-                                            while ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, eoff, 4096u64, aritab, mut err) != 0u64 {
-                                                m = m << 1u64
-                                                if m == 0x8000u64 {
-                                                    err = JPEG_E_ARITH
-                                                    return .None
-                                                }
-                                                eoff = eoff + 1u64
-                                            }
-                                            moff_base = eoff
-                                        }
-                                    }
-                                    let v = m
-                                    let moff = moff_base + 14u64
-                                    let mm = m
-                                    while mm > 0u64 {
-                                        mm = mm >> 1u64
-                                        if mm == 0u64 {
-                                            break
-                                        }
-                                        let mb = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, moff, 4096u64, aritab, mut err)
-                                        if gt_fail(err) {
-                                            return .None
-                                        }
-                                        if mb != 0u64 {
-                                            v = v | mm
-                                        }
-                                    }
-                                    v = v + 1u64
-                                    let sv = v.to_i64()
-                                    if sign == 1u64 {
-                                        sv = 0i64 - sv
-                                    }
-                                    prog_blocks[boff + zscan[k]] = ja_pt_coef(sv, aal)
+                                    sbase = sbase + 3u64
                                     k = k + 1u64
+                                    if k > ase {
+                                        err = JPEG_E_ARITH
+                                        return .None
+                                    }
                                 }
-                                pbc = pbc + 1u64
+                                let sign = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut fixed_bin, 0u64, 1u64, aritab, mut err)
+                                if gt_fail(err) {
+                                    return .None
+                                }
+                                let cbase = sbase + 2u64
+                                let m = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, cbase, 4096u64, aritab, mut err)
+                                if gt_fail(err) {
+                                    return .None
+                                }
+                                let moff_base = cbase
+                                if m != 0u64 {
+                                    let g2 = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, cbase, 4096u64, aritab, mut err)
+                                    if gt_fail(err) {
+                                        return .None
+                                    }
+                                    if g2 != 0u64 {
+                                        m = m << 1u64
+                                        let eoff = atbl * 256u64
+                                        if k <= ack[atbl] {
+                                            eoff = eoff + 189u64
+                                        } else {
+                                            eoff = eoff + 217u64
+                                        }
+                                        while ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, eoff, 4096u64, aritab, mut err) != 0u64 {
+                                            m = m << 1u64
+                                            if m == 0x8000u64 {
+                                                err = JPEG_E_ARITH
+                                                return .None
+                                            }
+                                            eoff = eoff + 1u64
+                                        }
+                                        moff_base = eoff
+                                    }
+                                }
+                                let v = m
+                                let moff = moff_base + 14u64
+                                let mm = m
+                                while mm > 0u64 {
+                                    mm = mm >> 1u64
+                                    if mm == 0u64 {
+                                        break
+                                    }
+                                    let mb = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, moff, 4096u64, aritab, mut err)
+                                    if gt_fail(err) {
+                                        return .None
+                                    }
+                                    if mb != 0u64 {
+                                        v = v | mm
+                                    }
+                                }
+                                v = v + 1u64
+                                let sv = v.to_i64()
+                                if sign == 1u64 {
+                                    sv = 0i64 - sv
+                                }
+                                prog_blocks[boff + zscan[k]] = ja_pt_coef(sv, aal)
+                                k = k + 1u64
                             }
-                            pbr = pbr + 1u64
+                            pbx = pbx + 1u64
+                            pvisit = pvisit + 1u64
                         }
-                        pmcu = pmcu + 1u64
+                        pby = pby + 1u64
                     }
                 } else {
-                    // ---- AC_refine: the reference's kex approach (NOT the
-                    // Huffman lane's EOBRUN continuation): kex = the highest
-                    // k in [1..Se] holding a nonzero coefficient; the EOB
-                    // decision is read only for k > kex; per k: previously-
-                    // nonzero -> correction bit (ADD, not OR); newly-nonzero
-                    // -> sign via the bypass bin; else advance (decode_mcu_
-                    // AC_refine). ----
+                    // ---- AC_refine: NATURAL-RASTER block order over the
+                    // component's own block grid (row-major) - the libjpeg-turbo
+                    // per_scan_setup geometry (PART 39 DEFECT-B FIX; full
+                    // mechanism note at the Huffman lane's AC branch). The
+                    // reference's kex approach (NOT the Huffman lane's EOBRUN
+                    // continuation): kex = the highest k in [1..Se] holding a
+                    // nonzero coefficient; the EOB decision is read only for
+                    // k > kex; per k: previously-nonzero -> correction bit
+                    // (ADD, not OR); newly-nonzero -> sign via the bypass bin;
+                    // else advance (decode_mcu_AC_refine). ----
                     let cidx = asel_c[0]
                     let comp = comps[cidx]
                     let atbl = comp.ta.to_u64()
@@ -8006,99 +8038,97 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                     // the break guards below keep the visit order in sync.
                     let psx = hmax / comp.hx
                     let psy = vmax / comp.vy
-                    let pmcu = 0u64
-                    while pmcu < atot_mcu {
-                        if dri > 0u64 && pmcu > 0u64 && pmcu % dri == 0u64 {
-                            rst_i = ja_restart_seek(bytes, rst_pos, rst_i, mut jpos, mut jzf, mut jas, mut err)
-                            if gt_fail(err) {
-                                return .None
-                            }
-                            ja_zero_stats(mut ac_stats, atbl, 256u64)
+                    let gbx = prog_bx[cidx]
+                    let gby = prog_by[cidx]
+                    let pvisit = 0u64
+                    let pby = 0u64
+                    while pby < gby {
+                        if pby * 8u64 * psy >= fh {
+                            break
                         }
-                        let pmx = pmcu % amxn
-                        let pmy = pmcu / amxn
-                        let pbr = 0u64
-                        while pbr < comp.vy {
-                            if (pmy * comp.vy + pbr) * 8u64 * psy >= fh {
+                        let pbx = 0u64
+                        while pbx < gbx {
+                            if pbx * 8u64 * psx >= fw {
                                 break
                             }
-                            let pbc = 0u64
-                            while pbc < comp.hx {
-                                if (pmx * comp.hx + pbc) * 8u64 * psx >= fw {
+                            // PART 39: per-BLOCK restart cadence (see the
+                            // Huffman lane's AC branch note).
+                            if dri > 0u64 && pvisit > 0u64 && pvisit % dri == 0u64 {
+                                rst_i = ja_restart_seek(bytes, rst_pos, rst_i, mut jpos, mut jzf, mut jas, mut err)
+                                if gt_fail(err) {
+                                    return .None
+                                }
+                                ja_zero_stats(mut ac_stats, atbl, 256u64)
+                            }
+                            let boff = prog_off[cidx] + (pby * gbx + pbx) * 64u64
+                            // kex: highest nonzero position in [1..Se].
+                            let kex = 0u64
+                            let kk = ase
+                            while kk > 0u64 {
+                                if prog_blocks[boff + zscan[kk]] != 0i64 {
+                                    kex = kk
                                     break
                                 }
-                                let pbx = pmx * comp.hx + pbc
-                                let pby = pmy * comp.vy + pbr
-                                let boff = prog_off[cidx] + (pby * prog_bx[cidx] + pbx) * 64u64
-                                // kex: highest nonzero position in [1..Se].
-                                let kex = 0u64
-                                let kk = ase
-                                while kk > 0u64 {
-                                    if prog_blocks[boff + zscan[kk]] != 0i64 {
-                                        kex = kk
+                                kk = kk - 1u64
+                            }
+                            let k = ass
+                            while k <= ase {
+                                let sbase = atbl * 256u64 + 3u64 * (k - 1u64)
+                                if k > kex {
+                                    let eob = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, sbase, 4096u64, aritab, mut err)
+                                    if gt_fail(err) {
+                                        return .None
+                                    }
+                                    if eob != 0u64 {
                                         break
                                     }
-                                    kk = kk - 1u64
                                 }
-                                let k = ass
-                                while k <= ase {
-                                    let sbase = atbl * 256u64 + 3u64 * (k - 1u64)
-                                    if k > kex {
-                                        let eob = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, sbase, 4096u64, aritab, mut err)
+                                loop {
+                                    let nat = zscan[k]
+                                    let cur = prog_blocks[boff + nat]
+                                    if cur != 0i64 {
+                                        let cb = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, sbase + 2u64, 4096u64, aritab, mut err)
                                         if gt_fail(err) {
                                             return .None
                                         }
-                                        if eob != 0u64 {
-                                            break
-                                        }
-                                    }
-                                    loop {
-                                        let nat = zscan[k]
-                                        let cur = prog_blocks[boff + nat]
-                                        if cur != 0i64 {
-                                            let cb = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, sbase + 2u64, 4096u64, aritab, mut err)
-                                            if gt_fail(err) {
-                                                return .None
-                                            }
-                                            if cb != 0u64 {
-                                                if cur < 0i64 {
-                                                    prog_blocks[boff + nat] = cur + m1
-                                                } else {
-                                                    prog_blocks[boff + nat] = cur + p1
-                                                }
-                                            }
-                                            break
-                                        }
-                                        let nz = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, sbase + 1u64, 4096u64, aritab, mut err)
-                                        if gt_fail(err) {
-                                            return .None
-                                        }
-                                        if nz != 0u64 {
-                                            let sb = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut fixed_bin, 0u64, 1u64, aritab, mut err)
-                                            if gt_fail(err) {
-                                                return .None
-                                            }
-                                            if sb != 0u64 {
-                                                prog_blocks[boff + nat] = m1
+                                        if cb != 0u64 {
+                                            if cur < 0i64 {
+                                                prog_blocks[boff + nat] = cur + m1
                                             } else {
-                                                prog_blocks[boff + nat] = p1
+                                                prog_blocks[boff + nat] = cur + p1
                                             }
-                                            break
                                         }
-                                        sbase = sbase + 3u64
-                                        k = k + 1u64
-                                        if k > ase {
-                                            err = JPEG_E_ARITH
+                                        break
+                                    }
+                                    let nz = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut ac_stats, sbase + 1u64, 4096u64, aritab, mut err)
+                                    if gt_fail(err) {
+                                        return .None
+                                    }
+                                    if nz != 0u64 {
+                                        let sb = ja_decode(bytes, span_end, mut jpos, mut jzf, mut jas, mut fixed_bin, 0u64, 1u64, aritab, mut err)
+                                        if gt_fail(err) {
                                             return .None
                                         }
+                                        if sb != 0u64 {
+                                            prog_blocks[boff + nat] = m1
+                                        } else {
+                                            prog_blocks[boff + nat] = p1
+                                        }
+                                        break
                                     }
+                                    sbase = sbase + 3u64
                                     k = k + 1u64
+                                    if k > ase {
+                                        err = JPEG_E_ARITH
+                                        return .None
+                                    }
                                 }
-                                pbc = pbc + 1u64
+                                k = k + 1u64
                             }
-                            pbr = pbr + 1u64
+                            pbx = pbx + 1u64
+                            pvisit = pvisit + 1u64
                         }
-                        pmcu = pmcu + 1u64
+                        pby = pby + 1u64
                     }
                 }
             } else {
@@ -8301,194 +8331,176 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                         pmcu = pmcu + 1u64
                     }
                 } else {
-                    // ---- AC scan (single component): MCU-interleaved block
-                    // order (frame-MCU raster, the component's hx x vy blocks
-                    // per MCU) - the libjpeg-turbo consume_data visit order.
+                    // ---- AC scan (single component): NATURAL-RASTER block
+                    // order over the component's own block grid - block row
+                    // outer, block column inner (row-major). PART 39 DEFECT-B
+                    // FIX: this lane previously visited in frame-MCU-INTERLEAVED
+                    // order (the component's hx x vy blocks per frame MCU);
+                    // libjpeg-turbo's per_scan_setup gives single-component
+                    // scans ONE BLOCK per "MCU" over the component's own
+                    // width_in_blocks x height_in_blocks grid (MCUs_per_row =
+                    // width_in_blocks, row-major), so the two orders diverge
+                    // exactly when the component's vy >= 2 (its block rows are
+                    // grouped two-per-frame-MCU-row here but emitted one-row-at-
+                    // a-time by the encoder) - misassigning AC coefficients
+                    // between blocks (R162 Defect B: the X12 Y(1,2) / XMIX
+                    // Cb(1,2) progressive witnesses; DC-exact, MCU-row-0-localized,
+                    // visit-order-independent - all now explained). The interleaved
+                    // scans (DC_first/DC_refine/baseline/SOF9) keep the frame-MCU
+                    // order - that IS the reference order for them.
                     let cidx = sel_c[0]
                     let comp = comps[cidx]
-                    let phx = comp.hx
-                    let pvy = comp.vy
                     // PART 38 DEFECT-A FIX: progressive AC scans omit the
                     // entirely-out-of-image blocks (see the arithmetic lane's
                     // AC_first branch for the full measured-contract note);
-                    // the skip set is a monotone suffix, so the break guards
-                    // below keep the visit order in sync.
+                    // the skip set stays a monotone suffix in this row-major
+                    // order (block rows ascend; within a row the kept columns
+                    // are a prefix), so the break guards below keep the visit
+                    // order in sync.
                     let psx = hmax / comp.hx
                     let psy = vmax / comp.vy
                     let act = dhts[pakt]
-                    let pmcu = 0u64
-                    while pmcu < ptot_mcu {
-                        if dri > 0u64 && pmcu > 0u64 && pmcu % dri == 0u64 {
-                            if prst_i >= rst_pos.len() {
-                                err = JPEG_E_TRUNC
-                                return .None
-                            }
-                            let rp = rst_pos[prst_i]
-                            if bytes[rp] != 0xFFu8 || bytes[rp + 1u64] < 0xD0u8 || bytes[rp + 1u64] > 0xD7u8 {
-                                err = JPEG_E_TRUNC
-                                return .None
-                            }
-                            pst.pos = rp + 2u64
-                            pst.cur = 0u64
-                            pst.bitidx = 0u64
-                            prst_i = prst_i + 1u64
-                            peob = 0u64
+                    let gbx = prog_bx[cidx]
+                    let gby = prog_by[cidx]
+                    let pvisit = 0u64
+                    let pby = 0u64
+                    while pby < gby {
+                        if pby * 8u64 * psy >= fh {
+                            break
                         }
-                        let pmx = pmcu % pmxn
-                        let pmy = pmcu / pmxn
-                        let pbr = 0u64
-                        while pbr < pvy {
-                            if (pmy * pvy + pbr) * 8u64 * psy >= fh {
+                        let pbx = 0u64
+                        while pbx < gbx {
+                            if pbx * 8u64 * psx >= fw {
                                 break
                             }
-                            let pbc = 0u64
-                            while pbc < phx {
-                                if (pmx * phx + pbc) * 8u64 * psx >= fw {
-                                    break
+                            // PART 39: the restart cadence is per-BLOCK now
+                            // (libjpeg decrements restarts_to_go per decode_mcu
+                            // call = per block for single-component scans); for
+                            // the 1x1-sampled witnesses pvisit == the old
+                            // frame-MCU counter, so no witness changes.
+                            if dri > 0u64 && pvisit > 0u64 && pvisit % dri == 0u64 {
+                                if prst_i >= rst_pos.len() {
+                                    err = JPEG_E_TRUNC
+                                    return .None
                                 }
-                                let pbx = pmx * phx + pbc
-                                let pby = pmy * pvy + pbr
-                                let boff = prog_off[cidx] + (pby * prog_bx[cidx] + pbx) * 64u64
-                                if pah == 0u64 {
-                                    // ---- AC_first: run/level + category, the
-                                    // value point-transformed (<< Al). EOBRUN
-                                    // compresses runs of all-zero blocks. ----
-                                    if peob > 0u64 {
-                                        peob = peob - 1u64
-                                    } else {
-                                        let pk = pss
-                                        while pk <= pse {
-                                            let rs = jpeg_huff_sym(act, bytes, span_end, mut pst, mut err)
-                                            if gt_fail(err) {
-                                                return .None
-                                            }
-                                            let run = rs >> 4u64
-                                            let lev = rs & 15u64
-                                            if lev > 0u64 {
-                                                let kk = pk + run
-                                                if kk > 63u64 {
-                                                    err = JPEG_E_HUFF
-                                                    return .None
-                                                }
-                                                let lv = jb_bits(bytes, span_end, lev, mut pst, mut err)
-                                                if gt_fail(err) {
-                                                    return .None
-                                                }
-                                                let val = lv.to_i64()
-                                                let sval = if lv < (1u64 << (lev - 1u64)) {
-                                                    val - ((1u64 << lev) - 1u64).to_i64()
-                                                } else {
-                                                    val
-                                                }
-                                                let nat = zscan[kk]
-                                                prog_blocks[boff + nat] = sval << pal_i
-                                                // Advance past the run AND the
-                                                // placed coefficient (jdphuff.c:
-                                                // k += r, then the for-loop k++).
-                                                pk = kk + 1u64
-                                            } else if run == 15u64 {
-                                                // ZRL: skip 15 zeros + the
-                                                // for-loop increment (k += 15, k++).
-                                                pk = pk + 16u64
-                                            } else {
-                                                peob = 1u64 << run
-                                                if run > 0u64 {
-                                                    let eb = jb_bits(bytes, span_end, run, mut pst, mut err)
-                                                    if gt_fail(err) {
-                                                        return .None
-                                                    }
-                                                    peob = peob + eb
-                                                }
-                                                peob = peob - 1u64
-                                                break
-                                            }
-                                        }
-                                    }
+                                let rp = rst_pos[prst_i]
+                                if bytes[rp] != 0xFFu8 || bytes[rp + 1u64] < 0xD0u8 || bytes[rp + 1u64] > 0xD7u8 {
+                                    err = JPEG_E_TRUNC
+                                    return .None
+                                }
+                                pst.pos = rp + 2u64
+                                pst.cur = 0u64
+                                pst.bitidx = 0u64
+                                prst_i = prst_i + 1u64
+                                peob = 0u64
+                            }
+                            let boff = prog_off[cidx] + (pby * gbx + pbx) * 64u64
+                            if pah == 0u64 {
+                                // ---- AC_first: run/level + category, the
+                                // value point-transformed (<< Al). EOBRUN
+                                // compresses runs of all-zero blocks. ----
+                                if peob > 0u64 {
+                                    peob = peob - 1u64
                                 } else {
-                                    // ---- AC_refine: the point-transform
-                                    // correction-bit algorithm (jdphuff.c
-                                    // decode_mcu_AC_refine). k is carried from
-                                    // the decode loop into the EOB-continuation
-                                    // loop (set once, never reset). ----
                                     let pk = pss
-                                    if peob == 0u64 {
-                                        while pk <= pse {
-                                            let rs = jpeg_huff_sym(act, bytes, span_end, mut pst, mut err)
+                                    while pk <= pse {
+                                        let rs = jpeg_huff_sym(act, bytes, span_end, mut pst, mut err)
+                                        if gt_fail(err) {
+                                            return .None
+                                        }
+                                        let run = rs >> 4u64
+                                        let lev = rs & 15u64
+                                        if lev > 0u64 {
+                                            let kk = pk + run
+                                            if kk > 63u64 {
+                                                err = JPEG_E_HUFF
+                                                return .None
+                                            }
+                                            let lv = jb_bits(bytes, span_end, lev, mut pst, mut err)
                                             if gt_fail(err) {
                                                 return .None
                                             }
-                                            let run = (rs >> 4u64).to_i64()
-                                            let lev = rs & 15u64
-                                            if lev == 0u64 && run != 15i64 {
-                                                // EOB: buffer the run, stop here.
-                                                // NOTE: unlike AC_first, the
-                                                // AC_refine EOB does NOT decrement
-                                                // here - jdphuff.c decrements
-                                                // EOBRUN only in the continuation
-                                                // block below (the current band is
-                                                // NOT "processed at this moment").
-                                                peob = 1u64 << run.to_u64()
-                                                if run > 0i64 {
-                                                    let eb = jb_bits(bytes, span_end, run.to_u64(), mut pst, mut err)
-                                                    if gt_fail(err) {
-                                                        return .None
-                                                    }
-                                                    peob = peob + eb
-                                                }
-                                                break
+                                            let val = lv.to_i64()
+                                            let sval = if lv < (1u64 << (lev - 1u64)) {
+                                                val - ((1u64 << lev) - 1u64).to_i64()
+                                            } else {
+                                                val
                                             }
-                                            let sval = 0i64
-                                            if lev > 0u64 {
-                                                // newly nonzero: read the sign bit.
-                                                let sb = jb_bit(bytes, span_end, mut pst, mut err)
+                                            let nat = zscan[kk]
+                                            prog_blocks[boff + nat] = sval << pal_i
+                                            // Advance past the run AND the
+                                            // placed coefficient (jdphuff.c:
+                                            // k += r, then the for-loop k++).
+                                            pk = kk + 1u64
+                                        } else if run == 15u64 {
+                                            // ZRL: skip 15 zeros + the
+                                            // for-loop increment (k += 15, k++).
+                                            pk = pk + 16u64
+                                        } else {
+                                            peob = 1u64 << run
+                                            if run > 0u64 {
+                                                let eb = jb_bits(bytes, span_end, run, mut pst, mut err)
                                                 if gt_fail(err) {
                                                     return .None
                                                 }
-                                                if sb == 1u64 {
-                                                    sval = pp1
-                                                } else {
-                                                    sval = pm1
-                                                }
+                                                peob = peob + eb
                                             }
-                                            // Advance over already-nonzero
-                                            // (correction bits) and still-zero
-                                            // coefficients; stop at the target.
-                                            let mut_run = run
-                                            while true {
-                                                let nat = zscan[pk]
-                                                if prog_blocks[boff + nat] != 0i64 {
-                                                    let cb = jb_bit(bytes, span_end, mut pst, mut err)
-                                                    if gt_fail(err) {
-                                                        return .None
-                                                    }
-                                                    if cb == 1u64 && (prog_blocks[boff + nat] & pp1) == 0i64 {
-                                                        if prog_blocks[boff + nat] >= 0i64 {
-                                                            prog_blocks[boff + nat] = prog_blocks[boff + nat] + pp1
-                                                        } else {
-                                                            prog_blocks[boff + nat] = prog_blocks[boff + nat] + pm1
-                                                        }
-                                                    }
-                                                } else {
-                                                    mut_run = mut_run - 1i64
-                                                    if mut_run < 0i64 {
-                                                        break
-                                                    }
-                                                }
-                                                pk = pk + 1u64
-                                                if pk > pse {
-                                                    break
-                                                }
-                                            }
-                                            if lev > 0u64 {
-                                                prog_blocks[boff + zscan[pk]] = sval
-                                            }
-                                            pk = pk + 1u64
+                                            peob = peob - 1u64
+                                            break
                                         }
                                     }
-                                    if peob > 0u64 {
-                                        // EOB continuation: append correction
-                                        // bits to the remaining nonzero coefs.
-                                        while pk <= pse {
+                                }
+                            } else {
+                                // ---- AC_refine: the point-transform
+                                // correction-bit algorithm (jdphuff.c
+                                // decode_mcu_AC_refine). k is carried from
+                                // the decode loop into the EOB-continuation
+                                // loop (set once, never reset). ----
+                                let pk = pss
+                                if peob == 0u64 {
+                                    while pk <= pse {
+                                        let rs = jpeg_huff_sym(act, bytes, span_end, mut pst, mut err)
+                                        if gt_fail(err) {
+                                            return .None
+                                        }
+                                        let run = (rs >> 4u64).to_i64()
+                                        let lev = rs & 15u64
+                                        if lev == 0u64 && run != 15i64 {
+                                            // EOB: buffer the run, stop here.
+                                            // NOTE: unlike AC_first, the
+                                            // AC_refine EOB does NOT decrement
+                                            // here - jdphuff.c decrements
+                                            // EOBRUN only in the continuation
+                                            // block below (the current band is
+                                            // NOT "processed at this moment").
+                                            peob = 1u64 << run.to_u64()
+                                            if run > 0i64 {
+                                                let eb = jb_bits(bytes, span_end, run.to_u64(), mut pst, mut err)
+                                                if gt_fail(err) {
+                                                    return .None
+                                                }
+                                                peob = peob + eb
+                                            }
+                                            break
+                                        }
+                                        let sval = 0i64
+                                        if lev > 0u64 {
+                                            // newly nonzero: read the sign bit.
+                                            let sb = jb_bit(bytes, span_end, mut pst, mut err)
+                                            if gt_fail(err) {
+                                                return .None
+                                            }
+                                            if sb == 1u64 {
+                                                sval = pp1
+                                            } else {
+                                                sval = pm1
+                                            }
+                                        }
+                                        // Advance over already-nonzero
+                                        // (correction bits) and still-zero
+                                        // coefficients; stop at the target.
+                                        let mut_run = run
+                                        while true {
                                             let nat = zscan[pk]
                                             if prog_blocks[boff + nat] != 0i64 {
                                                 let cb = jb_bit(bytes, span_end, mut pst, mut err)
@@ -8502,17 +8514,50 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                                                         prog_blocks[boff + nat] = prog_blocks[boff + nat] + pm1
                                                     }
                                                 }
+                                            } else {
+                                                mut_run = mut_run - 1i64
+                                                if mut_run < 0i64 {
+                                                    break
+                                                }
                                             }
                                             pk = pk + 1u64
+                                            if pk > pse {
+                                                break
+                                            }
                                         }
-                                        peob = peob - 1u64
+                                        if lev > 0u64 {
+                                            prog_blocks[boff + zscan[pk]] = sval
+                                        }
+                                        pk = pk + 1u64
                                     }
                                 }
-                                pbc = pbc + 1u64
+                                if peob > 0u64 {
+                                    // EOB continuation: append correction
+                                    // bits to the remaining nonzero coefs.
+                                    while pk <= pse {
+                                        let nat = zscan[pk]
+                                        if prog_blocks[boff + nat] != 0i64 {
+                                            let cb = jb_bit(bytes, span_end, mut pst, mut err)
+                                            if gt_fail(err) {
+                                                return .None
+                                            }
+                                            if cb == 1u64 && (prog_blocks[boff + nat] & pp1) == 0i64 {
+                                                if prog_blocks[boff + nat] >= 0i64 {
+                                                    prog_blocks[boff + nat] = prog_blocks[boff + nat] + pp1
+                                                } else {
+                                                    prog_blocks[boff + nat] = prog_blocks[boff + nat] + pm1
+                                                }
+                                            }
+                                        }
+                                        pk = pk + 1u64
+                                    }
+                                    peob = peob - 1u64
+                                }
                             }
-                            pbr = pbr + 1u64
+                            pbx = pbx + 1u64
+                            pvisit = pvisit + 1u64
                         }
-                        pmcu = pmcu + 1u64
+                        pby = pby + 1u64
                     }
                 }
             }

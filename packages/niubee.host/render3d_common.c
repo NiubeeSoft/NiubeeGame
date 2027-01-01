@@ -13969,9 +13969,12 @@ static const char kSkinRenderWgsl[] =
     // (the fs_mesh_pbr EMI construction's bindings, mirrored). fs_skin consumes
     // them ONLY under the su.emislot gate (DEFAULT OFF = never sampled - the
     // default-state degeneracy is structural, not a white-texel coincidence).
-    // The alpha/uv1 sibling variants SHARE this layout but declare only bindings
-    // 0-6 - the extra entries are unused-by-those-shaders legal WebGPU (the PBR
-    // lane's 13-entry layout with unused entries, pre-verified on this stack).
+    // As of Arc C deepening part 34 the alpha/uv1/alpha-uv1 BINARY siblings also
+    // declare bindings 7/8 and consume the EMI slot under the SAME su.emislot
+    // gate (they SHARE this layout + g_3d_skinr_bg, so the extension is WGSL-only
+    // with ZERO new capture sites). The spare-entry legality that made the R162
+    // layout extension safe (the PBR lane's 13-entry layout with unused entries,
+    // pre-verified on this stack) now covers all four binary siblings uniformly.
     "@group(0) @binding(7) var emi_tex: texture_2d<f32>;\n"
     "@group(0) @binding(8) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
@@ -14049,7 +14052,7 @@ static const char kSkinRenderAlphaWgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> su: SkinU;\n"
@@ -14059,6 +14062,15 @@ static const char kSkinRenderAlphaWgsl[] =
     "@group(0) @binding(4) var<uniform> matu: MatU;\n"
     "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(6) var samp: sampler;\n"
+    // Arc C deepening part 34 (other-skin-variant EMI consumption): bindings 7/8
+    // carry the EMI slot texture + sampler - the R162 base-stage construction
+    // mirrored onto this sibling. The SHARED g_3d_skinr_bgl layout + g_3d_skinr_bg
+    // already bind them (the R162 9-entry extension - ZERO new capture sites);
+    // fs_skin_alpha consumes them ONLY under the su.emislot gate (DEFAULT OFF =
+    // never sampled - the structural default-state degeneracy, not a white-texel
+    // coincidence).
+    "@group(0) @binding(7) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(8) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -14076,7 +14088,18 @@ static const char kSkinRenderAlphaWgsl[] =
     "    var alb = su.color.rgb;\n"
     "    var cov = su.color.a;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 34 (EMI slot consumption): the R162 base-stage term
+    // VERBATIM (ONE sample feeds all three channels; emv = factor x texel.rgb).
+    // The sample sits INSIDE the emislot gate (DEFAULT OFF = the texture is NEVER
+    // sampled - zero new GPU work, byte-identical output) and BEFORE the unlit
+    // early return, so the multiplied emv rides EVERY return path (emission is not
+    // a light - it survives unlit). EMI rides i.uv (the R162 base coordinate -
+    // the mesh lane keeps the EMI UV route independent of the base route via its
+    // emi_uv1 knob; this lane has no such knob, so the base coordinate is the
+    // faithful mirror). The white-default EMI texel reduces the multiply to emv
+    // IEEE-exactly even when the gate is ON (a second neutrality layer).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
@@ -14122,7 +14145,7 @@ static const char kSkinRenderUv1Wgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> su: SkinU;\n"
@@ -14132,6 +14155,15 @@ static const char kSkinRenderUv1Wgsl[] =
     "@group(0) @binding(4) var<uniform> matu: MatU;\n"
     "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(6) var samp: sampler;\n"
+    // Arc C deepening part 34 (other-skin-variant EMI consumption): bindings 7/8
+    // carry the EMI slot texture + sampler - the R162 base-stage construction
+    // mirrored onto this sibling. The SHARED g_3d_skinr_bgl layout + g_3d_skinr_bg
+    // already bind them (the R162 9-entry extension - ZERO new capture sites);
+    // fs_skin_uv1 consumes them ONLY under the su.emislot gate (DEFAULT OFF =
+    // never sampled - the structural default-state degeneracy, not a white-texel
+    // coincidence).
+    "@group(0) @binding(7) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(8) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -14148,7 +14180,19 @@ static const char kSkinRenderUv1Wgsl[] =
     "    let texc = textureSample(tex, samp, i.uv1);\n"
     "    var alb = su.color.rgb;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 34 (EMI slot consumption): the R162 base-stage term
+    // VERBATIM (ONE sample feeds all three channels; emv = factor x texel.rgb).
+    // The sample sits INSIDE the emislot gate (DEFAULT OFF = zero new GPU work,
+    // byte-identical output) and BEFORE the unlit early return, so the multiplied
+    // emv rides EVERY return path. EMI rides i.uv - the R162 base coordinate -
+    // NOT i.uv1: the mesh lane keeps the EMI UV route independent of the base
+    // route via its emi_uv1 knob (this variant's base-atlas uv1 routing is the
+    // base_uv1 semantic, which does NOT extend to the EMI channel), and this lane
+    // carries no emi_uv1 knob, so the base coordinate is the faithful mirror. The
+    // white-default EMI texel reduces the multiply to emv IEEE-exactly even when
+    // the gate is ON (a second neutrality layer).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
@@ -14183,7 +14227,7 @@ static const char kSkinRenderAlphaUv1Wgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> su: SkinU;\n"
@@ -14193,6 +14237,15 @@ static const char kSkinRenderAlphaUv1Wgsl[] =
     "@group(0) @binding(4) var<uniform> matu: MatU;\n"
     "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(6) var samp: sampler;\n"
+    // Arc C deepening part 34 (other-skin-variant EMI consumption): bindings 7/8
+    // carry the EMI slot texture + sampler - the R162 base-stage construction
+    // mirrored onto this sibling. The SHARED g_3d_skinr_bgl layout + g_3d_skinr_bg
+    // already bind them (the R162 9-entry extension - ZERO new capture sites);
+    // fs_skin_alpha_uv1 consumes them ONLY under the su.emislot gate (DEFAULT OFF
+    // = never sampled - the structural default-state degeneracy, not a
+    // white-texel coincidence).
+    "@group(0) @binding(7) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(8) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -14210,7 +14263,19 @@ static const char kSkinRenderAlphaUv1Wgsl[] =
     "    var alb = su.color.rgb;\n"
     "    var cov = su.color.a;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 34 (EMI slot consumption): the R162 base-stage term
+    // VERBATIM (ONE sample feeds all three channels; emv = factor x texel.rgb).
+    // The sample sits INSIDE the emislot gate (DEFAULT OFF = zero new GPU work,
+    // byte-identical output) and BEFORE the unlit early return, so the multiplied
+    // emv rides EVERY return path. EMI rides i.uv - the R162 base coordinate -
+    // NOT i.uv1: the mesh lane keeps the EMI UV route independent of the base
+    // route via its emi_uv1 knob (this variant's base-atlas uv1 routing is the
+    // base_uv1 semantic, which does NOT extend to the EMI channel), and this lane
+    // carries no emi_uv1 knob, so the base coordinate is the faithful mirror. The
+    // white-default EMI texel reduces the multiply to emv IEEE-exactly even when
+    // the gate is ON (a second neutrality layer).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"

@@ -13783,3 +13783,264 @@ cmp "$WORK/cg1_run1.json" "$WORK/cg1.json" || { echo "FAIL: scenario CG saved JS
 cmp "$WORK/runCG/scene_editor.bmp" "$WORK/runCGb/scene_editor.bmp" || { echo "FAIL: scenario CG BMP not deterministic across runs"; exit 1; }
 cmp "$WORK/runCGlin/scene_editor.bmp" "$WORK/runCGlin2/scene_editor.bmp" || { echo "FAIL: scenario CG-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario CG green (blend-window property editing: grammar commit + undo byte-exact, LINEAR normalization round-trip byte-identical, interactive 'b' twin converges on the grammar path, five-press cycle returns to the linear seed, refusal battery (noblend/nowin/badline x3/semantic rc=1/play-lock x2) doc-untouched + strict exit, CUR readout pixel probe (105-byte confined diff, V:3 vs V:2.5), neutrality control, determinism (JSON + BMP))"
+
+# ---------------------------------------------------------------
+# Scenario CH (Arc D deepening part 43): BLEND-WINDOW SHAPE GRAMMAR TWIN -
+# the editblendwin gap-list item #1 post-R162 ("Blend window SHAPE grammar
+# twin - se_blend_edit remains drag-only; scripts cannot edit a window
+# without clear+re-add") landing its smallest well-defined next step. CG
+# (part 42) landed the EASE lane of blend-window property editing; the
+# window's START/DURATION still rode ONLY the part 18 edge-band drags +
+# part 19 body translate drag (both committing through core se_blend_edit -
+# no grammar/script path existed). CH lands the grammar twin RIDING THE
+# EXISTING applier: ONE new opcode (SE_OP_ANIM_BLENDEDIT = 46) + ONE new
+# grammar word (`animblendedit <node> <clipA> <clipB> <start> <duration>`,
+# exact 6-token arity, BOTH numerics required - the applier writes the full
+# window pair in one snapshot, so a partial form would need sentinel values
+# or dispatch-layer re-targeting; the required pair keeps the grammar 1:1
+# with se_blend_edit's signature and with animblend's own required numeric
+# pair) + the se_apply dispatch branch that calls se_blend_edit VERBATIM
+# (no new applier - the drag commit path and the scripted commit path
+# converge on ONE core surface by construction) + play-lock membership (the
+# animblendease uniformity precedent). Parse gates: the STRICT se_parse_num
+# on BOTH numerics (garbage/exponent/double-dot = badline); negative start
+# / non-positive duration parse as legal SHAPE but the OP refuses them (the
+# animseek responsibility split, animblend verbatim). Idempotent no-op rides
+# the applier: same start AND duration -> true, NO mutation, NO history.
+# CH1: the grammar commit moves the window (JSON fragment witness
+# "start":0.25,"duration":0.5), undo restores byte-exactly, determinism
+# rerun. CH2: the idempotent no-op - a second identical edit prints ok and
+# saves BYTE-IDENTICALLY to the first (no history entry - the oracle pins
+# the count precisely). CH3: the refusal battery - unknown-node/wrong-triple
+# semantic refusals, negative-start/zero-duration op refusals (legal SHAPE,
+# refused at the op), garbage/arity-underflow/arity-overflow badlines, the
+# play-lock freeze (reason=playing mid-play) - every refusal leaves the doc
+# untouched (pre == post cmp) and strict mode turns them into a failing
+# exit code. CH-pixels: the position-pinned pixel witness - at cursor t=1.0
+# the linear window [0.5,1.5] reads V:3 (midpoint) while the moved window
+# [0.25,0.75] reads V:4 (past the new end, pure B): the CUR readout row band
+# differs by EXACTLY the measured 93 bytes, and the violet window shade
+# SHIFTED LEFT by EXACTLY 68 px on BOTH edges (x[810,945] -> x[742,877],
+# the 0.25s leftward move at the measured 272 px/s timeline scale - the
+# original window was right-clipped at the 1.0s document end, so both states
+# render 0.5s-wide shades), and the FULL-FRAME diff (8229 bytes) is confined
+# to the two expected bands (CUR digits y[380,386] + shade rows y[396,415] -
+# NOTHING else changed: markers, chrome and preview stay byte-identical).
+# NEUTRALITY: the control run (seed + select + seek, zero animblendedit
+# invocations) saves byte-identically to the seed-only state; the feature is
+# additive by construction (a new opcode + a previously-badline parse branch
+# - the new word was unreachable from every pre-existing scenario), and the
+# part 18/19 drag paths ride the UNTOUCHED se_blend_edit applier (HEAD-vs-
+# current binary diffs on the drag scenarios pin them byte-identical).
+# TEETH (mutation targets, verified red-then-reverted): (1) drop the
+# SE_OP_ANIM_BLENDEDIT dispatch branch in se_apply -> the grammar line falls
+# through to the catch-all refusal (ch.script's ok marker vanishes, rc=1
+# fires, CH1's JSON fragment pin fails); (2) drop the play-lock membership
+# -> chref's reason=playing marker vanishes (the mid-play edit commits
+# instead) - both restored green.
+# ---------------------------------------------------------------
+cat > "$WORK/ch.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save SCENE_CHPRE
+select 0
+animseek 1.0
+animblendedit Box walk run 0.25 0.5
+save SCENE_CH1
+undo
+save SCENE_CHUNDO
+animblendedit Box walk run 0.25 0.5
+animblendedit Box walk run 0.25 0.5
+save SCENE_CHNOOP
+EOF
+cat > "$WORK/chref.script" <<EOF
+new
+add Box _ 0 0 0
+add Box2 _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save SCENE_CHREFPRE
+select 0
+animseek 1.0
+animblendedit Ghost walk run 0.25 0.5
+animblendedit Box noclipsuch run 0.25 0.5
+animblendedit Box walk run -1.0 0.5
+animblendedit Box walk run 0.5 0
+animblendedit Box walk run abc
+animblendedit Box walk run 0.25
+animblendedit Box walk run 0.25 0.5 extra
+animseek 0.0
+play
+animblendedit Box walk run 0.25 0.5
+stop
+save SCENE_CHREF
+EOF
+cat > "$WORK/chctrl.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+save SCENE_CHCTRL
+EOF
+cat > "$WORK/chlin.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+EOF
+cat > "$WORK/chmoved.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+animblendedit Box walk run 0.25 0.5
+EOF
+# NOTE: SCENE_CHREFPRE must be substituted BEFORE SCENE_CHREF (the shorter
+# token is a prefix of the longer one - order matters, the K scenario's lesson).
+sed -i '' -e "s|SCENE_CHREFPRE|$WORK/chref_pre.json|" -e "s|SCENE_CHREF|$WORK/ch_ref.json|" -e "s|SCENE_CHPRE|$WORK/ch_pre.json|" -e "s|SCENE_CHUNDO|$WORK/ch_undo.json|" -e "s|SCENE_CHNOOP|$WORK/ch_noop.json|" -e "s|SCENE_CHCTRL|$WORK/ch_ctrl.json|" -e "s|SCENE_CH1|$WORK/ch1.json|" "$WORK/ch.script" "$WORK/chref.script" "$WORK/chctrl.script" 2>/dev/null || sed -i -e "s|SCENE_CHREFPRE|$WORK/chref_pre.json|" -e "s|SCENE_CHREF|$WORK/ch_ref.json|" -e "s|SCENE_CHPRE|$WORK/ch_pre.json|" -e "s|SCENE_CHUNDO|$WORK/ch_undo.json|" -e "s|SCENE_CHNOOP|$WORK/ch_noop.json|" -e "s|SCENE_CHCTRL|$WORK/ch_ctrl.json|" -e "s|SCENE_CH1|$WORK/ch1.json|" "$WORK/ch.script" "$WORK/chref.script" "$WORK/chctrl.script"
+mkdir -p "$WORK/runCH" "$WORK/runCHref" "$WORK/runCHctrl" "$WORK/runCHlin" "$WORK/runCHmoved"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ch.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCH" "$APP" > "$WORK/ch.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/chref.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCHref" "$APP" > "$WORK/chref.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/chctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCHctrl" "$APP" > "$WORK/chctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/chlin.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCHlin" "$APP" > "$WORK/chlin.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/chmoved.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCHmoved" "$APP" > "$WORK/chmoved.out" 2>&1
+# CH1: the grammar commit moves the window; undo restores byte-exactly.
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.5,"duration":1.0}\]' "$WORK/ch_pre.json" || { echo "FAIL: scenario CH pre-edit blend not persisted at the seed window"; cat "$WORK/ch_pre.json"; exit 1; }
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.25,"duration":0.5}\]' "$WORK/ch1.json" || { echo "FAIL: animblendedit commit not persisted at the moved window"; cat "$WORK/ch1.json"; exit 1; }
+grep -q "^\[se\] ok line=[0-9]* op=animblendedit" "$WORK/ch.out" || { echo "FAIL: scenario CH animblendedit ok marker missing"; exit 1; }
+cmp "$WORK/ch_pre.json" "$WORK/ch_undo.json" || { echo "FAIL: scenario CH undo did not restore the pre-edit document byte-exactly"; exit 1; }
+# CH2: the idempotent no-op - the second identical edit saves byte-
+# identically to the first (same window -> true, NO history entry; the
+# oracle pins the history count precisely).
+cmp "$WORK/ch1.json" "$WORK/ch_noop.json" || { echo "FAIL: scenario CH no-op edit changed the saved document"; exit 1; }
+[ "$(grep -c '^\[se\] ok line=[0-9]* op=animblendedit' "$WORK/ch.out")" = "3" ] || { echo "FAIL: scenario CH expected 3 animblendedit ok markers (edit + no-op pair), got $(grep -c '^\[se\] ok line=[0-9]* op=animblendedit' "$WORK/ch.out")"; exit 1; }
+# CH3: the refusal battery - semantic refusals (unknown node / wrong triple
+# / negative start / zero duration), badlines (garbage numeric / arity
+# underflow / arity overflow), the play-lock freeze.
+grep -c "^\[se\] refused line=[0-9]* op=animblendedit rc=1" "$WORK/chref.out" | grep -q "^5$" || { echo "FAIL: scenario CH expected 5 semantic rc=1 refusals, got $(grep -c '^\[se\] refused line=[0-9]* op=animblendedit rc=1' "$WORK/chref.out")"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animblendedit Box walk run abc" "$WORK/chref.out" || { echo "FAIL: scenario CH garbage-numeric badline missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animblendedit Box walk run 0.25$" "$WORK/chref.out" || { echo "FAIL: scenario CH arity-underflow badline missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animblendedit Box walk run 0.25 0.5 extra" "$WORK/chref.out" || { echo "FAIL: scenario CH arity-overflow badline missing"; exit 1; }
+grep -q "^\[se\] refused op=animblendedit reason=playing" "$WORK/chref.out" || { echo "FAIL: scenario CH play-lock refusal missing"; exit 1; }
+cmp "$WORK/chref_pre.json" "$WORK/ch_ref.json" || { echo "FAIL: scenario CH refusals left a trace in the saved document"; exit 1; }
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/chref.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCHref" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/chrefstrict.out" 2>&1
+CHSTRICT_RC=$?
+set -e
+[ "$CHSTRICT_RC" != "0" ] || { echo "FAIL: scenario CH strict mode did not fail on refusals"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/ch.out" || { echo "FAIL: scenario CH not green"; tail -5 "$WORK/ch.out"; exit 1; }
+# Neutrality: the control run (zero animblendedit invocations) saves
+# byte-identically to the seed-only state (select/seek never touch the list).
+cmp "$WORK/ch_pre.json" "$WORK/ch_ctrl.json" || { echo "FAIL: CH control run diverged from the seed state (select/seek leaked?)"; exit 1; }
+# CH-pixels: the position-pinned probe. At cursor t=1.0 the linear window
+# [0.5,1.5] reads V:3 (midpoint w=0.5) while the moved window [0.25,0.75]
+# reads V:4 (past the new end, pure B). MEASURED on the binary first, then
+# pinned: the CUR readout row band y[378,390) x[640,956) differs by EXACTLY
+# 93 bytes; the violet shade (RGB 120,70,200) shifted LEFT by EXACTLY 68 px
+# on both edges (x[810,945] -> x[742,877]); the FULL-FRAME diff (8229 bytes)
+# is confined to the CUR-digit band y[380,386] + the shade band y[396,415].
+grep -q "^\[se\] checks green" "$WORK/chlin.out" || { echo "FAIL: scenario CH-pixels linear leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/chmoved.out" || { echo "FAIL: scenario CH-pixels moved leg not green"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def load(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    rowlen = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, rowlen
+def rows(data, off, w, h, rowlen, y0, y1, x0, x1):
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * rowlen
+        out += data[base + x0*3 : base + x1*3]
+    return bytes(out)
+lin_p = work + "/runCHlin/scene_editor.bmp"
+mov_p = work + "/runCHmoved/scene_editor.bmp"
+fa, off, w, h, rowlen = load(lin_p)
+fb = open(mov_p, 'rb').read()
+# CUR readout row band (CG convention): V:3 vs V:4 - different glyphs.
+cur_l = rows(fa, off, w, h, rowlen, 378, 390, 640, 956)
+cur_m = rows(fb, off, w, h, rowlen, 378, 390, 640, 956)
+assert cur_l != cur_m, "CUR readout identical across shape states (readout override inert?)"
+row_diff = sum(1 for i in range(len(cur_l)) if cur_l[i] != cur_m[i])
+full_diff = sum(1 for i in range(min(len(fa), len(fb))) if fa[i] != fb[i])
+print("CH CUR row diff=%d full-frame diff=%d" % (row_diff, full_diff))
+assert row_diff == 93, "CUR row diff wrong (expected the measured 93, got %d)" % row_diff
+assert full_diff == 8229, "full-frame diff wrong (expected the measured 8229, got %d)" % full_diff
+# Confinement: every differing row lives in the CUR-digit band y[380,386]
+# or the shade band y[396,415] - markers, chrome and preview stay identical.
+for y in range(h):
+    ba = off + (h - 1 - y) * rowlen
+    d = sum(1 for i in range(w * 3) if fa[ba + i] != fb[ba + i])
+    if d and not ((380 <= y <= 386) or (396 <= y <= 415)):
+        assert False, "diff escaped the expected bands at row %d (%d bytes)" % (y, d)
+# The violet shade SHIFTED LEFT by exactly 68 px on BOTH edges (the 0.25s
+# leftward move at the measured 272 px/s scale; the seed window was
+# right-clipped at the 1.0s document end, so both states render 0.5s-wide
+# shades - the shift, not the width, is the witness).
+V = (200, 70, 120)  # BLEND violet (120,70,200) RGB in BMP BGR order
+def shade_xrange(data):
+    xs = []
+    for y in range(396, 416):
+        base = off + (h - 1 - y) * rowlen
+        for x in range(w):
+            p = base + x * 3
+            if (data[p], data[p+1], data[p+2]) == V:
+                xs.append(x)
+    return (min(xs), max(xs), len(xs)) if xs else None
+sl = shade_xrange(fa)
+sm = shade_xrange(fb)
+assert sl is not None and sm is not None, "violet shade missing in a state"
+print("CH shade lin=%s moved=%s" % (str(sl), str(sm)))
+assert sl == (810, 945, 2712), "linear shade extent wrong (expected the measured (810, 945, 2712), got %s)" % (sl,)
+assert sm == (742, 877, 2720), "moved shade extent wrong (expected the measured (742, 877, 2720), got %s)" % (sm,)
+assert sl[0] - sm[0] == 68 and sl[1] - sm[1] == 68, "shade shift wrong (expected exactly 68 px on both edges)"
+PYEOF
+CHP_RC=$?
+set -e
+[ "$CHP_RC" = "0" ] || { echo "FAIL: scenario CH-pixels probe"; exit 1; }
+# Determinism: the CH1 + pixel-leg reruns byte-identical (JSON + BMP).
+cp "$WORK/ch1.json" "$WORK/ch1_run1.json"
+mkdir -p "$WORK/runCHb" "$WORK/runCHmoved2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ch.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCHb" "$APP" > "$WORK/chb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/chmoved.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCHmoved2" "$APP" > "$WORK/chmoved2.out" 2>&1
+cmp "$WORK/ch1_run1.json" "$WORK/ch1.json" || { echo "FAIL: scenario CH saved JSON not deterministic across runs"; exit 1; }
+cmp "$WORK/runCH/scene_editor.bmp" "$WORK/runCHb/scene_editor.bmp" || { echo "FAIL: scenario CH BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/runCHmoved/scene_editor.bmp" "$WORK/runCHmoved2/scene_editor.bmp" || { echo "FAIL: scenario CH-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario CH green (blend-window SHAPE grammar twin: animblendedit rides the existing se_blend_edit applier - grammar commit + undo byte-exact, idempotent no-op save-identical, refusal battery (semantic rc=1 x5/badline x3/play-lock) doc-untouched + strict exit, neutrality control, CUR readout pixel probe (93-byte diff, V:3 vs V:4), violet shade shifted exactly 68 px on both edges (x[810,945]->x[742,877]), full-frame diff confined to the CUR+shade bands (8229 bytes), determinism (JSON + BMP))"

@@ -12530,13 +12530,23 @@ pub const RB_VELS_BUDGET_MAX: u64 = 1024u64
     /// post-integration state (stiffness term + free constraint velocity).
     /// NOT simulation input - recomputed every substep before the solve.
     pub spring_bias: f32 = 0.0f32
-    /// B13 hinge lower angular bound (rad; has_limits gates).
+    /// B13 hinge lower angular bound (rad; has_limits gates). R163: the
+    /// PRISMATIC slide-limit lane REUSES this pair as its lower SLIDE bound
+    /// (metres along the slide axis - kind-dependent units; the hinge limit
+    /// lanes and the slide limit lanes are disjoint by kind gate, so a joint
+    /// reads the pair in exactly ONE unit system).
     pub lim_lo: f32 = 0.0f32
-    /// B13 hinge upper angular bound (rad; has_limits gates).
+    /// B13 hinge upper angular bound (rad; has_limits gates). R163: the
+    /// PRISMATIC slide-limit lane REUSES this pair as its upper SLIDE bound
+    /// (metres along the slide axis - see lim_lo's kind-dependent note).
     pub lim_hi: f32 = 0.0f32
-    /// B13 limits-enabled flag (hinges only; false = the original five-row
-    /// hinge, bit-identical). A bool lane because [lo, hi] with lo == hi is
-    /// a LEGAL range (a locked hinge) - no sentinel encoding exists.
+    /// B13 limits-enabled flag (hinges AND R163 prismatic sliders; false =
+    /// the original unlimited joint, bit-identical). A bool lane because
+    /// [lo, hi] with lo == hi is a LEGAL range (a locked hinge / a slider
+    /// pinned at one coordinate) - no sentinel encoding exists. The flag's
+    /// meaning is kind-scoped: the hinge limit lanes read it for hinges
+    /// (kind-gated), the slide limit lanes for prismatic sliders (kind-
+    /// gated), and no reader spans both kinds.
     pub has_limits: bool = false
     /// B13 hinge motor target speed (rad/s): the drive targets the hinge
     /// coordinate rate theta_dot = (omega_b - omega_a) . axis toward this
@@ -13300,6 +13310,32 @@ pub fn rigid_set_hinge_limits(mut w: RigidWorld, ji: u64, lo: f32, hi: f32) -> b
     return true
 }
 
+/// R163 PRISMATIC SLIDE LIMITS: bound a PRISMATIC (slider) joint's slide
+/// coordinate s = (pb - pa) . axis (side b's anchor displacement relative to
+/// side a's along the world-fixed slide axis; ZERO at creation - the API sets
+/// both anchors coincident) to [lo, hi] metres. The TRANSLATION TWIN of
+/// rigid_set_hinge_limits: it REUSES the same limit parameter surface
+/// (lim_lo/lim_hi/has_limits - no new field; the hinge and slide limit lanes
+/// are disjoint by kind gate, so the pair reads in exactly one unit system
+/// per joint). Validation: lo <= hi (the single gate also refuses NaN -
+/// comparisons against NaN are false); lo == hi is LEGAL (a slider pinned at
+/// one coordinate). UNLIKE the hinge angle (wrapped to (-pi, pi], single-
+/// revolution), the slide coordinate is UNWRAPPED (it rides the axis without
+/// bound), so [lo, hi] may span any travel range - there is no wrap contract.
+/// Mechanism: velocity-level outward-rate kills at the bounds (anticipatory
+/// RIGID_JOINT_SLOP band) + position-level slide projection back inside
+/// (translation along the axis, inverse-mass split, no velocity injected).
+/// Fail-closed refusals: out-of-range index, non-prismatic joint, lo > hi/NaN.
+pub fn rigid_set_prismatic_slide_limits(mut w: RigidWorld, ji: u64, lo: f32, hi: f32) -> bool {
+    if ji >= w.joints.len() { return false }
+    if !(lo <= hi) { return false }
+    if w.joints[ji].kind != RB_JOINT_PRISMATIC { return false }
+    w.joints[ji].lim_lo = lo
+    w.joints[ji].lim_hi = hi
+    w.joints[ji].has_limits = true
+    return true
+}
+
 /// B13 MOTORS: drive a HINGE joint's angular coordinate rate toward
 /// `target_speed` (rad/s; theta_dot = (omega_b - omega_a) . axis - Box2D
 /// revolute-motor convention; for a WORLD-anchored hinge side b IS the
@@ -13724,6 +13760,77 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: boo
             pi = pi + 1u64
         }
     }
+    // --- R163 PRISMATIC SLIDE LIMITS (velocity level): the TRANSLATION TWIN
+    // of the B13 hinge limit kill further below. A prismatic joint's slide
+    // coordinate s = (pb - pa) . axis (side b's anchor displacement relative
+    // to side a's along the world-fixed slide axis; ZERO at creation - the
+    // API sets both anchors coincident - and the position lane's slide-axis
+    // projection lets it ride through untouched) is bounded to [lim_lo,
+    // lim_hi] by this lane: when s sits at/past a bound (within
+    // RIGID_JOINT_SLOP, the anticipatory band) AND the slide rate points
+    // outward through it, kill the outward rate. Delivery is the tangent
+    // coincidence rows' template VERBATIM with dir = the slide axis (same
+    // effective mass ima + imb + ang_a + ang_b, same anchor-impulse
+    // application - linear + lever-arm angular terms; lambda = -c_dot/k with
+    // c_dot = (v_a - v_b) . axis drives the axial relative rate to exactly
+    // zero in one visit; for a COM-anchored slider r = 0 collapses the lever
+    // terms and the kill is a pure axial impulse). An inelastic stop: the
+    // removed KE is the impact loss, bounded by construction. Runs BEFORE the
+    // angular rows so their induced lever perturbation re-converges within
+    // the same visit (the tangent rows' alternation). The position pass
+    // carries s back inside the bounds (no energy injected there). Gated
+    // PRISMATIC-only: the limit parameter surface (lim_lo/lim_hi/has_limits)
+    // is the hinge limit lanes' - the translation twin REUSES it verbatim (no
+    // new field), and the kind gate keeps every hinge/ball/weld/distance
+    // joint untouched (provably neutral; rigid_set_prismatic_slide_limits is
+    // the sole writer for the kind). NO limit-ownership stand-down (the hinge
+    // kill's limit_owned gate): the slider never enters the banded direct-
+    // solve lane - its route is PHASE4-only and the chain union-find merges
+    // hinge/ball joints only - so limit_owned is structurally false for the
+    // kind and this sequential kill is the sole owner. ---
+    if (j.kind == RB_JOINT_PRISMATIC) && j.has_limits {
+        let s = v3_dot(v3_sub(pb, pa), j.axis)
+        let ba_l = w.bodies[j.a]
+        let va_l = v3(0.0f32, 0.0f32, 0.0f32)
+        let vb_l = v3(0.0f32, 0.0f32, 0.0f32)
+        if awake_a {
+            va_l = v3_add(ba_l.lin_vel, v3_cross(ba_l.ang_vel, r_a))
+        }
+        if awake_b {
+            let bb_l = w.bodies[j.b]
+            vb_l = v3_add(bb_l.lin_vel, v3_cross(bb_l.ang_vel, r_b))
+        }
+        // c_dot = (v_a - v_b) . axis (the coincidence-row convention); the
+        // slide rate s_dot = -c_dot. Outward past hi: s >= hi - slop AND
+        // s_dot > eps (c_dot < -eps); outward past lo: s <= lo + slop AND
+        // s_dot < -eps (c_dot > eps). The anticipatory-band shape is the
+        // hinge limit kill's verbatim.
+        let c_dot = v3_dot(v3_sub(va_l, vb_l), j.axis)
+        let at_hi = (s >= j.lim_hi - RIGID_JOINT_SLOP) && (c_dot < -RB_JOINT_VEL_EPS)
+        let at_lo = (s <= j.lim_lo + RIGID_JOINT_SLOP) && (c_dot > RB_JOINT_VEL_EPS)
+        if at_hi || at_lo {
+            let ang_a = if awake_a { rb_ang_term(ba_l.orient, ba_l.inv_inertia, r_a, j.axis) } else { 0.0f32 }
+            let ang_b = if awake_b { rb_ang_term(orient_b, inv_ib, r_b, j.axis) } else { 0.0f32 }
+            let k = ima + imb + ang_a + ang_b
+            if k > 0.0f32 {
+                let lambda = -c_dot / k
+                let jv = v3_scale(j.axis, lambda)
+                if awake_a {
+                    let ba2 = w.bodies[j.a]
+                    ba2.lin_vel = v3_add(ba2.lin_vel, v3_scale(jv, ima))
+                    ba2.ang_vel = v3_add(ba2.ang_vel, rb_inv_inertia_apply(ba2.orient, ba2.inv_inertia, v3_cross(r_a, jv)))
+                    w.bodies[j.a] = ba2
+                }
+                if awake_b {
+                    let bb2 = w.bodies[j.b]
+                    bb2.lin_vel = v3_sub(bb2.lin_vel, v3_scale(jv, imb))
+                    bb2.ang_vel = v3_sub(bb2.ang_vel, rb_inv_inertia_apply(bb2.orient, bb2.inv_inertia, v3_cross(r_b, jv)))
+                    w.bodies[j.b] = bb2
+                }
+                applied = true
+            }
+        }
+    }
     // --- Hinge rows 3..4: angular about the tangent basis (perpendicular
     // to the axis): pure torque impulses, equal and opposite. ---
     // R135 SPLIT: when the route predicate carries the BLOCK_ANG bit (the
@@ -14132,9 +14239,55 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) -> bool {
                 moved = true
             }
         }
+        // --- R163 PRISMATIC SLIDE LIMIT (position level): the TRANSLATION
+        // TWIN of the B13 limit-angle lane below. Clamp the slide coordinate
+        // s = (pb - pa) . axis into [lim_lo, lim_hi] by translating BOTH
+        // bodies along the slide axis (inverse-mass split, the distance
+        // lane's shape): body a moves +corr*share_a along the axis, body b
+        // moves -corr*share_b (share = inverse-mass fraction; frozen/sleeping
+        // sides take zero share - the world sentinel absorbs everything
+        // alone), net slide change = -corr (the excess removed; beta_j=1 lands
+        // it exactly on the bound). PURE translation along the axis: the
+        // PERPENDICULAR coincidence error is untouched (the displacement is
+        // axis-parallel, so e_perp is invariant) and the orientations are
+        // untouched (the rotational lock holds); NO velocity injected (the
+        // no-energy-injection philosophy extended to the slide sector). The
+        // deadband is RIGID_JOINT_SLOP (the limit-angle lane's verbatim):
+        // sub-deadband excess counts as satisfied. Gated PRISMATIC-only +
+        // has_limits - disjoint from the hinge limit-angle lane below by
+        // kind: provably neutral for every other kind. ---
+        if (j.kind == RB_JOINT_PRISMATIC) && j.has_limits {
+            let (pa_s, pb_s, _, _) = rb_joint_anchors(w, j)
+            let s = v3_dot(v3_sub(pb_s, pa_s), j.axis)
+            let excess_hi = s - j.lim_hi
+            let excess_lo = j.lim_lo - s
+            // At most one bound can be violated (lo <= hi validated); pick
+            // the violated one, signed as the slide excess to remove.
+            let excess = if excess_hi > RIGID_JOINT_SLOP { excess_hi } else { if excess_lo > RIGID_JOINT_SLOP { -excess_lo } else { 0.0f32 } }
+            if excess != 0.0f32 {
+                let corr = excess * beta_j
+                if ima > 0.0f32 {
+                    let ba = w.bodies[j.a]
+                    ba.pos = v3_add(ba.pos, v3_scale(j.axis, corr * ima / total))
+                    w.bodies[j.a] = ba
+                    moved = true
+                }
+                if imb > 0.0f32 {
+                    let bb = w.bodies[j.b]
+                    bb.pos = v3_sub(bb.pos, v3_scale(j.axis, corr * imb / total))
+                    w.bodies[j.b] = bb
+                    moved = true
+                }
+            }
+        }
         // --- B13 limit-angle lane (independent of the translation lane
-        // above: the angle can violate a bound with coincident anchors). ---
-        if j.has_limits {
+        // above: the angle can violate a bound with coincident anchors).
+        // R163: HINGE-gated explicitly - the prismatic slide limit has its
+        // own lane above (disjoint by kind), and has_limits was structurally
+        // hinge-only before the slide-limit lane reused the flag (the kind
+        // gate makes the contract explicit; neutral for every pre-R163 joint
+        // since has_limits was true for hinges only). ---
+        if (j.kind == RB_JOINT_HINGE) && j.has_limits {
             let ba = w.bodies[j.a]
             let ob = quat_identity()
             if j.b != RIGID_JOINT_WORLD {

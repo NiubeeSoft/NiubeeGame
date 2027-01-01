@@ -16802,6 +16802,242 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKQ4 texture gate OFF restore rc");
     CHECK(nh3d_error_gen() == skqgen0, "SKQ error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION SKR (Arc C deepening part 34): OTHER-SKIN-VARIANT EMI-SLOT
+    // CONSUMPTION - the bounded follow-up to R162's base-stage slice (SECTION
+    // SKQ). THE GAP ITEM (hostslotcons #1(a)): the alpha/uv1/alpha-uv1 BINARY
+    // siblings did NOT consume the EMI slot yet (only the base fs_skin did). THIS
+    // arc extends the R162 EMI construction to those three siblings. THE MECHANISM
+    // IS WGSL-ONLY: the three siblings SHARE the base stage's 9-entry bind-group
+    // layout (g_3d_skinr_bgl) + bind group (g_3d_skinr_bg - the R162 extension
+    // already binds emi_tex/emi_samp at 7/8), so each extension adds the binding
+    // declarations + the gated EMI term to that variant's WGSL string; ZERO new
+    // capture sites, ZERO new public symbols, ZERO C-side state. THE KNOB: the
+    // SAME su.emislot gate (the shared SkinU pad2 slot @104, DEFAULT OFF via
+    // nh3d_set_skin_emi_slot) - NEUTRALITY by construction (DEFAULT OFF = the
+    // sample never executes = byte-identical output; the white-default EMI texel
+    // reduces the multiply to emv IEEE-exactly even when ON). THE EMI UV ROUTE:
+    // the siblings sample the EMI slot at i.uv (the R162 base coordinate - the
+    // mesh lane keeps the EMI UV route independent of the base route via emi_uv1;
+    // this lane carries no such knob, so the base coordinate is the faithful
+    // mirror; the uv1 siblings' base-atlas uv1 routing is the base_uv1 semantic,
+    // which does NOT extend to the EMI channel). CARRIER per variant: UNLIT +
+    // BLACK su.color factor + texon OFF -> the fragment RGB = emv (algebraically
+    // isolated). OPAQUE uv1 variant: out = emv EXACTLY (no blend). TRANSPARENT
+    // alpha/alpha-uv1 variants: src-over blend over the standing clear
+    // (0.012,0.012,0.024) at dyadic coverage 0.9375 (15/16) -> closed-form float
+    // blend then UNORM RN (the BE3c precedent); every asserted byte sits >= 0.19
+    // from a .5 quantization boundary AND the float-precision vs quantized-dst
+    // blend paths agree (both computed in the design record). GEOMETRY: the SKQ
+    // full-screen quad (z=0.25, identity VP, single bone0 identity) covers the
+    // whole 64x64 frame -> probe (32,32) is always on-quad. Schedule: SKR0 hygiene
+    // + lane priming + red EMI upload. SKR1 UV1 variant (opaque exact oracle).
+    // SKR2 ALPHA variant (blend oracle). SKR3 ALPHA-UV1 variant (blend oracle +
+    // uv1 routing). SKR4 NEUTRALITY (gate OFF + red EMI == gate OFF + white-
+    // default EMI, byte-identical - the gate skips the sample). SKR5 terminal
+    // hygiene (defaults restored + counter at baseline). Runs LAST (after SKQ).
+    // ========================================================================
+
+    // SKR0. hygiene: counter baseline + gi passthrough + the all-lit shadow reset
+    // + the standing bias default + the DEFAULT material state + the carrier state
+    // (unlit ON / black albedo factor rides the render call / texon OFF) + the
+    // EMI-slot consumption gate explicitly OFF (the default - the witness starts
+    // from the documented default regardless of earlier sections' churn) + the
+    // cascade/PCF knobs defensively OFF (the binary lane) + base_tex_uv1
+    // explicitly OFF (the default).
+    int skrgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float skrlight0[3] = { 0.25f, 0.25f, 1.0f };   // madeflight's value
+    CHECK(nh3d_shadow_set_light_3d(skrlight0) == 0, "SKR0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKR0 bias default restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKR0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKR0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "SKR0 unlit ON (the witness carrier) rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKR0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SKR0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SKR0 occ strength default rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKR0 texture gate OFF rc");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKR0 EMI gate OFF (default) rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKR0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKR0 cascade off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKR0 base_tex_uv1 OFF rc");
+
+    // The SKQ full-screen quad geometry (stride-8 pos3/nrm3/uv2; z=0.25 covers the
+    // whole frame under the identity VP). Single bone0 (w=1 on every vertex),
+    // identity inverse-bind + identity pose. The uv1 stream (for the uv1 siblings)
+    // mirrors the uv coordinates (the EMI oracle is uv-inert under the uniform
+    // EMI texel - the route is a design choice, not an oracle discriminator).
+    enum { SKRNV = 4, SKRNI = 6, SKRNJ = 1 };
+    static float skrverts[SKRNV * 8], skrattrs[SKRNV * 8];
+    static float skruv1[SKRNV * 2];
+    static float skrinvbind[SKRNJ * 16];
+    static float skrpose[SKRNJ * 16];
+    static uint16_t skridx[SKRNI];
+    {
+        static const float skrquad[4 * 8] = {
+            -1.0f,  1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f,
+             1.0f,  1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  1.0f, 0.0f,
+             1.0f, -1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  1.0f, 1.0f,
+            -1.0f, -1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f,
+        };
+        memcpy(skrverts, skrquad, sizeof(skrquad));
+        memset(skrattrs, 0, sizeof(skrattrs));
+        for (int vi = 0; vi < SKRNV; vi++) skrattrs[vi * 8] = 1.0f;   // bone0 w=1
+        for (int vi = 0; vi < SKRNV; vi++) { skruv1[vi * 2 + 0] = skrverts[vi * 8 + 6]; skruv1[vi * 2 + 1] = skrverts[vi * 8 + 7]; }
+        static const uint16_t skrsix[6] = { 0, 1, 2, 0, 2, 3 };
+        memcpy(skridx, skrsix, sizeof(skrsix));
+        memset(skrinvbind, 0, sizeof(skrinvbind));
+        skrinvbind[0] = skrinvbind[5] = skrinvbind[10] = skrinvbind[15] = 1.0f;
+        memset(skrpose, 0, sizeof(skrpose));
+        skrpose[0] = skrpose[5] = skrpose[10] = skrpose[15] = 1.0f;   // identity
+    }
+    static float skrvid[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };   // identity VP
+    static float skrcolK[4] = { 0.0f, 0.0f, 0.0f, 1.0f };      // BLACK albedo, opaque carrier (out = emv)
+    static float skrcolT[4] = { 0.0f, 0.0f, 0.0f, 0.9375f };   // BLACK albedo + coverage 15/16 (transparent carrier)
+    static float skrlightZ[3] = { 0.0f, 0.0f, 1.0f };          // light IRRELEVANT under unlit (bypassed)
+    // The setup+pose pair macro + the render+composite+copy cycle macro (the SKQ
+    // discipline; the label parameter keeps the CHECK messages unique per site;
+    // ambient 0.0 - IRRELEVANT under unlit, the early return precedes the ambient
+    // floor).
+    #define SKR_SETUP(label) \
+        do { \
+            CHECK(nh3d_compute_skin_setup_3d(skrverts, SKRNV, skrattrs, skrinvbind, SKRNJ, skridx, SKRNI) == 0, label " setup rc"); \
+            CHECK(nh3d_compute_skin_pose_3d(skrpose, SKRNJ) == 0, label " pose rc"); \
+        } while (0)
+    #define SKR_FRAME(label, col, frame) \
+        do { \
+            CHECK(nh3d_compute_skin_render_3d(skrvid, (col), skrlightZ, 0.0f, 1) == 0, label " render rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+    // The uniform 4x4 RED EMI texture (every texel (255,0,0,255) - the
+    // filtering-inert uniform carrier; the slot upload is RGBA per the glTF
+    // convention, the SKQ shape verbatim).
+    static uint8_t skremi_red[4 * 4 * 4];
+    {
+        for (int t = 0; t < 16; t++) { skremi_red[t * 4 + 0] = 255; skremi_red[t * 4 + 1] = 0; skremi_red[t * 4 + 2] = 0; skremi_red[t * 4 + 3] = 255; }
+    }
+
+    // SKR0 cont.: prime the render lane (the first render creates the base stage +
+    // the shared 9-entry bind group) + upload the red EMI texture AFTER the lane is
+    // live (the kind-3 swap exercises the thirteenth nh3d_slot_rebuild site - the
+    // shared bind group's binding-7 EMI view recapture; the three siblings wrap the
+    // SAME group, so the recapture serves all four binary variants).
+    CHECK(nh3d_set_material_emission_3d(1.0f, 1.0f, 1.0f) == 0, "SKR0 emission (1,1,1) rc");
+    SKR_SETUP("SKR0");
+    {
+        static uint8_t skrprime[W * H * 4];
+        SKR_FRAME("SKR0-prime", skrcolK, skrprime);   // binary variant, gate OFF (the lane goes live)
+    }
+    CHECK(nh3d_set_slot_texture_3d(3, skremi_red, 4, 4) == 0, "SKR0 red EMI upload rc");
+
+    // SKR1. UV1 VARIANT (opaque - the cleanest oracle, NO blend). Route: upload the
+    // uv1 stream (presence=1; the upload RESETS the pose state - re-pose) +
+    // base_tex_uv1 ON -> base_uv1_eff=1 -> the uv1 variant. Carrier: unlit + BLACK
+    // albedo + texon OFF + color.a=1.0 -> out = emv EXACTLY. Gate OFF -> WHITE
+    // (factor); gate ON + red EMI -> RED (factor x texel). THE TEETH: a sibling
+    // that did NOT consume EMI (the pre-part-34 state) would read WHITE under the
+    // gate ON too (the bare factor) - the gate-ON RED assertion fires.
+    CHECK(nh3d_compute_skin_uv1_3d(skruv1, SKRNV) == 0, "SKR1 uv1 upload rc");
+    CHECK(nh3d_compute_skin_pose_3d(skrpose, SKRNJ) == 0, "SKR1 re-pose rc (the uv1 upload reset the pose state)");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "SKR1 base_tex_uv1 ON rc");
+    static uint8_t skrf1a[W * H * 4];   // gate OFF + red EMI
+    SKR_FRAME("SKR1-gateoff", skrcolK, skrf1a);
+    CHECK(UPXC(skrf1a, 32, 32, 2) == 255 && UPXC(skrf1a, 32, 32, 1) == 255 && UPXC(skrf1a, 32, 32, 0) == 255,
+          "SKR1 uv1 gate OFF: out = factor = WHITE (255,255,255) EXACTLY (the sample is skipped)");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKR1 EMI gate ON rc");
+    static uint8_t skrf1b[W * H * 4];
+    SKR_FRAME("SKR1-gateon", skrcolK, skrf1b);
+    CHECK(UPXC(skrf1b, 32, 32, 2) == 255 && UPXC(skrf1b, 32, 32, 1) == 0 && UPXC(skrf1b, 32, 32, 0) == 0,
+          "SKR1 uv1 CONSUMPTION: gate ON + red EMI reads RED (255,0,0) EXACTLY (out = factor x texel)");
+    int skr1d = 0;
+    for (size_t k = 0; k < sizeof(skrf1b); k++) { if (skrf1b[k] != skrf1a[k]) skr1d++; }
+    printf("[hdcheck] SKR1 uv1 gate-on-vs-off framediff=%d\n", skr1d);
+    CHECK(skr1d > 0, "SKR1 the gate-ON frame DIFFERS from the gate-OFF frame (the uv1 sibling consumes EMI)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKR1 EMI gate OFF rc");
+
+    // SKR2. ALPHA VARIANT (transparent - the blend oracle). Route: base_tex_uv1 OFF
+    // -> base_uv1_eff=0 -> the binary ALPHA variant (color.a < 1.0). Carrier: unlit
+    // + BLACK albedo + texon OFF + color.a=0.9375 (coverage 15/16) -> the fragment
+    // RGB = emv, coverage = 0.9375; src-over blend over the standing clear
+    // (0.012,0.012,0.024): final = emv x 15/16 + clear x 1/16. Gate OFF (emv=(1,1,1))
+    // -> (0.93825,0.93825,0.939) -> UNORM RN (239,239,239); gate ON (emv=(1,0,0))
+    // -> (0.93825,0.00075,0.0015) -> (239,0,0). Every byte >= 0.19 from a .5
+    // boundary; the float-precision vs quantized-dst blend paths agree. THE TEETH:
+    // a sibling that did NOT consume EMI would read (239,239,239) under the gate ON
+    // too - the gate-ON (239,0,0) assertion fires.
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKR2 base_tex_uv1 OFF rc");
+    static uint8_t skrf2a[W * H * 4];   // gate OFF + red EMI
+    SKR_FRAME("SKR2-gateoff", skrcolT, skrf2a);
+    CHECK(UPXC(skrf2a, 32, 32, 2) == 239 && UPXC(skrf2a, 32, 32, 1) == 239 && UPXC(skrf2a, 32, 32, 0) == 239,
+          "SKR2 alpha gate OFF: src-over (239,239,239) EXACTLY (emv x 15/16 + clear x 1/16)");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKR2 EMI gate ON rc");
+    static uint8_t skrf2b[W * H * 4];
+    SKR_FRAME("SKR2-gateon", skrcolT, skrf2b);
+    CHECK(UPXC(skrf2b, 32, 32, 2) == 239 && UPXC(skrf2b, 32, 32, 1) == 0 && UPXC(skrf2b, 32, 32, 0) == 0,
+          "SKR2 alpha CONSUMPTION: gate ON + red EMI reads (239,0,0) EXACTLY (green/blue zeroed by the texel)");
+    int skr2d = 0;
+    for (size_t k = 0; k < sizeof(skrf2b); k++) { if (skrf2b[k] != skrf2a[k]) skr2d++; }
+    printf("[hdcheck] SKR2 alpha gate-on-vs-off framediff=%d\n", skr2d);
+    CHECK(skr2d > 0, "SKR2 the gate-ON frame DIFFERS from the gate-OFF frame (the alpha sibling consumes EMI)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKR2 EMI gate OFF rc");
+
+    // SKR3. ALPHA-UV1 VARIANT (transparent + uv1 routing). Route: upload the uv1
+    // stream (presence=1; re-pose) + base_tex_uv1 ON -> base_uv1_eff=1 -> the
+    // transparent UV1 variant (color.a < 1.0). Same blend carrier/oracle as SKR2
+    // (the base-atlas uv1 routing is texon-gated and texon is OFF, so the oracle is
+    // identical to the binary alpha variant). THE TEETH: the EMI consumption itself
+    // (the gate-ON (239,0,0) assertion) + the uv1 routing pinned by the presence
+    // latch (a stale/absent uv1 would fall back to the binary alpha).
+    CHECK(nh3d_compute_skin_uv1_3d(skruv1, SKRNV) == 0, "SKR3 uv1 upload rc");
+    CHECK(nh3d_compute_skin_pose_3d(skrpose, SKRNJ) == 0, "SKR3 re-pose rc (the uv1 upload reset the pose state)");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "SKR3 base_tex_uv1 ON rc");
+    static uint8_t skrf3a[W * H * 4];
+    SKR_FRAME("SKR3-gateoff", skrcolT, skrf3a);
+    CHECK(UPXC(skrf3a, 32, 32, 2) == 239 && UPXC(skrf3a, 32, 32, 1) == 239 && UPXC(skrf3a, 32, 32, 0) == 239,
+          "SKR3 alpha-uv1 gate OFF: src-over (239,239,239) EXACTLY");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKR3 EMI gate ON rc");
+    static uint8_t skrf3b[W * H * 4];
+    SKR_FRAME("SKR3-gateon", skrcolT, skrf3b);
+    CHECK(UPXC(skrf3b, 32, 32, 2) == 239 && UPXC(skrf3b, 32, 32, 1) == 0 && UPXC(skrf3b, 32, 32, 0) == 0,
+          "SKR3 alpha-uv1 CONSUMPTION: gate ON + red EMI reads (239,0,0) EXACTLY");
+    int skr3d = 0;
+    for (size_t k = 0; k < sizeof(skrf3b); k++) { if (skrf3b[k] != skrf3a[k]) skr3d++; }
+    printf("[hdcheck] SKR3 alpha-uv1 gate-on-vs-off framediff=%d\n", skr3d);
+    CHECK(skr3d > 0, "SKR3 the gate-ON frame DIFFERS from the gate-OFF frame (the alpha-uv1 sibling consumes EMI)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKR3 EMI gate OFF rc");
+
+    // SKR4. NEUTRALITY (the gate-skips-sample proof, the SKQ1 discipline applied to
+    // a sibling): the alpha variant under gate OFF reads BYTE-IDENTICALLY with a
+    // NON-WHITE (red) EMI slot present vs the white-default EMI slot - the gate
+    // skips the sample ENTIRELY, so the EMI texture content is invisible under gate
+    // OFF. Sequence: clear the EMI slot to the white default + render (gate OFF) +
+    // re-upload the red EMI + render (gate OFF) + compare. THE TEETH: a gate that
+    // sampled even when OFF (or a white-default coincidence) would diverge here.
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKR4 base_tex_uv1 OFF rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SKR4 EMI clear-to-white rc");
+    static uint8_t skrf4a[W * H * 4];   // gate OFF + white-default EMI
+    SKR_FRAME("SKR4-white", skrcolT, skrf4a);
+    CHECK(nh3d_set_slot_texture_3d(3, skremi_red, 4, 4) == 0, "SKR4 red EMI re-upload rc");
+    static uint8_t skrf4b[W * H * 4];   // gate OFF + red EMI
+    SKR_FRAME("SKR4-red", skrcolT, skrf4b);
+    int skr4n = 0;
+    for (size_t k = 0; k < sizeof(skrf4b); k++) { if (skrf4b[k] != skrf4a[k]) skr4n++; }
+    printf("[hdcheck] SKR4 neutrality framediff=%d\n", skr4n);
+    CHECK(skr4n == 0, "SKR4 NEUTRALITY: gate OFF + red EMI == gate OFF + white-default EMI BYTE-IDENTICALLY (the gate skips the sample)");
+
+    // ---- SKR5. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The carrier/knob/material defaults back + the EMI slot cleared to the white
+    // default + base_tex_uv1 OFF + the counter STILL at the SKR0 baseline.
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKR5 EMI gate OFF restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SKR5 EMI clear restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKR5 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKR5 unlit off restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKR5 material defaults restore rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKR5 texture gate OFF restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKR5 base_tex_uv1 OFF restore rc");
+    CHECK(nh3d_error_gen() == skrgen0, "SKR error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

@@ -191,8 +191,9 @@ pub const SE_OP_ANIM_BLEND_CLEAR: u64 = 36u64
 // Animation-BLEND-EASE edit opcode (Arc D deepening part 42): the blend-
 // window PROPERTY-editing surface - the ease mode of an EXISTING blend is
 // the one blend property with no editing path before this op (start/duration
-// ride the edge/body drags through se_blend_edit; the identity triple is
-// create/clear-only by design). Like the authoring ops above it is a PURE
+// rode the edge/body drags through se_blend_edit until part 43 landed their
+// `animblendedit` grammar twin; the identity triple is create/clear-only by
+// design). Like the authoring ops above it is a PURE
 // document op dispatching through se_apply like animblend, and it joins the
 // play-mode edit lock (the animease uniformity precedent). Grammar:
 //   animblendease <node> <clipA> <clipB> <ease>
@@ -211,6 +212,37 @@ pub const SE_OP_ANIM_BLEND_CLEAR: u64 = 36u64
 //                   already-linear blend is an idempotent no-op: true, NO
 //                   mutation, NO history entry, the se_blend_edit shape).
 pub const SE_OP_ANIM_BLENDEASE: u64 = 45u64
+// Animation-BLEND-SHAPE edit opcode (Arc D deepening part 43): the blend-
+// window PROPERTY-editing surface's second lane - the transition window's
+// START/DURATION ride the edge/body drags through se_blend_edit since parts
+// 18/19 but had NO grammar/script path (editing a window without clear +
+// re-add was impossible from a script). Like the authoring ops above it is a
+// PURE document op dispatching through se_apply like animblend, and it joins
+// the play-mode edit lock (the animblendease uniformity precedent). It
+// RIDES THE EXISTING se_blend_edit applier (no new applier - the gap note's
+// "smallest well-defined next step"): the drag commit path and the grammar
+// commit path converge on ONE core surface BY CONSTRUCTION. Grammar:
+//   animblendedit <node> <clipA> <clipB> <start> <duration>
+//                   Move the transition window of the blend with the EXACT
+//                   (node, clipA, clipB) triple to [start, start + duration]:
+//                   the creation-time window shape's post-hoc twin (the
+//                   animblendease word's shape-axis sibling). The triple
+//                   targets like animblendclear (first match in document
+//                   order - duplicates refuse at authoring, so the walk form
+//                   mirrors se_blend_edit's); absent triple refuses. BOTH
+//                   numeric tokens are REQUIRED (exact arity - the applier
+//                   writes the full window pair in one snapshot, so a partial
+//                   form would need sentinel values or dispatch-layer
+//                   re-targeting; the required-pair shape keeps the grammar
+//                   1:1 with se_blend_edit's signature and with animblend's
+//                   own required numeric pair). Numeric tokens take the
+//                   STRICT se_parse_num gate at parse time; negative start /
+//                   non-positive duration parse as legal SHAPE but the OP
+//                   refuses them (the animseek responsibility split, the
+//                   animblend precedent). Idempotent no-op rides the applier:
+//                   same start AND duration -> true, NO mutation, NO history
+//                   entry (the se_blend_edit shape).
+pub const SE_OP_ANIM_BLENDEDIT: u64 = 46u64
 // Animation-ADDITIVE-LAYER opcodes (Arc D deepening part 9): the anchored
 // delta-layer family (the idle+wave idiom). Like the blend ops above these
 // are PURE document ops - they dispatch through se_apply like animblend -
@@ -909,6 +941,32 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         c.b = toks[2].clone()
         c.c = toks[3].clone()
         c.ease = m_opt ?? 0u64
+        return .Some(c)
+    }
+    // Animation-blend-SHAPE-edit grammar (Arc D deepening part 43):
+    // animblendedit takes the node + the exact blend triple + the new window
+    // shape - EXACTLY 6 tokens, BOTH numeric tokens required (the applier
+    // writes the full window pair in one snapshot; a partial form would need
+    // sentinels or dispatch-layer re-targeting - the required pair keeps the
+    // grammar 1:1 with se_blend_edit's signature and with animblend's own
+    // required numeric pair). Both numerics take the STRICT se_parse_num gate
+    // at PARSE time (the animblend precedent); negative start / non-positive
+    // duration parse as legal SHAPE but the OP refuses them (the animseek
+    // responsibility split). Arity exact like every other opcode. Slot map:
+    // a=node b=clip_a c=clip_b num=start py=duration (the animblend slot
+    // map verbatim - ease stays empty, the ramp shape is untouched).
+    if op == "animblendedit" {
+        if toks.len() != 6u64 { return .None }
+        let st_opt = se_parse_num(toks[4])
+        if st_opt.is_none() { return .None }
+        let du_opt = se_parse_num(toks[5])
+        if du_opt.is_none() { return .None }
+        c.op = SE_OP_ANIM_BLENDEDIT
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
+        c.num = st_opt ?? 0.0f32
+        c.py = du_opt ?? 0.0f32
         return .Some(c)
     }
     if op == "layoutset" {
@@ -3199,10 +3257,12 @@ pub fn se_anim_blend_clear(mut s: EditorSession, move node: str, move clip_a: st
 /// part 18 - drag completion): move `start` / `duration` of the blend with
 /// the exact triple (node, clip_a, clip_b) IN PLACE. This is the applier the
 /// blend-window EDGE-DRAG surface (the app's SE_APP_DRAG_* dispatch) routes
-/// through; like se_anim_key_retime (the R134 drag precedent) there is NO
-/// grammar opcode this round - the drag hook is the scripted surface that
-/// witnesses it end-to-end (a scripted `animblendedit` twin is a documented
-/// follow-up). Targeting mirrors the handle/ease ops' exact-target rule: the
+/// through AND (Arc D deepening part 43) the `animblendedit` grammar op
+/// (SE_OP_ANIM_BLENDEDIT) rides verbatim - the drag commit path and the
+/// scripted commit path converge on this ONE surface by construction (the
+/// gap note's "smallest well-defined next step"; before part 43 the window
+/// shape was drag-only and scripts could not edit it without clear + re-add).
+/// Targeting mirrors the handle/ease ops' exact-target rule: the
 /// FIRST blend whose (node, clip_a, clip_b) matches (authoring refuses
 /// duplicate triples, so at most ONE match exists through the grammar; a
 /// hand-edited duplicate list edits the first match).
@@ -4943,6 +5003,17 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         let ok = se_blend_ease(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.ease)
         return if ok { SE_OK } else { SE_REFUSED }
     }
+    // Animation-blend-SHAPE edit (Arc D deepening part 43): pure document op
+    // like the blend family above - dispatched here, generic rc=1 refusal
+    // forms (the oracle suite pins the exact bool semantics; the app's play
+    // lock adds the reason=playing form on top during play). RIDES THE
+    // EXISTING se_blend_edit applier (no new applier - the drag commit path
+    // and the grammar commit path converge on ONE core surface). Slot map:
+    // a=node b=clip_a c=clip_b num=start py=duration (the animblend map).
+    if cmd.op == SE_OP_ANIM_BLENDEDIT {
+        let ok = se_blend_edit(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num, cmd.py)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
     // Animation-additive-layer ops (Arc D deepening part 9): pure document
     // ops like the blend family above - dispatched here, generic rc=1 refusal
     // forms (the oracle suite pins the exact bool semantics; the app's play
@@ -6493,6 +6564,11 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // uniformity precedent - reshaping a blend's weight ramp mid-play
         // would mutate the frozen document (the animease precedent).
         || op == SE_OP_ANIM_BLENDEASE
+        // Blend-shape editing joins the lock (Arc D deepening part 43): same
+        // uniformity precedent - moving a blend's transition window mid-play
+        // would mutate the frozen document (the animblendease uniformity
+        // precedent; the grammar twin rides se_blend_edit like the drags).
+        || op == SE_OP_ANIM_BLENDEDIT
         // Additive-layer authoring joins the lock (Arc D deepening part 9):
         // same uniformity precedent - creating or removing an additive layer
         // mid-play would mutate the frozen document.

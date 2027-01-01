@@ -10212,12 +10212,20 @@ test "rigid: prismatic joint add APIs derive local anchors and refuse degenerate
     assert jw.rest == 0.0f32
     assert jw.axis.x == 0.0f32 && jw.axis.y == 1.0f32 && jw.axis.z == 0.0f32
     assert jw.rot_off.x == 0.0f32 && jw.rot_off.y == 0.0f32 && jw.rot_off.z == 0.0f32 && jw.rot_off.w == 1.0f32
-    // The prismatic kind has NO setter surface: springs/limits/motors refuse
-    // it fail-closed (their kind gates), pinning the empty-parameter contract
-    // (the slide LIMIT lane is a documented follow-up, not a setter today).
+    // R163: the prismatic kind's SOLE setter surface is the SLIDE-LIMIT lane
+    // (rigid_set_prismatic_slide_limits - the translation twin of
+    // rigid_set_hinge_limits). Springs / hinge limits / motors STILL refuse it
+    // fail-closed (their kind gates), pinning the kind-scoped parameter
+    // contract; the slide-limit setter is the one lane that accepts.
     assert !rigid_set_distance_joint_spring(mut w, 0u64, 10.0f32, 1.0f32)
     assert !rigid_set_hinge_limits(mut w, 0u64, -1.0f32, 1.0f32)
     assert !rigid_set_hinge_motor(mut w, 0u64, 2.0f32, 5.0f32)
+    // The slide-limit setter ACCEPTS this prismatic joint (reusing the
+    // lim_lo/lim_hi/has_limits lanes - the full validation surface is pinned
+    // in the dedicated setter test below).
+    assert rigid_set_prismatic_slide_limits(mut w, 0u64, -0.5f32, 0.5f32)
+    let j0s = w.joints[0]
+    assert j0s.lim_lo == -0.5f32 && j0s.lim_hi == 0.5f32 && j0s.has_limits
     // Capacity: RIGID_MAX_JOINTS bounds the list (overflow refused, both forms).
     let big = rigid_world_new()
     let i = 0u64
@@ -10648,4 +10656,262 @@ test "rigid: prismatic joint - two-body kicked pair slides along its axis, holds
     // lever-arm torque coupling; the bands keep ~26x/~3x margin).
     assert max_lam_lin > 0.01f32
     assert max_lam_ang > 0.005f32
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R163: PRISMATIC SLIDE-LIMIT WITNESS SUITE.
+//
+// The slide-LIMIT lane (the translation twin of the B13 hinge angle-limit
+// lane): a prismatic joint's slide coordinate s = (pb - pa) . axis (side b's
+// anchor displacement relative to side a's along the world-fixed slide axis;
+// ZERO at creation, riding the free DOF through the R162 unlimited-slide
+// contract) is bounded to [lim_lo, lim_hi] by rigid_set_prismatic_slide_limits.
+// The limit parameter surface (lim_lo/lim_hi/has_limits) is the hinge limit
+// lanes' REUSED verbatim (no new field; the lanes are disjoint by kind gate).
+// Mechanism: velocity-level outward-rate kills at the bounds (anticipatory
+// RIGID_JOINT_SLOP band, the tangent coincidence rows' template with dir =
+// the slide axis) + position-level slide projection back inside (translation
+// along the axis, inverse-mass split, no velocity injected). These tests pin
+// the ENGINE-level faces: CONVERGENCE at BOTH bounds (per-step signed-s
+// containment, element-wise, never folded), the inelastic impact's bounded
+// energy (never gains, dissipates), the final rest, the gravity-loaded
+// sustained contact (settle + unit-sleep), the position projection's ISOLATION
+// face (a violated-at-rest coordinate projected back onto the bound), the
+// setter's fail-closed validation surface, and DETERMINISM (fresh twins
+// element-wise every step + snapshot/replay identity). Bands are MEASURED
+// residuals times margin (the probe record is pinned in each test's comments).
+// TEETH (recorded, mutate-fire-revert, uncached): (T1) gating the velocity
+// kill OUT FIRES the both-bounds convergence witness's final-rest/energy faces
+// (the body presses the stop at full rate, KE never dissipates) AND the
+// gravity witness's settle face; (T2) gating the position projection OUT FIRES
+// the projection-isolation witness (the violation persists at s=2.0); (T3)
+// reverting the hinge position lane's R163 kind gate FIRES the pre-existing
+// hinge-limits containment witness (the surgical neutrality pin). All three
+// verified mutate-fire-revert this stage, uncached.
+// ============================================================================
+
+/// Test-side SIGNED slider slide coordinate (pb - pa) . axis (the kernel's
+/// slide coordinate; rbt_slider_slide_coord is its magnitude). INDEPENDENT of
+/// the kernel's lane reads (recomputes the anchors from the live bodies).
+fn rbt_slider_slide_signed(w: RigidWorld, ji: u64) -> f32 {
+    let j = w.joints[ji]
+    let ba = w.bodies[j.a]
+    let pa = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+    let var_pb = v3(0.0f32, 0.0f32, 0.0f32)
+    if j.b == RIGID_JOINT_WORLD {
+        var_pb = j.lb
+    } else {
+        let bb = w.bodies[j.b]
+        var_pb = v3_add(bb.pos, quat_rotate(bb.orient, j.lb))
+    }
+    return v3_dot(v3_sub(var_pb, pa), j.axis)
+}
+
+/// Slide-limit containment reserve (MEASURED: the signed slide coordinate
+/// NEVER exceeds the bound by more than the f32 rounding floor - max_s =
+/// 1.0000004 on the zero-g hi-bound kick (hi=1.0, +4e-7) and 1.0 EXACTLY on
+/// the gravity-loaded stop; the anticipatory velocity kill + the beta=1.0
+/// position projection hold it at the deadband; 0.001 keeps ~2500x margin on
+/// the measured overshoot while failing loudly on any lane revert, which
+/// blows the coordinate far past the bound).
+const RBT_TOL_SLIDE_CONTAIN: f32 = 0.001f32
+
+/// Slide-limit convergence world builder (world slider, axis x, COM anchor at
+/// the origin, asymmetric limits [-0.25, 1.0], axial kick kick_x; called once
+/// per determinism twin). Powers-of-two mass/geometry keep the inverse lanes
+/// exact in f32.
+fn rbt_slider_limit_build(kick_x: f32) -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_prismatic_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    assert rigid_set_prismatic_slide_limits(mut w, 0u64, -0.25f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(kick_x, 0.0f32, 0.0f32)
+    return w
+}
+
+test "rigid: prismatic slide limits contain the slider element-wise every step at BOTH bounds; impacts dissipate bounded energy; deterministic" {
+    // World slider, axis x, COM anchor at the origin, asymmetric limits
+    // [-0.25, 1.0]. Phase A kicks -x at 2.0 m/s (slide coordinate s = (pb-pa).x
+    // = -pa_x grows toward hi=1.0); Phase B kicks +x (s shrinks toward
+    // lo=-0.25). MEASURED (hi phase, 300 ticks): max_s = 1.0000004 (the beta=1.0
+    // position projection lands the bound at the f32 rounding floor), KE gain
+    // 0.0 EXACTLY (the scheme never injects at a stop), KE loss 2.0 (the full
+    // initial KE 0.5*1*2^2 - the inelastic impact stop), final KE 0.0 / vel 0.0
+    // (settled at the stop). Per-step signed-s containment is asserted
+    // element-wise EVERY step (both bounds, never folded). Determinism: fresh
+    // twins stepped in lockstep stay bit-identical every step + the tick-150
+    // snapshot restores into a fresh world and replays bit-identically.
+    let dt = 1.0f32 / 60.0f32
+    let zg = v3(0.0f32, 0.0f32, 0.0f32)
+    // --- Phase A: hi bound + determinism + snapshot/replay. ---
+    let wa = rbt_slider_limit_build(-2.0f32)
+    let wb = rbt_slider_limit_build(-2.0f32)
+    let ke0 = rigid_kinetic_energy(wa)
+    let max_s = -99.0f32
+    let min_s = 99.0f32
+    let max_ke_gain = 0.0f32
+    let max_ke_loss = 0.0f32
+    let t = 0u64
+    // Phase A1 (ticks 0..149): twins in lockstep, element-wise identity EVERY step.
+    while t < 150u64 {
+        rigid_step(mut wa, dt, zg)
+        rigid_step(mut wb, dt, zg)
+        assert rigid_states_equal(wa, wb)
+        let s = rbt_slider_slide_signed(wa, 0u64)
+        if s > max_s { max_s = s }
+        if s < min_s { min_s = s }
+        assert (s <= 1.0f32 + RBT_TOL_SLIDE_CONTAIN) && (s >= -0.25f32 - RBT_TOL_SLIDE_CONTAIN)
+        let dke = rigid_kinetic_energy(wa) - ke0
+        if dke > max_ke_gain { max_ke_gain = dke }
+        if -dke > max_ke_loss { max_ke_loss = -dke }
+        t = t + 1u64
+    }
+    // Snapshot at tick 150: restore into a fresh world (the replay lane).
+    let snap_mid = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap_mid)
+    assert rigid_states_equal(wr, wa)
+    // Phase A2 (ticks 150..299): primary AND replayed world in lockstep.
+    while t < 300u64 {
+        rigid_step(mut wa, dt, zg)
+        rigid_step(mut wr, dt, zg)
+        assert rigid_states_equal(wa, wr)
+        let s = rbt_slider_slide_signed(wa, 0u64)
+        if s > max_s { max_s = s }
+        if s < min_s { min_s = s }
+        assert (s <= 1.0f32 + RBT_TOL_SLIDE_CONTAIN) && (s >= -0.25f32 - RBT_TOL_SLIDE_CONTAIN)
+        let dke = rigid_kinetic_energy(wa) - ke0
+        if dke > max_ke_gain { max_ke_gain = dke }
+        if -dke > max_ke_loss { max_ke_loss = -dke }
+        t = t + 1u64
+    }
+    // Non-vacuity: the hi bound was genuinely reached (MEASURED 1.0000004).
+    assert max_s > 0.99f32
+    // Energy: NEVER gains (the scheme injects nothing at a stop; MEASURED 0.0),
+    // the inelastic impact dissipates (MEASURED 2.0 = the full initial KE).
+    assert max_ke_gain < 1.0e-3f32
+    assert max_ke_loss > 1.0f32
+    // Final rest: the slider settles AT the stop (MEASURED KE 0.0, vel 0.0).
+    // T1 tooth face: a velocity-kill revert presses the stop at full rate
+    // (KE stays 2.0) and fires this.
+    assert rigid_kinetic_energy(wa) < 1.0e-3f32
+    // --- Phase B: lo bound (kick +x, s shrinks toward lo=-0.25). ---
+    let wc = rbt_slider_limit_build(2.0f32)
+    let min_s_b = 99.0f32
+    let tb = 0u64
+    while tb < 100u64 {
+        rigid_step(mut wc, dt, zg)
+        let s = rbt_slider_slide_signed(wc, 0u64)
+        if s < min_s_b { min_s_b = s }
+        assert (s <= 1.0f32 + RBT_TOL_SLIDE_CONTAIN) && (s >= -0.25f32 - RBT_TOL_SLIDE_CONTAIN)
+        tb = tb + 1u64
+    }
+    // Non-vacuity: the lo bound was genuinely reached (symmetric with hi; the
+    // anticipatory kill lands it at/near lo=-0.25).
+    assert min_s_b < -0.24f32
+}
+
+test "rigid: prismatic slide limits hold a gravity-loaded slider at its stop; the slide coordinate settles and the island unit-sleeps" {
+    // Axis y VERTICAL (up), g=-20 y, COM anchor at the origin, limits
+    // [-0.3, 1.0]. Gravity acts ENTIRELY along the slide axis: the box falls
+    // down its rail, the slide coordinate s = -pa_y grows toward hi=1.0, and
+    // the limit holds it at the stop against the SUSTAINED load (the
+    // drawer/piston-against-its-stop idiom - the velocity kill re-engages
+    // every step as gravity re-introduces the outward rate). MEASURED (600
+    // ticks): max_s = 1.0 EXACTLY (contained at the bound, no overshoot),
+    // settle tick 19 (|v_y| < 0.01), final KE 0.0, and the settled body
+    // UNIT-SLEEPS (sleeping=true - the limit-held equilibrium is a true fixed
+    // point the sleep policy collects). Per-step containment element-wise
+    // EVERY step.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_prismatic_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32))
+    assert rigid_set_prismatic_slide_limits(mut w, 0u64, -0.3f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -20.0f32, 0.0f32)
+    let max_s = -99.0f32
+    let settle_tick = 0u64
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, dt, gv)
+        let s = rbt_slider_slide_signed(w, 0u64)
+        if s > max_s { max_s = s }
+        assert (s <= 1.0f32 + RBT_TOL_SLIDE_CONTAIN) && (s >= -0.3f32 - RBT_TOL_SLIDE_CONTAIN)
+        if settle_tick == 0u64 {
+            if std.f32.abs(w.bodies[0].lin_vel.y) < 0.01f32 {
+                settle_tick = t + 1u64
+            }
+        }
+        t = t + 1u64
+    }
+    // Non-vacuity: the hi bound was genuinely reached under the load.
+    assert max_s > 0.99f32
+    // Settles promptly at the stop (MEASURED tick 19; the band keeps margin).
+    assert (settle_tick > 0u64) && (settle_tick <= 60u64)
+    // Final rest + the settled body unit-sleeps (the held equilibrium is a
+    // true fixed point). T1 tooth face: a velocity-kill revert lets gravity
+    // drive the slider through the stop (no settle, no sleep) and fires these.
+    assert rigid_kinetic_energy(w) < 1.0e-3f32
+    assert w.bodies[0].sleeping
+}
+
+test "rigid: prismatic slide limits project a violated slide coordinate back into range at rest (position-lane isolation)" {
+    // The position projection's ISOLATION face: a world slider (la=0, COM
+    // anchor) whose body is MOVED to pos.x=-2.0 (slide coordinate s=2.0, far
+    // past hi=1.0) AT REST, then limited. The velocity kill CANNOT fire here
+    // (s_dot=0 - no outward rate to kill), so ONLY the position projection
+    // acts: it must translate the body back along the axis until s lands on
+    // the bound. MEASURED (60 ticks): s lands at 1.0 EXACTLY (pos.x=-1.0) with
+    // KE 0.0 (the projection injects NO velocity - the no-energy-injection
+    // philosophy extended to the slide sector). T2 tooth face: a projection
+    // revert leaves s at 2.0 (the violation persists) and fires the landing
+    // band.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_prismatic_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    w.bodies[0].pos = v3(-2.0f32, 0.0f32, 0.0f32)
+    assert rigid_set_prismatic_slide_limits(mut w, 0u64, -0.25f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let zg = v3(0.0f32, 0.0f32, 0.0f32)
+    let t = 0u64
+    while t < 60u64 {
+        rigid_step(mut w, dt, zg)
+        t = t + 1u64
+    }
+    // The violation is projected back ONTO the bound (not merely inside the
+    // range): s lands at hi=1.0 within the f32 noise floor.
+    let s_final = rbt_slider_slide_signed(w, 0u64)
+    assert rbt_close(s_final, 1.0f32, 1.0e-3f32)
+    // The projection injects NO velocity (KE stays zero - position-only).
+    assert rigid_kinetic_energy(w) < 1.0e-6f32
+}
+
+test "rigid: prismatic slide-limit setter validates fail-closed and accepts the prismatic kind only" {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_prismatic_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_hinge_joint_world(mut w, 2u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    // Joint 0 = prismatic, joint 1 = hinge.
+    // Kind gate: the slide setter REFUSES the hinge (disjoint from the hinge
+    // limits setter, which refuses the prismatic - pinned in the add-APIs test).
+    assert !rigid_set_prismatic_slide_limits(mut w, 1u64, -1.0f32, 1.0f32)
+    // Out-of-range index refused.
+    assert !rigid_set_prismatic_slide_limits(mut w, 9u64, -1.0f32, 1.0f32)
+    // lo > hi and NaN refused (the single lo<=hi gate catches NaN with the
+    // negatives - comparisons against NaN are false).
+    assert !rigid_set_prismatic_slide_limits(mut w, 0u64, 1.0f32, -1.0f32)
+    assert !rigid_set_prismatic_slide_limits(mut w, 0u64, 0.0f32 / 0.0f32, 1.0f32)
+    assert !rigid_set_prismatic_slide_limits(mut w, 0u64, -1.0f32, 0.0f32 / 0.0f32)
+    // Legal forms: asymmetric range, then the LOCKED slider (lo == hi).
+    assert rigid_set_prismatic_slide_limits(mut w, 0u64, -0.5f32, 0.5f32)
+    let j0 = w.joints[0]
+    assert j0.lim_lo == -0.5f32 && j0.lim_hi == 0.5f32 && j0.has_limits
+    assert rigid_set_prismatic_slide_limits(mut w, 0u64, 0.25f32, 0.25f32)
+    let j0b = w.joints[0]
+    assert j0b.lim_lo == 0.25f32 && j0b.lim_hi == 0.25f32 && j0b.has_limits
+    // The hinge joint's limits are UNTOUCHED by the slide setter (kind-scoped:
+    // the refused hinge write left joint 1 at its default no-limits state).
+    let j1 = w.joints[1]
+    assert !j1.has_limits
 }

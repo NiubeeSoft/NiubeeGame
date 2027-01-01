@@ -3682,6 +3682,169 @@ test "scene-editor: blend-ease edit - parse gates, applier semantics, weight-sha
     assert se_op_play_locked(SE_OP_ANIM_BLENDEASE)
 }
 
+test "scene-editor: blend-shape edit - parse gates, applier riding, shape pins, idempotent no-op, undo/redo byte-exact, play-lock" {
+    // PARSE (Arc D deepening part 43): animblendedit takes the node + the
+    // exact triple + the new window shape - EXACTLY 6 tokens; BOTH numerics
+    // gate through the STRICT se_parse_num at parse (the animblend precedent).
+    let c1 = se_parse_command("animblendedit N alpha beta 0.25 0.5")
+    if c1.is_none() { assert false }
+    let k1 = c1 ?? se_cmd_new_probe()
+    assert k1.op == SE_OP_ANIM_BLENDEDIT
+    assert k1.a == "N" && k1.b == "alpha" && k1.c == "beta"
+    assert k1.num == 0.25f32
+    assert k1.py == 0.5f32
+    // The ease slot stays EMPTY (the ramp shape is untouched - orthogonality).
+    assert k1.ease == 0u64
+    // Badline forms (fail-closed at PARSE): arity under/exact-over, garbage
+    // numerics on EITHER side, double-dot forms (the animblend gates verbatim).
+    assert se_parse_command("animblendedit N alpha beta").is_none()
+    assert se_parse_command("animblendedit N alpha beta 0.25").is_none()
+    assert se_parse_command("animblendedit N alpha beta 0.25 0.5 extra").is_none()
+    assert se_parse_command("animblendedit N alpha beta abc 0.5").is_none()
+    assert se_parse_command("animblendedit N alpha beta 0.25 xyz").is_none()
+    assert se_parse_command("animblendedit N alpha beta 1.2.3 0.5").is_none()
+    assert se_parse_command("animblendedit N alpha beta 0.25 1e3").is_none()
+    // Negative start / non-positive duration parse as LEGAL SHAPE but the OP
+    // refuses them (the animseek responsibility split - animblend verbatim).
+    let cneg = se_parse_command("animblendedit N alpha beta -0.5 1.0")
+    if cneg.is_none() { assert false }
+    let kneg = cneg ?? se_cmd_new_probe()
+    assert kneg.op == SE_OP_ANIM_BLENDEDIT
+    assert kneg.num < 0.0f32
+    let czero = se_parse_command("animblendedit N alpha beta 0.5 0")
+    if czero.is_none() { assert false }
+    assert (czero ?? se_cmd_new_probe()).py == 0.0f32
+    // APPLIER SEMANTICS: seeded session with ONE linear blend alpha->beta
+    // over [0.5, 1.5] (window midpoint t=1.0 carries f = 0.5 EXACTLY). Both
+    // clips carry a px track (alpha 0->2, beta 0->4 over 1.0s) so the shared-
+    // channel blend sampler resolves; the sampled value is 2 + 2*w.
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "N".clone(), "alpha".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "N".clone(), "alpha".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_key(mut s, "N".clone(), "beta".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "N".clone(), "beta".clone(), "px".clone(), 1.0f32, 4.0f32)
+    assert se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.5f32, 1.0f32, SE_EASE_LINEAR)
+    let base = se_save_text(s)
+    // PRE-EDIT shape pins: t=0.5 IS the old start (w=0 identity fast path ->
+    // pure A at raw time 0.5 = 1.0); t=1.0 is the midpoint (w=0.5 ->
+    // lerp(2.0, 4.0, 0.5) = 3.0).
+    let bl_pre = s.doc.blends[0]
+    assert bl_pre.start == 0.5f32 && bl_pre.duration == 1.0f32
+    let v_pre_start = se_anim_sample_blend_at(s.doc, bl_pre, "px".clone(), 0.5f32)
+    if v_pre_start.is_none() { assert false }
+    assert (v_pre_start ?? 0.0f32) == 1.0f32
+    let v_pre_mid = se_anim_sample_blend_at(s.doc, bl_pre, "px".clone(), 1.0f32)
+    if v_pre_mid.is_none() { assert false }
+    assert (v_pre_mid ?? 0.0f32) == 3.0f32
+    // Refusal forms leave the document BYTE-UNTOUCHED (the save-text witness):
+    // unknown triple slots, empty names.
+    assert !se_blend_edit(mut s, "Ghost".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32)
+    assert !se_blend_edit(mut s, "N".clone(), "ghost".clone(), "beta".clone(), 0.25f32, 0.5f32)
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "ghost".clone(), 0.25f32, 0.5f32)
+    assert !se_blend_edit(mut s, "".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32)
+    assert !se_blend_edit(mut s, "N".clone(), "".clone(), "beta".clone(), 0.25f32, 0.5f32)
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "".clone(), 0.25f32, 0.5f32)
+    // Numeric gates ride the applier's own refusals (negative start, zero /
+    // negative duration, non-finite forms - the direct-applier layer; the
+    // grammar layer never delivers these past the parse gate).
+    let nan = 0.0f32 / 0.0f32
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), -0.5f32, 1.0f32)
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.0f32)
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, -1.0f32)
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), nan, 1.0f32)
+    assert !se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, nan)
+    assert se_save_text(s) == base
+    // THE COMMIT (rides se_blend_edit - the drag applier verbatim): move the
+    // window to [0.25, 0.75]. The SAME sample times now read DIFFERENTLY:
+    // t=0.5 lands INSIDE the new window at f = 0.5 (w=0.5 -> lerp(1.0, 2.0,
+    // 0.5) = 1.5, was pure-A 1.0 at the old start) and t=1.0 lands PAST the
+    // new end (pure B = 4.0, was midpoint 3.0) - the shape moved, the tracks
+    // did not.
+    assert se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32)
+    let bl_post = s.doc.blends[0]
+    assert bl_post.start == 0.25f32 && bl_post.duration == 0.5f32
+    let v_post_start = se_anim_sample_blend_at(s.doc, bl_post, "px".clone(), 0.5f32)
+    if v_post_start.is_none() { assert false }
+    assert (v_post_start ?? 0.0f32) == 1.5f32
+    let v_post_past = se_anim_sample_blend_at(s.doc, bl_post, "px".clone(), 1.0f32)
+    if v_post_past.is_none() { assert false }
+    assert (v_post_past ?? 0.0f32) == 4.0f32
+    // EASE ORTHOGONALITY: the shape edit never touches the ramp mode - seed
+    // an eased blend, edit its shape, the stored ease survives byte-exactly.
+    assert se_blend_ease(mut s, "N".clone(), "alpha".clone(), "beta".clone(), SE_EASE_IN)
+    assert (s.doc.blends[0].ease ?? 99u64) == SE_EASE_IN
+    assert se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.75f32, 0.25f32)
+    assert (s.doc.blends[0].ease ?? 99u64) == SE_EASE_IN
+    assert s.doc.blends[0].start == 0.75f32 && s.doc.blends[0].duration == 0.25f32
+    // JSON persistence: the edited window lands in the save text (the
+    // element-wise fragment pin - the W scenario's shape convention).
+    let saved_post = se_save_text(s)
+    assert saved_post.contains("\"start\":0.75,\"duration\":0.25,\"ease\":2")
+    // IDEMPOTENT NO-OP: same start AND duration -> true, NO mutation, NO
+    // history entry (the se_blend_edit shape); the save text stays identical.
+    let hist_before = s.hist.ops.len()
+    assert se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.75f32, 0.25f32)
+    assert s.hist.ops.len() == hist_before
+    assert se_save_text(s) == saved_post
+    // UNDO/REDO byte-exactness: the last shape entry unwinds ELEMENT-WISE to
+    // the previous window ([0.25, 0.5]); redo re-applies ([0.75, 0.25]).
+    assert se_undo(mut s)
+    assert s.doc.blends[0].start == 0.25f32 && s.doc.blends[0].duration == 0.5f32
+    assert (s.doc.blends[0].ease ?? 99u64) == SE_EASE_IN
+    assert se_redo(mut s)
+    assert s.doc.blends[0].start == 0.75f32 && s.doc.blends[0].duration == 0.25f32
+    assert (s.doc.blends[0].ease ?? 99u64) == SE_EASE_IN
+    // SIBLING ISOLATION + FIRST-MATCH ON DUPLICATES: two blends share the
+    // walk domain; a hand-built duplicate of the FIRST triple (authoring
+    // refuses duplicates - the validation gate owns hand-edits) resolves to
+    // the FIRST match only.
+    let s2 = se_new()
+    assert se_add(mut s2, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_blend(mut s2, "N".clone(), "alpha".clone(), "beta".clone(), 0.5f32, 1.0f32, SE_EASE_LINEAR)
+    assert se_anim_blend(mut s2, "N".clone(), "beta".clone(), "alpha".clone(), 2.0f32, 0.5f32, SE_EASE_LINEAR)
+    s2.doc.blends.push(SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: 3.0f32, duration: 0.25f32, ease: .None })
+    assert se_blend_edit(mut s2, "N".clone(), "alpha".clone(), "beta".clone(), 0.125f32, 0.75f32)
+    assert s2.doc.blends[0].start == 0.125f32 && s2.doc.blends[0].duration == 0.75f32
+    assert s2.doc.blends[1].start == 2.0f32 && s2.doc.blends[1].duration == 0.5f32
+    assert s2.doc.blends[2].start == 3.0f32 && s2.doc.blends[2].duration == 0.25f32
+    // FULL PIPELINE through se_apply: the parsed command lands (rc=0, the doc
+    // moves); an unknown triple refuses (rc=1, doc untouched); a negative-
+    // start command parses legal SHAPE but refuses at the op (rc=1); undo
+    // unwinds byte-exactly.
+    let s3 = se_new()
+    assert se_add(mut s3, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s3, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s3, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_blend(mut s3, "N".clone(), "alpha".clone(), "beta".clone(), 0.5f32, 1.0f32, SE_EASE_LINEAR)
+    let pre3 = se_save_text(s3)
+    let cmd_ok = se_parse_command("animblendedit N alpha beta 0.25 0.5")
+    if cmd_ok.is_none() { assert false }
+    let rc1 = se_apply(mut s3, cmd_ok ?? se_cmd_new_probe())
+    assert rc1 == SE_OK
+    assert s3.doc.blends[0].start == 0.25f32 && s3.doc.blends[0].duration == 0.5f32
+    let cmd_bad = se_parse_command("animblendedit N alpha ghost 0.25 0.5")
+    if cmd_bad.is_none() { assert false }
+    let rc2 = se_apply(mut s3, cmd_bad ?? se_cmd_new_probe())
+    assert rc2 == SE_REFUSED
+    let cmd_neg = se_parse_command("animblendedit N alpha beta -1.0 0.5")
+    if cmd_neg.is_none() { assert false }
+    let rc3 = se_apply(mut s3, cmd_neg ?? se_cmd_new_probe())
+    assert rc3 == SE_REFUSED
+    assert s3.doc.blends[0].start == 0.25f32 && s3.doc.blends[0].duration == 0.5f32
+    let rc4 = se_apply(mut s3, se_parse_command("undo") ?? se_cmd_new_probe())
+    assert rc4 == SE_OK
+    assert se_save_text(s3) == pre3
+    // Play-lock membership: the blend-shape op joins the lock (the
+    // animblendease uniformity precedent - moving a window mid-play is
+    // authoring intent).
+    assert se_op_play_locked(SE_OP_ANIM_BLENDEDIT)
+}
+
 test "scene-editor: si_validate code 5 gates every malformed-blend form fail-closed" {
     // Clean doc with a VALID blend: zero diagnostics (the code-5 loop is a
     // no-op for well-formed data; the clips stay clean too - codes never
