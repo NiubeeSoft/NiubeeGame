@@ -13,11 +13,17 @@ namespace niubee.net
 // event, not a crash. Linear-fd discipline (O-7): the socket is acquired through the staged
 // error-capture shape and consumed by ntl_close on every path.
 //
-// W1 scope notes (frozen design calls):
-// - std.sys.Poll integration is DEFERRED to W2: Token has no public constructor outside std
-//   (pinned empirically), and wait-based pacing only matters once a real-time loop lands.
-//   The W1 skeleton proves the full IO edge through std.sys.Net alone; the drain-until-
-//   failure loop on a non-blocking socket is the W1 readiness mechanism.
+// W1 scope notes (frozen design calls), with the W2 resolution recorded:
+// - std.sys.Poll integration is RESOLVED IN W2 AS UNAVAILABLE FROM PACKAGE CODE, NOT MERELY
+//   DEFERRED: std.sys.Token has no public constructor outside std (private field; the only
+//   public member is timer_slot - struct-literal construction from package code is rejected
+//   privacy_violation, re-pinned empirically in W2), so Poll.register/register_fd cannot be
+//   called here. Drain-based pacing is the FINAL v1 readiness mechanism: drain-until-failure
+//   on the non-blocking socket + std.sys.Clock.now() for the timeout horizon; a 60 Hz tick
+//   driver needs no Poll (D6). std.time.Duration likewise has no public constructor, so
+//   Clock.sleep is unavailable outside std too - consumer loops spin bounded (iteration cap
+//   + wall-clock deadline; the ntl_run precedent), proven over real two-process loopback in
+//   experiments/net-transport-demo (W2 Layer 2).
 // - Recovery frame types (BEAT/STATE_REQ/STATE_RES/DESYNC_REPORT/RESYNC) parse and count but
 //   do not dispatch yet - the W3 recovery loop owns them. PING/PONG likewise count only.
 // - Peers are discovered in-band: both sides send MATCH_START (each carrying its self-address

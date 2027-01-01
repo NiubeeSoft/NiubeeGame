@@ -1,0 +1,319 @@
+namespace net.transport.demo
+
+// W2 Layer-2 proof of record (host-completion arc 2; design-spec-net-transport-b1.md §5
+// Layer 2, §6 W2): TWO PROCESSES on one machine exchanging REAL loopback UDP frames through
+// the W1 niubee.net stack (net_wire codec + net_peer gating + net_driver IO edge + net_match
+// handshake) over real std.sys.Net sockets. This is the first time repo code opens a real
+// socket. Process A ("host") binds an ephemeral UDP port and prints it; process B ("dial")
+// reads that port from argv (the spec's ephemeral-port handoff - no fixed-port collisions),
+// handshakes with A, and both run a 40-tick gated lockstep match over scripted input words,
+// then print element-wise comparable contract lines (fingerprint + counters) for
+// scripts/net-transport-check.sh to assert. Zero runtime changes; the demo composes the W1
+// public surface only (ntl_open/ntl_send_match_start/ntl_queue_own_word/ntl_poll_once/
+// ntl_close) - the driver needed NO behavioral change to cross a real wire.
+//
+// D-2 resolution (Poll): std.sys.Token has no public constructor outside std (private field;
+// the only public member is timer_slot - re-pinned empirically in W2: struct-literal
+// construction from package code is rejected privacy_violation), so Poll.register/register_fd
+// cannot be called from package code. Drain-based pacing is therefore the FINAL v1 readiness
+// mechanism, not a stopgap: ntl_poll_once drains the non-blocking socket until recv_from
+// fails (EAGAIN - a correct readiness signal), paces the timeout horizon with
+// std.sys.Clock.now(), and the demo bounds every loop with an iteration cap plus a wall-clock
+// deadline. A 60 Hz tick driver needs no Poll (D6). std.time.Duration likewise has no public
+// constructor, so Clock.sleep is unavailable outside std too - spin pacing (the ntl_run
+// precedent) is the only option, and the caps keep it finite on every path.
+//
+// W2 empirical finding (the structural warmup gap): on real two-process sockets the first D
+// emissions of each side are LOST - they would happen at execution ticks 0..D-1, while the
+// peer route does not yet exist (the handshake itself needs polling, and polling steps the
+// ungated warmup window; queueing follows phase 1 on both sides). The single-process SimNet
+// tests avoid this by handshaking before any poll; across processes that ordering is
+// impossible. The D5 loss path absorbs the gap exactly as designed: ticks D..2D-1 stall, the
+// timeout idle-fills them, resync_pending rises, and convergence SURVIVES because both sides
+// script idle words for the first NTL2_IDLE_PREFIX ticks (the merged history stays symmetric:
+// idle OR idle is idle on both sides). The check script pins timeouts==2 / resync==true as
+// the structural witness - if a future wave adds a pre-match hold and the gap closes, these
+// pins go red ON PURPOSE and get updated deliberately (the clock-probe OQ-1 discipline).
+//
+// Second W2 empirical finding (greedy batch stepping): the driver's gating loop steps every
+// ready tick inside ONE ntl_poll_once call, so a process can overshoot the 40-tick horizon
+// by the number of tail frames that land after the final step (observed: 42 on both sides,
+// asymmetrically possible across machines). Exact step counts are therefore NOT a
+// cross-process contract - steps is a LOWER bound (>= NTL2_TICKS). The element-wise
+// cross-process contract is the APPLIED INPUT HISTORY: ticks 0..39 carry the merged word
+// script_own(s-2) | script_peer(s-2) on BOTH sides regardless of overshoot (OR is
+// commutative), so the demo prints the first 40 applied words as a decimal token list and
+// scripts/net-transport-check.sh compares them token-for-token. The live-world fingerprint
+// stays on the contract line as informational (it is step-count sensitive across processes;
+// the W1 in-process tests pin it exactly).
+//
+// Output discipline: every line goes to stderr through Stdio.eprintln, which CANNOT FAIL -
+// the driver holder owns a linear Fd, and a failing stdout write (which would need `?`) is an
+// early-exit path leaking it (O-7). eprintln keeps the whole binary trap-free and
+// linear-clean; scripts/net-transport-check.sh captures 2>&1 into one log per process.
+
+/// Shared match parameters (both processes MUST agree - MATCH_START refuses mismatches).
+const NTL2_SEED: u64 = 42u64
+const NTL2_ROOM: str = "w2-lan-room"
+const NTL2_DELAY: u64 = 2u64
+const NTL2_BEAT_INTERVAL: u64 = 10u64
+// The structural stalls at ticks D..2D-1 expire on this horizon; it must comfortably exceed
+// the shell's host-start-to-dial-start gap (typically ~0.3s) so phase 1 never times out
+// spuriously (a spurious phase-1 timeout would inflate the timeouts pin).
+const NTL2_TIMEOUT_NS: u64 = 3000000000u64
+/// Gated ticks per side (the net-demo-scale match).
+const NTL2_TICKS: u64 = 40u64
+// Inbound total per side: 1 MATCH_START + one INPUT per queued own word. Emissions happen at
+// execution ticks NTL2_DELAY..NTL2_TICKS-1 (one per executed tick with a queued sample), so
+// 1 + (NTL2_TICKS - NTL2_DELAY) = 39 datagrams cross the wire in each direction. Loopback
+// delivers every one; phase 2 waits for the full count, making this pin deterministic.
+const NTL2_FRAMES_EXPECTED: u64 = 39u64
+// Spin bounds: the wall deadline is the primary hang backstop (the healthy run finishes in
+// ~2x NTL2_TIMEOUT_NS + exchange); the iteration cap converts any clock misbehavior into a
+// bounded return. Both are far above the healthy-path counts.
+const NTL2_ITER_CAP: u64 = 50000000u64
+const NTL2_WALL_NS: u64 = 90000000000u64
+/// Peer ids (Q-1 default 6 authority comparison lives in W3; W2 only needs distinct ids).
+const NTL2_HOST_ID: u64 = 1u64
+const NTL2_DIAL_ID: u64 = 2u64
+// Ticks whose scripted sample is idle on BOTH sides: the structural warmup gap idle-fills the
+// peer contribution for ticks D..2D-1, and the own contribution for those ticks comes from
+// the exec-0..D-1 schedule slots - identical idle words keep the merged history symmetric
+// across processes. Exactly NTL2_DELAY ticks are required; the constant is spelled out.
+const NTL2_IDLE_PREFIX: u64 = 2u64
+
+/// The scripted input word for one tick on one lane. Ticks below the idle prefix are idle on
+/// both sides (the structural-gap symmetry requirement above); past it the two lanes run
+/// DIFFERENT rotations exercising all four codec bits, so the merged history OR-combines two
+/// distinct byte streams - both processes' frames visibly shape both worlds.
+fn ntl2_word(is_host: bool, t: u64) -> u64 {
+    if t < NTL2_IDLE_PREFIX { return niubee.runtime.net_input_pack(false, false, false, false) }
+    let phase: u64 = (t - NTL2_IDLE_PREFIX) % 8u64
+    if is_host {
+        if phase == 0u64 { return niubee.runtime.net_input_pack(false, true, false, false) }
+        if phase == 1u64 { return niubee.runtime.net_input_pack(false, true, true, true) }
+        if phase == 2u64 { return niubee.runtime.net_input_pack(true, false, false, false) }
+        if phase == 3u64 { return niubee.runtime.net_input_pack(true, false, true, false) }
+        if phase == 4u64 { return niubee.runtime.net_input_pack(false, false, true, true) }
+        if phase == 5u64 { return niubee.runtime.net_input_pack(false, false, false, false) }
+        if phase == 6u64 { return niubee.runtime.net_input_pack(false, true, true, false) }
+        return niubee.runtime.net_input_pack(false, false, false, false)
+    }
+    if phase == 0u64 { return niubee.runtime.net_input_pack(true, false, false, false) }
+    if phase == 1u64 { return niubee.runtime.net_input_pack(false, false, true, true) }
+    if phase == 2u64 { return niubee.runtime.net_input_pack(false, true, false, false) }
+    if phase == 3u64 { return niubee.runtime.net_input_pack(false, true, true, true) }
+    if phase == 4u64 { return niubee.runtime.net_input_pack(true, false, true, false) }
+    if phase == 5u64 { return niubee.runtime.net_input_pack(false, true, false, false) }
+    if phase == 6u64 { return niubee.runtime.net_input_pack(false, false, false, false) }
+    return niubee.runtime.net_input_pack(true, false, false, true)
+}
+
+/// The shared match config for one local peer id (ephemeral loopback bind, IPv4 per D4).
+fn ntl2_cfg(local_id: u64) -> niubee.net.NtlConfig {
+    return niubee.net.NtlConfig {
+        addr: std.sys.SocketAddr.localhost(0u16),
+        seed: NTL2_SEED,
+        room_hash: niubee.net.ntl_room_hash(NTL2_ROOM),
+        delay: NTL2_DELAY,
+        beat_interval: NTL2_BEAT_INTERVAL,
+        timeout_ns: NTL2_TIMEOUT_NS,
+        local_id: local_id,
+    }
+}
+
+/// Phase 1 (host): poll until the peer's MATCH_START arrives (join + route recorded) and our
+/// reply is out. The reply targets the KERNEL-OBSERVED source address of the inbound
+/// handshake - never advertised lanes (the W1 in-band discovery convention). Retries every
+/// cycle until the send succeeds; a dead peer surfaces as a cap/wall termination, never a
+/// trap (D7). Returns "joined", "wall" or "itercap".
+fn ntl2_phase1_host(mut drv: niubee.net.NtlDriver) -> str needs { std.sys.Net, std.sys.Clock } {
+    let replied: bool = false
+    let deadline: u64 = std.sys.Clock.now() + NTL2_WALL_NS
+    let iter: u64 = 0u64
+    let end: str = "itercap"
+    while iter < NTL2_ITER_CAP {
+        let _p: u64 = niubee.net.ntl_poll_once(mut drv)
+        if !replied && drv.stats.handshakes >= 1u64 && drv.routes.len() >= 1u64 {
+            replied = niubee.net.ntl_send_match_start(mut drv, drv.routes[0].addr)
+        }
+        if replied && drv.stats.handshakes >= 1u64 {
+            end = "joined"
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            end = "wall"
+            break
+        }
+        iter = iter + 1u64
+    }
+    return end
+}
+
+/// Phase 1 (dial): send the initiating MATCH_START at the argv-supplied host address, then
+/// poll until the host's reply joins it. A failed send refuses immediately ("send_fail");
+/// a silent host surfaces as a cap/wall termination. Returns "joined", "send_fail", "wall"
+/// or "itercap".
+fn ntl2_phase1_dial(mut drv: niubee.net.NtlDriver, target: std.sys.SocketAddr) -> str needs { std.sys.Net, std.sys.Clock } {
+    let ms_sent: bool = niubee.net.ntl_send_match_start(mut drv, target)
+    if !ms_sent { return "send_fail" }
+    let deadline: u64 = std.sys.Clock.now() + NTL2_WALL_NS
+    let iter: u64 = 0u64
+    let end: str = "itercap"
+    while iter < NTL2_ITER_CAP {
+        let _p: u64 = niubee.net.ntl_poll_once(mut drv)
+        if drv.stats.handshakes >= 1u64 {
+            end = "joined"
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            end = "wall"
+            break
+        }
+        iter = iter + 1u64
+    }
+    return end
+}
+
+/// Phase 2: queue the scripted own words from the current execution tick (stale ticks below
+/// it refuse fail-closed and are skipped), then poll until the FULL contract is observable -
+/// every tick stepped AND every expected frame received - or a cap fires. Waiting for the
+/// frame count (not just the steps) makes the termination deterministic: the last in-flight
+/// datagrams land microseconds after the final step, and loopback always delivers them.
+/// Returns "complete", "wall" or "itercap".
+fn ntl2_phase2(mut drv: niubee.net.NtlDriver, is_host: bool) -> str needs { std.sys.Net, std.sys.Clock } {
+    let t: u64 = drv.peers.exec_tick
+    while t < NTL2_TICKS {
+        let _q: bool = niubee.net.ntl_queue_own_word(mut drv, t, ntl2_word(is_host, t))
+        t = t + 1u64
+    }
+    let deadline: u64 = std.sys.Clock.now() + NTL2_WALL_NS
+    let iter: u64 = 0u64
+    let end: str = "itercap"
+    while iter < NTL2_ITER_CAP {
+        let _p: u64 = niubee.net.ntl_poll_once(mut drv)
+        if drv.stats.steps >= NTL2_TICKS && drv.stats.frames_in >= NTL2_FRAMES_EXPECTED {
+            end = "complete"
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            end = "wall"
+            break
+        }
+        iter = iter + 1u64
+    }
+    return end
+}
+
+/// Collect the observable end state as plain values (including the first NTL2_TICKS applied
+/// input words as a decimal token list - the element-wise cross-process contract), CONSUME
+/// the linear driver (O-7), then print the contract + history + verdict lines (eprintln
+/// cannot fail, so printing after the close is linear-clean and trap-free). The verdict
+/// gates the full W2 local contract: complete termination, steps >= the horizon (a LOWER
+/// bound - greedy batch stepping may overshoot), one handshake, zero refusals, all 39
+/// expected frames parsed, one MATCH_START out, and the structural warmup-gap witness
+/// (timeouts==2, resync pending). Cross-process equality (history tokens, exit codes) is
+/// asserted by scripts/net-transport-check.sh. Answers the process exit code (0/1).
+fn ntl2_finish(move drv: niubee.net.NtlDriver, is_host: bool, end: str) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    let fp: u64 = niubee.runtime.world_fingerprint(drv.session.s.world)
+    let steps: u64 = drv.stats.steps
+    let handshakes: u64 = drv.stats.handshakes
+    let timeouts: u64 = drv.stats.timeouts
+    let frames_in: u64 = drv.stats.frames_in
+    let frames_parsed: u64 = drv.stats.frames_parsed
+    let refused: u64 = drv.stats.frames_refused
+    let sends_out: u64 = drv.stats.sends_out
+    let resync: bool = drv.peers.resync_pending
+    let tag: str = if is_host { "host" } else { "dial" }
+    // The applied input history for ticks 0..NTL2_TICKS-1 as space-separated decimal words:
+    // the element-wise cross-process contract (both sides carry script_own(s-2) |
+    // script_peer(s-2) at tick s regardless of batch-step overshoot).
+    // Clamped to the applied history length: a degraded run (steps below the horizon)
+    // prints its partial history and degrades - it must NEVER trap on an index read
+    // (D7; the teeth run caught the unclamped form trapping at len 2). The check script
+    // independently pins the token count at NTL2_TICKS, so a short history fails loudly.
+    let hist_len: u64 = drv.session.inputs.len()
+    let hist_cap: u64 = if hist_len < NTL2_TICKS { hist_len } else { NTL2_TICKS }
+    let hist_line: str = ""
+    let k: u64 = 0u64
+    while k < hist_cap {
+        let w: u64 = drv.session.inputs[k]
+        if k > 0u64 {
+            hist_line = "${hist_line} ${w}"
+        } else {
+            hist_line = "${w}"
+        }
+        k = k + 1u64
+    }
+    niubee.net.ntl_close(move drv)
+    std.sys.Stdio.eprintln("NTL2 ${tag} fp=${fp} steps=${steps} handshakes=${handshakes} timeouts=${timeouts} frames_in=${frames_in} frames_parsed=${frames_parsed} refused=${refused} sends_out=${sends_out} resync=${resync} end=${end}")
+    std.sys.Stdio.eprintln("NTL2 ${tag} hist=${hist_line}")
+    let green: bool = end == "complete" && steps >= NTL2_TICKS && handshakes == 1u64 && refused == 0u64 && frames_in == NTL2_FRAMES_EXPECTED && frames_parsed == NTL2_FRAMES_EXPECTED && sends_out == 1u64 && timeouts == 2u64 && resync
+    if green {
+        std.sys.Stdio.eprintln("NTL2 ${tag} checks green")
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("NTL2 ${tag} checks RED")
+    return 1u8
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let role: str = if args.len() > 0u64 { args[0] } else { "" }
+    if role == "host" {
+        let cfg: niubee.net.NtlConfig = ntl2_cfg(NTL2_HOST_ID)
+        let drv_r: Option<niubee.net.NtlDriver> = niubee.net.ntl_open(move cfg)
+        match move drv_r {
+            Option.Some(drv) => {
+                // The handoff line: the check script extracts this port WHILE we run
+                // (eprintln is unbuffered and cannot fail, so the linear fd stays clean).
+                let port_dec: u64 = drv.port.to_u64()
+                std.sys.Stdio.eprintln("NTL2 host port=${port_dec}")
+                let p1: str = ntl2_phase1_host(mut drv)
+                let end: str = if p1 == "joined" { ntl2_phase2(mut drv, true) } else { p1 }
+                return ntl2_finish(move drv, true, end)
+            },
+            Option.None => {
+                std.sys.Stdio.eprintln("NTL2 host fp=0 steps=0 handshakes=0 timeouts=0 frames_in=0 frames_parsed=0 refused=0 sends_out=0 resync=false end=open_fail")
+                std.sys.Stdio.eprintln("NTL2 host checks RED")
+                return 1u8
+            },
+        }
+    }
+    if role == "dial" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("NTL2 dial arg_fail")
+            std.sys.Stdio.eprintln("NTL2 dial checks RED")
+            return 1u8
+        }
+        let port_r: Option<u64> = try { Option.Some(std.num.parse_u64(args[1])?) } catch { _ => Option.None }
+        if port_r.is_none() {
+            std.sys.Stdio.eprintln("NTL2 dial arg_fail")
+            std.sys.Stdio.eprintln("NTL2 dial checks RED")
+            return 1u8
+        }
+        let port_u64: u64 = port_r ?? 0u64
+        if port_u64 > 65535u64 {
+            std.sys.Stdio.eprintln("NTL2 dial arg_fail")
+            std.sys.Stdio.eprintln("NTL2 dial checks RED")
+            return 1u8
+        }
+        let target: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port_u64.to_u16())
+        let cfg: niubee.net.NtlConfig = ntl2_cfg(NTL2_DIAL_ID)
+        let drv_r: Option<niubee.net.NtlDriver> = niubee.net.ntl_open(move cfg)
+        match move drv_r {
+            Option.Some(drv) => {
+                let p1: str = ntl2_phase1_dial(mut drv, target)
+                let end: str = if p1 == "joined" { ntl2_phase2(mut drv, false) } else { p1 }
+                return ntl2_finish(move drv, false, end)
+            },
+            Option.None => {
+                std.sys.Stdio.eprintln("NTL2 dial fp=0 steps=0 handshakes=0 timeouts=0 frames_in=0 frames_parsed=0 refused=0 sends_out=0 resync=false end=open_fail")
+                std.sys.Stdio.eprintln("NTL2 dial checks RED")
+                return 1u8
+            },
+        }
+    }
+    std.sys.Stdio.eprintln("NTL2 usage: net-transport-demo host | dial <port>")
+    return 1u8
+}
