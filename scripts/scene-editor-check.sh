@@ -15197,3 +15197,100 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ck.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runC
 grep -q "^\[se] checks green" "$WORK/ck2.out" || { echo "FAIL: scenario CK rerun not green"; tail -5 "$WORK/ck2.out"; exit 1; }
 cmp "$WORK/runCk/scene_editor.bmp" "$WORK/runCk2/scene_editor.bmp" || { echo "FAIL: scenario CK BMP not deterministic across runs"; exit 1; }
 echo "scenario CK green ('+'(43) binding mods audit: bare '+' fires the empty-mods arm (t=0.25 from=0 - headless/numeric-keypad shape), shifted '+' fires the part-46 shift arm (t=0.5 from=0.25 - the native shift+= decode shape, THE FIXED PATH), '=' family control (t=0.75 from=0.5), cmd-mod negative control silent (exact-mods matcher), shifted 'h' does NOT toggle hedit, exactly 3 chained seek markers, doc-neutral vs no-keys control, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario CL (Arc D deepening part 51): CHARSET-COMPLETION GLYPH WITNESS -
+# the rendering witness for the residual-punctuation-class closure (the R170
+# bracket-witness pattern, generalized). A node renamed to "A+B#C!" carries
+# the part-51 glyphs '+', '#' and '!' into the PROPERTIES pane's NAME line
+# (se_text -> fb_draw_text -> font.blood's 5x7 charset; the tree label rides
+# the SEPARATE 3x5 uitext font and is NOT this witness's target). Geometry
+# (measured against the pre-change binary before landing): prop_x=288,
+# px=prop_x+6=294, the NAME row paints at y=60, scale 1, INK (225,228,235)
+# -> BMP BGR (235,228,225); the 5x7 font advances 6px per char, so
+# "NAME: A+B#C!" puts '+' in cell x=336..340 (char 7), 'B' in 342..346
+# (char 8 - a legacy-glyph anchor), '#' in 348..352 (char 9), 'C' in
+# 354..358 (char 10 - anchor) and '!' in 360..364 (char 11). Expected ink:
+# '+' 9 px (0x00/0x04/0x04/0x1F/0x04/0x04/0x00), '#' 20 px (two verticals +
+# two bars), '!' 6 px (the ¡ mirror); anchors 'A' 18 / 'B' 20 / 'C' 13 px
+# (PRE-EXISTING bitmaps - their exact counts pin the cell geometry itself,
+# so a wrong x-derivation fails loudly instead of masking a font gap).
+# TEETH: zero '+'s FONT_ROWS rows (or drop '+' from CHARSET) and the '+'
+# count falls to 0 - the mutation fires here.
+# NEUTRALITY: the part-51 append touches NO existing scenario - no rendered
+# string uses the new chars, so every other frame stays byte-identical.
+# '(' ')' '=' '~' stay OUT of the charset on purpose (live UI copy / the
+# font_tests probe block them; see font.blood's header note - each needs a
+# dedicated follow-up arc).
+# ---------------------------------------------------------------
+cat > "$WORK/cl.script" <<'EOF'
+new
+add Root _ 0 0 0
+add N Root 1 0 0
+select 1
+rename 1 A+B#C!
+save CL_FONT
+EOF
+sed -i '' "s|CL_FONT|$WORK/runCl/CL_FONT|" "$WORK/cl.script" 2>/dev/null || sed -i "s|CL_FONT|$WORK/runCl/CL_FONT|" "$WORK/cl.script"
+# BOTH run dirs pre-created (the CK idiom): the rerun's OUT dir must exist
+# or the app's BMP dump fails with IoError under set -e (silent abort).
+mkdir -p "$WORK/runCl" "$WORK/runCl2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCl" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cl.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cl.out" || { echo "FAIL: scenario CL not green"; tail -5 "$WORK/cl.out"; exit 1; }
+OKN=$(grep -c "^\[se\] ok line=" "$WORK/cl.out")
+[ "$OKN" = "6" ] || { echo "FAIL: scenario CL expected 6 ok lines, got $OKN"; exit 1; }
+test -s "$WORK/runCl/CL_FONT" || { echo "FAIL: scenario CL save missing"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-J capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import sys
+work = sys.argv[1]
+data = open(work + "/runCl/scene_editor.bmp", "rb").read()
+assert data[0:2] == b"BM", "CL: not a BMP"
+off = int.from_bytes(data[10:14], "little")
+w = int.from_bytes(data[18:22], "little")
+h = int.from_bytes(data[22:26], "little")
+row = ((w * 3 + 3) // 4) * 4
+def px(x, y):
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+INK_BGR = (235, 228, 225)  # se_r_props INK RGB (225,228,235), BMP BGR order
+def cell_ink(cx0, cy0):
+    n = 0
+    for yy in range(cy0, cy0 + 7):
+        for xx in range(cx0, cx0 + 5):
+            if px(xx, yy) == INK_BGR:
+                n += 1
+    return n
+# Legacy anchors FIRST: 'A' (char 6), 'B' (char 8) and 'C' (char 10) carry
+# the PRE-EXISTING bitmaps - their exact counts (18/20/13 px; 0x1E pops 4 -
+# cols 0..3) pin the cell geometry (px=294, 6px advance, y=60). If these
+# miss, the probe's x-derivation is wrong, not the font (a wrong derivation
+# must fail loudly, never mask a charset gap).
+a = cell_ink(294 + 6*6, 60)
+b = cell_ink(294 + 8*6, 60)
+c = cell_ink(294 + 10*6, 60)
+assert a == 18, "CL: 'A' anchor cell ink=%d != 18 (geometry derivation wrong?)" % a
+assert b == 20, "CL: 'B' anchor cell ink=%d != 20 (geometry derivation wrong?)" % b
+assert c == 13, "CL: 'C' anchor cell ink=%d != 13 (geometry derivation wrong?)" % c
+# The part-51 witnesses: '+' (char 7), '#' (char 9) and '!' (char 11) in
+# the NEW charset.
+plus = cell_ink(294 + 7*6, 60)
+hash = cell_ink(294 + 9*6, 60)
+bang = cell_ink(294 + 11*6, 60)
+assert plus == 9, ("CL: '+' glyph missing (part-51 charset gap reopened? "
+    "'+' cell ink=%d, expected 9)" % plus)
+assert hash == 20, ("CL: '#' glyph missing (part-51 charset gap reopened? "
+    "'#' cell ink=%d, expected 20)" % hash)
+assert bang == 6, ("CL: '!' glyph missing (part-51 charset gap reopened? "
+    "'!' cell ink=%d, expected 6)" % bang)
+print("cl glyph witness ok ('+' cell 9 px, '#' cell 20 px, '!' cell 6 px; anchors 'A' 18 / 'B' 20 / 'C' 13 - charset completion rendered)")
+PYEOF
+CLP_RC=$?
+set -e
+[ "$CLP_RC" = "0" ] || { echo "FAIL: scenario CL pixel probe"; exit 1; }
+# DETERMINISM: the same-script rerun byte-identical (the house idiom).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCl2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cl2.out" 2>&1
+cmp "$WORK/runCl/scene_editor.bmp" "$WORK/runCl2/scene_editor.bmp" || { echo "FAIL: scenario CL BMP not deterministic across runs"; exit 1; }
+echo "scenario CL green (charset-completion glyph witness: node renamed A+B#C! renders '+' (9 px), '#' (20 px) and '!' (6 px) in the props NAME line via the part-51 appended glyphs, legacy 'A'(18)/'B'(20)/'C'(13) anchors pin the cell geometry, deterministic)"

@@ -7966,3 +7966,515 @@ test "rigid prop: mixed-kind spawn-violated slide coordinates project back onto 
     assert (s4 <= wa.joints[4].lim_hi + RPT_TOL_MIXK_SLIDE) && (s4 >= wa.joints[4].lim_lo - RPT_TOL_MIXK_SLIDE)
     assert rigid_kinetic_energy(wa) < RPT_TOL_MIXK_KE_END
 }
+// ============================================================================
+// ARC B DEEPENING - D2 ENGINE-WIDE GRAVITY-LOADED-SWING ENERGY CONTRACT
+// (part 51; the R170 phys-mixedkind arc's top follow-up, physics gap-list
+// #1 post-R170). R170 DISCOVERED the class: the discrete solver gains true
+// mechanical energy on gravity-loaded hinge chains (MEASURED ~0.05
+// J/body/tick; present on unlimited hinge chains with NO limit machinery,
+// limited-hinge chains - the shipped R156/R166 face - AND mixed components),
+// violating a strict dE <= 0 contract while staying bounded + self-limiting.
+// THIS ARC characterizes the mechanism precisely and lands the per-class
+// energy-band contract. STAGING DECISION: PATH B (contract) - no narrowly-
+// scoped cure exists that does not change every jointed system's dynamics
+// (see THE CURE ASSESSMENT below); the global integrator stays untouched by
+// mandate.
+//
+// THE ACCOUNTING: E = KE + PE, PE = sum m*(-g_y)*y (rpt_energy_true);
+// dE_true per tick. The free-fall control pins the integrator reference:
+// semi-implicit Euler loses exactly 0.5*m*g^2*dt^2 per body per tick
+// (MEASURED band [-0.3345, -0.3320] J/tick for the 6-body battery =
+// -0.0553 J/body/tick at g=20, dt=1/60 - the closed form -0.0556 to
+// rounding; R170's -0.056 record confirmed).
+//
+// THE PHASE ATTRIBUTION (the mechanism record; throwaway gated-instrument
+// probe - the kernel surgery was reverted before landing, readings below
+// are its output): per-tick stage deltas (integration / velocity loop /
+// contact position loop / joint position loop / tail), 300-tick windows,
+// kick-4 corners unless noted:
+//   U6  unlimited hinge:    integ -100.0  vel -108.0  cpos  0.0  jpos +206.2
+//   L6  limited hinge:      integ -100.0  vel -107.4  cpos  0.0  jpos +205.4
+//   S6  static hang:        integ   -2.7  vel   -2.7  cpos  0.0  jpos   +5.0
+//   ZU6 zero-g hinge:       integ    0.0  vel   -1.7  cpos  0.0  jpos    0.0
+//   PEND1 single pendulum (the shipped-pin class, 600t): integ -33.3
+//        vel -71.4  cpos 0.0  jpos +83.6 (net -21.1 J = the documented
+//        -22.5% loss of the fixed-test/demo hinge_swing witness)
+//   U12 depth-12 hinge:     integ -200.0  vel -216.1  cpos  0.0  jpos +413.0
+//   MIX6k4 (substep-contaminated: totals exact by telescoping, the stage
+//   split approximate): integ -161.0  vel -224.9  jpos +42.6
+// THE FINDING: the gain enters through the JOINT POSITION-PROJECTION lane
+// (the p2p coincidence translation correction; the limit-angle lane is
+// secondary - L6 ~= U6). It moves POSITIONS without compensating velocities
+// - non-physical PE work against gravity (the textbook PBD energy-gain
+// artifact; the lane's "no-energy-injection philosophy" covers KE, not PE).
+// The integrator ALWAYS loses (the free-fall reference) and the velocity
+// loop ALWAYS dissipates; the net per-tick GAIN occurs when the injection
+// momentarily outpaces both during coherent swing. Per-body injection is
+// CONSTANT across depth (~34.3 J/window/body at n=6 AND n=12 - R170's
+// body-count scaling confirmed). R170's hypothesis ("semi-implicit Euler +
+// velocity-projection ordering") is REFINED: neither the integrator nor the
+// velocity projection gains - the uncompensated position teleport does.
+// Ordering matters only in that the position correction follows the
+// velocity convergence within the tick and is never velocity-compensated.
+// WHY THE SHIPPED PINS SURVIVE: the single pendulum (fixed-test + demo
+// hinge_swing, max_gain < 1.0) shows the SAME jpos injection (+83.6 J) but
+// its losses exceed it EVERY tick - E never rises above E0 there. The chain
+// classes (no shipped energy pin) transiently outpace - THESE witnesses pin
+// them.
+//
+// THE CONTRACT (what these witnesses pin; 300-tick windows unless noted;
+// the battery corners are FIXED deterministic geometry - the mixk builder's
+// discipline, parameters are the corners not seeds):
+//   swing classes (unlimited/limited hinge, mixed): per-tick dE <= the
+//     class gain cap; total positive dE <= the class total cap; NET WINDOW
+//     dE <= 0 AND max cumulative gain above E0 < 0 (the never-above-start
+//     face - MEASURED: E never exceeds E0 in ANY swing corner; the transient
+//     gain rides BELOW the start energy, recovering from the initial kick
+//     dissipation); ke_end <= the class cold cap; NON-VACUITY: peak dE >
+//     0.001 (the swing gain was OBSERVED - the contract measures in the
+//     direction it pins).
+//   no-gain classes (zero-g hinge, static hang, pure prism): per-tick dE <=
+//     RPT_EN_NOGAIN_EPS (the reverse face - a regression injecting energy
+//     into these classes fires loudly; the depth-12 prism's numerical
+//     residue 0.00176 J/tick is the measured floor of the band).
+//   free fall: per-tick dE within [RPT_EN_FF_LO, RPT_EN_FF_HI] (the
+//     integrator-reference band - catches dt/integrator regressions).
+//   EVERY corner: element-wise determinism twins every step + derived
+//     energy-scalar equality + the no-explosion velocity bound + finiteness.
+//
+// THE CURE ASSESSMENT (why path B, not a cure): the textbook cure is
+// velocity-compensated position correction (PBD-style v += dx/dt
+// consistency on the joint position lane). It would change EVERY jointed
+// system's effective dynamics: the shipped pendulum period band [2.1, 2.5]
+// sits at measured 2.266 (+14% over the small-angle reference), the
+// R156/R166 containment bands and the demo's emitted witness numbers all
+// ride the current dynamics. That is not a narrowly-scoped fix - it is a
+// dynamics change requiring its own study. The staging authority prefers
+// the contract when no safe cure exists; THIS ARC records the mechanism
+// precisely enough that a future cure study starts from a KNOWN injector
+// (the joint position lane's uncompensated PE work) instead of a hypothesis.
+// DEFERRED with full characterization - the gap-list entry closes as
+// "characterized + contracted", not "cured".
+//
+// THE BANDS (measured x margin, the RPT_TOL_MIXK_* precedent): recorded at
+// each constant below. TEETH (recorded mutate-fire-revert, uncached - the
+// landing report carries the full record): (T-A, FIRED) RIGID_JOINT_POS_
+// ITERS 16 -> 0 kills the box joint-position lane (the injector) - the
+// NON-VACUITY face fires at corner U1 (peak dE falls under the 0.001
+// floor: the swing gain was genuinely the contracted mechanism); (T-B,
+// FIRED) the integrator gravity kick x1.15 (the integrator-regression
+// class) - the FREE-FALL reference band fires on the HI end (the kernel/
+// witness accounting mismatch manifests as an apparent +3.01 J/tick gain
+// in the joint-free class - the band catches it). NEGATIVE RESULTS
+// (recorded, all reverted): RIGID_VEL_ITERS 80 -> 8 and -> 2, the direct
+// lane's translation correction x2, RIGID_JOINT_POS_BETA_BOX 1.0 -> 0.2
+// (the R144-reverted variant), RIGID_CCD_BUDGET_FRAC 0.5 -> 0.01 - NONE
+// fires: the bands absorb O(1) solver perturbations (the margins exist to
+// do exactly that), and only mechanism-level or integrator-class changes
+// fire the battery. The no-gain epsilon face is STRUCTURALLY protected:
+// the static-hang balance is pinned by the integrator's gravity kick
+// (every term scales with g^2 together) and zero-g has no PE channel -
+// an injection regression into those classes requires a KE-adding
+// mechanism (velocity-lane direction reversal), which the T-A/T-B cruxes
+// bracket from the other side.
+// ============================================================================
+
+/// Hinge-swing per-tick gain cap (MEASURED x margin): the clean worst is
+/// 0.1203 J/tick (depth-6, kick 10 - the excitation sweep's top corner; the
+/// kick sweep scales ~kick^2: 0.0027/0.0102/0.0400/0.0769/0.1203 at kicks
+/// 1/2/4/6/10). 0.30 keeps ~2.5x margin; the recorded negative-result
+/// mutations (vel-iters cuts, correction doubling, beta revert, CCD-frac
+/// tightening) all stay UNDER the cap - the band fires only on a
+/// mechanism-level injection regression (the T-A crux removes the whole
+/// injector instead).
+const RPT_EN_GAIN_CAP_HINGE_TICK: f32 = 0.30f32
+
+/// Hinge-swing total-positive-dE cap (MEASURED x margin): the clean worst is
+/// 8.263 J per 300-tick window (same kick-10 corner; depth sweep 3.5-4.9 J
+/// at kick 6). 20.0 keeps ~2.4x margin.
+const RPT_EN_GAIN_CAP_HINGE_TOTAL: f32 = 20.0f32
+
+/// Hinge-swing cold-end KE cap (MEASURED x margin): the clean worst is
+/// 6.718 J (depth-2, kick 6 - the shallow chain carries its swing longest;
+/// depth 4-12 land 2.5-4.9 J, the limited faces 2.5-3.1 J). 16.0 keeps
+/// ~2.4x margin. (The unlimited chain has NO settling mechanism - friction-
+/// less hinges - so the cap brackets the carried swing, not a cold end.)
+const RPT_EN_KEEND_CAP_HINGE: f32 = 16.0f32
+
+/// Mixed per-tick gain cap (MEASURED x margin): the clean worst is 2.386
+/// J/tick (depth-6, kick 6 - the mixed geometry converts real PE through
+/// its swing DOF, so the transient rides higher than the hinge face; depth
+/// 4/12 measure 0.292/1.624). 6.0 keeps ~2.5x margin.
+const RPT_EN_GAIN_CAP_MIXED_TICK: f32 = 6.0f32
+
+/// Mixed total-positive-dE cap (MEASURED x margin): the clean worst is
+/// 41.27 J per 300-tick window (depth-12; depth 4/6 measure 3.50/17.91).
+/// 100.0 keeps ~2.4x margin.
+const RPT_EN_GAIN_CAP_MIXED_TOTAL: f32 = 100.0f32
+
+/// Mixed cold-end KE cap (MEASURED x margin): the clean worst is 0.204 J
+/// (depth-12; depth 4/6 land 0.000/0.003 - the stops dissipate the swing).
+/// 2.0 matches the RPT_TOL_MIXK_KE_END precedent (~9.8x margin).
+const RPT_EN_KEEND_CAP_MIXED: f32 = 2.0f32
+
+/// No-gain epsilon for the zero-g / static-hang / pure-prism classes
+/// (MEASURED x margin): the clean worst per-tick dE is 0.00176 J (the
+/// depth-12 prism's numerical residue; depth-6 prism 0.00038, zero-g hinge
+/// -0.00041, static hang 0.0 exactly). 0.005 keeps ~2.8x margin on the
+/// worst while firing loudly on any O(0.01+) injection regression (the
+/// swing classes' gains are O(0.1-2.4) - three orders above this band).
+const RPT_EN_NOGAIN_EPS: f32 = 0.005f32
+
+/// Zero-g cold-end KE cap (MEASURED x margin): the zero-g unlimited chain
+/// has NO dissipation mechanism (friction-less hinges, no stops) - it keeps
+/// swinging; the clean reading is 11.18 J at tick 300. 25.0 keeps ~2.2x
+/// margin (the cap brackets the carried swing, catching an ejection class).
+const RPT_EN_KEEND_CAP_ZU: f32 = 25.0f32
+
+/// Static-hang cold-end KE cap (MEASURED x margin): the chain settles fully
+/// cold (sleep); the clean reading is 0.0 J. 0.5 keeps a wide margin on an
+/// exact-zero face (any sustained motion fires).
+const RPT_EN_KEEND_CAP_S: f32 = 0.5f32
+
+/// Pure-prism cold-end KE cap (MEASURED x margin): the clean reading is
+/// 0.0 J (the chain settles). 2.0 matches the mixed precedent.
+const RPT_EN_KEEND_CAP_P: f32 = 2.0f32
+
+/// Free-fall per-tick dE band (MEASURED x margin): the integrator reference
+/// - semi-implicit Euler loses 0.5*m*g^2*dt^2 per body per tick EXACTLY
+/// (velocity-independent; MEASURED band [-0.3345, -0.3320] J/tick for the
+/// 6-body battery, the closed form -0.3333 to rounding). The band brackets
+/// the reference: a dt change, an integrator swap, or a solver leak into
+/// the joint-free class fires it.
+const RPT_EN_FF_LO: f32 = -0.34f32
+const RPT_EN_FF_HI: f32 = -0.32f32
+
+/// True mechanical energy: E = KE + PE with PE = sum m*(-g_y)*y (gravity
+/// down => potential rises with height; zero-g => PE identically 0).
+/// Kinematic bodies contribute neither term (rigid_kinetic_energy skips
+/// them - the same budget scope).
+fn rpt_energy_true(w: RigidWorld, g_y: f32) -> f32 {
+    let pe = 0.0f32
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        if !b.kinematic {
+            pe = pe + b.mass * (-g_y) * b.pos.y
+        }
+        i = i + 1u64
+    }
+    return rigid_kinetic_energy(w) + pe
+}
+
+/// Finiteness guard (NaN fails x == x; +-inf fails the magnitude bound).
+fn rpt_energy_finite(x: f32) -> bool {
+    return (x == x) && (x < 1.0e30f32) && (x > -1.0e30f32)
+}
+
+/// Vertical hinge-chain builder (the R33 shipped geometry, deterministic):
+/// n dynamic boxes spaced 1 m along y (body 0 on top), a world hinge anchor
+/// 0.5 m above body 0's center, body-body hinge anchors at the midpoints
+/// (z axis). `limited` sets +/-bnd limits on EVERY joint (world anchor
+/// included); `kick` gives the tip body a +x linear velocity. NO ground
+/// (airborne invariant).
+fn rpt_energy_hchain_build(n: u64, limited: bool, bnd: f32, kick: f32) -> RigidWorld {
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < n {
+        assert rigid_add_box(mut w, i, v3(0.0f32, (n - 1u64 - i).to_f32(), 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_hinge_joint_world(mut w, 0u64, v3(0.0f32, n.to_f32() - 0.5f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let j = 1u64
+    while j < n {
+        assert rigid_add_hinge_joint(mut w, j - 1u64, j, v3(0.0f32, n.to_f32() - j.to_f32() - 0.5f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+        j = j + 1u64
+    }
+    if limited {
+        let ji = 0u64
+        while ji < w.joints.len() {
+            assert rigid_set_hinge_limits(mut w, ji, -bnd, bnd)
+            ji = ji + 1u64
+        }
+    }
+    if kick != 0.0f32 {
+        let bv = w.bodies[n - 1u64]
+        bv.lin_vel = v3(kick, 0.0f32, 0.0f32)
+        w.bodies[n - 1u64] = bv
+    }
+    return w
+}
+
+/// Pure-prism control builder (the R170 control class): n dynamic boxes
+/// spaced 2 m along x; a world slider anchor on body 0 (x axis); body-body
+/// sliders (x axis, midpoint anchors); EVERY joint limited +/-bnd. Tip kick
+/// +x. NO ground. NO rotational DOF anywhere - the chain CANNOT swing
+/// (gravity fully reacted without motion).
+fn rpt_energy_pchain_build(n: u64, bnd: f32, kick: f32) -> RigidWorld {
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < n {
+        assert rigid_add_box(mut w, i, v3(i.to_f32() * 2.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_prismatic_joint_world(mut w, 0u64, v3(-1.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    let j = 1u64
+    while j < n {
+        assert rigid_add_prismatic_joint(mut w, j - 1u64, j, v3(j.to_f32() * 2.0f32 - 1.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+        j = j + 1u64
+    }
+    let ji = 0u64
+    while ji < w.joints.len() {
+        assert rigid_set_prismatic_slide_limits(mut w, ji, -bnd, bnd)
+        ji = ji + 1u64
+    }
+    if kick != 0.0f32 {
+        let bv = w.bodies[n - 1u64]
+        bv.lin_vel = v3(kick, 0.0f32, 0.0f32)
+        w.bodies[n - 1u64] = bv
+    }
+    return w
+}
+
+/// Free-fall control builder: n dynamic boxes spaced 4 m along x, NO joints,
+/// NO ground; body 0 gets a +x kick (the rest start at rest). The pure
+/// integration class - the integrator-only dE reference (no solver lanes
+/// ever engage).
+fn rpt_energy_ffall_build(n: u64, kick: f32) -> RigidWorld {
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < n {
+        assert rigid_add_box(mut w, i, v3(i.to_f32() * 4.0f32, 50.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    if kick != 0.0f32 {
+        let bv = w.bodies[0u64]
+        bv.lin_vel = v3(kick, 0.0f32, 0.0f32)
+        w.bodies[0u64] = bv
+    }
+    return w
+}
+
+/// Energy-contract runner (the D2 band witness's measurement lane): steps
+/// the twin pair in lockstep - element-wise determinism every step plus the
+/// derived energy-scalar equality - tracking the per-tick true mechanical
+/// energy on world A. Returns (peak per-tick dE, min per-tick dE, total
+/// positive dE, net window dE, end KE, positive-dE tick count, max
+/// cumulative gain above the start energy). The no-explosion velocity bound
+/// and the finiteness discipline ride EVERY step (a NaN/inf velocity fails
+/// the bound's comparisons, firing loudly). The BANDS are asserted by the
+/// caller (one runner serves every class's contract test).
+fn rpt_energy_band_run(mut wa: RigidWorld, mut wb: RigidWorld, grav_y: f32, ticks: u64) -> (f32, f32, f32, f32, f32, u64, f32) {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, grav_y, 0.0f32)
+    let e_start = rpt_energy_true(wa, grav_y)
+    let e_prev = e_start
+    let peak = -1.0e30f32
+    let lowest = 1.0e30f32
+    let pos_total = 0.0f32
+    let n_pos = 0u64
+    let max_above = -1.0e30f32
+    let t = 0u64
+    while t < ticks {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step through the window,
+        // plus the derived energy scalar equal (independently stepped twins
+        // must read identical energy - a divergence fires here).
+        assert rigid_states_equal(wa, wb)
+        let ea = rpt_energy_true(wa, grav_y)
+        let eb = rpt_energy_true(wb, grav_y)
+        assert ea == eb
+        // No explosion: velocities stay bounded (THE HEAD ejection class -
+        // a NaN/inf velocity fails both comparisons below, firing loudly).
+        let bi = 0u64
+        while bi < wa.bodies.len() {
+            let b = wa.bodies[bi]
+            let v2 = b.lin_vel.x * b.lin_vel.x + b.lin_vel.y * b.lin_vel.y + b.lin_vel.z * b.lin_vel.z
+            let w2 = b.ang_vel.x * b.ang_vel.x + b.ang_vel.y * b.ang_vel.y + b.ang_vel.z * b.ang_vel.z
+            assert (v2 < 2500.0f32) && (w2 < 2500.0f32)
+            bi = bi + 1u64
+        }
+        let de = ea - e_prev
+        if de > peak { peak = de }
+        if de < lowest { lowest = de }
+        if de > 0.0f32 {
+            pos_total = pos_total + de
+            n_pos = n_pos + 1u64
+        }
+        let above = ea - e_start
+        if above > max_above { max_above = above }
+        e_prev = ea
+        t = t + 1u64
+    }
+    let ke_end = rigid_kinetic_energy(wa)
+    let net = e_prev - e_start
+    return (peak, lowest, pos_total, net, ke_end, n_pos, max_above)
+}
+
+/// Hinge-swing corner face (the swing-class contract): gain band + total
+/// cap + never-above-start + net-no-gain + cold-ish ending + non-vacuity
+/// (the swing gain was OBSERVED - peak dE > 0.001, positive ticks > 0).
+fn rpt_energy_assert_hinge_corner(peak: f32, postot: f32, net: f32, keend: f32, npos: u64, above: f32) -> bool {
+    assert rpt_energy_finite(peak) && rpt_energy_finite(postot) && rpt_energy_finite(net) && rpt_energy_finite(keend) && rpt_energy_finite(above)
+    assert peak < RPT_EN_GAIN_CAP_HINGE_TICK
+    assert postot < RPT_EN_GAIN_CAP_HINGE_TOTAL
+    assert above < 0.0f32
+    assert net <= 0.0f32
+    assert keend < RPT_EN_KEEND_CAP_HINGE
+    assert peak > 0.001f32
+    assert npos > 0u64
+    return true
+}
+
+/// Mixed corner face (the inherited-band contract): mixed-scale gain caps +
+/// never-above-start + net-no-gain + cold ending + non-vacuity.
+fn rpt_energy_assert_mixed_corner(peak: f32, postot: f32, net: f32, keend: f32, npos: u64, above: f32) -> bool {
+    assert rpt_energy_finite(peak) && rpt_energy_finite(postot) && rpt_energy_finite(net) && rpt_energy_finite(keend) && rpt_energy_finite(above)
+    assert peak < RPT_EN_GAIN_CAP_MIXED_TICK
+    assert postot < RPT_EN_GAIN_CAP_MIXED_TOTAL
+    assert above < 0.0f32
+    assert net <= 0.0f32
+    assert keend < RPT_EN_KEEND_CAP_MIXED
+    assert peak > 0.001f32
+    assert npos > 0u64
+    return true
+}
+
+/// No-gain corner face (the reverse contract): per-tick dE stays under the
+/// epsilon (no injection), net window dE <= 0, ke_end under the class cap.
+fn rpt_energy_assert_nogain_corner(peak: f32, net: f32, keend: f32, kecap: f32) -> bool {
+    assert rpt_energy_finite(peak) && rpt_energy_finite(net) && rpt_energy_finite(keend)
+    assert peak <= RPT_EN_NOGAIN_EPS
+    assert net <= 0.0f32
+    assert keend < kecap
+    return true
+}
+
+test "rigid prop: D2 gravity-loaded-swing energy contract - unlimited and limited hinge chains hold the per-tick gain band, the never-above-start face and bounded endings (excitation battery)" {
+    // The excitation sweep (kick 1/2/6/10 at depth 6) + the depth corners
+    // (2/12 at kick 6) + the limited faces (the shipped R156/R166 class at
+    // kicks 2/6, depths 6/12). MEASURED worst: peak 0.1203 J/tick (kick 10),
+    // total 8.263 J, ke_end 6.718 J (depth 2); E NEVER exceeds E0 in any
+    // corner (the never-above-start face; worst margin -0.269 J at kick 1).
+    // Corner U1: depth-6, kick 1 (the weak-excitation face - the gain scales
+    // ~kick^2; the non-vacuity floor still clears it 2.7x over).
+    let w1a = rpt_energy_hchain_build(6u64, false, 0.0f32, 1.0f32)
+    let w1b = rpt_energy_hchain_build(6u64, false, 0.0f32, 1.0f32)
+    let (p1, _l1, t1, n1, k1, np1, a1) = rpt_energy_band_run(mut w1a, mut w1b, -20.0f32, 300u64)
+    assert rpt_energy_assert_hinge_corner(p1, t1, n1, k1, np1, a1)
+    // Corner U2: depth-6, kick 2.
+    let w2a = rpt_energy_hchain_build(6u64, false, 0.0f32, 2.0f32)
+    let w2b = rpt_energy_hchain_build(6u64, false, 0.0f32, 2.0f32)
+    let (p2, _l2, t2, n2, k2, np2, a2) = rpt_energy_band_run(mut w2a, mut w2b, -20.0f32, 300u64)
+    assert rpt_energy_assert_hinge_corner(p2, t2, n2, k2, np2, a2)
+    // Corner U3: depth-6, kick 6 (the R170-record magnitude face).
+    let w3a = rpt_energy_hchain_build(6u64, false, 0.0f32, 6.0f32)
+    let w3b = rpt_energy_hchain_build(6u64, false, 0.0f32, 6.0f32)
+    let (p3, _l3, t3, n3, k3, np3, a3) = rpt_energy_band_run(mut w3a, mut w3b, -20.0f32, 300u64)
+    assert rpt_energy_assert_hinge_corner(p3, t3, n3, k3, np3, a3)
+    // Corner U4: depth-6, kick 10 (the excitation top - the gain-cap crux).
+    let w4a = rpt_energy_hchain_build(6u64, false, 0.0f32, 10.0f32)
+    let w4b = rpt_energy_hchain_build(6u64, false, 0.0f32, 10.0f32)
+    let (p4, _l4, t4, n4, k4, np4, a4) = rpt_energy_band_run(mut w4a, mut w4b, -20.0f32, 300u64)
+    assert rpt_energy_assert_hinge_corner(p4, t4, n4, k4, np4, a4)
+    // Corner U5: depth-2, kick 6 (the shallow face - carries its swing
+    // longest; the ke_end cap's binding corner).
+    let w5a = rpt_energy_hchain_build(2u64, false, 0.0f32, 6.0f32)
+    let w5b = rpt_energy_hchain_build(2u64, false, 0.0f32, 6.0f32)
+    let (p5, _l5, t5, n5, k5, np5, a5) = rpt_energy_band_run(mut w5a, mut w5b, -20.0f32, 300u64)
+    assert rpt_energy_assert_hinge_corner(p5, t5, n5, k5, np5, a5)
+    // Corner U6: depth-12, kick 6 (the deep face - per-body injection
+    // constant across depth, the R170 body-count scaling confirmed).
+    let w6a = rpt_energy_hchain_build(12u64, false, 0.0f32, 6.0f32)
+    let w6b = rpt_energy_hchain_build(12u64, false, 0.0f32, 6.0f32)
+    let (p6, _l6, t6, n6, k6, np6, a6) = rpt_energy_band_run(mut w6a, mut w6b, -20.0f32, 300u64)
+    assert rpt_energy_assert_hinge_corner(p6, t6, n6, k6, np6, a6)
+    // Corner L1: LIMITED depth-6, kick 6, bounds +/-0.25 (the shipped
+    // R156/R166 face - the mechanism is NOT limit-specific: L ~= U).
+    let w7a = rpt_energy_hchain_build(6u64, true, 0.25f32, 6.0f32)
+    let w7b = rpt_energy_hchain_build(6u64, true, 0.25f32, 6.0f32)
+    let (p7, _l7, t7, n7, k7, np7, a7) = rpt_energy_band_run(mut w7a, mut w7b, -20.0f32, 300u64)
+    assert rpt_energy_assert_hinge_corner(p7, t7, n7, k7, np7, a7)
+    // Corner L2: LIMITED depth-6, kick 2 (below the bound - the limited
+    // face rides the unlimited numbers verbatim until a stop engages).
+    let w8a = rpt_energy_hchain_build(6u64, true, 0.25f32, 2.0f32)
+    let w8b = rpt_energy_hchain_build(6u64, true, 0.25f32, 2.0f32)
+    let (p8, _l8, t8, n8, k8, np8, a8) = rpt_energy_band_run(mut w8a, mut w8b, -20.0f32, 300u64)
+    assert rpt_energy_assert_hinge_corner(p8, t8, n8, k8, np8, a8)
+    // Corner L3: LIMITED depth-12, kick 6.
+    let w9a = rpt_energy_hchain_build(12u64, true, 0.25f32, 6.0f32)
+    let w9b = rpt_energy_hchain_build(12u64, true, 0.25f32, 6.0f32)
+    let (p9, _l9, t9, n9, k9, np9, a9) = rpt_energy_band_run(mut w9a, mut w9b, -20.0f32, 300u64)
+    assert rpt_energy_assert_hinge_corner(p9, t9, n9, k9, np9, a9)
+}
+
+test "rigid prop: D2 energy contract - the mixed class rides the inherited swing band and the pure-prism controls hold their no-gain residue band (composition battery)" {
+    // MIX corners (depths 4/6/12, kick 6): the mixed geometry converts real
+    // PE through its swing DOF (the R170 attribution), so the transient
+    // rides higher than the hinge face (measured peaks 0.292/2.386/1.624
+    // J/tick) while the never-above-start face holds (worst margin -6.24 J)
+    // and the stops keep the endings cold (ke_end <= 0.204 J).
+    let m1a = rpt_mixk_chain_build(4u64, 0.25f32, 6.0f32, 0u64, 0u64)
+    let m1b = rpt_mixk_chain_build(4u64, 0.25f32, 6.0f32, 0u64, 0u64)
+    let (pm1, _lm1, tm1, nm1, km1, npm1, am1) = rpt_energy_band_run(mut m1a, mut m1b, -20.0f32, 300u64)
+    assert rpt_energy_assert_mixed_corner(pm1, tm1, nm1, km1, npm1, am1)
+    let m2a = rpt_mixk_chain_build(6u64, 0.25f32, 6.0f32, 0u64, 0u64)
+    let m2b = rpt_mixk_chain_build(6u64, 0.25f32, 6.0f32, 0u64, 0u64)
+    let (pm2, _lm2, tm2, nm2, km2, npm2, am2) = rpt_energy_band_run(mut m2a, mut m2b, -20.0f32, 300u64)
+    assert rpt_energy_assert_mixed_corner(pm2, tm2, nm2, km2, npm2, am2)
+    let m3a = rpt_mixk_chain_build(12u64, 0.25f32, 6.0f32, 0u64, 0u64)
+    let m3b = rpt_mixk_chain_build(12u64, 0.25f32, 6.0f32, 0u64, 0u64)
+    let (pm3, _lm3, tm3, nm3, km3, npm3, am3) = rpt_energy_band_run(mut m3a, mut m3b, -20.0f32, 300u64)
+    assert rpt_energy_assert_mixed_corner(pm3, tm3, nm3, km3, npm3, am3)
+    // P corners (the R170 control class): NO rotational DOF - the chain
+    // cannot swing, gravity reacts without motion, and the per-tick dE stays
+    // at the numerical residue (measured 0.00038/0.00176 J/tick at depths
+    // 6/12 - the no-gain epsilon's binding floor). The never-above-start
+    // face is NOT pinned here: the depth-12 residue's margin above the
+    // zero-crossing is thin (measured max_above -0.00079 J) - the epsilon
+    // face carries the contract for this class.
+    let p1a = rpt_energy_pchain_build(6u64, 0.25f32, 6.0f32)
+    let p1b = rpt_energy_pchain_build(6u64, 0.25f32, 6.0f32)
+    let (pp1, _lp1, tp1, np1_, kp1, npp1, ap1) = rpt_energy_band_run(mut p1a, mut p1b, -20.0f32, 300u64)
+    assert rpt_energy_assert_nogain_corner(pp1, np1_, kp1, RPT_EN_KEEND_CAP_P)
+    let p2a = rpt_energy_pchain_build(12u64, 0.25f32, 6.0f32)
+    let p2b = rpt_energy_pchain_build(12u64, 0.25f32, 6.0f32)
+    let (pp2, _lp2, tp2, np2_, kp2, npp2, ap2) = rpt_energy_band_run(mut p2a, mut p2b, -20.0f32, 300u64)
+    assert rpt_energy_assert_nogain_corner(pp2, np2_, kp2, RPT_EN_KEEND_CAP_P)
+}
+
+test "rigid prop: D2 energy contract - zero-g, static-hang and free-fall controls hold their no-gain and integrator-reference bands" {
+    // ZU corner (zero-g unlimited hinge, kick 6): the PE pump removed - the
+    // injection term vanishes (MEASURED peak -0.00041 J/tick, ZERO positive
+    // ticks) and the velocity loop dissipates monotonically (net -6.82 J).
+    // The chain keeps swinging (no dissipation mechanism) - the ke_end cap
+    // brackets the carried swing (measured 11.18 J at tick 300).
+    let za = rpt_energy_hchain_build(6u64, false, 0.0f32, 6.0f32)
+    let zb = rpt_energy_hchain_build(6u64, false, 0.0f32, 6.0f32)
+    let (pz, _lz, tz, nz, kz, npz, az) = rpt_energy_band_run(mut za, mut zb, 0.0f32, 300u64)
+    assert rpt_energy_assert_nogain_corner(pz, nz, kz, RPT_EN_KEEND_CAP_ZU)
+    // S corner (static hang, no kick): the integrate-project cycle is
+    // balanced at rest (MEASURED peak 0.0 EXACTLY - the position lane's PE
+    // recovery equals the integration loss + velocity dissipation); the
+    // chain sleeps cold (ke_end 0.0; net -0.313 J rounding residue).
+    let sa = rpt_energy_hchain_build(6u64, false, 0.0f32, 0.0f32)
+    let sb = rpt_energy_hchain_build(6u64, false, 0.0f32, 0.0f32)
+    let (ps, _ls, ts, ns, ks, nps, asg) = rpt_energy_band_run(mut sa, mut sb, -20.0f32, 300u64)
+    assert rpt_energy_assert_nogain_corner(ps, ns, ks, RPT_EN_KEEND_CAP_S)
+    // FF corner (free fall, no joints, 30t - the CCD gate idle): the
+    // integrator reference band pins the semi-implicit Euler loss rate
+    // (MEASURED [-0.3345, -0.3320] J/tick; the closed form -0.3333). A dt
+    // change, an integrator swap, or a solver leak into the joint-free
+    // class fires this face.
+    let fa = rpt_energy_ffall_build(6u64, 0.0f32)
+    let fb = rpt_energy_ffall_build(6u64, 0.0f32)
+    let (pf, lf, tf, nf, kf, npf, af) = rpt_energy_band_run(mut fa, mut fb, -20.0f32, 30u64)
+    assert rpt_energy_finite(pf) && rpt_energy_finite(lf) && rpt_energy_finite(nf) && rpt_energy_finite(kf)
+    assert lf > RPT_EN_FF_LO
+    assert pf < RPT_EN_FF_HI
+    assert nf <= 0.0f32
+    // Non-vacuity: the band is two-sided - a frozen or leaking world reads
+    // dE ~ 0 and fails the HI end; an over-lossy integrator fails the LO end.
+    assert npf == 0u64
+}

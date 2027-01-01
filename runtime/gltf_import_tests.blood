@@ -12578,3 +12578,187 @@ test "gltf: JPEG geometry restart rejection battery (2 cases on the 35x29 X31R g
     assert gtt_jrj_case(GTT_JG_W35H29_X31RJ0_BYTES, GTT_JG_W35H29_X31RJ0_CODE, GTT_JG_W35H29_X31RJ0_NAME)
     assert gtt_jrj_case(GTT_JG_W35H29_X31RJ1_BYTES, GTT_JG_W35H29_X31RJ1_CODE, GTT_JG_W35H29_X31RJ1_NAME)
 }
+// ---------------------------------------------------------------------------
+// PART 47 (Arc A deepening part 47 - RAMP-FACE RESTART witnesses at non-32px
+// GEOMETRIES; the importgeomrst R170 gap-list item #1 CLOSED: "Ramp-face
+// restart witnesses at non-32px geometries (bit-exact anchor class under
+// resync; currently only 32x32 from PART 43) - mechanical, cheap"). Oracle
+// constants come from runtime/gltf_tex_test_data.blood (PART 47 ADDITION
+// section; the emitter re-verification, the source-parity proof, the
+// restart-invariance verification and the MCU-grid/partial-MCU map live in its
+// provenance header).
+//
+// THE GAP THIS CLOSES: the bit-exact ANCHOR CLASS (neutral-chroma flat-ramp
+// faces, fancy == nearest trivially at ANY ratio) rode restart markers ONLY at
+// 32x32 (PART 42 X12RSTF + PART 43's six-mix SOF0 ramp-restart battery). PART
+// 45 landed ONE non-32px ramp face (W35H29_X12F, BIT-EXACT 0/4060) and PART 46
+// landed the non-32px restart variants but ONLY on QUADRANT faces. This section
+// composes the two - RAMP faces THROUGH the restart resync path at non-32px
+// geometries:
+//   W35H29_X12FR - the MOST-STRESSED geometry (both-axis partial MCUs, 5x2 grid)
+//     on the X12 Y(1,2) mix: DRI=1, 9 real RSTs. THE headline bit-exact anchor
+//     under resync: it pairs with the LANDED W35H29_X12F ramp control (no
+//     duplicate control data), so restart==control AND restart==Pillow-GT both
+//     reduce to the already-pinned 0/4060 band.
+//   W35H29_X31F / W35H29_X31FR - the most-stressed geometry on the X31 Y(3,1)
+//     mix: MCU 24x8, grid 2x4, DRI=1, 7 real RSTs. The hx=3 MCU layout + sx=3
+//     replication ride the resync path bit-exactly (the X31 ramp control is new
+//     here; the restart reuses its ground truth).
+//   W8H8_X12F / W8H8_X12FR - the BOUNDARY MINIMUM: a single MCU (8x16) against
+//     an 8x8 image has NO interior boundary, so `-restart 1B` emits DRI=1 but
+//     ZERO RST markers - the DEGENERATE resync grid. The degenerate DRI-only
+//     ramp restart is bit-exact too (the DRI-parse gate accepts a
+//     restart-enabled frame with no restart events, on the ramp face).
+// HEADLINE MEASUREMENTS (all vs the Pillow ground truths):
+//   (a) every ramp restart band is ZERO (BIT-EXACT, 0-diff): neutral chroma
+//       makes fancy == nearest trivially at ANY ratio/geometry AND restart==
+//       control is byte-exact, so the resync machinery adds NOTHING to the
+//       bit-exact anchor class - the 32x32 ramp-restart result (PART 42/43)
+//       generalizes to partial-MCU and boundary-minimum geometry.
+//   (b) restart==control BYTE-EXACT identity (gtt_rgba_eq) across THREE pairs -
+//       Pillow's decodes of every pair are generation-time verified
+//       bit-identical, so the two Blood decodes MUST be byte-identical.
+//   (c) determinism across all five new assets (double decode).
+// runtime/gltf_import.blood stays BYTE-IDENTICAL: the resync machinery and the
+// replicate-with-clip edge handling compose correctly with the neutral-chroma
+// reconstruction on every combination; the gap was pure witness coverage (the
+// R169/R170 `-restart 1B` emitter invocation is confirmed - it byte-reproduces
+// the landed W35H29_X12R quadrant asset - and extended to the ramp faces).
+// ---------------------------------------------------------------------------
+
+// ---- P1: ramp-face restart bit-exact witnesses (the anchor class under resync) ----
+
+test "gltf: JPEG geometry 35x29 X12 RAMP restart (DRI=1, 9 RSTs) decode - BIT-EXACT vs Pillow ground truth (bit-exact anchor under resync at partial-MCU geometry)" {
+    // THE headline: the flat-chroma ramp face at the MOST-STRESSED geometry
+    // THROUGH the restart resync path. Measured ZERO deviation (0/4060) -
+    // BIT-EXACT. Neutral chroma makes fancy == nearest trivially, and extending
+    // it to the 5x2 partial-MCU grid under 9 real RST boundaries pins the FULL
+    // pipeline exactly: MCU layout + ceiling grid math + sx/sy replication +
+    // YCbCr merge + replicate-with-clip edge handling + the DC-predictor reset /
+    // bit-buffer re-prime at EVERY RST boundary. Every pixel inside the partial
+    // MCUs AND every pixel after a resync event matches Pillow bit-for-bit (the
+    // 32x32 X12RSTF ramp-restart precedent, PART 42, extended beyond 32x32).
+    let img = jpeg_decode(GTT_JG_W35H29_X12FR_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X12FR_W && img.h == GTT_JG_W35H29_X12FR_H
+    assert img.rgba.len() == GTT_JG_W35H29_X12FR_W * GTT_JG_W35H29_X12FR_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X12F_RGBA, GTT_JG_W35H29_X12FR_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X31 ramp control decode - BIT-EXACT vs Pillow ground truth (hx=3 neutral-chroma face at partial-MCU geometry)" {
+    // The hx=3 ramp CONTROL face at the most-stressed geometry (the X31 ramp
+    // control is new here - PART 45 landed no X31F at 35x29): MCU 24x8, grid 2x4
+    // with a partial column (11/24 px) and partial row (5/8 rows). Measured ZERO
+    // deviation (0/4060) - BIT-EXACT: neutral chroma makes fancy == nearest
+    // trivially at the sx=3 ratio, pinning the hx=3 MCU layout + sx=3 replication
+    // + YCbCr merge at partial-MCU geometry (the R161 ramp-face precedent). This
+    // control anchors the W35H29_X31FR restart witness below.
+    let img = jpeg_decode(GTT_JG_W35H29_X31F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X31F_W && img.h == GTT_JG_W35H29_X31F_H
+    assert img.rgba.len() == GTT_JG_W35H29_X31F_W * GTT_JG_W35H29_X31F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X31F_RGBA, GTT_JG_W35H29_X31F_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X31 RAMP restart (DRI=1, 7 RSTs) decode - BIT-EXACT vs Pillow ground truth (hx=3 anchor under resync)" {
+    // The hx=3 ramp face under restarts at the most-stressed geometry: MCU 24x8,
+    // grid 2x4 with 7 real RST boundaries. Measured ZERO deviation (0/4060) -
+    // BIT-EXACT. Pins the hx=3 MCU layout + sx=3 replication + YCbCr merge under
+    // the resync path at partial-MCU geometry (the PART 43 X31RSTF 32x32 result
+    // extended beyond 32x32 onto the partial-MCU grid).
+    let img = jpeg_decode(GTT_JG_W35H29_X31FR_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X31FR_W && img.h == GTT_JG_W35H29_X31FR_H
+    assert img.rgba.len() == GTT_JG_W35H29_X31FR_W * GTT_JG_W35H29_X31FR_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X31F_RGBA, GTT_JG_W35H29_X31FR_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 X12 ramp control decode - BIT-EXACT vs Pillow ground truth (boundary-minimum neutral-chroma face)" {
+    // The boundary-minimum ramp CONTROL face (new here - PART 45 landed no W8H8
+    // ramp): a single MCU (8x16) against an 8x8 image, width clean and height
+    // 8/16 (the second luma block row falls entirely outside the frame; the
+    // chroma sy=2 replication tail is clipped). Measured ZERO deviation (0/256) -
+    // BIT-EXACT at the smallest legal geometry: neutral chroma + the replicate-
+    // with-clip path converge bit-for-bit. This control anchors the degenerate
+    // W8H8_X12FR restart witness below.
+    let img = jpeg_decode(GTT_JG_W8H8_X12F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X12F_W && img.h == GTT_JG_W8H8_X12F_H
+    assert img.rgba.len() == GTT_JG_W8H8_X12F_W * GTT_JG_W8H8_X12F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X12F_RGBA, GTT_JG_W8H8_X12F_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 X12 RAMP restart (DRI=1, 0 RSTs) decode - BIT-EXACT vs Pillow ground truth (degenerate DRI-only anchor)" {
+    // The DEGENERATE resync grid on the ramp face: a single MCU has NO interior
+    // boundary, so `-restart 1B` emits DRI=1 but ZERO RST markers. The DRI-parse
+    // gate must accept a restart-enabled frame with no restart events at all (the
+    // complement of the PART 43 NODRI case). Measured ZERO deviation (0/256) -
+    // BIT-EXACT: even the degenerate DRI-only restart is bit-exact on the ramp
+    // face (the out-of-image luma block row + clipped chroma replication tail
+    // survive the DRI segment without corrupting any pixel).
+    let img = jpeg_decode(GTT_JG_W8H8_X12FR_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X12FR_W && img.h == GTT_JG_W8H8_X12FR_H
+    assert img.rgba.len() == GTT_JG_W8H8_X12FR_W * GTT_JG_W8H8_X12FR_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X12F_RGBA, GTT_JG_W8H8_X12FR_TOL)
+}
+
+// ---- P2: ramp restart==control byte-exact cross-check (three combos) ----
+
+test "gltf: JPEG geometry ramp restart==non-restart byte-exact cross-check, three combos (bit-exact anchor class under resync)" {
+    // THE resync x ramp-face composition witness: THREE pairs spanning the
+    // partial-MCU geometry on two mixes (X12 / X31) and the boundary-minimum
+    // degenerate DRI-only grid. Each pair is the SAME ramp source at the SAME
+    // quality, one with DRI=1 + real RSTs (or DRI=1 + zero RSTs on the
+    // single-MCU 8x8 grid), one without; Pillow's decodes of every pair are
+    // generation-time verified BIT-IDENTICAL, so the two Blood decodes MUST be
+    // byte-identical. A missing DC-predictor reset / bit-buffer re-prime at an
+    // RST boundary would corrupt every block after it - INCLUDING the partial-MCU
+    // blocks at the right/bottom edges - breaking the bit-exact anchor.
+    let r12 = jpeg_decode(GTT_JG_W35H29_X12FR_BYTES)
+    let c12 = jpeg_decode(GTT_JG_W35H29_X12F_BYTES)
+    assert r12.ok && c12.ok
+    assert gtt_rgba_eq(r12.rgba.view_of(), c12.rgba.view_of())
+    let r31 = jpeg_decode(GTT_JG_W35H29_X31FR_BYTES)
+    let c31 = jpeg_decode(GTT_JG_W35H29_X31F_BYTES)
+    assert r31.ok && c31.ok
+    assert gtt_rgba_eq(r31.rgba.view_of(), c31.rgba.view_of())
+    let r8 = jpeg_decode(GTT_JG_W8H8_X12FR_BYTES)
+    let c8 = jpeg_decode(GTT_JG_W8H8_X12F_BYTES)
+    assert r8.ok && c8.ok
+    assert gtt_rgba_eq(r8.rgba.view_of(), c8.rgba.view_of())
+}
+
+// ---- P3: determinism ----
+
+test "gltf: JPEG geometry ramp restart determinism (5 assets) - double decode element-wise identical" {
+    // The five new ramp/ramp-restart assets join the determinism contract across
+    // partial-MCU grids, the hx=3 layout and the degenerate single-MCU resync
+    // grid - the part-45/46 determinism tests cover the prior assets; existing
+    // tests stay untouched.
+    let a1 = jpeg_decode(GTT_JG_W35H29_X12FR_BYTES)
+    let b2 = jpeg_decode(GTT_JG_W35H29_X12FR_BYTES)
+    assert a1.ok && b2.ok
+    assert gtt_rgba_eq(a1.rgba.view_of(), b2.rgba.view_of())
+    let a3 = jpeg_decode(GTT_JG_W35H29_X31F_BYTES)
+    let b4 = jpeg_decode(GTT_JG_W35H29_X31F_BYTES)
+    assert a3.ok && b4.ok
+    assert gtt_rgba_eq(a3.rgba.view_of(), b4.rgba.view_of())
+    let a5 = jpeg_decode(GTT_JG_W35H29_X31FR_BYTES)
+    let b6 = jpeg_decode(GTT_JG_W35H29_X31FR_BYTES)
+    assert a5.ok && b6.ok
+    assert gtt_rgba_eq(a5.rgba.view_of(), b6.rgba.view_of())
+    let a7 = jpeg_decode(GTT_JG_W8H8_X12F_BYTES)
+    let b8 = jpeg_decode(GTT_JG_W8H8_X12F_BYTES)
+    assert a7.ok && b8.ok
+    assert gtt_rgba_eq(a7.rgba.view_of(), b8.rgba.view_of())
+    let a9 = jpeg_decode(GTT_JG_W8H8_X12FR_BYTES)
+    let b10 = jpeg_decode(GTT_JG_W8H8_X12FR_BYTES)
+    assert a9.ok && b10.ok
+    assert gtt_rgba_eq(a9.rgba.view_of(), b10.rgba.view_of())
+}

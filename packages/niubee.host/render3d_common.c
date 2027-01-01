@@ -7921,13 +7921,37 @@ int nh3d_draw_mesh_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
             // lives in the PBR variants) -> refuse slot requesters (the R140
             // requested-but-failed discipline verbatim, even when a base signal
             // also rides - an un-honorable request refuses the whole draw).
-            if (slot_route) return 1;
-            // The per-draw base field value: 1 iff the mesh gate passed (EVERY
-            // vertex carries the presence flag); 0 otherwise (the INERT-to-
-            // factors-only outcome - the R142 semantics mirrored, NEVER a uv0
-            // landing). The binary uv1 variant samples the base-color atlas
-            // through uv1 when this rides 1 (the gated var-btex shape).
-            int bin_base_on = all_uv1 ? 1 : 0;
+            // ARC C DEEPENING PART 42 (the gated uv1 OCC sampling minimal
+            // slice): ONE scoped exception - an OCC-ONLY slot request (mr/emi/
+            // nrm ALL clear) rides the PCF-uv1 composition when the PCF knob
+            // is ON and NO higher-precedence knob runs (MRT/USER/cascade OFF -
+            // those compositions do NOT carry the occ gate yet, so an occ
+            // request landing on them would silently sample uv0 - the
+            // requested-but-wrong-coordinate class). fs_mesh_pcf_uv1 consumes
+            // uvc.occ_uv1 (the select(i.uv, i.uv1) gate); EVERY other slot
+            // requester keeps the refusal verbatim (SU3 pins EMI; TV2c pins
+            // NRM; SECTION MCOV2 pins the OCC scope refusals).
+            int occ_only = (g_3d_slot_uv1_mr == 0 && g_3d_slot_uv1_emi == 0 &&
+                            g_3d_slot_uv1_nrm == 0);
+            int occ_pcf = (occ_only && g_3d_pcf_on && !g_3d_mrt_on &&
+                           !g_3d_user_on && !g_3d_shl_casc_on[0]);
+            if (slot_route && !occ_pcf) return 1;
+            // The presence gate mirrors the PBR-ON branch (slot_route &&
+            // !all_uv1 -> refuse): a routed slot landing on uv0 is the
+            // silent-wrong class (the R140 requested-but-failed discipline).
+            if (g_3d_slot_uv1_occ != 0 && !all_uv1) return 1;
+            // The per-draw base field value: 1 iff the base-uv1 route is
+            // REQUESTED and the mesh gate passed (EVERY vertex carries the
+            // presence flag); 0 otherwise (the INERT-to-factors-only outcome -
+            // the R142 semantics mirrored, NEVER a uv0 landing). The binary uv1
+            // variant samples the base-color atlas through uv1 when this rides
+            // 1 (the gated var-btex shape). Part 42: the route_base conjunct
+            // is NEW - pre-part-42 every entry into this branch carried
+            // route_base=1 (slot requesters refused above), so the conjunct is
+            // inert for every pre-existing path; it keeps the base field at 0
+            // for the part-42 OCC-only entry (an unrequested base must NOT
+            // land on uv1 - the silent-wrong class).
+            int bin_base_on = (route_base && all_uv1) ? 1 : 0;
             // Arc C part 18: the STAGE-KNOB COMPOSITIONS ride this base-only
             // branch with the MAIN chain's precedence (nh3d_draw_mesh_slot's
             // MRT > USER > cascade > PCF > alpha; PBR is OFF here). MRT ON ->
@@ -9127,9 +9151,13 @@ static const char kMesh3dPcfUv1Wgsl[] =
     "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
     "};\n"
     // UvcU: the SAME 20B five-field layout as the part-14/16/17/18 variants.
-    // This stage consumes ONLY the FIFTH field base_uv1 (@16) - the slot flags
-    // ride unused (the binary family has NO slot select() routing; slot
-    // requests are refused upstream when PBR is OFF).
+    // This stage consumes the FIFTH field base_uv1 (@16) PLUS - since Arc C
+    // deepening part 42 (the gated uv1 OCC sampling minimal slice) - the
+    // SECOND field occ_uv1 (@4): the OCC sample's coordinate rides
+    // select(i.uv, i.uv1, uvc.occ_uv1 > 0.5) (the main lane's fs_mesh_pbr_uv1
+    // vocabulary). The mr/emi slot flags still ride unused (their routing is
+    // refused upstream when PBR is OFF; the part-42 OCC-only admission is the
+    // ONE scoped exception - see nh3d_draw_mesh_uv1's routing rule).
     "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, base_tex0: f32, base_uv1: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
@@ -9214,11 +9242,17 @@ static const char kMesh3dPcfUv1Wgsl[] =
     // part-40 stride-32 PCF op order verbatim; the direct-Lambert term stays
     // UNOCCLUDED, the glTF occlusion-affects-global-illumination convention).
     // The sample sits BEFORE the tap loop so the multiplied ao rides EVERY path
-    // (the stage has NO early return). The UV is i.uv (uv0) - the part-38 EMI
-    // sample's convention verbatim. The WHITE-default texel reduces ao to 1.0
-    // IEEE-exactly (the neutrality mechanism documented at the binding table
-    // above).
-    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"
+    // (the stage has NO early return). ARC C DEEPENING PART 42 (the gated uv1
+    // OCC sampling minimal slice): the sample coordinate rides the UvcU
+    // occ_uv1 flag - select(i.uv, i.uv1, uvc.occ_uv1 > 0.5) (the main lane's
+    // fs_mesh_pbr_uv1 vocabulary verbatim): flag 0 (the DEFAULT - every
+    // pre-existing entry into this stage) samples uv0 EXACTLY as the part-41
+    // body did (byte-identical neutrality); flag 1 (the part-42 scoped routing
+    // admission only) samples uv1 (TEXCOORD_1 - the glTF
+    // occlusionTexture.texCoord == 1 mirror). The WHITE-default texel reduces
+    // ao to 1.0 IEEE-exactly (the neutrality mechanism documented at the
+    // binding table above).
+    "    let oct = textureSample(occ_tex, occ_samp, select(i.uv, i.uv1, uvc.occ_uv1 > 0.5));\n"
     "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
@@ -9546,15 +9580,19 @@ static int nh3d_draw_mesh_pcf_uv1(const Nh3dHost *h, const float *verts, uint64_
     pub[0] = g_3d_pcf_r;
     pub[1] = 1.0f / (float)g_3d_sh_res;
     wgpuQueueWriteBuffer(h->queue, g_3d_pcfuv1_ub, 0, pub, 8u);
-    // UvcU (the routing flags - uploaded PER DRAW; the THREE slot flags
-    // (mr/occ/emi) ride 0 - slot routing is refused upstream when PBR is OFF;
-    // the FIFTH field (@16) carries the base-uv1 signal and the FOURTH field
-    // (@12 - the former pad slot RENAMED base_tex0, Arc C deepening part 22 W3
-    // closure) carries the texCoord-0 base-presence third state consumed by the
-    // gated sample's else-if arm).
+    // UvcU (the routing flags - uploaded PER DRAW; mr/emi ride 0 - their
+    // routing is refused upstream when PBR is OFF. Arc C deepening part 42:
+    // the OCC flag (@4) rides the module state LIVE - the routing rule admits
+    // an OCC-ONLY request into this composition only (the scoped exception),
+    // and fs_mesh_pcf_uv1 gates its OCC sample coordinate on it
+    // (select(i.uv, i.uv1, uvc.occ_uv1 > 0.5)); every OTHER entry into this
+    // helper leaves it 0 - byte-neutral. The FIFTH field (@16) carries the
+    // base-uv1 signal and the FOURTH field (@12 - the former pad slot RENAMED
+    // base_tex0, Arc C deepening part 22 W3 closure) carries the texCoord-0
+    // base-presence third state consumed by the gated sample's else-if arm).
     float uvc[5];
     uvc[0] = 0.0f;
-    uvc[1] = 0.0f;
+    uvc[1] = (g_3d_slot_uv1_occ != 0) ? 1.0f : 0.0f;
     uvc[2] = 0.0f;
     uvc[3] = (g_3d_base_tex0 != 0) ? 1.0f : 0.0f;
     uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
