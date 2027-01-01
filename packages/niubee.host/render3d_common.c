@@ -95,6 +95,14 @@ static WGPUBindGroup nh3d_rebind_skin(const Nh3dHost *h, WGPUTextureView nview);
 // exactly but reads the CURRENT cascade views passed EXPLICITLY (the R105
 // stale-handle discipline - the nh3d_rebind_casc dual-view form).
 static WGPUBindGroup nh3d_rebind_skin_casc(const Nh3dHost *h, WGPUTextureView v0, WGPUTextureView v1);
+// Arc C deepening part 29 (skin-lane PCF consumption): the skinning lane's
+// DEDICATED PCF bind group (g_3d_skinr_bg_pcf - the 8-entry PCF layout,
+// binding 1 = slot 0's BINARY shadow view + binding 7 = the PCFP uniform)
+// JOINS the resize rebuild list as site 20; this helper mirrors
+// nh3d_skinr_pcf_ensure's entries exactly but reads the CURRENT shadow view
+// passed EXPLICITLY (the R105 stale-handle discipline - the nh3d_rebind_skin
+// single-view form).
+static WGPUBindGroup nh3d_rebind_skin_pcf(const Nh3dHost *h, WGPUTextureView nview);
 // Arc C part 8: TENTATIVE forward declarations of the skinning render lane's
 // globals - nh3d_rebind_skin and the resize rebuild list (site 13) reference
 // them BEFORE the skinning section's real definitions (this file's single-TU
@@ -115,6 +123,15 @@ static WGPUBindGroupLayout g_3d_skinr_casc_blay;
 static WGPUPipelineLayout g_3d_skinr_casc_play;
 static WGPUBindGroup g_3d_skinr_bg_casc;
 static WGPUBuffer g_3d_skinr_cascub;
+// Arc C deepening part 29: the skinning lane's DEDICATED PCF-lane globals
+// (the same tentative-def merge pattern - the resize rebuild list (site 20),
+// the slot-rebuild helper and the atlas-sampler rebuild reference them BEFORE
+// the skinning section's real definitions).
+static int g_3d_skinr_pcf_ready;
+static WGPUBindGroupLayout g_3d_skinr_pcf_blay;
+static WGPUPipelineLayout g_3d_skinr_pcf_play;
+static WGPUBindGroup g_3d_skinr_bg_pcf;
+static WGPUBuffer g_3d_skinr_pcfub;
 static int nh3d_pcf_ensure(const Nh3dHost *h);
 static int nh3d_pbr_ensure(const Nh3dHost *h);
 static int nh3d_vp_cam(const float *vp, float *out);
@@ -3277,6 +3294,36 @@ static WGPUBindGroup nh3d_rebind_skin_casc(const Nh3dHost *h, WGPUTextureView v0
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
+/// Arc C deepening part 29 (skin-lane PCF consumption): rebuild the skinning
+/// lane's DEDICATED PCF bind group (g_3d_skinr_bg_pcf) capturing `nview` - the
+/// NEW slot-0 BINARY shadow view passed EXPLICITLY (the R105 stale-handle
+/// discipline: the caller swaps the globals only AFTER every rebuild succeeds,
+/// so reading the un-swapped globals here would capture the OLD view). Mirrors
+/// nh3d_skinr_pcf_ensure's pge[8] exactly (the entry order MIRRORS THE LAYOUT
+/// - the R143 silent-wrong class). The material/atlas/sampler handles are
+/// recaptured LIVE from h / the globals (resolution- and sampler-stable, the
+/// nh3d_rebind_skin precedent). The lane-not-live check is the CALLER's (via
+/// g_3d_skinr_pcf_ready), so a NULL from a called helper means creation
+/// failure - the caller fails closed and rolls back.
+static WGPUBindGroup nh3d_rebind_skin_pcf(const Nh3dHost *h, WGPUTextureView nview) {
+    if (!g_3d_skinr_pcf_ready || g_3d_skinr_pcf_blay == NULL) return NULL;
+    if (g_3d_skin_vpub == NULL) return NULL;
+    if (nview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL) return NULL;
+    if (h->atlas_view == NULL || h->sampler == NULL || g_3d_matub == NULL || g_3d_skinr_pcfub == NULL) return NULL;
+    WGPUBindGroupEntry ge[8];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_skin_vpub, .offset = 0, .size = 176 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = nview };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = g_3d_svsamp };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .textureView = h->atlas_view };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = g_3d_skinr_pcfub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_skinr_pcf_blay; bgd.entries = ge; bgd.entryCount = 8;
+    return wgpuDeviceCreateBindGroup(h->device, &bgd);
+}
+
 /// Post-round-104: configure the SHADOW MAP RESOLUTION (module state; square
 /// extent in texels per side). See render3d_common.h for the full contract.
 /// Fail-closed validation BEFORE any state mutation or GPU work: a refusal
@@ -3468,7 +3515,12 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // the sites 11/12 cascade rebind shape, each view passed EXPLICITLY from
     // the freshly recreated set; rebuilt only when that lane is live -
     // g_3d_skinr_casc_ready - else skipped like any non-live lane).
-    WGPUBindGroup nb[20] = { NULL };
+    // Arc C deepening part 29: the SKINNING lane's DEDICATED PCF bind group
+    // joins as site 20 (it captures the slot-0 BINARY shadow view at binding 1
+    // - the site-13 binary-skin rebind shape, the view passed EXPLICITLY from
+    // the freshly recreated set; rebuilt only when that lane is live -
+    // g_3d_skinr_pcf_ready - else skipped like any non-live lane).
+    WGPUBindGroup nb[21] = { NULL };
     int ok = 1;
     if (g_3d_ready)          { nb[0] = nh3d_rebind_main(h, nview);   ok = ok && (nb[0] != NULL); }
     if (ok && g_3d_sv_ready) { nb[1] = nh3d_rebind_sviz(h, nview);   ok = ok && (nb[1] != NULL); }
@@ -3516,11 +3568,15 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // (BOTH slot-0 cascade views from the freshly recreated set - the sites
     // 11/12 rebind shape; rebuilt only when that lane is live).
     if (ok && g_3d_skinr_casc_ready) { nb[19] = nh3d_rebind_skin_casc(h, ncview[0][0], ncview[0][1]); ok = ok && (nb[19] != NULL); }
+    // Arc C deepening part 29: the skinning lane's DEDICATED PCF bind group
+    // (slot-0 BINARY view from the freshly recreated set - the site-13 rebind
+    // shape; rebuilt only when that lane is live).
+    if (ok && g_3d_skinr_pcf_ready) { nb[20] = nh3d_rebind_skin_pcf(h, nview); ok = ok && (nb[20] != NULL); }
     if (!ok) {
         // Rollback: release everything built during this call; the old
         // texture / view / bind groups were never touched; restore the
         // recorded resolution (fail closed: NO mutation on failure).
-        for (int k = 0; k < 20; k++) {
+        for (int k = 0; k < 21; k++) {
             if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
         }
         nh3d_resize_cascade_undo(nctex[0], ncview[0], NH3D_CASCADE_RANGES);
@@ -3535,11 +3591,11 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     }
     // Step 3: swap the globals (textures, views, resolution) and install the
     // rebuilt bind groups. From here on every consumer reads the new state.
-    WGPUBindGroup olds[20] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb,
+    WGPUBindGroup olds[21] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb,
                                g_3d_bg1, g_3d_svbg1, g_3d_pcfbg1, g_3d_svpbg1, g_3d_pbgb1,
                                g_3d_cbgb, g_3d_cbgb1, g_3d_skinr_bg, g_3d_tnbgb, g_3d_uvbg,
                                g_3d_tbn_uvbg, g_3d_pcfuv1_bg, g_3d_cascuv1_bg, g_3d_useruv1_bg,
-                               g_3d_skinr_bg_casc };
+                               g_3d_skinr_bg_casc, g_3d_skinr_bg_pcf };
     WGPUTexture otex = g_3d_shtex;
     WGPUTextureView oview = g_3d_shview;
     WGPUTexture otex1 = g_3d_shtex1;
@@ -3605,6 +3661,10 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // swaps in ONLY where it was live (the ready-flag check mirrors step 2's
     // site-19 skip condition exactly; a non-live lane keeps its NULL group).
     if (g_3d_skinr_casc_ready) g_3d_skinr_bg_casc = nb[19];
+    // Arc C deepening part 29: the skinning lane's DEDICATED PCF bind group
+    // swaps in ONLY where it was live (the ready-flag check mirrors step 2's
+    // site-20 skip condition exactly; a non-live lane keeps its NULL group).
+    if (g_3d_skinr_pcf_ready) g_3d_skinr_bg_pcf = nb[20];
     for (int s = 0; s < 2; s++) {
         if (!g_3d_casc_ready[s]) continue;
         for (int r = 0; r < NH3D_CASCADE_RANGES; r++) {
@@ -3617,7 +3677,7 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // textures. wgpu refcounts keep any in-flight submitted work safe (command
     // buffers hold their own references until execution completes);
     // single-threaded-main guarantees no encoder is mid-build here.
-    for (int k = 0; k < 20; k++) {
+    for (int k = 0; k < 21; k++) {
         if (olds[k] != NULL) wgpuBindGroupRelease(olds[k]);
     }
     // Round 109: the old cascade views/textures (same dependency order;
@@ -5400,11 +5460,18 @@ static int nh3d_slot_upload(const Nh3dHost *h, const uint8_t *px, uint32_t w, ui
 // main layout - the nh3d_rebind_main entry shape + UvcU@15 - so it participates
 // here for BOTH the stale-slot-view recapture AND the stale-atlas-view hygiene
 // the part-19 rationale established).
+// Arc C deepening part 29: the skinning lane's DEDICATED PCF group joins as
+// the TWELFTH out-pointer (skip condition: g_3d_skinr_pcf_ready - a non-live
+// lane keeps its NULL group; it captures the slot-0 BINARY shadow view at
+// binding 1 + the effective atlas sampler at binding 6 - the rebind helper
+// reads the CURRENT handles live; participation here is the stale-atlas-view
+// hygiene every other family member enjoys - the part-19 rationale verbatim).
 static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGroup *nb1,
                              WGPUBindGroup *np0, WGPUBindGroup *np1, WGPUBindGroup *nt0,
                              WGPUBindGroup *nu0, WGPUBindGroup *ntu0, WGPUBindGroup *npc0,
-                             WGPUBindGroup *ncu0, WGPUBindGroup *nuu0, WGPUBindGroup *nsc0) {
-    *nb0 = NULL; *nb1 = NULL; *np0 = NULL; *np1 = NULL; *nt0 = NULL; *nu0 = NULL; *ntu0 = NULL; *npc0 = NULL; *ncu0 = NULL; *nuu0 = NULL; *nsc0 = NULL;
+                             WGPUBindGroup *ncu0, WGPUBindGroup *nuu0, WGPUBindGroup *nsc0,
+                             WGPUBindGroup *nsp0) {
+    *nb0 = NULL; *nb1 = NULL; *np0 = NULL; *np1 = NULL; *nt0 = NULL; *nu0 = NULL; *ntu0 = NULL; *npc0 = NULL; *ncu0 = NULL; *nuu0 = NULL; *nsc0 = NULL; *nsp0 = NULL;
     int gen0 = nh3d_error_gen();
     int ok = 1;
     if (g_3d_ready) { *nb0 = nh3d_rebind_main(h, g_3d_shview); ok = ok && (*nb0 != NULL); }
@@ -5434,6 +5501,10 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
     // the stale-atlas-view hygiene every other family member enjoys (the
     // part-19 rationale verbatim).
     if (ok && g_3d_skinr_casc_ready) { *nsc0 = nh3d_rebind_skin_casc(h, g_3d_shviewc[0][0], g_3d_shviewc[0][1]); ok = ok && (*nsc0 != NULL); }
+    // Arc C deepening part 29: the skinning lane's DEDICATED PCF bind group
+    // (slot-0 BINARY view + the effective atlas sampler recaptured live - skip
+    // condition g_3d_skinr_pcf_ready - a non-live lane keeps its NULL group).
+    if (ok && g_3d_skinr_pcf_ready) { *nsp0 = nh3d_rebind_skin_pcf(h, g_3d_shview); ok = ok && (*nsp0 != NULL); }
     return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
 }
 
@@ -5447,9 +5518,11 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
 // Arc C part 21: the tenth pointer (the USER+uv1 group) joins.
 // Arc C deepening part 28: the eleventh pointer (the skinning cascade group)
 // joins (the name tracks the count - the part-21 precedent).
-static void nh3d_slot_release11(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
+// Arc C deepening part 29: the twelfth pointer (the skinning PCF group) joins
+// (the name tracks the count - the part-28 precedent).
+static void nh3d_slot_release12(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
                                 WGPUBindGroup e, WGPUBindGroup f, WGPUBindGroup g, WGPUBindGroup hh,
-                                WGPUBindGroup ii, WGPUBindGroup jj, WGPUBindGroup kk) {
+                                WGPUBindGroup ii, WGPUBindGroup jj, WGPUBindGroup kk, WGPUBindGroup ll) {
     if (a != NULL) wgpuBindGroupRelease(a);
     if (b != NULL) wgpuBindGroupRelease(b);
     if (c != NULL) wgpuBindGroupRelease(c);
@@ -5461,6 +5534,7 @@ static void nh3d_slot_release11(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup 
     if (ii != NULL) wgpuBindGroupRelease(ii);
     if (jj != NULL) wgpuBindGroupRelease(jj);
     if (kk != NULL) wgpuBindGroupRelease(kk);
+    if (ll != NULL) wgpuBindGroupRelease(ll);
 }
 
 /// Arc C part 11: the SLOT-TEXTURE setter (module state; the per-kind user
@@ -5508,15 +5582,15 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     else if (kind == 2) { otext = g_3d_slot_occ_tex; oview = g_3d_slot_occ_view; g_3d_slot_occ_tex = ntex; g_3d_slot_occ_view = nview; }
     else                { otext = g_3d_slot_emi_tex; oview = g_3d_slot_emi_view; g_3d_slot_emi_tex = ntex; g_3d_slot_emi_view = nview; }
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0)) {
         // Rollback: restore the globals, release the rebuilt groups + the new
         // texture/view; the OLD state was never touched.
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release11(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0);
+        nh3d_slot_release12(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0);
         wgpuTextureViewRelease(nview);
         wgpuTextureDestroy(ntex);
         wgpuTextureRelease(ntex);
@@ -5539,6 +5613,9 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
     // alongside its siblings (NULL = the lane was not live during this rebuild).
     if (nsc0 != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nsc0; }
+    // Arc C deepening part 29: the skinning lane's DEDICATED PCF group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nsp0 != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nsp0; }
     // Step 5: release the replaced USER texture/view (the white default is
     // module-owned and NEVER released; the groups no longer reference the old
     // view - step 4 released every capturing group that did).
@@ -5576,12 +5653,13 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     WGPUBindGroup ncu0 = NULL;
     WGPUBindGroup nuu0 = NULL;
     WGPUBindGroup nsc0 = NULL;   // Arc C deepening part 28: the skinning cascade group
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0)) {
+    WGPUBindGroup nsp0 = NULL;   // Arc C deepening part 29: the skinning PCF group
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0)) {
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release11(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0);
+        nh3d_slot_release12(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -5599,6 +5677,9 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
     // alongside its siblings (NULL = the lane was not live during this rebuild).
     if (nsc0 != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nsc0; }
+    // Arc C deepening part 29: the skinning lane's DEDICATED PCF group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nsp0 != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nsp0; }
     // Release the replaced user texture (the white default persists).
     if (oview != NULL) {
         wgpuTextureViewRelease(oview);
@@ -5683,7 +5764,12 @@ static int nh3d_atlas_samp_rebuild(const Nh3dHost *h, WGPUBindGroup *nb) {
     // non-live lane keeps its NULL group; it captures BOTH slot-0 cascade views
     // at bindings 1/2 + the effective atlas sampler at binding 7 - the rebind
     // helper reads the CURRENT overrides live).
-    for (int k = 0; k < 16; k++) nb[k] = NULL;
+    // Arc C deepening part 29: the skinning lane's DEDICATED PCF group joins as
+    // the SEVENTEENTH entry (nb[16]; skip condition: g_3d_skinr_pcf_ready - a
+    // non-live lane keeps its NULL group; it captures the slot-0 BINARY shadow
+    // view at binding 1 + the effective atlas sampler at binding 6 - the rebind
+    // helper reads the CURRENT overrides live).
+    for (int k = 0; k < 17; k++) nb[k] = NULL;
     int gen0 = nh3d_error_gen();
     int ok = 1;
     if (g_3d_ready)            { nb[0] = nh3d_rebind_main(h, g_3d_shview); ok = ok && (nb[0] != NULL); }
@@ -5709,6 +5795,10 @@ static int nh3d_atlas_samp_rebuild(const Nh3dHost *h, WGPUBindGroup *nb) {
     // skip condition g_3d_skinr_casc_ready - a non-live lane keeps its NULL
     // group).
     if (ok && g_3d_skinr_casc_ready) { nb[15] = nh3d_rebind_skin_casc(h, g_3d_shviewc[0][0], g_3d_shviewc[0][1]); ok = ok && (nb[15] != NULL); }
+    // Arc C deepening part 29: the skinning lane's DEDICATED PCF bind group
+    // (slot-0 BINARY view + the effective atlas sampler recaptured live - skip
+    // condition g_3d_skinr_pcf_ready - a non-live lane keeps its NULL group).
+    if (ok && g_3d_skinr_pcf_ready) { nb[16] = nh3d_rebind_skin_pcf(h, g_3d_shview); ok = ok && (nb[16] != NULL); }
     return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
 }
 
@@ -5721,8 +5811,10 @@ static int nh3d_atlas_samp_rebuild(const Nh3dHost *h, WGPUBindGroup *nb) {
 // Arc C part 21: the fifteenth pointer (the USER+uv1 group) joins.
 // Arc C deepening part 28: the sixteenth pointer (the skinning cascade group)
 // joins (the name tracks the count - the part-21 precedent).
-static void nh3d_atlas_samp_release16(WGPUBindGroup *nb) {
-    for (int k = 0; k < 16; k++) {
+// Arc C deepening part 29: the seventeenth pointer (the skinning PCF group)
+// joins (the name tracks the count - the part-28 precedent).
+static void nh3d_atlas_samp_release17(WGPUBindGroup *nb) {
+    for (int k = 0; k < 17; k++) {
         if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
     }
 }
@@ -5751,12 +5843,12 @@ int nh3d_set_atlas_sampler(const Nh3dHost *h, int wrap_s, int wrap_t, int min_fi
     WGPUSampler osamp = g_3d_samp_ovr;
     g_3d_samp_ovr = nsamp;
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb[16];
+    WGPUBindGroup nb[17];
     if (!nh3d_atlas_samp_rebuild(h, nb)) {
         // Rollback: restore the global, release the rebuilt groups + the new
         // sampler; the OLD state was never touched.
         g_3d_samp_ovr = osamp;
-        nh3d_atlas_samp_release16(nb);
+        nh3d_atlas_samp_release17(nb);
         wgpuSamplerRelease(nsamp);
         return 1;
     }
@@ -5782,6 +5874,9 @@ int nh3d_set_atlas_sampler(const Nh3dHost *h, int wrap_s, int wrap_t, int min_fi
     // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
     // alongside its siblings (NULL = the lane was not live during this rebuild).
     if (nb[15] != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nb[15]; }
+    // Arc C deepening part 29: the skinning lane's DEDICATED PCF group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nb[16] != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nb[16]; }
     // Step 5: release the replaced OVERRIDE sampler (NULL = the host-owned
     // default - never released; the groups no longer reference the old
     // override - step 4 released every capturing group that did).
@@ -5800,10 +5895,10 @@ int nh3d_clear_atlas_sampler(const Nh3dHost *h) {
     if (g_3d_samp_ovr == NULL) return 0;   // already default: no-op
     WGPUSampler osamp = g_3d_samp_ovr;
     g_3d_samp_ovr = NULL;
-    WGPUBindGroup nb[16];
+    WGPUBindGroup nb[17];
     if (!nh3d_atlas_samp_rebuild(h, nb)) {
         g_3d_samp_ovr = osamp;
-        nh3d_atlas_samp_release16(nb);
+        nh3d_atlas_samp_release17(nb);
         return 1;
     }
     if (nb[0] != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb[0]; }
@@ -5826,6 +5921,9 @@ int nh3d_clear_atlas_sampler(const Nh3dHost *h) {
     // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
     // alongside its siblings (NULL = the lane was not live during this rebuild).
     if (nb[15] != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nb[15]; }
+    // Arc C deepening part 29: the skinning lane's DEDICATED PCF group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nb[16] != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nb[16]; }
     wgpuSamplerRelease(osamp);
     return 0;
 }
@@ -5856,13 +5954,13 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     else if (kind == 2) { osamp = g_3d_slot_occ_samp; g_3d_slot_occ_samp = nsamp; }
     else                { osamp = g_3d_slot_emi_samp; g_3d_slot_emi_samp = nsamp; }
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0)) {
         if (kind == 0)      { g_3d_slot_mr_samp = osamp; }
         else if (kind == 1) { g_3d_slot_nrm_samp = osamp; }
         else if (kind == 2) { g_3d_slot_occ_samp = osamp; }
         else                { g_3d_slot_emi_samp = osamp; }
-        nh3d_slot_release11(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0);
+        nh3d_slot_release12(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0);
         wgpuSamplerRelease(nsamp);
         return 1;
     }
@@ -5882,6 +5980,9 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
     // alongside its siblings (NULL = the lane was not live during this rebuild).
     if (nsc0 != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nsc0; }
+    // Arc C deepening part 29: the skinning lane's DEDICATED PCF group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nsp0 != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nsp0; }
     // Step 5: release the replaced OVERRIDE sampler (NULL = host-owned default).
     if (osamp != NULL) wgpuSamplerRelease(osamp);
     return 0;
@@ -5904,13 +6005,13 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     else if (kind == 1) { g_3d_slot_nrm_samp = NULL; }
     else if (kind == 2) { g_3d_slot_occ_samp = NULL; }
     else                { g_3d_slot_emi_samp = NULL; }
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0)) {
         if (kind == 0)      { g_3d_slot_mr_samp = cur; }
         else if (kind == 1) { g_3d_slot_nrm_samp = cur; }
         else if (kind == 2) { g_3d_slot_occ_samp = cur; }
         else                { g_3d_slot_emi_samp = cur; }
-        nh3d_slot_release11(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0);
+        nh3d_slot_release12(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -5928,6 +6029,9 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     // Arc C deepening part 28: the skinning lane's DEDICATED cascade group installs
     // alongside its siblings (NULL = the lane was not live during this rebuild).
     if (nsc0 != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nsc0; }
+    // Arc C deepening part 29: the skinning lane's DEDICATED PCF group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild).
+    if (nsp0 != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nsp0; }
     wgpuSamplerRelease(cur);
     return 0;
 }
@@ -14126,6 +14230,308 @@ static const char kSkinRenderAlphaUv1CascWgsl[] =
     "    return vec4f(c, cov);\n"
     "}\n";
 
+// ---- Arc C deepening part 29 (skin-lane PCF consumption): the FOUR PCF
+// render variants. THE COMPOSITION MODEL (the P0 investigation verdict): the
+// mesh lane composes PCF with the BINARY shadow map ONLY - fs_mesh_pcf replaces
+// the single binary textureSampleCompare with the box average over the clamped
+// (2*round(radius)+1)^2 texel neighborhood, and the main chain's precedence
+// places CASCADE ABOVE PCF (a cascade draw never runs PCF taps; there is NO
+// cascade+PCF composition anywhere on the mesh lane). The skin lane MIRRORS
+// that model EXACTLY: PCF is a THIRD shadow mode alongside binary/cascade with
+// the routing precedence cascade > pcf > binary (the mesh lane's main-chain
+// convention verbatim); the PCF variants sample the slot-0 BINARY shadow map
+// (g_3d_shview) with the fs_mesh_pcf tap model. BINDING TABLE (the layout's
+// single source of truth - the entry order MIRRORS it EXACTLY, the R143
+// silent-wrong class): 0 su (V|F), 1 shadow_tex (BINARY depth view), 2 csamp
+// (comparison), 3 biasu, 4 matu, 5 tex (atlas), 6 samp (filtering), 7 pcf
+// (PCFP uniform) - the binary lane's 7 entries PLUS binding 7 (the PCFP
+// uniform; the mesh lane's binding-5 shape). SELECTION (the render entry): the
+// PCF dimension rides the engine's SHARED PCF knob g_3d_pcf_on (the skin lane
+// READS the standing knob and carries NO knob of its own - the bias/cascade-
+// knob policy verbatim); the effective radius g_3d_pcf_r + the texel size
+// 1/g_3d_sh_res upload per draw from the standing module state (the mesh
+// lane's PCFP upload shape verbatim). DEFAULT OFF -> the binary lane
+// BYTE-IDENTICAL (the selection rule never routes it to the PCF lane; the PCF
+// module strings are NEVER compiled unless the knob is first enabled with a
+// skin render - the round-103 variant-isolation precedent).
+static const char kSkinRenderPcfWgsl[] =
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  lvp: mat4x4<f32>,\n"
+    "};\n"
+    // PCFP: two plain f32 fields (the mesh lane's PCFP shape; offsets 0..4,
+    // size 8 - the C-side upload order matches exactly): radius = the effective
+    // (rounded half-up) PCF radius in texels, texel = 1/shadow-resolution.
+    "struct PCFP { radius: f32, texel: f32 };\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@group(0) @binding(1) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(2) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(3) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(4) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(6) var samp: sampler;\n"
+    "@group(0) @binding(7) var<uniform> pcf: PCFP;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
+    "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    // fs_skin_pcf: the fs_skin body with the single binary textureSampleCompare
+    // replaced by the fs_mesh_pcf tap model (the SAME biased reference
+    // (lsp.z - biasu.bias) for EVERY tap - the bias shifts the comparison
+    // reference uniformly, never the tap positions; the clamped box average
+    // over the (2*round(radius)+1)^2 texel neighborhood; bounded nested loops
+    // with constant 0..4 bounds + integer counters - no dynamic-bound codegen;
+    // runtime radius guards; cnt >= 1 always - the center tap passes every
+    // guard for radius >= 0, so acc/cnt is safe). The material composition /
+    // unlit bypass / output alpha are VERBATIM from fs_skin (ONE shading
+    // vocabulary across all twelve skin pipelines).
+    "@fragment fn fs_skin_pcf(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv);\n"
+    "    var alb = su.color.rgb;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let cref = i.lsp.z - biasu.bias;\n"
+    "    var acc = 0.0;\n"
+    "    var cnt = 0.0;\n"
+    "    for (var j = 0i; j < 5i; j = j + 1i) {\n"
+    "        let dy = j - 2i;\n"
+    "        for (var k = 0i; k < 5i; k = k + 1i) {\n"
+    "            let dx = k - 2i;\n"
+    "            if (abs(f32(dx)) <= pcf.radius && abs(f32(dy)) <= pcf.radius) {\n"
+    "                let su2 = suv + vec2f(f32(dx), f32(dy)) * pcf.texel;\n"
+    "                acc = acc + textureSampleCompare(shadow_tex, csamp, su2, cref);\n"
+    "                cnt = cnt + 1.0;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    let sh = acc / cnt;\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, su.color.a);\n"
+    "}\n";
+
+// PART 29: the TRANSPARENT PCF variant - the kSkinRenderAlphaWgsl body with
+// the SAME PCF substitution (fs_skin_alpha_pcf: the coverage composition rides
+// the output alpha on EVERY return path EXACTLY as fs_skin_alpha does; the
+// lit path's shadow term becomes the PCF tap model).
+static const char kSkinRenderAlphaPcfWgsl[] =
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  lvp: mat4x4<f32>,\n"
+    "};\n"
+    "struct PCFP { radius: f32, texel: f32 };\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@group(0) @binding(1) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(2) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(3) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(4) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(6) var samp: sampler;\n"
+    "@group(0) @binding(7) var<uniform> pcf: PCFP;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
+    "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    // fs_skin_alpha_pcf: the fs_skin_alpha body with the PCF substitution (the
+    // coverage composition + both return paths VERBATIM).
+    "@fragment fn fs_skin_alpha_pcf(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv);\n"
+    "    var alb = su.color.rgb;\n"
+    "    var cov = su.color.a;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let cref = i.lsp.z - biasu.bias;\n"
+    "    var acc = 0.0;\n"
+    "    var cnt = 0.0;\n"
+    "    for (var j = 0i; j < 5i; j = j + 1i) {\n"
+    "        let dy = j - 2i;\n"
+    "        for (var k = 0i; k < 5i; k = k + 1i) {\n"
+    "            let dx = k - 2i;\n"
+    "            if (abs(f32(dx)) <= pcf.radius && abs(f32(dy)) <= pcf.radius) {\n"
+    "                let su2 = suv + vec2f(f32(dx), f32(dy)) * pcf.texel;\n"
+    "                acc = acc + textureSampleCompare(shadow_tex, csamp, su2, cref);\n"
+    "                cnt = cnt + 1.0;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    let sh = acc / cnt;\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, cov);\n"
+    "}\n";
+
+// PART 29: the OPAQUE uv1 PCF variant - the kSkinRenderUv1Wgsl body with the
+// SAME PCF substitution (fs_skin_uv1_pcf: the gated atlas sample riding i.uv1
+// + the PCF tap model; everything else VERBATIM).
+static const char kSkinRenderUv1PcfWgsl[] =
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f, @location(3) uv1: vec2f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  lvp: mat4x4<f32>,\n"
+    "};\n"
+    "struct PCFP { radius: f32, texel: f32 };\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@group(0) @binding(1) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(2) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(3) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(4) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(6) var samp: sampler;\n"
+    "@group(0) @binding(7) var<uniform> pcf: PCFP;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
+    "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
+    "    o.uv1 = uv1;\n"
+    "    return o;\n"
+    "}\n"
+    // fs_skin_uv1_pcf: the fs_skin_uv1 body with the PCF substitution (the
+    // uv1-routed atlas sample VERBATIM).
+    "@fragment fn fs_skin_uv1_pcf(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv1);\n"
+    "    var alb = su.color.rgb;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let cref = i.lsp.z - biasu.bias;\n"
+    "    var acc = 0.0;\n"
+    "    var cnt = 0.0;\n"
+    "    for (var j = 0i; j < 5i; j = j + 1i) {\n"
+    "        let dy = j - 2i;\n"
+    "        for (var k = 0i; k < 5i; k = k + 1i) {\n"
+    "            let dx = k - 2i;\n"
+    "            if (abs(f32(dx)) <= pcf.radius && abs(f32(dy)) <= pcf.radius) {\n"
+    "                let su2 = suv + vec2f(f32(dx), f32(dy)) * pcf.texel;\n"
+    "                acc = acc + textureSampleCompare(shadow_tex, csamp, su2, cref);\n"
+    "                cnt = cnt + 1.0;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    let sh = acc / cnt;\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, su.color.a);\n"
+    "}\n";
+
+// PART 29: the TRANSPARENT uv1 PCF variant - the kSkinRenderAlphaUv1Wgsl body
+// with the SAME PCF substitution (fs_skin_alpha_uv1_pcf: the coverage
+// composition + the uv1-routed base sample VERBATIM).
+static const char kSkinRenderAlphaUv1PcfWgsl[] =
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f, @location(3) uv1: vec2f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  lvp: mat4x4<f32>,\n"
+    "};\n"
+    "struct PCFP { radius: f32, texel: f32 };\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@group(0) @binding(1) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(2) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(3) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(4) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(6) var samp: sampler;\n"
+    "@group(0) @binding(7) var<uniform> pcf: PCFP;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
+    "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
+    "    o.uv1 = uv1;\n"
+    "    return o;\n"
+    "}\n"
+    // fs_skin_alpha_uv1_pcf: the fs_skin_alpha_uv1 body with the PCF
+    // substitution (the coverage composition + the uv1-routed base sample
+    // VERBATIM).
+    "@fragment fn fs_skin_alpha_uv1_pcf(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv1);\n"
+    "    var alb = su.color.rgb;\n"
+    "    var cov = su.color.a;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let cref = i.lsp.z - biasu.bias;\n"
+    "    var acc = 0.0;\n"
+    "    var cnt = 0.0;\n"
+    "    for (var j = 0i; j < 5i; j = j + 1i) {\n"
+    "        let dy = j - 2i;\n"
+    "        for (var k = 0i; k < 5i; k = k + 1i) {\n"
+    "            let dx = k - 2i;\n"
+    "            if (abs(f32(dx)) <= pcf.radius && abs(f32(dy)) <= pcf.radius) {\n"
+    "                let su2 = suv + vec2f(f32(dx), f32(dy)) * pcf.texel;\n"
+    "                acc = acc + textureSampleCompare(shadow_tex, csamp, su2, cref);\n"
+    "                cnt = cnt + 1.0;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    let sh = acc / cnt;\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, cov);\n"
+    "}\n";
+
 // Skinning-lane module state (all DEFAULT to the byte-neutral values: nothing
 // compiled, no buffers - consumers that never call the part-5 entries are
 // byte-identical by construction; the lane has NO draw-path interaction until
@@ -14192,6 +14598,27 @@ static WGPURenderPipeline g_3d_pipe_skincasc = NULL;       // opaque binary casc
 static WGPURenderPipeline g_3d_pipe_skincascalpha = NULL;  // transparent binary cascade variant (lazy; retryable)
 static WGPURenderPipeline g_3d_pipe_skincascuv1 = NULL;    // opaque uv1 cascade variant (lazy; retryable)
 static WGPURenderPipeline g_3d_pipe_skincascuv1alpha = NULL; // transparent uv1 cascade variant (lazy; retryable)
+// ---- Arc C deepening part 29 (skin-lane PCF consumption): the skinning
+// lane's DEDICATED PCF-lane resources. Shape: the part-28 cascade lane's
+// dedicated-layout precedent - a SEPARATE layout + bind group + PCFP buffer
+// over the skinning lane's own resource set (the binary lane's g_3d_skinr_bg
+// stays untouched; nh3d_pcf_ensure is NEVER called from this path - the PCF
+// lane samples the slot-0 BINARY shadow map g_3d_shview exactly like the
+// binary render lane, with the fs_mesh_pcf tap model). The four pipeline
+// variants are lazy + retryable (NO failed latch - the nh3d_skinalpha_ensure
+// shape: a failed creation fails ONLY the PCF draw closed, rc 1, and retries
+// on the next call; the binary lane is never poisoned by a PCF-lane failure).
+// g_3d_skinr_pcf_ready is set LAST inside nh3d_skinr_pcf_ensure so a partial
+// failure can never expose a half-built state.
+static WGPUBindGroupLayout g_3d_skinr_pcf_blay = NULL;     // dedicated 8-entry PCF layout (resize site 20 / slot-rebuild 12th / atlas-sampler-rebuild 17th)
+static WGPUPipelineLayout g_3d_skinr_pcf_play = NULL;      // single-group pipeline layout over the dedicated layout
+static WGPUBindGroup g_3d_skinr_bg_pcf = NULL;             // shared PCF bind group (ALL FOUR PCF variants wrap it)
+static WGPUBuffer g_3d_skinr_pcfub = NULL;                 // DEDICATED 8B PCFP uniform {radius, texel} (per-draw upload)
+static int g_3d_skinr_pcf_ready = 0;                       // layout/play/pcfub/bg built (set LAST)
+static WGPURenderPipeline g_3d_pipe_skinpcf = NULL;        // opaque binary PCF variant (lazy; retryable)
+static WGPURenderPipeline g_3d_pipe_skinpcfalpha = NULL;   // transparent binary PCF variant (lazy; retryable)
+static WGPURenderPipeline g_3d_pipe_skinpcfuv1 = NULL;     // opaque uv1 PCF variant (lazy; retryable)
+static WGPURenderPipeline g_3d_pipe_skinpcfuv1alpha = NULL; // transparent uv1 PCF variant (lazy; retryable)
 // PART 10 (Arc C deepening part 10): the skinning-lane material state. The
 // TEXTURE gate (DEFAULT OFF = byte-inert - the neutrality mechanism for the
 // atlas multiply; see kSkinRenderWgsl's TEXTURE GATING record). The emission/
@@ -15176,6 +15603,129 @@ static int nh3d_skinr_casc_ensure(const Nh3dHost *h) {
     return 1;
 }
 
+/// Arc C deepening part 29 (skin-lane PCF consumption): lazy one-time setup of
+/// the skinning lane's DEDICATED PCF resources (INTERNAL). Shape: the part-28
+/// nh3d_skinr_casc_ensure precedent over the BINARY shadow dimension - a
+/// DEDICATED 8B PCFP uniform buffer (g_3d_skinr_pcfub; the mesh lane's
+/// g_3d_pcfub stays untouched), the DEDICATED 8-entry bind-group layout
+/// (g_3d_skinr_pcf_blay: 0 su uniform V|F; 1 the slot-0 BINARY depth view F;
+/// 2 comparison sampler F; 3 BiasU F; 4 MatU F; 5 atlas texture F; 6 filtering
+/// sampler F; 7 PCFP F), the pipeline layout, and the shared PCF bind group
+/// (g_3d_skinr_bg_pcf) that ALL FOUR PCF pipeline variants wrap (the cascade
+/// lane's g_3d_skinr_bg_casc sharing shape extended to the PCF dimension). THE
+/// ENTRY ORDER MIRRORS THE LAYOUT EXACTLY (the R143 silent-wrong class: the
+/// binding table is documented at kSkinRenderPcfWgsl's header - the single
+/// source of truth). PRECONDITION: the binary render lane LIVE
+/// (g_3d_skinr_ready - the caller ensures it first; the lane's own top checks
+/// already proved g_3d_shview/g_3d_svsamp/g_3d_biasub non-NULL at build time,
+/// and the PCF lane samples the SAME slot-0 BINARY resources - no cascade
+/// resource ensure is needed here, the nh3d_skinr_casc_ensure precondition's
+/// cascade half does NOT apply). Every shader-sensitive creation is GATED on
+/// the engine-wide error counter (the R117 Phase-0 contract); the
+/// buffer/layout creations are CPU-side descriptor validation (NULL =
+/// device-loss class, checked without a gate but still failing closed). NO
+/// failed latch (the nh3d_skinalpha_ensure shape: a failed creation fails ONLY
+/// the PCF draw closed - rc 1 - and retries on the next call; the binary lane
+/// is never poisoned). Called ONLY from the four PCF pipeline ensures - the
+/// default path never reaches it. Single-threaded-main assumption matches the
+/// module.
+static int nh3d_skinr_pcf_ensure(const Nh3dHost *h) {
+    if (g_3d_skinr_pcf_ready) return 1;
+    if (!g_3d_skinr_ready || g_3d_skinr_play == NULL) return 0;   // binary lane not live
+    if (h->device == NULL) return 0;
+    if (g_3d_skin_vpub == NULL) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_shview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL || g_3d_matub == NULL) return 0;
+    int gen0 = nh3d_error_gen();
+    // The DEDICATED PCFP uniform buffer (8B: radius + texel, two plain f32
+    // fields - no padding trap; the C-side upload order matches exactly - the
+    // mesh lane's g_3d_pcfub shape verbatim, counter-gated).
+    WGPUBufferDescriptor pbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    pbd.size = 8;
+    pbd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    WGPUBuffer pub = wgpuDeviceCreateBuffer(h->device, &pbd);
+    if (pub == NULL || nh3d_error_gen() != gen0) {
+        if (pub != NULL) wgpuBufferRelease(pub);
+        return 0;   // NO latch (retryable)
+    }
+    // The DEDICATED 8-entry layout (the binding table documented at
+    // kSkinRenderPcfWgsl's header - the single source of truth for the entry
+    // order below; binding 0 keeps Vertex|Fragment because vs_skin AND the
+    // fragment stage both read the SkinU uniform).
+    WGPUBindGroupLayoutEntry pe[8];
+    pe[0] = (WGPUBindGroupLayoutEntry){ .binding = 0,
+        .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    pe[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    pe[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
+    pe[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    pe[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    pe[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    pe[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    pe[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor pbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    pbld.entries = pe;
+    pbld.entryCount = 8;
+    WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &pbld);
+    if (blay == NULL || nh3d_error_gen() != gen0) {
+        if (blay != NULL) wgpuBindGroupLayoutRelease(blay);
+        wgpuBufferRelease(pub);
+        return 0;   // NO latch (retryable)
+    }
+    WGPUPipelineLayoutDescriptor pplld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pplld.bindGroupLayoutCount = 1;
+    pplld.bindGroupLayouts = &blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pplld);
+    if (play == NULL || nh3d_error_gen() != gen0) {
+        if (play != NULL) wgpuPipelineLayoutRelease(play);
+        wgpuBindGroupLayoutRelease(blay);
+        wgpuBufferRelease(pub);
+        return 0;   // NO latch (retryable)
+    }
+    // GATED bind-group creation (the usage-validation window - the R126/R127
+    // bad-usage finding). EIGHT entries - the entry order MIRRORS THE LAYOUT
+    // EXACTLY (the R143 silent-wrong class). The material/atlas/sampler handles
+    // are recaptured LIVE (resolution- and sampler-stable, the nh3d_rebind_skin
+    // precedent); the non-NULL precondition is checked at the function top.
+    WGPUBindGroupEntry pge[8];
+    pge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_skin_vpub, .offset = 0, .size = 176 };
+    pge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = g_3d_shview };
+    pge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = g_3d_svsamp };
+    pge[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    pge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    pge[5] = (WGPUBindGroupEntry){ .binding = 5, .textureView = h->atlas_view };
+    pge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
+    pge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = pub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor pbgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    pbgd.layout = blay;
+    pbgd.entries = pge;
+    pbgd.entryCount = 8;
+    int gen2 = nh3d_error_gen();
+    WGPUBindGroup bgp = wgpuDeviceCreateBindGroup(h->device, &pbgd);
+    if (bgp == NULL || nh3d_error_gen() != gen2) {
+        if (bgp != NULL) wgpuBindGroupRelease(bgp);
+        wgpuPipelineLayoutRelease(play);
+        wgpuBindGroupLayoutRelease(blay);
+        wgpuBufferRelease(pub);
+        return 0;   // NO latch (retryable)
+    }
+    // Clean window: commit the locals to the globals. g_3d_skinr_pcf_ready is
+    // set LAST so a partial failure can never expose a half-built state.
+    g_3d_skinr_pcf_blay = blay;
+    g_3d_skinr_pcf_play = play;
+    g_3d_skinr_pcfub = pub;
+    g_3d_skinr_bg_pcf = bgp;
+    g_3d_skinr_pcf_ready = 1;
+    return 1;
+}
+
 /// Arc C deepening part 28: rebuild helper is nh3d_rebind_skin_casc (defined
 /// near nh3d_rebind_skin - the resize/slot/atlas-sampler rebuild paths reach it
 /// through the forward declaration at the file's top). The FOUR cascade pipeline
@@ -15516,6 +16066,346 @@ static int nh3d_skincascuv1alpha_ensure(const Nh3dHost *h) {
     return 1;
 }
 
+/// Arc C deepening part 29: rebuild helper for the PCF lane is
+/// nh3d_rebind_skin_pcf (defined near nh3d_rebind_skin_casc - the
+/// resize/slot/atlas-sampler rebuild paths reach it through the forward
+/// declaration at the file's top). The FOUR PCF pipeline ensures below each
+/// mirror their BINARY sibling's shape VERBATIM (vertex state / blend / depth-
+/// stencil / cull) with THREE changes: the PCF module string + fragment entry,
+/// the DEDICATED g_3d_skinr_pcf_play layout, and the nh3d_skinr_pcf_ensure
+/// precondition. Each is lazy + retryable (NO failed latch - the
+/// nh3d_skinalpha_ensure shape); g_3d_pipe_skin* is committed LAST. Called
+/// ONLY from nh3d_compute_skin_render's PCF routing - the default path never
+/// reaches them.
+
+/// PART 29: lazy one-time setup of the OPAQUE binary PCF variant. Vertex state
+/// IDENTICAL to the binary variant (stride 32, three standing attributes -
+/// vs_skin is verbatim from kSkinRenderPcfWgsl); NO blend state (the opaque
+/// convention); depth WRITE ENABLED + Less (the binary variant's shape
+/// verbatim); cull None (the witness strip may flip winding under rotation).
+static int nh3d_skinpcf_ensure(const Nh3dHost *h) {
+    if (g_3d_pipe_skinpcf != NULL) return 1;
+    if (!nh3d_skinr_pcf_ensure(h)) return 0;
+    if (h->device == NULL) return 0;
+    // GATED module creation (the naga parse window).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderPcfWgsl;
+    wsl.code.length = strlen(kSkinRenderPcfWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-pcf-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32;
+    vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3;
+    vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 1;
+    vstate.buffers = &vbl;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin_pcf");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render-pcf");
+    rpd.layout = g_3d_skinr_pcf_play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    // Clean window: commit + release our module handle (the pipeline holds its
+    // own reference).
+    g_3d_pipe_skinpcf = pipe;
+    wgpuShaderModuleRelease(mod);
+    return 1;
+}
+
+/// PART 29: lazy one-time setup of the TRANSPARENT binary PCF variant - the
+/// nh3d_skinalpha_ensure shape with the PCF module: STRAIGHT-alpha src-over
+/// blend (SrcAlpha / OneMinusSrcAlpha / Add) + depth WRITE DISABLED (the TEST
+/// retained - the sw3d transparent-does-not-write-depth convention).
+static int nh3d_skinpcfalpha_ensure(const Nh3dHost *h) {
+    if (g_3d_pipe_skinpcfalpha != NULL) return 1;
+    if (!nh3d_skinr_pcf_ensure(h)) return 0;
+    if (h->device == NULL) return 0;
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderAlphaPcfWgsl;
+    wsl.code.length = strlen(kSkinRenderAlphaPcfWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-pcf-alpha-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32;
+    vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3;
+    vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 1;
+    vstate.buffers = &vbl;
+    // THE BLEND STATE (the binary alpha variant's shape verbatim): STRAIGHT-
+    // alpha src-over.
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
+    bc.srcFactor = WGPUBlendFactor_SrcAlpha;
+    bc.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    bc.operation = WGPUBlendOperation_Add;
+    WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+    bs.color = bc;
+    bs.alpha = bc;
+    cts.blend = &bs;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin_alpha_pcf");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render-pcf-alpha");
+    rpd.layout = g_3d_skinr_pcf_play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_False;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    g_3d_pipe_skinpcfalpha = pipe;
+    wgpuShaderModuleRelease(mod);
+    return 1;
+}
+
+/// PART 29: lazy one-time setup of the OPAQUE uv1 PCF variant - the
+/// nh3d_skinuv1_ensure shape with the PCF module: TWO-buffer vertex state
+/// (buffer 0: the standing stride-32 vout layout; buffer 1: the stride-8 vout1
+/// layout - uv1 Float32x2 @0 -> shader location 3), NO blend state, depth WRITE
+/// ENABLED + Less.
+static int nh3d_skinpcfuv1_ensure(const Nh3dHost *h) {
+    if (g_3d_pipe_skinpcfuv1 != NULL) return 1;
+    if (!nh3d_skinr_pcf_ensure(h)) return 0;
+    if (h->device == NULL) return 0;
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderUv1PcfWgsl;
+    wsl.code.length = strlen(kSkinRenderUv1PcfWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-pcf-uv1-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexAttribute vb1[1];
+    vb1[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 3 };
+    WGPUVertexBufferLayout vbl[2];
+    vbl[0].arrayStride = 32;
+    vbl[0].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[0].attributeCount = 3;
+    vbl[0].attributes = va;
+    vbl[1].arrayStride = 8;
+    vbl[1].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[1].attributeCount = 1;
+    vbl[1].attributes = vb1;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 2;
+    vstate.buffers = vbl;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin_uv1_pcf");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render-pcf-uv1");
+    rpd.layout = g_3d_skinr_pcf_play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    g_3d_pipe_skinpcfuv1 = pipe;
+    wgpuShaderModuleRelease(mod);
+    return 1;
+}
+
+/// PART 29: lazy one-time setup of the TRANSPARENT uv1 PCF variant - the
+/// nh3d_skinuv1alpha_ensure shape with the PCF module: TWO-buffer vertex state
+/// + STRAIGHT-alpha src-over blend + depth WRITE DISABLED (the TEST retained).
+static int nh3d_skinpcfuv1alpha_ensure(const Nh3dHost *h) {
+    if (g_3d_pipe_skinpcfuv1alpha != NULL) return 1;
+    if (!nh3d_skinr_pcf_ensure(h)) return 0;
+    if (h->device == NULL) return 0;
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderAlphaUv1PcfWgsl;
+    wsl.code.length = strlen(kSkinRenderAlphaUv1PcfWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-pcf-uv1-alpha-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexAttribute vb1[1];
+    vb1[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 3 };
+    WGPUVertexBufferLayout vbl[2];
+    vbl[0].arrayStride = 32;
+    vbl[0].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[0].attributeCount = 3;
+    vbl[0].attributes = va;
+    vbl[1].arrayStride = 8;
+    vbl[1].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[1].attributeCount = 1;
+    vbl[1].attributes = vb1;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 2;
+    vstate.buffers = vbl;
+    // THE BLEND STATE (the binary alpha variant's shape verbatim): STRAIGHT-
+    // alpha src-over.
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
+    bc.srcFactor = WGPUBlendFactor_SrcAlpha;
+    bc.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    bc.operation = WGPUBlendOperation_Add;
+    WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+    bs.color = bc;
+    bs.alpha = bc;
+    cts.blend = &bs;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin_alpha_uv1_pcf");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render-pcf-uv1-alpha");
+    rpd.layout = g_3d_skinr_pcf_play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_False;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    g_3d_pipe_skinpcfuv1alpha = pipe;
+    wgpuShaderModuleRelease(mod);
+    return 1;
+}
+
 int nh3d_compute_skin_setup(const Nh3dHost *h, const float *verts, uint64_t nv,
                             const float *attrs, const float *invbind, uint64_t ninv,
                             const uint16_t *idx, uint64_t ni) {
@@ -15836,6 +16726,29 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     // way selection: (alpha < 1.0 ? transparent : opaque) x (base_uv1_eff ? uv1
     // : binary) x (casc_eff ? cascade : binary).
     int casc_eff = g_3d_shl_casc_on[0];
+    // Arc C deepening part 29 (skin-lane PCF consumption): the PCF dimension -
+    // the engine's SHARED PCF knob g_3d_pcf_on (the skin lane READS the
+    // standing knob and carries NO knob of its own - the bias/cascade-knob
+    // policy verbatim; the lane's slot scope is slot 0, matching the binary
+    // shadow-slot variant's scope). PRECEDENCE (the mesh lane's main-chain
+    // convention verbatim): CASCADE ABOVE PCF - when casc_eff is ON the
+    // cascade lane runs and PCF is NOT consulted (the mesh lane's routing
+    // places cascade above PCF; there is NO cascade+PCF composition on either
+    // lane). PCF ON (with cascade OFF) routes THIS draw through the DEDICATED
+    // PCF lane (the 8-entry layout + g_3d_skinr_bg_pcf + the four lazy PCF
+    // pipeline variants - the fs_mesh_pcf tap model over the slot-0 BINARY
+    // shadow map); both OFF (the DEFAULT) keeps the binary lane BYTE-IDENTICAL
+    // (the selection rule never routes it to the PCF lane; the PCF module
+    // strings are NEVER compiled unless the knob is first enabled with a skin
+    // render - the round-103 variant-isolation precedent). The PCFP upload
+    // carries the effective radius g_3d_pcf_r (rounded half-up at the setter)
+    // + the texel size 1/g_3d_sh_res from the standing module state at call
+    // time (one source of truth - the mesh lane's PCFP upload shape verbatim).
+    // A device rejecting a PCF resource fails THIS draw closed (rc 1; no latch
+    // - the nh3d_skinalpha_ensure shape). The twelve-way selection: (alpha <
+    // 1.0 ? transparent : opaque) x (base_uv1_eff ? uv1 : binary) x (casc_eff
+    // ? cascade : (pcf_eff ? pcf : binary)).
+    int pcf_eff = (!casc_eff) && (g_3d_pcf_on != 0);
     WGPURenderPipeline pipe = g_3d_pipe_skin;
     int use_uv1buf = 0;
     if (casc_eff) {
@@ -15860,6 +16773,34 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
             } else {
                 if (!nh3d_skincasc_ensure(h)) return 1;
                 pipe = g_3d_pipe_skincasc;
+            }
+        }
+    } else if (pcf_eff) {
+        if (!nh3d_skinr_pcf_ensure(h)) return 1;
+        // PCFP upload (the mesh lane's PCFP upload shape verbatim: radius from
+        // the module state - already rounded half-up by nh3d_shadow_set_pcf -
+        // texel = 1/shadow-resolution; into the DEDICATED buffer).
+        float pub[2];
+        pub[0] = g_3d_pcf_r;
+        pub[1] = 1.0f / (float)g_3d_sh_res;
+        wgpuQueueWriteBuffer(h->queue, g_3d_skinr_pcfub, 0, pub, 8u);
+        if (color[3] < 1.0f) {
+            if (base_uv1_eff) {
+                if (!nh3d_skinpcfuv1alpha_ensure(h)) return 1;
+                pipe = g_3d_pipe_skinpcfuv1alpha;
+                use_uv1buf = 1;
+            } else {
+                if (!nh3d_skinpcfalpha_ensure(h)) return 1;
+                pipe = g_3d_pipe_skinpcfalpha;
+            }
+        } else {
+            if (base_uv1_eff) {
+                if (!nh3d_skinpcfuv1_ensure(h)) return 1;
+                pipe = g_3d_pipe_skinpcfuv1;
+                use_uv1buf = 1;
+            } else {
+                if (!nh3d_skinpcf_ensure(h)) return 1;
+                pipe = g_3d_pipe_skinpcf;
             }
         }
     } else if (color[3] < 1.0f) {
@@ -16015,7 +16956,11 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     // binds the STANDING group BYTE-IDENTICALLY (the selection mirrors the
     // pipeline selection exactly - casc_eff was computed by the SAME routing
     // above).
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, casc_eff ? g_3d_skinr_bg_casc : g_3d_skinr_bg, 0, NULL);
+    // Arc C deepening part 29: the PCF routing binds the DEDICATED PCF bind
+    // group (g_3d_skinr_bg_pcf - the 8-entry layout); the three-way selection
+    // mirrors the pipeline selection exactly (casc_eff / pcf_eff were computed
+    // by the SAME routing above - precedence cascade > pcf > binary).
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, casc_eff ? g_3d_skinr_bg_casc : (pcf_eff ? g_3d_skinr_bg_pcf : g_3d_skinr_bg), 0, NULL);
     wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_skin_vout, 0, (size_t)g_3d_skin_nv * 32u);
     // Arc C part 24: the SECOND vertex buffer (the stride-8 vout1 passthrough
     // output) rides ONLY the uv1 variants - the binary pipelines declare ONE

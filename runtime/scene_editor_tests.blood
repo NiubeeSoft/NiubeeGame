@@ -9846,3 +9846,112 @@ test "scene-editor: keyboard-scroll focus gate - the three row-window panes adop
         hg = hg + 1u64
     }
 }
+
+test "scene-editor: scrollbar thumb-drag cores - span, grab-relative mapping, composite classifier" {
+    // Arc D deepening part 35: the thumb-drag gesture's PURE layers, pinned
+    // element-wise (the R153 band-test precedent). The geometry mirrors the
+    // check-script seeds: tree track 540 (y 44..584), thumb 243 at 100 rows
+    // (span 297, smax 55); timeline track 154 (y 396..550), thumb 53 at 20
+    // tracks (span 101, smax 13); props track 488 (y 96..584), thumb 231 at
+    // 12 fields + 60 props (span 257, smax 38). Default layout throughout.
+    let lay = se_layout_default()
+    // --- se_sb_drag_span: the free track span, floored at 0 ---
+    assert se_sb_drag_span(540u64, 243u64) == 297u64 // tree seed shape
+    assert se_sb_drag_span(154u64, 53u64) == 101u64  // timeline seed shape
+    assert se_sb_drag_span(488u64, 231u64) == 257u64 // props seed shape
+    assert se_sb_drag_span(540u64, 540u64) == 0u64   // thumb fills track -> 0
+    assert se_sb_drag_span(540u64, 600u64) == 0u64   // degenerate thumb > track -> floor
+    assert se_sb_drag_span(0u64, 0u64) == 0u64       // zero track -> 0
+    // --- se_sb_drag_offset: grab-relative continuous mapping ---
+    // offset = clamp(base + dy*smax/span); dy=+27 on the tree shape moves
+    // EXACTLY +5 rows (27*55/297 = 5 - the exact-division witness).
+    assert se_sb_drag_offset(0u64, 27i64, 297u64, 55u64) == 5u64
+    assert se_sb_drag_offset(0u64, 54i64, 297u64, 55u64) == 10u64
+    assert se_sb_drag_offset(45u64, -27i64, 297u64, 55u64) == 40u64 // up from mid
+    assert se_sb_drag_offset(5u64, -27i64, 297u64, 55u64) == 0u64   // floors at 0
+    assert se_sb_drag_offset(0u64, -27i64, 297u64, 55u64) == 0u64   // already at floor
+    // Full-span move reaches the cap exactly; overshoot clamps (both ends).
+    assert se_sb_drag_offset(0u64, 297i64, 297u64, 55u64) == 55u64
+    assert se_sb_drag_offset(0u64, 433i64, 297u64, 55u64) == 55u64  // bottom clamp
+    assert se_sb_drag_offset(55u64, 297i64, 297u64, 55u64) == 55u64 // cap holds
+    assert se_sb_drag_offset(0u64, -297i64, 297u64, 55u64) == 0u64  // top clamp
+    // Zero delta is a no-op (the grab point holds).
+    assert se_sb_drag_offset(27u64, 0i64, 297u64, 55u64) == 27u64
+    // Stale base clamps FIRST (the se_sb_page_offset defensive-clamp form):
+    // base 999 on smax 55 pages from the cap, never from the stale offset.
+    assert se_sb_drag_offset(999u64, 0i64, 297u64, 55u64) == 55u64
+    assert se_sb_drag_offset(999u64, -27i64, 297u64, 55u64) == 50u64
+    // Zero span fails CLOSED to the clamped base (no movement - the divisor
+    // guard; unreachable on a painted bar, pinned for malformed geometry).
+    assert se_sb_drag_offset(10u64, 5i64, 0u64, 55u64) == 10u64
+    assert se_sb_drag_offset(999u64, 5i64, 0u64, 55u64) == 55u64
+    // Negative-delta truncation: dy=-6 on the tree shape computes
+    // -6*55/297 = -330/297 - pinned to the MEASURED division semantics
+    // (truncation-toward-zero: -1, so 10 -> 9; a floor would give 8).
+    assert se_sb_drag_offset(10u64, -6i64, 297u64, 55u64) == 9u64
+    // Timeline + props shapes (exact divisions): dy=+101 on span 101/smax 13
+    // reaches the cap; dy=+257 on span 257/smax 38 reaches the cap.
+    assert se_sb_drag_offset(0u64, 101i64, 101u64, 13u64) == 13u64
+    assert se_sb_drag_offset(0u64, 50i64, 101u64, 13u64) == 6u64 // 50*13/101 = 6.43 -> 6
+    assert se_sb_drag_offset(0u64, 257i64, 257u64, 38u64) == 38u64
+    assert se_sb_drag_offset(38u64, -257i64, 257u64, 38u64) == 0u64
+    // --- se_sb_mirror_new: the zero mirror (fail-closed default) ---
+    let zm = se_sb_mirror_new()
+    assert zm.tv == 0u64 && zm.ts == 0u64 && zm.np == 0u64
+    assert zm.ps == 0u64 && zm.tln == 0u64 && zm.tls == 0u64
+    // --- se_sb_thumb_pane: the composite classifier ---
+    // TREE: 100 visible rows, scroll 0 -> thumb y 44..286 at x 272..277.
+    let tm = SeSbMirror { tv: 100u64, ts: 0u64, np: 0u64, ps: 0u64, tln: 0u64, tls: 0u64 }
+    assert se_sb_thumb_pane(lay, tm, 274u64, 150u64) == SE_PANE_TREE
+    assert se_sb_thumb_pane(lay, tm, 274u64, 44u64) == SE_PANE_TREE   // top edge
+    assert se_sb_thumb_pane(lay, tm, 274u64, 286u64) == SE_PANE_TREE  // bottom edge
+    assert se_sb_thumb_pane(lay, tm, 272u64, 150u64) == SE_PANE_TREE  // left column
+    assert se_sb_thumb_pane(lay, tm, 277u64, 150u64) == SE_PANE_TREE  // right column
+    // The half-open bands tile: y=287 (just under the thumb) is BELOW -> no
+    // pane; y=43 (above the track) -> none; off-column -> none.
+    assert se_sb_thumb_pane(lay, tm, 274u64, 287u64) == SE_PANE_COUNT
+    assert se_sb_thumb_pane(lay, tm, 274u64, 43u64) == SE_PANE_COUNT
+    assert se_sb_thumb_pane(lay, tm, 271u64, 150u64) == SE_PANE_COUNT
+    assert se_sb_thumb_pane(lay, tm, 278u64, 150u64) == SE_PANE_COUNT
+    assert se_sb_thumb_pane(lay, tm, 274u64, 500u64) == SE_PANE_COUNT // BELOW band
+    // Scrolled tree: scroll 45 -> thumb y 287..529; the old thumb band (150)
+    // is now ABOVE (page-step territory, NOT a drag) and the new band grabs.
+    let tm45 = SeSbMirror { tv: 100u64, ts: 45u64, np: 0u64, ps: 0u64, tln: 0u64, tls: 0u64 }
+    assert se_sb_thumb_pane(lay, tm45, 274u64, 400u64) == SE_PANE_TREE
+    assert se_sb_thumb_pane(lay, tm45, 274u64, 150u64) == SE_PANE_COUNT
+    assert se_sb_thumb_pane(lay, tm45, 274u64, 287u64) == SE_PANE_TREE
+    // PAINT GATE: no overflow (tv <= CAP) -> NOTHING classifies (fail-closed;
+    // the small-seed shape: the press takes the pre-part-35 path).
+    let ts = SeSbMirror { tv: 45u64, ts: 0u64, np: 0u64, ps: 0u64, tln: 0u64, tls: 0u64 }
+    assert se_sb_thumb_pane(lay, ts, 274u64, 150u64) == SE_PANE_COUNT
+    let tz = se_sb_mirror_new()
+    assert se_sb_thumb_pane(lay, tz, 274u64, 150u64) == SE_PANE_COUNT // unsynced mirror
+    // PROPS: 12 fields + 60 props, scroll 0 -> thumb y 96..326 at x 624..629.
+    let pm = SeSbMirror { tv: 0u64, ts: 0u64, np: 60u64, ps: 0u64, tln: 0u64, tls: 0u64 }
+    assert se_sb_thumb_pane(lay, pm, 626u64, 200u64) == SE_PANE_PROPS
+    assert se_sb_thumb_pane(lay, pm, 626u64, 96u64) == SE_PANE_PROPS
+    assert se_sb_thumb_pane(lay, pm, 626u64, 326u64) == SE_PANE_PROPS
+    assert se_sb_thumb_pane(lay, pm, 626u64, 327u64) == SE_PANE_COUNT // BELOW band
+    assert se_sb_thumb_pane(lay, pm, 626u64, 95u64) == SE_PANE_COUNT  // above track
+    assert se_sb_thumb_pane(lay, pm, 623u64, 200u64) == SE_PANE_COUNT // off-column
+    // No selection (np = 0 - the field-only column never overflows) -> none.
+    let pn = SeSbMirror { tv: 0u64, ts: 0u64, np: 0u64, ps: 0u64, tln: 0u64, tls: 0u64 }
+    assert se_sb_thumb_pane(lay, pn, 626u64, 200u64) == SE_PANE_COUNT
+    // TIMELINE: 20 tracks, scroll 0 -> thumb y 396..448 at x 952..955.
+    let lm = SeSbMirror { tv: 0u64, ts: 0u64, np: 0u64, ps: 0u64, tln: 20u64, tls: 0u64 }
+    assert se_sb_thumb_pane(lay, lm, 953u64, 420u64) == SE_PANE_TIMELINE
+    assert se_sb_thumb_pane(lay, lm, 953u64, 396u64) == SE_PANE_TIMELINE
+    assert se_sb_thumb_pane(lay, lm, 953u64, 448u64) == SE_PANE_TIMELINE
+    assert se_sb_thumb_pane(lay, lm, 953u64, 449u64) == SE_PANE_COUNT // BELOW band
+    assert se_sb_thumb_pane(lay, lm, 951u64, 420u64) == SE_PANE_COUNT // off-column
+    // No clip (tln = 0) -> none.
+    let lz = SeSbMirror { tv: 0u64, ts: 0u64, np: 0u64, ps: 0u64, tln: 0u64, tls: 0u64 }
+    assert se_sb_thumb_pane(lay, lz, 953u64, 420u64) == SE_PANE_COUNT
+    // Cross-pane isolation: a tree-thumb point never resolves props/timeline
+    // (disjoint columns) even when ALL THREE bars paint at once.
+    let allm = SeSbMirror { tv: 100u64, ts: 0u64, np: 60u64, ps: 0u64, tln: 20u64, tls: 0u64 }
+    assert se_sb_thumb_pane(lay, allm, 274u64, 150u64) == SE_PANE_TREE
+    assert se_sb_thumb_pane(lay, allm, 626u64, 200u64) == SE_PANE_PROPS
+    assert se_sb_thumb_pane(lay, allm, 953u64, 420u64) == SE_PANE_TIMELINE
+    assert se_sb_thumb_pane(lay, allm, 400u64, 300u64) == SE_PANE_COUNT // preview gap
+}

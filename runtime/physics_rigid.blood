@@ -1454,14 +1454,19 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
                 // shallow class / spring / sphere / hinge) solves here
                 // verbatim - the pre-R32 path.
                 let jj = w.joints[pji]
-                // R34 KIND-CHECKED OWNERSHIP SKIP (the velocity lane's phase-4
-                // skip twin, extended to the hinge face): a directly-solved joint
-                // stands down here. The distance rows check the R32 chain_pos_skip
-                // map; the hinge rows check the R34 chain_hpos_skip map (a
-                // DEDICATED map - neither lane misfires the other's marks; the two
-                // lanes' row sets are disjoint by construction, the isolation gates
-                // carrying the disjointness). A skip-CLEAR joint (gate miss / solve
-                // failure / shallow class / spring / sphere / limited hinge) solves
+                // R34/PART 35 KIND-CHECKED OWNERSHIP SKIP (the velocity lane's
+                // phase-4 skip twin, extended to the hinge face): a directly-solved
+                // joint stands down here. The distance rows check the R32
+                // chain_pos_skip map; the hinge rows check the R34 chain_hpos_skip
+                // map (a DEDICATED map - neither lane misfires the other's marks;
+                // the two lanes' row sets are disjoint by construction, the
+                // isolation gates carrying the disjointness). PART 35: a LIMITED
+                // hinge can now be OWNED too (its component's rotation face
+                // succeeded - the direct lane covers its coincidence AND limit
+                // rows; the all-or-nothing marking guarantees an owned component's
+                // limited hinges never fall back here, which would drop their limit
+                // rows). A skip-CLEAR joint (gate miss / solve failure / shallow
+                // class / spring / sphere / rotation-face-failed component) solves
                 // here verbatim - the pre-R34 path.
                 let owned = false
                 if jj.kind == RB_JOINT_DISTANCE {
@@ -4231,21 +4236,135 @@ fn rb_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut ch
 //   dependence); wasip1 byte-identical (pure computation).
 // ============================================================================
 
-/// R34 ONE direct-solve attempt over this step's pure hinge-chain components'
+// ============================================================================
+// ARC B DEEPENING - STAGE R35 (part 35): THE LIMITED-HINGE POSITION FACE -
+// THE ROTATION SUBSYSTEM (the physics gap-list #1 post-R154 - the last hinge
+// position class still sequential). The R150-R154 direct-solve line CLOSED the
+// pure-joint line; the R154 gate narrowed its row set to NON-SPHERE + NON-LIMIT
+// because "a limited hinge's limit-angle lane MOVES POSITIONS/ORIENTATIONS" -
+// flagged by the R154 agent as "harder structure... a distinct factorization
+// problem". THIS STAGE FALSIFIES THAT CONCERN WITH A MEASUREMENT (throwaway
+// probe package, deleted before landing): the limit lane rotates bodies about
+// the anchor axis lines, preserving its OWN joint's anchors EXACTLY (the paired
+// position+orientation rotation - MEASURED: the anchor error bit-identical
+// pre/post on a clean state), and theta reads ORIENTATIONS only (translation
+// never touches them). The position system therefore DECOMPOSES INTO TWO
+// INDEPENDENT SUBSYSTEMS:
+//   (1) the R34 TRANSLATION tridiagonal system (the p2p coincidence rows - now
+//       INCLUDING the limited hinges', which are valid translation rows), and
+//   (2) a NEW scalar TRIDIAGONAL ANGULAR system: one row per VIOLATED limited
+//       hinge (the sequential lane's own slop deadband gates each row), gradient
+//       +/-axis_i at the endpoints (theta_dot = (omega_b - omega_a) . axis),
+//       W = the inverse-inertia tensor, K = J W J^T assembled by the same four-
+//       term shared-endpoint rule. The couplings exist ONLY between body-sharing
+//       = chain-adjacent hinges -> TRIDIAGONAL in row order for a path chain
+//       (MEASURED: off-tridiagonal count EXACTLY 0 at L=10); PD by the leaf-
+//       independence argument (each violated row's endpoints carry positive
+//       axial effective mass - the sequential lane's own kn > 0 gate, mirrored
+//       as a fail-closed row filter); rb_chain_thomas applies VERBATIM. NO
+//       banded machinery is needed - the R154 "wider than tridiagonal" worry
+//       does not materialize: the anchor-preservation property decouples the
+//       subsystems COMPLETELY.
+//
+// PART 0 - THE SOLVE ORDER (the structural finding): the subsystems couple
+//   through SHARED-BODY POSITIONS - a limit rotation moves a NEIGHBOUR joint's
+//   anchors by ~|da| * lever (the rotated body carries the neighbour's anchor
+//   offset). ROTATION-FIRST makes the pass land BOTH subsystems exactly: the
+//   rotation lands the excesses (its own anchors preserved), then the
+//   translation solves against the POST-rotation anchors (all p2p errors -
+//   including the rotation-induced neighbour perturbations - at the Tikhonov
+//   floor in one shot). Translation never invalidates the rotation solution in
+//   turn (positions only; theta reads orientations only). The translation-first
+//   order would re-violate the neighbour anchors every pass (the sequential
+//   lane's iteration class); the per-pass re-solve collects either way, but
+//   rotation-first lands the fixed point in ONE pass.
+//
+// PART 1 - THE APPLICATION (the sequential lane's share split verbatim):
+//   da = x_i * k_na rotating body a about the anchor line through pa;
+//   db = -x_i * k_nb rotating body b about pb (k_n = dot(axis, I^-1 axis) -
+//   the sequential lane's COM-inverse-inertia kernel, NOT the parallel-axis
+//   velocity-lane kernel). The isolated row (x = excess/kn) lands its excess
+//   EXACTLY at beta=1 (the R34 generalizes-the-box-factor criterion); the
+//   coupled row lands the whole active set (the consistency condition
+//   K x = c <=> the application drives every linearized constraint to zero -
+//   verified algebraically AND measured: the L=10 probe's one-shot excess
+//   collapse 350 milli -> 0, and 202 -> 0 on a realistic frozen mid-transient
+//   state). The finite-rotation face: same-axis rotations compose EXACTLY in
+//   the angle extraction (planar chains land one-shot); distinct-axis chains
+//   carry an O(da*db) composition residue per shared body that the per-pass
+//   re-solve refines (the Newton-refinement class - documented, measured by
+//   the alternating-axis prop variant). The solved absolute rotations can be
+//   LARGE down a long chain (fixing every relative excess winds the tip
+//   cumulatively - r_i ~ excess * i); that is the CONSTRAINT's geometry, not a
+//   solver artifact (the sequential lane reaches the same wound state over
+//   many visits), and the relative changes - what the limits constrain - are
+//   exact.
+//
+// PART 2 - THE GATE (the R34 gates verbatim + the extension's faces):
+//   - the row-set narrowing widens from NON-SPHERE + NON-LIMIT to NON-SPHERE
+//     (the limited hinges' p2p rows join the translation system; sphere-bodied
+//     hinges stay excluded - the R23 PART 4 mandate parity);
+//   - the rotation row set = the VIOLATED limited hinges (excess past the
+//     sequential lane's RIGID_JOINT_SLOP deadband); a degenerate effective mass
+//     (k_na + k_nb <= 0 - the sequential lane's kn > 0 gate) FAILS THE
+//     COMPONENT CLOSED WHOLESALE (the sequential path's limit lane skips the
+//     degenerate hinge identically - parity);
+//   - off-tridiagonal verification + the Thomas pivot guard fail closed the
+//     same wholesale way (no rotation applied, no translation, no mark);
+//   - ALL-OR-NOTHING marking: the members are skip-marked ONLY when the
+//     rotation face succeeded (or was empty) AND the translation face solved
+//     all three axes - a marked component's limited hinges never fall back to
+//     the sequential limit visit (the ownership skip would drop their limit
+//     rows); an unmarked component keeps the FULL sequential path (the
+//     rotation's committed corrections this pass are valid partial progress -
+//     the sequential re-visits re-converge the rest, the safe class).
+//   NEUTRALITY (measured witness survey): ZERO shipped witnesses exercise
+//   limited hinges in deep (> RB_JPOS_DEPTH_FLOOR = 8 member) chains - every
+//   set_hinge_limits call site repo-wide is a shallow world pendulum or an
+//   API-validation scene, and the deep-chain builders never set limits. The
+//   depth floor misses every shipped limited scene -> the landing is
+//   neutrality-by-construction (zero re-bases), the R153/R34 pattern extended
+//   to the limited face. Non-limited components ride the R34 path BIT-
+//   IDENTICALLY (the rotation row set is empty - the subsystem skips).
+//
+// PART 3 - THE ECONOMICS (pre-landing probe, the pinned witnesses carry the
+//   post-landing figures): the limited-hinge chain runs the position lane at
+//   the BUDGET CAP pre-landing (MEASURED jp_max 28 at d10 = 16 + 6*(10-8),
+//   jp_max 52 at d14 - the R34 wholesale exclusion forces the full sequential
+//   descent EVERY tick), while the unlimited d10 chain collapses to jp_max 3
+//   via R34. The landing collapses the limited class onto the R34 profile
+//   (~2-3 passes/tick) PLUS the rotation face's one-shot excess landing.
+// ============================================================================
+
+/// R34/PART 35 ONE direct-solve attempt over this step's hinge-chain components'
 /// POSITION rows (the joint-position-loop head; the R32 distance position lane's
 /// hinge sibling; called EVERY pass - the detection is O(n + joints + contacts)
-/// and the solve O(H) Thomas per axis, cheaper than the capped sequential
-/// descent it replaces; after the first exact solve the later passes find the
-/// quadratic-convergence residue and the application deadband + the fixed-point
-/// exit collect them). Fills chain_hpos_skip[body] = 1 for every member of every
-/// SOLVED component - a DEDICATED map (the distance position lane's chain_pos_skip
-/// is untouched; the joint loop's ownership skip kind-checks, so neither lane
-/// misfires the other). Returns true iff any row's position delta passed the
-/// application deadband (the moved-flag contract's input). Deterministic:
-/// components in min-member ascending order, axes x/y/z, rows in joint insertion
-/// order, applications in row order. Fail-closed at every gate miss / off-band hit
-/// / degenerate pivot: the component is skipped wholesale (chain_hpos_skip stays
-/// clear for its members - the pre-R34 sequential path handles them verbatim).
+/// and the solve O(H) Thomas per axis PLUS the O(L) Thomas over the violated
+/// limited hinges, cheaper than the capped sequential descent it replaces; after
+/// the first exact solve the later passes find the quadratic-convergence residue
+/// and the application deadband + the fixed-point exit collect them). PART 35
+/// extends the R34 lane to LIMITED hinges: the row set widens from NON-SPHERE +
+/// NON-LIMIT to NON-SPHERE (the limited hinges' p2p coincidence rows are valid
+/// translation rows - the limit lane preserves its own joint's anchors exactly),
+/// and a DEDICATED ROTATION subsystem (one tridiagonal scalar row per VIOLATED
+/// limited hinge, K = J W J^T with W = the inverse-inertia tensor, applied as
+/// anchor-line rotations mirroring the sequential lane's share split) runs BEFORE
+/// the translation subsystem - the structural solve order (rotation lands the
+/// excesses; translation then solves against the post-rotation anchors, landing
+/// the rotation-induced neighbour-anchor perturbations in the same pass). A
+/// component whose rotation face fails (off-tridiagonal / degenerate pivot /
+/// degenerate effective mass) fails CLOSED WHOLESALE (no translation, no mark -
+/// the sequential path handles it verbatim). Fills chain_hpos_skip[body] = 1 for
+/// every member of every SOLVED component - a DEDICATED map (the distance
+/// position lane's chain_pos_skip is untouched; the joint loop's ownership skip
+/// kind-checks, so neither lane misfires the other). Returns true iff any row's
+/// position delta OR rotation angle passed the application deadband (the
+/// moved-flag contract's input). Deterministic: components in min-member
+/// ascending order, rotation rows in joint insertion order, axes x/y/z, rows in
+/// joint insertion order, applications in row order. Fail-closed at every gate
+/// miss / off-band hit / degenerate pivot: the component is skipped wholesale
+/// (chain_hpos_skip stays clear for its members - the pre-R34 sequential path
+/// handles them verbatim).
 fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut chain_hpos_skip: Vec<u64>) -> bool {
     let applied = false
     let nj = w.joints.len()
@@ -4339,11 +4458,17 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
             // Gather the component's rows (joint insertion order): every HINGE
             // joint with a member endpoint - body-body AND world-body (the world
             // hinge joins the row set as the frozen-endpoint anchor). The row-set
-            // narrowing (NON-SPHERE + NON-LIMIT) excludes sphere-bodied and
-            // limited hinges; a joint outside the row set touching a member
+            // narrowing (PART 35: NON-SPHERE ONLY - LIMITED hinges JOIN) excludes
+            // sphere-bodied hinges; a joint outside the row set touching a member
             // disqualifies the component via the isolation gate below. Distance/
             // spring joints never join (the row-set narrowing - the isolation gate
-            // carries the exclusion).
+            // carries the exclusion). The PART 35 extension widens the R34 row set
+            // from NON-SPHERE + NON-LIMIT to NON-SPHERE: a limited hinge's p2p
+            // coincidence rows are valid translation rows (the limit-angle lane
+            // preserves its OWN joint's anchors EXACTLY - the rotation subsystem
+            // below - so the coincidence system is unaffected by the limit face),
+            // and the component's limited hinges take the DEDICATED rotation
+            // subsystem instead of staying sequential.
             let mki = lo
             while mki < hi {
                 in_comp[members[mki]] = 1u64
@@ -4360,9 +4485,8 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
                         touches_b = in_comp[j.b] == 1u64
                     }
                     if touches || touches_b {
-                        let no_limits = !j.has_limits
                         let boxy = !rb_joint_sphere_gated(w, rji)
-                        if no_limits && boxy {
+                        if boxy {
                             is_row[rji] = 1u64
                             row_list.push(rji)
                             degree[j.a] = degree[j.a] + 1u64
@@ -4410,7 +4534,245 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
                 oji = oji + 1u64
             }
             let go = shape_ok && contact_free && joint_isolated
+            // --- PART 35 ROTATION (LIMIT-ANGLE) SUBSYSTEM: runs BEFORE the
+            // translation subsystem - the solve order is STRUCTURAL, not a
+            // preference. The limit lane rotates bodies about the anchor axis
+            // lines, preserving its OWN joint's anchors EXACTLY (the paired
+            // position+orientation rotation), but a SHARED body's rotation
+            // MOVES ITS NEIGHBOUR joints' anchors (~|da| * lever) - so the
+            // rotation face perturbs the translation rhs. Rotation-first makes
+            // the pass land BOTH subsystems exactly: the rotation lands the
+            // excesses, then the translation solves against the POST-rotation
+            // anchors (all p2p errors - including the rotation-induced
+            // neighbour perturbations - at the Tikhonov floor in one shot).
+            // Translation never invalidates the rotation solution in turn (it
+            // moves positions only; theta reads orientations only). The row set
+            // is the VIOLATED limited hinges of the component's row set (the
+            // sequential lane's own slop deadband gates each row); the system is
+            // K = J W J^T with one scalar row per violated hinge (gradient
+            // +/-axis_i at the endpoints, W = the inverse-inertia tensor),
+            // TRIDIAGONAL in row order for a path chain (couplings exist only
+            // between body-sharing = chain-adjacent hinges - the same insertion-
+            // order discipline as the translation system's off-band gate, which
+            // fail-closes an incompatible order). rb_chain_thomas applies
+            // VERBATIM; the application mirrors the sequential lane's share
+            // split EXACTLY (da = x*k_na about the anchor line through pa,
+            // db = -x*k_nb about pb - the isolated row lands its excess in one
+            // visit at beta=1, the coupled row lands the whole active set).
+            // A degenerate effective mass (k_na + k_nb <= 0 - the sequential
+            // lane's own kn > 0 gate) FAILS THE COMPONENT CLOSED (rot_ok =
+            // false: no rotation, no translation, no skip-mark - the sequential
+            // path handles it verbatim, its limit lane skipping the degenerate
+            // hinge exactly as here). Any off-tridiagonal entry or degenerate
+            // pivot fails closed the same way. An EMPTY row set (no violated
+            // limited hinge - the non-limited component's common face) skips the
+            // subsystem entirely: the R34 behaviour is bit-identical.
+            let rot_ok = true
             if go {
+                // Collect the violated limited rows (joint insertion order) with
+                // their signed excesses (the sequential lane's formula verbatim).
+                let lrows = Vec.new<u64>()
+                let lexc = Vec.new<f32>()
+                let lci = 0u64
+                while lci < row_list.len() {
+                    let lj = w.joints[row_list[lci]]
+                    if lj.has_limits {
+                        let bla = w.bodies[lj.a]
+                        let oba = quat_identity()
+                        if lj.b != RIGID_JOINT_WORLD {
+                            oba = w.bodies[lj.b].orient
+                        }
+                        let thl = rb_hinge_angle(lj.axis, bla.orient, oba)
+                        let eh = thl - lj.lim_hi
+                        let el = lj.lim_lo - thl
+                        let exs = if eh > RIGID_JOINT_SLOP { eh } else { if el > RIGID_JOINT_SLOP { -el } else { 0.0f32 } }
+                        if exs != 0.0f32 {
+                            lrows.push(row_list[lci])
+                            lexc.push(exs)
+                        }
+                    }
+                    lci = lci + 1u64
+                }
+                let L = lrows.len()
+                if L > 0u64 {
+                    // Per-row endpoint data: the endpoint bodies, the axis, the
+                    // inverse-inertia axis vectors at each endpoint (the K
+                    // coupling weights), the axial effective masses (the
+                    // sequential lane's k_na/k_nb kernel), and the rhs excesses.
+                    let re_a = Vec.new<u64>()
+                    let re_b = Vec.new<u64>()
+                    let re_ax = Vec.new<Vec3>()
+                    let re_ka = Vec.new<Vec3>()
+                    let re_kb = Vec.new<Vec3>()
+                    let re_kna = Vec.new<f32>()
+                    let re_knb = Vec.new<f32>()
+                    let ldi = 0u64
+                    while ldi < L {
+                        let lj = w.joints[lrows[ldi]]
+                        re_a.push(lj.a)
+                        if lj.b != RIGID_JOINT_WORLD {
+                            re_b.push(lj.b)
+                        } else {
+                            re_b.push(RIGID_JOINT_WORLD)
+                        }
+                        re_ax.push(lj.axis)
+                        let bla2 = w.bodies[lj.a]
+                        let via = rb_inv_inertia_apply(bla2.orient, bla2.inv_inertia, lj.axis)
+                        re_ka.push(via)
+                        re_kna.push(v3_dot(lj.axis, via))
+                        let imb_l = 0.0f32
+                        if lj.b != RIGID_JOINT_WORLD {
+                            let blb = w.bodies[lj.b]
+                            let vib = rb_inv_inertia_apply(blb.orient, blb.inv_inertia, lj.axis)
+                            re_kb.push(vib)
+                            imb_l = v3_dot(lj.axis, vib)
+                        } else {
+                            re_kb.push(v3(0.0f32, 0.0f32, 0.0f32))
+                        }
+                        re_knb.push(imb_l)
+                        // The degenerate-effective-mass gate (the sequential
+                        // lane's kn > 0): a row neither endpoint can rotate
+                        // about fails the component closed.
+                        let kn_l = re_kna[ldi] + re_knb[ldi]
+                        if !(kn_l > 0.0f32) {
+                            rot_ok = false
+                        }
+                        ldi = ldi + 1u64
+                    }
+                    if rot_ok {
+                        // Dense assembly: K[i][j] = the shared-endpoint sum of
+                        // sign * dot(axis_i, I_s^-1 axis_j); the signs (+,-,-,+)
+                        // for (a,a),(a,b),(b,a),(b,b) emerge from the gradient
+                        // convention (row i's gradient: -axis at its a-endpoint,
+                        // +axis at its b-endpoint - theta_dot = (omega_b -
+                        // omega_a) . axis). The vector read at a shared body is
+                        // THAT ROW'S endpoint vector AT that body (ka at an a-
+                        // endpoint, kb at a b-endpoint) - the spatial-axis face
+                        // where the two differ (the planar-isotropic case masks
+                        // it; the alternating-axis variant exercises it). World
+                        // endpoints contribute nothing.
+                        let KL = Vec.filled<f32>(L * L, 0.0f32)
+                        let ki = 0u64
+                        while ki < L {
+                            let kj = 0u64
+                            while kj < L {
+                                let kv = 0.0f32
+                                if re_a[ki] == re_a[kj] {
+                                    kv = kv + v3_dot(re_ax[ki], re_ka[kj])
+                                }
+                                if (re_b[ki] != RIGID_JOINT_WORLD) && (re_a[ki] == re_b[kj]) {
+                                    kv = kv - v3_dot(re_ax[ki], re_kb[kj])
+                                }
+                                if (re_b[ki] != RIGID_JOINT_WORLD) && (re_b[ki] == re_a[kj]) {
+                                    kv = kv - v3_dot(re_ax[ki], re_ka[kj])
+                                }
+                                if (re_b[ki] != RIGID_JOINT_WORLD) && (re_b[ki] == re_b[kj]) {
+                                    kv = kv + v3_dot(re_ax[ki], re_kb[kj])
+                                }
+                                KL[ki * L + kj] = kv
+                                kj = kj + 1u64
+                            }
+                            ki = ki + 1u64
+                        }
+                        // Off-tridiagonal verification (the R34 belt-and-braces
+                        // twin): any |i-j| > 1 entry non-zero = an insertion
+                        // order the path analysis does not cover -> fail closed.
+                        let tri_ok = true
+                        let vi = 0u64
+                        while tri_ok && (vi < L) {
+                            let vk = 0u64
+                            while tri_ok && (vk < L) {
+                                let span = if vi > vk { vi - vk } else { vk - vi }
+                                if (span > 1u64) && (KL[vi * L + vk] != 0.0f32) { tri_ok = false }
+                                vk = vk + 1u64
+                            }
+                            vi = vi + 1u64
+                        }
+                        if tri_ok {
+                            // Relative Tikhonov (RB_CHAIN_REG_REL - the R30 PART 4
+                            // regularization class carried over) + the bands.
+                            let trace_l = 0.0f32
+                            let ti = 0u64
+                            while ti < L {
+                                trace_l = trace_l + KL[ti * L + ti]
+                                ti = ti + 1u64
+                            }
+                            let eps_l = RB_CHAIN_REG_REL * trace_l / L.to_f32()
+                            let aa_l = Vec.filled<f32>(L, 0.0f32)
+                            let bb_l = Vec.filled<f32>(L, 0.0f32)
+                            let cc_l = Vec.filled<f32>(L, 0.0f32)
+                            let bli = 0u64
+                            while bli < L {
+                                bb_l[bli] = KL[bli * L + bli] + eps_l
+                                if bli > 0u64 {
+                                    aa_l[bli] = KL[bli * L + (bli - 1u64)]
+                                }
+                                if bli + 1u64 < L {
+                                    cc_l[bli] = KL[bli * L + (bli + 1u64)]
+                                }
+                                bli = bli + 1u64
+                            }
+                            let xl = Vec.filled<f32>(L, 0.0f32)
+                            if rb_chain_thomas(aa_l, bb_l, cc_l, L, lexc, mut xl) {
+                                // --- Application: mirror the sequential lane's
+                                // share split EXACTLY (da = x*k_na rotating body a
+                                // about the anchor line through pa, db = -x*k_nb
+                                // rotating body b about pb; the paired
+                                // position+orientation rotation preserves both
+                                // anchors). Live per-row reads (the sequential
+                                // application shape); the application deadband
+                                // (RB_POS_CHAIN_DELTA_EPS on the rotation-angle
+                                // magnitude - the R34 churn collector's transfer)
+                                // collects the f32 noise-floor residue so the
+                                // fixed-point exit fires. Awake-gated defensively
+                                // (the component gate already requires awake
+                                // members).
+                                let api = 0u64
+                                while api < L {
+                                    let xi = xl[api]
+                                    if xi != 0.0f32 {
+                                        let lj = w.joints[lrows[api]]
+                                        let (pa_l, pb_l, _, _) = rb_joint_anchors(w, lj)
+                                        let da_l = xi * re_kna[api]
+                                        let db_l = -xi * re_knb[api]
+                                        let da_abs = std.f32.abs(da_l)
+                                        let db_abs = std.f32.abs(db_l)
+                                        if (da_abs >= RB_POS_CHAIN_DELTA_EPS) || (db_abs >= RB_POS_CHAIN_DELTA_EPS) {
+                                            if da_l != 0.0f32 {
+                                                let ba_l2 = w.bodies[lj.a]
+                                                if !ba_l2.sleeping {
+                                                    let qrot = quat_from_axis_angle(lj.axis, da_l)
+                                                    ba_l2.pos = v3_add(pa_l, quat_rotate(qrot, v3_sub(ba_l2.pos, pa_l)))
+                                                    ba_l2.orient = quat_normalize(quat_mul(qrot, ba_l2.orient))
+                                                    w.bodies[lj.a] = ba_l2
+                                                }
+                                            }
+                                            if db_l != 0.0f32 {
+                                                if lj.b != RIGID_JOINT_WORLD {
+                                                    let bb_l2 = w.bodies[lj.b]
+                                                    if !bb_l2.sleeping {
+                                                        let qrot = quat_from_axis_angle(lj.axis, db_l)
+                                                        bb_l2.pos = v3_add(pb_l, quat_rotate(qrot, v3_sub(bb_l2.pos, pb_l)))
+                                                        bb_l2.orient = quat_normalize(quat_mul(qrot, bb_l2.orient))
+                                                        w.bodies[lj.b] = bb_l2
+                                                    }
+                                                }
+                                            }
+                                            applied = true
+                                        }
+                                    }
+                                    api = api + 1u64
+                                }
+                            } else {
+                                rot_ok = false
+                            }
+                        } else {
+                            rot_ok = false
+                        }
+                    }
+                }
+            }
+            if go && rot_ok {
                 // --- Assembly: the per-axis tridiagonal coincidence system
                 // (PART 0/3). The matrix is AXIS-INDEPENDENT (orthonormal row
                 // directions, dd = 1), so it is assembled + band-verified ONCE

@@ -8128,3 +8128,238 @@ test "gltf: arithmetic restart rejection battery (1 case, exact code + empty pay
     // point was chosen the same way).
     assert gtt_jrj_case(GTT_JA9RJ0_BYTES, GTT_JA9RJ0_CODE, GTT_JA9RJ0_NAME)
 }
+
+// ---------------------------------------------------------------------------
+// PART 31 (Arc A deepening part 31 - MIPMAP GENERATION proper, the import
+// gap-list's long-standing "png_decode single-level" format gap). Oracle
+// constants come from runtime/gltf_tex_test_data.blood (PART 31 ADDITION
+// section; provenance + the MEASURED Pillow cross-check bands live there -
+// Pillow 12.3.0 Image.BOX is NOT a byte-exact oracle for this algorithm:
+// quantized tap windows + premultiplied-alpha averaging + fixed-point bias,
+// each measured before the landing). The byte-exact oracle is an exact
+// rational-arithmetic reference that agrees with the u64 integer mirror of
+// the Blood arithmetic on every vector (generation-time verified).
+//
+// What landed (gltf_import.blood, MIPMAP GENERATION banner):
+//   - gltf_tex_mips: the area-average box-filter chain generator (floor-
+//     halving, exact fractional footprints, per-channel RGBA no-premult,
+//     round-half-up). FORMAT-AGNOSTIC: generation runs inside
+//     gt_resolve_image AFTER the format dispatch, so PNG/JPEG/WebP-lossless/
+//     VP8/VP8+ALPH all ride one code path (the decode lanes themselves stay
+//     single-level by contract).
+//   - GltfTex.mips: the chain rides the record (defaulted field - every
+//     hand-built record keeps compiling + rendering byte-identically);
+//     level 0 (`rgba`) is NEVER touched (additive - neutrality pinned
+//     below against the pre-part-31 ground truths).
+//   - gltf_sampler_mip_pair: the WebGPU-style (minFilter, mipmapFilter)
+//     pair derivation from the raw minFilter (WebGPU has no combined mipmap
+//     filter enums; mipmapFilter is INERT on single-level textures - which
+//     is why this arc lands the level data and the derivation together).
+//   - CONSUMPTION stays follow-up (documented): the sw3d CPU lane samples
+//     level 0 only (sw_mip_degrade unchanged - byte-identical renders) and
+//     the host upload lane needs a host-side mipmap parameter first.
+//
+// NPOT policy (pinned): floor-halving STOPs when either half is 0 - 1x1 and
+// dimension-1 textures get NO levels; POT always reaches 1x1; NPOT chains
+// may terminate above 1x1 (4x3 -> [2x1]). glTF requires POT for REPEAT/
+// MIRRORED_REPEAT wrap (spec 4.6 invalid combination; no NEW importer
+// refusal added); CLAMP_TO_EDGE NPOT chains normally.
+// ---------------------------------------------------------------------------
+
+test "gltf: mipmap kernel - 4x4 quadrant chain vs analytical ground truth (dims + bytes per level)" {
+    // The decoder-independent anchor: GTT_QUAD_TEX_RGBA's quadrant pattern
+    // averages EXACTLY per level (L1 = the four quadrant colors; L2 =
+    // (128,128,64,255) - R/G average red+yellow / green+yellow, B only the
+    // blue quadrant). Floor-halving 4x4 -> [2x2, 1x1].
+    let m = gltf_tex_mips(GTT_QUAD_W, GTT_QUAD_H, GTT_QUAD_TEX_RGBA)
+    assert m.len() == 2u64
+    assert m[0].w == 2u64 && m[0].h == 2u64
+    assert gtt_rgba_eq(m[0].rgba.view_of(), GTT_MIP_QUAD_L1)
+    assert m[1].w == 1u64 && m[1].h == 1u64
+    assert gtt_rgba_eq(m[1].rgba.view_of(), GTT_MIP_QUAD_L2)
+}
+
+test "gltf: mipmap kernel - rounding battery (half-up pinned: 127.5->128, 128.5->129; floor + half-even discriminated)" {
+    // TIE source blocks engineered at the generator: block(0,0) per-channel
+    // sums 510 -> 127.5 (half-up 128 | half-even 128 | floor 127), block(1,0)
+    // sums 514 -> 128.5 (half-up 129 | half-even 128 | floor 128 - THE
+    // half-up discriminator), block(0,1) 255 exact boundary, block(1,1)
+    // alpha-varying exact averages (the no-premult pin: premultiplication
+    // would shift every channel). L2 chains from L1 (the 128.5 block's
+    // round-up feeds forward).
+    let m = gltf_tex_mips(4u64, 4u64, GTT_MIP_TIE_SRC)
+    assert m.len() == 2u64
+    assert gtt_rgba_eq(m[0].rgba.view_of(), GTT_MIP_TIE_L1)
+    let l1 = m[0].rgba.view_of()
+    assert l1[0] == 128u8
+    assert l1[4] == 129u8
+    assert gtt_rgba_eq(m[1].rgba.view_of(), GTT_MIP_TIE_L2)
+}
+
+test "gltf: mipmap kernel - NPOT policy (3x3 -> [1x1]; 4x3 -> [2x1] terminal odd-den tie; 5x5 -> [2x2,1x1] fractional footprint)" {
+    // 3x3: floor-halving reaches 1x1 in one step (3/2 == 1); den 9 is odd
+    // (ties impossible) - the mean-of-9 pin.
+    let m3 = gltf_tex_mips(3u64, 3u64, GTT_MIP_NP3_SRC)
+    assert m3.len() == 1u64
+    assert m3[0].w == 1u64 && m3[0].h == 1u64
+    assert gtt_rgba_eq(m3[0].rgba.view_of(), GTT_MIP_NP3_L1)
+    // 4x3: TERMINATES at 2x1 (1/2 == 0 stops the chain - no 1x1 level; the
+    // documented floor-halving policy). Pixel (0,0) R is the odd-denominator
+    // tie: sum 15 over weight-2 taps / den 12 = 2.5 -> half-up 3 (floor AND
+    // half-even give 2). This source also matches Pillow BYTE-EXACTLY
+    // (measured 0 diff - integer ratio + constant alpha).
+    let m43 = gltf_tex_mips(4u64, 3u64, GTT_MIP_NP43_SRC)
+    assert m43.len() == 1u64
+    assert m43[0].w == 2u64 && m43[0].h == 1u64
+    assert gtt_rgba_eq(m43[0].rgba.view_of(), GTT_MIP_NP43_L1)
+    let n43 = m43[0].rgba.view_of()
+    assert n43[0] == 3u8
+    // 5x5: fractional footprints (ratio 2.5) - the area-weighting pin
+    // against Pillow's quantized tap windows (measured max|diff| 36 there,
+    // recorded in the data-file appendix).
+    let m55 = gltf_tex_mips(5u64, 5u64, GTT_MIP_NP55_SRC)
+    assert m55.len() == 2u64
+    assert m55[0].w == 2u64 && m55[0].h == 2u64
+    assert gtt_rgba_eq(m55[0].rgba.view_of(), GTT_MIP_NP55_L1)
+    assert m55[1].w == 1u64 && m55[1].h == 1u64
+    assert gtt_rgba_eq(m55[1].rgba.view_of(), GTT_MIP_NP55_L2)
+}
+
+test "gltf: mipmap kernel - degenerate chains empty (1x1, 2x1, 1x4) + short-buffer fail-closed" {
+    // Floor-halving stop: any dimension-1 axis cannot halve -> NO levels
+    // (mips empty, never a crash or a 0-dimension level).
+    let s11 = Vec.filled<u8>(4u64, 200u8)
+    let m11 = gltf_tex_mips(1u64, 1u64, s11.view_of())
+    assert m11.len() == 0u64
+    let s21 = Vec.filled<u8>(8u64, 150u8)
+    let m21 = gltf_tex_mips(2u64, 1u64, s21.view_of())
+    assert m21.len() == 0u64
+    let s14 = Vec.filled<u8>(16u64, 100u8)
+    let m14 = gltf_tex_mips(1u64, 4u64, s14.view_of())
+    assert m14.len() == 0u64
+    // Fail-closed: a buffer shorter than w*h*4 yields the EMPTY chain
+    // (never reads out of bounds).
+    let short = Vec.filled<u8>(8u64, 200u8)
+    let ms = gltf_tex_mips(2u64, 2u64, short.view_of())
+    assert ms.len() == 0u64
+    // Zero dimensions generate nothing either.
+    let mz = gltf_tex_mips(0u64, 4u64, s14.view_of())
+    assert mz.len() == 0u64
+}
+
+test "gltf: mipmap kernel - determinism double-call element-wise identical" {
+    // Pure integer arithmetic, fixed iteration order, no RNG/clock/float -
+    // the chain is deterministic by construction; pinned element-wise on
+    // two batteries (the tie source + the fractional-footprint source).
+    let a = gltf_tex_mips(4u64, 4u64, GTT_MIP_TIE_SRC)
+    let b = gltf_tex_mips(4u64, 4u64, GTT_MIP_TIE_SRC)
+    assert a.len() == b.len() && a.len() == 2u64
+    assert a[0].w == b[0].w && a[0].h == b[0].h
+    assert gtt_rgba_eq(a[0].rgba.view_of(), b[0].rgba.view_of())
+    assert a[1].w == b[1].w && a[1].h == b[1].h
+    assert gtt_rgba_eq(a[1].rgba.view_of(), b[1].rgba.view_of())
+    let c = gltf_tex_mips(5u64, 5u64, GTT_MIP_NP55_SRC)
+    let d = gltf_tex_mips(5u64, 5u64, GTT_MIP_NP55_SRC)
+    assert c.len() == d.len() && c.len() == 2u64
+    assert c[0].w == d[0].w && c[0].h == d[0].h
+    assert gtt_rgba_eq(c[0].rgba.view_of(), d[0].rgba.view_of())
+    assert c[1].w == d[1].w && c[1].h == d[1].h
+    assert gtt_rgba_eq(c[1].rgba.view_of(), d[1].rgba.view_of())
+}
+
+test "gltf: mipmap importer integration - GTT_QUAD_GLB rides GltfTex.mips (analytical 2x2 + 1x1) + level-0 neutrality" {
+    // End-to-end: the baseColorTexture chain resolves through
+    // gt_resolve_image and the generated chain rides the SAME record. The
+    // neutrality pin: level 0 (`rgba`) is byte-identical to the pre-part-31
+    // ground truth (generation is additive - the decode output untouched).
+    let imp = gltf_import(GTT_QUAD_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert gtt_rgba_eq(t.rgba.view_of(), GTT_QUAD_TEX_RGBA)
+    assert t.mips.len() == 2u64
+    assert t.mips[0].w == 2u64 && t.mips[0].h == 2u64
+    assert gtt_rgba_eq(t.mips[0].rgba.view_of(), GTT_MIP_QUAD_L1)
+    assert t.mips[1].w == 1u64 && t.mips[1].h == 1u64
+    assert gtt_rgba_eq(t.mips[1].rgba.view_of(), GTT_MIP_QUAD_L2)
+    // Sampler enums unchanged (the asset's distinctive wiring).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    // The pair derivation on the record's own minFilter (NEAREST -> both
+    // components NEAREST).
+    let (bf, mf) = gltf_sampler_mip_pair(t.min_filter)
+    assert bf == 9728i64 && mf == 9728i64
+}
+
+test "gltf: mipmap importer integration - JPEG lane rides the same post-decode chain (8x8 gray -> [4x4,2x2,1x1] byte-exact)" {
+    // Format-agnosticism proof: generation lives INSIDE gt_resolve_image
+    // AFTER the format dispatch, so the JPEG lane gets the identical chain
+    // treatment (the decode lanes stay single-level by contract). Ground
+    // truth derived from GTT_JPG_GRAY_RGBA - the tol-0 Pillow-agreeing
+    // decode ground truth - through the exact-rational reference (the
+    // byte-exact oracle).
+    let imp = gltf_import(GTT_JPG_GRAY_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_GRAY_RGBA, GTT_JPG_TOL_GRAY)
+    assert t.mips.len() == 3u64
+    assert t.mips[0].w == 4u64 && t.mips[0].h == 4u64
+    assert gtt_rgba_eq(t.mips[0].rgba.view_of(), GTT_MIP_JPGG_L1)
+    assert t.mips[1].w == 2u64 && t.mips[1].h == 2u64
+    assert gtt_rgba_eq(t.mips[1].rgba.view_of(), GTT_MIP_JPGG_L2)
+    assert t.mips[2].w == 1u64 && t.mips[2].h == 1u64
+    assert gtt_rgba_eq(t.mips[2].rgba.view_of(), GTT_MIP_JPGG_L3)
+}
+
+test "gltf: mipmapFilter pair mapping - all five minFilter enums pinned (WebGPU pair derivation + fail-safe)" {
+    // WebGPU has no combined mipmap filter enums: each glTF minFilter maps
+    // to a (within-level, across-level) pair. Pinned for the full validated
+    // set + the unknown-enum fail-safe (both components NEAREST - mirrors
+    // the CPU lane's sw_mip_degrade pass-through + sw_tex_rgba LINEAR-test
+    // fail-safe; parse validation means a record never carries an unknown).
+    let (b0, m0) = gltf_sampler_mip_pair(9728i64)
+    assert b0 == 9728i64 && m0 == 9728i64
+    let (b1, m1) = gltf_sampler_mip_pair(9984i64)
+    assert b1 == 9728i64 && m1 == 9728i64
+    let (b2, m2) = gltf_sampler_mip_pair(9985i64)
+    assert b2 == 9985i64 && m2 == 9728i64
+    let (b3, m3) = gltf_sampler_mip_pair(9986i64)
+    assert b3 == 9985i64 && m3 == 9728i64
+    let (b4, m4) = gltf_sampler_mip_pair(9987i64)
+    assert b4 == 9985i64 && m4 == 9985i64
+    let (bx, mx) = gltf_sampler_mip_pair(12345i64)
+    assert bx == 9728i64 && mx == 9728i64
+    // Integration: the spec-default sampler (no sampler reference -> 9987)
+    // derives the LINEAR/LINEAR pair on the record's own enum.
+    let imp = gltf_import(GTT_NOSAMP_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    assert imp.texs[0].min_filter == 9987i64
+    let (db, dm) = gltf_sampler_mip_pair(imp.texs[0].min_filter)
+    assert db == 9985i64 && dm == 9985i64
+}
+
+test "gltf: mipmap determinism - double import of GTT_QUAD_GLB element-wise identical (mips included)" {
+    // Import-level determinism: the whole resolve path (decode + generation)
+    // is pure - two imports produce byte-identical records including the
+    // chain (the part-28 double-import precedent extended to mips).
+    let a = gltf_import(GTT_QUAD_GLB)
+    let b = gltf_import(GTT_QUAD_GLB)
+    assert a.ok && b.ok
+    assert a.texs.len() == b.texs.len() && a.texs.len() == 1u64
+    assert gtt_rgba_eq(a.texs[0].rgba.view_of(), b.texs[0].rgba.view_of())
+    assert a.texs[0].mips.len() == b.texs[0].mips.len()
+    assert a.texs[0].mips.len() == 2u64
+    let i = 0u64
+    while i < a.texs[0].mips.len() {
+        assert a.texs[0].mips[i].w == b.texs[0].mips[i].w
+        assert a.texs[0].mips[i].h == b.texs[0].mips[i].h
+        assert gtt_rgba_eq(a.texs[0].mips[i].rgba.view_of(), b.texs[0].mips[i].rgba.view_of())
+        i = i + 1u64
+    }
+}
+
+

@@ -11420,3 +11420,458 @@ BQP_RC=$?
 set -e
 [ "$BQP_RC" = "0" ] || { echo "FAIL: scenario BQ pixel probe"; exit 1; }
 echo "scenario BQ green (mid-play keyboard paging: tree pages 45 + timeline pages 8 under the exemption (zero refused markers), props top-pinned, post-play save byte-identical to the pre-play base (doc-neutral), pixels pinned in the play frame)"
+
+# ---------------------------------------------------------------
+# Scenario BR (Arc D deepening part 35): TREE-PANE THUMB-DRAG GESTURE -
+# the editor gap list's LAST missing scrollbar interaction (post-R154:
+# wheel R16 + reveal R30 + affordances R150/R152 + track-band page-step
+# R153 + keyboard page-step R154 + thumb-drag R155). THE DESIGN (documented
+# decisions): (a) THUMB-BAND INTERCEPTION - the R153 PASSIVE-indicator
+# decision ("a press over the thumb keeps resolving the row behind it") is
+# CARVED for the DRAG path: se_ptr_reply's Pass gate classifies the press
+# through the core's se_sb_thumb_pane (the composite classifier over the
+# THREE per-pane band getters - ONE geometry source) and PASSES a LEFT press
+# on a painted THUMB band, so the engine's drag-grip machinery owns it and
+# the on_drag lifecycle delivers Start/Move/End. The TRACK bands keep
+# Send-ing to the click router's page-step (the gate is thumb-exact - R153's
+# witnessed page-steps stay byte-identical). (b) CLICK-VS-DRAG
+# DISAMBIGUATION - a ZERO-MOVE press+release on the thumb falls back to the
+# CLICK router at the release point (the drag-END tap recursion, the key
+# family's part-14 precedent verbatim), whose THUMB band resolves the row
+# behind it EXACTLY as pre-part-35 (the bl_thumb shape preserved: "click
+# tree sel=8 row=8" - the passive-indicator TAP decision stands; only
+# MOVEMENT activates the drag). (c) DRAG MECHANICS - the gesture rides the
+# EXISTING DragEv act family (120-123) with a new gesture KIND
+# (SE_DRAG_KIND_SBTHUMB) resolved at dispatch (no new opcodes: the kind
+# discriminates at the play-lock gate + the dispatch switch); START captures
+# the pane + the baseline scroll offset + the grab point (DragState's
+# existing pane/base/start_x/start_y fields - no new fields); every MOVE
+# applies LIVE (the splitter family's live-geometry shape - scroll is
+# view-only chrome state, no commit-at-END granularity); END closes.
+# (d) SCROLL MAPPING - grab-offset-relative (the native convention: the
+# grab point stays under the cursor, no jump): offset = base + dy*smax/span
+# through the core's se_sb_drag_offset (span = se_sb_drag_span(track_h,
+# thumb_h), clamped both ends, stale-base clamp included; integer division
+# truncates toward zero - oracle-pinned). The wheel accumulator MIRRORS the
+# new offset (a dragged window must not snap back - the R153 acc-mirror
+# precedent verbatim; the br_acc run witnesses it). (e) FOCUS - a thumb
+# drag IS an explicit pane interaction: on()'s DragEv START arm adopts
+# kbd_pane through the core se_kbd_scrollable gate (the R154 focus model
+# extended; the bs_focus run witnesses the props adoption). (f) PLAY-LOCK -
+# pure view state: the lock gate discriminates the gesture kind (a START
+# over a thumb band + the MOVE/END/CANCEL twins of an armed SBTHUMB join
+# the exemption; splitter/key/handle/blend drags stay authoring-intent
+# refusals); the br_playlock run pins mid-play dragging under the exemption
+# (the J/BE idiom). SEED: seed_bl.json (100 flat roots - smax 55, thumb
+# 243px, span 297; dy=+27 moves EXACTLY +5 rows - 27*55/297 = 5, the
+# exact-division witness). Small seed (seed_bls.json, 5 roots) witnesses
+# the overflow gate (no bar -> no interception -> the norow fall-through).
+# WITNESSES:
+#   - CONTINUOUS DRAG-DOWN (br_down): two dragmove lines (+27 then +27 px)
+#     move the window 0 -> 5 -> 10 CONTINUOUSLY ("drag move ... from=0
+#     to=5" then "from=5 to=10" - the live per-MOVE application), the thumb
+#     top lands at y=98 (44 + 297*10/55) with the continuity pins above/
+#     below; GRAB-OFFSET PRESERVATION: the grab at y=150 sits 106px below
+#     the thumb top (44); the pointer ends at y=204 (+54) and the thumb top
+#     moved +54 (44 -> 98) - the grab point stays under the cursor (the
+#     marker arithmetic witnesses the exact mapping).
+#   - MID-GESTURE STATE (br_mid): the script ends between dragmove and
+#     dragup - the fine-grained form's purpose: the frame shows the thumb
+#     at the parked offset (y=71, scroll 5) with the gesture still armed.
+#   - DRAG-UP (br_up): from a paged scroll 45, dragging the thumb UP (-27px)
+#     moves 45 -> 40 ("from=45 to=40"), the thumb top lands at y=260.
+#   - CLAMPS BOTH ENDS (br_clamptop / br_clampbot): a far-up drag from 45
+#     floors at 0 ("from=45 to=0", the thumb returns top-pinned y=44); a
+#     far-down drag from 0 caps at 55 ("from=0 to=55", the thumb bottom
+#     flush y=583 - the BL cap shape).
+#   - TAP FALL-THROUGH (br_tap): "pointer 274 150" (zero-move press ON the
+#     thumb) prints the drag lifecycle recognition markers AROUND the
+#     byte-identical click outcome ("drag end kind=sbthumb tap pane=tree"
+#     + "click tree sel=8 row=8" - the bl_thumb selection preserved).
+#   - ACCUMULATOR MIRROR (br_acc): drag to 10 THEN one wheel-down: "scroll
+#     tree=11 max=55" (NOT 1 - the dragged offset rides the accumulator;
+#     the teeth mutation "drop the mirror" fires THIS marker).
+#   - MID-PLAY EXEMPTION (br_playlock): a thumb drag mid-play works under
+#     the exemption (ZERO "refused op=drag*" markers), the thumb lands at
+#     y=71 inside the play frame, the post-play save is BYTE-IDENTICAL to
+#     br_base's (doc-neutral - the J/BE idiom).
+#   - OVERFLOW GATE (br_small_ctrl vs br_small_drag): the 5-root tree paints
+#     NO bar - the drag hooks take the pre-part-35 path (ZERO sbthumb
+#     markers; the dragdown degrades to the norow refusal exactly like
+#     bl_small_page) and the two content frames are BYTE-IDENTICAL.
+#   - DOC NEUTRALITY + DETERMINISM: every run saves byte-identically; the
+#     br_down rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) disable the
+#   route-time thumb interception (force the Pass gate to never fire) ->
+#   br_down fires (NO "drag start kind=sbthumb" marker; the press degrades
+#   to the click router's THUMB fall-through - row-select, the thumb never
+#   moves - the pixel probe fires); (2) break the scroll mapping (se_sb_
+#   drag_offset returns base instead of base + dy*smax/span) -> br_down
+#   fires ("to=0" instead of "to=5" - the thumb stays pinned); (3) drop the
+#   play-lock exemption -> br_playlock fires ("refused op=dragstart
+#   reason=playing" + NO drag markers; the pixel probe fires). Restore ->
+#   green.
+# ---------------------------------------------------------------
+{ echo "save $WORK/runBrBase/BR_BASE"; } > "$WORK/br_base.script"
+{ echo "dragdown 274 150"; echo "dragmove 274 177"; echo "dragmove 274 204"; echo "dragup 274 204"; echo "save $WORK/runBrDown/BR_DOWN"; } > "$WORK/br_down.script"
+{ echo "dragdown 274 150"; echo "dragmove 274 177"; } > "$WORK/br_mid.script"
+{ echo "pointer 274 500"; echo "dragdown 274 400"; echo "dragmove 274 373"; echo "dragup 274 373"; echo "save $WORK/runBrUp/BR_UP"; } > "$WORK/br_up.script"
+{ echo "pointer 274 500"; echo "dragdown 274 400"; echo "dragmove 274 44"; echo "dragup 274 44"; echo "save $WORK/runBrClampTop/BR_CTOP"; } > "$WORK/br_clamptop.script"
+{ echo "dragdown 274 150"; echo "dragmove 274 583"; echo "dragup 274 583"; echo "save $WORK/runBrClampBot/BR_CBOT"; } > "$WORK/br_clampbot.script"
+{ echo "pointer 274 150"; echo "save $WORK/runBrTap/BR_TAP"; } > "$WORK/br_tap.script"
+{ echo "dragdown 274 150"; echo "dragmove 274 177"; echo "dragmove 274 204"; echo "dragup 274 204"; echo "scroll 100 300 192"; echo "save $WORK/runBrAcc/BR_ACC"; } > "$WORK/br_acc.script"
+{ echo "play"; echo "dragdown 274 150"; echo "dragmove 274 177"; echo "dragup 274 177"; echo "stop"; echo "save $WORK/runBrPlaylock/BR_PLAYLOCK"; } > "$WORK/br_playlock.script"
+{ echo "save $WORK/runBrSmallCtrl/BR_SCTRL"; } > "$WORK/br_small_ctrl.script"
+{ echo "dragdown 274 150"; echo "dragmove 274 300"; echo "dragup 274 300"; echo "save $WORK/runBrSmallDrag/BR_SDRAG"; } > "$WORK/br_small_drag.script"
+mkdir -p "$WORK/runBrBase" "$WORK/runBrDown" "$WORK/runBrMid" "$WORK/runBrUp" "$WORK/runBrClampTop" "$WORK/runBrClampBot" "$WORK/runBrTap" "$WORK/runBrAcc" "$WORK/runBrPlaylock" "$WORK/runBrSmallCtrl" "$WORK/runBrSmallDrag" "$WORK/runBrDown2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/brbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_down.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrDown" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/brdown.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrMid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/brmid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_up.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrUp" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/brup.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_clamptop.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrClampTop" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/brclamptop.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_clampbot.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrClampBot" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/brclampbot.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_tap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrTap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/brtap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_acc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrAcc" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bracc.out" 2>&1
+# The mid-play run is NON-STRICT per the J/BE/BQ idiom (the exemption is
+# the witness; strict mode would fail any unexpected refusal by design).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrPlaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" "$APP" > "$WORK/brplaylock.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_small_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrSmallCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bls.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/brsmallctrl.out" 2>&1
+# The small-drag run EXPECTS the norow refusal (the fall-through witness -
+# the bl_small_page shape): NON-STRICT, the refusal is the pin.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_small_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrSmallDrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bls.json" "$APP" > "$WORK/brsmalldrag.out" 2>&1
+grep -q "^\[se] checks green" "$WORK/brbase.out" || { echo "FAIL: scenario BR base not green"; tail -5 "$WORK/brbase.out"; exit 1; }
+for f in brdown brmid brup brclamptop brclampbot brtap bracc; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BR $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# --- MARKER WITNESSES: the drag lifecycle + the exact mapping ---
+grep -q "^\[se] drag start kind=sbthumb pane=tree base=0" "$WORK/brdown.out" || { echo "FAIL: BR drag-start marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=tree from=0 to=5 max=55" "$WORK/brdown.out" || { echo "FAIL: BR first-move marker missing (continuous scroll?)"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=tree from=5 to=10 max=55" "$WORK/brdown.out" || { echo "FAIL: BR second-move marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=sbthumb pane=tree final=10" "$WORK/brdown.out" || { echo "FAIL: BR end marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=tree from=0 to=5 max=55" "$WORK/brmid.out" || { echo "FAIL: BR mid-gesture marker missing"; exit 1; }
+grep -q "^\[se] drag end" "$WORK/brmid.out" && { echo "FAIL: BR mid-gesture run ended the gesture (fine-form contract broken?)"; exit 1; }
+grep -q "^\[se] page tree=45 max=55" "$WORK/brup.out" || { echo "FAIL: BR page-setup marker missing"; exit 1; }
+grep -q "^\[se] drag start kind=sbthumb pane=tree base=45" "$WORK/brup.out" || { echo "FAIL: BR drag-up start marker missing (baseline capture?)"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=tree from=45 to=40 max=55" "$WORK/brup.out" || { echo "FAIL: BR drag-up marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=sbthumb pane=tree final=40" "$WORK/brup.out" || { echo "FAIL: BR drag-up end marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=tree from=45 to=0 max=55" "$WORK/brclamptop.out" || { echo "FAIL: BR top-clamp marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=tree from=0 to=55 max=55" "$WORK/brclampbot.out" || { echo "FAIL: BR bottom-clamp marker missing"; exit 1; }
+# The TAP carve: the drag lifecycle recognition markers AROUND the
+# byte-identical click outcome (the bl_thumb selection preserved).
+grep -q "^\[se] drag start kind=sbthumb pane=tree base=0" "$WORK/brtap.out" || { echo "FAIL: BR tap drag-start marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=sbthumb tap pane=tree" "$WORK/brtap.out" || { echo "FAIL: BR tap marker missing"; exit 1; }
+grep -q "^\[se] click tree sel=8 row=8" "$WORK/brtap.out" || { echo "FAIL: BR tap fall-through click marker missing (R153 regression?)"; exit 1; }
+# The accumulator mirror: the wheel continues from the DRAGGED offset.
+grep -q "^\[se] scroll tree=11 max=55" "$WORK/bracc.out" || { echo "FAIL: BR acc marker missing (mirror dropped?)"; exit 1; }
+# The mid-play exemption: ZERO drag refusals + the lifecycle markers present.
+grep -q "refused op=drag" "$WORK/brplaylock.out" && { echo "FAIL: BR mid-play run refused a drag act (exemption regressed?)"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=tree from=0 to=5 max=55" "$WORK/brplaylock.out" || { echo "FAIL: BR mid-play drag marker missing"; exit 1; }
+grep -q "^\[se] play started" "$WORK/brplaylock.out" || { echo "FAIL: BR play marker missing"; exit 1; }
+# DOC NEUTRALITY: the post-play save == the pre-play base save.
+cmp "$WORK/runBrBase/BR_BASE" "$WORK/runBrPlaylock/BR_PLAYLOCK" || { echo "FAIL: BR mid-play drag mutated the doc"; exit 1; }
+# The small-seed fail-closed: ZERO sbthumb markers + the norow refusal.
+grep -q "sbthumb" "$WORK/brsmalldrag.out" && { echo "FAIL: BR small-seed run intercepted a thumb (overflow gate regressed?)"; exit 1; }
+grep -q "reason=norow" "$WORK/brsmalldrag.out" || { echo "FAIL: BR small-seed norow refusal missing"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/brsmallctrl.out" || { echo "FAIL: BR small control not green"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/br_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+down = read_bmp(work + "/runBrDown/scene_editor.bmp")
+# CONTINUOUS DRAG-DOWN: scroll 10 -> thumb top 98 (44 + 297*10/55), bottom
+# 340 (98 + 243 - 1); the continuity pins above/below. GRAB-OFFSET
+# PRESERVATION: grab 150 = thumb_top(44) + 106; end pointer 204 =
+# thumb_top(98) + 106 - the grab point stayed under the cursor (the marker
+# arithmetic to=5/to=10 witnesses the exact mapping; the pixels pin the
+# landed geometry).
+assert px(down, 274, 98) == THUMB, "BR: tree thumb did not land at y=98 (scroll=10)"
+assert px(down, 274, 97) == TRACK, "BR: track missing above the dragged tree thumb"
+assert px(down, 274, 340) == THUMB, "BR: tree thumb bottom missing at y=340"
+assert px(down, 274, 341) == TRACK, "BR: track missing below the dragged tree thumb"
+# MID-GESTURE: the parked offset (scroll 5) -> thumb top 71 (44 + 297*5/55).
+mid = read_bmp(work + "/runBrMid/scene_editor.bmp")
+assert px(mid, 274, 71) == THUMB, "BR: mid-gesture thumb did not park at y=71 (scroll=5)"
+assert px(mid, 274, 70) == TRACK, "BR: track missing above the mid-gesture thumb"
+assert px(mid, 274, 313) == THUMB, "BR: mid-gesture thumb bottom missing at y=313"
+assert px(mid, 274, 314) == TRACK, "BR: track missing below the mid-gesture thumb"
+# DRAG-UP: from scroll 45, -27px -> 40; thumb top 260 (44 + 297*40/55).
+up = read_bmp(work + "/runBrUp/scene_editor.bmp")
+assert px(up, 274, 260) == THUMB, "BR: drag-up thumb did not land at y=260 (scroll=40)"
+assert px(up, 274, 259) == TRACK, "BR: track missing above the drag-up thumb"
+assert px(up, 274, 502) == THUMB, "BR: drag-up thumb bottom missing at y=502"
+assert px(up, 274, 503) == TRACK, "BR: track missing below the drag-up thumb"
+# TOP CLAMP: the far-up drag floors at 0 -> the thumb returns top-pinned
+# (y 44..286 - the BL base shape).
+ct = read_bmp(work + "/runBrClampTop/scene_editor.bmp")
+assert px(ct, 274, 44) == THUMB, "BR: top-clamp thumb did not return to y=44"
+assert px(ct, 274, 286) == THUMB, "BR: top-clamp thumb bottom missing at y=286"
+assert px(ct, 274, 287) == TRACK, "BR: track missing below the top-clamp thumb"
+# BOTTOM CLAMP: the far-down drag caps at 55 -> bottom-flush (y 341..583 -
+# the BL cap shape); y=584 is the status band (NOT thumb).
+cb = read_bmp(work + "/runBrClampBot/scene_editor.bmp")
+assert px(cb, 274, 341) == THUMB, "BR: bottom-clamp thumb did not land at y=341"
+assert px(cb, 274, 583) == THUMB, "BR: bottom-clamp thumb missing at y=583"
+assert px(cb, 274, 584) != THUMB, "BR: thumb painted past the track bottom (y=584)"
+# MID-PLAY: the dragged thumb (scroll 5 -> y=71) renders inside the play
+# frame (the chrome bars paint identically mid-play - the BQ precedent).
+play = read_bmp(work + "/runBrPlaylock/scene_editor.bmp")
+assert px(play, 274, 71) == THUMB, "BR: mid-play thumb did not land at y=71"
+assert px(play, 274, 70) == TRACK, "BR: track missing above the mid-play thumb"
+# SMALL-SEED FAIL-CLOSED: NO bar pixels ANYWHERE in the content band in
+# EITHER run, and the two frames are BYTE-IDENTICAL there (the norow
+# refusal changed nothing).
+for tag, t in (("ctrl", read_bmp(work + "/runBrSmallCtrl/scene_editor.bmp")), ("drag", read_bmp(work + "/runBrSmallDrag/scene_editor.bmp"))):
+    for yy in range(0, 588):
+        for xx in range(0, 960):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BR: small %s painted bar colors at (%d,%d)" % (tag, xx, yy)
+sctrl = read_bmp(work + "/runBrSmallCtrl/scene_editor.bmp")
+sdrag = read_bmp(work + "/runBrSmallDrag/scene_editor.bmp")
+for yy in range(0, 588):
+    for xx in range(0, 960):
+        assert px(sctrl, xx, yy) == px(sdrag, xx, yy), "BR: small-run drag changed the content frame at (%d,%d)" % (xx, yy)
+print("br px ok (drag-down 0->5->10 thumb y=98..340 + grab-offset preserved; mid-gesture y=71..313; drag-up 45->40 y=260..502; top clamp y=44..286; bottom clamp y=341..583; mid-play y=71; small-seed bar-free + frames identical)")
+PYEOF
+python3 "$WORK/br_px.py" "$WORK"
+BRR_RC=$?
+set -e
+[ "$BRR_RC" = "0" ] || { echo "FAIL: scenario BR pixel probe"; exit 1; }
+# DETERMINISM: the br_down rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_down.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrDown2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/brdown2.out" 2>&1
+cmp "$WORK/runBrDown/scene_editor.bmp" "$WORK/runBrDown2/scene_editor.bmp" || { echo "FAIL: scenario BR BMP not deterministic across runs"; exit 1; }
+echo "scenario BR green (tree thumb-drag: continuous drag-down 0->5->10 with grab-offset preservation (thumb y=98..340), mid-gesture park y=71, drag-up 45->40 (y=260..502), clamps both ends (y=44 top / y=583 bottom-flush), tap fall-through (sel=8 row=8 byte-identical), accumulator mirror (wheel continues 10->11), mid-play exemption (zero refusals, doc-neutral save), small-seed fail-closed (norow + bar-free + frames identical), deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BS (Arc D deepening part 35): PROPS-PANE THUMB-DRAG + the
+# FOCUS-ADOPTION witness. The props bar (seed_bp.json: node 0 carries 60
+# props - smax 38, thumb 231px at y 96..326, span 257) gets the same drag
+# treatment, plus the two witnesses the tree-only seed cannot carry:
+#   - PARTIAL MAPPING (bs_partial): dy=+128 -> 128*38/257 = 18.92 -> 18
+#     (the TRUNCATION-toward-zero pin the oracle suite carries - floor
+#     would give 19), thumb top y=217 (96 + 257*18/38); CROSS-PANE
+#     ISOLATION: the tree + timeline thumbs stay top-pinned through the
+#     props drag (one pane's bar never leaks into another).
+#   - CAP (bs_cap): dy=+257 (= the full span) reaches smax EXACTLY
+#     (257*38/257 = 38), thumb bottom-flush y=353..583.
+#   - TAP (bs_tap): the zero-move press on the props thumb falls through
+#     to the field editor behind it ("click props row=7 field=body_half" -
+#     the bn_thumb outcome preserved byte-identically).
+#   - FOCUS ADOPTION (bs_focus): the drag IS an explicit pane interaction -
+#     on()'s DragEv START arm adopts kbd_pane=PROPS (the R154 focus model
+#     extended to the gesture; the click-degrade + wheel adoption sites
+#     never see a Passed press), so the FOLLOWING PageDown pages PROPS
+#     ("kbd page props dir=1" + "page props=38 max=38" - 18 + 34 = 52
+#     clamps at the cap; the tree stays pinned - the adoption moved).
+#   - MID-PLAY (bs_playlock) + SMALL-SEED (bs_small: seed_bps - 12 fields
+#     + 2 props overflow NOTHING, the props column paints no bar, ZERO
+#     sbthumb markers) + DETERMINISM (bs_partial rerun).
+# TEETH: (1) drop the DragEv START focus adoption -> bs_focus fires ("kbd
+#   page tree" instead of "kbd page props" - the default focus never moved);
+#   (2) drop the props branch of the START resolver -> bs_partial fires
+#   (reason=nograb - the press grabs nothing); (3) break the props span
+#   (se_sb_drag_span returns track_h) -> bs_partial fires ("to=2" instead
+#   of 18 - the wrong denominator). Restore -> green.
+# ---------------------------------------------------------------
+{ echo "select 0"; echo "save $WORK/runBsBase/BS_BASE"; } > "$WORK/bs_base.script"
+{ echo "select 0"; echo "dragdown 626 200"; echo "dragmove 626 328"; echo "dragup 626 328"; echo "save $WORK/runBsPartial/BS_PARTIAL"; } > "$WORK/bs_partial.script"
+{ echo "select 0"; echo "dragdown 626 200"; echo "dragmove 626 457"; echo "dragup 626 457"; echo "save $WORK/runBsCap/BS_CAP"; } > "$WORK/bs_cap.script"
+{ echo "select 0"; echo "pointer 626 200"; echo "save $WORK/runBsTap/BS_TAP"; } > "$WORK/bs_tap.script"
+{ echo "select 0"; echo "dragdown 626 200"; echo "dragmove 626 328"; echo "dragup 626 328"; echo "key 63277"; echo "save $WORK/runBsFocus/BS_FOCUS"; } > "$WORK/bs_focus.script"
+{ echo "select 0"; echo "play"; echo "dragdown 626 200"; echo "dragmove 626 328"; echo "dragup 626 328"; echo "stop"; echo "save $WORK/runBsPlaylock/BS_PLAYLOCK"; } > "$WORK/bs_playlock.script"
+{ echo "select 0"; echo "dragdown 626 200"; echo "dragmove 626 328"; echo "dragup 626 328"; echo "save $WORK/runBsSmall/BS_SMALL"; } > "$WORK/bs_small.script"
+mkdir -p "$WORK/runBsBase" "$WORK/runBsPartial" "$WORK/runBsCap" "$WORK/runBsTap" "$WORK/runBsFocus" "$WORK/runBsPlaylock" "$WORK/runBsSmall" "$WORK/runBsPartial2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bs_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBsBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bsbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bs_partial.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBsPartial" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bspartial.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bs_cap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBsCap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bscap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bs_tap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBsTap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bstap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bs_focus.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBsFocus" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bsfocus.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bs_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBsPlaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" "$APP" > "$WORK/bsplaylock.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bs_small.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBsSmall" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bps.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bsmall.out" 2>&1
+for f in bsbase bspartial bscap bstap bsfocus bsmall; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BS $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag start kind=sbthumb pane=props base=0" "$WORK/bspartial.out" || { echo "FAIL: BS drag-start marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=props from=0 to=18 max=38" "$WORK/bspartial.out" || { echo "FAIL: BS partial-move marker missing (truncation pin?)"; exit 1; }
+grep -q "^\[se] drag end kind=sbthumb pane=props final=18" "$WORK/bspartial.out" || { echo "FAIL: BS end marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=props from=0 to=38 max=38" "$WORK/bscap.out" || { echo "FAIL: BS cap marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=sbthumb tap pane=props" "$WORK/bstap.out" || { echo "FAIL: BS tap marker missing"; exit 1; }
+grep -q "^\[se] click props row=7 field=body_half" "$WORK/bstap.out" || { echo "FAIL: BS tap fall-through marker missing (R153 regression?)"; exit 1; }
+# The focus adoption: the PageDown AFTER the drag pages PROPS (not the
+# default tree) - the drag-set focus is the THIRD setter beside the
+# click-degrade + wheel (BP's witnesses).
+grep -q "^\[se] kbd page props dir=1" "$WORK/bsfocus.out" || { echo "FAIL: BS focus marker missing (drag-set focus regressed?)"; exit 1; }
+grep -q "^\[se] page props=38 max=38" "$WORK/bsfocus.out" || { echo "FAIL: BS focus page marker missing"; exit 1; }
+grep -q "^\[se] kbd page tree" "$WORK/bsfocus.out" && { echo "FAIL: BS focus run paged the tree (adoption regressed?)"; exit 1; }
+# Mid-play: zero drag refusals + the lifecycle present.
+grep -q "refused op=drag" "$WORK/bsplaylock.out" && { echo "FAIL: BS mid-play run refused a drag act"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=props from=0 to=18 max=38" "$WORK/bsplaylock.out" || { echo "FAIL: BS mid-play drag marker missing"; exit 1; }
+# DOC NEUTRALITY: the post-play save == the pre-play base save.
+cmp "$WORK/runBsBase/BS_BASE" "$WORK/runBsPlaylock/BS_PLAYLOCK" || { echo "FAIL: BS mid-play drag mutated the doc"; exit 1; }
+# Small-seed fail-closed: ZERO sbthumb markers (no bar -> no interception).
+grep -q "sbthumb" "$WORK/bsmall.out" && { echo "FAIL: BS small-seed run intercepted a thumb"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bs_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+part = read_bmp(work + "/runBsPartial/scene_editor.bmp")
+# PARTIAL: scroll 18 -> props thumb top 217 (96 + 257*18/38 = 121.7 -> 121),
+# bottom 447 (217 + 231 - 1). CROSS-PANE ISOLATION: tree + timeline pinned.
+assert px(part, 626, 217) == THUMB, "BS: props thumb did not land at y=217 (scroll=18)"
+assert px(part, 626, 216) == TRACK, "BS: track missing above the props thumb"
+assert px(part, 626, 447) == THUMB, "BS: props thumb bottom missing at y=447"
+assert px(part, 626, 448) == TRACK, "BS: track missing below the props thumb"
+assert px(part, 274, 44) == THUMB and px(part, 274, 287) == TRACK, "BS: tree thumb moved during a props drag"
+assert px(part, 953, 396) == THUMB and px(part, 953, 449) == TRACK, "BS: tl thumb moved during a props drag"
+# CAP: scroll 38 -> bottom-flush (y 353..583); y=584 is the status band.
+cap = read_bmp(work + "/runBsCap/scene_editor.bmp")
+assert px(cap, 626, 353) == THUMB, "BS: cap thumb did not land at y=353"
+assert px(cap, 626, 352) == TRACK, "BS: track missing above the cap thumb"
+assert px(cap, 626, 583) == THUMB, "BS: cap thumb missing at y=583"
+assert px(cap, 626, 584) != THUMB, "BS: thumb painted past the track bottom (y=584)"
+# FOCUS: the page clamped props at 38 -> bottom-flush; tree pinned (the
+# adoption moved the focus OFF the tree).
+focus = read_bmp(work + "/runBsFocus/scene_editor.bmp")
+assert px(focus, 626, 353) == THUMB, "BS: focus-run props thumb did not land at y=353 (page clamped at 38?)"
+assert px(focus, 626, 583) == THUMB, "BS: focus-run props thumb bottom missing at y=583"
+assert px(focus, 274, 44) == THUMB and px(focus, 274, 287) == TRACK, "BS: focus-run tree thumb moved (adoption regressed?)"
+# MID-PLAY: the dragged thumb (scroll 18 -> y=217) inside the play frame.
+play = read_bmp(work + "/runBsPlaylock/scene_editor.bmp")
+assert px(play, 626, 217) == THUMB, "BS: mid-play props thumb did not land at y=217"
+# SMALL-SEED: the fail-closed witness is MARKER-LEVEL (zero sbthumb markers
+# - asserted above); the bar-free GEOMETRY is pinned by BP's small-seed
+# probe (zero THUMB/TRACK pixels across the whole content band), so this
+# run adds no pixel assertion (its tap opened the field-editor overlay,
+# whose paint colors are outside the scrollbar palette's witness scope).
+print("bs px ok (partial 0->18 thumb y=217..447 + tree/tl pinned; cap y=353..583 bottom-flush; focus page clamps y=353 + tree pinned; mid-play y=217)")
+PYEOF
+python3 "$WORK/bs_px.py" "$WORK"
+BSS_RC=$?
+set -e
+[ "$BSS_RC" = "0" ] || { echo "FAIL: scenario BS pixel probe"; exit 1; }
+# DETERMINISM: the bs_partial rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bs_partial.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBsPartial2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bspartial2.out" 2>&1
+cmp "$WORK/runBsPartial/scene_editor.bmp" "$WORK/runBsPartial2/scene_editor.bmp" || { echo "FAIL: scenario BS BMP not deterministic across runs"; exit 1; }
+echo "scenario BS green (props thumb-drag: partial 0->18 truncation pin (thumb y=217..447, tree+tl pinned), cap y=353..583 bottom-flush, tap fall-through (row=7 body_half), focus adoption (PageDown pages props 18->38 clamp, tree pinned), mid-play exemption (doc-neutral save), small-seed fail-closed (zero sbthumb markers), deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BT (Arc D deepening part 35): TIMELINE-PANE THUMB-DRAG - the
+# third bar's drag treatment (seed_bp.json: node 0's 20-track clip - smax
+# 13, thumb 53px at y 396..448, span 101). THE WITNESSES:
+#   - PARTIAL (bt_partial): dy=+50 -> 50*13/101 = 6.43 -> 6, thumb top
+#     y=442 (396 + 101*6/13 = 46.6 -> 46); CROSS-PANE ISOLATION: tree +
+#     props pinned.
+#   - CAP (bt_cap): dy=+101 (= the full span) reaches smax EXACTLY, thumb
+#     bottom-flush y=497..549 (the BM cap shape). GRAB-OFFSET: the grab at
+#     y=420 sits 24px below the thumb top (396); the pointer ends at 521
+#     (+101) and the thumb top moved +101 (396 -> 497) - preserved.
+#   - TAP (bt_tap): the zero-move press on the timeline thumb falls through
+#     to the zone resolution behind it ("click timeline x=953 y=420 t=2" -
+#     the bm_thumb seek outcome preserved byte-identically).
+#   - MID-PLAY (bt_playlock) + DETERMINISM (bt_partial rerun).
+# TEETH: (1) drop the timeline branch of the START resolver -> bt_partial
+#   fires (reason=nograb); (2) drop the route-time thumb Pass gate ->
+#   bt_partial fires (the press degrades to the BM thumb fall-through -
+#   seek, the thumb never moves - the pixel probe fires); (3) drop the
+#   play-lock exemption -> bt_playlock fires (reason=playing). Restore ->
+#   green.
+# ---------------------------------------------------------------
+{ echo "select 0"; echo "save $WORK/runBtBase/BT_BASE"; } > "$WORK/bt_base.script"
+{ echo "select 0"; echo "dragdown 953 420"; echo "dragmove 953 470"; echo "dragup 953 470"; echo "save $WORK/runBtPartial/BT_PARTIAL"; } > "$WORK/bt_partial.script"
+{ echo "select 0"; echo "dragdown 953 420"; echo "dragmove 953 521"; echo "dragup 953 521"; echo "save $WORK/runBtCap/BT_CAP"; } > "$WORK/bt_cap.script"
+{ echo "select 0"; echo "pointer 953 420"; echo "save $WORK/runBtTap/BT_TAP"; } > "$WORK/bt_tap.script"
+{ echo "select 0"; echo "play"; echo "dragdown 953 420"; echo "dragmove 953 470"; echo "dragup 953 470"; echo "stop"; echo "save $WORK/runBtPlaylock/BT_PLAYLOCK"; } > "$WORK/bt_playlock.script"
+mkdir -p "$WORK/runBtBase" "$WORK/runBtPartial" "$WORK/runBtCap" "$WORK/runBtTap" "$WORK/runBtPlaylock" "$WORK/runBtPartial2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bt_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBtBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/btbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bt_partial.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBtPartial" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/btpartial.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bt_cap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBtCap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/btcap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bt_tap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBtTap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bttap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bt_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBtPlaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" "$APP" > "$WORK/btplaylock.out" 2>&1
+for f in btbase btpartial btcap bttap; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BT $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag start kind=sbthumb pane=timeline base=0" "$WORK/btpartial.out" || { echo "FAIL: BT drag-start marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=timeline from=0 to=6 max=13" "$WORK/btpartial.out" || { echo "FAIL: BT partial-move marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=sbthumb pane=timeline final=6" "$WORK/btpartial.out" || { echo "FAIL: BT end marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=timeline from=0 to=13 max=13" "$WORK/btcap.out" || { echo "FAIL: BT cap marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=sbthumb tap pane=timeline" "$WORK/bttap.out" || { echo "FAIL: BT tap marker missing"; exit 1; }
+grep -q "^\[se] click timeline x=953 y=420 t=2" "$WORK/bttap.out" || { echo "FAIL: BT tap fall-through marker missing (R153 regression?)"; exit 1; }
+grep -q "refused op=drag" "$WORK/btplaylock.out" && { echo "FAIL: BT mid-play run refused a drag act"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=timeline from=0 to=6 max=13" "$WORK/btplaylock.out" || { echo "FAIL: BT mid-play drag marker missing"; exit 1; }
+# DOC NEUTRALITY: the post-play save == the pre-play base save.
+cmp "$WORK/runBtBase/BT_BASE" "$WORK/runBtPlaylock/BT_PLAYLOCK" || { echo "FAIL: BT mid-play drag mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bt_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+part = read_bmp(work + "/runBtPartial/scene_editor.bmp")
+# PARTIAL: scroll 6 -> tl thumb top 442 (396 + 101*6/13 = 46.6 -> 46),
+# bottom 494 (442 + 53 - 1). CROSS-PANE ISOLATION: tree + props pinned.
+assert px(part, 953, 442) == THUMB, "BT: tl thumb did not land at y=442 (scroll=6)"
+assert px(part, 953, 441) == TRACK, "BT: track missing above the tl thumb"
+assert px(part, 953, 494) == THUMB, "BT: tl thumb bottom missing at y=494"
+assert px(part, 953, 495) == TRACK, "BT: track missing below the tl thumb"
+assert px(part, 274, 44) == THUMB and px(part, 274, 287) == TRACK, "BT: tree thumb moved during a tl drag"
+assert px(part, 626, 96) == THUMB and px(part, 626, 327) == TRACK, "BT: props thumb moved during a tl drag"
+# CAP: scroll 13 -> bottom-flush (y 497..549 - the BM cap shape); y=550 is
+# below the track (NOT thumb).
+cap = read_bmp(work + "/runBtCap/scene_editor.bmp")
+assert px(cap, 953, 497) == THUMB, "BT: cap thumb did not land at y=497"
+assert px(cap, 953, 496) == TRACK, "BT: track missing above the cap thumb"
+assert px(cap, 953, 549) == THUMB, "BT: cap thumb missing at y=549"
+assert px(cap, 953, 550) != THUMB, "BT: thumb painted past the track bottom (y=550)"
+# MID-PLAY: the dragged thumb (scroll 6 -> y=442) inside the play frame.
+play = read_bmp(work + "/runBtPlaylock/scene_editor.bmp")
+assert px(play, 953, 442) == THUMB, "BT: mid-play tl thumb did not land at y=442"
+assert px(play, 953, 441) == TRACK, "BT: track missing above the mid-play tl thumb"
+print("bt px ok (partial 0->6 thumb y=442..494 + tree/props pinned; cap y=497..549 bottom-flush; mid-play y=442)")
+PYEOF
+python3 "$WORK/bt_px.py" "$WORK"
+BTT_RC=$?
+set -e
+[ "$BTT_RC" = "0" ] || { echo "FAIL: scenario BT pixel probe"; exit 1; }
+# DETERMINISM: the bt_partial rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bt_partial.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBtPartial2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/btpartial2.out" 2>&1
+cmp "$WORK/runBtPartial/scene_editor.bmp" "$WORK/runBtPartial2/scene_editor.bmp" || { echo "FAIL: scenario BT BMP not deterministic across runs"; exit 1; }
+echo "scenario BT green (timeline thumb-drag: partial 0->6 (thumb y=442..494, tree+props pinned), cap y=497..549 bottom-flush with grab-offset preserved, tap fall-through (seek t=2), mid-play exemption, deterministic)"

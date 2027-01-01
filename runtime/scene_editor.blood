@@ -6873,19 +6873,25 @@ pub fn se_props_thumb_y(nfields: u64, nprops: u64, scroll: u64) -> u64 {
 //     (overflow + width + degenerate-track guards) so an unpainted bar can
 //     never intercept a click (the R148-R152 picker-threading invariant:
 //     hit and paint read ONE geometry source).
-// The THUMB band falls through (SE_SB_BAND_THUMB): R150/R152 made the thumb
-// passive and a press over it keeps resolving the row behind it exactly as
-// before (the documented decision - thumb-drag is the natural future gesture
-// but collides with row-select until then, the R150 rationale stands).
+// The THUMB band (SE_SB_BAND_THUMB) was FALL-THROUGH under R150/R152 (the
+// passive-indicator decision); PART 35 CARVES IT for the drag gesture: a
+// press over the thumb is now INTERCEPTED at route time (the app layer's
+// Pass gate hands the thumb to the engine's drag-grip machinery, the
+// on_drag lifecycle scrolls continuously), while a ZERO-MOVE tap still
+// falls back to the click router and resolves the row behind it
+// byte-identically (the witnessed bl_thumb shape preserved - the app
+// layer's drag-END tap recursion). The classifier itself is UNCHANGED -
+// the bands tile the track exactly as R153 landed them.
 
 /// Band classification vocabulary (Arc D deepening part 33): the track-band
 /// hit-test result the click routers ride. NONE = the point is not on a
 /// PAINTED scrollbar (off the track column, outside the track band, or the
 /// pane does not overflow - the fall-through signal, byte-identical
-/// pre-part-33 behavior); THUMB = on the thumb itself (fall-through - the
-/// passive-indicator decision: the press resolves the row behind it exactly
-/// as before); ABOVE = the track band above the thumb (page-step UP); BELOW
-/// = the track band below the thumb (page-step DOWN). Pure.
+/// pre-part-33 behavior); THUMB = on the thumb itself (part 35: the
+/// route-time drag interception grabs it - a zero-move tap still resolves
+/// the row behind it through the click router's unchanged fall-through);
+/// ABOVE = the track band above the thumb (page-step UP); BELOW = the track
+/// band below the thumb (page-step DOWN). Pure.
 pub const SE_SB_BAND_NONE: u64 = 0u64
 pub const SE_SB_BAND_THUMB: u64 = 1u64
 pub const SE_SB_BAND_ABOVE: u64 = 2u64
@@ -7015,6 +7021,120 @@ pub fn se_kbd_scrollable(pane: u64) -> bool {
     if pane == SE_PANE_PROPS { return true }
     if pane == SE_PANE_TIMELINE { return true }
     return false
+}
+
+// --------------------------------------- Scrollbar thumb-drag gesture (part 35) ---
+//
+// Arc D deepening part 35: the scrollbar thumb-drag gesture - the last
+// missing piece of the scrollbar interaction family (wheel R16 + reveal R30
+// + affordances R150/R152 + track-band page-step R153 + keyboard page-step
+// R154). The R153 PASSIVE-indicator decision ("a press over the thumb keeps
+// resolving the row behind it") is CARVED here for the DRAG path: a LEFT
+// press ON the painted thumb band is INTERCEPTED at route time (the app
+// layer's Pass gate) so the engine's drag-grip machinery owns it and the
+// on_drag lifecycle delivers Start/Move/End; the MOVEs map the pointer's y
+// onto a CONTINUOUS scroll offset (grab-offset-relative - the native
+// convention: the grab point stays under the cursor). The TAP half of the
+// carve preserves R153 byte-identically: a zero-move press+release on the
+// thumb falls back to the click router (the app layer's drag-END tap
+// recursion), which resolves the row/zone behind it EXACTLY as pre-part-35
+// (the witnessed bl_thumb shape). Four pure layers, each oracle-pinned:
+//   - SeSbMirror + se_sb_mirror_new: the six-value route-time mirror the
+//     handler-side classifier rides (the app layer's State Copy mirror
+//     carries ONE, synced after every drain - the st.lay precedent);
+//   - se_sb_thumb_pane: the composite classifier (the pane whose painted
+//     THUMB band holds the point, else SE_PANE_COUNT fail-closed);
+//   - se_sb_drag_span: the free track span (track_h - thumb_h, floored);
+//   - se_sb_drag_offset: the grab-relative continuous mapping (base +
+//     dy*smax/span, clamped both ends, stale-base clamp included - the
+//     se_sb_page_offset defensive-clamp form extended to signed deltas).
+// The play-lock family: the gesture is PURE view state (it mutates the
+// eui.*_scroll/*_acc row windows, never the doc) - the SCROLL_*/PAGE_*
+// exemption contract extended (the app layer's lock gate discriminates the
+// gesture kind; splitter/key drags stay authoring-intent refusals).
+
+/// Route-time scrollbar-band mirror (Arc D deepening part 35): the six
+/// geometry values the handler-side band classifier needs BEYOND the layout
+/// mirror (each pane bar's overflow measure + its scroll offset). The app
+/// layer's State Copy mirror carries ONE of these, synced after every drain
+/// that can mutate the scroll windows, the selection or the collapse set
+/// (the st.lay mirror precedent - the R134 batch-shape lesson: acts drain
+/// only after every event routes, so the mirror cannot go stale mid-batch).
+/// Zeros fail closed (every band getter's overflow gate refuses a zero
+/// measure - an unsynced mirror classifies NOTHING and the press takes the
+/// pre-part-35 path). Pure data.
+@derive(Copy) pub struct SeSbMirror {
+    /// Tree: the VISIBLE-row count (collapse-filtered - the band getter's
+    /// overflow measure, the scroll-dispatch's own).
+    pub tv: u64
+    /// Tree: the current scroll offset (the thumb-position input).
+    pub ts: u64
+    /// Props: the SELECTED node's prop count (0 = nothing selected - the
+    /// se_r_props early-return mirror; the field-only column never
+    /// overflows, so the props bar fails closed).
+    pub np: u64
+    /// Props: the current scroll offset.
+    pub ps: u64
+    /// Timeline: the UNCAPPED track count of the active clip (0 = no
+    /// selection/clip - the scroll-dispatch's measure).
+    pub tln: u64
+    /// Timeline: the current scroll offset.
+    pub tls: u64
+}
+
+/// The zero mirror (fail-closed default: every band gate refuses). Pure.
+pub fn se_sb_mirror_new() -> SeSbMirror {
+    return SeSbMirror { tv: 0u64, ts: 0u64, np: 0u64, ps: 0u64, tln: 0u64, tls: 0u64 }
+}
+
+/// Drag span (Arc D deepening part 35): the free track span the thumb slides
+/// across - track_h - thumb_h, FLOORED at 0 (a degenerate thumb filling the
+/// track leaves no span; the paint gate makes that unreachable on a PAINTED
+/// bar - thumb_h < track_h whenever smax > 0 - but the floor keeps the
+/// divisor safe for malformed geometry). Pairs with se_sb_drag_offset (the
+/// span is its denominator). Pure.
+pub fn se_sb_drag_span(track_h: u64, thumb_h: u64) -> u64 {
+    if thumb_h >= track_h { return 0u64 }
+    return track_h - thumb_h
+}
+
+/// Grab-relative drag offset (Arc D deepening part 35): the new scroll
+/// offset after a thumb drag moved the pointer by `dy` pixels (SIGNED -
+/// negative = up) from the grab point. The standard native-scrollbar
+/// mapping: offset = base + dy * smax / span, where `base` is the offset
+/// captured at grab time (the grab point stays under the cursor - no jump)
+/// and span = se_sb_drag_span(track_h, thumb_h). A stale `base` clamps into
+/// [0, smax] FIRST (the se_sb_page_offset defensive-clamp form); the result
+/// clamps into [0, smax] (both-end clamps witness). A zero span fails
+/// CLOSED to the clamped base (no movement - unreachable on a painted bar;
+/// the divisor guard). Integer division truncates toward zero (documented:
+/// a sub-row delta is absorbed - the dead-zone shape the wheel
+/// accumulator's floor already carries). Pure.
+pub fn se_sb_drag_offset(base: u64, dy: i64, span: u64, smax: u64) -> u64 {
+    let b = if base > smax { smax } else { base }
+    if span == 0u64 { return b }
+    let raw = b.to_i64() + dy * smax.to_i64() / span.to_i64()
+    if raw < 0i64 { return 0u64 }
+    if raw > smax.to_i64() { return smax }
+    return raw.to_u64()
+}
+
+/// Composite thumb-band classifier (Arc D deepening part 35): the pane whose
+/// painted scrollbar THUMB band contains the window-space point (x, y), or
+/// SE_PANE_COUNT when NO bar's thumb band does (off-column, outside the
+/// track band, on the ABOVE/BELOW page-step bands, or the pane does not
+/// overflow - the fail-closed signal: the press takes the pre-part-35
+/// path). Each pane rides its OWN se_*_sb_band_at getter (the R153
+/// paint-mirroring composition - ONE geometry source); the three bars
+/// occupy disjoint x columns, so the resolution order (tree, props,
+/// timeline) is moot but deterministic. The app layer's route-time Pass
+/// gate + Start-grab gate + focus adoption all ride THIS predicate (ONE
+/// thumb source of truth). Pure.
+pub fn se_sb_thumb_pane(lay: SeLayout, m: SeSbMirror, x: u64, y: u64) -> u64 {
+    if se_tree_sb_band_at(lay, m.tv, m.ts, x, y) == SE_SB_BAND_THUMB { return SE_PANE_TREE }
+    if se_props_sb_band_at(lay, se_field_list().len(), m.np, m.ps, x, y) == SE_SB_BAND_THUMB { return SE_PANE_PROPS }
+    if se_tl_sb_band_at(lay, m.tln, m.tls, x, y) == SE_SB_BAND_THUMB { return SE_PANE_TIMELINE }
+    return SE_PANE_COUNT
 }
 
 // ------------------------------------------------- Pointer buttons ---

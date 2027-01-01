@@ -14240,6 +14240,435 @@ int main(int argc, char **argv) {
     CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SKL6 resolution restore (site-19 rebind live) rc");
     CHECK(nh3d_error_gen() == sklegen0, "SKL6 error counter unchanged across the whole section");
 
+    // SECTION SKM (Arc C deepening part 29): SKIN-LANE PCF CONSUMPTION - the
+    // post-R154 gap-list #1 item ("the fs_skin family still has NO PCF variant
+    // - the mesh lane has fs_mesh_pcf + pcf_uv1; a consumer enabling PCF gets
+    // binary/cascade on the skin lane"). THE CAPABILITY: the skin RENDER lane
+    // (nh3d_compute_skin_render's fs_skin family) now CONSUMES PCF soft shadows
+    // when the engine's SHARED PCF knob g_3d_pcf_on is ON (and the cascade knob
+    // is OFF - the mesh lane's main-chain precedence CASCADE ABOVE PCF, mirrored
+    // verbatim): the four new fs_skin{,_alpha}{,_uv1}_pcf variants replace the
+    // single binary textureSampleCompare with the fs_mesh_pcf tap model (the
+    // box average over the clamped (2*round(radius)+1)^2 texel neighborhood,
+    // the SAME biased reference per tap) over the slot-0 BINARY shadow map, via
+    // the DEDICATED 8-entry layout lane (g_3d_skinr_pcf_blay + g_3d_skinr_bg_pcf
+    // + the dedicated 8B PCFP uniform - the part-28 cascade lane's dedicated-
+    // layout precedent extended to the PCF dimension). THE COMPOSITION MODEL
+    // (the P0 investigation verdict): the mesh lane composes PCF with the
+    // BINARY shadow map ONLY (fs_mesh_pcf reads ONE depth view; there is NO
+    // cascade+PCF composition anywhere); the skin lane mirrors that model
+    // EXACTLY - PCF is a THIRD shadow mode with routing precedence
+    // cascade > pcf > binary. NEUTRALITY: the knob DEFAULTS OFF -> the binary
+    // lane stays BYTE-IDENTICAL (the selection rule never routes it to the PCF
+    // lane; the PCF module strings are NEVER compiled unless the knob is first
+    // enabled with a skin render - the round-103 variant-isolation precedent).
+    // WITNESS CARRIER: the BPX discrimination geometry over the SKIN lane -
+    // camera E=(0,0,7) fovy 60 aspect 1 near 0.1 far 100; light smk_L=(0,0,1)
+    // (lam = 1.0 EXACT on the +Z normals; the shadow falls straight down -Z, no
+    // xy displacement); the CASTER quad (center (0.3,0,0.5), half 0.3) casts
+    // through the SKIN lane into the slot-0 BINARY map (nh3d_shadow_render_skin);
+    // the RECEIVER quad (center (0,0,0), half 2.0, plane z=0) RECEIVES through
+    // nh3d_compute_skin_render. With L=(0,0,1) the shadow spans world x in
+    // [0, 0.6] on the receiver plane - its EDGE crosses the screen center
+    // (world x=0), so the r=2 kernel's 5-texel window straddling the edge
+    // yields STRICTLY INTERMEDIATE factors where the binary single tap is
+    // EXTREME (0 or 1) - the BPX1 discrimination pattern verbatim. FLAT BLUE
+    // albedo (0,0,1) via su.color (texon OFF) + ambient 0.0 passthrough
+    // (c = alb * (0 + 1*lam) * sh = alb * sh - the B channel carries sh:
+    // round(255*sh); deep-lit 255, deep-shadow 0, penumbra intermediate).
+    // BGRA read order: [+0]=B [+1]=G [+2]=R [+3]=A. The INDEPENDENT closed-form
+    // oracle (the SKE0/SKL0 shape): the pixel-center world point unprojects
+    // ANALYTICALLY for this camera/plane configuration (NDC = f*x/7 with
+    // f = 1/tan(fovy/2); x = NDC*7/f), then sh_uv's structure with smk_L
+    // substituted (eye 24 along L, ortho half 8 / near 8 / far 40) feeds
+    // pcf_oracle's box average over the READBACK map's exact f32 depths (the
+    // comparison sampler is NEAREST - the discrete per-texel model matches the
+    // shader's taps EXACTLY: floor((u + dx/res)*res) == floor(u*res) + dx for
+    // integer dx). Schedule: SKM0 hygiene + defensive restore. SKM1 SKINNED
+    // BINARY CAST (the caster into the BINARY map: the center texel matches the
+    // closed-form depth oracle within 0.002; the footprint non-trivial but
+    // small; TEETH: a dead cast leaves the map all-lit -> every downstream
+    // black assert fires). SKM2 PCF RECEIVER CONSUMPTION (THE CAPABILITY: the
+    // receiver draws through nh3d_compute_skin_render with the PCF knob ON ->
+    // fs_skin_pcf over the skinned-cast binary map: deep-shadow pixels EXACT
+    // black, deep-lit pixels EXACT blue, penumbra pixels STRICTLY INTERMEDIATE
+    // - TEETH: a broken routing (the binary pipeline) leaves NO intermediate
+    // pixel -> the mid count fires; an unrendered map leaves NO black pixel).
+    // SKM3 A/B DISCRIMINATION (the SAME scene re-drawn with the PCF knob OFF -
+    // the binary single tap: the frames DIFFER exactly at the penumbra band;
+    // EVERY differing pixel: binary EXTREME {0,255} + PCF STRICTLY INTERMEDIATE
+    // + hue channels identical; the deep-extreme pixels CONVERGE byte-identical
+    // across the two stages - the R103 N3/BPX1 pattern over the skin lane).
+    // SKM4 CLOSED-FORM SPLIT ORACLE (the strongest face: for up to six
+    // scan-order penumbra probes PLUS one deep-shadow and one deep-lit probe,
+    // the analytic pixel-center unproject + sh_uv port + pcf_oracle over the
+    // readback map predicts the PCF byte within +-1 UNORM AND the r=0 single-
+    // tap oracle predicts the binary byte - the tap model composes EXACTLY on
+    // both stages; TEETH: a wrong tap offset / a wrong texel field / a wrong
+    // bias breaks the prediction). SKM5 PRECEDENCE (cascade ON + PCF ON -> the
+    // CASCADE lane wins: the never-rendered cascade maps carry the creation-
+    // time all-lit clear -> factor 1 everywhere -> EVERY F1 deep-shadow pixel
+    // FLIPS to blue - TEETH: a routing that consulted PCF under cascade ON
+    // would leave them black). SKM6 ABSENT RESET (the invalidation clear resets
+    // the binary map ALL-LIT -> the receiver re-draws: every F1 black pixel
+    // flips to blue AND the lit pixels stay BYTE-IDENTICAL - the caster's
+    // contribution is absent away from the footprint). SKM7 DETERMINISM (the
+    // FULL chain re-run - re-cast + re-setup receiver + re-render - element-
+    // wise identical to SKM2's frame). SKM8 refusal battery (NULL host / pre-
+    // pose U2 with the knob ON / counter unchanged). SKM9 RESIZE-CAPTURE
+    // PARTICIPATION (the part-29 crux: the DEDICATED bind group joins the
+    // scene-resize rebuild list as site 20 - resize to 256 WHILE the lane is
+    // live, re-cast, redraw -> the frame DIFFERS from F1 (the PCFP texel field
+    // tracks the resolution live - 1/256 widens the world-space kernel);
+    // resize BACK to 512, re-cast, redraw -> BYTE-IDENTICAL to F1 (the full
+    // round-trip through TWO resize rebuilds of the dedicated group - a stale
+    // capture would sample the destroyed old view: a validation error at draw
+    // time (counter dirty) or wrong-map pixels); then the terminal hygiene
+    // (the standing knob defaults restored + the counter still at the SKM0
+    // baseline - the whole section's GPU windows left it untouched on the clean
+    // path).
+    // ========================================================================
+
+    // SKM0. hygiene: counter baseline + gi passthrough + the DEFENSIVE default
+    // restore (slot 0's light/volume/eye/bias/resolution - idempotent same-value
+    // sets; the set_light invalidation clear is harmless: SKM1 renders with
+    // clear_first=1 anyway) + the ROUTING hygiene (the SKL0 shape: PBR/cascade/
+    // user/mrt all OFF; PCF OFF at the baseline) + the SKIN-LANE material
+    // hygiene (texon OFF - the flat-albedo oracle; emission ZERO / unlit OFF -
+    // the MatU fields the PCF stage consumes).
+    int skmgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    static float smk_L[3] = { 0.0f, 0.0f, 1.0f };   // lam = 1.0 EXACT on +Z normals
+    CHECK(nh3d_shadow_set_light_3d(smk_L) == 0, "SKM0 light default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "SKM0 volume default restore rc");
+    CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "SKM0 eye distance default restore rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKM0 bias default restore rc");
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SKM0 resolution default restore rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKM0 PBR off rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKM0 cascade off rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "SKM0 user off rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "SKM0 mrt off rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKM0 skin texon off rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKM0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKM0 unlit off rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKM0 pcf off (baseline) rc");
+
+    // The SKM camera (the BPX on-axis shape) + the scene streams: the CASTER
+    // quad (skin lane, stride-8 setup format: pos3 nrm3 uv2; bone0 w=1,
+    // identity inverse-bind, IDENTITY pose -> vout == vin bit-exact) and the
+    // RECEIVER quad (the BPX receiver plane, flat blue albedo via su.color).
+    static float smkP[16], smkV[16], smkvp[16];
+    perspective(smkP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+    q_look_at(smkV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+    q_m4mul(smkvp, smkP, smkV);
+    enum { SKM_NV = 4, SKM_NI = 6, SKM_NJ = 1 };
+    static float smkcverts[SKM_NV * 8], smcattrs[SKM_NV * 8], skminbind[SKM_NJ * 16];
+    static uint16_t smcidx[SKM_NI];
+    static float smkpose_id[SKM_NJ * 16];
+    add_quad_at(smkcverts, smcidx, 0, 0, 0.3f, 0.0f, 0.5f, 0.3f, 0);   // the BPX caster
+    memset(smcattrs, 0, sizeof(smcattrs));
+    for (int k = 0; k < SKM_NV; k++) smcattrs[k * 8] = 1.0f;   // bone0 w=1
+    memset(skminbind, 0, sizeof(skminbind));
+    skminbind[0] = skminbind[5] = skminbind[10] = skminbind[15] = 1.0f;
+    memset(smkpose_id, 0, sizeof(smkpose_id));
+    smkpose_id[0] = smkpose_id[5] = smkpose_id[10] = smkpose_id[15] = 1.0f;
+    static float smkvverts[SKM_NV * 8], smvattrs[SKM_NV * 8];
+    static uint16_t smvidx[SKM_NI];
+    static float smvcol[4];
+    add_quad_at(smkvverts, smvidx, 0, 0, 0.0f, 0.0f, 0.0f, 2.0f, 0);   // the BPX receiver plane
+    memset(smvattrs, 0, sizeof(smvattrs));
+    for (int k = 0; k < SKM_NV; k++) smvattrs[k * 8] = 1.0f;   // bone0 w=1
+    smvcol[0] = 0.0f; smvcol[1] = 0.0f; smvcol[2] = 1.0f; smvcol[3] = 1.0f;   // flat blue
+
+    // SKM1. SKINNED BINARY CAST: render the caster through the skin lane into
+    // the slot-0 BINARY shadow target (clear_first=1), read the map back. The
+    // caster center (0.3,0,0.5) records its closed-form depth (d = 24 - 0.5 =
+    // 23.5 under L=(0,0,1); rz = (23.5-8)/32 = 0.484375) within 0.002 (the
+    // SKL1 tolerance); the footprint non-trivial but small (a single quad).
+    CHECK(nh3d_compute_skin_setup_3d(smkcverts, SKM_NV, smcattrs, skminbind, SKM_NJ, smcidx, SKM_NI) == 0, "SKM1 caster setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(smkpose_id, SKM_NJ) == 0, "SKM1 caster pose id rc");
+    CHECK(nh3d_shadow_render_skin_3d(1) == 0, "SKM1 skinned binary cast rc");
+    static float smkmap[512 * 512];
+    int skmn = nh3d_shadow_readback_3d(smkmap, (uint64_t)(512 * 512));
+    CHECK(skmn == 512 * 512, "SKM1 map readback count");
+    int smkc_texel = sh_texel_v(smk_L, 0.3f, 0.0f, 0.5f, 8.0f);
+    float smkc_e = sh_expected_depth_v(smk_L, 0.3f, 0.0f, 0.5f, 8.0f, 40.0f);
+    int smknon = 0;
+    for (int i = 0; i < 512 * 512; i++) { if (smkmap[i] < 1.0f) smknon++; }
+    printf("[hdcheck] SKM1 center=%.9f want=%.9f nonlit=%d\n",
+           (double)smkmap[smkc_texel], (double)smkc_e, smknon);
+    CHECK(fabsf(smkmap[smkc_texel] - smkc_e) <= 0.002f, "SKM1: the caster center texel matches the closed-form depth oracle");
+    CHECK(smknon > 0 && smknon < 512 * 512 / 4, "SKM1 footprint non-trivial but small (a single quad)");
+
+    // SKM2. PCF RECEIVER CONSUMPTION (THE CAPABILITY): the RECEIVER re-seeds
+    // the skin lane + identity pose, then draws through nh3d_compute_skin_render
+    // with the PCF knob ON (r=2) -> the routing selects fs_skin_pcf over the
+    // skinned-cast BINARY map. The scan classifies every receiver pixel by its
+    // B channel (hue channels zero - the flat blue albedo): deep-shadow EXACT
+    // black (factor 0 - the kernel fully occluded), deep-lit EXACT blue
+    // (factor 1), penumbra STRICTLY INTERMEDIATE (the tap average - THE
+    // CAPABILITY: the binary single tap can NEVER produce these). Ambient 0.0
+    // passthrough (c = alb * sh - the B channel carries sh).
+    CHECK(nh3d_compute_skin_setup_3d(smkvverts, SKM_NV, smvattrs, skminbind, SKM_NJ, smvidx, SKM_NI) == 0, "SKM2 receiver setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(smkpose_id, SKM_NJ) == 0, "SKM2 receiver pose id rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "SKM2 PCF ON r=2 rc");
+    CHECK(nh3d_compute_skin_render_3d(smkvp, smvcol, smk_L, 0.0f, 1) == 0, "SKM2 skinned receiver PCF render rc");
+    CHECK(nh_composite() == 0, "SKM2 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKM2 copy rc");
+    static uint8_t smkf1[W * H * 4];
+    memcpy(smkf1, px, sizeof(smkf1));
+    int smk_blk = 0, smk_lit = 0, smk_mid = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smkf1[i+1] != 0 || smkf1[i+2] != 0) continue;   // hue channels zero (blue albedo)
+            if (smkf1[i] == 0) smk_blk++;
+            else if (smkf1[i] == 255) smk_lit++;
+            else smk_mid++;
+        }
+    }
+    printf("[hdcheck] SKM2 black=%d lit=%d mid=%d\n", smk_blk, smk_lit, smk_mid);
+    CHECK(smk_blk > 0, "SKM2: deep-shadow pixels read EXACT black (factor 0 - the PCF kernel fully occluded)");
+    CHECK(smk_lit > 0, "SKM2: deep-lit pixels read EXACT blue (factor 1)");
+    CHECK(smk_mid > 0, "SKM2: penumbra pixels read STRICTLY INTERMEDIATE (the tap average - THE CAPABILITY; the binary single tap can NEVER produce these)");
+
+    // SKM3. A/B DISCRIMINATION: the SAME scene re-drawn with the PCF knob OFF
+    // (the binary single tap). The frames DIFFER exactly where the r=2 kernel
+    // straddles the shadow edge; EVERY differing pixel: F2 (binary) EXTREME
+    // {0,255}, F1 (PCF) STRICTLY INTERMEDIATE, hue channels identical; the
+    // deep-extreme pixels CONVERGE byte-identical across the two stages (the
+    // R103 N3/BPX1 pattern over the skin lane).
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "SKM3 PCF OFF rc");
+    CHECK(nh3d_compute_skin_render_3d(smkvp, smvcol, smk_L, 0.0f, 1) == 0, "SKM3 binary redraw rc");
+    CHECK(nh_composite() == 0, "SKM3 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKM3 copy rc");
+    static uint8_t smkf2[W * H * 4];
+    memcpy(smkf2, px, sizeof(smkf2));
+    int smxdiff = 0, smxmid = 0, smxext = 0, smxhue = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smkf1[i] != smkf2[i] || smkf1[i+1] != smkf2[i+1] || smkf1[i+2] != smkf2[i+2]) {
+                smxdiff++;
+                if ((smkf2[i] == 0 || smkf2[i] == 255) && smkf1[i] > 0 && smkf1[i] < 255) smxmid++;
+                if (smkf2[i] == 0 || smkf2[i] == 255) smxext++;
+                if (smkf1[i+1] == smkf2[i+1] && smkf1[i+2] == smkf2[i+2]) smxhue++;
+            }
+        }
+    }
+    printf("[hdcheck] SKM3 discrimination diff=%d mid=%d ext=%d hue=%d\n", smxdiff, smxmid, smxext, smxhue);
+    CHECK(smxdiff > 0, "SKM3: the penumbra band exists (pcf != binary under rendered shadowing)");
+    CHECK(smxmid == smxdiff, "SKM3: EVERY differing pixel: binary B-channel EXTREME + PCF B-channel STRICTLY INTERMEDIATE (the tap average is the discriminator)");
+    CHECK(smxext == smxdiff, "SKM3: EVERY differing pixel: binary B-channel in {0,255} (the single tap is extreme)");
+    CHECK(smxhue == smxdiff, "SKM3: EVERY differing pixel: hue channels identical (no uv mis-route)");
+    int smxconv = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smkf1[i] == smkf2[i] && (smkf1[i] == 0 || smkf1[i] == 255) && smkf1[i+1] == 0 && smkf1[i+2] == 0) smxconv++;
+        }
+    }
+    printf("[hdcheck] SKM3 converged-extreme pixels=%d\n", smxconv);
+    CHECK(smxconv > 0, "SKM3: deep-extreme pixels CONVERGE across the two stages (the R103 N3/BPX1 pattern)");
+
+    // SKM4. CLOSED-FORM SPLIT ORACLE (the strongest face): for up to six
+    // scan-order penumbra probes (F1 intermediate + F2 extreme + hue zero)
+    // PLUS the first deep-black and the first deep-blue probe, predict the
+    // PCF byte from the READBACK map's exact f32 depths via the INDEPENDENT
+    // closed-form port (the pixel-center world point unprojects ANALYTICALLY:
+    // NDC = f*x/7 with f = 1/tan(fovy/2) for this camera/plane configuration;
+    // then sh_uv's structure with smk_L substituted - eye 24 along L, ortho
+    // half 8 - feeds pcf_oracle's box average; the comparison sampler is
+    // NEAREST so the discrete per-texel model matches the shader's taps
+    // EXACTLY). The r=0 single-tap oracle predicts the BINARY byte at the same
+    // probes. Tolerance +-1 UNORM byte (the round-to-nearest store vs the f32
+    // expectation - the Q2a/b/N-section precedent). TEETH: a wrong tap offset
+    // / a wrong texel field / a wrong bias breaks the prediction.
+    {
+        float smkf_f = 1.0f / tanf(1.0471976f * 0.5f);
+        int smk_probes = 0;
+        int smk_orc_ok = 0, smk_bin_ok = 0;
+        // The probe list: up to 6 penumbra probes + 1 deep-black + 1 deep-blue.
+        int pr_x[8], pr_y[8], pr_kind[8];
+        int pr_n = 0;
+        int taken_black = 0, taken_blue = 0;
+        for (int y = 0; y < H && pr_n < 8; y++) {
+            for (int x = 0; x < W && pr_n < 8; x++) {
+                size_t i = ((size_t)y * W + (size_t)x) * 4;
+                if (smkf1[i+1] != 0 || smkf1[i+2] != 0) continue;
+                if (smkf1[i] > 0 && smkf1[i] < 255 && (smkf2[i] == 0 || smkf2[i] == 255)) {
+                    if (pr_n < 6) { pr_x[pr_n] = x; pr_y[pr_n] = y; pr_kind[pr_n] = 0; pr_n++; }
+                } else if (smkf1[i] == 0 && !taken_black) {
+                    taken_black = 1; pr_x[pr_n] = x; pr_y[pr_n] = y; pr_kind[pr_n] = 1; pr_n++;
+                } else if (smkf1[i] == 255 && !taken_blue) {
+                    taken_blue = 1; pr_x[pr_n] = x; pr_y[pr_n] = y; pr_kind[pr_n] = 2; pr_n++;
+                }
+            }
+        }
+        for (int p = 0; p < pr_n; p++) {
+            int x = pr_x[p], y = pr_y[p];
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            // The pixel-center world point on the z=0 plane (analytic inverse).
+            float ndc_x = ((float)x + 0.5f) / 32.0f - 1.0f;
+            float ndc_y = 1.0f - ((float)y + 0.5f) / 32.0f;
+            float wx = ndc_x * 7.0f / smkf_f;
+            float wy = ndc_y * 7.0f / smkf_f;
+            // sh_uv's structure with smk_L=(0,0,1) substituted: s=(1,0,0),
+            // u_axis=(0,1,0), eye=(0,0,24) -> vx=wx, vy=wy; ortho half 8.
+            float u = (wx / 8.0f) * 0.5f + 0.5f;
+            float v = 0.5f - (wy / 8.0f) * 0.5f;
+            float rz = (24.0f - 0.0f - 8.0f) / (40.0f - 8.0f);   // the plane z=0: d=24
+            float sh_pcf = pcf_oracle(smkmap, u, v, rz, 2);
+            float sh_bin = pcf_oracle(smkmap, u, v, rz, 0);
+            int exp_pcf = (int)lrintf(255.0f * sh_pcf);
+            int exp_bin = (int)lrintf(255.0f * sh_bin);
+            int got_pcf = smkf1[i];
+            int got_bin = smkf2[i];
+            printf("[hdcheck] SKM4 probe(%d,%d) kind=%d u=%.6f v=%.6f pcf orc=%d got=%d bin orc=%d got=%d\n",
+                   x, y, pr_kind[p], (double)u, (double)v, exp_pcf, got_pcf, exp_bin, got_bin);
+            smk_probes++;
+            if (abs(got_pcf - exp_pcf) <= 1) smk_orc_ok++;
+            if (abs(got_bin - exp_bin) <= 1) smk_bin_ok++;
+        }
+        printf("[hdcheck] SKM4 oracle probes=%d pcf-ok=%d bin-ok=%d\n", smk_probes, smk_orc_ok, smk_bin_ok);
+        CHECK(smk_probes >= 3, "SKM4: the probe set is non-vacuous (penumbra + extremes present)");
+        CHECK(smk_orc_ok == smk_probes, "SKM4: EVERY probe's PCF byte matches the closed-form box-average oracle within +-1 UNORM");
+        CHECK(smk_bin_ok == smk_probes, "SKM4: EVERY probe's binary byte matches the closed-form single-tap oracle within +-1 UNORM");
+    }
+
+    // SKM5. PRECEDENCE (cascade ABOVE pcf - the mesh lane's main-chain
+    // convention): BOTH knobs ON -> the routing selects the CASCADE lane and
+    // PCF is NOT consulted. The cascade maps were NEVER rendered (they carry
+    // the creation-time all-lit clear) -> factor 1 everywhere -> EVERY F1
+    // deep-shadow pixel FLIPS to blue. TEETH: a routing that consulted PCF
+    // under cascade ON would leave them black (the binary map still holds the
+    // caster). The draw lazily creates the cascade resources (the all-lit
+    // creation clear guarantees the witness).
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "SKM5 PCF ON rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "SKM5 cascade ON rc");
+    CHECK(nh3d_compute_skin_render_3d(smkvp, smvcol, smk_L, 0.0f, 1) == 0, "SKM5 dual-knob draw rc");
+    CHECK(nh_composite() == 0, "SKM5 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKM5 copy rc");
+    int smk5tot = 0, smk5flip = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smkf1[i] == 0 && smkf1[i+1] == 0 && smkf1[i+2] == 0) {
+                smk5tot++;
+                if (px[i] == 255 && px[i+1] == 0 && px[i+2] == 0) smk5flip++;
+            }
+        }
+    }
+    printf("[hdcheck] SKM5 precedence flip=%d/%d\n", smk5flip, smk5tot);
+    CHECK(smk5tot > 0, "SKM5 precondition: F1 carried deep-black pixels");
+    CHECK(smk5flip == smk5tot, "SKM5: PRECEDENCE cascade > pcf - every F1 deep-shadow pixel reads BLUE under the dual-knob draw (the never-rendered all-lit cascade map won; the PCF taps were NOT consulted)");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKM5 cascade off restore rc");
+
+    // SKM6. ABSENT RESET: the invalidation clear (set_light with the SAME value
+    // still clears - the documented predictable full reset) resets the binary
+    // map ALL-LIT. The receiver re-draws through fs_skin_pcf: every F1 black
+    // pixel FLIPS to blue AND the lit pixels stay BYTE-IDENTICAL across the two
+    // frames (the caster's contribution is absent away from the footprint).
+    CHECK(nh3d_shadow_set_light_3d(smk_L) == 0, "SKM6 all-lit reset rc");
+    CHECK(nh3d_compute_skin_render_3d(smkvp, smvcol, smk_L, 0.0f, 1) == 0, "SKM6 receiver re-render rc");
+    CHECK(nh_composite() == 0, "SKM6 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKM6 copy rc");
+    int smk6flip = 0, smk6id = 0, smk6blktot = 0, smk6littot = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smkf1[i] == 0 && smkf1[i+1] == 0 && smkf1[i+2] == 0) {
+                smk6blktot++;
+                if (px[i] == 255 && px[i+1] == 0 && px[i+2] == 0) smk6flip++;
+            } else if (smkf1[i] == 255 && smkf1[i+1] == 0 && smkf1[i+2] == 0) {
+                smk6littot++;
+                if (px[i] == smkf1[i] && px[i+1] == smkf1[i+1] && px[i+2] == smkf1[i+2]) smk6id++;
+            }
+        }
+    }
+    printf("[hdcheck] SKM6 absent flip=%d/%d lit-identical=%d/%d\n", smk6flip, smk6blktot, smk6id, smk6littot);
+    CHECK(smk6blktot > 0, "SKM6 precondition: F1 carried deep-black pixels");
+    CHECK(smk6flip == smk6blktot, "SKM6 absent: every F1 deep-shadow pixel FLIPS to the blue tile (the skinned caster's PCF shadow is gone)");
+    CHECK(smk6littot > 0 && smk6id == smk6littot, "SKM6 absent: the lit pixels are BYTE-IDENTICAL across the two frames (no shadow away from the footprint)");
+
+    // SKM7. DETERMINISM: the FULL chain re-run (re-cast the CASTER + re-setup
+    // the RECEIVER + re-render with the PCF knob ON) element-wise identical to
+    // SKM2's frame (no state drift across the sub-section).
+    CHECK(nh3d_compute_skin_setup_3d(smkcverts, SKM_NV, smcattrs, skminbind, SKM_NJ, smcidx, SKM_NI) == 0, "SKM7 re-setup caster rc");
+    CHECK(nh3d_compute_skin_pose_3d(smkpose_id, SKM_NJ) == 0, "SKM7 re-pose caster rc");
+    CHECK(nh3d_shadow_render_skin_3d(1) == 0, "SKM7 re-cast rc");
+    CHECK(nh3d_compute_skin_setup_3d(smkvverts, SKM_NV, smvattrs, skminbind, SKM_NJ, smvidx, SKM_NI) == 0, "SKM7 re-setup receiver rc");
+    CHECK(nh3d_compute_skin_pose_3d(smkpose_id, SKM_NJ) == 0, "SKM7 re-pose receiver rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "SKM7 PCF ON rc");
+    CHECK(nh3d_compute_skin_render_3d(smkvp, smvcol, smk_L, 0.0f, 1) == 0, "SKM7 receiver re-render rc");
+    CHECK(nh_composite() == 0, "SKM7 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKM7 copy rc");
+    int smk7diff = 0;
+    for (size_t k = 0; k < sizeof(smkf1); k++) { if (smkf1[k] != px[k]) smk7diff++; }
+    printf("[hdcheck] SKM7 determinism framediff=%d\n", smk7diff);
+    CHECK(smk7diff == 0, "SKM7 determinism: full chain re-run BYTE-IDENTICAL to SKM2's frame");
+
+    // SKM8. refusal battery + no-mutation (counter must not move): the NULL-host
+    // core form + the PRE-POSE U2 form WITH THE KNOB ON (a re-setup resets the
+    // pose state -> the entry refuses until a fresh pose; it never draws
+    // undefined skinned content through the PCF lane either).
+    int skmgen8 = nh3d_error_gen();
+    CHECK(nh3d_compute_skin_render(NULL, smkvp, smvcol, smk_L, 0.0f, 1) == 1, "SKM8 NULL host refused (core)");
+    CHECK(nh3d_compute_skin_setup_3d(smkvverts, SKM_NV, smvattrs, skminbind, SKM_NJ, smvidx, SKM_NI) == 0, "SKM8 re-setup rc");
+    CHECK(nh3d_compute_skin_render_3d(smkvp, smvcol, smk_L, 0.0f, 1) == 1, "SKM8 pre-pose refused with PCF ON (U2 form)");
+    CHECK(nh3d_compute_skin_pose_3d(smkpose_id, SKM_NJ) == 0, "SKM8 re-pose rc");
+    CHECK(nh3d_compute_skin_render_3d(smkvp, smvcol, smk_L, 0.0f, 1) == 0, "SKM8 post-re-pose accepted");
+    CHECK(nh3d_error_gen() == skmgen8, "SKM8 refusals left the counter unchanged");
+
+    // SKM9. RESIZE-CAPTURE PARTICIPATION (the part-29 crux): the DEDICATED PCF
+    // bind group joins the scene-resize rebuild list as site 20. A resize WHILE
+    // the lane is live must rebuild it against the NEW shadow view: resize to
+    // 256 (the PCFP texel field tracks the resolution live - 1/256), re-cast,
+    // redraw -> the frame DIFFERS from F1 (the widened world-space penumbra
+    // band proves the rebuilt group + the live texel upload compose); then
+    // resize BACK to 512, re-cast, redraw -> BYTE-IDENTICAL to F1 (the full
+    // round-trip through TWO resize rebuilds of the dedicated group - a stale
+    // capture would sample the destroyed old view: a validation error at draw
+    // time (counter dirty) or wrong-map pixels). Then the TERMINAL HYGIENE: the
+    // standing knob defaults restored + the counter STILL at the SKM0 baseline.
+    CHECK(nh3d_shadow_set_resolution_3d(256) == 0, "SKM9 resize to 256 rc");
+    CHECK(nh3d_compute_skin_setup_3d(smkcverts, SKM_NV, smcattrs, skminbind, SKM_NJ, smcidx, SKM_NI) == 0, "SKM9 256 re-setup caster rc");
+    CHECK(nh3d_compute_skin_pose_3d(smkpose_id, SKM_NJ) == 0, "SKM9 256 re-pose caster rc");
+    CHECK(nh3d_shadow_render_skin_3d(1) == 0, "SKM9 256 re-cast rc");
+    CHECK(nh3d_compute_skin_setup_3d(smkvverts, SKM_NV, smvattrs, skminbind, SKM_NJ, smvidx, SKM_NI) == 0, "SKM9 256 re-setup receiver rc");
+    CHECK(nh3d_compute_skin_pose_3d(smkpose_id, SKM_NJ) == 0, "SKM9 256 re-pose receiver rc");
+    CHECK(nh3d_compute_skin_render_3d(smkvp, smvcol, smk_L, 0.0f, 1) == 0, "SKM9 256 draw rc");
+    CHECK(nh_composite() == 0, "SKM9 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKM9 copy rc");
+    int smk9diff = 0;
+    for (size_t k = 0; k < sizeof(smkf1); k++) { if (smkf1[k] != px[k]) smk9diff++; }
+    printf("[hdcheck] SKM9 256-resize vs-F1 framediff=%d\n", smk9diff);
+    CHECK(smk9diff > 0, "SKM9: the 256-resize frame differs (the widened kernel + rebuilt group compose)");
+    CHECK(nh3d_error_gen() == skmgen0, "SKM9 error counter clean after the 256 resize rebuild");
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SKM9 resize back to 512 rc");
+    CHECK(nh3d_compute_skin_setup_3d(smkcverts, SKM_NV, smcattrs, skminbind, SKM_NJ, smcidx, SKM_NI) == 0, "SKM9 512 re-setup caster rc");
+    CHECK(nh3d_compute_skin_pose_3d(smkpose_id, SKM_NJ) == 0, "SKM9 512 re-pose caster rc");
+    CHECK(nh3d_shadow_render_skin_3d(1) == 0, "SKM9 512 re-cast rc");
+    CHECK(nh3d_compute_skin_setup_3d(smkvverts, SKM_NV, smvattrs, skminbind, SKM_NJ, smvidx, SKM_NI) == 0, "SKM9 512 re-setup receiver rc");
+    CHECK(nh3d_compute_skin_pose_3d(smkpose_id, SKM_NJ) == 0, "SKM9 512 re-pose receiver rc");
+    CHECK(nh3d_compute_skin_render_3d(smkvp, smvcol, smk_L, 0.0f, 1) == 0, "SKM9 512 draw rc");
+    CHECK(nh_composite() == 0, "SKM9 composite 2 rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKM9 copy 2 rc");
+    int smk9rdiff = 0;
+    for (size_t k = 0; k < sizeof(smkf1); k++) { if (smkf1[k] != px[k]) smk9rdiff++; }
+    printf("[hdcheck] SKM9 512-roundtrip vs-F1 framediff=%d\n", smk9rdiff);
+    CHECK(smk9rdiff == 0, "SKM9: the 512 round-trip frame is BYTE-IDENTICAL to F1 (the dedicated group survived TWO resize rebuilds)");
+    CHECK(nh3d_error_gen() == skmgen0, "SKM9 error counter clean after the 512 resize rebuild");
+    // Terminal hygiene: the standing knob defaults restored (idempotent).
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKM9 PCF off restore rc");
+    CHECK(nh3d_shadow_set_light_3d(smk_L) == 0, "SKM9 light restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "SKM9 volume restore rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKM9 bias restore rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKM9 skin texon off restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKM9 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKM9 unlit off restore rc");
+    CHECK(nh3d_error_gen() == skmgen0, "SKM9 error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

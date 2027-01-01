@@ -581,7 +581,9 @@ namespace scene.editor
 // whole-row floor for props (34); (b) THUMB FALLS THROUGH - a press over the
 // thumb keeps resolving the row behind it byte-identically (R150/R152 made
 // the thumb passive; thumb-drag is the natural future gesture but collides
-// with row-select until then); (c) INTERCEPTION - the CLICK router checks
+// with row-select until then - SUPERSEDED IN PART 35 for the DRAG path: a
+// zero-move TAP still falls through byte-identically, a MOVING press now
+// grabs the thumb and scrolls continuously); (c) INTERCEPTION - the CLICK router checks
 // the band BEFORE the row mapper / zone resolver (a track-band press pages
 // instead of selecting the row behind it; the R152 note's tree case is the
 // motivating one), and the DBLCLICK router gates the tree branch too (the
@@ -639,6 +641,69 @@ namespace scene.editor
 // NEUTRALITY: witnessed on every run. Scenarios BO/BP/BQ witness the tree
 // paging chain, the focus model across all three panes, and the mid-play
 // exemption.
+//
+// SCROLLBAR THUMB-DRAG GESTURE (Arc D deepening part 35): the LAST missing
+// scrollbar interaction (the gap list's post-R154 item) - press the thumb,
+// drag, continuous scroll. THE EVENT CHANNEL (investigated - the crux): pkg/ui's
+// drag-grip stack IS the pointer-move channel for a LEFT press - se_ptr_reply's
+// Pass gate hands the press to the engine's grip machinery, the on_drag surface
+// delivers the Start/Move/End/Cancel lifecycle as DragEv acts, and while the
+// grip is live the engine consumes Move events BEFORE the input-handler path
+// (the R14 finding - armed drags never interleave hover acts). NO new channel
+// was wired: the gesture rides the EXISTING DragEv act family (120-123) with a
+// new gesture KIND (SE_DRAG_KIND_SBTHUMB) resolved at dispatch (no new opcodes -
+// the kind discriminates at the play-lock gate + the dispatch switch; the
+// DragState's existing pane/base/start_x/start_y fields carry the grab state -
+// no new fields). THE CARVE (the R153 policy change): the THUMB band flips from
+// FALL-THROUGH to INTERCEPT at ROUTE time - se_ptr_reply classifies the press
+// through the core's se_sb_thumb_pane (the composite classifier over the THREE
+// per-pane band getters - ONE thumb source of truth shared with the Start-grab
+// gate + the focus adoption) and PASSES a LEFT press on a painted THUMB band;
+// the TRACK bands keep Send-ing to the click router's page-step (the gate is
+// thumb-exact - R153's witnessed page-steps stay byte-identical). CLICK-VS-DRAG
+// DISAMBIGUATION (documented decision): a ZERO-MOVE press+release on the thumb
+// falls back to the CLICK router at the release point (the drag-END tap
+// recursion - the key family's part-14 precedent verbatim), whose THUMB band
+// resolves the row/zone behind it EXACTLY as pre-part-35 (the passive-indicator
+// TAP decision stands; only MOVEMENT activates the drag - the neutrality
+// harness proved the four existing thumb-press scenarios flip at the MARKER
+// level only: two recognition lines added, every outcome marker + BMP
+// byte-identical). DRAG MECHANICS: START captures the pane + the baseline
+// scroll offset + the grab point; every MOVE applies LIVE (the splitter
+// family's live-geometry shape - scroll is view-only chrome state, no
+// commit-at-END granularity); END closes. SCROLL MAPPING (documented
+// decision): grab-offset-relative (the native convention - the grab point
+// stays under the cursor, no jump): offset = base + dy*smax/span through the
+// core's se_sb_drag_offset (span = se_sb_drag_span(track_h, thumb_h), clamped
+// both ends, stale-base clamp included; integer division truncates toward
+// zero - oracle-pinned), and the wheel accumulator MIRRORS the new offset (a
+// dragged window must not snap back - the R153 acc-mirror precedent verbatim).
+// FOCUS: a thumb drag IS an explicit pane interaction - on()'s DragEv START
+// arm adopts kbd_pane through the core se_kbd_scrollable gate (the R154 focus
+// model extended to the gesture; the bs_focus run witnesses the props
+// adoption - the THIRD focus setter beside the click-degrade + wheel). The
+// route-time mirror (State.sbm - the core's SeSbMirror) syncs beside every
+// st.lay sync (the R134 batch-shape lesson: acts drain only after routing, so
+// the mirror cannot go stale mid-batch); zeros fail closed (an unsynced
+// mirror classifies NOTHING - the press takes the pre-part-35 path). PLAY-
+// LOCK: pure view state - the lock gate discriminates the gesture kind (a
+// START over a thumb band + the MOVE/END/CANCEL twins of an armed SBTHUMB
+// join the exemption; splitter/key/handle/blend drags stay authoring-intent
+// refusals - the uniformity contract). HEDIT CORNER (documented): the route-
+// time gates keep their order (lmode splitter, hedit timeline, THEN thumb),
+// but the DISPATCH resolver tries the thumb family FIRST (chrome beats
+// content) - a >7-track clip's bar column wins the drag even in handle-edit
+// mode (no existing scenario witnesses that corner: the hedit drags never
+// touch x 952..955). DBLCLICK-ON-THUMB (witnessed edge): two rapid thumb
+// presses deliver two independent tap lifecycles (each Passed press never
+// queues MenuClickAt, so the pair gate never fires - no rename-overlay mix;
+// the double-select is idempotent). GRAB-HIGHLIGHT/ghost-marker UX: OUT of
+// scope (the separate follow-up - the live geometry IS the feedback this
+// round, the part-14 drag-indicator deferral's documented shape). DOC
+// NEUTRALITY: every run saves byte-identically (the playlock cmps pin it).
+// Scenarios BR/BS/BT witness the tree/props/timeline drags (continuous
+// mapping, clamps, tap fall-through, acc mirror, focus, mid-play exemption,
+// small-seed fail-closed, determinism).
 
 @derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
 
@@ -870,6 +935,16 @@ const SE_DRAG_KIND_BLENDEDGE: u64 = 4u64
 // snapshot per gesture) and rides the same provisional DragState fields for the
 // live-preview render (the renderer paints the shade at p_start/p_dur mid-drag).
 const SE_DRAG_KIND_BLENDBODY: u64 = 5u64
+// Arc D deepening part 35: the SCROLLBAR THUMB kind - a LEFT press on any
+// painted scrollbar thumb band grabs the thumb and scrolls its pane's row
+// window CONTINUOUSLY (grab-offset-relative mapping through the core's
+// se_sb_drag_offset; every MOVE applies LIVE like the splitter family -
+// scroll is view-only chrome state, no commit-at-END granularity). Unlike
+// the authoring kinds it needs NO armed mode (the band classifier is the
+// gate) and it joins the play-lock EXEMPTION (pure view state - the
+// SCROLL_*/PAGE_* family contract); a zero-move tap falls back to the
+// click router (the R153 fall-through preserved byte-identically).
+const SE_DRAG_KIND_SBTHUMB: u64 = 6u64
 /// DragEvent kind words (the on_drag handler's mapping input; mirrors
 /// pkg/ui's DragKind Start/Move/End/Cancel order).
 const SE_DRAG_EV_START: u64 = 0u64
@@ -1022,6 +1097,16 @@ const SE_SLOT: u32 = 1u32
     /// mutation, no undo, live mid-play. All POD - State stays Copy (the m2
     /// lesson).
     kbd_pane: u64
+    /// Scrollbar-band mirror (Arc D deepening part 35): the six route-time
+    /// geometry values the handler-side thumb classifier rides (the core's
+    /// SeSbMirror - tv/ts/np/ps/tln/tls), synced beside every st.lay sync
+    /// (every drain that can mutate the scroll windows / selection /
+    /// collapse set). The se_ptr_reply Pass gate + the se_drag_reply Start
+    /// grab gate + on()'s drag-focus adoption all read it (ONE mirror, ONE
+    /// resolution shape - se_sb_mirror_of). Zeros fail closed (an unsynced
+    /// mirror classifies NOTHING - the press takes the pre-part-35 path).
+    /// All POD - State stays Copy (the m2 lesson).
+    sbm: niubee.runtime.SeSbMirror
     /// Packed UI action queue (nav + edit), FIFO within a frame; the loop
     /// drains it through se_run_cmd in order after each poll batch.
     act_q: [u64; 16]
@@ -1034,7 +1119,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn st_new() -> State {
-    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, ctx_pane: 0u64, ctx_x: 0u64, ctx_y: 0u64, pan_active: false, pan_x: 0i64, pan_y: 0i64, pan_lx: 0u64, pan_ly: 0u64, dbl_pair: false, kbd_pane: niubee.runtime.SE_PANE_TREE, act_q: [0u64; 16], act_qn: 0u64 }
+    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, ctx_pane: 0u64, ctx_x: 0u64, ctx_y: 0u64, pan_active: false, pan_x: 0i64, pan_y: 0i64, pan_lx: 0u64, pan_ly: 0u64, dbl_pair: false, kbd_pane: niubee.runtime.SE_PANE_TREE, sbm: niubee.runtime.se_sb_mirror_new(), act_q: [0u64; 16], act_qn: 0u64 }
 }
 
 /// Push one packed action onto the State queue (drop on overflow).
@@ -1369,6 +1454,59 @@ fn st_sync(mut s: State, sess: niubee.runtime.EditorSession) {
     s.sel = sess.selected
     s.n_nodes = sess.doc.nodes.len()
     s.dirty = sess.dirty
+}
+
+/// The six scrollbar-band mirror values from the AUTHORITATIVE session
+/// (Arc D deepening part 35): ONE resolution shape shared by the sync
+/// helper (st_sync_sb - the route-time mirror) and the dispatch-side live
+/// classifier (se_sb_thumb_pane_live - the play-lock gate + the START
+/// resolver read the live sess/eui, never the mirror). Each value mirrors
+/// its consumer's own measure exactly: tv rides the click router's visible-
+/// row walk, np the props interception's selected-node prop count, tln the
+/// timeline interception's UNCAPPED active-clip track count (the same
+/// nested resolution the SE_APP_CLICK router runs - element-wise identical
+/// inputs, so the classifier can never disagree with the paint gate).
+fn se_sb_mirror_of(sess: niubee.runtime.EditorSession, eui: EditorUi) -> niubee.runtime.SeSbMirror {
+    let tv = niubee.runtime.se_visible_rows(sess.doc, eui.collapsed.clone()).len()
+    let np = 0u64
+    if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
+        np = niubee.runtime.se_props_of(sess.doc, sess.selected).len()
+    }
+    let tln = 0u64
+    if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
+        let nname = sess.doc.nodes[sess.selected].name.clone()
+        let active = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+        if active.len() > 0u64 {
+            let ci = se_clip_index_of(sess, nname, active)
+            if ci >= 0i64 {
+                tln = sess.doc.anims[ci.to_u64()].tracks.len()
+            }
+        }
+    }
+    return niubee.runtime.SeSbMirror { tv: tv, ts: eui.tree_scroll, np: np, ps: eui.prop_scroll, tln: tln, tls: eui.tl_scroll }
+}
+
+/// Sync the scrollbar-band mirror (Arc D deepening part 35): call beside
+/// every st.lay sync site (every drain that can mutate the scroll windows,
+/// the selection or the collapse set refreshes it; the R134 batch-shape
+/// lesson - acts drain only after every event routes, so the mirror cannot
+/// go stale mid-batch). The handler-side classifiers (se_ptr_reply's Pass
+/// gate, se_drag_reply's Start grab gate, on()'s drag-focus adoption) read
+/// it at ROUTE time; zeros fail closed (an unsynced mirror classifies
+/// NOTHING - the press takes the pre-part-35 path).
+fn st_sync_sb(mut s: State, sess: niubee.runtime.EditorSession, eui: EditorUi) {
+    s.sbm = se_sb_mirror_of(sess, eui)
+}
+
+/// Live thumb-band classification (Arc D deepening part 35): the core's
+/// se_sb_thumb_pane composed over the AUTHORITATIVE session geometry (the
+/// dispatch-side consumers - the play-lock gate + the START resolver - read
+/// the live sess/eui, never the route-time mirror; the mirror equals it
+/// within a batch by construction - acts drain only after routing). Pure
+/// delegation to the ONE core predicate.
+fn se_sb_thumb_pane_live(sess: niubee.runtime.EditorSession, eui: EditorUi, x: u64, y: u64) -> u64 {
+    let m = se_sb_mirror_of(sess, eui)
+    return niubee.runtime.se_sb_thumb_pane(eui.layout, m, x, y)
 }
 
 fn se_op_name(op: u64) -> str {
@@ -1711,7 +1849,28 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     // stands documented: the play pane renders through the play plan's OWN vp
     // (se_r_preview_play), so a mid-play pan arms/persists but only reaches
     // the STATIC preview raster after STOP.
-    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || (op >= SE_APP_PSEUDO_BASE && op != SE_APP_CLICK && op != SE_APP_SCROLL_TL && op != SE_APP_SCROLL_PROPS && op != SE_APP_SCROLL_TREE && op != SE_APP_PAGE_TL && op != SE_APP_PAGE_PROPS && op != SE_APP_PAGE_TREE && op != SE_APP_KBD_PAGE_TL && op != SE_APP_KBD_PAGE_PROPS && op != SE_APP_KBD_PAGE_TREE && op != SE_APP_BTN_RIGHT && op != SE_APP_BTN_MIDDLE && op != SE_APP_PAN_END)) {
+    // Thumb-drag play-lock exemption (Arc D deepening part 35): the
+    // scrollbar thumb-drag is PURE view state (it mutates the eui.*_scroll/
+    // *_acc row windows through the drag dispatch, never the doc - the
+    // SCROLL_*/PAGE_* exemption family contract extended to the gesture).
+    // The four drag acts (120-123) sit in the blanket-locked pseudo range
+    // WITHOUT a static exemption (splitter/key/handle/blend drags stay
+    // authoring-intent refusals), so the gate discriminates the GESTURE
+    // KIND here: a START whose press point classifies a THUMB band (the
+    // LIVE geometry - the same predicate the dispatch resolver rides) is
+    // exempt; the MOVE/END/CANCEL twins follow the armed gesture's kind
+    // (eui.drg.kind - set at START, stable through the gesture). Fail-
+    // closed direction: an unrecognized kind stays locked, and a non-thumb
+    // START keeps the uniform reason=playing refusal.
+    let sb_exempt = false
+    if op == SE_APP_DRAG_START {
+        let tp = se_sb_thumb_pane_live(sess, eui, cmd.num.to_u64(), cmd.py.to_u64())
+        if tp != niubee.runtime.SE_PANE_COUNT { sb_exempt = true }
+    }
+    if op == SE_APP_DRAG_MOVE || op == SE_APP_DRAG_END || op == SE_APP_DRAG_CANCEL {
+        if eui.drg.kind == SE_DRAG_KIND_SBTHUMB { sb_exempt = true }
+    }
+    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || (op >= SE_APP_PSEUDO_BASE && op != SE_APP_CLICK && op != SE_APP_SCROLL_TL && op != SE_APP_SCROLL_PROPS && op != SE_APP_SCROLL_TREE && op != SE_APP_PAGE_TL && op != SE_APP_PAGE_PROPS && op != SE_APP_PAGE_TREE && op != SE_APP_KBD_PAGE_TL && op != SE_APP_KBD_PAGE_PROPS && op != SE_APP_KBD_PAGE_TREE && op != SE_APP_BTN_RIGHT && op != SE_APP_BTN_MIDDLE && op != SE_APP_PAN_END && !sb_exempt)) {
         let opname = se_op_name(op)
         say("[se] refused op=${opname} reason=playing\n")?
         return niubee.runtime.SE_REFUSED
@@ -3218,6 +3377,37 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         let x = cmd.num.to_u64()
         let y = cmd.py.to_u64()
         if op == SE_APP_DRAG_START {
+            // Thumb family (Arc D deepening part 35): NO mode gate - a LEFT
+            // press on ANY painted scrollbar THUMB band grabs the thumb and
+            // scrolls its pane CONTINUOUSLY. The family sits AHEAD of the
+            // mode families because the timeline bar's column overlaps the
+            // hedit key-drag pane (chrome beats content: a >7-track clip's
+            // bar wins its column even in handle-edit mode; the splitter
+            // zones never overlap a bar column, so lmode is unaffected).
+            // The classifier rides the LIVE geometry (se_sb_thumb_pane_live -
+            // the SAME predicate the play-lock gate + the route-time Pass
+            // gate ride: ONE thumb source of truth). The grab captures the
+            // pane + the baseline scroll offset (base - the MOVE mapping's
+            // anchor) + the grab point (start_x/start_y); the MOVEs map the
+            // pointer onto a continuous offset (se_sb_drag_offset,
+            // grab-relative); END closes - a zero-move tap falls back to the
+            // click router (the R153 fall-through preserved byte-identically).
+            let tp = se_sb_thumb_pane_live(sess, eui, x, y)
+            if tp != niubee.runtime.SE_PANE_COUNT {
+                let base = 0u64
+                if tp == niubee.runtime.SE_PANE_TREE { base = eui.tree_scroll }
+                if tp == niubee.runtime.SE_PANE_PROPS { base = eui.prop_scroll }
+                if tp == niubee.runtime.SE_PANE_TIMELINE { base = eui.tl_scroll }
+                drg_reset(mut eui.drg)
+                eui.drg.active = true
+                eui.drg.kind = SE_DRAG_KIND_SBTHUMB
+                eui.drg.pane = tp
+                eui.drg.base = base
+                eui.drg.start_x = x
+                eui.drg.start_y = y
+                say("[se] drag start kind=sbthumb pane=${se_pane_label(tp)} base=${base}\n")?
+                return niubee.runtime.SE_OK
+            }
             // Splitter family: lmode + a live zone under the press.
             if eui.rsz.active {
                 let zone = niubee.runtime.se_splitter_at(eui.layout, x, y)
@@ -3657,6 +3847,60 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                 say("[se] drag move kind=splitter zone=${se_split_label(eui.drg.zone)} pane=${se_pane_label(eui.drg.pane)} dim=${se_dim_label(eui.drg.dim)} from=${from} to=${to}\n")?
                 return niubee.runtime.SE_OK
             }
+            if eui.drg.kind == SE_DRAG_KIND_SBTHUMB {
+                // Thumb family (Arc D deepening part 35): CONTINUOUS scroll -
+                // every MOVE maps the pointer's y onto the pane's row window
+                // through the grab-relative core mapping (se_sb_drag_offset:
+                // base + dy*smax/span, clamped both ends; the grab point
+                // stays under the cursor - the native convention, no jump).
+                // The offset lands LIVE (the splitter family's live-geometry
+                // shape - scroll is view-only chrome state, no commit-at-END
+                // granularity) and MIRRORS the wheel accumulator (a dragged
+                // window must not snap back on the next wheel event - the
+                // R153 page-step's acc-mirror precedent verbatim). The
+                // geometry recomputes from the LIVE session each MOVE (the
+                // doc is untouched through a view-only drag - stable by
+                // construction; the mirror shape is the ONE resolution the
+                // START resolver + the route-time gates ride).
+                let m = se_sb_mirror_of(sess, eui)
+                let from = 0u64
+                let ns = 0u64
+                let smax = 0u64
+                let span = 0u64
+                if eui.drg.pane == niubee.runtime.SE_PANE_TREE {
+                    let th = niubee.runtime.se_tree_thumb_h(m.tv)
+                    span = niubee.runtime.se_sb_drag_span(niubee.runtime.se_tree_sb_track_h(), th)
+                    smax = niubee.runtime.se_tree_scroll_max(m.tv)
+                    from = eui.tree_scroll
+                    let dy = y.to_i64() - eui.drg.start_y.to_i64()
+                    ns = niubee.runtime.se_sb_drag_offset(eui.drg.base, dy, span, smax)
+                    eui.tree_scroll = ns
+                    eui.tree_acc = ns.to_f32()
+                } else if eui.drg.pane == niubee.runtime.SE_PANE_PROPS {
+                    let nf = niubee.runtime.se_field_list().len()
+                    let th = niubee.runtime.se_props_thumb_h(nf, m.np)
+                    span = niubee.runtime.se_sb_drag_span(niubee.runtime.se_props_sb_track_h(), th)
+                    smax = niubee.runtime.se_prop_scroll_max(nf, m.np)
+                    from = eui.prop_scroll
+                    let dy = y.to_i64() - eui.drg.start_y.to_i64()
+                    ns = niubee.runtime.se_sb_drag_offset(eui.drg.base, dy, span, smax)
+                    eui.prop_scroll = ns
+                    eui.prop_acc = ns.to_f32()
+                } else {
+                    // TIMELINE (the armed pane is one of the three by
+                    // construction - START only arms TREE/PROPS/TIMELINE).
+                    let th = niubee.runtime.se_tl_thumb_h(m.tln, eui.layout)
+                    span = niubee.runtime.se_sb_drag_span(niubee.runtime.se_tl_sb_track_h(eui.layout), th)
+                    smax = niubee.runtime.se_tl_scroll_max(m.tln)
+                    from = eui.tl_scroll
+                    let dy = y.to_i64() - eui.drg.start_y.to_i64()
+                    ns = niubee.runtime.se_sb_drag_offset(eui.drg.base, dy, span, smax)
+                    eui.tl_scroll = ns
+                    eui.tl_acc = ns.to_f32()
+                }
+                say("[se] drag move kind=sbthumb pane=${se_pane_label(eui.drg.pane)} from=${from} to=${ns} max=${smax}\n")?
+                return niubee.runtime.SE_OK
+            }
             if eui.drg.kind == SE_DRAG_KIND_HANDLE {
                 // Handle family: MOVE parks (the offset commits at END - one
                 // SNAP entry per gesture, not per frame). The pending target
@@ -3841,6 +4085,36 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             say("[se] refused op=dragend kind=${klabel} node=${b_node} clips=${b_ca}/${b_cb} reason=refused\n")?
             return niubee.runtime.SE_REFUSED
         }
+        // Thumb family END (Arc D deepening part 35): the geometry is already
+        // LIVE (every MOVE applied - the splitter family's shape); END just
+        // closes the gesture (view-only chrome state - no undo, the scroll
+        // family's policy). The ZERO-MOVE TAP carve preserves R153's witnessed
+        // fall-through byte-identically: a press+release without movement falls
+        // back to the CLICK router at the release point (== the press point),
+        // whose THUMB band resolves the row/zone behind it EXACTLY as pre-
+        // part-35 (the bl_thumb shape: tree selects the row behind, timeline
+        // seeks, props opens the field editor - the passive-indicator tap
+        // decision stands; only MOVEMENT activates the drag). The key family's
+        // tap-fallback precedent verbatim (the SE_APP_CLICK recursion shape).
+        if kind == SE_DRAG_KIND_SBTHUMB {
+            let s_x = eui.drg.start_x
+            let s_y = eui.drg.start_y
+            let moved = x != s_x || y != s_y
+            let pane = eui.drg.pane
+            let plabel = se_pane_label(pane)
+            let fin = 0u64
+            if pane == niubee.runtime.SE_PANE_TREE { fin = eui.tree_scroll }
+            if pane == niubee.runtime.SE_PANE_PROPS { fin = eui.prop_scroll }
+            if pane == niubee.runtime.SE_PANE_TIMELINE { fin = eui.tl_scroll }
+            drg_reset(mut eui.drg)
+            if !moved {
+                say("[se] drag end kind=sbthumb tap pane=${plabel}\n")?
+                let cc = niubee.runtime.SeCommand { op: SE_APP_CLICK, a: "".clone(), b: "".clone(), num: x.to_f32(), py: y.to_f32(), pz: 0.0f32 }
+                return se_run_cmd(mut sess, cc, mut meshes, mut eui)?
+            }
+            say("[se] drag end kind=sbthumb pane=${plabel} final=${fin}\n")?
+            return niubee.runtime.SE_OK
+        }
         // Key family END: grab identity + movement decide the outcome.
         let g_node = eui.drg.node.clone()
         let g_clip = eui.drg.clip.clone()
@@ -3997,6 +4271,15 @@ fn se_clamp_coord(v: f32, hi: u64) -> u64 {
 /// owned it silently. Fail-safe direction: an unrecognized button can NEVER
 /// reach the left-click family; the exhaustive ui.Button match forces a
 /// compile-time decision if pkg/ui ever grows a variant.
+/// THUMB-DRAG INTERCEPTION (Arc D deepening part 35): a THIRD Pass gate joins
+/// the lmode/hedit pair - a LEFT press on ANY painted scrollbar THUMB band
+/// (the core's se_sb_thumb_pane over the sb mirror) PASSES so the engine's
+/// grip machinery owns it (the R153 fall-through carve: the thumb becomes
+/// ACTIVE for dragging; a zero-move tap still resolves the row behind it
+/// through the drag-END tap recursion - the bl_thumb shape preserved). The
+/// TRACK bands keep Send-ing to the click router's page-step (thumb-exact
+/// gate); non-thumb presses take the byte-identical path below; an unsynced
+/// (zero) mirror fails closed to it.
 /// DOUBLE-CLICK (Arc D deepening part 31): the Down arm binds the event's
 /// `clicks` field too - pkg/ui's InputClickTracker counts consecutive presses
 /// of the same button on the same node within 400ms and 4pt (INPUT_CLICK_-
@@ -4011,7 +4294,7 @@ fn se_clamp_coord(v: f32, hi: u64) -> u64 {
 /// shape). A non-left press never reaches the cl consumer (the BtnAt branch
 /// sits ahead), and pkg/ui's own button keying resets the counter across
 /// buttons anyway - the two layers agree by construction.
-fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool) -> ui.Reply<Msg> {
+fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool, sb: niubee.runtime.SeSbMirror) -> ui.Reply<Msg> {
     match ev.kind {
         .Down { button, clicks } => {
             if ev.x >= 0.0f32 && ev.x < SE_WIN_W.to_f32() && ev.y >= 0.0f32 && ev.y < SE_WIN_H.to_f32() {
@@ -4029,6 +4312,22 @@ fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, he
                     return ui.Reply.Pass
                 }
                 if hedit && niubee.runtime.se_layout_hit_test(lay, xi, yi) == niubee.runtime.SE_PANE_TIMELINE {
+                    return ui.Reply.Pass
+                }
+                // Thumb-drag interception (Arc D deepening part 35): a LEFT
+                // press on ANY painted scrollbar THUMB band PASSES so the
+                // engine's drag-grip machinery owns it (the R153 fall-through
+                // CARVE - the thumb becomes ACTIVE for dragging). The TRACK
+                // bands keep Send-ing to the click router's page-step (this
+                // gate is thumb-exact), and a zero-move tap still falls back
+                // to row-select through the drag-END tap recursion (the
+                // bl_thumb shape preserved byte-identically). The classifier
+                // rides the SAME core predicate the dispatch resolver + the
+                // play-lock gate ride (se_sb_thumb_pane over the Copy mirror
+                // - fresh within the poll batch, the R134 batch-shape
+                // lesson). Non-thumb presses take the byte-identical R133
+                // path below; an unsynced (zero) mirror fails closed to it.
+                if niubee.runtime.se_sb_thumb_pane(lay, sb, xi, yi) != niubee.runtime.SE_PANE_COUNT {
                     return ui.Reply.Pass
                 }
                 // Part 15: EVERY in-window press now queues MenuClickAt - the
@@ -4123,7 +4422,12 @@ fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, he
 /// Start -> Move -> End intact for every batch shape; the dispatch's
 /// inactive-gesture no-op arms cover the fail-safe paths. Coordinates clamp
 /// into the window band (se_clamp_coord - captured moves may leave it).
-fn se_drag_reply(ev: ui.DragEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool) -> Option<Msg> {
+/// PART 35: the Start grab predicate gained the thumb-band clause (the SAME
+/// se_sb_thumb_pane the se_ptr_reply Pass gate rides - ONE predicate, the two
+/// read the same mirrors within one draw), so a Passed thumb press always
+/// finds its Start acceptable; the SBTHUMB kind then resolves at dispatch
+/// (the pane + baseline + grab point ride the existing DragState fields).
+fn se_drag_reply(ev: ui.DragEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool, sb: niubee.runtime.SeSbMirror) -> Option<Msg> {
     match ev.kind {
         .Start => {
             if !(ev.x >= 0.0f32 && ev.x < SE_WIN_W.to_f32() && ev.y >= 0.0f32 && ev.y < SE_WIN_H.to_f32()) {
@@ -4131,8 +4435,13 @@ fn se_drag_reply(ev: ui.DragEvent, lay: niubee.runtime.SeLayout, lmode: bool, he
             }
             let xi = ev.x.to_u64()
             let yi = ev.y.to_u64()
+            // Part 35: the thumb-band predicate joins the grab set (the SAME
+            // core classifier the se_ptr_reply Pass gate rides - a Passed
+            // thumb press always finds its Start acceptable; the guard stays
+            // fail-safe defense for direct dispatch callers).
             let grab = (lmode && niubee.runtime.se_splitter_at(lay, xi, yi) != niubee.runtime.SE_SPLIT_NONE)
                 || (hedit && niubee.runtime.se_layout_hit_test(lay, xi, yi) == niubee.runtime.SE_PANE_TIMELINE)
+                || (niubee.runtime.se_sb_thumb_pane(lay, sb, xi, yi) != niubee.runtime.SE_PANE_COUNT)
             if !grab { return Option<Msg>.None }
             return Option<Msg>.Some(.DragEv { kind: SE_DRAG_EV_START, x: xi, y: yi })
         }
@@ -4317,8 +4626,14 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         let lay0 = s.lay
         let lmode0 = s.lmode
         let hedit0 = s.hedit
-        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down).with(ui.InputMask.Flag.Move).with(ui.InputMask.Flag.Wheel).with(ui.InputMask.Flag.Up), |move e| se_ptr_reply(e, lay0, lmode0, hedit0))
-        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { se_drag_reply(ev, lay0, lmode0, hedit0) })
+        // Scrollbar-band mirror (Arc D deepening part 35): the thumb-drag
+        // Pass gate + Start grab predicate read it beside the layout mirror
+        // (synced after every drain - fresh within a poll batch; the R134
+        // batch-shape lesson). Zeros fail closed (an unsynced mirror
+        // classifies NOTHING - the pre-part-35 path).
+        let sbm0 = s.sbm
+        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down).with(ui.InputMask.Flag.Move).with(ui.InputMask.Flag.Wheel).with(ui.InputMask.Flag.Up), |move e| se_ptr_reply(e, lay0, lmode0, hedit0, sbm0))
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { se_drag_reply(ev, lay0, lmode0, hedit0, sbm0) })
     }
 }
 
@@ -4424,6 +4739,7 @@ fn se_drag_kind_label(kind: u64) -> str {
     if kind == SE_DRAG_KIND_HANDLE { return "handle".clone() }
     if kind == SE_DRAG_KIND_BLENDEDGE { return "blendedge".clone() }
     if kind == SE_DRAG_KIND_BLENDBODY { return "blendbody".clone() }
+    if kind == SE_DRAG_KIND_SBTHUMB { return "sbthumb".clone() }
     return "none".clone()
 }
 
@@ -4773,7 +5089,20 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // handler delivers the engine's DragEvent lifecycle; the kind maps to
         // its pseudo-op and the window-space point rides the ClickAt-style
         // x * 1000 + y payload (the drain decodes with integer division).
+        // Thumb-drag focus adoption (Arc D deepening part 35): a drag START
+        // whose press point classifies a THUMB band IS an explicit pane
+        // interaction - the focused pane follows (the R154 focus model
+        // extended to the gesture; the se_kbd_scrollable gate fails closed
+        // for any non-pane result). Splitter/key/handle/blend starts classify
+        // SE_PANE_COUNT (their points never sit on a thumb band) and adopt
+        // NOTHING - byte-identical. Route-time State mutation (the R147
+        // batch-shape owner); the mirror equals the authoritative geometry
+        // within the batch (acts drain only after every event routes).
         .DragEv { kind, x, y } => {
+            if kind == SE_DRAG_EV_START {
+                let fp = niubee.runtime.se_sb_thumb_pane(s.lay, s.sbm, x, y)
+                if niubee.runtime.se_kbd_scrollable(fp) { s.kbd_pane = fp }
+            }
             let dop = if kind == SE_DRAG_EV_START { SE_APP_DRAG_START } else { if kind == SE_DRAG_EV_MOVE { SE_APP_DRAG_MOVE } else { if kind == SE_DRAG_EV_END { SE_APP_DRAG_END } else { SE_APP_DRAG_CANCEL } } }
             st_push_act(mut s, dop, x * 1000u64 + y)
         }
@@ -5150,6 +5479,7 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
             if rc == niubee.runtime.SE_OK { msg = "OK ${opname}".clone() } else { msg = "REFUSED ${opname}".clone() }
             st.req = SE_REQ_NONE
             st_sync(mut st, sess)
+            st_sync_sb(mut st, sess, eui)
         }
         // Drain the packed UI action queue (inline edit ops; nav joins in
         // stage 3) IN ORDER through the same dispatch the script hook uses -
@@ -5185,6 +5515,7 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         // can mutate the layout (layoutset / splitter drags).
         st.lay = eui.layout
         st_sync(mut st, sess)
+        st_sync_sb(mut st, sess, eui)
         // Render the editor frame and upload it through the external slot.
         let pv = se_play_view(eui.play)
         let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
@@ -5225,6 +5556,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             return 1u8
         }
         st_sync(mut st, sess)
+        st_sync_sb(mut st, sess, eui)
     }
     let script_path = std.sys.Env.var("NIUBEE_SCENE_EDITOR_SCRIPT") ?? ""
     if script_path.len() == 0u64 {
@@ -5334,6 +5666,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.lmode = eui.rsz.active
             st.lay = eui.layout
             st_sync(mut st, sess)
+            st_sync_sb(mut st, sess, eui)
             // The drain mutated app state OUTSIDE App.on (the act queue is
             // app-level); Scene.invalidate is the documented remedy for
             // exactly that shape - it discards the staged draft and schedules
@@ -5397,6 +5730,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.lmode = eui.rsz.active
             st.lay = eui.layout
             st_sync(mut st, sess)
+            st_sync_sb(mut st, sess, eui)
             scene.invalidate()
             if dout.refuses > 0u64 {
                 say("[se] refused line=${i} op=hover rc=1\n")?
@@ -5467,6 +5801,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.lmode = eui.rsz.active
             st.lay = eui.layout
             st_sync(mut st, sess)
+            st_sync_sb(mut st, sess, eui)
             scene.invalidate()
             if dout.refuses > 0u64 {
                 say("[se] refused line=${i} op=scroll rc=1\n")?
@@ -5508,6 +5843,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.lmode = eui.rsz.active
             st.lay = eui.layout
             st_sync(mut st, sess)
+            st_sync_sb(mut st, sess, eui)
             // Same external-mutation remedy as the pointer hook above.
             scene.invalidate()
             if dout.refuses > 0u64 {
@@ -5631,6 +5967,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 st.lmode = eui.rsz.active
                 st.lay = eui.layout
                 st_sync(mut st, sess)
+                st_sync_sb(mut st, sess, eui)
                 scene.invalidate()
                 if dout.refuses > 0u64 {
                     say("[se] refused line=${i} op=drag rc=1\n")?
@@ -5663,6 +6000,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.lmode = eui.rsz.active
             st.lay = eui.layout
             st_sync(mut st, sess)
+            st_sync_sb(mut st, sess, eui)
             scene.invalidate()
             if dout.refuses > 0u64 {
                 say("[se] refused line=${i} op=drag rc=1\n")?
@@ -5699,6 +6037,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             st.lay = eui.layout
             st_sync(mut st, sess)
+            st_sync_sb(mut st, sess, eui)
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
             let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })

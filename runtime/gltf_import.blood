@@ -164,8 +164,16 @@ namespace niubee.runtime
 //   textureInfo names - uv1 - instead of side-effect-mutating the shared
 //   uv0; see the KHR EXTENSIONS + MATERIAL SLOTS notes); the scale/strength
 //   RANGE validation remains deferred.
-// - Mipmaps: OUT (png_decode / jpeg_decode are single-level; the host lane
-//   samples level 0).
+// - Mipmaps: LANDED part 31 on the IMPORT side - every decoded texture now
+//   carries its full area-average box-filter chain (GltfTex.mips, levels
+//   1..N; generation is post-decode and FORMAT-AGNOSTIC - one code path
+//   serving PNG/JPEG/WebP/VP8 alike, the decode lanes themselves stay
+//   single-level by contract) and gltf_sampler_mip_pair derives the
+//   WebGPU-style (minFilter, mipmapFilter) pair from the raw minFilter.
+//   CONSUMPTION remains follow-up: the sw3d CPU lane samples level 0 only
+//   (sw_mip_degrade unchanged - byte-identical renders) and the host upload
+//   lane samples level 0 with its fixed sampler until a host-side mipmap
+//   parameter lands. See the MIPMAP GENERATION banner at the file bottom.
 // ---------------------------------------------------------------------------
 // KHR EXTENSIONS (curated set - Arc A deepening part 4)
 // ---------------------------------------------------------------------------
@@ -1094,13 +1102,31 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
     pub strength: f32
 }
 
+/// One GENERATED mipmap level (part 31): the area-average box-filter
+/// downsample of the previous level at half dimensions (floor-halving chain,
+/// see the MIPMAP GENERATION banner). Row-major RGBA8, w*h*4 bytes, same
+/// pixel order convention as GltfTex.rgba (top row first, no flip). Levels
+/// live OUTSIDE the record's `rgba` (level 0 stays the decode output
+/// byte-identical - the chain is ADDITIVE); a consumer that samples LODs
+/// reads level k from mips[k-1] (mips[0] is the FIRST GENERATED level, not
+/// level 0). Empty iff the source cannot halve (1x1 / any dimension 1) or
+/// the decode produced no pixels.
+pub struct GltfMip {
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
 /// One extracted texture image: decoded RGBA8 pixels (w*h*4 bytes, row-major,
 /// top row first - PNG row order == engine UV v order, no flip) plus the raw
 /// glTF sampler enums (spec defaults applied when the texture references no
 /// sampler). Consumers: the sw3d lane takes `rgba` as its atlas directly; the
 /// host upload lane takes it as nh_upload_atlas pixel bytes (RGBA8). Sampler
 /// APPLICATION on the host is a documented follow-up (the host sampler is
-/// fixed LINEAR/LINEAR + repeat today).
+/// fixed LINEAR/LINEAR + repeat today). Part 31: the record ALSO carries the
+/// generated mipmap chain (`mips`, levels 1..N) - see the MIPMAP GENERATION
+/// banner; the CPU sw3d lane ignores it (single-level sampling unchanged) and
+/// the host upload lane consumes it once a host-side mipmap parameter lands.
 pub struct GltfTex {
     pub w: u64
     pub h: u64
@@ -1110,9 +1136,21 @@ pub struct GltfTex {
     pub wrap_s: i64
     pub wrap_t: i64
     /// Raw glTF filter enums: mag in {9728 nearest, 9985 linear}; min in
-    /// {9728, 9984, 9985, 9986, 9987}.
+    /// {9728, 9984, 9985, 9986, 9987}. The WebGPU-style (minFilter,
+    /// mipmapFilter) PAIR these enums map to is derived by
+    /// gltf_sampler_mip_pair (part 31 - WebGPU has no combined mipmap filter
+    /// enums; the CPU lane's sw_mip_degrade covers the within-level component
+    /// at consumption).
     pub min_filter: i64
     pub mag_filter: i64
+    /// Generated mipmap chain (part 31): levels 1..N from gltf_tex_mips over
+    /// this record's own w/h/rgba (floor-halving, area-average box filter,
+    /// half-up rounding - see the MIPMAP GENERATION banner). EMPTY on every
+    /// hand-built record (defaulted field - the pre-part-31 literals keep
+    /// compiling and rendering byte-identically) and on sources that cannot
+    /// halve (1x1 etc.). ADDITIVE: `rgba` (level 0) is never touched by
+    /// generation.
+    pub mips: Vec<GltfMip> = Vec.new<GltfMip>()
 }
 
 /// One parsed skin. joints are OUTPUT-space node indices (indices into
@@ -13456,6 +13494,228 @@ pub fn vp8_alpha_decode_option(bytes: [u8]) -> Option<Vp8Image> {
     return .None
 }
 
+// ---------------------------------------------------------------------------
+// MIPMAP GENERATION (Arc A deepening part 31 - the import gap-list's
+// long-standing "png_decode single-level" format gap)
+// ---------------------------------------------------------------------------
+// Every decoded texture NOW carries its full mipmap chain: gltf_tex_mips
+// generates levels 1..N over the canonical RGBA8 buffer INSIDE
+// gt_resolve_image, AFTER the format dispatch - so generation is
+// FORMAT-AGNOSTIC (one code path serves png_decode / jpeg_decode /
+// webp_decode / vp8_decode / vp8_alpha_decode alike; the decode lanes
+// themselves stay single-level by contract). The chain rides the GltfTex
+// record (`mips`); level 0 (`rgba`) is never touched - generation is
+// ADDITIVE, every pre-part-31 consumer sees byte-identical pixels.
+// CONSUMPTION status (documented follow-ups, NOT this arc): the sw3d CPU
+// lane samples level 0 only and its sw_mip_degrade path is UNCHANGED
+// (byte-identical renders - the lane has no LOD selection); the host upload
+// lane samples level 0 with its fixed sampler until a host-side mipmap
+// parameter lands. What THIS arc lands is the import-side artifact: the
+// level data + the (minFilter, mipmapFilter) pair derivation below.
+//
+// ALGORITHM (the pinned spec - the oracle constants in
+// runtime/gltf_tex_test_data.blood PART 31 are generated from an exact
+// rational-arithmetic reference that agrees byte-for-byte with the u64
+// integer arithmetic below on every vector):
+// - Chain shape: FLOOR-HALVING. next = (w/2, h/2) integer division; STOP
+//   when either half is 0. Consequences: 1x1 and any dimension-1 texture
+//   get NO levels (mips empty); POT textures always reach 1x1; NPOT chains
+//   may TERMINATE at a non-1x1 last level (4x3 -> [2x1], since 1/2 == 0).
+//   NPOT policy note: glTF requires power-of-two images for REPEAT /
+//   MIRRORED_REPEAT wrap (spec 4.6 - such combinations are invalid assets;
+//   the importer does not add a NEW refusal for them, existing behavior);
+//   CLAMP_TO_EDGE NPOT is legal and chains normally. The chain is generated
+//   unconditionally (sampler-independent): a minFilter without mipmap
+//   components simply never selects the levels.
+// - Each level: AREA-AVERAGE BOX FILTER with EXACT fractional footprints.
+//   Output pixel (ox,oy) of the nw x nh level averages the source region
+//   [ox*sw/nw, (ox+1)*sw/nw) x [oy*sh/nh, (oy+1)*sh/nh) of the sw x sh
+//   previous level with exact per-tap overlap weights (separable):
+//     LX(c) = max(0, min((c+1)*nw, (ox+1)*sw) - max(c*nw, ox*sw))
+//     LY(r) = max(0, min((r+1)*nh, (oy+1)*sh) - max(r*nh, oy*sh))
+//     out   = round_half_up( sum(px * LX * LY) / (sw * sh) )
+//   Weight conservation: sum_c LX == sw and sum_r LY == sh per output pixel,
+//   so a constant input averages to itself (no brightness drift) and the
+//   accumulator bound is 255 * sw * sh (u64 margin >= 1e9x even at 8K -
+//   measured at generation time).
+// - Per-channel RGBA, NO premultiplication: the lane averages sRGB-space
+//   bytes independently per channel (alpha included). MEASURED CONTRAST
+//   (generation-time, Pillow 12.3.0 Image.BOX): Pillow resizes average in
+//   PREMULTIPLIED space and use quantized integer tap windows + fixed-point
+//   coefficients, so Pillow is NOT a byte-exact oracle for this algorithm
+//   (fractional-ratio steps diverge up to 36 on random content; alpha-
+//   varying sources up to 25 chained; exact-halving constant-alpha sources
+//   within 2). The suite's byte-exact oracle is the exact-rational
+//   reference; the Pillow bands are recorded in the data-file PART 31
+//   appendix as the cross-check.
+// - Rounding: ROUND-HALF-UP via integer quotient/remainder
+//   (q = num/den, r = num % den, out = q + (2r >= den)). The TIE battery
+//   pins it against floor AND half-even (127.5 -> 128, 128.5 -> 129, and
+//   the odd-denominator 4x3 step 2.5 -> 3).
+// - Determinism: pure integer arithmetic, fixed iteration order, no RNG /
+//   clock / float - double-import identical by construction (witnessed).
+// - Cost note: O(nw*nh*coverage^2) per level with generous tap bounds; fine
+//   at import scale (test assets <= 32px). A host-scale tiled/SIMD path is
+//   a documented optimization follow-up, not a correctness one.
+
+/// Part 31: generate the FULL mipmap chain (levels 1..N) over one decoded
+/// texture's canonical RGBA8 buffer. CHAINED: each level downsamples the
+/// PREVIOUS level's output (level k from level k-1), never level 0 directly.
+/// `rgba` must hold w*h*4 bytes (the gt_resolve_image contract); a short
+/// buffer fails closed to the EMPTY chain rather than reading out of bounds.
+/// Returns levels in descending dimension order (mips[0] = the first halving
+/// of the input, NOT level 0). Pure: same inputs -> byte-identical chain
+/// (witnessed).
+pub fn gltf_tex_mips(w: u64, h: u64, rgba: [u8]) -> Vec<GltfMip> {
+    let out = Vec.new<GltfMip>()
+    if w == 0u64 || h == 0u64 {
+        return out
+    }
+    if rgba.len() < w * h * 4u64 {
+        return out
+    }
+    let sw = w
+    let sh = h
+    // CHAINING working buffer: every level downsamples the PREVIOUS level's
+    // output (the standard mipmap chain), so the source cursor starts as a
+    // copy of the level-0 input and advances to each generated level. (The
+    // pre-fix shape read `rgba` at EVERY level - every level was a direct
+    // downsample of level 0; the oracle caught it at level 2.)
+    let cur = Vec.new<u8>()
+    let cj = 0u64
+    while cj < rgba.len() {
+        cur.push(rgba[cj])
+        cj = cj + 1u64
+    }
+    let go = true
+    while go {
+        let nw = sw / 2u64
+        let nh = sh / 2u64
+        if nw == 0u64 || nh == 0u64 {
+            // floor-halving stop: the chain terminates here (1x1 sources and
+            // dimension-1 axes never generate; NPOT may end above 1x1)
+            go = false
+        } else {
+            let den = sw * sh
+            let lvl = Vec.new<u8>()
+            let oy = 0u64
+            while oy < nh {
+                // generous row bound: the first/last covered rows (exact
+                // weights still guard every tap with ly > 0)
+                let r_lo = (oy * sh) / nh
+                let r_hi_g = ((oy + 1u64) * sh + nh - 1u64) / nh + 1u64
+                let r_hi = if r_hi_g < sh { r_hi_g } else { sh }
+                let ox = 0u64
+                while ox < nw {
+                    let c_lo = (ox * sw) / nw
+                    let c_hi_g = ((ox + 1u64) * sw + nw - 1u64) / nw + 1u64
+                    let c_hi = if c_hi_g < sw { c_hi_g } else { sw }
+                    let n_r = 0u64
+                    let n_g = 0u64
+                    let n_b = 0u64
+                    let n_a = 0u64
+                    let c = c_lo
+                    while c < c_hi {
+                        let lx_a = (c + 1u64) * nw
+                        let lx_b = (ox + 1u64) * sw
+                        let lx_c = c * nw
+                        let lx_d = ox * sw
+                        let lx_min = if lx_a < lx_b { lx_a } else { lx_b }
+                        let lx_max = if lx_c > lx_d { lx_c } else { lx_d }
+                        // generous bounds admit uncovered taps: an overlap
+                        // exists iff lx_min > lx_max; saturate to zero
+                        // instead of underflowing (u64 sub traps)
+                        let lx = if lx_min > lx_max { lx_min - lx_max } else { 0u64 }
+                        if lx > 0u64 {
+                            let r = r_lo
+                            while r < r_hi {
+                                let ly_a = (r + 1u64) * nh
+                                let ly_b = (oy + 1u64) * sh
+                                let ly_c = r * nh
+                                let ly_d = oy * sh
+                                let ly_min = if ly_a < ly_b { ly_a } else { ly_b }
+                                let ly_max = if ly_c > ly_d { ly_c } else { ly_d }
+                                // same saturation as lx (uncovered-tap guard)
+                                let ly = if ly_min > ly_max { ly_min - ly_max } else { 0u64 }
+                                if ly > 0u64 {
+                                    let wt = lx * ly
+                                    let base = (r * sw + c) * 4u64
+                                    n_r = n_r + cur[base].to_u64() * wt
+                                    n_g = n_g + cur[(base + 1u64)].to_u64() * wt
+                                    n_b = n_b + cur[(base + 2u64)].to_u64() * wt
+                                    n_a = n_a + cur[(base + 3u64)].to_u64() * wt
+                                }
+                                r = r + 1u64
+                            }
+                        }
+                        c = c + 1u64
+                    }
+                    // round-half-up per channel: q + (2r >= den ? 1 : 0).
+                    // Bound: num <= 255 * den (weight conservation), so each
+                    // result is <= 255 - the to_u8 cast cannot truncate.
+                    let q_r = n_r / den
+                    let m_r = n_r % den
+                    let up_r = if 2u64 * m_r >= den { 1u64 } else { 0u64 }
+                    let q_g = n_g / den
+                    let m_g = n_g % den
+                    let up_g = if 2u64 * m_g >= den { 1u64 } else { 0u64 }
+                    let q_b = n_b / den
+                    let m_b = n_b % den
+                    let up_b = if 2u64 * m_b >= den { 1u64 } else { 0u64 }
+                    let q_a = n_a / den
+                    let m_a = n_a % den
+                    let up_a = if 2u64 * m_a >= den { 1u64 } else { 0u64 }
+                    lvl.push((q_r + up_r).to_u8())
+                    lvl.push((q_g + up_g).to_u8())
+                    lvl.push((q_b + up_b).to_u8())
+                    lvl.push((q_a + up_a).to_u8())
+                    ox = ox + 1u64
+                }
+                oy = oy + 1u64
+            }
+            // the record takes a clone; the working buffer advances to this
+            // level (the chain source for the next halving). The per-level
+            // clone costs ~1/3 of the texture's pixel bytes total - the
+            // documented import-scale trade for the simple owned shape.
+            out.push(GltfMip { w: nw, h: nh, rgba: lvl.clone() })
+            cur = lvl
+            sw = nw
+            sh = nh
+        }
+    }
+    return out
+}
+
+/// Part 31: derive the WebGPU-style (minFilter, mipmapFilter) PAIR from a raw
+/// glTF minFilter enum. WebGPU has NO combined mipmap filter enums - a glTF
+/// minFilter maps to TWO independent components: the WITHIN-LEVEL filter
+/// (NEAREST vs LINEAR sampling inside one mip level) and the MIPMAP filter
+/// (NEAREST vs LINEAR selection ACROSS mip levels). Mapping (glTF 2.0 spec
+/// 5.5.1 sampler enums; gt_minf validates exactly this set at parse):
+///   9728 NEAREST                 -> (9728 NEAREST, 9728 NEAREST)
+///   9984 NEAREST_MIPMAP_NEAREST  -> (9728 NEAREST, 9728 NEAREST)
+///   9985 LINEAR                  -> (9985 LINEAR,  9728 NEAREST)
+///   9986 LINEAR_MIPMAP_NEAREST   -> (9985 LINEAR,  9728 NEAREST)
+///   9987 LINEAR_MIPMAP_LINEAR    -> (9985 LINEAR,  9985 LINEAR)
+/// Fail-safe for any UNKNOWN enum: both components NEAREST (mirrors the CPU
+/// lane's consumption behavior - sw_mip_degrade passes unknowns through and
+/// sw_tex_rgba's LINEAR test then fails safe to NEAREST; the importer's
+/// parse validation means a record can never carry an unknown min_filter, so
+/// the branch is defense-in-depth, not a live path). The CPU lane keeps
+/// consuming the RAW min_filter through sw_mip_degrade (single source of
+/// truth, unchanged); this derivation is the artifact the host/GPU upload
+/// lanes consume when their sampler parameters land (mipmapFilter is INERT
+/// on single-level textures - it only becomes meaningful once the level data
+/// above exists, which is why this arc lands both together).
+pub fn gltf_sampler_mip_pair(min_filter: i64) -> (i64, i64) {
+    let base = if min_filter == 9985i64 || min_filter == 9986i64 || min_filter == 9987i64 { 9985i64 } else { 9728i64 }
+    // the ACROSS-level component: only LINEAR_MIPMAP_LINEAR (9987) selects
+    // LINEAR mipmap filtering - NEAREST_MIPMAP_* (9984) and
+    // LINEAR_MIPMAP_NEAREST (9986) both take NEAREST across levels
+    let mip = if min_filter == 9987i64 { 9985i64 } else { 9728i64 }
+    return (base, mip)
+}
+
 /// Resolve ONE source image into a decoded GltfTex record (part 8 extraction
 /// of the baseColorTexture chain's decode body - the baseColor lane and all
 /// four slot lanes share it byte-for-byte). Pixels come from png_decode over
@@ -13639,7 +13899,12 @@ fn gt_resolve_image(parsed: GtParsed, tr: GtTexRef, si: u64, mat_i: u64, mut img
         mnf = sp.min_filter
         mgf = sp.mag_filter
     }
-    texs.push(GltfTex { w: dw, h: dh, rgba: drgba, wrap_s: ws, wrap_t: wt, min_filter: mnf, mag_filter: mgf })
+    // Part 31: mipmap chain generation - POST-DECODE and FORMAT-AGNOSTIC
+    // (the same one code path serves every lane above; the decode outputs
+    // share the canonical RGBA8 shape). Level 0 (`drgba`) is untouched -
+    // additive artifact riding the record for future host/GPU consumers.
+    let dmips = gltf_tex_mips(dw, dh, drgba.view_of())
+    texs.push(GltfTex { w: dw, h: dh, rgba: drgba, wrap_s: ws, wrap_t: wt, min_filter: mnf, mag_filter: mgf, mips: dmips })
     let tix = (texs.len() - 1u64).to_i64()
     img2tex[si] = tix
     return .Some(tix)
@@ -15220,7 +15485,10 @@ pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
 /// consumes. The cast is verbatim i64 -> u64 (parse-validated positive, the
 /// base-sampler precedent); the MIPMAP degradation + LINEAR-iff-both AND-rule
 /// apply at CONSUMPTION (sw_tex_rgba - single source of truth, not duplicated
-/// here). Wired INSIDE each slot's pixel gate: an unwired slot (absent/OOR/
+/// here; part 31: the GltfTex records these quads come from now ALSO carry
+/// generated mipmap chains (`mips`), but this CPU lane stays single-level -
+/// it samples level 0 and degrades MIPMAP minFilters as before, byte-
+/// identically; chain consumption is a host/GPU-lane follow-up). Wired INSIDE each slot's pixel gate: an unwired slot (absent/OOR/
 /// degenerate tex) never samples, so its quad keeps the fixed CLAMP+NEAREST
 /// defaults (byte-identity for hand-built records - the R136/R138 gate
 /// discipline extended to per-slot samplers). BASE AND SLOT SAMPLERS ARE
