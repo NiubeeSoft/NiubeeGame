@@ -5527,4 +5527,90 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // neutrality design); per-slot sampler application; multi-material per-draw
 // binding. Single-threaded-main assumption matches the module.
 
+// ---- ARC C DEEPENING PART 39: MESH-lane CASCADE OCC-SLOT CONSUMPTION -------
+// The capability this section lands: the MESH lane's stride-32 CASCADE stage
+// (fs_mesh_cascade, kMesh3dCascadeWgsl) now CONSUMES the OCC slot texture -
+// the post-R167 gap-list #3 item's FIRST slice ("OCC/MR/NRM consumption on the
+// cascade/PCF stages + their uv1 siblings"). OCC is the SIMPLEST slot kind
+// (ambient-floor scaling - no tangent plumbing like NRM, no metallic/roughness
+// split like MR), and the stride-32 cascade stage is the simplest stage (the
+// R165 EMI landing already gave it MatU + the slot-rebuild participation), so
+// this is the minimal-slice staging the gap item prescribes. MR/NRM + the uv1
+// siblings + the PCF stage are follow-ups.
+//
+// THE LANDING (the part-11 main-lane OCC pattern over the MESH lane's
+// dedicated cascade layout):
+//   - WGSL: kMesh3dCascadeWgsl gains bindings 11/12 (occ_tex Float-2D F /
+//     occ_samp Filtering F - APPENDED AFTER the part-36 EMI pair so every
+//     pre-existing binding keeps its number) + the ambient-floor modulation
+//     (oct = textureSample(occ_tex, occ_samp, i.uv); ao = 1 + (oct.r - 1) *
+//     matu.occ_strength sampled BEFORE the shadow block; the final composition
+//     becomes albedo.rgb * (ao * vp.ambient + (1 - vp.ambient) * lam) * sh +
+//     emv - the fs_mesh op order verbatim: the ao*ambient product FIRST, then
+//     the (1-ambient)*lam diffuse addition; the direct-Lambert term stays
+//     UNOCCLUDED, the glTF occlusion-affects-global-illumination convention).
+//     The emission term still ADDS LAST (the part-36 op order unchanged).
+//   - LAYOUT: the cascade draw layout grows ELEVEN -> THIRTEEN entries
+//     (binding 11 OCC slot texture Float/2D F; binding 12 effective OCC slot
+//     sampler Filtering F - the main lane's binding 8 / 12 entry shapes
+//     verbatim). nh3d_casc_ensure's bind group + nh3d_rebind_casc extend IN
+//     LOCKSTEP (the entry order MIRRORS THE LAYOUT EXACTLY - the R143 silent-
+//     wrong class; the R165 TEETH-C type-mismatch abort proves the discipline
+//     load-bearing on this lane family).
+//   - RESOURCES: NO new buffers/uniforms - the bind group captures the OCC
+//     slot view (g_3d_slot_occ_view - the white default until a setter replaces
+//     it per kind) and the EFFECTIVE OCC slot sampler (nh3d_eff_slot_samp
+//     kind 2). The OCC view joins nh3d_casc_ensure / nh3d_rebind_casc's fail-
+//     closed precondition (the part-36 EMI-view shape). occ_strength rides the
+//     SHARED g_3d_matub (already bound at binding 8 since part-36) - NO new
+//     upload site.
+//   - REBUILD PARTICIPATION: ZERO new sites - the mesh cascade groups
+//     (g_3d_cbgb / g_3d_cbgb1) ALREADY rode nh3d_slot_rebuild as the
+//     FOURTEENTH/FIFTEENTH out-pointers (part-36); nh3d_rebind_casc reads the
+//     OCC view global LIVE, so a kind-2 swap recaptures binding 11 through the
+//     SAME ncb0/ncb1 sites (the part-36 EMI precedent generalized to kind 2).
+//     The resize path (sites 10/11) + the atlas-sampler rebuild (sites 6/7)
+//     already rode the helper and pick up the new handles automatically.
+//   - ROUTING: UNCHANGED - the cascade selection + crossfade + draw dispatch
+//     are untouched.
+//   - KNOB/GATING DESIGN DECISION (the part-36/37/38 deviation generalized):
+//     NO new gate. The neutrality mechanism is the part-11 WHITE-DEFAULT
+//     DEGENERACY - but NOTE the load-bearing carrier here is the WHITE TEXEL,
+//     NOT a zero strength: g_3d_mat_occ_strength DEFAULTS TO 1.0 (not 0), so
+//     the ao formula's zero-strength branch is NOT what keeps the default
+//     neutral. The white-default OCC texel reduces oct.r to 1.0, so
+//     ao = 1 + (1.0 - 1.0) * occ_strength = 1.0 REGARDLESS of occ_strength,
+//     and 1.0 * vp.ambient == vp.ambient IEEE-exactly - the DEFAULT output is
+//     byte-identical to the pre-part-39 stage. A gate would ripple further than
+//     the feature (the part-36 rationale verbatim). Neutrality is MEASURED
+//     (the full-suite pre/post byte-diff), not gated.
+//   - PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature
+//     changes (internal-only: the WGSL string + ensure/rebind helpers are
+//     static; the ffi.symbols allowlist is untouched - the part-17..38 finding
+//     generalized). host.m/host_linux.c/host_win.c/host.blood/package.blood
+//     carry NO change.
+//
+// NEUTRALITY (the part-11/36/37/38 mechanism, white-texel carrier): the
+// white-default OCC texel reduces ao to 1.0 IEEE-exactly regardless of
+// occ_strength, so the ambient floor is unmodulated and the stage output is
+// value-for-value the pre-part-39 body on EVERY pixel in the default state.
+// Codegen drift is measured, not assumed: the full host-depth + demo suites run
+// pre/post with a byte-identical result on every PRE-EXISTING witness (witness:
+// scripts/host-depth-check.sh SECTION MCO - the new additive OCC-consumption/
+// rebuild/neutrality legs for the cascade stage). Static-audit support: every
+// pre-existing cascade window runs with the OCC slot on the white default
+// (every slot-clear restores it), so ao = 1.0 on every pre-existing cascade
+// frame.
+//
+// REMAINING DEFERRALS (re-ranked post-part-39): OCC/MR/NRM consumption on the
+// PCF stage + the uv1 siblings (the cascade-uv1 / pcf_uv1 / pcf stages each
+// need their OWN binding triple over their dedicated layouts - the layout
+// growth is 3x wider per stage than this slice); MR (kind 0) + NRM (kind 1,
+// needs tangent plumbing) consumption on the cascade stage; the gated uv1 EMI
+// sampling (the UvcU emi_uv1 flag); the albedo-factor composition (ar/ag/ab)
+// on the cascade/PCF stages + their uv1 siblings (output-changing for non-white
+// factors - needs its own neutrality design); per-slot sampler application;
+// multi-material per-draw binding. Single-threaded-main assumption matches the
+// module.
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

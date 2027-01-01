@@ -18424,6 +18424,220 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MPU4 base_tex_uv1 OFF restore rc");
     CHECK(nh3d_error_gen() == mpugen0, "MPU error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION MCO (Arc C deepening part 39): MESH-lane CASCADE OCC-SLOT
+    // CONSUMPTION - the first slice of the post-R167 gap-list #3 item ("OCC/MR/
+    // NRM consumption on the cascade/PCF stages + their uv1 siblings"). OCC is
+    // the SIMPLEST slot kind (ambient-floor scaling - ao = 1 + (oct.r - 1) *
+    // occ_strength scales the additive ambient floor; no tangent plumbing like
+    // NRM, no metallic/roughness split like MR), and the stride-32 cascade
+    // stage is the simplest stage (R165's EMI landing already gave it MatU +
+    // the slot-rebuild participation). THE LANDING: kMesh3dCascadeWgsl gains
+    // bindings 11/12 (occ_tex / occ_samp - APPENDED AFTER the part-36 EMI pair
+    // so every pre-existing binding keeps its number) + the ambient-floor
+    // modulation (the final composition becomes albedo.rgb * (ao * vp.ambient +
+    // (1 - vp.ambient) * lam) * sh + emv - the fs_mesh op order verbatim: the
+    // ao*ambient product FIRST, then the (1-ambient)*lam diffuse addition; the
+    // direct-Lambert term stays UNOCCLUDED, the glTF occlusion-affects-global-
+    // illumination convention); the cascade draw layout grows ELEVEN -> THIRTEEN
+    // entries; nh3d_casc_ensure + nh3d_rebind_casc extend IN LOCKSTEP (the entry
+    // order MIRRORS THE LAYOUT - the R143 silent-wrong class); the mesh cascade
+    // groups' EXISTING slot-rebuild participation (the 14th/15th out-pointers,
+    // part-36) becomes REAL OCC-view participation (a kind-2 swap recaptures
+    // binding 11 live through nh3d_rebind_casc - NO new rebuild site). NO new
+    // public symbol / NO new gate (the part-11 WHITE-DEFAULT DEGENERACY
+    // neutrality mechanism - but NOTE the load-bearing carrier here is the
+    // WHITE TEXEL, NOT a zero strength: g_3d_mat_occ_strength DEFAULTS TO 1.0,
+    // so the white-default OCC texel reduces oct.r to 1.0 -> ao = 1.0
+    // REGARDLESS of occ_strength -> 1.0 * vp.ambient == vp.ambient IEEE-exactly
+    // - NEUTRALITY MEASURED via the full-suite pre/post byte-diff, the part-36
+    // precedent for this exact class).
+    // THE CARRIER (OCC modulates the AMBIENT term - ambient 0 makes it
+    // INVISIBLE, the ST1b anchor precedent): the ISO legs run ambient 0.5 +
+    // light (0,0,1) -> lam = 1.0 EXACT (the flat +Z quad normal) over the
+    // all-lit maps (sh = 1.0 - the MCO0 volume setter clears BOTH slots' cascade
+    // maps) + emission 0 + the GRAY atlas tile (albedo = 128/255): the
+    // composition reduces to c = (128/255) * (ao * 0.5 + 0.5) - the ambient
+    // floor carries ao, the diffuse floor (1-ambient)*lam = 0.5 stays
+    // UNOCCLUDED. The THREE candidate states separate cleanly (every product an
+    // exact integer byte - no .5 boundary): WHITE OCC (ao=1) reads k=1.0 ->
+    // (128,128,128); BLACK OCC at strength 1.0 (ao=0) reads k=0.5 ->
+    // (64,64,64) - a GLOBAL-ao error reads (0,0,0) (the diffuse term would die
+    // too) and a NO-OCC/bare-ambient path reads (128,128,128); BLACK OCC at
+    // strength 0.5 (ao=0.5) reads k=0.75 -> (96,96,96) - a bare-texel ao
+    // (=oct.r=0) AND a global-ao error BOTH read (64,64,64). GEOMETRY: the
+    // add_quad camera-facing quad (zc=-6, half 2.5, GRAY tile 2) covers probe
+    // (32,32) under the standing 60-degree VP. Schedule: MCO0 hygiene (counter
+    // baseline + gi passthrough + the light/bias/volume reset - the volume
+    // setter clears BOTH slots' maps all-lit + the FULL default material/routing
+    // state + ALL FOUR slot kinds cleared to the white default + the cascade/PCF
+    // knobs defensively OFF) + the BLACK OCC upload BEFORE the first MCO1
+    // render. LANE-LIVENESS NOTE (the MCE contrast): unlike the stride-32
+    // cascade lane (never ensured before MCE), the lane IS ALREADY LIVE by MCO
+    // (MCE ensured it) - so the MCO1/MCO2 OCC uploads ride the EXISTING ncb0
+    // slot-rebuild site (white<->black recapture through nh3d_rebind_casc's LIVE
+    // view read), making MCO a REBUILD-PATH witness by construction; the
+    // creation-time capture branch stays covered symmetrically (a lane-not-live
+    // run creates at the first cascade-ON draw, capturing the CURRENT view -
+    // the MCE0 shape). MCO1 ISO consumption + op-order discrimination (the
+    // three-state separation above) + determinism + the white-default neutrality
+    // leg; MCO2 REBUILD PARTICIPATION teeth (the white<->black swaps WHILE the
+    // cascade lane is live - the stale-capture class fires: a missing OCC
+    // recapture keeps the OLD view and reads the previous texel's bytes); MCO3
+    // terminal hygiene. Runs LAST (after MPU). TEETH (mutation checks, fired +
+    // reverted during the arc - recorded here per the house discipline): (A) the
+    // WGSL's "ao * vp.ambient" reverted to plain "vp.ambient" -> MCO1a's
+    // (64,64,64) assertion fires (the black-OCC frame reads (128,128,128) - the
+    // ambient floor unmodulated); (B) the bind-group entry order broken (occ_samp
+    // captured at binding 11, occ_tex at binding 12 - the type mismatch) -> the
+    // ensure/rebind's CreateBindGroup fails validation -> MCO1's draw rc CHECK
+    // fires (the R117 counter-gate class; the R165 TEETH-C proved this lane
+    // family aborts the process on the type mismatch - exit 134 SIGABRT); (C)
+    // nh3d_rebind_casc's ge[11] reverted to capture the module-owned WHITE view
+    // instead of the LIVE g_3d_slot_occ_view -> MCO2a's black-swap assertion
+    // fires (the stale WHITE capture reads (128,128,128) instead of (64,64,64)).
+    // WIN/LINUX STATUS: NONE - the landing is internal-only (no public symbol/
+    // signature changes; host.m/host_linux.c/host_win.c/host.blood/package.blood
+    // carry NO change - the R102/R104 audits are vacuous here, the part-17..38
+    // finding generalized).
+    // ========================================================================
+
+    // MCO0. hygiene: counter baseline + gi passthrough + the light/bias/volume
+    // reset (the volume setter's invalidation policy clears BOTH slots' maps -
+    // binary + cascade - all-lit; NO caster renders during MCO, so the maps
+    // stay all-lit through every leg) + the FULL default material/routing state
+    // + ALL FOUR slot kinds cleared to the white default + the cascade/PCF knobs
+    // defensively OFF + base_tex_uv1 explicitly OFF.
+    int mcogen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mcolight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mcolight0) == 0, "MCO0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MCO0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MCO0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCO0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCO0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCO0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MCO0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MCO0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCO0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MCO0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCO0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCO0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCO0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCO0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCO0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCO0 cascade off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCO0 base_tex_uv1 OFF rc");
+
+    // The carrier geometry: the camera-facing quad (normal +Z, zc=-6, half
+    // 2.5) on the GRAY atlas tile 2 (uniform 128,128,128 texels - the UVs
+    // cover exactly one tile). Single-mesh list form (the MCE convention).
+    static float mcoverts[4 * 8];
+    static uint16_t mcoidx[6];
+    add_quad(mcoverts, mcoidx, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mcovoff[1] = { 0 }, mcovn[1] = { 4 };
+    const uint64_t mcioff[1] = { 0 }, mcinn[1] = { 6 };
+    static float mcovp[16];
+    perspective(mcovp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mcolightD[3] = { 0.0f, 0.0f, 1.0f };     // lam = 1.0 EXACT (flat +Z normal)
+    // The uniform 4x4 BLACK OCC texture (every texel (0,0,0,255) - the
+    // filtering-inert uniform carrier; the MCE red/green shape). oct.r = 0.0
+    // EXACT (UNORM 0/255). The WHITE default needs NO upload (the module-owned
+    // white view - oct.r = 1.0 EXACT).
+    static uint8_t mcoblack[4 * 4 * 4];
+    {
+        for (int t = 0; t < 16; t++) {
+            mcoblack[t * 4 + 0] = 0;   mcoblack[t * 4 + 1] = 0;   mcoblack[t * 4 + 2] = 0;   mcoblack[t * 4 + 3] = 255;
+        }
+    }
+    // The render+composite+copy cycle macro (the MCE_FRAME discipline; the
+    // light is the fixed lam=1.0 readout (0,0,1); the ambient rides the
+    // parameter - 0.5 feeds the ambient floor the OCC modulates).
+    #define MCO_FRAME(label, amb, frame) \
+        do { \
+            CHECK(nh3d_draw_mesh_list_3d(mcoverts, 4, mcoidx, 6, mcovoff, mcovn, mcioff, mcinn, 1, mcovp, mcolightD, (amb), 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MCO1. ISO consumption + op-order discrimination (ambient 0.5 + lam 1.0 +
+    // emission 0 + all-lit + GRAY albedo -> c = (128/255) * (ao * 0.5 + 0.5)).
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCO1 cascade ON rc");
+    // (a) CONSUMPTION + OP-ORDER: the black OCC upload (kind 2, WHILE the
+    // cascade lane is live - the ncb0 rebuild recaptures binding 11) at the
+    // default strength 1.0 -> ao = 0 -> k = 0.5 -> (64,64,64) EXACTLY. The
+    // THREE candidate paths separate: the CORRECT ambient-floor modulation
+    // reads (64,64,64); a GLOBAL-ao error (ao x the whole composition) reads
+    // (0,0,0) - the diffuse floor would die too; a NO-OCC/bare-ambient path
+    // reads (128,128,128) - the ambient floor unmodulated.
+    CHECK(nh3d_set_slot_texture_3d(2, mcoblack, 4, 4) == 0, "MCO1 black OCC upload rc (cascade lane live)");
+    static uint8_t mcof1a[W * H * 4];
+    MCO_FRAME("MCO1-occ-black", 0.5f, mcof1a);
+    CHECK(UPXC(mcof1a, 32, 32, 2) == 64 && UPXC(mcof1a, 32, 32, 1) == 64 && UPXC(mcof1a, 32, 32, 0) == 64,
+          "MCO1 OCC consumption: black texel @ strength 1.0 -> ao=0 -> k=0.5 -> (64,64,64) EXACTLY (global-ao reads (0,0,0); no-OCC reads (128,128,128))");
+    // (b) DETERMINISM: the re-render is byte-identical.
+    static uint8_t mcof1b[W * H * 4];
+    MCO_FRAME("MCO1-det", 0.5f, mcof1b);
+    int mco1d = 0;
+    for (size_t k = 0; k < sizeof(mcof1a); k++) { if (mcof1a[k] != mcof1b[k]) mco1d++; }
+    printf("[hdcheck] MCO1 determinism framediff=%d\n", mco1d);
+    CHECK(mco1d == 0, "MCO1 determinism: re-render byte-identical");
+    // (c) STRENGTH SCALING + OP-ORDER PRECISION: strength 0.5 (black OCC still
+    // uploaded) -> ao = 1 + (0-1)*0.5 = 0.5 -> k = 0.75 -> (96,96,96) EXACTLY.
+    // A bare-texel ao (=oct.r=0) AND a global-ao error BOTH read (64,64,64) -
+    // the (96,96,96) read pins the strength-scaled ambient-floor formula.
+    CHECK(nh3d_set_material_occ_strength_3d(0.5f) == 0, "MCO1 strength 0.5 rc");
+    static uint8_t mcof1c[W * H * 4];
+    MCO_FRAME("MCO1-occ-half", 0.5f, mcof1c);
+    CHECK(UPXC(mcof1c, 32, 32, 2) == 96 && UPXC(mcof1c, 32, 32, 1) == 96 && UPXC(mcof1c, 32, 32, 0) == 96,
+          "MCO1 strength scaling: black texel @ strength 0.5 -> ao=0.5 -> k=0.75 -> (96,96,96) EXACTLY (bare-texel/global-ao read (64,64,64))");
+    // (d) WHITE-DEFAULT NEUTRALITY: strength back to 1.0 + the OCC slot cleared
+    // to the white default -> ao = 1 -> k = 1.0 -> (128,128,128) EXACTLY (the
+    // pre-part-39 stage reads the same bytes in this state - the white-texel
+    // degeneracy that keeps every existing render byte-identical).
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCO1 strength default restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCO1 OCC clear-to-white rc (cascade lane live)");
+    static uint8_t mcof1d[W * H * 4];
+    MCO_FRAME("MCO1-occ-white", 0.5f, mcof1d);
+    CHECK(UPXC(mcof1d, 32, 32, 2) == 128 && UPXC(mcof1d, 32, 32, 1) == 128 && UPXC(mcof1d, 32, 32, 0) == 128,
+          "MCO1 white-default neutrality: white texel -> ao=1 -> k=1.0 -> (128,128,128) EXACTLY (the pre-part-39 degeneracy preserved)");
+
+    // MCO2. REBUILD PARTICIPATION teeth (the rebind-helper discipline): the
+    // kind-2 swaps run WHILE the cascade lane is LIVE (g_3d_cbgb created by
+    // MCE), so every swap MUST recapture the cascade group's binding-11 OCC
+    // view through the EXISTING ncb0 nh3d_slot_rebuild site (nh3d_rebind_casc
+    // reads the view global LIVE after the caller's swap - part 39 made this
+    // site REAL OCC-view participation). (a) white -> black: the frame reads
+    // (64,64,64); a MISSING OCC recapture keeps the stale WHITE capture and
+    // reads (128,128,128) - the assertion fires.
+    CHECK(nh3d_set_slot_texture_3d(2, mcoblack, 4, 4) == 0, "MCO2 black OCC re-upload rc (cascade lane live)");
+    static uint8_t mcof2a[W * H * 4];
+    MCO_FRAME("MCO2-black", 0.5f, mcof2a);
+    CHECK(UPXC(mcof2a, 32, 32, 2) == 64 && UPXC(mcof2a, 32, 32, 1) == 64 && UPXC(mcof2a, 32, 32, 0) == 64,
+          "MCO2 rebuild teeth: black re-upload reads (64,64,64) EXACTLY (a stale WHITE capture would read (128,128,128))");
+    // (b) black -> white clear: the frame reads (128,128,128); a stale BLACK
+    // capture reads (64,64,64) - the assertion fires.
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCO2 OCC clear-to-white rc (cascade lane live)");
+    static uint8_t mcof2b[W * H * 4];
+    MCO_FRAME("MCO2-white", 0.5f, mcof2b);
+    CHECK(UPXC(mcof2b, 32, 32, 2) == 128 && UPXC(mcof2b, 32, 32, 1) == 128 && UPXC(mcof2b, 32, 32, 0) == 128,
+          "MCO2 rebuild teeth: white-default clear reads (128,128,128) EXACTLY (a stale BLACK capture would read (64,64,64))");
+
+    // ---- MCO3. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob defaults back + ALL FOUR slot kinds cleared to the white
+    // default + the counter STILL at the MCO0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCO3 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCO3 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCO3 unlit off restore rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCO3 occ strength default restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCO3 EMI clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCO3 MR clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCO3 NRM clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCO3 OCC clear restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCO3 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCO3 PCF off restore rc");
+    CHECK(nh3d_error_gen() == mcogen0, "MCO error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

@@ -289,6 +289,12 @@
 # that pins the R166 same-script-rerun determinism fixes (see the WORK setup
 # below). The short-WORK lane is ADDITIVE: zero product change, the default
 # lane stays byte-identical.
+# Part 48 adds the lane's POSITIVE "label fits the band" witness: inside
+# scenario BB's pixel probe, under NIUBEE_SE_WORK the BB status-band diff
+# must be NONZERO and reach the save path's LAST-CHAR CELL (the silent-
+# degradation detector for clip-point drift - a future pane/font change that
+# moves the clip left fails the probe loudly instead of degrading silently
+# toward the masked regime); INERT under the long lane. Pure harness.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -8157,6 +8163,17 @@ echo "scenario BA green (rot ease pip renders at the eased key, linear key pip-f
 #     window's right edge (IDENTICAL bands; short paths differ - both shapes
 #     observed). The status comparison is therefore INFORMATIONAL; the
 #     content band (y < 588) is the load-bearing equality pin.
+#   PART-48 UPDATE: the short-WORK lane (NIUBEE_SE_WORK, R167) promotes the
+#     status comparison from INFORMATIONAL to a POSITIVE WITNESS under the
+#     SHORT regime only: the label MUST fit the band there, so the pixel
+#     probe now asserts (1) the base/right status-band diff is NONZERO (the
+#     masking detector - a clipped-identical band under a short WORK means
+#     silent degradation toward the masked regime) and (2) the diff reaches
+#     the LAST-CHAR CELL of the longer save path (the end-of-label pin - a
+#     clip point that moved INTO the label keeps the diff nonzero while the
+#     tail goes blank; this tier fires there). Both tiers are INERT under
+#     the long lane (the clipped-identical shape is the EXPECTED
+#     measurement there). The witness is pure harness - zero product change.
 #   - PLAY-LOCK: a mid-play right/middle press refuses reason=playing (the
 #     blanket pseudo-op lock covers the new acts - no router exemption; the
 #     J-scenario idiom witnesses it non-strict).
@@ -8335,7 +8352,7 @@ grep -q "^\[se] checks failed" "$WORK/bbbadstrict.out" || { echo "FAIL: scenario
 # documented plabel path-dependence - the save names differ per run) ---
 set +e
 python3 - "$WORK" <<'PYEOF'
-import struct, sys
+import struct, sys, os
 work = sys.argv[1]
 def read_bmp(path):
     data = open(path, 'rb').read()
@@ -8415,19 +8432,77 @@ for bx in range(674, 725):
     assert px(dragr, bx, 406) == (90, 90, 90), "BB: dragr ctx menu top border incomplete at x=%d" % bx
 acc2 = sum(1 for yy in range(407, 419) for xx in range(675, 724) if px(dragr, xx, yy) == (160, 90, 60))
 assert acc2 > 200, "BB: dragr ctx menu row-0 accent fill missing (%d px)" % acc2
-# STATUS BAND: informational only - the plabel path-dependence MAY be
-# visible (short paths: the save names differ -> the band differs) or CLIPPED
-# IDENTICAL (long mktemp paths: the visible plabel span is the shared $WORK
-# prefix and the differing suffix falls past the window's right edge - the
-# MEASURED behavior this scenario pinned). Neither shape affects the claim:
-# the content band (y < 588) is the load-bearing equality pin, and the doc
-# witnesses above prove the acts mutate nothing.
+# STATUS BAND: under the LONG lane this comparison stays INFORMATIONAL - the
+# plabel path-dependence MAY be visible (short paths: the save names differ
+# -> the band differs) or CLIPPED IDENTICAL (long mktemp paths: the visible
+# plabel span is the shared $WORK prefix and the differing suffix falls past
+# the window's right edge - the MEASURED behavior this scenario pinned).
+# Neither shape affects the long-lane claim: the content band (y < 588) is
+# the load-bearing equality pin, and the doc witnesses above prove the acts
+# mutate nothing. Under the SHORT-WORK lane the same comparison becomes a
+# POSITIVE WITNESS (part 48 below) - there the clipped-identical shape is a
+# FAILURE, not an observation.
 STATUS = (588, 600, 0, 960)
 sb = band(base, *STATUS)
 sr = band(right, *STATUS)
 ndiff = sum(1 for i in range(len(sb)) if sb[i] != sr[i])
 print("bb status band: %d bytes differing (plabel path-dependence; clipped-identical under long temp paths)" % ndiff)
 print("bb px ok (left liveness moves content band; middle band byte-identical to baseline; right/dragr diffs CONTAINED in their ctx-menu rects with border+accent painted; explicit-left == bare left)")
+# POSITIVE "LABEL FITS THE BAND" WITNESS (Arc D deepening part 48): the
+# short-WORK lane exists BECAUSE the status-bar save-path label FITS the
+# band there (render.blood se_r_status paints "[flags] UNDO:U REDO:R ${plabel}"
+# at x=560 y=588; window 960 wide). If a future pane/font change moves the
+# clip point left, the lane would SILENTLY degrade toward the masked regime
+# (the long-mktemp clipped-identical shape) with no signal at all. Two-tier
+# assertion, ACTIVE ONLY under NIUBEE_SE_WORK (inert under the long lane,
+# where diff==0 is the EXPECTED measurement, not a failure):
+#   tier 1 (masking detector): the base/right status bands must DIFFER.
+#     Both runs save under different names and carry IDENTICAL flag/undo/redo
+#     state (both post-save; the long-lane measurement of 0 differing bytes
+#     proves every non-plabel status pixel matches between them), so any
+#     nonzero diff can only come from the VISIBLE plabel glyphs.
+#   tier 2 (end-of-label pin, MEASURED geometry): the diff must reach the
+#     LAST-CHAR CELL of the longer save path. The 5x7 font advances 6px per
+#     char at scale 1 (FONT_W=5 + 1, runtime/font.blood fb_draw_text), the
+#     label starts at x=560 (se_r_status), and the fixed prefix
+#     "[] UNDO:U REDO:- " is 17 chars: the two bracket glyphs sit OUTSIDE
+#     the 5x7 charset (they render BLANK but each still advances the pen one
+#     cell - MEASURED by decoding the painted cells against FONT_ROWS), and
+#     both runs carry identical flags/undo/redo state (post-save: "", "U",
+#     "-" - the same fact that makes the long-lane diff 0). A clip point
+#     that moved INTO the label keeps tier 1 nonzero while the tail goes
+#     blank - this tier fires there.
+lane = os.environ.get("NIUBEE_SE_WORK", "")
+if lane != "":
+    assert ndiff > 0, ("BB: short-WORK lane status band is CLIPPED-IDENTICAL - the "
+        "save-path label does NOT fit the band (silent degradation toward the "
+        "masked regime? a pane/font change moved the clip point?)")
+    pa = work + "/runBbBase/BB_BASE"
+    pb = work + "/runBbRight/BB_RIGHT"
+    cp = os.path.commonprefix([pa, pb])
+    mlen = len(pa)
+    if len(pb) > mlen:
+        mlen = len(pb)
+    xcell = 560 + (17 + mlen - 1) * 6
+    hit = 0
+    gmin = 9999
+    gmax = -1
+    for yy in range(588, 595):
+        for xx in range(0, 960):
+            if px(base, xx, yy) != px(right, xx, yy):
+                if xx < gmin:
+                    gmin = xx
+                if xx > gmax:
+                    gmax = xx
+                if xx >= xcell and xx < xcell + 5:
+                    hit += 1
+    assert hit > 0, ("BB: short-WORK lane status-band diff has NO pixel in the label's "
+        "last-char cell x=%d..%d (observed diff span x=%d..%d) - the save-path label "
+        "tail is NOT fully visible (clip point moved into the label; silent "
+        "degradation toward the masked regime)" % (xcell, xcell + 5, gmin, gmax))
+    print("bb label-fits witness ok (short lane WORK=%s: status diff %d bytes, diff span x=%d..%d, last-char cell x=%d painted; common prefix %d chars)" % (lane, ndiff, gmin, gmax, xcell, len(cp)))
+else:
+    print("bb label-fits witness inert (long lane: label clips past the pane edge - clipped-identical is the EXPECTED shape)")
 PYEOF
 BBP_RC=$?
 set -e
@@ -8435,7 +8510,7 @@ set -e
 # DETERMINISM: the bb_right rerun byte-identical.
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_right.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbRight2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbright2.out" 2>&1
 cmp "$WORK/runBbRight/scene_editor.bmp" "$WORK/runBbRight2/scene_editor.bmp" || { echo "FAIL: scenario BB BMP not deterministic across runs"; exit 1; }
-echo "scenario BB green (button discrimination: right press opens the ctx menu (part 27: ctx-open marker + menu rect painted, diffs CONTAINED in the rect), middle is the pan-arm recognizer with the timeline nopan form (part 28 FLIP 1: marker + byte-identical band - no pan binding there), mid-play middle dispatches under the exemption (part 28 FLIP 2: nopan marker, no refusal), zero left-click conflation (no seek/select/grip), doc-neutral on every right/middle run, left path unchanged (liveness + explicit-left neutral; the .Up mask flag leaves their releases silent), no-grip under hedit at AZ's key coordinate, fail-closed grammar (unknown word + dragmove word badline, strict exit 1), deterministic)"
+echo "scenario BB green (button discrimination: right press opens the ctx menu (part 27: ctx-open marker + menu rect painted, diffs CONTAINED in the rect), middle is the pan-arm recognizer with the timeline nopan form (part 28 FLIP 1: marker + byte-identical band - no pan binding there), mid-play middle dispatches under the exemption (part 28 FLIP 2: nopan marker, no refusal), zero left-click conflation (no seek/select/grip), doc-neutral on every right/middle run, left path unchanged (liveness + explicit-left neutral; the .Up mask flag leaves their releases silent), no-grip under hedit at AZ's key coordinate, fail-closed grammar (unknown word + dragmove word badline, strict exit 1), deterministic, part-48 label-fits witness: short lane asserts the status band DIFFERS (masking detector) and reaches the save path's last-char cell (end-of-label pin); inert under the long lane)"
 
 # ---------------------------------------------------------------
 # Scenario BC (Arc D deepening part 27): RIGHT-BUTTON CONTEXT MENU - the
