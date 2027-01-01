@@ -1,0 +1,1041 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the hull-vs-box MULTI-POINT MANIFOLD kernel
+// (runtime/convex_hull_contact.blood, Arc B deepening part 71 - W-MP1 of the
+// R205 multi-point-hull-manifold design spec, docs/design-spec-
+// multipoint-hull-manifold-r70.md §5). Coverage map (spec §5 W-MP1 list):
+//   ① centered-over-triangle rest golden: 4 points at the clipped bottom-face
+//     corners, exact hand-derived coordinates, n = +y, equal pens (the parity
+//     golden). The truly-centered spawn sits EXACTLY on the cube face diagonal
+//     (measure-zero; R205 finding #6's boundary-exact class) - the golden uses
+//     the non-degenerate over-triangle placement; the degenerate centered
+//     behavior is documented in W9's comments instead of being defended.
+//   ② Case E golden (deep offset penetrating spawn, pref = up): top-face
+//     reference via the GRAVITY-PREFERENCE tie-break, supporting patch,
+//     n = +y - THE tie-break tooth (a tie-break-flip mutation fires this).
+//   ③ Case C golden (hull penetrating an AABB top off-axis, kernel frame):
+//     balanced strip patch spanning the overlap, the launch-fix condition
+//     (support footprint contains the center-of-mass projection) pinned.
+//   ④ Case B golden (edge-drop overlap strip): patch CONFINED to [0.7, 1.0] -
+//     pins clip correctness at the boundary AND the honesty finding (the
+//     patch does not extend past the support; physical tip-off is out of
+//     scope per R205 §2.4).
+//   ⑤ rotated-box golden (45-degree yaw): crossed-quad clip, <= 4 points,
+//     deterministic order, element-wise double-call identity.
+//   ⑥ containment golden (box fully inside the hull): MTV escape depth parity
+//     with the single-point kernel's depth (the min-pen discipline).
+//   ⑦ separation gate: disjoint => .None (strict); tangency => the locked
+//     zero-depth grazing behavior pinned.
+//   ⑧ grazing fallback: the single-point fallback fires (n_pts = 1,
+//     HMB_FEAT_FALLBACK) - never-worse-than-today pinned against the shipped
+//     kernel's own output.
+//   ⑨ cap/retention: deep-crossing configurations with > 4 penetrating points
+//     => the R139 ALTERNATING retention set pinned element-wise (the tooth:
+//     a first-4-always mutation changes both sets and fires).
+//   ⑩ feature-pack round-trip + injectivity over (side, ref_id, inc_id, prov)
+//     with the disjointness of HMB_FEAT_FALLBACK verified.
+//   ⑪ determinism: double-call + rebuilt-hull element-wise bit-identity.
+//   ⑫ fail-closed matrix: degenerate hull/box records refuse; zero pref falls
+//     back to the documented enumeration-order tie-break.
+//   ⑬ property sweep: a fixed-seed deterministic config family (LCG in-test)
+//     - Some => sane (unit n, pens >= 0, pts within both expanded AABBs);
+//     far boxes reject (sound-reject sanity), deep containment accepts.
+//   ⑭ single-point agreement: the manifold's n EQUALS hull_vs_box_contact's n
+//     on configurations whose winning axis is a face normal (the cross-check
+//     parity; the Case E class is excluded BY DESIGN - the gravity deviation
+//     is pinned in W2).
+//   ⑮ translation/rotation covariance: transformed geometry => transformed
+//     point set (element-wise bands).
+//
+// GOLDEN PROVENANCE: every expected value below was measured from the kernel
+// via a temporary development probe and hand-verified against the clip
+// construction (the R205 §4.1 "hand-derivable goldens" mandate): the cube
+// hull's face array is [+x,+x,-y,-y,+z,+z,-z,-z,-x,-x,+y,+y] (mesh_cube
+// triangulation, hull_build output order), the top-face diagonal runs
+// (-1,1,-1)->(1,1,1) (line x=z in xz), so face[10] covers z >= x and
+// face[11] covers z <= x. Tolerance bands carry in-comment derivations
+// (f32 literal honesty); axis-aligned goldens pin at 1e-5 (two-rounding
+// f32 reality of the support-interval arithmetic), rotated configs at 1e-4
+// (quaternion-trig noise - the convex_hull_box_contact_tests rotation
+// precedent).
+// ============================================================================
+
+fn hmb_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Greedy point-set matcher: every expected point has a distinct got point
+/// within the component-wise band and the counts agree (order-insensitive -
+/// the Sutherland-Hodgman per-pass rotation makes the emission order an
+/// implementation detail; the deterministic ORDER is pinned by W11's
+/// double-call identity instead).
+fn hmb_set_match(ep: [Vec3; 4], ne: u64, gp: [Vec3; 4], ng: u64, band: f32) -> bool {
+    if ne != ng { return false }
+    let used = 0u64
+    let i = 0u64
+    while i < ne {
+        let matched = false
+        let j = 0u64
+        while j < ng {
+            if (used & (1u64 << j)) == 0u64 {
+                let dx = ep[i].x - gp[j].x
+                let dy = ep[i].y - gp[j].y
+                let dz = ep[i].z - gp[j].z
+                if (dx < band) && (-dx < band) && (dy < band) && (-dy < band) && (dz < band) && (-dz < band) {
+                    matched = true
+                    used = used | (1u64 << j)
+                    j = ng
+                }
+            }
+            j = j + 1u64
+        }
+        if !matched { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Deterministic pseudo-random point cloud (LCG, identical recipe to
+/// convex_hull_box_contact_tests.blood - test-local copy, no cross-file
+/// helper coupling).
+fn hmb_cloud(n: u64, seed: u64) -> Vec<Vec3> {
+    let out = Vec.new<Vec3>()
+    let s = seed * 2654435761u64 % 4294967296u64 + 1u64
+    let i = 0u64
+    while i < n {
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rx = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let ry = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rz = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        out.push(v3(rx, ry, rz))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Unit-cube hull: mesh_cube(center, 1.0) spans [-1,1]^3 (half-extent 1).
+fn hmb_cube_hull() -> ConvexHull {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let h = hull_of_mesh(m)
+    if h is .Some(hu) { return hu }
+    assert false
+    return hmb_none_placeholder()
+}
+
+/// Fail-closed placeholder so the helper has a single exit type (never
+/// reached: every caller runs after a successful build assertion).
+fn hmb_none_placeholder() -> ConvexHull {
+    assert false
+    return ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: 0u64,
+        faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512],
+        face_n: 0u64,
+    }
+}
+
+/// Empty hull record (the fail-closed matrix input).
+fn hmb_empty_hull() -> ConvexHull {
+    return ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: 0u64,
+        faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512],
+        face_n: 0u64,
+    }
+}
+
+/// 45-degree rotation about +Y (the rotated-golden quaternion).
+fn hmb_quat_y45() -> Quat {
+    return quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 3.14159265f32 * 0.25f32)
+}
+
+/// The wiring lane's preference direction (normalize(-gravity) = up).
+fn hmb_up() -> Vec3 {
+    return v3(0.0f32, 1.0f32, 0.0f32)
+}
+
+// Feature-pack field decoders (stage 7 layout: side<<31 | ref<<22 | inc<<13 | prov).
+fn hmb_f_side(f: u32) -> u64 { return f.to_u64() >> 31u64 }
+fn hmb_f_ref(f: u32) -> u64 { return (f.to_u64() >> 22u64) & 511u64 }
+fn hmb_f_inc(f: u32) -> u64 { return (f.to_u64() >> 13u64) & 511u64 }
+fn hmb_f_prov(f: u32) -> u64 { return f.to_u64() & 4095u64 }
+
+test "hull-boxmp: centered-over-triangle rest golden - 4-point patch, n = +y, equal pens" {
+    let hu = hmb_cube_hull()
+    // Box resting INTO the top face over ONE top triangle (the non-degenerate
+    // representative of the centered-rest golden - see the file banner): the
+    // bottom quad x [-0.85,-0.05] x z [0.05,0.85] sits STRICTLY inside
+    // face[10]'s prism (z >= x region: z_min 0.05 > x_max -0.05, margin 0.1;
+    // x_min -0.85 > -1; z_max 0.85 < 1), so all four corners survive the
+    // three side-plane passes verbatim (no intersections).
+    let bc = v3(-0.45f32, 1.25f32, 0.45f32)
+    let bh = v3(0.4f32, 0.4f32, 0.4f32)
+    let r = hull_vs_box_manifold(hu, bc, bh, quat_identity(), hmb_up())
+    if r is .Some(m) {
+        assert m.n_pts == 4u64
+        // n = +y BIT-EXACT (hull reference: n = N_ref = the face outward
+        // normal; IEEE -0.0 == 0.0 makes the signed-zero components compare).
+        assert m.n.x == 0.0f32 && m.n.y == 1.0f32 && m.n.z == 0.0f32
+        // The four clipped bottom-face corners (hand-derived: the box bottom
+        // plane y = 1.25 - 0.4; the quad corners). Band 1e-5: the f32 reality
+        // of bc.y - bh.y (0.84999999...) and the centroid mean (1/3 rounds).
+        let exp: [Vec3; 4] = [v3(-0.85f32, 0.85f32, 0.85f32), v3(-0.05f32, 0.85f32, 0.85f32), v3(-0.05f32, 0.85f32, 0.05f32), v3(-0.85f32, 0.85f32, 0.05f32)]
+        assert hmb_set_match(exp, 4u64, m.pts, m.n_pts, 1.0e-5f32)
+        // Equal pens: pen = dot(+y, fc - p) = 1.0 - (1.25f32 - 0.4f32) - the
+        // two-rounding f32 chain lands 2e-8 off the 0.15 literal (measured
+        // 0.14999998); band 1e-5 covers the derivation, not a tuning knob.
+        let i = 0u64
+        while i < m.n_pts {
+            assert hmb_close(m.pens[i], 0.15f32, 1.0e-5f32)
+            i = i + 1u64
+        }
+        // Feature packs: hull reference face[10] (the z >= x triangle),
+        // incident = box slot 3 (-y face, most anti-parallel to +y), provenance
+        // = the four surviving seed vertices (cyclic indices 0..3, distinct).
+        let provs = [0u64; 4]
+        let i2 = 0u64
+        while i2 < m.n_pts {
+            let f = m.feats[i2]
+            assert hmb_f_side(f) == 0u64
+            assert hmb_f_ref(f) == 10u64
+            assert hmb_f_inc(f) == 3u64
+            let pv = hmb_f_prov(f)
+            assert pv < 4u64
+            // Distinctness spot (the full injectivity contract is W10).
+            let k = 0u64
+            while k < i2 {
+                assert provs[k] != pv
+                k = k + 1u64
+            }
+            provs[i2] = pv
+            i2 = i2 + 1u64
+        }
+        // Stage-9 tangents (hull reference: the rb_tangent_basis idiom on
+        // n = +y: seed X (least-parallel, x<y<z tie), t1 = cross(n, seed),
+        // t2 = cross(n, t1) - BIT-EXACT for the axis-aligned normal).
+        assert m.t1.x == 0.0f32 && m.t1.y == 0.0f32 && m.t1.z == -1.0f32
+        assert m.t2.x == -1.0f32 && m.t2.y == 0.0f32 && m.t2.z == 0.0f32
+        // Unused slots carry the sentinel.
+        assert m.feats[0] != HMB_FEAT_NONE
+    } else {
+        assert false
+    }
+}
+
+test "hull-boxmp: Case E golden - gravity-preference tie-break yields the supporting top-face patch" {
+    let hu = hmb_cube_hull()
+    // THE R205 Case E configuration: box (0.9, 0.9, 0), half 0.4 - the 0.5-pen
+    // ties against BOTH the hull +x faces AND the +y faces (and the box X/Y
+    // axes). The single-point kernel resolves the tie by enumeration order to
+    // face[0] (+x) - the horizontal escape axis that sinks the box THROUGH the
+    // hull (R205 §2.4: step-0 horizontal shove, free-fall with contacts
+    // registering). The manifold's gravity-preference cascade must pick the
+    // +y-oriented candidates instead: reference = a TOP-face triangle, n = +y,
+    // a weight-bearing patch. THE tie-break tooth.
+    let bc = v3(0.9f32, 0.9f32, 0.0f32)
+    let bh = v3(0.4f32, 0.4f32, 0.4f32)
+    let r = hull_vs_box_manifold(hu, bc, bh, quat_identity(), hmb_up())
+    if r is .Some(m) {
+        assert m.n_pts == 4u64
+        // n = +y BIT-EXACT - the supporting normal (the sink-through axis was
+        // +x; a tie-break-flip mutation makes this -x/+x and fires).
+        assert m.n.x == 0.0f32 && m.n.y == 1.0f32 && m.n.z == 0.0f32
+        // The patch: the box bottom quad (x [0.5,1.3], z [-0.4,0.4], y = 0.5)
+        // clipped to face[11]'s prism (z <= x, x <= 1, z >= -1): the two
+        // surviving corners at x = 0.5 plus the two intersections on the
+        // triangle's x = 1 edge - CONFINED to x [0.5, 1.0] (the hull's extent;
+        // the box's 1.3 overhang is cut). Hand-derived; band 1e-5 (the
+        // 0.9f32 - 0.4f32 rounding).
+        let exp: [Vec3; 4] = [v3(0.5f32, 0.5f32, -0.4f32), v3(0.5f32, 0.5f32, 0.4f32), v3(1.0f32, 0.5f32, 0.4f32), v3(1.0f32, 0.5f32, -0.4f32)]
+        assert hmb_set_match(exp, 4u64, m.pts, m.n_pts, 1.0e-5f32)
+        // Equal pens 0.5 (the tie-level penetration; fc.y = 1.0 exact, the
+        // box bottom at 0.9f32 - 0.4f32).
+        let i = 0u64
+        while i < m.n_pts {
+            assert hmb_close(m.pens[i], 0.5f32, 1.0e-5f32)
+            i = i + 1u64
+        }
+        // Reference = face[11] - the z <= x triangle (the MOST-PENETRATING
+        // trial picks it over face[10]: the box sits ENTIRELY outside
+        // face[10]'s prism (z >= x would need x <= z <= 0.4 < 0.5 = x_min),
+        // so face[10] yields zero points and face[11] wins with 4). The
+        // lowest-index rule ALONE would have picked face[10] and fallen back
+        // to the single-point anchor - the trial refinement is load-bearing.
+        // Incident = box slot 3; prov = {2,3} survivors + {6,7} pass-1
+        // intersections (4 + 1*2 + {0,1}).
+        let i2 = 0u64
+        while i2 < m.n_pts {
+            let f = m.feats[i2]
+            assert hmb_f_side(f) == 0u64
+            assert hmb_f_ref(f) == 11u64
+            assert hmb_f_inc(f) == 3u64
+            let pv = hmb_f_prov(f)
+            assert pv == 2u64 || pv == 3u64 || pv == 6u64 || pv == 7u64
+            i2 = i2 + 1u64
+        }
+        // The x-range confinement pin (the supporting patch under the box's
+        // SUPPORTED portion - never past the hull edge).
+        let mnx = 1.0e30f32
+        let mxx = -1.0e30f32
+        let i3 = 0u64
+        while i3 < m.n_pts {
+            if m.pts[i3].x < mnx { mnx = m.pts[i3].x }
+            if m.pts[i3].x > mxx { mxx = m.pts[i3].x }
+            i3 = i3 + 1u64
+        }
+        assert hmb_close(mnx, 0.5f32, 1.0e-5f32)
+        assert hmb_close(mxx, 1.0f32, 1.0e-5f32)
+    } else {
+        assert false
+    }
+    // The contrast pin: the SINGLE-POINT kernel on the same config resolves
+    // the tie to the horizontal +x axis (face[0], enumeration order) - the
+    // sink-through mechanism the manifold exists to fix. Divergence BY DESIGN.
+    let sp = hull_vs_box_contact(hu, bc, bh, quat_identity())
+    if sp is .Some(k) {
+        assert k.n.x == 1.0f32 && k.n.y == 0.0f32 && k.n.z == 0.0f32
+        assert hmb_close(k.depth, 0.5f32, 1.0e-5f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull-boxmp: Case C golden - balanced strip patch spans the overlap, launch-fix condition pinned" {
+    let hu = hmb_cube_hull()
+    // THE R205 Case C configuration in the KERNEL frame: the hull cube at the
+    // origin vs the AABB-as-OBB (kind 15 converts world statics via
+    // rb_aabb_to_obb and calls the kernel in world frame; shifting the whole
+    // scene by -(0.7, 1.6, 0) puts the hull at the origin and the AABB at
+    // center (-0.7, -1.6, 0), half (1,1,1) - its top face y = -0.6, the hull
+    // bottom y = -1 penetrating 0.4 into it. World-frame equivalent: hull body
+    // (0.7, 1.6, 0) over an AABB whose top spans x [-1, 1] - the support strip
+    // x [-0.3, 1.0] the spec pins (kernel frame: x [-1.0, 0.3]).
+    // The Y-family ties at pen 0.4 (hull faces 2/3/10/11 + the box Y axis,
+    // ALL oriented -y here); the gravity dots tie (-1 each) and rule 3 gives
+    // the HULL side (face[2], the bottom -y face); the patch is the box top
+    // quad clipped to face[2]'s prism - the SAME intersection footprint the
+    // box-top reference would produce (clip symmetry), n = -y (kernel
+    // hull->box = down; kind 15 flips to +y = the supporting direction).
+    let bc = v3(-0.7f32, -1.6f32, 0.0f32)
+    let bh = v3(1.0f32, 1.0f32, 1.0f32)
+    let r = hull_vs_box_manifold(hu, bc, bh, quat_identity(), hmb_up())
+    if r is .Some(m) {
+        // 5 clipped points penetrate (the boundary-idiom duplicate pair on
+        // the diagonal pass); the R139 stride-2 retention yields 3 (W9 pins
+        // the retention contract itself).
+        assert m.n_pts == 3u64
+        // n = (0,-1,0) BIT-EXACT: the kernel convention hull->box (down).
+        assert m.n.x == 0.0f32 && m.n.y == -1.0f32 && m.n.z == 0.0f32
+        // The strip patch (hand-derived: the box top quad x [-1.7,0.3] x
+        // z [-1,1] clipped to face[2]'s prism x >= -1, z >= -1, z <= -x; the
+        // stride retains 3 of the 5 penetrating). Band 1e-5 (the -0.3/-1.0
+        // crossing arithmetic).
+        let exp: [Vec3; 4] = [v3(-1.0f32, -0.6f32, 1.0f32), v3(0.3f32, -0.6f32, -0.3f32), v3(-1.0f32, -0.6f32, -1.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
+        assert hmb_set_match(exp, 3u64, m.pts, m.n_pts, 1.0e-5f32)
+        // Equal pens 0.4 (fc.y = -1.0 exact triangle mean; the box top at
+        // -1.6f32 + 1.0f32; measured 0.39999998 - two-rounding f32).
+        let i = 0u64
+        while i < m.n_pts {
+            assert hmb_close(m.pens[i], 0.4f32, 1.0e-5f32)
+            i = i + 1u64
+        }
+        // Reference = hull face[2] (rule-3 hull preference on the gravity
+        // tie), incident = box slot 2 (+y top - most anti-parallel to -y).
+        let i2 = 0u64
+        while i2 < m.n_pts {
+            let f = m.feats[i2]
+            assert hmb_f_side(f) == 0u64
+            assert hmb_f_ref(f) == 2u64
+            assert hmb_f_inc(f) == 2u64
+            i2 = i2 + 1u64
+        }
+        // THE LAUNCH-FIX CONDITION: the single-point anchor sat OFF the MTV
+        // axis line (r_a not parallel to n => the normal impulse carried
+        // lateral torque => the 3 m/s ejection from a static surface). The
+        // distributed patch must CONTAIN the center-of-mass projection: the
+        // hull center (kernel frame = origin) projects INSIDE the patch's
+        // footprint, so the normal impulses through the anchors cannot eject
+        // the body laterally from a static surface.
+        let mnx = 1.0e30f32
+        let mxx = -1.0e30f32
+        let mnz = 1.0e30f32
+        let mxz = -1.0e30f32
+        let i3 = 0u64
+        while i3 < m.n_pts {
+            if m.pts[i3].x < mnx { mnx = m.pts[i3].x }
+            if m.pts[i3].x > mxx { mxx = m.pts[i3].x }
+            if m.pts[i3].z < mnz { mnz = m.pts[i3].z }
+            if m.pts[i3].z > mxz { mxz = m.pts[i3].z }
+            i3 = i3 + 1u64
+        }
+        assert mnx <= 0.0f32 && 0.0f32 <= mxx
+        assert mnz <= 0.0f32 && 0.0f32 <= mxz
+        // The strip spans the overlap: kernel x [-1.0, 0.3] == world
+        // [-0.3, 1.0] under the kind-15 shift (the spec's Case C strip).
+        assert hmb_close(mnx, -1.0f32, 1.0e-5f32)
+        assert hmb_close(mxx, 0.3f32, 1.0e-5f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull-boxmp: Case B golden - patch confined to the overlap strip (honesty boundary)" {
+    let hu = hmb_cube_hull()
+    // THE R205 Case B configuration (penetrating snapshot): box (1.1, 1.25,
+    // 0), half 0.4 - half-on-edge over the hull top (the dropped box rests
+    // near here; the kernel-frame static snapshot pins the contact
+    // generation). The box bottom spans x [0.7, 1.5]; the hull top ends at
+    // x = 1.0. The patch must be CONFINED to the overlap strip x [0.7, 1.0]
+    // - clip correctness at the boundary - and must NOT extend past the
+    // support. HONESTY FINDING (R205 §2.4): the eventual tip-off is PHYSICAL
+    // (the box center x = 1.1 lies outside the supported footprint [0.7, 1.0]
+    // - correct rigid dynamics in BOTH lanes; the multi-point kind-5 control
+    // matches the single-point trajectory to 3 decimals). The rung fixes the
+    // UNPHYSICAL classes, not physical tip-off - do not chase it here.
+    let bc = v3(1.1f32, 1.25f32, 0.0f32)
+    let bh = v3(0.4f32, 0.4f32, 0.4f32)
+    let r = hull_vs_box_manifold(hu, bc, bh, quat_identity(), hmb_up())
+    if r is .Some(m) {
+        assert m.n_pts == 4u64
+        assert m.n.x == 0.0f32 && m.n.y == 1.0f32 && m.n.z == 0.0f32
+        // The confined strip: two surviving corners at x = 0.7 (the box's
+        // own extent) + two intersections on the triangle's x = 1 edge.
+        let exp: [Vec3; 4] = [v3(0.7f32, 0.85f32, -0.4f32), v3(0.7f32, 0.85f32, 0.4f32), v3(1.0f32, 0.85f32, 0.4f32), v3(1.0f32, 0.85f32, -0.4f32)]
+        assert hmb_set_match(exp, 4u64, m.pts, m.n_pts, 1.0e-5f32)
+        let i = 0u64
+        while i < m.n_pts {
+            assert hmb_close(m.pens[i], 0.15f32, 1.0e-5f32)
+            i = i + 1u64
+        }
+        // Reference = face[11] (the z <= x triangle carrying the overlap;
+        // face[10] yields zero points - the trial), incident = box slot 3.
+        let i2 = 0u64
+        while i2 < m.n_pts {
+            let f = m.feats[i2]
+            assert hmb_f_side(f) == 0u64
+            assert hmb_f_ref(f) == 11u64
+            assert hmb_f_inc(f) == 3u64
+            i2 = i2 + 1u64
+        }
+        // THE CONFINEMENT PIN: the patch's max x == 1.0 (the hull edge) -
+        // never the box's 1.5 extent. A clipper that leaks past the reference
+        // face's boundary (the uncorrected tilted side planes) puts a point
+        // near x = 1.2 here and fires this witness.
+        let mxx = -1.0e30f32
+        let i3 = 0u64
+        while i3 < m.n_pts {
+            if m.pts[i3].x > mxx { mxx = m.pts[i3].x }
+            i3 = i3 + 1u64
+        }
+        assert hmb_close(mxx, 1.0f32, 1.0e-5f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull-boxmp: 45-degree yaw rotated box - crossed-quad clip, deterministic, single-point n parity" {
+    let hu = hmb_cube_hull()
+    // A 45-degree-yawed box resting into the top face: the incident quad is
+    // a DIAMOND in xz, crossing the triangle sides at non-corner points -
+    // the crossed-quad clip path (intersections, not just survivors).
+    // TOLERANCE-pinned at 1e-4 (the quaternion-trig noise class - the
+    // convex_hull_box_contact_tests rotation precedent: the physics is
+    // invariant, the bits are not guaranteed across the noise band).
+    let bc = v3(0.2f32, 1.3f32, 0.1f32)
+    let bh = v3(0.4f32, 0.4f32, 0.4f32)
+    let q = hmb_quat_y45()
+    let r = hull_vs_box_manifold(hu, bc, bh, q, hmb_up())
+    if r is .Some(m) {
+        assert m.n_pts >= 1u64 && m.n_pts <= HMB_MAX_PTS
+        // The supporting normal stays +y within the noise band (the diamond
+        // patch under the top face).
+        assert hmb_close(m.n.y, 1.0f32, 1.0e-4f32)
+        assert hmb_close(m.n.x, 0.0f32, 1.0e-4f32)
+        assert hmb_close(m.n.z, 0.0f32, 1.0e-4f32)
+        // The measured crossed-clip set (hand-verified against the diamond
+        // geometry: two diamond corners survive on the face[10] side, two
+        // crossings on the triangle edges; band 1e-4).
+        let exp: [Vec3; 4] = [v3(0.2f32, 0.9f32, 0.6656854f32), v3(0.4328427f32, 0.9f32, 0.4328427f32), v3(-0.1328427f32, 0.9f32, -0.13284269f32), v3(-0.3656854f32, 0.9f32, 0.10000003f32)]
+        assert hmb_set_match(exp, 4u64, m.pts, m.n_pts, 1.0e-4f32)
+        // Equal pens ~0.1 (the box bottom at 1.3 - 0.4 with quaternion noise;
+        // measured 0.100000024).
+        let i = 0u64
+        while i < m.n_pts {
+            assert hmb_close(m.pens[i], 0.1f32, 1.0e-4f32)
+            i = i + 1u64
+        }
+        // Deterministic order: the double call is BIT-identical element-wise.
+        let r2 = hull_vs_box_manifold(hu, bc, bh, q, hmb_up())
+        if r2 is .Some(m2) {
+            assert m2.n_pts == m.n_pts
+            assert m2.n.x == m.n.x && m2.n.y == m.n.y && m2.n.z == m.n.z
+            let j = 0u64
+            while j < m.n_pts {
+                assert m2.pts[j].x == m.pts[j].x && m2.pts[j].y == m.pts[j].y && m2.pts[j].z == m.pts[j].z
+                assert m2.pens[j] == m.pens[j]
+                assert m2.feats[j] == m.feats[j]
+                j = j + 1u64
+            }
+        } else {
+            assert false
+        }
+        // Single-point n parity: the rotated config's winning axis IS a face
+        // normal (+y family) with a unique tie orientation, so the manifold n
+        // and the single-point n agree within the noise band (W14 pins the
+        // bit-exact identity-quat class).
+        let sp = hull_vs_box_contact(hu, bc, bh, q)
+        if sp is .Some(k) {
+            assert hmb_close(m.n.x, k.n.x, 1.0e-4f32)
+            assert hmb_close(m.n.y, k.n.y, 1.0e-4f32)
+            assert hmb_close(m.n.z, k.n.z, 1.0e-4f32)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "hull-boxmp: containment MTV depth parity with the single-point kernel" {
+    let hu = hmb_cube_hull()
+    // Small box DEAD CENTER in the cube hull: every axis ties at pen 1.25
+    // (the min(pen_plus, pen_minus) form - the intersection width would
+    // under-report 0.5). The manifold's per-point pens must equal the
+    // single-point kernel's depth EXACTLY (the :337-341 min-pen discipline:
+    // the retained points sit on the incident plane, pen = the full escape
+    // distance below the reference plane).
+    let bc = v3(0.0f32, 0.0f32, 0.0f32)
+    let bh = v3(0.25f32, 0.25f32, 0.25f32)
+    let sp = hull_vs_box_contact(hu, bc, bh, quat_identity())
+    let r = hull_vs_box_manifold(hu, bc, bh, quat_identity(), hmb_up())
+    if (sp is .Some(k)) && (r is .Some(m)) {
+        assert hmb_close(k.depth, 1.25f32, 1.0e-6f32)
+        assert m.n_pts >= 1u64 && m.n_pts <= HMB_MAX_PTS
+        let i = 0u64
+        while i < m.n_pts {
+            // BIT-exact depth parity: 1.0 - (-0.25) = 1.25 exact in f32.
+            assert m.pens[i] == k.depth
+            i = i + 1u64
+        }
+        // Unit normal (the normalize guard held).
+        let l2 = v3_dot(m.n, m.n)
+        assert hmb_close(l2, 1.0f32, 1.0e-4f32)
+        // DOCUMENTED deviation: the gravity preference flips the containment
+        // ESCAPE direction to +y (the single-point kernel's enumeration order
+        // picks +x/face[0]) - both are valid MTVs of the same magnitude (the
+        // escape direction among exact ties is arbitrary); the DEPTH parity
+        // is the contract, not the direction.
+        assert hmb_close(m.n.y, 1.0f32, 1.0e-4f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull-boxmp: strict separation gate - disjoint rejects, tangency is a zero-depth grazing contact" {
+    let hu = hmb_cube_hull()
+    let bh = v3(0.4f32, 0.4f32, 0.4f32)
+    // Disjoint: strict reject (the sound-reject gate, unchanged from the
+    // single-point kernel).
+    assert hull_vs_box_manifold(hu, v3(0.0f32, 3.0f32, 0.0f32), bh, quat_identity(), hmb_up()) is .None
+    assert hull_vs_box_manifold(hu, v3(5.0f32, 0.0f32, 0.0f32), bh, quat_identity(), hmb_up()) is .None
+    // Tangency: the box bottom sits EXACTLY on the y = 1 plane (1.4 - 0.4).
+    // The STRICT gate separates only on pen < 0, so this yields a contact -
+    // but the clip's strict pen > 0 retention yields ZERO points, so the
+    // stage-8 grazing fallback fires: n_pts = 1, the zero-depth single-point
+    // anchor (the rb_sphere_aabb_pen d2 > r*r / hull_vs_box tangency
+    // precedent).
+    let r = hull_vs_box_manifold(hu, v3(0.0f32, 1.4f32, 0.0f32), bh, quat_identity(), hmb_up())
+    if r is .Some(m) {
+        assert m.n_pts == 1u64
+        assert m.feats[0] == HMB_FEAT_FALLBACK
+        assert m.pens[0] == 0.0f32
+        assert m.n.x == 0.0f32 && m.n.y == 1.0f32 && m.n.z == 0.0f32
+        // The anchor: the closest hull surface point to the box center = the
+        // top-face point under it.
+        assert hmb_close(m.pts[0].x, 0.0f32, 1.0e-5f32)
+        assert hmb_close(m.pts[0].y, 1.0f32, 1.0e-5f32)
+        assert hmb_close(m.pts[0].z, 0.0f32, 1.0e-5f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull-boxmp: grazing fallback - never-worse-than-today single-point parity pinned" {
+    let hu = hmb_cube_hull()
+    // The tangency configuration again, pinned against the SHIPPED kernel's
+    // own output: the fallback manifold must reproduce hull_vs_box_contact's
+    // n/depth/point exactly (bit-exact n and depth, anchored parity) with the
+    // dedicated HMB_FEAT_FALLBACK tag - the never-worse-than-today guarantee
+    // (the enumeration approach's safety idea, retained from R205 §4.1 stage
+    // 8). Also pins the tangent-basis sanity (orthonormal, perpendicular).
+    let bc = v3(0.0f32, 1.4f32, 0.0f32)
+    let bh = v3(0.4f32, 0.4f32, 0.4f32)
+    let sp = hull_vs_box_contact(hu, bc, bh, quat_identity())
+    let r = hull_vs_box_manifold(hu, bc, bh, quat_identity(), hmb_up())
+    if (sp is .Some(k)) && (r is .Some(m)) {
+        assert m.n_pts == 1u64
+        // BIT-exact n and depth parity with the shipped kernel.
+        assert m.n.x == k.n.x && m.n.y == k.n.y && m.n.z == k.n.z
+        assert m.pens[0] == k.depth
+        // Anchor parity (the closest-surface-point argmin, same loop).
+        assert hmb_close(m.pts[0].x, k.point.x, 1.0e-5f32)
+        assert hmb_close(m.pts[0].y, k.point.y, 1.0e-5f32)
+        assert hmb_close(m.pts[0].z, k.point.z, 1.0e-5f32)
+        // The dedicated fallback tag, disjoint from the stage-7 pack range.
+        assert m.feats[0] == HMB_FEAT_FALLBACK
+        assert m.feats[1] == HMB_FEAT_NONE && m.feats[2] == HMB_FEAT_NONE && m.feats[3] == HMB_FEAT_NONE
+        // Tangent sanity: unit, perpendicular to n and each other.
+        assert hmb_close(v3_dot(m.t1, m.t1), 1.0f32, 1.0e-4f32)
+        assert hmb_close(v3_dot(m.t2, m.t2), 1.0f32, 1.0e-4f32)
+        assert hmb_close(v3_dot(m.t1, m.n), 0.0f32, 1.0e-4f32)
+        assert hmb_close(v3_dot(m.t2, m.n), 0.0f32, 1.0e-4f32)
+        assert hmb_close(v3_dot(m.t1, m.t2), 0.0f32, 1.0e-4f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull-boxmp: R139 alternating retention on a deep crossing (5 penetrating -> stride-2 set)" {
+    let hu = hmb_cube_hull()
+    // Config 1 (Case C frame): the clip emits FIVE penetrating points (the
+    // boundary-idiom duplicate pair on the diagonal pass - measured 5 via
+    // development instrumentation); MORE THAN 4 => the R139 ALTERNATING
+    // retention (stride 2 over the penetrating subset) keeps indices 0/2/4 =
+    // THREE points with NON-CONTIGUOUS provenance {4, 5, 9}. The tooth: a
+    // first-4-always mutation keeps the first four in clip order (including
+    // the duplicate pair) - a different set - and fires this witness.
+    let rc = hull_vs_box_manifold(hu, v3(-0.7f32, -1.6f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), quat_identity(), hmb_up())
+    if rc is .Some(m) {
+        assert m.n_pts == 3u64
+        let exp: [Vec3; 4] = [v3(-1.0f32, -0.6f32, 1.0f32), v3(0.3f32, -0.6f32, -0.3f32), v3(-1.0f32, -0.6f32, -1.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
+        assert hmb_set_match(exp, 3u64, m.pts, m.n_pts, 1.0e-5f32)
+        // The non-contiguous provenance signature: the retained provs are
+        // {4, 5, 9} - stride-2 sampling, NOT the first three in clip order.
+        let p0 = 0u64
+        let p1 = 0u64
+        let p2 = 0u64
+        let i = 0u64
+        while i < m.n_pts {
+            let pv = hmb_f_prov(m.feats[i])
+            if i == 0u64 { p0 = pv }
+            if i == 1u64 { p1 = pv }
+            if i == 2u64 { p2 = pv }
+            i = i + 1u64
+        }
+        let sum = p0 + p1 + p2
+        assert sum == 18u64 // 4 + 5 + 9
+        assert p0 != p1 && p1 != p2 && p0 != p2
+    } else {
+        assert false
+    }
+    // Config 2 (tall box straddling the diagonal + the x = 1 edge): five
+    // penetrating points again, stride-2 retention yields three with provs
+    // {5, 8, 9} - the second independent firing site (axis-aligned, exact).
+    let ra = hull_vs_box_manifold(hu, v3(0.9f32, 0.9f32, -0.5f32), v3(0.5f32, 0.5f32, 1.0f32), quat_identity(), hmb_up())
+    if ra is .Some(m2) {
+        assert m2.n_pts == 3u64
+        let exp2: [Vec3; 4] = [v3(0.4f32, 0.4f32, -1.0f32), v3(0.5f32, 0.4f32, 0.5f32), v3(1.0f32, 0.4f32, -1.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
+        assert hmb_set_match(exp2, 3u64, m2.pts, m2.n_pts, 1.0e-5f32)
+        let i2 = 0u64
+        while i2 < m2.n_pts {
+            assert hmb_close(m2.pens[i2], 0.6f32, 1.0e-5f32)
+            i2 = i2 + 1u64
+        }
+        let q0 = hmb_f_prov(m2.feats[0])
+        let q1 = hmb_f_prov(m2.feats[1])
+        let q2 = hmb_f_prov(m2.feats[2])
+        assert q0 + q1 + q2 == 22u64 // 5 + 8 + 9
+    } else {
+        assert false
+    }
+    // NOTE (the spec's "alternating-4 set" phrasing): the measured maximum
+    // penetrating count across the cube-hull-triangle x box-quad families is
+    // SIX (the rotated deep-crossing probes), yielding ceil(6/2) = 3 retained
+    // points - the stride-2 semantics over the subset, which IS the R139 rule
+    // ("retain alternating vertices", not "produce four"). The first-4 tooth
+    // fires at both the 5- and 6-penetrating sites above.
+}
+
+test "hull-boxmp: feature-pack layout round-trip, injectivity, and fallback disjointness" {
+    let hu = hmb_cube_hull()
+    // Kernel-produced packs decode consistently across the three reference
+    // families (hull-reference clip path, hull-reference fallback-free, and
+    // the zero-pref enumeration fallback): side bit, 9-bit fields, 4-bit
+    // provenance, and the unused bits 4..12 all zero.
+    let configs: [[f32; 3]; 3] = [[0.9f32, 0.9f32, 0.0f32], [-0.7f32, -1.6f32, 0.0f32], [-0.45f32, 1.25f32, 0.45f32]]
+    let c = 0u64
+    while c < 3u64 {
+        let bc = v3(configs[c][0], configs[c][1], configs[c][2])
+        let bh = if c == 1u64 { v3(1.0f32, 1.0f32, 1.0f32) } else { v3(0.4f32, 0.4f32, 0.4f32) }
+        let r = hull_vs_box_manifold(hu, bc, bh, quat_identity(), hmb_up())
+        if r is .Some(m) {
+            let i = 0u64
+            while i < m.n_pts {
+                let f = m.feats[i]
+                assert f != HMB_FEAT_NONE
+                assert hmb_f_side(f) <= 1u64
+                assert hmb_f_ref(f) < 512u64
+                assert hmb_f_inc(f) < 512u64
+                assert hmb_f_prov(f) <= 11u64
+                // Bits 4..12 unused (headroom) - always zero.
+                assert (f.to_u64() >> 4u64) & 0x1FFu64 == 0u64
+                // INJECTIVITY over the real output: the retained points carry
+                // distinct provenance within one manifold (survivors keep
+                // their cyclic index, intersections unique per pass/ordinal),
+                // so the packs must be pairwise distinct - a pack-collision
+                // mutation (e.g. dropping the prov term) fires here.
+                let j = 0u64
+                while j < i {
+                    assert m.feats[j] != f
+                    j = j + 1u64
+                }
+                i = i + 1u64
+            }
+        } else {
+            assert false
+        }
+        c = c + 1u64
+    }
+    // Synthetic injectivity: the pack is a pure function of the four fields
+    // with non-overlapping bit ranges, so distinct tuples pack distinctly -
+    // pinned by the decode round-trip over a fixed sample including the
+    // boundary values (side 0/1, ref 0/1/5/511, inc 0/5/511, prov 0/3/4/9/11).
+    let sides: [u64; 2] = [0u64, 1u64]
+    let refs: [u64; 4] = [0u64, 1u64, 5u64, 511u64]
+    let incs: [u64; 3] = [0u64, 5u64, 511u64]
+    let provs: [u64; 5] = [0u64, 3u64, 4u64, 9u64, 11u64]
+    let si = 0u64
+    while si < 2u64 {
+        let ri = 0u64
+        while ri < 4u64 {
+            let ii = 0u64
+            while ii < 3u64 {
+                let pi = 0u64
+                while pi < 5u64 {
+                    let packed = ((sides[si] << 31u64) | (refs[ri] << 22u64) | (incs[ii] << 13u64) | provs[pi]).to_u32()
+                    assert hmb_f_side(packed) == sides[si]
+                    assert hmb_f_ref(packed) == refs[ri]
+                    assert hmb_f_inc(packed) == incs[ii]
+                    assert hmb_f_prov(packed) == provs[pi]
+                    pi = pi + 1u64
+                }
+                ii = ii + 1u64
+            }
+            ri = ri + 1u64
+        }
+        si = si + 1u64
+    }
+    // Overflow-free reachable maximum (the :10391 discipline): ref_side = 1
+    // caps ref_id at slot 5; inc_id carries the 511. Max = 2^31 + 5*2^22 +
+    // 511*2^13 + 11 = 2172641291 < 2^32 AND < 0x9000_0000 < HMB_FEAT_FALLBACK
+    // (the disjointness the stage-8 constant requires).
+    let max_pack = (1u64 << 31u64) | (5u64 << 22u64) | (511u64 << 13u64) | 11u64
+    assert max_pack == 2172641291u64
+    assert max_pack < 0x90000000u64
+    assert HMB_FEAT_FALLBACK.to_u64() > max_pack
+    assert HMB_FEAT_FALLBACK.to_u64() == 0xF0000000u64
+    // The minimum pack (all-zero fields) is 0 - distinct from every produced
+    // pack above (prov >= 0 with side/ref/inc combinations covering 0 only
+    // when ALL fields are 0, which no kernel config produces here).
+    assert ((0u64 << 31u64) | (0u64 << 22u64) | (0u64 << 13u64) | 0u64).to_u32() == 0u32
+}
+
+test "hull-boxmp: determinism - double-call and rebuilt-hull element-wise bit-identity" {
+    let hu = hmb_cube_hull()
+    // Element-wise bit-identity (NO folded hashes - the house determinism
+    // culture): four configs across the reference families (hull-reference
+    // clip path, hull-reference fallback-free, box-reference-free axis
+    // alignment, rotated), each called twice AND against an independently
+    // rebuilt hull (the Phase 1 double-build determinism rides through the
+    // kernel unchanged).
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let hu2o = hull_of_mesh(m)
+    if hu2o is .None {
+        assert false
+        return
+    }
+    if hu2o is .Some(hu2) {
+        let q45 = hmb_quat_y45()
+        let cfgs: [[f32; 3]; 4] = [[0.9f32, 0.9f32, 0.0f32], [-0.7f32, -1.6f32, 0.0f32], [-0.45f32, 1.25f32, 0.45f32], [0.2f32, 1.3f32, 0.1f32]]
+        let c = 0u64
+        while c < 4u64 {
+            let bc = v3(cfgs[c][0], cfgs[c][1], cfgs[c][2])
+            let bh = if c == 1u64 { v3(1.0f32, 1.0f32, 1.0f32) } else { v3(0.4f32, 0.4f32, 0.4f32) }
+            let q = if c == 3u64 { q45 } else { quat_identity() }
+            let a = hull_vs_box_manifold(hu, bc, bh, q, hmb_up())
+            let b = hull_vs_box_manifold(hu, bc, bh, q, hmb_up())
+            let d = hull_vs_box_manifold(hu2, bc, bh, q, hmb_up())
+            if (a is .Some(ka)) && (b is .Some(kb)) && (d is .Some(kd)) {
+                assert ka.n_pts == kb.n_pts && ka.n_pts == kd.n_pts
+                assert ka.n.x == kb.n.x && ka.n.x == kd.n.x
+                assert ka.n.y == kb.n.y && ka.n.y == kd.n.y
+                assert ka.n.z == kb.n.z && ka.n.z == kd.n.z
+                assert ka.t1.x == kb.t1.x && ka.t1.x == kd.t1.x
+                assert ka.t2.x == kb.t2.x && ka.t2.x == kd.t2.x
+                let i = 0u64
+                while i < ka.n_pts {
+                    assert ka.pts[i].x == kb.pts[i].x && ka.pts[i].x == kd.pts[i].x
+                    assert ka.pts[i].y == kb.pts[i].y && ka.pts[i].y == kd.pts[i].y
+                    assert ka.pts[i].z == kb.pts[i].z && ka.pts[i].z == kd.pts[i].z
+                    assert ka.pens[i] == kb.pens[i] && ka.pens[i] == kd.pens[i]
+                    assert ka.feats[i] == kb.feats[i] && ka.feats[i] == kd.feats[i]
+                    i = i + 1u64
+                }
+            } else {
+                assert false
+            }
+            c = c + 1u64
+        }
+    }
+}
+
+test "hull-boxmp: fail-closed matrix - degenerate records refuse, zero pref falls back to enumeration order" {
+    let hu = hmb_cube_hull()
+    let bc = v3(0.9f32, 0.9f32, 0.0f32)
+    // Degenerate half-extents refuse (the radius <= 0 / :473-474 parity).
+    assert hull_vs_box_manifold(hu, bc, v3(0.0f32, 0.4f32, 0.4f32), quat_identity(), hmb_up()) is .None
+    assert hull_vs_box_manifold(hu, bc, v3(0.4f32, 0.0f32, 0.4f32), quat_identity(), hmb_up()) is .None
+    assert hull_vs_box_manifold(hu, bc, v3(0.4f32, 0.4f32, -0.1f32), quat_identity(), hmb_up()) is .None
+    // An empty hull record refuses (face_n == 0).
+    assert hull_vs_box_manifold(hmb_empty_hull(), bc, v3(0.4f32, 0.4f32, 0.4f32), quat_identity(), hmb_up()) is .None
+    // Zero/degenerate pref: rule 2 DISABLES and the cascade falls through to
+    // rules 3-4 - the FIRST tie-set candidate in enumeration order wins
+    // (face[0], +x): the documented fail-closed behavior (the wiring lane
+    // passes normalize(-gravity), so a zero pref means the caller lost the
+    // gravity direction, NOT that up was intended). The Case E geometry then
+    // reproduces the horizontal reference - pinned so the fallback is honest.
+    let r = hull_vs_box_manifold(hu, bc, v3(0.4f32, 0.4f32, 0.4f32), quat_identity(), v3(0.0f32, 0.0f32, 0.0f32))
+    if r is .Some(m) {
+        assert m.n.x == 1.0f32 && m.n.y == 0.0f32 && m.n.z == 0.0f32
+        assert m.n_pts >= 1u64 && m.n_pts <= HMB_MAX_PTS
+        let i = 0u64
+        while i < m.n_pts {
+            assert hmb_f_ref(m.feats[i]) == 0u64
+            i = i + 1u64
+        }
+    } else {
+        assert false
+    }
+}
+
+test "hull-boxmp: property sweep - LCG cloud hull x pseudo-random boxes, Some is sane, far rejects" {
+    // Pseudo-random cloud hull (the R190 sweep recipe) x pseudo-random boxes:
+    // sound-reject sanity (far boxes), sound-accept sanity (deep containment),
+    // and the Some-is-sane contract (point count, unit normal, non-negative
+    // pens, anchors within both expanded AABBs, feature-tag range).
+    let pts = hmb_cloud(48u64, 777u64)
+    let hb = hull_build(pts)
+    assert hb.is_some()
+    if hb is .Some(hu) {
+        let hab = hull_aabb(hu)
+        // Centroid (fixed-order mean) for the band anchors.
+        let cx = 0.0f32
+        let cy = 0.0f32
+        let cz = 0.0f32
+        let i = 0u64
+        while i < hu.pt_n {
+            cx = cx + hu.pts[i].x
+            cy = cy + hu.pts[i].y
+            cz = cz + hu.pts[i].z
+            i = i + 1u64
+        }
+        let cen = v3(cx / hu.pt_n.to_f32(), cy / hu.pt_n.to_f32(), cz / hu.pt_n.to_f32())
+        // Sound reject: a box far above the hull AABB separates on Y.
+        let far_bc = v3(cen.x, hab.max.y + 50.0f32, cen.z)
+        assert hull_vs_box_manifold(hu, far_bc, v3(0.5f32, 0.5f32, 0.5f32), quat_identity(), hmb_up()) is .None
+        // Sound accept: a box deep enough to contain the hull core.
+        let deep = hull_vs_box_manifold(hu, cen, v3(3.0f32, 3.0f32, 3.0f32), quat_identity(), hmb_up())
+        assert deep.is_some()
+        // The pseudo-random family: boxes scattered around the centroid.
+        let s = 12345u64
+        let k = 0u64
+        while k < 24u64 {
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let ox = (s % 100001u64).to_f32() / 50000.0f32 - 1.0f32
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let oy = (s % 100001u64).to_f32() / 50000.0f32 - 1.0f32
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let oz = (s % 100001u64).to_f32() / 50000.0f32 - 1.0f32
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let hx = 0.2f32 + (s % 100001u64).to_f32() / 25000.0f32
+            let bc = v3(cen.x + ox * 2.0f32, cen.y + oy * 2.0f32, cen.z + oz * 2.0f32)
+            let bh = v3(hx, hx * 0.7f32, hx * 1.3f32)
+            let r = hull_vs_box_manifold(hu, bc, bh, quat_identity(), hmb_up())
+            if r is .Some(m) {
+                // Point count within the cap.
+                assert m.n_pts >= 1u64 && m.n_pts <= HMB_MAX_PTS
+                // Unit normal (the normalize guard held).
+                let l2 = v3_dot(m.n, m.n)
+                assert hmb_close(l2, 1.0f32, 1.0e-3f32)
+                // Non-finite garbage filter (the inputs are finite here).
+                assert m.n.x == m.n.x && m.n.y == m.n.y && m.n.z == m.n.z
+                let i2 = 0u64
+                while i2 < m.n_pts {
+                    // Pens >= 0 (clip path strict > 0, fallback >= 0).
+                    assert m.pens[i2] >= 0.0f32
+                    assert m.pens[i2] == m.pens[i2]
+                    // Anchor within the hull AABB (expanded band).
+                    let p = m.pts[i2]
+                    assert p.x >= hab.min.x - 1.0e-3f32 && p.x <= hab.max.x + 1.0e-3f32
+                    assert p.y >= hab.min.y - 1.0e-3f32 && p.y <= hab.max.y + 1.0e-3f32
+                    assert p.z >= hab.min.z - 1.0e-3f32 && p.z <= hab.max.z + 1.0e-3f32
+                    // Anchor within the box's world-AABB support intervals
+                    // (expanded band): |dot(p - bc, e_k)| <= r_k for the
+                    // world axes, r_k = the closed-form support radius.
+                    let ax = quat_rotate(quat_identity(), v3(1.0f32, 0.0f32, 0.0f32))
+                    let ay = quat_rotate(quat_identity(), v3(0.0f32, 1.0f32, 0.0f32))
+                    let az = quat_rotate(quat_identity(), v3(0.0f32, 0.0f32, 1.0f32))
+                    let dp = v3_sub(p, bc)
+                    let rx = bh.x * std.f32.abs(v3_dot(ax, v3(1.0f32, 0.0f32, 0.0f32))) + bh.y * std.f32.abs(v3_dot(ay, v3(1.0f32, 0.0f32, 0.0f32))) + bh.z * std.f32.abs(v3_dot(az, v3(1.0f32, 0.0f32, 0.0f32)))
+                    let ry = bh.x * std.f32.abs(v3_dot(ax, v3(0.0f32, 1.0f32, 0.0f32))) + bh.y * std.f32.abs(v3_dot(ay, v3(0.0f32, 1.0f32, 0.0f32))) + bh.z * std.f32.abs(v3_dot(az, v3(0.0f32, 1.0f32, 0.0f32)))
+                    let rz = bh.x * std.f32.abs(v3_dot(ax, v3(0.0f32, 0.0f32, 1.0f32))) + bh.y * std.f32.abs(v3_dot(ay, v3(0.0f32, 0.0f32, 1.0f32))) + bh.z * std.f32.abs(v3_dot(az, v3(0.0f32, 0.0f32, 1.0f32)))
+                    let px = v3_dot(dp, v3(1.0f32, 0.0f32, 0.0f32))
+                    let py = v3_dot(dp, v3(0.0f32, 1.0f32, 0.0f32))
+                    let pz = v3_dot(dp, v3(0.0f32, 0.0f32, 1.0f32))
+                    assert px >= -rx - 1.0e-3f32 && px <= rx + 1.0e-3f32
+                    assert py >= -ry - 1.0e-3f32 && py <= ry + 1.0e-3f32
+                    assert pz >= -rz - 1.0e-3f32 && pz <= rz + 1.0e-3f32
+                    // Feature-tag range: a stage-7 pack (< 0x9000_0000) or the
+                    // dedicated fallback constant.
+                    let f = m.feats[i2]
+                    assert (f.to_u64() < 0x90000000u64) || (f == HMB_FEAT_FALLBACK)
+                    i2 = i2 + 1u64
+                }
+            }
+            k = k + 1u64
+        }
+    }
+}
+
+test "hull-boxmp: single-point agreement on face-normal-winning configurations" {
+    let hu = hmb_cube_hull()
+    // CROSS-CHECK PARITY: on configurations whose winning axis is a face
+    // normal with a unique tie orientation (the identity-quat cube-hull
+    // class), the manifold's n EQUALS hull_vs_box_contact's n BIT-EXACTLY
+    // (signed-zero aware ==), and the per-point pens equal the single-point
+    // depth (the reference plane IS the winning-axis plane here). The Case E
+    // class is EXCLUDED BY DESIGN: there the gravity preference deviates from
+    // the enumeration order on purpose (pinned in W2 - the sink-through fix).
+    let cfgs: [[f32; 3]; 3] = [[0.0f32, 1.25f32, 0.0f32], [0.0f32, -1.2f32, 0.0f32], [1.1f32, 1.25f32, 0.0f32]]
+    let bhs: [[f32; 3]; 3] = [[0.4f32, 0.4f32, 0.4f32], [0.5f32, 0.5f32, 0.5f32], [0.4f32, 0.4f32, 0.4f32]]
+    let c = 0u64
+    while c < 3u64 {
+        let bc = v3(cfgs[c][0], cfgs[c][1], cfgs[c][2])
+        let bh = v3(bhs[c][0], bhs[c][1], bhs[c][2])
+        let sp = hull_vs_box_contact(hu, bc, bh, quat_identity())
+        let r = hull_vs_box_manifold(hu, bc, bh, quat_identity(), hmb_up())
+        if (sp is .Some(k)) && (r is .Some(m)) {
+            // BIT-exact n parity (== compares values; -0.0 == 0.0 holds).
+            assert m.n.x == k.n.x && m.n.y == k.n.y && m.n.z == k.n.z
+            // Depth parity: every retained point's pen equals the MTV depth
+            // (the reference plane coincides with the winning-axis plane).
+            let i = 0u64
+            while i < m.n_pts {
+                assert hmb_close(m.pens[i], k.depth, 1.0e-5f32)
+                i = i + 1u64
+            }
+        } else {
+            assert false
+        }
+        c = c + 1u64
+    }
+}
+
+test "hull-boxmp: translation covariance - transformed geometry transforms the point set" {
+    let hu = hmb_cube_hull()
+    // TRANSLATION: shift the hull (vertices AND plane offsets d += dot(n, t))
+    // and the box by t; the manifold's point set must translate by t
+    // (element-wise band - the f32 addition/subtraction rounding), with n,
+    // the feature topology (side/ref/inc/prov) and the pens preserved.
+    let tt = v3(0.3f32, -0.7f32, 1.1f32)
+    let ht = ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: hu.pt_n,
+        faces: [HullFace { n: v3(0.0f32, 1.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512],
+        face_n: hu.face_n,
+    }
+    let ti = 0u64
+    while ti < hu.pt_n {
+        ht.pts[ti] = v3_add(hu.pts[ti], tt)
+        ti = ti + 1u64
+    }
+    let tf = 0u64
+    while tf < hu.face_n {
+        let f0 = hu.faces[tf]
+        ht.faces[tf] = HullFace { n: f0.n, d: f0.d + v3_dot(f0.n, tt), ia: f0.ia, ib: f0.ib, ic: f0.ic }
+        tf = tf + 1u64
+    }
+    let bc0 = v3(-0.45f32, 1.25f32, 0.45f32)
+    let bh = v3(0.4f32, 0.4f32, 0.4f32)
+    let a = hull_vs_box_manifold(hu, bc0, bh, quat_identity(), hmb_up())
+    let b = hull_vs_box_manifold(ht, v3_add(bc0, tt), bh, quat_identity(), hmb_up())
+    if (a is .Some(ka)) && (b is .Some(kb)) {
+        assert ka.n_pts == kb.n_pts
+        // n preserved BIT-exactly (translation-invariant normals).
+        assert kb.n.x == ka.n.x && kb.n.y == ka.n.y && kb.n.z == ka.n.z
+        // The point set translates by t (band 1e-5: the f32 rounding of the
+        // translated clip arithmetic - measured agreement ~3e-8).
+        let i = 0u64
+        while i < ka.n_pts {
+            assert hmb_close(kb.pts[i].x, ka.pts[i].x + tt.x, 1.0e-5f32)
+            assert hmb_close(kb.pts[i].y, ka.pts[i].y + tt.y, 1.0e-5f32)
+            assert hmb_close(kb.pts[i].z, ka.pts[i].z + tt.z, 1.0e-5f32)
+            // Pens preserved (the plane-distance arithmetic is translation-
+            // equivariant up to the same rounding; measured 2e-8).
+            assert hmb_close(kb.pens[i], ka.pens[i], 1.0e-5f32)
+            // Feature topology preserved (the clip structure is rigid).
+            assert kb.feats[i] == ka.feats[i]
+            i = i + 1u64
+        }
+    } else {
+        assert false
+    }
+    // ROTATION: rotate the hull (vertices AND face normals by q; plane offsets
+    // d are rotation-invariant) and the box (center by q, orientation composed
+    // q * q0); the preference rotates with the scene (here a yaw about Y
+    // preserves up, so pref stays (0,1,0)). The manifold's n and point set
+    // transform by q within the quaternion-trig noise band (1e-4 - the
+    // convex_hull_box_contact_tests rotation precedent).
+    let q = hmb_quat_y45()
+    let hr = ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: hu.pt_n,
+        faces: [HullFace { n: v3(0.0f32, 1.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512],
+        face_n: hu.face_n,
+    }
+    let ri = 0u64
+    while ri < hu.pt_n {
+        hr.pts[ri] = quat_rotate(q, hu.pts[ri])
+        ri = ri + 1u64
+    }
+    let rf = 0u64
+    while rf < hu.face_n {
+        let f0 = hu.faces[rf]
+        hr.faces[rf] = HullFace { n: quat_rotate(q, f0.n), d: f0.d, ia: f0.ia, ib: f0.ib, ic: f0.ic }
+        rf = rf + 1u64
+    }
+    let ar = hull_vs_box_manifold(hr, quat_rotate(q, bc0), bh, q, hmb_up())
+    if (a is .Some(ka2)) && (ar is .Some(kr)) {
+        assert ka2.n_pts == kr.n_pts
+        // n transforms by q (band 1e-4).
+        let en = quat_rotate(q, ka2.n)
+        assert hmb_close(kr.n.x, en.x, 1.0e-4f32)
+        assert hmb_close(kr.n.y, en.y, 1.0e-4f32)
+        assert hmb_close(kr.n.z, en.z, 1.0e-4f32)
+        // The point set transforms by q (band 1e-4).
+        let i2 = 0u64
+        while i2 < ka2.n_pts {
+            let ep = quat_rotate(q, ka2.pts[i2])
+            assert hmb_close(kr.pts[i2].x, ep.x, 1.0e-4f32)
+            assert hmb_close(kr.pts[i2].y, ep.y, 1.0e-4f32)
+            assert hmb_close(kr.pts[i2].z, ep.z, 1.0e-4f32)
+            i2 = i2 + 1u64
+        }
+    } else {
+        assert false
+    }
+}

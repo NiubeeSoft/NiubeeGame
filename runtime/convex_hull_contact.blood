@@ -970,3 +970,816 @@ pub fn hull_vs_capsule_contact(h: ConvexHull, seg_a: Vec3, seg_b: Vec3, radius: 
         feat: feat,
     })
 }
+
+// ============================================================================
+// HULL vs BOX MULTI-POINT MANIFOLD KERNEL (Arc B deepening part 71, W-MP1 of
+// the R205 multi-point-hull-manifold design spec, docs/design-spec-
+// multipoint-hull-manifold-r70.md §4.1): the clipping-based MULTI-POINT
+// contact generator for hull-vs-box/OBB, landed as PURE ADDITIVE content in
+// this same module - UNWIRED. NO solver dispatch wiring, NO contact-kind
+// change, physics_rigid.blood UNTOUCHED, hull_vs_box_contact UNTOUCHED (the
+// spec's insertion-only discipline wins over DRY: the SAT loop is COPIED into
+// the private hmb_scan helper rather than shared). Zero callers until its own
+// tests (runtime/convex_hull_boxmp_tests.blood) - provably neutral by
+// construction (the R190/R197/R198 unwired-kernel precedent shape). The
+// W-MP2 wiring wave consumes this kernel behind a defaulted-false flag as
+// kind 17; this slice ships the kernel half alone.
+//
+// WHY MULTI-POINT (the R205 evidence): the single-point kernels above report
+// ONE anchor (the closest hull surface point to the primitive center) with
+// n = the oriented WINNING-AXIS normal. Three defect sub-classes trace to
+// that contract (R205 §2.4, reproduced with exact parameters): (1) the
+// enumeration-order tie-break can select a NON-SUPPORTING horizontal escape
+// axis, producing a sliver side-contact that cannot carry weight - the
+// literal sink-through (Case E: a 0.5-pen tie between the hull +x and +y
+// faces resolves to +x by face-array order, and the box falls THROUGH while
+// contacts register); (2) the anchor/MTV misalignment torque (Case C: r_a is
+// not parallel to n for offset placements, so the normal impulse itself
+// carries lateral torque - an unphysical ejection from a static surface);
+// (3) friction-at-single-anchor tip-over (R199's documented class). The
+// clipping manifold fixes all three: a reference-face + incident-face
+// Sutherland-Hodgman clip distributes up to 4 anchors over the overlap
+// patch, and the GRAVITY-PREFERENCE reference tie-break (§4.1 stage 2)
+// selects a weight-bearing reference face instead of an enumeration-order
+// accident. The box-box precedent (rb_manifold_box_pair / rb_clip_incident,
+// physics_rigid.blood) proves the clip lane end-to-end through the solver;
+// kind 14 (RB_KIND_HULL_GROUND) already ships multi-point hull contacts.
+//
+// ALGORITHM (R205 §4.1 stages 1-10, LOCKED):
+//   Stage 1 - SAT reject + winner tracking (hmb_scan): the hull_vs_box_contact
+//     full-SAT enumeration VERBATIM (class 0 hull face normals array order;
+//     class 1 box world axes X/Y/Z; class 2 edge-cross axes with
+//     HULL_BOX_CROSS_EPS2 filtering; strict negative-pen separation gate with
+//     immediate reject). EXTENDED tracking (the spec's winner-tracking
+//     extension): the global best axis (strict-< lowest index, ALL classes -
+//     the fallback's n/depth source, bit-parity with hull_vs_box_contact),
+//     plus per-class records: class-0 per-face (pen, oriented n) and class-1
+//     per-axis (pen, oriented n). Class-2 winners serve the rejection/fallback
+//     role ONLY - they never select a reference face.
+//   Stage 2 - reference-face selection (THE crux): candidates = the class-0
+//     faces within HMB_REF_FACE_TOL of the class-0 best pen, plus the class-1
+//     axes within the band of the class-1 best pen. Rule 1: the box side wins
+//     only when its best pen beats the hull's by MORE than the tolerance
+//     (ties and near-ties stay in the cascade - the RB_REF_FACE_TOL
+//     box-box analogue, self-contained as HMB_REF_FACE_TOL). Rules 2-4 over
+//     the candidate set, in order: (2) GRAVITY PREFERENCE - the candidate
+//     whose ORIENTED n maximizes dot(oriented_n, pref) wins (the Case E fix:
+//     +y-oriented candidates beat +x-oriented ones when pref = up, producing
+//     a SUPPORTING patch instead of a horizontal one); (3) the HULL side wins
+//     over the box side on a gravity tie (the static/imported-mesh partner is
+//     the geometric authority); (4) LOWEST face/slot index (first-wins under
+//     the fixed enumeration order). A zero/degenerate pref (dot(pref,pref) <=
+//     0) DISABLES rule 2 and falls through to rules 3-4 (fail-closed,
+//     documented - the wiring lane passes normalize(-gravity), so a zero pref
+//     means the caller lost the gravity direction, not that up was intended).
+//     LOCKED REFINEMENT (documented deviation, R205 gap): the spec's literal
+//     two-candidate reading ("the best class-0 face and the best class-1
+//     face") cannot fix Case E - both pre-selected winners can be horizontal
+//     (Case E's class-0 winner is face[0], +x, by enumeration order), and the
+//     spec's own Case E parenthetical ("+y (top) beats +x (side)") requires
+//     the FULL tie set to be compared. The tie-set expansion is therefore the
+//     only reading under which the spec's golden ② and its tie-break tooth
+//     are satisfiable; it is pinned by the Case E/C/B goldens.
+//     A SECOND locked refinement resolves the hull-reference TRIANGLE
+//     topology the spec does not address: a cube-family hull carries TWO
+//     coplanar triangles per cube face (12 faces, not 6), and the overlap
+//     patch lies in ONE of them - Case E's box sits at x in [0.5, 1.3],
+//     entirely OUTSIDE the lowest-index top triangle face[10]'s prism (z >= x)
+//     and INSIDE face[11]'s (z <= x, x <= 1). Selecting the lowest-index
+//     triangle would yield ZERO penetrating points and fall every Case-E-like
+//     configuration back to the single-point anchor - defeating the rung.
+//     LOCKED: among the hull faces whose OUTWARD normal equals the winning
+//     candidate's oriented n (component-wise ==, signed-zero safe), run the
+//     clip per candidate in face-array order and retain the candidate with
+//     the MOST penetrating clipped points (ties -> lowest face index). The
+//     trial is deterministic (fixed order, pure geometry) and directly serves
+//     the quality goal (maximum weight-bearing support). An empty candidate
+//     set (a hull without a face parallel to the escape normal - tetrahedra)
+//     or an all-zero trial fires the stage-8 fallback (never worse than today).
+//   Stage 3 - incident face: the OTHER shape's most anti-parallel face (min
+//     dot(N_i, N_ref), first-index tie: hull faces array order, box slots
+//     0..5) - the rb_manifold_box_pair :10334 port. Incident polygon: box =>
+//     the 4 cyclic face vertices (the rb_face_verts :10158 port); hull => the
+//     3 winding vertices (ia, ib, ic).
+//   Stage 4 - generalized clip (hmb_clip): Sutherland-Hodgman with
+//     seed_n in {3, 4} (the incident polygon) x side_n in {3, 4} (the
+//     reference face's edges: triangle => 3 side planes, box face => 4),
+//     ports rb_clip_incident :10190 VERBATIM in structure: per-pass inward
+//     half-space from the edge midpoint toward the reference-face center fc
+//     (the fc-mid vector PROJECTED onto the plane perpendicular to the edge
+//     within the reference plane - a bit-exact no-op for rectangles and the
+//     locked triangle-side correction restoring the true side planes; see
+//     hmb_clip's inline derivation), the >= 0
+//     boundary idiom, crossing emission cur + (nxt - cur) * (wc / (wc - wn))
+//     with the guarded denominator, provenance tags (surviving seed vertices
+//     keep their cyclic index 0..3; intersections take 4 + k*2 + ord, k =
+//     pass, ord = per-pass emission ordinal - max prov = 4 + 3*2 + 1 = 11 for
+//     the 4-pass case, 9 for 3-pass). Convex-in/convex-out bound: each pass
+//     adds at most one vertex, so seed_n + side_n <= 8 output slots
+//     (array-sized) for BOTH orientations. PASS COUNT is the side count,
+//     never hardcoded 4 (the spec's tooth: a pass-count hardcode mutation
+//     fires the Case B / rotated-box goldens).
+//   Stage 5 - retention + cap: keep strictly-penetrating clipped points
+//     (pen = dot(N_ref, fc - p) > 0 STRICT - the :10374 idiom; positive when
+//     the point sits BELOW the reference face plane, inside the reference
+//     solid's side). When MORE THAN 4 points penetrate, the R139 ALTERNATING
+//     retention (stride 2 over the penetrating subset, the :10378-10400 port
+//     - the house's measured lesson: first-4 keeps an asymmetric arc of the
+//     intersection polygon whose net tilt torque drives the deep-jittered-
+//     stack instability class); <= 4 keeps first-4 verbatim (the stride
+//     degenerates - every parallel-face witness stays bit-identical by
+//     construction). Cap 4 (HMB_MAX_PTS, the kind-4/kind-14 parity).
+//   Stage 6 - normal convention (LOCKED): the kernel ALWAYS returns n FROM
+//     the hull TOWARD the box (the HullBoxContact parity), REGARDLESS of the
+//     reference side: reference = hull face => n = N_ref (the face's outward
+//     normal IS the hull->box direction); reference = box face => n = -N_ref
+//     (the box face FACING the hull is opposite the hull->box push direction).
+//     Equivalently n = the winning candidate's oriented n in both cases.
+//     Verified against BOTH shipped consumers: kind 12 uses q.n directly (no
+//     flip); kind 15 flips (cn = -q.n) - the manifold preserves both
+//     consumers' logic unchanged for W-MP2.
+//   Stage 7 - feature pack (LOCKED layout): per retained point
+//     feat = (ref_side << 31) | (ref_id << 22) | (inc_id << 13) | prov, with
+//     ref_side 0 = hull reference / 1 = box reference (bit 31), ref_id the
+//     9-bit (22-30) hull face index (< 512) or box face slot (< 6), inc_id
+//     the 9-bit (13-21) incident face's hull index or box slot, prov the 4-bit
+//     (0-3) clip provenance (values 0..11). Bits 4-12 unused (headroom).
+//     Overflow-free by construction (the :10391 discipline): ref_id = 511
+//     REQUIRES ref_side = 0 (a box reference caps ref_id at slot 5), so bit
+//     31 and the 9-bit ref_id high range are never simultaneously set; the
+//     reachable maximum is 2^31 + 5*2^22 + 511*2^13 + 11 = 2172641291 < 2^32
+//     AND < 0x9000_0000 < HMB_FEAT_FALLBACK (disjointness verified in-suite).
+//     Injective over distinct (side, ref_id, inc_id, prov) (non-overlapping
+//     fields); deterministic (pure function of geometry + fixed order);
+//     MOTION-STABLE (hull face ids stable for world-frame statics; box face
+//     slots stable under rotation/translation as local identities; prov
+//     stable under clip topology) - the B11 strongest-feature-class quality
+//     (kind-14 vertex-index parity).
+//   Stage 8 - grazing fallback (LOCKED, never-worse-than-today): when the
+//     clip yields ZERO penetrating points (grazing transients - including the
+//     exact-tangency pen == 0 case, the strict-gate precedent) OR the
+//     reference selection degenerates (empty parallel-face set), fall back to
+//     the SINGLE-POINT anchor: the hull_closest_on_tri argmin (strict-< lowest
+//     face index, the hull_vs_box_contact anchor loop verbatim), n_pts = 1,
+//     the stage-1 GLOBAL winning-axis n (scan.best_n - bit-parity with
+//     hull_vs_box_contact's n), pens[0] = the global min pen, and the
+//     dedicated constant HMB_FEAT_FALLBACK = 0xF000_0000 - verified DISJOINT
+//     from the stage-7 pack's reachable range (pack max 2172641291 ≈
+//     0x817F_xxxx < 0x9000_0000 < 0xF000_0000). The fallback guarantees the
+//     manifold is NEVER worse than the shipped single-point kernel in any
+//     configuration (the enumeration approach's safety idea, retained).
+//   Stage 9 - tangents: box reference => the rb_face_tangent1/2 analogue
+//     (ascending in-plane slots, the :10148-10153 port); hull reference =>
+//     the rb_tangent_basis idiom (:2898 - least-parallel world axis seeds the
+//     cross, x<y<z tie order, t2 completes; inlined as hmb_tangent_basis to
+//     keep this module self-contained). NOTE (R199 defect #4 / M4):
+//     orthonormal tangent-basis swaps are mathematically INVISIBLE through
+//     rb_friction_lane (per-tangent independent Coulomb solves + orthogonal
+//     impulses are fixed-point-equivalent), so the hull-reference tangent
+//     choice is low-risk; the goldens pin it anyway.
+//   Stage 10 - fail-closed guards + determinism contract: degenerate records
+//     (empty hull faces/verts, any half-extent <= 0) => .None (the :473-474
+//     parity). Non-finite inputs are garbage-in-garbage-out (the engine-wide
+//     convention). Fixed iteration orders EVERYWHERE (face array order, slot
+//     order, clip pass order), strict-< ties to the LOWEST index, pure f32
+//     with fixed expression association, guarded divisions (every denominator
+//     proven nonzero by its branch condition; guards fall back deterministically
+//     - the hull_closest_on_tri discipline). Identical input bits => identical
+//     output bits (pinned element-wise in convex_hull_boxmp_tests.blood).
+//
+// LIMITS (documented; the wiring wave owns integration):
+//   - Cost: the SAT scan is O(axes * verts) like hull_vs_box_contact (early
+//     exit on separation); the hull-reference triangle trial runs the clip
+//     once per parallel-face candidate (<= 2 for cube-family hulls, 1 for
+//     single-face normals) ONLY when the clip path is reached. Fine for
+//     broadphase-gated per-step use (the kind-12 lane's cadence), NOT an
+//     unguarded inner-loop path.
+//   - The reference-face selection is a LOCKED APPROXIMATION of box-box's
+//     exact max-separation selection (face-normal classes only; cross-axis
+//     winners fall back to the best face-normal winner exactly as
+//     rb_manifold_box_pair :10097-10100 does) - pinned by the goldens.
+//   - Truly-centered spawns on a triangle-split cube face sit EXACTLY on the
+//     face diagonal (measure-zero; R205 finding #6's boundary-exact class):
+//     the clip emits boundary-idiom duplicates and the R139 stride retains a
+//     degenerate set. The goldens use the non-degenerate over-triangle
+//     placement; the behavior is documented, not defended.
+// ============================================================================
+
+/// Multi-point manifold point cap (the kind-4/kind-14 cap parity).
+pub const HMB_MAX_PTS: u64 = 4u64
+
+/// Unused-slot feature sentinel (the RB_FEAT_NONE idiom parity): slots >= n_pts.
+pub const HMB_FEAT_NONE: u32 = 0xFFFFFFFFu32
+
+/// Reference-face tie tolerance (the RB_REF_FACE_TOL = 0.001 box-box analogue,
+/// self-contained per the spec): candidates within this band of their class's
+/// best pen are "tied" and enter the gravity-preference cascade. Only biases
+/// tie-breaks between equally-penetrating faces (both valid references).
+pub const HMB_REF_FACE_TOL: f32 = 0.001f32
+
+/// Grazing-fallback feature constant (stage 8): DISJOINT from the stage-7
+/// pack's reachable range (pack max 2172641291 < 0x9000_0000 < this value;
+/// the disjointness is pinned in-suite).
+pub const HMB_FEAT_FALLBACK: u32 = 0xF0000000u32
+
+/// One hull-vs-box MULTI-POINT contact manifold (clipping kernel, stage 6
+/// convention). Conventions:
+///   - n: unit normal FROM the hull TOWARD the box REGARDLESS of the
+///     reference side (the HullBoxContact parity - consumers keep their
+///     existing flip logic: kind 12 direct, kind 15 flipped).
+///   - n_pts: retained point count, 1..4 for every produced manifold (the
+///     stage-8 fallback guarantees >= 1; 0 is reserved for a future caller-
+///     builds-nothing contract and is UNREACHABLE through this kernel).
+///   - pts/pens/feats: per-point world anchors / per-point penetration
+///     (>= 0; > 0 on the clip path by the strict retention gate, >= 0 on the
+///     fallback path) / per-point feature packs (stage 7; HMB_FEAT_FALLBACK
+///     on the fallback point; HMB_FEAT_NONE in slots >= n_pts).
+///   - t1/t2: the reference face's in-plane tangent axes (stage 9).
+@derive(Copy) pub struct HullBoxManifold {
+    /// Retained point count (1..4; see the struct banner).
+    pub n_pts: u64
+    /// World anchors (slots >= n_pts are zero).
+    pub pts: [Vec3; 4]
+    /// Per-point penetration depths (slots >= n_pts are zero).
+    pub pens: [f32; 4]
+    /// Unit contact normal, hull -> box (convention above).
+    pub n: Vec3
+    /// Reference-face in-plane tangent axis 1.
+    pub t1: Vec3
+    /// Reference-face in-plane tangent axis 2.
+    pub t2: Vec3
+    /// Per-point feature packs (stage 7 layout; see the constants).
+    pub feats: [u32; 4]
+}
+
+/// Stage-1 scan result (private): the full-SAT reject + the winner-tracking
+/// extension. best_pen/best_n reproduce hull_vs_box_contact's global winner
+/// BIT-FOR-BIT (same enumeration order, same strict-< lowest-index rule, same
+/// initializers) so the stage-8 fallback is n/depth-parity with the shipped
+/// single-point kernel. f0_*/f1_* carry the per-class records for the stage-2
+/// cascade (valid entries only: f < face_n / s < 3).
+@derive(Copy) struct HmbScan {
+    separated: bool
+    best_pen: f32
+    best_n: Vec3
+    best0_pen: f32
+    best1_pen: f32
+    f0_pen: [f32; 512]
+    f0_on: [Vec3; 512]
+    f1_pen: [f32; 3]
+    f1_on: [Vec3; 3]
+}
+
+/// Outward normal of face `fi` (0..5 = +x,-x,+y,-y,+z,-z) of a box with the
+/// given world axes (the rb_face_normal :10136 port - file-private there, so
+/// this module keeps its own copy per the insertion-only discipline).
+fn hmb_face_normal(ex: Vec3, ey: Vec3, ez: Vec3, fi: u64) -> Vec3 {
+    let s = fi >> 1u64
+    let ax = if s == 0u64 { ex } else { if s == 1u64 { ey } else { ez } }
+    return if (fi & 1u64) == 1u64 { v3_scale(ax, -1.0f32) } else { ax }
+}
+
+/// Half-extent carried by face slot s (0=x, 1=y, 2=z) (the rb_half_slot
+/// :10143 port).
+fn hmb_half_slot(h: Vec3, s: u64) -> f32 {
+    return if s == 0u64 { h.x } else { if s == 1u64 { h.y } else { h.z } }
+}
+
+/// First/second in-plane axis of face slot s (ascending slots != s) (the
+/// rb_face_tangent1/2 :10148-10153 port).
+fn hmb_face_tangent1(ex: Vec3, ey: Vec3, ez: Vec3, s: u64) -> Vec3 {
+    return if s == 0u64 { ey } else { if s == 1u64 { ez } else { ex } }
+}
+fn hmb_face_tangent2(ex: Vec3, ey: Vec3, ez: Vec3, s: u64) -> Vec3 {
+    return if s == 0u64 { ez } else { if s == 1u64 { ex } else { ey } }
+}
+
+/// The 4 world-space vertices of face `fi` of an OBB in cyclic order
+/// ((+,+), (-,+), (-,-), (+,-) over the two in-plane axes) - consecutive
+/// pairs are face edges (the clipping side planes) (the rb_face_verts :10158
+/// port).
+fn hmb_face_verts(c: Vec3, h: Vec3, ex: Vec3, ey: Vec3, ez: Vec3, fi: u64) -> [Vec3; 4] {
+    let s = fi >> 1u64
+    let N = hmb_face_normal(ex, ey, ez, fi)
+    let fc = v3_add(c, v3_scale(N, hmb_half_slot(h, s)))
+    let e1 = hmb_face_tangent1(ex, ey, ez, s)
+    let e2 = hmb_face_tangent2(ex, ey, ez, s)
+    let h1 = hmb_half_slot(h, if s == 0u64 { 1u64 } else { if s == 1u64 { 2u64 } else { 0u64 } })
+    let h2 = hmb_half_slot(h, if s == 0u64 { 2u64 } else { if s == 1u64 { 0u64 } else { 1u64 } })
+    let out: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+    out[0] = v3_add(fc, v3_add(v3_scale(e1, h1), v3_scale(e2, h2)))
+    out[1] = v3_add(fc, v3_add(v3_scale(e1, -h1), v3_scale(e2, h2)))
+    out[2] = v3_add(fc, v3_add(v3_scale(e1, -h1), v3_scale(e2, -h2)))
+    out[3] = v3_add(fc, v3_add(v3_scale(e1, h1), v3_scale(e2, -h2)))
+    return out
+}
+
+/// Deterministic orthonormal tangent basis perpendicular to `n` (the
+/// rb_tangent_basis :2898 port - the world axis least parallel to n seeds the
+/// cross, fixed x<y<z tie order, t2 completes the right-handed pair;
+/// well-conditioned by construction).
+fn hmb_tangent_basis(n: Vec3) -> (Vec3, Vec3) {
+    let ax = std.f32.abs(n.x)
+    let ay = std.f32.abs(n.y)
+    let az = std.f32.abs(n.z)
+    let seed = if (ax <= ay) && (ax <= az) { v3(1.0f32, 0.0f32, 0.0f32) } else { if (ay <= az) { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
+    let t1 = v3_norm(v3_cross(n, seed))
+    let t2 = v3_cross(n, t1)
+    return (t1, t2)
+}
+
+/// Component-wise vector equality (signed-zero safe: IEEE -0.0 == 0.0 holds,
+/// so a face normal carrying a signed-zero component still matches the
+/// oriented-n it was derived from).
+fn hmb_vec_eq(a: Vec3, b: Vec3) -> bool {
+    return (a.x == b.x) && (a.y == b.y) && (a.z == b.z)
+}
+
+/// Stage 1: the full-SAT scan (hull_vs_box_contact's enumeration VERBATIM -
+/// class 0 face normals array order, class 1 box axes X/Y/Z, class 2
+/// eps-filtered edge crosses, strict negative-pen immediate reject) with the
+/// spec's winner-tracking extension: the global best (ALL classes, strict-<
+/// lowest index - the fallback's bit-parity source) plus the per-class
+/// (pen, oriented n) records feeding the stage-2 cascade. Pure f32, fixed
+/// expression association, no new math (hull_box_axis_pen reused as-is).
+fn hmb_scan(h: ConvexHull, bc: Vec3, bh: Vec3, axb: Vec3, ayb: Vec3, azb: Vec3) -> HmbScan {
+    let f0p: [f32; 512] = [0.0f32; 512]
+    let f0on: [Vec3; 512] = [v3(0.0f32, 0.0f32, 0.0f32); 512]
+    let f1p: [f32; 3] = [0.0f32; 3]
+    let f1on: [Vec3; 3] = [v3(0.0f32, 0.0f32, 0.0f32); 3]
+    let best_pen = 1.0e30f32
+    let best_n = v3(0.0f32, 1.0f32, 0.0f32)
+    let best0 = 1.0e30f32
+    let best1 = 1.0e30f32
+    // ---- class 0: hull face normals (array order) ----
+    let fi = 0u64
+    while fi < h.face_n {
+        let t = hull_box_axis_pen(h.faces[fi].n, h, bc, bh, axb, ayb, azb)
+        if t.0 {
+            return HmbScan { separated: true, best_pen: 0.0f32, best_n: v3(0.0f32, 1.0f32, 0.0f32), best0_pen: 0.0f32, best1_pen: 0.0f32, f0_pen: f0p, f0_on: f0on, f1_pen: f1p, f1_on: f1on }
+        }
+        f0p[fi] = t.1
+        f0on[fi] = t.2
+        if t.1 < best0 { best0 = t.1 }
+        if t.1 < best_pen {
+            best_pen = t.1
+            best_n = t.2
+        }
+        fi = fi + 1u64
+    }
+    // ---- class 1: box axes (X, Y, Z fixed order) ----
+    let axes: [Vec3; 3] = [axb, ayb, azb]
+    let xi = 0u64
+    while xi < 3u64 {
+        let t = hull_box_axis_pen(axes[xi], h, bc, bh, axb, ayb, azb)
+        if t.0 {
+            return HmbScan { separated: true, best_pen: 0.0f32, best_n: v3(0.0f32, 1.0f32, 0.0f32), best0_pen: 0.0f32, best1_pen: 0.0f32, f0_pen: f0p, f0_on: f0on, f1_pen: f1p, f1_on: f1on }
+        }
+        f1p[xi] = t.1
+        f1on[xi] = t.2
+        if t.1 < best1 { best1 = t.1 }
+        if t.1 < best_pen {
+            best_pen = t.1
+            best_n = t.2
+        }
+        xi = xi + 1u64
+    }
+    // ---- class 2: edge-cross axes (rejection + fallback roles ONLY - they
+    // never select a reference face; enumeration verbatim, no dedup) ----
+    let fi2 = 0u64
+    while fi2 < h.face_n {
+        let fc = h.faces[fi2]
+        let ei = 0u64
+        while ei < 3u64 {
+            let ia = if ei == 0u64 { fc.ia } else { if ei == 1u64 { fc.ib } else { fc.ic } }
+            let ib = if ei == 0u64 { fc.ib } else { if ei == 1u64 { fc.ic } else { fc.ia } }
+            let e = v3_sub(h.pts[ib], h.pts[ia])
+            let ai2 = 0u64
+            while ai2 < 3u64 {
+                let A = if ai2 == 0u64 { axb } else { if ai2 == 1u64 { ayb } else { azb } }
+                let cr = v3_cross(e, A)
+                let l2 = v3_dot(cr, cr)
+                if l2 > HULL_BOX_CROSS_EPS2 {
+                    let N = v3_norm(cr)
+                    let t = hull_box_axis_pen(N, h, bc, bh, axb, ayb, azb)
+                    if t.0 {
+                        return HmbScan { separated: true, best_pen: 0.0f32, best_n: v3(0.0f32, 1.0f32, 0.0f32), best0_pen: 0.0f32, best1_pen: 0.0f32, f0_pen: f0p, f0_on: f0on, f1_pen: f1p, f1_on: f1on }
+                    }
+                    if t.1 < best_pen {
+                        best_pen = t.1
+                        best_n = t.2
+                    }
+                }
+                ai2 = ai2 + 1u64
+            }
+            ei = ei + 1u64
+        }
+        fi2 = fi2 + 1u64
+    }
+    return HmbScan { separated: false, best_pen: best_pen, best_n: best_n, best0_pen: best0, best1_pen: best1, f0_pen: f0p, f0_on: f0on, f1_pen: f1p, f1_on: f1on }
+}
+
+/// Stage 4: the GENERALIZED Sutherland-Hodgman clip - rb_clip_incident
+/// (:10190) ported with parameterized seed/side counts (seed_n in {3, 4}:
+/// the incident polygon - hull triangle or box quad; side_n in {3, 4}: the
+/// reference face's edges - triangle => 3 side planes, box face => 4). Body
+/// ports VERBATIM in structure: per-pass inward half-space from the edge
+/// midpoint toward the reference-face center fc; the >= 0 boundary idiom;
+/// crossing emission with the guarded denominator; provenance tags (surviving
+/// seed vertices keep their cyclic index 0..seed_n-1; intersections take
+/// 4 + k*2 + ord, k = pass index, ord = per-pass emission ordinal - max
+/// 4 + 3*2 + 1 = 11 for side_n = 4, 9 for side_n = 3). Convex-in/convex-out:
+/// each pass adds at most one vertex, so seed_n + side_n <= 8 output slots
+/// (array-sized) for BOTH orientations. PASS COUNT is side_n, never hardcoded.
+fn hmb_clip(seed_n: u64, seed: [Vec3; 4], side_n: u64, side_verts: [Vec3; 4], fc: Vec3) -> (u64, [Vec3; 8], [u32; 8]) {
+    let poly: [Vec3; 8] = [v3(0.0f32, 0.0f32, 0.0f32); 8]
+    let tags: [u32; 8] = [HMB_FEAT_NONE; 8]
+    let n = seed_n
+    let i = 0u64
+    while i < seed_n {
+        poly[i] = seed[i]
+        tags[i] = i.to_u32()
+        i = i + 1u64
+    }
+    let k = 0u64
+    while k < side_n {
+        let e0 = side_verts[k]
+        let kn = if k + 1u64 == side_n { 0u64 } else { k + 1u64 }
+        let e1 = side_verts[kn]
+        let mid = v3_scale(v3_add(e0, e1), 0.5f32)
+        // LOCKED REFINEMENT (the spec's "inward = v3_norm(fc - mid)" idiom,
+        // corrected for triangle sides): project the midpoint->fc vector onto
+        // the plane PERPENDICULAR to the edge within the reference plane. For
+        // RECTANGLES this is a bit-exact no-op (the center-to-edge-midpoint
+        // vector is already perpendicular to the edge: dot with the unit edge
+        // is exactly 0 in f32, so the correction subtracts a zero vector); for
+        // TRIANGLES it restores the TRUE side planes - the centroid-to-edge-
+        // midpoint vector is NOT perpendicular to a general triangle edge, and
+        // the uncorrected idiom tilts the half-space so the clip leaks past the
+        // reference face's boundary (the R205 Case B confinement golden - the
+        // patch confined to the overlap strip - requires the true planes). A
+        // degenerate edge falls back gracefully: v3_norm(zero) = zero => the
+        // dot is 0 => inward = norm(d), identical to the uncorrected idiom
+        // (the never-trap normalize guard).
+        let eh = v3_norm(v3_sub(e1, e0))
+        let d_in = v3_sub(fc, mid)
+        let inward = v3_norm(v3_sub(d_in, v3_scale(eh, v3_dot(d_in, eh))))
+        let tmp: [Vec3; 8] = [v3(0.0f32, 0.0f32, 0.0f32); 8]
+        let tmp_tags: [u32; 8] = [HMB_FEAT_NONE; 8]
+        let m = 0u64
+        // Intersections emitted THIS pass (ord counter; <= 2 by convexity).
+        let ord = 0u64
+        let j = 0u64
+        while j < n {
+            let cur = poly[j]
+            let jn = if j + 1u64 == n { 0u64 } else { j + 1u64 }
+            let nxt = poly[jn]
+            let wc = v3_dot(v3_sub(cur, mid), inward)
+            let wn = v3_dot(v3_sub(nxt, mid), inward)
+            let cur_in = wc >= 0.0f32
+            let nxt_in = wn >= 0.0f32
+            if cur_in && nxt_in {
+                tmp[m] = nxt
+                tmp_tags[m] = tags[jn]
+                m = m + 1u64
+            } else {
+                if cur_in {
+                    // cur inside, nxt outside: emit the crossing.
+                    let den = wc - wn
+                    let tt = if den != 0.0f32 { wc / den } else { 0.0f32 }
+                    tmp[m] = v3_add(cur, v3_scale(v3_sub(nxt, cur), tt))
+                    tmp_tags[m] = (4u64 + k * 2u64 + ord).to_u32()
+                    ord = ord + 1u64
+                    m = m + 1u64
+                } else {
+                    if nxt_in {
+                        // cur outside, nxt inside: emit crossing then nxt.
+                        let den = wc - wn
+                        let tt = if den != 0.0f32 { wc / den } else { 0.0f32 }
+                        tmp[m] = v3_add(cur, v3_scale(v3_sub(nxt, cur), tt))
+                        tmp_tags[m] = (4u64 + k * 2u64 + ord).to_u32()
+                        ord = ord + 1u64
+                        m = m + 1u64
+                        tmp[m] = nxt
+                        tmp_tags[m] = tags[jn]
+                        m = m + 1u64
+                    }
+                    // both outside: emit nothing.
+                }
+            }
+            j = j + 1u64
+        }
+        let j2 = 0u64
+        while j2 < m {
+            poly[j2] = tmp[j2]
+            tags[j2] = tmp_tags[j2]
+            j2 = j2 + 1u64
+        }
+        n = m
+        k = k + 1u64
+    }
+    return (n, poly, tags)
+}
+
+/// Stage 8: the grazing fallback manifold - the single-point anchor with the
+/// stage-1 GLOBAL winning-axis n and min pen (bit-parity with
+/// hull_vs_box_contact's n/depth) and the dedicated HMB_FEAT_FALLBACK tag.
+/// The anchor is the hull_closest_on_tri argmin over faces (strict-< lowest
+/// face index - the hull_vs_box_contact anchor loop verbatim). Never worse
+/// than the shipped single-point kernel in any configuration.
+fn hmb_fallback(h: ConvexHull, bc: Vec3, scan: HmbScan) -> HullBoxManifold {
+    let fc0 = h.faces[0]
+    let (anchor, _areg) = hull_closest_on_tri(bc, h.pts[fc0.ia], h.pts[fc0.ib], h.pts[fc0.ic])
+    let dv0 = v3_sub(anchor, bc)
+    let best_d2 = v3_dot(dv0, dv0)
+    let fi = 1u64
+    while fi < h.face_n {
+        let fc = h.faces[fi]
+        let (q, _qr) = hull_closest_on_tri(bc, h.pts[fc.ia], h.pts[fc.ib], h.pts[fc.ic])
+        let dv = v3_sub(q, bc)
+        let d2 = v3_dot(dv, dv)
+        if d2 < best_d2 {
+            best_d2 = d2
+            anchor = q
+        }
+        fi = fi + 1u64
+    }
+    let (t1, t2) = hmb_tangent_basis(scan.best_n)
+    return HullBoxManifold {
+        n_pts: 1u64,
+        pts: [anchor, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)],
+        pens: [scan.best_pen, 0.0f32, 0.0f32, 0.0f32],
+        n: scan.best_n,
+        t1: t1,
+        t2: t2,
+        feats: [HMB_FEAT_FALLBACK, HMB_FEAT_NONE, HMB_FEAT_NONE, HMB_FEAT_NONE],
+    }
+}
+
+/// Hull-vs-box MULTI-POINT manifold query (pure, fail-closed Option) - the
+/// W-MP1 clipping kernel described in the wave banner (R205 §4.1 stages
+/// 1-10). Returns .None when the shapes are disjoint (the strict full-SAT
+/// gate, sound reject) or when the box/hull record is degenerate; otherwise
+/// the multi-point manifold (1..4 points) or the stage-8 single-point
+/// fallback. UNWIRED: zero callers outside this module's own test file -
+/// additive by construction (the R190/R197/R198 kernel-library precedent);
+/// the W-MP2 wiring wave consumes it behind a defaulted-false flag.
+pub fn hull_vs_box_manifold(h: ConvexHull, bc: Vec3, bh: Vec3, bq: Quat, pref: Vec3) -> Option<HullBoxManifold> {
+    // ---- stage 10: fail-closed guards (hull_vs_box_contact :473-474 parity) ----
+    if (bh.x <= 0.0f32) || (bh.y <= 0.0f32) || (bh.z <= 0.0f32) { return .None }
+    if (h.face_n == 0u64) || (h.pt_n == 0u64) { return .None }
+    // Box world axes (fixed X/Y/Z order - the class-1 enumeration).
+    let axb = quat_rotate(bq, v3(1.0f32, 0.0f32, 0.0f32))
+    let ayb = quat_rotate(bq, v3(0.0f32, 1.0f32, 0.0f32))
+    let azb = quat_rotate(bq, v3(0.0f32, 0.0f32, 1.0f32))
+    // ---- stage 1: SAT reject + winner tracking ----
+    let scan = hmb_scan(h, bc, bh, axb, ayb, azb)
+    if scan.separated { return .None }
+    // ---- stage 2: reference-face selection (the crux cascade) ----
+    // Rule 1 (side decision): the box side wins only when its best pen beats
+    // the hull's by MORE than the tolerance; everything else stays in the
+    // rules 2-4 cascade (ties go to the hull side - rule 3's preference and
+    // the box-box ties-go-to-A analogue in one).
+    let side_mode = if scan.best1_pen < scan.best0_pen - HMB_REF_FACE_TOL { 1u64 } else { if scan.best0_pen < scan.best1_pen - HMB_REF_FACE_TOL { 0u64 } else { 2u64 } }
+    // The zero/degenerate pref disables rule 2 (gravity) and falls through to
+    // rules 3-4 (fail-closed, documented - see the banner).
+    let pref_ok = v3_dot(pref, pref) > 0.0f32
+    // Candidate walk (fixed order: class-0 faces array order, then class-1
+    // slots): gravity argmax (strict > keeps the FIRST max = lowest index),
+    // then the hull-side preference (class-1 processed second, replacing only
+    // on a STRICT gravity win - rule 3 automatic), then lowest index (rule 4,
+    // first-wins under the enumeration order).
+    let best_g = -1.0e30f32
+    let best_side = 0u64
+    let best_idx = 0u64
+    let best_on = v3(0.0f32, 1.0f32, 0.0f32)
+    let mut_found = false
+    if side_mode != 1u64 {
+        let f = 0u64
+        while f < h.face_n {
+            if scan.f0_pen[f] <= scan.best0_pen + HMB_REF_FACE_TOL {
+                let g = if pref_ok { v3_dot(scan.f0_on[f], pref) } else { 0.0f32 }
+                if (!mut_found) || (g > best_g) {
+                    best_g = g
+                    best_side = 0u64
+                    best_idx = f
+                    best_on = scan.f0_on[f]
+                    mut_found = true
+                }
+            }
+            f = f + 1u64
+        }
+    }
+    if side_mode != 0u64 {
+        let s = 0u64
+        while s < 3u64 {
+            if scan.f1_pen[s] <= scan.best1_pen + HMB_REF_FACE_TOL {
+                let g = if pref_ok { v3_dot(scan.f1_on[s], pref) } else { 0.0f32 }
+                if (!mut_found) || (g > best_g) {
+                    best_g = g
+                    best_side = 1u64
+                    best_idx = s
+                    best_on = scan.f1_on[s]
+                    mut_found = true
+                }
+            }
+            s = s + 1u64
+        }
+    }
+    // ---- stages 3-7: reference resolution, incident face, clip, retention ----
+    if best_side == 0u64 {
+        // HULL reference: the reference plane normal = the winning candidate's
+        // oriented n (stage 6: n = N_ref for a hull reference). The face
+        // INSTANCES sharing that outward normal (component-wise ==, signed-
+        // zero safe) compete in the deterministic most-penetrating-points
+        // trial (the locked triangle-topology refinement - see the banner).
+        let n_ref = best_on
+        // Stage 3: the incident face = the box slot most anti-parallel to
+        // n_ref (min dot, first-index tie: slots 0..5).
+        let best_idot = 1.0e30f32
+        let inc_slot = 0u64
+        let si = 0u64
+        while si < 6u64 {
+            let Ni = hmb_face_normal(axb, ayb, azb, si)
+            let dd = v3_dot(Ni, n_ref)
+            if dd < best_idot {
+                best_idot = dd
+                inc_slot = si
+            }
+            si = si + 1u64
+        }
+        let iv: [Vec3; 4] = hmb_face_verts(bc, bh, axb, ayb, azb, inc_slot)
+        // The trial: per parallel-face candidate, clip the incident quad
+        // against the candidate triangle's 3 side planes and count the
+        // strictly-penetrating clipped points (stage 5's pen idiom).
+        let best_cnt = 0u64
+        let best_gi = 0u64
+        let mut_trial = false
+        let tri_cn: [Vec3; 8] = [v3(0.0f32, 0.0f32, 0.0f32); 8]
+        let tri_tags: [u32; 8] = [HMB_FEAT_NONE; 8]
+        let tri_n = 0u64
+        let tri_fc = v3(0.0f32, 0.0f32, 0.0f32)
+        let g = 0u64
+        while g < h.face_n {
+            if hmb_vec_eq(h.faces[g].n, n_ref) {
+                let fg = h.faces[g]
+                let pa = h.pts[fg.ia]
+                let pb = h.pts[fg.ib]
+                let pc = h.pts[fg.ic]
+                let tv: [Vec3; 4] = [pa, pb, pc, v3(0.0f32, 0.0f32, 0.0f32)]
+                let fcg = v3_scale(v3_add(v3_add(pa, pb), pc), 1.0f32 / 3.0f32)
+                let (cn, clipped, ctags) = hmb_clip(4u64, iv, 3u64, tv, fcg)
+                let pen_cnt = 0u64
+                let pi = 0u64
+                while pi < cn {
+                    let pen = v3_dot(n_ref, v3_sub(fcg, clipped[pi]))
+                    if pen > 0.0f32 { pen_cnt = pen_cnt + 1u64 }
+                    pi = pi + 1u64
+                }
+                if (!mut_trial) || (pen_cnt > best_cnt) {
+                    best_cnt = pen_cnt
+                    best_gi = g
+                    mut_trial = true
+                    tri_n = cn
+                    tri_fc = fcg
+                    let ci = 0u64
+                    while ci < cn {
+                        tri_cn[ci] = clipped[ci]
+                        tri_tags[ci] = ctags[ci]
+                        ci = ci + 1u64
+                    }
+                }
+            }
+            g = g + 1u64
+        }
+        if (!mut_trial) || (best_cnt == 0u64) {
+            // Stage 8: empty parallel-face set or an all-zero trial (grazing
+            // transient / exact tangency) - the never-worse-than-today
+            // single-point fallback.
+            return .Some(hmb_fallback(h, bc, scan))
+        }
+        // Stage 5 retention + stage 7 pack on the winning triangle.
+        let (t1, t2) = hmb_tangent_basis(n_ref)
+        let out_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+        let out_pens: [f32; 4] = [0.0f32; 4]
+        let out_feats: [u32; 4] = [HMB_FEAT_NONE; 4]
+        let cnt = 0u64
+        let n_pen = 0u64
+        let pi0 = 0u64
+        while pi0 < tri_n {
+            let pen0 = v3_dot(n_ref, v3_sub(tri_fc, tri_cn[pi0]))
+            if pen0 > 0.0f32 { n_pen = n_pen + 1u64 }
+            pi0 = pi0 + 1u64
+        }
+        let stride2 = n_pen > HMB_MAX_PTS
+        let pi = 0u64
+        let seen = 0u64
+        while (pi < tri_n) && (cnt < HMB_MAX_PTS) {
+            let p = tri_cn[pi]
+            let pen = v3_dot(n_ref, v3_sub(tri_fc, p))
+            if pen > 0.0f32 {
+                let keep = if stride2 { (seen & 1u64) == 0u64 } else { true }
+                if keep {
+                    out_pts[cnt] = p
+                    out_pens[cnt] = pen
+                    // Stage 7 pack: (ref_side << 31) | (ref_id << 22) |
+                    // (inc_id << 13) | prov - u64 arithmetic, overflow-free
+                    // by the layout's construction (reachable max 2172641291
+                    // < 2^32; see the banner).
+                    let feat = (0u64 << 31u64) | (best_gi << 22u64) | (inc_slot << 13u64) | tri_tags[pi].to_u64()
+                    out_feats[cnt] = feat.to_u32()
+                    cnt = cnt + 1u64
+                }
+                seen = seen + 1u64
+            }
+            pi = pi + 1u64
+        }
+        return .Some(HullBoxManifold {
+            n_pts: cnt,
+            pts: out_pts,
+            pens: out_pens,
+            n: n_ref,
+            t1: t1,
+            t2: t2,
+            feats: out_feats,
+        })
+    }
+    // BOX reference: the winning class-1 axis (slot best_idx, oriented
+    // best_on). N_ref = -oriented_n (the box face FACING the hull is opposite
+    // the hull->box push direction - stage 2/stage 6, verified against the
+    // Case C geometry). The reference face slot: best_on == +axis_slot =>
+    // N_ref = -axis_slot => slot 2*best_idx+1; else best_on == -axis_slot =>
+    // N_ref = +axis_slot => slot 2*best_idx.
+    let axes3: [Vec3; 3] = [axb, ayb, azb]
+    let n_ref = v3_scale(best_on, -1.0f32)
+    let ref_slot = if hmb_vec_eq(best_on, axes3[best_idx]) { (best_idx << 1u64) | 1u64 } else { best_idx << 1u64 }
+    let rv: [Vec3; 4] = hmb_face_verts(bc, bh, axb, ayb, azb, ref_slot)
+    let fc_ref = v3_scale(v3_add(v3_add(rv[0], rv[1]), v3_add(rv[2], rv[3])), 0.25f32)
+    // Stage 3: the incident face = the hull face most anti-parallel to N_ref
+    // (min dot, first-index tie: faces array order).
+    let best_idot = 1.0e30f32
+    let inc_face = 0u64
+    let fi = 0u64
+    while fi < h.face_n {
+        let dd = v3_dot(h.faces[fi].n, n_ref)
+        if dd < best_idot {
+            best_idot = dd
+            inc_face = fi
+        }
+        fi = fi + 1u64
+    }
+    let fci = h.faces[inc_face]
+    let seed: [Vec3; 4] = [h.pts[fci.ia], h.pts[fci.ib], h.pts[fci.ic], v3(0.0f32, 0.0f32, 0.0f32)]
+    let (clip_n, clipped, clip_tags) = hmb_clip(3u64, seed, 4u64, rv, fc_ref)
+    // Stage 5 retention + cap (the R139 alternating rule, the :10378-10400
+    // port) + stage 7 pack.
+    let out_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+    let out_pens: [f32; 4] = [0.0f32; 4]
+    let out_feats: [u32; 4] = [HMB_FEAT_NONE; 4]
+    let cnt = 0u64
+    let n_pen = 0u64
+    let pi0 = 0u64
+    while pi0 < clip_n {
+        let pen0 = v3_dot(n_ref, v3_sub(fc_ref, clipped[pi0]))
+        if pen0 > 0.0f32 { n_pen = n_pen + 1u64 }
+        pi0 = pi0 + 1u64
+    }
+    let stride2 = n_pen > HMB_MAX_PTS
+    let pi = 0u64
+    let seen = 0u64
+    while (pi < clip_n) && (cnt < HMB_MAX_PTS) {
+        let p = clipped[pi]
+        let pen = v3_dot(n_ref, v3_sub(fc_ref, p))
+        if pen > 0.0f32 {
+            let keep = if stride2 { (seen & 1u64) == 0u64 } else { true }
+            if keep {
+                out_pts[cnt] = p
+                out_pens[cnt] = pen
+                let feat = (1u64 << 31u64) | (ref_slot << 22u64) | (inc_face << 13u64) | clip_tags[pi].to_u64()
+                out_feats[cnt] = feat.to_u32()
+                cnt = cnt + 1u64
+            }
+            seen = seen + 1u64
+        }
+        pi = pi + 1u64
+    }
+    if cnt == 0u64 {
+        // Stage 8: the clip yielded zero penetrating points (grazing) - the
+        // never-worse-than-today fallback.
+        return .Some(hmb_fallback(h, bc, scan))
+    }
+    // Stage 9: box-reference tangents = the reference face's in-plane axes
+    // (ascending in-plane slots, the :10401-10403 port).
+    let rs = ref_slot >> 1u64
+    let t1 = hmb_face_tangent1(axb, ayb, azb, rs)
+    let t2 = hmb_face_tangent2(axb, ayb, azb, rs)
+    return .Some(HullBoxManifold {
+        n_pts: cnt,
+        pts: out_pts,
+        pens: out_pens,
+        n: v3_scale(n_ref, -1.0f32),
+        t1: t1,
+        t2: t2,
+        feats: out_feats,
+    })
+}
