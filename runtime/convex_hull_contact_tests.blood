@@ -1,0 +1,462 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the hull-vs-sphere contact kernel
+// (runtime/convex_hull_contact.blood, Arc B deepening part 59). Coverage:
+//   - OUTSIDE-PATH GOLDEN VALUES on the unit-cube hull (mesh_cube half-extent
+//     1 -> [-1,1]^3, axis-exact in f32): face contact (exact normal/point/
+//     depth, interior region), STRICT separation gate (tangency dist == r is
+//     a zero-depth contact, r beyond separates), edge contact (anchor on the
+//     hull edge, diagonal-normal pinned bit-exactly against an independent
+//     sqrt expression), corner contact (triple-face tie, exact normal/depth).
+//   - TIE-BREAK PINS on the tetrahedron hull (hand-derived face order):
+//     vertex contact at the origin resolves the THREE-WAY face tie to the
+//     LOWEST face index (feat == 0 bit-exact); the bottom-face hypotenuse
+//     edge contact packs region BC (feat == 4 bit-exact).
+//   - INSIDE-PATH GATES (cube, exact plane distances): fully-contained
+//     (escape distance), poke-through, and the r == plane_dist boundary (the
+//     <= gate); the cube-center containment pins the shallowest-face
+//     tie-break to the lowest face index via an independent argmin loop; the
+//     tetra slant-face containment pins the irrational-normal branch within
+//     tolerance.
+//   - FAIL-CLOSED: radius <= 0 refuses on both paths.
+//   - DETERMINISM: repeated calls and independently rebuilt hulls give
+//     element-wise bit-identical contacts.
+//   - PROPERTY SWEEP over a pseudo-random cloud hull x grid of centers x
+//     radii: Some => depth >= 0, unit normal, anchor on the hull surface,
+//     outside-path contacts satisfy depth == r - dist and the normal points
+//     toward the center, and the epsilon-widened sphere AABB overlaps the
+//     hull AABB (the sound direction of the broadphase implication - None
+//     carries no AABB claim, since separated shapes may have overlapping
+//     bounding boxes).
+// ============================================================================
+
+fn hct_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Deterministic pseudo-random point cloud (LCG, identical recipe to
+/// convex_hull_tests.blood - test-local copy, no cross-file helper coupling).
+fn hct_cloud(n: u64, seed: u64) -> Vec<Vec3> {
+    let out = Vec.new<Vec3>()
+    let s = seed * 2654435761u64 % 4294967296u64 + 1u64
+    let i = 0u64
+    while i < n {
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rx = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let ry = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rz = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        out.push(v3(rx, ry, rz))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Unit-cube hull: mesh_cube(center, 1.0) spans [-1,1]^3 (half-extent 1).
+fn hct_cube_hull() -> ConvexHull {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let h = hull_of_mesh(m)
+    if h is .Some(hu) { return hu }
+    assert false
+    return hu_none_placeholder()
+}
+
+/// Fail-closed placeholder so the helper has a single exit type (never
+/// reached: every caller runs after a successful build assertion).
+fn hu_none_placeholder() -> ConvexHull {
+    assert false
+    return ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: 0u64,
+        faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512],
+        face_n: 0u64,
+    }
+}
+
+/// Tetrahedron hull over (0,0,0),(1,0,0),(0,1,0),(0,0,1). Hand-derived face
+/// order (hull_build: lexicographic-min simplex seed, lowest-index ties):
+///   faces[0]: z=0 plane, n=(0,0,-1), winding (0,0,0),(1,0,0),(0,1,0)
+///   faces[1]: y=0 plane, n=(0,-1,0)
+///   faces[2]: x=0 plane, n=(-1,0,0)
+///   faces[3]: slant x+y+z=1, n=normalize(1,1,1)
+fn hct_tetra_hull() -> ConvexHull {
+    let base = Vec.new<Vec3>()
+    base.push(v3(0.0f32, 0.0f32, 0.0f32))
+    base.push(v3(1.0f32, 0.0f32, 0.0f32))
+    base.push(v3(0.0f32, 1.0f32, 0.0f32))
+    base.push(v3(0.0f32, 0.0f32, 1.0f32))
+    let h = hull_build(base)
+    if h is .Some(hu) { return hu }
+    assert false
+    return hu_none_placeholder()
+}
+
+test "hull-sphere: outside face contact is exact golden on the cube top face" {
+    let hu = hct_cube_hull()
+    // Center above the top face (y=1 plane), offset OFF both face diagonals
+    // so the closest point sits strictly INSIDE one triangle (region FACE).
+    let c = v3(0.25f32, 3.0f32, 0.125f32)
+    let r = hull_vs_sphere_contact(hu, c, 2.25f32)
+    if r is .Some(k) {
+        // dist = 2.0 exact; n = normalize((0,2,0)) = (0,1,0) BIT-EXACT.
+        assert k.n.x == 0.0f32 && k.n.y == 1.0f32 && k.n.z == 0.0f32
+        assert k.point.x == 0.25f32 && k.point.y == 1.0f32 && k.point.z == 0.125f32
+        assert k.depth == 0.25f32
+        // Feature tag: region FACE (interior); the winning face is a top-face
+        // triangle (decoded normal BIT-EXACT (0,1,0)).
+        let fi = k.feat.to_u64() >> 4u64
+        let rg = k.feat.to_u64() & 15u64
+        assert rg == HULL_SPHERE_REG_FACE
+        let fc = hu.faces[fi]
+        assert fc.n.x == 0.0f32 && fc.n.y == 1.0f32 && fc.n.z == 0.0f32
+    } else {
+        assert false
+    }
+}
+
+test "hull-sphere: strict separation gate - tangency is a zero-depth contact" {
+    let hu = hct_cube_hull()
+    // Tangency: dist == radius exactly (2.0). The rb_sphere_aabb_pen
+    // precedent separates ONLY strictly (d2 > r*r) -> Some with depth 0.
+    let touch = hull_vs_sphere_contact(hu, v3(0.0f32, 3.0f32, 0.0f32), 2.0f32)
+    if touch is .Some(k) {
+        assert k.depth == 0.0f32
+        assert k.n.x == 0.0f32 && k.n.y == 1.0f32 && k.n.z == 0.0f32
+        assert k.point.x == 0.0f32 && k.point.y == 1.0f32 && k.point.z == 0.0f32
+    } else {
+        assert false
+    }
+    // Beyond: strict separation.
+    assert hull_vs_sphere_contact(hu, v3(0.0f32, 3.0f32, 0.0f32), 1.9f32) is .None
+}
+
+test "hull-sphere: edge contact anchors on the hull edge with a diagonal normal" {
+    let hu = hct_cube_hull()
+    // Center diagonally off the vertical cube edge at x=1, y=1: the closest
+    // feature is the edge point (1,1,0); the x=1 and y=1 faces TIE exactly
+    // (both give dist^2 = 0.5), resolved to the lowest face index.
+    let c = v3(1.5f32, 1.5f32, 0.0f32)
+    let r = hull_vs_sphere_contact(hu, c, 0.8f32)
+    if r is .Some(k) {
+        assert k.point.x == 1.0f32 && k.point.y == 1.0f32 && k.point.z == 0.0f32
+        // Normal and depth pinned BIT-EXACTLY against an independent
+        // expression: n = scale((0.5,0.5,0), 1/sqrt(0.5)), depth = 0.8 - sqrt(0.5).
+        let en = v3_scale(v3(0.5f32, 0.5f32, 0.0f32), 1.0f32 / std.f32.sqrt(0.5f32))
+        assert k.n.x == en.x && k.n.y == en.y && k.n.z == en.z
+        assert k.depth == 0.8f32 - std.f32.sqrt(0.5f32)
+        // The anchor lies on a TRIANGLE EDGE of the winning face (the face's
+        // boundary edge y=1 / x=1), never the interior or a vertex.
+        let rg = k.feat.to_u64() & 15u64
+        assert rg == HULL_SPHERE_REG_AB || rg == HULL_SPHERE_REG_BC || rg == HULL_SPHERE_REG_CA
+        // The winning face is one of the two edge-adjacent faces.
+        let fi = k.feat.to_u64() >> 4u64
+        let fc = hu.faces[fi]
+        let xp = fc.n.x == 1.0f32 && fc.n.y == 0.0f32 && fc.n.z == 0.0f32
+        let yp = fc.n.x == 0.0f32 && fc.n.y == 1.0f32 && fc.n.z == 0.0f32
+        assert xp || yp
+    } else {
+        assert false
+    }
+    // Just beyond the edge distance (sqrt(0.5) ~ 0.7071): separated.
+    assert hull_vs_sphere_contact(hu, c, 0.7f32) is .None
+}
+
+test "hull-sphere: corner contact - tetra vertex tie resolves to the lowest face index" {
+    let hu = hct_tetra_hull()
+    // Center straight below the origin vertex: faces 0 (z=0), 1 (y=0) and
+    // 2 (x=0) ALL achieve dist^2 = 4.0 exactly at (0,0,0) - a THREE-WAY tie
+    // resolved to the LOWEST face index (strict <). Region = vertex A of
+    // face 0's winding. feat == (0 << 4) | 0 == 0 BIT-EXACTLY.
+    let r = hull_vs_sphere_contact(hu, v3(0.0f32, 0.0f32, -2.0f32), 2.5f32)
+    if r is .Some(k) {
+        assert k.feat == 0u32
+        assert k.point.x == 0.0f32 && k.point.y == 0.0f32 && k.point.z == 0.0f32
+        assert k.n.x == 0.0f32 && k.n.y == 0.0f32 && k.n.z == -1.0f32
+        assert k.depth == 0.5f32
+    } else {
+        assert false
+    }
+    // Cube corner (2,2,2) off the (1,1,1) corner: three-way tie again; the
+    // normal/depth are pinned bit-exactly against the independent sqrt form.
+    let hc = hct_cube_hull()
+    let r2 = hull_vs_sphere_contact(hc, v3(2.0f32, 2.0f32, 2.0f32), 3.0f32)
+    if r2 is .Some(k2) {
+        assert k2.point.x == 1.0f32 && k2.point.y == 1.0f32 && k2.point.z == 1.0f32
+        let en = v3_scale(v3(1.0f32, 1.0f32, 1.0f32), 1.0f32 / std.f32.sqrt(3.0f32))
+        assert k2.n.x == en.x && k2.n.y == en.y && k2.n.z == en.z
+        assert k2.depth == 3.0f32 - std.f32.sqrt(3.0f32)
+        let rg = k2.feat.to_u64() & 15u64
+        assert rg == HULL_SPHERE_REG_A || rg == HULL_SPHERE_REG_B || rg == HULL_SPHERE_REG_C
+        let fi = k2.feat.to_u64() >> 4u64
+        let fc = hc.faces[fi]
+        let ax = fc.n.x == 1.0f32 && fc.n.y == 0.0f32 && fc.n.z == 0.0f32
+        let ay = fc.n.x == 0.0f32 && fc.n.y == 1.0f32 && fc.n.z == 0.0f32
+        let az = fc.n.x == 0.0f32 && fc.n.y == 0.0f32 && fc.n.z == 1.0f32
+        assert ax || ay || az
+    } else {
+        assert false
+    }
+}
+
+test "hull-sphere: tetra bottom-face hypotenuse edge contact packs region BC" {
+    let hu = hct_tetra_hull()
+    // Center below the hypotenuse midpoint of the z=0 face: the closest
+    // point (0.5,0.5,0) lies ON the face's edge from (1,0,0) to (0,1,0) -
+    // winding (ia,ib,ic) = ((0,0,0),(1,0,0),(0,1,0)), so the edge is BC.
+    // The bottom face wins uniquely (dist^2 = 4 vs 4.25 for the side faces).
+    let r = hull_vs_sphere_contact(hu, v3(0.5f32, 0.5f32, -2.0f32), 2.5f32)
+    if r is .Some(k) {
+        assert k.feat == 4u32
+        assert k.point.x == 0.5f32 && k.point.y == 0.5f32 && k.point.z == 0.0f32
+        assert k.n.x == 0.0f32 && k.n.y == 0.0f32 && k.n.z == -1.0f32
+        assert k.depth == 0.5f32
+    } else {
+        assert false
+    }
+}
+
+test "hull-sphere: inside-path gates - contained, poke-through, and the r == plane-dist boundary" {
+    let hu = hct_cube_hull()
+    // Center inside near the x=1 face: plane distance to x=1 is EXACTLY 0.25
+    // (unique minimum; the other five planes are >= 0.875 away). The anchor
+    // (1, 0.125, 0.0625) sits strictly inside one x=1 triangle (off both
+    // face diagonals).
+    let c = v3(0.75f32, 0.125f32, 0.0625f32)
+    // Fully contained (0.125 <= 0.25): escape distance = r + pd = 0.375,
+    // outward normal (1,0,0), region CONTAINED.
+    let contained = hull_vs_sphere_contact(hu, c, 0.125f32)
+    if contained is .Some(k) {
+        assert k.n.x == 1.0f32 && k.n.y == 0.0f32 && k.n.z == 0.0f32
+        assert k.point.x == 1.0f32 && k.point.y == 0.125f32 && k.point.z == 0.0625f32
+        assert k.depth == 0.375f32
+        let rg = k.feat.to_u64() & 15u64
+        assert rg == HULL_SPHERE_REG_CONTAINED
+        let fi = k.feat.to_u64() >> 4u64
+        let fc = hu.faces[fi]
+        assert fc.n.x == 1.0f32 && fc.n.y == 0.0f32 && fc.n.z == 0.0f32
+    } else {
+        assert false
+    }
+    // Poke-through (0.375 > 0.25): depth = r - pd = 0.125, region FACE.
+    let poke = hull_vs_sphere_contact(hu, c, 0.375f32)
+    if poke is .Some(k) {
+        assert k.n.x == 1.0f32 && k.n.y == 0.0f32 && k.n.z == 0.0f32
+        assert k.point.x == 1.0f32 && k.point.y == 0.125f32 && k.point.z == 0.0625f32
+        assert k.depth == 0.125f32
+        let rg = k.feat.to_u64() & 15u64
+        assert rg == HULL_SPHERE_REG_FACE
+    } else {
+        assert false
+    }
+    // Boundary (r == pd == 0.25): the <= gate takes the CONTAINED branch -
+    // escape distance 0.5, NOT the zero-depth poke.
+    let bound = hull_vs_sphere_contact(hu, c, 0.25f32)
+    if bound is .Some(k) {
+        assert k.depth == 0.5f32
+        let rg = k.feat.to_u64() & 15u64
+        assert rg == HULL_SPHERE_REG_CONTAINED
+    } else {
+        assert false
+    }
+}
+
+test "hull-sphere: cube-center containment tie-breaks to the lowest shallowest face" {
+    let hu = hct_cube_hull()
+    // Center at the cube center: ALL SIX face planes sit at distance exactly
+    // 1.0 - a six-way tie resolved to the lowest face index (strict <).
+    // The expected winner is recomputed INDEPENDENTLY here with its own
+    // strict-< loop (same rule, separate implementation).
+    let c = v3(0.0f32, 0.0f32, 0.0f32)
+    let exp_f = 0u64
+    let exp_pd = hu.faces[0].d - v3_dot(hu.faces[0].n, c)
+    let f = 1u64
+    while f < hu.face_n {
+        let pd = hu.faces[f].d - v3_dot(hu.faces[f].n, c)
+        if pd < exp_pd {
+            exp_pd = pd
+            exp_f = f
+        }
+        f = f + 1u64
+    }
+    let r = hull_vs_sphere_contact(hu, c, 0.5f32)
+    if r is .Some(k) {
+        assert k.depth == 1.5f32
+        let fi = k.feat.to_u64() >> 4u64
+        let rg = k.feat.to_u64() & 15u64
+        assert rg == HULL_SPHERE_REG_CONTAINED
+        assert fi == exp_f
+        let fc = hu.faces[fi]
+        assert k.n.x == fc.n.x && k.n.y == fc.n.y && k.n.z == fc.n.z
+        // The anchor lies on the hull surface (the winning face's plane).
+        assert hull_max_outside(hu, k.point) <= 1.0e-4f32
+    } else {
+        assert false
+    }
+}
+
+test "hull-sphere: tetra slant-face containment pins the irrational-normal branch" {
+    let hu = hct_tetra_hull()
+    // Centroid-ish center (0.25,0.25,0.25): the slant face x+y+z=1 is the
+    // unique shallowest plane (0.25/sqrt(3) ~ 0.14434 < 0.25 for the three
+    // axis faces). r = 0.1 fully contained: escape along the slant normal.
+    let r = hull_vs_sphere_contact(hu, v3(0.25f32, 0.25f32, 0.25f32), 0.1f32)
+    if r is .Some(k) {
+        let rg = k.feat.to_u64() & 15u64
+        assert rg == HULL_SPHERE_REG_CONTAINED
+        let fi = k.feat.to_u64() >> 4u64
+        let fc = hu.faces[fi]
+        // The winning face is the slant face: its normal is normalize(1,1,1).
+        let sn = v3_norm(v3(1.0f32, 1.0f32, 1.0f32))
+        assert hct_close(fc.n.x, sn.x, 1.0e-6f32)
+        assert hct_close(fc.n.y, sn.y, 1.0e-6f32)
+        assert hct_close(fc.n.z, sn.z, 1.0e-6f32)
+        assert k.n.x == fc.n.x && k.n.y == fc.n.y && k.n.z == fc.n.z
+        // Escape depth = 0.1 + 0.25/sqrt(3) ~ 0.2443376 (tolerance: the
+        // normal carries f32 rounding).
+        assert hct_close(k.depth, 0.2443376f32, 1.0e-5f32)
+        // Anchor: the projection of the center onto the slant plane = the
+        // face centroid (1/3,1/3,1/3), strictly inside the triangle.
+        assert hct_close(k.point.x, 0.3333333f32, 1.0e-5f32)
+        assert hct_close(k.point.y, 0.3333333f32, 1.0e-5f32)
+        assert hct_close(k.point.z, 0.3333333f32, 1.0e-5f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull-sphere: degenerate radii fail closed on both paths" {
+    let hu = hct_cube_hull()
+    // Outside center.
+    assert hull_vs_sphere_contact(hu, v3(3.0f32, 0.0f32, 0.0f32), 0.0f32) is .None
+    assert hull_vs_sphere_contact(hu, v3(3.0f32, 0.0f32, 0.0f32), -1.0f32) is .None
+    // Inside center (the guard fires before any path split).
+    assert hull_vs_sphere_contact(hu, v3(0.0f32, 0.0f32, 0.0f32), 0.0f32) is .None
+    assert hull_vs_sphere_contact(hu, v3(0.0f32, 0.0f32, 0.0f32), -0.5f32) is .None
+}
+
+test "hull-sphere: determinism - repeated calls and rebuilt hulls are bit-identical" {
+    let h1 = hull_build(hct_cloud(64u64, 31337u64))
+    let h2 = hull_build(hct_cloud(64u64, 31337u64))
+    if h1 is .Some(a) && h2 is .Some(b) {
+        let centers: [Vec3; 4] = [
+            v3(0.0f32, 0.0f32, 0.0f32),
+            v3(1.3f32, 0.4f32, -0.7f32),
+            v3(-2.0f32, 1.0f32, 0.5f32),
+            v3(0.2f32, -0.3f32, 0.1f32),
+        ]
+        let radii: [f32; 3] = [0.25f32, 0.9f32, 2.5f32]
+        let ci = 0u64
+        while ci < 4u64 {
+            let ri = 0u64
+            while ri < 3u64 {
+                let ra = hull_vs_sphere_contact(a, centers[ci], radii[ri])
+                let rb = hull_vs_sphere_contact(a, centers[ci], radii[ri])
+                let rc = hull_vs_sphere_contact(b, centers[ci], radii[ri])
+                // Same hull, repeated call: bit-identical.
+                if (ra is .Some(x)) && (rb is .Some(y)) {
+                    assert x.n.x == y.n.x && x.n.y == y.n.y && x.n.z == y.n.z
+                    assert x.depth == y.depth
+                    assert x.point.x == y.point.x && x.point.y == y.point.y && x.point.z == y.point.z
+                    assert x.feat == y.feat
+                }
+                // Independently rebuilt hull: bit-identical.
+                if (ra is .Some(x)) && (rc is .Some(z)) {
+                    assert x.n.x == z.n.x && x.n.y == z.n.y && x.n.z == z.n.z
+                    assert x.depth == z.depth
+                    assert x.point.x == z.point.x && x.point.y == z.point.y && x.point.z == z.point.z
+                    assert x.feat == z.feat
+                }
+                // Both calls agree on the Some/None verdict.
+                let va = if ra is .Some(_) { 1u64 } else { 0u64 }
+                let vb = if rc is .Some(_) { 1u64 } else { 0u64 }
+                assert va == vb
+                ri = ri + 1u64
+            }
+            ci = ci + 1u64
+        }
+    } else {
+        assert false
+    }
+}
+
+test "hull-sphere: property sweep - Some contacts are sane and AABB-consistent" {
+    let h = hull_build(hct_cloud(64u64, 999u64))
+    if h is .Some(hu) {
+        let hbb = hull_aabb(hu)
+        let coords: [f32; 5] = [-1.5f32, -0.75f32, 0.0f32, 0.75f32, 1.5f32]
+        let radii: [f32; 3] = [0.25f32, 0.75f32, 1.5f32]
+        let xi = 0u64
+        while xi < 5u64 {
+            let yi = 0u64
+            while yi < 5u64 {
+                let zi = 0u64
+                while zi < 5u64 {
+                    let c = v3(coords[xi], coords[yi], coords[zi])
+                    let ri = 0u64
+                    while ri < 3u64 {
+                        let r = radii[ri]
+                        let k = hull_vs_sphere_contact(hu, c, r)
+                        // Determinism: the same call twice is bit-identical.
+                        let k2 = hull_vs_sphere_contact(hu, c, r)
+                        if (k is .Some(x)) && (k2 is .Some(y)) {
+                            assert x.n.x == y.n.x && x.n.y == y.n.y && x.n.z == y.n.z
+                            assert x.depth == y.depth
+                            assert x.point.x == y.point.x && x.point.y == y.point.y && x.point.z == y.point.z
+                            assert x.feat == y.feat
+                        }
+                        if k is .Some(ct) {
+                            // A contact implies the sphere's (epsilon-widened)
+                            // AABB overlaps the hull AABB: the anchor lies on
+                            // the hull AND within the sphere, so both boxes
+                            // share it. The widening absorbs exact-tangency
+                            // configs where the strict overlap test degenerates
+                            // to a shared boundary. (The CONVERSE does not
+                            // hold - AABB overlap is necessary, not sufficient,
+                            // for contact - so None carries no AABB claim.)
+                            let sbw = AABB3 {
+                                min: v3(c.x - r - 1.0e-3f32, c.y - r - 1.0e-3f32, c.z - r - 1.0e-3f32),
+                                max: v3(c.x + r + 1.0e-3f32, c.y + r + 1.0e-3f32, c.z + r + 1.0e-3f32),
+                            }
+                            assert aabb3_overlap(sbw, hbb)
+                            // Depth is non-negative (radii >= 0.25 stay clear
+                            // of the sub-band escape-distance pathology).
+                            assert ct.depth >= 0.0f32
+                            // The anchor lies on the hull surface.
+                            assert hull_max_outside(hu, ct.point) <= 1.0e-4f32
+                            // The normal is unit-length.
+                            let nl = v3_len(ct.n)
+                            assert hct_close(nl, 1.0f32, 1.0e-5f32)
+                            if !hull_contains(hu, c) {
+                                // Outside path: the anchor is within the
+                                // sphere, depth == r - dist, and the normal
+                                // points from the anchor toward the center.
+                                let dv = v3_sub(ct.point, c)
+                                let dist = v3_len(dv)
+                                assert dist <= r + 1.0e-5f32
+                                assert hct_close(ct.depth, r - dist, 1.0e-5f32)
+                                let towards = v3_dot(ct.n, v3_sub(c, ct.point))
+                                assert towards > 0.0f32
+                            }
+                        }
+                        // None carries NO AABB claim: separated shapes may
+                        // still have overlapping bounding boxes (that is what
+                        // makes the AABB a broadphase GATE, not an answer) -
+                        // the sound direction (Some => overlap) is asserted
+                        // above. A previous revision of this sweep asserted
+                        // the invalid converse and failed on legitimately
+                        // separated configs inside an overlapping AABB pair.
+                        ri = ri + 1u64
+                    }
+                    zi = zi + 1u64
+                }
+                yi = yi + 1u64
+            }
+            xi = xi + 1u64
+        }
+    } else {
+        assert false
+    }
+}

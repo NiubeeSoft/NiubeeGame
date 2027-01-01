@@ -1,0 +1,282 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Convex-hull vs-primitive CONTACT KERNELS (Arc B deepening part 59, bounded
+// slice): Phase 2 of the R189 convex-hull arc - PURE hull-vs-sphere contact
+// query over the Phase 1 hull record (runtime/convex_hull.blood).
+//
+// WHY THIS EXISTS: Phase 1 landed hull construction + pure queries
+// (hull_contains / hull_max_outside / hull_aabb) with NO solver integration.
+// Phase 2 of the five-phase plan is the hull-vs-primitive contact kernels.
+// This slice lands the FIRST kernel - hull vs sphere - as an additive pure
+// function in a NEW file: NO solver dispatch wiring, NO contact-kind change,
+// NO modification of physics_rigid.blood or convex_hull.blood (neutrality by
+// construction: new files, zero consumers - verified by grep at landing).
+//
+// WHAT PHASE 2 STILL OWES (deliberately deferred, see the part-59 report):
+//   - hull vs AABB: exact contact needs full SAT (face-normal axes PLUS the
+//     edge-edge cross axes hull_edges x {x,y,z}, with degenerate-cross
+//     filtering) or GJK + EPA. A reduced axis subset (face normals + the 3
+//     world axes) rejects soundly but accepts UNSOUNDLY (false-positive
+//     overlaps near edge-edge configurations) - not landed. The OVERLAP GATE
+//     alone stays composable from Phase 1: aabb3_overlap(hull_aabb(h), box).
+//   - hull vs OBB: reduces to hull vs AABB via a local-frame transform
+//     (rotate hull verts by q^-1, translate by -center) and inherits the
+//     same complexity - deferred with it.
+//
+// HULL-VS-SPHERE ALGORITHM (exact, deterministic, single-point manifold):
+//   A sphere touching a CONVEX hull contacts at exactly ONE point in general
+//   position (unlike box-box face clipping, which needs up to 4 points) - the
+//   manifold is structurally single-point, so no multi-point feature-tag
+//   scheme is required here; the tag packs (winning face index << 4 | region).
+//
+//   OUTSIDE case (hull_contains(center) == false): the hull SURFACE is the
+//   union of its face triangles, so the exact closest surface point is
+//       q = argmin over faces f of closest_point_on_triangle(center, T_f)
+//   (ties -> LOWEST face index, strict <). No face/edge/vertex case analysis
+//   is needed: the point-triangle routine classifies the region itself.
+//   Separated iff dist(q, center) > radius (STRICT gate - tangency, dist ==
+//   radius, yields a zero-depth contact: the rb_sphere_aabb_pen precedent
+//   separates only on d2 > r*r). Contact normal = normalize(center - q) -
+//   from the hull's closest surface point TOWARD the sphere center, the
+//   rb_sphere_aabb_pen convention verbatim - depth = radius - dist.
+//
+//   INSIDE case (hull_contains(center) == true): the center sits within the
+//   hull; the kernel follows the rb_sphere_aabb_pen DEGENERATE precedent
+//   (shallowest-face escape) instead of the closest-point path:
+//     f_min = argmin over faces of the plane distance d_f - dot(n_f, center)
+//     (ties -> lowest face index; the value can sit down to -HULL_VIOL_EPS
+//     below zero because hull_contains admits the build band).
+//     - radius <= plane_dist(f_min): FULLY CONTAINED (the sphere crosses no
+//       face plane): normal = n_{f_min} (outward), depth = radius +
+//       plane_dist (the ESCAPE distance - the rb_sphere_aabb_pen
+//       "radius + (center - face)" formula verbatim), anchor = the closest
+//       point on T_{f_min}, region = HULL_SPHERE_REG_CONTAINED.
+//     - radius > plane_dist(f_min): POKE-THROUGH (the sphere crosses the
+//       f_min plane): normal = n_{f_min}, depth = radius - plane_dist (the
+//       exact extent of the sphere past that plane), anchor = the closest
+//       point on T_{f_min}.
+//   The inside path anchors at the SHALLOWEST face, not the globally closest
+//   surface point - near edges/corners the two differ; the precedent parity
+//   is deliberate (documented divergence from the outside path's exactness).
+//
+// FEATURE TAG (provisional identity, documented): feat = (face_idx << 4) |
+//   region with region in 0..7 (see the constants). face_idx < HULL_MAX_FACES
+//   keeps the pack under 2^13 - injective over distinct (face, region) pairs,
+//   every component a deterministic function of the build-time geometry and
+//   the fixed tie-break order (no hash-order dependence). Physical features
+//   shared by two faces (an edge/vertex won by different faces on different
+//   geometries) carry DIFFERENT tags - the tag identifies the WINNING FACE's
+//   local feature, not a canonical global feature id; warm-cache identity
+//   refinement is a consumer-side concern for the integration arc.
+//
+// DETERMINISM CONTRACT: fixed iteration orders (face array order), strict-<
+// argmax/argmin ties to the LOWEST index, pure f32 with fixed expression
+// association, guarded divisions (fail-safe fallbacks, never trap) - identical
+// input bits produce identical output bits (pinned element-wise in
+// convex_hull_contact_tests.blood).
+//
+// EPSILON POLICY: the inside/outside classification REUSES hull_contains, so
+// it carries the Phase 1 HULL_VIOL_EPS band bit-for-bit (a center within the
+// band outside a face reads INSIDE and takes the inside path). The distance
+// gates are EXACT (no band): separation is the strict dist > radius test.
+//
+// LIMITS (documented; later arcs own these):
+//   - O(F) point-triangle evaluations per call (F <= 512): fine for
+//     load-time / broadphase-gated use, NOT an unguarded per-frame path.
+//   - radius <= 0 fails CLOSED (.None); non-finite inputs are garbage-in-
+//     garbage-out (the engine-wide convention - no NaN guards anywhere in the
+//     rigid path either).
+//   - single-point manifold only: a sphere broadly overlapping a face still
+//   reports one anchor (the closest point) - sufficient for the velocity
+//   solver's single-point kinds (6/9/10 precedent); multi-point hull
+//   manifolds ride the hull-vs-box/AABB arcs if ever needed.
+// ============================================================================
+
+/// Closest-point region codes (the low nibble of a HullSphereContact.feat
+/// tag): vertex slots of the winning face's winding (ia, ib, ic), then the
+/// three directed edges, then the face interior, then the containment escape.
+pub const HULL_SPHERE_REG_A: u64 = 0u64
+pub const HULL_SPHERE_REG_B: u64 = 1u64
+pub const HULL_SPHERE_REG_C: u64 = 2u64
+pub const HULL_SPHERE_REG_AB: u64 = 3u64
+pub const HULL_SPHERE_REG_BC: u64 = 4u64
+pub const HULL_SPHERE_REG_CA: u64 = 5u64
+pub const HULL_SPHERE_REG_FACE: u64 = 6u64
+/// Containment escape: the inside-path FULLY-CONTAINED branch (normal = the
+/// shallowest face's outward normal, depth = the escape distance). The anchor
+/// point still lies on that face's triangle; the region code marks the branch,
+/// not a surface feature.
+pub const HULL_SPHERE_REG_CONTAINED: u64 = 7u64
+
+/// One hull-vs-sphere contact (single-point manifold). Conventions:
+///   - n: unit normal FROM the hull's closest surface feature TOWARD the
+///     sphere center (outside path: normalize(center - point); inside path:
+///     the shallowest face's OUTWARD normal - the rb_sphere_aabb_pen
+///     degenerate precedent). Pushing the sphere along +n separates an
+///     outside-path overlap; the inside path reports an ESCAPE direction
+///     (move the sphere along +n until it clears the shallowest face).
+///   - depth: penetration proxy >= 0 (outside: radius - dist; inside poke:
+///     radius - plane_dist; inside contained: the escape distance radius +
+///     plane_dist). Some => depth >= 0 except for sub-HULL_VIOL_EPS spheres
+///     whose center sits within the band outside a face plane (documented).
+///   - point: the world-space anchor ON the hull surface (the closest point
+///     of the referenced face's triangle to the center).
+///   - feat: (face_idx << 4) | region - see the module banner.
+@derive(Copy) pub struct HullSphereContact {
+    /// Unit contact normal (convention above).
+    pub n: Vec3
+    /// Penetration proxy (>= 0 in every produced contact).
+    pub depth: f32
+    /// World-space anchor on the hull surface.
+    pub point: Vec3
+    /// Packed feature id: (winning face index << 4) | region code.
+    pub feat: u32
+}
+
+/// Closest point on triangle (a, b, c) to p, plus its region code (the
+/// HULL_SPHERE_REG_* values). The classic Ericson Real-Time Collision
+/// Detection point-triangle classification, transcribed with FIXED expression
+/// association and guarded divisions (every denominator is proven nonzero for
+/// a non-degenerate triangle by the branch conditions that reach it; the
+/// guards exist ONLY for degenerate input and fall back deterministically to
+/// the branch's base vertex - hull faces are non-degenerate by construction,
+/// hull_build fails closed on degenerate stitches). Winding-independent: the
+/// region tests use half-space signs relative to the edges, not normals.
+fn hull_closest_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, u64) {
+    let ab = v3_sub(b, a)
+    let ac = v3_sub(c, a)
+    let ap = v3_sub(p, a)
+    let d1 = v3_dot(ab, ap)
+    let d2 = v3_dot(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 { return (a, HULL_SPHERE_REG_A) }
+    let bp = v3_sub(p, b)
+    let d3 = v3_dot(ab, bp)
+    let d4 = v3_dot(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 { return (b, HULL_SPHERE_REG_B) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        // Edge AB: den = d1 - d3 = 0 only when d1 == d3 == 0, i.e. |ab| == 0
+        // (degenerate triangle) - guard falls back to t = 0 (vertex a).
+        let den = d1 - d3
+        let t = if den != 0.0f32 { d1 / den } else { 0.0f32 }
+        return (v3_add(a, v3_scale(ab, t)), HULL_SPHERE_REG_AB)
+    }
+    let cp = v3_sub(p, c)
+    let d5 = v3_dot(ab, cp)
+    let d6 = v3_dot(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 { return (c, HULL_SPHERE_REG_C) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        // Edge CA: den = d2 - d6 = 0 only for a degenerate triangle.
+        let den = d2 - d6
+        let t = if den != 0.0f32 { d2 / den } else { 0.0f32 }
+        return (v3_add(a, v3_scale(ac, t)), HULL_SPHERE_REG_CA)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        // Edge BC: den = 0 only when both terms vanish (degenerate triangle).
+        let num = d4 - d3
+        let den = num + (d5 - d6)
+        let t = if den != 0.0f32 { num / den } else { 0.0f32 }
+        return (v3_add(b, v3_scale(v3_sub(c, b), t)), HULL_SPHERE_REG_BC)
+    }
+    // Interior: barycentric solve. denom = 0 only for a degenerate triangle.
+    // Ericson's association: the ab coefficient is vb/denom and the ac
+    // coefficient is vc/denom (a swapped pair mirrors the point across the
+    // triangle's angle bisector - the golden-value witnesses caught exactly
+    // that mutation class during development).
+    let denom = va + vb + vc
+    let t = if denom != 0.0f32 { 1.0f32 / denom } else { 0.0f32 }
+    let q = v3_add(a, v3_add(v3_scale(ab, vb * t), v3_scale(ac, vc * t)))
+    return (q, HULL_SPHERE_REG_FACE)
+}
+
+/// Hull-vs-sphere contact query (pure, fail-closed Option). Returns .None
+/// when separated (strict dist > radius on the outside path) or when the
+/// sphere is degenerate (radius <= 0); otherwise the single-point manifold
+/// described in the module banner. The inside/outside classification reuses
+/// hull_contains (Phase 1 band semantics); everything else is exact f32
+/// geometry with lowest-index tie-breaks. NOT wired into any solver dispatch
+/// or contact kind - additive by construction.
+pub fn hull_vs_sphere_contact(h: ConvexHull, center: Vec3, radius: f32) -> Option<HullSphereContact> {
+    if radius <= 0.0f32 { return .None }
+    if h.face_n == 0u64 { return .None }
+    if hull_contains(h, center) {
+        // ---- inside path: shallowest-face semantics (rb_sphere_aabb_pen
+        // degenerate precedent). Plane distance d_f - dot(n_f, center); the
+        // argmin uses strict < so ties resolve to the LOWEST face index. ----
+        let fc0 = h.faces[0]
+        let best_f = 0u64
+        let best_pd = fc0.d - v3_dot(fc0.n, center)
+        let f = 1u64
+        while f < h.face_n {
+            let fc = h.faces[f]
+            let pd = fc.d - v3_dot(fc.n, center)
+            if pd < best_pd {
+                best_pd = pd
+                best_f = f
+            }
+            f = f + 1u64
+        }
+        let fmc = h.faces[best_f]
+        let (q, reg) = hull_closest_on_tri(center, h.pts[fmc.ia], h.pts[fmc.ib], h.pts[fmc.ic])
+        if radius <= best_pd {
+            // Fully contained: escape along the shallowest face's outward
+            // normal; depth = radius + plane_dist (escape distance).
+            return .Some(HullSphereContact {
+                n: fmc.n,
+                depth: radius + best_pd,
+                point: q,
+                feat: ((best_f << 4u64) | HULL_SPHERE_REG_CONTAINED).to_u32(),
+            })
+        }
+        // Poke-through: the sphere crosses the shallowest face's plane; depth
+        // = the exact extent past that plane.
+        return .Some(HullSphereContact {
+            n: fmc.n,
+            depth: radius - best_pd,
+            point: q,
+            feat: ((best_f << 4u64) | reg).to_u32(),
+        })
+    }
+    // ---- outside path: exact closest surface point = min over faces of the
+    // point-triangle distance (the surface IS the union of the face
+    // triangles). Strict < keeps the LOWEST face index on ties. ----
+    let fc0o = h.faces[0]
+    let (q0, reg0) = hull_closest_on_tri(center, h.pts[fc0o.ia], h.pts[fc0o.ib], h.pts[fc0o.ic])
+    let dv0 = v3_sub(q0, center)
+    let best_f = 0u64
+    let best_reg = reg0
+    let best_q = q0
+    let best_d2 = v3_dot(dv0, dv0)
+    let f = 1u64
+    while f < h.face_n {
+        let fc = h.faces[f]
+        let (q, reg) = hull_closest_on_tri(center, h.pts[fc.ia], h.pts[fc.ib], h.pts[fc.ic])
+        let dv = v3_sub(q, center)
+        let d2 = v3_dot(dv, dv)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_f = f
+            best_reg = reg
+            best_q = q
+        }
+        f = f + 1u64
+    }
+    // Separation gate: STRICT (tangency dist == radius yields a zero-depth
+    // contact - the rb_sphere_aabb_pen d2 > r*r precedent verbatim).
+    if best_d2 > radius * radius { return .None }
+    let dist = std.f32.sqrt(best_d2)
+    // Fail-closed: dist == 0 on the outside path is unreachable for a built
+    // hull (a center ON a face triangle reads inside via the band), but a
+    // zero divisor must never trap.
+    if dist <= 0.0f32 { return .None }
+    let nrm = v3_scale(v3_sub(center, best_q), 1.0f32 / dist)
+    return .Some(HullSphereContact {
+        n: nrm,
+        depth: radius - dist,
+        point: best_q,
+        feat: ((best_f << 4u64) | best_reg).to_u32(),
+    })
+}
