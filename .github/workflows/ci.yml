@@ -1219,3 +1219,98 @@ jobs:
           if ($bsize -eq 0) { throw "BMP witness is empty" }
           if (-not $out.Contains("[se] bmp=written")) { throw "bmp-written marker missing" }
           Write-Host "pkg/ui win headless-run probe OK: scenario A green on windows-latest (13 ops, saved doc pinned, BMP witness $bsize bytes)"
+
+  ui-win-headless-multi-probe:
+    name: pkg/ui win headless multi-scenario probe (windows runner)
+    runs-on: windows-latest
+    # Arc D deepening part 58 (editwin full-suite-port investigation): the
+    # ADDITIVE companion to ui-win-headless-run-probe (R181). That job's
+    # documented scope is ONE scenario ("this probe must not grow into" the
+    # fleet - its own header comment), so the multi-scenario extension lands
+    # as a SEPARATE job: the R181/R182 hard gates stay byte-untouched, and a
+    # new-scenario failure reddens THIS job only - the proven scenario-A
+    # signal never gets muddied by prototype scenarios.
+    # What it adds beyond R181: TWO more harness scenarios replicated with
+    # Windows-native paths under the same direct-invocation approach (the
+    # POSIX harness still never enters the picture):
+    #   - scenario B: undo/redo fidelity - redo-all must reproduce the saved
+    #     final document BYTE-FOR-BYTE (proves the pwsh byte-equality
+    #     replacement for the fleet's ~15+ cmp-based assertions);
+    #   - scenario D: refusal forms + strict mode - refusals leave no trace
+    #     (two saves byte-identical) and NIUBEE_SCENE_EDITOR_STRICT=1 turns
+    #     the SAME script into an EXIT-1 run (proves the non-zero exit-code
+    #     capture - R181 only exercised exit 0).
+    # Scenario content + assertions live in scripts/scene-editor-win-probe.ps1
+    # (NEW additive file; scripts/scene-editor-check.sh stays untouched).
+    # LOCAL FIDELITY PROOF (part 58): the SAME script ran green on macOS
+    # (pwsh 7.4.6 osx-arm64) against a macOS-built editor with POSIX paths,
+    # and its generated a/b/d.script files were byte-identical to
+    # harness-replica-generated files modulo the save-path token.
+    # Posture: HARD GATE like the sibling probes (any mismatch throws).
+    # FIRST CONTACT PENDING: these two scenarios have never executed on
+    # windows-latest; if first contact reveals platform divergence, soften
+    # to diagnostic per the R180->R182 precedent and report the delta.
+    # The BUILD dominates (same cost class as the sibling probes); the
+    # scenarios themselves are a handful of rendered frames each.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Placeholder dirs (workspace manifest path validation)
+        shell: pwsh
+        run: |
+          # Same convention as the R180/R181 probes / build-win /
+          # win-demo-smoke jobs: niubee.host's macOS FFI section vendor paths
+          # validate on Windows runners even though this probe never links
+          # niubee.host (scene.editor's dep chain is dll-free: ui +
+          # niubee.runtime + ui.tokens). Kept so an unrelated manifest-path
+          # failure can never muddy the pkg/ui signal.
+          New-Item -ItemType Directory -Force -Path "packages\niubee.host\vendor\include", "packages\niubee.host\vendor\lib" | Out-Null
+
+      - name: Install Blood (Windows)
+        shell: pwsh
+        run: |
+          # Same logic as the build-win job: locate blood.exe in the archive and
+          # put its directory on PATH (no copying into ~/.blood - that collided).
+          $v = $env:BLOOD_VERSION
+          if (-not $v) { throw "BLOOD_VERSION env not set" }
+          # Retry on transient GitHub errors (same class that reddened CI twice).
+          $ok = $false
+          for ($i = 1; $i -le 5; $i++) {
+            try { Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$v/blood-$v-windows-x86_64.zip" -OutFile "$env:RUNNER_TEMP\blood.zip"; $ok = $true; break }
+            catch { Write-Host "blood download attempt $i failed: $_"; Start-Sleep -Seconds 10 }
+          }
+          if (-not $ok) { throw "blood download failed after 5 attempts" }
+          Expand-Archive -Path "$env:RUNNER_TEMP\blood.zip" -DestinationPath "$env:RUNNER_TEMP\blood"
+          $exe = Get-ChildItem -Recurse -Filter "blood.exe" "$env:RUNNER_TEMP\blood" | Select-Object -First 1
+          if (-not $exe) { throw "blood.exe not found in archive" }
+          Add-Content -Path $env:GITHUB_PATH -Value $exe.DirectoryName
+          & $exe.FullName --version
+
+      - name: Build scene.editor.main (no wgpu fetch - dep chain is dll-free)
+        shell: pwsh
+        run: |
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed with exit $LASTEXITCODE" }
+          # Identical invocation to the R180/R181 probes (proven GREEN on
+          # windows-latest); this job additionally runs the binary through
+          # scripts/scene-editor-win-probe.ps1.
+          blood build scene.editor.main --dev -o se-probe.exe
+          if ($LASTEXITCODE -ne 0) { throw "scene.editor.main build failed with exit $LASTEXITCODE" }
+          if (-not (Test-Path "se-probe.exe")) { throw "build reported success but se-probe.exe is missing" }
+
+      - name: Run scenarios A(ref)/B/D headless (scripts/scene-editor-win-probe.ps1)
+        shell: pwsh
+        run: |
+          # The scenario replicas + assertion discipline live in the NEW
+          # additive script (see its header for the harness line-range
+          # provenance). In-process call: a throw inside the script fails
+          # this step; the script exits 0 explicitly on success so the
+          # $LASTEXITCODE check below is meaningful (the last NATIVE exit
+          # inside the script is scenario D's EXPECTED 1 - calling the
+          # script in-process would otherwise leave that stale code behind).
+          # .\ prefix = R181's proven spelling (pwsh & does not resolve
+          # bare relative exe names against cwd; the script ALSO resolves
+          # to an absolute path internally as defense in depth).
+          & ./scripts/scene-editor-win-probe.ps1 -ExePath ".\se-probe.exe"
+          if ($LASTEXITCODE -ne 0) { throw "win multi-scenario probe failed (exit $LASTEXITCODE)" }
