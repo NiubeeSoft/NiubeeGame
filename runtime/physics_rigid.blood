@@ -1809,6 +1809,10 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
         if ja.lb.x != jb.lb.x || ja.lb.y != jb.lb.y || ja.lb.z != jb.lb.z { return false }
         if ja.rest != jb.rest { return false }
         if ja.axis.x != jb.axis.x || ja.axis.y != jb.axis.y || ja.axis.z != jb.axis.z { return false }
+        // R161: the FIXED joint's orientation-offset lane joins the EVERY-lane
+        // contract (identity for every other kind - the comparison is true
+        // for them by construction, so the widening is neutral).
+        if ja.rot_off.x != jb.rot_off.x || ja.rot_off.y != jb.rot_off.y || ja.rot_off.z != jb.rot_off.z || ja.rot_off.w != jb.rot_off.w { return false }
         let li = 0u64
         while li < 6u64 {
             if ja.lam[li] != jb.lam[li] { return false }
@@ -2837,6 +2841,18 @@ fn rb_joint_route(w: RigidWorld, ji: u64) -> u64 {
     // plus the sequential position projection verbatim. One owner per row at
     // every depth: no double-solve, no dropped row.
     if j.kind == RB_JOINT_BALL { return RB_ROUTE_PHASE4 }
+    // R161 FIXED ROUTING (the minimal landing's single source): the weld's
+    // SIX rows stay OUT of the block system (PHASE4 only) - no block merge.
+    // The block gather reads BLOCK_LIN/BLOCK_ANG (absent here, so the rows
+    // are never gathered); ALL FOUR direct-solve lanes kind-filter to
+    // distance/hinge/ball in their row-set collection, and their
+    // joint_isolated gates disqualify any component a weld touches (a weld
+    // is never is_row, so it falls on the "outside the row set" side of
+    // every gate). The sequential velocity visit + position projection own
+    // every weld row at every depth - one owner per row, no double-solve,
+    // no dropped row. Direct-solve integration is a documented follow-up
+    // (the R157/R158 rotation-subsystem stability findings govern it).
+    if j.kind == RB_JOINT_FIXED { return RB_ROUTE_PHASE4 }
     return RB_ROUTE_BLOCK_LIN | RB_ROUTE_BLOCK_ANG | RB_ROUTE_PHASE4
 }
 
@@ -11565,6 +11581,22 @@ pub const RB_JOINT_HINGE: u64 = 1u64
 /// a documented follow-up).
 pub const RB_JOINT_BALL: u64 = 2u64
 
+/// Joint discriminator: FIXED / weld (R161): the FULL rigid lock - three
+/// per-axis coincidence rows (world x/y/z, the ball's row set verbatim) PLUS
+/// three per-axis angular alignment rows (world x/y/z, the hinge's torque-row
+/// shape completed to all three axes). ALL SIX relative DOF are removed: the
+/// anchors coincide AND the orientations stay locked at their creation-time
+/// relative configuration (the `rot_off` lane carries it). The most
+/// constrained joint kind. No axis parameter (the angular rows run on the
+/// fixed world axes - the same choice the coincidence rows carry), no limits,
+/// no motor: the parameter surface is empty by construction, like the ball's.
+/// Rides the SEQUENTIAL velocity + position lanes only (route = PHASE4; all
+/// four direct-solve lanes kind-filter to distance/hinge/ball and their
+/// joint_isolated gates disqualify any component a weld touches -
+/// direct-solve integration is a documented follow-up, governed by the
+/// R157/R158 rotation-subsystem stability findings).
+pub const RB_JOINT_FIXED: u64 = 3u64
+
 /// Capacity ceiling for joints (mirrors RIGID_MAX_BODIES discipline).
 pub const RIGID_MAX_JOINTS: u64 = 64u64
 
@@ -12420,11 +12452,25 @@ pub const RB_VELS_BUDGET_MAX: u64 = 1024u64
     /// zero - a ball joint has no axis; its three rotational DOF are all
     /// free).
     pub axis: Vec3
+    /// R161 FIXED-joint orientation offset: the creation-time RELATIVE
+    /// orientation q_off = conj(q_a0) (*) q_b0 (body-body form) or
+    /// conj(q_a0) (world form - side b IS the frozen world). The weld's
+    /// angular constraint drives conj(q_a) (*) q_b toward q_off (the
+    /// position lane's angular-alignment lane reads it; the velocity rows
+    /// constrain omega_b == omega_a, whose integral IS this lock). Identity
+    /// for every other kind and NEVER read off the fixed path (the kind
+    /// gates keep it off) - an internal constraint lane like lam/spring_bias:
+    /// simulation state that rides snapshot/restore/state-equality but is
+    /// NOT a feature-lane export (no setter touches it post-creation).
+    pub rot_off: Quat = quat_identity()
     /// Within-step accumulated constraint impulses (row order documented
     /// above; reset per substep by rb_reset_joint_accumulators). Row 5 is
     /// the B13 hinge-motor accumulator (clamped to +/-motor_force*dt);
     /// distance joints never touch it, plain hinges leave it at zero, and
     /// R159 ball joints never touch rows 3..5 (no angular/motor/limit rows).
+    /// R161 FIXED joints carry THREE angular rows (slots 3/4/5 - the full
+    /// rotational lock on the world x/y/z trio; no motor row exists for the
+    /// kind, so slot 5 is the third angular accumulator there).
     pub lam: [f32; 6] = [0.0f32; 6]
     /// B13 spring stiffness (N/m, distance joints only). 0 with `spring_d`
     /// = the rigid rod (the original row, bit-identical); either positive
@@ -12859,6 +12905,141 @@ pub fn rigid_add_ball_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3) ->
         let ba = w.bodies[ai]
         let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
         w.joints.push(RbJoint { kind: RB_JOINT_BALL, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: anchor, rest: 0.0f32, axis: v3(0.0f32, 0.0f32, 0.0f32) })
+        return true
+    }
+    return false
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R161: THE FIXED (WELD) JOINT - THE MINIMAL
+// SEQUENTIAL LANDING (the physics gap-list #1 post-R160 - physbds' top
+// follow-up: "FIXED (weld) joints - the ball's three coincidence rows PLUS
+// the hinge's two angular rows PLUS a third angular row (the full 6-row rigid
+// weld)"). The most constrained joint kind: ALL SIX relative DOF removed -
+// three translational coincidence + three rotational alignment.
+//
+// FORMULATION (composition, not new machinery): a weld IS the ball joint's
+// three per-axis coincidence rows (world x/y/z - the R159 fall-through serves
+// them verbatim) PLUS a FULL rotational lock. The rotational lock does NOT
+// ride the hinge's tangent basis: that basis needs a nonzero axis and leaves
+// rotation about it free (the hinge's one remaining DOF), while a weld has no
+// axis parameter at all. Instead the lock runs THREE torque rows on the fixed
+// world axes x/y/z - the hinge's angular rows' effective-mass shape (t . I^-1
+// t per side), sign convention and accumulator slots (3..5) completed to the
+// trio. Constraining (omega_b - omega_a) . dir = 0 on all three world axes IS
+// omega_b == omega_a - the velocity-level twin of the orientation lock, whose
+// position face drives the creation-time relative quaternion q_off (the new
+// rot_off lane: conj(q_a0) (*) q_b0 body-body, conj(q_a0) world-form) back
+// onto the live relative orientation via an ANCHOR-PRESERVING split rotation
+// (the R35 rotation subsystem's anchor-preservation property extended: each
+// body rotates about ITS OWN anchor point, paired position+orientation, so
+// both anchors stay exactly put and the translation/angular subsystems decouple
+// per visit; the share splits by axial inverse-inertia mass, the limit lane's
+// shape; frozen/kinematic/sleeping sides take zero share).
+//
+// STABILITY ASSESSMENT (the staging authority's caveat - MEASURED, not
+// assumed): physbds flagged FIXED as inheriting "the limited-hinge rotation
+// subsystem's stability findings" (R157/R158). Those findings live in the
+// DIRECT-SOLVE lanes: the R35 scalar-tridiagonal ANGULAR system's position-
+// side composition in deep limited-hinge chains, and the banded lane's
+// sequential limit-kill injecting neighbor violations through shared-body
+// lever-arm mismatch. A SEQUENTIAL-ONLY weld touches NEITHER: its angular
+// rows are the hinge's torque-row shape (stable in the sequential lane since
+// B7/R135 - the shipped hinge witnesses run them every step), the third row
+// is structurally identical to t1/t2, the position lane's alignment projection
+// is the limit-angle lane's anchor-preserving form completed to three axes
+// (no tridiagonal assembly, no cross-joint coupling), and there are NO limit
+// rows to inject. The R159 ball precedent carried the same logic (sequential
+// first, direct-solve later) - and the measured witnesses below confirm the
+// prediction: the gravity-loaded weld pendulum and the kicked welded pair stay
+// finite and contained across the full excursion windows (no ejection, no
+// NaN, no energy gain beyond rounding), where the limited-hinge direct-solve
+// class diverged. Direct-solve integration remains a follow-up gated behind
+// K-conditioning instrumentation or simultaneous position-side composition
+// (the R158 narrowed path) - this stage does NOT attempt it.
+//
+// GATING (conservative by construction - the R159 ball's gates mirrored):
+//   - routing: PHASE4 ONLY (the block gather never collects weld rows);
+//   - all four direct-solve lanes kind-filter to distance/hinge/ball in their
+//     row-set collection, and their joint_isolated gates (kind-agnostic: any
+//     non-is_row joint touching a member disqualifies the component wholesale)
+//     keep every weld-adjacent component on the sequential paths;
+//   - the phase-4 / position-loop ownership skips need NO widening: a weld is
+//     never chain_skip/chain_hpos_skip-marked (its components are disqualified
+//     wholesale), so the existing kind checks leave it always-sequential.
+//
+// API: rigid_add_fixed_joint(w, a_id, b_id, anchor) - both bodies share the
+// world anchor AND lock their creation-time relative orientation;
+// rigid_add_fixed_joint_world(w, a_id, anchor) - body a rigidly attached to
+// the frozen world at its creation pose. Fail-closed refusals mirror the
+// ball forms: capacity overflow, missing ids, a == b. NO setters (springs are
+// distance-only, limits/motors hinge-only - their setters refuse non-hinge
+// kinds fail-closed): the weld's parameter surface is empty by construction,
+// like the ball's. rot_off rides snapshot/restore/state-equality (simulation
+// state) but is NOT a feature-lane export (no setter touches it post-
+// creation; the editor/host domains stay untouched).
+//
+// NEUTRALITY (additive by construction): no shipped scene creates a weld;
+// every existing kind's code path executes unchanged (the route line sits
+// AFTER the ball check; the velocity section's kind gate is false for every
+// hinge/distance/ball; the position lane's kind gate likewise; the rot_off
+// field defaults to identity and the states-equality widening compares a lane
+// that is identity-everywhere for existing kinds). The demo output is
+// byte-identical with vs without the change (proven by the dual-leg check).
+//
+// REMAINING LIMITS (follow-ups, re-ranked): (1) FIXED direct-solve
+// integration (velocity banded + position tridiagonal - the six-row system
+// decomposes like the hinge's five did, but the R157/R158 rotation-subsystem
+// stability findings govern the angular half; K-conditioning instrumentation
+// or simultaneous position-side composition first); (2) PRISMATIC (slider)
+// joints - one translational row along the slide axis + two angular rows +
+// the slide coordinate's limit lane; (3) warm-start carry for ALL joint kinds
+// (the cross-step joint cache remains open - R17 falsified the naive carry).
+// ============================================================================
+
+/// Fixed (weld) joint between two dynamic bodies: both share the world anchor
+/// point (converted to per-body local offsets that ride the bodies'
+/// orientations afterwards) AND the creation-time RELATIVE ORIENTATION locks
+/// (the rot_off lane carries conj(q_a0) (*) q_b0; all six relative DOF are
+/// removed - the most constrained joint kind). Fail-closed refusals: capacity
+/// overflow, missing ids, a == b. No axis parameter (the angular rows run on
+/// the fixed world axes); the stored axis lane stays zero, like the ball's.
+pub fn rigid_add_fixed_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor: Vec3) -> bool {
+    if w.joints.len() >= RIGID_MAX_JOINTS { return false }
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    let ib = rigid_index_of(w, b_id)
+    if ib is .None { return false }
+    if ia is .Some(ai) {
+        if ib is .Some(bi) {
+            if ai == bi { return false }
+            let ba = w.bodies[ai]
+            let bb = w.bodies[bi]
+            let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
+            let lb = quat_rotate(rb_conj(bb.orient), v3_sub(anchor, bb.pos))
+            let roff = quat_mul(rb_conj(ba.orient), bb.orient)
+            w.joints.push(RbJoint { kind: RB_JOINT_FIXED, a: ai, b: bi, la: la, lb: lb, rest: 0.0f32, axis: v3(0.0f32, 0.0f32, 0.0f32), rot_off: roff })
+            return true
+        }
+    }
+    return false
+}
+
+/// Fixed (weld) joint to a fixed WORLD anchor (rigid-attachment idiom): body
+/// a is rigidly attached to the frozen world at its CREATION POSE - the anchor
+/// point pins coincidence and rot_off = conj(q_a0) pins the orientation (all
+/// six DOF against the world). Side b is the world sentinel (frozen
+/// infinite-mass anchor; the `lb` lane carries the WORLD point). Same refusals
+/// as the two-body form.
+pub fn rigid_add_fixed_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3) -> bool {
+    if w.joints.len() >= RIGID_MAX_JOINTS { return false }
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    if ia is .Some(ai) {
+        let ba = w.bodies[ai]
+        let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
+        let roff = rb_conj(ba.orient)
+        w.joints.push(RbJoint { kind: RB_JOINT_FIXED, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: anchor, rest: 0.0f32, axis: v3(0.0f32, 0.0f32, 0.0f32), rot_off: roff })
         return true
     }
     return false
@@ -13326,6 +13507,78 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: boo
         }
         ai = ai + 1u64
     }
+    // --- R161 FIXED rows 3..5: angular alignment about the FIXED WORLD AXES
+    // (the full rotational lock). Structurally the hinge's two torque rows -
+    // SAME effective-mass shape (t . I^-1 t per side), SAME sign convention
+    // (lambda = c_dot / k; -delta*dir on a, +delta*dir on b drives
+    // (omega_a - omega_b) . dir to zero), SAME accumulator slots (3..5) -
+    // COMPLETED TO THREE AXES. Why world axes instead of the hinge's tangent
+    // basis: the basis needs a nonzero axis and leaves rotation ABOUT it free
+    // (that is the hinge's one remaining DOF); a weld has no axis parameter
+    // (its three rotational DOF are all constrained), so the row set runs on
+    // the world x/y/z trio directly - the same fixed-world-axis choice the
+    // coincidence rows above carry (the two row families' directions then span
+    // the SAME constraint subspace the hinge's {t1, t2, axis} trio would for
+    // any axis). Constraining (omega_b - omega_a) . dir = 0 on all three world
+    // axes IS omega_b == omega_a: the velocity-level twin of the rot_off
+    // orientation lock the position lane's angular-alignment lane enforces.
+    // Pure torque impulses, equal and opposite; the p2p rows re-converge any
+    // anchor-velocity perturbation they induce (the lever-arm cross term) on
+    // the next visit - the SAME alternation the hinge's angular rows have run
+    // since B7/R135 (no new stability class: the R157/R158 findings live in
+    // the DIRECT-SOLVE rotation subsystem and the banded limit-stop rows,
+    // neither of which a sequential-only weld touches). HINGE rows stay
+    // untouched: the kind gate below is false for every hinge (and the motor/
+    // limit sections' own hinge gates keep those off for the weld too).
+    if j.kind == RB_JOINT_FIXED {
+        let fi = 0u64
+        while fi < 3u64 {
+            let dir = if fi == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if fi == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
+            // Re-read live velocities (earlier rows moved them).
+            let ba = w.bodies[j.a]
+            let wa = v3(0.0f32, 0.0f32, 0.0f32)
+            let wb = v3(0.0f32, 0.0f32, 0.0f32)
+            if awake_a {
+                wa = ba.ang_vel
+            }
+            if awake_b {
+                let bb = w.bodies[j.b]
+                wb = bb.ang_vel
+            }
+            let c_dot = v3_dot(v3_sub(wa, wb), dir)
+            // Deadband (RB_JOINT_VEL_EPS): satisfied rows go quiet so the
+            // early exit fires instead of chasing the application-rounding
+            // floor (the hinge angular rows' contract verbatim).
+            if std.f32.abs(c_dot) > RB_JOINT_VEL_EPS {
+                let k_a = if awake_a { v3_dot(dir, rb_inv_inertia_apply(ba.orient, ba.inv_inertia, dir)) } else { 0.0f32 }
+                let k_b = if awake_b { v3_dot(dir, rb_inv_inertia_apply(orient_b, inv_ib, dir)) } else { 0.0f32 }
+                let k = k_a + k_b
+                if k > 0.0f32 {
+                    let lambda = c_dot / k
+                    let lam_old = w.joints[ji].lam[3u64 + fi]
+                    let lam_new = lam_old + lambda
+                    w.joints[ji].lam[3u64 + fi] = lam_new
+                    let delta = lam_new - lam_old
+                    if delta != 0.0f32 {
+                        // -delta*dir on a, +delta*dir on b (the hinge angular
+                        // rows' derivation verbatim).
+                        if awake_a {
+                            let ba2 = w.bodies[j.a]
+                            ba2.ang_vel = v3_sub(ba2.ang_vel, rb_inv_inertia_apply(ba2.orient, ba2.inv_inertia, v3_scale(dir, delta)))
+                            w.bodies[j.a] = ba2
+                        }
+                        if awake_b {
+                            let bb2 = w.bodies[j.b]
+                            bb2.ang_vel = v3_add(bb2.ang_vel, rb_inv_inertia_apply(bb2.orient, bb2.inv_inertia, v3_scale(dir, delta)))
+                            w.bodies[j.b] = bb2
+                        }
+                        applied = true
+                    }
+                }
+            }
+            fi = fi + 1u64
+        }
+    }
     // --- B13 hinge MOTOR (row 5): velocity-driven toward motor_speed, the
     // accumulated generalized impulse clamped to +/-motor_force*dt per
     // substep (Box2D revolute-motor convention; bounded acceleration).
@@ -13626,6 +13879,95 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) -> bool {
                         bb.orient = quat_normalize(quat_mul(qrot, bb.orient))
                         w.bodies[j.b] = bb
                         moved = true
+                    }
+                }
+            }
+        }
+        // --- R161 FIXED angular-alignment lane (independent of the
+        // translation lane above AND of the limit lane: the orientation
+        // error can violate with coincident anchors). The full rotational
+        // lock's position face: drive the creation-time relative orientation
+        // q_off (the rot_off lane) back onto the live relative orientation.
+        // Error quaternion e = conj(q_a) (*) q_b (*) conj(q_off) (the frozen
+        // world side reads as the identity orientation), flipped to the
+        // SHORTEST path (w >= 0 - q and -q are the SAME rotation, so the
+        // flip keeps theta in [0, pi]): its rotation vector (theta, n_local)
+        // is the excess to remove, with the world axis n_w = R_a * n_local.
+        // ANCHOR-PRESERVING split (the R35 rotation subsystem's property,
+        // extended): body a rotates +beta*share_a*theta about n_w through
+        // ITS OWN anchor pa, body b rotates -beta*(1-share_a)*theta about
+        // n_w through pb. Both anchors are recomputed FRESH from the live
+        // bodies (post-translation-correction) and stay EXACTLY put under
+        // their own rotations (the paired position+orientation form) - the
+        // translation lane's error is untouched and the two subsystems
+        // decouple per visit, the R35 decomposition extended to the weld's
+        // full three-axis lock. NO velocity injected (the no-energy-
+        // injection philosophy). Derivation (same-axis quaternions commute):
+        // conj(Q_a) (*) Q_b = axis_angle(n_w, -beta*theta) for phi_a =
+        // +beta*share_a*theta / phi_b = -beta*(1-share_a)*theta, so the net
+        // relative-orientation change is axis_angle(n_local, -beta*theta):
+        // the excess converges geometrically into the slop deadband (beta =
+        // 1 lands it exactly). The share splits by the axial inverse-
+        // inertia mass (the limit lane's shape); frozen/kinematic/sleeping
+        // sides take zero share (a world-welded body absorbs everything
+        // alone). HINGE-only lanes stay untouched: the kind gate below is
+        // false for every hinge (has_limits is structurally false for a
+        // weld anyway - no setter accepts one).
+        if j.kind == RB_JOINT_FIXED {
+            let ba = w.bodies[j.a]
+            let ob = quat_identity()
+            if j.b != RIGID_JOINT_WORLD {
+                ob = w.bodies[j.b].orient
+            }
+            let qr = quat_mul(quat_mul(rb_conj(ba.orient), ob), rb_conj(j.rot_off))
+            // Shortest-path flip: keep w >= 0 so theta stays in [0, pi].
+            let qr2 = if qr.w < 0.0f32 { Quat { x: -qr.x, y: -qr.y, z: -qr.z, w: -qr.w } } else { qr }
+            let vl = v3_len(v3(qr2.x, qr2.y, qr2.z))
+            // Degenerate guard: a sub-ulp vector part means the orientations
+            // agree to rounding (theta < 2e-7 rad - far below the slop
+            // deadband); skip rather than divide toward zero.
+            if vl > 1.0e-7f32 {
+                let theta = 2.0f32 * std.f32.atan2(vl, qr2.w)
+                // Deadband RIGID_JOINT_SLOP (the limit lane's angular
+                // deadband verbatim): sub-deadband error counts as satisfied.
+                if theta > RIGID_JOINT_SLOP {
+                    let nl = v3_scale(v3(qr2.x, qr2.y, qr2.z), 1.0f32 / vl)
+                    let nw = quat_rotate(ba.orient, nl)
+                    let k_na = if !ba.sleeping { v3_dot(nw, rb_inv_inertia_apply(ba.orient, ba.inv_inertia, nw)) } else { 0.0f32 }
+                    let k_nb = 0.0f32
+                    if j.b != RIGID_JOINT_WORLD {
+                        let bb0 = w.bodies[j.b]
+                        if !bb0.sleeping {
+                            k_nb = v3_dot(nw, rb_inv_inertia_apply(bb0.orient, bb0.inv_inertia, nw))
+                        }
+                    }
+                    let kn = k_na + k_nb
+                    if kn > 0.0f32 {
+                        let corr = beta_j * theta
+                        let share_a = k_na / kn
+                        let da = corr * share_a
+                        let db = -corr * (1.0f32 - share_a)
+                        // Body a: +da about its own anchor line (pa stays put).
+                        if k_na > 0.0f32 {
+                            let pa_fresh = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+                            let qrot = quat_from_axis_angle(nw, da)
+                            let ba2 = w.bodies[j.a]
+                            ba2.pos = v3_add(pa_fresh, quat_rotate(qrot, v3_sub(ba2.pos, pa_fresh)))
+                            ba2.orient = quat_normalize(quat_mul(qrot, ba2.orient))
+                            w.bodies[j.a] = ba2
+                            moved = true
+                        }
+                        // Body b: db about its own anchor line (pb stays put).
+                        if k_nb > 0.0f32 {
+                            let bb_live = w.bodies[j.b]
+                            let pb_fresh = v3_add(bb_live.pos, quat_rotate(bb_live.orient, j.lb))
+                            let qrot = quat_from_axis_angle(nw, db)
+                            let bb2 = w.bodies[j.b]
+                            bb2.pos = v3_add(pb_fresh, quat_rotate(qrot, v3_sub(bb2.pos, pb_fresh)))
+                            bb2.orient = quat_normalize(quat_mul(qrot, bb2.orient))
+                            w.bodies[j.b] = bb2
+                            moved = true
+                        }
                     }
                 }
             }

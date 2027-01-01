@@ -225,8 +225,9 @@ pub const SE_OP_ANIM_ADD_LAYER_CLEAR: u64 = 38u64
 //           chan): the mode shapes the segment STARTING at that key (the
 //           R127 convention), so editing a key's mode reshapes its outgoing
 //           segment - the curve view repaints the new shape immediately.
-//           Exact-time targeting: the key whose stored time equals t (first
-//           match on duplicates - the equal-times-before insert policy);
+//           Exact-time targeting: the key whose stored time equals t (on
+//           duplicate times the family walk idiom resolves to the LAST
+//           match - no early exit, the se_anim_key_val doc precedent);
 //           absent key refuses (reason=refused at the app layer; the op
 //           returns false). The mode word takes the SAME se_ease_word
 //           whitelist at parse time (unknown word = badline); LINEAR stores
@@ -253,9 +254,10 @@ pub const SE_OP_ANIM_KEY_EASE: u64 = 39u64
 //           at that key (cubic-Bezier P1), the IN handle refines the segment
 //           ARRIVING at it (P2 - effective only when that segment's LEFT key
 //           also carries handles, the left-key-owns-the-segment rule). Exact-
-//           time targeting: the key whose stored time equals t (first match
-//           on duplicates - the equal-times-before insert policy); absent key
-//           refuses (the animease absent-target precedent). Channel words:
+//           time targeting: the key whose stored time equals t (on duplicate
+//           times the family walk idiom resolves to the LAST match - no early
+//           exit); absent key refuses (the animease absent-target precedent).
+//           Channel words:
 //           "rot" routes to the quaternion qkey lane (the animease lane-
 //           routing precedent - BOTH lanes keep the SAME 9-token arity);
 //           position channels against the se_anim_channel_ok whitelist;
@@ -306,8 +308,9 @@ pub const SE_OP_LAYOUT_SET: u64 = 42u64
 //           accepted edit (undo restores the prior value byte-exactly).
 //           Exact-time targeting: the key whose stored time equals t; on
 //           duplicate times the family walk idiom resolves to the LAST match
-//           (the se_anim_key_ease / se_anim_handle precedent - measured, the
-//           historical "first match" doc claim is inaccurate family-wide);
+//           (the se_anim_key_ease / se_anim_handle precedent - measured; the
+//           historical "first match" doc claim was corrected family-wide by
+//           the duplicate-time consistency arc);
 //           absent key refuses (the animease absent-target form). CHANNEL
 //           SCOPE (the decided boundary): SCALAR lanes only - "rot" is
 //           REFUSED at parse (stricter than animease's rot routing): the
@@ -2119,7 +2122,7 @@ pub fn se_bezier_value(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
 /// contract between the two layers). `key_t` is the dragged key's EXACT stored
 /// time (the exact-time targeting rule the handle ops established); duplicate-
 /// time keys share the override (the glyph pass's precedent - the committed
-/// applier targets the first match).
+/// applier targets the LAST match, the family walk idiom).
 ///
 /// WHY dy ALONE (decided + documented): the value-sampling chain evaluates the
 /// cubic over a LINEAR time fraction (se_anim_value_at's f = (t - ka.t) /
@@ -2474,8 +2477,9 @@ pub fn se_anim_qkey_e(mut s: EditorSession, move node: str, move clip: str, t: f
 /// Set the EASE MODE of an existing scalar key (Arc D deepening part 10): the
 /// curve-view arc's authoring surface. Targets the key whose stored time EQUALS
 /// t (exact f32 equality - grammar-authored keys round-trip through the SAME
-/// se_parse_num gate, so identical decimals hit bit-identically; first match on
-/// duplicates, the equal-times-before insert policy). The new mode shapes the
+/// se_parse_num gate, so identical decimals hit bit-identically; on duplicate
+/// times the family walk idiom resolves to the LAST match - no early exit).
+/// The new mode shapes the
 /// segment STARTING at the key (the R127 convention), so editing reshapes its
 /// outgoing segment - the curve view repaints immediately. LINEAR stores .None
 /// (byte-neutral authoring, the R127 discipline: an explicit "linear" word never
@@ -2544,7 +2548,8 @@ pub fn se_anim_key_ease(mut s: EditorSession, move node: str, move clip: str, mo
         ti = ti + 1u64
     }
     if !found_t { return false }
-    // Exact-time key lookup (first match on duplicates).
+    // Exact-time key lookup (the FAMILY walk idiom - no early exit, so
+    // duplicate times resolve to the LAST match).
     let ki = 0u64
     let found_k = false
     let found_ki = 0u64
@@ -2567,8 +2572,9 @@ pub fn se_anim_key_ease(mut s: EditorSession, move node: str, move clip: str, mo
 
 /// Set the EASE MODE of an existing ROTATION key (Arc D deepening part 10):
 /// the quaternion twin of se_anim_key_ease - identical semantics over the
-/// "rot" track's qkeys lane (exact-time targeting, first match on duplicates,
-/// LINEAR stores .None, one SNAPSHOT entry, the same refusal forms). The eased
+/// "rot" track's qkeys lane (exact-time targeting, LAST match on duplicates -
+/// the family walk idiom, LINEAR stores .None, one SNAPSHOT entry, the same
+/// refusal forms). The eased
 /// slerp parameter composes through the untouched quat_slerp (the R127
 /// discipline), so the edit reshapes the rotation segment's timing only.
 pub fn se_anim_qkey_ease(mut s: EditorSession, move node: str, move clip: str, t: f32, ease: u64) -> bool {
@@ -2612,8 +2618,9 @@ pub fn se_anim_qkey_ease(mut s: EditorSession, move node: str, move clip: str, t
 /// equality - grammar-authored keys round-trip through the SAME se_parse_num
 /// gate, so identical decimals hit bit-identically; on duplicate times the
 /// family walk idiom resolves to the LAST match - the verbatim-identical
-/// walks of se_anim_key_ease / se_anim_handle; the historical "first match"
-/// doc claim is inaccurate family-wide, recorded as an observation).
+/// walks of se_anim_key_ease / se_anim_handle, whose docs now pin this
+/// behavior too - the historical "first match" claim was corrected
+/// family-wide by the duplicate-time consistency arc).
 /// The edit reshapes EVERY segment touching the key (the outgoing segment
 /// starts at the new value; the incoming segment arrives at it), so the curve
 /// view repaints immediately and play samples the new pose by construction
@@ -2675,8 +2682,8 @@ pub fn se_anim_key_val(mut s: EditorSession, move node: str, move clip: str, mov
 /// part 11): the curve-view arc's free-form follow-up. Targets the key whose
 /// stored time EQUALS t (exact f32 equality - grammar-authored keys round-trip
 /// through the SAME se_parse_num gate, so identical decimals hit bit-
-/// identically; first match on duplicates, the equal-times-before insert
-/// policy - the animease targeting precedent). The four offsets land on the
+/// identically; on duplicate times the family walk idiom resolves to the LAST
+/// match - the animease targeting precedent). The four offsets land on the
 /// key as Some(SiHandle): the OUT handle then shapes the segment STARTING at
 /// the key through the cubic lane (se_anim_value_at), OVERRIDING the key's
 /// ease mode for that segment (the decided precedence); the IN handle refines
@@ -2706,7 +2713,8 @@ pub fn se_anim_handle(mut s: EditorSession, move node: str, move clip: str, move
         ti = ti + 1u64
     }
     if !found_t { return false }
-    // Exact-time key lookup (first match on duplicates).
+    // Exact-time key lookup (the FAMILY walk idiom - no early exit, so
+    // duplicate times resolve to the LAST match).
     let ki = 0u64
     let found_k = false
     let found_ki = 0u64
@@ -2728,7 +2736,7 @@ pub fn se_anim_handle(mut s: EditorSession, move node: str, move clip: str, move
 
 /// Set the FREE-FORM BEZIER HANDLES of an existing ROTATION key (Arc D
 /// deepening part 11): the quaternion twin of se_anim_handle - identical
-/// semantics over the "rot" track's qkeys lane (exact-time targeting, first
+/// semantics over the "rot" track's qkeys lane (exact-time targeting, LAST
 /// match on duplicates, finiteness gate on all four offsets, one SNAPSHOT
 /// entry, the same refusal forms). The handles warp the SLERP PARAMETER
 /// through the cubic basis (the rotation convention documented on
@@ -2771,7 +2779,7 @@ pub fn se_anim_qhandle(mut s: EditorSession, move node: str, move clip: str, t: 
 /// key returns to the ease-mode path for its outgoing segment (the handles
 /// .None form - byte-neutral authoring, the R127 discipline composed for
 /// handles: a cleared key serializes exactly as it did before this arc).
-/// Exact-time targeting, first match on duplicates; refused on unknown
+/// Exact-time targeting, LAST match on duplicates; refused on unknown
 /// clip/channel, NO KEY AT THE EXACT TIME (the animease absent-target form),
 /// history capacity. One SNAPSHOT entry per accepted clear (undo restores
 /// the prior handles byte-exactly).

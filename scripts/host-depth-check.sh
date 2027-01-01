@@ -16357,6 +16357,238 @@ int main(int argc, char **argv) {
     CHECK(nh3d_clear_slot_sampler_3d(3) == 0, "SKI4 slot EMI sampler clear rc");
     CHECK(nh3d_error_gen() == skigen0, "SKI error counter unchanged across the whole section");
 
+    // SECTION SKP (Arc C deepening part 32): SKINNING-LANE MIPMAP-CHAIN
+    // CONSUMPTION - the deferred-lane seam close (the host gap-list item post-
+    // R160, slotkinds'/hostpbrstarv's #2). THE GAP ITEM'S PREMISE, AUDITED AND
+    // FALSIFIED BEFORE STAGING: the item read "PCF/cascade/skinning-lane
+    // slot-chain consumption (their layouts stay unextended - standing deferral
+    // from part 11)" as if those lanes consumed the SLOT textures (MR/NRM/OCC/
+    // EMI) single-level today. The full audit falsifies that reading: NO stage
+    // of the PCF lane (fs_mesh_pcf / fs_mesh_pcf_uv1), the cascade lane
+    // (fs_mesh_cascade / fs_mesh_casc_uv1) or the skinning lane (the fs_skin
+    // family + its alpha/uv1/cascade/PCF variants) declares OR samples a slot-
+    // texture binding - every WGSL body samples ONLY the base atlas + the
+    // shadow depth views, and EVERY g_3d_slot_*_view read site belongs to the
+    // main/PBR/tan-NRM/uv1/tbnuv1/useruv1 families (no PCF/cascade/skinning
+    // rebind helper reads one). The part-11 deferral was "knob exclusion":
+    // adding slot consumption to these lanes would be a SHADING-MODEL feature
+    // (new WGSL sampling terms across nine-plus stage variants, output-changing
+    // without gating), NOT chain plumbing - there are NO single-level slot
+    // bindings here to extend, so the literal layout extension is MOOT. THE
+    // SEAM THAT DOES EXIST on these lanes: the BASE atlas chain (R156) -
+    // mechanically complete but NEVER WITNESSED on any deferred lane (SECTION
+    // MI witnessed the mesh lane only): every rebind helper recaptures
+    // h->atlas_view LIVE; the skin lane joins the 17-site nh3d_atlas_samp_
+    // rebuild at site 8; the layout entries are mipLevelCount-agnostic
+    // texture_2d<f32> bindings whose NULL-descriptor views cover the whole
+    // chain; the effective sampler's mipmapFilter becomes meaningful once
+    // levels exist. This section closes that seam as a PURE WITNESS ARC (zero
+    // production code - the R153 mechanically-connected-but-unwitnessed
+    // precedent): the skinning lane's BINARY pipeline consumes the multi-level
+    // atlas with LOD-selection + pair-discrimination oracles mirroring the
+    // SECTION MI/SMI discipline. CARRIER: UNLIT (the fs_skin early return sits
+    // BEFORE the shadow sample AND the lighting term) + WHITE su.color + texon
+    // ON + ZERO emission -> out = raw atlas texel EXACTLY (shadow-state-
+    // independent - the carrier discipline extended from SECTION MI to the
+    // skinning lane). GEOMETRY: SECTION MI's vertex bytes REUSED VERBATIM
+    // (miq8/miq325 - the SAME stride-8 pos3/nrm3/uv2 layout the skin setup
+    // consumes; the identity VP -> identical screen mapping -> identical LOD,
+    // and the compute kernel's uv passthrough is a bit-exact copy, so the
+    // CROSS-LEG IDENTITY with SECTION MI's figures is the structural
+    // expectation). ATTRS/POSE: the SC/SL single-bone0 identity pattern (the
+    // re-setup resets the pose state + the uv1 presence latch -> the binary
+    // pipeline routes deterministically; cull None -> winding irrelevant;
+    // maiidx mirrors SECTION MI's index order). ORDERING: every upload is
+    // followed by a rebuild-forcing sampler set BEFORE its draws (the
+    // nh_upload_atlas ordering discipline - the upload replaces the atlas view
+    // WITHOUT a bind-group rebuild; the skin group recaptures the CURRENT view
+    // live through the 17-site rebuild). KNOBS: cascade/PCF defensively OFF at
+    // SKP0 (the binary lane; the standing defaults SKN7 restored). Runs LAST
+    // (after SKI); terminal hygiene restores the standing tile atlas + material
+    // defaults + texon OFF + the counter at the SKP0 baseline. Schedule: SKP0
+    // hygiene. SKP1 CHAIN UPLOAD + EXACT LOD SELECTION + single-level-control
+    // teeth. SKP2 PAIR DISCRIMINATION (the mipmapFilter is consumed). SKP3
+    // DETERMINISM + nlevels-1 NEUTRALITY. SKP4 terminal hygiene (standing
+    // atlas restore + tile-probe sanity draw + defaults + counter).
+    // ========================================================================
+
+    // SKP0. hygiene: counter baseline + gi passthrough + the all-lit shadow
+    // reset + the standing bias default + the DEFAULT material state + the
+    // carrier state (unlit ON / white albedo factor rides the render call /
+    // zero emission / PBR off / alpha default / occ strength default) + the
+    // texture gate ON + the cascade/PCF knobs defensively OFF.
+    int skpgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float skplight0[3] = { 0.25f, 0.25f, 1.0f };   // madeflight's value
+    CHECK(nh3d_shadow_set_light_3d(skplight0) == 0, "SKP0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKP0 bias default restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKP0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKP0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "SKP0 unlit ON (the witness carrier) rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKP0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SKP0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SKP0 occ strength default rc");
+    CHECK(nh3d_set_skin_texture_3d(1) == 0, "SKP0 texture gate ON rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKP0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKP0 cascade off defensive rc");
+    // The skin geometry inputs: SECTION MI's quad bytes verbatim (miq8/miq325)
+    // + maiidx (the same index order) + the identity VP (mavid) + the single-
+    // bone0 identity attrs/invbind/pose (the SC pattern; NJ=1). The re-setup
+    // per quad variant (setup copies the verts into the lane's input buffer +
+    // resets the pose state - the U2 discipline; a fresh pose follows).
+    enum { SKPNV = 4, SKPNI = 6, SKPNJ = 1 };
+    static float skpattrs[SKPNV * 8];
+    static float skpinvbind[SKPNJ * 16];
+    static float skppose[SKPNJ * 16];
+    static uint16_t skpidx[SKPNI];
+    {
+        memset(skpattrs, 0, sizeof(skpattrs));
+        for (int vi = 0; vi < SKPNV; vi++) skpattrs[vi * 8] = 1.0f;   // bone0 w=1
+        memset(skpinvbind, 0, sizeof(skpinvbind));
+        skpinvbind[0] = skpinvbind[5] = skpinvbind[10] = skpinvbind[15] = 1.0f;
+        memset(skppose, 0, sizeof(skppose));
+        skppose[0] = skppose[5] = skppose[10] = skppose[15] = 1.0f;
+        memcpy(skpidx, maiidx, (size_t)SKPNI * sizeof(uint16_t));
+    }
+    static float skpcolW[4] = { 1.0f, 1.0f, 1.0f, 1.0f };   // WHITE albedo factor
+    // The setup+pose pair macro (the re-setup discipline in one place; the
+    // label parameter keeps the CHECK messages unique per site).
+    #define SKP_SETUP(label, quad) \
+        do { \
+            CHECK(nh3d_compute_skin_setup_3d((quad), SKPNV, skpattrs, skpinvbind, SKPNJ, skpidx, SKPNI) == 0, label " setup rc"); \
+            CHECK(nh3d_compute_skin_pose_3d(skppose, SKPNJ) == 0, label " pose rc"); \
+        } while (0)
+    // The render+composite+copy cycle macro (the carrier's three-step readback
+    // in one place; the label parameter keeps the CHECK messages unique).
+    #define SKP_FRAME(label, frame) \
+        do { \
+            CHECK(nh3d_compute_skin_render_3d(mavid, skpcolW, malA, 1.0f, 1) == 0, label " render rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // SKP1. CHAIN UPLOAD + EXACT LOD SELECTION (the crux): the 4-level chain
+    // uploads (rc 1); the 9984 bridge (NEAREST_MIPMAP_NEAREST -> the
+    // (Nearest, Nearest) pair) selects level 3 at EVERY pixel of the LOD-3.0
+    // quad -> the probes read YELLOW (255,255,0) EXACTLY (BGRA byte order:
+    // B=0 G=255 R=255). The frame ALSO proves the atlas-view swap + the 17-site
+    // rebuild landed on the skinning lane (without the swap/rebuild the group
+    // would still capture the OLD standing-atlas view -> the probes would read
+    // the tile colors, not YELLOW). Probe placement >= 4px inside the edges
+    // (the MI-section convention).
+    CHECK(nh_upload_atlas_mips(mich_a, sizeof(mich_a), 64, 64, 4) == 1, "SKP1 chain upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9984, 9985) == 0, "SKP1 sampler bridge rc");
+    SKP_SETUP("SKP1", miq8);
+    static uint8_t skpfr1[W * H * 4];
+    SKP_FRAME("SKP1", skpfr1);
+    CHECK(UPXC(skpfr1, 4, 4, 2) == 255 && UPXC(skpfr1, 4, 4, 1) == 255 && UPXC(skpfr1, 4, 4, 0) == 0 &&
+          UPXC(skpfr1, 32, 32, 2) == 255 && UPXC(skpfr1, 32, 32, 1) == 255 && UPXC(skpfr1, 32, 32, 0) == 0 &&
+          UPXC(skpfr1, 59, 59, 2) == 255 && UPXC(skpfr1, 59, 59, 1) == 255 && UPXC(skpfr1, 59, 59, 0) == 0,
+          "SKP1 LOD-selection EXACT: the minified region samples the chain level 3 YELLOW (not level 0)");
+    // SKP1 CONTROL (the neutrality twin): level 0 ALONE through the UNCHANGED
+    // single-level upload under the SAME sampler enums - mipLevelCount 1 -> the
+    // mipmapFilter/minFilter are INERT (the part-13 P0 mip-inert probe
+    // mirrored) -> the probes read RED (255,0,0) EXACTLY; the two frames DIFFER
+    // (the teeth: a dropped chain upload collapses them identical).
+    CHECK(nh_upload_atlas(mich_l0, 64, 64) == 1, "SKP1 control single-level upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9984, 9985) == 0, "SKP1 control sampler rc");
+    static uint8_t skpfr1c[W * H * 4];
+    SKP_FRAME("SKP1c", skpfr1c);
+    CHECK(UPXC(skpfr1c, 4, 4, 2) == 255 && UPXC(skpfr1c, 4, 4, 1) == 0 && UPXC(skpfr1c, 4, 4, 0) == 0 &&
+          UPXC(skpfr1c, 32, 32, 2) == 255 && UPXC(skpfr1c, 32, 32, 1) == 0 && UPXC(skpfr1c, 32, 32, 0) == 0 &&
+          UPXC(skpfr1c, 59, 59, 2) == 255 && UPXC(skpfr1c, 59, 59, 1) == 0 && UPXC(skpfr1c, 59, 59, 0) == 0,
+          "SKP1 control TEETH: single-level reads level 0 RED under the SAME mipmap enums (inertness)");
+    int skp1d = 0;
+    for (size_t k = 0; k < sizeof(skpfr1); k++) { if (skpfr1[k] != skpfr1c[k]) skp1d++; }
+    printf("[hdcheck] SKP1 chain-vs-single framediff=%d\n", skp1d);
+    CHECK(skp1d > 0, "SKP1 the chain frame DIFFERS from the single-level control (skin-lane levels consumed)");
+
+    // SKP2. PAIR DISCRIMINATION on the SKINNING lane (the mipmapFilter is
+    // consumed): chain B (5 levels; L3 BLACK / L4 WHITE) + the LOD~=3.25 quad.
+    // Under 9984 (NEAREST across levels) the selection rounds to level 3 ->
+    // BLACK (0,0,0) EXACTLY; under 9987 (LINEAR across levels) the probes
+    // BLEND levels 3/4 by the fractional weight -> strictly INTERMEDIATE
+    // (neither endpoint; the exact blend byte carries the backend's convention
+    // - the band is the convention-independent claim, the MI2 discipline
+    // mirrored). The two frames DIFFER (the teeth: a broken pair mapping
+    // collapses them identical). CROSS-LEG EXPECTATION: the identical vertex
+    // bytes + sampler enums + carrier reduction make SECTION MI2's figures
+    // (framediff=12288, linear-center=(62,62,62)) the structural target.
+    CHECK(nh_upload_atlas_mips(mich_b, sizeof(mich_b), 64, 64, 5) == 1, "SKP2 chain upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9984, 9985) == 0, "SKP2 nearest bridge rc");
+    SKP_SETUP("SKP2", miq325);
+    static uint8_t skpfr2n[W * H * 4], skpfr2l[W * H * 4];
+    SKP_FRAME("SKP2n", skpfr2n);
+    CHECK(UPXC(skpfr2n, 4, 4, 2) == 0 && UPXC(skpfr2n, 4, 4, 1) == 0 && UPXC(skpfr2n, 4, 4, 0) == 0 &&
+          UPXC(skpfr2n, 32, 32, 2) == 0 && UPXC(skpfr2n, 32, 32, 1) == 0 && UPXC(skpfr2n, 32, 32, 0) == 0 &&
+          UPXC(skpfr2n, 59, 59, 2) == 0 && UPXC(skpfr2n, 59, 59, 1) == 0 && UPXC(skpfr2n, 59, 59, 0) == 0,
+          "SKP2 NEAREST-across-levels EXACT: fractional LOD 3.25 rounds to level 3 BLACK");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9987, 9985) == 0, "SKP2 linear bridge rc");
+    SKP_FRAME("SKP2l", skpfr2l);
+    int skp2int = 1;
+    for (int y = 4; y <= 59; y += 1) {
+        for (int x = 4; x <= 59; x += 1) {
+            uint8_t rr = UPXC(skpfr2l, x, y, 2);
+            uint8_t gg = UPXC(skpfr2l, x, y, 1);
+            if (rr == 0 || rr == 255 || gg == 0 || gg == 255) { skp2int = 0; }
+        }
+    }
+    CHECK(skp2int, "SKP2 LINEAR-across-levels: every interior pixel STRICTLY INTERMEDIATE (the blend is real, not an endpoint)");
+    int skp2d = 0;
+    for (size_t k = 0; k < sizeof(skpfr2n); k++) { if (skpfr2n[k] != skpfr2l[k]) skp2d++; }
+    printf("[hdcheck] SKP2 nearest-vs-linear framediff=%d linear-center=(%d,%d,%d)\n",
+           skp2d, UPXC(skpfr2l, 32, 32, 2), UPXC(skpfr2l, 32, 32, 1), UPXC(skpfr2l, 32, 32, 0));
+    CHECK(skp2d > 0, "SKP2 the NEAREST frame DIFFERS from the LINEAR frame (skin-lane mipmapFilter consumed)");
+
+    // SKP3. DETERMINISM + NEUTRALITY-BY-CONSTRUCTION: re-upload chain A +
+    // re-bridge + re-setup + redraw BYTE-IDENTICAL to SKP1's frame (no state
+    // drift across the section); then nlevels == 1 over the level-0 slice ONLY
+    // (16384 bytes) uploads through the SAME entry and renders BYTE-IDENTICALLY
+    // to the SKP1 control (the degenerate single-level shape IS the legacy
+    // nh_upload_atlas shape - neutrality by construction, the MI4 atlas-lane
+    // result mirrored on the skinning lane).
+    CHECK(nh_upload_atlas_mips(mich_a, sizeof(mich_a), 64, 64, 4) == 1, "SKP3a chain re-upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9984, 9985) == 0, "SKP3a sampler re-bridge rc");
+    SKP_SETUP("SKP3a", miq8);
+    static uint8_t skpfr3[W * H * 4];
+    SKP_FRAME("SKP3a", skpfr3);
+    int skp3d = 0;
+    for (size_t k = 0; k < sizeof(skpfr1); k++) { if (skpfr1[k] != skpfr3[k]) skp3d++; }
+    printf("[hdcheck] SKP3a determinism framediff=%d\n", skp3d);
+    CHECK(skp3d == 0, "SKP3a determinism: re-upload + re-draw BYTE-IDENTICAL to SKP1");
+    CHECK(nh_upload_atlas_mips(mich_a, 64 * 64 * 4, 64, 64, 1) == 1, "SKP3b nlevels-1 upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9984, 9985) == 0, "SKP3b nlevels-1 sampler rc");
+    static uint8_t skpfr3n[W * H * 4];
+    SKP_FRAME("SKP3b", skpfr3n);
+    int skp3n = 0;
+    for (size_t k = 0; k < sizeof(skpfr1c); k++) { if (skpfr1c[k] != skpfr3n[k]) skp3n++; }
+    printf("[hdcheck] SKP3b nlevels-1-vs-control framediff=%d\n", skp3n);
+    CHECK(skp3n == 0, "SKP3b NEUTRALITY: nlevels-1 through the chain entry == the legacy single-level frame BYTE-IDENTICALLY");
+
+    // ---- SKP4. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The carrier/knob defaults back + the standing tile atlas restored (the
+    // witness chains out: re-upload + the rebuild-forcing sampler set + the
+    // tile-probe sanity draw - the SKI4 pattern) + the counter STILL at the
+    // SKP0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKP4 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKP4 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKP4 unlit off restore rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKP4 texture gate OFF restore rc");
+    static uint8_t skpitl[256 * 256 * 4];
+    make_atlas(skpitl);
+    CHECK(nh_upload_atlas(skpitl, 256, 256) == 1, "SKP4 atlas restore upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9985, 9985) == 0, "SKP4 atlas restore sampler rc");
+    static uint8_t skpfr4[W * H * 4];
+    {
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "SKP4 restore draw rc");
+        CHECK(nh_composite() == 0, "SKP4 restore composite");
+        CHECK(nh_copy_pixels(skpfr4, (size_t)(W * H * 4)) == 0, "SKP4 restore copy");
+        CHECK(UPXC(skpfr4, 4, 4, 2) == 255 && UPXC(skpfr4, 4, 4, 1) == 0 && UPXC(skpfr4, 4, 4, 0) == 0 &&
+              UPXC(skpfr4, 20, 4, 2) == 128 && UPXC(skpfr4, 20, 4, 1) == 128 && UPXC(skpfr4, 20, 4, 0) == 128,
+              "SKP4 restore sanity: the standing tile atlas samples exactly (tile 0 RED / tile 2 GRAY)");
+    }
+    CHECK(nh3d_error_gen() == skpgen0, "SKP error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

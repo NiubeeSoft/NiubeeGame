@@ -9216,3 +9216,262 @@ test "gltf: progressive-Huffman restart rejection battery (1 case, exact code + 
     // analog of JA10RJ0, whose truncation point was chosen the same way).
     assert gtt_jrj_case(GTT_JPRSTJ0_BYTES, GTT_JPRSTJ0_CODE, GTT_JPRSTJ0_NAME)
 }
+
+// ---------------------------------------------------------------------------
+// PART 37 (Arc A deepening part 37 - EXOTIC DIVISOR-LEGAL SAMPLING MIXES:
+// the import gap-list #1 post-R160). The decoder's generic nearest-
+// replication chroma path handles arbitrary divisor-legal sampling factors,
+// but only the STANDARD families carried ground-truth witnesses (gray /
+// 4:4:4 / 4:2:0 / house h2v1 "4:1:1" / true classical 4:1:1). This section
+// lands the first exotic-mix witnesses on the baseline lane: X31 = Y(3,1)
+// (the first hx=3 divisor AND the first non-multiple MCU grid - 32px width
+// with 24px MCUs clips a partial second MCU column), X12 = Y(1,2) (4:4:0
+// VERTICAL-ONLY chroma subsampling - the first pure sy=2/sx=1 geometry),
+// XMIX = Y(2,1)+Cb(1,2)+Cr(1,1) (the first asymmetric mixed-maxima frame -
+// three components, three distinct replication pairs). Oracle constants come
+// from runtime/gltf_tex_test_data.blood (PART 37 ADDITION section,
+// hand-authored via the /tmp generator - provenance comment there). Ground
+// truths are PILLOW'S OWN DECODE of the embedded cjpeg `-sample` encodes
+// (the png_decode/jpeg_decode oracle culture). HEADLINE MEASUREMENTS: the
+// hx=3 ratio falls back to NEAREST on libjpeg-turbo's side (no fancy filter
+// - band 2, rounding noise only, the R159 C411 precedent); the sy=2 mixes
+// carry a fancy VERTICAL filter (structural bands 75 / 122 - Blood switches
+// cleanly at the chroma edges where Pillow blends); all flat-chroma faces
+// bit-exact (neutral chroma: fancy == nearest trivially). Rejection: JRJ10 -
+// the hx=3-frame variant of the R157/R159 divisor-illegal surgery (and
+// MEASURED: cjpeg itself refuses to emit divisor-illegal mixes - "Fractional
+// sampling not implemented yet" - so the decoder gate is the last line of
+// defense against bytes no conforming emitter produces). runtime/
+// gltf_import.blood stays BYTE-IDENTICAL: the generic path needed no code
+// change; the gap was pure witness coverage.
+// ---------------------------------------------------------------------------
+
+test "gltf: JPEG exotic Y(3,1) (hx=3) decode (quadrants) - measured-divergence witness (nearest-upsample fallback)" {
+    // The hx=3 quadrant asset (Y 3x1, Cb/Cr full resolution): four flat
+    // saturated regions meeting at sharp chroma edges on BOTH axes, through
+    // the FIRST non-multiple MCU grid (32px width, 24px MCUs -> 2 columns
+    // covering 48px; the second column runs past the right edge and the
+    // replicate-with-clip path (px < fw && py < fh) trims it - measured
+    // correct: dims 32x32, interior exact, band rounding-only). The vertical
+    // edge (x=16) falls INSIDE chroma run [15,18) (hx=3 samples cover
+    // 3-pixel runs) - BOTH decoders show the same run-spanning transition
+    // (row 24 x=15..17: (40,37,0)|(237,234,155)|(237,234,155)): the run's
+    // sample carries mixed blue/yellow chroma while the full-res luma varies
+    // per pixel. BAND MECHANISM: libjpeg-turbo's fancy upsampler has NO
+    // 3:1-ratio filter and falls back to nearest (MEASURED: djpeg fancy ==
+    // nosmooth byte-identical), so Pillow does NOT blend - deviations are
+    // rounding noise only: 742/4096 bytes differ, max 2, SCATTERED (elevated
+    // at the sx=3 run boundaries + the y=12 MCU-row band; argmax (x=0,y=12)
+    // B-channel 222-vs-224), pinned as GTT_JPG_TOL_X31E. The horizontal edge
+    // (y=12 - OFF the 8-row MCU grid, the R157 teeth-driven placement) pins
+    // the full vertical chroma resolution.
+    let img = jpeg_decode(GTT_JPG_X31_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_X31_W && img.h == GTT_JPG_X31_H
+    assert img.rgba.len() == GTT_JPG_X31_W * GTT_JPG_X31_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X31_RGBA, GTT_JPG_TOL_X31E)
+}
+
+test "gltf: JPEG exotic Y(3,1) (hx=3) decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma hx=3 face (the R157/R159 flat-face analogue): a
+    // grayscale ramp whose YCbCr conversion yields NEUTRAL (flat 128) chroma.
+    // With the nearest fallback already in play AND neutral chroma, fancy ==
+    // nearest trivially - the only divergence sources left are IDCT + color-
+    // conversion rounding, measured ZERO deviation (tol 0, the GTT_JPG_TOL_
+    // GRAY / GTT_JPG_TOL_C411F precedent). Exercises the hx=3 MCU layout
+    // (24x8 interleaved - TWO MCU columns at 32px width, the second partial),
+    // the sx=3 subsampled-plane replication under the clip, and the YCbCr
+    // merge under exact agreement.
+    let img = jpeg_decode(GTT_JPG_X31F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_X31F_W && img.h == GTT_JPG_X31F_H
+    assert img.rgba.len() == GTT_JPG_X31F_W * GTT_JPG_X31F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X31F_RGBA, GTT_JPG_TOL_X31F)
+}
+
+test "gltf: JPEG exotic Y(3,1) (hx=3) determinism - double decode element-wise identical" {
+    // DETERMINISM IS PARAMOUNT: same input -> identical output bytes. Each
+    // hx=3 asset is decoded twice and compared element-wise (gtt_rgba_eq,
+    // the exact lane - never a folded hash).
+    let a = jpeg_decode(GTT_JPG_X31_BYTES)
+    let b = jpeg_decode(GTT_JPG_X31_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_X31F_BYTES)
+    let d = jpeg_decode(GTT_JPG_X31F_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+test "gltf: JPEG exotic Y(3,1) (hx=3) importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // The R141 format-agnosticism proof extended to the hx=3 exotic mix: the
+    // JPEG pixels ride the SAME GltfTex record + sampler wiring as every
+    // prior family (the dispatch lives inside gt_resolve_image only -
+    // sampling factors never reach the texture layer).
+    let imp = gltf_import(GTT_JPG_X31_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_X31_W && t.h == GTT_JPG_X31_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_X31_RGBA, GTT_JPG_TOL_X31E)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: JPEG exotic divisor-illegal sampling rejection on hx=3 frame (JRJ10, exact code + empty payload)" {
+    // The hx=3-frame variant of the R157 JRJ8 / R159 JRJ9 witnesses:
+    // GTT_JPG_X31_BYTES with the Cb hv byte patched 0x11 -> 0x21 at SOF+0xE.
+    // The patched frame reads Y(3,1)/Cb(2,1)/Cr(1,1): Hmax stays 3 and
+    // 3 % 2 != 0 makes it divisor-ILLEGAL. The documented divisor boundary
+    // (SOF parse, before any allocation) refuses JPEG_E_FORMAT with an EMPTY
+    // payload. MEASURED context: cjpeg itself refuses to emit divisor-
+    // illegal mixes ("Fractional sampling not implemented yet" on every
+    // lane) - this surgery constructs what no conforming emitter produces,
+    // and the decoder gate is the last line of defense.
+    assert gtt_jrj_case(GTT_JRJ10_BYTES, GTT_JRJ10_CODE, GTT_JRJ10_NAME)
+}
+
+test "gltf: JPEG exotic Y(1,2) (4:4:0 vertical) decode (quadrants) - measured-divergence witness (fancy vertical upsampling)" {
+    // The 4:4:0 quadrant asset (Y 1x2 - luma defines Vmax, chroma vertically
+    // subsampled: sx=1 sy=2 replication; the FIRST pure v-axis geometry -
+    // 4:2:0 couples sy=2 with sx=2, every other witnessed family has FULL
+    // vertical chroma). MCU layout 8x16 (narrow-tall). BAND MECHANISM:
+    // libjpeg-turbo's fancy upsampler DOES carry a vertical filter for the
+    // sy=2 ratio (MEASURED: djpeg fancy != nosmooth, 816/4096 bytes max 76
+    // on this asset), so Pillow blends VERTICALLY across the y=12 chroma
+    // edge while Blood replicates nearest: col 8 switches CLEANLY at y=12
+    // in Blood (rows 9..15: (254,0,10)|(253,0,0)|(254,1,0)|(0,0,253)|
+    // (0,1,254)|(0,1,247)|(0,3,249)) while Pillow straddles the step
+    // ((202,13,71)/(49,0,178) at rows 11-12). Measured diff map: 912/4096
+    // bytes differ, max 75 (argmax (x=0,y=12) B-channel 253-vs-178);
+    // deviations confined to the upper region (rows 0-16: the blend rows
+    // 11-12 plus a <=3 rounding tail; rows 17-31 EXACT) and the COLUMN
+    // profile is
+    // UNIFORM (8-9/col, NO x=16 spike - sx=1 means no horizontal
+    // replication hence no horizontal blend). Mechanism diagnostic (this
+    // arc): a vertical-band-only source reproduces the same spread -> the
+    // tail is the fancy vertical filter's property, not an edge interaction.
+    // Pinned as GTT_JPG_TOL_X12E.
+    let img = jpeg_decode(GTT_JPG_X12_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_X12_W && img.h == GTT_JPG_X12_H
+    assert img.rgba.len() == GTT_JPG_X12_W * GTT_JPG_X12_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X12_RGBA, GTT_JPG_TOL_X12E)
+}
+
+test "gltf: JPEG exotic Y(1,2) (4:4:0 vertical) decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma 4:4:0 face: neutral (flat 128) chroma makes fancy
+    // == nearest trivially AT ANY RATIO (measured: the flat control shows
+    // zero fancy-vs-nosmooth deviation) - the vertical filter has nothing to
+    // blend. Measured ZERO deviation (tol 0). Pins the 8x16 MCU layout, the
+    // sy=2 replication and the YCbCr merge under exact agreement.
+    let img = jpeg_decode(GTT_JPG_X12F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_X12F_W && img.h == GTT_JPG_X12F_H
+    assert img.rgba.len() == GTT_JPG_X12F_W * GTT_JPG_X12F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_X12F_RGBA, GTT_JPG_TOL_X12F)
+}
+
+test "gltf: JPEG exotic Y(1,2) (4:4:0 vertical) determinism - double decode element-wise identical" {
+    let a = jpeg_decode(GTT_JPG_X12_BYTES)
+    let b = jpeg_decode(GTT_JPG_X12_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_X12F_BYTES)
+    let d = jpeg_decode(GTT_JPG_X12F_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+test "gltf: JPEG exotic Y(1,2) (4:4:0 vertical) importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    let imp = gltf_import(GTT_JPG_X12_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_X12_W && t.h == GTT_JPG_X12_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_X12_RGBA, GTT_JPG_TOL_X12E)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: JPEG exotic asymmetric mixed-maxima decode (quadrants) - measured-divergence witness (dual-axis fancy blending)" {
+    // The asymmetric quadrant asset (Y(2,1)/Cb(1,2)/Cr(1,1): Hmax/Vmax=(2,2)
+    // with THREE distinct replication pairs - Y sx=1 sy=1, Cb sx=2 sy=1,
+    // Cr sx=2 sy=2; the FIRST per-component heterogeneous geometry). BAND
+    // MECHANISM: the two chroma planes blend in DIFFERENT directions - Cr
+    // (sy=2) blends VERTICALLY at the y=12 edge (col 8: blood clean
+    // (253,0,4)->(0,4,247) at y=12; pillow (190,13,0)/(62,0,255)
+    // straddling), Cb+Cr (sx=2) blend HORIZONTALLY at the x=16 edge (row 24:
+    // blood clean (0,0,254)x3|(255,255,0)x4 at x=13..19; pillow
+    // (0,0,254)|(0,0,254)|(14,15,141)|(241,240,113)|(255,255,0)... - the
+    // x=15/16 blend columns mirror the house-411 family's 113 channel).
+    // Measured diff map: 899/4096 bytes differ, max 122 - the WIDEST
+    // structural band yet (argmax (x=15,y=11) R-channel 253-vs-131: the
+    // intersection of the horizontal blend run [15,18) with the vertical
+    // blend rows 11-12); column profile spikes at x=15-16 (32/col vs ~10
+    // baseline). Pinned as GTT_JPG_TOL_XMIXE.
+    let img = jpeg_decode(GTT_JPG_XMIX_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_XMIX_W && img.h == GTT_JPG_XMIX_H
+    assert img.rgba.len() == GTT_JPG_XMIX_W * GTT_JPG_XMIX_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_XMIX_RGBA, GTT_JPG_TOL_XMIXE)
+}
+
+test "gltf: JPEG exotic asymmetric mixed-maxima decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma asymmetric face: neutral chroma -> fancy == nearest
+    // trivially despite the mixed maxima. Measured ZERO deviation (tol 0).
+    // Pins the (2,2) mixed-maxima MCU layout (16x16 interleaved), the three
+    // distinct sx/sy replication pairs and the YCbCr merge under exact
+    // agreement.
+    let img = jpeg_decode(GTT_JPG_XMIXF_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_XMIXF_W && img.h == GTT_JPG_XMIXF_H
+    assert img.rgba.len() == GTT_JPG_XMIXF_W * GTT_JPG_XMIXF_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_XMIXF_RGBA, GTT_JPG_TOL_XMIXF)
+}
+
+test "gltf: JPEG exotic asymmetric mixed-maxima determinism - double decode element-wise identical" {
+    let a = jpeg_decode(GTT_JPG_XMIX_BYTES)
+    let b = jpeg_decode(GTT_JPG_XMIX_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_XMIXF_BYTES)
+    let d = jpeg_decode(GTT_JPG_XMIXF_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+test "gltf: JPEG exotic asymmetric mixed-maxima importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    let imp = gltf_import(GTT_JPG_XMIX_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_XMIX_W && t.h == GTT_JPG_XMIX_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_XMIX_RGBA, GTT_JPG_TOL_XMIXE)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}

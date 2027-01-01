@@ -5190,9 +5190,10 @@ test "scene-editor: animkeyval op semantics - exact-time targeting, negative val
     // one, so document order is [20, 10]); the exact-time lookup walk has no
     // early exit, so it resolves to the LAST match - the SAME behavior
     // se_anim_key_ease / se_anim_handle ride with their verbatim-identical
-    // walks (the historical "first match" doc claim is inaccurate family-wide;
-    // recorded as an observation). The edit takes the last match; the sibling
-    // keeps its value.
+    // walks (the family docs now pin this LAST-match behavior - the
+    // historical "first match" claim was corrected family-wide by the
+    // duplicate-time consistency arc). The edit takes the last match; the
+    // sibling keeps its value.
     let s2 = se_new()
     assert se_add(mut s2, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
     assert se_anim_add(mut s2, "Box".clone(), "ride".clone(), 1.0f32, false)
@@ -5215,6 +5216,123 @@ test "scene-editor: animkeyval op semantics - exact-time targeting, negative val
     assert !se_anim_key_val(mut s3, "Door".clone(), "spin".clone(), "rot".clone(), 0.0f32, 1.0f32)
     assert se_save_text(s3) == before3
     assert s3.doc.anims[0].tracks[0].qkeys[0].w == 1.0f32
+}
+
+test "scene-editor: duplicate-time resolution family pin - the seven exact-time appliers take the LAST match, the retime twins the FIRST (measured, doc-aligned)" {
+    // THE FAMILY WALK IDIOM (the duplicate-time consistency arc's subject):
+    // the seven exact-time appliers (se_anim_key_ease / se_anim_qkey_ease /
+    // se_anim_key_val / se_anim_handle / se_anim_qhandle /
+    // se_anim_handle_clear / se_anim_qhandle_clear) walk their track's keys
+    // WITHOUT an early exit, so a duplicate-time pair resolves to the LAST
+    // match in document order - the docs now state it. The retime twins are
+    // the documented OUTLIER: their guarded walk (!found_k &&) takes the
+    // FIRST match. This test pins BOTH resolutions element-wise on a real
+    // duplicate pair (insert 10 then 20 at t=0.75 - the equal-times-before
+    // policy puts document order at [20, 10]).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, 10.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, 20.0f32)
+    assert s.doc.anims[0].tracks[0].keys.len() == 2u64
+    assert s.doc.anims[0].tracks[0].keys[0].v == 20.0f32
+    assert s.doc.anims[0].tracks[0].keys[1].v == 10.0f32
+    // EASE applier: the LAST match takes STEP; the sibling stays .None.
+    assert se_anim_key_ease(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, SE_EASE_STEP)
+    assert (s.doc.anims[0].tracks[0].keys[1].ease ?? 99u64) == SE_EASE_STEP
+    let e0 = s.doc.anims[0].tracks[0].keys[0].ease
+    assert e0.is_none()
+    // HANDLE applier: the LAST match takes hA; the sibling stays .None.
+    assert se_anim_handle(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, -0.25f32, 0.5f32, 0.25f32, 0.0f32)
+    let h1 = s.doc.anims[0].tracks[0].keys[1].handles
+    assert h1.is_some()
+    if h1 is .Some(h) {
+        assert h.in_dx == -0.25f32 && h.in_dy == 0.5f32 && h.out_dx == 0.25f32 && h.out_dy == 0.0f32
+    }
+    let h0 = s.doc.anims[0].tracks[0].keys[0].handles
+    assert h0.is_none()
+    // VALUE applier: the LAST match takes 30; the sibling keeps 20.
+    assert se_anim_key_val(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, 30.0f32)
+    assert s.doc.anims[0].tracks[0].keys[1].v == 30.0f32
+    assert s.doc.anims[0].tracks[0].keys[0].v == 20.0f32
+    // CLEAR applier (the first-vs-last discriminator): the retime twin's
+    // FIRST-match targeting lets us plant DISTINCT handles on both members
+    // of the pair - retime the first member aside, handle it, bring it back
+    // (the equal-times-before re-insert restores the duplicate pair with both
+    // keys handled). The clear must then take the LAST match: the v=30 key
+    // loses its handles, the v=20 key keeps them.
+    assert se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, 0.74f32)
+    // Doc now [20@0.74, 30@0.75(STEP, hA)] - the retime moved the FIRST
+    // match (the v=20 key); the handled sibling stayed put.
+    assert s.doc.anims[0].tracks[0].keys[0].t == 0.74f32
+    assert s.doc.anims[0].tracks[0].keys[0].v == 20.0f32
+    assert s.doc.anims[0].tracks[0].keys[1].t == 0.75f32
+    assert se_anim_handle(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.74f32, 0.0f32, 0.0f32, 0.0f32, -0.5f32)
+    assert se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.74f32, 0.75f32)
+    // Doc restored to the duplicate pair [20@0.75(hB), 30@0.75(hA, STEP)].
+    let tr = s.doc.anims[0].tracks[0]
+    assert tr.keys.len() == 2u64
+    assert tr.keys[0].t == 0.75f32 && tr.keys[0].v == 20.0f32
+    assert tr.keys[1].t == 0.75f32 && tr.keys[1].v == 30.0f32
+    let hb0 = tr.keys[0].handles
+    assert hb0.is_some()
+    if hb0 is .Some(hb) { assert hb.out_dy == -0.5f32 }
+    assert se_anim_handle_clear(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32)
+    let hc0 = s.doc.anims[0].tracks[0].keys[0].handles
+    let hc1 = s.doc.anims[0].tracks[0].keys[1].handles
+    assert hc0.is_some()
+    assert hc1.is_none()
+    // The clear touched ONLY handles: values + ease survive.
+    assert s.doc.anims[0].tracks[0].keys[1].v == 30.0f32
+    assert (s.doc.anims[0].tracks[0].keys[1].ease ?? 99u64) == SE_EASE_STEP
+    // ROT LANE: the quaternion twins ride the SAME idiom over qkeys.
+    let s2 = se_new()
+    assert se_add(mut s2, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Door".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_qkey(mut s2, "Door".clone(), "spin".clone(), 0.75f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s2, "Door".clone(), "spin".clone(), 0.75f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    // Document order [second-inserted, first-inserted] (equal-times-before).
+    assert s2.doc.anims[0].tracks[0].qkeys[0].y == 0.70710678f32
+    assert s2.doc.anims[0].tracks[0].qkeys[1].w == 1.0f32
+    // EASE twin: the LAST qkey takes IN_OUT; the sibling stays .None.
+    assert se_anim_qkey_ease(mut s2, "Door".clone(), "spin".clone(), 0.75f32, SE_EASE_IN_OUT)
+    assert (s2.doc.anims[0].tracks[0].qkeys[1].ease ?? 99u64) == SE_EASE_IN_OUT
+    let qe0 = s2.doc.anims[0].tracks[0].qkeys[0].ease
+    assert qe0.is_none()
+    // HANDLE twin: the LAST qkey takes hC; the sibling stays .None.
+    assert se_anim_qhandle(mut s2, "Door".clone(), "spin".clone(), 0.75f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32)
+    let qh1 = s2.doc.anims[0].tracks[0].qkeys[1].handles
+    assert qh1.is_some()
+    let qh0 = s2.doc.anims[0].tracks[0].qkeys[0].handles
+    assert qh0.is_none()
+    // CLEAR twin (the retime dance, rot lane): plant distinct handles on both
+    // members, then the clear must take the LAST qkey.
+    assert se_anim_qkey_retime(mut s2, "Door".clone(), "spin".clone(), 0.75f32, 0.74f32)
+    assert s2.doc.anims[0].tracks[0].qkeys[0].t == 0.74f32
+    assert se_anim_qhandle(mut s2, "Door".clone(), "spin".clone(), 0.74f32, 0.0f32, -0.5f32, 0.0f32, 0.0f32)
+    assert se_anim_qkey_retime(mut s2, "Door".clone(), "spin".clone(), 0.74f32, 0.75f32)
+    let trq = s2.doc.anims[0].tracks[0]
+    assert trq.qkeys.len() == 2u64
+    assert trq.qkeys[0].t == 0.75f32 && trq.qkeys[1].t == 0.75f32
+    let qhb0 = trq.qkeys[0].handles
+    assert qhb0.is_some()
+    assert se_anim_qhandle_clear(mut s2, "Door".clone(), "spin".clone(), 0.75f32)
+    let qc0 = s2.doc.anims[0].tracks[0].qkeys[0].handles
+    let qc1 = s2.doc.anims[0].tracks[0].qkeys[1].handles
+    assert qc0.is_some()
+    assert qc1.is_none()
+    // RETIME OUTLIER (the documented FIRST match): a fresh duplicate pair -
+    // the retime moves the FIRST member (v=20), the sibling (v=10) stays.
+    let s3 = se_new()
+    assert se_add(mut s3, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s3, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s3, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, 10.0f32)
+    assert se_anim_key(mut s3, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, 20.0f32)
+    assert se_anim_key_retime(mut s3, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, 0.8f32)
+    let tr3 = s3.doc.anims[0].tracks[0]
+    assert tr3.keys.len() == 2u64
+    assert tr3.keys[0].t == 0.75f32 && tr3.keys[0].v == 10.0f32
+    assert tr3.keys[1].t == 0.8f32 && tr3.keys[1].v == 20.0f32
 }
 
 test "scene-editor: curve sampling exactness - plotted values match se_anim_value_at element-wise, segment ease attribution, clamp regions, rot qw lane" {

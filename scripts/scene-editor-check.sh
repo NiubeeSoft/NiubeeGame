@@ -13327,3 +13327,163 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ceon.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCEon2" "$APP" > "$WORK/ceon2.out" 2>&1
 cmp "$WORK/runCEon/scene_editor.bmp" "$WORK/runCEon2/scene_editor.bmp" || { echo "FAIL: scenario CE BMP not deterministic across runs"; exit 1; }
 echo "scenario CE green (timeline key VALUE edit: grammar commit + undo byte-exact, buffer-flow open/prefill/commit == grammar path byte-identical, as-is prefill round-trip doc-neutral, interactive 'v' twin converges, refusal battery (absent-target/badnode/noclip/bad-channel/bad-ROT-badline/nokey/badnum/play-lock) doc-untouched + strict exit, overlay ACC border pixel probe (100 mid-edit / 0 control), determinism)"
+
+# ---------------------------------------------------------------
+# Scenario CF (Arc D deepening part 41): DUPLICATE-TIME RESOLUTION - the
+# family walk idiom's LAST-match behavior pinned end-to-end (the doc/code
+# divergence cleanup: the applier family's docs historically claimed "first
+# match on duplicates", but their verbatim-identical walks have NO early exit
+# and resolve to the LAST match; this arc aligned the docs to the measured
+# behavior - DOC-ONLY, zero behavior change). CF1: three exact-time appliers
+# (animease / animkeyval / animhandle) over a real duplicate pair (insert 10
+# then 20 at t=0.75 - the equal-times-before policy puts document order at
+# [20, 10]): ELEMENT-WISE JSON pins prove all three edits land on the LAST
+# key (v=30 + ease:1 + the handles ride keys[2]) while the sibling stays
+# untouched (v=20, no ease, no handles); undo x3 restores the pre-edit
+# document byte-exactly. CF2: animhandleclear takes the SAME slot as the
+# setter (the handled last key loses its handles, the value survives - a
+# first-match clear would have left them), and a second clear on the
+# handle-less result is byte-neutral (the R127 discipline). CF3: the
+# interactive 'm' twin converges - the owning-key walk ('m'/'h' rule: last
+# key with time <= cursor) resolves the LAST duplicate and the ease-cycle
+# commits land on it (the SECOND press reading from=step proves the read
+# came from the edited LAST key, not the untouched sibling); the committed
+# document cmps against the grammar animease path (byte-identical - app-level
+# targeting is consistent with the appliers' actual behavior by construction).
+# Determinism: reruns byte-identical (JSON + BMP).
+# ---------------------------------------------------------------
+cat > "$WORK/cf.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+animadd A walk 1 0
+animkey A walk px 0 0
+animkey A walk px 0.75 10
+animkey A walk px 0.75 20
+save SCENE_CFPRE
+animease A walk px 0.75 step
+animkeyval A walk px 0.75 30
+animhandle A walk px 0.75 -0.25 0.5 0.25 0
+save SCENE_CF1
+undo
+undo
+undo
+save SCENE_CFUNDO
+EOF
+cat > "$WORK/cf2.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+animadd A walk 1 0
+animkey A walk px 0.75 10
+animkey A walk px 0.75 20
+animhandle A walk px 0.75 0 0 0 0.5
+save SCENE_CFPRE2
+animhandleclear A walk px 0.75
+save SCENE_CFCLR
+animhandleclear A walk px 0.75
+save SCENE_CFCLR2
+EOF
+cat > "$WORK/cf3.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+animadd A walk 1 0
+animkey A walk px 0.75 10
+animkey A walk px 0.75 20
+animseek 0.75
+key 109
+key 109
+save SCENE_CFINTER
+EOF
+cat > "$WORK/cfctrl.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+animadd A walk 1 0
+animkey A walk px 0.75 10
+animkey A walk px 0.75 20
+animease A walk px 0.75 step
+animease A walk px 0.75 easein
+save SCENE_CFCTRL
+EOF
+# NOTE: substitution order matters - SCENE_CFPRE is a prefix of SCENE_CFPRE2
+# and SCENE_CFCLR is a prefix of SCENE_CFCLR2 (the K/CE4PRE lesson).
+sed -i '' -e "s|SCENE_CFPRE2|$WORK/cf_pre2.json|" -e "s|SCENE_CFCLR2|$WORK/cf_clr2.json|" -e "s|SCENE_CFPRE|$WORK/cf_pre.json|" -e "s|SCENE_CFCLR|$WORK/cf_clr.json|" -e "s|SCENE_CF1|$WORK/cf1.json|" -e "s|SCENE_CFUNDO|$WORK/cf_undo.json|" -e "s|SCENE_CFINTER|$WORK/cf_inter.json|" -e "s|SCENE_CFCTRL|$WORK/cf_ctrl.json|" "$WORK/cf.script" "$WORK/cf2.script" "$WORK/cf3.script" "$WORK/cfctrl.script" 2>/dev/null || sed -e "s|SCENE_CFPRE2|$WORK/cf_pre2.json|" -e "s|SCENE_CFCLR2|$WORK/cf_clr2.json|" -e "s|SCENE_CFPRE|$WORK/cf_pre.json|" -e "s|SCENE_CFCLR|$WORK/cf_clr.json|" -e "s|SCENE_CF1|$WORK/cf1.json|" -e "s|SCENE_CFUNDO|$WORK/cf_undo.json|" -e "s|SCENE_CFINTER|$WORK/cf_inter.json|" -e "s|SCENE_CFCTRL|$WORK/cf_ctrl.json|" "$WORK/cf.script" "$WORK/cf2.script" "$WORK/cf3.script" "$WORK/cfctrl.script"
+mkdir -p "$WORK/runCF" "$WORK/runCF2" "$WORK/runCF3" "$WORK/runCFctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cf.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCF" "$APP" > "$WORK/cf.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cf2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCF2" "$APP" > "$WORK/cf2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cf3.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCF3" "$APP" > "$WORK/cf3.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cfctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCFctrl" "$APP" > "$WORK/cfctrl.out" 2>&1
+# CF1: the three appliers all took the LAST duplicate; the sibling stayed put.
+# (The $ anchors keep op=animhandle from substring-matching op=animhandleclear
+# - the AH lesson.)
+grep -q "^\[se\] ok line=[0-9]* op=animease$" "$WORK/cf.out" || { echo "FAIL: scenario CF animease ok marker missing"; exit 1; }
+grep -q "^\[se\] ok line=[0-9]* op=animkeyval$" "$WORK/cf.out" || { echo "FAIL: scenario CF animkeyval ok marker missing"; exit 1; }
+grep -q "^\[se\] ok line=[0-9]* op=animhandle$" "$WORK/cf.out" || { echo "FAIL: scenario CF animhandle ok marker missing"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cf.out" || { echo "FAIL: scenario CF not green"; tail -5 "$WORK/cf.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cf2.out" || { echo "FAIL: scenario CF2 not green"; tail -5 "$WORK/cf2.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cf3.out" || { echo "FAIL: scenario CF3 not green"; tail -5 "$WORK/cf3.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cfctrl.out" || { echo "FAIL: scenario CF-ctrl not green"; tail -5 "$WORK/cfctrl.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def keys(p):
+    d = json.load(open(p))
+    return d["anims"][0]["tracks"][0]["keys"]
+kpre = keys(work + "/cf_pre.json")
+kpost = keys(work + "/cf1.json")
+kundo = keys(work + "/cf_undo.json")
+# Pre-edit: [0@0, 20@0.75, 10@0.75] - the equal-times-before policy.
+assert len(kpre) == 3, "cf: expected 3 keys, got %d" % len(kpre)
+assert kpre[0] == {"t": 0.0, "v": 0.0}, "cf: base key wrong: %r" % (kpre[0],)
+assert kpre[1] == {"t": 0.75, "v": 20.0}, "cf: duplicate pair order wrong (expected [20, 10]): %r" % (kpre[1],)
+assert kpre[2] == {"t": 0.75, "v": 10.0}, "cf: duplicate pair order wrong (expected [20, 10]): %r" % (kpre[2],)
+# Post-edit: ALL THREE appliers took the LAST match - keys[2] carries the
+# value edit + the ease mode + the handles; keys[1] (the sibling) stays put.
+assert kpost[0] == {"t": 0.0, "v": 0.0}, "cf: base key moved"
+assert kpost[1] == {"t": 0.75, "v": 20.0}, "cf: sibling key was edited (first-match leak?): %r" % (kpost[1],)
+assert kpost[2] == {"t": 0.75, "v": 30.0, "ease": 1, "handles": {"in_dx": -0.25, "in_dy": 0.5, "out_dx": 0.25, "out_dy": 0.0}}, "cf: last key did not take all three edits: %r" % (kpost[2],)
+# Undo x3 restored the pre-edit document exactly (json-level; the shell cmp
+# below pins the byte-level identity).
+assert kundo == kpre, "cf: undo x3 did not restore the pre-edit keys"
+# CF2: the setter took the LAST match; the clear took the SAME slot.
+kpre2 = keys(work + "/cf_pre2.json")
+kclr = keys(work + "/cf_clr.json")
+assert len(kpre2) == 2, "cf2: expected 2 keys, got %d" % len(kpre2)
+assert kpre2[0] == {"t": 0.75, "v": 20.0}, "cf2: sibling wrong: %r" % (kpre2[0],)
+assert kpre2[1] == {"t": 0.75, "v": 10.0, "handles": {"in_dx": 0.0, "in_dy": 0.0, "out_dx": 0.0, "out_dy": 0.5}}, "cf2: setter did not take the LAST match: %r" % (kpre2[1],)
+assert kclr[0] == {"t": 0.75, "v": 20.0}, "cf2: sibling changed by the clear"
+assert kclr[1] == {"t": 0.75, "v": 10.0}, "cf2: clear did not take the LAST match (handles survived?): %r" % (kclr[1],)
+print("cf px ok: animease+animkeyval+animhandle all resolved the duplicate pair to the LAST match; sibling untouched; undo x3 restored; clear took the setter's slot")
+PYEOF
+CFP_RC=$?
+set +e
+[ "$CFP_RC" = "0" ] || { echo "FAIL: scenario CF json probe"; exit 1; }
+set -e
+# CF2: the second clear is byte-neutral (R127 discipline - a cleared key
+# serializes exactly as before).
+cmp "$WORK/cf_clr.json" "$WORK/cf_clr2.json" || { echo "FAIL: scenario CF second clear was not byte-neutral"; exit 1; }
+# CF1: undo x3 restored the pre-edit document BYTE-exactly.
+cmp "$WORK/cf_pre.json" "$WORK/cf_undo.json" || { echo "FAIL: scenario CF undo x3 did not restore the pre-edit document byte-exactly"; exit 1; }
+# CF3: the interactive 'm' twin - the owning-key walk resolved the LAST
+# duplicate; the SECOND press read the edited key's mode (from=step), proving
+# the read landed on the LAST key (a sibling read would print from=linear).
+grep -q "^\[se\] anim ease node=A clip=walk ch=px t=0.75 from=linear to=step" "$WORK/cf3.out" || { echo "FAIL: scenario CF3 first 'm' press marker missing"; grep "\[se\] anim" "$WORK/cf3.out"; exit 1; }
+grep -q "^\[se\] anim ease node=A clip=walk ch=px t=0.75 from=step to=easein" "$WORK/cf3.out" || { echo "FAIL: scenario CF3 second 'm' press marker missing (read did not land on the edited LAST key?)"; grep "\[se\] anim" "$WORK/cf3.out"; exit 1; }
+cmp "$WORK/cf_inter.json" "$WORK/cf_ctrl.json" || { echo "FAIL: scenario CF3 interactive 'm' path != grammar animease path (byte mismatch)"; exit 1; }
+# Determinism: CF1 + CF3 reruns byte-identical (JSON + BMP).
+cp "$WORK/cf1.json" "$WORK/cf1_run1.json"
+cp "$WORK/cf_inter.json" "$WORK/cf_inter_run1.json"
+mkdir -p "$WORK/runCFb" "$WORK/runCF3b"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cf.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCFb" "$APP" > "$WORK/cfb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cf3.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCF3b" "$APP" > "$WORK/cf3b.out" 2>&1
+cmp "$WORK/cf1_run1.json" "$WORK/cf1.json" || { echo "FAIL: scenario CF saved JSON not deterministic across runs"; exit 1; }
+cmp "$WORK/cf_inter_run1.json" "$WORK/cf_inter.json" || { echo "FAIL: scenario CF3 saved JSON not deterministic across runs"; exit 1; }
+cmp "$WORK/runCF/scene_editor.bmp" "$WORK/runCFb/scene_editor.bmp" || { echo "FAIL: scenario CF BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/runCF3/scene_editor.bmp" "$WORK/runCF3b/scene_editor.bmp" || { echo "FAIL: scenario CF3 BMP not deterministic across runs"; exit 1; }
+echo "scenario CF green (duplicate-time resolution: animease+animkeyval+animhandle all take the LAST duplicate (element-wise JSON pins, sibling untouched), undo x3 byte-restores, animhandleclear takes the setter's slot + second clear byte-neutral, interactive 'm' owning-key walk converges on the grammar path (second press from=step proves the LAST-key read), determinism (JSON + BMP))"

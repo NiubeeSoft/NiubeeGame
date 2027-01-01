@@ -9626,3 +9626,453 @@ test "rigid: R160 ball-chain direct-solve lanes collapse the deep-chain swing-re
         si = si + 1u64
     }
 }
+
+// ============================================================================
+// R161 FIXED (WELD) JOINT WITNESS SUITE: the physics gap-list #1 post-R160
+// closure (the full six-DOF rigid lock - the ball's three per-axis
+// coincidence rows PLUS three per-axis angular alignment rows on the fixed
+// world axes, with the creation-time relative orientation locked through the
+// rot_off lane). The characterization record lives on the R161 stage banner
+// in physics_rigid.blood; these tests pin the ENGINE-level faces: the
+// creation/refusal lanes (anchor derivation, rot_off derivation, sentinel
+// side, the empty setter surface), CONVERGENCE under gravity load (a welded
+// box held motionless against gravity - anchor coincidence AND orientation
+// alignment at the deadband every step, energy bounded), ROTATIONAL LOCK
+// exactness (a COM-anchored world-welded spin kick dies on ALL THREE
+// components - the ball's bit-exact persistence and the hinge's two-component
+// suppression are the discriminators), the two-body kicked pair (momentum
+// conserved element-wise, coincidence AND alignment held every step, KE never
+// gains, non-vacuity on BOTH row families, determinism twins element-wise +
+// snapshot replay), the position lane's recovery job (an angular-only spawn
+// violation - body b rotated about its own anchor by 0.05 rad - pulled back
+// inside the deadband class; the velocity rows lock the RATE, the projection
+// lane recovers the accumulated angle), and the churn caveat's containment
+// face (the world-welded lever-arm scene's bounded velocity churn - see the
+// pendulum test's documented finding). A weld-beside-a-chain adjacency scene
+// is NOT pinned this round (the isolation gate's exclusion is structural -
+// kind checks in all four direct lanes + the kind-agnostic joint_isolated
+// gates; a mixed witness is a follow-up candidate). Bands are MEASURED
+// residuals times margin (the probe record is pinned in each test's
+// comments). TEETH
+// (recorded, mutate-fire-revert, uncached): (T1) removing the FIXED angular
+// velocity rows FIRES the pendulum containment, the spin-kill, and the
+// kicked-pair alignment faces; (T2) disabling the position lane's deadband
+// FIRES the perturbation-recovery witness ONLY (the velocity rows are the
+// primary lock - they preserve a locked relative orientation exactly under
+// exact integration, so the other faces stay green: a mechanism finding, not
+// a gap); (T3) flipping the angular rows' side-a impulse sign FIRES four of
+// the five witnesses (every solver-facing face - the amplification diverges).
+// ============================================================================
+
+/// Test-side weld angular-alignment error (INDEPENDENT of the kernel:
+/// recomputes the geodesic angle of e = conj(q_a) (*) q_b (*) conj(rot_off)
+/// - the distance between the live relative orientation and the creation-time
+/// lock; the frozen world side reads as the identity orientation). The
+/// shortest-path convention (|w| in the atan2) makes it sign-flip invariant
+/// and bounded to [0, pi].
+fn rbt_weld_ang_err(w: RigidWorld, ji: u64) -> f32 {
+    let j = w.joints[ji]
+    let ba = w.bodies[j.a]
+    let ob = quat_identity()
+    if j.b != RIGID_JOINT_WORLD {
+        ob = w.bodies[j.b].orient
+    }
+    let qr = quat_mul(quat_mul(rb_conj(ba.orient), ob), rb_conj(j.rot_off))
+    let vl = v3_len(v3(qr.x, qr.y, qr.z))
+    return 2.0f32 * std.f32.atan2(vl, std.f32.abs(qr.w))
+}
+
+test "rigid: fixed joint add APIs derive local anchors and refuse degenerate inputs fail-closed" {
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(1.0f32, 2.0f32, 3.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(-1.0f32, 2.0f32, 3.0f32), 0.5f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Missing ids and self-joint: refused fail-closed (both forms).
+    assert !rigid_add_fixed_joint(mut w, 1u64, 9u64, v3(0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_fixed_joint(mut w, 1u64, 1u64, v3(0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_fixed_joint_world(mut w, 9u64, v3(0.0f32, 0.0f32, 0.0f32))
+    assert w.joints.len() == 0u64
+    // Identity-orientation anchor conversion: la = anchor - pos (exact lanes).
+    // Anchor (0,2,3): side a offset (-1,0,0), side b offset (1,0,0).
+    assert rigid_add_fixed_joint(mut w, 1u64, 2u64, v3(0.0f32, 2.0f32, 3.0f32))
+    assert w.joints.len() == 1u64
+    let j0 = w.joints[0]
+    assert j0.kind == RB_JOINT_FIXED && j0.a == 0u64 && j0.b == 1u64
+    assert j0.la.x == -1.0f32 && j0.la.y == 0.0f32 && j0.la.z == 0.0f32
+    assert j0.lb.x == 1.0f32 && j0.lb.y == 0.0f32 && j0.lb.z == 0.0f32
+    assert j0.rest == 0.0f32
+    assert j0.axis.x == 0.0f32 && j0.axis.y == 0.0f32 && j0.axis.z == 0.0f32
+    // Identity orientations: the creation-time relative orientation IS the
+    // identity (exact lanes - the rot_off lock starts aligned).
+    assert j0.rot_off.x == 0.0f32 && j0.rot_off.y == 0.0f32 && j0.rot_off.z == 0.0f32 && j0.rot_off.w == 1.0f32
+    // Rotated-orientation conversion: yaw body id 2 (side b, index 1) by 90
+    // degrees about z; its world offset (1,0,0) inverse-rotates to local
+    // (0,-1,0) (checked at 1e-5). Round trip: pos + R*lb must reproduce the
+    // world anchor. The rot_off lane carries conj(q_a0) (*) q_b0 = the 90-
+    // degree yaw itself (side a identity): the weld locks the pair AT this
+    // misaligned pose.
+    w.bodies[1].orient = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 1.5707963267948966f32)
+    assert rigid_add_fixed_joint(mut w, 1u64, 2u64, v3(0.0f32, 2.0f32, 3.0f32))
+    let j1 = w.joints[1]
+    assert rbt_close(j1.la.x, -1.0f32, 1.0e-5f32) && rbt_close(j1.la.y, 0.0f32, 1.0e-5f32) && rbt_close(j1.la.z, 0.0f32, 1.0e-5f32)
+    assert rbt_close(j1.lb.x, 0.0f32, 1.0e-5f32) && rbt_close(j1.lb.y, -1.0f32, 1.0e-5f32) && rbt_close(j1.lb.z, 0.0f32, 1.0e-5f32)
+    let bb1 = w.bodies[1]
+    let pb_check = v3_add(bb1.pos, quat_rotate(bb1.orient, j1.lb))
+    assert rbt_close(pb_check.x, 0.0f32, 1.0e-5f32) && rbt_close(pb_check.y, 2.0f32, 1.0e-5f32) && rbt_close(pb_check.z, 3.0f32, 1.0e-5f32)
+    let half = 0.7071067811865476f32
+    assert rbt_close(j1.rot_off.x, 0.0f32, 1.0e-5f32) && rbt_close(j1.rot_off.y, 0.0f32, 1.0e-5f32)
+    assert rbt_close(j1.rot_off.z, half, 1.0e-5f32) && rbt_close(j1.rot_off.w, half, 1.0e-5f32)
+    // World variant: sentinel side + world-point lb lane + local la derivation
+    // + rot_off = conj(q_a0) (identity here: the body spawns unrotated, so the
+    // weld freezes it AT the world pose).
+    assert rigid_add_fixed_joint_world(mut w, 1u64, v3(5.0f32, 5.0f32, 5.0f32))
+    let jw = w.joints[2]
+    assert jw.kind == RB_JOINT_FIXED && jw.b == RIGID_JOINT_WORLD
+    assert jw.lb.x == 5.0f32 && jw.lb.y == 5.0f32 && jw.lb.z == 5.0f32
+    assert jw.la.x == 4.0f32 && jw.la.y == 3.0f32 && jw.la.z == 2.0f32
+    assert jw.rest == 0.0f32
+    assert jw.axis.x == 0.0f32 && jw.axis.y == 0.0f32 && jw.axis.z == 0.0f32
+    assert jw.rot_off.x == 0.0f32 && jw.rot_off.y == 0.0f32 && jw.rot_off.z == 0.0f32 && jw.rot_off.w == 1.0f32
+    // The fixed kind has NO setter surface: springs/limits/motors refuse it
+    // fail-closed (their kind gates), pinning the empty-parameter contract.
+    assert !rigid_set_distance_joint_spring(mut w, 0u64, 10.0f32, 1.0f32)
+    assert !rigid_set_hinge_limits(mut w, 0u64, -1.0f32, 1.0f32)
+    assert !rigid_set_hinge_motor(mut w, 0u64, 2.0f32, 5.0f32)
+    // Capacity: RIGID_MAX_JOINTS bounds the list (overflow refused, both forms).
+    let big = rigid_world_new()
+    let i = 0u64
+    while i < RIGID_MAX_BODIES {
+        assert rigid_add_sphere(mut big, i, v3(i.to_f32(), 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        i = i + 1u64
+    }
+    let ji = 0u64
+    while ji < RIGID_MAX_JOINTS {
+        let a_id = if ji < 63u64 { ji } else { 0u64 }
+        let b_id = if ji < 63u64 { ji + 1u64 } else { 2u64 }
+        assert rigid_add_fixed_joint(mut big, a_id, b_id, v3(0.0f32, 0.0f32, 0.0f32))
+        ji = ji + 1u64
+    }
+    assert big.joints.len() == RIGID_MAX_JOINTS
+    assert !rigid_add_fixed_joint(mut big, 0u64, 1u64, v3(0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_fixed_joint_world(mut big, 0u64, v3(0.0f32, 0.0f32, 0.0f32))
+}
+
+test "rigid: fixed joint - gravity-loaded world weld holds anchors AND orientation frozen under load" {
+    // Box WORLD-WELDED at arm=2 (released from horizontal), g=20 - the weld
+    // analog of the ball's spherical-pendulum witness. The weld removes the
+    // swing DOF: the POSE is held frozen (anchor coincidence AND orientation
+    // alignment at the deadband every step - gravity balanced entirely by the
+    // constraint; MEASURED anchor err 0.0 EXACTLY, ang err 5.8e-7 rad). The
+    // stability face: the full rotational lock stays finite and contained
+    // across the whole window (no ejection, no NaN, no secular energy growth
+    // - the R157/R158 direct-solve instability class does NOT engage the
+    // sequential lane's torque rows).
+    //
+    // THE MEASURED CHURN FINDING (documented caveat, not an instability): the
+    // velocity lanes churn at |v| ~ 0.26 (KE 0.0333) on this scene - the
+    // world-anchored p2p row and the angular row alternate through the lever
+    // arm (each landing re-violates the other's readout by ~lever^2/I ~ 96:1
+    // for this geometry), the coupled GS convergence is geometrically slow,
+    // and the 80-pass budget exhausts before the residual settles (MEASURED:
+    // last_vel_iters = 80 EVERY tick). The equilibrium SATURATES: the gain
+    // reaches 0.0333 by tick 60 and drifts only +1.5e-5 over the next 540
+    // ticks (~2.8e-8/tick - no secular growth); the position projection
+    // re-lands the pose EXACTLY every tick (beta_box = 1.0), so the physical
+    // claim (pose frozen) holds bit-tight regardless. The body never sleeps
+    // (the churn rides above the sleep floor - the economic cost is the full
+    // budget every tick). The hinge class escapes this via the R134/R135
+    // BLOCK routing (its rows co-solve in the coupled assembly); the weld's
+    // block/direct routing is the documented follow-up (the R161 banner's
+    // limit #1). BODY-BODY welds - the gameplay-realistic idiom - do NOT
+    // churn (the kicked-pair witness below converges tight: both sides
+    // respond, the excited modes are the rigid-body modes).
+    let w = rigid_world_new()
+    let anchor = v3(0.0f32, 5.0f32, 0.0f32)
+    let g = 20.0f32
+    let arm = 2.0f32
+    assert rigid_add_box(mut w, 1u64, v3(arm, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_fixed_joint_world(mut w, 1u64, anchor)
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -g, 0.0f32)
+    let m = 1.0f32
+    let e0 = rigid_kinetic_energy(w) + m * g * w.bodies[0].pos.y
+    let max_gain = 0.0f32
+    let max_loss = 0.0f32
+    let max_anchor_err = 0.0f32
+    let max_ang_err = 0.0f32
+    let t = 0u64
+    let ticks = 600u64
+    while t < ticks {
+        rigid_step(mut w, dt, gv)
+        let b = w.bodies[0]
+        let e = rigid_kinetic_energy(w) + m * g * b.pos.y
+        let de = e - e0
+        if de > max_gain { max_gain = de }
+        if -de > max_loss { max_loss = -de }
+        let ae = rbt_joint_err(w, 0u64)
+        if ae > max_anchor_err { max_anchor_err = ae }
+        let ge = rbt_weld_ang_err(w, 0u64)
+        if ge > max_ang_err { max_ang_err = ge }
+        t = t + 1u64
+    }
+    // Energy: the churn equilibrium saturates at 0.0333 by tick 60 (MEASURED;
+    // the documented caveat above) - the band carries ~1.5x on the measured
+    // extreme while pinning "bounded, no secular growth" (a diverging scheme
+    // returns O(1) gains within the window and fires this). Loss: the scheme
+    // never dissipates here (MEASURED 0.0 exactly - nothing moves to damp).
+    assert max_gain < 0.05f32
+    assert max_loss < 0.01f32
+    // Anchor coincidence EXACT (MEASURED 0.0 - the position projection lands
+    // it bit-tight every tick at beta_box = 1.0; the band keeps the standard
+    // joint-len margin for a reverted projection).
+    assert max_anchor_err < RBT_TOL_JOINT_LEN
+    // Orientation alignment at the angular deadband class (MEASURED 5.8e-7 -
+    // the full rotational lock holds the pose against the gravity lever arm;
+    // 0.002 keeps ~3400x margin and pins "within the slop class").
+    assert max_ang_err < 0.002f32
+    // The transient genuinely fired (non-vacuity: the accumulators moved -
+    // MEASURED lam peaks 0.333 = the per-step gravity impulse on the y row;
+    // 0.01 keeps ~33x margin).
+    let lm = std.f32.max(std.f32.abs(w.joints[0].lam[0]), std.f32.max(std.f32.abs(w.joints[0].lam[1]), std.f32.max(std.f32.abs(w.joints[0].lam[2]), std.f32.max(std.f32.abs(w.joints[0].lam[3]), std.f32.max(std.f32.abs(w.joints[0].lam[4]), std.f32.abs(w.joints[0].lam[5]))))))
+    assert lm > 0.01f32
+}
+
+test "rigid: fixed joint - rotational lock kills all three spin components (world weld)" {
+    // BIT-EXACT discriminator trio: a box welded to the world AT ITS CENTER
+    // (la = 0) given a pure spin kick (2,-3,1) in zero gravity. The p2p rows
+    // are INERT (r_a = 0 -> anchor velocity = COM velocity = 0 -> every row's
+    // c_dot is exactly 0, deadband-skipped); the THREE angular rows kill ALL
+    // THREE components (the ball kind keeps them bit-exactly - the R159
+    // witness; a hinge kills only the two perpendicular to its axis). The
+    // kill converges through the GS alternation (the off-diagonal inertia
+    // coupling re-introduces killed components within a visit; subsequent
+    // passes re-kill) - the witness pins containment every tick + non-vacuity
+    // (the accumulator slots genuinely moved).
+    // MEASURED: the kill is BIT-EXACT on this geometry - the uniform box's
+    // inertia is isotropic in the world frame, so the three torque rows
+    // DECOUPLE (I^-1*dir parallel to dir) and each lands its component
+    // exactly within the first visit (max |w| = 0.0 on EVERY tick of the
+    // window; lam peaks 0.125 = the kick's impulse scale). An anisotropic
+    // body would couple the rows across visits (the kicked-pair witness
+    // carries that class: alignment contained at 5.2e-6 rad).
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_fixed_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32))
+    w.bodies[0].ang_vel = v3(2.0f32, -3.0f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let max_w = 0.0f32
+    let lam_max = 0.0f32
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        let b = w.bodies[0]
+        let wx = std.f32.abs(b.ang_vel.x)
+        let wy = std.f32.abs(b.ang_vel.y)
+        let wz = std.f32.abs(b.ang_vel.z)
+        let wm = std.f32.max(wx, std.f32.max(wy, wz))
+        if wm > max_w { max_w = wm }
+        // COM stays put (the kick was pure spin; the weld holds the pose).
+        assert b.pos.x == 0.0f32 && b.pos.y == 0.0f32 && b.pos.z == 0.0f32
+        let l3 = std.f32.abs(w.joints[0].lam[3])
+        let l4 = std.f32.abs(w.joints[0].lam[4])
+        let l5 = std.f32.abs(w.joints[0].lam[5])
+        let lm = std.f32.max(l3, std.f32.max(l4, l5))
+        if lm > lam_max { lam_max = lm }
+        t = t + 1u64
+    }
+    // Containment: the spin dies inside the velocity deadband class and STAYS
+    // dead (the lock holds - no secular re-growth; MEASURED 0.0 exactly).
+    assert max_w < 1.0e-3f32
+    // Non-vacuity: the angular accumulator slots genuinely fired (MEASURED
+    // 0.125; 1e-3 keeps ~125x margin).
+    assert lam_max > 1.0e-3f32
+}
+
+test "rigid: fixed joint - position lane recovers a perturbed orientation lock (angular-only spawn violation)" {
+    // The position lane's JOB is drift/spawn-violation recovery: the velocity
+    // rows lock the relative RATE (omega_a == omega_b preserves a locked
+    // relative orientation EXACTLY under exact integration), but an accumulated
+    // angle violation - a mis-spawned pose, an external orientation nudge -
+    // needs the projection lane. Witness: a settled weld pair, then body b
+    // rotated about ITS OWN anchor point by 0.05 rad (anchor-preserving: the
+    // translation error stays ZERO - the violation is PURELY angular). Pins:
+    // the violation is genuinely present at injection, the lane pulls it back
+    // inside the deadband class within the window and HOLDS it (geometric
+    // convergence; beta_box = 1.0 lands it in ~one visit). TEETH (recorded,
+    // mutate-fire-revert, uncached): (T2) disabling the lane's deadband leaves
+    // the 0.05 rad violation standing and FIRES this (the velocity rows alone
+    // cannot recover an accumulated angle); the velocity-row removal (T1) does
+    // NOT fire it (the lane recovers orientation-only violations verbatim).
+    let w = rbt_weld_pair_build(2.0f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let zg = v3(0.0f32, 0.0f32, 0.0f32)
+    let t = 0u64
+    while t < 30u64 {
+        rigid_step(mut w, dt, zg)
+        t = t + 1u64
+    }
+    // Perturb: rotate body b about its own anchor point by 0.05 rad about z
+    // (the paired position+orientation form keeps pb EXACTLY put).
+    let bb = w.bodies[1]
+    let j0 = w.joints[0]
+    let pb = v3_add(bb.pos, quat_rotate(bb.orient, j0.lb))
+    let qrot = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 0.05f32)
+    bb.pos = v3_add(pb, quat_rotate(qrot, v3_sub(bb.pos, pb)))
+    bb.orient = quat_normalize(quat_mul(qrot, bb.orient))
+    w.bodies[1] = bb
+    let ge0 = rbt_weld_ang_err(w, 0u64)
+    // The violation is genuinely present at injection (~0.05 rad).
+    assert ge0 > 0.04f32
+    // Recovery window: the lane lands it inside the deadband class fast and
+    // holds it through the rigid-motion continuation (MEASURED: 0.05 rad ->
+    // 4.97e-6 within the window - beta_box = 1.0 lands it in ~one visit;
+    // 0.002 keeps ~400x margin over the measured residue).
+    let t2 = 0u64
+    let max_ge_after = 0.0f32
+    while t2 < 60u64 {
+        rigid_step(mut w, dt, zg)
+        let ge = rbt_weld_ang_err(w, 0u64)
+        if ge > max_ge_after { max_ge_after = ge }
+        t2 = t2 + 1u64
+    }
+    assert max_ge_after < 0.002f32
+}
+
+/// Seeded-free two-body weld-pair builder (the kicked-pair witness): two
+/// boxes FIXED-jointed at their shared origin point (both world anchor points
+/// start coincident there by API construction; both spawn unrotated, so the
+/// rot_off lock starts aligned), body a kicked along +z. Masses are powers of
+/// two (inverse masses exact in f32). Called once per twin (independent
+/// constructions).
+fn rbt_weld_pair_build(ma: f32, mb: f32) -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(-0.5f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), ma, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(1.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), mb, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_fixed_joint(mut w, 1u64, 2u64, v3(0.0f32, 0.0f32, 0.0f32))
+    w.bodies[0].lin_vel = v3(0.0f32, 0.0f32, 2.0f32)
+    return w
+}
+
+test "rigid: fixed joint - two-body kicked pair conserves momentum, holds coincidence AND alignment, bounds KE, deterministic" {
+    // Two boxes FIXED-jointed at their shared origin, body a kicked
+    // perpendicular in zero gravity. The pair becomes ONE rigid dumbbell:
+    // translates at the COM velocity AND spins up about the COM (angular
+    // momentum conservation) - the weld couples the modes the ball's free
+    // rotation would decouple. Pins: linear momentum conserved element-wise,
+    // anchor coincidence held EVERY step, ANGULAR ALIGNMENT held every step
+    // (the new face - the ball pair's orientations drift freely), KE never
+    // gains (workless/dissipative), non-vacuity on BOTH row families,
+    // double-run determinism element-wise every step + snapshot replay
+    // identity (the tick-100 state restores into a fresh world and replays).
+    let ma = 2.0f32
+    let mb = 1.0f32
+    let wa = rbt_weld_pair_build(ma, mb)
+    let wb = rbt_weld_pair_build(ma, mb)
+    let dt = 1.0f32 / 60.0f32
+    let zg = v3(0.0f32, 0.0f32, 0.0f32)
+    let p0x = ma * wa.bodies[0].lin_vel.x + mb * wa.bodies[1].lin_vel.x
+    let p0y = ma * wa.bodies[0].lin_vel.y + mb * wa.bodies[1].lin_vel.y
+    let p0z = ma * wa.bodies[0].lin_vel.z + mb * wa.bodies[1].lin_vel.z
+    let ke0 = rigid_kinetic_energy(wa)
+    let max_dp = 0.0f32
+    let max_ae = 0.0f32
+    let max_ge = 0.0f32
+    let max_ke_gain = 0.0f32
+    let max_ke_loss = 0.0f32
+    let max_lam_lin = 0.0f32
+    let max_lam_ang = 0.0f32
+    let t = 0u64
+    // Phase 1 (ticks 0..99): the twin pair steps in lockstep, element-wise
+    // identity asserted EVERY step (the determinism face).
+    while t < 100u64 {
+        rigid_step(mut wa, dt, zg)
+        rigid_step(mut wb, dt, zg)
+        assert rigid_states_equal(wa, wb)
+        let ba = wa.bodies[0]
+        let bb = wa.bodies[1]
+        let px = ma * ba.lin_vel.x + mb * bb.lin_vel.x - p0x
+        let py = ma * ba.lin_vel.y + mb * bb.lin_vel.y - p0y
+        let pz = ma * ba.lin_vel.z + mb * bb.lin_vel.z - p0z
+        let dp = std.f32.max(std.f32.abs(px), std.f32.max(std.f32.abs(py), std.f32.abs(pz)))
+        if dp > max_dp { max_dp = dp }
+        let ae = rbt_joint_err(wa, 0u64)
+        if ae > max_ae { max_ae = ae }
+        let ge = rbt_weld_ang_err(wa, 0u64)
+        if ge > max_ge { max_ge = ge }
+        let dke = rigid_kinetic_energy(wa) - ke0
+        if dke > max_ke_gain { max_ke_gain = dke }
+        if -dke > max_ke_loss { max_ke_loss = -dke }
+        let l0 = std.f32.abs(wa.joints[0].lam[0])
+        let l1 = std.f32.abs(wa.joints[0].lam[1])
+        let l2 = std.f32.abs(wa.joints[0].lam[2])
+        let lm = std.f32.max(l0, std.f32.max(l1, l2))
+        if lm > max_lam_lin { max_lam_lin = lm }
+        let l3 = std.f32.abs(wa.joints[0].lam[3])
+        let l4 = std.f32.abs(wa.joints[0].lam[4])
+        let l5 = std.f32.abs(wa.joints[0].lam[5])
+        let am = std.f32.max(l3, std.f32.max(l4, l5))
+        if am > max_lam_ang { max_lam_ang = am }
+        t = t + 1u64
+    }
+    // Snapshot at tick 100: restore into a fresh world (the replay lane) and
+    // require bit-identity with the captured state.
+    let snap_mid = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap_mid)
+    assert rigid_states_equal(wr, wa)
+    // Phase 2 (ticks 100..299): the primary AND the replayed world step in
+    // lockstep; identity asserted every step (the snapshot-replay face).
+    while t < 300u64 {
+        rigid_step(mut wa, dt, zg)
+        rigid_step(mut wr, dt, zg)
+        assert rigid_states_equal(wa, wr)
+        let ba = wa.bodies[0]
+        let bb = wa.bodies[1]
+        let px = ma * ba.lin_vel.x + mb * bb.lin_vel.x - p0x
+        let py = ma * ba.lin_vel.y + mb * bb.lin_vel.y - p0y
+        let pz = ma * ba.lin_vel.z + mb * bb.lin_vel.z - p0z
+        let dp = std.f32.max(std.f32.abs(px), std.f32.max(std.f32.abs(py), std.f32.abs(pz)))
+        if dp > max_dp { max_dp = dp }
+        let ae = rbt_joint_err(wa, 0u64)
+        if ae > max_ae { max_ae = ae }
+        let ge = rbt_weld_ang_err(wa, 0u64)
+        if ge > max_ge { max_ge = ge }
+        let dke = rigid_kinetic_energy(wa) - ke0
+        if dke > max_ke_gain { max_ke_gain = dke }
+        if -dke > max_ke_loss { max_ke_loss = -dke }
+        let l0 = std.f32.abs(wa.joints[0].lam[0])
+        let l1 = std.f32.abs(wa.joints[0].lam[1])
+        let l2 = std.f32.abs(wa.joints[0].lam[2])
+        let lm = std.f32.max(l0, std.f32.max(l1, l2))
+        if lm > max_lam_lin { max_lam_lin = lm }
+        let l3 = std.f32.abs(wa.joints[0].lam[3])
+        let l4 = std.f32.abs(wa.joints[0].lam[4])
+        let l5 = std.f32.abs(wa.joints[0].lam[5])
+        let am = std.f32.max(l3, std.f32.max(l4, l5))
+        if am > max_lam_ang { max_lam_ang = am }
+        t = t + 1u64
+    }
+    // Linear momentum: conserved to rounding (MEASURED 3.3e-6 - the
+    // mass-weighted impulse application rounds at the ulp level; 1e-4 keeps
+    // ~30x margin while failing loudly on any scheme-level leak).
+    assert max_dp < 1.0e-4f32
+    // Anchor coincidence at the deadband (MEASURED 9.5e-4 - sub-slop, the
+    // ball pair's 9.5e-4 class verbatim; RBT_TOL_JOINT_LEN keeps ~2.1x).
+    assert max_ae < RBT_TOL_JOINT_LEN
+    // Angular alignment at the deadband class (MEASURED 5.2e-6 rad - the
+    // rotational lock holds through the whole spin-up transient; 0.002 keeps
+    // ~385x margin and pins "within the slop class"). THE NEW FACE: the ball
+    // pair's orientations drift freely under the same kick (its rotational
+    // DOF are free by contract) - the weld's alignment lane is what differs.
+    assert max_ge < 0.002f32
+    // KE: NEVER gains (MEASURED 0.0 exactly - workless/dissipative; 1e-3 pins
+    // "no gain beyond rounding"); loss bounded (MEASURED 0.2307 - the
+    // transient churn cancels the non-rigid mode, the rigid dumbbell's
+    // translation+spin modes survive; 1.0 keeps ~4.3x margin).
+    assert max_ke_gain < 1.0e-3f32
+    assert max_ke_loss < 1.0f32
+    // Non-vacuity: BOTH row families genuinely fired (MEASURED lin 0.1026 /
+    // ang 0.0513 impulse units - the p2p rows cancel the separation mode, the
+    // angular rows deliver the spin-up coupling; 1e-3 keeps ~100x/~50x).
+    assert max_lam_lin > 1.0e-3f32
+    assert max_lam_ang > 1.0e-3f32
+}

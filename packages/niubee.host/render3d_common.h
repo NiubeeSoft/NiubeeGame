@@ -1771,9 +1771,29 @@ int nh3d_set_material_alpha(const Nh3dHost *h, float alpha);
 // carries TEXCOORD_0 only) lives in the IMPORT BRIDGE (demo-side, mirroring
 // gltf_mat_slots_wire's rules) - the setter takes pixels, not records.
 //
-// DEFERRED (re-ranked gap list): PCF/cascade/skinning slot consumption (their
-// layouts stay unextended - NRM consumption LANDED in Arc C part 12 for the
-// mesh lane's tan-NRM variant);
+// DEFERRED (re-ranked gap list; ARC C DEEPENING PART 32 AUDIT CORRECTION):
+// the former "PCF/cascade/skinning slot-chain consumption" item rested on a
+// FALSE premise - the full audit (part 32; SECTION SKP's header record in
+// scripts/host-depth-check.sh carries the evidence) falsified it: NO stage of
+// the PCF lane (fs_mesh_pcf / fs_mesh_pcf_uv1), the cascade lane (fs_mesh_cascade
+// / fs_mesh_casc_uv1) or the skinning lane (the fs_skin family + its alpha/uv1/
+// cascade/PCF variants) declares OR samples a slot-texture binding - every WGSL
+// body samples ONLY the base atlas + the shadow depth views, and EVERY
+// g_3d_slot_*_view read site belongs to the main/PBR/tan-NRM/uv1/tbnuv1/
+// useruv1 families. There were NO single-level slot bindings here to extend,
+// so the literal layout extension is MOOT. What part 32 LANDED instead: the
+// skinning lane's BASE-atlas chain consumption - R156's chain was mechanically
+// complete on EVERY lane (live atlas-view recapture + the 17-site rebuild +
+// mipLevelCount-agnostic texture entries + the meaningful mipmapFilter) but
+// unwitnessed on the deferred lanes - witnessed end-to-end as a PURE WITNESS
+// ARC (SECTION SKP: LOD-selection + pair-discrimination oracles on the
+// skinning lane's binary pipeline, cross-leg identity with SECTION MI's
+// figures: framediff 4096 / 12288 + center (62,62,62)). The REMAINING
+// deferral is the shading-MODEL feature itself: adding slot-consumption terms
+// (OCC/MR/EMI/NRM sampling) to these lanes' fragment stages - new WGSL across
+// nine-plus variants, output-changing without gating, a dedicated arc (NRM
+// consumption LANDED in Arc C part 12 for the mesh lane's tan-NRM variant
+// only);
 // per-slot sampler application (the host sampler stays fixed LINEAR/LINEAR -
 // the standing sampler-application gap); multi-material per-draw binding (the
 // module-state family is per-scene today - the R107 decision stands).
