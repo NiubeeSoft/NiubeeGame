@@ -21221,6 +21221,261 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MRAU3 base route clear restore rc");
     CHECK(nh3d_error_gen() == mraugen0, "MRAU error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION MRAO (Arc C deepening part 49): MRT-lane AO/EMV/UNLIT VOCABULARY
+    // on fs_mrt's TARGET-0 term (+ the fs_mrt_uv1 family sibling) - the witness
+    // for the landing that closes the post-R177 gap-list item "fs_mrt's ao/
+    // emv/unlit vocabulary (the full R134/R135-parity port - now ALSO owed by
+    // the fs_mrt_uv1 sibling for family parity)" (hostmrtuv1 follow-up #3).
+    // THE LANDING: fs_mrt consumes the COMPLETE R134/R135 material vocabulary -
+    // the ao floor (ao = 1 + (oct.r - 1) x occ_strength scales the AMBIENT term
+    // only), the emission add (emv = er/eg/eb x emt.rgb, ADDED LAST), the unlit
+    // early-return (KHR_materials_unlit: albedo-term + emission with nothing
+    // else, BEFORE the shadow sample AND the ao computation), and the OCC/EMI
+    // slot textures + samplers (bindings 8/9/12/13 - ALREADY in the shared main
+    // layout g_3d_main_blay + bound LIVE by nh3d_rebind_main; the shader
+    // declares only what it consumes - the subset precedent). fs_mrt_uv1 mirrors
+    // the FULL body (family parity; its OCC/EMI samples ride UV0 UNGATED - the
+    // routing rules refuse occ/emi uv1-route requests under MRT, the !mrt
+    // conjunct pinned by MCOV2/MCOE4, so the flags are structurally zero here).
+    // ZERO new C symbols/GPU objects/binding-layout-upload changes (all sixteen
+    // MatU fields upload UNCONDITIONALLY per draw; the MRT draw binds the shared
+    // g_3d_bg/g_3d_bg1). NEUTRALITY (measured): the default state (white albedo
+    // / zero emission / occ_strength 1.0 / unlit off / white-default OCC+EMI
+    // slots) reduces both bodies to the pre-part-49 computation VALUE-FOR-VALUE
+    // IEEE-EXACTLY (oct.r = 1 -> ao = 1 -> ao x ambient == ambient; emt = (1,1,1)
+    // -> emv = (0,0,0) -> c + emv == c; unlit = 0 -> no branch) -> every
+    // default-material render BYTE-IDENTICAL pre/post (MEASURED: the full-suite
+    // pre/post byte-diff; the V1/V3/V6 + MRAF + BWA6/BWM1 + gltf-demo bw-mrt
+    // pins ALL hold - no re-pin). NON-DEFAULT states CHANGE target 0 - output-
+    // changing BY DESIGN. THE CARRIER (the MRAF carrier verbatim): ambient 0.5 +
+    // light (0,0,1) -> lam = 1.0 EXACT over the all-lit maps (sh = 1.0) + the
+    // GRAY atlas tile 2 (btex = 128/255) -> k = ao x 0.5 + 0.5 x 1.0 = 1.0 at
+    // the white-default OCC -> c = alb + emv. Schedule: MRAO0 hygiene; MRAO1 the
+    // EMISSION oracle (BLACK albedo isolates emv: (101,101,101) EXACTLY + aux
+    // invariance + determinism + the white-default neutrality restore + the
+    // output-changing framediff); MRAO2 the AO oracle (solid BLACK OCC upload:
+    // ao = 0 -> k = 0.5 -> (64,64,64) EXACTLY - the MCOV1 BLACK-column precedent
+    // + the occ_strength 0.5 sensitivity leg (ao = 0.5 -> k = 0.75 -> (96,96,96)
+    // EXACTLY) + the bidirectional clear-restore); MRAO3 the UNLIT oracle (the
+    // light flip (0,0,-1) -> lam = 0 -> the lit path reads (64,64,64) while the
+    // unlit early-return reads (128,128,128) - the discriminator a NO-unlit
+    // stage cannot pass + aux invariance under the bypass + determinism +
+    // bidirectional restore); MRAO4 the PARITY/SYMMETRY leg (the R174 collapse-
+    // witness pattern, FULL vocabulary): at the distinctive state (BLACK albedo
+    // + emission + BLACK OCC) the fs_mrt frame == the binary lane's frame
+    // (framediff=0; the pre-part-49 pair diverged: fs_mrt (0,0,0) vs fs_mesh
+    // (101,101,101)); MRAO5 terminal hygiene. Runs LAST (after MRAU). TEETH
+    // (mutation checks, fired + reverted during the arc - recorded here per the
+    // house discipline): see the header's part-49 record. WIN/LINUX STATUS:
+    // NONE - internal-only (no public symbol/signature changes; host.m/host_
+    // linux.c/host_win.c/host.blood/package.blood carry NO change).
+    // ========================================================================
+
+    // MRAO0. hygiene (the MRAF0 shape): counter baseline + gi passthrough +
+    // the light/bias/volume reset (the volume setter's invalidation policy
+    // clears BOTH slots' maps - all-lit; NO caster renders during MRAO, so
+    // the maps stay all-lit through every leg) + the FULL default material/
+    // routing state + ALL FOUR slot kinds cleared to the white default +
+    // cascade/PCF/USER/MRT knobs defensively OFF + base_tex_uv1 OFF.
+    int mraogen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mraolight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mraolight0) == 0, "MRAO0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MRAO0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MRAO0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRAO0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MRAO0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MRAO0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MRAO0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MRAO0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MRAO0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MRAO0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MRAO0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MRAO0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MRAO0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MRAO0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MRAO0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MRAO0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MRAO0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MRAO0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MRAO0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MRAO0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "MRAO0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MRAO0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MRAO0 EMI route clear rc");
+
+    // The carrier geometry: the stride-32 add_quad camera-facing quad (normal
+    // +Z, zc=-6, half 2.5) on the GRAY atlas tile 2 (uniform 128,128,128
+    // texels - the MRAF carrier verbatim).
+    static float mraoverts[4 * 8];
+    static uint16_t mraoidx[6];
+    add_quad(mraoverts, mraoidx, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mraovvo[1] = { 0 }, mraovn[1] = { 4 };
+    const uint64_t mraivio[1] = { 0 }, mraivin[1] = { 6 };
+    static float mraovp[16];
+    perspective(mraovp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mraoLightD[3] = { 0.0f, 0.0f, 1.0f };     // lam = 1.0 EXACT (flat +Z normal)
+    static float mraoLightN[3] = { 0.0f, 0.0f, -1.0f };    // lam = 0.0 EXACT (the unlit discriminator)
+    // The render+composite+copy cycle macro (the MRAF_FRAME discipline over
+    // the stride-32 draw entry, PARAMETERIZED by the draw light so MRAO3 can
+    // flip it; ambient 0.5 + the all-lit maps (sh = 1.0)).
+    #define MRAO_FRAME(label, frame, lt) \
+        do { \
+            CHECK(nh3d_draw_mesh_list_3d(mraoverts, 4, mraoidx, 6, mraovvo, mraovn, mraivio, mraivin, 1, mraovp, lt, 0.5f, 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MRAO1. THE EMISSION oracle: the BLACK albedo isolates the emission add -
+    // c = 0 x k x sh + emv = emv = the bare factors x the white-default EMI
+    // texel IEEE-exactly (the BW-A2 canvas precedent's 101/255 triplet). A NO-
+    // emission stage reads (0,0,0) - the black albedo kills every other term.
+    CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MRAO1 BLACK albedo rc");
+    CHECK(nh3d_set_material_emission_3d(101.0f / 255.0f, 101.0f / 255.0f, 101.0f / 255.0f) == 0, "MRAO1 emission rc");
+    CHECK(nh3d_use_mrt_3d(1) == 0, "MRAO1 MRT ON rc");
+    static uint8_t mraoa1a[W * H * 4];
+    MRAO_FRAME("MRAO1-emv", mraoa1a, mraoLightD);
+    CHECK(UPXC(mraoa1a, 32, 32, 0) == 101 && UPXC(mraoa1a, 32, 32, 1) == 101 && UPXC(mraoa1a, 32, 32, 2) == 101,
+          "MRAO1 EMISSION oracle on fs_mrt target 0: out = 0 x k x sh + emv = (101,101,101) EXACTLY (a NO-emission stage reads (0,0,0))");
+    // The aux target-1 INVARIANCE under the emission state (the composition
+    // touches target 0 ONLY; the quad's normal is EXACTLY (0,0,1) -> BGRA
+    // (255,0,0,255) EXACTLY - the MRAF1 aux oracle verbatim).
+    static uint8_t mraoaux[W * H * 4];
+    CHECK(nh3d_mrt_readback_3d(mraoaux, sizeof(mraoaux)) == (int)sizeof(mraoaux), "MRAO1 aux readback count");
+    CHECK(UPXC(mraoaux, 32, 32, 0) == 255 && UPXC(mraoaux, 32, 32, 1) == 0 &&
+          UPXC(mraoaux, 32, 32, 2) == 0 && UPXC(mraoaux, 32, 32, 3) == 255,
+          "MRAO1 aux target-1 INVARIANT under the emission state (255,0,0,255) EXACTLY");
+    static uint8_t mraoa1b[W * H * 4];
+    MRAO_FRAME("MRAO1-det", mraoa1b, mraoLightD);
+    int mrao1d = 0;
+    for (size_t k = 0; k < sizeof(mraoa1a); k++) { if (mraoa1a[k] != mraoa1b[k]) mrao1d++; }
+    printf("[hdcheck] MRAO1 determinism framediff=%d\n", mrao1d);
+    CHECK(mrao1d == 0, "MRAO1 determinism: re-render byte-identical");
+    // The white-default neutrality restore + the output-changing framediff.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRAO1 WHITE albedo rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MRAO1 emission zero rc");
+    static uint8_t mraoa1c[W * H * 4];
+    MRAO_FRAME("MRAO1-white", mraoa1c, mraoLightD);
+    CHECK(UPXC(mraoa1c, 32, 32, 2) == 128 && UPXC(mraoa1c, 32, 32, 1) == 128 && UPXC(mraoa1c, 32, 32, 0) == 128,
+          "MRAO1 white-default neutrality: (128,128,128) EXACTLY - the pre-part-49 degeneracy preserved (ao = 1 / emv = 0 IEEE-exact)");
+    int mrao1x = 0;
+    for (size_t k = 0; k < sizeof(mraoa1a); k++) { if (mraoa1a[k] != mraoa1c[k]) mrao1x++; }
+    printf("[hdcheck] MRAO1 emv-vs-white framediff=%d\n", mrao1x);
+    CHECK(mrao1x > 0, "MRAO1 output-changing: the EMISSION frame DIFFERS from the white-default frame (the emission add is LIVE on fs_mrt)");
+
+    // MRAO2. THE AO oracle: a solid BLACK OCC slot upload (kind 2) drives
+    // oct.r = 0 -> ao = 1 + (0 - 1) x 1.0 = 0 EXACTLY -> k = 0 x 0.5 + 0.5 x 1.0
+    // = 0.5 EXACTLY -> c = (128/255) x 0.5 x sh = (64,64,64) EXACTLY (the
+    // halving is power-of-two exact; the MCOV1 BLACK-column precedent). A NO-ao
+    // stage reads (128,128,128). Then the occ_strength SENSITIVITY leg (0.5 ->
+    // ao = 0.5 -> k = 0.75 -> (96,96,96) EXACTLY) + the bidirectional clear-
+    // restore (the SU discipline).
+    static uint8_t mraooccpix[4 * 4 * 4];
+    for (int i = 0; i < 16; i++) {
+        mraooccpix[i * 4] = 0; mraooccpix[i * 4 + 1] = 0;
+        mraooccpix[i * 4 + 2] = 0; mraooccpix[i * 4 + 3] = 255;
+    }
+    CHECK(nh3d_set_slot_texture_3d(2, mraooccpix, 4, 4) == 0, "MRAO2 BLACK OCC upload rc");
+    static uint8_t mraob1a[W * H * 4];
+    MRAO_FRAME("MRAO2-ao0", mraob1a, mraoLightD);
+    CHECK(UPXC(mraob1a, 32, 32, 0) == 64 && UPXC(mraob1a, 32, 32, 1) == 64 && UPXC(mraob1a, 32, 32, 2) == 64,
+          "MRAO2 AO oracle on fs_mrt target 0: BLACK OCC -> ao = 0 -> k = 0.5 -> (64,64,64) EXACTLY (a NO-ao stage reads (128,128,128))");
+    static uint8_t mraob1b[W * H * 4];
+    MRAO_FRAME("MRAO2-det", mraob1b, mraoLightD);
+    int mrao2d = 0;
+    for (size_t k = 0; k < sizeof(mraob1a); k++) { if (mraob1a[k] != mraob1b[k]) mrao2d++; }
+    printf("[hdcheck] MRAO2 determinism framediff=%d\n", mrao2d);
+    CHECK(mrao2d == 0, "MRAO2 determinism: re-render byte-identical");
+    // The occ_strength SENSITIVITY leg: strength 0.5 -> ao = 1 + (0 - 1) x 0.5
+    // = 0.5 EXACTLY -> k = 0.5 x 0.5 + 0.5 x 1.0 = 0.75 EXACTLY -> c = (128/255)
+    // x 0.75 = (96,96,96) EXACTLY (the strength factor is LIVE on fs_mrt).
+    CHECK(nh3d_set_material_occ_strength_3d(0.5f) == 0, "MRAO2 strength 0.5 rc");
+    static uint8_t mraob2a[W * H * 4];
+    MRAO_FRAME("MRAO2-str", mraob2a, mraoLightD);
+    CHECK(UPXC(mraob2a, 32, 32, 0) == 96 && UPXC(mraob2a, 32, 32, 1) == 96 && UPXC(mraob2a, 32, 32, 2) == 96,
+          "MRAO2 occ_strength sensitivity: strength 0.5 -> ao = 0.5 -> k = 0.75 -> (96,96,96) EXACTLY (the strength factor is LIVE)");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MRAO2 strength restore rc");
+    // The bidirectional restore: clearing the OCC slot returns the white-default
+    // view -> ao = 1 -> (128,128,128) EXACTLY (the SU3/MCOV1 discipline).
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MRAO2 OCC clear rc");
+    static uint8_t mraob1r[W * H * 4];
+    MRAO_FRAME("MRAO2-restore", mraob1r, mraoLightD);
+    CHECK(UPXC(mraob1r, 32, 32, 2) == 128 && UPXC(mraob1r, 32, 32, 1) == 128 && UPXC(mraob1r, 32, 32, 0) == 128,
+          "MRAO2 bidirectional restore: OCC clear -> (128,128,128) EXACTLY");
+    int mrao2x = 0;
+    for (size_t k = 0; k < sizeof(mraob1a); k++) { if (mraob1a[k] != mraob1r[k]) mrao2x++; }
+    printf("[hdcheck] MRAO2 ao-vs-restore framediff=%d\n", mrao2x);
+    CHECK(mrao2x > 0, "MRAO2 output-changing: the BLACK-OCC frame DIFFERS from the restored frame (the ao floor is LIVE on fs_mrt)");
+
+    // MRAO3. THE UNLIT oracle: the light FLIP to (0,0,-1) makes lam = 0 EXACT
+    // (max(dot((0,0,1),(0,0,-1)), 0) = 0) -> the lit path's k = ao x 0.5 + 0.5
+    // x 0 = 0.5 (white-default OCC) -> the lit frame reads (64,64,64) EXACTLY;
+    // the unlit early-return bypasses the lighting AND the shadow modulation
+    // entirely -> c = alb + emv = (128,128,128) EXACTLY. A NO-unlit stage reads
+    // (64,64,64) under BOTH states (the discriminator). The aux stays invariant
+    // under the bypass (the early return fills BOTH locations).
+    static uint8_t mraoc1a[W * H * 4];
+    MRAO_FRAME("MRAO3-lit", mraoc1a, mraoLightN);
+    CHECK(UPXC(mraoc1a, 32, 32, 0) == 64 && UPXC(mraoc1a, 32, 32, 1) == 64 && UPXC(mraoc1a, 32, 32, 2) == 64,
+          "MRAO3 lit-path discriminator: light (0,0,-1) -> lam = 0 -> k = 0.5 -> (64,64,64) EXACTLY");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "MRAO3 unlit ON rc");
+    static uint8_t mraoc1b[W * H * 4];
+    MRAO_FRAME("MRAO3-unlit", mraoc1b, mraoLightN);
+    CHECK(UPXC(mraoc1b, 32, 32, 2) == 128 && UPXC(mraoc1b, 32, 32, 1) == 128 && UPXC(mraoc1b, 32, 32, 0) == 128,
+          "MRAO3 UNLIT oracle: (128,128,128) EXACTLY - the bypass survives (a NO-unlit stage reads (64,64,64) under BOTH states)");
+    static uint8_t mraocaux[W * H * 4];
+    CHECK(nh3d_mrt_readback_3d(mraocaux, sizeof(mraocaux)) == (int)sizeof(mraocaux), "MRAO3 aux readback count");
+    CHECK(UPXC(mraocaux, 32, 32, 0) == 255 && UPXC(mraocaux, 32, 32, 1) == 0 &&
+          UPXC(mraocaux, 32, 32, 2) == 0 && UPXC(mraocaux, 32, 32, 3) == 255,
+          "MRAO3 aux target-1 INVARIANT under unlit (255,0,0,255) EXACTLY (the early return fills BOTH locations)");
+    static uint8_t mraoc1c[W * H * 4];
+    MRAO_FRAME("MRAO3-det", mraoc1c, mraoLightN);
+    int mrao3d = 0;
+    for (size_t k = 0; k < sizeof(mraoc1b); k++) { if (mraoc1b[k] != mraoc1c[k]) mrao3d++; }
+    printf("[hdcheck] MRAO3 determinism framediff=%d\n", mrao3d);
+    CHECK(mrao3d == 0, "MRAO3 determinism: re-render byte-identical under unlit");
+    // The bidirectional restore: unlit OFF returns the lit frame EXACTLY.
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MRAO3 unlit OFF restore rc");
+    static uint8_t mraoc1r[W * H * 4];
+    MRAO_FRAME("MRAO3-restore", mraoc1r, mraoLightN);
+    CHECK(UPXC(mraoc1r, 32, 32, 0) == 64 && UPXC(mraoc1r, 32, 32, 1) == 64 && UPXC(mraoc1r, 32, 32, 2) == 64,
+          "MRAO3 bidirectional restore: unlit OFF -> (64,64,64) EXACTLY");
+
+    // MRAO4. THE PARITY/SYMMETRY leg (the R174 collapse-witness pattern, FULL
+    // vocabulary): at the distinctive state (BLACK albedo + emission
+    // (101,101,101)/255 + BLACK OCC + occ_strength 1.0 + unlit OFF) the fs_mrt
+    // target-0 frame == the BINARY lane's frame (framediff=0 - fs_mesh consumes
+    // the IDENTICAL vocabulary; the pre-part-49 pair diverged: fs_mrt read
+    // (0,0,0) - the emission invisible - vs fs_mesh (101,101,101)). A regression
+    // that re-introduces ANY vocabulary asymmetry collapses the framediff above
+    // 0 and fires.
+    CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MRAO4 BLACK albedo rc");
+    CHECK(nh3d_set_material_emission_3d(101.0f / 255.0f, 101.0f / 255.0f, 101.0f / 255.0f) == 0, "MRAO4 emission rc");
+    CHECK(nh3d_set_slot_texture_3d(2, mraooccpix, 4, 4) == 0, "MRAO4 BLACK OCC upload rc");
+    static uint8_t mraod1a[W * H * 4];
+    MRAO_FRAME("MRAO4-mrt", mraod1a, mraoLightD);   // MRT still ON from MRAO1
+    CHECK(UPXC(mraod1a, 32, 32, 0) == 101 && UPXC(mraod1a, 32, 32, 1) == 101 && UPXC(mraod1a, 32, 32, 2) == 101,
+          "MRAO4 parity oracle: fs_mrt reads (101,101,101) EXACTLY at the distinctive state");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MRAO4 MRT off rc");
+    static uint8_t mraod1b[W * H * 4];
+    MRAO_FRAME("MRAO4-bin", mraod1b, mraoLightD);
+    int mrao4s = 0;
+    for (size_t k = 0; k < sizeof(mraod1a); k++) { if (mraod1a[k] != mraod1b[k]) mrao4s++; }
+    printf("[hdcheck] MRAO4 symmetry framediff (MRT-vs-binary at the FULL vocabulary)=%d\n", mrao4s);
+    CHECK(mrao4s == 0, "MRAO4 SYMMETRY: the fs_mrt target-0 frame == the binary lane's frame at the distinctive state (fs_mrt consumes the IDENTICAL vocabulary)");
+
+    // ---- MRAO5. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob/slot defaults back + MRT defensively OFF + the counter
+    // STILL at the MRAO0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRAO5 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MRAO5 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MRAO5 unlit off restore rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MRAO5 occ strength restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MRAO5 OCC clear restore rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MRAO5 MRT off restore rc");
+    CHECK(nh3d_error_gen() == mraogen0, "MRAO error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

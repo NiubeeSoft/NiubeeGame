@@ -6593,4 +6593,143 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // LANDED in R176 - carried here only as the chain record.) Single-threaded-main
 // assumption matches the module.
 
+// ---- ARC C DEEPENING PART 49: FS_MRT AO/EMV/UNLIT VOCABULARY - THE FULL R134/
+// R135-PARITY PORT (FS_MRT + FS_MRT_UV1 FAMILY PARITY) ----------------------------------
+// The capability this section lands: BOTH MRT-lane stages consume the COMPLETE
+// R134/R135 material vocabulary - fs_mrt (kMrtFsWgsl, target 0) AND its uv1
+// sibling fs_mrt_uv1 (kMesh3dMrtUv1Wgsl) now carry the ao floor (ao = 1 +
+// (oct.r - 1) x occ_strength scales the AMBIENT term only - the direct-Lambert
+// term stays unoccluded, glTF's occlusion-affects-global-illumination
+// convention), the emission add (emv = er/eg/eb x emt.rgb, ADDED LAST - never
+// multiplied), the unlit early-return (KHR_materials_unlit: albedo-term +
+// emission with nothing else, BEFORE the shadow sample AND the ao computation),
+// and the OCC/EMI slot textures + samplers consumption (bindings 8/9/12/13) -
+// closing the post-R177 gap-list item "fs_mrt's ao/emv/unlit vocabulary (the
+// full R134/R135-parity port - now ALSO owed by the fs_mrt_uv1 sibling for
+// family parity)" (hostmrtuv1 follow-up #3). The op order mirrors kMesh3dWgsl's
+// fs_mesh body VERBATIM (the EMI sample sits BEFORE the unlit branch so the
+// multiply SURVIVES unlit - emission is not a light; the OCC sample sits AFTER
+// it - the unlit path keeps NO ambient term to occlude; the emission ADDS
+// LAST). The fs_mrt family is now at FULL fs_mesh parity on the material
+// vocabulary (the MRAO4 symmetry leg witnesses the collapse-to-equality at a
+// distinctive state).
+//
+// THE STATE FINDINGS (verified site-by-site before the landing):
+// (1) THE FULL PORT WAS WGSL-ONLY - NO binding/layout/upload growth anywhere.
+//     The shared main layout g_3d_main_blay ALREADY carries the 13 entries
+//     (bindings 0-9 + 11-13 - the part-11 slot-texture + part-13 sampler
+//     entries), nh3d_rebind_main binds them LIVE in the shared bind group (the
+//     current slot views + the effective slot samplers), the MRT draw binds
+//     g_3d_bg/g_3d_bg1 directly, and nh3d_draw_mesh_slot uploads ALL SIXTEEN
+//     MatU fields UNCONDITIONALLY per draw (occ_strength mu[6], er/eg/eb
+//     mu[12..14], unlit mu[15] - the R134 upload shape verbatim). fs_mrt adds
+//     ONLY the four declarations it consumes (the subset-declaration precedent
+//     the user lane's sources carry - mr_tex/mr_samp 7/11 stay undeclared);
+//     fs_mrt_uv1's 16-entry table ALREADY declared 8/9/12/13 (zero declaration
+//     growth). Zero new C symbols, zero new GPU objects, zero binding/layout/
+//     upload changes - host.m/host_linux.c/host_win.c/host.blood/package.blood
+//     carry NO change (WIN/Linux status: NONE - internal-only).
+// (2) FS_MRT_UV1'S OCC/EMI SAMPLES RIDE UV0 UNGATED - the routing rules REFUSE
+//     occ/emi uv1-route requests under MRT (the !mrt conjunct of all three
+//     admissions, pinned positively by MCOV2/MCOE4), so the route flags are
+//     structurally ZERO on any draw reaching fs_mrt_uv1 and uv0 is the only
+//     expressible coordinate (the ungated convention mirrors fs_mesh_alpha_uv1's
+//     ungated consumption). The gated var-btex base-color resolution (R142) is
+//     UNTOUCHED - the composition multiplies the RESOLVED btex.rgb (the R177
+//     placement preserved).
+// (3) The unlit early-return fills BOTH FragOut locations (target 1's normal-
+//     debug auxiliary is INVARIANT under every path - the MRAO1/MRAO3 aux legs
+//     pin it); the STRUCT-RETURN shape stays the naga v29-verified MRT form.
+//
+// NEUTRALITY (measured, not assumed): the default state (white albedo / zero
+// emission / occ_strength 1.0 / unlit off / white-default OCC+EMI slots) reduces
+// BOTH bodies to the pre-part-49 computation VALUE-FOR-VALUE IEEE-EXACTLY
+// (oct.r = 1 -> ao = 1 + 0 x strength = 1 -> ao x vp.ambient == vp.ambient;
+// emt.rgb = (1,1,1) -> emv = (0,0,0) -> c + emv == c; unlit = 0 -> no branch) -
+// every default-material render BYTE-IDENTICAL pre/post by construction.
+// MEASURED: the full host-depth suite pre/post - every PRE-EXISTING witness
+// byte-identical EXCEPT the additive SECTION MRAO lines (the diff carried the
+// six MRAO printf lines + two mktemp-path lines ONLY); the mrt-demo + gltf-demo
+// logs byte-identical pre/post (measured via the stash-isolated HEAD run).
+// NON-DEFAULT states CHANGE target 0 - output-changing BY DESIGN (witness
+// SECTION MRAO: the emission oracle (101,101,101) EXACT via the BLACK-albedo
+// isolation, the ao oracle (64,64,64) EXACT via the solid BLACK OCC upload +
+// the occ_strength 0.5 sensitivity leg (96,96,96) EXACT, the unlit oracle
+// (128,128,128) vs the lit discriminator (64,64,64) via the light flip, and
+// the MRAO4 full-vocabulary parity collapse framediff=0).
+//
+// PIN BATTERY ASSESSMENT (the staging authority's re-pin question): NO RE-PIN
+// NEEDED - verified site-by-site, then measured:
+//   - V1/V6 (neutrality-within-MRT + refusal no-mutation): default material
+//     state + white-default slots -> hold (framediff=0 measured);
+//   - V3 (the R176 re-pinned precedence): the distinctive material (0.9,0.1,0.1)
+//     rides emission 0 / unlit off / occ_strength 1.0 there - BOTH the
+//     precedence and the same-state reference draws traverse the IDENTICAL
+//     ported body -> framediff=0 holds; the asymmetry legs (vs U3's user-wins
+//     frame + vs the white-default U0 baseline) stay >0 (framediff 1728
+//     measured);
+//   - MRAF/MRAU (the factor-class witnesses): the MRAF carrier reduces k to
+//     1.0 at the white-default OCC (ao x 0.5 + 0.5 x lam = 1.0) with emission 0
+//     -> every MRAF/MRAU oracle byte-identical (framediff 4232/0/0 measured);
+//   - BWA6/BWM1/BWM2 + the gltf-demo BW-M1/BW-M2 oracles (fs_mrt_uv1): these
+//     run UNLIT ON (the bw suite sets unlit=1 at its head and restores only at
+//     its tail) - but at white albedo + zero emission + white-default OCC/EMI
+//     the unlit early-return (alb + emv = btex) and the lit path (alb x
+//     (ao x ambient + (1-ambient) x lam) x sh = btex at ambient 0/1 over the
+//     all-lit map) reduce to the SAME bytes IEEE-exactly -> every oracle holds
+//     (measured: the gltf-demo log byte-identical pre/post);
+//   - MCOV2/MCOE4 (the scope-refusal teeth): their MRT legs are REFUSALS (rc 1,
+//     no render - the MRT-uv1 composition carries no occ/emi gate) -> untouched;
+//   - mrt-demo: default material state throughout (no material setters) ->
+//     byte-identical (measured).
+// There is NO latent "== baseline"-style pin analogous to the R176 V3 case: the
+// only stride-32 fs_mrt renders in the fleet (V1/V6/MRAF1) all run the default
+// material state, and the uv1-lane pins ride the ambient-0/1 reduction above.
+//
+// WITNESS: scripts/host-depth-check.sh SECTION MRAO (the MRAF convention
+// mirrored onto the vocabulary class: the MRAF carrier verbatim - ambient 0.5 +
+// light (0,0,1) -> lam = 1.0 EXACT + the GRAY atlas tile 2 -> k = 1.0 at the
+// white-default OCC): MRAO0 hygiene (the MRAF0 shape); MRAO1 the EMISSION
+// oracle (the BLACK-albedo isolation: c = 0 x k x sh + emv = (101,101,101)
+// EXACTLY - a NO-emission stage reads (0,0,0); + aux invariance + determinism
+// framediff=0 + the white-default neutrality restore (128,128,128) EXACTLY +
+// the output-changing framediff 6348); MRAO2 the AO oracle (the solid BLACK OCC
+// upload: ao = 0 -> k = 0.5 -> (64,64,64) EXACTLY - the MCOV1 BLACK-column
+// precedent; + the occ_strength 0.5 sensitivity leg (ao = 0.5 -> k = 0.75 ->
+// (96,96,96) EXACTLY) + the bidirectional clear-restore + the output-changing
+// framediff 6348); MRAO3 the UNLIT oracle (the light flip (0,0,-1) -> lam = 0:
+// the lit path reads (64,64,64) EXACTLY while the unlit early-return reads
+// (128,128,128) EXACTLY - the discriminator a NO-unlit stage cannot pass; + aux
+// invariance under the bypass + determinism + bidirectional restore); MRAO4 the
+// PARITY/SYMMETRY leg (the R174 collapse-witness pattern, FULL vocabulary): at
+// the distinctive state (BLACK albedo + emission + BLACK OCC) the fs_mrt frame
+// == the binary lane's frame (framediff=0 - the pre-part-49 pair diverged:
+// fs_mrt (0,0,0) vs fs_mesh (101,101,101)); MRAO5 terminal hygiene (the counter
+// at the MRAO0 baseline).
+//
+// PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature changes
+// (internal-only: the two WGSL source strings kMrtFsWgsl + kMesh3dMrtUv1Wgsl).
+// host.m/host_linux.c/host_win.c/host.blood/package.blood carry NO change.
+// WIN/Linux status: NONE - internal-only (zero replication risk).
+//
+// TEETH (mutation checks, fired + reverted during the arc - three distinct
+// cruxes, each recorded via the leg-3 harness run): see the integration
+// report's teeth ledger (the anchor-uniqueness + collision-scan discipline
+// applied: every edit count-asserted slice-scoped between unique markers -
+// the composition string occurs THREE times repo-wide; the new witness
+// identifiers scanned zero-collision over the MRAO prefix before the first
+// full run).
+//
+// CORRECTED RE-RANKED GAP LIST (post-part-49): (1) MR (kind 0) + NRM (kind 1,
+// tangent plumbing) consumption on the cascade/PCF stages incl. the uv1
+// siblings (carried from part-45); (2) the fs_skin family's albedo-factor class
+// (su.color x texc vocabulary - carried from part-45); (3) multi-material per-
+// draw binding (the R107 decision stands - also the prerequisite for TRUE per-
+// texture sampler granularity); (4) the casc_uv1-vs-pcf_uv1 byte-identity under
+// the PIN carrier (carried from part-45). REMOVED: fs_mrt's ao/emv/unlit
+// vocabulary + the fs_mrt_uv1 family-parity debt - LANDED here (the fs_mrt
+// family is at FULL fs_mesh parity on the material vocabulary: factor + ao +
+// emission + unlit + slot consumption). Single-threaded-main assumption matches
+// the module.
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

@@ -148,9 +148,10 @@ pub const GDG_T_ALPHA: f32 = 0.5f32
 // image C (8x8 OCC checker r=0/255, strength 0.5, texCoord 0 - the R136
 // gap note's exact case: GD7's OCC slot was texCoord 1 and stayed unwired;
 // this asset's OCC slot IS wireable), emissiveTexture -> image D (8x8 EMI
-// quadrants). NO normalTexture (the NRM deferral stands - no tangents; the
-// GPU setter refuses kind 1 at the API surface, pinned by the refusal
-// battery below). Slot textures are 8x8 with solid quadrants: the probes
+// quadrants). NO normalTexture (this asset's stride-32 lane carries no
+// tangents - the NRM class rides the tan-NRM lane instead; the kind-1 API
+// surface ACCEPTS since the part-12 lift, pinned by the slot-nrm-lift
+// witness below). Slot textures are 8x8 with solid quadrants: the probes
 // land at uv ~0.25/0.75 = texel-coord ~2.0/6.0 - bilinear taps stay inside
 // their quadrant with >= 1 texel of margin (the R134 purity discipline).
 
@@ -2312,6 +2313,21 @@ fn gdm_tv_witnesses(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], amb: f32, np
         gdg_say("[gdg] FAIL tv bridge\n")?
         return 1u8
     }
+    // Arc A deepening part 54: the NRM (kind 1) SAMPLER leg - the imported
+    // NRM texture's DECLARED sampler enums ride the tan-NRM lane's binding-14
+    // slot-sampler override (nh3d_set_slot_sampler_3d(1,...)) for this
+    // section's whole lifetime (the sampler lifecycle is INDEPENDENT of the
+    // pixel lifecycle - the refusal battery's clear/rebind leaves the override
+    // installed). This is the glTF -> GPU sampler chain's LAST class (MR/OCC/
+    // EMI rode gdg_slot_bridge since R176; base-color rode gdg_base_sam_bridge
+    // since R177): the NRM class's declared sampler now rides a bridge wiring
+    // too. Extracted (the resolver-budget discipline; the gdg_base_sam_bridge
+    // precedent); fail-closed like every bridge rc here. The terminal hygiene
+    // below clears the override (no leak into the later suites).
+    let nsb_rc = gdm_tv_nrm_sam_bridge(imp_t)?
+    if nsb_rc != 0u8 {
+        return 1u8
+    }
     let src_t0 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(0i32, 1i32)
     if src_t0 != 0i32 {
         gdg_say("[gdg] FAIL tv MR route setter\n")?
@@ -2497,11 +2513,39 @@ fn gdm_tv_witnesses(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], amb: f32, np
         gdg_say("[gdg] FAIL tv-det (twin renders differ / state drifted)\n")?
         return 1u8
     }
+    // Arc A deepening part 54: the NRM-sampler witness suite (extracted - the
+    // resolver-budget discipline; the gdm_base_sam_witnesses precedent). Two
+    // legs: (A) DATA - the imported NRM texture's declared enums ride the
+    // GDG_TV record VERBATIM (sampler 0 = CLAMP_TO_EDGE/CLAMP_TO_EDGE +
+    // NEAREST-min/LINEAR-mag - the min filter being the ONLY dimension that
+    // differs from the host's fixed CLAMP+LINEAR convention); (B) RENDER - the
+    // NEUTRALITY pin (the measured finding, the R177 base-sam-neutral shape):
+    // clearing the kind-1 override restores the fixed shared sampler and the
+    // frame-B config stays BYTE-IDENTICAL to the TV-j reference (clear-
+    // framediff == 0 - the scene is sampler-invariant: the two-color uniform
+    // halves + constant interior UVs make NEAREST-min and LINEAR-min
+    // indistinguishable at every sample point); re-setting the SAME record
+    // enums returns the reference frame BYTE-IDENTICALLY (restore-framediff ==
+    // 0 - determinism under the re-set). The DISCRIMINATING mechanism (the NRM
+    // slot sampler observably affects rendering when the scene demands it)
+    // stays witnessed by the host-side suite (host-depth-check.sh SECTION
+    // SKI3: nearest-vs-linear + LOD selection through binding 14). The suite
+    // leaves the bridged sampler INSTALLED (the re-set restores the wiring's
+    // state); the terminal hygiene below clears it. Returns 0 when every
+    // witness passed; 1 on any failure (the caller exits).
+    let nsp_rc = gdm_tv_nrm_sam_witnesses(imp_t, vst.view_of(), mt.vert_n, inn_t.view_of(), inn_t.len(), vpv, lv1t.view_of(), ambz, npb_u, rb_tj1.view_of())?
+    if nsp_rc != 0u8 {
+        return 1u8
+    }
     // Part-15 terminal hygiene: clear the routes + the NRM slot + restore the
     // default material state (the house convention - the process ends clean).
     let _ = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(0i32, 0i32)
     let _ = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(1i32, 0i32)
     let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(1i32)
+    // Arc A deepening part 54: the kind-1 SAMPLER override joins the clear set
+    // (the R176 gdm_slot_hygiene precedent - the bridged samplers do not leak
+    // into the later suites; idempotent-by-contract).
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_sampler_3d(1i32)
     let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
     let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
     gdg_say("[gdg] tv-witnesses green\n")?
@@ -4418,10 +4462,15 @@ fn gdm_slot_sam_witnesses(imp: niubee.runtime.GltfImport, verts: [f32], nfloats:
 /// Arc C part 11: bridge one material's resolved slots to the GPU lane - the
 /// import->GPU counterpart of gltf_mat_slots_wire's consumption rules (tex >=
 /// 0 AND tex_coord == 0 AND in-range AND the rgba buffer spans w*h*4; the
-/// MR/NRM/OCC/EMI positional order; NRM NEVER bridged - the tangent
-/// prerequisite). Propagates the first non-zero rc (fail-closed); 0 when every
-/// wireable slot uploaded (or was correctly skipped). The KIND encoding mirrors
-/// the runtime GLTF_SLOT_* numbering (0 = MR, 2 = OCC, 3 = EMI).
+/// MR/NRM/OCC/EMI positional order). NRM stays UNBRIDGED here BY LANE DESIGN
+/// (Arc A part 54 record): this bridge feeds the stride-32 lane, which carries
+/// NO tangents - the NRM class's consumption requires the tan variant, so the
+/// NRM slot's pixels AND declared sampler ride the tan-NRM lane instead (the
+/// tv section's NRM-texture upload + the gdm_tv_nrm_sam_bridge sampler wiring
+/// - the glTF -> GPU sampler chain completed for ALL texture classes).
+/// Propagates the first non-zero rc (fail-closed); 0 when every wireable slot
+/// uploaded (or was correctly skipped). The KIND encoding mirrors the runtime
+/// GLTF_SLOT_* numbering (0 = MR, 2 = OCC, 3 = EMI).
 /// Arc A deepening part 52: the sampler leg of the bridge - each uploaded
 /// slot ALSO rides its referenced texture's declared sampler enums
 /// (GltfTex.wrap_s/wrap_t/min_filter/mag_filter VERBATIM, the R124 extraction;
@@ -4455,8 +4504,13 @@ fn gdg_slot_bridge(imp: niubee.runtime.GltfImport, mid: i64) -> i32 needs { niub
             }
         }
     }
-    // NRM (position 1): NEVER bridged - the tangent-frame prerequisite
-    // (documented deferral; the GPU setter refuses kind 1 regardless).
+    // NRM (position 1): UNBRIDGED here by LANE DESIGN (part-54 record; the
+    // earlier "NEVER bridged / the setter refuses kind 1" note was STALE - the
+    // kind-1 API ACCEPTS since the part-12 lift, pinned by the slot-nrm-lift
+    // witness). The stride-32 lane carries no tangents, so the NRM class's
+    // pixels + declared sampler ride the tan-NRM lane instead: the tv
+    // section's NRM-texture upload + gdm_tv_nrm_sam_bridge (the glTF -> GPU
+    // sampler chain completed for ALL texture classes).
     // OCC (position 2): occlusionTexture (+ strength - the caller sets the
     // strength scalar from the record via nh3d_set_material_occ_strength_3d).
     let so = imp.mat_slots[s0 + 2u64]
@@ -4540,6 +4594,129 @@ fn gdg_base_sam_bridge(imp: niubee.runtime.GltfImport) -> u8 needs { std.sys.Std
     gdg_say("[gdg] base-sam-bridge-rc=${rs}\n")?
     if rs != 0i32 {
         gdg_say("[gdg] FAIL base-sam-bridge\n")?
+        return 1u8
+    }
+    return 0u8
+}
+
+/// Arc A deepening part 54: the NRM (kind 1) SAMPLER bridge - the import->GPU
+/// counterpart of gdg_slot_bridge's sampler leg for the NRM CLASS (the glTF ->
+/// GPU sampler chain's last class: MR/OCC/EMI rode gdg_slot_bridge since R176,
+/// base-color rode gdg_base_sam_bridge since R177, and the NRM slot TEXTURE
+/// uploaded in the tv section rode NO sampler wiring until here). Passes the
+/// uploaded NRM texture's declared enums (GltfTex.wrap_s/wrap_t/min_filter/
+/// mag_filter VERBATIM - the R124 extraction; the importer applies the spec
+/// defaults when the texture references no sampler, so the record always
+/// carries concrete enums) into nh3d_set_slot_sampler_3d(kind=1) - the
+/// tan-NRM variant's binding-14 slot-sampler override (the host's
+/// nh3d_eff_slot_samp(h, 1) resolution: the override when set, else the
+/// shared CLAMP+LINEAR sampler). GDG_TV's normalTexture references sampler 0 =
+/// CLAMP_TO_EDGE/CLAMP_TO_EDGE + NEAREST(9728)-min/LINEAR(9985)-mag - the min
+/// filter being the ONLY dimension that differs from the host's fixed
+/// convention (the neutrality argument lives in gdm_tv_nrm_sam_witnesses).
+/// OWNERSHIP: consumer-owned module state like every sampler override (the
+/// R177 atlas-lane decision) - the tv section's terminal hygiene clears it
+/// (no leak into the later suites). Propagates the setter's rc (fail-closed
+/// like every other bridge rc here); reports its own witness line (the call
+/// site stays resolver-thin - the R176 extract-first discipline) and returns
+/// 0 on success, 1 on refusal.
+fn gdm_tv_nrm_sam_bridge(imp: niubee.runtime.GltfImport) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    if imp.texs.len() == 0u64 {
+        return 1u8
+    }
+    let t = imp.texs[0]
+    let rs = niubee.host.NiubeeDepth3d.nh3d_set_slot_sampler_3d(1i32, t.wrap_s.to_i32(), t.wrap_t.to_i32(), t.min_filter.to_i32(), t.mag_filter.to_i32())
+    gdg_say("[gdg] nrm-sam-bridge-rc=${rs}\n")?
+    if rs != 0i32 {
+        gdg_say("[gdg] FAIL nrm-sam-bridge\n")?
+        return 1u8
+    }
+    return 0u8
+}
+
+/// Arc A deepening part 54: the GPU-lane NRM-SAMPLER witness suite (extracted
+/// into its own fn - the resolver's expression-depth budget; the
+/// gdm_base_sam_witnesses precedent). Two legs:
+/// (A) DATA - tex 0's declared sampler enums ride the GDG_TV record VERBATIM
+/// (the R124 extraction; the slot-sam-enums precedent): sampler 0 =
+/// CLAMP_TO_EDGE/CLAMP_TO_EDGE + NEAREST-min/LINEAR-mag - the min filter
+/// being the ONLY non-default dimension vs the host's fixed CLAMP+LINEAR
+/// convention (the wrap matches it).
+/// (B) RENDER - the NEUTRALITY pin (the measured finding, the R177
+/// base-sam-neutral shape): clearing the kind-1 override restores the host's
+/// fixed shared sampler and the frame-B config stays BYTE-IDENTICAL to the
+/// TV-j reference (clear-framediff == 0); re-setting the SAME record enums
+/// returns the reference frame BYTE-IDENTICALLY (restore-framediff == 0 -
+/// determinism under the re-set). WHY the pin is neutrality, NOT
+/// discrimination: the GDG_TV scene is sampler-INVARIANT by construction -
+/// the NRM texture's halves are SOLID two-color regions (left flat blue
+/// (128,128,255), right red-dominant tilt (255,128,255) - decoded-pixel-
+/// verified) and the quad's UVs are CONSTANT interior points (uv0 = (0.25,
+/// 0.5) -> the LEFT half, uv1 = (0.75, 0.5) -> the RIGHT half), so linear
+/// interpolation between equal texels equals the texel EXACTLY and NEAREST
+/// snaps to an equal texel: the declared NEAREST-min sampler and the fixed
+/// LINEAR-min convention render IDENTICALLY (measured, both directions). The
+/// DISCRIMINATING mechanism (the NRM slot sampler observably affects
+/// rendering when the scene demands it) stays witnessed by the host-side
+/// suite (host-depth-check.sh SECTION SKI3: the nearest-vs-linear + LOD
+/// selection through binding 14). The pin's teeth: a future asset/projection
+/// change that makes the scene sampler-sensitive FIRES it (framediff > 0),
+/// flagging the wiring as output-changing before it ships silently. The
+/// suite leaves the bridged sampler INSTALLED (the re-set restores the
+/// wiring's state); the tv section's terminal hygiene clears it. Returns 0
+/// when every witness passed; 1 on any failure (the caller exits).
+fn gdm_tv_nrm_sam_witnesses(imp: niubee.runtime.GltfImport, verts: [f32], nv: u64, idxs: [u16], ni: u64, vpv: [f32], lv: [f32], amb: f32, npb_u: u64, rb_ref: [u8]) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // (A) DATA leg: the enum oracle (the aggregates stage through
+    // intermediates - the resolver expression-depth discipline).
+    let tn = imp.texs[0]
+    let tne_a = tn.wrap_s == 33071i64 && tn.wrap_t == 33071i64
+    let tne_b = tn.min_filter == 9728i64 && tn.mag_filter == 9985i64
+    let tne_ok = tne_a && tne_b
+    gdg_say("[gdg] nrm-sam-enums=${tne_ok} nrm=(${tn.wrap_s},${tn.wrap_t},${tn.min_filter},${tn.mag_filter})\n")?
+    if !tne_ok {
+        gdg_say("[gdg] FAIL nrm-sam-enums (declared sampler enum oracle)\n")?
+        return 1u8
+    }
+    // (B) RENDER leg: the neutrality pin (kind-1 clear/re-set cycle; both
+    // framediffs must be ZERO - the scene is sampler-invariant).
+    let rcl_ns = niubee.host.NiubeeDepth3d.nh3d_clear_slot_sampler_3d(1i32)
+    if rcl_ns != 0i32 {
+        gdg_say("[gdg] FAIL nrm-sam-neutral clear setter\n")?
+        return 1u8
+    }
+    let rc_ns1 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(verts, nv, idxs, ni, vpv, lv, amb, 1)
+    if rc_ns1 != 0i32 {
+        gdg_say("[gdg] FAIL nrm-sam-neutral cleared draw\n")?
+        return 1u8
+    }
+    let rb_ns1 = gdm_readback(npb_u)
+    if rb_ns1.len() != npb_u {
+        gdg_say("[gdg] FAIL nrm-sam-neutral cleared readback\n")?
+        return 1u8
+    }
+    let rset_ns = niubee.host.NiubeeDepth3d.nh3d_set_slot_sampler_3d(1i32, tn.wrap_s.to_i32(), tn.wrap_t.to_i32(), tn.min_filter.to_i32(), tn.mag_filter.to_i32())
+    if rset_ns != 0i32 {
+        gdg_say("[gdg] FAIL nrm-sam-neutral re-set setter\n")?
+        return 1u8
+    }
+    let rc_ns2 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(verts, nv, idxs, ni, vpv, lv, amb, 1)
+    if rc_ns2 != 0i32 {
+        gdg_say("[gdg] FAIL nrm-sam-neutral restored draw\n")?
+        return 1u8
+    }
+    let rb_ns2 = gdm_readback(npb_u)
+    if rb_ns2.len() != npb_u {
+        gdg_say("[gdg] FAIL nrm-sam-neutral restored readback\n")?
+        return 1u8
+    }
+    let ns_live = gdm_framediff(rb_ref, rb_ns1.view_of(), npb_u)
+    let ns_rest = gdm_framediff(rb_ref, rb_ns2.view_of(), npb_u)
+    let ns_a = ns_live == 0u64
+    let ns_b = ns_rest == 0u64
+    let ns_ok = ns_a && ns_b
+    gdg_say("[gdg] nrm-sam-neutral=${ns_ok} clear-framediff=${ns_live} restore-framediff=${ns_rest}\n")?
+    if !ns_ok {
+        gdg_say("[gdg] FAIL nrm-sam-neutral (the bridged NRM sampler changed this scene's frame - the witness scene is no longer sampler-invariant?)\n")?
         return 1u8
     }
     return 0u8

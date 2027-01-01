@@ -717,6 +717,28 @@ grep -q "\[gdg\] tv-restore=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: G
 grep -q "\[gdg\] tv-k1-lift=true k1-rc=0 k1-clear-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed kind-1 lift setter witness"; exit 1; }
 grep -q "\[gdg\] tv-refuse=true partial-rc=1 unbound-rc=1 pbroff-rc=1 no-mutation framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed refusal battery (partial / unbound / pbr-off / no-mutation)"; exit 1; }
 grep -q "\[gdg\] tv-det=true framediff=0 vs-frameB=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed determinism"; exit 1; }
+# ARC A PART 54 (the NRM slot sampler wiring - the glTF -> GPU sampler chain's
+# LAST texture class): the demo's ONE glTF-declared NRM texture (GDG_TV's
+# normalTexture, texCoord 1) now rides its declared sampler enums through
+# nh3d_set_slot_sampler_3d(1,...) (the tan-NRM lane's binding-14 override; the
+# R176 slot / R177 base-color precedent). nrm-sam-bridge-rc (the wiring
+# landed), nrm-sam-enums (the declared CLAMP/CLAMP/NEAREST/LINEAR enums ride
+# the record verbatim), nrm-sam-neutral (the wired sampler is render-NEUTRAL
+# on this sampler-invariant scene - the two-color uniform halves + constant
+# interior UVs make NEAREST-min and LINEAR-min indistinguishable at every
+# sample point; clear/reset framediffs both zero; the discriminating mechanism
+# lives in host-depth-check.sh's SECTION SKI3). The standing [gdg] lines above
+# stay BYTE-IDENTICAL (additive-only greps).
+grep -q "\[gdg\] nrm-sam-bridge-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg NRM slot sampler bridge (kind 1 wiring dropped?)"; exit 1; }
+grep -q "\[gdg\] nrm-sam-enums=true nrm=(33071,33071,9728,9985)" "$WORK/gpu.out" || { echo "FAIL: GPU leg NRM sampler enum oracle (declared enums ride the record verbatim)"; exit 1; }
+grep -qE "\[gdg\] nrm-sam-neutral=true clear-framediff=[0-9]+ restore-framediff=[0-9]+" "$WORK/gpu.out" || { echo "FAIL: GPU leg NRM sampler-neutral line missing or not true"; exit 1; }
+NSAM=$(sed -nE 's/^\[gdg] nrm-sam-neutral=true clear-framediff=([0-9]+) restore-framediff=([0-9]+).*$/\1 \2/p' "$WORK/gpu.out")
+[ -n "$NSAM" ] || { echo "FAIL: nrm-sam-neutral framediff line missing"; exit 1; }
+read NSAMC NSAMR <<NSAMLEOF
+$NSAM
+NSAMLEOF
+[ "$NSAMC" -eq 0 ] || { echo "FAIL: bridged NRM sampler changed the frame (clear-framediff $NSAMC - the witness scene is no longer sampler-invariant; assess re-pin scope)"; exit 1; }
+[ "$NSAMR" -eq 0 ] || { echo "FAIL: nrm-sam-neutral re-set drifted (restore-framediff $NSAMR)"; exit 1; }
 # ---- Arc C part 16 GPU-lane baseColor texCoord routing witnesses (native GPU leg) ----
 # The shader arc's "real adjacent gap" post-R141 closed GPU-side: the R140 CPU
 # arm's Sw3DMat.base_tex_uv1 semantics mirrored (the base-color atlas sample
@@ -1092,4 +1114,4 @@ grep -q "\[gdg\] skmvar-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: G
 grep -q "\[gdg\] skmvar-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg skin-PCF variant suite not green"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det + ARC-C-PART-20 CASCADE+UV1 COMPOSITION witnesses: disc-shadow-footprint/spots/gate-inert-white/det + ARC-C-PART-21 USER+UV1 PRELUDE-CONTRACT witnesses: default-red/route-blue/parity-byte-identical/gate-inert-white/det + ARC-C/A-SLOTMIP slot-lane mipmap witnesses: import/upload/lod-exact-oracle + ARC-C-PART-30 SKIN-PCF-VARIANT witnesses: alpha/uv1/alpha-uv1 individual disc+ab+det)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det + ARC-C-PART-20 CASCADE+UV1 COMPOSITION witnesses: disc-shadow-footprint/spots/gate-inert-white/det + ARC-C-PART-21 USER+UV1 PRELUDE-CONTRACT witnesses: default-red/route-blue/parity-byte-identical/gate-inert-white/det + ARC-C/A-SLOTMIP slot-lane mipmap witnesses: import/upload/lod-exact-oracle + ARC-C-PART-30 SKIN-PCF-VARIANT witnesses: alpha/uv1/alpha-uv1 individual disc+ab+det + ARC-A-PART-54 NRM-SLOT-SAMPLER witnesses: bridge-rc/enums/neutral)"

@@ -8703,8 +8703,10 @@ static const char kMesh3dAlphaUv1Wgsl[] =
 // kMesh3dAlphaUv1Wgsl (MatU DECLARED @5 in the uv1 bind order - ARC C PART 48:
 // the fs_mrt_uv1 body now CONSUMES matu.ar/ag/ab, the albedo-factor composition
 // mirroring fs_mrt target-0's R176 landing, completing the fs_mrt family on
-// the factor class; see the header's part-48 record) with the kMrtFsWgsl
-// fragment body substituted:
+// the factor class; see the header's part-48 record. ARC C PART 49: the
+// ao/emv/unlit vocabulary joins here TOO - the FULL R134/R135-parity port
+// mirrored onto the uv1 sibling (family parity; see the header's part-49
+// record)) with the kMrtFsWgsl fragment body substituted:
 // the struct-return FragOut shape (the naga-v29-verified MRT form) with target
 // 0's albedo sample becoming the gated var-btex shape. PRE-VERIFIED end-to-end on real
 // Metal / vendored wgpu-native v29 by the part-18 P0 probe: module parse + the
@@ -8767,6 +8769,25 @@ static const char kMesh3dMrtUv1Wgsl[] =
     // pins it). At ambient 1.0 over an all-lit shadow map target 0 reduces to
     // btex IEEE-exactly (x * 1.0 commutes only with the identical op order -
     // kept verbatim).
+    // Arc C part 49: the AO/EMV/UNLIT vocabulary joins here TOO (the FULL
+    // R134/R135-parity port mirrored onto the uv1 sibling - FAMILY PARITY with
+    // fs_mrt target-0, closing the post-R177 gap-list item that was "NOW ALSO
+    // owed by the fs_mrt_uv1 sibling"). The op order mirrors the fs_mrt body
+    // VERBATIM (EMI sample BEFORE the unlit branch; OCC sample AFTER it; the
+    // emission ADDS LAST; the ao floor replaces the bare vp.ambient). The
+    // OCC/EMI samples ride UV0 UNGATED - the routing rules REFUSE occ/emi
+    // uv1-route requests under MRT (the !mrt conjunct of all three admissions,
+    // pinned by MCOV2/MCOE4), so the route flags are structurally ZERO on any
+    // draw reaching this stage and uv0 is the only expressible coordinate (the
+    // ungated convention mirrors fs_mesh_alpha_uv1's ungated consumption). The
+    // bindings 8/9/12/13 were ALREADY DECLARED (the 16-entry uv1 table) - zero
+    // declaration growth; nh3d_draw_mesh_mrt_uv1 uploads ALL SIXTEEN MatU
+    // fields UNCONDITIONALLY per draw. NEUTRALITY (measured): the default state
+    // reduces the body VALUE-FOR-VALUE IEEE-EXACTLY (ao = 1 / emv = 0 / unlit
+    // off) -> byte-identical pre/post; the pin battery (BWA6/BWM1/BWM2 + the
+    // gltf-demo BW-M1/BW-M2 oracles - which run unlit ON but white albedo +
+    // zero emission at ambient 0/1, where BOTH paths reduce to btex IEEE-
+    // exactly) holds NO re-pin (the header's part-49 record).
     "@fragment fn fs_mrt_uv1(i: VsOut) -> FragOut {\n"
     "    var o: FragOut;\n"
     "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
@@ -8775,17 +8796,37 @@ static const char kMesh3dMrtUv1Wgsl[] =
     "    } else if (uvc.base_tex0 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
-    "    let n = normalize(i.nrm);\n"
-    "    let lam = max(dot(n, vp.light), 0.0);\n"
-    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
-    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
     // Arc C part 48: the albedo-factor composition (the R176 fs_mrt precedent
     // VERBATIM - same placement: right after the base-color resolution; the
     // gated var-btex shape resolves FIRST, the composition multiplies its .rgb).
     // White-default degeneracy: 1.0 * x == x IEEE-exactly; the op order is
     // preserved (alb * light * shadow) -> byte-identical at the default factor.
     "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb;\n"
-    "    let c = alb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    // Arc C part 49: the EMISSION vocabulary (the fs_mrt/fs_mesh body VERBATIM
+    // - the EMI texel MULTIPLIES the factors; sampled BEFORE the unlit branch
+    // so the multiply SURVIVES unlit). UV0 UNGATED (see the slice comment).
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
+    // Arc C part 49: the UNLIT bypass (the fs_mrt/fs_mesh body VERBATIM - the
+    // early return sits BEFORE the shadow sample AND the ao computation; BOTH
+    // locations filled - target 1 invariant under every path).
+    "    if (matu.unlit > 0.5) {\n"
+    "        o.c0 = vec4f(alb + emv, 1.0);\n"
+    "        o.c1 = vec4f(i.nrm, 1.0);\n"
+    "        return o;\n"
+    "    }\n"
+    // Arc C part 49: the AO floor (the fs_mrt/fs_mesh body VERBATIM - the OCC
+    // texel scales the AMBIENT floor only; the direct-Lambert term stays
+    // unoccluded). UV0 UNGATED (see the slice comment).
+    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"
+    "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vp.light), 0.0);\n"
+    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
+    // Arc C part 49: the emission ADDS LAST (never multiplied - the fs_mesh op
+    // order verbatim); the ao floor replaces the bare vp.ambient.
+    "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    o.c0 = vec4f(c, 1.0);\n"
     "    o.c1 = vec4f(i.nrm, 1.0);\n"
     "    return o;\n"
@@ -12495,9 +12536,11 @@ int nh3d_use_user_shader(const Nh3dHost *h, int enabled) {
 // default factor (NH3D_MAT_ALB_DEF_* = 1.0) reduces the composition to
 // 1.0 * x == x IEEE-EXACTLY -> every default-material render is BYTE-
 // IDENTICAL pre/post; NON-WHITE factors now TINT target 0 - output-changing
-// BY DESIGN (witness SECTION MRAF). The ao/emv/unlit vocabulary STAYS ABSENT
-// (the fs_mrt minimal shading vocabulary - a separate larger slice; see the
-// header's part-47 record). Target 1 = the normal-debug auxiliary view (raw
+// BY DESIGN (witness SECTION MRAF). Arc C part 49: the ao/emv/unlit vocabulary
+// LANDED here (the FULL R134/R135-parity port of fs_mesh's body - the ao floor,
+// the emission add, the unlit early-return, the OCC/EMI slot texture+sampler
+// consumption; see the header's part-49 record + witness SECTION MRAO). Target
+// 1 = the normal-debug auxiliary view (raw
 // normal components; the UNORM domain clamps negatives - documented
 // limitation; UNTOUCHED by the factor composition). The STRUCT-RETURN shape
 // is the naga v29-verified MRT form (the comma-separated multi-value return
@@ -12515,6 +12558,32 @@ static const char kMrtFsWgsl[] =
     "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
     "};\n"
     "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+    // Arc C part 49: the OCC/EMI slot textures + samplers (bindings 8/9/12/13
+    // - the kMesh3dWgsl part-11/13 declarations VERBATIM; the layout entries
+    // pre-exist in g_3d_main_blay and nh3d_rebind_main binds them LIVE in the
+    // shared bind group - the current slot views + the effective slot samplers;
+    // the MRT draw binds g_3d_bg/g_3d_bg1 directly). occ_tex scales the AMBIENT
+    // floor only (ao = 1 + (texel.r - 1) * strength - the sw3d/fs_mesh op order
+    // verbatim; the direct-Lambert term stays unoccluded); emi_tex MULTIPLIES
+    // the emission factors (sampled BEFORE the unlit branch - the multiply
+    // survives unlit; emission is not a light). mr_tex/mr_samp (7/11) stay
+    // UNDECLARED here - the subset-declaration precedent the user lane's
+    // sources carry (the MRT stage has no metallic/roughness to feed; the PBR
+    // variant consumes them). ZERO new C symbols/GPU objects/binding-layout-
+    // upload changes: nh3d_draw_mesh_slot uploads ALL SIXTEEN MatU fields
+    // UNCONDITIONALLY per draw (occ_strength mu[6], er/eg/eb mu[12..14], unlit
+    // mu[15]). NEUTRALITY (measured): the default state (white albedo / zero
+    // emission / occ_strength 1.0 / unlit off / white-default OCC+EMI slots)
+    // reduces the body to the pre-part-49 computation VALUE-FOR-VALUE IEEE-
+    // EXACTLY -> every default-material render BYTE-IDENTICAL pre/post; NON-
+    // DEFAULT states CHANGE target 0 - output-changing BY DESIGN (witness
+    // SECTION MRAO). The STRUCT-RETURN shape stays the naga v29-verified MRT
+    // form; the unlit early-return fills BOTH locations (target 1's normal-
+    // debug content is INVARIANT under every path - the MRAO aux legs pin it).
+    "@group(0) @binding(8) var occ_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(12) var occ_samp: sampler;\n"
+    "@group(0) @binding(13) var emi_samp: sampler;\n"
     "@fragment fn fs_mrt(i: VsOut) -> FragOut {\n"
     "    var o: FragOut;\n"
     "    let albedo = textureSample(tex, samp, i.uv);\n"
@@ -12522,11 +12591,42 @@ static const char kMrtFsWgsl[] =
     // precedent VERBATIM - the same placement: right after the base-color
     // sample). White-default degeneracy: 1.0 * x == x IEEE-exactly.
     "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * albedo.rgb;\n"
+    // Arc C part 49: the EMISSION vocabulary (the fs_mesh body VERBATIM - the
+    // EMI texel MULTIPLIES the emission factors, emissiveTexture x
+    // emissiveFactor; sampled BEFORE the unlit branch so the multiply SURVIVES
+    // unlit - the sw3d lane computes er/eg/eb once and adds them on EVERY
+    // path). White-default EMI slot: emt.rgb = (1,1,1) -> emv = the bare
+    // factors IEEE-exactly; zero-default factors -> emv = (0,0,0) -> the
+    // c + emv add below is the IEEE-exact identity.
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
+    // Arc C part 49: the UNLIT bypass (the fs_mesh body VERBATIM - KHR_
+    // materials_unlit: immunity from scene lighting effects; the early return
+    // sits BEFORE the shadow sample AND the ao computation - the CPU lane's
+    // unlit result is albedo-term + emission with nothing else, and the unlit
+    // path keeps NO ambient term to occlude). The early return fills BOTH
+    // locations (target 1 invariant under every path). Default unlit = 0 ->
+    // the branch never fires (byte-neutral).
+    "    if (matu.unlit > 0.5) {\n"
+    "        o.c0 = vec4f(alb + emv, 1.0);\n"
+    "        o.c1 = vec4f(i.nrm, 1.0);\n"
+    "        return o;\n"
+    "    }\n"
+    // Arc C part 49: the AO floor (the fs_mesh body VERBATIM - the OCC texel
+    // scales the AMBIENT floor only: ao = 1 + (texel.r - 1) * strength, the
+    // sw3d lane's exact op order; the direct-Lambert term stays unoccluded,
+    // glTF's occlusion-affects-global-illumination convention). White-default
+    // OCC slot: oct.r = 1 -> ao = 1 + 0*strength = 1 -> ao * vp.ambient ==
+    // vp.ambient IEEE-exactly (the pre-part-49 degeneracy).
+    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"
+    "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
-    "    let c = alb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    // Arc C part 49: the emission ADDS LAST (never multiplied - the fs_mesh op
+    // order verbatim); the ao floor replaces the bare vp.ambient.
+    "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    o.c0 = vec4f(c, 1.0);\n"
     "    o.c1 = vec4f(i.nrm, 1.0);\n"
     "    return o;\n"
