@@ -1,0 +1,439 @@
+namespace net.session.demo
+
+// W4 Layer-2 proof of record (host-completion arc 2; design-spec-net-transport-b1.md §5 Layer 2,
+// §6 W4): TWO PROCESSES on one machine running the SESSION LIFECYCLE over REAL loopback UDP -
+// the wire-driven join/leave/reconnect registry (the runtime nsl_* composed by the niubee.net
+// lifecycle layer) with a member departing mid-match, reconnecting WITHIN NSL_GRACE_TICKS (sync
+// position retained), resuming from history (the mirrored nsl_catchup walk via sss_world_at),
+// departing again PAST the window (position drops to the NSL_UNSYNCED sentinel) and re-anchoring
+// fresh - both sides converging element-wise against the authoritative world. This is the
+// session-demo scenario over a real socket: the W2 demo's shape plus the opt-in W4 session layer
+// (ntl_session_enable); the W2 structural warmup gap still fires (timeouts==2, resync preserved -
+// recovery stays disabled in this witness) and the lifecycle rides alongside it untouched.
+//
+// Protocol recap (net_lifecycle.blood carries the full record): the MATCH_START handshake carries
+// the session anchor (its validated fields ARE the anchor - seed+room identity, beat_interval
+// cadence, start_tick epoch, peer_id member identity); type-8 SESSION frames carry the ops
+// (JOIN/LEAVE/RECONNECT/CATCHUP) outside the INPUT seq stream; the auto-JOIN edge registers each
+// local member once peer traffic past the enable watermark is observed (the enable-skew loss
+// window closed); the DEPARTING member (the DIAL side, id 2) initiates every lifecycle op and its
+// mirrored catch-up broadcasts advance the HOST's copy of the member-2 record - the cross-process
+// fingerprint equality of the three walks is the convergence witness. Grace retention and the
+// stale drop are latched at reconnect-application time on BOTH sides (content-derived, immune to
+// arrival-batch skew).
+//
+// The script: the host lane holds right (codec word 2), the dial lane stays idle (word 0), so the
+// clean merged history carries right-held (word 2) - the W3-proven wall-pinnable baseline. The
+// dial triggers on its own execution clock: catch-up@20 at 20 steps, depart at 40, reconnect at
+// 55 (gap 15 < grace 30), resume catch-up@50 at 58, depart at 70, reconnect at 120 (gap 50 >
+// grace 30), fresh catch-up@110 at 123, horizon 140. The host is passive (poll + top-up only).
+//
+// Inherited disciplines: drain-based pacing (D-2), eprintln-only output (linear fd), bounded spin
+// loops (iteration cap + wall deadline), clamped history prints (W2 O-1), steps as a LOWER bound
+// with the applied-history tokens as the element-wise cross-process contract (W2 F2), timing-
+// derived registry fields pinned with bounded skew and content-derived fields pinned exactly.
+
+/// Shared match parameters (both processes MUST agree - MATCH_START refuses mismatches).
+const NTL4_SEED: u64 = 42u64
+const NTL4_ROOM: str = "w4-lan-room"
+const NTL4_DELAY: u64 = 2u64
+const NTL4_BEAT_INTERVAL: u64 = 10u64
+// The structural stalls at ticks D..2D-1 expire on this horizon; it must comfortably exceed the
+// shell's host-start-to-dial-start gap so phase 1 never times out spuriously (W2 precedent).
+const NTL4_TIMEOUT_NS: u64 = 3000000000u64
+/// Gated ticks per side (past the last catch-up target 110 + resume margin; the history buffer
+/// at interval 10 holds 16 snapshots = 160 ticks wide, so every target stays resident).
+const NTL4_TICKS: u64 = 140u64
+/// The mirrored catch-up targets (absolute multiples of the recording interval).
+const NTL4_CATCH1: u64 = 20u64
+const NTL4_CATCH2: u64 = 50u64
+const NTL4_CATCH3: u64 = 110u64
+/// The dial-side trigger ticks (its own execution clock): depart 40, reconnect 55 (gap 15 <
+/// grace 30), depart 70, reconnect 120 (gap 50 > grace 30). The margins absorb the greedy
+/// batch-step overshoot (W2 F2) without ever crossing a grace boundary.
+const NTL4_LEAVE1: u64 = 40u64
+const NTL4_RECONNECT1: u64 = 55u64
+const NTL4_CATCH2_AT: u64 = 58u64
+const NTL4_LEAVE2: u64 = 70u64
+const NTL4_RECONNECT2: u64 = 120u64
+const NTL4_CATCH3_AT: u64 = 123u64
+const NTL4_CLEAN_WORD_HOST: u64 = 2u64
+const NTL4_CLEAN_WORD_DIAL: u64 = 0u64
+/// Peer ids: the HOST is id 1, the DIAL (the departing member under witness) is id 2.
+const NTL4_HOST_ID: u64 = 1u64
+const NTL4_DIAL_ID: u64 = 2u64
+// Spin bounds: the wall deadline is the primary hang backstop; the iteration cap converts any
+// clock misbehavior into a bounded return (W2 precedent).
+const NTL4_ITER_CAP: u64 = 50000000u64
+const NTL4_WALL_NS: u64 = 90000000000u64
+/// Settling polls after the horizon is reached (stragglers land microseconds after the final
+/// step on loopback; the count is far above any healthy-path residual).
+const NTL4_SETTLE: u64 = 50u64
+
+/// The shared match config for one local peer id (ephemeral loopback bind, IPv4 per D4).
+fn ntl4_cfg(local_id: u64) -> niubee.net.NtlConfig {
+    return niubee.net.NtlConfig {
+        addr: std.sys.SocketAddr.localhost(0u16),
+        seed: NTL4_SEED,
+        room_hash: niubee.net.ntl_room_hash(NTL4_ROOM),
+        delay: NTL4_DELAY,
+        beat_interval: NTL4_BEAT_INTERVAL,
+        timeout_ns: NTL4_TIMEOUT_NS,
+        local_id: local_id,
+    }
+}
+
+/// Phase 1 (host): poll until the peer's MATCH_START arrives (join + route recorded) and our
+/// reply is out (the W2 phase-1 shape, unchanged). Returns "joined", "wall" or "itercap".
+fn ntl4_phase1_host(mut drv: niubee.net.NtlDriver) -> str needs { std.sys.Net, std.sys.Clock } {
+    let replied: bool = false
+    let deadline: u64 = std.sys.Clock.now() + NTL4_WALL_NS
+    let iter: u64 = 0u64
+    let end: str = "itercap"
+    while iter < NTL4_ITER_CAP {
+        let _p: u64 = niubee.net.ntl_poll_once(mut drv)
+        if !replied && drv.stats.handshakes >= 1u64 && drv.routes.len() >= 1u64 {
+            replied = niubee.net.ntl_send_match_start(mut drv, drv.routes[0].addr)
+        }
+        if replied && drv.stats.handshakes >= 1u64 {
+            end = "joined"
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            end = "wall"
+            break
+        }
+        iter = iter + 1u64
+    }
+    return end
+}
+
+/// Phase 1 (dial): send the initiating MATCH_START at the argv-supplied host address, then poll
+/// until the host's reply joins it (the W2 phase-1 shape, unchanged). Returns "joined",
+/// "send_fail", "wall" or "itercap".
+fn ntl4_phase1_dial(mut drv: niubee.net.NtlDriver, target: std.sys.SocketAddr) -> str needs { std.sys.Net, std.sys.Clock } {
+    let ms_sent: bool = niubee.net.ntl_send_match_start(mut drv, target)
+    if !ms_sent { return "send_fail" }
+    let deadline: u64 = std.sys.Clock.now() + NTL4_WALL_NS
+    let iter: u64 = 0u64
+    let end: str = "itercap"
+    while iter < NTL4_ITER_CAP {
+        let _p: u64 = niubee.net.ntl_poll_once(mut drv)
+        if drv.stats.handshakes >= 1u64 {
+            end = "joined"
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            end = "wall"
+            break
+        }
+        iter = iter + 1u64
+    }
+    return end
+}
+
+/// Phase 2: enable the session lifecycle layer, queue the scripted words with per-cycle top-up,
+/// and poll until the horizon is reached plus the settling window - or a cap fires. The DIAL side
+/// additionally drives the scripted lifecycle (catch-up/depart/reconnect triggers on its own
+/// execution clock; every op failure returns a loud end code - fail-visible, never silent). The
+/// HOST side is passive (poll + top-up only; every lifecycle effect arrives over the wire).
+/// Returns "complete", "wall", "itercap" or an op-failure code.
+fn ntl4_phase2(mut drv: niubee.net.NtlDriver, is_host: bool) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if !niubee.net.ntl_session_enable(mut drv) { return "enable_fail" }
+    let deadline: u64 = std.sys.Clock.now() + NTL4_WALL_NS
+    let iter: u64 = 0u64
+    let settle: u64 = 0u64
+    let end: str = "itercap"
+    let clean_word: u64 = if is_host { NTL4_CLEAN_WORD_HOST } else { NTL4_CLEAN_WORD_DIAL }
+    // The dial-side op fired-flags (the host never initiates).
+    let f_c1: bool = false
+    let f_lv1: bool = false
+    let f_rc1: bool = false
+    let f_c2: bool = false
+    let f_lv2: bool = false
+    let f_rc2: bool = false
+    let f_c3: bool = false
+    while iter < NTL4_ITER_CAP {
+        // Top-up the scripted queue from the current execution tick (stale/duplicate refusals
+        // skip silently): the W2 F2 queue-gap cover.
+        let t: u64 = drv.peers.exec_tick
+        while t < NTL4_TICKS {
+            let _q: bool = niubee.net.ntl_queue_own_word(mut drv, t, clean_word)
+            t = t + 1u64
+        }
+        if !is_host {
+            // The scripted lifecycle triggers (the departing member initiates everything; the
+            // host applies every mirror over the wire - in-order delivery keeps the application
+            // order identical to the emission order).
+            if !f_c1 && drv.stats.steps >= NTL4_CATCH1 {
+                let r: Option<u64> = niubee.net.ntl_session_catchup(mut drv, NTL4_CATCH1)
+                if r.is_some() {
+                    let fp: u64 = r ?? 0u64
+                    std.sys.Stdio.eprintln("NTL4 dial phase=catchup tick=${NTL4_CATCH1} fp=${fp}")
+                } else {
+                    std.sys.Stdio.eprintln("NTL4 dial phase=catchup_fail tick=${NTL4_CATCH1}")
+                    return "catchup1_fail"
+                }
+                f_c1 = true
+            }
+            if !f_lv1 && drv.stats.steps >= NTL4_LEAVE1 {
+                if !niubee.net.ntl_session_leave(mut drv) { return "leave1_fail" }
+                f_lv1 = true
+            }
+            if !f_rc1 && drv.stats.steps >= NTL4_RECONNECT1 {
+                if !niubee.net.ntl_session_reconnect(mut drv) { return "rc1_fail" }
+                f_rc1 = true
+            }
+            if !f_c2 && drv.stats.steps >= NTL4_CATCH2_AT {
+                let r: Option<u64> = niubee.net.ntl_session_catchup(mut drv, NTL4_CATCH2)
+                if r.is_some() {
+                    let fp: u64 = r ?? 0u64
+                    std.sys.Stdio.eprintln("NTL4 dial phase=catchup tick=${NTL4_CATCH2} fp=${fp}")
+                } else {
+                    std.sys.Stdio.eprintln("NTL4 dial phase=catchup_fail tick=${NTL4_CATCH2}")
+                    return "catchup2_fail"
+                }
+                f_c2 = true
+            }
+            if !f_lv2 && drv.stats.steps >= NTL4_LEAVE2 {
+                if !niubee.net.ntl_session_leave(mut drv) { return "leave2_fail" }
+                f_lv2 = true
+            }
+            if !f_rc2 && drv.stats.steps >= NTL4_RECONNECT2 {
+                if !niubee.net.ntl_session_reconnect(mut drv) { return "rc2_fail" }
+                f_rc2 = true
+            }
+            if !f_c3 && drv.stats.steps >= NTL4_CATCH3_AT {
+                let r: Option<u64> = niubee.net.ntl_session_catchup(mut drv, NTL4_CATCH3)
+                if r.is_some() {
+                    let fp: u64 = r ?? 0u64
+                    std.sys.Stdio.eprintln("NTL4 dial phase=catchup tick=${NTL4_CATCH3} fp=${fp}")
+                } else {
+                    std.sys.Stdio.eprintln("NTL4 dial phase=catchup_fail tick=${NTL4_CATCH3}")
+                    return "catchup3_fail"
+                }
+                f_c3 = true
+            }
+        }
+        let _p: u64 = niubee.net.ntl_poll_once(mut drv)
+        if drv.stats.steps >= NTL4_TICKS {
+            settle = settle + 1u64
+            if settle >= NTL4_SETTLE {
+                end = "complete"
+                break
+            }
+        } else {
+            settle = 0u64
+        }
+        if std.sys.Clock.now() >= deadline {
+            end = "wall"
+            break
+        }
+        iter = iter + 1u64
+    }
+    return end
+}
+
+/// Print the two registry record lines (element-wise greppable fields; a missing member prints
+/// active=false with zeroed lanes - the degraded path fails loudly, never traps) and RETURN the
+/// holder (the linear-fd discipline: the driver flows through this observer and back, consumed
+/// later by ntl4_finish exactly once).
+fn ntl4_print_regs(move drv: niubee.net.NtlDriver, tag: str) -> niubee.net.NtlDriver needs { std.sys.Stdio } {
+    let ids: Vec<u64> = Vec.new<u64>()
+    ids.push(NTL4_HOST_ID)
+    ids.push(NTL4_DIAL_ID)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let member_id: u64 = ids[i]
+        let m_r: Option<niubee.runtime.NslMember> = niubee.net.ntl_lifecycle_member(drv.sess.sess, member_id)
+        let active: bool = false
+        let sync: u64 = 0u64
+        let join_t: u64 = 0u64
+        let seen: u64 = 0u64
+        let depart: u64 = 0u64
+        if m_r.is_some() {
+            if m_r is Option.Some(m) {
+                active = m.active
+                sync = m.sync_tick
+                join_t = m.join_tick
+                seen = m.last_seen
+                depart = m.depart_tick
+            }
+        }
+        std.sys.Stdio.eprintln("NTL4 ${tag} reg member=${member_id} active=${active} sync=${sync} join=${join_t} seen=${seen} depart=${depart}")
+        i = i + 1u64
+    }
+    return drv
+}
+
+/// Collect the observable end state as plain values (including the first NTL4_TICKS applied input
+/// words as a decimal token list - the element-wise cross-process contract), CONSUME the linear
+/// driver (O-7), then print the contract + lifecycle + registry + parity + history + verdict lines
+/// (eprintln cannot fail, so printing after the close is linear-clean and trap-free). The verdict
+/// gates the full W4 local contract: complete termination, steps >= the horizon (a LOWER bound -
+/// F2), one handshake, zero refusals, the structural warmup-gap witness PRESERVED (timeouts==2,
+/// resync preserved - recovery disabled in this witness), the single-level assumption (level 0),
+/// the lifecycle counter contract (role-split out/in), the grace latches (retained + stale-dropped
+/// on BOTH sides), the transition witness (zero transitions, not halted), the world-parity pin
+/// (session-world fingerprint == lockstep-world fingerprint) and the final registry state.
+/// Cross-process equality (history tokens, catch-up fingerprints, exit codes) is asserted by
+/// scripts/net-session-check.sh. Answers the process exit code (0/1).
+fn ntl4_finish(move drv: niubee.net.NtlDriver, is_host: bool, end: str) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    let fp: u64 = niubee.runtime.world_fingerprint(drv.session.s.world)
+    let steps: u64 = drv.stats.steps
+    let handshakes: u64 = drv.stats.handshakes
+    let timeouts: u64 = drv.stats.timeouts
+    let frames_in: u64 = drv.stats.frames_in
+    let frames_parsed: u64 = drv.stats.frames_parsed
+    let refused: u64 = drv.stats.frames_refused
+    let sends_out: u64 = drv.stats.sends_out
+    let resync: bool = drv.peers.resync_pending
+    let level: u64 = niubee.runtime.ls_level(drv.session)
+    let tag: str = if is_host { "host" } else { "dial" }
+    // Lifecycle observables (pub fields read directly - the W3 rec-field precedent).
+    let joins_out: u64 = drv.sess.joins_out
+    let joins_in: u64 = drv.sess.joins_in
+    let joins_dup: u64 = drv.sess.joins_dup
+    let leaves_out: u64 = drv.sess.leaves_out
+    let leaves_in: u64 = drv.sess.leaves_in
+    let reconnects_out: u64 = drv.sess.reconnects_out
+    let reconnects_in: u64 = drv.sess.reconnects_in
+    let catchups_out: u64 = drv.sess.catchups_out
+    let catchups_in: u64 = drv.sess.catchups_in
+    let catchup_refused: u64 = drv.sess.catchup_refused
+    let op_refused: u64 = drv.sess.op_refused
+    let transitions: u64 = drv.sess.transitions
+    let halted: bool = drv.sess.halted
+    let grace_retained: bool = drv.sess.grace_retained
+    let grace_sync: u64 = drv.sess.grace_retained_sync
+    let stale_dropped: bool = drv.sess.stale_dropped
+    let live: u64 = niubee.runtime.nsl_live_count(drv.sess.sess)
+    // The world-parity witnesses (session world vs lockstep world fingerprints).
+    let sess_fp: u64 = niubee.runtime.world_fingerprint(niubee.runtime.nsl_world(drv.sess.sess))
+    let lock_fp: u64 = niubee.runtime.world_fingerprint(drv.session.s.world)
+    // The mirrored-catch-up witness (the host's last mirror: tick 110 + fingerprint; the dial's
+    // local walks printed at fire time - the check script pins the cross-process equality).
+    let mirror_tick: u64 = drv.sess.last_catchup_tick
+    let mirror_fp: u64 = drv.sess.last_catchup_fp
+    // The applied input history for ticks 0..NTL4_TICKS-1 as space-separated decimal words: the
+    // element-wise cross-process contract. Clamped to the applied history length (the W2 O-1
+    // lesson: a degraded run prints its partial history and fails loudly, never traps).
+    let hist_len: u64 = drv.session.inputs.len()
+    let hist_cap: u64 = if hist_len < NTL4_TICKS { hist_len } else { NTL4_TICKS }
+    let hist_line: str = ""
+    let k: u64 = 0u64
+    while k < hist_cap {
+        let w: u64 = drv.session.inputs[k]
+        if k > 0u64 {
+            hist_line = "${hist_line} ${w}"
+        } else {
+            hist_line = "${w}"
+        }
+        k = k + 1u64
+    }
+    // The role-split counter contract (the dial initiates; the host mirrors).
+    let ctr_ok: bool = if is_host {
+        joins_out == 1u64 && joins_in == 1u64 && joins_dup == 0u64 && leaves_out == 0u64 && leaves_in == 2u64 && reconnects_out == 0u64 && reconnects_in == 2u64 && catchups_out == 0u64 && catchups_in == 3u64
+    } else {
+        joins_out == 1u64 && joins_in == 1u64 && joins_dup == 0u64 && leaves_out == 2u64 && leaves_in == 0u64 && reconnects_out == 2u64 && reconnects_in == 0u64 && catchups_out == 3u64 && catchups_in == 0u64
+    }
+    std.sys.Stdio.eprintln("NTL4 ${tag} fp=${fp} steps=${steps} handshakes=${handshakes} timeouts=${timeouts} frames_in=${frames_in} frames_parsed=${frames_parsed} refused=${refused} sends_out=${sends_out} resync=${resync} level=${level} end=${end}")
+    std.sys.Stdio.eprintln("NTL4 ${tag} sess joins_out=${joins_out} joins_in=${joins_in} joins_dup=${joins_dup} leaves_out=${leaves_out} leaves_in=${leaves_in} reconnects_out=${reconnects_out} reconnects_in=${reconnects_in} catchups_out=${catchups_out} catchups_in=${catchups_in} catchup_refused=${catchup_refused} op_refused=${op_refused} transitions=${transitions} halted=${halted} grace_retained=${grace_retained} grace_sync=${grace_sync} stale_dropped=${stale_dropped} live=${live}")
+    std.sys.Stdio.eprintln("NTL4 ${tag} parity sess_fp=${sess_fp} lock_fp=${lock_fp}")
+    std.sys.Stdio.eprintln("NTL4 ${tag} mirror tick=${mirror_tick} fp=${mirror_fp}")
+    // The registry detail lines were printed pre-close by ntl4_print_regs (the holder flows
+    // through the observer and back); the close consumes it here, exactly once (O-7).
+    niubee.net.ntl_close(move drv)
+    std.sys.Stdio.eprintln("NTL4 ${tag} hist=${hist_line}")
+    let green: bool = end == "complete"
+        && steps >= NTL4_TICKS
+        && handshakes == 1u64
+        && refused == 0u64
+        && frames_in == frames_parsed
+        && timeouts == 2u64
+        && resync
+        && level == 0u64
+        && transitions == 0u64
+        && !halted
+        && ctr_ok
+        && catchup_refused == 0u64
+        && op_refused == 0u64
+        && grace_retained
+        && grace_sync == NTL4_CATCH1
+        && stale_dropped
+        && live == 2u64
+        && sess_fp == lock_fp
+        && mirror_tick == NTL4_CATCH3
+    if green {
+        std.sys.Stdio.eprintln("NTL4 ${tag} checks green")
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("NTL4 ${tag} checks RED")
+    return 1u8
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let role: str = if args.len() > 0u64 { args[0] } else { "" }
+    if role == "host" {
+        let cfg: niubee.net.NtlConfig = ntl4_cfg(NTL4_HOST_ID)
+        let drv_r: Option<niubee.net.NtlDriver> = niubee.net.ntl_open(move cfg)
+        match move drv_r {
+            Option.Some(drv) => {
+                // The handoff line: the check script extracts this port WHILE we run
+                // (eprintln is unbuffered and cannot fail, so the linear fd stays clean).
+                let port_dec: u64 = drv.port.to_u64()
+                std.sys.Stdio.eprintln("NTL4 host port=${port_dec}")
+                let p1: str = ntl4_phase1_host(mut drv)
+                let end: str = if p1 == "joined" { ntl4_phase2(mut drv, true) } else { p1 }
+                // The registry detail lines (pre-close: the holder is consumed by ntl4_finish).
+                let drv_obs: niubee.net.NtlDriver = ntl4_print_regs(move drv, "host")
+                return ntl4_finish(move drv_obs, true, end)
+            },
+            Option.None => {
+                std.sys.Stdio.eprintln("NTL4 host fp=0 steps=0 handshakes=0 timeouts=0 frames_in=0 frames_parsed=0 refused=0 sends_out=0 resync=false level=0 end=open_fail")
+                std.sys.Stdio.eprintln("NTL4 host sess joins_out=0 joins_in=0 joins_dup=0 leaves_out=0 leaves_in=0 reconnects_out=0 reconnects_in=0 catchups_out=0 catchups_in=0 catchup_refused=0 op_refused=0 transitions=0 halted=false grace_retained=false grace_sync=0 stale_dropped=false live=0")
+                std.sys.Stdio.eprintln("NTL4 host checks RED")
+                return 1u8
+            },
+        }
+    }
+    if role == "dial" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("NTL4 dial arg_fail")
+            std.sys.Stdio.eprintln("NTL4 dial checks RED")
+            return 1u8
+        }
+        let port_r: Option<u64> = try { Option.Some(std.num.parse_u64(args[1])?) } catch { _ => Option.None }
+        if port_r.is_none() {
+            std.sys.Stdio.eprintln("NTL4 dial arg_fail")
+            std.sys.Stdio.eprintln("NTL4 dial checks RED")
+            return 1u8
+        }
+        let port_u64: u64 = port_r ?? 0u64
+        if port_u64 > 65535u64 {
+            std.sys.Stdio.eprintln("NTL4 dial arg_fail")
+            std.sys.Stdio.eprintln("NTL4 dial checks RED")
+            return 1u8
+        }
+        let target: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port_u64.to_u16())
+        let cfg: niubee.net.NtlConfig = ntl4_cfg(NTL4_DIAL_ID)
+        let drv_r: Option<niubee.net.NtlDriver> = niubee.net.ntl_open(move cfg)
+        match move drv_r {
+            Option.Some(drv) => {
+                let p1: str = ntl4_phase1_dial(mut drv, target)
+                let end: str = if p1 == "joined" { ntl4_phase2(mut drv, false) } else { p1 }
+                let drv_obs: niubee.net.NtlDriver = ntl4_print_regs(move drv, "dial")
+                return ntl4_finish(move drv_obs, false, end)
+            },
+            Option.None => {
+                std.sys.Stdio.eprintln("NTL4 dial fp=0 steps=0 handshakes=0 timeouts=0 frames_in=0 frames_parsed=0 refused=0 sends_out=0 resync=false level=0 end=open_fail")
+                std.sys.Stdio.eprintln("NTL4 dial sess joins_out=0 joins_in=0 joins_dup=0 leaves_out=0 leaves_in=0 reconnects_out=0 reconnects_in=0 catchups_out=0 catchups_in=0 catchup_refused=0 op_refused=0 transitions=0 halted=false grace_retained=false grace_sync=0 stale_dropped=false live=0")
+                std.sys.Stdio.eprintln("NTL4 dial checks RED")
+                return 1u8
+            },
+        }
+    }
+    std.sys.Stdio.eprintln("NTL4 usage: net-session-demo host | dial <port>")
+    return 1u8
+}

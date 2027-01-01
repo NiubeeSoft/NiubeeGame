@@ -41,6 +41,14 @@ pub const NTL_TYPE_RESYNC: u64 = 6u64
 /// carries the stamp and the direction flag (0 = ping, 1 = pong).
 pub const NTL_TYPE_PING: u64 = 7u64
 
+/// Frame type 8 - SESSION (W4, design-spec-net-transport-b1.md §6): session-lifecycle operations
+/// (join/leave/reconnect/catchup) driving the runtime net_session registry over the wire. Fixed
+/// three-lane payload [op, a, b]; the op SEMANTICS live in net_lifecycle.blood (the W3 PULSE/
+/// EXCHANGE mode-lane precedent). Session frames ride OUTSIDE the INPUT seq-reorder stream (seq
+/// 0, seq_out untouched - the W3 seq-space rule); v1 has no reorder for them (loopback/SimNet
+/// deliver in order; a lost op is a visible refusal, never silent corruption).
+pub const NTL_TYPE_SESSION: u64 = 8u64
+
 /// Frame header size in bytes: [type:u8][seq:u64 LE][tick:u64 LE] = 1 + 8 + 8.
 pub const NTL_FRAME_HEADER: u64 = 17u64
 
@@ -66,6 +74,9 @@ pub const NTL_RESYNC_LANES: u64 = 3u64
 
 /// PING/PONG payload lane count: stamp_ns, is_pong.
 pub const NTL_PINGPONG_LANES: u64 = 2u64
+
+/// SESSION payload lane count (W4 frozen layout): op, a, b.
+pub const NTL_SESSION_LANES: u64 = 3u64
 
 /// Match-start payload (W1 frozen struct form of the D3 type-0 lane layout). The two address
 /// lanes carry the sender's self-address so peers learn each other in-band (symmetric P2P,
@@ -110,11 +121,12 @@ pub struct NtlPingPong {
 }
 
 /// Frame pack (D3 assembly): emits [type:u8][seq:u64 LE][tick:u64 LE][lanes u64 LE...].
-/// Fail-closed by data: an out-of-contract call (kind above NTL_TYPE_PING, or a payload that
+/// Fail-closed by data: an out-of-contract call (kind above NTL_TYPE_SESSION - the W4 extended
+/// locked range - or a payload that
 /// would push the frame past NTL_FRAME_MAX) yields the EMPTY frame, which parse always refuses
 /// - a visible refusal with zero trap risk. Composes the u8/u64-LE lane family only.
 pub fn ntl_frame_pack(kind: u64, seq: u64, tick: u64, lanes: Vec<u64>) -> Vec<u8> {
-    if kind > NTL_TYPE_PING { return Vec.new<u8>() }
+    if kind > NTL_TYPE_SESSION { return Vec.new<u8>() }
     let body: u64 = lanes.len() * NTL_LANE_BYTES
     if body + NTL_FRAME_HEADER > NTL_FRAME_MAX { return Vec.new<u8>() }
     let out: Vec<u8> = Vec.new<u8>()
@@ -130,7 +142,8 @@ pub fn ntl_frame_pack(kind: u64, seq: u64, tick: u64, lanes: Vec<u64>) -> Vec<u8
 }
 
 /// Frame parse (D3 strict decode): truncated (< NTL_FRAME_HEADER), oversized (> NTL_FRAME_MAX),
-/// unknown-type (kind > NTL_TYPE_PING) and misaligned-payload (lane remainder) frames all
+/// unknown-type (kind > NTL_TYPE_SESSION - the W4 extended locked range) and misaligned-payload
+/// (lane remainder) frames all
 /// refuse .None with zero mutation of the input. Reads are length-guarded, so no read can
 /// trap; the defensive Option defaults are unreachable by construction. Composes the same
 /// u8/u64-LE lane family as pack, completing the codec pair.
@@ -140,7 +153,7 @@ pub fn ntl_frame_parse(frame: [u8]) -> Option<(u64, u64, u64, Vec<u64>)> {
     let body: u64 = frame.len() - NTL_FRAME_HEADER
     if body % NTL_LANE_BYTES != 0u64 { return Option.None }
     let kind: u64 = frame[0].to_u64()
-    if kind > NTL_TYPE_PING { return Option.None }
+    if kind > NTL_TYPE_SESSION { return Option.None }
     let rd: std.bytes.Reader = std.bytes.Reader.new(frame)
     let skip_r: Option<()> = rd.skip(1u64)
     if skip_r.is_none() { return Option.None }
@@ -288,4 +301,24 @@ pub fn ntl_ping_pong_unpack(lanes: Vec<u64>) -> Option<NtlPingPong> {
     if lanes.len() != NTL_PINGPONG_LANES { return Option.None }
     let is_pong: bool = if lanes[1] == 0u64 { false } else if lanes[1] == 1u64 { true } else { return Option.None }
     return Option.Some(NtlPingPong { stamp_ns: lanes[0], is_pong: is_pong })
+}
+
+/// SESSION payload build (W4 type-8 layout): [op, a, b] as three lanes. The op/a/b MEANING is
+/// owned by net_lifecycle.blood (join/leave/reconnect carry the member id in `a`; catchup
+/// carries the member id in `a` and the target tick in `b`); this layer is pure lane assembly,
+/// mirroring the BEAT "the slice IS the payload" convention.
+pub fn ntl_payload_session(op: u64, a: u64, b: u64) -> Vec<u64> {
+    let l: Vec<u64> = Vec.new<u64>()
+    l.push(op)
+    l.push(a)
+    l.push(b)
+    return l
+}
+
+/// SESSION payload unpack: refuses .None unless exactly NTL_SESSION_LANES lanes are present
+/// (fail-closed, zero mutation). Returns (op, a, b); op-RANGE validation lives at the lifecycle
+/// layer (the W3 PULSE/EXCHANGE split: layout at the codec, semantics at the consumer).
+pub fn ntl_session_unpack(lanes: Vec<u64>) -> Option<(u64, u64, u64)> {
+    if lanes.len() != NTL_SESSION_LANES { return Option.None }
+    return Option.Some((lanes[0], lanes[1], lanes[2]))
 }

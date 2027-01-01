@@ -36,7 +36,14 @@ namespace niubee.net
 //   lanes); routing uses the kernel-observed source address (DatagramInfo.addr, proven
 //   readable in W1), never the advertised lanes - advertised lanes are W2+ discovery fuel.
 // - start_tick is fixed at NTL_DEFAULT_START_TICK (the net-demo convention); late-join
-//   catch-up is W4 session-lifecycle territory.
+//   catch-up is W4 session-lifecycle territory. [W4 ACTIVATION, host-completion arc 2 wave W4]:
+//   the session lifecycle layer (net_lifecycle.blood) now owns the type-8 SESSION dispatch and
+//   the per-tick session-world step behind the opt-in ntl_session_enable gate; with the layer
+//   DISABLED every new branch stays cold and the driver behavior is bit-identical to W1/W2/W3
+//   (the W3 rec-gate precedent). The MATCH_START handshake carries the session anchor (its
+//   validated fields ARE the anchor - see net_lifecycle.blood header); join/leave/reconnect/
+//   catchup messages over the wire drive the runtime nsl_* registry; grace-window resume and
+//   nsl_catchup history walks serve returning members. Protocol record: net_lifecycle.blood.
 
 /// Poll-step ceiling per ntl_poll_once (fail-closed bound): a well-behaved poll steps far
 /// fewer ticks than this; the bound converts any logic runaway into a bounded return.
@@ -97,7 +104,8 @@ pub struct NtlPeerRoute {
 /// The driver holder (W1 frozen): the linear bound socket, its ephemeral port, the config,
 /// the pure peer state machine, the lockstep session, the outbound seq counter, the stats,
 /// the peer routes, the scripted own-word queue and the W3 recovery state holder (opt-in;
-/// inert until ntl_recovery_enable). Constructed only through ntl_open, consumed only through
+/// inert until ntl_recovery_enable), plus the W4 session lifecycle holder (opt-in; inert until
+/// ntl_session_enable). Constructed only through ntl_open, consumed only through
 /// ntl_close (linear-fd discipline, O-7).
 pub struct NtlDriver {
     pub fd: std.os.Fd
@@ -110,6 +118,7 @@ pub struct NtlDriver {
     pub routes: Vec<NtlPeerRoute>
     pub own_queue: Vec<NtlQueuedWord>
     pub rec: NtlRecovery
+    pub sess: NtlLifecycle
 }
 
 /// Deque the scripted own word for a tick (exact-tick lookup, position-preserving rebuild on
@@ -255,6 +264,13 @@ priv fn ntl_dispatch_frame(mut drv: NtlDriver, kind: u64, seq: u64, tick: u64, l
         if !drv.rec.enabled { return true }
         return ntl_recovery_on_resync(mut drv, tick, lanes, src)
     }
+    // W4 session lifecycle activation: type 8 dispatches into the session layer behind the
+    // enabled gate; with the layer disabled the frame counts (the W1 count-only pattern for
+    // types the driver does not dispatch - inert when disabled, neutrality by construction).
+    if kind == NTL_TYPE_SESSION {
+        if !drv.sess.enabled { return true }
+        return ntl_lifecycle_on_frame(mut drv, tick, lanes, src)
+    }
     // STATE_REQ / STATE_RES / DESYNC_REPORT (inbound) / PING-PONG: parse-and-count only
     // (the recovery layer emits DESYNC_REPORT on simulation divergence; field-level naming via
     // STATE_REQ/STATE_RES is a recorded W3 gap).
@@ -293,6 +309,10 @@ pub fn ntl_open(move cfg: NtlConfig) -> Option<NtlDriver> needs { std.sys.Net } 
             }
             let peers: NtlPeerConn = ntl_peer_new(cfg.local_id, cfg.delay, cfg.timeout_ns)
             let session: niubee.runtime.LockSession = niubee.runtime.ls_new(cfg.seed)
+            // W4 session lifecycle placeholder: seeded from the fresh lockstep world (interval =
+            // the validated beat cadence; member identity = the local peer id). REPLACED at
+            // ntl_session_enable with one seeded from the CURRENT world (see net_lifecycle.blood).
+            let sess: NtlLifecycle = ntl_lifecycle_new(session.s.world, cfg.beat_interval, cfg.local_id)
             let drv: NtlDriver = NtlDriver {
                 fd: fd,
                 port: port_out.to_u16(),
@@ -312,6 +332,7 @@ pub fn ntl_open(move cfg: NtlConfig) -> Option<NtlDriver> needs { std.sys.Net } 
                 routes: Vec.new<NtlPeerRoute>(),
                 own_queue: Vec.new<NtlQueuedWord>(),
                 rec: ntl_recovery_new(),
+                sess: sess,
             }
             return Option.Some(drv)
         },
@@ -415,6 +436,13 @@ pub fn ntl_poll_once(mut drv: NtlDriver) -> u64 needs { std.sys.Net, std.sys.Clo
             }
         }
     }
+    // W4 session lifecycle hooks (opt-in gate; inert when disabled): the O-8 transition monitor
+    // + the auto-JOIN edge. Runs EVERY cycle including snap-cooldown cycles (the hooks are
+    // edge/level-based and never touch the scripted queue - the cooldown below pauses GATING
+    // only), before the gating loop so registration lands at the pre-step authoritative tick.
+    if drv.sess.enabled {
+        ntl_lifecycle_poll_hooks(mut drv)
+    }
     // W3 snap cooldown (empirically pinned by the Layer-2 recovery demo): a recovery snap
     // mid-drain re-anchors the execution tick DOWN to the disputed beat, but the scripted
     // own-word queue was topped up against the PRE-snap execution tick - the re-executed
@@ -476,6 +504,13 @@ pub fn ntl_poll_once(mut drv: NtlDriver) -> u64 needs { std.sys.Net, std.sys.Clo
             let (l, r, j, jh) = niubee.runtime.net_input_unpack(lanes[0])
             niubee.runtime.ls_step(mut drv.session, niubee.runtime.Input { left: l, right: r, jump: j, jump_held: jh })
             drv.stats.steps = drv.stats.steps + 1u64
+            // W4 session layer: step the session world with the SAME merged word (the parallel
+            // deterministic world - bit-copy parity with the lockstep world while single-level;
+            // the record-after-step cadence fills the catch-up history). Halted after an O-8
+            // level transition (fail-closed freeze: the history stops at the transition point).
+            if drv.sess.enabled && !drv.sess.halted {
+                niubee.runtime.nsl_step(mut drv.sess.sess, niubee.runtime.Input { left: l, right: r, jump: j, jump_held: jh })
+            }
             // W3 pulse publication on a newly recorded beat (the detection channel; Q-1 default
             // 5 keeps the full slice exchange off the periodic path).
             if drv.rec.enabled && drv.routes.len() > 0u64 && drv.session.beat.beats.len() > beats_before {

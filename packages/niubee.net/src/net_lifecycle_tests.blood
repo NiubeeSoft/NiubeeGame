@@ -1,0 +1,827 @@
+namespace niubee.net
+
+// Session lifecycle Layer-1 tests (host-completion arc 2, wave W4; design-spec-net-transport-b1.md
+// §5 Layer 1, §6 W4). THE load-bearing headless proof of the session lifecycle over SimNet (ZERO
+// real sockets, CI-free, fully deterministic): two simulated peers run the full wire-driven
+// lifecycle - auto-JOIN registration, mirrored catch-up (history walk via sss_world_at), a
+// mid-match departure, a grace-window reconnect that RETAINS the sync position, a resume catch-up,
+// a second departure past NSL_GRACE_TICKS whose position DROPS to the sentinel, and a fresh
+// re-anchor catch-up - with the cross-process convergence witnesses (mirrored-walk fingerprint
+// equality, registry record equality on the content-derived fields) pinned element-wise. Plus the
+// neutrality control (disabled layer counts type-8 frames with zero mutation), the O-8 transition
+// halt witness, the determinism axis and the fail-closed refusal matrix. Every test runs under the
+// spec's uniform provide set; every assertion is element-wise (no folded hashes); the wall clock
+// is the virtual SimClock.
+//
+// Timing-pin discipline (the W2 F2 lesson): timing-derived registry fields (join_tick/depart_tick/
+// last_seen) carry BOUNDED-SKEW pins (the arrival-skew window), never exact cross-process
+// equality; the content-derived fields (sync_tick targets, active flags, member ids, catch-up
+// fingerprints, grace latches) pin EXACTLY - they are functions of the scripted schedule, not of
+// arrival timing.
+
+/// Shared match parameters for the lifecycle tests (the W3 fixture shape; generous timeout so no
+/// natural D5 timeout fires - the healthy-wire path only).
+const NTL_LS_SEED: u64 = 42u64
+const NTL_LS_ROOM: str = "w4-room"
+const NTL_LS_DELAY: u64 = 2u64
+const NTL_LS_BEAT_INTERVAL: u64 = 10u64
+const NTL_LS_TIMEOUT_NS: u64 = 1000000000000u64
+
+/// The scenario horizon (past the last catch-up target 110 + resume margin; the history buffer
+/// at interval 10 holds 16 snapshots = 160 ticks wide, so every target stays resident).
+const NTL_LS_TICKS: u64 = 140u64
+
+/// The mirrored catch-up targets (absolute multiples of the recording interval - the history's
+/// residency grid).
+const NTL_LS_CATCH1: u64 = 20u64
+const NTL_LS_CATCH2: u64 = 50u64
+const NTL_LS_CATCH3: u64 = 110u64
+
+/// The scripted lifecycle trigger ticks (the initiator side's execution clock): depart at 40,
+/// reconnect within the grace window at 55 (gap 15 < NSL_GRACE_TICKS 30), depart again at 70,
+/// reconnect PAST the window at 120 (gap 50 > 30). The margins absorb the greedy batch-step
+/// overshoot (the W2 F2 lesson) without ever crossing a grace boundary.
+const NTL_LS_LEAVE1: u64 = 40u64
+const NTL_LS_RECONNECT1: u64 = 55u64
+const NTL_LS_LEAVE2: u64 = 70u64
+const NTL_LS_RECONNECT2: u64 = 120u64
+
+/// The asymmetric input lanes (the W3 clean-baseline shape): the host-side word 2 (right-held)
+/// merges with the dial-side idle 0 - the applied history carries word 2 on both sides.
+const NTL_LS_WORD_HOST: u64 = 2u64
+const NTL_LS_WORD_DIAL: u64 = 0u64
+
+/// Bounded-skew window for the timing-derived registry fields (arrival skew under alternating
+/// polls / loopback processes; generous above any observed skew, tight enough to stay meaningful).
+const NTL_LS_SKEW: u64 = 8u64
+
+// Fixture: a valid lifecycle-test config for the given local peer id.
+priv fn ntl_ls_cfg(local_id: u64) -> NtlConfig {
+    return NtlConfig {
+        addr: std.sys.SocketAddr.localhost(0u16),
+        seed: NTL_LS_SEED,
+        room_hash: ntl_room_hash(NTL_LS_ROOM),
+        delay: NTL_LS_DELAY,
+        beat_interval: NTL_LS_BEAT_INTERVAL,
+        timeout_ns: NTL_LS_TIMEOUT_NS,
+        local_id: local_id,
+    }
+}
+
+// Fixture: top up the scripted own-word queue from the current execution tick to the horizon
+// (stale and duplicate refusals are silently skipped - the queue-gap cover).
+priv fn ntl_ls_topup(mut drv: NtlDriver, word: u64) {
+    let t: u64 = drv.peers.exec_tick
+    while t < NTL_LS_TICKS {
+        let _q: bool = ntl_queue_own_word(mut drv, t, word)
+        t = t + 1u64
+    }
+}
+
+// Fixture: handshake two opened drivers (queue-first, the W1 T3 ordering that keeps the
+// single-process SimNet path timeout-free). Asserts both joined.
+priv fn ntl_ls_handshake(mut da: NtlDriver, mut db: NtlDriver) needs { std.sys.Net, std.sys.Clock } {
+    let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(da.port)
+    let addr_b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(db.port)
+    let _sa: bool = ntl_send_match_start(mut da, addr_b)
+    let _sb: bool = ntl_send_match_start(mut db, addr_a)
+    let iter: u64 = 0u64
+    while iter < 100u64 && (da.stats.handshakes < 1u64 || db.stats.handshakes < 1u64) {
+        let _pa: u64 = ntl_poll_once(mut da)
+        let _pb: u64 = ntl_poll_once(mut db)
+        iter = iter + 1u64
+    }
+    assert da.stats.handshakes == 1u64
+    assert db.stats.handshakes == 1u64
+}
+
+// Fixture: one poll-pair cycle with top-up (the scenario loop's body).
+priv fn ntl_ls_cycle(mut da: NtlDriver, mut db: NtlDriver, wa: u64, wb: u64) needs { std.sys.Net, std.sys.Clock } {
+    ntl_ls_topup(mut da, wa)
+    ntl_ls_topup(mut db, wb)
+    let _pa: u64 = ntl_poll_once(mut da)
+    let _pb: u64 = ntl_poll_once(mut db)
+}
+
+test "net-lifecycle: session payload layouts round-trip and refusals are fail-closed" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Op constants pinned (the wire layout contract).
+        assert NTLS_OP_JOIN == 0u64
+        assert NTLS_OP_LEAVE == 1u64
+        assert NTLS_OP_RECONNECT == 2u64
+        assert NTLS_OP_CATCHUP == 3u64
+        assert NTLS_OP_MAX == 3u64
+        assert NTL_TYPE_SESSION == 8u64
+        assert NTL_SESSION_LANES == 3u64
+        // Round-trip through the codec: pack a SESSION frame, parse it back.
+        let lanes: Vec<u64> = ntl_payload_session(NTLS_OP_CATCHUP, 5u64, 110u64)
+        assert lanes.len() == 3u64
+        let frame: Vec<u8> = ntl_frame_pack(NTL_TYPE_SESSION, 7u64, 99u64, lanes.clone())
+        assert frame.len() > 0u64
+        let parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(frame.view_of())
+        assert parsed.is_some()
+        if parsed is Option.Some(t) {
+            assert t.0 == NTL_TYPE_SESSION
+            assert t.1 == 7u64
+            assert t.2 == 99u64
+            let up: Option<(u64, u64, u64)> = ntl_session_unpack(t.3)
+            assert up.is_some()
+            if up is Option.Some(u) {
+                assert u.0 == NTLS_OP_CATCHUP
+                assert u.1 == 5u64
+                assert u.2 == 110u64
+            }
+        }
+        // Layout refusals: 0, 1, 2 and 4 lanes all refuse .None (fail-closed, zero mutation).
+        assert ntl_session_unpack(Vec.new<u64>()).is_none()
+        let one: Vec<u64> = Vec.new<u64>()
+        one.push(0u64)
+        assert ntl_session_unpack(one).is_none()
+        let two: Vec<u64> = Vec.new<u64>()
+        two.push(0u64)
+        two.push(1u64)
+        assert ntl_session_unpack(two).is_none()
+        let four: Vec<u64> = ntl_payload_session(0u64, 1u64, 2u64)
+        four.push(3u64)
+        assert ntl_session_unpack(four).is_none()
+        // Codec extension boundaries: type 8 packs+parses; type 9 packs empty and refuses.
+        let ok_frame: Vec<u8> = ntl_frame_pack(NTL_TYPE_SESSION, 0u64, 0u64, ntl_payload_session(NTLS_OP_JOIN, 3u64, 0u64))
+        let ok_parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(ok_frame.view_of())
+        assert ok_parsed.is_some()
+        if ok_parsed is Option.Some(t2) { assert t2.0 == NTL_TYPE_SESSION }
+        let bad_frame: Vec<u8> = ntl_frame_pack(NTL_TYPE_SESSION + 1u64, 0u64, 0u64, Vec.new<u64>())
+        assert bad_frame.len() == 0u64
+    }
+}
+
+test "net-lifecycle: two simulated peers run the full session lifecycle over SimNet" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let cfg_a: NtlConfig = ntl_ls_cfg(1u64)
+        let cfg_b: NtlConfig = ntl_ls_cfg(2u64)
+        let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+        let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+        if da_r.is_none() || db_r.is_none() { assert false }
+        match move da_r {
+            Option.Some(da) => match move db_r {
+                Option.Some(db) => {
+                    // Queue-first (the W1 T3 ordering), handshake, then enable the lifecycle.
+                    let t: u64 = 0u64
+                    while t < NTL_LS_TICKS {
+                        assert ntl_queue_own_word(mut da, t, NTL_LS_WORD_HOST)
+                        assert ntl_queue_own_word(mut db, t, NTL_LS_WORD_DIAL)
+                        t = t + 1u64
+                    }
+                    ntl_ls_handshake(mut da, mut db)
+                    assert ntl_session_enable(mut da)
+                    assert ntl_session_enable(mut db)
+                    assert ntl_session_enable(mut da) // idempotent
+                    let iter: u64 = 0u64
+                    // --- Phase 1: run to 20 steps; mirrored catch-up at 20 (the late-join anchor).
+                    // The DEPARTING member (B, id 2) initiates every lifecycle op: its local walk
+                    // advances its own member-2 record and the mirrored broadcast advances A's copy.
+                    while iter < 8000u64 && !(da.stats.steps >= NTL_LS_CATCH1 && db.stats.steps >= NTL_LS_CATCH1) {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        iter = iter + 1u64
+                    }
+                    assert da.stats.steps >= NTL_LS_CATCH1
+                    assert db.stats.steps >= NTL_LS_CATCH1
+                    let c1: Option<u64> = ntl_session_catchup(mut db, NTL_LS_CATCH1)
+                    assert c1.is_some()
+                    let fp1: u64 = c1 ?? 0u64
+                    let w1: u64 = 0u64
+                    while w1 < 4000u64 && da.sess.catchups_in < 1u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        w1 = w1 + 1u64
+                    }
+                    assert da.sess.catchups_in == 1u64
+                    // The convergence witness: the mirrored walk reconstructs the SAME world.
+                    assert da.sess.last_catchup_fp == fp1
+                    assert da.sess.last_catchup_tick == NTL_LS_CATCH1
+                    // Registry skeleton: both members active on both sides (auto-JOIN symmetric).
+                    let m1a: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(da.sess.sess, 1u64)
+                    let m2a: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(da.sess.sess, 2u64)
+                    let m1b: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(db.sess.sess, 1u64)
+                    let m2b: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(db.sess.sess, 2u64)
+                    assert m1a.is_some() && m2a.is_some() && m1b.is_some() && m2b.is_some()
+                    if m1a is Option.Some(x) { assert x.member_id == 1u64 && x.active }
+                    if m2a is Option.Some(x) { assert x.member_id == 2u64 && x.active && x.sync_tick == NTL_LS_CATCH1 }
+                    if m1b is Option.Some(x) { assert x.member_id == 1u64 && x.active }
+                    if m2b is Option.Some(x) { assert x.member_id == 2u64 && x.active && x.sync_tick == NTL_LS_CATCH1 }
+                    // Local slot handles allocated on both sides (tombstone policy: slots are
+                    // LOCAL handles; member ids are the wire identity - never compare slots across).
+                    assert da.sess.local_slot < niubee.runtime.NSL_MAX_MEMBERS
+                    assert db.sess.local_slot < niubee.runtime.NSL_MAX_MEMBERS
+                    // --- Phase 2: depart at 40 (tombstone; the sync position is RETAINED).
+                    while iter < 8000u64 && da.stats.steps < NTL_LS_LEAVE1 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        iter = iter + 1u64
+                    }
+                    assert ntl_session_leave(mut db)
+                    let w2: u64 = 0u64
+                    while w2 < 4000u64 && da.sess.leaves_in < 1u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        w2 = w2 + 1u64
+                    }
+                    assert da.sess.leaves_in == 1u64
+                    let d2a: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(da.sess.sess, 2u64)
+                    let d2b: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(db.sess.sess, 2u64)
+                    if d2a is Option.Some(x) {
+                        assert !x.active
+                        assert x.sync_tick == NTL_LS_CATCH1 // retained in the tombstone
+                        assert x.depart_tick + NTL_LS_SKEW >= NTL_LS_LEAVE1
+                        assert x.depart_tick <= NTL_LS_LEAVE1 + NTL_LS_SKEW
+                    } else { assert false }
+                    if d2b is Option.Some(x) {
+                        assert !x.active
+                        assert x.sync_tick == NTL_LS_CATCH1
+                        assert x.depart_tick + NTL_LS_SKEW >= NTL_LS_LEAVE1 - NTL_LS_SKEW
+                    } else { assert false }
+                    // --- Phase 3: reconnect at 55 (gap 15 < grace 30): the position RETAINS.
+                    while iter < 8000u64 && da.stats.steps < NTL_LS_RECONNECT1 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        iter = iter + 1u64
+                    }
+                    assert ntl_session_reconnect(mut db)
+                    let w3: u64 = 0u64
+                    while w3 < 4000u64 && da.sess.reconnects_in < 1u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        w3 = w3 + 1u64
+                    }
+                    assert da.sess.reconnects_in == 1u64
+                    // The grace-retention latches (content-derived, race-free): BOTH sides latched.
+                    assert da.sess.grace_retained
+                    assert da.sess.grace_retained_sync == NTL_LS_CATCH1
+                    assert db.sess.grace_retained
+                    assert db.sess.grace_retained_sync == NTL_LS_CATCH1
+                    let r2a: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(da.sess.sess, 2u64)
+                    let r2b: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(db.sess.sess, 2u64)
+                    if r2a is Option.Some(x) { assert x.active && x.sync_tick == NTL_LS_CATCH1 } else { assert false }
+                    if r2b is Option.Some(x) { assert x.active && x.sync_tick == NTL_LS_CATCH1 } else { assert false }
+                    // --- Phase 4: resume catch-up at 50 (the history walk resumes the member).
+                    while iter < 8000u64 && da.stats.steps < NTL_LS_RECONNECT1 + 3u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        iter = iter + 1u64
+                    }
+                    let c2: Option<u64> = ntl_session_catchup(mut db, NTL_LS_CATCH2)
+                    assert c2.is_some()
+                    let fp2: u64 = c2 ?? 0u64
+                    let w4: u64 = 0u64
+                    while w4 < 4000u64 && da.sess.catchups_in < 2u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        w4 = w4 + 1u64
+                    }
+                    assert da.sess.catchups_in == 2u64
+                    assert da.sess.last_catchup_fp == fp2
+                    let s2a: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(da.sess.sess, 2u64)
+                    let s2b: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(db.sess.sess, 2u64)
+                    if s2a is Option.Some(x) { assert x.sync_tick == NTL_LS_CATCH2 } else { assert false }
+                    if s2b is Option.Some(x) { assert x.sync_tick == NTL_LS_CATCH2 } else { assert false }
+                    // --- Phase 5: depart again at 70.
+                    while iter < 8000u64 && da.stats.steps < NTL_LS_LEAVE2 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        iter = iter + 1u64
+                    }
+                    assert ntl_session_leave(mut db)
+                    let w5: u64 = 0u64
+                    while w5 < 4000u64 && da.sess.leaves_in < 2u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        w5 = w5 + 1u64
+                    }
+                    assert da.sess.leaves_in == 2u64
+                    // --- Phase 6: reconnect at 120 (gap 50 > grace 30): the position DROPS.
+                    while iter < 8000u64 && da.stats.steps < NTL_LS_RECONNECT2 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        iter = iter + 1u64
+                    }
+                    assert ntl_session_reconnect(mut db)
+                    let w6: u64 = 0u64
+                    while w6 < 4000u64 && da.sess.reconnects_in < 2u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        w6 = w6 + 1u64
+                    }
+                    assert da.sess.reconnects_in == 2u64
+                    // The stale-drop latches: BOTH sides latched the sentinel drop.
+                    assert da.sess.stale_dropped
+                    assert db.sess.stale_dropped
+                    let f2a: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(da.sess.sess, 2u64)
+                    let f2b: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(db.sess.sess, 2u64)
+                    if f2a is Option.Some(x) { assert x.active && x.sync_tick == niubee.runtime.NSL_UNSYNCED } else { assert false }
+                    if f2b is Option.Some(x) { assert x.active && x.sync_tick == niubee.runtime.NSL_UNSYNCED } else { assert false }
+                    // --- Phase 7: fresh re-anchor catch-up at 110.
+                    let c3: Option<u64> = ntl_session_catchup(mut db, NTL_LS_CATCH3)
+                    assert c3.is_some()
+                    let fp3: u64 = c3 ?? 0u64
+                    let w7: u64 = 0u64
+                    while w7 < 4000u64 && da.sess.catchups_in < 3u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        w7 = w7 + 1u64
+                    }
+                    assert da.sess.catchups_in == 3u64
+                    assert da.sess.last_catchup_fp == fp3
+                    let g2a: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(da.sess.sess, 2u64)
+                    let g2b: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(db.sess.sess, 2u64)
+                    if g2a is Option.Some(x) { assert x.sync_tick == NTL_LS_CATCH3 } else { assert false }
+                    if g2b is Option.Some(x) { assert x.sync_tick == NTL_LS_CATCH3 } else { assert false }
+                    // --- Run to the horizon.
+                    while iter < 12000u64 && !(da.stats.steps >= NTL_LS_TICKS && db.stats.steps >= NTL_LS_TICKS) {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        iter = iter + 1u64
+                    }
+                    assert da.stats.steps >= NTL_LS_TICKS
+                    assert db.stats.steps >= NTL_LS_TICKS
+                    // --- Counter contract (element-wise, both sides; B initiates every op,
+                    // A applies every mirror - the out/in sides are role-split by design).
+                    assert da.sess.joins_out == 1u64
+                    assert da.sess.joins_in == 1u64
+                    assert da.sess.joins_dup == 0u64
+                    assert da.sess.leaves_out == 0u64
+                    assert da.sess.reconnects_out == 0u64
+                    assert da.sess.catchups_out == 0u64
+                    assert da.sess.leaves_in == 2u64
+                    assert da.sess.reconnects_in == 2u64
+                    assert da.sess.catchups_in == 3u64
+                    assert db.sess.joins_out == 1u64
+                    assert db.sess.joins_in == 1u64
+                    assert db.sess.leaves_out == 2u64
+                    assert db.sess.reconnects_out == 2u64
+                    assert db.sess.catchups_out == 3u64
+                    assert db.sess.leaves_in == 0u64
+                    assert db.sess.reconnects_in == 0u64
+                    assert db.sess.catchups_in == 0u64
+                    assert da.sess.catchup_refused == 0u64
+                    assert db.sess.catchup_refused == 0u64
+                    assert da.sess.op_refused == 0u64
+                    assert db.sess.op_refused == 0u64
+                    assert da.sess.transitions == 0u64
+                    assert db.sess.transitions == 0u64
+                    assert !da.sess.halted
+                    assert !db.sess.halted
+                    assert niubee.runtime.nsl_live_count(da.sess.sess) == 2u64
+                    assert niubee.runtime.nsl_live_count(db.sess.sess) == 2u64
+                    // --- World parity: the session world IS the lockstep world (bit-copy parity
+                    // by construction: seeded from it at enable, stepped with the same words).
+                    let spa: u64 = niubee.runtime.world_fingerprint(niubee.runtime.nsl_world(da.sess.sess))
+                    let lpa: u64 = niubee.runtime.world_fingerprint(da.session.s.world)
+                    assert spa == lpa
+                    let spb: u64 = niubee.runtime.world_fingerprint(niubee.runtime.nsl_world(db.sess.sess))
+                    let lpb: u64 = niubee.runtime.world_fingerprint(db.session.s.world)
+                    assert spb == lpb
+                    // --- Convergence: identical applied histories token-for-token over the whole
+                    // horizon and identical replayed worlds at the horizon (the W2 F2 shape).
+                    assert da.session.inputs.len() >= NTL_LS_TICKS
+                    assert db.session.inputs.len() >= NTL_LS_TICKS
+                    let k: u64 = 0u64
+                    while k < NTL_LS_TICKS {
+                        assert da.session.inputs[k] == db.session.inputs[k]
+                        k = k + 1u64
+                    }
+                    let wra: niubee.runtime.World = niubee.runtime.ls_replay(da.session, NTL_LS_TICKS).world
+                    let wrb: niubee.runtime.World = niubee.runtime.ls_replay(db.session, NTL_LS_TICKS).world
+                    assert niubee.runtime.world_fingerprint(wra) == niubee.runtime.world_fingerprint(wrb)
+                    // --- Healthy wire: no timeouts, no resync flag, nothing refused.
+                    assert da.stats.timeouts == 0u64
+                    assert db.stats.timeouts == 0u64
+                    assert !da.peers.resync_pending
+                    assert !db.peers.resync_pending
+                    assert da.stats.frames_refused == 0u64
+                    assert db.stats.frames_refused == 0u64
+                    ntl_close(move da)
+                    ntl_close(move db)
+                },
+                Option.None => { assert false },
+            },
+            Option.None => { assert false },
+        }
+    }
+}
+
+test "net-lifecycle: disabled layer is neutral - session frames count-only, zero mutation" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let cfg_a: NtlConfig = ntl_ls_cfg(1u64)
+        let cfg_b: NtlConfig = ntl_ls_cfg(2u64)
+        let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+        let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+        if da_r.is_none() || db_r.is_none() { assert false }
+        match move da_r {
+            Option.Some(da) => match move db_r {
+                Option.Some(db) => {
+                    let t: u64 = 0u64
+                    while t < 20u64 {
+                        let _qa: bool = ntl_queue_own_word(mut da, t, NTL_LS_WORD_HOST)
+                        let _qb: bool = ntl_queue_own_word(mut db, t, NTL_LS_WORD_DIAL)
+                        t = t + 1u64
+                    }
+                    ntl_ls_handshake(mut da, mut db)
+                    // NEITHER side enables the lifecycle layer.
+                    assert !da.sess.enabled
+                    assert !db.sess.enabled
+                    // Flush the handshake-phase stragglers (the scripted queue drains and the
+                    // wire quiets - the timeout horizon is generous, so nothing refills), then
+                    // verify quiescence before pinning exact counts.
+                    let q: u64 = 0u64
+                    while q < 200u64 {
+                        let _qa: u64 = ntl_poll_once(mut da)
+                        let _qb: u64 = ntl_poll_once(mut db)
+                        q = q + 1u64
+                    }
+                    let fi_check: u64 = da.stats.frames_in
+                    let _qs: u64 = ntl_poll_once(mut da)
+                    assert da.stats.frames_in == fi_check
+                    let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(da.port)
+                    // Two raw SESSION frames from the KNOWN route B: a well-formed JOIN for an
+                    // unknown member and a malformed (two-lane) payload. With the layer disabled
+                    // both COUNT (the W1 count-only dispatch pattern) and mutate NOTHING.
+                    let f1: Vec<u8> = ntl_frame_pack(NTL_TYPE_SESSION, 100u64, 10u64, ntl_payload_session(NTLS_OP_JOIN, 99u64, 0u64))
+                    let s1: Option<u64> = try {
+                        let n: u64 = std.sys.Net.send_to(db.fd, addr_a, f1.view_of())?
+                        Option.Some(n)
+                    } catch { _ => Option.None }
+                    assert s1.is_some()
+                    let f2: Vec<u8> = ntl_frame_pack(NTL_TYPE_SESSION, 101u64, 10u64, Vec.new<u64>())
+                    f2.push_u64_le(NTLS_OP_LEAVE)
+                    f2.push_u64_le(5u64)
+                    let s2: Option<u64> = try {
+                        let n: u64 = std.sys.Net.send_to(db.fd, addr_a, f2.view_of())?
+                        Option.Some(n)
+                    } catch { _ => Option.None }
+                    assert s2.is_some()
+                    let before_parsed: u64 = da.stats.frames_parsed
+                    let _p: u64 = ntl_poll_once(mut da)
+                    // Both counted as dispatched (the disabled-gate pattern), zero lifecycle state.
+                    assert da.stats.frames_parsed == before_parsed + 2u64
+                    assert da.sess.joins_in == 0u64
+                    assert da.sess.leaves_in == 0u64
+                    assert da.sess.op_refused == 0u64
+                    assert niubee.runtime.nsl_slot_count(da.sess.sess) == 0u64
+                    assert !da.sess.join_sent
+                    // The local ops refuse on the disabled gate (false/.None, zero mutation).
+                    assert !ntl_session_leave(mut da)
+                    assert !ntl_session_reconnect(mut da)
+                    assert ntl_session_catchup(mut da, 0u64).is_none()
+                    assert niubee.runtime.nsl_slot_count(da.sess.sess) == 0u64
+                    ntl_close(move da)
+                    ntl_close(move db)
+                },
+                Option.None => { assert false },
+            },
+            Option.None => { assert false },
+        }
+    }
+}
+
+test "net-lifecycle: O-8 transition detection halts session stepping fail-closed" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let cfg_a: NtlConfig = ntl_ls_cfg(1u64)
+        let cfg_b: NtlConfig = ntl_ls_cfg(2u64)
+        let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+        let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+        if da_r.is_none() || db_r.is_none() { assert false }
+        match move da_r {
+            Option.Some(da) => match move db_r {
+                Option.Some(db) => {
+                    let t: u64 = 0u64
+                    while t < 40u64 {
+                        let _qa: bool = ntl_queue_own_word(mut da, t, NTL_LS_WORD_HOST)
+                        let _qb: bool = ntl_queue_own_word(mut db, t, NTL_LS_WORD_DIAL)
+                        t = t + 1u64
+                    }
+                    ntl_ls_handshake(mut da, mut db)
+                    assert ntl_session_enable(mut da)
+                    assert ntl_session_enable(mut db)
+                    // Run to 20 steps (the history holds the seed + ticks 10/20 snapshots).
+                    let iter: u64 = 0u64
+                    while iter < 4000u64 && !(da.stats.steps >= 20u64 && db.stats.steps >= 20u64) {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        iter = iter + 1u64
+                    }
+                    assert da.stats.steps >= 20u64
+                    // White-box the level transition: kill every entity in A's lockstep world
+                    // (ENT_ZERO is dead) so session_complete fires and the NEXT ls_step advances
+                    // the level (ls_advance inside ls_step - the canonical rule). The session
+                    // layer must DETECT the rising level index and HALT fail-closed.
+                    let wa: niubee.runtime.World = da.session.s.world
+                    let e: u64 = 0u64
+                    while e < wa.ent_n {
+                        wa.ents[e] = niubee.runtime.ENT_ZERO
+                        e = e + 1u64
+                    }
+                    da.session.s.world = wa
+                    let h: u64 = 0u64
+                    while h < 4000u64 && da.sess.transitions < 1u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        h = h + 1u64
+                    }
+                    assert da.sess.transitions == 1u64
+                    assert da.sess.halted
+                    assert da.sess.level_seen == 1u64
+                    // The session world FROZE at the transition point while the lockstep continues.
+                    let frozen: u64 = niubee.runtime.nsl_tick(da.sess.sess)
+                    let steps_before: u64 = da.stats.steps
+                    let i2: u64 = 0u64
+                    while i2 < 200u64 && da.stats.steps < steps_before + 5u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        i2 = i2 + 1u64
+                    }
+                    assert da.stats.steps >= steps_before + 5u64
+                    assert niubee.runtime.nsl_tick(da.sess.sess) == frozen
+                    // Catch-up refuses post-halt (fail-closed: a frozen world is never served).
+                    let cr: Option<u64> = ntl_session_catchup(mut da, frozen + 10u64)
+                    assert cr.is_none()
+                    assert da.sess.catchup_refused >= 1u64
+                    // The registry STAYS usable post-halt: leave + reconnect still work (the
+                    // grace decision runs on the frozen tick - deterministic, elapsed 0).
+                    assert ntl_session_leave(mut da)
+                    let w3: u64 = 0u64
+                    while w3 < 4000u64 && db.sess.leaves_in < 1u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        w3 = w3 + 1u64
+                    }
+                    assert db.sess.leaves_in == 1u64
+                    assert ntl_session_reconnect(mut da)
+                    let w4: u64 = 0u64
+                    while w4 < 4000u64 && db.sess.reconnects_in < 1u64 {
+                        ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                        w4 = w4 + 1u64
+                    }
+                    assert db.sess.reconnects_in == 1u64
+                    let lm: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(da.sess.sess, 1u64)
+                    if lm is Option.Some(x) { assert x.active } else { assert false }
+                    // The B side never transitioned: its parity holds and its world kept stepping.
+                    assert db.sess.transitions == 0u64
+                    assert !db.sess.halted
+                    let spb: u64 = niubee.runtime.world_fingerprint(niubee.runtime.nsl_world(db.sess.sess))
+                    let lpb: u64 = niubee.runtime.world_fingerprint(db.session.s.world)
+                    assert spb == lpb
+                    // The A side's divergence is WITNESSED (session frozen at the level-0 era,
+                    // lockstep at level 1): the fingerprints differ - the halt made it visible
+                    // instead of masking it (the O-8 remainder: transition-aware anchoring).
+                    let spa: u64 = niubee.runtime.world_fingerprint(niubee.runtime.nsl_world(da.sess.sess))
+                    let lpa: u64 = niubee.runtime.world_fingerprint(da.session.s.world)
+                    assert spa != lpa
+                    // Transport convergence survived the white-box (histories stay identical -
+                    // the divergence is world-level, witnessed, not history-level).
+                    let kk: u64 = 0u64
+                    let hn: u64 = if da.session.inputs.len() < db.session.inputs.len() { da.session.inputs.len() } else { db.session.inputs.len() }
+                    while kk < hn {
+                        assert da.session.inputs[kk] == db.session.inputs[kk]
+                        kk = kk + 1u64
+                    }
+                    ntl_close(move da)
+                    ntl_close(move db)
+                },
+                Option.None => { assert false },
+            },
+            Option.None => { assert false },
+        }
+    }
+}
+
+test "net-lifecycle: determinism - identical lifecycle runs produce identical observables" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Two fresh runs of the SAME scripted lifecycle schedule.
+        let run1: (u64, u64, u64, u64, u64, u64, u64) = ntl_ls_run_scenario()
+        let run2: (u64, u64, u64, u64, u64, u64, u64) = ntl_ls_run_scenario()
+        // Element-wise identity: the three catch-up fingerprints, the final mirrored sync tick, the
+        // A-side transitions and both step counts.
+        assert run1.0 == run2.0
+        assert run1.1 == run2.1
+        assert run1.2 == run2.2
+        assert run1.3 == run2.3
+        assert run1.4 == run2.4
+        assert run1.5 == run2.5
+        assert run1.6 == run2.6
+    }
+}
+
+// Fixture: run the canonical lifecycle scenario once; return the observable tuple
+// (fp1, fp2, fp3, final mirrored sync tick, A transitions, A steps, B steps). Linear fds are
+// consumed here.
+priv fn ntl_ls_run_scenario() -> (u64, u64, u64, u64, u64, u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    let cfg_a: NtlConfig = ntl_ls_cfg(1u64)
+    let cfg_b: NtlConfig = ntl_ls_cfg(2u64)
+    let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+    let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+    if da_r.is_none() || db_r.is_none() { assert false }
+    match move da_r {
+        Option.Some(da) => match move db_r {
+            Option.Some(db) => {
+                let t: u64 = 0u64
+                while t < NTL_LS_TICKS {
+                    let _qa: bool = ntl_queue_own_word(mut da, t, NTL_LS_WORD_HOST)
+                    let _qb: bool = ntl_queue_own_word(mut db, t, NTL_LS_WORD_DIAL)
+                    t = t + 1u64
+                }
+                ntl_ls_handshake(mut da, mut db)
+                let _ea: bool = ntl_session_enable(mut da)
+                let _eb: bool = ntl_session_enable(mut db)
+                let iter: u64 = 0u64
+                while iter < 8000u64 && !(da.stats.steps >= NTL_LS_CATCH1 && db.stats.steps >= NTL_LS_CATCH1) {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    iter = iter + 1u64
+                }
+                let c1: Option<u64> = ntl_session_catchup(mut db, NTL_LS_CATCH1)
+                let fp1: u64 = c1 ?? 0u64
+                let w1: u64 = 0u64
+                while w1 < 4000u64 && da.sess.catchups_in < 1u64 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    w1 = w1 + 1u64
+                }
+                while iter < 8000u64 && da.stats.steps < NTL_LS_LEAVE1 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    iter = iter + 1u64
+                }
+                let _lv1: bool = ntl_session_leave(mut db)
+                let w2: u64 = 0u64
+                while w2 < 4000u64 && da.sess.leaves_in < 1u64 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    w2 = w2 + 1u64
+                }
+                while iter < 8000u64 && da.stats.steps < NTL_LS_RECONNECT1 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    iter = iter + 1u64
+                }
+                let _rc1: bool = ntl_session_reconnect(mut db)
+                let w3: u64 = 0u64
+                while w3 < 4000u64 && da.sess.reconnects_in < 1u64 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    w3 = w3 + 1u64
+                }
+                while iter < 8000u64 && da.stats.steps < NTL_LS_RECONNECT1 + 3u64 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    iter = iter + 1u64
+                }
+                let c2: Option<u64> = ntl_session_catchup(mut db, NTL_LS_CATCH2)
+                let fp2: u64 = c2 ?? 0u64
+                let w4: u64 = 0u64
+                while w4 < 4000u64 && da.sess.catchups_in < 2u64 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    w4 = w4 + 1u64
+                }
+                while iter < 8000u64 && da.stats.steps < NTL_LS_LEAVE2 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    iter = iter + 1u64
+                }
+                let _lv2: bool = ntl_session_leave(mut db)
+                let w5: u64 = 0u64
+                while w5 < 4000u64 && da.sess.leaves_in < 2u64 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    w5 = w5 + 1u64
+                }
+                while iter < 8000u64 && da.stats.steps < NTL_LS_RECONNECT2 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    iter = iter + 1u64
+                }
+                let _rc2: bool = ntl_session_reconnect(mut db)
+                let w6: u64 = 0u64
+                while w6 < 4000u64 && da.sess.reconnects_in < 2u64 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    w6 = w6 + 1u64
+                }
+                let c3: Option<u64> = ntl_session_catchup(mut db, NTL_LS_CATCH3)
+                let fp3: u64 = c3 ?? 0u64
+                let w7: u64 = 0u64
+                while w7 < 4000u64 && da.sess.catchups_in < 3u64 {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    w7 = w7 + 1u64
+                }
+                while iter < 12000u64 && !(da.stats.steps >= NTL_LS_TICKS && db.stats.steps >= NTL_LS_TICKS) {
+                    ntl_ls_cycle(mut da, mut db, NTL_LS_WORD_HOST, NTL_LS_WORD_DIAL)
+                    iter = iter + 1u64
+                }
+                let m2b: Option<niubee.runtime.NslMember> = ntl_lifecycle_member(db.sess.sess, 2u64)
+                let sync_final: u64 = if m2b.is_some() { if m2b is Option.Some(x) { x.sync_tick } else { 0u64 } } else { 0u64 }
+                let tr: u64 = da.sess.transitions
+                let sa: u64 = da.stats.steps
+                let sb: u64 = db.stats.steps
+                ntl_close(move da)
+                ntl_close(move db)
+                return (fp1, fp2, fp3, sync_final, tr, sa, sb)
+            },
+            Option.None => { assert false },
+        },
+        Option.None => { assert false },
+    }
+    return (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+test "net-lifecycle: the refusal matrix is fail-closed with zero mutation" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // --- Pure receive-side matrix on a standalone driver with one white-boxed route.
+        let cfg: NtlConfig = ntl_ls_cfg(1u64)
+        let d_r: Option<NtlDriver> = ntl_open(move cfg)
+        if d_r.is_none() { assert false }
+        match move d_r {
+            Option.Some(d) => {
+                assert ntl_session_enable(mut d)
+                // White-box a route (peer id 7 at a discard port - sends land in the void; the
+                // matrix tests SEMANTIC refusals, not delivery).
+                d.routes.push(NtlPeerRoute { peer_id: 7u64, addr: std.sys.SocketAddr.localhost(9u16) })
+                let src: std.sys.SocketAddr = std.sys.SocketAddr.localhost(9u16)
+                // Unknown source refuses (route-level, no counter - mirrors the W3 rule).
+                let unk_src: std.sys.SocketAddr = std.sys.SocketAddr.localhost(10u16)
+                let before_refused: u64 = d.stats.frames_refused
+                let r0: bool = ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_JOIN, 5u64, 0u64), unk_src)
+                assert !r0
+                assert d.stats.frames_refused == before_refused // dispatch-level refusal accounting unchanged here (direct call)
+                assert d.sess.op_refused == 0u64
+                // Malformed layouts refuse (op_refused, zero registry mutation).
+                let bad1: Vec<u64> = Vec.new<u64>()
+                bad1.push(NTLS_OP_LEAVE)
+                assert !ntl_lifecycle_on_frame(mut d, 0u64, bad1, src)
+                let bad2: Vec<u64> = ntl_payload_session(9u64, 1u64, 0u64) // op above NTLS_OP_MAX
+                assert !ntl_lifecycle_on_frame(mut d, 0u64, bad2, src)
+                assert d.sess.op_refused == 2u64
+                assert niubee.runtime.nsl_slot_count(d.sess.sess) == 0u64
+                // Register members 5 and 6 white-box (the receive-side JOIN path needs a live
+                // member to exercise the state machine against).
+                let j5: Option<u64> = niubee.runtime.nsl_join(mut d.sess.sess, 5u64)
+                assert j5.is_some()
+                let j6: Option<u64> = niubee.runtime.nsl_join(mut d.sess.sess, 6u64)
+                assert j6.is_some()
+                // JOIN of an already-ACTIVE member: idempotent success (joins_dup, no mutation).
+                let dup_r: bool = ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_JOIN, 5u64, 0u64), src)
+                assert dup_r
+                assert d.sess.joins_dup == 1u64
+                assert niubee.runtime.nsl_slot_count(d.sess.sess) == 2u64
+                // JOIN of the sentinel id refuses (unrepresentable identity).
+                let sent_r: bool = ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_JOIN, NTLC_NO_PEER, 0u64), src)
+                assert !sent_r
+                assert d.sess.op_refused == 3u64
+                // LEAVE of an unknown member refuses; LEAVE of a live member succeeds; double
+                // LEAVE refuses (zero mutation on the refusal).
+                assert !ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_LEAVE, 99u64, 0u64), src)
+                assert d.sess.op_refused == 4u64
+                assert ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_LEAVE, 5u64, 0u64), src)
+                assert d.sess.leaves_in == 1u64
+                assert !ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_LEAVE, 5u64, 0u64), src)
+                assert d.sess.op_refused == 5u64
+                // JOIN of a DEPARTED member refuses (a returning member must RECONNECT).
+                assert !ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_JOIN, 5u64, 0u64), src)
+                assert d.sess.op_refused == 6u64
+                // RECONNECT of an unknown member refuses; of a departed member succeeds; of an
+                // ACTIVE member refuses (out of contract).
+                assert !ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_RECONNECT, 98u64, 0u64), src)
+                assert d.sess.op_refused == 7u64
+                assert ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_RECONNECT, 5u64, 0u64), src)
+                assert d.sess.reconnects_in == 1u64
+                assert !ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_RECONNECT, 5u64, 0u64), src)
+                assert d.sess.op_refused == 8u64
+                // CATCHUP of an unknown member refuses; of a tick the history does not hold
+                // refuses (catchup_refused); of the seed tick succeeds (the history holds it).
+                assert !ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_CATCHUP, 97u64, 0u64), src)
+                assert d.sess.op_refused == 9u64
+                assert !ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_CATCHUP, 6u64, 7u64), src)
+                assert d.sess.catchup_refused == 1u64
+                let seed_tick: u64 = niubee.runtime.nsl_latest_tick(d.sess.sess)
+                assert ntl_lifecycle_on_frame(mut d, 0u64, ntl_payload_session(NTLS_OP_CATCHUP, 6u64, seed_tick), src)
+                assert d.sess.catchups_in == 1u64
+                assert d.sess.last_catchup_tick == seed_tick
+                // --- Local-op matrix (the public API surface).
+                // The local member is unregistered (no auto-JOIN fired: no inbound traffic past
+                // the watermark) - leave/reconnect/catchup all refuse.
+                assert !ntl_session_leave(mut d)
+                assert !ntl_session_reconnect(mut d)
+                assert ntl_session_catchup(mut d, seed_tick).is_none()
+                // White-box the local member registration, then exercise the local lifecycle.
+                let jl: Option<u64> = niubee.runtime.nsl_join(mut d.sess.sess, 1u64)
+                assert jl.is_some()
+                if jl is Option.Some(sl) { d.sess.local_slot = sl }
+                assert ntl_session_leave(mut d) // emits into the void (succeeds), applies locally
+                assert d.sess.leaves_out == 1u64
+                assert !ntl_session_leave(mut d) // double leave refuses (precheck)
+                assert d.sess.leaves_out == 1u64
+                assert ntl_session_reconnect(mut d)
+                assert d.sess.reconnects_out == 1u64
+                assert !ntl_session_reconnect(mut d) // reconnect-of-active refuses (precheck)
+                assert d.sess.reconnects_out == 1u64
+                // The local catch-up walks the seed snapshot (the history holds it).
+                let lc: Option<u64> = ntl_session_catchup(mut d, seed_tick)
+                assert lc.is_some()
+                assert d.sess.catchups_out == 1u64
+                // An unrecorded tick refuses (zero mutation on the refusal).
+                let lr: Option<u64> = ntl_session_catchup(mut d, seed_tick + 7u64)
+                assert lr.is_none()
+                assert d.sess.catchups_out == 1u64
+                ntl_close(move d)
+            },
+            Option.None => { assert false },
+        }
+        // --- Disabled-gate refusals on a fresh driver.
+        let cfg2: NtlConfig = ntl_ls_cfg(3u64)
+        let d2_r: Option<NtlDriver> = ntl_open(move cfg2)
+        if d2_r.is_none() { assert false }
+        match move d2_r {
+            Option.Some(d2) => {
+                assert !d2.sess.enabled
+                assert !ntl_session_leave(mut d2)
+                assert !ntl_session_reconnect(mut d2)
+                assert ntl_session_catchup(mut d2, 0u64).is_none()
+                assert d2.sess.leaves_out == 0u64
+                assert d2.sess.reconnects_out == 0u64
+                assert d2.sess.catchups_out == 0u64
+                ntl_close(move d2)
+            },
+            Option.None => { assert false },
+        }
+    }
+}

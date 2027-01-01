@@ -123,8 +123,11 @@ test "net-wire: oversized frames refuse at the parse ceiling" {
 
 test "net-wire: unknown-type frames refuse" {
     provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
-        // Every type byte above NTL_TYPE_PING refuses, sampled across the byte range.
-        let t: u64 = NTL_TYPE_PING + 1u64
+        // Every type byte above the locked range refuses, sampled across the byte range.
+        // W4 note: the locked range extended from NTL_TYPE_PING (7) to NTL_TYPE_SESSION (8);
+        // the sampling floor moves with it - the refusal INTENT (unknown types never parse)
+        // is unchanged, only the known/unknown boundary evolved with the protocol.
+        let t: u64 = NTL_TYPE_SESSION + 1u64
         while t < 256u64 {
             let frame: Vec<u8> = Vec.new<u8>()
             frame.push_byte(t.to_u8())
@@ -167,8 +170,9 @@ test "net-wire: misaligned payloads refuse" {
 
 test "net-wire: pack refusals yield the empty frame" {
     provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
-        // Kind above the locked range: the empty frame (parse always refuses it).
-        let bad_kind: Vec<u8> = ntl_frame_pack(NTL_TYPE_PING + 1u64, 0u64, 0u64, Vec.new<u64>())
+        // Kind above the locked range (W4-extended to NTL_TYPE_SESSION): the empty frame
+        // (parse always refuses it).
+        let bad_kind: Vec<u8> = ntl_frame_pack(NTL_TYPE_SESSION + 1u64, 0u64, 0u64, Vec.new<u64>())
         assert bad_kind.len() == 0u64
         let reparse: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(bad_kind.view_of())
         assert reparse.is_none()
@@ -302,11 +306,13 @@ test "net-wire: idle word and protocol constants pinned against the kernel codec
         assert NTL_TYPE_DESYNC_REPORT == 5u64
         assert NTL_TYPE_RESYNC == 6u64
         assert NTL_TYPE_PING == 7u64
+        assert NTL_TYPE_SESSION == 8u64
         assert NTL_MATCH_START_LANES == 9u64
         assert NTL_INPUT_LANES == 1u64
         assert NTL_DESYNC_LANES == 6u64
         assert NTL_RESYNC_LANES == 3u64
         assert NTL_PINGPONG_LANES == 2u64
+        assert NTL_SESSION_LANES == 3u64
     }
 }
 

@@ -1,0 +1,468 @@
+namespace niubee.net
+
+// Session lifecycle layer (host-completion arc 2, wave W4; design-spec-net-transport-b1.md §6 W4,
+// D3 type 8, D7). Wires the runtime net_session.blood registry (nsl_* - the join/leave/reconnect
+// member registry with tombstone-not-slot-reuse, grace-window resume and history-walk catch-up)
+// into the driver, completing net transport v1. The layer is OPT-IN (ntl_session_enable): with
+// the layer disabled every new branch stays cold and the driver behavior is bit-identical to
+// W1/W2/W3 (the W3 rec-gate precedent; the W2 structural witness pins stay green untouched).
+//
+// THE SESSION ANCHOR (spec §6 W4: "MATCH_START carries the session anchor"): the MATCH_START
+// handshake IS the anchor carrier - its field-by-field validated parameters (D3 refuse-loudly)
+// ARE the session anchor: seed + room_hash name the logical session identity, beat_interval is
+// the history-recording cadence, start_tick names the epoch origin and peer_id is the member
+// identity (validated DIFFERENT across peers, so two handshaked peers are provably two distinct
+// members of one anchored session). The lifecycle layer derives everything from the validated
+// config; no separate anchor frame is needed (a redundant one was considered and rejected - the
+// handshake already refuses any parameter mismatch loudly, which is stronger than an
+// post-handshake agreement message).
+//
+// WIRE SURFACE (type 8, fixed three-lane payload [op, a, b]; op constants below):
+//   JOIN      [0][member_id][0]        - register a member (auto-JOIN edge: fires once a route
+//                                        exists AND peer traffic past the enable watermark has
+//                                        been observed - the enable-skew loss window closed).
+//   LEAVE     [1][member_id][0]        - depart (tombstone; sync position retained for grace).
+//   RECONNECT [2][member_id][0]        - return (grace-window resume OR fresh re-anchor, decided
+//                                        by the runtime registry against the authoritative tick).
+//   CATCHUP   [3][member_id][tick]     - MIRRORED catch-up: the initiator walks its own history
+//                                        (nsl_catchup -> sss_world_at) and broadcasts the target
+//                                        so every peer applies the SAME walk on its copy of the
+//                                        member record - the cross-process fingerprint equality
+//                                        is the convergence witness.
+// Session frames ride OUTSIDE the INPUT seq-reorder stream (seq 0, seq_out untouched - the W3
+// seq-space rule); v1 has no reorder for them (loopback/SimNet deliver in order; a lost op is a
+// visible refusal counter, never silent corruption - recorded limitation).
+//
+// COMPOSITION (D2 purity - the runtime is composed over, never modified): the registry IS a
+// runtime NslSession (nsl_new/nsl_join/nsl_leave/nsl_reconnect/nsl_catchup/nsl_step); the
+// catch-up source IS the runtime statesync history buffer (sss_record/sss_world_at via nsl_step's
+// record-after-step cadence); the world parity pin (session-world fingerprint == lockstep-world
+// fingerprint) holds by construction while single-level: the session holder is seeded from the
+// CURRENT lockstep world at enable and stepped with the SAME merged input word every tick, so
+// the two worlds are bit-copies diverging only by the shared input sequence.
+//
+// O-8 (transition-aware beat anchoring - the W3-recorded single-level assumption): the layer
+// DETECTS a level transition (the lockstep level index rising under it), witnesses it (transitions
+// counter + transition_tick) and HALTS its world stepping fail-closed: the history freezes at the
+// transition point, every catch-up refuses (a frozen level-0-era world is never served as
+// authoritative), while the registry stays usable (leave/reconnect remain deterministic on the
+// frozen tick). The REMAINDER - transition-aware beat ANCHORING (epoch-tagged beats/history,
+// re-anchored cadence across the reset) - needs runtime-side support (nsl_step carries no advance
+// rule; the SsClient buffer is private) and stays open W5-options territory, recorded not hidden.
+//
+// Every failure path is fail-closed: refusals are counters and .None/false values with zero
+// mutation on the refusal paths, a dead peer is a timeout event elsewhere, nothing traps. The wall
+// clock never enters this layer (the registry is tick-driven by design; design call 7).
+
+/// Lifecycle op: register a member (payload [0][member_id][0]).
+pub const NTLS_OP_JOIN: u64 = 0u64
+
+/// Lifecycle op: depart (payload [1][member_id][0]).
+pub const NTLS_OP_LEAVE: u64 = 1u64
+
+/// Lifecycle op: return within/past the grace window (payload [2][member_id][0]).
+pub const NTLS_OP_RECONNECT: u64 = 2u64
+
+/// Lifecycle op: mirrored catch-up (payload [3][member_id][target_tick]).
+pub const NTLS_OP_CATCHUP: u64 = 3u64
+
+/// Highest legal op byte (the unpack validator's bound; fail-closed above it).
+pub const NTLS_OP_MAX: u64 = 3u64
+
+/// The lifecycle holder (W4 frozen shape): the opt-in gate, the runtime session holder, the local
+/// member identity and slot, the edge-triggered auto-JOIN flag, the observable op counters
+/// (element-wise comparable, never folded hashes) and the O-8 transition witness. Constructed only
+/// through ntl_lifecycle_new (at ntl_open) and re-anchored only through ntl_session_enable.
+pub struct NtlLifecycle {
+    /// Opt-in gate: with false every lifecycle branch in the driver stays cold (neutrality).
+    pub enabled: bool
+    /// The runtime session holder (registry + authoritative world + statesync history).
+    pub sess: niubee.runtime.NslSession
+    /// The local member identity (the peer-id convention: cfg.local_id, validated different
+    /// across peers by the MATCH_START handshake).
+    pub member_id: u64
+    /// The local member's registry slot (niubee.runtime.NSL_MAX_MEMBERS until auto-JOIN lands).
+    pub local_slot: u64
+/// Edge-triggered auto-JOIN: consumed on the first poll cycle with a route present.
+pub join_sent: bool
+/// The driver's frames_in value AT ENABLE TIME: the auto-JOIN observation gate (below). The
+/// first inbound frame AFTER this watermark proves the peer is live in the session phase (its
+/// first INPUT emission follows its own enable), so the JOIN broadcast cannot land on a peer
+/// that has not enabled yet - the enable-skew loss window, closed without retries.
+pub frames_at_enable: u64
+    /// Ops emitted (per kind) and ops applied from peers (per kind), plus the idempotent
+    /// duplicate-JOIN count and the refusal counters (semantic vs catch-up-walk).
+    pub joins_out: u64
+    pub joins_in: u64
+    pub joins_dup: u64
+    pub leaves_out: u64
+    pub leaves_in: u64
+    pub reconnects_out: u64
+    pub reconnects_in: u64
+    pub catchups_out: u64
+    pub catchups_in: u64
+    pub catchup_refused: u64
+    pub op_refused: u64
+    /// Fingerprint + tick of the most recent catch-up reconstruction (the convergence witness;
+    /// on the receiver side this is the MIRRORED walk's result - cross-process equality pins it).
+    pub last_catchup_fp: u64
+    pub last_catchup_tick: u64
+    /// O-8 transition witness: the last observed lockstep level index, the transition counter,
+    /// the exec tick of the first transition and the fail-closed halt flag.
+    pub level_seen: u64
+    pub transitions: u64
+    pub transition_tick: u64
+    pub halted: bool
+    /// Grace-window latches (content-derived, race-free witnesses): set at RECONNECT APPLICATION
+    /// time by comparing the member's sync position before and after the runtime registry's
+    /// grace decision - `grace_retained` + `grace_retained_sync` when the position survived
+    /// (elapsed <= NSL_GRACE_TICKS), `stale_dropped` when it fell to the NSL_UNSYNCED sentinel
+    /// (elapsed past the window). Latching at application time (not post-hoc observation) makes
+    /// the witness immune to arrival-batch skew: both sides latch their own decision.
+    pub grace_retained: bool
+    pub grace_retained_sync: u64
+    pub stale_dropped: bool
+}
+
+/// Fresh lifecycle holder (constructed at ntl_open from the fresh lockstep world): disabled,
+/// local slot unallocated, no counters, no transition. Composes nsl_make's seeding semantics -
+/// the CONTRACT-VALID twin, so the caller MUST have validated interval >= 1 (ntl_open does;
+/// nsl_new's validating form is used again at enable). The placeholder holder is REPLACED at
+/// enable with one seeded from the CURRENT lockstep world (enabling mid-match seeds the history
+/// at the enable tick - documented behavior).
+pub fn ntl_lifecycle_new(w: niubee.runtime.World, interval: u64, member_id: u64) -> NtlLifecycle {
+    return NtlLifecycle {
+        enabled: false,
+        sess: niubee.runtime.nsl_make(w, interval),
+        member_id: member_id,
+        local_slot: niubee.runtime.NSL_MAX_MEMBERS,
+        join_sent: false,
+        frames_at_enable: 0u64,
+        joins_out: 0u64,
+        joins_in: 0u64,
+        joins_dup: 0u64,
+        leaves_out: 0u64,
+        leaves_in: 0u64,
+        reconnects_out: 0u64,
+        reconnects_in: 0u64,
+        catchups_out: 0u64,
+        catchups_in: 0u64,
+        catchup_refused: 0u64,
+        op_refused: 0u64,
+        last_catchup_fp: 0u64,
+        last_catchup_tick: 0u64,
+        level_seen: 0u64,
+        transitions: 0u64,
+        transition_tick: 0u64,
+        halted: false,
+        grace_retained: false,
+        grace_retained_sync: 0u64,
+        stale_dropped: false,
+    }
+}
+
+/// Slot index for a member id in the registry, or niubee.runtime.NSL_MAX_MEMBERS when unknown
+/// (the ntl_slot_index bound convention - real slots are always below the cap). Pure probe, zero
+/// mutation: the linear scan stays kernel-scale (NSL_MAX_MEMBERS = 12 slots maximum).
+pub fn ntl_lifecycle_slot_of(s: niubee.runtime.NslSession, member_id: u64) -> u64 {
+    let n: u64 = niubee.runtime.nsl_slot_count(s)
+    let i: u64 = 0u64
+    while i < n {
+        let m_r: Option<niubee.runtime.NslMember> = niubee.runtime.nsl_member(s, i)
+        if m_r.is_some() {
+            if m_r is Option.Some(m) {
+                if m.member_id == member_id { return i }
+            }
+        }
+        i = i + 1u64
+    }
+    return niubee.runtime.NSL_MAX_MEMBERS
+}
+
+/// Registry record lookup by member id (pure probe): .None when no slot holds the id. The record
+/// is Copy, so callers compare it element-wise field by field (never folded hashes).
+pub fn ntl_lifecycle_member(s: niubee.runtime.NslSession, member_id: u64) -> Option<niubee.runtime.NslMember> {
+    let slot: u64 = ntl_lifecycle_slot_of(s, member_id)
+    if slot == niubee.runtime.NSL_MAX_MEMBERS { return Option.None }
+    return niubee.runtime.nsl_member(s, slot)
+}
+
+/// Route index for a source address (NTLC_MAX_PEERS when unknown - the W3 ntl_recovery_route_index
+/// convention). Pure probe, zero mutation.
+priv fn ntl_lifecycle_route_index(drv: NtlDriver, src: std.sys.SocketAddr) -> u64 {
+    let i: u64 = 0u64
+    while i < drv.routes.len() {
+        if drv.routes[i].addr == src { return i }
+        i = i + 1u64
+    }
+    return NTLC_MAX_PEERS
+}
+
+/// Emit one lifecycle op to every known route (the broadcast emitter). Fail-closed per route
+/// (D7); returns false when no route was reached (zero local mutation by the caller's contract).
+/// Session frames ride the W3 seq-space rule: seq 0, seq_out untouched, counted in sends_out.
+priv fn ntl_lifecycle_emit(mut drv: NtlDriver, op: u64, a: u64, b: u64) -> bool needs { std.sys.Net } {
+    if drv.routes.len() == 0u64 { return false }
+    let lanes: Vec<u64> = ntl_payload_session(op, a, b)
+    let reached: u64 = ntl_emit_frame(mut drv, NTL_TYPE_SESSION, drv.peers.exec_tick, lanes)
+    return reached > 0u64
+}
+
+/// Enable the session lifecycle layer (opt-in gate): REPLACES the placeholder holder with one
+/// seeded from the CURRENT authoritative world (history seeds at the enable tick; enabling
+/// mid-match is legal - the buffer simply starts there), flips the gate and resets the local slot.
+/// Idempotent - enabling twice is a no-op success. Refuses (false) only when the runtime
+/// constructor refuses (interval zero - structurally unreachable past ntl_open's validation).
+pub fn ntl_session_enable(mut drv: NtlDriver) -> bool {
+    if drv.sess.enabled { return true }
+    let s_r: Option<niubee.runtime.NslSession> = niubee.runtime.nsl_new(drv.session.s.world, drv.cfg.beat_interval)
+    if s_r.is_none() { return false }
+    match move s_r {
+        Option.Some(s) => {
+            drv.sess.sess = s
+            drv.sess.enabled = true
+            drv.sess.local_slot = niubee.runtime.NSL_MAX_MEMBERS
+            // The observation watermark: the auto-JOIN fires on the first inbound frame past
+            // this point (peer liveness proof - see the field doc).
+            drv.sess.frames_at_enable = drv.stats.frames_in
+            return true
+        },
+        Option.None => {
+            return false
+        },
+    }
+}
+
+/// Dispatch one inbound SESSION frame (W4 activation of type 8): route gate, strict three-lane
+/// layout, op range, then the per-op handler. Unknown sources refuse (fail-closed drop, mirroring
+/// the INPUT/W3 routing rule); semantic refusals raise op_refused and return false (the driver
+/// counts them in frames_refused - visible, never silent). Returns true when the frame counted
+/// as dispatched (including the idempotent duplicate-JOIN success).
+pub fn ntl_lifecycle_on_frame(mut drv: NtlDriver, tick: u64, lanes: Vec<u64>, src: std.sys.SocketAddr) -> bool {
+    let ri: u64 = ntl_lifecycle_route_index(drv, src)
+    if ri == NTLC_MAX_PEERS { return false }
+    let p_r: Option<(u64, u64, u64)> = ntl_session_unpack(lanes)
+    if p_r.is_none() { drv.sess.op_refused = drv.sess.op_refused + 1u64; return false }
+    if p_r is Option.Some(p) {
+        let op: u64 = p.0
+        let a: u64 = p.1
+        let b: u64 = p.2
+        if op > NTLS_OP_MAX { drv.sess.op_refused = drv.sess.op_refused + 1u64; return false }
+        if op == NTLS_OP_JOIN { return ntl_lifecycle_on_join(mut drv, a) }
+        if op == NTLS_OP_LEAVE { return ntl_lifecycle_on_leave(mut drv, a) }
+        if op == NTLS_OP_RECONNECT { return ntl_lifecycle_on_reconnect(mut drv, a) }
+        return ntl_lifecycle_on_catchup(mut drv, a, b)
+    }
+    return false
+}
+
+/// JOIN handler: unknown member registers (the auto-JOIN arrival path); a known ACTIVE member is
+/// an idempotent success (joins_dup - no mutation, no refusal); a known DEPARTED member refuses
+/// (a returning member must use RECONNECT - the registry's tombstone policy made explicit on the
+/// wire). The sentinel member id refuses (unrepresentable identity, fail-closed).
+priv fn ntl_lifecycle_on_join(mut drv: NtlDriver, member_id: u64) -> bool {
+    if member_id == NTLC_NO_PEER { drv.sess.op_refused = drv.sess.op_refused + 1u64; return false }
+    let slot: u64 = ntl_lifecycle_slot_of(drv.sess.sess, member_id)
+    if slot == niubee.runtime.NSL_MAX_MEMBERS {
+        // Unknown member: register. nsl_join's own guards (full registry, defensive unknown-world)
+        // stay the single source of truth - a refusal here is zero-mutation and counted.
+        let j_r: Option<u64> = niubee.runtime.nsl_join(mut drv.sess.sess, member_id)
+        if j_r.is_none() { drv.sess.op_refused = drv.sess.op_refused + 1u64; return false }
+        drv.sess.joins_in = drv.sess.joins_in + 1u64
+        return true
+    }
+    let m_r: Option<niubee.runtime.NslMember> = niubee.runtime.nsl_member(drv.sess.sess, slot)
+    if m_r.is_some() {
+        if m_r is Option.Some(m) {
+            if m.active {
+                drv.sess.joins_dup = drv.sess.joins_dup + 1u64
+                return true
+            }
+            drv.sess.op_refused = drv.sess.op_refused + 1u64
+            return false
+        }
+    }
+    drv.sess.op_refused = drv.sess.op_refused + 1u64
+    return false
+}
+
+/// LEAVE handler: the tombstone path. Unknown member (leave-of-non-member) and double leave both
+/// refuse (nsl_leave's own guards stay the source of truth); success records the departure tick
+/// on the AUTHORITATIVE (local) clock and retains the sync position for the grace window.
+priv fn ntl_lifecycle_on_leave(mut drv: NtlDriver, member_id: u64) -> bool {
+    let slot: u64 = ntl_lifecycle_slot_of(drv.sess.sess, member_id)
+    if slot == niubee.runtime.NSL_MAX_MEMBERS { drv.sess.op_refused = drv.sess.op_refused + 1u64; return false }
+    let ok: bool = niubee.runtime.nsl_leave(mut drv.sess.sess, slot)
+    if !ok { drv.sess.op_refused = drv.sess.op_refused + 1u64; return false }
+    drv.sess.leaves_in = drv.sess.leaves_in + 1u64
+    return true
+}
+
+/// RECONNECT handler: the grace-window resume path. The runtime registry decides retention
+/// (elapsed <= NSL_GRACE_TICKS keeps the sync position; past it the position drops to the
+/// NSL_UNSYNCED sentinel for a fresh catch-up) against the LOCAL authoritative tick - the
+/// decision is content-derived, so both sides reach the same outcome under bounded arrival skew.
+/// Unknown member (reconnect-of-never-joined) and active slot (out of contract) refuse.
+priv fn ntl_lifecycle_on_reconnect(mut drv: NtlDriver, member_id: u64) -> bool {
+    let slot: u64 = ntl_lifecycle_slot_of(drv.sess.sess, member_id)
+    if slot == niubee.runtime.NSL_MAX_MEMBERS { drv.sess.op_refused = drv.sess.op_refused + 1u64; return false }
+    let pre_r: Option<niubee.runtime.NslMember> = niubee.runtime.nsl_member(drv.sess.sess, slot)
+    let pre_sync: u64 = if pre_r.is_some() { if pre_r is Option.Some(pm) { pm.sync_tick } else { niubee.runtime.NSL_UNSYNCED } } else { niubee.runtime.NSL_UNSYNCED }
+    let ok: bool = niubee.runtime.nsl_reconnect(mut drv.sess.sess, slot)
+    if !ok { drv.sess.op_refused = drv.sess.op_refused + 1u64; return false }
+    ntl_lifecycle_latch_reconnect(mut drv, slot, pre_sync)
+    drv.sess.reconnects_in = drv.sess.reconnects_in + 1u64
+    return true
+}
+
+/// Grace-latch helper (shared by the receive-side handler and the local reconnect op): compare
+/// the member's sync position after the registry's grace decision against the pre-apply value -
+/// retention latches (position survived, non-sentinel), stale-drop latches (position fell to the
+/// sentinel from a non-sentinel). Pure observation + latch writes; never refuses (the caller's
+/// nsl_reconnect result is the single source of truth).
+priv fn ntl_lifecycle_latch_reconnect(mut drv: NtlDriver, slot: u64, pre_sync: u64) {
+    let post_r: Option<niubee.runtime.NslMember> = niubee.runtime.nsl_member(drv.sess.sess, slot)
+    if post_r.is_some() {
+        if post_r is Option.Some(m) {
+            if m.sync_tick != niubee.runtime.NSL_UNSYNCED && m.sync_tick == pre_sync {
+                drv.sess.grace_retained = true
+                drv.sess.grace_retained_sync = m.sync_tick
+            }
+            if pre_sync != niubee.runtime.NSL_UNSYNCED && m.sync_tick == niubee.runtime.NSL_UNSYNCED {
+                drv.sess.stale_dropped = true
+            }
+        }
+    }
+}
+
+/// CATCHUP handler (the mirrored walk): applies the SAME history walk the initiator ran, on this
+/// side's copy of the member record. The reconstructed world's fingerprint is the convergence
+/// witness (last_catchup_fp): identical histories yield identical fingerprints across processes.
+/// Unknown member, departed member (must reconnect first), a tick the history does not hold
+/// verbatim, and the post-transition halt (O-8: a frozen world is never served) all refuse.
+priv fn ntl_lifecycle_on_catchup(mut drv: NtlDriver, member_id: u64, tick: u64) -> bool {
+    if drv.sess.halted { drv.sess.catchup_refused = drv.sess.catchup_refused + 1u64; return false }
+    let slot: u64 = ntl_lifecycle_slot_of(drv.sess.sess, member_id)
+    if slot == niubee.runtime.NSL_MAX_MEMBERS { drv.sess.op_refused = drv.sess.op_refused + 1u64; return false }
+    let w_r: Option<niubee.runtime.World> = niubee.runtime.nsl_catchup(mut drv.sess.sess, slot, tick)
+    if w_r.is_none() { drv.sess.catchup_refused = drv.sess.catchup_refused + 1u64; return false }
+    let w: niubee.runtime.World = w_r.unwrap_or(niubee.runtime.new_world())
+    drv.sess.last_catchup_fp = niubee.runtime.world_fingerprint(w)
+    drv.sess.last_catchup_tick = tick
+    drv.sess.catchups_in = drv.sess.catchups_in + 1u64
+    return true
+}
+
+/// Auto-JOIN (the edge-triggered local registration + broadcast): prechecks mirror nsl_join's
+/// guards (sentinel id, already-registered, full registry), then the op goes out BEFORE the local
+/// mutation (send-first fail-closed: a failed broadcast refuses with zero local mutation), then
+/// the local registration applies (cannot fail after the prechecks - single-threaded, same state).
+/// Consumed once per driver lifetime (the join_sent edge); failures stay visible in the counters.
+priv fn ntl_session_auto_join(mut drv: NtlDriver) -> bool needs { std.sys.Net } {
+    let member_id: u64 = drv.sess.member_id
+    if member_id == NTLC_NO_PEER { return false }
+    if ntl_lifecycle_slot_of(drv.sess.sess, member_id) != niubee.runtime.NSL_MAX_MEMBERS { return false }
+    if niubee.runtime.nsl_slot_count(drv.sess.sess) >= niubee.runtime.NSL_MAX_MEMBERS { return false }
+    if !ntl_lifecycle_emit(mut drv, NTLS_OP_JOIN, member_id, 0u64) { return false }
+    let j_r: Option<u64> = niubee.runtime.nsl_join(mut drv.sess.sess, member_id)
+    if j_r.is_none() { return false }
+    if j_r is Option.Some(slot) {
+        drv.sess.local_slot = slot
+    }
+    drv.sess.joins_out = drv.sess.joins_out + 1u64
+    return true
+}
+
+/// Depart the session (the local member): precheck (known slot, active), broadcast LEAVE, then
+/// apply the local tombstone (cannot fail after the precheck). Send-first fail-closed: a failed
+/// broadcast refuses with zero local mutation. Returns false on any refusal.
+pub fn ntl_session_leave(mut drv: NtlDriver) -> bool needs { std.sys.Net } {
+    if !drv.sess.enabled { return false }
+    let slot: u64 = ntl_lifecycle_slot_of(drv.sess.sess, drv.sess.member_id)
+    if slot == niubee.runtime.NSL_MAX_MEMBERS { return false }
+    let m_r: Option<niubee.runtime.NslMember> = niubee.runtime.nsl_member(drv.sess.sess, slot)
+    if m_r.is_none() { return false }
+    if m_r is Option.Some(m) {
+        if !m.active { return false }
+    }
+    if !ntl_lifecycle_emit(mut drv, NTLS_OP_LEAVE, drv.sess.member_id, 0u64) { return false }
+    let _ok: bool = niubee.runtime.nsl_leave(mut drv.sess.sess, slot)
+    drv.sess.leaves_out = drv.sess.leaves_out + 1u64
+    return true
+}
+
+/// Reconnect the local member (the grace-window resume entry): precheck (known slot, DEPARTED -
+/// reconnect-of-active refuses), broadcast RECONNECT, then apply the local reactivation (the
+/// runtime registry decides retention vs fresh re-anchor on the local authoritative tick).
+/// Send-first fail-closed like ntl_session_leave.
+pub fn ntl_session_reconnect(mut drv: NtlDriver) -> bool needs { std.sys.Net } {
+    if !drv.sess.enabled { return false }
+    let slot: u64 = ntl_lifecycle_slot_of(drv.sess.sess, drv.sess.member_id)
+    if slot == niubee.runtime.NSL_MAX_MEMBERS { return false }
+    let m_r: Option<niubee.runtime.NslMember> = niubee.runtime.nsl_member(drv.sess.sess, slot)
+    if m_r.is_none() { return false }
+    if m_r is Option.Some(m) {
+        if m.active { return false }
+    }
+    if !ntl_lifecycle_emit(mut drv, NTLS_OP_RECONNECT, drv.sess.member_id, 0u64) { return false }
+    let pre_r: Option<niubee.runtime.NslMember> = niubee.runtime.nsl_member(drv.sess.sess, slot)
+    let pre_sync: u64 = if pre_r.is_some() { if pre_r is Option.Some(pm) { pm.sync_tick } else { niubee.runtime.NSL_UNSYNCED } } else { niubee.runtime.NSL_UNSYNCED }
+    let _ok: bool = niubee.runtime.nsl_reconnect(mut drv.sess.sess, slot)
+    ntl_lifecycle_latch_reconnect(mut drv, slot, pre_sync)
+    drv.sess.reconnects_out = drv.sess.reconnects_out + 1u64
+    return true
+}
+
+/// Catch-up resume (the local history walk + mirrored broadcast): the local member walks the
+/// session history (nsl_catchup -> sss_world_at, the runtime's exact-window lookup) and, ONLY on
+/// local success, broadcasts the target so every peer applies the same walk on its copy of the
+/// record. Local-first ordering: peers are never told to mirror a walk the initiator could not
+/// run. Returns the reconstructed world's fingerprint (the convergence witness) or .None on any
+/// refusal (unknown/departed slot, unrecorded tick, post-transition halt, disabled layer).
+/// Broadcast-failure note: a failed emit after a successful local walk leaves the peers stale -
+/// counted (the emit path's refusal counter) and visible in the witness; v1 transports
+/// (loopback/SimNet) deliver in order, so the class is recorded, not engineered around.
+pub fn ntl_session_catchup(mut drv: NtlDriver, tick: u64) -> Option<u64> needs { std.sys.Net } {
+    if !drv.sess.enabled { return Option.None }
+    if drv.sess.halted { drv.sess.catchup_refused = drv.sess.catchup_refused + 1u64; return Option.None }
+    let slot: u64 = ntl_lifecycle_slot_of(drv.sess.sess, drv.sess.member_id)
+    if slot == niubee.runtime.NSL_MAX_MEMBERS { drv.sess.catchup_refused = drv.sess.catchup_refused + 1u64; return Option.None }
+    let w_r: Option<niubee.runtime.World> = niubee.runtime.nsl_catchup(mut drv.sess.sess, slot, tick)
+    if w_r.is_none() { drv.sess.catchup_refused = drv.sess.catchup_refused + 1u64; return Option.None }
+    let w: niubee.runtime.World = w_r.unwrap_or(niubee.runtime.new_world())
+    let fp: u64 = niubee.runtime.world_fingerprint(w)
+    drv.sess.last_catchup_fp = fp
+    drv.sess.last_catchup_tick = tick
+    drv.sess.catchups_out = drv.sess.catchups_out + 1u64
+    let _sent: bool = ntl_lifecycle_emit(mut drv, NTLS_OP_CATCHUP, drv.sess.member_id, tick)
+    return Option.Some(fp)
+}
+
+/// Per-poll lifecycle hooks (called by the driver's poll cycle behind the enabled gate):
+/// 1. The O-8 transition monitor - the lockstep level index rising marks a level transition:
+///    witness it (counter + exec tick) and HALT the session world stepping fail-closed (the
+///    history freezes, catch-up refuses, the registry stays usable on the frozen tick). The
+///    transition-aware beat ANCHORING remainder stays open (module header).
+/// 2. The auto-JOIN edge - once a route exists AND the driver has observed at least one inbound
+///    frame past the enable watermark (the peer-liveness proof that closes the enable-skew loss
+///    window: a JOIN emitted before the peer enabled would be counted-and-dropped by the peer's
+///    disabled dispatch), register the local member and broadcast the JOIN.
+/// Pure of the clock (tick-driven); IO only through the emit path.
+priv fn ntl_lifecycle_poll_hooks(mut drv: NtlDriver) needs { std.sys.Net } {
+    let lvl: u64 = niubee.runtime.ls_level(drv.session)
+    if lvl > drv.sess.level_seen {
+        drv.sess.transitions = drv.sess.transitions + 1u64
+        drv.sess.transition_tick = drv.peers.exec_tick
+        drv.sess.halted = true
+        drv.sess.level_seen = lvl
+    }
+    if !drv.sess.join_sent && drv.routes.len() > 0u64 && drv.stats.frames_in > drv.sess.frames_at_enable {
+        let _j: bool = ntl_session_auto_join(mut drv)
+        drv.sess.join_sent = true
+    }
+}
+
+// Consumer note: the live-member count rides the runtime reader directly
+// (niubee.runtime.nsl_live_count(drv.sess.sess)) - NslSession is a copyable value, while the
+// NtlDriver holder carries the linear fd and must flow through the driver's own ops only
+// (the O-7 discipline; a by-value driver reader would move the holder).
