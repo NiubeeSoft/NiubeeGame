@@ -21742,7 +21742,24 @@ int main(int argc, char **argv) {
     // NOT a live defect (the shipped code captures nrm_view ONLY through the
     // tan/tbn ensures' explicit NULL guards + the routing rules' non-NULL
     // conjuncts), but the asymmetry is recorded here so any future NRM-binding
-    // landing on a shared-layout stage adds the guard or the init. (B') the
+    // landing on a shared-layout stage adds the guard or the init.
+    // [PART-53 CLOSURE (LANDED): nh3d_slot_white_ensure now initializes
+    // g_3d_slot_nrm_view = the white sentinel alongside mr/occ/emi (the
+    // lifecycle-asymmetry hardening). White is the routing rule's EXISTING
+    // absent-sentinel for NRM (consumption gated on view != white_view) and
+    // the clear setter already lands white post-clear, so the init is
+    // render-neutral: the baseline-vs-postchange host-depth diff is
+    // byte-identical and the gltf-demo "NRM consumption absent" witness is
+    // green. TEETH REPLAY of (B): the SAME rebind_pcf binding-10
+    // occ_view->nrm_view swap with the init in place NO LONGER ABORTS - it
+    // binds the white sentinel and the existing MCP1/MCP2/MCP3 + MRNP2/MRNP3
+    // OCC discriminators fire CLEANLY (8 CHECK failures, exit 1, NO exit-134
+    // panic); revert + md5 verified. CAVEAT: white (1,1,1) decodes to
+    // t=(1,1,1), NOT a flat tangent-space normal (flat = (0.5,0.5,1.0) ->
+    // t=(0,0,1)); the sentinel is safe ONLY because no shipped stage samples
+    // binding 10 while the view equals white - a future unconditional NRM
+    // sampler MUST keep its routing gate or carry a dedicated flat-normal
+    // default.] (B') the
     // CLEAN PCF fire test: the mr_view swap on rebind_pcf's binding-10 ->
     // MRNP2's invisibility framediff collapses 0 -> 6348; revert -> 0; expected
     // collateral: MCP1/MCP2/MCP3 + MRNP3 (the earlier PCF-lane OCC sections +

@@ -544,10 +544,12 @@ namespace niubee.runtime
 // chunking by GLOBAL id (boundary duplication carries it verbatim - the R137
 // tangent-chunking witness precedent) and morph/skin bakes carry it VERBATIM
 // (UVs are not spatial vectors - they never ride the linear part;
-// mesh_transform passes them untouched exactly like uv0). THE GPU MESH LANE IS
-// UNTOUCHED: mesh_flatten (stride-32) AND mesh_flatten_tan (stride-48) BOTH
-// SKIP uv1 (every pre-existing consumer's stream stays byte-identical); GPU
-// multi-UV is a host vertex-layout follow-up. CONSUMPTION:
+// mesh_transform passes them untouched exactly like uv0). THE LEGACY FLATTEN
+// PATHS ARE UNTOUCHED: mesh_flatten (stride-32) AND mesh_flatten_tan
+// (stride-48) BOTH SKIP uv1 (every pre-existing consumer's stream stays
+// byte-identical); the GPU-side multi-UV vertex layout LANDED afterwards -
+// mesh_flatten_uv1 (the stride-60 sibling, mesh3d.blood) carries uv1 into
+// the host's multi-UV vertex stream. CONSUMPTION:
 // gltf_mat_slots_wire wires tex_coord == 1 slots (pixels + the record's uv1
 // routing flag) and the sw3d material entries sample them from the
 // perspective-correct interpolated uv1 stream, gated per-triangle on mesh
@@ -557,7 +559,12 @@ namespace niubee.runtime
 // validates (>= 2 refuses GLTF_E_TEXCOORD) + stores onto GltfMat.base_tex_coord,
 // and gltf_mat_slots_wire routes the base lane through Sw3DMat.base_tex_uv1
 // (the sw3d fragment stage samples the base atlas from uv1 under the same
-// per-triangle mesh gate). The GPU mesh lane still ignores it (follow-up).
+// per-triangle mesh gate). The GPU mesh lane routes it too - the multi-UV
+// base-routing mechanism is COMPLETE there (stride-60 variants + the host's
+// base-texCoord routing setters read by the uv1 draw entry's routing rule;
+// see the GltfMat.base_tex_coord field note for the full record + the honest
+// caveats: MESH-level gate granularity, caller-side bridge is the consumer's
+// job).
 // - Skins/animations (LANDED in the skin+animation deepening): skins parse,
 //   validate and resolve (joints remapped to OUTPUT-space node indices,
 //   inverseBindMatrices decoded - identity default when absent); animations
@@ -1069,10 +1076,24 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
     /// recreate the silent-ignore residual this arc retires. The CPU render
     /// lane routes via Sw3DMat.base_tex_uv1 (gltf_mat_slots_wire wires it
     /// when base_tex_coord == 1 AND the base texture resolved); the GPU mesh
-    /// lane ignores it (KNOWN follow-up: multi-UV base-lane routing needs
-    /// host-layer mesh-stage changes - a uv1 attribute/binding seam on the
-    /// GPU mesh lane - out of this import-side file's domain; documented at
-    /// the source for future arcs; deferred by design). Part 19:
+    /// lane ROUTES IT TOO - the multi-UV base-lane routing mechanism is
+    /// COMPLETE there (R140/R142: the stride-60 PBR variants' base_uv1 field
+    /// + gated var-btex sample; R143: the lazy stride-60 BINARY variant for
+    /// the default fs_mesh stage; the alpha/MRT + PCF-shadow + cascade +
+    /// USER-shader uv1 compositions and the base_tex0 third state; the
+    /// skinning-lane base-uv1). The host setter family
+    /// (nh3d_set_material_base_tex_uv1_3d / nh3d_set_material_base_tex0_3d)
+    /// + UvcU's two base fields (base_uv1 + base_tex0) + the
+    /// nh_draw_mesh_uv1_3d routing rule are live, and the demo bridges wire
+    /// them explicitly (the glb_bu/buc/bv/bw witnesses). HONEST CAVEATS:
+    /// (1) per-draw routing granularity runs at MESH level - the gate
+    /// requires EVERY vertex to carry the uv1 presence flag; a failed gate
+    /// PROCEEDS INERT to factors-only, never onto uv0 (the documented
+    /// R138/R140 design decision, not a defect); (2) calling the host
+    /// setters is the CONSUMER's job - this import-side file cannot call
+    /// host setters by design; (3) the remaining true gaps are
+    /// multi-material per-draw binding (R107) + per-draw granularity
+    /// redesign - NOT "the lane ignores it". Part 19:
     /// this field ALSO selects the base KHR_texture_transform's BAKE TARGET
     /// (textureInfo-authoritative): value 1 + a present transform bakes onto
     /// TEXCOORD_1 at import, else TEXCOORD_0 (gt_process_prim).

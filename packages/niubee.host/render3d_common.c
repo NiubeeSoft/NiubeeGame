@@ -939,13 +939,17 @@ static WGPUTextureView g_3d_slot_occ_view = NULL;
 static WGPUTexture g_3d_slot_emi_tex = NULL;
 static WGPUTextureView g_3d_slot_emi_view = NULL;
 // Arc C part 12: the NRM slot handle (kind 1 - the deferral LIFTED now that
-// the tangent plumbing landed). Same lifecycle shape as MR/OCC/EMI: NULL
-// until a setter replaces it; the WHITE default view serves as the "absent"
-// sentinel for the tan draw entry's routing rule (NRM consumption active iff
-// the view differs from the white default - a user-set texture ALWAYS carries
-// a distinct handle). The view is resolution-STABLE like the other kinds (the
-// resize rebuild list gains no new SLOT capture site; the tan-NRM variant's
-// group joins the list for its g_3d_shview capture only - site 14).
+// the tangent plumbing landed). Arc C deepening part 53: the handle now starts
+// on the WHITE default at nh3d_slot_white_ensure (the R180 hostmrnrm tooth-B
+// lifecycle-asymmetry closure - mr/occ/emi rode that init since part 11; nrm
+// joined later via part 12 and stayed NULL until the first kind-1 op, an
+// UNGUARDED capture would panic wgpu-native). The WHITE default view serves
+// as the "absent" sentinel for the tan draw entry's routing rule (NRM
+// consumption active iff the view differs from the white default - a user-set
+// texture ALWAYS carries a distinct handle). The view is resolution-STABLE
+// like the other kinds (the resize rebuild list gains no new SLOT capture
+// site; the tan-NRM variant's group joins the list for its g_3d_shview
+// capture only - site 14).
 static WGPUTexture g_3d_slot_nrm_tex = NULL;
 static WGPUTextureView g_3d_slot_nrm_view = NULL;
 // Arc C part 13: the GPU SAMPLER APPLICATION handles (the import arc's top
@@ -1268,12 +1272,28 @@ static int nh3d_slot_white_ensure(const Nh3dHost *h) {
     if (view == NULL) { wgpuTextureRelease(tex); return 0; }
     g_3d_slot_white_tex = tex;
     g_3d_slot_white_view = view;
-    // All three kinds start on the white default (the views are NEVER NULL
+    // ALL FOUR kinds start on the white default (the views are NEVER NULL
     // again after this point - the rebind helpers' fail-closed checks below
-    // are defense, not a live path).
+    // are defense, not a live path). Arc C deepening part 53: the NRM kind
+    // JOINS the init (it previously stayed NULL until the first kind-1 slot
+    // op - the R180 hostmrnrm tooth-B latent hazard: an UNGUARDED nrm_view
+    // capture on a shared-layout stage hits a NULL textureView and panics
+    // wgpu-native, exit 134). White is the routing rule's EXISTING absent
+    // sentinel for NRM (the tan/tbn entries gate consumption on
+    // view != white_view), the clear setter already lands white as the
+    // post-clear state, and the shader's NRM decode is only reachable
+    // through the nrm_active routing gate - so the init is render-neutral
+    // by construction. NOTE the normal-map encoding subtlety: white (1,1,1)
+    // decodes to t=(1,1,1) which is NOT a flat tangent-space normal (flat is
+    // (0.5,0.5,1.0) -> t=(0,0,1)); the sentinel is therefore ONLY safe
+    // because NO shipped stage samples binding 10 while the view equals the
+    // white default. A future stage that samples NRM unconditionally MUST
+    // keep its own routing gate (or a dedicated flat-normal default) - the
+    // white sentinel does NOT make blind sampling correct.
     g_3d_slot_mr_view = view;
     g_3d_slot_occ_view = view;
     g_3d_slot_emi_view = view;
+    g_3d_slot_nrm_view = view;
     return 1;
 }
 
