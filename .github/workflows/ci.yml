@@ -1015,3 +1015,71 @@ jobs:
           # witness different regimes; neither is a superset of the other.
           export PATH="$HOME/.blood/bin:$PATH"
           NIUBEE_SE_WORK=/tmp/wk sh scripts/scene-editor-check.sh
+
+  ui-win-ffi-compile-probe:
+    name: pkg/ui win-FFI compile probe (windows runner)
+    runs-on: windows-latest
+    # Post-R179 editwin gap-list item (resolution-path step 1): every Windows CI
+    # lane to date builds runtime-only or runtime+niubee.host code, so pkg/ui's
+    # Windows FFI surface (win/d3d12_win.c + text_win.c + shell_win.c +
+    # uia_win.c + linux/wayland_stubs.c; -std=c23, SDK headers incl. UIA, libs
+    # d3d12/dxgi/dwrite/dcomp/dwmapi/imm32/ole32/oleaut32/dxguid/user32/gdi32)
+    # had ZERO CI coverage. This job gives it its FIRST windows-latest build: a
+    # COMPILE-ONLY probe of `blood build scene.editor.main` (deps = ui +
+    # niubee.runtime + ui.tokens; dep chain proven dll-free, so NO wgpu fetch).
+    # The binary is deliberately NOT run: executing it would hit the harness
+    # POSIX-path coupling that blocked the full Windows scene-editor suite (the
+    # R179-deferred concern); this job proves only that the win-FFI compiles.
+    # Diagnostic-first posture: continue-on-error keeps a first-contact surprise
+    # (toolchain C23 flag handling, SDK header deltas, linker deltas) from
+    # reddening CI on unrelated merges while the data lands in the job log. Once
+    # a green run exists (or found issues are fixed), promote to a hard gate by
+    # deleting the continue-on-error line below.
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Placeholder dirs (workspace manifest path validation)
+        shell: pwsh
+        run: |
+          # Same convention as the build-win / win-demo-smoke jobs: niubee.host's
+          # macOS FFI section vendor paths validate on Windows runners even though
+          # this probe never links niubee.host (scene.editor's dep chain is
+          # dll-free). Kept so an unrelated manifest-path failure can never muddy
+          # the pkg/ui signal.
+          New-Item -ItemType Directory -Force -Path "packages\niubee.host\vendor\include", "packages\niubee.host\vendor\lib" | Out-Null
+
+      - name: Install Blood (Windows)
+        shell: pwsh
+        run: |
+          # Same logic as the build-win job: locate blood.exe in the archive and
+          # put its directory on PATH (no copying into ~/.blood - that collided).
+          $v = $env:BLOOD_VERSION
+          if (-not $v) { throw "BLOOD_VERSION env not set" }
+          # Retry on transient GitHub errors (same class that reddened CI twice).
+          $ok = $false
+          for ($i = 1; $i -le 5; $i++) {
+            try { Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$v/blood-$v-windows-x86_64.zip" -OutFile "$env:RUNNER_TEMP\blood.zip"; $ok = $true; break }
+            catch { Write-Host "blood download attempt $i failed: $_"; Start-Sleep -Seconds 10 }
+          }
+          if (-not $ok) { throw "blood download failed after 5 attempts" }
+          Expand-Archive -Path "$env:RUNNER_TEMP\blood.zip" -DestinationPath "$env:RUNNER_TEMP\blood"
+          $exe = Get-ChildItem -Recurse -Filter "blood.exe" "$env:RUNNER_TEMP\blood" | Select-Object -First 1
+          if (-not $exe) { throw "blood.exe not found in archive" }
+          Add-Content -Path $env:GITHUB_PATH -Value $exe.DirectoryName
+          & $exe.FullName --version
+
+      - name: Compile scene.editor.main (first windows-latest build of pkg/ui win-FFI)
+        shell: pwsh
+        run: |
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed with exit $LASTEXITCODE" }
+          # COMPILE ONLY - do NOT execute se-probe.exe: running the editor binary
+          # hits the harness POSIX-path blocker (R179 deferred). The assertion is
+          # build exit 0 + output binary present; nothing else.
+          blood build scene.editor.main --dev -o se-probe.exe
+          if ($LASTEXITCODE -ne 0) { throw "scene.editor.main build failed with exit $LASTEXITCODE (pkg/ui win-FFI compile regression?)" }
+          if (-not (Test-Path "se-probe.exe")) { throw "build reported success but se-probe.exe is missing" }
+          $size = (Get-Item "se-probe.exe").Length
+          Write-Host "pkg/ui win-FFI compile probe OK: se-probe.exe ($size bytes) built; binary intentionally NOT run"

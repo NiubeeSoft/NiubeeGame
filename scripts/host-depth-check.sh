@@ -21656,6 +21656,358 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKAF3 texture gate OFF restore rc");
     CHECK(nh3d_error_gen() == skafgen0, "SKAF error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION MRNP (Arc C deepening part 51): MR (kind 0) + NRM (kind 1) SLOT
+    // INVISIBILITY ON THE MESH-LANE CASCADE/PCF STAGES + THEIR UV1 SIBLINGS -
+    // THE DEFERRAL WITNESS. Runs LAST (after SKAF). THIS SECTION LANDS NO
+    // COMPOSITION - it pins the CURRENT contract that the part-51 assessment
+    // assessed and deliberately DEFERRED changing: the mesh-lane cascade/PCF
+    // stages (fs_mesh_cascade / fs_mesh_pcf + the fs_mesh_casc_uv1 /
+    // fs_mesh_pcf_uv1 siblings) are PURE DIRECT-LAMBERT (c = alb x (ao x
+    // ambient + (1-ambient) x lam) x sh + emv - NO specular/GGX term), so:
+    // (a) MR has NO ROLE here - metallic/roughness feed the GGX entry ONLY
+    // (fs_mesh_pbr's m/r construction: clamp(matu.metallic x mrt.b) /
+    // clamp(matu.roughness x mrt.g)); the CPU lane agrees (material.blood's
+    // mat_shade_pbr FALLS BACK to the plain Lambert mat_shade when PBR is OFF
+    // - :196 - and mat_shade takes NO m/r); the four documented decisions
+    // concur (fs_mesh's declared-unused mr_tex, fs_mesh_alpha's same, fs_mrt's
+    // "no metallic/roughness to feed", the uv1 routing refusal's "their
+    // routing lives in the PBR variants only" + the MCOV2 mr-scope pin);
+    // (b) NRM is a PBR-ENTRY feature on BOTH lanes (the tan entry's gate (b)
+    // "NRM is a PBR-entry feature on BOTH lanes"; the CPU arm's R133
+    // structural-scope refusal - sw3d.blood's "consuming NRM there would
+    // restructure the entry's defining bake"), the stride-32 stages carry NO
+    // tangent surface AT ALL (mesh_flatten skips tangents), and the white-
+    // default NRM texel decodes to a NON-identity perturbation (t=(sc,sc,1) -
+    // the structural-gate territory the tan entry's user-texture rule exists
+    // for). THE DEFERRAL BOUNDARY: a future arc landing MR/NRM consumption on
+    // these stages WILL fire the invisibility legs (framediff 0 -> >0) - the
+    // conscious re-pin per the SU3/MCOE6/SKAF discipline. THE CARRIER (the
+    // MCAF carrier verbatim): the stride-32 add_quad camera-facing quad (zc=-6,
+    // half 2.5, GRAY tile 2) + the stride-60 uv1 twin WITH VALID TANGENTS
+    // (tan=(1,0,0,w=+1) - a tangent-gated future TBN landing must be
+    // REACHABLE through this carrier to fire the pin; the MCAF twin carries
+    // ABSENT tangents and a gated landing would REFUSE it - the part-42
+    // dead-code finding's discipline) + light (0,0,1) -> lam = 1.0 EXACT over
+    // the all-lit maps (sh = 1.0 - the MRNP0 volume setter clears BOTH slots'
+    // maps) + ambient 0.5 + white-default OCC (ao = 1 -> k = 1.0) + emission 0
+    // (emv = 0) + the GRAY atlas tile (btex = 128/255): the composition
+    // reduces to c = alb x 1.0 = alb EXACTLY -> (128,128,128) at the (32,32)
+    // probe. THE DISCRIMINATORS: the BLACK 4x4 MR/NRM slot uploads (kind 0/1 -
+    // ANY plausible consumption of either changes the frame: the glTF-packed
+    // m/r collapse to 0, the TBN decode t=(-sc,-sc,-1) perturbs strongly, an
+    // ambient-floor modulation reads ao=0) and the MIRROR factors (m=1, r=0 -
+    // a diffuse-scaling consumer reads (1-m)=0). THE NON-VACUITY anchor: the
+    // black OCC upload (kind 2 - CONSUMED by these stages since parts 39/40)
+    // shifts the frame to (64,64,64) EXACTLY (the MCO1 oracle) - proving the
+    // capture path + the rebuild machinery ARE slot-content-sensitive, so the
+    // MR/NRM framediff==0 legs are meaningful INVISIBILITY, not dead-render.
+    // Schedule: MRNP0 hygiene (counter baseline + gi passthrough + the light/
+    // bias/volume reset + the FULL default material/routing state + ALL FOUR
+    // slot kinds cleared to the white default + the cascade/PCF/MRT/USER knobs
+    // defensively OFF + base_tex_uv1 explicitly OFF + the slot uv1 routes
+    // clear); MRNP1 stride-32 CASCADE (the white-default oracle + determinism
+    // + the BLACK MR+NRM invisibility framediff==0 pin + the MIRROR-factor
+    // invisibility pin + the restores); MRNP2 stride-32 PCF (the same battery);
+    // MRNP3 the NON-VACUITY discriminator (the black OCC on the live PCF lane:
+    // (64,64,64) EXACTLY + framediff>0 vs the white-OCC frame); MRNP4 the uv1
+    // siblings (the CASCADE-uv1 + PCF-uv1 invisibility batteries over the
+    // valid-tangent carrier); MRNP5 terminal hygiene. TEETH (mutation checks,
+    // fired + reverted during the arc - recorded here per the house discipline):
+    // (A) nh3d_rebind_casc's binding-11 capture swapped occ_view -> mr_view
+    // (the single-site shape a future MR landing's bind-group entry takes -
+    // the MCAF tooth-A minimal-semantic-mutation analogy) -> MRNP1's
+    // invisibility framediff collapses 0 -> 6348 (the black MR texel reads as
+    // oct.r=0 -> ao=0 -> (64,64,64)); revert -> back to 0; expected collateral:
+    // MCO1/MCO2 (the earlier cascade-lane OCC sections - the mutation is global
+    // to the cascade rebind path). (B) THE NRM-VARIANT FINDING: the SAME swap
+    // on nh3d_rebind_pcf's binding-10 targeting nrm_view instead ABORTS the
+    // process (exit 134 - wgpu-native "invalid bind group entry" panic, the
+    // TEETH-C class): g_3d_slot_nrm_view is the ONLY slot view NOT initialized
+    // to the white sentinel at ensure (mr/occ/emi ride the "views are NEVER
+    // NULL again after this point" init; nrm joined later via part 12 and stays
+    // NULL until the first NRM slot op) - rebind_pcf's fail-closed precondition
+    // guards EMI/OCC but never NRM (it never captured it), so an UNGUARDED
+    // nrm_view capture hits a NULL textureView early in the suite's lifecycle.
+    // NOT a live defect (the shipped code captures nrm_view ONLY through the
+    // tan/tbn ensures' explicit NULL guards + the routing rules' non-NULL
+    // conjuncts), but the asymmetry is recorded here so any future NRM-binding
+    // landing on a shared-layout stage adds the guard or the init. (B') the
+    // CLEAN PCF fire test: the mr_view swap on rebind_pcf's binding-10 ->
+    // MRNP2's invisibility framediff collapses 0 -> 6348; revert -> 0; expected
+    // collateral: MCP1/MCP2/MCP3 + MRNP3 (the earlier PCF-lane OCC sections +
+    // this section's own live-lane discriminator - the mutation is global to
+    // the PCF rebind path). (C) the SCOPE GATE: with (A) applied alone MRNP2
+    // stays GREEN and with (B') applied alone MRNP1 stays GREEN (the per-stage
+    // gating: one stage's mutation cannot mask another - the MCAF tooth-B
+    // discipline). WIN/LINUX STATUS: NONE - internal-only (no
+    // public symbol/signature changes; host.m/host_linux.c/host_win.c/host.
+    // blood/package.blood carry NO change - the part-17..50 finding
+    // generalized).
+    // ========================================================================
+
+    // MRNP0. hygiene (the MCAF0 shape): counter baseline + gi passthrough +
+    // the light/bias/volume reset (the volume setter's invalidation policy
+    // clears BOTH slots' maps - binary + cascade - all-lit; NO caster renders
+    // during MRNP, so the maps stay all-lit through every leg) + the FULL
+    // default material/routing state + ALL FOUR slot kinds cleared to the
+    // white default + the cascade/PCF/MRT/USER knobs defensively OFF +
+    // base_tex_uv1 explicitly OFF + the slot uv1 routes clear.
+    int mrnpgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mrnpflight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mrnpflight0) == 0, "MRNP0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MRNP0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MRNP0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRNP0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MRNP0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MRNP0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MRNP0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MRNP0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MRNP0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MRNP0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MRNP0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MRNP0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MRNP0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MRNP0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MRNP0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MRNP0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MRNP0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MRNP0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MRNP0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MRNP0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "MRNP0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MRNP0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MRNP0 EMI route clear rc");
+
+    // The carrier geometry: the stride-32 add_quad camera-facing quad (normal
+    // +Z, zc=-6, half 2.5) on the GRAY atlas tile 2 (the MCAF carrier verbatim)
+    // + the stride-60 uv1 twin WITH VALID TANGENTS (the MRNP header record:
+    // tan=(1,0,0,w=+1) so a tangent-gated future TBN landing is REACHABLE
+    // through this carrier and fires the pin; fresh mrnp* names:
+    // collision-scanned zero over the MRNP prefix repo-wide before the first
+    // run).
+    static float mrnpverts[4 * 8];
+    static uint16_t mrnpidxz[6];
+    add_quad(mrnpverts, mrnpidxz, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mrnpoff[1] = { 0 }, mrnpn[1] = { 4 };
+    const uint64_t mrnpio[1] = { 0 }, mrnpin[1] = { 6 };
+    static float mrnpvp[16];
+    perspective(mrnpvp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mrnplightD[3] = { 0.0f, 0.0f, 1.0f };     // lam = 1.0 EXACT (flat +Z normal)
+    static float mrnpuv1verts[4 * 15];
+    static uint16_t mrnpuidx[6] = { 0, 1, 2, 0, 2, 3 };
+    {
+        static const float xs[4] = { -2.5f, 2.5f, 2.5f, -2.5f };
+        static const float ys[4] = { -2.5f, -2.5f, 2.5f, 2.5f };
+        static const float u0s[4] = { 0.0625f, 0.1875f, 0.1875f, 0.0625f };
+        static const float v0s[4] = { 0.0625f, 0.0625f, 0.1875f, 0.1875f };
+        static const float u1s[4] = { 0.25f, 0.375f, 0.375f, 0.25f };
+        static const float v1s[4] = { 0.25f, 0.25f, 0.375f, 0.375f };
+        for (int k = 0; k < 4; k++) {
+            float *p = mrnpuv1verts + k * 15;
+            p[0] = xs[k]; p[1] = ys[k]; p[2] = -6.0f;
+            p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;               // nrm +Z
+            p[6] = u0s[k]; p[7] = v0s[k];                         // uv0 (unused: base route ON -> uv1)
+            p[8] = 1.0f; p[9] = 0.0f; p[10] = 0.0f;               // tan (1,0,0) - VALID (+X, perp to +Z)
+            p[11] = 1.0f;                                         // tan_w = +1 (handedness; the gate lane)
+            p[12] = u1s[k]; p[13] = v1s[k];                       // uv1 -> GRAY atlas tile 2
+            p[14] = 1.0f;                                         // presence flag
+        }
+    }
+    // The BLACK 4x4 discriminator (the MCO1 mcoblack shape): every channel 0 -
+    // ANY plausible consumption of the MR/NRM slot changes the frame (the
+    // glTF-packed m/r collapse to 0; the TBN decode t=(-sc,-sc,-1) perturbs
+    // strongly; an ambient-floor modulation reads ao=0).
+    static uint8_t mrnpblk[4 * 4 * 4];
+    for (int t = 0; t < 16; t++) {
+        mrnpblk[t * 4 + 0] = 0; mrnpblk[t * 4 + 1] = 0; mrnpblk[t * 4 + 2] = 0; mrnpblk[t * 4 + 3] = 255;
+    }
+    // The render+composite+copy cycle macros (the MCAF_FRAME32/60 discipline
+    // over the two draw entries; the light is the fixed lam=1.0 readout
+    // (0,0,1); ambient 0.5 + white-default OCC (ao=1 -> k=1.0) + all-lit maps
+    // (sh=1.0) + emission 0 (emv=0) -> c = alb x 1.0 = alb EXACTLY).
+    #define MRNP_FRAME32(label, frame) \
+        do { \
+            CHECK(nh3d_draw_mesh_list_3d(mrnpverts, 4, mrnpidxz, 6, mrnpoff, mrnpn, mrnpio, mrnpin, 1, mrnpvp, mrnplightD, 0.5f, 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+    #define MRNP_FRAME60(label, frame) \
+        do { \
+            CHECK(nh_draw_mesh_uv1_3d(mrnpuv1verts, 4, mrnpuidx, 6, mrnpvp, mrnplightD, 0.5f, 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MRNP1. STRIDE-32 CASCADE: the white-default oracle + determinism + the
+    // BLACK MR+NRM INVISIBILITY PIN + the MIRROR-factor invisibility pin.
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MRNP1 cascade ON rc");
+    static uint8_t mrnpf1a[W * H * 4];
+    MRNP_FRAME32("MRNP1-white", mrnpf1a);
+    CHECK(UPXC(mrnpf1a, 32, 32, 2) == 128 && UPXC(mrnpf1a, 32, 32, 1) == 128 && UPXC(mrnpf1a, 32, 32, 0) == 128,
+          "MRNP1 white-default oracle: (128,128,128) EXACTLY (alb x k x sh - the render is LIVE; the MCAF1-white degeneracy)");
+    static uint8_t mrnpf1b[W * H * 4];
+    MRNP_FRAME32("MRNP1-det", mrnpf1b);
+    int mrnp1d = 0;
+    for (size_t k = 0; k < sizeof(mrnpf1a); k++) { if (mrnpf1a[k] != mrnpf1b[k]) mrnp1d++; }
+    printf("[hdcheck] MRNP1 determinism framediff=%d\n", mrnp1d);
+    CHECK(mrnp1d == 0, "MRNP1 determinism: re-render byte-identical");
+    // THE INVISIBILITY PIN: the BLACK MR (kind 0) + NRM (kind 1) uploads - the
+    // frames must be BYTE-IDENTICAL (framediff==0): neither slot kind reaches
+    // fs_mesh_cascade's output (the layout carries NO MR/NRM binding - the
+    // structural invisibility; the deferred-composition boundary). A composing
+    // stage reads the black texels and shifts the frame -> THIS LEG FIRES (the
+    // conscious re-pin target).
+    CHECK(nh3d_set_slot_texture_3d(0, mrnpblk, 4, 4) == 0, "MRNP1 black MR upload rc");
+    CHECK(nh3d_set_slot_texture_3d(1, mrnpblk, 4, 4) == 0, "MRNP1 black NRM upload rc");
+    static uint8_t mrnpf1c[W * H * 4];
+    MRNP_FRAME32("MRNP1-blkslots", mrnpf1c);
+    int mrnp1x = 0;
+    for (size_t k = 0; k < sizeof(mrnpf1a); k++) { if (mrnpf1a[k] != mrnpf1c[k]) mrnp1x++; }
+    printf("[hdcheck] MRNP1 MR+NRM invisibility framediff (white-vs-black slots)=%d\n", mrnp1x);
+    CHECK(mrnp1x == 0, "MRNP1 INVISIBILITY PIN: the white-vs-black MR/NRM-slot frames BYTE-IDENTICAL on fs_mesh_cascade (the deferred-composition boundary; a composing stage reads the black texels and fires this)");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MRNP1 MR clear-to-white restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MRNP1 NRM clear-to-white restore rc");
+    // THE FACTOR PIN: the MIRROR factors (m=1, r=0) - the frames must be
+    // BYTE-IDENTICAL (framediff==0): MatU's metallic/roughness fields are
+    // INVISIBLE to fs_mesh_cascade (uploaded per draw but read by NO term -
+    // the stage's "metallic/roughness/cam*/unlit stay IGNORED here" record).
+    // A factor-composing stage (e.g. a (1-m) diffuse scaling reading 0) shifts
+    // the frame -> THIS LEG FIRES.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 1.0f, 0.0f) == 0, "MRNP1 MIRROR factors rc");
+    static uint8_t mrnpf1d[W * H * 4];
+    MRNP_FRAME32("MRNP1-mirror", mrnpf1d);
+    int mrnp1f = 0;
+    for (size_t k = 0; k < sizeof(mrnpf1a); k++) { if (mrnpf1a[k] != mrnpf1d[k]) mrnp1f++; }
+    printf("[hdcheck] MRNP1 MR-factor invisibility framediff (default-vs-mirror)=%d\n", mrnp1f);
+    CHECK(mrnp1f == 0, "MRNP1 FACTOR PIN: the default-vs-MIRROR-factor frames BYTE-IDENTICAL on fs_mesh_cascade (MatU metallic/roughness invisible - the deferred-composition boundary)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRNP1 material defaults restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MRNP1 cascade off restore rc");
+
+    // MRNP2. STRIDE-32 PCF: the MRNP1 battery under the PCF routing (the PCF
+    // knob stays ON for MRNP3's live-lane discriminator).
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MRNP2 PCF ON rc");
+    static uint8_t mrnpf2a[W * H * 4];
+    MRNP_FRAME32("MRNP2-white", mrnpf2a);
+    CHECK(UPXC(mrnpf2a, 32, 32, 2) == 128 && UPXC(mrnpf2a, 32, 32, 1) == 128 && UPXC(mrnpf2a, 32, 32, 0) == 128,
+          "MRNP2 white-default oracle: (128,128,128) EXACTLY (alb x k x sh - the render is LIVE; the MCAF2-white degeneracy)");
+    static uint8_t mrnpf2b[W * H * 4];
+    MRNP_FRAME32("MRNP2-det", mrnpf2b);
+    int mrnp2d = 0;
+    for (size_t k = 0; k < sizeof(mrnpf2a); k++) { if (mrnpf2a[k] != mrnpf2b[k]) mrnp2d++; }
+    printf("[hdcheck] MRNP2 determinism framediff=%d\n", mrnp2d);
+    CHECK(mrnp2d == 0, "MRNP2 determinism: re-render byte-identical");
+    CHECK(nh3d_set_slot_texture_3d(0, mrnpblk, 4, 4) == 0, "MRNP2 black MR upload rc");
+    CHECK(nh3d_set_slot_texture_3d(1, mrnpblk, 4, 4) == 0, "MRNP2 black NRM upload rc");
+    static uint8_t mrnpf2c[W * H * 4];
+    MRNP_FRAME32("MRNP2-blkslots", mrnpf2c);
+    int mrnp2x = 0;
+    for (size_t k = 0; k < sizeof(mrnpf2a); k++) { if (mrnpf2a[k] != mrnpf2c[k]) mrnp2x++; }
+    printf("[hdcheck] MRNP2 MR+NRM invisibility framediff (white-vs-black slots)=%d\n", mrnp2x);
+    CHECK(mrnp2x == 0, "MRNP2 INVISIBILITY PIN: the white-vs-black MR/NRM-slot frames BYTE-IDENTICAL on fs_mesh_pcf (the deferred-composition boundary; a composing stage reads the black texels and fires this)");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MRNP2 MR clear-to-white restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MRNP2 NRM clear-to-white restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 1.0f, 0.0f) == 0, "MRNP2 MIRROR factors rc");
+    static uint8_t mrnpf2d[W * H * 4];
+    MRNP_FRAME32("MRNP2-mirror", mrnpf2d);
+    int mrnp2f = 0;
+    for (size_t k = 0; k < sizeof(mrnpf2a); k++) { if (mrnpf2a[k] != mrnpf2d[k]) mrnp2f++; }
+    printf("[hdcheck] MRNP2 MR-factor invisibility framediff (default-vs-mirror)=%d\n", mrnp2f);
+    CHECK(mrnp2f == 0, "MRNP2 FACTOR PIN: the default-vs-MIRROR-factor frames BYTE-IDENTICAL on fs_mesh_pcf (MatU metallic/roughness invisible - the deferred-composition boundary)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRNP2 material defaults restore rc");
+
+    // MRNP3. THE NON-VACUITY DISCRIMINATOR: the black OCC upload (kind 2 -
+    // CONSUMED by fs_mesh_pcf since part 40) on the LIVE PCF lane: the frame
+    // reads (64,64,64) EXACTLY (ao=0 -> k=0.5 - the MCO1 oracle) and DIFFERS
+    // from the white-OCC frame (framediff>0) - proving the capture path + the
+    // rebuild machinery ARE slot-content-sensitive on these stages, so the
+    // MRNP1/MRNP2 framediff==0 legs are meaningful INVISIBILITY, not a
+    // dead-render artifact.
+    static uint8_t mrnpf3a[W * H * 4];
+    MRNP_FRAME32("MRNP3-occ-white", mrnpf3a);
+    CHECK(UPXC(mrnpf3a, 32, 32, 2) == 128 && UPXC(mrnpf3a, 32, 32, 1) == 128 && UPXC(mrnpf3a, 32, 32, 0) == 128,
+          "MRNP3 white-OCC oracle: (128,128,128) EXACTLY (the pre-upload reference)");
+    CHECK(nh3d_set_slot_texture_3d(2, mrnpblk, 4, 4) == 0, "MRNP3 black OCC upload rc (PCF lane live)");
+    static uint8_t mrnpf3b[W * H * 4];
+    MRNP_FRAME32("MRNP3-occ-black", mrnpf3b);
+    CHECK(UPXC(mrnpf3b, 32, 32, 2) == 64 && UPXC(mrnpf3b, 32, 32, 1) == 64 && UPXC(mrnpf3b, 32, 32, 0) == 64,
+          "MRNP3 OCC consumption: black texel @ strength 1.0 -> ao=0 -> k=0.5 -> (64,64,64) EXACTLY (the MCO1 oracle on the PCF stage)");
+    int mrnp3x = 0;
+    for (size_t k = 0; k < sizeof(mrnpf3a); k++) { if (mrnpf3a[k] != mrnpf3b[k]) mrnp3x++; }
+    printf("[hdcheck] MRNP3 white-vs-black-OCC framediff=%d\n", mrnp3x);
+    CHECK(mrnp3x > 0, "MRNP3 NON-VACUITY: the black-OCC frame DIFFERS from the white-OCC frame (the capture path IS slot-content-sensitive - the MRNP1/2 framediff==0 legs are meaningful)");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MRNP3 OCC clear-to-white restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MRNP3 PCF off restore rc");
+
+    // MRNP4. THE UV1 SIBLINGS: the CASCADE-uv1 + PCF-uv1 invisibility batteries
+    // over the valid-tangent carrier (base route ON -> btex samples uv1 = the
+    // GRAY atlas tile; the cascade-ON admission lands the draw on
+    // fs_mesh_casc_uv1 - the MCU3 routing; the PCF-ON admission on
+    // fs_mesh_pcf_uv1 - the MPU3 routing). The MRNP1 battery MINUS the factor
+    // legs: the factor fields ride the SAME MatU struct verbatim on all four
+    // stages (mu[0..15] uploaded UNCONDITIONALLY per draw) and NO MR/NRM
+    // binding exists on ANY of the four layouts (cascade 13 entries, PCF 12,
+    // pcf_uv1 12, casc_uv1 14 - verified against the WGSL binding tables), so
+    // the stride-32 factor pins + the structural no-binding argument cover the
+    // family; the uv1 legs pin the SLOT-kind invisibility where the tangent
+    // plumbing question lives.
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "MRNP4 base route ON rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MRNP4 cascade ON rc");
+    static uint8_t mrnpf4a[W * H * 4];
+    MRNP_FRAME60("MRNP4-casc-white", mrnpf4a);
+    CHECK(UPXC(mrnpf4a, 32, 32, 2) == 128 && UPXC(mrnpf4a, 32, 32, 1) == 128 && UPXC(mrnpf4a, 32, 32, 0) == 128,
+          "MRNP4 casc-uv1 white-default oracle: (128,128,128) EXACTLY (alb x k x sh - the render is LIVE; the MCAF3-white degeneracy)");
+    static uint8_t mrnpf4b[W * H * 4];
+    MRNP_FRAME60("MRNP4-casc-det", mrnpf4b);
+    int mrnp4d = 0;
+    for (size_t k = 0; k < sizeof(mrnpf4a); k++) { if (mrnpf4a[k] != mrnpf4b[k]) mrnp4d++; }
+    printf("[hdcheck] MRNP4 casc-uv1 determinism framediff=%d\n", mrnp4d);
+    CHECK(mrnp4d == 0, "MRNP4 casc-uv1 determinism: re-render byte-identical");
+    CHECK(nh3d_set_slot_texture_3d(0, mrnpblk, 4, 4) == 0, "MRNP4 black MR upload rc");
+    CHECK(nh3d_set_slot_texture_3d(1, mrnpblk, 4, 4) == 0, "MRNP4 black NRM upload rc");
+    static uint8_t mrnpf4c[W * H * 4];
+    MRNP_FRAME60("MRNP4-casc-blkslots", mrnpf4c);
+    int mrnp4x = 0;
+    for (size_t k = 0; k < sizeof(mrnpf4a); k++) { if (mrnpf4a[k] != mrnpf4c[k]) mrnp4x++; }
+    printf("[hdcheck] MRNP4 casc-uv1 MR+NRM invisibility framediff (white-vs-black slots)=%d\n", mrnp4x);
+    CHECK(mrnp4x == 0, "MRNP4 INVISIBILITY PIN: the white-vs-black MR/NRM-slot frames BYTE-IDENTICAL on fs_mesh_casc_uv1 (the deferred-composition boundary; a composing stage reads the black texels and fires this)");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MRNP4 MR clear-to-white restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MRNP4 NRM clear-to-white restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MRNP4 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MRNP4 PCF ON rc");
+    static uint8_t mrnpf4e[W * H * 4];
+    MRNP_FRAME60("MRNP4-pcf-white", mrnpf4e);
+    CHECK(UPXC(mrnpf4e, 32, 32, 2) == 128 && UPXC(mrnpf4e, 32, 32, 1) == 128 && UPXC(mrnpf4e, 32, 32, 0) == 128,
+          "MRNP4 pcf-uv1 white-default oracle: (128,128,128) EXACTLY (alb x k x sh - the render is LIVE; the MCAF4-white degeneracy)");
+    CHECK(nh3d_set_slot_texture_3d(0, mrnpblk, 4, 4) == 0, "MRNP4 black MR re-upload rc");
+    CHECK(nh3d_set_slot_texture_3d(1, mrnpblk, 4, 4) == 0, "MRNP4 black NRM re-upload rc");
+    static uint8_t mrnpf4f[W * H * 4];
+    MRNP_FRAME60("MRNP4-pcf-blkslots", mrnpf4f);
+    int mrnp4y = 0;
+    for (size_t k = 0; k < sizeof(mrnpf4e); k++) { if (mrnpf4e[k] != mrnpf4f[k]) mrnp4y++; }
+    printf("[hdcheck] MRNP4 pcf-uv1 MR+NRM invisibility framediff (white-vs-black slots)=%d\n", mrnp4y);
+    CHECK(mrnp4y == 0, "MRNP4 INVISIBILITY PIN: the white-vs-black MR/NRM-slot frames BYTE-IDENTICAL on fs_mesh_pcf_uv1 (the deferred-composition boundary; a composing stage reads the black texels and fires this)");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MRNP4 MR clear-to-white restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MRNP4 NRM clear-to-white restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MRNP4 PCF off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MRNP4 base route OFF restore rc");
+
+    // ---- MRNP5. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob/base-route defaults back + ALL FOUR slot kinds cleared
+    // to the white default + the counter STILL at the MRNP0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRNP5 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MRNP5 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MRNP5 unlit off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MRNP5 base_tex_uv1 OFF restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MRNP5 EMI clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MRNP5 OCC clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MRNP5 MR clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MRNP5 NRM clear restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MRNP5 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MRNP5 PCF off restore rc");
+    CHECK(nh3d_error_gen() == mrnpgen0, "MRNP error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
