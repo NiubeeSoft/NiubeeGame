@@ -2,8 +2,8 @@
 // the Windows WASAPI backend (r212 design spec section 5 + section 6 W4).
 // Links audio_common.c + audio_wasapi.c ONLY (no wgpu, no GPU) plus ole32
 // (the COM runtime: CoInitializeEx/CoCreateInstance/CoTaskMemFree; the CLSID/
-// IIDs are defined in-TU by audio_wasapi.c's INITGUID block, so no GUID
-// provider lib is needed).
+// IIDs are explicit const-GUID data inside audio_wasapi.c - no INITGUID and
+// no GUID provider lib needed, toolchain-independent by construction).
 //
 // WINDOWS-ONLY BY CONSTRUCTION: unlike W3's ALSA harness (dlopen'd C
 // functions -> ran anywhere), WASAPI is a COM API that only exists on

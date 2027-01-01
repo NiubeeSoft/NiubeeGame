@@ -75,16 +75,22 @@
 //     warning-clean under -std=c11 -Wall -Wextra -Werror AND links into a
 //     PE32+ executable against real Windows headers via the local mingw-w64
 //     toolchain (headers mirror the Windows SDK; the vtable layouts, method
-//     signatures and GUIDs come from THOSE headers, not from memory - the
-//     probe caught e.g. that IAudioRenderClient's real methods are
-//     GetBuffer/ReleaseBuffer, not the DirectSound-era GetData/ReleaseData).
+//     signatures come from THOSE headers, not from memory - the probe caught
+//     e.g. that IAudioRenderClient's real methods are GetBuffer/ReleaseBuffer,
+//     not the DirectSound-era GetData/ReleaseData - and the four COM GUID
+//     values below are byte-for-byte copies from those same header sources,
+//     never from memory).
 //     The test_audio_wasapi.c harness likewise compiles+links here.
 //   - DEFERRED TO CI (windows runner, build-win job): compilation through the
-//     blood toolchain's own Windows compiler (possibly MSVC, whose quirks -
-//     notably the absent constructor attribute - this TU is written around:
-//     no __attribute__ outside __GNUC__ guards, no __atomic builtins anywhere,
-//     Interlocked* everywhere audio_common.c's _WIN32 style uses them, no
-//     MSVC-only intrinsics).
+//     blood toolchain's own Windows compiler chain - CONFIRMED by the first
+//     W4 CI run to be clang-cl + lld-link (NOT mingw gcc, NOT MSVC cl). This
+//     TU is written for every mainstream Windows toolchain: no __attribute__
+//     outside __GNUC__ guards, no __atomic builtins anywhere, Interlocked*
+//     everywhere audio_common.c's _WIN32 style uses them, no MSVC-only
+//     intrinsics, and NO INITGUID-dependent GUID resolution - the four COM
+//     identities are explicit const-GUID data below, which is exactly what
+//     the first CI run's undefined-symbol link failure demanded (see the
+//     include-block note).
 //   - DEFERRED TO A WINDOWS VM / AUDIO MACHINE (docs/Windows-VM测试清单.md):
 //     ALL runtime behavior - actual audible playback, frames_played advancing,
 //     underruns==0 windows, null-parity, the real GetDefaultAudioEndpoint /
@@ -116,13 +122,19 @@
 //   4. release every interface, free the mix format (CoTaskMemFree), close
 //      the event, free staging, CoUninitialize the control thread's apartment.
 
-// INITGUID MUST precede windows.h: guiddef.h picks the DEFINE_GUID expansion
-// AT ITS OWN PROCESSING TIME, so defining INITGUID later (after windows.h has
-// pulled guiddef.h in) silently leaves every GUID extern-only and the link
-// fails with undefined references (caught empirically during W4 probing).
-// With INITGUID, mmdeviceapi.h/audioclient.h DEFINE the CLSID/IIDs in THIS
-// translation unit - no external GUID provider library is needed.
-#define INITGUID
+// NO INITGUID HERE (deliberate, CI-learned): the INITGUID-before-windows.h
+// trick defines the header GUIDs in-TU under mingw/gcc, but it is
+// TOOLCHAIN-DEPENDENT - if anything force-includes windows.h (or a PCH)
+// before this file's body runs, guiddef.h has ALREADY pinned the extern-only
+// DEFINE_GUID expansion and the link fails with undefined CLSID/IID symbols
+// (exactly what the CI clang-cl+lld-link build-win job reported for the
+// first W4 landing). Instead, the four COM identities this backend needs are
+// defined EXPLICITLY further down as NH_-named const structs with
+// byte-for-byte values copied from the SDK-faithful mingw headers - plain
+// const-GUID data, identical under EVERY toolchain (mingw gcc, MSVC cl,
+// clang-cl+lld-link), zero INITGUID timing dependence. The headers' own
+// extern declarations then simply go unused (this TU references none of
+// them), and no external GUID provider library is needed.
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -148,6 +160,26 @@ static const GUID NH_SUBFORMAT_IEEE_FLOAT =
     { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 static const GUID NH_SUBFORMAT_PCM =
     { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+
+// The four COM identities this backend activates (enumerator class + IID,
+// client IID, render-client IID), defined EXPLICITLY - same pattern and same
+// provenance rule as the KSDATAFORMAT copies above: byte-for-byte values
+// taken from the SDK-faithful mingw-w64 headers themselves (mmdeviceapi.h
+// lines 582/965 and audioclient.h lines 201/879 of the 14.0.0_3 tree; both
+// the x86_64 and i686 header trees agree), NEVER from memory - a wrong value
+// would mean silent runtime COM failure (E_NOINTERFACE), so the strict
+// copy-from-header rule exists for these too. Unique NH_ names: they can
+// never collide with the headers' extern declarations, and the link resolves
+// them as plain const-GUID data under ANY toolchain (the first W4 CI run
+// proved the header/INITGUID route toolchain-dependent; this route is not).
+static const GUID NH_CLSID_MMDeviceEnumerator =
+    { 0xbcde0395, 0xe52f, 0x467c, { 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e } };
+static const GUID NH_IID_IMMDeviceEnumerator =
+    { 0xa95664d2, 0x9614, 0x4f35, { 0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6 } };
+static const GUID NH_IID_IAudioClient =
+    { 0x1cb9ad4c, 0xdbfa, 0x4c32, { 0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2 } };
+static const GUID NH_IID_IAudioRenderClient =
+    { 0xf294acfc, 0x3146, 0x4483, { 0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2 } };
 
 // Render-loop pacing: the event wait carries a FINITE timeout so a device
 // that stops signalling (hot-unplug, driver fault) cannot wedge the close
@@ -434,8 +466,8 @@ static int nh_wasapi_open(uint32_t sr, uint32_t buf_frames) {
     g_com_inited = 1;
 
     // Step 1: the multimedia device enumerator.
-    hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                          &IID_IMMDeviceEnumerator, (void **)&g_en);
+    hr = CoCreateInstance(&NH_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                          &NH_IID_IMMDeviceEnumerator, (void **)&g_en);
     if (FAILED(hr) || !g_en) {
         nh_wasapi_log_err("CoCreateInstance(MMDeviceEnumerator)", (long)hr);
         rc = -4;
@@ -452,7 +484,7 @@ static int nh_wasapi_open(uint32_t sr, uint32_t buf_frames) {
     }
 
     // Step 3: activate the client interface.
-    hr = g_dev->lpVtbl->Activate(g_dev, &IID_IAudioClient, CLSCTX_ALL, NULL,
+    hr = g_dev->lpVtbl->Activate(g_dev, &NH_IID_IAudioClient, CLSCTX_ALL, NULL,
                                  (void **)&g_client);
     if (FAILED(hr) || !g_client) {
         nh_wasapi_log_err("Activate(IAudioClient)", (long)hr);
@@ -506,7 +538,7 @@ static int nh_wasapi_open(uint32_t sr, uint32_t buf_frames) {
     g_inited_ok = 1;
 
     // Step 6: the render client + the authoritative buffer size.
-    hr = g_client->lpVtbl->GetService(g_client, &IID_IAudioRenderClient,
+    hr = g_client->lpVtbl->GetService(g_client, &NH_IID_IAudioRenderClient,
                                       (void **)&g_render);
     if (FAILED(hr) || !g_render) {
         nh_wasapi_log_err("GetService(IAudioRenderClient)", (long)hr);
