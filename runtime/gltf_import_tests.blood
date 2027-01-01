@@ -12762,3 +12762,175 @@ test "gltf: JPEG geometry ramp restart determinism (5 assets) - double decode el
     assert a9.ok && b10.ok
     assert gtt_rgba_eq(a9.rgba.view_of(), b10.rgba.view_of())
 }
+
+// ---------------------------------------------------------------------------
+// PART 48 (Arc A deepening part 48 - RAMP-FACE RESTART witnesses at the LARGER
+// non-32px GEOMETRIES; the importramprst top post-R171 follow-up CLOSED: "Ramp
+// restarts at W64H16/W64H64 (scale/large-grid coverage) - deferred; needs new
+// large ramp-control GTs (4096/16384 RGBA bytes)"). Oracle constants come from
+// runtime/gltf_tex_test_data.blood (PART 48 ADDITION section; the cost/benefit
+// verdict, the emitter re-verification, the 5/5 source-parity proofs, the
+// restart-invariance verification and the MCU-grid/partial-MCU map live in its
+// provenance header).
+//
+// THE GAP THIS CLOSES: PART 47 landed the ramp x restart composition at W35H29
+// (partial-MCU + real-RST) and W8H8 (degenerate-DRI), but the LARGER geometries
+// were deferred as low marginal value. This section lands them - the ramp x
+// restart geometry matrix is now COMPLETE over the landed geometry set:
+//   W64H64_X31F / W64H64_X31FR - the LARGER SCALE on the X31 Y(3,1) mix: MCU
+//     24x8, grid 3x8 (24 MCUs - 8x the 32x32 X31 workload), last column 16/24
+//     px, rows clean; the restart carries DRI=1 + 23 REAL RSTs (cycling
+//     RST0-RST7) - THE DENSEST RESYNC GRID IN THE REPO composed with the
+//     bit-exact ramp anchor FOR THE FIRST TIME (the PART 46 W64H64_X31R 23-RST
+//     grid rode QUADRANT faces only). Exercises buffer sizing / plane strides
+//     (fw*fh) / the MCU walk under 23 resync events at 4x the 32x32 pixel
+//     count. The X31 ramp CONTROL is new here (PART 45 landed no W64H64 ramp);
+//     the restart reuses its ground truth.
+//   W64H16_X31F / W64H16_X31FR - the WIDE ODD ASPECT on the X31 mix: MCU 24x8,
+//     grid 3x2, last column 16/24 px AT LARGE WIDTH, rows clean; DRI=1 + 5 REAL
+//     RSTs. Pairs the partial-column-at-large-width stressor with the resync
+//     path on the ramp anchor (the PART 46 W64H16_X31R quadrant restart had the
+//     same grid but a QUADRANT face). The X31 ramp CONTROL is new here; the
+//     restart reuses its ground truth.
+// COST/BENEFIT VERDICT (importramprst's deferral rationale, assessed honestly):
+//   the resync machinery is lane-shared and geometry-independent and the ramp
+//   band is mix-independent, so the marginal value IS low for the mechanism -
+//   but the specific composition "ramp face x densest resync grid x larger
+//   scale" was unwitnessed, and closing it for a one-time mechanical data cost
+//   (~20.5KB of RGBA GT constants, no new cost class) is cheaper than a future
+//   arc re-opening the gap list. LANDED both geometries.
+// HEADLINE MEASUREMENTS (all vs the Pillow ground truths):
+//   (a) every band is ZERO (BIT-EXACT, 0-diff) at BOTH geometries: neutral
+//       chroma makes fancy == nearest trivially at ANY ratio/geometry AND
+//       restart==control is byte-exact, so the resync machinery adds NOTHING to
+//       the bit-exact anchor class even at the largest resync density (23 RSTs)
+//       and the largest landed scale (64x64).
+//   (b) restart==control BYTE-EXACT identity (gtt_rgba_eq) across TWO pairs -
+//       Pillow's decodes of every pair are generation-time verified
+//       bit-identical, so the two Blood decodes MUST be byte-identical.
+//   (c) determinism across all four new assets (double decode).
+// runtime/gltf_import.blood stays BYTE-IDENTICAL: the resync machinery, the
+// ceiling MCU grid math and the replicate-with-clip edge handling compose
+// correctly with the neutral-chroma reconstruction at the larger geometries;
+// the gap was pure witness coverage (the emitter invocation is confirmed by
+// 5/5 byte-exact regenerations of landed assets - see the PART 48 ADDITION
+// provenance header - and extended to the ramp faces).
+// ---------------------------------------------------------------------------
+
+// ---- P1: ramp-face restart bit-exact witnesses at the larger geometries ----
+
+test "gltf: JPEG geometry 64x64 X31 ramp control decode - BIT-EXACT vs Pillow ground truth (larger-scale neutral-chroma face)" {
+    // The X31 ramp CONTROL face at the LARGER SCALE (new here - PART 45 landed
+    // no W64H64 ramp): MCU 24x8, grid 3x8 (24 MCUs - 8x the 32x32 X31 workload)
+    // with a partial column (16/24 px), rows clean. Measured ZERO deviation
+    // (0/16384) - BIT-EXACT: neutral chroma makes fancy == nearest trivially,
+    // and extending it to the larger scale pins buffer sizing + plane strides
+    // (fw*fh) + the 3x8 MCU walk exactly beyond the 32x32 class (the PART 45
+    // W64H64_X31 quadrant result was rounding-noise-only at band 2; the ramp
+    // face converges to ZERO). This control anchors the W64H64_X31FR restart
+    // witness below.
+    let img = jpeg_decode(GTT_JG_W64H64_X31F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H64_X31F_W && img.h == GTT_JG_W64H64_X31F_H
+    assert img.rgba.len() == GTT_JG_W64H64_X31F_W * GTT_JG_W64H64_X31F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H64_X31F_RGBA, GTT_JG_W64H64_X31F_TOL)
+}
+
+test "gltf: JPEG geometry 64x64 X31 RAMP restart (DRI=1, 23 RSTs) decode - BIT-EXACT vs Pillow ground truth (densest resync grid at larger scale)" {
+    // THE headline: the flat-chroma ramp face at the LARGER SCALE THROUGH the
+    // DENSEST resync grid in the repo - DRI=1 + 23 real RSTs (one per MCU
+    // boundary, cycling RST0-RST7) on the 3x8 MCU grid. Measured ZERO deviation
+    // (0/16384) - BIT-EXACT. Pins the FULL pipeline under 23 resync events at
+    // 4x the 32x32 pixel count: DC-predictor reset / bit-buffer re-prime at
+    // EVERY RST boundary composes with buffer sizing, plane strides and the
+    // partial-column edge handling (the PART 46 W64H64_X31R 23-RST quadrant
+    // result - rounding-noise-only at band 2 - converges to ZERO on the ramp
+    // face; the bit-exact anchor class survives the largest resync density).
+    let img = jpeg_decode(GTT_JG_W64H64_X31FR_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H64_X31FR_W && img.h == GTT_JG_W64H64_X31FR_H
+    assert img.rgba.len() == GTT_JG_W64H64_X31FR_W * GTT_JG_W64H64_X31FR_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H64_X31F_RGBA, GTT_JG_W64H64_X31FR_TOL)
+}
+
+test "gltf: JPEG geometry 64x16 X31 ramp control decode - BIT-EXACT vs Pillow ground truth (wide odd aspect, partial column at large width)" {
+    // The X31 ramp CONTROL face at the WIDE ODD ASPECT (new here - PART 45
+    // landed no W64H16 ramp): MCU 24x8, grid 3x2 with a partial column (16/24
+    // px) AT LARGE WIDTH, rows clean. Measured ZERO deviation (0/4096) -
+    // BIT-EXACT: the hx=3 MCU layout + sx=3 replication + partial-column edge
+    // handling converge bit-for-bit on the wider grid (the PART 45 W64H16_X31
+    // quadrant result was rounding-noise-only at band 2). This control anchors
+    // the W64H16_X31FR restart witness below.
+    let img = jpeg_decode(GTT_JG_W64H16_X31F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X31F_W && img.h == GTT_JG_W64H16_X31F_H
+    assert img.rgba.len() == GTT_JG_W64H16_X31F_W * GTT_JG_W64H16_X31F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X31F_RGBA, GTT_JG_W64H16_X31F_TOL)
+}
+
+test "gltf: JPEG geometry 64x16 X31 RAMP restart (DRI=1, 5 RSTs) decode - BIT-EXACT vs Pillow ground truth (partial column at large width under resync)" {
+    // The wide odd aspect under restarts: DRI=1 + 5 real RSTs on the 3x2 MCU
+    // grid with the partial column (16/24 px) at LARGE width. Measured ZERO
+    // deviation (0/4096) - BIT-EXACT: the partial-column blocks at the right
+    // edge survive every resync event bit-for-bit (the PART 46 W64H16_X31R
+    // quadrant restart - same grid, band 2 - converges to ZERO on the ramp
+    // face; the partial-MCU-under-resync result extends from W35H29's BOTH-axis
+    // partials to the wide single-axis partial column).
+    let img = jpeg_decode(GTT_JG_W64H16_X31FR_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X31FR_W && img.h == GTT_JG_W64H16_X31FR_H
+    assert img.rgba.len() == GTT_JG_W64H16_X31FR_W * GTT_JG_W64H16_X31FR_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X31F_RGBA, GTT_JG_W64H16_X31FR_TOL)
+}
+
+// ---- P2: ramp restart==control byte-exact cross-check (two combos) ----
+
+test "gltf: JPEG geometry 64x64/64x16 X31 ramp restart==non-restart byte-exact cross-check, two combos (bit-exact anchor class under resync at larger scales)" {
+    // THE resync x ramp-face composition witness at the LARGER geometries: TWO
+    // pairs - the larger scale under the densest resync grid (23 RSTs) and the
+    // wide odd aspect under 5 RSTs. Each pair is the SAME ramp source at the
+    // SAME quality, one with DRI=1 + real RSTs, one without; Pillow's decodes
+    // of every pair are generation-time verified BIT-IDENTICAL, so the two
+    // Blood decodes MUST be byte-identical. A missing DC-predictor reset /
+    // bit-buffer re-prime at an RST boundary would corrupt every block after
+    // it - INCLUDING the partial-column blocks at the right edges at BOTH
+    // scales - breaking the bit-exact anchor.
+    let r64 = jpeg_decode(GTT_JG_W64H64_X31FR_BYTES)
+    let c64 = jpeg_decode(GTT_JG_W64H64_X31F_BYTES)
+    assert r64.ok && c64.ok
+    assert gtt_rgba_eq(r64.rgba.view_of(), c64.rgba.view_of())
+    let r16 = jpeg_decode(GTT_JG_W64H16_X31FR_BYTES)
+    let c16 = jpeg_decode(GTT_JG_W64H16_X31F_BYTES)
+    assert r16.ok && c16.ok
+    assert gtt_rgba_eq(r16.rgba.view_of(), c16.rgba.view_of())
+}
+
+// ---- P3: determinism ----
+
+test "gltf: JPEG geometry W64 ramp restart determinism (4 assets) - double decode element-wise identical" {
+    // The four new larger-geometry ramp/ramp-restart assets join the
+    // determinism contract across the larger scale and the wide odd aspect -
+    // the part-45/46/47 determinism tests cover the prior assets; existing
+    // tests stay untouched.
+    let a1 = jpeg_decode(GTT_JG_W64H64_X31F_BYTES)
+    let b2 = jpeg_decode(GTT_JG_W64H64_X31F_BYTES)
+    assert a1.ok && b2.ok
+    assert gtt_rgba_eq(a1.rgba.view_of(), b2.rgba.view_of())
+    let a3 = jpeg_decode(GTT_JG_W64H64_X31FR_BYTES)
+    let b4 = jpeg_decode(GTT_JG_W64H64_X31FR_BYTES)
+    assert a3.ok && b4.ok
+    assert gtt_rgba_eq(a3.rgba.view_of(), b4.rgba.view_of())
+    let a5 = jpeg_decode(GTT_JG_W64H16_X31F_BYTES)
+    let b6 = jpeg_decode(GTT_JG_W64H16_X31F_BYTES)
+    assert a5.ok && b6.ok
+    assert gtt_rgba_eq(a5.rgba.view_of(), b6.rgba.view_of())
+    let a7 = jpeg_decode(GTT_JG_W64H16_X31FR_BYTES)
+    let b8 = jpeg_decode(GTT_JG_W64H16_X31FR_BYTES)
+    assert a7.ok && b8.ok
+    assert gtt_rgba_eq(a7.rgba.view_of(), b8.rgba.view_of())
+}
+

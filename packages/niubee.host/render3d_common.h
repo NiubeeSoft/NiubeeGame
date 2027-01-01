@@ -5881,4 +5881,90 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // its own neutrality design); per-slot sampler application; multi-material
 // per-draw binding. Single-threaded-main assumption matches the module.
 
+// ---- ARC C DEEPENING PART 43: GATED UV1 OCC SAMPLING ON THE REMAINING TWO
+// SIBLINGS (casc_uv1 + binuv1) ------------------------------------------------
+// The capability this section lands: the OCC slot sample coordinates of BOTH
+// remaining uv1 sibling stages ride the UvcU occ_uv1 flag -
+// select(i.uv, i.uv1, uvc.occ_uv1 > 0.5) - instead of the hardcoded uv0
+// convention. This closes the post-R171 hostuv1gate top follow-up #1 ("Gated
+// uv1 OCC sampling on casc_uv1 + binuv1 - the same select()+upload pattern
+// applies; each needs its OWN scoped routing admission (cascade occupies its
+// own precedence slot; binuv1 is the base-only fall-through)") - the mechanical
+// extension of the part-42 pcf_uv1 landing to the two siblings (the pattern +
+// the MCOV witness template existed; the staging authority was the follow-up's
+// own "mechanical follow-up" verdict). The EMI gating stays deferred (SU3 pins
+// the EMI refusal - a contract question, see below).
+//
+// THE LANDING (three coordinated pieces x TWO siblings + the routing rule):
+//   - WGSL: kMesh3dCascUv1Wgsl + kMesh3dBinUv1Wgsl each substitute the OCC
+//     sample coordinate i.uv -> select(i.uv, i.uv1, uvc.occ_uv1 > 0.5) (the
+//     R171 pcf_uv1 vocabulary verbatim; the main lane's fs_mesh_pbr_uv1
+//     lineage). NO binding/layout change (the UvcU uniform already rides each
+//     stage's binding - @8 casc_uv1 / @15 binuv1 - with the five-field
+//     layout). Each stage's existing base-color source + composition op order
+//     are PRESERVED (both stages already consumed OCC from the part-41/R170
+//     landing - this part changes ONLY the sample coordinate). NOTE the
+//     binuv1 asymmetry: its OCC sample sits AFTER the unlit early return
+//     (unlit keeps no ambient term to occlude - the sw3d parity the part-41
+//     landing preserved); the gate rides the same coordinate either way.
+//   - UPLOAD SITES: nh3d_draw_mesh_casc_uv1 + nh3d_draw_mesh_binuv1 each grow
+//     ONE UvcU field - uvc[1] (occ_uv1 @4) rides g_3d_slot_uv1_occ LIVE
+//     instead of the hardcoded 0.0f (the part-42 pcf_uv1 shape verbatim).
+//     Every OTHER entry into the helpers (the base-only routing paths) leaves
+//     the flag 0 -> byte-neutral. mr/emi still ride 0.
+//   - ROUTING ADMISSIONS (nh3d_draw_mesh_uv1's PBR-OFF branch): the part-42
+//     single occ_pcf exception becomes THREE scoped exceptions following the
+//     main chain's precedence - an OCC-ONLY slot request (mr/emi/nrm ALL
+//     clear) proceeds when: (1) occ_casc - cascade ON + MRT/USER OFF -> the
+//     casc_uv1 composition (cascade occupies its OWN precedence slot); (2)
+//     occ_pcf - PCF ON + cascade OFF + MRT/USER OFF -> the pcf_uv1
+//     composition (the part-42 admission, unchanged); (3) occ_bin - ALL knobs
+//     OFF + alpha 1.0 -> the binuv1 fall-through (the base-only default
+//     stage). MRT/USER/alpha-uv1 carry NO occ gate (fs_mesh_alpha_uv1
+//     CONSUMES OCC on uv0 ungated - an occ request landing on them would
+//     silently sample uv0, the requested-but-wrong-coordinate class), so
+//     those requesters keep the refusal verbatim. EVERY other slot requester
+//     keeps the R140/R141 refusal verbatim. The presence gate is unchanged
+//     (occ requested + !all_uv1 -> refuse - NOT a uv0 fallback).
+//   - PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature
+//     changes (internal-only: the WGSL strings + the static helpers; the
+//     ffi.symbols allowlist is untouched - the part-17..42 finding
+//     generalized). host.m/host_linux.c/host_win.c/host.blood/package.blood
+//     carry NO change.
+//
+// NEUTRALITY (measured, not assumed): with the flag OFF (the DEFAULT module
+// state - no witness/runtime ever sets it except SECTIONS MCOV/MCOS) the
+// select() picks i.uv, the uploads write 0.0f exactly as before, and the
+// routing refusal is unchanged for every non-OCC requester -> every
+// pre-existing frame is byte-identical by construction; the full host-depth +
+// demo suites run pre/post with a byte-identical result on every PRE-EXISTING
+// witness (witness: scripts/host-depth-check.sh SECTION MCOS - the additive
+// gating/routing-pin/bidirectional-neutrality legs for BOTH siblings; SECTION
+// MCOV2's part-43 re-pin flips its two obsolete refusal legs to the MCOS
+// positive admissions + adds the MRT/mr/USER/alpha refusal teeth). Static-
+// audit support: every pre-existing casc_uv1/binuv1 window (sections BCA/BV/
+// BU/MCU/MCOU) runs with the occ route CLEAR, so uvc[1] rides 0.0 and the
+// select() picks uv0 - the part-41 body's coordinate verbatim.
+//
+// TEETH (mutation checks, fired + reverted during the arc - recorded in
+// SECTION MCOS's header per the house discipline): (A) the casc_uv1 select()
+// reverted to plain i.uv -> MCOS1's flag-on leg reads the uv0 (white-column)
+// texel and the (64,64,64) assertion fires; (B) the binuv1 select() reverted
+// likewise -> MCOS3's flag-on leg fires; (C) the occ_casc admission removed
+// -> MCOS1's flag-on draw REFUSES (rc 1) and the draw-rc CHECK fires; (D) the
+// casc_uv1 upload site's uvc[1] reverted to 0.0f -> MCOS1's flag-on leg
+// samples uv0 and fires; (E) the casc_uv1 select() arms INVERTED -> MCOS1's
+// flag-off (neutrality) leg reads the uv1 (black-column) texel and fires.
+//
+// REMAINING DEFERRALS (re-ranked post-part-43): the gated uv1 EMI sampling
+// (the UvcU emi_uv1 flag - the same reachability finding applies; SU3 pins
+// the EMI refusal, so an EMI admission needs the EMI witnesses' contract
+// question answered first - the task brief's explicit separate-follow-up
+// verdict); MR (kind 0) + NRM (kind 1, needs tangent plumbing) consumption on
+// the cascade/PCF stages incl. the uv1 siblings; the albedo-factor
+// composition (ar/ag/ab) on the cascade/PCF stages + their uv1 siblings
+// (output-changing for non-white factors - needs its own neutrality design);
+// per-slot sampler application; multi-material per-draw binding.
+// Single-threaded-main assumption matches the module.
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

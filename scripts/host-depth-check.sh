@@ -19333,11 +19333,14 @@ int main(int argc, char **argv) {
     // it), so the upload rides the EXISTING npc0 slot-rebuild site - the
     // REBUILD-PATH witness by construction); MCOV1 PCF-uv1 GATING ISO (flag-
     // off neutrality leg + determinism + flag-on routing leg + framediff +
-    // bidirectional restore); MCOV2 SCOPE-REFUSAL teeth (partial-uv1 + occ ->
-    // refuse; cascade ON + occ -> refuse; PCF OFF + occ -> refuse; the post-
-    // refusal redraw equals the pre-refusal frame byte-identically - the SU3
-    // no-mutation discipline); MCOV3 terminal hygiene + the counter STILL at
-    // the MCOV0 baseline. Runs LAST (after MCOU). TEETH (mutation checks,
+    // bidirectional restore); MCOV2 SCOPE-REFUSAL teeth (PART 43 RE-PIN: the
+    // pre-part-43 cascade-ON + PCF-OFF refusal legs became ADMISSTIONS -
+    // SECTION MCOS pins them positively; MCOV2 now pins partial-uv1 + occ ->
+    // refuse; MRT ON + occ -> refuse; mr route + occ -> refuse; USER ON + occ
+    // -> refuse; alpha < 1.0 + occ -> refuse; the post-refusal redraw equals
+    // the pre-refusal frame byte-identically - the SU3 no-mutation discipline);
+    // MCOV3 terminal hygiene + the counter STILL at the MCOV0 baseline. Runs
+    // after MCOU (SECTION MCOS - part 43 - follows it). TEETH (mutation checks,
     // fired + reverted during the arc - recorded per the house discipline):
     // (A) the WGSL select() reverted to plain i.uv -> MCOV1's flag-on leg
     // reads the uv0 WHITE-column texel -> (128,128,128) and the (64,64,64)
@@ -19501,25 +19504,49 @@ int main(int argc, char **argv) {
     printf("[hdcheck] MCOV1 restore framediff=%d\n", mcg1r);
     CHECK(mcg1r == 0, "MCOV1 flag-off restores the neutrality frame BYTE-IDENTICALLY (bidirectional)");
 
-    // MCOV2. SCOPE-REFUSAL teeth (fail-closed; frame untouched): (a) occ ON +
-    // PARTIAL-uv1 stream -> rc 1 (the presence gate - a routed slot landing
-    // on uv0 is the silent-wrong class); (b) occ ON + cascade ON -> rc 1 (the
-    // admission is PCF-scoped - casc_uv1 carries NO occ gate yet); (c) occ ON
-    // + PCF OFF -> rc 1 (no composition runs). The post-refusal redraw (flag
-    // cleared) equals the pre-refusal frame byte-identically (no GPU work
-    // submitted by the refusals - the SU3 no-mutation discipline).
+    // MCOV2. SCOPE-REFUSAL teeth (fail-closed; frame untouched): PART 43 RE-PIN
+    // - the pre-part-43 legs "cascade ON + occ -> refuse" and "PCF OFF + occ
+    // -> refuse" became ADMISSTIONS (casc_uv1 + binuv1 now carry the occ gate;
+    // SECTION MCOS pins them positively). The remaining scope refusals: (a)
+    // occ ON + PARTIAL-uv1 stream -> rc 1 (the presence gate - a routed slot
+    // landing on uv0 is the silent-wrong class); (b) occ ON + MRT ON -> rc 1
+    // (the MRT-uv1 composition carries NO occ gate - the !mrt conjunct of all
+    // three admissions); (c) mr route ON + occ ON -> rc 1 (the admission is
+    // OCC-ONLY - occ_only); (d) occ ON + USER ON -> rc 1 (the user composition
+    // cannot inject the gate - the !user conjunct; the registered source stays
+    // INERT with the knob OFF); (e) occ ON + PCF OFF + cascade OFF + alpha <
+    // 1.0 -> rc 1 (fs_mesh_alpha_uv1 CONSUMES OCC on uv0 ungated - the alpha
+    // conjunct of occ_bin; without it the request would land on alpha_uv1 and
+    // silently sample uv0). The post-refusal redraw (flag cleared) equals the
+    // pre-refusal frame byte-identically (no GPU work submitted by the
+    // refusals - the SU3 no-mutation discipline).
     static uint8_t mcgf2a[W * H * 4], mcgf2b[W * H * 4];
     MC_GATE_FRAME("MCOV2-pre", 0.5f, mcgf2a);
     CHECK(nh3d_set_slot_uv1_3d(2, 1) == 0, "MCOV2 OCC route ON rc");
     CHECK(nh_draw_mesh_uv1_3d(mcgpart, 4, mcgidx, 6, mcgvproj, mcglightD, 0.5f, 1) == 1,
           "MCOV2 partial-uv1 + occ REFUSED (presence gate)");
-    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOV2 cascade ON rc");
+    CHECK(nh3d_use_mrt_3d(1) == 0, "MCOV2 MRT ON rc");
     CHECK(nh_draw_mesh_uv1_3d(mcgverts, 4, mcgidx, 6, mcgvproj, mcglightD, 0.5f, 1) == 1,
-          "MCOV2 cascade-on + occ REFUSED (the admission is PCF-scoped)");
-    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOV2 cascade off restore rc");
+          "MCOV2 mrt-on + occ REFUSED (the MRT-uv1 composition carries no occ gate)");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MCOV2 MRT off restore rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 1) == 0, "MCOV2 MR route ON rc");
+    CHECK(nh_draw_mesh_uv1_3d(mcgverts, 4, mcgidx, 6, mcgvproj, mcglightD, 0.5f, 1) == 1,
+          "MCOV2 mr+occ REFUSED (the admission is OCC-ONLY)");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MCOV2 MR route OFF restore rc");
+    static const char mcgUserWgsl[] =
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(0.2, 0.4, 1.0, 1.0);\n"
+        "}\n";
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)mcgUserWgsl, strlen(mcgUserWgsl)) == 0, "MCOV2 user shader register rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "MCOV2 USER ON rc");
+    CHECK(nh_draw_mesh_uv1_3d(mcgverts, 4, mcgidx, 6, mcgvproj, mcglightD, 0.5f, 1) == 1,
+          "MCOV2 user-on + occ REFUSED (the user composition cannot inject the gate)");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MCOV2 USER off restore rc");
     CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MCOV2 PCF off rc");
+    CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "MCOV2 alpha 0.5 rc");
     CHECK(nh_draw_mesh_uv1_3d(mcgverts, 4, mcgidx, 6, mcgvproj, mcglightD, 0.5f, 1) == 1,
-          "MCOV2 pcf-off + occ REFUSED (no composition runs)");
+          "MCOV2 pcf-off+alpha<1 + occ REFUSED (fs_mesh_alpha_uv1 carries no occ gate)");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MCOV2 alpha default restore rc");
     CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCOV2 PCF on restore rc");
     CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCOV2 OCC route OFF rc");
     MC_GATE_FRAME("MCOV2-post", 0.5f, mcgf2b);
@@ -19535,6 +19562,289 @@ int main(int argc, char **argv) {
     CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOV3 OCC clear restore rc");
     CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCOV3 PCF off restore rc");
     CHECK(nh3d_error_gen() == mcggen0, "MCOV error counter unchanged across the whole section");
+
+    // ========================================================================
+    // SECTION MCOS (Arc C deepening part 43): MESH-lane CASCADE-uv1 + BINUV1
+    // GATED uv1 OCC SAMPLING - the post-R171 hostuv1gate top follow-up #1's
+    // landing ("Gated uv1 OCC sampling on casc_uv1 + binuv1 - the same
+    // select()+upload pattern applies; each needs its OWN scoped routing
+    // admission (cascade occupies its own precedence slot; binuv1 is the
+    // base-only fall-through)"): BOTH remaining uv1 siblings' OCC sample
+    // coordinates ride the UvcU occ_uv1 flag - select(i.uv, i.uv1, uvc.occ_uv1
+    // > 0.5) (the R171 pcf_uv1 vocabulary verbatim) - and nh3d_draw_mesh_uv1's
+    // routing rule gains TWO MORE scoped OCC-ONLY admissions following the main
+    // chain's precedence: cascade ON (MRT/USER OFF) -> casc_uv1 (its OWN
+    // precedence slot); ALL knobs OFF + alpha 1.0 -> the binuv1 fall-through.
+    // MRT/USER/alpha-uv1 carry NO occ gate (fs_mesh_alpha_uv1 CONSUMES OCC on
+    // uv0 ungated) and keep the refusal verbatim (SECTION MCOV2's part-43
+    // re-pin pins those refusals). THE CARRIER (the MCOV precedent): ambient
+    // 0.5 + light (0,0,1) -> lam = 1.0 EXACT (flat +Z quad normal) over the
+    // all-lit maps (sh = 1.0) + emission 0 + the GRAY atlas tile 2 at uv1
+    // (btex = 128/255 - the base route stays ON in BOTH legs so btex is
+    // IDENTICAL across them): the composition reduces to c = (128/255) *
+    // (ao * 0.5 + 0.5). THE DISCRIMINATOR (the MCOV split-column map): the
+    // stride-60 quad's uv0 square [0.0625,0.1875]^2 centers on the WHITE
+    // columns (ao=1 -> k=1.0 -> (128,128,128) EXACTLY) while its uv1 square
+    // [0.25,0.375]^2 centers on the BLACK columns (ao=0 -> k=0.5 ->
+    // (64,64,64) EXACTLY - the wide black region makes both oracles
+    // probe-offset robust). Flag OFF -> the OCC samples uv0; flag ON -> the
+    // OCC samples uv1. THE ROUTING PIN (the MCOU3 albedo-factor asymmetry):
+    // at factor 0.5 the casc_uv1 STAGE reads (64,64,64) (NO factor
+    // composition - the documented deferral) while the binuv1 FALL-THROUGH
+    // composes the factor and reads (32,32,32) - the framediff > 0 pins that
+    // the cascade-ON admission landed on fs_mesh_casc_uv1 (the ISO legs alone
+    // cannot discriminate: binuv1 consumes OCC identically at factor 1.0).
+    // Schedule: MCOS0 hygiene (the MCOV0 shape verbatim + the matub flush +
+    // the split-column OCC re-upload - MCOV3 cleared the slot) ; MCOS1
+    // CASCADE-uv1 GATING ISO (flag-off neutrality leg + determinism + flag-on
+    // routing leg + framediff + bidirectional restore); MCOS2 CASCADE-uv1 +
+    // BINUV1 ROUTING PIN (the factor-asymmetry pair - cascade ON reads
+    // (64,64,64), cascade OFF reads (32,32,32), framediff > 0); MCOS3 BINUV1
+    // GATING ISO (the MCOV1 battery under the fall-through admission); MCOS4
+    // terminal hygiene + the counter STILL at the MCOS0 baseline. Runs LAST
+    // (after MCOV). LANE-LIVENESS NOTE: BOTH sibling lanes are ALREADY LIVE by
+    // MCOS (the BV/BU witnesses ensured binuv1; the BCA/MCU sections ensured
+    // casc_uv1), so every MCOS OCC upload rides the EXISTING npc0/ncu0
+    // slot-rebuild sites (the REBUILD-PATH witness by construction). TEETH
+    // (mutation checks, fired + reverted during the arc - recorded per the
+    // house discipline): (A) the casc_uv1 select() reverted to plain i.uv ->
+    // MCOS1's flag-on leg reads the uv0 WHITE-column texel -> (128,128,128)
+    // and the (64,64,64) assertion fires; (B) the binuv1 select() reverted
+    // likewise -> MCOS3's flag-on leg fires; (C) the occ_casc admission removed
+    // -> MCOS1's flag-on draw REFUSES (rc 1) and the draw-rc CHECK fires;
+    // (D) the casc_uv1 upload site's uvc[1] reverted to 0.0f -> MCOS1's
+    // flag-on leg samples uv0 and fires; (E) the casc_uv1 select() arms
+    // INVERTED -> MCOS1's flag-off NEUTRALITY leg reads the uv1 BLACK-column
+    // texel and fires. WIN/LINUX STATUS: NONE - the landing is internal-only
+    // (no public symbol/signature changes; host.m/host_linux.c/host_win.c/
+    // host.blood/package.blood carry NO change - the R102/R104 audits are
+    // vacuous here, the part-17..42 finding generalized).
+    // ========================================================================
+
+    // MCOS0. hygiene (the MCOV0 shape verbatim) + the matub flush + the
+    // split-column OCC re-upload (MCOV3 cleared the slot to white).
+    int mcsgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mcslight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mcslight0) == 0, "MCOS0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MCOS0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MCOS0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOS0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCOS0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCOS0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MCOS0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MCOS0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCOS0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MCOS0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCOS0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCOS0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOS0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCOS0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCOS0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOS0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MCOS0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MCOS0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCOS0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MCOS0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "MCOS0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCOS0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCOS0 EMI route clear rc");
+
+    // The carrier geometry (the MCOV carrier verbatim - fresh mcso* names):
+    // the stride-60 receiver quad (camera-facing, zc=-6, half 2.5, normal +Z)
+    // with uv0 on the LEFT square [0.0625,0.1875]^2 (the OCC WHITE-column
+    // center) + uv1 on the GRAY atlas tile 2 [0.25,0.375]^2 (the add_quad
+    // tile-2 mapping verbatim - the OCC BLACK-column center) + the presence
+    // flag 1.0 (the per-draw gate passes). Single-mesh uv1 draw form (the
+    // MCOV convention).
+    static float mcsoverts[4 * 15];
+    static uint16_t mcsoidx[6] = { 0, 1, 2, 0, 2, 3 };
+    {
+        static const float xs[4] = { -2.5f, 2.5f, 2.5f, -2.5f };
+        static const float ys[4] = { -2.5f, -2.5f, 2.5f, 2.5f };
+        static const float u0s[4] = { 0.0625f, 0.1875f, 0.1875f, 0.0625f };
+        static const float v0s[4] = { 0.0625f, 0.0625f, 0.1875f, 0.1875f };
+        static const float u1s[4] = { 0.25f, 0.375f, 0.375f, 0.25f };
+        static const float v1s[4] = { 0.25f, 0.25f, 0.375f, 0.375f };
+        for (int k = 0; k < 4; k++) {
+            float *p = mcsoverts + k * 15;
+            p[0] = xs[k]; p[1] = ys[k]; p[2] = -6.0f;
+            p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;               // nrm +Z
+            p[6] = u0s[k]; p[7] = v0s[k];                         // uv0 -> WHITE columns
+            p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+            p[12] = u1s[k]; p[13] = v1s[k];                       // uv1 -> tile 2 / BLACK column
+            p[14] = 1.0f;                                         // presence flag
+        }
+    }
+    // The matub-flush geometry (the stride-32 twin, the MCOV0 defense shape).
+    static float mcsoflv[4 * 8];
+    static uint16_t mcsofli[6];
+    add_quad(mcsoflv, mcsofli, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mcsovvo[1] = { 0 }, mcsovn[1] = { 4 };
+    const uint64_t mcsovio[1] = { 0 }, mcsovin[1] = { 6 };
+    static float mcsovproj[16];
+    perspective(mcsovproj, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mcsoLightD[3] = { 0.0f, 0.0f, 1.0f };     // lam = 1.0 EXACT (flat +Z normal)
+    static float mcsoLightZ[3] = { 0.0f, 0.0f, 0.0f };     // the flush light (lam = 0)
+    // The 8x8 SPLIT-COLUMN OCC texture (the MCOV0 carrier verbatim): texel
+    // columns 2..7 (u >= 0.25) BLACK, columns 0..1 (u < 0.25) WHITE (all rows).
+    // The center-probe oracles are probe-offset ROBUST (the (32,32) probe sits
+    // a hair off the exact quad center): the uv0 center t ~= 0.5 -> the blend
+    // of texels 0/1 (BOTH WHITE) = 1.0 IEEE-exact; the uv1 center t ~= 2.0 ->
+    // texels 2/3 (BOTH BLACK) = 0.0 - the wide black region absorbs the
+    // sub-texel probe offset on BOTH legs.
+    static uint8_t mcsooccsplit[8 * 8 * 4];
+    {
+        for (int y = 0; y < 8; y++) {
+            for (int x = 0; x < 8; x++) {
+                size_t i = ((size_t)y * 8 + (size_t)x) * 4;
+                uint8_t v = (x >= 2) ? 0 : 255;
+                mcsooccsplit[i] = v; mcsooccsplit[i+1] = v; mcsooccsplit[i+2] = v; mcsooccsplit[i+3] = 255;
+            }
+        }
+    }
+    // The render+composite+copy cycle macro (the MC_GATE_FRAME discipline over
+    // the uv1 draw entry; the light is the fixed lam=1.0 readout (0,0,1); the
+    // ambient rides the parameter - 0.5 feeds the ambient floor the OCC
+    // modulates).
+    #define MCOS_FRAME(label, amb, frame) \
+        do { \
+            CHECK(nh_draw_mesh_uv1_3d(mcsoverts, 4, mcsoidx, 6, mcsovproj, mcsoLightD, (amb), 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MCOS0 cont.: the matub flush (the binary-lane stride-32 draw with ZERO
+    // emission - the known-state decoupling from prior-section material state,
+    // the MCOV0 defense shape) + the SPLIT-COLUMN OCC re-upload (kind 2,
+    // PRE-KNOB). BOTH sibling lanes are ALREADY LIVE (BV/BU ensured binuv1;
+    // BCA/MCU ensured casc_uv1), so the upload rides the EXISTING
+    // npc0/ncu0 slot-rebuild sites (white->split recapture through the
+    // extended rebind helpers' LIVE view reads - the REBUILD-PATH witness by
+    // construction).
+    CHECK(nh3d_draw_mesh_list_3d(mcsoflv, 4, mcsofli, 6, mcsovvo, mcsovn, mcsovio, mcsovin, 1, mcsovproj, mcsoLightZ, 0.0f, 1) == 0, "MCOS0 matub flush draw rc");
+    CHECK(nh3d_set_slot_texture_3d(2, mcsooccsplit, 8, 8) == 0, "MCOS0 split-column OCC upload rc (pre-knob)");
+
+    // MCOS1. CASCADE-uv1 GATING ISO (ambient 0.5 + lam 1.0 + emission 0 +
+    // all-lit + GRAY btex -> c = (128/255) * (ao * 0.5 + 0.5)).
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "MCOS1 base route ON rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOS1 cascade ON rc");
+    // (a) FLAG-OFF NEUTRALITY: the OCC rides uv0 (the WHITE columns) -> ao=1
+    // -> k=1.0 -> (128,128,128) EXACTLY (the pre-part-43 body's coordinate -
+    // an inverted/dead-gate reading uv1 gives the BLACK column -> (64,64,64)).
+    static uint8_t mcsf1a[W * H * 4];
+    MCOS_FRAME("MCOS1-flagoff", 0.5f, mcsf1a);
+    CHECK(UPXC(mcsf1a, 32, 32, 2) == 128 && UPXC(mcsf1a, 32, 32, 1) == 128 && UPXC(mcsf1a, 32, 32, 0) == 128,
+          "MCOS1 flag-off neutrality: OCC rides uv0 (WHITE columns) -> ao=1 -> k=1.0 -> (128,128,128) EXACTLY (an inverted/dead-gate reading uv1 gives (64,64,64))");
+    // (b) DETERMINISM: the re-render is byte-identical.
+    static uint8_t mcsf1b[W * H * 4];
+    MCOS_FRAME("MCOS1-det", 0.5f, mcsf1b);
+    int mcso1d = 0;
+    for (size_t k = 0; k < sizeof(mcsf1a); k++) { if (mcsf1a[k] != mcsf1b[k]) mcso1d++; }
+    printf("[hdcheck] MCOS1 determinism framediff=%d\n", mcso1d);
+    CHECK(mcso1d == 0, "MCOS1 determinism: re-render byte-identical");
+    // (c) FLAG-ON ROUTING: the occ_casc admission carries the OCC-ONLY request
+    // into the cascade composition; the OCC rides uv1 (the BLACK column) ->
+    // ao=0 -> k=0.5 -> (64,64,64) EXACTLY (a dead select() reads uv0 ->
+    // (128,128,128); the refused-admission class fails the draw-rc CHECK
+    // instead).
+    CHECK(nh3d_set_slot_uv1_3d(2, 1) == 0, "MCOS1 OCC route ON rc");
+    static uint8_t mcsf1c[W * H * 4];
+    MCOS_FRAME("MCOS1-flagon", 0.5f, mcsf1c);
+    CHECK(UPXC(mcsf1c, 32, 32, 2) == 64 && UPXC(mcsf1c, 32, 32, 1) == 64 && UPXC(mcsf1c, 32, 32, 0) == 64,
+          "MCOS1 flag-on routing: OCC rides uv1 (BLACK column) -> ao=0 -> k=0.5 -> (64,64,64) EXACTLY (dead-gate reads (128,128,128))");
+    int mcso1x = 0;
+    for (size_t k = 0; k < sizeof(mcsf1a); k++) { if (mcsf1a[k] != mcsf1c[k]) mcso1x++; }
+    printf("[hdcheck] MCOS1 gating framediff (flag-off vs flag-on)=%d\n", mcso1x);
+    CHECK(mcso1x > 0, "MCOS1 gating CONSUMED (the flag-on frame DIFFERS from the flag-off frame)");
+    // (d) BIDIRECTIONAL RESTORE (the SU2 discipline): clearing the flag
+    // restores the flag-off frame BYTE-IDENTICALLY.
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCOS1 OCC route OFF rc");
+    static uint8_t mcsf1d[W * H * 4];
+    MCOS_FRAME("MCOS1-restore", 0.5f, mcsf1d);
+    int mcso1r = 0;
+    for (size_t k = 0; k < sizeof(mcsf1a); k++) { if (mcsf1a[k] != mcsf1d[k]) mcso1r++; }
+    printf("[hdcheck] MCOS1 restore framediff=%d\n", mcso1r);
+    CHECK(mcso1r == 0, "MCOS1 flag-off restores the neutrality frame BYTE-IDENTICALLY (bidirectional)");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOS1 cascade off restore rc");
+
+    // MCOS2. CASCADE-uv1 + BINUV1 ROUTING PIN (the MCOU3 albedo-factor
+    // asymmetry): albedo factor 0.5 + occ route ON + the split-column OCC.
+    // (a) cascade ON: the occ_casc admission lands the draw on fs_mesh_casc_
+    // uv1, which reads btex x (ao*0.5 + 0.5) x sh (NO albedo-factor
+    // composition - the documented deferral); flag ON -> the uv1 BLACK column
+    // -> ao=0 -> (128/255) x 0.5 = (64,64,64) EXACTLY. A binuv1 fall-through
+    // would compose the factor and read (32,32,32) - the assertion fires.
+    // (b) cascade OFF: the occ_bin admission lands the draw on the binuv1
+    // FALL-THROUGH, which composes the factor: 0.5 x btex x (ao*0.5 + 0.5) x
+    // sh = (32,32,32) EXACTLY (flag ON -> uv1 BLACK -> ao=0). The framediff
+    // > 0 pins the stage identity (the ISO legs alone cannot discriminate -
+    // binuv1 consumes OCC identically at factor 1.0).
+    CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCOS2 albedo factor 0.5 rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 1) == 0, "MCOS2 OCC route ON rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOS2 cascade ON rc");
+    static uint8_t mcsf2a[W * H * 4];
+    MCOS_FRAME("MCOS2-pin-casc", 0.5f, mcsf2a);
+    CHECK(UPXC(mcsf2a, 32, 32, 2) == 64 && UPXC(mcsf2a, 32, 32, 1) == 64 && UPXC(mcsf2a, 32, 32, 0) == 64,
+          "MCOS2 PIN cascade ON: out = btex x (ao*0.5+0.5) = (64,64,64) EXACTLY (a binuv1 fall-through reads (32,32,32))");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOS2 cascade OFF rc");
+    static uint8_t mcsf2b[W * H * 4];
+    MCOS_FRAME("MCOS2-pin-bin", 0.5f, mcsf2b);
+    CHECK(UPXC(mcsf2b, 32, 32, 2) == 32 && UPXC(mcsf2b, 32, 32, 1) == 32 && UPXC(mcsf2b, 32, 32, 0) == 32,
+          "MCOS2 PIN binuv1 fall-through: out = 0.5 x btex x (ao*0.5+0.5) = (32,32,32) EXACTLY (the binary stage's factor composition)");
+    int mcso2d = 0;
+    for (size_t k = 0; k < sizeof(mcsf2a); k++) { if (mcsf2a[k] != mcsf2b[k]) mcso2d++; }
+    printf("[hdcheck] MCOS2 pin cascade-on-vs-off framediff=%d\n", mcso2d);
+    CHECK(mcso2d > 0, "MCOS2 PIN: the cascade-ON frame DIFFERS from the cascade-OFF frame (the cascade-ON draw routed through fs_mesh_casc_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOS2 albedo factor default restore rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCOS2 OCC route OFF rc");
+
+    // MCOS3. BINUV1 GATING ISO (ALL knobs OFF + alpha 1.0 - the base-only
+    // fall-through; the MCOV1 battery under the occ_bin admission).
+    // (a) FLAG-OFF NEUTRALITY: the OCC rides uv0 (the WHITE columns) -> ao=1
+    // -> k=1.0 -> (128,128,128) EXACTLY (the pre-part-43 body's coordinate -
+    // an inverted/dead-gate reading uv1 gives the BLACK column -> (64,64,64)).
+    static uint8_t mcsf3a[W * H * 4];
+    MCOS_FRAME("MCOS3-flagoff", 0.5f, mcsf3a);
+    CHECK(UPXC(mcsf3a, 32, 32, 2) == 128 && UPXC(mcsf3a, 32, 32, 1) == 128 && UPXC(mcsf3a, 32, 32, 0) == 128,
+          "MCOS3 flag-off neutrality: OCC rides uv0 (WHITE columns) -> ao=1 -> k=1.0 -> (128,128,128) EXACTLY (an inverted/dead-gate reading uv1 gives (64,64,64))");
+    // (b) DETERMINISM: the re-render is byte-identical.
+    static uint8_t mcsf3b[W * H * 4];
+    MCOS_FRAME("MCOS3-det", 0.5f, mcsf3b);
+    int mcso3d = 0;
+    for (size_t k = 0; k < sizeof(mcsf3a); k++) { if (mcsf3a[k] != mcsf3b[k]) mcso3d++; }
+    printf("[hdcheck] MCOS3 determinism framediff=%d\n", mcso3d);
+    CHECK(mcso3d == 0, "MCOS3 determinism: re-render byte-identical");
+    // (c) FLAG-ON ROUTING: the occ_bin admission carries the OCC-ONLY request
+    // into the fall-through; the OCC rides uv1 (the BLACK column) -> ao=0 ->
+    // k=0.5 -> (64,64,64) EXACTLY (a dead select() reads uv0 ->
+    // (128,128,128); the refused-admission class fails the draw-rc CHECK
+    // instead).
+    CHECK(nh3d_set_slot_uv1_3d(2, 1) == 0, "MCOS3 OCC route ON rc");
+    static uint8_t mcsf3c[W * H * 4];
+    MCOS_FRAME("MCOS3-flagon", 0.5f, mcsf3c);
+    CHECK(UPXC(mcsf3c, 32, 32, 2) == 64 && UPXC(mcsf3c, 32, 32, 1) == 64 && UPXC(mcsf3c, 32, 32, 0) == 64,
+          "MCOS3 flag-on routing: OCC rides uv1 (BLACK column) -> ao=0 -> k=0.5 -> (64,64,64) EXACTLY (dead-gate reads (128,128,128))");
+    int mcso3x = 0;
+    for (size_t k = 0; k < sizeof(mcsf3a); k++) { if (mcsf3a[k] != mcsf3c[k]) mcso3x++; }
+    printf("[hdcheck] MCOS3 gating framediff (flag-off vs flag-on)=%d\n", mcso3x);
+    CHECK(mcso3x > 0, "MCOS3 gating CONSUMED (the flag-on frame DIFFERS from the flag-off frame)");
+    // (d) BIDIRECTIONAL RESTORE (the SU2 discipline): clearing the flag
+    // restores the flag-off frame BYTE-IDENTICALLY.
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCOS3 OCC route OFF rc");
+    static uint8_t mcsf3d[W * H * 4];
+    MCOS_FRAME("MCOS3-restore", 0.5f, mcsf3d);
+    int mcso3r = 0;
+    for (size_t k = 0; k < sizeof(mcsf3a); k++) { if (mcsf3a[k] != mcsf3d[k]) mcso3r++; }
+    printf("[hdcheck] MCOS3 restore framediff=%d\n", mcso3r);
+    CHECK(mcso3r == 0, "MCOS3 flag-off restores the neutrality frame BYTE-IDENTICALLY (bidirectional)");
+
+    // ---- MCOS4. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The base route + OCC texture back to defaults + the counter STILL at the
+    // MCOS0 baseline.
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCOS4 base_tex_uv1 OFF restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOS4 OCC clear restore rc");
+    CHECK(nh3d_error_gen() == mcsgen0, "MCOS error counter unchanged across the whole section");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

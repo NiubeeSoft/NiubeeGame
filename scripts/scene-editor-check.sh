@@ -15219,9 +15219,9 @@ echo "scenario CK green ('+'(43) binding mods audit: bare '+' fires the empty-mo
 # count falls to 0 - the mutation fires here.
 # NEUTRALITY: the part-51 append touches NO existing scenario - no rendered
 # string uses the new chars, so every other frame stays byte-identical.
-# '(' ')' '=' '~' stay OUT of the charset on purpose (live UI copy / the
-# font_tests probe block them; see font.blood's header note - each needs a
-# dedicated follow-up arc).
+# '(' ')' '=' were deferred HERE and landed in part 52 (the live-copy
+# re-baseline; scenario CM below witnesses them); '~' stays OUT (the
+# font_tests probe blocks it; see font.blood's header note).
 # ---------------------------------------------------------------
 cat > "$WORK/cl.script" <<'EOF'
 new
@@ -15294,3 +15294,142 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCl2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cl2.out" 2>&1
 cmp "$WORK/runCl/scene_editor.bmp" "$WORK/runCl2/scene_editor.bmp" || { echo "FAIL: scenario CL BMP not deterministic across runs"; exit 1; }
 echo "scenario CL green (charset-completion glyph witness: node renamed A+B#C! renders '+' (9 px), '#' (20 px) and '!' (6 px) in the props NAME line via the part-51 appended glyphs, legacy 'A'(18)/'B'(20)/'C'(13) anchors pin the cell geometry, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario CM (Arc D deepening part 52): LIVE-COPY PUNCTUATION RE-BASELINE
+# GLYPH WITNESS - the output-changing counterpart of CL. Part 51 appended
+# fifteen punctuation glyphs INERTLY (no rendered string used them); '(' ')'
+# '=' were deferred there because they are LIVE in rendered copy TODAY -
+# landing them repaints formerly-blank cells blank->ink in EXISTING frames
+# (the inspector's "(NONE)", the preview footer "PREVIEW (MESH NODES: N)",
+# the status bar's "DIAG(S)", the timeline footer's "-= SEEK"). This scenario
+# pins the re-baseline at THREE live sites in ONE frame: a node renamed
+# "A(B)=C" carries all three glyphs into the PROPERTIES NAME line (the CL
+# pattern), the same node owning ZERO properties paints the inspector's
+# "(NONE)" line, and an authored clip makes the node clip-bearing so the
+# TIMELINE FOOTER paints its "-=" pair (the exact site editcharset2 measured
+# when '=' landed: two 0x1F bars at x=796..800, y=566/568).
+# Geometry (measured against the pre-change binary before landing): prop_x=
+# 288, px=prop_x+6=294, scale 1, 6px advance. NAME line y=60 INK (225,228,
+# 235) -> BMP BGR (235,228,225): "NAME: A(B)=C" puts '(' in cell 7
+# (x=336..340), 'B' cell 8 (anchor), ')' cell 9 (348..352), '=' cell 10
+# (354..358), 'C' cell 11 (anchor). "(NONE)" line y=286 (= py+14, py=272
+# the INSPECTOR PROPS header row; DIM (130,136,150) -> BGR (150,136,130)):
+# '(' cell 0 (x=294..298), 'N'/'O'/'N'/'E' cells 1..4 (anchors), ')' cell 5
+# (324..328). Footer y=564 (= tl_y+tl_h-12, tl_x=640 -> x origin 646; DIM):
+# '-' char 24 (x=790..794, anchor) then '=' char 25 (796..800).
+# OLD-vs-NEW (the conscious re-pin, per cell - pre-change values measured
+# against the HEAD binary): NAME '(' 0->7, ')' 0->7, '=' 0->10; "(NONE)"
+# '(' 0->7, ')' 0->7; footer '=' 0->10. Every anchor is UNCHANGED (NAME
+# 'A' 18 / 'B' 20 / 'C' 13; "(NONE)" 'N' 17 / 'O' 16 / 'N' 17 / 'E' 18;
+# footer '-' 5) - they pin the cell geometry AND prove the legacy glyphs did
+# not move. The FULL-FRAME delta is exactly 48 ink px (144 BMP bytes) on
+# rows 60..66 / 286..292 / 566+568 - nothing else in the frame changes.
+# TEETH: zero any of the three new FONT_ROWS entries (or drop a char from
+# CHARSET) and its cell count falls to 0 - the mutation fires here.
+# SCOPE NOTE: the status bar's "DIAG(S)" INVALID copy is the one live site
+# left un-witnessed - no headless grammar path constructs an invalid doc
+# (the rename/remove cascades keep refs valid), so its re-baseline is
+# byte-level only; the tree pane rides the SEPARATE 3x5 uitext font (its own
+# charset gap - these chars render blank THERE still, documented, untouched).
+# ---------------------------------------------------------------
+cat > "$WORK/cm.script" <<'EOF'
+new
+add Root _ 0 0 0
+add N Root 1 0 0
+select 1
+animadd N walk 2 0
+animkey N walk px 0 0
+animkey N walk px 2 4
+rename 1 A(B)=C
+save CM_FONT
+EOF
+sed -i '' "s|CM_FONT|$WORK/runCm/CM_FONT|" "$WORK/cm.script" 2>/dev/null || sed -i "s|CM_FONT|$WORK/runCm/CM_FONT|" "$WORK/cm.script"
+# BOTH run dirs pre-created (the CK idiom): the rerun's OUT dir must exist
+# or the app's BMP dump fails with IoError under set -e (silent abort).
+mkdir -p "$WORK/runCm" "$WORK/runCm2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cm.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCm" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cm.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cm.out" || { echo "FAIL: scenario CM not green"; tail -5 "$WORK/cm.out"; exit 1; }
+OKN=$(grep -c "^\[se\] ok line=" "$WORK/cm.out")
+[ "$OKN" = "9" ] || { echo "FAIL: scenario CM expected 9 ok lines, got $OKN"; exit 1; }
+test -s "$WORK/runCm/CM_FONT" || { echo "FAIL: scenario CM save missing"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-J capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import sys
+work = sys.argv[1]
+data = open(work + "/runCm/scene_editor.bmp", "rb").read()
+assert data[0:2] == b"BM", "CM: not a BMP"
+off = int.from_bytes(data[10:14], "little")
+w = int.from_bytes(data[18:22], "little")
+h = int.from_bytes(data[22:26], "little")
+row = ((w * 3 + 3) // 4) * 4
+def px(x, y):
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+INK_BGR = (235, 228, 225)  # se_r_props INK RGB (225,228,235), BMP BGR order
+DIM_BGR = (150, 136, 130)  # se_r_timeline/se_r_props DIM RGB (130,136,150), BMP BGR
+def cell_ink(cx0, cy0, color):
+    n = 0
+    for yy in range(cy0, cy0 + 7):
+        for xx in range(cx0, cx0 + 5):
+            if px(xx, yy) == color:
+                n += 1
+    return n
+# SITE 1 - the PROPERTIES NAME line (the CL pattern): anchors FIRST ('A'
+# char 6, 'B' char 8, 'C' char 11 - PRE-EXISTING bitmaps whose exact counts
+# pin the cell geometry; a wrong x-derivation fails loudly, never masks a
+# charset gap), then the part-52 witnesses '(' char 7, ')' char 9, '=' char
+# 10 in "NAME: A(B)=C".
+a = cell_ink(294 + 6*6, 60, INK_BGR)
+b = cell_ink(294 + 8*6, 60, INK_BGR)
+c = cell_ink(294 + 11*6, 60, INK_BGR)
+assert a == 18, "CM: 'A' anchor cell ink=%d != 18 (geometry derivation wrong?)" % a
+assert b == 20, "CM: 'B' anchor cell ink=%d != 20 (geometry derivation wrong?)" % b
+assert c == 13, "CM: 'C' anchor cell ink=%d != 13 (geometry derivation wrong?)" % c
+lparen = cell_ink(294 + 7*6, 60, INK_BGR)
+rparen = cell_ink(294 + 9*6, 60, INK_BGR)
+eq = cell_ink(294 + 10*6, 60, INK_BGR)
+assert lparen == 7, ("CM: '(' glyph missing in the NAME line (part-52 re-baseline "
+    "reverted? '(' cell ink=%d, expected 7)" % lparen)
+assert rparen == 7, ("CM: ')' glyph missing in the NAME line (part-52 re-baseline "
+    "reverted? ')' cell ink=%d, expected 7)" % rparen)
+assert eq == 10, ("CM: '=' glyph missing in the NAME line (part-52 re-baseline "
+    "reverted? '=' cell ink=%d, expected 10)" % eq)
+# SITE 2 - the inspector's "(NONE)" line (the selected node owns zero
+# properties): anchors 'N'(1) 'O'(2) 'N'(3) 'E'(4) pin the geometry, then
+# '(' char 0 and ')' char 5 - the LIVE copy that rendered blank before.
+n1 = cell_ink(294 + 1*6, 286, DIM_BGR)
+o = cell_ink(294 + 2*6, 286, DIM_BGR)
+n2 = cell_ink(294 + 3*6, 286, DIM_BGR)
+e = cell_ink(294 + 4*6, 286, DIM_BGR)
+assert n1 == 17 and o == 16 and n2 == 17 and e == 18, ("CM: \"(NONE)\" anchors moved "
+    "('N'=%d 'O'=%d 'N'=%d 'E'=%d, expected 17/16/17/18 - geometry derivation wrong?)" % (n1, o, n2, e))
+nl = cell_ink(294 + 0*6, 286, DIM_BGR)
+nr = cell_ink(294 + 5*6, 286, DIM_BGR)
+assert nl == 7, ("CM: \"(NONE)\" '(' missing (part-52 re-baseline reverted? "
+    "cell ink=%d, expected 7)" % nl)
+assert nr == 7, ("CM: \"(NONE)\" ')' missing (part-52 re-baseline reverted? "
+    "cell ink=%d, expected 7)" % nr)
+# SITE 3 - the TIMELINE FOOTER (the node is clip-bearing): the '-' anchor
+# (char 24, the single 0x1F midline bar = 5 px) pins the footer cell
+# geometry, then '=' (char 25) - the "-= SEEK" site editcharset2 measured
+# (two 0x1F bars at rows y=566/568 = 10 px).
+dash = cell_ink(646 + 24*6, 564, DIM_BGR)
+feq = cell_ink(646 + 25*6, 564, DIM_BGR)
+assert dash == 5, ("CM: footer '-' anchor cell ink=%d != 5 (footer geometry "
+    "derivation wrong?)" % dash)
+assert feq == 10, ("CM: footer '=' missing in \"-= SEEK\" (part-52 re-baseline "
+    "reverted? cell ink=%d, expected 10)" % feq)
+print("cm glyph witness ok (NAME '(' 7 / ')' 7 / '=' 10; \"(NONE)\" '(' 7 / ')' 7; footer '=' 10; anchors NAME A/B/C 18/20/13, (NONE) N/O/N/E 17/16/17/18, footer '-' 5 - live-copy re-baseline rendered at all three sites)")
+PYEOF
+CMP_RC=$?
+set -e
+[ "$CMP_RC" = "0" ] || { echo "FAIL: scenario CM pixel probe"; exit 1; }
+# DETERMINISM: the same-script rerun byte-identical (the house idiom; the
+# save path is baked into the script, so the status-bar label stays
+# identical at any WORK length - the R166 discipline).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cm.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCm2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cm2.out" 2>&1
+cmp "$WORK/runCm/scene_editor.bmp" "$WORK/runCm2/scene_editor.bmp" || { echo "FAIL: scenario CM BMP not deterministic across runs"; exit 1; }
+echo "scenario CM green (live-copy punctuation re-baseline witness: node renamed A(B)=C + zero props + one clip renders '(' (7 px) ')' (7 px) '=' (10 px) in the props NAME line, '(' (7 px) ')' (7 px) in the inspector's \"(NONE)\" line and '=' (10 px) in the timeline footer's \"-= SEEK\" - the three part-52 appended glyphs at their LIVE sites, every legacy anchor unchanged, full-frame delta exactly 48 ink px, deterministic)"
