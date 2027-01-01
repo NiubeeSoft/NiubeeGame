@@ -5967,4 +5967,116 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // per-slot sampler application; multi-material per-draw binding.
 // Single-threaded-main assumption matches the module.
 
+// ---- ARC C DEEPENING PART 44: GATED UV1 EMI SAMPLING (THE emi_uv1 FLAG -
+// THE SU3 CONTRACT QUESTION ANSWERED EXTEND) ----------------------------------
+// The capability this section lands: the EMI slot sample coordinates of ALL
+// THREE uv1 sibling stages ride the UvcU emi_uv1 flag -
+// select(i.uv, i.uv1, uvc.emi_uv1 > 0.5) - instead of the hardcoded uv0
+// convention, and nh3d_draw_mesh_uv1's PBR-OFF scoped routing exception
+// GENERALIZES from OCC-ONLY to the GATED-SLOT family {OCC, EMI}. This closes
+// the post-R172 hostuv1occ2 top follow-up #1 ("Gated uv1 EMI sampling (the
+// UvcU emi_uv1 flag) - SU3 pins the EMI refusal; needs the EMI witnesses'
+// contract question answered first") - the EMI sibling of the part-42/43 OCC
+// landings.
+//
+// THE SU3 CONTRACT QUESTION (the brief's explicit separate follow-up -
+// ANSWERED: EXTEND, with a conscious SU3 re-pin): SU3 pinned the PBR-off EMI
+// refusal because the deferral was open - the emi_uv1 flag was STRUCTURALLY
+// UNREACHABLE on all three siblings (the part-42 reachability finding: the
+// routing rule refused every slot requester when PBR is OFF, so a pure WGSL
+// gate would have been dead code no witness could fire through the public
+// API). The contract itself is NOT ambiguous: the main lane's fs_mesh_pbr_uv1
+// has honored emissiveTexture.texCoord == 1 since R140 (SU2's discrimination
+// witness), so EMI-on-uv1 is an established engine capability - refusing it
+// on the siblings while honoring it on the main lane was an inconsistency,
+// not a contract. Part 44 therefore ADMITS the EMI requesters (the same
+// scoped-exception shape as the part-42/43 OCC admissions) and RE-PINS
+// SU3's PBR-off leg refusal -> admission with the old-vs-new record at the
+// battery. SU3's PARTIAL-uv1 leg stays green (the presence gate generalizes
+// to emi - a partial stream still refuses, NOT a uv0 fallback). The MCOV2
+// /MCOS scope pins are UNCHANGED: mr/nrm/mrt/user/alpha requesters keep the
+// R140/R141 refusal verbatim (the alpha-uv1 composition consumes BOTH OCC and
+// EMI on uv0 ungated - a gated-slot request landing on it would silently
+// sample uv0, the requested-but-wrong-coordinate class).
+//
+// THE LANDING (three coordinated pieces x THREE siblings + the routing rule):
+//   - WGSL: kMesh3dBinUv1Wgsl + kMesh3dPcfUv1Wgsl + kMesh3dCascUv1Wgsl each
+//     substitute the EMI sample coordinate i.uv -> select(i.uv, i.uv1,
+//     uvc.emi_uv1 > 0.5) (the R171 pcf_uv1 vocabulary verbatim; the main
+//     lane's fs_mesh_pbr_uv1 lineage). NO binding/layout change (the UvcU
+//     uniform already rides each stage's binding - @15 binuv1 / @7 pcf_uv1 /
+//     @8 casc_uv1 - with the five-field layout; the emi_uv1 field @8 was
+//     ALWAYS present, just unused). Each stage's existing composition op
+//     order is PRESERVED (the sample line keeps its position - BEFORE the tap
+//     loop / shadow block / unlit early return exactly as the part-38 EMI
+//     landings placed it). NOTE the binuv1 asymmetry: its EMI sample sits
+//     BEFORE the unlit early return, so the gate rides the same coordinate on
+//     BOTH paths (unlit keeps no ambient term - the sw3d parity the part-41
+//     landing preserved).
+//   - UPLOAD SITES: nh3d_draw_mesh_binuv1 + nh3d_draw_mesh_pcf_uv1 +
+//     nh3d_draw_mesh_casc_uv1 each grow ONE UvcU field - uvc[2] (emi_uv1 @8)
+//     rides g_3d_slot_uv1_emi LIVE instead of the hardcoded 0.0f (the part-43
+//     occ shape verbatim; the main lane's nh3d_draw_mesh_uv1_pbr + the
+//     composed tbn_uv1 already rode it LIVE). Every OTHER entry into the
+//     helpers (the base-only routing paths) leaves the flag 0 -> byte-neutral.
+//     mr still rides 0 (its routing refuses upstream). The alpha/mrt/user
+//     helpers keep BOTH flags at 0 (their stages carry NO gate).
+//   - ROUTING ADMISSION (nh3d_draw_mesh_uv1's PBR-OFF branch): the part-43
+//     THREE scoped exceptions generalize - a GATED-SLOT request (mr/nrm clear
+//     + occ AND/OR emi set) proceeds through the SAME three precedence slots:
+//     (1) gated_casc - cascade ON + MRT/USER OFF -> the casc_uv1 composition;
+//     (2) gated_pcf - PCF ON + cascade OFF + MRT/USER OFF -> the pcf_uv1
+//     composition; (3) gated_bin - ALL knobs OFF + alpha 1.0 -> the binuv1
+//     fall-through. OLD-vs-NEW: the pre-part-44 condition was OCC-ONLY (the
+//     old occ_only required emi==0), so every EMI requester refused (SU3
+//     pinned the refusal) AND the occ+emi COMBINATION refused; now EMI-only
+//     requests AND the combination both proceed. The presence gate covers
+//     BOTH gated kinds (occ OR emi requested + !all_uv1 -> refuse - NOT a uv0
+//     fallback). MRT/USER/alpha-uv1 + mr/nrm requesters keep the refusal
+//     verbatim.
+//   - PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature
+//     changes (internal-only: the WGSL strings + the static helpers + the
+//     routing rule's local variables; the ffi.symbols allowlist is untouched
+//     - the part-17..43 finding generalized). host.m/host_linux.c/host_win.c/
+//     host.blood/package.blood carry NO change.
+//
+// NEUTRALITY (measured, not assumed): with the flag OFF (the DEFAULT module
+// state - no witness/runtime ever sets it except SECTIONS MCOE + SU3's
+// re-pinned leg) the select() picks i.uv, the uploads write 0.0f exactly as
+// before, and the routing refusal is unchanged for every non-gated requester
+// -> every pre-existing frame is byte-identical by construction; the full
+// host-depth + demo suites run pre/post with a byte-identical result on every
+// PRE-EXISTING witness (witness: scripts/host-depth-check.sh SECTION MCOE -
+// the additive per-sibling gating ISO batteries + the combined-acceptance leg
+// + the routing pin + the scope-refusal teeth; SECTION SU3's re-pin flips its
+// obsolete PBR-off refusal leg to the admission with the old-vs-new record).
+// Static-audit support: every pre-existing binuv1/pcf_uv1/casc_uv1 window
+// (sections BV/BPX/BCA/BU/MCU/MPU/MCOU/MCOV/MCOS) runs with the emi route
+// CLEAR, so uvc[2] rides 0.0 and the select() picks uv0 - the part-38 body's
+// coordinate verbatim.
+//
+// TEETH (mutation checks, fired + reverted during the arc - recorded in
+// SECTION MCOE's header per the house discipline): (A) the casc_uv1 EMI
+// select() reverted to plain i.uv -> MCOE3's flag-on leg reads the uv0
+// (white-column) texel and the (0,0,0) assertion fires; (B) the binuv1
+// upload site's uvc[2] reverted to 0.0f -> MCOE1's flag-on leg samples uv0
+// and fires; (C) the gated_bin admission removed (the bare refusal restored)
+// -> MCOE1's flag-on draw REFUSES (rc 1) and the draw-rc CHECK fires; (D) the
+// SU3 re-pin reverted to the old refusal expectation -> SU3's re-pinned
+// CHECK fires (rc 0 != 1); (E) the presence gate's emi conjunct removed ->
+// MCOE4's partial-uv1 + emi leg ADMITS (rc 0) and the refusal CHECK fires.
+//
+// REMAINING DEFERRALS (re-ranked post-part-44): MR (kind 0) + NRM (kind 1,
+// needs tangent plumbing) consumption on the cascade/PCF stages incl. the
+// uv1 siblings (the mr/emi/nrm kinds still refuse the PBR-OFF scoped
+// exceptions - mr's routing lives in the PBR variants only); the
+// albedo-factor composition (ar/ag/ab) on the cascade/PCF stages + their uv1
+// siblings (output-changing for non-white factors - needs its own neutrality
+// design; the MCOE6 routing pin documents the factor-composition asymmetry
+// casc_uv1/pcf_uv1 vs binuv1 that this deferral preserves); per-slot sampler
+// application; multi-material per-draw binding; the casc_uv1-vs-pcf_uv1
+// byte-identity under the PIN carrier (both lack the factor composition -
+// their shadow paths differ only under non-uniform maps, out of MCOE's
+// scope). Single-threaded-main assumption matches the module.
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

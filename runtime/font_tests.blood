@@ -41,8 +41,11 @@ test "font: fb_draw_text renders glyph pixels to the framebuffer" {
 test "font: fb_draw_text skips unknown chars and clips off-screen safely" {
     let fb = fb_new(32u64, 16u64)
     fb_clear(mut fb, 0u8, 0u8, 0u8)
-    // '~' is outside the charset -> skipped, nothing drawn, no panic.
-    fb_draw_text(mut fb, "~", 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    // '`' (0x60) is outside the charset -> skipped, nothing drawn, no panic.
+    // (Part 53: this fixture used to be '~'; the tilde landed in the charset
+    // at index 95, so the unknown-char fixture swapped to a still-absent char.)
+    assert font_index('`').is_none()
+    fb_draw_text(mut fb, "`", 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
     let o = fb_offset(32u64, 0u64, 0u64)
     assert fb.px[o] == 0u8
     // Entirely off-screen (negative origin): clipped, nothing lands in-bounds.
@@ -183,4 +186,33 @@ test "font: accented render is deterministic and CJK stays empty" {
         assert fb.px[k] == fb3.px[k]
         k = k + 1u64
     }
+}
+
+// ---------------------------------------------------------------------------
+// Arc D deepening part 53: the tilde lands as the LAST font.blood charset gap
+// (index 95, appended after part 52's '='). This witness pins the landing:
+// '~' resolves at the append position (legacy indices 0..94 untouched), renders
+// its designed 5-pixel wave bitmap, and the swapped unknown-char fixture above
+// ('`') stays genuinely absent - the probe's intent survives the swap.
+
+test "font: tilde lands as the last charset entry and renders its wave" {
+    let i = font_index('~')
+    assert i.is_some()
+    // Append-only discipline: the tilde sits at index 95, right after part 52's
+    // '=' (94) - every legacy index 0..94 keeps its pre-landing glyph.
+    assert i.unwrap_or(0u64) == 95u64
+    // The swapped unknown-char fixture stays valid post-landing.
+    assert font_index('`').is_none()
+    let fb = fb_new(16u64, 16u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    fb_draw_text(mut fb, "~", 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    // Designed bitmap 0x00/0x00/0x08/0x15/0x02/0x00/0x00 = 5 lit pixels
+    // (row 2 col 1 up; row 3 cols 0,2,4 mid; row 4 col 3 down).
+    let lit = 0u64
+    let j = 0u64
+    while j + 2u64 < fb.px.len() {
+        if fb.px[j] > 0u8 { lit = lit + 1u64 }
+        j = j + 4u64
+    }
+    assert lit == 5u64
 }

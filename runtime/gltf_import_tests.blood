@@ -12934,3 +12934,441 @@ test "gltf: JPEG geometry W64 ramp restart determinism (4 assets) - double decod
     assert gtt_rgba_eq(a7.rgba.view_of(), b8.rgba.view_of())
 }
 
+// ---------------------------------------------------------------------------
+// PART 49 (Arc A deepening part 49 - PROGRESSIVE/ARITHMETIC-LANE DECODE at
+// non-32px GEOMETRIES; the importramprst2 post-R172 gap-list item #1 CLOSED:
+// "progressive/arithmetic lanes at non-32px geometries - the entropy decode
+// paths are lane-specific code and were only witnessed at 32x32 (PART 43/44);
+// highest residual value". Oracle constants come from
+// runtime/gltf_tex_test_data.blood (PART 49 ADDITION section; the emitter
+// re-verification, the source-parity proof, the cross-lane GT identity, the
+// SOF-marker parse table and the MCU-grid map live in its provenance header).
+//
+// THE GAP THIS CLOSES: PART 43/44 witnessed the SOF2 (progressive Huffman),
+// SOF9 (sequential arithmetic) and SOF10 (progressive arithmetic) entropy
+// lanes ONLY at 32x32 (clean MCU grids); PART 45-48 landed the non-32px
+// geometries on the BASELINE lane only. The lane-specific entropy decode
+// paths had never composed with partial-MCU clipping. This section lands
+// EIGHTEEN non-restart lane assets (no DRI/RSTs - verified per asset):
+//   W35H29 (most-stressed, BOTH-axis partial MCUs) x {X12, X31, XMIX} x
+//     {SOF2, SOF9, SOF10} = 9 quadrant faces.
+//   W8H8 (boundary minimum) x X31 x {SOF2, SOF9, SOF10} = 3 - the TWO FULLY
+//     OUT-OF-IMAGE luma block columns consumed from the entropy stream on
+//     every lane (the baseline-lane W8H8_X31 counterpart extended).
+//   W64H16 (wide odd aspect) x X31 x {SOF2, SOF9, SOF10} = 3 - partial
+//     column (16/24 px) at large width on every lane.
+//   W64H64 (larger scale) x X31 x {SOF2, SOF9, SOF10} = 3 - 24-MCU grid at
+//     4x the 32x32 pixel count on every lane.
+// HEADLINE MEASUREMENTS (all vs the landed Pillow ground truths):
+//   (a) every band EQUALS its geometry x mix's PART 45 control band EXACTLY
+//       (max delta AND diff-count AND argmax): W35H29 X12 75 (1085/4060) /
+//       X31 2 (654/4060) / XMIX 99 (1335/4060); W8H8 X31 2 (53/256);
+//       W64H16 X31 2 (377/4096); W64H64 X31 2 (918/16384) - the divergence
+//       source is the shared fancy-upsample reconstruction kernel
+//       (lane-shared), so the lane-specific entropy paths add NOTHING to the
+//       structural class at partial-MCU geometry.
+//   (b) lane==control BYTE-EXACT identity (gtt_rgba_eq) across 18 pairs -
+//       the R156/R165/R166 cross-lane convergence extended beyond 32x32:
+//       every SOF2/SOF9/SOF10 decode equals its SOF0 control decode
+//       byte-for-byte on every geometry x mix (a progressive AC-visit defect
+//       or an arithmetic QM-context defect would break the identity).
+//   (c) determinism across all eighteen new assets (double decode).
+// SCOPE NOTE: non-restart controls only; the restart x lane x geometry
+// composition stays on the gap list (the resync machinery is lane-shared and
+// already witnessed at non-32px on the baseline lane, PART 46).
+// runtime/gltf_import.blood stays BYTE-IDENTICAL: the lane entropy paths
+// compose correctly with partial-MCU clipping on every combination; the gap
+// was pure witness coverage (the cjpeg lane-flag invocations are confirmed by
+// 18/18 byte-exact regenerations - see the PART 49 ADDITION provenance
+// header - and the SOF markers parsed per asset, never assumed).
+// ---------------------------------------------------------------------------
+
+// ---- P1: W35H29 (most-stressed, both-axis partial MCUs) x three mixes x three lanes ----
+
+test "gltf: JPEG geometry 35x29 X12 progressive-Huffman (SOF2) decode (quadrants) - vy=2 partial bottom MCU row on the multi-scan lane" {
+    // The vy=2 luma mix Y(1,2) on the progressive-Huffman lane at the most-stressed
+    // geometry: MCU 8x16, grid 5x2 - the second MCU row shows 13/16 rows, so the
+    // bottom luma block row (y=24..31 vs image end 28) is PARTIALLY OUT OF IMAGE
+    // for the first time on this mix (at 32x32 the grid was clean). 10 scans
+    // (interleaved DC + per-component AC refinement). The multi-scan AC walks must
+    // skip the out-of-image blocks correctly (the R163 visit-order fix class
+    // generalized beyond the 32x32 restart witnesses). Band max 75 (1085/4060,
+    // argmax (0,12) ch2) IDENTICAL to the W35H29_X12 control band: the
+    // fancy-VERTICAL blend class at the y=12 chroma edge survives intact.
+    let img = jpeg_decode(GTT_JG_W35H29_X12_P2_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X12_P2_W && img.h == GTT_JG_W35H29_X12_P2_H
+    assert img.rgba.len() == GTT_JG_W35H29_X12_P2_W * GTT_JG_W35H29_X12_P2_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X12_RGBA, GTT_JG_W35H29_X12_P2_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X12 sequential-arithmetic (SOF9) decode (quadrants) - vy=2 partial bottom MCU row on the arithmetic lane" {
+    // The vy=2 luma mix on the sequential-arithmetic lane: cjpeg -arithmetic's
+    // SINGLE interleaved scan + DAC-specified QM tables. The JA9 path (QM cursor
+    // over the DAC tables, single-scan MCU walk) meets the partially out-of-image
+    // bottom luma block row for the first time on this mix. Band max 75
+    // (1085/4060) IDENTICAL to the control band - the arithmetic QM context adds
+    // NOTHING to the structural divergence.
+    let img = jpeg_decode(GTT_JG_W35H29_X12_A9_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X12_A9_W && img.h == GTT_JG_W35H29_X12_A9_H
+    assert img.rgba.len() == GTT_JG_W35H29_X12_A9_W * GTT_JG_W35H29_X12_A9_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X12_RGBA, GTT_JG_W35H29_X12_A9_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X12 progressive-arithmetic (SOF10) decode (quadrants) - vy=2 partial bottom MCU row on both lanes" {
+    // The vy=2 luma mix on the progressive-arithmetic lane: 10 scans + DAC QM
+    // tables - the multi-scan machinery AND the arithmetic context composing with
+    // the partial bottom MCU row simultaneously. Band max 75 (1085/4060)
+    // IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W35H29_X12_A10_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X12_A10_W && img.h == GTT_JG_W35H29_X12_A10_H
+    assert img.rgba.len() == GTT_JG_W35H29_X12_A10_W * GTT_JG_W35H29_X12_A10_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X12_RGBA, GTT_JG_W35H29_X12_A10_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X31 progressive-Huffman (SOF2) decode (quadrants) - hx=3 partial-MCU grid on the multi-scan lane" {
+    // The hx=3 mix Y(3,1) (24px-wide MCU, clipped second column) on the
+    // progressive-Huffman lane: MCU 24x8, grid 2x4 - last column 11/24 px, last
+    // row 5/8 rows (all-vy=1: no Defect-B exposure, but the partial bottom row
+    // still clips). 10 scans. Band max 2 (654/4060, argmax (12,11) ch2) IDENTICAL
+    // to the W35H29_X31 control band: the nearest-fallback upsampler matrix is
+    // geometry- AND lane-independent (rounding noise only).
+    let img = jpeg_decode(GTT_JG_W35H29_X31_P2_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X31_P2_W && img.h == GTT_JG_W35H29_X31_P2_H
+    assert img.rgba.len() == GTT_JG_W35H29_X31_P2_W * GTT_JG_W35H29_X31_P2_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X31_RGBA, GTT_JG_W35H29_X31_P2_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X31 sequential-arithmetic (SOF9) decode (quadrants) - hx=3 partial-MCU grid on the arithmetic lane" {
+    // The hx=3 mix on the sequential-arithmetic lane: single interleaved scan +
+    // DAC QM tables on the 2x4 partial-MCU grid. Band max 2 (654/4060) IDENTICAL
+    // to the control band.
+    let img = jpeg_decode(GTT_JG_W35H29_X31_A9_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X31_A9_W && img.h == GTT_JG_W35H29_X31_A9_H
+    assert img.rgba.len() == GTT_JG_W35H29_X31_A9_W * GTT_JG_W35H29_X31_A9_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X31_RGBA, GTT_JG_W35H29_X31_A9_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X31 progressive-arithmetic (SOF10) decode (quadrants) - hx=3 partial-MCU grid on both lanes" {
+    // The hx=3 mix on the progressive-arithmetic lane: 10 scans + DAC on the
+    // 2x4 partial-MCU grid. Band max 2 (654/4060) IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W35H29_X31_A10_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X31_A10_W && img.h == GTT_JG_W35H29_X31_A10_H
+    assert img.rgba.len() == GTT_JG_W35H29_X31_A10_W * GTT_JG_W35H29_X31_A10_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X31_RGBA, GTT_JG_W35H29_X31_A10_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 XMIX progressive-Huffman (SOF2) decode (quadrants) - dual-axis blend at partial MCUs on the multi-scan lane" {
+    // The asymmetric mixed-maxima mix Y(2,1)/Cb(1,2)/Cr(1,1) (Cb vy=2) on the
+    // progressive-Huffman lane: MCU 16x16, grid 3x2 - last column 3/16 px, last
+    // row 13/16 rows; the Cb vy=2 partial bottom row puts out-of-image chroma
+    // blocks into the frame for the first time on this mix (the R163 visit-order
+    // fix class). 10 scans. Band max 99 (1335/4060, argmax (15,11) ch0) IDENTICAL
+    // to the W35H29_XMIX control band: the dual-axis blend class (Cr vertical at
+    // the y=12 edge, Cb+Cr horizontal at the x-edge) survives intact.
+    let img = jpeg_decode(GTT_JG_W35H29_XMIX_P2_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_XMIX_P2_W && img.h == GTT_JG_W35H29_XMIX_P2_H
+    assert img.rgba.len() == GTT_JG_W35H29_XMIX_P2_W * GTT_JG_W35H29_XMIX_P2_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_XMIX_RGBA, GTT_JG_W35H29_XMIX_P2_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 XMIX sequential-arithmetic (SOF9) decode (quadrants) - dual-axis blend at partial MCUs on the arithmetic lane" {
+    // The asymmetric mixed-maxima mix on the sequential-arithmetic lane: single
+    // interleaved scan + DAC QM tables on the 3x2 partial-MCU grid. Band max 99
+    // (1335/4060) IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W35H29_XMIX_A9_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_XMIX_A9_W && img.h == GTT_JG_W35H29_XMIX_A9_H
+    assert img.rgba.len() == GTT_JG_W35H29_XMIX_A9_W * GTT_JG_W35H29_XMIX_A9_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_XMIX_RGBA, GTT_JG_W35H29_XMIX_A9_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 XMIX progressive-arithmetic (SOF10) decode (quadrants) - dual-axis blend at partial MCUs on both lanes" {
+    // The asymmetric mixed-maxima mix on the progressive-arithmetic lane: 10 scans
+    // + DAC on the 3x2 partial-MCU grid. Band max 99 (1335/4060) IDENTICAL to the
+    // control band.
+    let img = jpeg_decode(GTT_JG_W35H29_XMIX_A10_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_XMIX_A10_W && img.h == GTT_JG_W35H29_XMIX_A10_H
+    assert img.rgba.len() == GTT_JG_W35H29_XMIX_A10_W * GTT_JG_W35H29_XMIX_A10_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_XMIX_RGBA, GTT_JG_W35H29_XMIX_A10_TOL)
+}
+
+// ---- P2: W8H8 (boundary minimum) x X31 x three lanes - out-of-image block columns on every lane ----
+
+test "gltf: JPEG geometry 8x8 X31 progressive-Huffman (SOF2) decode (quadrants) - out-of-image block columns on the multi-scan lane" {
+    // The boundary minimum with EXTREME clipping on the progressive-Huffman lane:
+    // a single MCU (24x8) against an 8x8 image - width shows 8/24 px, so the TWO
+    // FULLY OUT-OF-IMAGE luma block columns (bx=1,2) are still consumed from the
+    // entropy stream across the 10 progressive scans and clipped without
+    // contaminating ANY in-image pixel (the baseline-lane W8H8_X31 counterpart of
+    // the R162/R163 out-of-image concern, extended to the multi-scan lane). Band
+    // max 2 (53/256, argmax (4,6) ch1) IDENTICAL to the W8H8_X31 control band -
+    // rounding noise only.
+    let img = jpeg_decode(GTT_JG_W8H8_X31_P2_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X31_P2_W && img.h == GTT_JG_W8H8_X31_P2_H
+    assert img.rgba.len() == GTT_JG_W8H8_X31_P2_W * GTT_JG_W8H8_X31_P2_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X31_RGBA, GTT_JG_W8H8_X31_P2_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 X31 sequential-arithmetic (SOF9) decode (quadrants) - out-of-image block columns on the arithmetic lane" {
+    // The same extreme-clipping geometry on the sequential-arithmetic lane: the
+    // single interleaved scan + DAC QM context consumes the two fully
+    // out-of-image luma block columns without contamination. Band max 2 (53/256)
+    // IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W8H8_X31_A9_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X31_A9_W && img.h == GTT_JG_W8H8_X31_A9_H
+    assert img.rgba.len() == GTT_JG_W8H8_X31_A9_W * GTT_JG_W8H8_X31_A9_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X31_RGBA, GTT_JG_W8H8_X31_A9_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 X31 progressive-arithmetic (SOF10) decode (quadrants) - out-of-image block columns on both lanes" {
+    // The same extreme-clipping geometry on the progressive-arithmetic lane: 10
+    // scans + DAC + out-of-image block columns simultaneously. Band max 2
+    // (53/256) IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W8H8_X31_A10_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X31_A10_W && img.h == GTT_JG_W8H8_X31_A10_H
+    assert img.rgba.len() == GTT_JG_W8H8_X31_A10_W * GTT_JG_W8H8_X31_A10_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X31_RGBA, GTT_JG_W8H8_X31_A10_TOL)
+}
+
+// ---- P3: W64H16 (wide odd aspect) + W64H64 (larger scale) x X31 x three lanes ----
+
+test "gltf: JPEG geometry 64x16 X31 progressive-Huffman (SOF2) decode (quadrants) - partial column at large width on the multi-scan lane" {
+    // The wide odd aspect on the progressive-Huffman lane: MCU 24x8, grid 3x2 -
+    // last column 16/24 px AT LARGE WIDTH, rows clean; 10 scans. Band max 2
+    // (377/4096, argmax (33,6) ch2) IDENTICAL to the W64H16_X31 control band:
+    // the hx=3 nearest-fallback matrix scales without lane-specific divergence.
+    let img = jpeg_decode(GTT_JG_W64H16_X31_P2_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X31_P2_W && img.h == GTT_JG_W64H16_X31_P2_H
+    assert img.rgba.len() == GTT_JG_W64H16_X31_P2_W * GTT_JG_W64H16_X31_P2_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X31_RGBA, GTT_JG_W64H16_X31_P2_TOL)
+}
+
+test "gltf: JPEG geometry 64x16 X31 sequential-arithmetic (SOF9) decode (quadrants) - partial column at large width on the arithmetic lane" {
+    // The wide odd aspect on the sequential-arithmetic lane: single interleaved
+    // scan + DAC on the 3x2 grid. Band max 2 (377/4096) IDENTICAL to the control
+    // band.
+    let img = jpeg_decode(GTT_JG_W64H16_X31_A9_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X31_A9_W && img.h == GTT_JG_W64H16_X31_A9_H
+    assert img.rgba.len() == GTT_JG_W64H16_X31_A9_W * GTT_JG_W64H16_X31_A9_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X31_RGBA, GTT_JG_W64H16_X31_A9_TOL)
+}
+
+test "gltf: JPEG geometry 64x16 X31 progressive-arithmetic (SOF10) decode (quadrants) - partial column at large width on both lanes" {
+    // The wide odd aspect on the progressive-arithmetic lane: 10 scans + DAC on
+    // the 3x2 grid. Band max 2 (377/4096) IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W64H16_X31_A10_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X31_A10_W && img.h == GTT_JG_W64H16_X31_A10_H
+    assert img.rgba.len() == GTT_JG_W64H16_X31_A10_W * GTT_JG_W64H16_X31_A10_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X31_RGBA, GTT_JG_W64H16_X31_A10_TOL)
+}
+
+test "gltf: JPEG geometry 64x64 X31 progressive-Huffman (SOF2) decode (quadrants) - larger scale on the multi-scan lane" {
+    // The larger scale on the progressive-Huffman lane: MCU 24x8, grid 3x8 (24
+    // MCUs - 8x the 32x32 X31 workload), last column 16/24 px; 10 scans over the
+    // larger buffer/plane strides. Band max 2 (918/16384, argmax (24,24) ch0)
+    // IDENTICAL to the W64H64_X31 control band: buffer sizing + plane strides
+    // scale correctly on the multi-scan lane.
+    let img = jpeg_decode(GTT_JG_W64H64_X31_P2_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H64_X31_P2_W && img.h == GTT_JG_W64H64_X31_P2_H
+    assert img.rgba.len() == GTT_JG_W64H64_X31_P2_W * GTT_JG_W64H64_X31_P2_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H64_X31_RGBA, GTT_JG_W64H64_X31_P2_TOL)
+}
+
+test "gltf: JPEG geometry 64x64 X31 sequential-arithmetic (SOF9) decode (quadrants) - larger scale on the arithmetic lane" {
+    // The larger scale on the sequential-arithmetic lane: single interleaved scan
+    // + DAC over the 3x8 grid. Band max 2 (918/16384) IDENTICAL to the control
+    // band.
+    let img = jpeg_decode(GTT_JG_W64H64_X31_A9_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H64_X31_A9_W && img.h == GTT_JG_W64H64_X31_A9_H
+    assert img.rgba.len() == GTT_JG_W64H64_X31_A9_W * GTT_JG_W64H64_X31_A9_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H64_X31_RGBA, GTT_JG_W64H64_X31_A9_TOL)
+}
+
+test "gltf: JPEG geometry 64x64 X31 progressive-arithmetic (SOF10) decode (quadrants) - larger scale on both lanes" {
+    // The larger scale on the progressive-arithmetic lane: 10 scans + DAC over
+    // the 3x8 grid. Band max 2 (918/16384) IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W64H64_X31_A10_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H64_X31_A10_W && img.h == GTT_JG_W64H64_X31_A10_H
+    assert img.rgba.len() == GTT_JG_W64H64_X31_A10_W * GTT_JG_W64H64_X31_A10_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H64_X31_RGBA, GTT_JG_W64H64_X31_A10_TOL)
+}
+
+// ---- P4: cross-lane convergence teeth (the R156/R165/R166 identity extended beyond 32x32) ----
+
+test "gltf: JPEG geometry progressive/arithmetic == baseline byte-exact cross-check, 18 pairs at non-32px geometries (lane convergence)" {
+    // THE lane x geometry convergence witness: for every geometry x mix, the
+    // SOF2 / SOF9 / SOF10 decodes equal the SOF0 control decode BYTE-EXACTLY
+    // (Pillow's decodes of all four are generation-time verified
+    // byte-identical - the PART 49 ADDITION provenance header - so the Blood
+    // decodes MUST be byte-identical). Extends the R156 three-way convergence
+    // identity and the PART 41/44 cross-lane results beyond the 32x32 class:
+    // the lane-specific entropy paths (multi-scan AC visits, DAC QM contexts)
+    // converge on the SAME reconstruction as the baseline lane at partial-MCU,
+    // boundary-minimum and larger-scale geometries. A progressive AC-visit
+    // defect or an arithmetic QM-context defect would break the identity at
+    // every affected pixel.
+    let p12 = jpeg_decode(GTT_JG_W35H29_X12_P2_BYTES)
+    let q12 = jpeg_decode(GTT_JG_W35H29_X12_A9_BYTES)
+    let r12 = jpeg_decode(GTT_JG_W35H29_X12_A10_BYTES)
+    let z12 = jpeg_decode(GTT_JG_W35H29_X12_BYTES)
+    assert p12.ok && q12.ok && r12.ok && z12.ok
+    assert gtt_rgba_eq(p12.rgba.view_of(), z12.rgba.view_of())
+    assert gtt_rgba_eq(q12.rgba.view_of(), z12.rgba.view_of())
+    assert gtt_rgba_eq(r12.rgba.view_of(), z12.rgba.view_of())
+    let p31 = jpeg_decode(GTT_JG_W35H29_X31_P2_BYTES)
+    let q31 = jpeg_decode(GTT_JG_W35H29_X31_A9_BYTES)
+    let r31 = jpeg_decode(GTT_JG_W35H29_X31_A10_BYTES)
+    let z31 = jpeg_decode(GTT_JG_W35H29_X31_BYTES)
+    assert p31.ok && q31.ok && r31.ok && z31.ok
+    assert gtt_rgba_eq(p31.rgba.view_of(), z31.rgba.view_of())
+    assert gtt_rgba_eq(q31.rgba.view_of(), z31.rgba.view_of())
+    assert gtt_rgba_eq(r31.rgba.view_of(), z31.rgba.view_of())
+    let pmx = jpeg_decode(GTT_JG_W35H29_XMIX_P2_BYTES)
+    let qmx = jpeg_decode(GTT_JG_W35H29_XMIX_A9_BYTES)
+    let rmx = jpeg_decode(GTT_JG_W35H29_XMIX_A10_BYTES)
+    let zmx = jpeg_decode(GTT_JG_W35H29_XMIX_BYTES)
+    assert pmx.ok && qmx.ok && rmx.ok && zmx.ok
+    assert gtt_rgba_eq(pmx.rgba.view_of(), zmx.rgba.view_of())
+    assert gtt_rgba_eq(qmx.rgba.view_of(), zmx.rgba.view_of())
+    assert gtt_rgba_eq(rmx.rgba.view_of(), zmx.rgba.view_of())
+    let p8 = jpeg_decode(GTT_JG_W8H8_X31_P2_BYTES)
+    let q8 = jpeg_decode(GTT_JG_W8H8_X31_A9_BYTES)
+    let r8 = jpeg_decode(GTT_JG_W8H8_X31_A10_BYTES)
+    let z8 = jpeg_decode(GTT_JG_W8H8_X31_BYTES)
+    assert p8.ok && q8.ok && r8.ok && z8.ok
+    assert gtt_rgba_eq(p8.rgba.view_of(), z8.rgba.view_of())
+    assert gtt_rgba_eq(q8.rgba.view_of(), z8.rgba.view_of())
+    assert gtt_rgba_eq(r8.rgba.view_of(), z8.rgba.view_of())
+    let p16 = jpeg_decode(GTT_JG_W64H16_X31_P2_BYTES)
+    let q16 = jpeg_decode(GTT_JG_W64H16_X31_A9_BYTES)
+    let r16 = jpeg_decode(GTT_JG_W64H16_X31_A10_BYTES)
+    let z16 = jpeg_decode(GTT_JG_W64H16_X31_BYTES)
+    assert p16.ok && q16.ok && r16.ok && z16.ok
+    assert gtt_rgba_eq(p16.rgba.view_of(), z16.rgba.view_of())
+    assert gtt_rgba_eq(q16.rgba.view_of(), z16.rgba.view_of())
+    assert gtt_rgba_eq(r16.rgba.view_of(), z16.rgba.view_of())
+    let p64 = jpeg_decode(GTT_JG_W64H64_X31_P2_BYTES)
+    let q64 = jpeg_decode(GTT_JG_W64H64_X31_A9_BYTES)
+    let r64 = jpeg_decode(GTT_JG_W64H64_X31_A10_BYTES)
+    let z64 = jpeg_decode(GTT_JG_W64H64_X31_BYTES)
+    assert p64.ok && q64.ok && r64.ok && z64.ok
+    assert gtt_rgba_eq(p64.rgba.view_of(), z64.rgba.view_of())
+    assert gtt_rgba_eq(q64.rgba.view_of(), z64.rgba.view_of())
+    assert gtt_rgba_eq(r64.rgba.view_of(), z64.rgba.view_of())
+}
+
+// ---- P5: determinism ----
+
+test "gltf: JPEG geometry progressive/arithmetic determinism (18 assets) - double decode element-wise identical" {
+    // The eighteen new lane assets join the determinism contract across
+    // partial-MCU grids, fully out-of-image block columns, the wide odd aspect
+    // and the larger scale - the part-45/46/47/48 determinism tests cover the
+    // prior assets; existing tests stay untouched.
+    let a1 = jpeg_decode(GTT_JG_W35H29_X12_P2_BYTES)
+    let b2 = jpeg_decode(GTT_JG_W35H29_X12_P2_BYTES)
+    assert a1.ok && b2.ok
+    assert gtt_rgba_eq(a1.rgba.view_of(), b2.rgba.view_of())
+    let a3 = jpeg_decode(GTT_JG_W35H29_X12_A9_BYTES)
+    let b4 = jpeg_decode(GTT_JG_W35H29_X12_A9_BYTES)
+    assert a3.ok && b4.ok
+    assert gtt_rgba_eq(a3.rgba.view_of(), b4.rgba.view_of())
+    let a5 = jpeg_decode(GTT_JG_W35H29_X12_A10_BYTES)
+    let b6 = jpeg_decode(GTT_JG_W35H29_X12_A10_BYTES)
+    assert a5.ok && b6.ok
+    assert gtt_rgba_eq(a5.rgba.view_of(), b6.rgba.view_of())
+    let a7 = jpeg_decode(GTT_JG_W35H29_X31_P2_BYTES)
+    let b8 = jpeg_decode(GTT_JG_W35H29_X31_P2_BYTES)
+    assert a7.ok && b8.ok
+    assert gtt_rgba_eq(a7.rgba.view_of(), b8.rgba.view_of())
+    let a9 = jpeg_decode(GTT_JG_W35H29_X31_A9_BYTES)
+    let b10 = jpeg_decode(GTT_JG_W35H29_X31_A9_BYTES)
+    assert a9.ok && b10.ok
+    assert gtt_rgba_eq(a9.rgba.view_of(), b10.rgba.view_of())
+    let a11 = jpeg_decode(GTT_JG_W35H29_X31_A10_BYTES)
+    let b12 = jpeg_decode(GTT_JG_W35H29_X31_A10_BYTES)
+    assert a11.ok && b12.ok
+    assert gtt_rgba_eq(a11.rgba.view_of(), b12.rgba.view_of())
+    let a13 = jpeg_decode(GTT_JG_W35H29_XMIX_P2_BYTES)
+    let b14 = jpeg_decode(GTT_JG_W35H29_XMIX_P2_BYTES)
+    assert a13.ok && b14.ok
+    assert gtt_rgba_eq(a13.rgba.view_of(), b14.rgba.view_of())
+    let a15 = jpeg_decode(GTT_JG_W35H29_XMIX_A9_BYTES)
+    let b16 = jpeg_decode(GTT_JG_W35H29_XMIX_A9_BYTES)
+    assert a15.ok && b16.ok
+    assert gtt_rgba_eq(a15.rgba.view_of(), b16.rgba.view_of())
+    let a17 = jpeg_decode(GTT_JG_W35H29_XMIX_A10_BYTES)
+    let b18 = jpeg_decode(GTT_JG_W35H29_XMIX_A10_BYTES)
+    assert a17.ok && b18.ok
+    assert gtt_rgba_eq(a17.rgba.view_of(), b18.rgba.view_of())
+    let c1 = jpeg_decode(GTT_JG_W8H8_X31_P2_BYTES)
+    let d2 = jpeg_decode(GTT_JG_W8H8_X31_P2_BYTES)
+    assert c1.ok && d2.ok
+    assert gtt_rgba_eq(c1.rgba.view_of(), d2.rgba.view_of())
+    let c3 = jpeg_decode(GTT_JG_W8H8_X31_A9_BYTES)
+    let d4 = jpeg_decode(GTT_JG_W8H8_X31_A9_BYTES)
+    assert c3.ok && d4.ok
+    assert gtt_rgba_eq(c3.rgba.view_of(), d4.rgba.view_of())
+    let c5 = jpeg_decode(GTT_JG_W8H8_X31_A10_BYTES)
+    let d6 = jpeg_decode(GTT_JG_W8H8_X31_A10_BYTES)
+    assert c5.ok && d6.ok
+    assert gtt_rgba_eq(c5.rgba.view_of(), d6.rgba.view_of())
+    let c7 = jpeg_decode(GTT_JG_W64H16_X31_P2_BYTES)
+    let d8 = jpeg_decode(GTT_JG_W64H16_X31_P2_BYTES)
+    assert c7.ok && d8.ok
+    assert gtt_rgba_eq(c7.rgba.view_of(), d8.rgba.view_of())
+    let c9 = jpeg_decode(GTT_JG_W64H16_X31_A9_BYTES)
+    let d10 = jpeg_decode(GTT_JG_W64H16_X31_A9_BYTES)
+    assert c9.ok && d10.ok
+    assert gtt_rgba_eq(c9.rgba.view_of(), d10.rgba.view_of())
+    let c11 = jpeg_decode(GTT_JG_W64H16_X31_A10_BYTES)
+    let d12 = jpeg_decode(GTT_JG_W64H16_X31_A10_BYTES)
+    assert c11.ok && d12.ok
+    assert gtt_rgba_eq(c11.rgba.view_of(), d12.rgba.view_of())
+    let c13 = jpeg_decode(GTT_JG_W64H64_X31_P2_BYTES)
+    let d14 = jpeg_decode(GTT_JG_W64H64_X31_P2_BYTES)
+    assert c13.ok && d14.ok
+    assert gtt_rgba_eq(c13.rgba.view_of(), d14.rgba.view_of())
+    let c15 = jpeg_decode(GTT_JG_W64H64_X31_A9_BYTES)
+    let d16 = jpeg_decode(GTT_JG_W64H64_X31_A9_BYTES)
+    assert c15.ok && d16.ok
+    assert gtt_rgba_eq(c15.rgba.view_of(), d16.rgba.view_of())
+    let c17 = jpeg_decode(GTT_JG_W64H64_X31_A10_BYTES)
+    let d18 = jpeg_decode(GTT_JG_W64H64_X31_A10_BYTES)
+    assert c17.ok && d18.ok
+    assert gtt_rgba_eq(c17.rgba.view_of(), d18.rgba.view_of())
+}

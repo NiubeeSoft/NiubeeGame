@@ -2309,9 +2309,13 @@
 #          EXACTLY; the frame differs from the inert frame; flag-OFF restores
 #          the inert frame BYTE-IDENTICALLY - bidirectional consumption); SU3
 #          REFUSAL BATTERY (partial-uv1 + route -> rc 1; PBR-off + route -> rc
-#          1; the post-refusal redraw equals the pre-refusal frame byte-
-#          identically - the silent-wrong class "routed slot onto uv0" is
-#          refused, not rendered); SU4 MR FLAG CONSUMPTION (per-kind
+#          1 PRE-part-44 - ARC C DEEPENING PART 44 RE-PIN (the SU3 contract
+#          question answered EXTEND): the PBR-off leg becomes an ADMISSION
+#          (rc 0 - the gated-slot family {OCC, EMI} rides the binuv1
+#          fall-through; SECTION MCOE witnesses it positively); the
+#          post-refusal redraw equals the pre-refusal frame byte-identically -
+#          the silent-wrong class "routed slot onto uv0" is refused, not
+#          rendered); SU4 MR FLAG CONSUMPTION (per-kind
 #          independence, framediff > 0 under LIT PBR with a two-region MR
 #          texture); SU5 DETERMINISM + the error counter STILL at the section
 #          baseline.
@@ -10983,9 +10987,18 @@ int main(int argc, char **argv) {
         CHECK(su2r == 0, "SU2 flag-off restores the inert frame BYTE-IDENTICALLY (bidirectional)");
         // SU3. REFUSAL BATTERY (fail-closed; frame untouched): a PARTIAL-uv1
         // stream with the EMI route ON refuses (rc 1 - the standard chain would
-        // sample the routed slot onto uv0, the silent-wrong class); PBR OFF with
-        // the route ON refuses too. The post-refusal redraw equals the pre-
-        // refusal frame byte-identically (no GPU work submitted).
+        // sample the routed slot onto uv0, the silent-wrong class). ARC C
+        // DEEPENING PART 44 RE-PIN (the SU3 contract question answered EXTEND -
+        // the brief's explicit separate follow-up): the second leg (PBR OFF +
+        // the route ON) WAS the EMI refusal pin - it becomes an ADMISSION now
+        // (the routing rule's scoped exception generalizes from OCC-ONLY to the
+        // gated-slot family {OCC, EMI}; ALL knobs are OFF + alpha 1.0 at this
+        // point in the suite - TG0's defensive reset - so the gated_bin
+        // admission fires and fs_mesh_binuv1 draws with emi_uv1=1). The
+        // post-refusal redraw equals the pre-refusal frame byte-identically
+        // (the admitted middle draw mutates the target, but the route-OFF
+        // post-draw restores the inert frame - the comparison brackets the
+        // admission; SECTION MCOE witnesses the admission positively).
         static uint8_t sufr3a[W * H * 4], sufr3b[W * H * 4];
         CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 0, "SU3 pre-draw rc");
         CHECK(nh_composite() == 0, "SU3 pre composite");
@@ -10993,7 +11006,14 @@ int main(int argc, char **argv) {
         CHECK(nh3d_set_slot_uv1_3d(3, 1) == 0, "SU3 EMI route ON rc");
         CHECK(SU_UV1_DRAW(uv1p, malA, 0.0f, 1) == 1, "SU3 partial-uv1 + route REFUSED");
         CHECK(nh3d_set_material_pbr_3d(0) == 0, "SU3 PBR off rc");
-        CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 1, "SU3 PBR-off + route REFUSED");
+        // PART 44 RE-PIN old-vs-new: OLD "== 1, SU3 PBR-off + route REFUSED"
+        // (the pre-part-44 EMI refusal pin); NEW "== 0, ADMITTED" - the
+        // gated-slot family {OCC, EMI} proceeds through the binuv1 fall-through
+        // and fs_mesh_binuv1's EMI sample rides select(i.uv, i.uv1,
+        // uvc.emi_uv1 > 0.5), reading the uv1 BLUE half (the SU carrier's uv1
+        // square). The partial-uv1 leg ABOVE stays green (the presence gate
+        // generalizes to emi - rc 1 unchanged).
+        CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 0, "SU3 PBR-off + route ADMITTED (part-44 re-pin: gated-slot family rides binuv1)");
         CHECK(nh3d_set_material_pbr_3d(1) == 0, "SU3 PBR on restore rc");
         CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "SU3 EMI route OFF rc");
         CHECK(SU_UV1_DRAW(uv1v, malA, 0.0f, 1) == 0, "SU3 post-draw rc");
@@ -19845,6 +19865,402 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCOS4 base_tex_uv1 OFF restore rc");
     CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOS4 OCC clear restore rc");
     CHECK(nh3d_error_gen() == mcsgen0, "MCOS error counter unchanged across the whole section");
+
+    // ========================================================================
+    // SECTION MCOE (Arc C deepening part 44): MESH-lane GATED UV1 EMI
+    // SAMPLING on ALL THREE uv1 siblings - the post-R172 hostuv1occ2 top
+    // follow-up #1's landing ("Gated uv1 EMI sampling (the UvcU emi_uv1 flag)
+    // - SU3 pins the EMI refusal; needs the EMI witnesses' contract question
+    // answered first"): ALL THREE siblings' EMI sample coordinates ride the
+    // UvcU emi_uv1 flag - select(i.uv, i.uv1, uvc.emi_uv1 > 0.5) (the R171
+    // pcf_uv1 vocabulary verbatim) - and nh3d_draw_mesh_uv1's routing rule's
+    // scoped exception GENERALIZES from OCC-ONLY to the GATED-SLOT family
+    // {OCC, EMI}: an EMI-only request AND the occ+emi COMBINATION proceed
+    // through the SAME three precedence slots (cascade ON -> casc_uv1; PCF ON
+    // -> pcf_uv1; ALL knobs OFF + alpha 1.0 -> binuv1). THE SU3 CONTRACT
+    // QUESTION (the brief's explicit separate follow-up) IS ANSWERED EXTEND:
+    // SU3's PBR-off refusal leg re-pins refusal -> admission (the partial-uv1
+    // leg stays green - the presence gate generalizes to emi); the MCOV2/MCOS
+    // scope pins are UNCHANGED (mr/nrm/mrt/user/alpha requesters still
+    // refuse). THE CARRIER (the MCE emission convention - EMI ADDS emission,
+    // it does NOT modulate the ambient floor, so the MCOV/MCOS OCC carrier
+    // does NOT isolate it): the ISO legs run ambient 0.0 + light (0,0,0) ->
+    // lam = 0 -> the albedo term vanishes -> out = emv = emission_factor x emt
+    // EXACTLY (the shadow block runs but its factor multiplies zero -
+    // routing-independent) over the WHITE emission factor -> out = emt
+    // EXACTLY. THE DISCRIMINATOR (the MCOV/MCOS split-column map): the
+    // stride-60 quad's uv0 square [0.0625,0.1875]^2 centers on the WHITE
+    // columns (emt = 1.0 -> (255,255,255) EXACTLY) while its uv1 square
+    // [0.25,0.375]^2 centers on the BLACK columns (emt = 0.0 -> (0,0,0)
+    // EXACTLY - the wide black region makes both oracles probe-offset robust).
+    // Flag OFF -> the EMI samples uv0; flag ON -> the EMI samples uv1.
+    // Schedule: MCOE0 hygiene (the MCOS0 shape verbatim + the matub flush +
+    // the split-column EMI upload - kind 3, PRE-KNOB; ALL THREE sibling lanes
+    // are ALREADY LIVE by MCOE - BV/BPX ensured binuv1/pcf_uv1, BCA/MCU
+    // ensured casc_uv1 - so every MCOE EMI upload rides the EXISTING
+    // slot-rebuild sites); MCOE1 BINUV1 GATING ISO; MCOE2 PCF-uv1 GATING ISO;
+    // MCOE3 CASCADE-uv1 GATING ISO; MCOE4 SCOPE-REFUSAL teeth (partial-uv1 +
+    // emi -> refuse [the presence gate generalization]; mrt-on + emi ->
+    // refuse; mr + emi -> refuse; user-on + emi -> refuse; pcf-off + alpha<1 +
+    // emi -> refuse; the post-refusal redraw equals the pre-refusal frame
+    // byte-identically); MCOE5 COMBINED-ACCEPTANCE leg (occ + emi BOTH route
+    // ON -> ADMITTED - pre-part-44 the combination REFUSED; out = emt(uv1) =
+    // BLACK EXACTLY under the ISO carrier - the occ flag rides invisibly at
+    // ambient 0); MCOE6 ROUTING PIN (the MCOS2 albedo-factor asymmetry:
+    // factor 0.5 + ambient 0.5 + light (0,0,1) + emission 0.4 + the GRAY
+    // atlas tile at uv1: cascade ON reads (128,128,128) EXACTLY [NO factor
+    // composition - the documented deferral] while the binuv1 fall-through
+    // composes the factor and reads (64,64,64) EXACTLY; framediff > 0 pins
+    // the stage identity. NOTE: pcf_uv1 shares casc_uv1's no-factor-
+    // composition bytes (128 under PCF ON) - its gating proof is MCOE2's ISO
+    // leg; the two shadow paths differ only under non-uniform maps, out of
+    // scope); MCOE7 terminal hygiene + the counter STILL at the MCOE0
+    // baseline. Runs LAST (after MCOS). TEETH (mutation checks, fired +
+    // reverted during the arc - recorded per the house discipline): (A) the
+    // casc_uv1 EMI select() reverted to plain i.uv -> MCOE3's flag-on leg
+    // reads the uv0 WHITE-column texel -> (255,255,255) and the (0,0,0)
+    // assertion fires; (B) the binuv1 upload site's uvc[2] reverted to 0.0f ->
+    // MCOE1's flag-on leg samples uv0 and fires; (C) the gated_bin admission
+    // removed (the bare refusal restored) -> MCOE1's flag-on draw REFUSES
+    // (rc 1) and the draw-rc CHECK fires; (D) the SU3 re-pin reverted to the
+    // old refusal expectation -> SU3's re-pinned CHECK fires (rc 0 != 1);
+    // (E) the presence gate's emi conjunct removed -> MCOE4's partial-uv1 +
+    // emi leg ADMITS (rc 0) and the refusal CHECK fires. WIN/LINUX STATUS:
+    // NONE - the landing is internal-only (no public symbol/signature
+    // changes; host.m/host_linux.c/host_win.c/host.blood/package.blood carry
+    // NO change - the R102/R104 audits are vacuous here, the part-17..43
+    // finding generalized).
+    // ========================================================================
+
+    // MCOE0. hygiene (the MCOS0 shape verbatim) + the matub flush + the
+    // split-column EMI upload (kind 3, PRE-KNOB). ALL THREE sibling lanes are
+    // ALREADY LIVE by MCOE, so the upload rides the EXISTING slot-rebuild
+    // sites (white->split recapture through the rebind helpers' LIVE view
+    // reads - the REBUILD-PATH witness by construction).
+    int mcoegen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mcoelight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mcoelight0) == 0, "MCOE0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MCOE0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MCOE0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOE0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCOE0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCOE0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MCOE0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MCOE0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCOE0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MCOE0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCOE0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCOE0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOE0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCOE0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCOE0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOE0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MCOE0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MCOE0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCOE0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MCOE0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "MCOE0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCOE0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCOE0 EMI route clear rc");
+
+    // The carrier geometry (the MCOS carrier verbatim - fresh mcoe* names):
+    // the stride-60 receiver quad (camera-facing, zc=-6, half 2.5, normal +Z)
+    // with uv0 on the LEFT square [0.0625,0.1875]^2 (the EMI WHITE-column
+    // center) + uv1 on the GRAY atlas tile 2 [0.25,0.375]^2 (the add_quad
+    // tile-2 mapping verbatim - the EMI BLACK-column center) + the presence
+    // flag 1.0 (the per-draw gate passes). Single-mesh uv1 draw form (the
+    // MCOS convention).
+    static float mcoeverts[4 * 15];
+    static uint16_t mcoeidz[6] = { 0, 1, 2, 0, 2, 3 };
+    {
+        static const float xs[4] = { -2.5f, 2.5f, 2.5f, -2.5f };
+        static const float ys[4] = { -2.5f, -2.5f, 2.5f, 2.5f };
+        static const float u0s[4] = { 0.0625f, 0.1875f, 0.1875f, 0.0625f };
+        static const float v0s[4] = { 0.0625f, 0.0625f, 0.1875f, 0.1875f };
+        static const float u1s[4] = { 0.25f, 0.375f, 0.375f, 0.25f };
+        static const float v1s[4] = { 0.25f, 0.25f, 0.375f, 0.375f };
+        for (int k = 0; k < 4; k++) {
+            float *p = mcoeverts + k * 15;
+            p[0] = xs[k]; p[1] = ys[k]; p[2] = -6.0f;
+            p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;               // nrm +Z
+            p[6] = u0s[k]; p[7] = v0s[k];                         // uv0 -> WHITE columns
+            p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+            p[12] = u1s[k]; p[13] = v1s[k];                       // uv1 -> tile 2 / BLACK column
+            p[14] = 1.0f;                                         // presence flag
+        }
+    }
+    // The matub-flush geometry (the stride-32 twin, the MCOS0 defense shape).
+    static float mcoeflv[4 * 8];
+    static uint16_t mcoefli[6];
+    add_quad(mcoeflv, mcoefli, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mcoevo[1] = { 0 }, mcoevn[1] = { 4 };
+    const uint64_t mcoevio[1] = { 0 }, mcoevin[1] = { 6 };
+    static float mceovproj[16];
+    perspective(mceovproj, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mcoeLightN[3] = { 0.0f, 0.0f, 0.0f };     // lam = 0 (the ISO carrier)
+    static float mcoeLightD[3] = { 0.0f, 0.0f, 1.0f };     // lam = 1.0 EXACT (the PIN carrier)
+    // The 8x8 SPLIT-COLUMN EMI texture (the MCOV/MCOS split-column map
+    // verbatim): texel columns 2..7 (u >= 0.25) BLACK, columns 0..1 (u <
+    // 0.25) WHITE (all rows). The center-probe oracles are probe-offset
+    // ROBUST: the uv0 center t ~= 0.5 -> the blend of texels 0/1 (BOTH
+    // WHITE) = 1.0 IEEE-exact; the uv1 center t ~= 2.0 -> texels 2/3 (BOTH
+    // BLACK) = 0.0 - the wide black region absorbs the sub-texel probe
+    // offset on BOTH legs.
+    static uint8_t mcoemisplit[8 * 8 * 4];
+    {
+        for (int y = 0; y < 8; y++) {
+            for (int x = 0; x < 8; x++) {
+                size_t i = ((size_t)y * 8 + (size_t)x) * 4;
+                uint8_t v = (x >= 2) ? 0 : 255;
+                mcoemisplit[i] = v; mcoemisplit[i+1] = v; mcoemisplit[i+2] = v; mcoemisplit[i+3] = 255;
+            }
+        }
+    }
+    // The render+composite+copy cycle macro (the MCOS_FRAME discipline over
+    // the uv1 draw entry; the light is the fixed readout parameter - (0,0,0)
+    // for the ISO legs (lam=0), (0,0,1) for the PIN leg (lam=1.0 EXACT); the
+    // ambient rides the parameter - 0.0 for the ISO legs, 0.5 for the PIN).
+    #define MCOE_FRAME(label, light3, amb, frame) \
+        do { \
+            CHECK(nh_draw_mesh_uv1_3d(mcoeverts, 4, mcoeidz, 6, mceovproj, (light3), (amb), 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MCOE0 cont.: the matub flush (the binary-lane stride-32 draw with ZERO
+    // emission - the known-state decoupling from prior-section material state,
+    // the MCOS0 defense shape) + the SPLIT-COLUMN EMI upload (kind 3,
+    // PRE-KNOB).
+    CHECK(nh3d_draw_mesh_list_3d(mcoeflv, 4, mcoefli, 6, mcoevo, mcoevn, mcoevio, mcoevin, 1, mceovproj, mcoeLightN, 0.0f, 1) == 0, "MCOE0 matub flush draw rc");
+    CHECK(nh3d_set_slot_texture_3d(3, mcoemisplit, 8, 8) == 0, "MCOE0 split-column EMI upload rc (pre-knob)");
+    CHECK(nh3d_set_material_emission_3d(1.0f, 1.0f, 1.0f) == 0, "MCOE0 emission white rc (the ISO carrier: out = emt EXACTLY)");
+
+    // MCOE1. BINUV1 GATING ISO (ALL knobs OFF + alpha 1.0 - the base-only
+    // fall-through; the gated_bin admission; the MCOV1 battery under the EMI
+    // gate). CARRIER: ambient 0.0 + light (0,0,0) -> lam = 0 -> out = emv =
+    // emission white x emt = emt EXACTLY. The base route stays ON in BOTH
+    // legs (btex IDENTICAL across them - invisible under ambient 0, but it
+    // keeps the stage entry identical: BOTH legs enter binuv1 through the
+    // base-only path).
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "MCOE1 base route ON rc");
+    // (a) FLAG-OFF NEUTRALITY: the EMI rides uv0 (the WHITE columns) ->
+    // (255,255,255) EXACTLY (the pre-part-44 body's coordinate - an
+    // inverted/dead-gate reading uv1 gives the BLACK column -> (0,0,0)).
+    static uint8_t mcoef1a[W * H * 4];
+    MCOE_FRAME("MCOE1-flagoff", mcoeLightN, 0.0f, mcoef1a);
+    CHECK(UPXC(mcoef1a, 32, 32, 2) == 255 && UPXC(mcoef1a, 32, 32, 1) == 255 && UPXC(mcoef1a, 32, 32, 0) == 255,
+          "MCOE1 flag-off neutrality: EMI rides uv0 (WHITE columns) -> (255,255,255) EXACTLY (an inverted/dead-gate reading uv1 gives (0,0,0))");
+    // (b) DETERMINISM: the re-render is byte-identical.
+    static uint8_t mcoef1b[W * H * 4];
+    MCOE_FRAME("MCOE1-det", mcoeLightN, 0.0f, mcoef1b);
+    int mcoe1d = 0;
+    for (size_t k = 0; k < sizeof(mcoef1a); k++) { if (mcoef1a[k] != mcoef1b[k]) mcoe1d++; }
+    printf("[hdcheck] MCOE1 determinism framediff=%d\n", mcoe1d);
+    CHECK(mcoe1d == 0, "MCOE1 determinism: re-render byte-identical");
+    // (c) FLAG-ON ROUTING: the gated_bin admission carries the EMI-ONLY
+    // request into the fall-through; the EMI rides uv1 (the BLACK column) ->
+    // (0,0,0) EXACTLY (a dead select() reads uv0 -> (255,255,255); the
+    // refused-admission class fails the draw-rc CHECK instead).
+    CHECK(nh3d_set_slot_uv1_3d(3, 1) == 0, "MCOE1 EMI route ON rc");
+    static uint8_t mcoef1c[W * H * 4];
+    MCOE_FRAME("MCOE1-flagon", mcoeLightN, 0.0f, mcoef1c);
+    CHECK(UPXC(mcoef1c, 32, 32, 2) == 0 && UPXC(mcoef1c, 32, 32, 1) == 0 && UPXC(mcoef1c, 32, 32, 0) == 0,
+          "MCOE1 flag-on routing: EMI rides uv1 (BLACK column) -> (0,0,0) EXACTLY (dead-gate reads (255,255,255))");
+    int mcoe1x = 0;
+    for (size_t k = 0; k < sizeof(mcoef1a); k++) { if (mcoef1a[k] != mcoef1c[k]) mcoe1x++; }
+    printf("[hdcheck] MCOE1 gating framediff (flag-off vs flag-on)=%d\n", mcoe1x);
+    CHECK(mcoe1x > 0, "MCOE1 gating CONSUMED (the flag-on frame DIFFERS from the flag-off frame)");
+    // (d) BIDIRECTIONAL RESTORE (the SU2 discipline): clearing the flag
+    // restores the flag-off frame BYTE-IDENTICALLY.
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCOE1 EMI route OFF rc");
+    static uint8_t mcoef1d[W * H * 4];
+    MCOE_FRAME("MCOE1-restore", mcoeLightN, 0.0f, mcoef1d);
+    int mcoe1r = 0;
+    for (size_t k = 0; k < sizeof(mcoef1a); k++) { if (mcoef1a[k] != mcoef1d[k]) mcoe1r++; }
+    printf("[hdcheck] MCOE1 restore framediff=%d\n", mcoe1r);
+    CHECK(mcoe1r == 0, "MCOE1 flag-off restores the neutrality frame BYTE-IDENTICALLY (bidirectional)");
+
+    // MCOE2. PCF-uv1 GATING ISO (PCF ON + cascade OFF - the gated_pcf
+    // admission; the MCOV1 battery shape under the EMI gate). The shadow maps
+    // are ALL-LIT (the volume reset; NO caster renders during MCOE) ->
+    // sh = 1.0 - invisible under the ISO carrier anyway.
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCOE2 PCF ON rc");
+    static uint8_t mcoef2a[W * H * 4];
+    MCOE_FRAME("MCOE2-flagoff", mcoeLightN, 0.0f, mcoef2a);
+    CHECK(UPXC(mcoef2a, 32, 32, 2) == 255 && UPXC(mcoef2a, 32, 32, 1) == 255 && UPXC(mcoef2a, 32, 32, 0) == 255,
+          "MCOE2 flag-off neutrality: EMI rides uv0 (WHITE columns) -> (255,255,255) EXACTLY (an inverted/dead-gate reading uv1 gives (0,0,0))");
+    static uint8_t mcoef2b[W * H * 4];
+    MCOE_FRAME("MCOE2-det", mcoeLightN, 0.0f, mcoef2b);
+    int mcoe2d = 0;
+    for (size_t k = 0; k < sizeof(mcoef2a); k++) { if (mcoef2a[k] != mcoef2b[k]) mcoe2d++; }
+    printf("[hdcheck] MCOE2 determinism framediff=%d\n", mcoe2d);
+    CHECK(mcoe2d == 0, "MCOE2 determinism: re-render byte-identical");
+    CHECK(nh3d_set_slot_uv1_3d(3, 1) == 0, "MCOE2 EMI route ON rc");
+    static uint8_t mcoef2c[W * H * 4];
+    MCOE_FRAME("MCOE2-flagon", mcoeLightN, 0.0f, mcoef2c);
+    CHECK(UPXC(mcoef2c, 32, 32, 2) == 0 && UPXC(mcoef2c, 32, 32, 1) == 0 && UPXC(mcoef2c, 32, 32, 0) == 0,
+          "MCOE2 flag-on routing: EMI rides uv1 (BLACK column) -> (0,0,0) EXACTLY (dead-gate reads (255,255,255))");
+    int mcoe2x = 0;
+    for (size_t k = 0; k < sizeof(mcoef2a); k++) { if (mcoef2a[k] != mcoef2c[k]) mcoe2x++; }
+    printf("[hdcheck] MCOE2 gating framediff (flag-off vs flag-on)=%d\n", mcoe2x);
+    CHECK(mcoe2x > 0, "MCOE2 gating CONSUMED (the flag-on frame DIFFERS from the flag-off frame)");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCOE2 EMI route OFF rc");
+    static uint8_t mcoef2d[W * H * 4];
+    MCOE_FRAME("MCOE2-restore", mcoeLightN, 0.0f, mcoef2d);
+    int mcoe2r = 0;
+    for (size_t k = 0; k < sizeof(mcoef2a); k++) { if (mcoef2a[k] != mcoef2d[k]) mcoe2r++; }
+    printf("[hdcheck] MCOE2 restore framediff=%d\n", mcoe2r);
+    CHECK(mcoe2r == 0, "MCOE2 flag-off restores the neutrality frame BYTE-IDENTICALLY (bidirectional)");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCOE2 PCF off restore rc");
+
+    // MCOE3. CASCADE-uv1 GATING ISO (cascade ON - the gated_casc admission;
+    // the MCOS1 battery shape under the EMI gate). The CascU params ride the
+    // slot's CURRENT near/far + blend (the volume reset); ALL-LIT -> sh = 1.0
+    // in every range branch - invisible under the ISO carrier anyway.
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOE3 cascade ON rc");
+    static uint8_t mcoef3a[W * H * 4];
+    MCOE_FRAME("MCOE3-flagoff", mcoeLightN, 0.0f, mcoef3a);
+    CHECK(UPXC(mcoef3a, 32, 32, 2) == 255 && UPXC(mcoef3a, 32, 32, 1) == 255 && UPXC(mcoef3a, 32, 32, 0) == 255,
+          "MCOE3 flag-off neutrality: EMI rides uv0 (WHITE columns) -> (255,255,255) EXACTLY (an inverted/dead-gate reading uv1 gives (0,0,0))");
+    static uint8_t mcoef3b[W * H * 4];
+    MCOE_FRAME("MCOE3-det", mcoeLightN, 0.0f, mcoef3b);
+    int mcoe3d = 0;
+    for (size_t k = 0; k < sizeof(mcoef3a); k++) { if (mcoef3a[k] != mcoef3b[k]) mcoe3d++; }
+    printf("[hdcheck] MCOE3 determinism framediff=%d\n", mcoe3d);
+    CHECK(mcoe3d == 0, "MCOE3 determinism: re-render byte-identical");
+    CHECK(nh3d_set_slot_uv1_3d(3, 1) == 0, "MCOE3 EMI route ON rc");
+    static uint8_t mcoef3c[W * H * 4];
+    MCOE_FRAME("MCOE3-flagon", mcoeLightN, 0.0f, mcoef3c);
+    CHECK(UPXC(mcoef3c, 32, 32, 2) == 0 && UPXC(mcoef3c, 32, 32, 1) == 0 && UPXC(mcoef3c, 32, 32, 0) == 0,
+          "MCOE3 flag-on routing: EMI rides uv1 (BLACK column) -> (0,0,0) EXACTLY (dead-gate reads (255,255,255))");
+    int mcoe3x = 0;
+    for (size_t k = 0; k < sizeof(mcoef3a); k++) { if (mcoef3a[k] != mcoef3c[k]) mcoe3x++; }
+    printf("[hdcheck] MCOE3 gating framediff (flag-off vs flag-on)=%d\n", mcoe3x);
+    CHECK(mcoe3x > 0, "MCOE3 gating CONSUMED (the flag-on frame DIFFERS from the flag-off frame)");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCOE3 EMI route OFF rc");
+    static uint8_t mcoef3d[W * H * 4];
+    MCOE_FRAME("MCOE3-restore", mcoeLightN, 0.0f, mcoef3d);
+    int mcoe3r = 0;
+    for (size_t k = 0; k < sizeof(mcoef3a); k++) { if (mcoef3a[k] != mcoef3d[k]) mcoe3r++; }
+    printf("[hdcheck] MCOE3 restore framediff=%d\n", mcoe3r);
+    CHECK(mcoe3r == 0, "MCOE3 flag-off restores the neutrality frame BYTE-IDENTICALLY (bidirectional)");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOE3 cascade off restore rc");
+
+    // MCOE4. SCOPE-REFUSAL teeth (fail-closed; frame untouched): the part-44
+    // admission generalization keeps EVERY non-gated requester's refusal
+    // verbatim. Legs: (a) emi ON + PARTIAL-uv1 stream -> rc 1 (the presence
+    // gate - GENERALIZED to emi; a routed slot landing on uv0 is the
+    // silent-wrong class); (b) emi ON + MRT ON -> rc 1 (the MRT-uv1
+    // composition carries NO gate - the !mrt conjunct of all three
+    // admissions); (c) mr route ON + emi ON -> rc 1 (the admission is the
+    // gated-slot family {occ, emi} - mr is OUT of it); (d) emi ON + USER ON
+    // -> rc 1 (the user composition cannot inject the gate - the !user
+    // conjunct; the registered source stays INERT with the knob OFF); (e) emi
+    // ON + PCF OFF + cascade OFF + alpha < 1.0 -> rc 1 (fs_mesh_alpha_uv1
+    // CONSUMES BOTH OCC and EMI on uv0 ungated - the alpha conjunct of
+    // gated_bin; without it the request would land on alpha_uv1 and silently
+    // sample uv0). The post-refusal redraw (routes cleared) equals the pre-
+    // refusal frame byte-identically (no GPU work submitted by the refusals -
+    // the SU3/MCOV2 no-mutation discipline).
+    static float mcoepart[4 * 15];
+    memcpy(mcoepart, mcoeverts, sizeof(mcoeverts));
+    mcoepart[2 * 15 + 14] = 0.0f;   // vertex 2's flag cleared -> the gate fails
+    static uint8_t mcoef4a[W * H * 4], mcoef4b[W * H * 4];
+    MCOE_FRAME("MCOE4-pre", mcoeLightN, 0.0f, mcoef4a);
+    CHECK(nh3d_set_slot_uv1_3d(3, 1) == 0, "MCOE4 EMI route ON rc");
+    CHECK(nh_draw_mesh_uv1_3d(mcoepart, 4, mcoeidz, 6, mceovproj, mcoeLightN, 0.0f, 1) == 1,
+          "MCOE4 partial-uv1 + emi REFUSED (the presence gate - generalized to emi)");
+    CHECK(nh3d_use_mrt_3d(1) == 0, "MCOE4 MRT ON rc");
+    CHECK(nh_draw_mesh_uv1_3d(mcoeverts, 4, mcoeidz, 6, mceovproj, mcoeLightN, 0.0f, 1) == 1,
+          "MCOE4 mrt-on + emi REFUSED (the MRT-uv1 composition carries no gate)");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MCOE4 MRT off restore rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 1) == 0, "MCOE4 MR route ON rc");
+    CHECK(nh_draw_mesh_uv1_3d(mcoeverts, 4, mcoeidz, 6, mceovproj, mcoeLightN, 0.0f, 1) == 1,
+          "MCOE4 mr+emi REFUSED (the admission is the gated-slot family {occ, emi})");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MCOE4 MR route OFF restore rc");
+    static const char mcoeUserWgsl[] =
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(0.2, 0.4, 1.0, 1.0);\n"
+        "}\n";
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)mcoeUserWgsl, strlen(mcoeUserWgsl)) == 0, "MCOE4 user shader register rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "MCOE4 USER ON rc");
+    CHECK(nh_draw_mesh_uv1_3d(mcoeverts, 4, mcoeidz, 6, mceovproj, mcoeLightN, 0.0f, 1) == 1,
+          "MCOE4 user-on + emi REFUSED (the user composition cannot inject the gate)");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MCOE4 USER off restore rc");
+    CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "MCOE4 alpha 0.5 rc");
+    CHECK(nh_draw_mesh_uv1_3d(mcoeverts, 4, mcoeidz, 6, mceovproj, mcoeLightN, 0.0f, 1) == 1,
+          "MCOE4 pcf-off+alpha<1 + emi REFUSED (fs_mesh_alpha_uv1 carries no gate)");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MCOE4 alpha default restore rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCOE4 EMI route OFF rc");
+    MCOE_FRAME("MCOE4-post", mcoeLightN, 0.0f, mcoef4b);
+    int mcoe4d = 0;
+    for (size_t k = 0; k < sizeof(mcoef4a); k++) { if (mcoef4a[k] != mcoef4b[k]) mcoe4d++; }
+    printf("[hdcheck] MCOE4 refusal no-mutation framediff=%d\n", mcoe4d);
+    CHECK(mcoe4d == 0, "MCOE4 refusals left the render byte-identical (no mutation)");
+
+    // MCOE5. COMBINED-ACCEPTANCE leg (the generalization witness): occ + emi
+    // BOTH route ON -> ADMITTED (rc 0 via the frame macro) - pre-part-44 the
+    // combination REFUSED (the old occ_only required emi==0). Under the ISO
+    // carrier (ambient 0) the occ flag rides invisibly (ao multiplies the
+    // vanished ambient term); the oracle witnesses the EMI side: emt(uv1) =
+    // the BLACK column -> (0,0,0) EXACTLY. Both kinds' gates are witnessed
+    // individually (MCOV/MCOS for occ; MCOE1-3 for emi); the UvcU fields are
+    // independent (@4 vs @8).
+    CHECK(nh3d_set_slot_uv1_3d(2, 1) == 0, "MCOE5 OCC route ON rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 1) == 0, "MCOE5 EMI route ON rc");
+    static uint8_t mcoef5a[W * H * 4];
+    MCOE_FRAME("MCOE5-combined", mcoeLightN, 0.0f, mcoef5a);
+    CHECK(UPXC(mcoef5a, 32, 32, 2) == 0 && UPXC(mcoef5a, 32, 32, 1) == 0 && UPXC(mcoef5a, 32, 32, 0) == 0,
+          "MCOE5 combined occ+emi ADMITTED + EMI gates via uv1: (0,0,0) EXACTLY (pre-part-44 the combination REFUSED)");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCOE5 OCC route OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCOE5 EMI route OFF rc");
+
+    // MCOE6. ROUTING PIN (the MCOS2 albedo-factor asymmetry): albedo factor
+    // 0.5 + ambient 0.5 + light (0,0,1) -> lam = 1.0 EXACT + emission 0.4 +
+    // the GRAY atlas tile at uv1 (btex = 128/255; the base route stays ON in
+    // BOTH legs) + the OCC white default (ao=1 -> k=1.0) + ALL-LIT maps
+    // (sh=1.0) + the EMI route ON (the flag-on leg - emt(uv1) = BLACK ->
+    // emv = 0). (a) cascade ON: the gated_casc admission lands the draw on
+    // fs_mesh_casc_uv1, which reads btex x k x sh (NO albedo-factor
+    // composition - the documented deferral) -> (128,128,128) EXACTLY. A
+    // binuv1 fall-through would compose the factor and read (64,64,64) - the
+    // assertion fires. (b) cascade OFF: the gated_bin admission lands the
+    // draw on the binuv1 FALL-THROUGH, which composes the factor: 0.5 x btex
+    // x k x sh -> (64,64,64) EXACTLY. The framediff > 0 pins the stage
+    // identity (the ISO legs alone cannot discriminate - under the emv carrier
+    // all three stages read identically). NOTE: pcf_uv1 shares casc_uv1's
+    // no-factor-composition bytes (128 under PCF ON) - its gating proof is
+    // MCOE2's ISO leg; the two shadow paths differ only under non-uniform
+    // maps, out of scope.
+    CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCOE6 albedo factor 0.5 rc");
+    CHECK(nh3d_set_material_emission_3d(0.4f, 0.4f, 0.4f) == 0, "MCOE6 emission 0.4 rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 1) == 0, "MCOE6 EMI route ON rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOE6 cascade ON rc");
+    static uint8_t mcoef6a[W * H * 4];
+    MCOE_FRAME("MCOE6-pin-casc", mcoeLightD, 0.5f, mcoef6a);
+    CHECK(UPXC(mcoef6a, 32, 32, 2) == 128 && UPXC(mcoef6a, 32, 32, 1) == 128 && UPXC(mcoef6a, 32, 32, 0) == 128,
+          "MCOE6 PIN cascade ON: out = btex x k x sh = (128,128,128) EXACTLY (a binuv1 fall-through reads (64,64,64))");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOE6 cascade OFF rc");
+    static uint8_t mcoef6b[W * H * 4];
+    MCOE_FRAME("MCOE6-pin-bin", mcoeLightD, 0.5f, mcoef6b);
+    CHECK(UPXC(mcoef6b, 32, 32, 2) == 64 && UPXC(mcoef6b, 32, 32, 1) == 64 && UPXC(mcoef6b, 32, 32, 0) == 64,
+          "MCOE6 PIN binuv1 fall-through: out = 0.5 x btex x k x sh = (64,64,64) EXACTLY (the binary stage's factor composition)");
+    int mcoe6d = 0;
+    for (size_t k = 0; k < sizeof(mcoef6a); k++) { if (mcoef6a[k] != mcoef6b[k]) mcoe6d++; }
+    printf("[hdcheck] MCOE6 pin cascade-on-vs-off framediff=%d\n", mcoe6d);
+    CHECK(mcoe6d > 0, "MCOE6 PIN: the cascade-ON frame DIFFERS from the cascade-OFF frame (the cascade-ON draw routed through fs_mesh_casc_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOE6 albedo factor default restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCOE6 emission zero restore rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCOE6 EMI route OFF rc");
+
+    // ---- MCOE7. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The base route + EMI/OCC textures back to defaults + the counter STILL
+    // at the MCOE0 baseline.
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCOE7 base_tex_uv1 OFF restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCOE7 EMI clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOE7 OCC clear restore rc");
+    CHECK(nh3d_error_gen() == mcoegen0, "MCOE error counter unchanged across the whole section");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

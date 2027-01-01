@@ -11196,6 +11196,96 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 // ============================================================================
 // ============================================================================
 // ============================================================================
+// ============================================================================
+// ARC B DEEPENING - POST-R172 ASSESSMENT (arc B part 53): JOINT WARM-START
+// CARRY, THE CACHE-AWARE TREATMENT - THE DEFERRAL (the physics gap-list item
+// open since R162: "warm-start carry for ALL joint kinds - the cache-aware
+// treatment"; builds on the R17 falsification + the R28 re-assessment + the
+// R29 early-exit characterization).
+//
+// THE QUESTION: R17 falsified the NAIVE joint carry and R28 re-confirmed it
+// post-R143/R145/R147 at the prize depths. This arc attempts the CACHE-AWARE
+// treatment - a carry keyed per-joint, respecting island membership + wake
+// state + contact state + topology stability - on the hypothesis that the
+// naive carry failed on KEYING (a stale/mismatched lambda corrupting the
+// solve) rather than on MECHANISM.
+//
+// THE FINDING (what the cache-aware attempt reveals that R17/R28 did not
+// spell out): the naive-vs-cache-aware distinction is a FALSE DICHOTOMY. The
+// R17/R28 carry was ALREADY cache-aware in every sense that matters:
+//   - IDENTITY: the joint index + slot, VERIFIED stable (no joint-removal API
+//     exists; rigid_remove_body refuses any body carrying a joint - the B9
+//     fail-closed gate - so the joint list never compacts and ji never shifts);
+//   - ISLAND/WAKE: sleeper-drop at store per the R130 precedent (a sleeping
+//     endpoint drops the lane; a later wake seeds cold - no stale resurrection);
+//   - DT: the cache_dt/dt ratio lane verbatim (fail-closed zero on degenerate dt);
+//   - MOTOR: slot 5 excluded structurally (the per-substep bounded-acceleration
+//     contract - a persisted motor accumulator saturates against the cap).
+// There is NO keying bug to fix. The falsification is STRUCTURAL, not a caching
+// defect: no cache-key strategy (per-joint / island / wake / contact / topology)
+// can create a feedback mechanism that does not exist.
+//
+// WHY NO CARRY CAN HELP (the mechanism, confirmed across ALL joint kinds and
+// BOTH solver paths this round): the bilateral joint accumulator is WRITE-ONLY
+// within a step. Every row - the sequential lane (rb_solve_joint_velocity:
+// distance radial, hinge/ball p2p x3, hinge angular x2, prismatic slide, weld)
+// AND the block/direct lanes (the R164-R172 direct-solve row sets, which compute
+// their impulse from K lam = rhs, NOT from the carried accumulator) - computes
+// lambda FRESH from the current residual (lambda = -resid/k) or the block solve,
+// and applies delta = lam_new - lam_old == lambda for ANY seed. There is no
+// cone, no clamp, no target dependence on the accumulated value (the contact
+// cache's payoff comes from pn feeding BACK into the mu*pn cone floor and the
+// pn >= 0 one-sided clamp; bilateral joint rows have NEITHER - R133 pins them
+// bilateral by construction). A carry therefore changes NOTHING in the applied
+// impulse except O(ulp(seed)) rounding noise - the lossy round-trip
+// fl(fl(lam_old + lambda) - lam_old), strictly WORSE than the cold start's
+// lossless round-trip (lam_old == 0).
+//
+// WHAT THE NAIVE CARRY'S "FAILURE" ACTUALLY WAS (correcting the framing): NOT
+//   energy injection (the carry injects NO velocity - accumulator-only seeding,
+//   the wake surface empty by construction), NOT a determinism break (it is
+//   deterministic - variable-dt self-determinism measured green at R17/R28),
+//   NOT instability/blow-up (R17/R28 measured bounded compounding over 2000
+//   ticks, SATURATING not diverging). It was ZERO ECONOMIC PAYOFF - R28: the
+//   velocity-lane totals IDENTICAL at every prize depth (8/12/14/16), the
+//   transient runs the full 80-iteration budget on 478/500 ticks (95.6% capped)
+//   and warm-start buys EXACTLY ZERO there - PLUS a marginal rounding-noise
+//   trajectory perturbation. Useless, not dangerous. Cache-awareness cannot
+//   convert "useless" into "useful": there is no feedback for a better-keyed
+//   seed to feed.
+//
+// THE CONVERGENCE-RATE TRUTH (R29's characterization, unchanged): the deep-chain
+//   transient's ~0.96/pass geometric decay is the sequential diffusion rate over
+//   the constraint graph - a property of the Gauss-Seidel iteration matrix, NOT
+//   of the initial guess. The 95.6%-capped-tick prize is reachable ONLY by
+//   raising the convergence rate (the joint-lane tridiagonal/direct solver, R29
+//   candidate d - the propagation-rate limiter underneath the budget curve) or
+//   by trading solver accuracy (rejected on fixed-point grounds at R29 PART 3).
+//
+// STAGING DECISION: DEFERRED - the carry is NOT landed. Landing it would add a
+//   semantic surface (the carry lane in equality/snapshot) + per-step seed/store
+//   work for ZERO measured benefit and a rounding-noise perturbation: the
+//   campaign's measured-value culture (B5's rejected variants, B13's augmented-
+//   mass falsification, B14's injection re-trial, R17, R28) says no. The kernel
+//   ships BYTE-IDENTICAL from this assessment.
+//
+// THE PREMISE GUARDS (already in place, verified load-bearing this round): the
+//   cold-start firewall contract - the per-substep rb_reset_joint_accumulators
+//   wipes lam before any solver read, so no cross-step state can influence the
+//   solve THROUGH the accumulator lane. Pinned by the R17 lifecycle pair (the
+//   sleep-transition cold-start test + the external-write firewall test) and the
+//   R28 deep-chain lane (the adaptive-budget-depth regime a re-entry would
+//   target). They FIRE if any future round makes lam load-bearing, forcing the
+//   carry question to be re-evaluated WITH the new mechanism.
+//
+// RE-ENTRY (unchanged from R28): requires one of the four designs to ACTUALLY
+//   land - (a) a one-sided rope/limit constraint type carrying an accumulated
+//   impulse (a pn >= 0 clamp creating contact-style feedback), (b) an augmented-
+//   mass revival, (c) a true injection scheme with a new safety record, or
+//   (d) any design where the applied impulse READS the accumulator. None exists
+//   in the current code. Until then the accumulator stays a per-substep
+//   observability lane and the round-trip stays lossless (lam_old == 0).
+// ============================================================================
 // ARC B DEEPENING - STAGE R29: VELOCITY-LOOP EARLY-EXIT ECONOMICS - THE
 // CONVERGENCE CHARACTERIZATION AND THE NEGATIVE RESULT (the physics gap-list
 // #1 post-R148: "Velocity-loop early-exit economics - the 95.6% capped-tick
