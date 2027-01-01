@@ -9980,6 +9980,7 @@ test "rigid: fixed joint - two-body kicked pair conserves momentum, holds coinci
     let max_ke_loss = 0.0f32
     let max_lam_lin = 0.0f32
     let max_lam_ang = 0.0f32
+    let max_tr = 0.0f32
     let t = 0u64
     // Phase 1 (ticks 0..99): the twin pair steps in lockstep, element-wise
     // identity asserted EVERY step (the determinism face).
@@ -10075,4 +10076,576 @@ test "rigid: fixed joint - two-body kicked pair conserves momentum, holds coinci
     // angular rows deliver the spin-up coupling; 1e-3 keeps ~100x/~50x).
     assert max_lam_lin > 1.0e-3f32
     assert max_lam_ang > 1.0e-3f32
+}
+
+
+// ============================================================================
+// R162 PRISMATIC (SLIDER) JOINT WITNESS SUITE: the physics gap-list #2
+// post-R161 closure (ONE translational DOF along a slide axis - two
+// perpendicular coincidence rows on the slide axis's tangent basis PLUS the
+// weld's three world-axis angular alignment rows verbatim, with the
+// creation-time relative orientation locked through the rot_off lane). The
+// characterization record lives on the R162 stage banner in
+// physics_rigid.blood; these tests pin the ENGINE-level faces: the
+// creation/refusal lanes (anchor derivation, axis normalization, rot_off
+// derivation, sentinel side, zero/NaN axis refusal, the empty setter surface),
+// CONVERGENCE - the world slider's combo kick (perpendicular translations AND
+// all three rotation components die bit-exactly while the slide velocity rides
+// through EXACTLY and the slide coordinate advances), the spin-kick
+// discrimination (the slide-axis-rotation kill is the hinge discriminator: a
+// hinge on the same axis keeps its axial spin free), the gravity-loaded drawer
+// rail (pose held against the load, bounded energy - the weld pendulum's churn
+// caveat class measured on this scene too), the axial-gravity free-fall rail
+// (the closed-form slide coordinate lands EXACTLY - the solver never touches
+// the free DOF, no spurious drag), and the two-body kicked pair (slide advance
+// along the axis, perpendicular coincidence AND alignment held every step,
+// momentum conserved element-wise, KE bounded, determinism twins element-wise
+// + snapshot replay identity). Bands are MEASURED residuals times margin (the
+// probe record is pinned in each test's comments). TEETH (recorded,
+// mutate-fire-revert, uncached): (T1) gating the prismatic coincidence section
+// OUT (loop bound 2 -> 0) FIRES three witnesses - the world slider's combo-
+// kick perpendicular faces, the kicked pair's perpendicular-containment face,
+// AND the drawer rail's anchor-containment face; (T2) reverting the angular
+// section's gate to FIXED-only FIRES four witnesses - the spin-kill
+// discrimination, the world slider's angular face, the kicked pair's alignment
+// face, AND the drawer rail's containment; (T3) removing the position lane's
+// slide-axis projection (correcting the FULL anchor error) FIRES three
+// witnesses - the world slider's slide-advance face, the kicked pair's slide-
+// coordinate face, AND the free-fall closed-form face (the lane re-coincides
+// the anchors every step and clamps the slide coordinate at the slop deadband:
+// the unlimited-slide contract dies). All three verified mutate-fire-revert
+// this stage, uncached.
+// ============================================================================
+
+/// Test-side slider PERPENDICULAR anchor error (INDEPENDENT of the kernel: the
+/// anchor error projected onto the plane perpendicular to the slide axis -
+/// |e - n*(e.n)|; the FREE slide component rides through untouched, so this is
+/// the slider's coincidence oracle where rbt_joint_err's full distance would
+/// grow by design as the pair slides).
+fn rbt_slider_perp_err(w: RigidWorld, ji: u64) -> f32 {
+    let j = w.joints[ji]
+    let ba = w.bodies[j.a]
+    let pa = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+    let var_pb = v3(0.0f32, 0.0f32, 0.0f32)
+    if j.b == RIGID_JOINT_WORLD {
+        var_pb = j.lb
+    } else {
+        let bb = w.bodies[j.b]
+        var_pb = v3_add(bb.pos, quat_rotate(bb.orient, j.lb))
+    }
+    let e = v3_sub(pa, var_pb)
+    let ep = v3_sub(e, v3_scale(j.axis, v3_dot(e, j.axis)))
+    return v3_len(ep)
+}
+
+/// Test-side slider SLIDE-COORDINATE magnitude |(pb - pa) . axis| (the free
+/// DOF's accumulated travel - grows unbounded under the unlimited-slide
+/// contract; the T3 tooth's target face).
+fn rbt_slider_slide_coord(w: RigidWorld, ji: u64) -> f32 {
+    let j = w.joints[ji]
+    let ba = w.bodies[j.a]
+    let pa = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+    let var_pb = v3(0.0f32, 0.0f32, 0.0f32)
+    if j.b == RIGID_JOINT_WORLD {
+        var_pb = j.lb
+    } else {
+        let bb = w.bodies[j.b]
+        var_pb = v3_add(bb.pos, quat_rotate(bb.orient, j.lb))
+    }
+    return std.f32.abs(v3_dot(v3_sub(var_pb, pa), j.axis))
+}
+
+test "rigid: prismatic joint add APIs derive local anchors and refuse degenerate inputs fail-closed" {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(1.0f32, 2.0f32, 3.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(-1.0f32, 2.0f32, 3.0f32), v3(0.25f32, 0.25f32, 0.25f32), 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Missing ids and self-joint: refused fail-closed (both forms).
+    assert !rigid_add_prismatic_joint(mut w, 1u64, 9u64, v3(0.0f32, 2.0f32, 3.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_prismatic_joint(mut w, 1u64, 1u64, v3(0.0f32, 2.0f32, 3.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_prismatic_joint_world(mut w, 9u64, v3(0.0f32, 2.0f32, 3.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    // Zero and NaN axes: refused fail-closed (the hinge's gate shape - the
+    // slide axis is the kind's defining parameter, no degeneracy accident).
+    assert !rigid_add_prismatic_joint(mut w, 1u64, 2u64, v3(0.0f32, 2.0f32, 3.0f32), v3(0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_prismatic_joint(mut w, 1u64, 2u64, v3(0.0f32, 2.0f32, 3.0f32), v3(0.0f32 / 0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_prismatic_joint_world(mut w, 1u64, v3(0.0f32, 2.0f32, 3.0f32), v3(0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_prismatic_joint_world(mut w, 1u64, v3(0.0f32, 2.0f32, 3.0f32), v3(0.0f32 / 0.0f32, 0.0f32, 0.0f32))
+    assert w.joints.len() == 0u64
+    // Identity-orientation anchor conversion: la = anchor - pos (exact lanes).
+    // Anchor (0,2,3): side a offset (-1,0,0), side b offset (1,0,0). Axis
+    // (0,0,4) normalizes to (0,0,1) EXACTLY (the power-of-two scale).
+    assert rigid_add_prismatic_joint(mut w, 1u64, 2u64, v3(0.0f32, 2.0f32, 3.0f32), v3(0.0f32, 0.0f32, 4.0f32))
+    assert w.joints.len() == 1u64
+    let j0 = w.joints[0]
+    assert j0.kind == RB_JOINT_PRISMATIC && j0.a == 0u64 && j0.b == 1u64
+    assert j0.la.x == -1.0f32 && j0.la.y == 0.0f32 && j0.la.z == 0.0f32
+    assert j0.lb.x == 1.0f32 && j0.lb.y == 0.0f32 && j0.lb.z == 0.0f32
+    assert j0.rest == 0.0f32
+    assert j0.axis.x == 0.0f32 && j0.axis.y == 0.0f32 && j0.axis.z == 1.0f32
+    // Identity orientations: the creation-time relative orientation IS the
+    // identity (exact lanes - the rot_off lock starts aligned).
+    assert j0.rot_off.x == 0.0f32 && j0.rot_off.y == 0.0f32 && j0.rot_off.z == 0.0f32 && j0.rot_off.w == 1.0f32
+    // Rotated-orientation conversion: yaw body id 2 (side b, index 1) by 90
+    // degrees about z; its world offset (1,0,0) inverse-rotates to local
+    // (0,-1,0) (checked at 1e-5). Round trip: pos + R*lb must reproduce the
+    // world anchor. The rot_off lane carries conj(q_a0) (*) q_b0 = the 90-
+    // degree yaw itself (side a identity): the slider locks the pair AT this
+    // misaligned pose (the slide axis stays the world z the caller passed).
+    w.bodies[1].orient = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 1.5707963267948966f32)
+    assert rigid_add_prismatic_joint(mut w, 1u64, 2u64, v3(0.0f32, 2.0f32, 3.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    let j1 = w.joints[1]
+    assert rbt_close(j1.la.x, -1.0f32, 1.0e-5f32) && rbt_close(j1.la.y, 0.0f32, 1.0e-5f32) && rbt_close(j1.la.z, 0.0f32, 1.0e-5f32)
+    assert rbt_close(j1.lb.x, 0.0f32, 1.0e-5f32) && rbt_close(j1.lb.y, -1.0f32, 1.0e-5f32) && rbt_close(j1.lb.z, 0.0f32, 1.0e-5f32)
+    let bb1 = w.bodies[1]
+    let pb_check = v3_add(bb1.pos, quat_rotate(bb1.orient, j1.lb))
+    assert rbt_close(pb_check.x, 0.0f32, 1.0e-5f32) && rbt_close(pb_check.y, 2.0f32, 1.0e-5f32) && rbt_close(pb_check.z, 3.0f32, 1.0e-5f32)
+    let half = 0.7071067811865476f32
+    assert rbt_close(j1.rot_off.x, 0.0f32, 1.0e-5f32) && rbt_close(j1.rot_off.y, 0.0f32, 1.0e-5f32)
+    assert rbt_close(j1.rot_off.z, half, 1.0e-5f32) && rbt_close(j1.rot_off.w, half, 1.0e-5f32)
+    // World variant: sentinel side + world-point lb lane + local la derivation
+    // + normalized axis + rot_off = conj(q_a0) (identity here: the body spawns
+    // unrotated, so the slider freezes its orientation AT the world pose).
+    assert rigid_add_prismatic_joint_world(mut w, 1u64, v3(5.0f32, 5.0f32, 5.0f32), v3(0.0f32, 2.0f32, 0.0f32))
+    let jw = w.joints[2]
+    assert jw.kind == RB_JOINT_PRISMATIC && jw.b == RIGID_JOINT_WORLD
+    assert jw.lb.x == 5.0f32 && jw.lb.y == 5.0f32 && jw.lb.z == 5.0f32
+    assert jw.la.x == 4.0f32 && jw.la.y == 3.0f32 && jw.la.z == 2.0f32
+    assert jw.rest == 0.0f32
+    assert jw.axis.x == 0.0f32 && jw.axis.y == 1.0f32 && jw.axis.z == 0.0f32
+    assert jw.rot_off.x == 0.0f32 && jw.rot_off.y == 0.0f32 && jw.rot_off.z == 0.0f32 && jw.rot_off.w == 1.0f32
+    // The prismatic kind has NO setter surface: springs/limits/motors refuse
+    // it fail-closed (their kind gates), pinning the empty-parameter contract
+    // (the slide LIMIT lane is a documented follow-up, not a setter today).
+    assert !rigid_set_distance_joint_spring(mut w, 0u64, 10.0f32, 1.0f32)
+    assert !rigid_set_hinge_limits(mut w, 0u64, -1.0f32, 1.0f32)
+    assert !rigid_set_hinge_motor(mut w, 0u64, 2.0f32, 5.0f32)
+    // Capacity: RIGID_MAX_JOINTS bounds the list (overflow refused, both forms).
+    let big = rigid_world_new()
+    let i = 0u64
+    while i < RIGID_MAX_BODIES {
+        assert rigid_add_box(mut big, i, v3(i.to_f32(), 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        i = i + 1u64
+    }
+    let ji = 0u64
+    while ji < RIGID_MAX_JOINTS {
+        let a_id = if ji < 63u64 { ji } else { 0u64 }
+        let b_id = if ji < 63u64 { ji + 1u64 } else { 2u64 }
+        assert rigid_add_prismatic_joint(mut big, a_id, b_id, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+        ji = ji + 1u64
+    }
+    assert big.joints.len() == RIGID_MAX_JOINTS
+    assert !rigid_add_prismatic_joint(mut big, 0u64, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_prismatic_joint_world(mut big, 0u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+}
+
+test "rigid: prismatic joint - world slider locks perpendicular translations and rotation while the slide DOF rides free" {
+    // The convergence core (zero gravity, axis x, COM-anchored world slider):
+    // a combo kick (lin (1.5, 2, -1), ang (0.5, -0.7, 0.3)) loads ALL row
+    // families at once. MEASURED: the two perpendicular velocities AND all
+    // THREE angular components die BIT-EXACTLY (0.0 on every tick past the
+    // first-step transient - the uniform box's isotropic inertia decouples the
+    // rows exactly, the weld spin test's geometry class), the perpendicular
+    // positions re-land at 0.0 EXACTLY every step boundary (beta_box = 1.0),
+    // the slide velocity rides through at 1.5 EXACTLY (no row reads the axis
+    // direction - the free DOF carries no constraint work), and the slide
+    // coordinate advances to 3.0000024 over 120 ticks (~1.5 * 2 s). Non-
+    // vacuity: lam peaks 2.0 (the perpendicular kills - m * 2.0 exact) /
+    // 0.0292 (the angular kills - I * omega scale).
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_prismatic_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    w.bodies[0].lin_vel = v3(1.5f32, 2.0f32, -1.0f32)
+    w.bodies[0].ang_vel = v3(0.5f32, -0.7f32, 0.3f32)
+    let dt = 1.0f32 / 60.0f32
+    let zg = v3(0.0f32, 0.0f32, 0.0f32)
+    let max_vp = 0.0f32
+    let max_w = 0.0f32
+    let max_pe = 0.0f32
+    let max_tr = 0.0f32
+    let max_lam_lin = 0.0f32
+    let max_lam_ang = 0.0f32
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, dt, zg)
+        let b = w.bodies[0]
+        if t >= 5u64 {
+            let vp = std.f32.max(std.f32.abs(b.lin_vel.y), std.f32.abs(b.lin_vel.z))
+            if vp > max_vp { max_vp = vp }
+            let wm = std.f32.max(std.f32.abs(b.ang_vel.x), std.f32.max(std.f32.abs(b.ang_vel.y), std.f32.abs(b.ang_vel.z)))
+            if wm > max_w { max_w = wm }
+        }
+        let pe = rbt_slider_perp_err(w, 0u64)
+        if pe > max_pe { max_pe = pe }
+        let tr = std.f32.max(std.f32.abs(b.pos.y), std.f32.abs(b.pos.z))
+        if tr > max_tr { max_tr = tr }
+        let l0 = std.f32.abs(w.joints[0].lam[0])
+        let l1 = std.f32.abs(w.joints[0].lam[1])
+        let ll = std.f32.max(l0, l1)
+        if ll > max_lam_lin { max_lam_lin = ll }
+        let l3 = std.f32.abs(w.joints[0].lam[3])
+        let l4 = std.f32.abs(w.joints[0].lam[4])
+        let l5 = std.f32.abs(w.joints[0].lam[5])
+        let la = std.f32.max(l3, std.f32.max(l4, l5))
+        if la > max_lam_ang { max_lam_ang = la }
+        t = t + 1u64
+    }
+    // Perpendicular velocities + rotation: dead inside the deadband class and
+    // STAYING dead (MEASURED 0.0 exactly - the band keeps ~100x on the
+    // application-rounding floor).
+    assert max_vp < 1.0e-4f32
+    assert max_w < 1.0e-4f32
+    // Perpendicular positions: re-landed at the anchor every step boundary
+    // (MEASURED 0.0 exactly - the band keeps the standard joint-len margin).
+    assert max_pe < RBT_TOL_JOINT_LEN
+    assert max_tr < 1.0e-4f32
+    // THE SLIDE FACE: the axial velocity rides through EXACTLY (MEASURED 1.5
+    // - the free DOF carries no constraint work) and the slide coordinate
+    // advances linearly (MEASURED 3.0000024 ~ 1.5 * 2 s; 2.9 keeps ~3% margin
+    // and fails loudly on any scheme that drags the free DOF).
+    let bf = w.bodies[0]
+    assert std.f32.abs(bf.lin_vel.x - 1.5f32) < 1.0e-6f32
+    assert bf.pos.x > 2.9f32
+    // Non-vacuity: BOTH row families genuinely fired (MEASURED lin 2.0 /
+    // ang 0.0292 impulse units - the bands keep ~4x/~6x margin).
+    assert max_lam_lin > 0.5f32
+    assert max_lam_ang > 0.005f32
+}
+
+test "rigid: prismatic joint - rotational lock kills all three spin components including about the slide axis (world slider)" {
+    // The hinge discriminator, completed: a box world-slidered AT ITS CENTER
+    // (la = 0, axis x) given a pure spin kick (2,-3,1) in zero gravity. The
+    // coincidence rows are INERT (r_a = 0 -> anchor velocity = COM velocity =
+    // 0 -> every row's c_dot is exactly 0, deadband-skipped); the THREE
+    // angular rows kill ALL THREE components - INCLUDING the x component: a
+    // HINGE on this same axis would keep the axial spin free (its one
+    // remaining DOF), the slider's full relative rotational lock does not.
+    // MEASURED: the kill is BIT-EXACT on this geometry (the uniform box's
+    // inertia is isotropic, the three torque rows DECOUPLE and each lands its
+    // component exactly within the first visit - max |w| = 0.0 on EVERY tick;
+    // lam peaks 0.125 = the kick's impulse scale, the weld spin test's figure
+    // verbatim).
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_prismatic_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    w.bodies[0].ang_vel = v3(2.0f32, -3.0f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let zg = v3(0.0f32, 0.0f32, 0.0f32)
+    let max_w = 0.0f32
+    let lam_max = 0.0f32
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, dt, zg)
+        let b = w.bodies[0]
+        let wx = std.f32.abs(b.ang_vel.x)
+        let wy = std.f32.abs(b.ang_vel.y)
+        let wz = std.f32.abs(b.ang_vel.z)
+        let wm = std.f32.max(wx, std.f32.max(wy, wz))
+        if wm > max_w { max_w = wm }
+        // COM stays put (the kick was pure spin; the slider holds the pose).
+        assert b.pos.x == 0.0f32 && b.pos.y == 0.0f32 && b.pos.z == 0.0f32
+        let l3 = std.f32.abs(w.joints[0].lam[3])
+        let l4 = std.f32.abs(w.joints[0].lam[4])
+        let l5 = std.f32.abs(w.joints[0].lam[5])
+        let lm = std.f32.max(l3, std.f32.max(l4, l5))
+        if lm > lam_max { lam_max = lm }
+        t = t + 1u64
+    }
+    // Containment: the spin dies inside the velocity deadband class and STAYS
+    // dead (the lock holds - no secular re-growth; MEASURED 0.0 exactly).
+    assert max_w < 1.0e-3f32
+    // Non-vacuity: the angular accumulator slots genuinely fired (MEASURED
+    // 0.125; 1e-3 keeps ~125x margin).
+    assert lam_max > 1.0e-3f32
+}
+
+test "rigid: prismatic joint - gravity-loaded world slider holds pose under perpendicular load (drawer rail)" {
+    // Box WORLD-SLIDERED at arm=2 on a horizontal axis (axis x, g=-20 y): the
+    // drawer-rail idiom - gravity is PERPENDICULAR to the slide, so the
+    // constraint holds the pose frozen against the load (the anchor point and
+    // the orientation stay at their creation configuration; MEASURED anchor
+    // err 4.4e-10 EXACTLY-class, ang err 5.8e-7 rad - the weld pendulum's
+    // figures verbatim: the row structure is the weld's minus one coincidence
+    // row, and the held-pose equilibrium is row-count-invariant).
+    //
+    // THE CHURN CAVEAT (the weld pendulum's documented class, MEASURED here
+    // too): the velocity lanes churn at |v| ~ 0.26 (KE 0.0333) on this scene -
+    // the world-anchored coincidence rows and the angular rows alternate
+    // through the lever arm, the coupled GS convergence is geometrically slow,
+    // and the 80-pass budget exhausts before the residual settles (MEASURED:
+    // last_vel_iters = 80 EVERY tick). The equilibrium SATURATES: the gain
+    // reaches 0.0334 and holds (no secular growth - the position projection
+    // re-lands the pose every tick, so the physical claim (pose frozen) holds
+    // bit-tight regardless). The body never sleeps (the churn rides above the
+    // sleep floor). The block/direct routing is the documented follow-up (the
+    // R162 banner's limit #2) - the hinge class escapes via its R134/R135
+    // BLOCK routing; the weld/slider classes do not yet. BODY-BODY sliders -
+    // the gameplay-realistic idiom - do NOT churn (the kicked-pair witness
+    // below converges tight).
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_prismatic_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -20.0f32, 0.0f32)
+    let m = 1.0f32
+    let g = 20.0f32
+    let e0 = rigid_kinetic_energy(w) + m * g * w.bodies[0].pos.y
+    let max_gain = 0.0f32
+    let max_loss = 0.0f32
+    let max_anchor_err = 0.0f32
+    let max_ang_err = 0.0f32
+    let t = 0u64
+    let ticks = 600u64
+    while t < ticks {
+        rigid_step(mut w, dt, gv)
+        let b = w.bodies[0]
+        let e = rigid_kinetic_energy(w) + m * g * b.pos.y
+        let de = e - e0
+        if de > max_gain { max_gain = de }
+        if -de > max_loss { max_loss = -de }
+        let ae = rbt_joint_err(w, 0u64)
+        if ae > max_anchor_err { max_anchor_err = ae }
+        let ge = rbt_weld_ang_err(w, 0u64)
+        if ge > max_ang_err { max_ang_err = ge }
+        t = t + 1u64
+    }
+    // Energy: the churn equilibrium saturates at 0.0334 (MEASURED; the
+    // documented caveat above) - the band carries ~1.5x on the measured
+    // extreme while pinning "bounded, no secular growth" (a diverging scheme
+    // returns O(1) gains within the window and fires this). Loss: the scheme
+    // never dissipates here (MEASURED 0.0 exactly - nothing moves to damp).
+    assert max_gain < 0.05f32
+    assert max_loss < 0.01f32
+    // Anchor coincidence EXACT-class (MEASURED 4.4e-10 - the position
+    // projection lands it bit-tight every tick at beta_box = 1.0; the band
+    // keeps the standard joint-len margin for a reverted projection).
+    assert max_anchor_err < RBT_TOL_JOINT_LEN
+    // Orientation alignment at the angular deadband class (MEASURED 5.8e-7 -
+    // the full rotational lock holds the pose against the gravity lever arm;
+    // 0.002 keeps ~3400x margin and pins "within the slop class").
+    assert max_ang_err < 0.002f32
+    // Non-vacuity: the accumulators moved (MEASURED lam peak 0.667 = the
+    // gravity impulse on the perpendicular rows with the lever-arm coupling;
+    // 0.01 keeps ~66x margin).
+    let l0 = std.f32.abs(w.joints[0].lam[0])
+    let l1 = std.f32.abs(w.joints[0].lam[1])
+    let l3 = std.f32.abs(w.joints[0].lam[3])
+    let l4 = std.f32.abs(w.joints[0].lam[4])
+    let l5 = std.f32.abs(w.joints[0].lam[5])
+    let lm = std.f32.max(l0, std.f32.max(l1, std.f32.max(l3, std.f32.max(l4, l5))))
+    assert lm > 0.01f32
+}
+
+test "rigid: prismatic joint - axial-gravity slider free-falls in closed form along its rail" {
+    // The free-DOF purity face (axis y VERTICAL, g=-20 y, COM at the anchor):
+    // gravity acts ENTIRELY along the slide axis, so the constraint set does
+    // NOTHING this scene - the box free-falls down its rail in closed-form
+    // semi-implicit Euler (v_N = -g*N*dt, y_N = y0 - g*dt^2*N(N+1)/2) and the
+    // solver must leave every lane untouched. MEASURED (30-tick window, CCD
+    // idle - last_substeps = 1 throughout, the closed form's validity
+    // condition): y lands at 2.416666 vs the closed form 2.4166663 (f32
+    // rounding only), v at -9.999999 vs -10.0, the perpendicular positions and
+    // ALL angular components stay at 0.0 EXACTLY. This is the no-spurious-drag
+    // pin: any row that reads the slide direction (or a position-lane
+    // projection that fails to drop the axial error component) would drag the
+    // fall and fire the closed-form faces.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_prismatic_joint_world(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -20.0f32, 0.0f32)
+    let max_dxz = 0.0f32
+    let max_dw = 0.0f32
+    let t = 0u64
+    let ticks = 30u64
+    while t < ticks {
+        rigid_step(mut w, dt, gv)
+        let b = w.bodies[0]
+        let d = std.f32.max(std.f32.abs(b.pos.x), std.f32.abs(b.pos.z))
+        if d > max_dxz { max_dxz = d }
+        let wm = std.f32.max(std.f32.abs(b.ang_vel.x), std.f32.max(std.f32.abs(b.ang_vel.y), std.f32.abs(b.ang_vel.z)))
+        if wm > max_dw { max_dw = wm }
+        t = t + 1u64
+    }
+    // The CCD-idle invariant (the closed form's validity condition).
+    assert w.last_substeps == 1u64
+    // Closed-form slide coordinate + velocity (MEASURED: f32 rounding only -
+    // 1e-4 keeps ~300x margin on the position face).
+    let n = ticks.to_f32()
+    let expect_y = 5.0f32 - 20.0f32 * dt * dt * (n * (n + 1.0f32) / 2.0f32)
+    let bf = w.bodies[0]
+    assert rbt_close(bf.pos.y, expect_y, 1.0e-4f32)
+    assert rbt_close(bf.lin_vel.y, -20.0f32 * dt * n, 1.0e-4f32)
+    // Non-vacuity: the box genuinely fell (MEASURED 2.583; 2.0 keeps margin).
+    assert (5.0f32 - bf.pos.y) > 2.0f32
+    // Purity: perpendicular positions + rotation stay at zero EXACTLY (any
+    // spurious drag fires these; MEASURED 0.0 on both faces).
+    assert max_dxz < 1.0e-6f32
+    assert max_dw < 1.0e-9f32
+}
+
+/// Seeded-free two-body slider-pair builder (the kicked-pair witness): two
+/// boxes PRISMATIC-jointed at their shared origin point (both world anchor
+/// points start coincident there by API construction; both spawn unrotated, so
+/// the rot_off lock starts aligned), slide axis z, body a kicked with a MIXED
+/// velocity (0.4 x + 0.3 y perpendicular + 2.0 z axial) AND an angular kick
+/// (0.2, -0.1, 0.15). THE GEOMETRY NOTE (the mechanism finding this builder
+/// pins): the boxes sit on the x-axis with the anchor at the origin, so an
+/// x-directed coincidence impulse is RADIAL (r parallel to J -> zero lever
+/// torque) and a z-directed rate rides the FREE slide row - neither loads the
+/// angular family. The y component makes the t1 row's impulse TORQUE-bearing
+/// (r x J about z) and the direct angular kick loads all THREE angular rows
+/// immediately - both row families fire genuinely (the first draft's pure-x
+/// mixed kick left the angular accumulators at EXACTLY 0.0: a vacuous-witness
+/// class the non-vacuity faces below now catch). Masses are powers of two
+/// (inverse masses exact in f32). Called once per twin (independent
+/// constructions).
+fn rbt_slider_pair_build(ma: f32, mb: f32) -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(-0.5f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), ma, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(1.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), mb, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_prismatic_joint(mut w, 1u64, 2u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    w.bodies[0].lin_vel = v3(0.4f32, 0.3f32, 2.0f32)
+    w.bodies[0].ang_vel = v3(0.2f32, -0.1f32, 0.15f32)
+    return w
+}
+
+test "rigid: prismatic joint - two-body kicked pair slides along its axis, holds perpendicular coincidence AND alignment, conserves momentum, deterministic" {
+    // Two boxes PRISMATIC-jointed at their shared origin (slide axis z), body
+    // a kicked with the mixed velocity (0.4, 0.3, 2.0) AND the angular kick
+    // (0.2, -0.1, 0.15) in zero gravity (the builder's geometry note pins why
+    // BOTH kicks are needed for the angular family to fire genuinely). The
+    // pair translates at the COM velocity, the relative-rate kick dies through
+    // the angular rows (the lever-arm impulses couple the spin-up - the weld
+    // dumbbell's mode set), AND the pair slides relative along z at the
+    // unopposed axial rate (the free DOF - the unlimited-slide contract: the
+    // relative slide coordinate grows, no row ever reads it).
+    // Pins: linear momentum conserved element-wise, PERPENDICULAR coincidence
+    // held EVERY step (the slider's coincidence oracle - the full anchor
+    // distance grows by design along the slide), ANGULAR ALIGNMENT held every
+    // step, the slide coordinate genuinely advances (the T3 tooth's face), KE
+    // never gains (workless/dissipative), non-vacuity on BOTH row families,
+    // double-run determinism element-wise every step + snapshot replay identity
+    // (the tick-100 state restores into a fresh world and replays).
+    let ma = 2.0f32
+    let mb = 1.0f32
+    let wa = rbt_slider_pair_build(ma, mb)
+    let wb = rbt_slider_pair_build(ma, mb)
+    let dt = 1.0f32 / 60.0f32
+    let zg = v3(0.0f32, 0.0f32, 0.0f32)
+    let p0x = ma * wa.bodies[0].lin_vel.x + mb * wa.bodies[1].lin_vel.x
+    let p0y = ma * wa.bodies[0].lin_vel.y + mb * wa.bodies[1].lin_vel.y
+    let p0z = ma * wa.bodies[0].lin_vel.z + mb * wa.bodies[1].lin_vel.z
+    let ke0 = rigid_kinetic_energy(wa)
+    let max_dp = 0.0f32
+    let max_ae = 0.0f32
+    let max_ge = 0.0f32
+    let max_slide = 0.0f32
+    let max_ke_gain = 0.0f32
+    let max_ke_loss = 0.0f32
+    let max_lam_lin = 0.0f32
+    let max_lam_ang = 0.0f32
+    let t = 0u64
+    // Phase 1 (ticks 0..99): the twin pair steps in lockstep, element-wise
+    // identity asserted EVERY step (the determinism face).
+    while t < 100u64 {
+        rigid_step(mut wa, dt, zg)
+        rigid_step(mut wb, dt, zg)
+        assert rigid_states_equal(wa, wb)
+        let ba = wa.bodies[0]
+        let bb = wa.bodies[1]
+        let px = ma * ba.lin_vel.x + mb * bb.lin_vel.x - p0x
+        let py = ma * ba.lin_vel.y + mb * bb.lin_vel.y - p0y
+        let pz = ma * ba.lin_vel.z + mb * bb.lin_vel.z - p0z
+        let dp = std.f32.max(std.f32.abs(px), std.f32.max(std.f32.abs(py), std.f32.abs(pz)))
+        if dp > max_dp { max_dp = dp }
+        let ae = rbt_slider_perp_err(wa, 0u64)
+        if ae > max_ae { max_ae = ae }
+        let ge = rbt_weld_ang_err(wa, 0u64)
+        if ge > max_ge { max_ge = ge }
+        let sc = rbt_slider_slide_coord(wa, 0u64)
+        if sc > max_slide { max_slide = sc }
+        let dke = rigid_kinetic_energy(wa) - ke0
+        if dke > max_ke_gain { max_ke_gain = dke }
+        if -dke > max_ke_loss { max_ke_loss = -dke }
+        let l0 = std.f32.abs(wa.joints[0].lam[0])
+        let l1 = std.f32.abs(wa.joints[0].lam[1])
+        let lm = std.f32.max(l0, l1)
+        if lm > max_lam_lin { max_lam_lin = lm }
+        let l3 = std.f32.abs(wa.joints[0].lam[3])
+        let l4 = std.f32.abs(wa.joints[0].lam[4])
+        let l5 = std.f32.abs(wa.joints[0].lam[5])
+        let am = std.f32.max(l3, std.f32.max(l4, l5))
+        if am > max_lam_ang { max_lam_ang = am }
+        t = t + 1u64
+    }
+    // Snapshot at tick 100: restore into a fresh world (the replay lane) and
+    // require bit-identity with the captured state.
+    let snap_mid = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap_mid)
+    assert rigid_states_equal(wr, wa)
+    // Phase 2 (ticks 100..299): the primary AND the replayed world step in
+    // lockstep; identity asserted every step (the snapshot-replay face).
+    while t < 300u64 {
+        rigid_step(mut wa, dt, zg)
+        rigid_step(mut wr, dt, zg)
+        assert rigid_states_equal(wa, wr)
+        let ba = wa.bodies[0]
+        let bb = wa.bodies[1]
+        let px = ma * ba.lin_vel.x + mb * bb.lin_vel.x - p0x
+        let py = ma * ba.lin_vel.y + mb * bb.lin_vel.y - p0y
+        let pz = ma * ba.lin_vel.z + mb * bb.lin_vel.z - p0z
+        let dp = std.f32.max(std.f32.abs(px), std.f32.max(std.f32.abs(py), std.f32.abs(pz)))
+        if dp > max_dp { max_dp = dp }
+        let ae = rbt_slider_perp_err(wa, 0u64)
+        if ae > max_ae { max_ae = ae }
+        let ge = rbt_weld_ang_err(wa, 0u64)
+        if ge > max_ge { max_ge = ge }
+        let sc = rbt_slider_slide_coord(wa, 0u64)
+        if sc > max_slide { max_slide = sc }
+        let dke = rigid_kinetic_energy(wa) - ke0
+        if dke > max_ke_gain { max_ke_gain = dke }
+        if -dke > max_ke_loss { max_ke_loss = -dke }
+        let l0 = std.f32.abs(wa.joints[0].lam[0])
+        let l1 = std.f32.abs(wa.joints[0].lam[1])
+        let lm = std.f32.max(l0, l1)
+        if lm > max_lam_lin { max_lam_lin = lm }
+        let l3 = std.f32.abs(wa.joints[0].lam[3])
+        let l4 = std.f32.abs(wa.joints[0].lam[4])
+        let l5 = std.f32.abs(wa.joints[0].lam[5])
+        let am = std.f32.max(l3, std.f32.max(l4, l5))
+        if am > max_lam_ang { max_lam_ang = am }
+        t = t + 1u64
+    }
+    // Linear momentum: conserved to rounding (MEASURED 6.0e-8 - the
+    // equal-and-opposite impulse delivery rounds at the ulp level; 1e-4 keeps
+    // ~1600x margin while failing loudly on any scheme-level leak).
+    assert max_dp < 1.0e-4f32
+    // PERPENDICULAR coincidence at the deadband (MEASURED 9.98e-4 - sub-slop,
+    // the weld pair's 9.5e-4 class verbatim; RBT_TOL_JOINT_LEN keeps ~2x, the
+    // same margin the weld pair test carries). THE SLIDER'S COINCIDENCE
+    // ORACLE: the FULL anchor distance grows by design along the slide -
+    // rbt_joint_err would fire on the free DOF here.
+    assert max_ae < RBT_TOL_JOINT_LEN
+    // Angular alignment at the deadband class (MEASURED 0.0 EXACTLY - the
+    // rotational lock holds bit-tight through the whole spin-up transient;
+    // 0.002 keeps the standard margin and pins "within the slop class").
+    assert max_ge < 0.002f32
+    // THE SLIDE FACE: the relative slide coordinate genuinely advances (the
+    // free DOF rides through - MEASURED 9.83 over 5 s, just under the naive
+    // 2.0/s * 5 s figure because the spin-up's omega x d term feeds back into
+    // the axial readout; 5.0 keeps ~2x margin and fails loudly on any scheme
+    // that clamps the free DOF - the T3 tooth's position-projection removal).
+    assert max_slide > 5.0f32
+    // KE: NEVER gains (MEASURED 0.0 exactly - workless/dissipative; 1e-3 pins
+    // "no gain beyond rounding"); loss bounded (MEASURED 0.0596 - the two
+    // perpendicular-mode cancellations plus the rotational-mode kill plus the
+    // churn dissipation; 1.0 keeps ~16x margin).
+    assert max_ke_gain < 1.0e-3f32
+    assert max_ke_loss < 1.0f32
+    // Non-vacuity: BOTH row families genuinely fired (MEASURED lin 0.267 /
+    // ang 0.0159 impulse units - the coincidence rows cancel the perpendicular
+    // separation modes, the angular rows kill the relative-rate kick and the
+    // lever-arm torque coupling; the bands keep ~26x/~3x margin).
+    assert max_lam_lin > 0.01f32
+    assert max_lam_ang > 0.005f32
 }

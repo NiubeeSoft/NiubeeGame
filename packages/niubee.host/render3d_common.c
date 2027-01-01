@@ -3244,7 +3244,12 @@ static WGPUBindGroup nh3d_rebind_skin(const Nh3dHost *h, WGPUTextureView nview) 
     if (!g_3d_skinr_ready || g_3d_skinr_bgl == NULL) return NULL;
     if (g_3d_skin_vpub == NULL) return NULL;
     if (nview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL) return NULL;
-    WGPUBindGroupEntry ge[7];
+    // Arc C deepening part 33: the EMI slot view joins the precondition (the
+    // rebuild recaptures it LIVE at binding 7 - the slot-rebuild caller swaps
+    // the view global BEFORE this helper runs, so reading it here lands the NEW
+    // handle; a NULL would be a Path-B abort, refuse closed instead).
+    if (g_3d_slot_emi_view == NULL) return NULL;
+    WGPUBindGroupEntry ge[9];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_skin_vpub, .offset = 0, .size = 176 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = nview };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = g_3d_svsamp };
@@ -3258,8 +3263,12 @@ static WGPUBindGroup nh3d_rebind_skin(const Nh3dHost *h, WGPUTextureView nview) 
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = g_3d_matub, .offset = 0, .size = 64 };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .textureView = h->atlas_view };
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
+    // Arc C deepening part 33: the EMI slot view + effective EMI slot sampler
+    // recaptured LIVE (the entry order MIRRORS THE LAYOUT - the R143 class).
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_emi_view };  // part 33: EMI slot view
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .sampler = nh3d_eff_slot_samp(h, 3) };  // part 33: effective EMI slot sampler
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_skinr_bgl; bgd.entries = ge; bgd.entryCount = 7;
+    bgd.layout = g_3d_skinr_bgl; bgd.entries = ge; bgd.entryCount = 9;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -5590,8 +5599,8 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
                              WGPUBindGroup *np0, WGPUBindGroup *np1, WGPUBindGroup *nt0,
                              WGPUBindGroup *nu0, WGPUBindGroup *ntu0, WGPUBindGroup *npc0,
                              WGPUBindGroup *ncu0, WGPUBindGroup *nuu0, WGPUBindGroup *nsc0,
-                             WGPUBindGroup *nsp0) {
-    *nb0 = NULL; *nb1 = NULL; *np0 = NULL; *np1 = NULL; *nt0 = NULL; *nu0 = NULL; *ntu0 = NULL; *npc0 = NULL; *ncu0 = NULL; *nuu0 = NULL; *nsc0 = NULL; *nsp0 = NULL;
+                             WGPUBindGroup *nsp0, WGPUBindGroup *nsb0) {
+    *nb0 = NULL; *nb1 = NULL; *np0 = NULL; *np1 = NULL; *nt0 = NULL; *nu0 = NULL; *ntu0 = NULL; *npc0 = NULL; *ncu0 = NULL; *nuu0 = NULL; *nsc0 = NULL; *nsp0 = NULL; *nsb0 = NULL;
     int gen0 = nh3d_error_gen();
     int ok = 1;
     if (g_3d_ready) { *nb0 = nh3d_rebind_main(h, g_3d_shview); ok = ok && (*nb0 != NULL); }
@@ -5625,6 +5634,15 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
     // (slot-0 BINARY view + the effective atlas sampler recaptured live - skip
     // condition g_3d_skinr_pcf_ready - a non-live lane keeps its NULL group).
     if (ok && g_3d_skinr_pcf_ready) { *nsp0 = nh3d_rebind_skin_pcf(h, g_3d_shview); ok = ok && (*nsp0 != NULL); }
+    // Arc C deepening part 33: the skinning lane's BASE bind group (g_3d_skinr_bg)
+    // joins as the THIRTEENTH out-pointer. Unlike the cascade/PCF siblings (whose
+    // dedicated layouts capture no slot view), the base layout NOW captures the
+    // EMI slot view at binding 7 - so this is REAL slot-view participation (the
+    // caller swaps the per-kind view global BEFORE this helper runs; nh3d_rebind_
+    // skin reads it LIVE and lands the NEW handle). Skip condition g_3d_skinr_ready
+    // - a non-live lane keeps its NULL group. The slot-0 BINARY shadow view is
+    // passed EXPLICITLY (the sites 11/12 rebind shape).
+    if (ok && g_3d_skinr_ready) { *nsb0 = nh3d_rebind_skin(h, g_3d_shview); ok = ok && (*nsb0 != NULL); }
     return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
 }
 
@@ -5640,9 +5658,13 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
 // joins (the name tracks the count - the part-21 precedent).
 // Arc C deepening part 29: the twelfth pointer (the skinning PCF group) joins
 // (the name tracks the count - the part-28 precedent).
-static void nh3d_slot_release12(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
+// Arc C deepening part 33: the thirteenth pointer (the skinning BASE group -
+// REAL slot-view participation now that the base layout captures the EMI slot
+// view at binding 7) joins (the name tracks the count - the part-29 precedent).
+static void nh3d_slot_release13(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
                                 WGPUBindGroup e, WGPUBindGroup f, WGPUBindGroup g, WGPUBindGroup hh,
-                                WGPUBindGroup ii, WGPUBindGroup jj, WGPUBindGroup kk, WGPUBindGroup ll) {
+                                WGPUBindGroup ii, WGPUBindGroup jj, WGPUBindGroup kk, WGPUBindGroup ll,
+                                WGPUBindGroup mm) {
     if (a != NULL) wgpuBindGroupRelease(a);
     if (b != NULL) wgpuBindGroupRelease(b);
     if (c != NULL) wgpuBindGroupRelease(c);
@@ -5655,6 +5677,7 @@ static void nh3d_slot_release12(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup 
     if (jj != NULL) wgpuBindGroupRelease(jj);
     if (kk != NULL) wgpuBindGroupRelease(kk);
     if (ll != NULL) wgpuBindGroupRelease(ll);
+    if (mm != NULL) wgpuBindGroupRelease(mm);
 }
 
 /// Arc C part 11: the SLOT-TEXTURE setter (module state; the per-kind user
@@ -5702,15 +5725,15 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     else if (kind == 2) { otext = g_3d_slot_occ_tex; oview = g_3d_slot_occ_view; g_3d_slot_occ_tex = ntex; g_3d_slot_occ_view = nview; }
     else                { otext = g_3d_slot_emi_tex; oview = g_3d_slot_emi_view; g_3d_slot_emi_tex = ntex; g_3d_slot_emi_view = nview; }
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0)) {
         // Rollback: restore the globals, release the rebuilt groups + the new
         // texture/view; the OLD state was never touched.
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release12(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0);
+        nh3d_slot_release13(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0);
         wgpuTextureViewRelease(nview);
         wgpuTextureDestroy(ntex);
         wgpuTextureRelease(ntex);
@@ -5736,6 +5759,11 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     // Arc C deepening part 29: the skinning lane's DEDICATED PCF group installs
     // alongside its siblings (NULL = the lane was not live during this rebuild).
     if (nsp0 != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nsp0; }
+    // Arc C deepening part 33: the skinning lane's BASE group installs alongside
+    // its siblings (NULL = the lane was not live during this rebuild). REAL
+    // slot-view participation - the base layout captures the EMI slot view at
+    // binding 7, so a kind-3 swap MUST recapture it (the stale-view discipline).
+    if (nsb0 != NULL) { if (g_3d_skinr_bg != NULL) wgpuBindGroupRelease(g_3d_skinr_bg); g_3d_skinr_bg = nsb0; }
     // Step 5: release the replaced USER texture/view (the white default is
     // module-owned and NEVER released; the groups no longer reference the old
     // view - step 4 released every capturing group that did).
@@ -5813,15 +5841,15 @@ int nh3d_set_slot_texture_chain(const Nh3dHost *h, int kind, const uint8_t *px, 
     else if (kind == 2) { otext = g_3d_slot_occ_tex; oview = g_3d_slot_occ_view; g_3d_slot_occ_tex = ntex; g_3d_slot_occ_view = nview; }
     else                { otext = g_3d_slot_emi_tex; oview = g_3d_slot_emi_view; g_3d_slot_emi_tex = ntex; g_3d_slot_emi_view = nview; }
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0)) {
         // Rollback: restore the globals, release the rebuilt groups + the new
         // texture/view; the OLD state was never touched.
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release12(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0);
+        nh3d_slot_release13(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0);
         wgpuTextureViewRelease(nview);
         wgpuTextureDestroy(ntex);
         wgpuTextureRelease(ntex);
@@ -5841,6 +5869,11 @@ int nh3d_set_slot_texture_chain(const Nh3dHost *h, int kind, const uint8_t *px, 
     if (nuu0 != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nuu0; }
     if (nsc0 != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nsc0; }
     if (nsp0 != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nsp0; }
+    // Arc C deepening part 33: the skinning lane's BASE group installs alongside
+    // its siblings (NULL = the lane was not live during this rebuild). REAL
+    // slot-view participation - the base layout captures the EMI slot view at
+    // binding 7, so a kind-3 swap MUST recapture it (the stale-view discipline).
+    if (nsb0 != NULL) { if (g_3d_skinr_bg != NULL) wgpuBindGroupRelease(g_3d_skinr_bg); g_3d_skinr_bg = nsb0; }
     // Step 5: release the replaced USER texture/view (the white default is
     // module-owned and NEVER released; the groups no longer reference the old
     // view - step 4 released every capturing group that did).
@@ -5879,12 +5912,13 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     WGPUBindGroup nuu0 = NULL;
     WGPUBindGroup nsc0 = NULL;   // Arc C deepening part 28: the skinning cascade group
     WGPUBindGroup nsp0 = NULL;   // Arc C deepening part 29: the skinning PCF group
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0)) {
+    WGPUBindGroup nsb0 = NULL;   // Arc C deepening part 33: the skinning BASE group (EMI slot view)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0)) {
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release12(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0);
+        nh3d_slot_release13(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -5905,6 +5939,11 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     // Arc C deepening part 29: the skinning lane's DEDICATED PCF group installs
     // alongside its siblings (NULL = the lane was not live during this rebuild).
     if (nsp0 != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nsp0; }
+    // Arc C deepening part 33: the skinning lane's BASE group installs alongside
+    // its siblings (NULL = the lane was not live during this rebuild). REAL
+    // slot-view participation - the base layout captures the EMI slot view at
+    // binding 7, so a kind-3 swap MUST recapture it (the stale-view discipline).
+    if (nsb0 != NULL) { if (g_3d_skinr_bg != NULL) wgpuBindGroupRelease(g_3d_skinr_bg); g_3d_skinr_bg = nsb0; }
     // Release the replaced user texture (the white default persists).
     if (oview != NULL) {
         wgpuTextureViewRelease(oview);
@@ -6179,13 +6218,13 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     else if (kind == 2) { osamp = g_3d_slot_occ_samp; g_3d_slot_occ_samp = nsamp; }
     else                { osamp = g_3d_slot_emi_samp; g_3d_slot_emi_samp = nsamp; }
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0)) {
         if (kind == 0)      { g_3d_slot_mr_samp = osamp; }
         else if (kind == 1) { g_3d_slot_nrm_samp = osamp; }
         else if (kind == 2) { g_3d_slot_occ_samp = osamp; }
         else                { g_3d_slot_emi_samp = osamp; }
-        nh3d_slot_release12(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0);
+        nh3d_slot_release13(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0);
         wgpuSamplerRelease(nsamp);
         return 1;
     }
@@ -6208,6 +6247,11 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     // Arc C deepening part 29: the skinning lane's DEDICATED PCF group installs
     // alongside its siblings (NULL = the lane was not live during this rebuild).
     if (nsp0 != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nsp0; }
+    // Arc C deepening part 33: the skinning lane's BASE group installs alongside
+    // its siblings (NULL = the lane was not live during this rebuild). REAL
+    // slot-view participation - the base layout captures the EMI slot view at
+    // binding 7, so a kind-3 swap MUST recapture it (the stale-view discipline).
+    if (nsb0 != NULL) { if (g_3d_skinr_bg != NULL) wgpuBindGroupRelease(g_3d_skinr_bg); g_3d_skinr_bg = nsb0; }
     // Step 5: release the replaced OVERRIDE sampler (NULL = host-owned default).
     if (osamp != NULL) wgpuSamplerRelease(osamp);
     return 0;
@@ -6230,13 +6274,13 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     else if (kind == 1) { g_3d_slot_nrm_samp = NULL; }
     else if (kind == 2) { g_3d_slot_occ_samp = NULL; }
     else                { g_3d_slot_emi_samp = NULL; }
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0)) {
         if (kind == 0)      { g_3d_slot_mr_samp = cur; }
         else if (kind == 1) { g_3d_slot_nrm_samp = cur; }
         else if (kind == 2) { g_3d_slot_occ_samp = cur; }
         else                { g_3d_slot_emi_samp = cur; }
-        nh3d_slot_release12(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0);
+        nh3d_slot_release13(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -6257,6 +6301,11 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     // Arc C deepening part 29: the skinning lane's DEDICATED PCF group installs
     // alongside its siblings (NULL = the lane was not live during this rebuild).
     if (nsp0 != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nsp0; }
+    // Arc C deepening part 33: the skinning lane's BASE group installs alongside
+    // its siblings (NULL = the lane was not live during this rebuild). REAL
+    // slot-view participation - the base layout captures the EMI slot view at
+    // binding 7, so a kind-3 swap MUST recapture it (the stale-view discipline).
+    if (nsb0 != NULL) { if (g_3d_skinr_bg != NULL) wgpuBindGroupRelease(g_3d_skinr_bg); g_3d_skinr_bg = nsb0; }
     wgpuSamplerRelease(cur);
     return 0;
 }
@@ -13896,11 +13945,17 @@ static const char kSkinRenderWgsl[] =
     "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
     "};\n"
     "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f };\n"
+    // Arc C deepening part 33 (slot-consumption shading-model feature on the
+    // deferred lanes): the former pad2 slot (@104) is now the EMI-slot CONSUMPTION
+    // GATE (emislot - the part-10 pad0->texon / R134 pad4->unlit / R135 pad0->alpha
+    // rename precedent, NO size change). DEFAULT 0 = the gate skips the EMI sample
+    // ENTIRELY (zero new GPU work + byte-identical output - the neutrality
+    // mechanism); the witness enables it.
     "struct SkinU {\n"
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, emislot: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> su: SkinU;\n"
@@ -13910,6 +13965,15 @@ static const char kSkinRenderWgsl[] =
     "@group(0) @binding(4) var<uniform> matu: MatU;\n"
     "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(6) var samp: sampler;\n"
+    // Arc C deepening part 33: bindings 7/8 carry the EMI slot texture + sampler
+    // (the fs_mesh_pbr EMI construction's bindings, mirrored). fs_skin consumes
+    // them ONLY under the su.emislot gate (DEFAULT OFF = never sampled - the
+    // default-state degeneracy is structural, not a white-texel coincidence).
+    // The alpha/uv1 sibling variants SHARE this layout but declare only bindings
+    // 0-6 - the extra entries are unused-by-those-shaders legal WebGPU (the PBR
+    // lane's 13-entry layout with unused entries, pre-verified on this stack).
+    "@group(0) @binding(7) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(8) var emi_samp: sampler;\n"
     "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
     "    var o: VOut;\n"
     "    o.pos = su.vp * vec4f(p, 1.0);\n"
@@ -13930,7 +13994,17 @@ static const char kSkinRenderWgsl[] =
     "    let texc = textureSample(tex, samp, i.uv);\n"
     "    var alb = su.color.rgb;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
-    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Arc C deepening part 33 (EMI slot consumption): the emission factor triplet
+    // is multiplied by the EMI slot texel WHEN the emislot gate is ON - the
+    // fs_mesh_pbr EMI construction verbatim (ONE sample feeds all three channels;
+    // emv = factor x texel.rgb). The sample sits INSIDE the gate (DEFAULT OFF =
+    // the texture is NEVER sampled - zero new GPU work, byte-identical output) and
+    // BEFORE the unlit early return, so the multiplied emv rides EVERY return path
+    // (emission is not a light - it survives unlit, the established convention).
+    // The white-default EMI texel (emt.rgb = 1) reduces the multiply to emv
+    // IEEE-exactly even when the gate is ON (a second neutrality layer).
+    "    var emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (su.emislot > 0.5) { let emt = textureSample(emi_tex, emi_samp, i.uv); emv = emv * emt.rgb; }\n"
     "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
@@ -14856,6 +14930,12 @@ static WGPURenderPipeline g_3d_pipe_skinpcfuv1alpha = NULL; // transparent uv1 P
 // translucent draw closed, rc 1, and retries on the next call - the opaque
 // lane is never poisoned by a variant failure).
 static int g_3d_skin_tex = 0;               // texture gate (0 = off = default)
+// Arc C deepening part 33: the EMI-slot CONSUMPTION gate for the skinning lane
+// (DEFAULT OFF = fs_skin never samples the EMI slot - byte-identical output;
+// the neutrality mechanism). Rides the renamed SkinU pad2 slot (@104) uploaded
+// per draw by nh3d_compute_skin_render; the nh3d_set_skin_emi_slot setter family
+// mirrors nh3d_set_skin_texture's convention (the texon knob precedent).
+static int g_3d_skin_emi_slot = 0;          // EMI consumption gate (0 = off = default)
 static int g_3d_skinalpha_ready = 0;        // variant built (set LAST)
 static WGPURenderPipeline g_3d_pipe_skinalpha = NULL;
 
@@ -15202,6 +15282,12 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
     // entry is a Path-B abort, not a capturable error).
     if (h->atlas_view == NULL || h->sampler == NULL) return 0;
     if (g_3d_matub == NULL) return 0;
+    // Arc C deepening part 33: the EMI slot view joins the precondition (the
+    // bind group captures it at binding 7 - a NULL textureView would be a
+    // Path-B abort). nh3d_ensure creates the white-default view EAGERLY and
+    // seeds g_3d_slot_emi_view with it, so this is the defensive fail-closed
+    // form (never NULL in practice; the check mirrors the family discipline).
+    if (g_3d_slot_emi_view == NULL) return 0;
     // GATED shader-module creation (the naga parse window).
     int gen0 = nh3d_error_gen();
     WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
@@ -15227,7 +15313,13 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
     // demand identical entry types). CPU-side descriptor validation (fixed
     // valid entries, probe-verified GREEN on real Metal/v29 over the engine's
     // shared resources): NULL = device-loss class, no gate, but LATCHED.
-    WGPUBindGroupLayoutEntry re[7];
+    // Arc C deepening part 33: NINE entries - bindings 0-6 verbatim plus binding
+    // 7 (the EMI slot texture; the binding-5 Float sampleType + 2D entry shape
+    // verbatim) and binding 8 (the EMI slot sampler; the binding-6 Filtering
+    // entry shape verbatim). The alpha/uv1 sibling variants SHARE this layout
+    // but declare only bindings 0-6 - the extra entries are unused-by-those-
+    // shaders legal WebGPU (the PBR lane's 13-entry layout precedent).
+    WGPUBindGroupLayoutEntry re[9];
     re[0] = (WGPUBindGroupLayoutEntry){ .binding = 0,
         .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
@@ -15243,9 +15335,13 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
     re[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    re[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    re[8] = (WGPUBindGroupLayoutEntry){ .binding = 8, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor rbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     rbld.entries = re;
-    rbld.entryCount = 7;
+    rbld.entryCount = 9;
     WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(h->device, &rbld);
     if (bgl == NULL) { wgpuShaderModuleRelease(mod); g_3d_skinr_failed = 1; return 0; }
     // Pipeline layout (CPU-side descriptor validation; NULL = device-loss
@@ -15324,19 +15420,28 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
     }
     // GATED bind-group creation (the usage-validation window - the R126/R127
     // bad-usage finding: CreateBindGroup validates usage + fires the callback;
-    // a dirty window releases + latches). PART 10: SEVEN entries - the uniform
-    // (full 176B) plus the engine's SHARED slot-0 shadow resources (g_3d_shview
-    // / g_3d_svsamp / g_3d_biasub) PLUS the shared material/atlas/sampler
-    // handles (g_3d_matub / h->atlas_view / h->sampler; the non-NULL
-    // precondition is checked at the function top - a NULL textureView here
-    // would be a Path-B abort, not a capturable error). The shared handles are
+    // a dirty window releases + latches). PART 10 SEVEN entries + Arc C part 33
+    // NINE: the uniform (full 176B) plus the engine's SHARED slot-0 shadow
+    // resources (g_3d_shview / g_3d_svsamp / g_3d_biasub) PLUS the shared
+    // material/atlas/sampler handles (g_3d_matub / h->atlas_view / h->sampler;
+    // the non-NULL precondition is checked at the function top - a NULL
+    // textureView here would be a Path-B abort, not a capturable error) PLUS the
+    // EMI slot view + effective EMI slot sampler (part 33). The shared handles are
     // the SAME objects the mesh lane's variants capture (a buffer/texture may
     // appear in multiple bind groups - the round-104 precedent; the part-10 P0
     // probe proved cross-bind-group TEXTURE sharing clean on real Metal/v29);
     // this bind group JOINS the resize rebuild list as site 13 (it captures
     // g_3d_shview - the stale-handle trap family; the part-10 handles are
     // resolution-stable and recaptured live by nh3d_rebind_skin).
-    WGPUBindGroupEntry rge[7];
+    // Arc C deepening part 33: NINE entries - the entry order MIRRORS THE LAYOUT
+    // EXACTLY (the R143 silent-wrong class). Bindings 7/8 capture the EMI slot
+    // view + the EFFECTIVE EMI slot sampler (nh3d_eff_slot_samp kind 3 - the
+    // override when set, else the host's shared sampler; the DEFAULT binds the
+    // SAME handle object as the pre-part-33 code would - neutrality by
+    // construction). The white-default EMI view is bound until a consumer calls
+    // nh3d_set_slot_texture(kind 3); the emislot gate (DEFAULT OFF) keeps the
+    // sample unreachable regardless.
+    WGPUBindGroupEntry rge[9];
     rge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = bub, .offset = 0, .size = 176 };
     rge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = g_3d_shview };
     rge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = g_3d_svsamp };
@@ -15344,10 +15449,12 @@ static int nh3d_skinr_ensure(const Nh3dHost *h) {
     rge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = g_3d_matub, .offset = 0, .size = 64 };
     rge[5] = (WGPUBindGroupEntry){ .binding = 5, .textureView = h->atlas_view };
     rge[6] = (WGPUBindGroupEntry){ .binding = 6, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
+    rge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_emi_view };  // part 33: EMI slot view
+    rge[8] = (WGPUBindGroupEntry){ .binding = 8, .sampler = nh3d_eff_slot_samp(h, 3) };  // part 33: effective EMI slot sampler
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = bgl;
     bgd.entries = rge;
-    bgd.entryCount = 7;
+    bgd.entryCount = 9;
     int gen2 = nh3d_error_gen();
     WGPUBindGroup bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (bg == NULL || nh3d_error_gen() != gen2) {
@@ -17074,7 +17181,12 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     // truth. DEFAULT state (no base_tex_uv1, no uv1) uploads 0.0 - byte-
     // identical to the pre-part-24 pad write.
     vub[25] = (float)base_uv1_eff;
-    vub[26] = 0.0f;
+    // Arc C deepening part 33: the pad2 slot @104 is now the EMI-slot CONSUMPTION
+    // gate (the R134 pad4->unlit / R135 pad0->alpha / part-10 pad0->texon /
+    // part-24 pad1->base_uv1 rename precedent - NO size change): uploaded from
+    // the g_3d_skin_emi_slot module state (DEFAULT 0 = fs_skin never samples the
+    // EMI slot - byte-identical output; kSkinRenderWgsl's EMI gating record).
+    vub[26] = (float)g_3d_skin_emi_slot;
     vub[27] = 0.0f;
     {
         float lvp[16];
@@ -17235,6 +17347,33 @@ int nh3d_set_skin_texture(const Nh3dHost *h, int enabled) {
     if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
     if (enabled != 0 && enabled != 1) return 1;
     g_3d_skin_tex = enabled;
+    return 0;
+}
+
+/// Arc C deepening part 33 (slot-consumption shading-model feature on the
+/// deferred lanes): the SKINNING-lane EMI-slot CONSUMPTION gate setter (module
+/// state; DEFAULT OFF = byte-inert). Sibling entry (additive-only discipline -
+/// the nh3d_set_skin_texture / R112 emission / R134 unlit precedents: a NEW
+/// symbol rather than growing an existing signature; no call site or ABI
+/// changes). CONSUMPTION: ON makes fs_skin multiply the emission factor triplet
+/// (MatU er/eg/eb) by the EMI slot texel at the skinned vertex's uv (the
+/// fs_mesh_pbr EMI construction verbatim - ONE sample feeds all three channels);
+/// OFF (the DEFAULT) keeps fs_skin's emission path byte-identical to the
+/// pre-part-33 stage (the neutrality mechanism - kSkinRenderWgsl's EMI gating
+/// record: the gate skips the EMI sample ENTIRELY, so the default state performs
+/// ZERO new GPU work; the white-default EMI texel is a SECOND neutrality layer -
+/// emv * 1.0 = emv IEEE-exactly even when the gate is ON). The gate is ORTHOGONAL
+/// to the texon gate (atlas consumption) and to the material setters - a consumer
+/// composes them freely. FAIL-CLOSED REFUSALS (documented rc form): NULL host/
+/// device/queue, or `enabled` outside {0, 1} (the nh3d_set_material_pbr
+/// convention) -> rc 1 with NO state mutation and NO GPU work. NO invalidation
+/// clear (consumption, not contents - the R103/R104 rationale). Returns 0 on
+/// success, 1 on refusal. Single-threaded-main assumption matches the lane. See
+/// render3d_common.h's part-33 section for the full sign-off contract.
+int nh3d_set_skin_emi_slot(const Nh3dHost *h, int enabled) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (enabled != 0 && enabled != 1) return 1;
+    g_3d_skin_emi_slot = enabled;
     return 0;
 }
 

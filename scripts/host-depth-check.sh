@@ -2759,6 +2759,12 @@ extern int nh3d_clear_slot_sampler_3d(int kind);
 // declaration pattern above).
 extern int nh3d_set_skin_texture_3d(int enabled);
 extern int nh3d_set_skin_texture(const void *h, int enabled);
+// Arc C deepening part 33 (slot-consumption shading-model feature on the
+// deferred lanes): the SKINNING-lane EMI-slot CONSUMPTION gate setter (wrapper +
+// NULL-host core form for the refusal test only - the cast-compatible core
+// declaration pattern above).
+extern int nh3d_set_skin_emi_slot_3d(int enabled);
+extern int nh3d_set_skin_emi_slot(const void *h, int enabled);
 // Round 107: CORE entries for the NULL-host refusal test only (cast-compatible
 // declarations - the real parameters are const Nh3dHost*; NULL passes cleanly
 // at the ABI level and the core refuses BEFORE any dereference; the harness
@@ -16588,6 +16594,213 @@ int main(int argc, char **argv) {
               "SKP4 restore sanity: the standing tile atlas samples exactly (tile 0 RED / tile 2 GRAY)");
     }
     CHECK(nh3d_error_gen() == skpgen0, "SKP error counter unchanged across the whole section");
+
+    // ========================================================================
+    // SECTION SKQ (Arc C deepening part 33): SKINNING-LANE EMI-SLOT
+    // CONSUMPTION - the deferred-lane slot-consumption shading-model feature's
+    // FIRST concrete landing (the host gap-list #1 post-R161). THE GAP ITEM:
+    // NO PCF/cascade/skinning stage consumed the slot textures (MR/NRM/OCC/EMI)
+    // at any level (the part-11 "knob exclusion" deferral). This arc lands the
+    // MOST TRACTABLE minimal slice: the SKINNING lane's BASE stage (fs_skin)
+    // consumes the EMI slot (kind 3) - the fs_mesh_pbr EMI construction verbatim
+    // (emv = factor-triplet x emt.rgb, ONE sample feeds all three channels).
+    // WHY THIS LANE/KIND (the tractability assessment): the skinning lane ALREADY
+    // carries the shared MatU (binding 4) with the er/eg/eb emission factors (the
+    // part-10 material vocabulary), so EMI consumption is a SINGLE multiply with
+    // NO new uniform/state source; the cascade lane lacks occ_strength/emission
+    // factors (no MatU) and the PCF lane lacks emission factors - both would need
+    // new uniforms, making them LESS tractable. NEUTRALITY (two layers, the
+    // knob-gating mechanism): (i) the emislot gate (the renamed SkinU pad2 slot
+    // @104, DEFAULT OFF via nh3d_set_skin_emi_slot) skips the EMI sample
+    // ENTIRELY - the default state performs ZERO new GPU work and the output is
+    // value-for-value the pre-part-33 body (the part-10 texon-gate precedent);
+    // (ii) the white-default EMI texel (emt.rgb = 1) reduces the multiply to emv
+    // IEEE-exactly even when the gate is ON. CARRIER: UNLIT (the fs_skin early
+    // return sits BEFORE the lighting/shadow terms) + BLACK su.color factor +
+    // texon OFF -> out = emv EXACTLY (algebraically isolated; the light/ambient/
+    // shadow are bypassed). GEOMETRY: a full-screen quad at z=0.25 (identity VP,
+    // cull None -> winding irrelevant, single bone0 identity) covers the whole
+    // 64x64 frame -> probe (32,32) is always on-quad. EMI TEXTURE: a uniform 4x4
+    // (filtering-inert - every tap reads the same texel). ORACLE DESIGN:
+    // sub-check 1 uses INTEGER-dyadic values (factor (1,1,1) x red texel -> the
+    // probe reads RED (0,0,255) EXACTLY under the gate, WHITE (255,255,255) under
+    // it - no quantization boundary); sub-check 2 proves the MULTIPLY itself
+    // (factor (0.25,0.25,0.25) x red texel -> the GREEN/BLUE channels read 0
+    // EXACTLY under the gate - a missing multiply would leave them 0.25=64 - while
+    // the RED channel sits 0.25 from a .5 boundary, documented). REBUILD
+    // PARTICIPATION: the EMI texture is set AFTER the skin lane is live, so the
+    // kind-3 swap MUST recapture the base bind group's binding-7 EMI view through
+    // the thirteenth nh3d_slot_rebuild site (the stale-view discipline) - the
+    // consumption frames prove the recapture landed (a stale white-default capture
+    // would collapse the gate-ON frame to white). Schedule: SKQ0 hygiene. SKQ1
+    // NEUTRALITY (gate OFF + non-white EMI == gate OFF + white EMI, byte-identical)
+    // + CONSUMPTION (gate ON reads the texel). SKQ2 MULTIPLY DISCRIMINATION. SKQ3
+    // refusal battery + no-mutation. SKQ4 terminal hygiene (defaults restored +
+    // counter at the SKQ0 baseline). Runs LAST (after SKP).
+    // ========================================================================
+
+    // SKQ0. hygiene: counter baseline + gi passthrough + the all-lit shadow
+    // reset + the standing bias default + the DEFAULT material state + the
+    // carrier state (unlit ON / black albedo factor rides the render call /
+    // texon OFF) + the EMI-slot consumption gate explicitly OFF (the default -
+    // the witness starts from the documented default regardless of earlier
+    // sections' churn) + the cascade/PCF knobs defensively OFF (the binary lane).
+    int skqgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float skqlight0[3] = { 0.25f, 0.25f, 1.0f };   // madeflight's value
+    CHECK(nh3d_shadow_set_light_3d(skqlight0) == 0, "SKQ0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKQ0 bias default restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKQ0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKQ0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "SKQ0 unlit ON (the witness carrier) rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKQ0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SKQ0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SKQ0 occ strength default rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKQ0 texture gate OFF rc");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKQ0 EMI gate OFF (default) rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKQ0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKQ0 cascade off defensive rc");
+
+    // The full-screen quad geometry (stride-8 pos3/nrm3/uv2; z=0.25 covers the
+    // whole frame under the identity VP). Single bone0 (w=1 on every vertex),
+    // identity inverse-bind + identity pose (the SC/SL single-bone0 pattern).
+    enum { SKQNV = 4, SKQNI = 6, SKQNJ = 1 };
+    static float skqverts[SKQNV * 8], skqattrs[SKQNV * 8];
+    static float skqinvbind[SKQNJ * 16];
+    static float skqpose[SKQNJ * 16];
+    static uint16_t skqidx[SKQNI];
+    {
+        static const float skqquad[4 * 8] = {
+            -1.0f,  1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f,
+             1.0f,  1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  1.0f, 0.0f,
+             1.0f, -1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  1.0f, 1.0f,
+            -1.0f, -1.0f, 0.25f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f,
+        };
+        memcpy(skqverts, skqquad, sizeof(skqquad));
+        memset(skqattrs, 0, sizeof(skqattrs));
+        for (int vi = 0; vi < SKQNV; vi++) skqattrs[vi * 8] = 1.0f;   // bone0 w=1
+        static const uint16_t skqsix[6] = { 0, 1, 2, 0, 2, 3 };
+        memcpy(skqidx, skqsix, sizeof(skqsix));
+        memset(skqinvbind, 0, sizeof(skqinvbind));
+        skqinvbind[0] = skqinvbind[5] = skqinvbind[10] = skqinvbind[15] = 1.0f;
+        memset(skqpose, 0, sizeof(skqpose));
+        skqpose[0] = skqpose[5] = skqpose[10] = skqpose[15] = 1.0f;   // identity
+    }
+    static float skqvid[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };   // identity VP
+    static float skqcolK[4] = { 0.0f, 0.0f, 0.0f, 1.0f };   // BLACK albedo factor (unlit carrier: out = emv)
+    static float skqlightZ[3] = { 0.0f, 0.0f, 1.0f };       // light IRRELEVANT under unlit (bypassed)
+    // The setup+pose pair macro (the re-setup discipline in one place; the label
+    // parameter keeps the CHECK messages unique per site).
+    #define SKQ_SETUP(label) \
+        do { \
+            CHECK(nh3d_compute_skin_setup_3d(skqverts, SKQNV, skqattrs, skqinvbind, SKQNJ, skqidx, SKQNI) == 0, label " setup rc"); \
+            CHECK(nh3d_compute_skin_pose_3d(skqpose, SKQNJ) == 0, label " pose rc"); \
+        } while (0)
+    // The render+composite+copy cycle macro (the carrier's three-step readback;
+    // ambient 0.0 - IRRELEVANT under unlit, the early return precedes the ambient
+    // floor; the label parameter keeps the CHECK messages unique).
+    #define SKQ_FRAME(label, frame) \
+        do { \
+            CHECK(nh3d_compute_skin_render_3d(skqvid, skqcolK, skqlightZ, 0.0f, 1) == 0, label " render rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+    // The uniform 4x4 RED EMI texture (every texel (255,0,0,255) - the
+    // filtering-inert uniform carrier; BGRA byte order is irrelevant here - the
+    // slot upload is RGBA per the glTF convention).
+    static uint8_t skqemi_red[4 * 4 * 4];
+    {
+        for (int t = 0; t < 16; t++) { skqemi_red[t * 4 + 0] = 255; skqemi_red[t * 4 + 1] = 0; skqemi_red[t * 4 + 2] = 0; skqemi_red[t * 4 + 3] = 255; }
+    }
+
+    // SKQ1. NEUTRALITY + CONSUMPTION (the crux). The emission factor (1,1,1) +
+    // the unlit/black-albedo carrier isolate emv: gate OFF -> out = factor =
+    // WHITE; gate ON -> out = factor x red texel = RED. The EMI texture is set
+    // AFTER the lane is live, so the kind-3 swap exercises the thirteenth
+    // rebuild site (the base group's binding-7 EMI view recapture).
+    CHECK(nh3d_set_material_emission_3d(1.0f, 1.0f, 1.0f) == 0, "SKQ1 emission (1,1,1) rc");
+    SKQ_SETUP("SKQ1");
+    static uint8_t skqfr0[W * H * 4];   // gate OFF + white-default EMI (the baseline)
+    SKQ_FRAME("SKQ1-base", skqfr0);
+    CHECK(UPXC(skqfr0, 32, 32, 2) == 255 && UPXC(skqfr0, 32, 32, 1) == 255 && UPXC(skqfr0, 32, 32, 0) == 255,
+          "SKQ1 baseline: gate OFF + white-default EMI reads WHITE (out = factor) EXACTLY");
+    // The kind-3 EMI swap AFTER the lane is live (the rebuild path).
+    CHECK(nh3d_set_slot_texture_3d(3, skqemi_red, 4, 4) == 0, "SKQ1 red EMI upload rc");
+    static uint8_t skqfr1[W * H * 4];   // gate OFF + red EMI (NEUTRALITY twin)
+    SKQ_FRAME("SKQ1-gateoff", skqfr1);
+    int skq1n = 0;
+    for (size_t k = 0; k < sizeof(skqfr1); k++) { if (skqfr1[k] != skqfr0[k]) skq1n++; }
+    printf("[hdcheck] SKQ1 neutrality framediff=%d\n", skq1n);
+    CHECK(skq1n == 0, "SKQ1 NEUTRALITY: gate OFF + red EMI == gate OFF + white EMI BYTE-IDENTICALLY (the gate skips the sample)");
+    CHECK(UPXC(skqfr1, 32, 32, 2) == 255 && UPXC(skqfr1, 32, 32, 1) == 255 && UPXC(skqfr1, 32, 32, 0) == 255,
+          "SKQ1 gate-off + red EMI still reads WHITE (the texel is NOT sampled) EXACTLY");
+    // Gate ON -> the red texel is consumed.
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKQ1 EMI gate ON rc");
+    static uint8_t skqfr2[W * H * 4];
+    SKQ_FRAME("SKQ1-gateon", skqfr2);
+    CHECK(UPXC(skqfr2, 32, 32, 2) == 255 && UPXC(skqfr2, 32, 32, 1) == 0 && UPXC(skqfr2, 32, 32, 0) == 0,
+          "SKQ1 CONSUMPTION: gate ON + red EMI reads RED (0,0,255) EXACTLY (out = factor x texel; the rebuild recapture landed)");
+    int skq1d = 0;
+    for (size_t k = 0; k < sizeof(skqfr2); k++) { if (skqfr2[k] != skqfr0[k]) skq1d++; }
+    printf("[hdcheck] SKQ1 gate-on-vs-off framediff=%d\n", skq1d);
+    CHECK(skq1d > 0, "SKQ1 the gate-ON frame DIFFERS from the gate-OFF frame (the EMI slot is consumed)");
+    // Gate toggled back OFF -> WHITE again (the gate is bidirectional).
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKQ1 EMI gate OFF rc");
+    static uint8_t skqfr3[W * H * 4];
+    SKQ_FRAME("SKQ1-toggle", skqfr3);
+    int skq1t = 0;
+    for (size_t k = 0; k < sizeof(skqfr3); k++) { if (skqfr3[k] != skqfr0[k]) skq1t++; }
+    CHECK(skq1t == 0, "SKQ1 gate toggled back OFF restores the WHITE baseline BYTE-IDENTICALLY");
+
+    // SKQ2. MULTIPLY DISCRIMINATION (the factor x texel product, not a bare
+    // texel pass-through): factor (0.25,0.25,0.25) x red texel -> gate ON reads
+    // (0.25,0,0): the GREEN/BLUE channels read 0 EXACTLY (a missing multiply -
+    // emv = emt.rgb - would leave them 0.25=64), the RED channel reads 64 (0.25
+    // x 255 = 63.75, round-to-nearest, 0.25 from the .5 boundary - documented).
+    // Gate OFF reads (0.25,0.25,0.25) = (64,64,64) (the bare factor).
+    CHECK(nh3d_set_material_emission_3d(0.25f, 0.25f, 0.25f) == 0, "SKQ2 emission (0.25,0.25,0.25) rc");
+    CHECK(nh3d_set_skin_emi_slot_3d(1) == 0, "SKQ2 EMI gate ON rc");
+    static uint8_t skqfr4[W * H * 4];
+    SKQ_FRAME("SKQ2-gateon", skqfr4);
+    CHECK(UPXC(skqfr4, 32, 32, 1) == 0 && UPXC(skqfr4, 32, 32, 0) == 0,
+          "SKQ2 MULTIPLY: gate ON green/blue channels read 0 EXACTLY (factor x texel; a bare-texel pass-through would read 64)");
+    CHECK(UPXC(skqfr4, 32, 32, 2) == 64,
+          "SKQ2 MULTIPLY red channel 64 (0.25 x 255 = 63.75 round-to-nearest; margin 0.2)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKQ2 EMI gate OFF rc");
+    static uint8_t skqfr5[W * H * 4];
+    SKQ_FRAME("SKQ2-gateoff", skqfr5);
+    CHECK(UPXC(skqfr5, 32, 32, 2) == 64 && UPXC(skqfr5, 32, 32, 1) == 64 && UPXC(skqfr5, 32, 32, 0) == 64,
+          "SKQ2 gate OFF reads the bare factor (64,64,64; 63.75 round-to-nearest)");
+    int skq2d = 0;
+    for (size_t k = 0; k < sizeof(skqfr4); k++) { if (skqfr4[k] != skqfr5[k]) skq2d++; }
+    printf("[hdcheck] SKQ2 multiply framediff=%d\n", skq2d);
+    CHECK(skq2d > 0, "SKQ2 the gate-ON frame DIFFERS from the gate-OFF frame (the factor x texel multiply is real)");
+
+    // SKQ3. refusal battery + no-mutation: enabled outside {0,1} refused; the
+    // NULL-host core form refused (the cast-compatible declaration).
+    CHECK(nh3d_set_skin_emi_slot_3d(2) == 1, "SKQ3 enabled=2 refused");
+    CHECK(nh3d_set_skin_emi_slot_3d(-1) == 1, "SKQ3 enabled=-1 refused");
+    CHECK(nh3d_set_skin_emi_slot(NULL, 1) == 1, "SKQ3 NULL host core REFUSED");
+    // The no-mutation proof: the refusals leave the gate at its last VALID state
+    // (OFF from SKQ2) - a draw now reads the BARE factor (no texel consumption),
+    // BYTE-IDENTICAL to SKQ2's gate-OFF frame (a refusal that mutated the gate
+    // would consume the texel and diverge here).
+    static uint8_t skqfr6[W * H * 4];
+    SKQ_FRAME("SKQ3-nomut", skqfr6);
+    int skq3m = 0;
+    for (size_t k = 0; k < sizeof(skqfr6); k++) { if (skqfr6[k] != skqfr5[k]) skq3m++; }
+    CHECK(skq3m == 0, "SKQ3 no-mutation: the refusals left the gate OFF (frame == SKQ2 gate-OFF BYTE-IDENTICAL)");
+
+    // ---- SKQ4. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The carrier/knob/material defaults back + the EMI slot cleared to the white
+    // default + the counter STILL at the SKQ0 baseline.
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKQ4 EMI gate OFF restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SKQ4 EMI clear restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKQ4 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKQ4 unlit off restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKQ4 material defaults restore rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKQ4 texture gate OFF restore rc");
+    CHECK(nh3d_error_gen() == skqgen0, "SKQ error counter unchanged across the whole section");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

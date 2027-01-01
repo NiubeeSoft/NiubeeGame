@@ -6846,3 +6846,206 @@ test "rigid prop: seeded fixed-jointed pairs hold coincidence AND alignment, con
     assert rpt_weld_pair_run(91011u64)
     assert rpt_weld_pair_run(92012u64)
 }
+
+// ============================================================================
+// R162 PRISMATIC (SLIDER) JOINT - SEEDED PAIR PROP WITNESS: the fixed suite's
+// kicked-pair witness's seeded generalization (the R161 weld pair's prop-lane
+// twin): seeded masses/extents, a seeded ARBITRARY slide axis (the tangent
+// basis's conditioning face - the fixed suite pins axis-aligned axes only), a
+// MISALIGNED spawn (seeded relative yaw on side b - the rot_off lock carries a
+// non-trivial offset), and a seeded launch direction INDEPENDENT of the slide
+// axis (both row families load generically). The faces mirror the weld pair's
+// with the slider's two adaptations: the coincidence oracle is the PERPENDICULAR
+// anchor error (the full distance grows by design along the free slide DOF) and
+// a slide-advance face pins the free DOF's travel. Bands are MEASURED residuals
+// times margin over the three pinned seeds (the probe record is pinned in each
+// constant's/test's comments).
+// ============================================================================
+
+/// Test-side slider PERPENDICULAR anchor error (INDEPENDENT of the kernel: the
+/// Seeded prismatic-pair PERPENDICULAR-coincidence cap (MEASURED <= 9.99e-4
+/// over the three pinned seeds - the weld pair's 9.9e-4 class verbatim; the
+/// band keeps ~50x, the RPT_TOL_JOINT_ERR margin shape).
+const RPT_TOL_SLIDER_PERP: f32 = 0.05f32
+
+/// Seeded prismatic-pair movement floor (MEASURED move >= 0.270 over the three
+/// pinned seeds; the band keeps ~2.7x - the RPT_TOL_WELD_MOVE shape).
+const RPT_TOL_SLIDER_MOVE: f32 = 0.1f32
+
+/// Seeded prismatic-pair slide-travel floor (the FREE DOF's accumulated travel
+/// over the window; MEASURED >= 0.690 over the three pinned seeds - the least
+/// axial-launch seed still travels well past the floor; the band keeps ~6.9x
+/// and fails loudly on any scheme that clamps the free DOF).
+const RPT_TOL_SLIDER_SLIDE: f32 = 0.1f32
+
+/// Seeded prismatic-pair non-vacuity floors, BOTH row families (MEASURED lin
+/// >= 0.0135 / ang >= 0.0063 over the three pinned seeds - every seed loads
+/// both families through the generic seeded geometry; the bands keep ~2.7x/~3.1x
+/// and fail loudly on a dead constraint that never engages).
+const RPT_TOL_SLIDER_LAM_LIN: f32 = 0.005f32
+const RPT_TOL_SLIDER_LAM_ANG: f32 = 0.002f32
+
+/// Test-side slider PERPENDICULAR anchor error (INDEPENDENT of the kernel: the
+/// anchor error projected onto the plane perpendicular to the slide axis - the
+/// slider's coincidence oracle; the FREE slide component rides through
+/// untouched, so rpt_joint_err's full distance would grow by design here).
+fn rpt_slider_perp_err(w: RigidWorld, ji: u64) -> f32 {
+    let j = w.joints[ji]
+    let ba = w.bodies[j.a]
+    let pa = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+    let var_pb = v3(0.0f32, 0.0f32, 0.0f32)
+    if j.b == RIGID_JOINT_WORLD {
+        var_pb = j.lb
+    } else {
+        let bb = w.bodies[j.b]
+        var_pb = v3_add(bb.pos, quat_rotate(bb.orient, j.lb))
+    }
+    let e = v3_sub(pa, var_pb)
+    let ep = v3_sub(e, v3_scale(j.axis, v3_dot(e, j.axis)))
+    return v3_len(ep)
+}
+
+/// Seeded prismatic-jointed-pair BUILDER: mirrors the weld builder's seeding
+/// (masses/extents/anchor-lerp/speed/misaligned-yaw/COM-at-rest split) with
+/// TWO slider additions: a seeded ARBITRARY normalized slide axis (degenerate
+/// guard -> z) and a launch direction drawn INDEPENDENT of the axis (the axial
+/// component rides the free DOF, the perpendicular component loads the
+/// coincidence rows; generic directions make BOTH row families fire without
+/// degeneracy luck). Called once per twin.
+fn rpt_slider_pair_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    let (ma, r2) = rpt_range(r, 0.5f32, 3.0f32)
+    let (mb, r3) = rpt_range(r2, 0.5f32, 3.0f32)
+    let (ha, r4) = rpt_range(r3, 0.2f32, 0.4f32)
+    let (hb, r5) = rpt_range(r4, 0.2f32, 0.4f32)
+    let (uu, r6) = rpt_range(r5, 0.35f32, 0.65f32)
+    let (speed, r7) = rpt_range(r6, 0.5f32, 2.0f32)
+    let (dx, r8) = rpt_range(r7, -1.0f32, 1.0f32)
+    let (dy, r9) = rpt_range(r8, -1.0f32, 1.0f32)
+    let (dz, r10) = rpt_range(r9, -1.0f32, 1.0f32)
+    let (ax, r11) = rpt_range(r10, -1.0f32, 1.0f32)
+    let (ay, r12) = rpt_range(r11, -1.0f32, 1.0f32)
+    let (az, r13) = rpt_range(r12, -1.0f32, 1.0f32)
+    let (yaw, r14) = rpt_range(r13, 0.0f32, 0.7853981633974483f32)
+    r = r14
+    let pa = v3(-1.0f32, 0.0f32, 0.0f32)
+    let pb = v3(1.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 1u64, pa, v3(ha, ha, ha), ma, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 2u64, pb, v3(hb, hb, hb), mb, 0.0f32, 0.0f32, 0.0f32)
+    // Seeded relative yaw on side b BEFORE the joint add: the slider locks the
+    // pair AT this misaligned pose (rot_off = conj(q_a0) (*) q_b0 carries it).
+    w.bodies[1].orient = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), yaw)
+    // Anchor at the seeded lerp between the centers (lever arms BOTH sides).
+    let anchor = v3_add(pa, v3_scale(v3_sub(pb, pa), uu))
+    // Seeded ARBITRARY slide axis, normalized (degenerate guard -> z).
+    let av = v3(ax, ay, az)
+    let al = v3_len(av)
+    let axis = if al > 1.0e-6f32 { v3_norm(av) } else { v3(0.0f32, 0.0f32, 1.0f32) }
+    assert rigid_add_prismatic_joint(mut w, 1u64, 2u64, anchor, axis)
+    // Seeded launch direction INDEPENDENT of the axis, normalized (degenerate
+    // guard), COM at rest by the mass-ratio split.
+    let dv = v3(dx, dy, dz)
+    let dl = v3_len(dv)
+    let dir = if dl > 1.0e-6f32 { v3_norm(dv) } else { v3(0.0f32, 0.0f32, 1.0f32) }
+    let vrel = v3_scale(dir, speed)
+    let mm = ma + mb
+    w.bodies[0].lin_vel = v3_scale(vrel, mb / mm)
+    w.bodies[1].lin_vel = v3_scale(vrel, -ma / mm)
+    return w
+}
+
+fn rpt_slider_pair_run(seed: u64) -> bool {
+    let wa = rpt_slider_pair_build(seed)
+    let wb = rpt_slider_pair_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let zg = v3(0.0f32, 0.0f32, 0.0f32)
+    let ma = wa.bodies[0].mass
+    let mb = wa.bodies[1].mass
+    let px0 = ma * wa.bodies[0].lin_vel.x + mb * wa.bodies[1].lin_vel.x
+    let py0 = ma * wa.bodies[0].lin_vel.y + mb * wa.bodies[1].lin_vel.y
+    let pz0 = ma * wa.bodies[0].lin_vel.z + mb * wa.bodies[1].lin_vel.z
+    let ke0 = rigid_kinetic_energy(wa)
+    let max_dp = 0.0f32
+    let max_err = 0.0f32
+    let max_align = 0.0f32
+    let max_move = 0.0f32
+    let max_slide = 0.0f32
+    let max_lam_lin = 0.0f32
+    let max_lam_ang = 0.0f32
+    let max_ke_loss = 0.0f32
+    let max_ke_gain = 0.0f32
+    let p0x = wa.bodies[0].pos.x
+    let p0y = wa.bodies[0].pos.y
+    let p0z = wa.bodies[0].pos.z
+    let t = 0u64
+    while t < 150u64 {
+        rigid_step(mut wa, dt, zg)
+        rigid_step(mut wb, dt, zg)
+        // Determinism paramount: element-wise every step (never folded hashes).
+        assert rigid_states_equal(wa, wb)
+        // Momentum drift from the INITIAL state (element-wise, cumulative).
+        let px = ma * wa.bodies[0].lin_vel.x + mb * wa.bodies[1].lin_vel.x
+        let py = ma * wa.bodies[0].lin_vel.y + mb * wa.bodies[1].lin_vel.y
+        let pz = ma * wa.bodies[0].lin_vel.z + mb * wa.bodies[1].lin_vel.z
+        let dp = std.f32.max(std.f32.abs(px - px0), std.f32.max(std.f32.abs(py - py0), std.f32.abs(pz - pz0)))
+        if dp > max_dp { max_dp = dp }
+        // PERPENDICULAR coincidence containment (the slider's oracle - the
+        // full anchor distance grows by design along the free slide DOF).
+        let e = rpt_slider_perp_err(wa, 0u64)
+        if e > max_err { max_err = e }
+        // Alignment containment (the rotational face - the rot_off lock).
+        let al = rpt_weld_ang_err(wa, 0u64)
+        if al > max_align { max_align = al }
+        // Non-vacuity face 1: the pair actually moved.
+        let mv = std.f32.max(std.f32.abs(wa.bodies[0].pos.x - p0x), std.f32.max(std.f32.abs(wa.bodies[0].pos.y - p0y), std.f32.abs(wa.bodies[0].pos.z - p0z)))
+        if mv > max_move { max_move = mv }
+        // Non-vacuity face 2: the FREE DOF genuinely travels (the slide
+        // coordinate advances - the unlimited-slide contract's prop-lane pin).
+        let j0 = wa.joints[0]
+        let ba0 = wa.bodies[j0.a]
+        let pa0 = v3_add(ba0.pos, quat_rotate(ba0.orient, j0.la))
+        let bb0 = wa.bodies[j0.b]
+        let pb0 = v3_add(bb0.pos, quat_rotate(bb0.orient, j0.lb))
+        let sc = std.f32.abs(v3_dot(v3_sub(pb0, pa0), j0.axis))
+        if sc > max_slide { max_slide = sc }
+        // Non-vacuity face 3: BOTH accumulator families genuinely fired.
+        let l0 = std.f32.abs(wa.joints[0].lam[0])
+        let l1 = std.f32.abs(wa.joints[0].lam[1])
+        let lm = std.f32.max(l0, l1)
+        if lm > max_lam_lin { max_lam_lin = lm }
+        let l3 = std.f32.abs(wa.joints[0].lam[3])
+        let l4 = std.f32.abs(wa.joints[0].lam[4])
+        let l5 = std.f32.abs(wa.joints[0].lam[5])
+        let am = std.f32.max(l3, std.f32.max(l4, l5))
+        if am > max_lam_ang { max_lam_ang = am }
+        // Energy faces: no gain beyond rounding; loss bounded.
+        let dke = rigid_kinetic_energy(wa) - ke0
+        if dke > max_ke_gain { max_ke_gain = dke }
+        if -dke > max_ke_loss { max_ke_loss = -dke }
+        t = t + 1u64
+    }
+    // Momentum: the equal-and-opposite anchor impulse delivery (ulp rounding).
+    assert max_dp < RPT_TOL_WELD_MOM
+    // PERPENDICULAR coincidence contained (band documented at the constant).
+    assert max_err < RPT_TOL_SLIDER_PERP
+    // Alignment contained (the rotational lock holds through the transient
+    // from the misaligned spawn).
+    assert max_align < RPT_TOL_WELD_ALIGN
+    // Energy: no gain beyond rounding; loss bounded (bands documented above).
+    assert max_ke_gain < RPT_TOL_WELD_KE_GAIN
+    assert max_ke_loss < RPT_TOL_WELD_KE_LOSS
+    // Non-vacuity: movement happened AND the free DOF traveled AND BOTH row
+    // families fired (bands documented at the constants).
+    assert max_move > RPT_TOL_WELD_MOVE
+    assert max_slide > RPT_TOL_SLIDER_SLIDE
+    assert max_lam_lin > RPT_TOL_SLIDER_LAM_LIN
+    assert max_lam_ang > RPT_TOL_SLIDER_LAM_ANG
+    return true
+}
+
+test "rigid prop: seeded prismatic-jointed pairs hold perpendicular coincidence AND alignment, slide freely, conserve momentum, and bound energy over seeded scenarios" {
+    assert rpt_slider_pair_run(93013u64)
+    assert rpt_slider_pair_run(94014u64)
+    assert rpt_slider_pair_run(95015u64)
+}

@@ -73,6 +73,21 @@ namespace scene.editor
 // The scripted grammar twins are `animkeyvaledit <node> <clip> <chan> <t>`
 // (opener, explicit-time addressing) and `animkeyval <node> <clip> <chan>
 // <t> <value>` (direct commit) - scenario CE.
+// BLEND-WINDOW PROPERTY EDITING (Arc D deepening part 42): 'b' cycles the
+// WEIGHT-RAMP ease mode of the blend whose window contains the scrub cursor
+// (the FIRST such descriptor in document order - the CUR readout's targeting
+// rule, so display and edit agree by construction; blends are per-NODE, so
+// no clip/channel resolution rides). The cycle walks the five-mode vocabulary
+// (LINEAR -> STEP -> IN -> OUT -> IN_OUT -> LINEAR, the 'm' idiom); the
+// commit delegates to the core applier se_blend_ease (exact-triple targeting,
+// LINEAR stores .None byte-neutral, SNAP history, refusals doc-untouched) and
+// joins the play lock (the animease uniformity precedent). The scripted
+// grammar twin is `animblendease <node> <clipA> <clipB> <mode>` (exact-triple
+// addressing) - scenario CG. This closes the blend-window property gap: ease
+// was the ONE blend property with no editing path (start/duration ride the
+// edge/body drags through se_blend_edit since parts 18/19; the identity
+// triple is create/clear-only by design). The window SHAPE still has no
+// grammar twin (se_blend_edit is drag-only) - documented follow-up.
 // QUIT GRAMMAR CLOSURE (Arc D deepening part 3): `quit` parsed but dispatched
 // NOWHERE until now (the flagged dead opcode). It now exits cleanly through
 // the app dispatch: headless scripts stop at the quit line and complete the
@@ -767,7 +782,7 @@ namespace scene.editor
 // highlights (start/mid/end lifecycle, cross-pane isolation, mid-play
 // exemption, determinism).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimBlendEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -986,6 +1001,16 @@ const SE_APP_KBD_PAGE_TREE: u64 = 136u64
 // SE_OP_ANIM_KEYVAL_OPEN, explicit-time addressing); both converge on ONE
 // handler in se_run_cmd.
 const SE_APP_ANIM_KEYVAL_OPEN: u64 = 137u64
+// Blend-window EASE-cycle entry (Arc D deepening part 42): 'b' cycles the
+// WEIGHT-RAMP ease mode of the blend whose window contains the scrub cursor
+// (the FIRST such descriptor in document order - the SAME targeting rule the
+// CUR readout's blend override rides, so display and edit agree by
+// construction; blends are per-NODE, so no clip/channel resolution is
+// involved). Sits ABOVE SE_APP_PSEUDO_BASE, so the blanket play-lock covers
+// it by default (the edit-family contract). The grammar twin is
+// `animblendease` (core opcode SE_OP_ANIM_BLENDEASE, exact-triple
+// addressing); both converge on the core applier se_blend_ease.
+const SE_APP_ANIM_BLENDEASE_CYCLE: u64 = 138u64
 /// Drag gesture kinds (DragState.kind - the marker witnesses print WORDS via
 /// se_drag_kind_label, never bare numbers).
 const SE_DRAG_KIND_NONE: u64 = 0u64
@@ -1672,6 +1697,7 @@ fn se_op_name(op: u64) -> str {
     if op == niubee.runtime.SE_OP_ANIM_CLIPSEL { return "animclip" }
     if op == niubee.runtime.SE_OP_ANIM_BLEND { return "animblend" }
     if op == niubee.runtime.SE_OP_ANIM_BLEND_CLEAR { return "animblendclear" }
+    if op == niubee.runtime.SE_OP_ANIM_BLENDEASE { return "animblendease" }
     if op == niubee.runtime.SE_OP_ANIM_ADD_LAYER { return "animaddlayer" }
     if op == niubee.runtime.SE_OP_ANIM_ADD_LAYER_CLEAR { return "animaddlayerclear" }
     if op == niubee.runtime.SE_OP_ANIM_KEY_EASE { return "animease" }
@@ -1683,6 +1709,7 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_ANIM_TRACK_CYCLE { return "animtrackcycle" }
     if op == SE_APP_ANIM_SEEK { return "animseek" }
     if op == SE_APP_ANIM_EASE_CYCLE { return "animease" }
+    if op == SE_APP_ANIM_BLENDEASE_CYCLE { return "animblendease" }
     if op == niubee.runtime.SE_OP_ANIM_HANDLE { return "animhandle" }
     if op == niubee.runtime.SE_OP_ANIM_HANDLE_CLEAR { return "animhandleclear" }
     if op == SE_APP_ANIM_HANDLE_TOGGLE { return "animhandletoggle" }
@@ -2773,6 +2800,60 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         say("[se] refused op=animease node=${node} clip=${clip} ch=${chan} reason=refused\n")?
         return niubee.runtime.SE_REFUSED
     }
+    // Blend-window EASE cycle (Arc D deepening part 42): 'b' cycles the
+    // WEIGHT-RAMP ease mode of the blend whose window contains the scrub
+    // cursor. TARGETING: the FIRST descriptor in document order whose CLOSED
+    // window [start, start+duration] contains the cursor - the SAME rule the
+    // CUR readout's blend override rides (render.blood's inside test), so
+    // display and edit agree by construction. BLENDS ARE PER-NODE (no
+    // clip/channel resolution rides - the shade paints across the row band
+    // regardless of the active clip): the selection names the owner. The
+    // commit delegates to the core applier (se_blend_ease), so persistence,
+    // LINEAR normalization, SNAP history and every refusal form match the
+    // grammar path BY CONSTRUCTION. The marker prints the mode WORDS
+    // (deterministic, grep-friendly witnesses).
+    if op == SE_APP_ANIM_BLENDEASE_CYCLE {
+        if sess.selected == niubee.runtime.SE_NO_SEL || sess.selected >= sess.doc.nodes.len() {
+            say("[se] refused op=animblendease reason=noselection\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let node = sess.doc.nodes[sess.selected].name.clone()
+        let bls = niubee.runtime.se_blends_of(sess.doc, node.clone())
+        if bls.len() == 0u64 {
+            say("[se] refused op=animblendease node=${node} reason=noblend\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let t = eui.anim_cursor
+        let found_b = false
+        let found_bi = 0u64
+        let bi = 0u64
+        while bi < bls.len() && !found_b {
+            let bl = sess.doc.blends[bls[bi]]
+            if t >= bl.start && t <= bl.start + bl.duration {
+                found_b = true
+                found_bi = bls[bi]
+            }
+            bi = bi + 1u64
+        }
+        if !found_b {
+            say("[se] refused op=animblendease node=${node} t=${niubee.runtime.se_fmt_num(t)} reason=nowin\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let bl = sess.doc.blends[found_bi]
+        let cur_mode = niubee.runtime.se_ease_mode_of(bl.ease)
+        let next_mode = niubee.runtime.se_ease_next(cur_mode)
+        // Owned copies BEFORE the mut-session commit (the borrow ends at the
+        // last read - the animease handler's field-extract shape).
+        let b_ca = bl.clip_a.clone()
+        let b_cb = bl.clip_b.clone()
+        let ok = niubee.runtime.se_blend_ease(mut sess, node.clone(), b_ca.clone(), b_cb.clone(), next_mode)
+        if ok {
+            say("[se] anim blendease node=${node} clips=${b_ca}/${b_cb} from=${se_ease_label(cur_mode)} to=${se_ease_label(next_mode)}\n")?
+            return niubee.runtime.SE_OK
+        }
+        say("[se] refused op=animblendease node=${node} clips=${b_ca}/${b_cb} reason=refused\n")?
+        return niubee.runtime.SE_REFUSED
+    }
     // ------------------------------------------------ Handle-edit twins ---
     // Arc D deepening part 11 ('h' / 'j' / arrows-while-active): the
     // free-form Bezier handle keyboard surface - the R130 sketch's "second
@@ -3504,10 +3585,23 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     //                  `animkeyvaledit` grammar twins. The rot lane's value
     //                  edit stays deferred (the quaternion-typing buffer was
     //                  investigated-and-rejected - four-component entry needs
-    //                  a new buffer mode). The blend-window properties still
-    //                  have NO edit affordance (blends carry no properties
-    //                  opener and their window BODY is deliberately not a
-    //                  drag target) - documented follow-up.
+    //                  a new buffer mode). PART 42 UPDATE: the blend-window
+    //                  PROPERTY editing LANDED its ease lane (Arc D deepening
+    //                  part 42) - the 'b' key cycles the weight-ramp ease mode
+    //                  of the blend whose window contains the scrub cursor
+    //                  (the CUR readout's document-order targeting rule), and
+    //                  the `animblendease <node> <clipA> <clipB> <mode>`
+    //                  grammar twin addresses the exact triple; both converge
+    //                  on the core applier se_blend_ease (SNAP history, LINEAR
+    //                  stores .None byte-neutral). NOTE the gap item's stale
+    //                  premise: the window BODY HAS been a drag target since
+    //                  part 19 (the BLENDBODY translate gesture - scenario AO);
+    //                  what was missing was the property path, and ease was
+    //                  the one blend property with none (start/duration ride
+    //                  the edge/body drags through se_blend_edit). The window
+    //                  SHAPE still has NO grammar twin (se_blend_edit is
+    //                  drag-only - a clear/re-add or an `animbledit` twin is
+    //                  the documented follow-up shape).
     // Play-lock: NO router exemption (unlike CLICK): the landed actions are
     // edit-family (rename / key insert), so mid-play the blanket pseudo-range
     // lock refuses reason=playing uniformly - the drag-act uniformity
@@ -5056,6 +5150,18 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         // on the core opener op. UNBOUND in the editing/hedit/lmode branches
         // (those modes own every key - the bo_edit witness pins the drop).
         v.key(ui.KeyIn.Char { ch: 118 }, ui.Mods {}, .AnimKeyValOpen) // v: edit key value at cursor
+        // Blend-window EASE cycle (Arc D deepening part 42): 'b' (98 - free:
+        // the standing bindings are a/z/y/s/n/o/f/e/r/p/k/c/t/,/./[/]/-
+        // /=/+ plus m/v/h/g; j=106 stays reserved for the hedit side flip
+        // WHILE that mode is active, investigated, no collision) cycles the
+        // WEIGHT-RAMP ease mode of the blend whose window contains the scrub
+        // cursor (the FIRST such descriptor in document order - the CUR
+        // readout's targeting rule; blends are per-NODE, so no clip/channel
+        // resolution rides). The grammar twin is `animblendease`; both
+        // converge on the core applier se_blend_ease. UNBOUND in the
+        // editing/hedit/lmode branches (those modes own every key - the
+        // bo_edit witness pins the drop).
+        v.key(ui.KeyIn.Char { ch: 98 }, ui.Mods {}, .AnimBlendEaseCycle) // b: cycle blend ease at cursor
         // Handle-edit entry (Arc D deepening part 11): 'h' (104 - free: the
         // standing bindings above plus m; j=106 stays free for the side flip
         // WHILE the mode is active) toggles the handle-edit mode on the owning
@@ -5505,6 +5611,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // Timeline-key VALUE-edit opener queues through the SAME packed FIFO
         // into the same se_run_cmd dispatch (Arc D deepening part 40).
         .AnimKeyValOpen => { st_push_act(mut s, SE_APP_ANIM_KEYVAL_OPEN, 0u64) }
+        // Blend-window EASE cycle queues through the SAME packed FIFO into
+        // the same se_run_cmd dispatch (Arc D deepening part 42).
+        .AnimBlendEaseCycle => { st_push_act(mut s, SE_APP_ANIM_BLENDEASE_CYCLE, 0u64) }
         // Handle-edit actions queue through the SAME packed FIFO into the
         // same se_run_cmd dispatch (Arc D deepening part 11): TOGGLE enters/
         // leaves the mode, SIDE flips the selected handle, NUDGE carries the

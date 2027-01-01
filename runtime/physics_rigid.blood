@@ -1809,9 +1809,10 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
         if ja.lb.x != jb.lb.x || ja.lb.y != jb.lb.y || ja.lb.z != jb.lb.z { return false }
         if ja.rest != jb.rest { return false }
         if ja.axis.x != jb.axis.x || ja.axis.y != jb.axis.y || ja.axis.z != jb.axis.z { return false }
-        // R161: the FIXED joint's orientation-offset lane joins the EVERY-lane
-        // contract (identity for every other kind - the comparison is true
-        // for them by construction, so the widening is neutral).
+        // R161/R162: the FIXED/PRISMATIC joints' orientation-offset lane joins
+        // the EVERY-lane contract (identity for every other kind - the
+        // comparison is true for them by construction, so the widening is
+        // neutral; sliders carry a NON-identity rot_off exactly like welds).
         if ja.rot_off.x != jb.rot_off.x || ja.rot_off.y != jb.rot_off.y || ja.rot_off.z != jb.rot_off.z || ja.rot_off.w != jb.rot_off.w { return false }
         let li = 0u64
         while li < 6u64 {
@@ -2853,6 +2854,19 @@ fn rb_joint_route(w: RigidWorld, ji: u64) -> u64 {
     // no dropped row. Direct-solve integration is a documented follow-up
     // (the R157/R158 rotation-subsystem stability findings govern it).
     if j.kind == RB_JOINT_FIXED { return RB_ROUTE_PHASE4 }
+    // R162 PRISMATIC ROUTING (the minimal landing's single source): the
+    // slider's FIVE rows (two perpendicular coincidence + three angular) stay
+    // OUT of the block system (PHASE4 only) - no block merge. The block gather
+    // reads BLOCK_LIN/BLOCK_ANG (absent here, so the rows are never gathered);
+    // ALL FOUR direct-solve lanes kind-filter to distance/hinge/ball in their
+    // row-set collection, and their joint_isolated gates disqualify any
+    // component a slider touches (a slider is never is_row, so it falls on the
+    // "outside the row set" side of every gate). The sequential velocity visit
+    // + position projection own every slider row at every depth - one owner per
+    // row, no double-solve, no dropped row. Direct-solve integration is a
+    // documented follow-up (the R157/R158 rotation-subsystem stability findings
+    // govern its angular half, exactly as for the weld).
+    if j.kind == RB_JOINT_PRISMATIC { return RB_ROUTE_PHASE4 }
     return RB_ROUTE_BLOCK_LIN | RB_ROUTE_BLOCK_ANG | RB_ROUTE_PHASE4
 }
 
@@ -11559,7 +11573,8 @@ fn rb_ccd_substeps(w: RigidWorld, dt: f32, gravity: Vec3) -> u64 {
 //
 // CAPACITY / FAIL-CLOSED: RIGID_MAX_JOINTS bounds the list (overflow refused
 // at add time). Add-time refusals: missing body ids, a == b (self-joint is
-// degenerate), non-positive/NaN rest (distance), zero/NaN axis (hinge).
+// degenerate), non-positive/NaN rest (distance), zero/NaN axis (hinge AND
+// prismatic - the slide axis).
 // Runtime degeneracies: coincident distance anchors (|d| <= RB_JOINT_DIST_EPS)
 // skip the row fail-safe (the constraint direction is noise-dominated there;
 // spawn-overlap territory, same contract as the concentric-sphere degenerate).
@@ -11596,6 +11611,24 @@ pub const RB_JOINT_BALL: u64 = 2u64
 /// direct-solve integration is a documented follow-up, governed by the
 /// R157/R158 rotation-subsystem stability findings).
 pub const RB_JOINT_FIXED: u64 = 3u64
+
+/// Joint discriminator: PRISMATIC / slider (R162): ONE translational DOF along
+/// the slide axis - five of the six relative DOF removed: TWO coincidence rows
+/// perpendicular to the slide axis (the world-fixed tangent basis t1/t2 of the
+/// axis lane - the hinge's basis machinery, the slide axis playing the hinge-
+/// axis role) constraining the two non-slide translations, PLUS the weld's
+/// THREE world-axis angular alignment rows verbatim (the full RELATIVE
+/// rotational lock; the rot_off lane carries the creation-time relative
+/// orientation exactly like the weld's). The slide axis is a CREATION PARAMETER
+/// (a normalized WORLD-FIXED direction - the hinge's axis-lane convention; the
+/// body-body form leaves the pair's COMMON rotation free exactly like a welded
+/// dumbbell, the world form is the fixed-axis slider idiom). No limits this
+/// stage (unlimited slide; the slide-coordinate limit lane is a documented
+/// follow-up), no motor, no spring. Rides the SEQUENTIAL velocity + position
+/// lanes only (route = PHASE4; every direct-solve lane kind-filters to
+/// distance/hinge/ball and their joint_isolated gates disqualify any component
+/// a slider touches - direct-solve integration is a documented follow-up).
+pub const RB_JOINT_PRISMATIC: u64 = 4u64
 
 /// Capacity ceiling for joints (mirrors RIGID_MAX_BODIES discipline).
 pub const RIGID_MAX_JOINTS: u64 = 64u64
@@ -12436,7 +12469,8 @@ pub const RB_VELS_BUDGET_MAX: u64 = 1024u64
 // lanes are the feature's whole parameter surface - index-aligned solver
 // loops and direct field reads beat byte-tight packing here.
 @derive(Copy) pub struct RbJoint {
-    /// Joint kind (RB_JOINT_DISTANCE / RB_JOINT_HINGE / RB_JOINT_BALL).
+    /// Joint kind (RB_JOINT_DISTANCE / RB_JOINT_HINGE / RB_JOINT_BALL /
+    /// RB_JOINT_FIXED / RB_JOINT_PRISMATIC).
     pub kind: u64
     /// Body index of side a (always a dynamic body; insertion-stable).
     pub a: u64
@@ -12448,17 +12482,21 @@ pub const RB_VELS_BUDGET_MAX: u64 = 1024u64
     pub lb: Vec3
     /// Rest length (distance joints; hinges keep 0).
     pub rest: f32
-    /// Normalized world-fixed hinge axis (distance AND ball joints keep
-    /// zero - a ball joint has no axis; its three rotational DOF are all
-    /// free).
+    /// Normalized world-fixed hinge axis (hinges carry their rotation axis;
+    /// R162 sliders carry their SLIDE AXIS here - the same world-fixed
+    /// convention, the tangent basis t1/t2 derives from it; distance, ball
+    /// AND weld joints keep zero - a ball has no axis, its three rotational
+    /// DOF are all free, and a weld's angular rows run on the fixed world
+    /// axes).
     pub axis: Vec3
-    /// R161 FIXED-joint orientation offset: the creation-time RELATIVE
+    /// R161/R162 orientation-offset lane (FIXED weld + PRISMATIC slider): the
+    /// creation-time RELATIVE
     /// orientation q_off = conj(q_a0) (*) q_b0 (body-body form) or
     /// conj(q_a0) (world form - side b IS the frozen world). The weld's
     /// angular constraint drives conj(q_a) (*) q_b toward q_off (the
     /// position lane's angular-alignment lane reads it; the velocity rows
     /// constrain omega_b == omega_a, whose integral IS this lock). Identity
-    /// for every other kind and NEVER read off the fixed path (the kind
+    /// for every other kind and NEVER read off the weld/slider path (the kind
     /// gates keep it off) - an internal constraint lane like lam/spring_bias:
     /// simulation state that rides snapshot/restore/state-equality but is
     /// NOT a feature-lane export (no setter touches it post-creation).
@@ -12471,6 +12509,11 @@ pub const RB_VELS_BUDGET_MAX: u64 = 1024u64
     /// R161 FIXED joints carry THREE angular rows (slots 3/4/5 - the full
     /// rotational lock on the world x/y/z trio; no motor row exists for the
     /// kind, so slot 5 is the third angular accumulator there).
+    /// R162 PRISMATIC joints carry TWO perpendicular coincidence rows (slots
+    /// 0/1 - the tangent basis t1/t2 of the slide axis) + the SAME three
+    /// angular rows (slots 3/4/5); slot 2 stays unused for the kind (the
+    /// weld's third coincidence row has no slider counterpart - the slide axis
+    /// is free there by contract).
     pub lam: [f32; 6] = [0.0f32; 6]
     /// B13 spring stiffness (N/m, distance joints only). 0 with `spring_d`
     /// = the rigid rod (the original row, bit-identical); either positive
@@ -13045,6 +13088,177 @@ pub fn rigid_add_fixed_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3) -
     return false
 }
 
+// ============================================================================
+// ARC B DEEPENING - STAGE R162: THE PRISMATIC (SLIDER) JOINT - THE MINIMAL
+// SEQUENTIAL LANDING (the physics gap-list #2 post-R161 - physfix's "now the
+// top MISSING kind": one translational DOF along a slide axis, five relative
+// DOF removed). This completes the common Godot joint vocabulary (the
+// SliderJoint3D face): distance + hinge + ball + weld + PRISMATIC.
+//
+// FORMULATION (composition, not new machinery): a slider IS the weld joint's
+// row set MINUS ONE coincidence row - the weld's three per-axis coincidence
+// rows become TWO coincidence rows perpendicular to the slide axis (the
+// world-fixed tangent basis t1/t2 of rb_tangent_basis(axis) - the hinge's
+// basis machinery with the slide axis playing the hinge-axis role), while the
+// THREE world-axis angular alignment rows run VERBATIM from the weld (the full
+// RELATIVE rotational lock; constraining (omega_b - omega_a) . dir = 0 on all
+// three world axes IS omega_b == omega_a, independent of the slide axis). The
+// rot_off lane carries the creation-time relative orientation exactly like the
+// weld's, and the position lane's angular-alignment projection runs verbatim
+// from the weld's. The slide axis is a CREATION PARAMETER stored in the axis
+// lane as a normalized WORLD-FIXED direction - the hinge's axis-lane convention
+// (a body-body pair's COMMON rotation stays free exactly like a welded
+// dumbbell's; the world form is the fixed-axis slider idiom - elevator,
+// drawer, piston). The slide coordinate itself is UNLIMITED this stage (the
+// limit lane is a documented follow-up); the position lane's translation
+// projection drops the slide-axis component of the anchor error so the free
+// DOF is never re-constrained (the slide coordinate rides through untouched).
+//
+// ACCUMULATOR LAYOUT (documented per kind): slots 0/1 the two perpendicular
+// coincidence rows (t1/t2), slots 3/4/5 the three angular rows (the weld's
+// slots verbatim); slot 2 UNUSED for the kind (the weld's third coincidence
+// row has no slider counterpart - the slide axis is free there by contract).
+//
+// STABILITY ASSESSMENT (MEASURED, not assumed): the slider carries ONE FEWER
+// coincidence row than the weld and the SAME angular-row family, so it engages
+// no instability class the weld did not already clear: the R157/R158 findings
+// live in the DIRECT-SOLVE lanes (untouched - routing is PHASE4 only), and the
+// sequential torque rows are the B7/R135-stable hinge shape. MEASURED faces
+// (the fixed suite's witnesses): the gravity-loaded world slider holds its
+// pose against the load with bounded energy across the full window (the weld
+// pendulum's churn caveat class is measured on this scene too - the lever-arm
+// alternation is row-structure-invariant), the kicked body-body pair converges
+// tight with momentum conserved element-wise, and the spin-kick discrimination
+// kills ALL THREE angular components (the ball's bit-exact persistence and the
+// hinge's two-component suppression are the discriminators).
+//
+// GATING (conservative by construction - the R161 weld's gates mirrored):
+//   - routing: PHASE4 ONLY (the block gather never collects slider rows);
+//   - all four direct-solve lanes kind-filter to distance/hinge/ball in their
+//     row-set collection, and their joint_isolated gates (kind-agnostic: any
+//     non-is_row joint touching a member disqualifies the component wholesale)
+//     keep every slider-adjacent component on the sequential paths;
+//   - the phase-4 / position-loop ownership skips need NO widening: a slider is
+//     never chain_skip/chain_hpos_skip-marked (its components are disqualified
+//     wholesale), so the existing kind checks leave it always-sequential.
+//
+// API: rigid_add_prismatic_joint(w, a_id, b_id, anchor, axis) - both bodies
+// share the world anchor point AND lock their creation-time relative
+// orientation; body b slides along the normalized `axis` (world-fixed).
+// rigid_add_prismatic_joint_world(w, a_id, anchor, axis) - body a slides along
+// the fixed world axis through the anchor (the elevator/drawer/piston idiom).
+// Fail-closed refusals mirror the hinge forms: capacity overflow, missing ids,
+// a == b, zero/NaN axis. NO setters (springs are distance-only, limits/motors
+// hinge-only - their setters refuse non-slider kinds fail-closed): the slider's
+// parameter surface is the creation-time axis alone; the slide LIMIT lane is a
+// documented follow-up. rot_off rides snapshot/restore/state-equality (the
+// every-lane contract already compares it) but is NOT a feature-lane export.
+//
+// NEUTRALITY (additive by construction): no shipped scene creates a slider;
+// every existing kind's code path executes unchanged (the route line sits
+// AFTER the weld check; the p2p section's loop gate is TRUE for every
+// hinge/ball/weld; the prismatic coincidence section is a NEW gated branch;
+// the angular section's widened gate is true for every weld AND slider; the
+// position lane's slide projection is FALSE for every existing kind; the
+// alignment lane's widened gate likewise). The demo output is byte-identical
+// with vs without the change (proven by the dual-leg check).
+//
+// WITNESSES (the fixed + prop suites): creation/refusal lanes (anchor
+// derivation, axis normalization, rot_off derivation, sentinel side, zero/NaN
+// axis refusal, the empty setter surface); CONVERGENCE - the gravity-loaded
+// world slider holds anchors AND orientation under load with bounded energy
+// (stability face), the perpendicular kick dies inside the deadband while the
+// axial kick rides through (the slide DOF is genuinely free), the spin kick
+// dies on ALL THREE components; the two-body kicked pair slides along its axis
+// with momentum conserved element-wise, perpendicular coincidence AND alignment
+// held every step, KE bounded, determinism twins element-wise + snapshot replay
+// identity; the seeded prop-suite pairs carry the misaligned-spawn class.
+// TEETH (recorded, mutate-fire-revert, uncached - ALL THREE VERIFIED THIS
+// STAGE): T1 gating the prismatic coincidence section out (loop bound 2 -> 0)
+// FIRES three witnesses - the world slider's combo-kick perpendicular faces,
+// the kicked pair's perpendicular-containment face, AND the drawer rail's
+// anchor-containment face (the coincidence rows are load-bearing for the
+// anchor hold under load); T2 reverting the angular section's gate to
+// FIXED-only FIRES four witnesses - the spin-kill discrimination, the world
+// slider's angular face, the kicked pair's alignment face, AND the drawer
+// rail's containment (the torque rows carry the pose against the gravity
+// lever arm); T3 removing the position lane's slide-axis projection (correcting
+// the FULL anchor error) FIRES three witnesses - the world slider's slide-
+// advance face, the kicked pair's slide-coordinate face, AND the free-fall
+// closed-form face (the lane re-coincides the anchors every step and clamps the
+// slide coordinate at the slop deadband - the unlimited-slide contract dies).
+// The fixed suite's R162 banner carries the matching per-face record.
+//
+// REMAINING LIMITS (follow-ups, re-ranked): (1) the slide-coordinate LIMIT lane
+// (min/max travel along the axis - the hinge limit lane's shape completed to a
+// translation coordinate; needs an accumulated slide-position lane); (2)
+// direct-solve integration (velocity banded + position tridiagonal - the six-
+// row weld's decomposition argument extends, but the R157/R158 rotation-
+// subsystem findings govern the angular half; K-conditioning instrumentation
+// or simultaneous position-side composition first); (3) a BODY-LOCAL slide-axis
+// option (the Godot/Bullet convention - the axis would ride body a's frame;
+// this stage ships the hinge-precedent world-fixed convention); (4) warm-start
+// carry for ALL joint kinds (the cross-step joint cache remains open - R17
+// falsified the naive carry).
+// ============================================================================
+
+/// Prismatic (slider) joint between two dynamic bodies: both share the world
+/// anchor point (converted to per-body local offsets that ride the bodies'
+/// orientations afterwards), the creation-time RELATIVE ORIENTATION locks (the
+/// rot_off lane, exactly like the weld), and body b may slide along the
+/// normalized `axis` (a WORLD-FIXED direction - the hinge's axis-lane
+/// convention). Five of the six relative DOF are removed: the two translations
+/// perpendicular to the axis AND all three rotations. Fail-closed refusals:
+/// capacity overflow, missing ids, a == b, zero/NaN axis.
+pub fn rigid_add_prismatic_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor: Vec3, axis: Vec3) -> bool {
+    if w.joints.len() >= RIGID_MAX_JOINTS { return false }
+    let al = v3_len(axis)
+    if !(al > 0.0f32) { return false }
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    let ib = rigid_index_of(w, b_id)
+    if ib is .None { return false }
+    if ia is .Some(ai) {
+        if ib is .Some(bi) {
+            if ai == bi { return false }
+            let na = v3_scale(axis, 1.0f32 / al)
+            let ba = w.bodies[ai]
+            let bb = w.bodies[bi]
+            let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
+            let lb = quat_rotate(rb_conj(bb.orient), v3_sub(anchor, bb.pos))
+            let roff = quat_mul(rb_conj(ba.orient), bb.orient)
+            w.joints.push(RbJoint { kind: RB_JOINT_PRISMATIC, a: ai, b: bi, la: la, lb: lb, rest: 0.0f32, axis: na, rot_off: roff })
+            return true
+        }
+    }
+    return false
+}
+
+/// Prismatic (slider) joint to a fixed WORLD anchor (the elevator/drawer/
+/// piston idiom): body a slides along the fixed world `axis` through the
+/// anchor point - the anchor pins the two perpendicular translations, the
+/// angular rows pin ALL rotation (side b IS the frozen world, so the common-
+/// rotation freedom collapses to zero: the body truly cannot rotate), and the
+/// slide coordinate rides the axis UNLIMITED this stage. Side b is the world
+/// sentinel (frozen infinite-mass anchor; the `lb` lane carries the WORLD
+/// point). Same refusals as the two-body form.
+pub fn rigid_add_prismatic_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3, axis: Vec3) -> bool {
+    if w.joints.len() >= RIGID_MAX_JOINTS { return false }
+    let al = v3_len(axis)
+    if !(al > 0.0f32) { return false }
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    if ia is .Some(ai) {
+        let na = v3_scale(axis, 1.0f32 / al)
+        let ba = w.bodies[ai]
+        let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
+        let roff = rb_conj(ba.orient)
+        w.joints.push(RbJoint { kind: RB_JOINT_PRISMATIC, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: anchor, rest: 0.0f32, axis: na, rot_off: roff })
+        return true
+    }
+    return false
+}
+
 /// B13 SPRING lane: configure a DISTANCE joint as a soft spring-damper
 /// (suspension/compliance idiom). `stiffness` (N/m) and `damping` (N*s/m)
 /// must both be >= 0 (NaN refused - the `!(x >= 0)` gate catches NaN with
@@ -13400,7 +13614,11 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: boo
     let (t1, t2) = rb_tangent_basis(j.axis)
     let applied = false
     let ri = 0u64
-    while (ri < 3u64) && !p2p_in_block {
+    // R162 PRISMATIC GATE: the slider does NOT ride these world-axis rows - its
+    // two coincidence rows run on the tangent basis BELOW (the slide axis plays
+    // the hinge-axis role). The gate is TRUE for every existing kind (hinge/
+    // ball/weld keep the three world-axis rows verbatim): provably neutral.
+    while (ri < 3u64) && !p2p_in_block && (j.kind != RB_JOINT_PRISMATIC) {
         let dir = if ri == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if ri == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
         // Re-read live velocities (earlier rows moved them).
         let ba = w.bodies[j.a]
@@ -13445,6 +13663,66 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: boo
             }
         }
         ri = ri + 1u64
+    }
+    // --- R162 PRISMATIC rows 0..1: point-to-point along the TANGENT BASIS
+    // perpendicular to the slide axis (the two constrained translations). The
+    // row shape is the p2p row above VERBATIM - same anchor-impulse delivery
+    // (linear + lever-arm angular terms), same effective mass (ima + imb +
+    // ang_a + ang_b), same deadband, same sign convention (lambda = -c_dot/k;
+    // +delta*dir on a, -delta*dir on b drives (v_a - v_b) . dir to zero) - with
+    // the direction pair swapped from the world x/y/z trio to (t1, t2). The
+    // slide axis itself carries NO row (that IS the free DOF); accumulator
+    // slot 2 stays unused for the kind (the weld's third coincidence row has no
+    // slider counterpart). The route never carries BLOCK_LIN for the kind, so
+    // these rows always solve HERE sequentially - single ownership. ---
+    if j.kind == RB_JOINT_PRISMATIC {
+        let pi = 0u64
+        while pi < 2u64 {
+            let dir = if pi == 0u64 { t1 } else { t2 }
+            // Re-read live velocities (earlier rows moved them).
+            let ba = w.bodies[j.a]
+            let va = v3(0.0f32, 0.0f32, 0.0f32)
+            let vb = v3(0.0f32, 0.0f32, 0.0f32)
+            if awake_a {
+                va = v3_add(ba.lin_vel, v3_cross(ba.ang_vel, r_a))
+            }
+            if awake_b {
+                let bb = w.bodies[j.b]
+                vb = v3_add(bb.lin_vel, v3_cross(bb.ang_vel, r_b))
+            }
+            let c_dot = v3_dot(v3_sub(va, vb), dir)
+            // Deadband (RB_JOINT_VEL_EPS): satisfied rows go quiet so the early
+            // exit fires instead of chasing the application-rounding floor.
+            if std.f32.abs(c_dot) > RB_JOINT_VEL_EPS {
+                let ang_a = if awake_a { rb_ang_term(ba.orient, ba.inv_inertia, r_a, dir) } else { 0.0f32 }
+                let ang_b = if awake_b { rb_ang_term(orient_b, inv_ib, r_b, dir) } else { 0.0f32 }
+                let k = ima + imb + ang_a + ang_b
+                if k > 0.0f32 {
+                    let lambda = -c_dot / k
+                    let lam_old = w.joints[ji].lam[pi]
+                    let lam_new = lam_old + lambda
+                    w.joints[ji].lam[pi] = lam_new
+                    let delta = lam_new - lam_old
+                    if delta != 0.0f32 {
+                        let jv = v3_scale(dir, delta)
+                        if awake_a {
+                            let ba2 = w.bodies[j.a]
+                            ba2.lin_vel = v3_add(ba2.lin_vel, v3_scale(jv, ima))
+                            ba2.ang_vel = v3_add(ba2.ang_vel, rb_inv_inertia_apply(ba2.orient, ba2.inv_inertia, v3_cross(r_a, jv)))
+                            w.bodies[j.a] = ba2
+                        }
+                        if awake_b {
+                            let bb2 = w.bodies[j.b]
+                            bb2.lin_vel = v3_sub(bb2.lin_vel, v3_scale(jv, imb))
+                            bb2.ang_vel = v3_sub(bb2.ang_vel, rb_inv_inertia_apply(bb2.orient, bb2.inv_inertia, v3_cross(r_b, jv)))
+                            w.bodies[j.b] = bb2
+                        }
+                        applied = true
+                    }
+                }
+            }
+            pi = pi + 1u64
+        }
     }
     // --- Hinge rows 3..4: angular about the tangent basis (perpendicular
     // to the axis): pure torque impulses, equal and opposite. ---
@@ -13530,7 +13808,14 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: boo
     // neither of which a sequential-only weld touches). HINGE rows stay
     // untouched: the kind gate below is false for every hinge (and the motor/
     // limit sections' own hinge gates keep those off for the weld too).
-    if j.kind == RB_JOINT_FIXED {
+    // R162 PRISMATIC WIDENING: the slider runs these THREE rows VERBATIM -
+    // the full RELATIVE rotational lock is slide-axis-independent (the rows
+    // constrain omega_b == omega_a, whose solution set carries the slide DOF
+    // through untouched), so the gate widens to weld OR slider. Provably
+    // neutral for every existing kind (the check is true for every weld today;
+    // sliders are the NEW kind the gate admits). Accumulator slots 3..5 match
+    // the weld's layout verbatim.
+    if (j.kind == RB_JOINT_FIXED) || (j.kind == RB_JOINT_PRISMATIC) {
         let fi = 0u64
         while fi < 3u64 {
             let dir = if fi == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if fi == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
@@ -13818,7 +14103,19 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) -> bool {
         }
         return moved
     } else {
-        let e = v3_sub(pa, pb)
+        // R162 PRISMATIC SLIDE PROJECTION: the slider's anchor error keeps its
+        // FREE slide-axis component untouched - the lane corrects ONLY the two
+        // constrained translations (project the error onto the tangent plane
+        // perpendicular to the slide axis). The correction moves both bodies
+        // along e_perp, so the slide coordinate (the error's axial component)
+        // rides through EXACTLY (a perpendicular displacement cannot change
+        // it); a settled slider that has legitimately slid far away is NOT
+        // re-constrained (its e_perp sits at the deadband while its axial
+        // component grows unbounded - the unlimited-slide contract). FALSE for
+        // every existing kind (hinge/ball/weld keep the full error vector):
+        // provably neutral.
+        let e0 = v3_sub(pa, pb)
+        let e = if j.kind == RB_JOINT_PRISMATIC { v3_sub(e0, v3_scale(j.axis, v3_dot(e0, j.axis))) } else { e0 }
         let elen = v3_len(e)
         if elen > RIGID_JOINT_SLOP {
             let corr = beta_j
@@ -13913,7 +14210,13 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) -> bool {
         // alone). HINGE-only lanes stay untouched: the kind gate below is
         // false for every hinge (has_limits is structurally false for a
         // weld anyway - no setter accepts one).
-        if j.kind == RB_JOINT_FIXED {
+        // R162 PRISMATIC WIDENING: the slider runs this alignment lane
+        // VERBATIM - its rot_off lock is the weld's creation-time relative
+        // orientation, and the anchor-preserving split rotation is slide-axis-
+        // independent (each body rotates about ITS OWN anchor; the slide
+        // coordinate is untouched by construction - the paired form keeps both
+        // anchors exactly put). Provably neutral for every existing kind.
+        if (j.kind == RB_JOINT_FIXED) || (j.kind == RB_JOINT_PRISMATIC) {
             let ba = w.bodies[j.a]
             let ob = quat_identity()
             if j.b != RIGID_JOINT_WORLD {

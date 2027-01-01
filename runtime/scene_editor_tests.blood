@@ -3525,6 +3525,163 @@ test "scene-editor: blend grammar - parse gates, strict numerics, ease words, di
     assert se_op_play_locked(SE_OP_ANIM_BLEND_CLEAR)
 }
 
+test "scene-editor: blend-ease edit - parse gates, applier semantics, weight-shape pins, idempotent no-op, undo/redo byte-exact, play-lock" {
+    // PARSE (Arc D deepening part 42): animblendease takes the node + the
+    // exact triple + the mode word - EXACTLY 5 tokens; the mode word gates
+    // against the se_ease_word whitelist at parse (unknown word = badline).
+    let c1 = se_parse_command("animblendease N alpha beta easein")
+    if c1.is_none() { assert false }
+    let k1 = c1 ?? se_cmd_new_probe()
+    assert k1.op == SE_OP_ANIM_BLENDEASE
+    assert k1.a == "N" && k1.b == "alpha" && k1.c == "beta"
+    assert k1.ease == SE_EASE_IN
+    // Every whitelist word maps 1:1 (the R127 vocabulary).
+    let cw1 = se_parse_command("animblendease N alpha beta linear")
+    if cw1.is_none() { assert false }
+    assert (cw1 ?? se_cmd_new_probe()).ease == SE_EASE_LINEAR
+    let cw2 = se_parse_command("animblendease N alpha beta step")
+    if cw2.is_none() { assert false }
+    assert (cw2 ?? se_cmd_new_probe()).ease == SE_EASE_STEP
+    let cw3 = se_parse_command("animblendease N alpha beta easeout")
+    if cw3.is_none() { assert false }
+    assert (cw3 ?? se_cmd_new_probe()).ease == SE_EASE_OUT
+    let cw4 = se_parse_command("animblendease N alpha beta easeinout")
+    if cw4.is_none() { assert false }
+    assert (cw4 ?? se_cmd_new_probe()).ease == SE_EASE_IN_OUT
+    // Badline forms (fail-closed at PARSE): arity under/over, unknown word.
+    assert se_parse_command("animblendease N alpha beta").is_none()
+    assert se_parse_command("animblendease N alpha beta easein extra").is_none()
+    assert se_parse_command("animblendease N alpha beta bogusword").is_none()
+    assert se_parse_command("animblendease N alpha").is_none()
+    // APPLIER SEMANTICS: seeded session with ONE linear blend alpha->beta
+    // over [0.5, 1.5] (the window midpoint t=1.0 carries f = 0.5 EXACTLY -
+    // every weight pin below is dyadic-exact in f32). Both clips carry a px
+    // track (alpha 0->2, beta 0->4 over 1.0s) so the shared-channel blend
+    // sampler resolves; the sampled value at the midpoint is 2 + 2*w.
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "N".clone(), "alpha".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "N".clone(), "alpha".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_key(mut s, "N".clone(), "beta".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "N".clone(), "beta".clone(), "px".clone(), 1.0f32, 4.0f32)
+    assert se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.5f32, 1.0f32, SE_EASE_LINEAR)
+    let base = se_save_text(s)
+    // Refusal forms leave the document BYTE-UNTOUCHED (the save-text witness).
+    assert !se_blend_ease(mut s, "Ghost".clone(), "alpha".clone(), "beta".clone(), SE_EASE_IN)
+    assert !se_blend_ease(mut s, "N".clone(), "ghost".clone(), "beta".clone(), SE_EASE_IN)
+    assert !se_blend_ease(mut s, "N".clone(), "alpha".clone(), "ghost".clone(), SE_EASE_IN)
+    assert !se_blend_ease(mut s, "".clone(), "alpha".clone(), "beta".clone(), SE_EASE_IN)
+    assert !se_blend_ease(mut s, "N".clone(), "".clone(), "beta".clone(), SE_EASE_IN)
+    assert !se_blend_ease(mut s, "N".clone(), "alpha".clone(), "".clone(), SE_EASE_IN)
+    // Ease above SE_EASE_MAX refuses fail-closed (the op-level gate of the
+    // one-domain rule - parse words never carry these values).
+    assert !se_blend_ease(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 5u64)
+    assert se_save_text(s) == base
+    // WEIGHT-SHAPE PINS at the window midpoint (t=1.0, f = 0.5): the edited
+    // mode reshapes the ramp through the SAME se_ease_f kernels (the
+    // creation-time ease word's post-hoc twin). alpha.px(1.0) = 2.0,
+    // beta.px(1.0) = 4.0, so the sampled value is 2 + 2*w EXACTLY.
+    let bl0 = s.doc.blends[0]
+    let w_lin = se_blend_weight(bl0, 1.0f32)
+    assert w_lin == 0.5f32
+    let v_lin = se_anim_sample_blend_at(s.doc, bl0, "px".clone(), 1.0f32)
+    if v_lin.is_none() { assert false }
+    assert (v_lin ?? 0.0f32) == 3.0f32
+    // EASE_IN: w = f*f = 0.25 -> v = 2.5.
+    assert se_blend_ease(mut s, "N".clone(), "alpha".clone(), "beta".clone(), SE_EASE_IN)
+    assert (s.doc.blends[0].ease ?? 99u64) == SE_EASE_IN
+    let v_in = se_anim_sample_blend_at(s.doc, s.doc.blends[0], "px".clone(), 1.0f32)
+    if v_in.is_none() { assert false }
+    assert (v_in ?? 0.0f32) == 2.5f32
+    // EASE_OUT: w = f*(2-f) = 0.75 -> v = 3.5.
+    assert se_blend_ease(mut s, "N".clone(), "alpha".clone(), "beta".clone(), SE_EASE_OUT)
+    let v_out = se_anim_sample_blend_at(s.doc, s.doc.blends[0], "px".clone(), 1.0f32)
+    if v_out.is_none() { assert false }
+    assert (v_out ?? 0.0f32) == 3.5f32
+    // STEP: w = 0 (the w <= 0 identity fast path returns va bit-exactly).
+    assert se_blend_ease(mut s, "N".clone(), "alpha".clone(), "beta".clone(), SE_EASE_STEP)
+    let v_step = se_anim_sample_blend_at(s.doc, s.doc.blends[0], "px".clone(), 1.0f32)
+    if v_step.is_none() { assert false }
+    assert (v_step ?? 0.0f32) == 2.0f32
+    // EASE_IN_OUT at the midpoint is the KNOWN DEGENERATE: smoothstep(0.5)
+    // = 0.5 EXACTLY, so the sampled value equals the linear read (pinned so
+    // a future kernel change fires here instead of silently shifting).
+    assert se_blend_ease(mut s, "N".clone(), "alpha".clone(), "beta".clone(), SE_EASE_IN_OUT)
+    let v_io = se_anim_sample_blend_at(s.doc, s.doc.blends[0], "px".clone(), 1.0f32)
+    if v_io.is_none() { assert false }
+    assert (v_io ?? 0.0f32) == 3.0f32
+    // IDEMPOTENT NO-OP: re-setting the SAME stored mode returns true with NO
+    // mutation and NO history entry (the se_blend_edit shape); the save text
+    // stays byte-identical.
+    let hist_before = s.hist.ops.len()
+    let saved_now = se_save_text(s)
+    assert se_blend_ease(mut s, "N".clone(), "alpha".clone(), "beta".clone(), SE_EASE_IN_OUT)
+    assert s.hist.ops.len() == hist_before
+    assert se_save_text(s) == saved_now
+    // LINEAR NORMALIZATION: setting linear on an eased blend stores .None
+    // (byte-neutral authoring) - and the save text returns BYTE-EXACTLY to
+    // the original linear baseline.
+    assert se_blend_ease(mut s, "N".clone(), "alpha".clone(), "beta".clone(), SE_EASE_LINEAR)
+    assert s.doc.blends[0].ease.is_none()
+    assert se_save_text(s) == base
+    // The explicit-linear-on-linear no-op: true, no history growth.
+    let hist_lin = s.hist.ops.len()
+    assert se_blend_ease(mut s, "N".clone(), "alpha".clone(), "beta".clone(), SE_EASE_LINEAR)
+    assert s.hist.ops.len() == hist_lin
+    // UNDO/REDO byte-exactness: the normalization entry unwinds to the
+    // IN_OUT state ELEMENT-WISE (the stored mode pin, not just text); redo
+    // re-applies the normalization (back to the linear .None state, whose
+    // save text equals the baseline byte-for-byte - the R127 shape).
+    assert se_undo(mut s)
+    assert (s.doc.blends[0].ease ?? 99u64) == SE_EASE_IN_OUT
+    assert se_redo(mut s)
+    assert s.doc.blends[0].ease.is_none()
+    assert se_save_text(s) == base
+    // SIBLING ISOLATION + FIRST-MATCH ON DUPLICATES: two blends share the
+    // walk domain; a hand-built duplicate triple (authoring refuses them,
+    // the validation gate owns hand-edits) resolves to the FIRST match.
+    let s2 = se_new()
+    assert se_add(mut s2, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_blend(mut s2, "N".clone(), "alpha".clone(), "beta".clone(), 0.5f32, 1.0f32, SE_EASE_LINEAR)
+    assert se_anim_blend(mut s2, "N".clone(), "beta".clone(), "alpha".clone(), 2.0f32, 0.5f32, SE_EASE_LINEAR)
+    // Hand-build a duplicate of the FIRST triple at index 2 (bypassing the
+    // authoring gate - the si_validate code-5 lane refuses it downstream).
+    s2.doc.blends.push(SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: 3.0f32, duration: 0.25f32, ease: .None })
+    assert se_blend_ease(mut s2, "N".clone(), "alpha".clone(), "beta".clone(), SE_EASE_IN)
+    // Only the FIRST match changed; the sibling and the duplicate stay put.
+    assert (s2.doc.blends[0].ease ?? 99u64) == SE_EASE_IN
+    assert s2.doc.blends[1].ease.is_none()
+    assert s2.doc.blends[2].ease.is_none()
+    // FULL PIPELINE through se_apply: the parsed command lands; an unknown
+    // triple refuses (rc=1); undo unwinds byte-exactly.
+    let s3 = se_new()
+    assert se_add(mut s3, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s3, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s3, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_blend(mut s3, "N".clone(), "alpha".clone(), "beta".clone(), 0.5f32, 1.0f32, SE_EASE_LINEAR)
+    let pre3 = se_save_text(s3)
+    let cmd_ok = se_parse_command("animblendease N alpha beta easeinout")
+    if cmd_ok.is_none() { assert false }
+    let rc1 = se_apply(mut s3, cmd_ok ?? se_cmd_new_probe())
+    assert rc1 == SE_OK
+    assert (s3.doc.blends[0].ease ?? 99u64) == SE_EASE_IN_OUT
+    let cmd_bad = se_parse_command("animblendease N alpha ghost easein")
+    if cmd_bad.is_none() { assert false }
+    let rc2 = se_apply(mut s3, cmd_bad ?? se_cmd_new_probe())
+    assert rc2 == SE_REFUSED
+    assert (s3.doc.blends[0].ease ?? 99u64) == SE_EASE_IN_OUT
+    let rc3 = se_apply(mut s3, se_parse_command("undo") ?? se_cmd_new_probe())
+    assert rc3 == SE_OK
+    assert se_save_text(s3) == pre3
+    // Play-lock membership: the blend-ease op joins the lock (the animease
+    // uniformity precedent - reshaping a weight ramp mid-play is authoring).
+    assert se_op_play_locked(SE_OP_ANIM_BLENDEASE)
+}
+
 test "scene-editor: si_validate code 5 gates every malformed-blend form fail-closed" {
     // Clean doc with a VALID blend: zero diagnostics (the code-5 loop is a
     // no-op for well-formed data; the clips stay clean too - codes never

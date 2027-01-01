@@ -5824,6 +5824,38 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
 //     hx=4 divisor path now carries ground-truth witnesses (GTT_JPG_C411*
 //     in the test data; the distinct C411 prefix keeps the two taxonomies
 //     separable from the house h2v1 "411" family).
+//     Part 38 CLOSED the exotic-mix LANE-COVERAGE gap the part-37 arc left
+//     open: the R161 exotic mixes (X31=Y(3,1) hx=3 / X12=Y(1,2) 4:4:0 /
+//     XMIX=Y(2,1)+Cb(1,2)+Cr(1,1) asymmetric mixed maxima) now carry
+//     ground-truth witnesses on ALL FOUR lanes (baseline stayed part 37's;
+//     this part adds SOF2/SOF9/SOF10 - GTT_JPG_PROG_*/GTT_JA9_*/GTT_JA10_*
+//     in the test data; Pillow's GT is byte-identical across lanes per
+//     mix/face - measured - so the lane tests assert the part-37 GT
+//     constants and the cross-lane tests pin the identity). TWO findings
+//     rode along: (A) DEFECT A - FOUND + FIXED here (the one code change of
+//     this part, flagged loudly): cjpeg's progressive encoder OMITS from AC
+//     scans every DCT block whose pixel footprint lies ENTIRELY outside the
+//     image (the partial-MCU padding blocks of a non-multiple grid - only
+//     reachable via exotic sampling like X31's hx=3); Blood's progressive AC
+//     walks lacked the omission -> span overruns (SOF2 TRUNC / SOF10 E_ARITH)
+//     AND silent pixel corruption (the SOF10 flat face returned ok=true with
+//     768/4096 bytes wrong). The fix: monotone-suffix break guards in the
+//     three progressive AC walks (see the arithmetic AC_first site's full
+//     measured-contract note); DC scans keep the padded grid and the
+//     sequential lanes are untouched; every pre-existing progressive witness
+//     has an MCU-multiple grid, so the gate never fires for them (suite-
+//     verified neutrality). Post-fix X31 decodes on all four lanes at the
+//     baseline band with bit-exact flat faces + four-way cross-lane identity.
+//     (B) DEFECT B - FOUND, DOCUMENTED, NOT FIXED (follow-up item): the X12/
+//     XMIX progressive lanes (SOF2/SOF10) carry a coefficient-level deviation
+//     from the NEAREST-neighbor ground truth (djpeg -nosmooth: max 65/156 vs
+//     <=2 on baseline/SOF9), localized to AC coefficients near the chroma
+//     edges in the MCU-row-0 region, visit-order-independent, DC-exact,
+//     ABSENT from the standard families (4:2:0 within max 1 of its nosmooth
+//     reference; 4:1:1 BASE==PROG byte-identical - measured); the SOF2/SOF10
+//     quadrant bands (77/156 vs baseline 75/122) include it - a future fix
+//     should collapse them toward the baseline bands (re-base then). Full
+//     mechanism notes: the test-data PART 38 banner.
 //   - Restart-interval oracle coverage: CLOSED on every lane (the earlier
 //     "NO ground-truth witness on the HUFFMAN lane" framing that used to sit
 //     here was STALE - it predated part 29's landing; comment-only correction,
@@ -7820,6 +7852,28 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                     let cidx = asel_c[0]
                     let comp = comps[cidx]
                     let atbl = comp.ta.to_u64()
+                    // PART 38 DEFECT-A FIX (measured contract - the R161 exotic
+                    // X31 hx=3 asset on the progressive lanes): cjpeg's
+                    // progressive encoder OMITS from AC scans every DCT block
+                    // whose pixel footprint lies ENTIRELY outside the image
+                    // (the partial-MCU padding blocks of a non-MCU-multiple
+                    // grid). Measured: the X31 progressive bitstreams fit this
+                    // reduced block set byte-exactly (a faithful walk simulation
+                    // overruns the AC span without the skip, fits with zero
+                    // slack with it), while DC scans keep the FULL padded grid
+                    // (the interleaved DC scan's symbol count proves it) and
+                    // the sequential lanes encode padded MCUs (X31_JA9/baseline
+                    // decode correctly without any skip). The skipped set is a
+                    // suffix of each MCU's block rows/columns (monotone in
+                    // pbx/pby), so breaking at the first out-of-image index
+                    // keeps the visit order in sync. GATE SCOPE: AC scans ONLY,
+                    // progressive lanes ONLY (this branch + the AC_refine
+                    // branch below + the Huffman progressive lane); SOF9/
+                    // baseline must NOT skip. Every pre-existing progressive
+                    // witness has an MCU-multiple grid, so the gate never fires
+                    // for them (suite-verified neutrality).
+                    let psx = hmax / comp.hx
+                    let psy = vmax / comp.vy
                     let pmcu = 0u64
                     while pmcu < atot_mcu {
                         if dri > 0u64 && pmcu > 0u64 && pmcu % dri == 0u64 {
@@ -7833,8 +7887,14 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                         let pmy = pmcu / amxn
                         let pbr = 0u64
                         while pbr < comp.vy {
+                            if (pmy * comp.vy + pbr) * 8u64 * psy >= fh {
+                                break
+                            }
                             let pbc = 0u64
                             while pbc < comp.hx {
+                                if (pmx * comp.hx + pbc) * 8u64 * psx >= fw {
+                                    break
+                                }
                                 let pbx = pmx * comp.hx + pbc
                                 let pby = pmy * comp.vy + pbr
                                 let boff = prog_off[cidx] + (pby * prog_bx[cidx] + pbx) * 64u64
@@ -7940,6 +8000,12 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                     let atbl = comp.ta.to_u64()
                     let p1 = 1i64 << aal.to_i64()
                     let m1 = 0i64 - (1i64 << aal.to_i64())
+                    // PART 38 DEFECT-A FIX: progressive AC scans omit the
+                    // entirely-out-of-image blocks (see the AC_first branch's
+                    // full note above); the skip set is a monotone suffix, so
+                    // the break guards below keep the visit order in sync.
+                    let psx = hmax / comp.hx
+                    let psy = vmax / comp.vy
                     let pmcu = 0u64
                     while pmcu < atot_mcu {
                         if dri > 0u64 && pmcu > 0u64 && pmcu % dri == 0u64 {
@@ -7953,8 +8019,14 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                         let pmy = pmcu / amxn
                         let pbr = 0u64
                         while pbr < comp.vy {
+                            if (pmy * comp.vy + pbr) * 8u64 * psy >= fh {
+                                break
+                            }
                             let pbc = 0u64
                             while pbc < comp.hx {
+                                if (pmx * comp.hx + pbc) * 8u64 * psx >= fw {
+                                    break
+                                }
                                 let pbx = pmx * comp.hx + pbc
                                 let pby = pmy * comp.vy + pbr
                                 let boff = prog_off[cidx] + (pby * prog_bx[cidx] + pbx) * 64u64
@@ -8236,6 +8308,13 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                     let comp = comps[cidx]
                     let phx = comp.hx
                     let pvy = comp.vy
+                    // PART 38 DEFECT-A FIX: progressive AC scans omit the
+                    // entirely-out-of-image blocks (see the arithmetic lane's
+                    // AC_first branch for the full measured-contract note);
+                    // the skip set is a monotone suffix, so the break guards
+                    // below keep the visit order in sync.
+                    let psx = hmax / comp.hx
+                    let psy = vmax / comp.vy
                     let act = dhts[pakt]
                     let pmcu = 0u64
                     while pmcu < ptot_mcu {
@@ -8259,8 +8338,14 @@ fn jpeg_decode_inner(bytes: [u8], mut err: u64) -> Option<JpegImage> {
                         let pmy = pmcu / pmxn
                         let pbr = 0u64
                         while pbr < pvy {
+                            if (pmy * pvy + pbr) * 8u64 * psy >= fh {
+                                break
+                            }
                             let pbc = 0u64
                             while pbc < phx {
+                                if (pmx * phx + pbc) * 8u64 * psx >= fw {
+                                    break
+                                }
                                 let pbx = pmx * phx + pbc
                                 let pby = pmy * pvy + pbr
                                 let boff = prog_off[cidx] + (pby * prog_bx[cidx] + pbx) * 64u64

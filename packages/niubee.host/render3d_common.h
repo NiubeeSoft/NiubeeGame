@@ -5034,6 +5034,35 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
 /// assumption matches the lane. Prefer the hd_set_skin_texture wrapper.
 int nh3d_set_skin_texture(const Nh3dHost *h, int enabled);
 
+/// Arc C deepening part 33 (slot-consumption shading-model feature on the
+/// deferred lanes): the SKINNING-lane EMI-slot CONSUMPTION gate setter (module
+/// state; DEFAULT OFF = byte-inert). Sibling entry (additive-only discipline -
+/// the nh3d_set_skin_texture / R112 emission / R134 unlit precedents: a NEW
+/// symbol rather than growing an existing signature; no call site or ABI
+/// changes). CONSUMPTION: ON makes fs_skin multiply the emission factor triplet
+/// (MatU er/eg/eb) by the EMI slot texel at the skinned vertex's uv (the
+/// fs_mesh_pbr EMI construction verbatim - ONE sample feeds all three channels,
+/// emv = factor x texel.rgb); OFF (the DEFAULT) keeps fs_skin's emission path
+/// byte-identical to the pre-part-33 stage. NEUTRALITY (two layers): (i) the
+/// emislot gate (the renamed SkinU pad2 slot @104, NO size change) skips the EMI
+/// sample ENTIRELY when OFF - the default state performs ZERO new GPU work and
+/// the output is value-for-value the pre-part-33 body (the part-10 texon-gate
+/// precedent); (ii) the white-default EMI texel (emt.rgb = 1) reduces the
+/// multiply to emv IEEE-exactly even when the gate is ON. The gate is ORTHOGONAL
+/// to the texon gate (atlas consumption) and to the material setters. The base
+/// skin bind group captures the EMI slot view at binding 7 + the effective EMI
+/// slot sampler at binding 8 and JOINS nh3d_slot_rebuild as the thirteenth
+/// capture site (REAL slot-view participation - a kind-3 swap recaptures it).
+/// The alpha/uv1 sibling variants SHARE the extended layout but declare only
+/// bindings 0-6 (the extra entries are unused-by-those-shaders legal WebGPU, the
+/// PBR lane's 13-entry precedent). FAIL-CLOSED REFUSALS (documented rc form):
+/// NULL host/device/queue, or `enabled` outside {0, 1} (the nh3d_set_material_pbr
+/// convention) -> rc 1 with NO state mutation and NO GPU work. NO invalidation
+/// clear (consumption, not contents - the R103/R104 rationale). Returns 0 on
+/// success, 1 on refusal. Single-threaded-main assumption matches the lane.
+/// Prefer the hd_set_skin_emi_slot wrapper.
+int nh3d_set_skin_emi_slot(const Nh3dHost *h, int enabled);
+
 /// Arc C deepening part 25 (skinned-as-caster): render the skinning COMPUTE
 /// lane's OUTPUT into ONE slot's shadow target as a depth caster - the
 /// standing gap post-R150 ("skinned-as-caster (skin lane outside the shadow

@@ -1712,6 +1712,33 @@ int nh3d_set_skin_texture_3d(int enabled) {
     return nh3d_set_skin_texture(&h, enabled);
 }
 
+/// Arc C deepening part 33 (slot-consumption shading-model feature on the
+/// deferred lanes): the SKINNING-lane EMI-slot CONSUMPTION gate setter wrapper
+/// (module state; DEFAULT OFF = byte-inert). Same g_ctx fill shape as the
+/// nh3d_set_skin_texture_3d wrapper above (FIELD-NAME NOTE, the round-102
+/// lesson: this linux context carries ow/oh (int), cast to u32 - the Windows
+/// context uses client_w/client_h instead). `enabled`: 0 = off, 1 = on (other
+/// values refused - the nh3d_set_material_pbr convention). NO invalidation clear
+/// (consumption, not contents). Returns 0 on success, 1 on refusal (unready
+/// host, out-of-domain enabled). The sign-off contract lives in
+/// render3d_common.h's part-33 section. ADDITIVE ONLY - no existing symbol
+/// changes. PATTERN-VERIFIED against host.m/host_win.c; NOT COMPILED on this
+/// macOS arm64 host (the standing win/linux gap - documented honestly).
+int nh3d_set_skin_emi_slot_3d(int enabled) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_set_skin_emi_slot(&h, enabled);
+}
+
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // Same g_ctx fill shape as the R96-R112 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson: this linux context carries ow/oh (int) - verified against

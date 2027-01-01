@@ -13487,3 +13487,299 @@ cmp "$WORK/cf_inter_run1.json" "$WORK/cf_inter.json" || { echo "FAIL: scenario C
 cmp "$WORK/runCF/scene_editor.bmp" "$WORK/runCFb/scene_editor.bmp" || { echo "FAIL: scenario CF BMP not deterministic across runs"; exit 1; }
 cmp "$WORK/runCF3/scene_editor.bmp" "$WORK/runCF3b/scene_editor.bmp" || { echo "FAIL: scenario CF3 BMP not deterministic across runs"; exit 1; }
 echo "scenario CF green (duplicate-time resolution: animease+animkeyval+animhandle all take the LAST duplicate (element-wise JSON pins, sibling untouched), undo x3 byte-restores, animhandleclear takes the setter's slot + second clear byte-neutral, interactive 'm' owning-key walk converges on the grammar path (second press from=step proves the LAST-key read), determinism (JSON + BMP))"
+
+# ---------------------------------------------------------------
+# Scenario CG (Arc D deepening part 42): BLEND-WINDOW PROPERTY EDITING -
+# the editkeyval gap-list item ("Blend-window property editing - still no
+# affordance") landing its ease lane. FINDINGS THAT SHAPED THE STAGING:
+# the BODY hit region the gap note demanded was ALREADY BUILT by part 19
+# (the BLENDBODY translate gesture - scenario AO; the note's premise was
+# stale), and start/duration already ride the edge/body drags through
+# se_blend_edit - so the one blend property with NO editing path was the
+# WEIGHT-RAMP EASE (settable only at creation). CG lands: ONE new core
+# applier (se_blend_ease - exact-triple targeting mirroring se_blend_edit,
+# SNAP history, LINEAR stores .None byte-neutral, element-wise idempotent
+# no-op) + ONE new grammar op (`animblendease <node> <clipA> <clipB>
+# <mode>`, the se_ease_word whitelist at parse) + the 'b' interactive twin
+# (cycle the FIRST document-order blend whose CLOSED window contains the
+# scrub cursor - the CUR readout's targeting rule, so display and edit
+# agree by construction; blends are per-NODE, no clip/channel resolution).
+# Both paths converge on se_blend_ease BY CONSTRUCTION. CG1: the grammar
+# commit moves the ease (JSON fragment witness "ease":2), undo restores
+# byte-exactly, determinism rerun. CG2: the LINEAR normalization round-trip
+# - easein then linear returns the save BYTE-IDENTICALLY to the linear seed
+# (the R127 omit_empty shape), and linear-on-linear is a no-op (no history
+# entry - the oracle pins the count; the app witnesses the save identity).
+# CG3: the INTERACTIVE 'b' twin - `key 98` injection drives the real
+# binding; the committed document cmps against the grammar path setting the
+# SAME mode (convergence), and the full five-press cycle (LINEAR->STEP->IN->
+# OUT->IN_OUT->LINEAR) returns the save byte-identically to the seed (the
+# cycle's last step normalizes Some(4)->.None, witnessed by the JSON).
+# CG4: the refusal battery - unknown-node/wrong-triple refusals, bad-mode-
+# word AND arity badlines, the nowin form (cursor outside every window),
+# the noblend form (selected node owns no blend), the play-lock freeze
+# (grammar AND 'b' both refuse reason=playing mid-play) - every refusal
+# leaves the doc untouched (pre == post cmp) and strict mode turns them
+# into a failing exit code. CG-pixels: the CUR readout's position-pinned
+# pixel witness - at cursor t=1.0 inside window [0.5,1.5] the linear state
+# reads V:3 while the easein state reads V:2.5 (the oracle-pinned blended
+# values 2+2*w at w=0.5/0.25): the timeline row band y[378,390) x[640,956)
+# differs by EXACTLY the measured 105 bytes, and the FULL-FRAME diff equals
+# the row diff (the edit touches NOTHING but the readout digits - the shade,
+# markers and chrome stay byte-identical), determinism rerun byte-identical.
+# NEUTRALITY: the control run (seed + select + seek, zero ease invocations)
+# saves byte-identically to the seed-only state; every non-CG scenario stays
+# byte-identical under the HEAD-vs-current binary diff (the feature is
+# additive by construction - a new opcode, a previously-unbound key, and a
+# parse branch for a previously-badline word).
+# TEETH (mutation targets, verified red-then-reverted): (1) drop the
+# SE_OP_ANIM_BLENDEASE dispatch branch in se_apply -> the grammar line falls
+# through to the catch-all refusal (cg_gram's ok marker vanishes, rc=1
+# fires); (2) drop the window-containment gate in the 'b' handler (target
+# blends[0] unconditionally) -> cg_nowin's nowin refusal vanishes (the press
+# cycles the wrong blend instead) - both restored green.
+# ---------------------------------------------------------------
+cat > "$WORK/cg.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save SCENE_CGPRE
+select 0
+animseek 1.0
+animblendease Box walk run easein
+save SCENE_CG1
+undo
+save SCENE_CGUNDO
+animblendease Box walk run easein
+animblendease Box walk run linear
+save SCENE_CGNORM
+EOF
+cat > "$WORK/cgref.script" <<EOF
+new
+add Box _ 0 0 0
+add Box2 _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save SCENE_CGREFPRE
+select 0
+animseek 1.0
+animblendease Ghost walk run easein
+animblendease Box noclipsuch run easein
+animblendease Box walk run bogusword
+animblendease Box walk run
+animblendease Box walk run easein extra
+animseek 0.0
+key 98
+select 1
+key 98
+play
+animblendease Box walk run easein
+key 98
+stop
+save SCENE_CGREF
+EOF
+cat > "$WORK/cgctrl.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+save SCENE_CGCTRL
+EOF
+cat > "$WORK/cginter.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+key 98
+save SCENE_CGINTER
+EOF
+cat > "$WORK/cgcycle.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save SCENE_CGCYCLEPRE
+select 0
+animseek 1.0
+key 98
+key 98
+key 98
+key 98
+key 98
+save SCENE_CGCYCLE
+EOF
+# NOTE: SCENE_CGREFPRE must be substituted BEFORE SCENE_CGREF (the shorter
+# token is a prefix of the longer one - order matters, the K scenario's lesson).
+sed -i '' -e "s|SCENE_CGREFPRE|$WORK/cgref_pre.json|" -e "s|SCENE_CGREF|$WORK/cgref.json|" -e "s|SCENE_CGPRE|$WORK/cg_pre.json|" -e "s|SCENE_CGUNDO|$WORK/cg_undo.json|" -e "s|SCENE_CG1|$WORK/cg1.json|" -e "s|SCENE_CGNORM|$WORK/cg_norm.json|" -e "s|SCENE_CGCTRL|$WORK/cg_ctrl.json|" -e "s|SCENE_CGINTER|$WORK/cg_inter.json|" -e "s|SCENE_CGCYCLEPRE|$WORK/cg_cycle_pre.json|" -e "s|SCENE_CGCYCLE|$WORK/cg_cycle.json|" "$WORK/cg.script" "$WORK/cgref.script" "$WORK/cgctrl.script" "$WORK/cginter.script" "$WORK/cgcycle.script" 2>/dev/null || sed -i -e "s|SCENE_CGREFPRE|$WORK/cgref_pre.json|" -e "s|SCENE_CGREF|$WORK/cgref.json|" -e "s|SCENE_CGPRE|$WORK/cg_pre.json|" -e "s|SCENE_CGUNDO|$WORK/cg_undo.json|" -e "s|SCENE_CG1|$WORK/cg1.json|" -e "s|SCENE_CGNORM|$WORK/cg_norm.json|" -e "s|SCENE_CGCTRL|$WORK/cg_ctrl.json|" -e "s|SCENE_CGINTER|$WORK/cg_inter.json|" -e "s|SCENE_CGCYCLEPRE|$WORK/cg_cycle_pre.json|" -e "s|SCENE_CGCYCLE|$WORK/cg_cycle.json|" "$WORK/cg.script" "$WORK/cgref.script" "$WORK/cgctrl.script" "$WORK/cginter.script" "$WORK/cgcycle.script"
+mkdir -p "$WORK/runCG" "$WORK/runCGref" "$WORK/runCGctrl" "$WORK/runCGinter" "$WORK/runCGcycle"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cg.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCG" "$APP" > "$WORK/cg.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cgref.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCGref" "$APP" > "$WORK/cgref.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cgctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCGctrl" "$APP" > "$WORK/cgctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cginter.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCGinter" "$APP" > "$WORK/cginter.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cgcycle.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCGcycle" "$APP" > "$WORK/cgcycle.out" 2>&1
+# CG1: the grammar commit moves the ease; undo restores byte-exactly.
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.5,"duration":1.0}\]' "$WORK/cg_pre.json" || { echo "FAIL: scenario CG pre-edit blend not persisted linear (no ease field)"; cat "$WORK/cg_pre.json"; exit 1; }
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.5,"duration":1.0,"ease":2}\]' "$WORK/cg1.json" || { echo "FAIL: animblendease commit not persisted at ease=2 (EASE_IN)"; cat "$WORK/cg1.json"; exit 1; }
+grep -q "^\[se\] ok line=[0-9]* op=animblendease" "$WORK/cg.out" || { echo "FAIL: scenario CG animblendease ok marker missing"; exit 1; }
+cmp "$WORK/cg_pre.json" "$WORK/cg_undo.json" || { echo "FAIL: scenario CG undo did not restore the pre-edit document byte-exactly"; exit 1; }
+# CG2: the LINEAR normalization round-trip - easein then linear returns the
+# save byte-identically to the linear seed (omit_empty), and the explicit
+# linear word never writes a field.
+cmp "$WORK/cg_pre.json" "$WORK/cg_norm.json" || { echo "FAIL: CG normalization round-trip not byte-identical to the linear seed"; exit 1; }
+if grep -q 'ease":' "$WORK/cg_norm.json"; then echo "FAIL: CG normalized blend emitted an ease field (omit_empty broken)"; exit 1; fi
+# CG3: the interactive 'b' twin converges on the grammar path (both set STEP
+# from LINEAR at the same cursor); the full five-press cycle returns the save
+# byte-identically to the seed (the last step normalizes Some(4)->.None).
+grep -q "^\[se\] anim blendease node=Box clips=walk/run from=linear to=step" "$WORK/cginter.out" || { echo "FAIL: scenario CG interactive 'b' marker missing"; grep "\[se\] anim" "$WORK/cginter.out"; exit 1; }
+cat > "$WORK/cgstep.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+animblendease Box walk run step
+save $WORK/cg1_step.json
+EOF
+mkdir -p "$WORK/runCGstep"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cgstep.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCGstep" "$APP" > "$WORK/cgstep.out" 2>&1
+cmp "$WORK/cg_inter.json" "$WORK/cg1_step.json" || { echo "FAIL: interactive 'b' commit != grammar animblendease path (byte mismatch)"; exit 1; }
+cmp "$WORK/cg_cycle_pre.json" "$WORK/cg_cycle.json" || { echo "FAIL: five-press 'b' cycle did not return the save byte-identically to the seed"; exit 1; }
+grep -c "^\[se\] anim blendease node=Box clips=walk/run from=" "$WORK/cgcycle.out" | grep -q "^5$" || { echo "FAIL: scenario CG cycle expected 5 ease markers"; exit 1; }
+grep -q "from=easeinout to=linear" "$WORK/cgcycle.out" || { echo "FAIL: scenario CG cycle final wrap marker missing"; exit 1; }
+# CG4: the refusal battery - forms witnessed, doc untouched, strict exit.
+grep -q "^\[se\] refused op=animblendease node=Box2 reason=noblend" "$WORK/cgref.out" || { echo "FAIL: scenario CG noblend refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=animblendease node=Box t=0 reason=nowin" "$WORK/cgref.out" || { echo "FAIL: scenario CG nowin refusal missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animblendease Box walk run bogusword" "$WORK/cgref.out" || { echo "FAIL: scenario CG bad-mode-word badline missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animblendease Box walk run$" "$WORK/cgref.out" || { echo "FAIL: scenario CG arity-underflow badline missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animblendease Box walk run easein extra" "$WORK/cgref.out" || { echo "FAIL: scenario CG arity-overflow badline missing"; exit 1; }
+NPLAY=$(grep -c "^\[se\] refused op=animblendease reason=playing" "$WORK/cgref.out")
+[ "$NPLAY" = "2" ] || { echo "FAIL: scenario CG expected 2 play-lock refusals (grammar + 'b'), got $NPLAY"; exit 1; }
+cmp "$WORK/cgref_pre.json" "$WORK/cgref.json" || { echo "FAIL: scenario CG refusals left a trace in the saved document"; exit 1; }
+# The semantic refusals (unknown node / wrong triple) print the generic
+# rc=1 drain form (the app layer routes them through se_apply).
+grep -q "^\[se\] refused line=[0-9]* op=animblendease rc=1" "$WORK/cgref.out" || { echo "FAIL: scenario CG animblendease semantic refusal missing"; exit 1; }
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cgref.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCGref" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cgrefstrict.out" 2>&1
+CGSTRICT_RC=$?
+set -e
+[ "$CGSTRICT_RC" != "0" ] || { echo "FAIL: scenario CG strict mode did not fail on refusals"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cg.out" || { echo "FAIL: scenario CG not green"; tail -5 "$WORK/cg.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cginter.out" || { echo "FAIL: scenario CG interactive run not green"; exit 1; }
+# Neutrality: the control run (zero ease invocations) saves byte-identically
+# to the seed-only state (select/seek never touch the blend list).
+cmp "$WORK/cg_pre.json" "$WORK/cg_ctrl.json" || { echo "FAIL: CG control run diverged from the seed state (select/seek leaked?)"; exit 1; }
+# CG-pixels: the CUR readout's position-pinned probe. At cursor t=1.0 inside
+# window [0.5,1.5] the linear state reads V:3 while the easein state reads
+# V:2.5 (the oracle-pinned blended values at w=0.5/0.25). MEASURED on the
+# binary first, then pinned: the timeline row band y[378,390) x[640,956)
+# differs by EXACTLY 105 bytes, and the full-frame diff EQUALS the row diff
+# (the edit touches nothing but the readout digits).
+cat > "$WORK/cglin.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+EOF
+cat > "$WORK/cgeased.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+animblendease Box walk run easein
+EOF
+mkdir -p "$WORK/runCGlin" "$WORK/runCGeased"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cglin.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCGlin" "$APP" > "$WORK/cglin.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cgeased.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCGeased" "$APP" > "$WORK/cgeased.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cglin.out" || { echo "FAIL: scenario CG-pixels linear leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cgeased.out" || { echo "FAIL: scenario CG-pixels eased leg not green"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def rows(path, y0, y1, x0, x1):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0*3 : base + x1*3]
+    return bytes(out)
+lin = work + "/runCGlin/scene_editor.bmp"
+eas = work + "/runCGeased/scene_editor.bmp"
+# CUR readout row (timeline y 378..390): linear shows V:3, easein shows
+# V:2.5 - different glyphs, different pixels (the measured 105-byte diff).
+cur_l = rows(lin, 378, 390, 640, 956)
+cur_e = rows(eas, 378, 390, 640, 956)
+assert cur_l != cur_e, "CUR readout identical across ease states (readout override inert?)"
+row_diff = sum(1 for i in range(len(cur_l)) if cur_l[i] != cur_e[i])
+fa = open(lin, 'rb').read()
+fb = open(eas, 'rb').read()
+full_diff = sum(1 for i in range(min(len(fa), len(fb))) if fa[i] != fb[i])
+print("CG CUR row diff=%d full-frame diff=%d" % (row_diff, full_diff))
+assert row_diff == 105, "CUR row diff wrong (expected the measured 105, got %d)" % row_diff
+assert full_diff == row_diff, "full-frame diff escaped the CUR row region (leak? %d vs %d)" % (full_diff, row_diff)
+PYEOF
+CGP_RC=$?
+set -e
+[ "$CGP_RC" = "0" ] || { echo "FAIL: scenario CG-pixels readout probe"; exit 1; }
+# Determinism: the CG1 + pixel-leg reruns byte-identical (JSON + BMP).
+cp "$WORK/cg1.json" "$WORK/cg1_run1.json"
+mkdir -p "$WORK/runCGb" "$WORK/runCGlin2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cg.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCGb" "$APP" > "$WORK/cgb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cglin.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCGlin2" "$APP" > "$WORK/cglin2.out" 2>&1
+cmp "$WORK/cg1_run1.json" "$WORK/cg1.json" || { echo "FAIL: scenario CG saved JSON not deterministic across runs"; exit 1; }
+cmp "$WORK/runCG/scene_editor.bmp" "$WORK/runCGb/scene_editor.bmp" || { echo "FAIL: scenario CG BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/runCGlin/scene_editor.bmp" "$WORK/runCGlin2/scene_editor.bmp" || { echo "FAIL: scenario CG-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario CG green (blend-window property editing: grammar commit + undo byte-exact, LINEAR normalization round-trip byte-identical, interactive 'b' twin converges on the grammar path, five-press cycle returns to the linear seed, refusal battery (noblend/nowin/badline x3/semantic rc=1/play-lock x2) doc-untouched + strict exit, CUR readout pixel probe (105-byte confined diff, V:3 vs V:2.5), neutrality control, determinism (JSON + BMP))"
