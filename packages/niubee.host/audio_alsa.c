@@ -72,6 +72,14 @@
 // completes while the state machine holds g_lock), then drain + close the
 // pcm handle - the spec's "signal, join, drain, free" verbatim.
 
+// glibc hides POSIX/GNU declarations (notably nanosleep) under -std=c11
+// strict ANSI; expose them on Linux only. macOS/clang already exposes them
+// by default, and the W3 harness must compile warning-clean under -Werror on
+// both toolchains (CI gcc caught this; the clang dev box did not).
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>

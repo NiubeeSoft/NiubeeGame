@@ -35,12 +35,16 @@
 //      no-op; capture tap refuses on a non-null backend.
 //
 // Build (any platform):
-//   cc -std=c11 -Wall -Wextra -Werror -O1 -o test_audio_alsa test_audio_alsa.c \
+//   cc -std=c11 -Wall -Wextra -Werror -O1 -o test_audio_alsa test_audio_alsa.c
 //      audio_alsa.c audio_common.c -ldl -lpthread
 //   (macOS: drop -ldl/-lpthread if the SDK lacks the stubs - both live in
 //   libSystem there.)
 // Run: ./test_audio_alsa   (prints per-pin PASS/FAIL lines; exits non-zero on
 // any failure; final line is the greppable "ALL GREEN" contract flag)
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
