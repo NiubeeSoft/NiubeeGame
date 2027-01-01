@@ -140,9 +140,15 @@ namespace niubee.runtime
 //   landed part 14 (R138) and every slot texture its own sampler in part 17
 //   (gltf_mat_slots_wire wires both; the sw3d entries consume them through the
 //   generalized sw_tex_rgba). The GPU lane landed per-texture sampler objects
-//   in the shader arc (R139). The HOST upload lane still samples with its
-//   fixed LINEAR/LINEAR + repeat sampler; host-side sampler application is a
-//   documented follow-up (would need a host-side sampler parameter).
+//   in the shader arc (R139). The HOST lane's FIXED shared sampler is
+//   CLAMP_TO_EDGE + LINEAR/LINEAR - the wrap sentinel defaults to
+//   clamp-to-edge, NOT repeat (pinned by the sam-neutral/sam-repeat demo-leg
+//   witnesses: an explicit CLAMP+LINEAR bridge renders byte-identically to
+//   the host default while REPEAT diverges at u > 1). Per-texture sampler
+//   APPLICATION then landed via the host's atlas/per-slot sampler setters
+//   (nh3d_set_atlas_sampler_3d / nh3d_set_slot_sampler_3d) carrying the
+//   declared glTF enums (R176/R177/R178); lanes without an override keep the
+//   fixed default sampler.
 // - Texture slots other than baseColorTexture (metallicRoughnessTexture,
 //   normalTexture, occlusionTexture, emissiveTexture): LANDED part 8 as
 //   STORED + REPORTED data (GltfImport.mat_slots + GLTF_R_SLOT_*_STORED; see
@@ -1059,7 +1065,10 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
     /// recreate the silent-ignore residual this arc retires. The CPU render
     /// lane routes via Sw3DMat.base_tex_uv1 (gltf_mat_slots_wire wires it
     /// when base_tex_coord == 1 AND the base texture resolved); the GPU mesh
-    /// lane ignores it (multi-UV base-lane routing is a follow-up). Part 19:
+    /// lane ignores it (KNOWN follow-up: multi-UV base-lane routing needs
+    /// host-layer mesh-stage changes - a uv1 attribute/binding seam on the
+    /// GPU mesh lane - out of this import-side file's domain; documented at
+    /// the source for future arcs; deferred by design). Part 19:
     /// this field ALSO selects the base KHR_texture_transform's BAKE TARGET
     /// (textureInfo-authoritative): value 1 + a present transform bakes onto
     /// TEXCOORD_1 at import, else TEXCOORD_0 (gt_process_prim).
@@ -1067,7 +1076,9 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
     /// KHR_materials_unlit flag (curated KHR arc): true when the material
     /// declared the extension. STORED + REPORTED (GLTF_R_UNLIT_STORED); the
     /// material-aware sw3d entries HONOR it via gltf_mat_to_sw3d (part 9),
-    /// the GPU mesh lane ignores it (follow-up).
+    /// the GPU mesh lane ignores it (KNOWN follow-up: unlit bypass needs a
+    /// host-layer mesh-stage shader change, out of this import-side file's
+    /// domain; documented at the source for future arcs; deferred by design).
     pub unlit: bool
 }
 
@@ -1121,9 +1132,13 @@ pub struct GltfMip {
 /// top row first - PNG row order == engine UV v order, no flip) plus the raw
 /// glTF sampler enums (spec defaults applied when the texture references no
 /// sampler). Consumers: the sw3d lane takes `rgba` as its atlas directly; the
-/// host upload lane takes it as nh_upload_atlas pixel bytes (RGBA8). Sampler
-/// APPLICATION on the host is a documented follow-up (the host sampler is
-/// fixed LINEAR/LINEAR + repeat today). Part 31: the record ALSO carries the
+/// host upload lane takes it as nh_upload_atlas pixel bytes (RGBA8). The
+/// host's FIXED shared sampler is CLAMP_TO_EDGE + LINEAR/LINEAR (the wrap
+/// sentinel defaults to clamp-to-edge - NOT repeat; pinned by the
+/// sam-neutral/sam-repeat demo-leg witnesses). Per-texture sampler
+/// application LANDED via the host's atlas/per-slot sampler setters
+/// carrying these declared enums (R176/R177/R178); unset lanes keep the
+/// fixed default. Part 31: the record ALSO carries the
 /// generated mipmap chain (`mips`, levels 1..N) - see the MIPMAP GENERATION
 /// banner; the CPU sw3d lane ignores it (single-level sampling unchanged) and
 /// the host upload lane consumes it once a host-side mipmap parameter lands.

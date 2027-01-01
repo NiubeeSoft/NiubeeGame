@@ -6732,4 +6732,151 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // emission + unlit + slot consumption). Single-threaded-main assumption matches
 // the module.
 
+// ---- ARC C DEEPENING PART 50: FS_SKIN ALBEDO-FACTOR COMPOSITION ASSESSMENT -
+// DEFERRAL RECORD (THE COMPOSITION QUESTION RESOLVES UNJUSTIFIED; THE CURRENT
+// CONTRACT IS NOW WITNESSED) ----------------------------------------------
+// The capability this section records: the post-R178 gap-list item "the fs_skin
+// family's albedo-factor class (su.color x texc vocabulary)" was ASSESSED to
+// its crux - whether MatU ar/ag/ab should compose onto the skin lane's su.color
+// base - and deliberately DEFERRED: the composition is NOT justified under the
+// engine's documented contracts, and the deferral boundary is now ENFORCEABLE
+// via the new witness scripts/host-depth-check.sh SECTION SKAF (the contract
+// pin: a future landing WILL fire it). NO C behavior change; NO new public
+// symbol; the landing is this record + the SKAF witness.
+//
+// THE FS_SKIN STATE FINDINGS (verified site-by-site before the assessment):
+// (1) THE FAMILY: TWELVE WGSL strings carry the fs_skin family - kSkinRenderWgsl
+//     (fs_skin) + the alpha/uv1/alpha-uv1 siblings x the binary/cascade/PCF
+//     shadow lanes (kSkinRenderAlphaWgsl / kSkinRenderUv1Wgsl /
+//     kSkinRenderAlphaUv1Wgsl / kSkinRenderCascWgsl / kSkinRenderAlphaCascWgsl /
+//     kSkinRenderUv1CascWgsl / kSkinRenderAlphaUv1CascWgsl / kSkinRenderPcfWgsl /
+//     kSkinRenderAlphaPcfWgsl / kSkinRenderUv1PcfWgsl /
+//     kSkinRenderAlphaUv1PcfWgsl). ALL TWELVE share ONE base-color construction:
+//     var alb = su.color.rgb; if (su.texon > 0.5) { alb = su.color.rgb *
+//     texc.rgb; } - the su.color x texc vocabulary (the alpha variants add the
+//     coverage composition; the op order beyond alb is stage-local).
+// (2) MATU ALREADY RIDES EVERY VARIANT'S BINDINGS: binding 4 of the skinning
+//     lane's layout (the shared g_3d_matub buffer object; the part-10 landing),
+//     and nh3d_compute_skin_render uploads mu[0..2] from g_3d_mat_alb LIVE per
+//     draw (the mesh lane's unconditional upload pattern verbatim). The data is
+//     THERE - the stages simply do not read ar/ag/ab (kSkinRenderWgsl's
+//     binding-4 record: "fs_skin reads er/eg/eb + unlit ONLY - the ar/ag/ab/
+//     alpha/metallic/roughness/cam* fields are the mesh lane's/PBR's and this
+//     stage ignores them"). A landing would be WGSL-ONLY across all twelve
+//     strings - zero binding/layout/upload changes.
+// (3) THE DOCUMENTED CONTRACT: su.color IS the skin lane's albedo factor - not
+//     a missing term. The part-10 record (kSkinRenderWgsl's header): "The
+//     ALBEDO FACTOR is the render call's `color` parameter (the lane's
+//     established per-call albedo channel - the mesh lane carries its albedo in
+//     MatU only because it has NO per-draw color parameter; both lanes implement
+//     ONE vocabulary 'albedo factor x texel + emission + unlit bypass', the
+//     factor's SOURCE differs by lane necessity - documented deviation)." The
+//     entry's own doc comment carries the same contract ("PART 7 SHADING:
+//     `color` is the ALBEDO").
+// (4) THE PIN BATTERY: every fs_skin witness runs WHITE-default MatU albedo
+//     (verified site-by-site: SC0/BE0/SKP0/SKQ0/SKR0/SKS0 hygiene resets; the
+//     compute-demo SMM section passes its factor PER-CALL (smmalbF); the gltf-
+//     demo skmvar passes colsA_v/colsW_v/colsH_v per-call; skin-demo is the
+//     PURE-CPU path - fb_draw_mesh_3d_sw - and never touches the GPU skin lane
+//     at all). A composition landing would therefore be NEUTRAL across the
+//     ENTIRE existing fleet (no re-pin) - but equally, the composed behavior
+//     would be exercised by ZERO consumers.
+//
+// THE COMPOSITION QUESTION ASSESSMENT (the crux - why DEFERRED):
+// (a) DUAL SOURCE OF TRUTH FOR ONE SEMANTIC ROLE. Composing matu.ar/ag/ab onto
+//     su.color would give the skin lane TWO independent albedo-factor sources
+//     (the per-call color + the module-state triplet) for the ONE role the
+//     vocabulary already assigns to su.color. The codebase explicitly avoids
+//     this pattern where the comparison is exact - the bias-knob policy
+//     (kSkinRenderWgsl's binding-3 record): "a separate skinning bias would
+//     fork the convention into two sources of truth for the same comparison".
+//     The albedo factor admits no better resolution today.
+// (b) THE R174-R178 PRECEDENTS WERE SINGLE-SOURCE-MODEL PARITY FIXES. Every
+//     landed stage (cascade/PCF + uv1 siblings, fs_mrt, fs_mrt_uv1) replicated
+//     fs_mesh's MatU-sourced base-color vocabulary MINUS the factor term - an
+//     asymmetry between siblings sharing MatU as their ONE source. fs_skin
+//     shares no such asymmetry: its factor source is deliberately different
+//     (per-call), there is no sibling stage to align with, and no "missing
+//     term" to restore - the vocabulary is COMPLETE with su.color as the
+//     factor. This is a cross-lane source-model REDESIGN, categorically
+//     different from parity restoration; the gap-list item's own wording
+//     ("MatU ar/ag/ab ride unused BY DESIGN, a separate composition question")
+//     has carried that distinction since part-45.
+// (c) UNRESOLVED INTERACTION SEMANTICS. Three questions have no documented
+//     answer: (i) PLACEMENT/ASSOCIATIVITY - float multiply is not associative,
+//     so (su.color x texc) x factor vs su.color x (texc x factor) vs (su.color
+//     x factor) x texc can differ in the last ulp; the R174 placement (factor
+//     x sampled texel) has no exact skin-lane mirror without a decision.
+//     (ii) ALPHA - the skin lane returns su.color.a while MatU carries its own
+//     alpha (mu[3], ignored today): composing RGB-only leaves the contract
+//     internally inconsistent (RGB dual-source, A single-source); composing A
+//     too widens the slice further. (iii) PRECEDENCE/OPT-OUT - a caller wanting
+//     per-call color to win would have NO expressible choice after the landing
+//     (the module-state factor applies unless mutated globally - a side effect
+//     on the mesh lane); today the per-call channel IS the opt-out.
+// (d) NO DEMAND SIGNAL. Zero existing consumers exercise the composed behavior
+//     (finding (4)); landing it would add speculative semantics with no
+//     consumer need and a twelve-string edit surface (the partial-family
+//     divergence debt the R176 fs_mrt -> R177 fs_mrt_uv1 follow-up recorded).
+// VERDICT: the composition question resolves UNJUSTIFIED under the current
+// contracts - DEFERRED. What would un-defer it: a resolved interaction
+// contract answering (i)-(iii) above (placement + alpha + precedence), at
+// which point the landing is the mechanical twelve-string WGSL slice (MatU
+// already bound + uploaded live - finding (2)) plus the SKAF re-pin.
+//
+// NEUTRALITY DESIGN (recorded for the counterfactual landing): the white-
+// default factor (NH3D_MAT_ALB_DEF_* = 1.0) reduces any multiplicative
+// composition to 1.0 x x == x IEEE-EXACTLY (the part-11/R174 degeneracy
+// mechanism) - byte-identical at every default-state render, and MEASURED under
+// mutation (tooth A below: the white-default probe oracles stay GREEN while the
+// red-albedo leg fires). The neutrality design HOLDS; it is the justification
+// that fails, not the neutrality.
+//
+// WITNESS: scripts/host-depth-check.sh SECTION SKAF (the contract pin - the
+// MCAF carrier convention mirrored onto the skin lane: the SC geometry verbatim
+// + light (0,0,1) -> lam = 1.0 EXACT + the volume-reset all-lit maps + ambient
+// 0.5 -> k = 1.0 EXACT + the texture gate ON): SKAF1 THE INVISIBILITY PIN (the
+// white-albedo frame carries the SC2 oracles EXACTLY (102,0,0)/(51,102,26) -
+// cross-section consistency + non-vacuity; determinism framediff=0; the RED-
+// MatU-albedo frame BYTE-IDENTICAL to the white one - framediff==0 MEASURED:
+// the MatU triplet is invisible to fs_skin); SKAF2 the NON-VACUITY
+// discriminator (the red PER-CALL color shifts the frame - framediff>0 + the
+// RIGHT (128,0,0) oracle EXACTLY - su.color is the LIVE channel, so SKAF1's
+// framediff==0 is meaningful); SKAF3 terminal hygiene. THE DEFERRAL BOUNDARY:
+// a future composition landing fires SKAF1's red-albedo leg (framediff 0 ->
+// >0) - the conscious re-pin per the SU3/MCOE6 discipline. SCOPE LIMIT (honest,
+// tooth C): the witness gates the BINARY stage - a cascade/PCF-stage-only
+// landing stays invisible to it and owes its own witness leg.
+//
+// TEETH (mutation checks, fired + reverted during the arc - three distinct
+// cruxes): (A) the fs_skin alb line composed (alb = su.color.rgb * texc.rgb *
+// vec3f(matu.ar, matu.ag, matu.ab)) -> SKAF1's invisibility framediff collapses
+// 0 -> >0 (the red-albedo leg fires) WHILE the white-default probe oracles stay
+// GREEN (the neutrality-by-construction degeneracy measured under mutation -
+// the composition is output-changing for non-white factors ONLY); (B) revert ->
+// framediff back to 0 (all green); (C) the composition landed on fs_skin_casc
+// INSTEAD -> SKAF stays GREEN (the scope gate: the binary-lane witness cannot
+// see the cascade-stage mutation - the witness's scope is documented, not
+// accidental). All mutations reverted; the tree returns byte-identical to the
+// pre-mutation state after each (count-asserted slice-scoped edits throughout).
+//
+// PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature changes
+// (internal-only: this record + the harness witness; render3d_common.c carries
+// NO change). host.m/host_linux.c/host_win.c/host.blood/package.blood carry NO
+// change (the part-17..49 finding generalized). WIN/Linux status: NONE -
+// internal-only (zero replication risk).
+//
+// CORRECTED RE-RANKED GAP LIST (post-part-50): (1) MR (kind 0) + NRM (kind 1,
+// tangent plumbing) consumption on the cascade/PCF stages incl. the uv1
+// siblings (carried from part-45); (2) the fs_skin albedo-factor CONTRACT
+// DECISION - whether MatU ar/ag/ab should compose onto su.color (ASSESSED +
+// DEFERRED here: unjustified under the current contracts; the implementation
+// slice is mechanical - twelve WGSL strings, MatU already bound + uploaded
+// live - owed ONLY once the interaction contract answers placement/alpha/
+// precedence; the SKAF witness guards the boundary meanwhile); (3) multi-
+// material per-draw binding (the R107 decision stands - also the prerequisite
+// for TRUE per-texture sampler granularity); (4) the casc_uv1-vs-pcf_uv1 byte-
+// identity under the PIN carrier (carried from part-45). Single-threaded-main
+// assumption matches the module.
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

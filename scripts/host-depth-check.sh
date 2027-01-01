@@ -21476,6 +21476,186 @@ int main(int argc, char **argv) {
     CHECK(nh3d_use_mrt_3d(0) == 0, "MRAO5 MRT off restore rc");
     CHECK(nh3d_error_gen() == mraogen0, "MRAO error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION SKAF (Arc C deepening part 50): FS_SKIN ALBEDO-FACTOR CONTRACT -
+    // THE MATU-ALBEDO-INVISIBILITY PIN (THE DEFERRAL WITNESS). Runs LAST (after
+    // MRAO). THIS SECTION LANDS NO COMPOSITION - it pins the CURRENT skin-lane
+    // albedo contract that the part-50 assessment assessed and deliberately
+    // DEFERRED changing: fs_skin's albedo factor is the PER-CALL su.color (the
+    // render call's `color` parameter - the part-10 documented per-call albedo
+    // channel, kSkinRenderWgsl's "The ALBEDO FACTOR is the render call's
+    // `color` parameter" record), and the MatU ar/ag/ab triplet RIDES binding 4
+    // of every fs_skin variant (uploaded LIVE from g_3d_mat_alb per draw -
+    // nh3d_compute_skin_render's mu[0..2] write) but is INVISIBLE to the
+    // family's base color (kSkinRenderWgsl's binding-4 record: "fs_skin reads
+    // er/eg/eb + unlit ONLY - the ar/ag/ab/... fields are the mesh lane's/PBR's
+    // and this stage ignores them"). THE DEFERRAL BOUNDARY: a future arc
+    // landing the composition (su.color x texc x vec3f(ar,ag,ab)) WILL fire
+    // SKAF1's red-albedo comparison leg (framediff 0 -> >0) - the conscious
+    // re-pin per the SU3/MCOE6 discipline. THE CARRIER (the SC section's
+    // geometry verbatim): the two-quad strip (tile 0 RED / tile 2 GRAY, scale-
+    // only VP, probes (22,45)/(44,45)) over the standing atlas + light (0,0,1)
+    // -> lam = 1.0 EXACT + the volume-reset all-lit maps (sh = 1.0) + ambient
+    // 0.5 -> k = 1.0 EXACT + the texture gate ON (the carrier exercises the
+    // FULL su.color x texc path - the composition candidate's vocabulary).
+    // Schedule: SKAF0 hygiene; SKAF1 THE INVISIBILITY PIN (white-albedo probe
+    // oracles + determinism + the red-albedo framediff==0 comparison + the
+    // white restore); SKAF2 the NON-VACUITY discriminator (the per-call
+    // su.color IS consumed: a red per-call color shifts the frame -
+    // framediff>0 - so SKAF1's framediff==0 is meaningful, not a dead-render
+    // artifact) + its own probe oracle; SKAF3 terminal hygiene. TEETH (mutation
+    // checks, fired + reverted during the arc - recorded here per the house
+    // discipline): (A) the fs_skin alb line composed (alb = su.color.rgb *
+    // texc.rgb * vec3f(matu.ar, matu.ag, matu.ab)) -> SKAF1's invisibility
+    // framediff collapses 0 -> >0 (the red-albedo leg fires; the WHITE-default
+    // probe oracles stay GREEN - the neutrality-by-construction degeneracy
+    // measured under mutation); (B) revert -> framediff back to 0 (all green);
+    // (C) the composition landed on fs_skin_casc INSTEAD -> SKAF stays GREEN
+    // (the scope gate: the binary-lane witness cannot see the cascade-stage
+    // mutation - a cascade landing owes its own witness leg). WIN/LINUX STATUS:
+    // NONE - internal-only (no public symbol/signature changes; host.m/host_
+    // linux.c/host_win.c/host.blood/package.blood carry NO change - the part-
+    // 17..49 finding generalized).
+    // ========================================================================
+
+    // SKAF0. hygiene (the MCAF0 shape, skin-lane scoped): counter baseline +
+    // gi passthrough + the light/bias reset + the volume reset (clears BOTH
+    // slots' maps all-lit - the invalidation policy; NO caster renders during
+    // SKAF, so the maps stay all-lit through every leg) + the default material
+    // state + the texture gate explicitly ON (the carrier) + the EMI gate
+    // defensively OFF + cascade/PCF defensively OFF (the skin routing reads
+    // the standing knobs - both OFF keeps the BINARY lane) + base_tex_uv1 OFF.
+    int skafgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    static float skaflight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(skaflight0) == 0, "SKAF0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKAF0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "SKAF0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKAF0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKAF0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKAF0 unlit OFF rc");
+    CHECK(nh3d_set_skin_texture_3d(1) == 0, "SKAF0 texture gate ON rc (the carrier)");
+    CHECK(nh3d_set_skin_emi_slot_3d(0) == 0, "SKAF0 EMI gate OFF defensive rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKAF0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKAF0 cascade off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKAF0 base_tex_uv1 OFF rc");
+
+    // The strip geometry (the SC section's bytes verbatim - fresh skaf* names:
+    // collision-scanned zero over the SKAF prefix repo-wide before the first
+    // run). Single bone0 (w=1 on every vertex), identity inverse-bind +
+    // identity pose.
+    enum { SKAFNV = 8, SKAFNI = 12, SKAFNJ = 1 };
+    static float skafverts[SKAFNV * 8], skafattrs[SKAFNV * 8];
+    static float skafinvbind[SKAFNJ * 16];
+    static uint16_t skafidx[SKAFNI];
+    static float skafpose[SKAFNJ * 16];
+    {
+        static const float skafxs[2][2] = { { -1.4f, -0.6f }, { 0.6f, 1.4f } };
+        // UV regions: LEFT -> tile 0 RED [0.03,0.09]; RIGHT -> tile 2 GRAY
+        // [0.27,0.33] (the SC margins - taps stay inside the uniform tiles).
+        static const float skafuvl[2][2] = { { 0.03f, 0.09f }, { 0.27f, 0.33f } };
+        for (int q = 0; q < 2; q++) {
+            for (int p = 0; p < 4; p++) {   // PERIMETER order: BL,BR,TR,TL
+                int vi = q * 4 + p;
+                int cx = (p == 1 || p == 2) ? 1 : 0;
+                int ry = (p >= 2) ? 1 : 0;
+                skafverts[vi * 8 + 0] = skafxs[q][cx];
+                skafverts[vi * 8 + 1] = (float)ry;
+                skafverts[vi * 8 + 2] = 0.4f;
+                skafverts[vi * 8 + 3] = 0.0f;
+                skafverts[vi * 8 + 4] = 0.0f;
+                skafverts[vi * 8 + 5] = 1.0f;              // normal (0,0,1)
+                skafverts[vi * 8 + 6] = skafuvl[q][cx];
+                skafverts[vi * 8 + 7] = skafuvl[q][ry];
+                memset(skafattrs + vi * 8, 0, 8 * sizeof(float));
+                skafattrs[vi * 8] = 1.0f;                  // bone0 w=1
+            }
+        }
+        static const uint16_t skafsix[2][6] = { { 0, 1, 2, 0, 2, 3 }, { 4, 5, 6, 4, 6, 7 } };
+        for (int q = 0; q < 2; q++) memcpy(skafidx + q * 6, skafsix[q], 6 * sizeof(uint16_t));
+        memset(skafinvbind, 0, sizeof(skafinvbind));
+        skafinvbind[0] = skafinvbind[5] = skafinvbind[10] = skafinvbind[15] = 1.0f;
+        memset(skafpose, 0, sizeof(skafpose));
+        skafpose[0] = skafpose[5] = skafpose[10] = skafpose[15] = 1.0f;   // identity
+    }
+    static float skaflightZ[3] = { 0.0f, 0.0f, 1.0f };     // lam = 1.0 EXACT (+Z normal)
+    static float skafvp[16];
+    memset(skafvp, 0, sizeof(skafvp));
+    skafvp[0] = 0.4f; skafvp[5] = 0.4f; skafvp[10] = 1.0f; skafvp[13] = -0.6f; skafvp[15] = 1.0f;
+    static float skafalbF[4] = { 0.4f, 0.8f, 0.2f, 1.0f };  // the per-call color (SC2's)
+    static float skafalbR[4] = { 1.0f, 0.0f, 0.0f, 1.0f };  // SKAF2's red per-call color
+
+    CHECK(nh3d_compute_skin_setup_3d(skafverts, SKAFNV, skafattrs, skafinvbind, SKAFNJ, skafidx, SKAFNI) == 0, "SKAF1 setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(skafpose, SKAFNJ) == 0, "SKAF1 pose rc");
+
+    // SKAF1. THE INVISIBILITY PIN (the deferral crux): the WHITE-MatU-albedo
+    // frame carries the SC2 oracles EXACTLY (the render is live + su.color x
+    // texc composes at k=1.0: LEFT (102,0,0) integer-exact, RIGHT (51,102,26)
+    // margins 0.2/0.4/0.4 from the .5 boundaries - the SC2 margins verbatim);
+    // the re-render is byte-identical (determinism); then the RED MatU albedo
+    // (1,0,0) renders with the SAME per-call color - the two frames must be
+    // BYTE-IDENTICAL (framediff==0): the MatU ar/ag/ab triplet is INVISIBLE to
+    // fs_skin (the current contract). A stage that composes the factor would
+    // tint the RIGHT probe to (51,0,0) under the red factor -> framediff > 0
+    // -> THIS LEG FIRES (the conscious re-pin target).
+    static uint8_t skaffr1[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(skafvp, skafalbF, skaflightZ, 0.5f, 1) == 0, "SKAF1 render rc (white MatU albedo)");
+    CHECK(nh_composite() == 0, "SKAF1 composite");
+    CHECK(nh_copy_pixels(skaffr1, (size_t)(W * H * 4)) == 0, "SKAF1 copy");
+    printf("[hdcheck] SKAF1 left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(skaffr1, 22, 45, 2), UPXC(skaffr1, 22, 45, 1), UPXC(skaffr1, 22, 45, 0),
+           UPXC(skaffr1, 44, 45, 2), UPXC(skaffr1, 44, 45, 1), UPXC(skaffr1, 44, 45, 0));
+    CHECK(UPXC(skaffr1, 22, 45, 2) == 102 && UPXC(skaffr1, 22, 45, 1) == 0 && UPXC(skaffr1, 22, 45, 0) == 0 &&
+          UPXC(skaffr1, 44, 45, 2) == 51 && UPXC(skaffr1, 44, 45, 1) == 102 && UPXC(skaffr1, 44, 45, 0) == 26,
+          "SKAF1 white-albedo oracles: su.color x texc EXACT (102,0,0)/(51,102,26; margins 0.2/0.4/0.4) - the SC2 bytes (cross-section consistency)");
+    static uint8_t skaffr1d[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(skafvp, skafalbF, skaflightZ, 0.5f, 1) == 0, "SKAF1 determinism render rc");
+    CHECK(nh_composite() == 0, "SKAF1 determinism composite");
+    CHECK(nh_copy_pixels(skaffr1d, (size_t)(W * H * 4)) == 0, "SKAF1 determinism copy");
+    int skaf1d = 0;
+    for (size_t k = 0; k < sizeof(skaffr1); k++) { if (skaffr1[k] != skaffr1d[k]) skaf1d++; }
+    printf("[hdcheck] SKAF1 determinism framediff=%d\n", skaf1d);
+    CHECK(skaf1d == 0, "SKAF1 determinism: re-render BYTE-IDENTICAL");
+    CHECK(nh3d_set_material_3d(1.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "SKAF1 red MatU albedo rc");
+    static uint8_t skaffr1r[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(skafvp, skafalbF, skaflightZ, 0.5f, 1) == 0, "SKAF1 red-albedo render rc");
+    CHECK(nh_composite() == 0, "SKAF1 red-albedo composite");
+    CHECK(nh_copy_pixels(skaffr1r, (size_t)(W * H * 4)) == 0, "SKAF1 red-albedo copy");
+    int skaf1x = 0;
+    for (size_t k = 0; k < sizeof(skaffr1); k++) { if (skaffr1[k] != skaffr1r[k]) skaf1x++; }
+    printf("[hdcheck] SKAF1 invisibility framediff (white-vs-red MatU albedo)=%d\n", skaf1x);
+    CHECK(skaf1x == 0, "SKAF1 INVISIBILITY PIN: the white-vs-red MatU-albedo frames BYTE-IDENTICAL (MatU ar/ag/ab invisible to fs_skin - the deferred-composition boundary; a composing stage tints RIGHT to (51,0,0) and fires this)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKAF1 white MatU albedo restore rc");
+
+    // SKAF2. THE NON-VACUITY DISCRIMINATOR: the per-call su.color IS the live
+    // albedo channel - a RED per-call color (1,0,0) under the WHITE MatU albedo
+    // shifts the frame (framediff>0 vs SKAF1's frame: RIGHT reads (128,0,0)
+    // EXACTLY = 1.0 x gray texel) - proving SKAF1's framediff==0 is the
+    // INVISIBILITY of the MatU factor, NOT a dead-render artifact (a broken
+    // render would make both comparisons vacuous).
+    static uint8_t skaffr2[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(skafvp, skafalbR, skaflightZ, 0.5f, 1) == 0, "SKAF2 render rc (red per-call color)");
+    CHECK(nh_composite() == 0, "SKAF2 composite");
+    CHECK(nh_copy_pixels(skaffr2, (size_t)(W * H * 4)) == 0, "SKAF2 copy");
+    printf("[hdcheck] SKAF2 left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(skaffr2, 22, 45, 2), UPXC(skaffr2, 22, 45, 1), UPXC(skaffr2, 22, 45, 0),
+           UPXC(skaffr2, 44, 45, 2), UPXC(skaffr2, 44, 45, 1), UPXC(skaffr2, 44, 45, 0));
+    CHECK(UPXC(skaffr2, 44, 45, 2) == 128 && UPXC(skaffr2, 44, 45, 1) == 0 && UPXC(skaffr2, 44, 45, 0) == 0,
+          "SKAF2 red per-call oracle: RIGHT (128,0,0) EXACTLY (1.0 x gray texel - the per-call channel is CONSUMED)");
+    int skaf2x = 0;
+    for (size_t k = 0; k < sizeof(skaffr1); k++) { if (skaffr1[k] != skaffr2[k]) skaf2x++; }
+    printf("[hdcheck] SKAF2 per-call-vs-white framediff=%d\n", skaf2x);
+    CHECK(skaf2x > 0, "SKAF2 NON-VACUITY: the red per-call frame DIFFERS from the white-per-call frame (su.color is the live factor channel)");
+
+    // ---- SKAF3. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob/gate defaults back + the counter STILL at the SKAF0
+    // baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKAF3 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKAF3 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKAF3 unlit off restore rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKAF3 texture gate OFF restore rc");
+    CHECK(nh3d_error_gen() == skafgen0, "SKAF error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
