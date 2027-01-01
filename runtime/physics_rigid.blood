@@ -4411,10 +4411,13 @@ fn rb_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut ch
 //       p2p trio) and NON-SPHERE-GATED sliders (their tangent pair). R169
 //       UPDATE: LIMITED sliders join too - their slide-limit face takes the
 //       DEDICATED slide-limit subsystem below (the rotation subsystem's
-//       analog), and a limited slider in a component carrying NON-PRISMATIC
-//       joints disqualifies it wholesale (the measured mixed-kind deferral -
-//       the composed mixed face injects under load, see the go-gate record).
-//       The weld's has_limits read is defensive parity (structurally false).
+//       analog). POST-R169 WIDENING: limited sliders in MIXED components
+//       (carrying NON-PRISMATIC joints) join as well - the pure-prism gate
+//       is removed after the characterization stage falsified the recorded
+//       "~15.9 J/tick injection" (it was physical PE->KE swing conversion;
+//       the residual numerical gain rides the shipped gravity-loaded-swing
+//       class - see the assembly pre-pass's widening record). The weld's
+//       has_limits read is defensive parity (structurally false).
 //   (b) TRANSLATION HALF - TWO SUB-LANES behind one structural fork: a
 //       component carrying ANY prismatic joint takes the BANDED sub-lane (the
 //       slider's tangent-basis rows are not world-axis aligned - the slide axis
@@ -4874,43 +4877,40 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
                 oji = oji + 1u64
             }
             let go = shape_ok && contact_free && joint_isolated
-            // R169 MIXED-KIND DEFERRAL (the measured-stability boundary - the
-            // position-lane twin of the velocity lane's gate below): the
-            // slide-limit widening is gated to PURE-PRISMATIC components. A
-            // LIMITED slider in a component carrying NON-PRISMATIC joints
-            // disqualifies the component wholesale (go = false -> the
-            // pre-R169 sequential path handles it verbatim - the shipped
-            // status quo). MEASURED this stage (throwaway probe, depth-6
-            // alternating limited-hinge/limited-slider chain, gravity -20,
-            // tip kick 6): the composed mixed face stays FINITE + limit-
-            // contained + deterministic but INJECTS ~15.9 J/tick (KE 18 ->
-            // 60 J over 300 ticks, anchor deviation 22 mm) - a bounded-but-
-            // hot class with an UNCHARACTERIZED mechanism (the rotation x
-            // slide subsystem interaction on shared bodies), so it does not
-            // meet the land bar; the HEAD sequential path diverges on it
-            // (NaN ejection tick 11) - the pre-existing defect class, now
-            // precisely characterized for the follow-up arc. The pure-prism
-            // face is the measured-stable set (the full excursion battery:
-            // zero-g/gravity/alternating-axes/multi-kick, depths 4/9/12,
-            // both bounds - all cold, contained, deterministic).
-            if go {
-                let has_plim = false
-                let has_other = false
-                let rmi = 0u64
-                while rmi < row_list.len() {
-                    let rmj = w.joints[row_list[rmi]]
-                    if (rmj.kind == RB_JOINT_PRISMATIC) && rmj.has_limits {
-                        has_plim = true
-                    }
-                    if rmj.kind != RB_JOINT_PRISMATIC {
-                        has_other = true
-                    }
-                    rmi = rmi + 1u64
-                }
-                if has_plim && has_other {
-                    go = false
-                }
-            }
+            // MIXED-KIND WIDENING (the post-R169 follow-up - the position-lane
+            // twin of the velocity lane's record below): the slide-limit
+            // widening now covers MIXED components too - a LIMITED slider in a
+            // component carrying NON-PRISMATIC joints JOINS the direct lanes
+            // (the R169 pure-prism gate that stood here is REMOVED). The
+            // R169 deferral rested on a recorded "~15.9 J/tick injection";
+            // the characterization stage FALSIFIED that attribution with true
+            // mechanical-energy accounting (E = KE + PE, dE_true per tick):
+            // the KE climb is PHYSICAL PE->KE conversion from the hinge swing
+            // DOF (the mixed geometry can swing; the pure-prism face cannot -
+            // its sliders pin the perpendicular translations, so gravity is
+            // fully reacted without motion). Measured: zero-g and the
+            // pure-prism face hold dE_true = 0.000 exactly; a free-fall
+            // control shows the semi-implicit Euler integrator's -0.056
+            // J/body/tick loss; the mixed face's residual numerical gain
+            // (+0.2-0.7 J/tick peak, ~0.05 J/body/tick) is NOT mixed-specific
+            // - the SAME magnitude rides the UNLIMITED hinge chain (no limit
+            // machinery at all) and the limited-hinge chain (the shipped
+            // R156/R166 face) - it is the engine-wide gravity-loaded-swing
+            // class, bounded (the system settles cold; the net window energy
+            // falls under inelastic settling). The composed mixed face is
+            // FINITE + DETERMINISTIC (element-wise twins every step) +
+            // RECOVERING-CONTAINED (transient slide excess <= 30 mm self-
+            // recovers to <= 1 mm; the depth-12 transient is a jpos-budget
+            // artifact - a forced budget of 200 lands <= 1 mm transient) +
+            // COLD-ending, while the HEAD sequential path NaN-EJECTS on this
+            // exact geometry (tick 11-18, the determinism twin broken by
+            // NaN != NaN). The full excursion battery (both anchor kinds x
+            // both alternation phases, depths 4/6/9/12, gravity + zero-g,
+            // both bounds, spawn-violated slide coordinates, multi-active
+            // excitation) is green; the pinned witnesses live in
+            // physics_rigid_prop_tests.blood. Fail-closed parity is unchanged:
+            // a degenerate subsystem / band hit / pivot failure still skips
+            // the component wholesale to the sequential path.
             // --- PART 35 ROTATION (LIMIT-ANGLE) SUBSYSTEM: runs BEFORE the
             // translation subsystem - the solve order is STRUCTURAL, not a
             // preference. The limit lane rotates bodies about the anchor axis
@@ -6482,34 +6482,24 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                 oji = oji + 1u64
             }
             let go = shape_ok && contact_free && joint_isolated
-            // R169 MIXED-KIND DEFERRAL (the measured-stability boundary): the
-            // slide-limit widening is gated to PURE-PRISMATIC components - a
-            // LIMITED slider in a component carrying NON-PRISMATIC joints
-            // disqualifies the component wholesale (the pre-R169 sequential
-            // path handles it verbatim - the shipped status quo). The measured
-            // record lives on the position lane's twin gate above; the verdict
-            // mirrors it EXACTLY (one component, one eligibility decision per
-            // lane - the two lanes' marks stay consistent: a mixed component
-            // is unowned by BOTH lanes, so its sequential kill AND its
-            // sequential slide projection both run - no dropped face).
-            if go {
-                let has_plim = false
-                let has_other = false
-                let rmi = 0u64
-                while rmi < row_list.len() {
-                    let rmj = w.joints[row_list[rmi]]
-                    if (rmj.kind == RB_JOINT_PRISMATIC) && rmj.has_limits {
-                        has_plim = true
-                    }
-                    if rmj.kind != RB_JOINT_PRISMATIC {
-                        has_other = true
-                    }
-                    rmi = rmi + 1u64
-                }
-                if has_plim && has_other {
-                    go = false
-                }
-            }
+            // MIXED-KIND WIDENING (the post-R169 follow-up): the slide-limit
+            // widening now covers MIXED components too - a LIMITED slider in a
+            // component carrying NON-PRISMATIC joints JOINS the direct lanes
+            // (the R169 pure-prism gate that stood here is REMOVED; the
+            // position lane's twin record above carries the full mechanism +
+            // energy-attribution measurement). One component, ONE eligibility
+            // decision per lane, as before - but now BOTH lanes admit the
+            // mixed component, so their ownership marks stay consistent (an
+            // owned mixed component stands its sequential kill AND its
+            // sequential slide projection down via the two ownership twins; a
+            // fail-closed lane falls back to the sequential path for its own
+            // face only - the all-or-nothing per-lane contract unchanged).
+            // NEUTRALITY: the widening changes behavior ONLY for components
+            // carrying a limited slider AND a non-prismatic joint - no shipped
+            // scene or witness carries one (the R167/R169 detection-widening
+            // records verify no shipped deep scene carries the new kinds'
+            // body-body joints at all), so every existing trajectory is
+            // byte-identical by construction.
             if go {
                 // --- Assembly: the five-row hinge system (PART 3) PLUS the
                 // R156+ AXIAL LIMIT-STOP ROWS (the deep-limited divergence

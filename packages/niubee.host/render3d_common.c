@@ -9114,12 +9114,12 @@ static const char kMesh3dPcfUv1Wgsl[] =
     // buffer object, uploaded per draw by nh3d_draw_mesh_pcf_uv1's NEW upload
     // site - the part-36/37 stride-32 landings' NO-new-upload-site finding does
     // NOT hold here: this dedicated draw helper uploads NO MatU today).
-    // fs_mesh_pcf_uv1 reads ONLY er/eg/eb (the emission triplet); ar/ag/ab/
-    // metallic/roughness/cam*/unlit stay IGNORED here (the albedo-factor
-    // composition is a SEPARATE feature - landing it would change every
-    // existing PCF-uv1 render whose albedo factor differs from white, breaking
-    // the neutrality mandate; documented deferral - the part-36/37 cascade/PCF
-    // stage precedent).
+    // fs_mesh_pcf_uv1 reads ONLY er/eg/eb + occ_strength (the emission triplet
+    // + the OCC strength since part 41); ar/ag/ab/metallic/roughness/cam*/
+    // unlit stay IGNORED here (the albedo-factor composition is a SEPARATE
+    // feature - landing it would change every existing PCF-uv1 render whose
+    // albedo factor differs from white, breaking the neutrality mandate;
+    // documented deferral - the part-36/37 cascade/PCF stage precedent).
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
@@ -9154,6 +9154,22 @@ static const char kMesh3dPcfUv1Wgsl[] =
     "@group(0) @binding(8) var<uniform> matu: MatU;\n"
     "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
     "@group(0) @binding(10) var emi_samp: sampler;\n"
+    // Arc C deepening part 41 (OCC consumption): bindings 11/12 carry the OCC
+    // slot texture/sampler (the part-40 stride-32 PCF pattern over the uv1
+    // sibling's DEDICATED 11-entry layout - the new bindings APPEND AFTER the
+    // part-38 EMI pair so every pre-existing binding keeps its number). The
+    // DEFAULT captures bind the module-owned white-default OCC view + the
+    // effective OCC slot sampler (nh3d_eff_slot_samp kind 2 - the host's shared
+    // sampler until a setter replaces it); the white-default texel reduces
+    // oct.r to 1.0 so ao = 1 + (1.0 - 1.0) * occ_strength = 1.0 REGARDLESS of
+    // occ_strength, and 1.0 * vp.ambient == vp.ambient IEEE-exactly, so the
+    // DEFAULT state is byte-identical to the pre-part-41 stage (the part-11
+    // white-default degeneracy mechanism; NOTE the load-bearing neutrality
+    // carrier here is the WHITE TEXEL, not a zero strength -
+    // g_3d_mat_occ_strength defaults to 1.0, so the ao formula's zero-strength
+    // branch is NOT what keeps the default neutral).
+    "@group(0) @binding(11) var occ_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(12) var occ_samp: sampler;\n"
     // vs_mesh_pcf_uv1: the stride-60 vertex stage - IDENTICAL to
     // vs_mesh_alpha_uv1/vs_mesh_binuv1 (tangent/presence declared-not-
     // forwarded; uv1 @4 -> VsOut @3). A distinct entry name keeps the module
@@ -9193,6 +9209,17 @@ static const char kMesh3dPcfUv1Wgsl[] =
     // mechanism above).
     "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
     "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
+    // Arc C deepening part 41 (OCC slot consumption): the occlusion texel
+    // scales the AMBIENT floor only (ao = 1 + (oct.r - 1) * occ_strength - the
+    // part-40 stride-32 PCF op order verbatim; the direct-Lambert term stays
+    // UNOCCLUDED, the glTF occlusion-affects-global-illumination convention).
+    // The sample sits BEFORE the tap loop so the multiplied ao rides EVERY path
+    // (the stage has NO early return). The UV is i.uv (uv0) - the part-38 EMI
+    // sample's convention verbatim. The WHITE-default texel reduces ao to 1.0
+    // IEEE-exactly (the neutrality mechanism documented at the binding table
+    // above).
+    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"
+    "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
@@ -9214,7 +9241,14 @@ static const char kMesh3dPcfUv1Wgsl[] =
     // Part 38: the emission term ADDS LAST (never multiplied - the part-37
     // stride-32 PCF op order verbatim); the default-state degeneracy (+ 0.0)
     // is the neutrality mechanism documented at the binding table above.
-    "    let c = btex.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    // Part 41: the ambient floor is OCCLUSION-MODULATED (ao * vp.ambient - the
+    // part-40 stride-32 PCF op order verbatim: the ao*ambient product FIRST,
+    // then the (1-ambient)*lam diffuse addition; the direct-Lambert term never
+    // sees ao). The white-default texel reduces ao to 1.0, so 1.0 * vp.ambient
+    // == vp.ambient IEEE-exactly and the DEFAULT output is byte-identical to
+    // the pre-part-41 stage (the neutrality mechanism documented at the binding
+    // table above).
+    "    let c = btex.rgb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
 "}\n";
 
@@ -9225,7 +9259,9 @@ static const char kMesh3dPcfUv1Wgsl[] =
 /// carries its OWN bind-group layout (the PCF variant's 7 bindings + UvcU@7 -
 /// the R144 probe's dedicated shape; Arc C deepening part 38 grew it to ELEVEN
 /// entries with the MatU uniform + EMI slot texture/sampler at bindings 8/9/10
-/// - the part-37 stride-32 PCF extension pattern), its OWN bind group, and its
+/// - the part-37 stride-32 PCF extension pattern; Arc C deepening part 41 grew
+/// it to THIRTEEN entries with the OCC slot texture/sampler at bindings 11/12 -
+/// the part-40 stride-32 PCF extension pattern), its OWN bind group, and its
 /// OWN 8-byte PCFP uniform buffer (the stride-32 PCF lane's resources stay
 /// untouched - nh3d_pcf_ensure is NEVER called from this path). The pipeline
 /// carries the STANDARD depth convention (write ENABLED - the PCF stage is
@@ -9246,7 +9282,11 @@ static int nh3d_pcf_uv1_ensure(const Nh3dHost *h) {
     // textureView would be a Path-B abort; nh3d_ensure creates BOTH on its
     // critical path - the matub/slot-white precedents - so this is the
     // defensive fail-closed check, the nh3d_pcf_ensure part-37 shape).
-    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL) return 0;
+    // Arc C deepening part 41: the OCC slot view joins the precondition (the
+    // bind group captures it at binding 11 - the same fail-closed shape; the
+    // slot-white ensure creates it on the critical path - the part-40
+    // nh3d_pcf_ensure precedent).
+    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL || g_3d_slot_occ_view == NULL) return 0;
     int gen0 = nh3d_error_gen();
     // The DEDICATED PCFP uniform buffer (8B: radius + texel, two plain f32
     // fields - no padding trap; the C-side upload order matches exactly - the
@@ -9256,7 +9296,7 @@ static int nh3d_pcf_uv1_ensure(const Nh3dHost *h) {
     bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_3d_pcfuv1_ub = wgpuDeviceCreateBuffer(h->device, &bd);
     if (g_3d_pcfuv1_ub == NULL || nh3d_error_gen() != gen0) return 0;
-    // The DEDICATED 11-entry layout: bindings 0-6 MIRROR nh3d_pcf_ensure's
+    // The DEDICATED 13-entry layout: bindings 0-6 MIRROR nh3d_pcf_ensure's
     // entries exactly (same types/visibility/order - binding 0 keeps
     // Vertex|Fragment because vs_mesh_pcf_uv1 AND fs_mesh_pcf_uv1 both read
     // the VP uniform), binding 7 adds the UvcU uniform (the binding-5/6 entry
@@ -9264,9 +9304,12 @@ static int nh3d_pcf_uv1_ensure(const Nh3dHost *h) {
     // uniform + the EMI slot texture/sampler (fragment-only; the entry shapes
     // mirror nh3d_pcf_ensure's part-37 binding 7/8/9 entries exactly - the
     // R143 silent-wrong class: the bind-group ENTRY ORDER below MIRRORS THIS
-    // LAYOUT EXACTLY). The R144 probe's dedicated shape, re-verified by the
-    // part-19 P0 probe on real Metal/v29.
-    WGPUBindGroupLayoutEntry be[11];
+    // LAYOUT EXACTLY). Arc C deepening part 41: bindings 11/12 add the OCC
+    // slot texture/sampler (fragment-only; the entry shapes mirror
+    // nh3d_pcf_ensure's part-40 binding 10/11 entries exactly - Float-2D
+    // texture + Filtering sampler). The R144 probe's dedicated shape,
+    // re-verified by the part-19 P0 probe on real Metal/v29.
+    WGPUBindGroupLayoutEntry be[13];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -9289,8 +9332,12 @@ static int nh3d_pcf_uv1_ensure(const Nh3dHost *h) {
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
     be[10] = (WGPUBindGroupLayoutEntry){ .binding = 10, .visibility = WGPUShaderStage_Fragment,
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[11] = (WGPUBindGroupLayoutEntry){ .binding = 11, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[12] = (WGPUBindGroupLayoutEntry){ .binding = 12, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 11;
+    bld.entries = be; bld.entryCount = 13;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     if (blay == NULL || nh3d_error_gen() != gen0) return 0;
     // Store the layout for the resize path's bind-group rebuild (g_3d_pcfuv1_bg
@@ -9368,8 +9415,10 @@ static int nh3d_pcf_uv1_ensure(const Nh3dHost *h) {
     // sampler (the part-37 stride-32 PCF-ensure shape - the entry order
     // MIRRORS THE LAYOUT EXACTLY). The ENTRY ORDER MIRRORS THE LAYOUT EXACTLY
     // (the R143 MatU@5/BiasU@6 silent-wrong class: the layout above is the
-    // single source of truth).
-    WGPUBindGroupEntry ge[11];
+    // single source of truth). Arc C deepening part 41: bindings 11/12 add
+    // the LIVE OCC slot view + the effective OCC slot sampler (the part-40
+    // stride-32 PCF-ensure shape - the entry order MIRRORS THE LAYOUT).
+    WGPUBindGroupEntry ge[13];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
@@ -9381,8 +9430,10 @@ static int nh3d_pcf_uv1_ensure(const Nh3dHost *h) {
     ge[8] = (WGPUBindGroupEntry){ .binding = 8, .buffer = g_3d_matub, .offset = 0, .size = 64 };   // part 38: shared MatU (live)
     ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };               // part 38: EMI slot view (LIVE - the kind-3 swap lands here)
     ge[10] = (WGPUBindGroupEntry){ .binding = 10, .sampler = nh3d_eff_slot_samp(h, 3) };           // part 38: effective EMI slot sampler (live)
+    ge[11] = (WGPUBindGroupEntry){ .binding = 11, .textureView = g_3d_slot_occ_view };              // part 41: OCC slot view (LIVE - the kind-2 swap lands here)
+    ge[12] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };            // part 41: effective OCC slot sampler (live)
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 11;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 13;
     int gen2 = nh3d_error_gen();
     g_3d_pcfuv1_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_pcfuv1_bg == NULL || nh3d_error_gen() != gen2) return 0;
@@ -9406,9 +9457,12 @@ static WGPUBindGroup nh3d_rebind_pcf_uv1(const Nh3dHost *h, WGPUTextureView nvie
     // the nh3d_rebind_pcf part-37 shape). Since part 38 this helper ALSO
     // recaptures the EMI slot view + effective EMI slot sampler LIVE (the
     // layout now captures them at bindings 9/10 - REAL slot-view
-    // participation; the part-37 stride-32 precedent).
-    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL) return NULL;
-    WGPUBindGroupEntry ge[11];
+    // participation; the part-37 stride-32 precedent). Arc C deepening part
+    // 41: the OCC slot view + effective OCC slot sampler join the
+    // precondition AND the recapture set (the layout now captures them at
+    // bindings 11/12 - the part-40 stride-32 precedent generalized to kind 2).
+    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL || g_3d_slot_occ_view == NULL) return NULL;
+    WGPUBindGroupEntry ge[13];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
@@ -9420,8 +9474,10 @@ static WGPUBindGroup nh3d_rebind_pcf_uv1(const Nh3dHost *h, WGPUTextureView nvie
     ge[8] = (WGPUBindGroupEntry){ .binding = 8, .buffer = g_3d_matub, .offset = 0, .size = 64 };   // part 38: shared MatU (live)
     ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };               // part 38: EMI slot view (LIVE - the kind-3 swap lands here)
     ge[10] = (WGPUBindGroupEntry){ .binding = 10, .sampler = nh3d_eff_slot_samp(h, 3) };           // part 38: effective EMI slot sampler (live)
+    ge[11] = (WGPUBindGroupEntry){ .binding = 11, .textureView = g_3d_slot_occ_view };              // part 41: OCC slot view (LIVE - the kind-2 swap lands here)
+    ge[12] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };            // part 41: effective OCC slot sampler (live)
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_pcfuv1_blay; bgd.entries = ge; bgd.entryCount = 11;
+    bgd.layout = g_3d_pcfuv1_blay; bgd.entries = ge; bgd.entryCount = 13;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -9436,8 +9492,9 @@ static WGPUBindGroup nh3d_rebind_pcf_uv1(const Nh3dHost *h, WGPUTextureView nvie
 /// fs_mesh_pcf_uv1 now consumes the EMI slot via the extended layout, so this
 /// helper uploads the shared g_3d_matub UNCONDITIONALLY per draw - the
 /// nh3d_draw_mesh_slot's Round-134 upload shape verbatim, MINUS the camera
-/// extraction: cam* rides ZERO because fs_mesh_pcf_uv1 reads ONLY er/eg/eb and
-/// the main path's non-PBR branches leave mcam zero the same way - NO new
+/// extraction: cam* rides ZERO because fs_mesh_pcf_uv1 reads ONLY er/eg/eb
+/// (+ occ_strength since part 41) and the main path's non-PBR branches leave
+/// mcam zero the same way - NO new
 /// fail-closed vp_cam refusal on this binary-family lane); (3) the
 /// pipeline/bind group are the
 /// DEDICATED objects (g_3d_pipe_pcf_uv1 / g_3d_pcfuv1_bg - NOT the shared
@@ -9468,9 +9525,10 @@ static int nh3d_draw_mesh_pcf_uv1(const Nh3dHost *h, const float *verts, uint64_
     // MatU (Arc C deepening part 38: the NEW upload site for this helper -
     // the nh3d_draw_mesh_slot's Round-134 unconditional upload shape verbatim,
     // MINUS the camera extraction: cam* rides ZERO because fs_mesh_pcf_uv1
-    // reads ONLY er/eg/eb and the main path's non-PBR branches leave mcam zero
-    // the same way - NO new fail-closed vp_cam refusal on this binary-family
-    // lane). Upload order matches the WGSL struct EXACTLY (sixteen plain f32
+    // reads ONLY er/eg/eb (+ occ_strength since part 41) and the main path's
+    // non-PBR branches leave mcam zero the same way - NO new fail-closed
+    // vp_cam refusal on this binary-family lane). Upload order matches the
+    // WGSL struct EXACTLY (sixteen plain f32
     // fields): ar@0 ag@4 ab@8 alpha@12, metallic@16 roughness@20 occ_strength@
     // 24 pad2@28, camx@32 camy@36 camz@40 pad@44, er@48 eg@52 eb@56 unlit@60.
     // The DEFAULT module state (white albedo / zero emission / unlit off) makes
@@ -9624,12 +9682,13 @@ static const char kMesh3dCascUv1Wgsl[] =
     // g_3d_matub buffer object, uploaded per draw by nh3d_draw_mesh_casc_uv1's
     // NEW upload site - the part-36/37 stride-32 landings' NO-new-upload-site
     // finding does NOT hold here: this dedicated draw helper uploads NO MatU
-    // today). fs_mesh_casc_uv1 reads ONLY er/eg/eb (the emission triplet);
-    // ar/ag/ab/metallic/roughness/cam*/unlit stay IGNORED here (the albedo-
-    // factor composition is a SEPARATE feature - landing it would change every
-    // existing cascade-uv1 render whose albedo factor differs from white,
-    // breaking the neutrality mandate; documented deferral - the part-36/37
-    // cascade/PCF stage precedent).
+    // today). fs_mesh_casc_uv1 reads ONLY er/eg/eb + occ_strength (the
+    // emission triplet + the OCC strength since part 41); ar/ag/ab/metallic/
+    // roughness/cam*/unlit stay IGNORED here (the albedo-factor composition is
+    // a SEPARATE feature - landing it would change every existing cascade-uv1
+    // render whose albedo factor differs from white, breaking the neutrality
+    // mandate; documented deferral - the part-36/37 cascade/PCF stage
+    // precedent).
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
@@ -9665,6 +9724,22 @@ static const char kMesh3dCascUv1Wgsl[] =
     "@group(0) @binding(9) var<uniform> matu: MatU;\n"
     "@group(0) @binding(10) var emi_tex: texture_2d<f32>;\n"
     "@group(0) @binding(11) var emi_samp: sampler;\n"
+    // Arc C deepening part 41 (OCC consumption): bindings 12/13 carry the OCC
+    // slot texture/sampler (the part-39 stride-32 cascade pattern over the uv1
+    // sibling's DEDICATED 12-entry layout - the new bindings APPEND AFTER the
+    // part-38 EMI pair so every pre-existing binding keeps its number). The
+    // DEFAULT captures bind the module-owned white-default OCC view + the
+    // effective OCC slot sampler (nh3d_eff_slot_samp kind 2 - the host's shared
+    // sampler until a setter replaces it); the white-default texel reduces
+    // oct.r to 1.0 so ao = 1 + (1.0 - 1.0) * occ_strength = 1.0 REGARDLESS of
+    // occ_strength, and 1.0 * vp.ambient == vp.ambient IEEE-exactly, so the
+    // DEFAULT state is byte-identical to the pre-part-41 stage (the part-11
+    // white-default degeneracy mechanism; NOTE the load-bearing neutrality
+    // carrier here is the WHITE TEXEL, not a zero strength -
+    // g_3d_mat_occ_strength defaults to 1.0, so the ao formula's zero-strength
+    // branch is NOT what keeps the default neutral).
+    "@group(0) @binding(12) var occ_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(13) var occ_samp: sampler;\n"
     // vs_mesh_casc_uv1: the stride-60 vertex stage - IDENTICAL to
     // vs_mesh_pcf_uv1/vs_mesh_alpha_uv1/vs_mesh_binuv1 (tangent/presence
     // declared-not-forwarded; uv1 @4 -> VsOut @3). A distinct entry name keeps
@@ -9705,6 +9780,17 @@ static const char kMesh3dCascUv1Wgsl[] =
     // mechanism above).
     "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
     "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
+    // Arc C deepening part 41 (OCC slot consumption): the occlusion texel
+    // scales the AMBIENT floor only (ao = 1 + (oct.r - 1) * occ_strength - the
+    // part-39 stride-32 cascade op order verbatim; the direct-Lambert term
+    // stays UNOCCLUDED, the glTF occlusion-affects-global-illumination
+    // convention). The sample sits BEFORE the shadow block so the multiplied
+    // ao rides EVERY path (the stage has NO early return). The UV is i.uv
+    // (uv0) - the part-38 EMI sample's convention verbatim. The WHITE-default
+    // texel reduces ao to 1.0 IEEE-exactly (the neutrality mechanism
+    // documented at the binding table above).
+    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"
+    "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
@@ -9728,7 +9814,14 @@ static const char kMesh3dCascUv1Wgsl[] =
     // stride-32 cascade op order verbatim); the default-state degeneracy
     // (+ 0.0) is the neutrality mechanism documented at the binding table
     // above.
-    "    let c = btex.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    // Part 41: the ambient floor is OCCLUSION-MODULATED (ao * vp.ambient - the
+    // part-39 stride-32 cascade op order verbatim: the ao*ambient product
+    // FIRST, then the (1-ambient)*lam diffuse addition; the direct-Lambert
+    // term never sees ao). The white-default texel reduces ao to 1.0, so
+    // 1.0 * vp.ambient == vp.ambient IEEE-exactly and the DEFAULT output is
+    // byte-identical to the pre-part-41 stage (the neutrality mechanism
+    // documented at the binding table above).
+    "    let c = btex.rgb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
 "}\n";
 
@@ -9740,7 +9833,9 @@ static const char kMesh3dCascUv1Wgsl[] =
 /// - TWO depth textures + CascU - + UvcU@8 - the R144 probe's dedicated shape,
 /// re-verified by the part-20 P0 probe; Arc C deepening part 38 grew it to
 /// TWELVE entries with the MatU uniform + EMI slot texture/sampler at bindings
-/// 9/10/11 - the part-36 stride-32 cascade extension pattern), its OWN bind
+/// 9/10/11 - the part-36 stride-32 cascade extension pattern; Arc C deepening
+/// part 41 grew it to FOURTEEN entries with the OCC slot texture/sampler at
+/// bindings 12/13 - the part-39 stride-32 cascade extension pattern), its OWN bind
 /// group, and its OWN 16-byte
 /// CascU uniform buffer (the stride-32 cascade lane's g_3d_cascub stays
 /// untouched - nh3d_casc_ensure is NEVER called from this path). The pipeline
@@ -9763,7 +9858,11 @@ static int nh3d_casc_uv1_ensure(const Nh3dHost *h) {
     // textureView would be a Path-B abort; nh3d_ensure creates BOTH on its
     // critical path - the matub/slot-white precedents - so this is the
     // defensive fail-closed check, the nh3d_casc_ensure part-36 shape).
-    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL) return 0;
+    // Arc C deepening part 41: the OCC slot view joins the precondition (the
+    // bind group captures it at binding 12 - the same fail-closed shape; the
+    // slot-white ensure creates it on the critical path - the part-39
+    // nh3d_casc_ensure precedent).
+    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL || g_3d_slot_occ_view == NULL) return 0;
     // Slot 0's cascade resource set must exist (the bind group captures BOTH
     // views - the nh3d_casc_ensure precondition verbatim).
     if (!nh3d_shadow_ensure_cascade(h, 0)) return 0;
@@ -9777,7 +9876,7 @@ static int nh3d_casc_uv1_ensure(const Nh3dHost *h) {
     bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_3d_cascuv1_cb = wgpuDeviceCreateBuffer(h->device, &bd);
     if (g_3d_cascuv1_cb == NULL || nh3d_error_gen() != gen0) return 0;
-    // The DEDICATED 12-entry layout: bindings 0-7 MIRROR nh3d_casc_ensure's
+    // The DEDICATED 14-entry layout: bindings 0-7 MIRROR nh3d_casc_ensure's
     // entries exactly (same types/visibility/order - binding 0 keeps
     // Vertex|Fragment because vs_mesh_casc_uv1 AND fs_mesh_casc_uv1 both read
     // the VP uniform), binding 8 adds the UvcU uniform (the binding-6/7 entry
@@ -9785,9 +9884,12 @@ static int nh3d_casc_uv1_ensure(const Nh3dHost *h) {
     // uniform + the EMI slot texture/sampler (fragment-only; the entry shapes
     // mirror nh3d_casc_ensure's part-36 binding 8/9/10 entries exactly - the
     // R143 silent-wrong class: the bind-group ENTRY ORDER below MIRRORS THIS
-    // LAYOUT EXACTLY). The R144 probe's dedicated shape, re-verified by the
-    // part-20 P0 probe on real Metal/v29.
-    WGPUBindGroupLayoutEntry be[12];
+    // LAYOUT EXACTLY). Arc C deepening part 41: bindings 12/13 add the OCC
+    // slot texture/sampler (fragment-only; the entry shapes mirror
+    // nh3d_casc_ensure's part-39 binding 11/12 entries exactly - Float-2D
+    // texture + Filtering sampler). The R144 probe's dedicated shape,
+    // re-verified by the part-20 P0 probe on real Metal/v29.
+    WGPUBindGroupLayoutEntry be[14];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -9812,8 +9914,12 @@ static int nh3d_casc_uv1_ensure(const Nh3dHost *h) {
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
     be[11] = (WGPUBindGroupLayoutEntry){ .binding = 11, .visibility = WGPUShaderStage_Fragment,
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[12] = (WGPUBindGroupLayoutEntry){ .binding = 12, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[13] = (WGPUBindGroupLayoutEntry){ .binding = 13, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 12;
+    bld.entries = be; bld.entryCount = 14;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     if (blay == NULL || nh3d_error_gen() != gen0) return 0;
     // Store the layout for the resize path's bind-group rebuild (g_3d_cascuv1_bg
@@ -9893,8 +9999,10 @@ static int nh3d_casc_uv1_ensure(const Nh3dHost *h) {
     // the entry order MIRRORS THE LAYOUT EXACTLY). The ENTRY ORDER MIRRORS THE
     // LAYOUT
     // EXACTLY (the R143 MatU@5/BiasU@6 silent-wrong class: the layout above is
-    // the single source of truth).
-    WGPUBindGroupEntry ge[12];
+    // the single source of truth). Arc C deepening part 41: bindings 12/13 add
+    // the LIVE OCC slot view + the effective OCC slot sampler (the part-39
+    // stride-32 cascade-ensure shape - the entry order MIRRORS THE LAYOUT).
+    WGPUBindGroupEntry ge[14];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
@@ -9907,8 +10015,10 @@ static int nh3d_casc_uv1_ensure(const Nh3dHost *h) {
     ge[9] = (WGPUBindGroupEntry){ .binding = 9, .buffer = g_3d_matub, .offset = 0, .size = 64 };   // part 38: shared MatU (live)
     ge[10] = (WGPUBindGroupEntry){ .binding = 10, .textureView = g_3d_slot_emi_view };              // part 38: EMI slot view (LIVE - the kind-3 swap lands here)
     ge[11] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 3) };            // part 38: effective EMI slot sampler (live)
+    ge[12] = (WGPUBindGroupEntry){ .binding = 12, .textureView = g_3d_slot_occ_view };              // part 41: OCC slot view (LIVE - the kind-2 swap lands here)
+    ge[13] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 2) };            // part 41: effective OCC slot sampler (live)
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 12;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 14;
     int gen2 = nh3d_error_gen();
     g_3d_cascuv1_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_cascuv1_bg == NULL || nh3d_error_gen() != gen2) return 0;
@@ -9933,9 +10043,12 @@ static WGPUBindGroup nh3d_rebind_casc_uv1(const Nh3dHost *h, WGPUTextureView v0,
     // the nh3d_rebind_casc part-36 shape). Since part 38 this helper ALSO
     // recaptures the EMI slot view + effective EMI slot sampler LIVE (the
     // layout now captures them at bindings 10/11 - REAL slot-view
-    // participation; the part-36 stride-32 precedent).
-    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL) return NULL;
-    WGPUBindGroupEntry ge[12];
+    // participation; the part-36 stride-32 precedent). Arc C deepening part
+    // 41: the OCC slot view + effective OCC slot sampler join the
+    // precondition AND the recapture set (the layout now captures them at
+    // bindings 12/13 - the part-39 stride-32 precedent generalized to kind 2).
+    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL || g_3d_slot_occ_view == NULL) return NULL;
+    WGPUBindGroupEntry ge[14];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
@@ -9948,8 +10061,10 @@ static WGPUBindGroup nh3d_rebind_casc_uv1(const Nh3dHost *h, WGPUTextureView v0,
     ge[9] = (WGPUBindGroupEntry){ .binding = 9, .buffer = g_3d_matub, .offset = 0, .size = 64 };   // part 38: shared MatU (live)
     ge[10] = (WGPUBindGroupEntry){ .binding = 10, .textureView = g_3d_slot_emi_view };              // part 38: EMI slot view (LIVE - the kind-3 swap lands here)
     ge[11] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 3) };            // part 38: effective EMI slot sampler (live)
+    ge[12] = (WGPUBindGroupEntry){ .binding = 12, .textureView = g_3d_slot_occ_view };              // part 41: OCC slot view (LIVE - the kind-2 swap lands here)
+    ge[13] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 2) };            // part 41: effective OCC slot sampler (live)
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_cascuv1_blay; bgd.entries = ge; bgd.entryCount = 12;
+    bgd.layout = g_3d_cascuv1_blay; bgd.entries = ge; bgd.entryCount = 14;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -9965,9 +10080,10 @@ static WGPUBindGroup nh3d_rebind_casc_uv1(const Nh3dHost *h, WGPUTextureView v0,
 /// the EMI slot via the extended layout, so this helper uploads the shared
 /// g_3d_matub UNCONDITIONALLY per draw - the nh3d_draw_mesh_slot's Round-134
 /// upload shape verbatim, MINUS the camera extraction: cam* rides ZERO because
-/// fs_mesh_casc_uv1 reads ONLY er/eg/eb and the main path's non-PBR branches
-/// leave mcam zero the same way - NO new fail-closed vp_cam refusal on this
-/// binary-family lane); (3) the pipeline/bind group are the DEDICATED objects
+/// fs_mesh_casc_uv1 reads ONLY er/eg/eb (+ occ_strength since part 41) and the
+/// main path's non-PBR branches leave mcam zero the same way - NO new
+/// fail-closed vp_cam refusal on this binary-family lane); (3) the
+/// pipeline/bind group are the DEDICATED objects
 /// (g_3d_pipe_casc_uv1 / g_3d_cascuv1_bg - NOT the shared g_3d_uvbg). `verts`
 /// is the stride-60 stream; `base_on` is the per-draw base-uv1 field value
 /// (computed ONCE by the routing rule). Returns 0 on success, 1 on
@@ -9997,9 +10113,10 @@ static int nh3d_draw_mesh_casc_uv1(const Nh3dHost *h, const float *verts, uint64
     // MatU (Arc C deepening part 38: the NEW upload site for this helper -
     // the nh3d_draw_mesh_slot's Round-134 unconditional upload shape verbatim,
     // MINUS the camera extraction: cam* rides ZERO because fs_mesh_casc_uv1
-    // reads ONLY er/eg/eb and the main path's non-PBR branches leave mcam zero
-    // the same way - NO new fail-closed vp_cam refusal on this binary-family
-    // lane). Upload order matches the WGSL struct EXACTLY (sixteen plain f32
+    // reads ONLY er/eg/eb (+ occ_strength since part 41) and the main path's
+    // non-PBR branches leave mcam zero the same way - NO new fail-closed
+    // vp_cam refusal on this binary-family lane). Upload order matches the
+    // WGSL struct EXACTLY (sixteen plain f32
     // fields): ar@0 ag@4 ab@8 alpha@12, metallic@16 roughness@20 occ_strength@
     // 24 pad2@28, camx@32 camy@36 camz@40 pad@44, er@48 eg@52 eb@56 unlit@60.
     // The DEFAULT module state (white albedo / zero emission / unlit off) makes

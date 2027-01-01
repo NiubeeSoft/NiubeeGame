@@ -8447,6 +8447,28 @@ sb = band(base, *STATUS)
 sr = band(right, *STATUS)
 ndiff = sum(1 for i in range(len(sb)) if sb[i] != sr[i])
 print("bb status band: %d bytes differing (plabel path-dependence; clipped-identical under long temp paths)" % ndiff)
+# BRACKET GLYPH WITNESS (Arc D deepening part 50 - the charset-gap closure):
+# the status label's leading '[' cell (x=560..564, y=588..594) carries the DIM
+# glyph pixels now that '[' is IN the charset (it rendered BLANK before while
+# the pen still advanced); the base frame is post-save-clean (flags=""), so
+# ']' sits in cell 1 (x=566..570) with the same 11-pixel footprint ('[' =
+# 0x0E/0x08.../0x0E = 3+1*5+3 px; BMP BGR of DIM RGB (130,136,150)). ACTIVE
+# IN BOTH LANES - the bracket cells sit at the label's start, left of any
+# plabel clip point. TEETH: drop '[' from CHARSET (or zero its FONT_ROWS) and
+# these counts fall to 0 - the mutation fires here.
+DIM_BGR = (150, 136, 130)  # se_r_status DIM RGB (130,136,150), BMP BGR order
+def cell_ink(t, cx0, cy0):
+    n = 0
+    for yy in range(cy0, cy0 + 7):
+        for xx in range(cx0, cx0 + 5):
+            if px(t, xx, yy) == DIM_BGR:
+                n += 1
+    return n
+ob = cell_ink(base, 560, 588)
+cb = cell_ink(base, 566, 588)
+assert ob == 11 and cb == 11, ("BB: status-label bracket glyphs missing (part-50 charset gap reopened? "
+    "'[' cell ink=%d, ']' cell ink=%d, expected 11 each)" % (ob, cb))
+print("bb bracket witness ok ('[' cell 11 px, ']' cell 11 px - charset gap closed)")
 print("bb px ok (left liveness moves content band; middle band byte-identical to baseline; right/dragr diffs CONTAINED in their ctx-menu rects with border+accent painted; explicit-left == bare left)")
 # POSITIVE "LABEL FITS THE BAND" WITNESS (Arc D deepening part 48): the
 # short-WORK lane exists BECAUSE the status-bar save-path label FITS the
@@ -8465,10 +8487,11 @@ print("bb px ok (left liveness moves content band; middle band byte-identical to
 #     LAST-CHAR CELL of the longer save path. The 5x7 font advances 6px per
 #     char at scale 1 (FONT_W=5 + 1, runtime/font.blood fb_draw_text), the
 #     label starts at x=560 (se_r_status), and the fixed prefix
-#     "[] UNDO:U REDO:- " is 17 chars: the two bracket glyphs sit OUTSIDE
-#     the 5x7 charset (they render BLANK but each still advances the pen one
-#     cell - MEASURED by decoding the painted cells against FONT_ROWS), and
-#     both runs carry identical flags/undo/redo state (post-save: "", "U",
+#     "[] UNDO:U REDO:- " is 17 chars: the pen advance is 6px per char
+#     REGARDLESS of charset coverage (part 50 added '[' ']' '_' to the
+#     charset - they paint now - but this tier's cell geometry never depended
+#     on coverage), and both runs carry identical flags/undo/redo state
+#     (post-save: "", "U",
 #     "-" - the same fact that makes the long-lane diff 0). A clip point
 #     that moved INTO the label keeps tier 1 nonzero while the tail goes
 #     blank - this tier fires there.

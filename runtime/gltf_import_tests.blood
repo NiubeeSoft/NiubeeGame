@@ -12303,3 +12303,278 @@ test "gltf: JPEG geometry robustness determinism (11 assets) - double decode ele
     assert c9.ok && d10.ok
     assert gtt_rgba_eq(c9.rgba.view_of(), d10.rgba.view_of())
 }
+// ---------------------------------------------------------------------------
+// PART 46 (Arc A deepening part 46 - RESTART variants at non-32px GEOMETRIES;
+// the importgeom R169 gap-list item #1 CLOSED: "Restart variants at new
+// geometries beyond W35H29_X12R (X31/XMIX at 35x29, 8x8 restarts) -
+// mechanical"). Oracle constants come from runtime/gltf_tex_test_data.blood
+// (PART 46 ADDITION section; the emitter re-verification, the source-parity
+// proof for EVERY asset, the restart-invariance verification and the RST-
+// distribution map live in its provenance header).
+//
+// THE GAP THIS CLOSES: PART 45 landed FOUR new geometries (W35H29 / W8H8 /
+// W64H16 / W64H64) x three representative mixes but only ONE restart variant
+// (W35H29_X12R). This section extends the restart-marker coverage to the
+// OTHER feasible geometry x mix combinations:
+//   W35H29_X31R / W35H29_XMIXR - the most-stressed geometry (both-axis
+//     partial MCUs) on the other two mixes: 7 / 5 RSTs.
+//   W64H16_X31R / W64H16_X12R / W64H64_X31R - the wide odd aspect and the
+//     larger scale under restarts: 5 / 7 / 23 RSTs (the 64x64 X31 grid is
+//     the LARGEST resync grid in the family: 3x8 MCUs, RST indices cycling
+//     0-7 twice plus 7).
+//   W8H8_X12R / W8H8_X31R / W8H8_XMIXR - the boundary minimum: DRI=1 with
+//     ZERO RSTs. A single MCU has NO interior boundary, so the encoder emits
+//     the DRI segment but no restart markers: the DEGENERATE resync grid,
+//     where the DRI-parse gate must accept a restart-enabled frame with no
+//     restart events at all (the complement of the PART 43 NODRI case: DRI
+//     present, RSTs absent).
+// HEADLINE MEASUREMENTS (all vs the landed Pillow ground truths):
+//   (a) every quadrant band EQUALS its geometry x mix's control band (X31 2 /
+//       XMIX 99 / X12 77/40 / X31@64x16 2 / X31@64x64 2) - because restart==
+//       control is BYTE-EXACT below, the restart mechanism adds NOTHING beyond
+//       the mix/geometry-specific structural divergence (the reconstruction
+//       kernel is mix/geometry-shared; the resync path is entropy-level).
+//   (b) restart==control BYTE-EXACT identity (gtt_rgba_eq) across EIGHT pairs
+//       - Pillow's decodes of every pair are generation-time verified
+//       bit-identical, so the two Blood decodes MUST be byte-identical. A
+//       missing DC-predictor reset / bit-buffer re-prime at an RST boundary
+//       would corrupt every block after it - INCLUDING the partial-MCU blocks
+//       at the right/bottom edges and the fully out-of-image block columns.
+//   (c) determinism across all eight new assets (double decode).
+//   (d) rejection battery on the W35H29_X31R geometry (DRI0 -> JPEG_E_FORMAT,
+//       NODRI -> JPEG_E_MARKER): the gates fire at DRI-parse / span-scan level
+//       BEFORE any entropy decode, so this proves they are geometry-
+//       independent on the 35x29 partial-MCU geometry (extending the PART 42
+//       X12 / PART 43 X42 proofs).
+// runtime/gltf_import.blood stays BYTE-IDENTICAL: the resync machinery and the
+// replicate-with-clip edge handling compose correctly on every combination;
+// the gap was pure witness coverage (R169 proved the `-restart 1B` emitter
+// invocation byte-reproduces its landed X12R asset, and this arc extended it
+// to the other feasible geometry x mix combos).
+// ---------------------------------------------------------------------------
+
+// ---- P1: restart quadrant faces - measured-divergence witnesses ----
+
+test "gltf: JPEG geometry 35x29 X31 restart (DRI=1, 7 RSTs) decode (quadrants) - measured-divergence witness (partial-MCU grid)" {
+    // The hx=3 mix at the most-stressed geometry under restarts: MCU 24x8 ->
+    // a 2x4 partial-MCU grid (last column 11/24 px, last row 5/8 rows) with
+    // 7 real RST boundaries (one per MCU boundary, no trailing marker). Band
+    // IDENTICAL to the control band GTT_JG_W35H29_X31_TOL = 2 (rounding noise
+    // only - the nearest-fallback upsampler matrix is geometry/restart-
+    // independent): restart==control byte-exactness (below) proves the restart
+    // mechanism contributes nothing beyond the mix's structural divergence.
+    let img = jpeg_decode(GTT_JG_W35H29_X31R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X31R_W && img.h == GTT_JG_W35H29_X31R_H
+    assert img.rgba.len() == GTT_JG_W35H29_X31R_W * GTT_JG_W35H29_X31R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X31_RGBA, GTT_JG_W35H29_X31R_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 XMIX restart (DRI=1, 5 RSTs) decode (quadrants) - measured-divergence witness (dual-axis blend at partial MCUs)" {
+    // The asymmetric mixed-maxima mix at partial-MCU geometry under restarts:
+    // MCU 16x16 -> a 3x2 grid (last column 3/16 px, last row 13/16 rows) with
+    // 5 real RST boundaries. Band IDENTICAL to the control band
+    // GTT_JG_W35H29_XMIX_TOL = 99 - the dual-axis fancy blend class (Cr
+    // vertical at the y=12 edge, Cb+Cr horizontal at the x-edge) survives
+    // intact under the resync path at partial-MCU geometry.
+    let img = jpeg_decode(GTT_JG_W35H29_XMIXR_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_XMIXR_W && img.h == GTT_JG_W35H29_XMIXR_H
+    assert img.rgba.len() == GTT_JG_W35H29_XMIXR_W * GTT_JG_W35H29_XMIXR_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_XMIX_RGBA, GTT_JG_W35H29_XMIXR_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 X12 restart (DRI=1, 0 RSTs) decode (quadrants) - degenerate single-MCU resync witness" {
+    // The boundary minimum under restarts: a SINGLE MCU (8x16) against an 8x8
+    // image has NO interior boundary, so `-restart 1B` emits DRI=1 but ZERO
+    // RST markers - the degenerate resync grid. The DRI-parse gate must accept
+    // a restart-enabled frame with no restart events at all (the complement of
+    // the PART 43 NODRI case). Band IDENTICAL to the control band
+    // GTT_JG_W8H8_X12_TOL = 77 (the fancy-VERTICAL blend class at the y=4
+    // chroma edge on the smallest legal geometry).
+    let img = jpeg_decode(GTT_JG_W8H8_X12R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X12R_W && img.h == GTT_JG_W8H8_X12R_H
+    assert img.rgba.len() == GTT_JG_W8H8_X12R_W * GTT_JG_W8H8_X12R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X12_RGBA, GTT_JG_W8H8_X12R_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 X31 restart (DRI=1, 0 RSTs) decode (quadrants) - degenerate single-MCU resync witness (out-of-image columns)" {
+    // The extreme-clipping geometry under restarts: a single MCU (24x8) whose
+    // TWO FULLY OUT-OF-IMAGE luma block columns are still consumed from the
+    // entropy stream - and with DRI=1 + ZERO RSTs (no interior boundary), the
+    // out-of-image consumption happens ENTIRELY inside one restart-less span.
+    // Band IDENTICAL to the control band GTT_JG_W8H8_X31_TOL = 2.
+    let img = jpeg_decode(GTT_JG_W8H8_X31R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X31R_W && img.h == GTT_JG_W8H8_X31R_H
+    assert img.rgba.len() == GTT_JG_W8H8_X31R_W * GTT_JG_W8H8_X31R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X31_RGBA, GTT_JG_W8H8_X31R_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 XMIX restart (DRI=1, 0 RSTs) decode (quadrants) - degenerate single-MCU resync witness (both-axes clip)" {
+    // The both-axes-clipped single MCU (16x16 against 8x8) under DRI=1 with
+    // ZERO RSTs: the heterogeneous replication pairs (Y 1x2 / Cb 2x1 / Cr 2x2)
+    // all clipped inside one restart-less span. Band IDENTICAL to the control
+    // band GTT_JG_W8H8_XMIX_TOL = 111 (the dual-axis fancy blend class at the
+    // smallest geometry).
+    let img = jpeg_decode(GTT_JG_W8H8_XMIXR_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_XMIXR_W && img.h == GTT_JG_W8H8_XMIXR_H
+    assert img.rgba.len() == GTT_JG_W8H8_XMIXR_W * GTT_JG_W8H8_XMIXR_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_XMIX_RGBA, GTT_JG_W8H8_XMIXR_TOL)
+}
+
+test "gltf: JPEG geometry 64x16 X31 restart (DRI=1, 5 RSTs) decode (quadrants) - measured-divergence witness (wide aspect)" {
+    // The wide odd aspect under restarts: MCU 24x8 -> a 3x2 grid whose last
+    // column shows 16/24 px (rows clean), 5 real RST boundaries. Band
+    // IDENTICAL to the control band GTT_JG_W64H16_X31_TOL = 2 - the hx=3
+    // nearest-fallback matrix + the replicate-with-clip path scale without
+    // introducing any geometry-specific divergence under resync.
+    let img = jpeg_decode(GTT_JG_W64H16_X31R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X31R_W && img.h == GTT_JG_W64H16_X31R_H
+    assert img.rgba.len() == GTT_JG_W64H16_X31R_W * GTT_JG_W64H16_X31R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X31_RGBA, GTT_JG_W64H16_X31R_TOL)
+}
+
+test "gltf: JPEG geometry 64x16 X12 restart (DRI=1, 7 RSTs) decode (quadrants) - measured-divergence witness (clean non-square grid)" {
+    // The clean non-square grid reference under restarts: MCU 8x16 -> an 8x1
+    // grid with NO partial MCU on either axis, 7 real RST boundaries. Band
+    // IDENTICAL to the control band GTT_JG_W64H16_X12_TOL = 40 (the fancy-
+    // VERTICAL blend class at the y=7 chroma edge).
+    let img = jpeg_decode(GTT_JG_W64H16_X12R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X12R_W && img.h == GTT_JG_W64H16_X12R_H
+    assert img.rgba.len() == GTT_JG_W64H16_X12R_W * GTT_JG_W64H16_X12R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X12_RGBA, GTT_JG_W64H16_X12R_TOL)
+}
+
+test "gltf: JPEG geometry 64x64 X31 restart (DRI=1, 23 RSTs) decode (quadrants) - measured-divergence witness (largest resync grid)" {
+    // The larger scale under restarts: MCU 24x8 -> a 3x8 grid (24 MCUs, 8x the
+    // 32x32 X31 workload) with 23 real RST boundaries - the LARGEST resync
+    // grid in the family, RST indices cycling 0-7 twice plus 7. Band IDENTICAL
+    // to the control band GTT_JG_W64H64_X31_TOL = 2 (rounding noise only):
+    // buffer sizing, plane strides and the MCU walk all survive 23 resync
+    // events at the larger scale.
+    let img = jpeg_decode(GTT_JG_W64H64_X31R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H64_X31R_W && img.h == GTT_JG_W64H64_X31R_H
+    assert img.rgba.len() == GTT_JG_W64H64_X31R_W * GTT_JG_W64H64_X31R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H64_X31_RGBA, GTT_JG_W64H64_X31R_TOL)
+}
+
+// ---- P2: restart==control byte-exact cross-check (eight geometry combos) ----
+
+test "gltf: JPEG geometry restart==non-restart byte-exact cross-check, eight combos (resync x partial-MCU composition witness)" {
+    // THE resync x geometry composition witness extended from PART 45's single
+    // W35H29_X12R pair to EIGHT pairs spanning all four new geometries and
+    // three mixes. Each pair is the SAME source at the SAME quality, one with
+    // DRI=1 + real RSTs (or DRI=1 + zero RSTs on the single-MCU 8x8 grid), one
+    // without; Pillow's decodes of every pair are generation-time verified
+    // BIT-IDENTICAL, so the two Blood decodes MUST be byte-identical. A missing
+    // DC-predictor reset / bit-buffer re-prime at an RST boundary corrupts
+    // every block after it - INCLUDING the partial-MCU blocks at the right/
+    // bottom edges, the fully out-of-image block columns and the larger-scale
+    // buffers.
+    let r31 = jpeg_decode(GTT_JG_W35H29_X31R_BYTES)
+    let c31 = jpeg_decode(GTT_JG_W35H29_X31_BYTES)
+    assert r31.ok && c31.ok
+    assert gtt_rgba_eq(r31.rgba.view_of(), c31.rgba.view_of())
+    let rmix = jpeg_decode(GTT_JG_W35H29_XMIXR_BYTES)
+    let cmix = jpeg_decode(GTT_JG_W35H29_XMIX_BYTES)
+    assert rmix.ok && cmix.ok
+    assert gtt_rgba_eq(rmix.rgba.view_of(), cmix.rgba.view_of())
+    let r812 = jpeg_decode(GTT_JG_W8H8_X12R_BYTES)
+    let c812 = jpeg_decode(GTT_JG_W8H8_X12_BYTES)
+    assert r812.ok && c812.ok
+    assert gtt_rgba_eq(r812.rgba.view_of(), c812.rgba.view_of())
+    let r831 = jpeg_decode(GTT_JG_W8H8_X31R_BYTES)
+    let c831 = jpeg_decode(GTT_JG_W8H8_X31_BYTES)
+    assert r831.ok && c831.ok
+    assert gtt_rgba_eq(r831.rgba.view_of(), c831.rgba.view_of())
+    let r8mix = jpeg_decode(GTT_JG_W8H8_XMIXR_BYTES)
+    let c8mix = jpeg_decode(GTT_JG_W8H8_XMIX_BYTES)
+    assert r8mix.ok && c8mix.ok
+    assert gtt_rgba_eq(r8mix.rgba.view_of(), c8mix.rgba.view_of())
+    let r641631 = jpeg_decode(GTT_JG_W64H16_X31R_BYTES)
+    let c641631 = jpeg_decode(GTT_JG_W64H16_X31_BYTES)
+    assert r641631.ok && c641631.ok
+    assert gtt_rgba_eq(r641631.rgba.view_of(), c641631.rgba.view_of())
+    let r641612 = jpeg_decode(GTT_JG_W64H16_X12R_BYTES)
+    let c641612 = jpeg_decode(GTT_JG_W64H16_X12_BYTES)
+    assert r641612.ok && c641612.ok
+    assert gtt_rgba_eq(r641612.rgba.view_of(), c641612.rgba.view_of())
+    let r6464 = jpeg_decode(GTT_JG_W64H64_X31R_BYTES)
+    let c6464 = jpeg_decode(GTT_JG_W64H64_X31_BYTES)
+    assert r6464.ok && c6464.ok
+    assert gtt_rgba_eq(r6464.rgba.view_of(), c6464.rgba.view_of())
+}
+
+// ---- P3: determinism ----
+
+test "gltf: JPEG geometry restart determinism (8 assets) - double decode element-wise identical" {
+    // The eight new restart assets join the determinism contract across
+    // partial-MCU grids, fully out-of-image block columns, the wide aspect,
+    // the larger scale and the degenerate single-MCU resync grid - the
+    // part-45 determinism test covers the prior assets; existing tests stay
+    // untouched.
+    let a1 = jpeg_decode(GTT_JG_W35H29_X31R_BYTES)
+    let b2 = jpeg_decode(GTT_JG_W35H29_X31R_BYTES)
+    assert a1.ok && b2.ok
+    assert gtt_rgba_eq(a1.rgba.view_of(), b2.rgba.view_of())
+    let a3 = jpeg_decode(GTT_JG_W35H29_XMIXR_BYTES)
+    let b4 = jpeg_decode(GTT_JG_W35H29_XMIXR_BYTES)
+    assert a3.ok && b4.ok
+    assert gtt_rgba_eq(a3.rgba.view_of(), b4.rgba.view_of())
+    let a5 = jpeg_decode(GTT_JG_W8H8_X12R_BYTES)
+    let b6 = jpeg_decode(GTT_JG_W8H8_X12R_BYTES)
+    assert a5.ok && b6.ok
+    assert gtt_rgba_eq(a5.rgba.view_of(), b6.rgba.view_of())
+    let a7 = jpeg_decode(GTT_JG_W8H8_X31R_BYTES)
+    let b8 = jpeg_decode(GTT_JG_W8H8_X31R_BYTES)
+    assert a7.ok && b8.ok
+    assert gtt_rgba_eq(a7.rgba.view_of(), b8.rgba.view_of())
+    let a9 = jpeg_decode(GTT_JG_W8H8_XMIXR_BYTES)
+    let b10 = jpeg_decode(GTT_JG_W8H8_XMIXR_BYTES)
+    assert a9.ok && b10.ok
+    assert gtt_rgba_eq(a9.rgba.view_of(), b10.rgba.view_of())
+    let c1 = jpeg_decode(GTT_JG_W64H16_X31R_BYTES)
+    let d2 = jpeg_decode(GTT_JG_W64H16_X31R_BYTES)
+    assert c1.ok && d2.ok
+    assert gtt_rgba_eq(c1.rgba.view_of(), d2.rgba.view_of())
+    let c3 = jpeg_decode(GTT_JG_W64H16_X12R_BYTES)
+    let d4 = jpeg_decode(GTT_JG_W64H16_X12R_BYTES)
+    assert c3.ok && d4.ok
+    assert gtt_rgba_eq(c3.rgba.view_of(), d4.rgba.view_of())
+    let c5 = jpeg_decode(GTT_JG_W64H64_X31R_BYTES)
+    let d6 = jpeg_decode(GTT_JG_W64H64_X31R_BYTES)
+    assert c5.ok && d6.ok
+    assert gtt_rgba_eq(c5.rgba.view_of(), d6.rgba.view_of())
+}
+
+// ---- P4: rejection battery ----
+
+test "gltf: JPEG geometry restart rejection battery (2 cases on the 35x29 X31R geometry, exact codes + empty payloads)" {
+    // Restart-path refusals on the 35x29 partial-MCU geometry (the hx=3 mix) -
+    // the DRI/span gates fire at the marker-parse level BEFORE any entropy
+    // decode, so they are geometry-independent; this battery proves that on
+    // the most-stressed geometry rather than assuming it (PART 42 proved it on
+    // the 32x32 X12 geometry, PART 43 on the X42 grid):
+    //   JW35H29X31R_DRI0  - DRI interval zeroed in place: JPEG_E_FORMAT (the
+    //                       DRI parse gate, "DRI interval 0").
+    //   JW35H29X31R_NODRI - the DRI segment deleted, leaving the 7 RSTs inside
+    //                       the span with no DRI: JPEG_E_MARKER (the span
+    //                       scanner's RST-without-DRI placement gate).
+    // Both refuse with the exact code AND an empty payload (no partial state).
+    assert gtt_jrj_case(GTT_JG_W35H29_X31RJ0_BYTES, GTT_JG_W35H29_X31RJ0_CODE, GTT_JG_W35H29_X31RJ0_NAME)
+    assert gtt_jrj_case(GTT_JG_W35H29_X31RJ1_BYTES, GTT_JG_W35H29_X31RJ1_CODE, GTT_JG_W35H29_X31RJ1_NAME)
+}

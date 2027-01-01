@@ -18891,6 +18891,398 @@ int main(int argc, char **argv) {
     CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCP4 PCF off restore rc");
     CHECK(nh3d_error_gen() == mcpgen0, "MCP error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION MCOU (Arc C deepening part 41): MESH-lane uv1-SIBLING OCC-SLOT
+    // CONSUMPTION - the post-R169 hostoccpcf top follow-up's landing ("OCC/MR/
+    // NRM consumption on the uv1 siblings (cascade-uv1 / pcf_uv1): each needs
+    // its OWN binding triple over its dedicated layout"). BOTH uv1 siblings
+    // consume the OCC slot texture in ONE section: kMesh3dPcfUv1Wgsl gains
+    // bindings 11/12 (occ_tex / occ_samp - APPENDED AFTER the part-38 EMI pair
+    // so every pre-existing binding keeps its number) and kMesh3dCascUv1Wgsl
+    // gains bindings 12/13 (the same append pattern); both stages gain the
+    // ambient-floor modulation (oct = textureSample(occ_tex, occ_samp, i.uv);
+    // ao = 1 + (oct.r - 1) * matu.occ_strength sampled BEFORE the shadow block
+    // - the tap loop for pcf_uv1, the range selection for casc_uv1; the final
+    // composition becomes btex.rgb * (ao * vp.ambient + (1 - vp.ambient) * lam)
+    // * sh + emv - the fs_mesh op order verbatim: the ao*ambient product FIRST,
+    // then the (1-ambient)*lam diffuse addition; the direct-Lambert term stays
+    // UNOCCLUDED, the glTF occlusion-affects-global-illumination convention;
+    // the emission term still ADDS LAST). The uv1 draw layouts grow
+    // ELEVEN -> THIRTEEN (pcf_uv1) and TWELVE -> FOURTEEN (casc_uv1) entries;
+    // nh3d_pcf_uv1_ensure + nh3d_rebind_pcf_uv1 and nh3d_casc_uv1_ensure +
+    // nh3d_rebind_casc_uv1 extend IN LOCKSTEP (the entry order MIRRORS THE
+    // LAYOUT - the R143 silent-wrong class); the uv1 groups' EXISTING slot-
+    // rebuild participation (the EIGHTH/NINTH out-pointers npc0/ncu0, part-19/
+    // 20) becomes REAL OCC-view participation (a kind-2 swap recaptures the new
+    // binding live through the extended rebind helpers - ZERO new rebuild
+    // sites; the resize path + the atlas-sampler rebuild ride the same helpers
+    // automatically). NO new public symbol / NO new gate (the part-11 WHITE-
+    // DEFAULT DEGENERACY neutrality mechanism - but NOTE the load-bearing
+    // carrier here is the WHITE TEXEL, NOT a zero strength:
+    // g_3d_mat_occ_strength DEFAULTS TO 1.0, so the white-default OCC texel
+    // reduces oct.r to 1.0 -> ao = 1.0 REGARDLESS of occ_strength ->
+    // 1.0 * vp.ambient == vp.ambient IEEE-exactly - NEUTRALITY MEASURED via
+    // the full-suite pre/post byte-diff, the part-39/40 precedent for this
+    // exact class). THE TRACTABILITY ENABLER (the follow-up's premise
+    // verified): the R167 hostuv1matsu arc gave BOTH uv1 draw helpers MatU
+    // upload sites, so occ_strength rides the EXISTING per-draw upload - NO
+    // new upload site. THE CARRIER (OCC modulates the AMBIENT term - ambient 0
+    // makes it INVISIBLE, the ST1b anchor precedent): the ISO legs run ambient
+    // 0.5 + light (0,0,1) -> lam = 1.0 EXACT (the flat +Z quad normal) over the
+    // all-lit maps (sh = 1.0) + emission 0 + the GRAY atlas tile (btex =
+    // 128/255 - uv0 AND uv1 both on tile 2, so the gated base sample reads the
+    // same gray texel whichever arm fires): the composition reduces to
+    // c = (128/255) * (ao * 0.5 + 0.5) - the ambient floor carries ao, the
+    // diffuse floor (1-ambient)*lam = 0.5 stays UNOCCLUDED. The THREE candidate
+    // states separate cleanly (every product an exact integer byte - no .5
+    // boundary): WHITE OCC (ao=1) reads k=1.0 -> (128,128,128); BLACK OCC at
+    // strength 1.0 (ao=0) reads k=0.5 -> (64,64,64) - a GLOBAL-ao error reads
+    // (0,0,0) (the diffuse term would die too) and a NO-OCC/bare-ambient path
+    // reads (128,128,128); BLACK OCC at strength 0.5 (ao=0.5) reads k=0.75 ->
+    // (96,96,96) - a bare-texel ao (=oct.r=0) AND a global-ao error BOTH read
+    // (64,64,64). GEOMETRY: the stride-60 receiver quad (camera-facing, zc=-6,
+    // half 2.5, GRAY tile 2 on BOTH uv0+uv1, presence flag 1.0) covers probe
+    // (32,32) under the standing 60-degree VP. Schedule: MCOU0 hygiene (counter
+    // baseline + gi passthrough + the light/bias/volume reset - the volume
+    // setter clears BOTH slots' maps all-lit + the FULL default material/routing
+    // state + ALL FOUR slot kinds cleared to the white default + the
+    // cascade/PCF/MRT/USER knobs defensively OFF + the slot uv1 routes clear +
+    // base_tex_uv1 explicitly OFF) + the stride-32 MATUB FLUSH draw (the binary
+    // lane uploads matub with ZERO emission - the known-state decoupling from
+    // prior-section material state) + the BLACK OCC upload BEFORE the first
+    // MCOU1 render. LANE-LIVENESS NOTE: unlike the stride-32 lanes (never
+    // ensured before their first OCC section), BOTH uv1 lanes ARE ALREADY LIVE
+    // by MCOU (sections BCA/BPX/MCU/MPU ensured them) - so every MCOU OCC
+    // upload rides the EXISTING npc0/ncu0 slot-rebuild sites (white<->black
+    // recapture through the extended rebind helpers' LIVE view reads), making
+    // MCOU a REBUILD-PATH witness by construction; the creation-time capture
+    // branch stays covered symmetrically (a lane-not-live run creates at the
+    // first routed draw, capturing the CURRENT view). MCOU1 CASCADE-uv1 ISO
+    // consumption + op-order discrimination + determinism + the white-default
+    // neutrality leg; MCOU2 CASCADE-uv1 REBUILD PARTICIPATION teeth (the
+    // white<->black swaps WHILE the cascade-uv1 lane is live - the stale-capture
+    // class fires: a missing OCC recapture keeps the OLD view and reads the
+    // previous texel's bytes); MCOU3 CASCADE-uv1 ROUTING PIN (the albedo-factor
+    // asymmetry: cascade-uv1 reads (64,64,64) - NO factor composition, the
+    // documented deferral - while the BINUV1 fall-through composes the 0.5
+    // factor and reads (32,32,32); the framediff > 0 pins the fs_mesh_casc_uv1
+    // routing - the MCP2 discipline extended to the uv1 sibling; the ISO legs
+    // alone CANNOT discriminate because binuv1 consumes OCC identically at
+    // factor 1.0); MCOU4 PCF-uv1 ISO (the same battery under cascade OFF + PCF
+    // ON); MCOU5 PCF-uv1 REBUILD teeth; MCOU6 PCF-uv1 ROUTING PIN (the same
+    // factor-asymmetry pin against the binuv1 fall-through); MCOU7 terminal
+    // hygiene. Runs LAST (after MCP). TEETH (mutation checks, fired + reverted
+    // during the arc - recorded here per the house discipline): (A) the WGSL's
+    // "ao * vp.ambient" reverted to plain "vp.ambient" -> MCOU1a's (64,64,64)
+    // assertion fires (the black-OCC frame reads (128,128,128) - the ambient
+    // floor unmodulated); (B) the bind-group entry order broken (occ_samp
+    // captured at the occ_tex binding, occ_tex at the occ_samp binding - the
+    // type mismatch) -> the ensure/rebind's CreateBindGroup fails validation ->
+    // MCOU1's draw rc CHECK fires (the R117 counter-gate class; the R165-R169
+    // TEETH-C proved this lane family aborts the process on the type mismatch -
+    // exit 134 SIGABRT); (C) the rebind helpers' ge[occ_tex] reverted to capture
+    // the module-owned WHITE view instead of the LIVE g_3d_slot_occ_view -> the
+    // black-swap assertions fire (the stale WHITE capture reads (128,128,128)
+    // instead of (64,64,64)). WIN/LINUX STATUS: NONE - the landing is
+    // internal-only (no public symbol/signature changes; host.m/host_linux.c/
+    // host_win.c/host.blood/package.blood carry NO change - the R102/R104
+    // audits are vacuous here, the part-17..40 finding generalized).
+    // ========================================================================
+
+    // MCOU0. hygiene: counter baseline + gi passthrough + the light/bias/volume
+    // reset (the volume setter's invalidation policy clears BOTH slots' maps -
+    // binary + cascade - all-lit; NO caster renders during MCOU, so the maps
+    // stay all-lit through every leg) + the FULL default material/routing state
+    // + ALL FOUR slot kinds cleared to the white default + the cascade/PCF/MRT/
+    // USER knobs defensively OFF + the slot uv1 routes clear + base_tex_uv1
+    // explicitly OFF.
+    int mcougen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mcoulight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mcoulight0) == 0, "MCOU0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MCOU0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MCOU0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOU0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCOU0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCOU0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MCOU0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MCOU0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCOU0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MCOU0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCOU0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCOU0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOU0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCOU0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCOU0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOU0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MCOU0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MCOU0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCOU0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MCOU0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "MCOU0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCOU0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCOU0 EMI route clear rc");
+
+    // The carrier geometry: the stride-60 receiver quad (camera-facing, zc=-6,
+    // half 2.5, normal +Z) with uv0 AND uv1 BOTH on the GRAY atlas tile 2 (the
+    // add_quad tile-2 mapping verbatim - tu=0.25 tv=0.25 du=0.125) + the
+    // presence flag 1.0 (the per-draw gate passes). Single-mesh uv1 draw form
+    // (the MCU convention).
+    static float mcouverts[4 * 15];
+    static uint16_t mcouidx[6] = { 0, 1, 2, 0, 2, 3 };
+    {
+        static const float xs[4] = { -2.5f, 2.5f, 2.5f, -2.5f };
+        static const float ys[4] = { -2.5f, -2.5f, 2.5f, 2.5f };
+        static const float us[4] = { 0.25f, 0.375f, 0.375f, 0.25f };
+        static const float vs[4] = { 0.25f, 0.25f, 0.375f, 0.375f };
+        for (int k = 0; k < 4; k++) {
+            float *p = mcouverts + k * 15;
+            p[0] = xs[k]; p[1] = ys[k]; p[2] = -6.0f;
+            p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;               // nrm +Z
+            p[6] = us[k]; p[7] = vs[k];                           // uv0 -> GRAY tile
+            p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+            p[12] = us[k]; p[13] = vs[k];                         // uv1 -> GRAY tile
+            p[14] = 1.0f;                                         // presence flag
+        }
+    }
+    // The matub-flush geometry: the stride-32 twin (the add_quad tile-2 shape
+    // verbatim - the MCE carrier) drawn once through the BINARY lane with ZERO
+    // emission, so the shared g_3d_matub carries a known zero-emission state
+    // before the ISO legs (the MCU0 defense shape).
+    static float mcouflv[4 * 8];
+    static uint16_t mcoufli[6];
+    add_quad(mcouflv, mcoufli, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mcoufvo[1] = { 0 }, mcoufvn[1] = { 4 };
+    const uint64_t mcoufio[1] = { 0 }, mcoufin[1] = { 6 };
+    static float mcouvp[16];
+    perspective(mcouvp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mcoulightD[3] = { 0.0f, 0.0f, 1.0f };     // lam = 1.0 EXACT (flat +Z normal)
+    static float mcoulightZ[3] = { 0.0f, 0.0f, 0.0f };     // the flush light (lam = 0)
+    // The uniform 4x4 BLACK OCC texture (every texel (0,0,0,255) - the
+    // filtering-inert uniform carrier; the MCO shape). oct.r = 0.0 EXACT
+    // (UNORM 0/255). The WHITE default needs NO upload (the module-owned white
+    // view - oct.r = 1.0 EXACT).
+    static uint8_t mcoublack[4 * 4 * 4];
+    {
+        for (int t = 0; t < 16; t++) {
+            mcoublack[t * 4 + 0] = 0;   mcoublack[t * 4 + 1] = 0;   mcoublack[t * 4 + 2] = 0;   mcoublack[t * 4 + 3] = 255;
+        }
+    }
+    // The render+composite+copy cycle macro (the MCU_FRAME discipline over the
+    // uv1 draw entry; the light is the fixed lam=1.0 readout (0,0,1); the
+    // ambient rides the parameter - 0.5 feeds the ambient floor the OCC
+    // modulates).
+    #define MCOU_FRAME(label, amb, frame) \
+        do { \
+            CHECK(nh_draw_mesh_uv1_3d(mcouverts, 4, mcouidx, 6, mcouvp, mcoulightD, (amb), 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MCOU0 cont.: the matub flush (the binary-lane stride-32 draw with ZERO
+    // emission - the unconditional Round-134 upload leaves matub's er/eg/eb at
+    // 0.0 and occ_strength at the 1.0 default, so the ISO legs read a known
+    // state) + the BLACK OCC upload (kind 2, PRE-KNOB). BOTH uv1 lanes are
+    // ALREADY LIVE (sections BCA/BPX/MCU/MPU ensured them), so the upload rides
+    // the EXISTING npc0/ncu0 slot-rebuild sites (white->black recapture through
+    // the extended rebind helpers' LIVE view reads - the REBUILD-PATH witness).
+    CHECK(nh3d_draw_mesh_list_3d(mcouflv, 4, mcoufli, 6, mcoufvo, mcoufvn, mcoufio, mcoufin, 1, mcouvp, mcoulightZ, 0.0f, 1) == 0, "MCOU0 matub flush draw rc");
+    CHECK(nh3d_set_slot_texture_3d(2, mcoublack, 4, 4) == 0, "MCOU0 black OCC upload rc (pre-knob)");
+
+    // MCOU1. CASCADE-uv1 ISO consumption + op-order discrimination (ambient
+    // 0.5 + lam 1.0 + emission 0 + all-lit + GRAY btex -> c = (128/255) *
+    // (ao * 0.5 + 0.5)).
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "MCOU1 base route ON rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOU1 cascade ON rc");
+    // (a) CONSUMPTION + OP-ORDER: the black OCC (uploaded MCOU0) at the
+    // default strength 1.0 -> ao = 0 -> k = 0.5 -> (64,64,64) EXACTLY. The
+    // THREE candidate paths separate: the CORRECT ambient-floor modulation
+    // reads (64,64,64); a GLOBAL-ao error (ao x the whole composition) reads
+    // (0,0,0) - the diffuse floor would die too; a NO-OCC/bare-ambient path
+    // reads (128,128,128) - the ambient floor unmodulated.
+    static uint8_t mcouf1a[W * H * 4];
+    MCOU_FRAME("MCOU1-occ-black", 0.5f, mcouf1a);
+    CHECK(UPXC(mcouf1a, 32, 32, 2) == 64 && UPXC(mcouf1a, 32, 32, 1) == 64 && UPXC(mcouf1a, 32, 32, 0) == 64,
+          "MCOU1 casc-uv1 OCC consumption: black texel @ strength 1.0 -> ao=0 -> k=0.5 -> (64,64,64) EXACTLY (global-ao reads (0,0,0); no-OCC reads (128,128,128))");
+    // (b) DETERMINISM: the re-render is byte-identical.
+    static uint8_t mcouf1b[W * H * 4];
+    MCOU_FRAME("MCOU1-det", 0.5f, mcouf1b);
+    int mcou1d = 0;
+    for (size_t k = 0; k < sizeof(mcouf1a); k++) { if (mcouf1a[k] != mcouf1b[k]) mcou1d++; }
+    printf("[hdcheck] MCOU1 determinism framediff=%d\n", mcou1d);
+    CHECK(mcou1d == 0, "MCOU1 determinism: re-render byte-identical");
+    // (c) STRENGTH SCALING + OP-ORDER PRECISION: strength 0.5 (black OCC still
+    // uploaded) -> ao = 1 + (0-1)*0.5 = 0.5 -> k = 0.75 -> (96,96,96) EXACTLY.
+    // A bare-texel ao (=oct.r=0) AND a global-ao error BOTH read (64,64,64) -
+    // the (96,96,96) read pins the strength-scaled ambient-floor formula.
+    CHECK(nh3d_set_material_occ_strength_3d(0.5f) == 0, "MCOU1 strength 0.5 rc");
+    static uint8_t mcouf1c[W * H * 4];
+    MCOU_FRAME("MCOU1-occ-half", 0.5f, mcouf1c);
+    CHECK(UPXC(mcouf1c, 32, 32, 2) == 96 && UPXC(mcouf1c, 32, 32, 1) == 96 && UPXC(mcouf1c, 32, 32, 0) == 96,
+          "MCOU1 strength scaling: black texel @ strength 0.5 -> ao=0.5 -> k=0.75 -> (96,96,96) EXACTLY (bare-texel/global-ao read (64,64,64))");
+    // (d) WHITE-DEFAULT NEUTRALITY: strength back to 1.0 + the OCC slot cleared
+    // to the white default -> ao = 1 -> k = 1.0 -> (128,128,128) EXACTLY (the
+    // pre-part-41 stage reads the same bytes in this state - the white-texel
+    // degeneracy that keeps every existing render byte-identical).
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCOU1 strength default restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOU1 OCC clear-to-white rc (cascade-uv1 lane live)");
+    static uint8_t mcouf1d[W * H * 4];
+    MCOU_FRAME("MCOU1-occ-white", 0.5f, mcouf1d);
+    CHECK(UPXC(mcouf1d, 32, 32, 2) == 128 && UPXC(mcouf1d, 32, 32, 1) == 128 && UPXC(mcouf1d, 32, 32, 0) == 128,
+          "MCOU1 white-default neutrality: white texel -> ao=1 -> k=1.0 -> (128,128,128) EXACTLY (the pre-part-41 degeneracy preserved)");
+
+    // MCOU2. CASCADE-uv1 REBUILD PARTICIPATION teeth (the rebind-helper
+    // discipline): the kind-2 swaps run WHILE the cascade-uv1 lane is LIVE
+    // (g_3d_cascuv1_bg created by section BCA), so every swap MUST recapture
+    // the group's binding-12 OCC view through the EXISTING ncu0
+    // nh3d_slot_rebuild site (nh3d_rebind_casc_uv1 reads the view global LIVE
+    // after the caller's swap - part 41 made this site REAL OCC-view
+    // participation). (a) white -> black: the frame reads (64,64,64); a
+    // MISSING OCC recapture keeps the stale WHITE capture and reads
+    // (128,128,128) - the assertion fires.
+    CHECK(nh3d_set_slot_texture_3d(2, mcoublack, 4, 4) == 0, "MCOU2 black OCC re-upload rc (cascade-uv1 lane live)");
+    static uint8_t mcouf2a[W * H * 4];
+    MCOU_FRAME("MCOU2-black", 0.5f, mcouf2a);
+    CHECK(UPXC(mcouf2a, 32, 32, 2) == 64 && UPXC(mcouf2a, 32, 32, 1) == 64 && UPXC(mcouf2a, 32, 32, 0) == 64,
+          "MCOU2 rebuild teeth: black re-upload reads (64,64,64) EXACTLY (a stale WHITE capture would read (128,128,128))");
+    // (b) black -> white clear: the frame reads (128,128,128); a stale BLACK
+    // capture reads (64,64,64) - the assertion fires.
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOU2 OCC clear-to-white rc (cascade-uv1 lane live)");
+    static uint8_t mcouf2b[W * H * 4];
+    MCOU_FRAME("MCOU2-white", 0.5f, mcouf2b);
+    CHECK(UPXC(mcouf2b, 32, 32, 2) == 128 && UPXC(mcouf2b, 32, 32, 1) == 128 && UPXC(mcouf2b, 32, 32, 0) == 128,
+          "MCOU2 rebuild teeth: white-default clear reads (128,128,128) EXACTLY (a stale BLACK capture would read (64,64,64))");
+
+    // MCOU3. CASCADE-uv1 PIN (the stage-routing discrimination via the
+    // albedo-factor asymmetry): albedo factor 0.5 + ambient 0.5 + light
+    // (0,0,1) + black OCC @ strength 1.0 over the all-lit maps (sh = 1.0
+    // EXACT). The CASCADE-uv1 STAGE reads btex x (ao*0.5 + 0.5) x sh (NO
+    // albedo-factor composition - the documented deferral, the part-38
+    // cascade/PCF-stage precedent) = (128/255) x 0.5 = (64,64,64); the BINUV1
+    // FALL-THROUGH composes the factor: 0.5 x btex x (ao*0.5 + 0.5) x sh =
+    // (32,32,32). A fall-through to binuv1 under cascade ON would read the
+    // BINUV1 bytes AND collapse the framediff to 0 - both assertions fire.
+    // (The MCP2 discipline extended to the uv1 sibling: the ISO legs alone
+    // CANNOT discriminate the stages - binuv1 consumes OCC identically at
+    // factor 1.0 - so this pin is MCOU1-3's ONLY routing guard.)
+    CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCOU3 albedo factor 0.5 rc");
+    CHECK(nh3d_set_slot_texture_3d(2, mcoublack, 4, 4) == 0, "MCOU3 black OCC re-upload rc (cascade-uv1 lane live)");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOU3 cascade ON rc");
+    static uint8_t mcouf3a[W * H * 4];
+    MCOU_FRAME("MCOU3-pin-on", 0.5f, mcouf3a);
+    CHECK(UPXC(mcouf3a, 32, 32, 2) == 64 && UPXC(mcouf3a, 32, 32, 1) == 64 && UPXC(mcouf3a, 32, 32, 0) == 64,
+          "MCOU3 PIN cascade ON: out = btex x (ao*0.5+0.5) = (64,64,64) EXACTLY (a binuv1 fall-through reads (32,32,32))");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOU3 cascade OFF rc");
+    static uint8_t mcouf3b[W * H * 4];
+    MCOU_FRAME("MCOU3-pin-off", 0.5f, mcouf3b);
+    CHECK(UPXC(mcouf3b, 32, 32, 2) == 32 && UPXC(mcouf3b, 32, 32, 1) == 32 && UPXC(mcouf3b, 32, 32, 0) == 32,
+          "MCOU3 PIN binuv1 OFF: out = 0.5 x btex x (ao*0.5+0.5) = (32,32,32) EXACTLY (the binary stage's factor composition - unchanged behavior)");
+    int mcou3d = 0;
+    for (size_t k = 0; k < sizeof(mcouf3a); k++) { if (mcouf3a[k] != mcouf3b[k]) mcou3d++; }
+    printf("[hdcheck] MCOU3 pin cascade-on-vs-off framediff=%d\n", mcou3d);
+    CHECK(mcou3d > 0, "MCOU3 PIN: the cascade-ON frame DIFFERS from the cascade-OFF frame (the draw routed through fs_mesh_casc_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOU3 albedo factor default restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOU3 cascade ON restore rc");
+
+    // MCOU4. PCF-uv1 ISO consumption (the MCOU1 battery under the SECOND
+    // sibling's routing: cascade OFF + PCF ON -> nh3d_draw_mesh_pcf_uv1; the
+    // tap loop averages the cleared depth to 1.0 EXACTLY for ANY radius).
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOU4 cascade OFF rc (PCF routing)");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCOU4 PCF ON r=2 rc");
+    // (a) CONSUMPTION + OP-ORDER: the black OCC re-upload (self-contained leg
+    // state - the PCF lane is live, so the npc0 rebuild recaptures binding 11)
+    // at the default strength 1.0 -> ao = 0 -> k = 0.5 -> (64,64,64) EXACTLY.
+    CHECK(nh3d_set_slot_texture_3d(2, mcoublack, 4, 4) == 0, "MCOU4 black OCC upload rc (PCF lane live)");
+    static uint8_t mcouf4a[W * H * 4];
+    MCOU_FRAME("MCOU4-occ-black", 0.5f, mcouf4a);
+    CHECK(UPXC(mcouf4a, 32, 32, 2) == 64 && UPXC(mcouf4a, 32, 32, 1) == 64 && UPXC(mcouf4a, 32, 32, 0) == 64,
+          "MCOU4 pcf-uv1 OCC consumption: black texel @ strength 1.0 -> ao=0 -> k=0.5 -> (64,64,64) EXACTLY (global-ao reads (0,0,0); no-OCC reads (128,128,128))");
+    // (b) DETERMINISM: the re-render is byte-identical.
+    static uint8_t mcouf4b[W * H * 4];
+    MCOU_FRAME("MCOU4-det", 0.5f, mcouf4b);
+    int mcou4d = 0;
+    for (size_t k = 0; k < sizeof(mcouf4a); k++) { if (mcouf4a[k] != mcouf4b[k]) mcou4d++; }
+    printf("[hdcheck] MCOU4 determinism framediff=%d\n", mcou4d);
+    CHECK(mcou4d == 0, "MCOU4 determinism: re-render byte-identical");
+    // (c) STRENGTH SCALING + OP-ORDER PRECISION: strength 0.5 -> (96,96,96)
+    // EXACTLY (a bare-texel ao AND a global-ao error BOTH read (64,64,64)).
+    CHECK(nh3d_set_material_occ_strength_3d(0.5f) == 0, "MCOU4 strength 0.5 rc");
+    static uint8_t mcouf4c[W * H * 4];
+    MCOU_FRAME("MCOU4-occ-half", 0.5f, mcouf4c);
+    CHECK(UPXC(mcouf4c, 32, 32, 2) == 96 && UPXC(mcouf4c, 32, 32, 1) == 96 && UPXC(mcouf4c, 32, 32, 0) == 96,
+          "MCOU4 strength scaling: black texel @ strength 0.5 -> ao=0.5 -> k=0.75 -> (96,96,96) EXACTLY (bare-texel/global-ao read (64,64,64))");
+    // (d) WHITE-DEFAULT NEUTRALITY: strength back to 1.0 + the OCC slot cleared
+    // to the white default -> (128,128,128) EXACTLY (the pre-part-41
+    // degeneracy preserved).
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCOU4 strength default restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOU4 OCC clear-to-white rc (PCF lane live)");
+    static uint8_t mcouf4d[W * H * 4];
+    MCOU_FRAME("MCOU4-occ-white", 0.5f, mcouf4d);
+    CHECK(UPXC(mcouf4d, 32, 32, 2) == 128 && UPXC(mcouf4d, 32, 32, 1) == 128 && UPXC(mcouf4d, 32, 32, 0) == 128,
+          "MCOU4 white-default neutrality: white texel -> ao=1 -> k=1.0 -> (128,128,128) EXACTLY (the pre-part-41 degeneracy preserved)");
+
+    // MCOU5. PCF-uv1 REBUILD PARTICIPATION teeth: the kind-2 swaps run WHILE
+    // the PCF-uv1 lane is LIVE (g_3d_pcfuv1_bg created by section BPX/MPU), so
+    // every swap MUST recapture the group's binding-11 OCC view through the
+    // EXISTING npc0 nh3d_slot_rebuild site (nh3d_rebind_pcf_uv1 reads the view
+    // global LIVE after the caller's swap - part 41 made this site REAL
+    // OCC-view participation). (a) white -> black: the frame reads (64,64,64);
+    // a MISSING OCC recapture keeps the stale WHITE capture and reads
+    // (128,128,128) - the assertion fires.
+    CHECK(nh3d_set_slot_texture_3d(2, mcoublack, 4, 4) == 0, "MCOU5 black OCC re-upload rc (PCF lane live)");
+    static uint8_t mcouf5a[W * H * 4];
+    MCOU_FRAME("MCOU5-black", 0.5f, mcouf5a);
+    CHECK(UPXC(mcouf5a, 32, 32, 2) == 64 && UPXC(mcouf5a, 32, 32, 1) == 64 && UPXC(mcouf5a, 32, 32, 0) == 64,
+          "MCOU5 rebuild teeth: black re-upload reads (64,64,64) EXACTLY (a stale WHITE capture would read (128,128,128))");
+    // (b) black -> white clear: the frame reads (128,128,128); a stale BLACK
+    // capture reads (64,64,64) - the assertion fires.
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOU5 OCC clear-to-white rc (PCF lane live)");
+    static uint8_t mcouf5b[W * H * 4];
+    MCOU_FRAME("MCOU5-white", 0.5f, mcouf5b);
+    CHECK(UPXC(mcouf5b, 32, 32, 2) == 128 && UPXC(mcouf5b, 32, 32, 1) == 128 && UPXC(mcouf5b, 32, 32, 0) == 128,
+          "MCOU5 rebuild teeth: white-default clear reads (128,128,128) EXACTLY (a stale BLACK capture would read (64,64,64))");
+
+    // MCOU6. PCF-uv1 PIN (the albedo-factor asymmetry, the MCOU3 shape under
+    // the PCF routing): albedo factor 0.5 + black OCC @ strength 1.0 + PCF ON
+    // (cascade OFF): the PCF-uv1 STAGE reads (64,64,64) (NO factor
+    // composition); the BINUV1 FALL-THROUGH (PCF OFF) composes the factor and
+    // reads (32,32,32). A fall-through under PCF ON would read the BINUV1
+    // bytes AND collapse the framediff to 0 - both assertions fire.
+    CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCOU6 albedo factor 0.5 rc");
+    CHECK(nh3d_set_slot_texture_3d(2, mcoublack, 4, 4) == 0, "MCOU6 black OCC re-upload rc (PCF lane live)");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCOU6 PCF ON rc");
+    static uint8_t mcouf6a[W * H * 4];
+    MCOU_FRAME("MCOU6-pin-on", 0.5f, mcouf6a);
+    CHECK(UPXC(mcouf6a, 32, 32, 2) == 64 && UPXC(mcouf6a, 32, 32, 1) == 64 && UPXC(mcouf6a, 32, 32, 0) == 64,
+          "MCOU6 PIN PCF ON: out = btex x (ao*0.5+0.5) = (64,64,64) EXACTLY (a binuv1 fall-through reads (32,32,32))");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MCOU6 PCF OFF rc");
+    static uint8_t mcouf6b[W * H * 4];
+    MCOU_FRAME("MCOU6-pin-off", 0.5f, mcouf6b);
+    CHECK(UPXC(mcouf6b, 32, 32, 2) == 32 && UPXC(mcouf6b, 32, 32, 1) == 32 && UPXC(mcouf6b, 32, 32, 0) == 32,
+          "MCOU6 PIN binuv1 OFF: out = 0.5 x btex x (ao*0.5+0.5) = (32,32,32) EXACTLY (the binary stage's factor composition - unchanged behavior)");
+    int mcou6d = 0;
+    for (size_t k = 0; k < sizeof(mcouf6a); k++) { if (mcouf6a[k] != mcouf6b[k]) mcou6d++; }
+    printf("[hdcheck] MCOU6 pin pcf-on-vs-off framediff=%d\n", mcou6d);
+    CHECK(mcou6d > 0, "MCOU6 PIN: the PCF-ON frame DIFFERS from the PCF-OFF frame (the draw routed through fs_mesh_pcf_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOU6 albedo factor default restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCOU6 PCF ON restore rc");
+
+    // ---- MCOU7. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob/route defaults back + ALL FOUR slot kinds cleared to the
+    // white default + the counter STILL at the MCOU0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOU7 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCOU7 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCOU7 unlit off restore rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCOU7 occ strength default restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCOU7 EMI clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCOU7 MR clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCOU7 NRM clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOU7 OCC clear restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOU7 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCOU7 PCF off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCOU7 base_tex_uv1 OFF restore rc");
+    CHECK(nh3d_error_gen() == mcougen0, "MCOU error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
