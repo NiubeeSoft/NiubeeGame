@@ -78,6 +78,20 @@ jobs:
         run: sh scripts/input-demo-check.sh
       - name: Audio-demo contract check (audio graph kernel consumer proof)
         run: sh scripts/audio-demo-check.sh
+      - name: Audio foundation Layer-1 contract check (W1 null backend, headless)
+        run: |
+          # HOST-COMPLETION arc 1 wave W1 (r212 spec section 5 Layer 1): the
+          # pure-C ring/capture-tap/registry/null-backend harness links ONLY
+          # audio_common.c - the D8 wgpu-free shared TU - so it runs here with
+          # no GPU, no vendor fetch and no audio device. The structural D8 pin
+          # below fails loudly if the shared TU ever gains a real webgpu
+          # reference (include directive or WGPU identifier - prose mentions
+          # in comments are deliberately excluded from the pattern).
+          ! grep -rn "include.*webgpu\|WGPU\|wgpu_" packages/niubee.host/audio_common.c packages/niubee.host/audio_common.h
+          cc -std=c11 -Wall -Wextra -Werror -O1 -o /tmp/test_audio packages/niubee.host/test_audio.c packages/niubee.host/audio_common.c
+          OUT=$(/tmp/test_audio) || { echo "$OUT"; echo "::error::test_audio Layer-1 harness failed"; exit 1; }
+          echo "$OUT" | tail -1
+          echo "$OUT" | grep -q "ALL GREEN" || { echo "::error::test_audio missing ALL GREEN"; exit 1; }
       - name: Quat-demo contract check (quaternion composition ops consumer proof)
         run: sh scripts/quat-demo-check.sh
       - name: Nav-demo contract check (nav stack consumer proof)
@@ -279,6 +293,17 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           blood pkg fetch
           blood build m2.window.main --dev -o m2-bench
+      - name: Audio device Layer-2 kernel-to-device chain check (W1, headless null backend)
+        run: |
+          # HOST-COMPLETION arc 1 wave W1 (r212 spec section 5 Layer 2): the
+          # Blood-side consumer proof chaining aud_render_frame through the
+          # NiubeeAudio null backend (element-wise capture identity + counter
+          # pins + double-run identity). Rides this job's fetched wgpu-linux
+          # tree for the host package link; the audio path itself never
+          # touches wgpu (D8 wgpu-free shared TU). Native-only by design:
+          # niubee.host has no wasip1 link (spec section 2.5.4).
+          export PATH="$HOME/.blood/bin:$PATH"
+          sh scripts/audio-device-check.sh
       - name: Perf gate
         run: |
           export PATH="$HOME/.blood/bin:$PATH"

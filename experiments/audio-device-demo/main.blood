@@ -1,0 +1,342 @@
+namespace audio.device.demo
+
+// HOST-COMPLETION arc 1 wave W1 (r212 design spec section 5 Layer 2): the
+// kernel->device chain proof. Closes the evidence chain "kernel renders X ->
+// device receives X" with ZERO hardware: builds an AudioWorld, assigns synth
+// streams from runtime/audio.blood, renders frames with aud_render_frame (the
+// SOLE advancer per D6 - never paired with aud_step, the O-3 trap), pushes
+// each rendered frame through the new NiubeeAudio device contract (null
+// backend), reads the null capture back and compares it ELEMENT-WISE against
+// the rendered frames, and pins every diagnostic counter.
+//
+// The sanctioned mod-1e9+7 element-wise fold (audio-demo precedent) produces
+// the greppable summary line; the identity itself is element-wise, never a
+// folded hash. TWO DISTINCT top-level run functions (ad_run_alpha /
+// ad_run_beta, the R52 double-run lesson) must agree element-wise and on
+// every flag.
+//
+// Deterministic and timing-free: no wall clock anywhere (aud_render_frame
+// takes the caller's dt). NOTE: this demo is NATIVE-ONLY by construction -
+// niubee.host has no wasip1 link (spec section 2.5.4: wasip1 has NO native
+// audio path, ever), so unlike audio-demo it has no wasip1 leg; the web lane
+// upgrade is W5.
+//
+// W1 STATE: the null backend is the ONLY backend. frames_played stays 0 and
+// underruns stays 0 (no consumer thread yet - that is W2); the ring + capture
+// tap carry the whole proof. Still SILENT: no sound comes out of this demo.
+
+const AD_SR: u64 = 48000u64
+const AD_DT: f32 = 0.0625f32          // dyadic: dt*sr = 3000 exactly in f32
+const AD_TICKS: u64 = 8u64
+const AD_FRAME_N: u64 = 3000u64       // AD_DT * AD_SR
+const AD_TOTAL: u64 = 24000u64        // AD_TICKS * AD_FRAME_N (< 32768 ring)
+const AD_BUF_FRAMES: u64 = 32768u64   // open-time ring size (pow2, >= AD_TOTAL)
+const AD_MOD: u64 = 1000000007u64     // sanctioned fold modulus (rng-demo join)
+const AD_SENTINEL: f32 = -999.0f32    // pre-fill poison for capture buffers
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Quantize a float for folding/printing: scale 1e6 plus offset keeps
+/// negatives positive (samples live in [-1, 1]).
+fn ad_q(v: f32) -> u64 {
+    return ((v * 1000000.0f32) + 10000000.0f32).to_i64().to_u64()
+}
+
+/// One modular fold join (sanctioned %1e9+7 pattern; never unmodded h*31).
+fn ad_fold(h: u64, x: u64) -> u64 {
+    return (h * 31u64 + x) % AD_MOD
+}
+
+/// Absolute value without importing a helper (dyadic-exact for our range).
+fn ad_abs(v: f32) -> f32 {
+    if v < 0.0f32 { return -v }
+    return v
+}
+
+/// Build the kernel side of the chain: world at AD_SR, two players (one
+/// looping, one not) with phase-stable synth streams from runtime/audio.blood,
+/// both armed. Shared shape between the twin runs (identical schedules).
+fn ad_build_world() -> niubee.runtime.AudioWorld {
+    let w = niubee.runtime.aud_world_new(niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), AD_SR)
+    let tone_a = niubee.runtime.synth_voice(220.0f32, 220.0f32, 1.0f32, AD_SR.to_u32(), false)
+    let tone_b = niubee.runtime.synth_voice(330.0f32, 330.0f32, 1.0f32, AD_SR.to_u32(), false)
+    assert niubee.runtime.aud_add_player(mut w, 1u64, niubee.runtime.v3(0.0f32, 0.0f32, -2.0f32), 1.0f32, 0.0f32, true)
+    assert niubee.runtime.aud_add_player(mut w, 2u64, niubee.runtime.v3(0.0f32, 0.0f32, 2.0f32), 0.8f32, 0.0f32, false)
+    assert niubee.runtime.aud_set_stream(mut w, 1u64, tone_a.view_of())
+    assert niubee.runtime.aud_set_stream(mut w, 2u64, tone_b.view_of())
+    assert niubee.runtime.aud_play(mut w, 1u64)
+    assert niubee.runtime.aud_play(mut w, 2u64)
+    return w
+}
+
+/// Full chain run ALPHA: lifecycle refusals -> open -> render+push loop (D6
+/// sole advancer) -> counter pins -> capture read-back in resumable slices
+/// (element-wise identity vs the rendered frames) -> non-silence witness ->
+/// close + post-close readability. Returns (obs, fold, life, dev, cap, ctr,
+/// nz). ad_run_beta is a distinct top-level twin - the two must agree
+/// element-wise and on every flag (double-run identity).
+fn ad_run_alpha() -> (Vec<u64>, u64, u64, u64, u64, u64, u64) needs { niubee.host.NiubeeAudio } {
+    let life = 1u64
+    let dev = 1u64
+    let cap = 1u64
+    let ctr = 1u64
+    let nz = 1u64
+    let h = 0u64
+
+    // --- Stage 1: fail-closed lifecycle refusals BEFORE any open (D3) ---
+    let junk = Vec.new<f32>()
+    junk.push(0.5f32)
+    junk.push(-0.5f32)
+    if niubee.host.NiubeeAudio.nh_audio_push(junk.view_of(), 2u64) != -1i32 { life = 0u64 }
+    let probe = Vec.filled<f32>(8, AD_SENTINEL)
+    if niubee.host.NiubeeAudio.nh_audio_captured(mut probe.view_of_mut(), 8u64) != -1i64 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_open(AD_SR.to_u32(), 2u32, 0u32, .Some(c"null")) != 1i32 { life = 0u64 }
+    // D7 W1 behavior: NULL backend name = platform default, which does not
+    // exist in W1 -> refused with 1, NEVER a silent null fallback.
+    if niubee.host.NiubeeAudio.nh_audio_open(AD_SR.to_u32(), 1u32, 0u32, .None) != 1i32 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_open(AD_SR.to_u32(), 1u32, 0u32, .Some(c"no-such-backend")) != 1i32 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_is_open() != 0i32 { life = 0u64 }
+
+    // --- Stage 2: open the null device at the kernel's rate (D5 equality) ---
+    let rc_open = niubee.host.NiubeeAudio.nh_audio_open(AD_SR.to_u32(), 1u32, AD_BUF_FRAMES.to_u32(), .Some(c"null"))
+    if rc_open != 0i32 { dev = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_open(AD_SR.to_u32(), 1u32, 0u32, .Some(c"null")) != 1i32 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_is_open() != 1i32 { dev = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_device_sr() != AD_SR.to_u32() { dev = 0u64 }
+
+    // --- Stage 3: the kernel->device chain (D6: aud_render_frame is the
+    // SOLE advancer; aud_step is NEVER called here - the O-3 trap) ---
+    let w = ad_build_world()
+    let expected = Vec.new<f32>()
+    let tick = 0u64
+    while tick < AD_TICKS {
+        let fr = niubee.runtime.aud_render_frame(mut w, AD_DT)
+        if fr.len() != AD_FRAME_N { dev = 0u64 }
+        let rc = niubee.host.NiubeeAudio.nh_audio_push(fr.view_of(), fr.len())
+        if rc != AD_FRAME_N.to_i64().to_i32() { dev = 0u64 }
+        let j = 0u64
+        while j < fr.len() {
+            expected.push(fr[j])
+            j = j + 1u64
+        }
+        tick = tick + 1u64
+    }
+    if expected.len() != AD_TOTAL { dev = 0u64 }
+
+    // --- Stage 4: diagnostic counter pins (all monotonic u64) ---
+    if niubee.host.NiubeeAudio.nh_audio_frames_pushed() != AD_TOTAL { ctr = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_overruns() != 0u64 { ctr = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_underruns() != 0u64 { ctr = 0u64 }
+    // W1 null semantics: no consumer thread exists, so nothing was "played".
+    if niubee.host.NiubeeAudio.nh_audio_frames_played() != 0u64 { ctr = 0u64 }
+
+    // --- Stage 5: capture-tap read-back in RESUMABLE SLICES (cursor
+    // persistence across FFI calls), element-wise against the rendered
+    // frames - the load-bearing "device received exactly what the kernel
+    // rendered" witness. Slice sizes: 1000 + 5000 + 18000 = AD_TOTAL. ---
+    let slice_n = Vec.new<u64>()
+    slice_n.push(1000u64)
+    slice_n.push(5000u64)
+    slice_n.push(18000u64)
+    let base = 0u64
+    let si = 0u64
+    while si < slice_n.len() {
+        let n = slice_n[si]
+        let buf = Vec.filled<f32>(n, AD_SENTINEL)
+        let got = niubee.host.NiubeeAudio.nh_audio_captured(mut buf.view_of_mut(), n)
+        // Fold/compare ONLY a fully-filled slice: a short read leaves the
+        // pre-fill sentinel in the tail, and folding the sentinel would trap
+        // (ad_q of -999 overflows on the to_u64 cast). A short read is itself
+        // a red cap pin, so skipping its fold loses no witness.
+        if got == n.to_i64() {
+            let k = 0u64
+            while k < n {
+                if buf[k] != expected[base + k] { cap = 0u64 }
+                h = ad_fold(h, ad_q(buf[k]))
+                k = k + 1u64
+            }
+        } else {
+            cap = 0u64
+        }
+        base = base + n
+        si = si + 1u64
+    }
+    if base != AD_TOTAL { cap = 0u64 }
+    // Exhausted: one more read returns 0 (cursor at the end).
+    if niubee.host.NiubeeAudio.nh_audio_captured(mut probe.view_of_mut(), 8u64) != 0i64 { cap = 0u64 }
+
+    // --- Stage 6: non-silence witness - the chain carried REAL audio, not
+    // an empty world trivially matching zeros. ---
+    let ei = 0u64
+    let saw_energy = false
+    while ei < expected.len() {
+        if ad_abs(expected[ei]) > 0.001f32 { saw_energy = true }
+        ei = ei + 1u64
+    }
+    if !saw_energy { nz = 0u64 }
+
+    // --- Stage 7: close + post-close readability (counters frozen). ---
+    niubee.host.NiubeeAudio.nh_audio_close()
+    if niubee.host.NiubeeAudio.nh_audio_is_open() != 0i32 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_device_sr() != 0u32 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_frames_pushed() != AD_TOTAL { life = 0u64 }
+    niubee.host.NiubeeAudio.nh_audio_close() // idempotent
+    if niubee.host.NiubeeAudio.nh_audio_frames_pushed() != AD_TOTAL { life = 0u64 }
+
+    // Observation series (fixed order) for the element-wise dual compare.
+    let obs = Vec.new<u64>()
+    obs.push(life)
+    obs.push(dev)
+    obs.push(cap)
+    obs.push(ctr)
+    obs.push(nz)
+    obs.push(niubee.host.NiubeeAudio.nh_audio_frames_pushed())
+    obs.push(h)
+    return (obs, h, life, dev, cap, ctr, nz)
+}
+
+/// Full chain run BETA: the distinct top-level twin of ad_run_alpha (R52
+/// double-run lesson). Identical schedule; the two runs must observe the same
+/// element-wise series AND agree on every flag.
+fn ad_run_beta() -> (Vec<u64>, u64, u64, u64, u64, u64, u64) needs { niubee.host.NiubeeAudio } {
+    let life = 1u64
+    let dev = 1u64
+    let cap = 1u64
+    let ctr = 1u64
+    let nz = 1u64
+    let h = 0u64
+
+    let junk = Vec.new<f32>()
+    junk.push(0.5f32)
+    junk.push(-0.5f32)
+    if niubee.host.NiubeeAudio.nh_audio_push(junk.view_of(), 2u64) != -1i32 { life = 0u64 }
+    let probe = Vec.filled<f32>(8, AD_SENTINEL)
+    if niubee.host.NiubeeAudio.nh_audio_captured(mut probe.view_of_mut(), 8u64) != -1i64 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_open(AD_SR.to_u32(), 2u32, 0u32, .Some(c"null")) != 1i32 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_open(AD_SR.to_u32(), 1u32, 0u32, .None) != 1i32 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_open(AD_SR.to_u32(), 1u32, 0u32, .Some(c"no-such-backend")) != 1i32 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_is_open() != 0i32 { life = 0u64 }
+
+    let rc_open = niubee.host.NiubeeAudio.nh_audio_open(AD_SR.to_u32(), 1u32, AD_BUF_FRAMES.to_u32(), .Some(c"null"))
+    if rc_open != 0i32 { dev = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_open(AD_SR.to_u32(), 1u32, 0u32, .Some(c"null")) != 1i32 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_is_open() != 1i32 { dev = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_device_sr() != AD_SR.to_u32() { dev = 0u64 }
+
+    let w = ad_build_world()
+    let expected = Vec.new<f32>()
+    let tick = 0u64
+    while tick < AD_TICKS {
+        let fr = niubee.runtime.aud_render_frame(mut w, AD_DT)
+        if fr.len() != AD_FRAME_N { dev = 0u64 }
+        let rc = niubee.host.NiubeeAudio.nh_audio_push(fr.view_of(), fr.len())
+        if rc != AD_FRAME_N.to_i64().to_i32() { dev = 0u64 }
+        let j = 0u64
+        while j < fr.len() {
+            expected.push(fr[j])
+            j = j + 1u64
+        }
+        tick = tick + 1u64
+    }
+    if expected.len() != AD_TOTAL { dev = 0u64 }
+
+    if niubee.host.NiubeeAudio.nh_audio_frames_pushed() != AD_TOTAL { ctr = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_overruns() != 0u64 { ctr = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_underruns() != 0u64 { ctr = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_frames_played() != 0u64 { ctr = 0u64 }
+
+    let slice_n = Vec.new<u64>()
+    slice_n.push(1000u64)
+    slice_n.push(5000u64)
+    slice_n.push(18000u64)
+    let base = 0u64
+    let si = 0u64
+    while si < slice_n.len() {
+        let n = slice_n[si]
+        let buf = Vec.filled<f32>(n, AD_SENTINEL)
+        let got = niubee.host.NiubeeAudio.nh_audio_captured(mut buf.view_of_mut(), n)
+        // Fold/compare ONLY a fully-filled slice: a short read leaves the
+        // pre-fill sentinel in the tail, and folding the sentinel would trap
+        // (ad_q of -999 overflows on the to_u64 cast). A short read is itself
+        // a red cap pin, so skipping its fold loses no witness.
+        if got == n.to_i64() {
+            let k = 0u64
+            while k < n {
+                if buf[k] != expected[base + k] { cap = 0u64 }
+                h = ad_fold(h, ad_q(buf[k]))
+                k = k + 1u64
+            }
+        } else {
+            cap = 0u64
+        }
+        base = base + n
+        si = si + 1u64
+    }
+    if base != AD_TOTAL { cap = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_captured(mut probe.view_of_mut(), 8u64) != 0i64 { cap = 0u64 }
+
+    let ei = 0u64
+    let saw_energy = false
+    while ei < expected.len() {
+        if ad_abs(expected[ei]) > 0.001f32 { saw_energy = true }
+        ei = ei + 1u64
+    }
+    if !saw_energy { nz = 0u64 }
+
+    niubee.host.NiubeeAudio.nh_audio_close()
+    if niubee.host.NiubeeAudio.nh_audio_is_open() != 0i32 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_device_sr() != 0u32 { life = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_frames_pushed() != AD_TOTAL { life = 0u64 }
+    niubee.host.NiubeeAudio.nh_audio_close()
+    if niubee.host.NiubeeAudio.nh_audio_frames_pushed() != AD_TOTAL { life = 0u64 }
+
+    let obs = Vec.new<u64>()
+    obs.push(life)
+    obs.push(dev)
+    obs.push(cap)
+    obs.push(ctr)
+    obs.push(nz)
+    obs.push(niubee.host.NiubeeAudio.nh_audio_frames_pushed())
+    obs.push(h)
+    return (obs, h, life, dev, cap, ctr, nz)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Entry points cannot list extern host services in needs; provide them
+    // here (the compute-demo/mrt-demo precedent).
+    provide { niubee.host.NiubeeAudio } {
+        run()?
+    }
+}
+
+fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeAudio } fails { std.sys.IoError } {
+    let (oa, ha, lifea, deva, capa, ctra, nza) = ad_run_alpha()
+    let (ob, hb, lifeb, devb, capb, ctrb, nzb) = ad_run_beta()
+
+    // Double-run identity: the two distinct top-level runs observe the same
+    // element-wise series AND agree on every flag AND on the sanctioned fold.
+    let dual = 1u64
+    if oa.len() != ob.len() { dual = 0u64 }
+    let i = 0u64
+    while i < oa.len() {
+        if oa[i] != ob[i] { dual = 0u64 }
+        i = i + 1u64
+    }
+    if ha != hb { dual = 0u64 }
+
+    let n = oa.len()
+    // oa[5] is the frames_pushed diagnostic observation (post-close readable).
+    let pushed_total = oa[5]
+    say("[auddev] life=$lifea dev=$deva cap=$capa ctr=$ctra nz=$nza dual=$dual\n")?
+    say("[auddev] detail obs_len=$n fold_a=$ha fold_b=$hb pushed_total=$pushed_total\n")?
+    let ok = lifea == 1u64 && deva == 1u64 && capa == 1u64 && ctra == 1u64 &&
+             nza == 1u64 && dual == 1u64 &&
+             lifeb == 1u64 && devb == 1u64 && capb == 1u64 && ctrb == 1u64 && nzb == 1u64
+    if ok { say("[auddev] checks green\n")? }
+    if !ok { say("[auddev] checks FAILED\n")? }
+    0u8
+}

@@ -1145,3 +1145,52 @@ extern service NiubeeSfx {
     /// One-shot SFX playback from a WAV file path; 1 when accepted.
     fn nh_play(path: std.ffi.CStr) -> i32 = "nh_play"
 }
+
+// HOST-COMPLETION arc 1 wave W1 (r212 design spec section 4): the audio
+// device-playback FOUNDATION. These bindings sit over the wgpu-free shared TU
+// audio_common.c (D8) and are DORMANT until a consumer calls them (D10
+// additive-only neutrality). Scalar widths are Q-7-verified against the pinned
+// toolchain (blood 0.0.28) BEFORE freezing: u32<->uint32_t, u64<->uint64_t
+// (param AND return, incl. values above 2^32 and u64::MAX), i32<->int,
+// f32 buffers<->float*, std.ffi.CStr<->const char*, Option<CStr> .None=NULL,
+// and a (uint64_t)-1 sentinel read back as i64 -1. Reference pattern: the
+// existing nh_gamepad_axes / nh3d_compute_skin_uv1_3d (uint64_t nv) pair.
+//
+// Error-code doctrine (D3, fail-closed, never traps): non-zero = failure,
+// diagnosable via the monotonic counters; the process stays SILENT on any
+// refusal. W1 state: the null backend is the ONLY backend (no real device
+// thread yet - that is W2+, macOS CoreAudio first), so frames_played stays 0
+// and underruns only moves via direct ring unit tests.
+extern service NiubeeAudio {
+    /// Open the global device (D3 single device; fail-closed). sr = sample rate
+    /// (0 refused); channels MUST be 1 (D4 mono); buf_frames = preferred ring
+    /// size (0 = 16384 default; > 1<<24 refused; non-pow2 rounds up); backend =
+    /// name ("null" always available) or .None = platform default, which in W1
+    /// does not exist and is REFUSED with 1 (D7: never a silent null fallback).
+    /// 0 = success; 1 = refusal; negative = platform error. A fresh successful
+    /// open zeroes all counters.
+    fn nh_audio_open(sr: u32, channels: u32, buf_frames: u32,
+                     backend: Option<std.ffi.CStr>) -> i32 = "nh_audio_open"
+    /// Push n mono f32 frames; the ring COPIES synchronously. Returns frames
+    /// ACCEPTED (<= n); short return = ring pressure (drop-newest, D2). -1 = no
+    /// device open; -2 = capture cap (Q-6); -3 = NULL samples with n>0; -4 =
+    /// capture alloc failure. n == 0 is a no-op returning 0.
+    fn nh_audio_push(@ptr samples: [f32], n: u64) -> i32 = "nh_audio_push"
+    /// Stop the device thread (none in W1), drain, free. Idempotent. Counters
+    /// stay readable after close (frozen); a fresh open zeroes them.
+    fn nh_audio_close() = "nh_audio_close"
+    /// Diagnostics (monotonic u64 since open; zeroed by a fresh open).
+    fn nh_audio_is_open() -> i32 = "nh_audio_is_open"
+    fn nh_audio_frames_pushed() -> u64 = "nh_audio_frames_pushed"
+    fn nh_audio_frames_played() -> u64 = "nh_audio_frames_played"
+    fn nh_audio_underruns() -> u64 = "nh_audio_underruns"
+    fn nh_audio_overruns() -> u64 = "nh_audio_overruns"
+    fn nh_audio_device_sr() -> u32 = "nh_audio_device_sr"
+    /// Null-backend capture tap (TEST SURFACE). Records every frame ACCEPTED
+    /// into the ring, in order, capped at 1<<24 (Q-6). Reads forward from an
+    /// internal cursor (resumable slices); returns frames copied. -1 (as i64)
+    /// on a non-null backend or when closed. Q-7: the C uint64_t sentinel
+    /// (uint64_t)-1 is read back here as i64 -1. `dst` is a C-WRITTEN buffer
+    /// (`@ptr mut`, the nh_gamepad_axes precedent): callers pass a mut view.
+    fn nh_audio_captured(@ptr mut dst: [f32], max: u64) -> i64 = "nh_audio_captured"
+}
