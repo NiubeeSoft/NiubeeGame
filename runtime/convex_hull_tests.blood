@@ -1,0 +1,364 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the convex-hull utility (runtime/convex_hull.
+// blood, Arc B deepening part 58). Coverage:
+//   - DOUBLE-BUILD DETERMINISM: identical input bits -> element-wise
+//     bit-identical hull (pts, faces, counts) - the module's determinism
+//     contract pinned directly (no folded hashes; every field compared).
+//   - UNIT CUBE (mesh_cube): 24 seam-split verts dedup to 8 hull vertices /
+//     6 faces; normals + offsets BIT-EXACT axis units at |d| = 1; all 24
+//     source verts inside; hull_aabb exact; query proxies exact.
+//   - TETRAHEDRON: minimal 4-point / 4-face hull; interior point and
+//     face-plane point excluded (minimal-hull policy); hull vertices on the
+//     boundary.
+//   - STRUCTURAL TOOTH on a deterministic pseudo-random cloud: closed
+//     manifold (every undirected edge owned by exactly TWO faces), Euler
+//     V - E + F == 2, winding invariant normalize(cross(...)) == n
+//     BIT-EXACTLY, all input points inside, all hull vertices on the
+//     boundary.
+//   - ORDER INVARIANCE + SCALE STABILITY: reversed input yields the same
+//     topology and the same hull POINT SET; uniform x100 scale preserves
+//     topology counts.
+//   - FAIL-CLOSED refusals: empty / short / oversized / collinear /
+//     coplanar inputs and a FLAT mesh (hull_of_mesh) all return .None.
+// ============================================================================
+
+fn hull_t_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Deterministic pseudo-random point cloud (LCG, no library RNG): generic
+/// positions in [-1, 1]^3. Pure integer arithmetic -> identical bits on
+/// every platform (the cloud itself is part of the determinism witness).
+fn hull_test_cloud(n: u64, seed: u64) -> Vec<Vec3> {
+    let out = Vec.new<Vec3>()
+    let s = seed * 2654435761u64 % 4294967296u64 + 1u64
+    let i = 0u64
+    while i < n {
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rx = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let ry = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rz = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        out.push(v3(rx, ry, rz))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Reverse a point cloud (deterministic re-ordering for the order-invariance
+/// witness; the hull SET must not depend on input order).
+fn hull_reverse(pts: Vec<Vec3>) -> Vec<Vec3> {
+    let out = Vec.new<Vec3>()
+    let n = pts.len()
+    let i = 0u64
+    while i < n {
+        out.push(pts[n - 1u64 - i])
+        i = i + 1u64
+    }
+    return out
+}
+
+test "hull: double-build determinism is element-wise bit-identical" {
+    let cloud = hull_test_cloud(64u64, 12345u64)
+    let h1 = hull_build(cloud)
+    let h2 = hull_build(hull_test_cloud(64u64, 12345u64))
+    if h1 is .Some(a) && h2 is .Some(b) {
+        // Counts bit-identical.
+        assert a.pt_n == b.pt_n
+        assert a.face_n == b.face_n
+        // Every point component bit-identical (== on identical f32 bits).
+        let i = 0u64
+        while i < a.pt_n {
+            assert a.pts[i].x == b.pts[i].x
+            assert a.pts[i].y == b.pts[i].y
+            assert a.pts[i].z == b.pts[i].z
+            i = i + 1u64
+        }
+        // Every face field bit-identical.
+        let f = 0u64
+        while f < a.face_n {
+            assert a.faces[f].n.x == b.faces[f].n.x
+            assert a.faces[f].n.y == b.faces[f].n.y
+            assert a.faces[f].n.z == b.faces[f].n.z
+            assert a.faces[f].d == b.faces[f].d
+            assert a.faces[f].ia == b.faces[f].ia
+            assert a.faces[f].ib == b.faces[f].ib
+            assert a.faces[f].ic == b.faces[f].ic
+            f = f + 1u64
+        }
+    } else {
+        assert false
+    }
+}
+
+test "hull: unit cube mesh dedups to 8 points / 12 triangular faces on 6 exact axis planes" {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    assert m.vert_n == 24u64
+    let h = hull_of_mesh(m)
+    if h is .Some(hu) {
+        assert hu.pt_n == 8u64
+        // The minimal TRIANGULATION of the cube hull: 12 triangles = 2 per
+        // square face (no extra vertices exist to split further; Euler
+        // V=8, E=18, F=12 -> V - E + F = 2). Coplanar merging into 6 polygon
+        // faces is a documented later-arc representation change.
+        assert hu.face_n == 12u64
+        // All 24 seam-split source verts read as inside.
+        let i = 0u64
+        while i < m.vert_n {
+            assert hull_contains(hu, m.verts[i].pos)
+            i = i + 1u64
+        }
+        // Every face is one of the six axis planes, BIT-EXACT unit normal and
+        // offset exactly 1.0 (axis-aligned geometry is exact in f32:
+        // small-integer cross products, exact sqrt/divide); each axis-sign
+        // combo carries EXACTLY TWO triangles (the square-face diagonal).
+        let cnt_xp = 0u64
+        let cnt_xn = 0u64
+        let cnt_yp = 0u64
+        let cnt_yn = 0u64
+        let cnt_zp = 0u64
+        let cnt_zn = 0u64
+        let f = 0u64
+        while f < hu.face_n {
+            let fc = hu.faces[f]
+            if fc.n.x == 1.0f32 && fc.n.y == 0.0f32 && fc.n.z == 0.0f32 {
+                assert fc.d == 1.0f32
+                cnt_xp = cnt_xp + 1u64
+            } else if fc.n.x == -1.0f32 && fc.n.y == 0.0f32 && fc.n.z == 0.0f32 {
+                assert fc.d == 1.0f32
+                cnt_xn = cnt_xn + 1u64
+            } else if fc.n.x == 0.0f32 && fc.n.y == 1.0f32 && fc.n.z == 0.0f32 {
+                assert fc.d == 1.0f32
+                cnt_yp = cnt_yp + 1u64
+            } else if fc.n.x == 0.0f32 && fc.n.y == -1.0f32 && fc.n.z == 0.0f32 {
+                assert fc.d == 1.0f32
+                cnt_yn = cnt_yn + 1u64
+            } else if fc.n.x == 0.0f32 && fc.n.y == 0.0f32 && fc.n.z == 1.0f32 {
+                assert fc.d == 1.0f32
+                cnt_zp = cnt_zp + 1u64
+            } else if fc.n.x == 0.0f32 && fc.n.y == 0.0f32 && fc.n.z == -1.0f32 {
+                assert fc.d == 1.0f32
+                cnt_zn = cnt_zn + 1u64
+            } else {
+                assert false
+            }
+            f = f + 1u64
+        }
+        assert cnt_xp == 2u64 && cnt_xn == 2u64 && cnt_yp == 2u64
+        assert cnt_yn == 2u64 && cnt_zp == 2u64 && cnt_zn == 2u64
+        // AABB exact.
+        let bb = hull_aabb(hu)
+        assert bb.min.x == -1.0f32 && bb.min.y == -1.0f32 && bb.min.z == -1.0f32
+        assert bb.max.x == 1.0f32 && bb.max.y == 1.0f32 && bb.max.z == 1.0f32
+        // Query semantics: exact outside/inside proxies.
+        assert hull_max_outside(hu, v3(3.0f32, 0.0f32, 0.0f32)) == 2.0f32
+        assert hull_max_outside(hu, v3(0.5f32, 0.0f32, 0.0f32)) == -0.5f32
+        assert !hull_contains(hu, v3(3.0f32, 0.0f32, 0.0f32))
+        assert hull_contains(hu, v3(0.5f32, 0.0f32, 0.0f32))
+    } else {
+        assert false
+    }
+}
+
+test "hull: tetrahedron is minimal and excludes interior / face-plane points" {
+    let base = Vec.new<Vec3>()
+    base.push(v3(0.0f32, 0.0f32, 0.0f32))
+    base.push(v3(1.0f32, 0.0f32, 0.0f32))
+    base.push(v3(0.0f32, 1.0f32, 0.0f32))
+    base.push(v3(0.0f32, 0.0f32, 1.0f32))
+    let h = hull_build(base)
+    if h is .Some(hu) {
+        assert hu.pt_n == 4u64
+        assert hu.face_n == 4u64
+        // Every hull vertex lies ON the boundary (max_outside ~ 0).
+        let i = 0u64
+        while i < hu.pt_n {
+            assert hull_t_close(hull_max_outside(hu, hu.pts[i]), 0.0f32, 1.0e-5f32)
+            i = i + 1u64
+        }
+    } else {
+        assert false
+    }
+    // Interior centroid excluded (never violates a face).
+    let with_in = Vec.new<Vec3>()
+    with_in.push(v3(0.0f32, 0.0f32, 0.0f32))
+    with_in.push(v3(1.0f32, 0.0f32, 0.0f32))
+    with_in.push(v3(0.0f32, 1.0f32, 0.0f32))
+    with_in.push(v3(0.0f32, 0.0f32, 1.0f32))
+    with_in.push(v3(0.25f32, 0.25f32, 0.25f32))
+    let h2 = hull_build(with_in)
+    if h2 is .Some(hu2) {
+        assert hu2.pt_n == 4u64
+        assert hu2.face_n == 4u64
+    } else {
+        assert false
+    }
+    // Point ON a face plane (the z = 0 base face) excluded too: the
+    // minimal-hull / coplanar-drop policy.
+    let with_coplanar = Vec.new<Vec3>()
+    with_coplanar.push(v3(0.0f32, 0.0f32, 0.0f32))
+    with_coplanar.push(v3(1.0f32, 0.0f32, 0.0f32))
+    with_coplanar.push(v3(0.0f32, 1.0f32, 0.0f32))
+    with_coplanar.push(v3(0.0f32, 0.0f32, 1.0f32))
+    with_coplanar.push(v3(0.5f32, 0.5f32, 0.0f32))
+    let h3 = hull_build(with_coplanar)
+    if h3 is .Some(hu3) {
+        assert hu3.pt_n == 4u64
+        assert hu3.face_n == 4u64
+    } else {
+        assert false
+    }
+}
+
+test "hull: degenerate and oversized inputs fail closed with None" {
+    let empty = Vec.new<Vec3>()
+    assert hull_build(empty) is .None
+    let three = Vec.new<Vec3>()
+    three.push(v3(0.0f32, 0.0f32, 0.0f32))
+    three.push(v3(1.0f32, 0.0f32, 0.0f32))
+    three.push(v3(0.0f32, 1.0f32, 0.0f32))
+    assert hull_build(three) is .None
+    // Collinear set.
+    let col = Vec.new<Vec3>()
+    col.push(v3(0.0f32, 0.0f32, 0.0f32))
+    col.push(v3(1.0f32, 0.0f32, 0.0f32))
+    col.push(v3(2.0f32, 0.0f32, 0.0f32))
+    col.push(v3(3.0f32, 0.0f32, 0.0f32))
+    assert hull_build(col) is .None
+    // Coplanar set.
+    let cop = Vec.new<Vec3>()
+    cop.push(v3(0.0f32, 0.0f32, 0.0f32))
+    cop.push(v3(1.0f32, 0.0f32, 0.0f32))
+    cop.push(v3(0.0f32, 1.0f32, 0.0f32))
+    cop.push(v3(1.0f32, 1.0f32, 0.0f32))
+    assert hull_build(cop) is .None
+    // Oversized (> HULL_MAX_POINTS).
+    let big = hull_test_cloud(HULL_MAX_POINTS + 1u64, 7u64)
+    assert hull_build(big) is .None
+    // A FLAT imported mesh has no solid hull: documented refusal, not a
+    // silent success (planar collision is a later arc).
+    assert hull_of_mesh(mesh_plane(2.0f32)) is .None
+    // Empty mesh refuses.
+    assert hull_of_mesh(mesh_new()) is .None
+}
+
+test "hull: random cloud builds a closed manifold with Euler characteristic 2" {
+    let cloud = hull_test_cloud(64u64, 999u64)
+    let h = hull_build(cloud)
+    if h is .Some(hu) {
+        assert hu.pt_n >= 4u64
+        assert hu.face_n >= 4u64
+        // Winding invariant: stored n == normalize(cross(...)) BIT-EXACTLY.
+        let f = 0u64
+        while f < hu.face_n {
+            let fc = hu.faces[f]
+            let pa = hu.pts[fc.ia]
+            let pb = hu.pts[fc.ib]
+            let pc = hu.pts[fc.ic]
+            let n = v3_norm(v3_cross(v3_sub(pb, pa), v3_sub(pc, pa)))
+            assert n.x == fc.n.x && n.y == fc.n.y && n.z == fc.n.z
+            f = f + 1u64
+        }
+        // Closed manifold: every undirected edge key owned by EXACTLY two
+        // faces; count distinct edges for the Euler check.
+        let keys: [u64; 1536] = [0u64; 1536]
+        let kn = 0u64
+        let f2 = 0u64
+        while f2 < hu.face_n {
+            let fc = hu.faces[f2]
+            let e = 0u64
+            while e < 3u64 {
+                let a = if e == 0u64 { fc.ia } else if e == 1u64 { fc.ib } else { fc.ic }
+                let b = if e == 0u64 { fc.ib } else if e == 1u64 { fc.ic } else { fc.ia }
+                let lo = if a < b { a } else { b }
+                let hi = if a < b { b } else { a }
+                keys[kn] = lo * 256u64 + hi
+                kn = kn + 1u64
+                e = e + 1u64
+            }
+            f2 = f2 + 1u64
+        }
+        let distinct = 0u64
+        let t = 0u64
+        while t < kn {
+            let own = 0u64
+            let first = true
+            let t2 = 0u64
+            while t2 < kn {
+                if keys[t2] == keys[t] {
+                    own = own + 1u64
+                    if t2 < t { first = false }
+                }
+                t2 = t2 + 1u64
+            }
+            assert own == 2u64
+            if first { distinct = distinct + 1u64 }
+            t = t + 1u64
+        }
+        // Euler: V - E + F == 2 (computed as V + F - E: the V - E term alone
+        // goes NEGATIVE for any real hull and would trap u64 arithmetic).
+        assert hu.pt_n + hu.face_n - distinct == 2u64
+        // All input points inside; all hull vertices on the boundary.
+        let i = 0u64
+        while i < cloud.len() {
+            assert hull_contains(hu, cloud[i])
+            i = i + 1u64
+        }
+        let j = 0u64
+        while j < hu.pt_n {
+            assert hull_t_close(hull_max_outside(hu, hu.pts[j]), 0.0f32, 1.0e-5f32)
+            j = j + 1u64
+        }
+    } else {
+        assert false
+    }
+}
+
+test "hull: hull vertex set is order-invariant and scale-stable" {
+    let cloud = hull_test_cloud(48u64, 4242u64)
+    let h1 = hull_build(cloud)
+    let h2 = hull_build(hull_reverse(cloud))
+    if h1 is .Some(a) && h2 is .Some(b) {
+        // Reversed input order: same topology, same hull POINT SET (eps).
+        assert a.pt_n == b.pt_n
+        assert a.face_n == b.face_n
+        let i = 0u64
+        while i < a.pt_n {
+            let p = a.pts[i]
+            let found = false
+            let j = 0u64
+            while j < b.pt_n && !found {
+                let q = b.pts[j]
+                if hull_t_close(p.x, q.x, 1.0e-5f32) && hull_t_close(p.y, q.y, 1.0e-5f32) && hull_t_close(p.z, q.z, 1.0e-5f32) {
+                    found = true
+                }
+                j = j + 1u64
+            }
+            assert found
+            i = i + 1u64
+        }
+    } else {
+        assert false
+    }
+    // Scale stability on EXACT geometry (the unit-cube witness): a x100 cube
+    // is exact in f32, so the topology counts must match the unit build
+    // bit-for-bit. (A pseudo-random-cloud scale witness is deliberately NOT
+    // pinned: eps-band decisions on near-degenerate configurations may flip
+    // under scaling - the same sensitivity every eps-based hull implementation
+    // shares; exact-geometry witnesses carry the scale-stability contract.)
+    let m1 = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let m2 = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 100.0f32)
+    let hc1 = hull_of_mesh(m1)
+    let hc2 = hull_of_mesh(m2)
+    if hc1 is .Some(u1) && hc2 is .Some(u2) {
+        assert u1.pt_n == u2.pt_n
+        assert u1.face_n == u2.face_n
+        assert u2.pt_n == 8u64
+    } else {
+        assert false
+    }
+}

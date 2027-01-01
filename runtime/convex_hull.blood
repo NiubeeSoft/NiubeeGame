@@ -1,0 +1,493 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Convex hull utility (Arc B deepening part 58, bounded slice): deterministic
+// convex-hull construction over a point set - the FOUNDATIONAL piece for
+// future mesh-level collision (the import<->physics seam).
+//
+// WHY THIS EXISTS: the rigid engine collides only sphere/box/capsule
+// primitives plus static AABBs; imported glTF meshes (gltf_import.blood ->
+// Vec<Mesh>) have NO collision path. A convex hull is the standard bridge:
+// Godot/PhysX approximate imported meshes with convex hulls (or convex
+// decompositions) for collision. This slice lands ONLY the hull computation
+// + pure queries - NO solver integration, NO shape-kind extension, NO change
+// to any existing behavior (additive by construction: new file, no callers).
+//
+// ALGORITHM: classic incremental construction, fully deterministic:
+//   1. dedup (keep FIRST occurrence, index order, squared-distance band),
+//   2. initial tetrahedron from four extreme points (lexicographic minimum,
+//      then farthest-from-point / farthest-from-line / farthest-from-plane;
+//      every argmax uses strict > so ties resolve to the LOWEST index),
+//   3. every remaining point in INDEX ORDER: the faces it violates
+//      (dot(n, p) - d > HULL_VIOL_EPS) are removed, and the hole's boundary
+//      edges (edges owned by EXACTLY ONE violated face) are stitched to the
+//      new point as fresh outward triangles (p, e0, e1) in violated-face
+//      order then winding order.
+//   4. compaction: ConvexHull.pts keeps ONLY the vertices the faces actually
+//      reference (first-appearance order across the face array, indices
+//      remapped) - interior/dropped points never ride the record.
+// A point NEAR a face plane (within the violation band) but projecting
+// OUTSIDE the face triangle ALSO violates it: the half-space test alone
+// loses boundedness information, and such a point IS an extreme point of
+// the true hull (it extends the face's plane region - the cube-corner
+// case). The in-triangle test is the three CCW edge orientations dotted
+// with the face normal, gated on the same HULL_VIOL_EPS band (unit-scale
+// assumption, documented).
+// Determinism contract: fixed iteration orders everywhere, no hash-order
+// traversal, no unstable sorts, pure f32 with fixed expression association -
+// identical input bits produce identical output bits (the element-wise
+// double-build witness in convex_hull_tests.blood pins this).
+//
+// EPSILON POLICY (documented, deliberate):
+//   - dedup band HULL_DEDUP_EPS2 (SQUARED distance): near-coincident points
+//     collapse to the first occurrence (glTF meshes split vertices at UV
+//     seams / material boundaries, so duplicate positions are the norm).
+//   - violation band HULL_VIOL_EPS: a point counts as OUTSIDE a face plane
+//     only beyond the band; points within the band that project INSIDE the
+//     face triangle sit ON the hull and never extend it -> the hull is
+//     MINIMAL (interior coplanar points dropped, the Godot/PhysX-style
+//     minimal-hull behavior); points within the band that project OUTSIDE
+//     the triangle still violate (see the pass-3 extent test below).
+//   - degenerate inputs (fewer than 4 unique points, all collinear, all
+//     coplanar, or oversized input) fail CLOSED: hull_build returns .None.
+//
+// LIMITS (documented; later arcs own these):
+//   - capacity HULL_MAX_POINTS = 256 (mirrors MESH_MAX_VERTS); oversized
+//     inputs refuse (.None) rather than truncate.
+//   - O(n * F) per build with a small constant (edge-ownership counting is
+//     quadratic in the violated-face count, typically tiny): fine for
+//     load-time / import-time use, NOT a per-frame query path (a broadphase
+//     gate would precede any per-frame use).
+//   - no convex DECOMPOSITION (concave meshes still need splitting into
+//     several hulls), no solver integration, no RB_SHAPE_HULL kind yet -
+//     those ride the phased plan in the part-58 feasibility report.
+// ============================================================================
+
+/// Maximum input points per build (mirrors MESH_MAX_VERTS; oversized inputs
+/// refuse with .None instead of truncating).
+pub const HULL_MAX_POINTS: u64 = 256u64
+
+/// Maximum faces per hull. Euler's bound for a closed polyhedron is
+/// F <= 2V - 4 = 508 at V = 256; 512 carries margin.
+pub const HULL_MAX_FACES: u64 = 512u64
+
+/// Squared-distance dedup band (~1e-6 at unit scale). Points closer than
+/// this collapse to the FIRST occurrence (index order).
+pub const HULL_DEDUP_EPS2: f32 = 1.0e-12f32
+
+/// Face-violation band: a point is OUTSIDE a face when
+/// dot(n, p) - d > HULL_VIOL_EPS, OR when it sits within +/- the band AND
+/// projects outside the face triangle (the pass-3 extent test - an on-plane
+/// extension IS an extreme point). Within the band AND inside the triangle
+/// the point sits ON the hull and never extends it (minimal-hull policy).
+pub const HULL_VIOL_EPS: f32 = 1.0e-6f32
+
+/// One hull face: an outward plane (n, d) - a point x is INSIDE iff
+/// dot(n, x) <= d (+ HULL_VIOL_EPS) - plus its CCW-from-outside vertex
+/// triple. Winding invariant: normalize(cross(p_ib - p_ia, p_ic - p_ia))
+/// == n BIT-EXACTLY (the outward-flip negates n AND swaps ib/ic together;
+//  IEEE sign symmetry makes the two operations commute bit-for-bit).
+/// Indices reference ConvexHull.pts (input point positions, never new).
+@derive(Copy) pub struct HullFace {
+    /// Outward unit normal (same frame as the input points).
+    pub n: Vec3
+    /// Plane offset: inside means dot(n, x) <= d.
+    pub d: f32
+    /// First vertex index (CCW-from-outside winding start).
+    pub ia: u64
+    /// Second vertex index.
+    pub ib: u64
+    /// Third vertex index.
+    pub ic: u64
+}
+
+/// A built convex hull: the HULL VERTEX positions (the extreme subset of the
+/// deduplicated input, in first-appearance order across the face array) plus
+/// the outward face planes. Obtained ONLY from hull_build / hull_of_mesh
+/// (which fail closed with .None on degenerate input), so pt_n >= 4 and
+/// face_n >= 4 always, and every pts entry is referenced by >= 1 face.
+@derive(Copy) pub struct ConvexHull {
+    /// Hull vertex positions (extreme subset; interior input points dropped).
+    pub pts: [Vec3; 256]
+    /// Number of live entries in pts (>= 4 for any built hull; IS the vertex
+    //  count V of the closed polyhedron - the Euler witness uses it).
+    pub pt_n: u64
+    /// Outward face planes (closed manifold: every edge owned by exactly
+    /// two faces - pinned in convex_hull_tests.blood).
+    pub faces: [HullFace; 512]
+    /// Number of live entries in faces (>= 4 for any built hull).
+    pub face_n: u64
+}
+
+const HULL_FACE_ZERO: HullFace = HullFace {
+    n: v3(0.0f32, 0.0f32, 0.0f32),
+    d: 0.0f32,
+    ia: 0u64,
+    ib: 0u64,
+    ic: 0u64,
+}
+
+/// One initial-simplex face with OUTWARD orientation: n points AWAY from the
+/// fourth vertex iq; the stored winding (ia, ib, ic) is CCW-from-outside so
+/// that normalize(cross(p_ib - p_ia, p_ic - p_ia)) == n bit-exactly. When the
+/// fourth vertex sits on the +n side, the normal is negated AND ib/ic swapped
+/// together (the two flips commute bit-for-bit under IEEE sign symmetry).
+fn hull_face_outward(hp: [Vec3; 256], ia: u64, ib: u64, ic: u64, iq: u64) -> HullFace {
+    let pa = hp[ia]
+    let pb = hp[ib]
+    let pc = hp[ic]
+    let pq = hp[iq]
+    let n = v3_norm(v3_cross(v3_sub(pb, pa), v3_sub(pc, pa)))
+    let side = v3_dot(n, v3_sub(pq, pa))
+    if side > 0.0f32 {
+        let flip = v3_scale(n, -1.0f32)
+        return HullFace { n: flip, d: v3_dot(flip, pa), ia: ia, ib: ic, ic: ib }
+    }
+    return HullFace { n: n, d: v3_dot(n, pa), ia: ia, ib: ib, ic: ic }
+}
+
+/// Build the convex hull of `pts` (fail-closed Option). Degenerate inputs -
+/// empty, fewer than 4 points, more than HULL_MAX_POINTS, fewer than 4
+/// UNIQUE points, all collinear, all coplanar - return .None; a Some hull
+/// always carries pt_n >= 4 / face_n >= 4. See the module banner for the
+//  algorithm, the epsilon policy and the determinism contract.
+pub fn hull_build(pts: Vec<Vec3>) -> Option<ConvexHull> {
+    let n_in = pts.len()
+    if n_in < 4u64 || n_in > HULL_MAX_POINTS { return .None }
+    // ---- pass 1: dedup (keep FIRST occurrence, index order) ----
+    let hp: [Vec3; 256] = [v3(0.0f32, 0.0f32, 0.0f32); 256]
+    let hn = 0u64
+    let i = 0u64
+    while i < n_in {
+        let p = pts[i]
+        let dup = false
+        let j = 0u64
+        while j < hn && !dup {
+            let q = hp[j]
+            let dx = p.x - q.x
+            let dy = p.y - q.y
+            let dz = p.z - q.z
+            if dx * dx + dy * dy + dz * dz < HULL_DEDUP_EPS2 { dup = true }
+            j = j + 1u64
+        }
+        if !dup {
+            hp[hn] = p
+            hn = hn + 1u64
+        }
+        i = i + 1u64
+    }
+    if hn < 4u64 { return .None }
+    // ---- pass 2: initial tetrahedron (extreme points, lowest-index ties) ----
+    // i0: lexicographic minimum (x, then y, then z; strict < keeps the first).
+    let i0 = 0u64
+    let i = 1u64
+    while i < hn {
+        let a = hp[i]
+        let b = hp[i0]
+        if a.x < b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z < b.z))) {
+            i0 = i
+        }
+        i = i + 1u64
+    }
+    let p0 = hp[i0]
+    // i1: farthest from p0 (squared distance; strict > keeps the lowest index).
+    let i1 = 0u64
+    let s1 = 0.0f32
+    let i = 0u64
+    while i < hn {
+        let d = v3_sub(hp[i], p0)
+        let s = v3_dot(d, d)
+        if s > s1 {
+            s1 = s
+            i1 = i
+        }
+        i = i + 1u64
+    }
+    if s1 <= HULL_DEDUP_EPS2 { return .None }
+    let u = v3_norm(v3_sub(hp[i1], p0))
+    // i2: farthest PERPENDICULAR distance from the line (p0, u) - squared.
+    let i2 = 0u64
+    let s2 = 0.0f32
+    let i = 0u64
+    while i < hn {
+        let cr = v3_cross(u, v3_sub(hp[i], p0))
+        let s = v3_dot(cr, cr)
+        if s > s2 {
+            s2 = s
+            i2 = i
+        }
+        i = i + 1u64
+    }
+    if s2 <= HULL_DEDUP_EPS2 { return .None }
+    let nv = v3_norm(v3_cross(u, v3_sub(hp[i2], p0)))
+    // i3: farthest ABSOLUTE distance from the plane (p0, u, i2 direction).
+    let i3 = 0u64
+    let s3 = 0.0f32
+    let i = 0u64
+    while i < hn {
+        let s = v3_dot(nv, v3_sub(hp[i], p0))
+        let a = if s < 0.0f32 { -s } else { s }
+        if a > s3 {
+            s3 = a
+            i3 = i
+        }
+        i = i + 1u64
+    }
+    if s3 <= HULL_DEDUP_EPS2 { return .None }
+    // ---- assemble the hull record (copy hp in; zero-fill first) ----
+    let h = ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: hn,
+        faces: [HULL_FACE_ZERO; 512],
+        face_n: 4u64,
+    }
+    let c = 0u64
+    while c < hn {
+        h.pts[c] = hp[c]
+        c = c + 1u64
+    }
+    h.faces[0] = hull_face_outward(hp, i0, i1, i2, i3)
+    h.faces[1] = hull_face_outward(hp, i0, i1, i3, i2)
+    h.faces[2] = hull_face_outward(hp, i0, i2, i3, i1)
+    h.faces[3] = hull_face_outward(hp, i1, i2, i3, i0)
+    // ---- pass 3: incremental insertion in INDEX ORDER ----
+    // NOTE: the simplex consumed four SCATTERED dedup indices (i0..i3), not
+    // 0..3 - every non-simplex index rides this loop exactly once, in order.
+    let k = 0u64
+    while k < hn {
+        let is_simplex = k == i0 || k == i1 || k == i2 || k == i3
+        if !is_simplex {
+            let p = hp[k]
+            // Violated-face mask + list (array order preserved).
+            let vm: [bool; 512] = [false; 512]
+            let vf: [u64; 512] = [0u64; 512]
+            let vfn = 0u64
+            let f = 0u64
+            while f < h.face_n {
+                let fc = h.faces[f]
+                let s = v3_dot(fc.n, p) - fc.d
+                let viol = s > HULL_VIOL_EPS
+                if !viol && s > -HULL_VIOL_EPS {
+                    // Near-plane case: the half-space test alone loses boundedness
+                    // information. A point within the band but projecting OUTSIDE
+                    // the face triangle IS an extreme point of the true hull (it
+                    // extends the face's plane region - the cube-corner case), so
+                    // it must violate too. Inside/on-boundary iff all three CCW
+                    // edge orientations (dotted with the outward normal) are
+                    // non-negative within the same band (unit-scale assumption).
+                    let pa = hp[fc.ia]
+                    let pb = hp[fc.ib]
+                    let pc = hp[fc.ic]
+                    let t1 = v3_dot(fc.n, v3_cross(v3_sub(pb, pa), v3_sub(p, pa)))
+                    let t2 = v3_dot(fc.n, v3_cross(v3_sub(pc, pb), v3_sub(p, pb)))
+                    let t3 = v3_dot(fc.n, v3_cross(v3_sub(pa, pc), v3_sub(p, pc)))
+                    viol = t1 < -HULL_VIOL_EPS || t2 < -HULL_VIOL_EPS || t3 < -HULL_VIOL_EPS
+                }
+                if viol {
+                    vm[f] = true
+                    vf[vfn] = f
+                    vfn = vfn + 1u64
+                }
+                f = f + 1u64
+            }
+            if vfn > 0u64 {
+                // Directed edges of the violated faces (entry order = violated-
+                // face order, then winding order within each face).
+                let da: [u64; 1536] = [0u64; 1536]
+                let db: [u64; 1536] = [0u64; 1536]
+                let den = 0u64
+                let vi = 0u64
+                while vi < vfn {
+                    let fc = h.faces[vf[vi]]
+                    da[den] = fc.ia
+                    db[den] = fc.ib
+                    den = den + 1u64
+                    da[den] = fc.ib
+                    db[den] = fc.ic
+                    den = den + 1u64
+                    da[den] = fc.ic
+                    db[den] = fc.ia
+                    den = den + 1u64
+                    vi = vi + 1u64
+                }
+                // Boundary edges: undirected key (lo * 256 + hi) owned by EXACTLY
+                // ONE violated-face entry (in a closed hull every edge lives in
+                // exactly two faces; a count of 1 means the partner face survived
+                // -> the edge borders the hole). Collected in entry order.
+                let be: [u64; 1536] = [0u64; 1536]
+                let ben = 0u64
+                let t = 0u64
+                while t < den {
+                    let a = da[t]
+                    let b = db[t]
+                    let lo = if a < b { a } else { b }
+                    let hi = if a < b { b } else { a }
+                    let key = lo * 256u64 + hi
+                    let own = 0u64
+                    let t2 = 0u64
+                    while t2 < den {
+                        let a2 = da[t2]
+                        let b2 = db[t2]
+                        let lo2 = if a2 < b2 { a2 } else { b2 }
+                        let hi2 = if a2 < b2 { b2 } else { a2 }
+                        if lo2 * 256u64 + hi2 == key { own = own + 1u64 }
+                        t2 = t2 + 1u64
+                    }
+                    if own == 1u64 {
+                        be[ben] = a * 256u64 + b
+                        ben = ben + 1u64
+                    }
+                    t = t + 1u64
+                }
+                // Rebuild: surviving faces (order preserved) first, then the
+                // stitched triangles (p, e0, e1) per boundary edge - the standard
+                // incremental-hull update, outward when the removed faces were.
+                let nf: [HullFace; 512] = [HULL_FACE_ZERO; 512]
+                let nfn = 0u64
+                let f2 = 0u64
+                while f2 < h.face_n {
+                    if !vm[f2] {
+                        nf[nfn] = h.faces[f2]
+                        nfn = nfn + 1u64
+                    }
+                    f2 = f2 + 1u64
+                }
+                let e = 0u64
+                while e < ben {
+                    if nfn >= HULL_MAX_FACES { return .None }
+                    let key = be[e]
+                    let e0 = key / 256u64
+                    let e1 = key % 256u64
+                    let pp = hp[k]
+                    let pe0 = hp[e0]
+                    let pe1 = hp[e1]
+                    let cr = v3_cross(v3_sub(pe0, pp), v3_sub(pe1, pp))
+                    let l2 = v3_dot(cr, cr)
+                    if l2 <= HULL_DEDUP_EPS2 { return .None }
+                    let n = v3_norm(cr)
+                    nf[nfn] = HullFace { n: n, d: v3_dot(n, pp), ia: k, ib: e0, ic: e1 }
+                    nfn = nfn + 1u64
+                    e = e + 1u64
+                }
+                let f3i = 0u64
+                while f3i < nfn {
+                    h.faces[f3i] = nf[f3i]
+                    f3i = f3i + 1u64
+                }
+                h.face_n = nfn
+            }
+        }
+        k = k + 1u64
+    }
+    // ---- pass 4: compact pts to the ACTUAL hull vertices (deterministic
+    // first-appearance order across the face array) and remap face indices -
+    // interior/dropped points never ride the record, so pt_n IS the vertex
+    // count the Euler witness measures. ----
+    let used: [bool; 256] = [false; 256]
+    let new_of: [u64; 256] = [0u64; 256]
+    let old_of: [u64; 256] = [0u64; 256]
+    let nn = 0u64
+    let f4 = 0u64
+    while f4 < h.face_n {
+        let fc = h.faces[f4]
+        if !used[fc.ia] {
+            used[fc.ia] = true
+            new_of[fc.ia] = nn
+            old_of[nn] = fc.ia
+            nn = nn + 1u64
+        }
+        if !used[fc.ib] {
+            used[fc.ib] = true
+            new_of[fc.ib] = nn
+            old_of[nn] = fc.ib
+            nn = nn + 1u64
+        }
+        if !used[fc.ic] {
+            used[fc.ic] = true
+            new_of[fc.ic] = nn
+            old_of[nn] = fc.ic
+            nn = nn + 1u64
+        }
+        f4 = f4 + 1u64
+    }
+    let f5 = 0u64
+    while f5 < h.face_n {
+        let fc = h.faces[f5]
+        h.faces[f5] = HullFace { n: fc.n, d: fc.d, ia: new_of[fc.ia], ib: new_of[fc.ib], ic: new_of[fc.ic] }
+        f5 = f5 + 1u64
+    }
+    // Copy through a scratch array (in-place shifting would clobber unread
+    // source slots; old_of can point backwards).
+    let cp: [Vec3; 256] = [v3(0.0f32, 0.0f32, 0.0f32); 256]
+    let np = 0u64
+    while np < nn {
+        cp[np] = h.pts[old_of[np]]
+        np = np + 1u64
+    }
+    np = 0u64
+    while np < nn {
+        h.pts[np] = cp[np]
+        np = np + 1u64
+    }
+    h.pt_n = nn
+    return .Some(h)
+}
+
+/// Build the convex hull of a Mesh's vertex POSITIONS (the import<->physics
+/// seam entry point: gltf_world_meshes / gltf_*_world_meshes records feed
+/// straight in). Duplicate positions (UV-seam splits) collapse via the dedup
+//  band; an empty mesh or a degenerate (collinear/coplanar) mesh returns
+/// .None - a FLAT imported mesh (e.g. mesh_plane) has no solid hull and is
+/// a documented later-arc item (planar collision), not a silent success.
+pub fn hull_of_mesh(m: Mesh) -> Option<ConvexHull> {
+    if m.vert_n == 0u64 { return .None }
+    let pts = Vec.new<Vec3>()
+    let i = 0u64
+    while i < m.vert_n {
+        pts.push(m.verts[i].pos)
+        i = i + 1u64
+    }
+    hull_build(pts)
+}
+
+/// True when p lies inside the hull (every face satisfied within the
+/// HULL_VIOL_EPS band - the same band that built the hull, so a hull vertex
+/// reads as inside its own faces).
+pub fn hull_contains(h: ConvexHull, p: Vec3) -> bool {
+    let i = 0u64
+    while i < h.face_n {
+        let fc = h.faces[i]
+        if v3_dot(fc.n, p) - fc.d > HULL_VIOL_EPS { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Signed outside distance proxy: max over faces of dot(n, p) - d. Positive
+/// => outside (the value is the penetration depth against the MOST violated
+/// face); <= HULL_VIOL_EPS => inside. A hull vertex reads ~0 (it lies on at
+/// least one face plane). Pure query - the seed for future hull-vs-primitive
+/// overlap tests.
+pub fn hull_max_outside(h: ConvexHull, p: Vec3) -> f32 {
+    let best = -1.0e30f32
+    let i = 0u64
+    while i < h.face_n {
+        let fc = h.faces[i]
+        let s = v3_dot(fc.n, p) - fc.d
+        if s > best { best = s }
+        i = i + 1u64
+    }
+    return best
+}
+
+/// World-space AABB of the hull vertices (composes with aabb3_overlap for a
+/// cheap broadphase gate in future collision arcs).
+pub fn hull_aabb(h: ConvexHull) -> AABB3 {
+    let b = AABB3 { min: h.pts[0], max: h.pts[0] }
+    let i = 1u64
+    while i < h.pt_n {
+        b = aabb3_grow(b, h.pts[i])
+        i = i + 1u64
+    }
+    return b
+}
