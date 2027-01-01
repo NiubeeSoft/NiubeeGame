@@ -546,7 +546,31 @@ $SLSL
 SLSLEOF
 [ "$SLSLC" -gt 0 ] || { echo "FAIL: bridged OCC sampler not discriminating (clear-framediff $SLSLC - the bridge's sampler wiring inert?)"; exit 1; }
 [ "$SLSLR" -eq 0 ] || { echo "FAIL: slot-sam-live re-bridge drifted (restore-framediff $SLSLR)"; exit 1; }
-grep -q "\[gdg\] slot-emi-lit=true tl=(178,138,138) tr=(137,167,142) bl=(10,20,50) br=(178,173,138)" "$WORK/gpu.out" || { echo "FAIL: GPU leg EMI multiply exact oracle (per-channel, black-texel zeroing)"; exit 1; }
+# ARC A PART 53 (the atlas lane's BASE-TEXTURE sampler wiring - the final
+# texture class whose declared sampler rode no wiring): tex 0's declared
+# sampler enums ride the GD2 record VERBATIM (REPEAT/REPEAT + NEAREST-min/
+# LINEAR-mag - NON-default vs the host's fixed CLAMP+LINEAR convention in BOTH
+# dimensions), and the bridged atlas sampler is RENDER-NEUTRAL on this witness
+# scene (the measured finding - INVERTED from the slot-sam-live discrimination
+# shape): the 256x256 atlas minifies to ~0.32 px/texel at the 448x280 target,
+# so the quadrant-boundary blend band is sub-pixel and the edge fragments stay
+# in-domain - clearing the override keeps the frame BYTE-IDENTICAL to the
+# mat-degenerate reference (clear-framediff = 0; a future asset/projection
+# change that makes the scene sampler-sensitive FIRES this) and re-setting the
+# SAME record enums restores it BYTE-IDENTICALLY (restore-framediff = 0). The
+# DISCRIMINATING atlas-sampler mechanism stays witnessed by the part-13 suite
+# (sam-filter/sam-repeat) + the slot-sam-live precedent (coarse 8x8 checker).
+grep -q "\[gdg] base-sam-bridge-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg base-texture sampler bridge"; exit 1; }
+grep -q "\[gdg] base-sam-enums=true base=(10497,10497,9728,9985)" "$WORK/gpu.out" || { echo "FAIL: GPU leg base sampler enum oracle (declared enums ride the record verbatim)"; exit 1; }
+grep -qE "\[gdg] base-sam-neutral=true clear-framediff=[0-9]+ restore-framediff=[0-9]+" "$WORK/gpu.out" || { echo "FAIL: GPU leg base sampler-neutral line missing or not true"; exit 1; }
+BSAM=$(sed -nE 's/^\[gdg] base-sam-neutral=true clear-framediff=([0-9]+) restore-framediff=([0-9]+).*$/\1 \2/p' "$WORK/gpu.out")
+[ -n "$BSAM" ] || { echo "FAIL: base-sam-neutral framediff line missing"; exit 1; }
+read BSAMC BSAMR <<BSAMLEOF
+$BSAM
+BSAMLEOF
+[ "$BSAMC" -eq 0 ] || { echo "FAIL: bridged atlas sampler changed the frame (clear-framediff $BSAMC - the witness scene is no longer sampler-invariant; assess re-pin scope)"; exit 1; }
+[ "$BSAMR" -eq 0 ] || { echo "FAIL: base-sam-neutral re-set drifted (restore-framediff $BSAMR)"; exit 1; }
+grep -q "\[gdg] slot-emi-lit=true tl=(178,138,138) tr=(137,167,142) bl=(10,20,50) br=(178,173,138)" "$WORK/gpu.out" || { echo "FAIL: GPU leg EMI multiply exact oracle (per-channel, black-texel zeroing)"; exit 1; }
 grep -q "\[gdg\] slot-emi-unlit=true survives=true flag-consumed=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg EMI unlit survival + flag consumption"; exit 1; }
 grep -q "\[gdg\] slot-mr-binary-ignore=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg binary-stage MR ignore pin"; exit 1; }
 # Shell-side arithmetic on the PBR MR-consumption framediff AND the spatial

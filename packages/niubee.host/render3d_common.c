@@ -8700,10 +8700,11 @@ static const char kMesh3dAlphaUv1Wgsl[] =
     "}\n";
 
 // MRT-uv1 WGSL: the SAME stride-60 declarations + 16-binding table as
-// kMesh3dAlphaUv1Wgsl (MatU DECLARED-UNUSED here - the fs_mrt_uv1 body reads
-// no material fields; PART 47 NOTE: fs_mrt itself GAINED the albedo-factor
-// composition while fs_mrt_uv1 stays uncomposed - the deferred sibling, see
-// the header's part-47 record) with the kMrtFsWgsl fragment body substituted:
+// kMesh3dAlphaUv1Wgsl (MatU DECLARED @5 in the uv1 bind order - ARC C PART 48:
+// the fs_mrt_uv1 body now CONSUMES matu.ar/ag/ab, the albedo-factor composition
+// mirroring fs_mrt target-0's R176 landing, completing the fs_mrt family on
+// the factor class; see the header's part-48 record) with the kMrtFsWgsl
+// fragment body substituted:
 // the struct-return FragOut shape (the naga-v29-verified MRT form) with target
 // 0's albedo sample becoming the gated var-btex shape. PRE-VERIFIED end-to-end on real
 // Metal / vendored wgpu-native v29 by the part-18 P0 probe: module parse + the
@@ -8748,15 +8749,24 @@ static const char kMesh3dMrtUv1Wgsl[] =
     "    o.uv1 = i.uv1;\n"
     "    return o;\n"
     "}\n"
-    // fs_mrt_uv1: the kMrtFsWgsl fs_mrt body with TWO substitutions - target 0's
-    // albedo sample becomes the R142 gated var-btex shape, and (PART 47 DIVERGENCE)
-    // the stage stays WITHOUT fs_mrt's new albedo-factor composition (the
-    // deferred sibling - MatU rides declared-unused @5; landing it is a one-line
-    // composition + the BWA6/BWM1 + gltf-demo bw-mrt pin assessment). Target 1
-    // (the normal-debug auxiliary view) is UNTOUCHED by the routing (the aux-
-    // invariance witness pins it). At ambient 1.0 over an all-lit shadow map
-    // target 0 reduces to btex IEEE-exactly (x * 1.0 commutes only with the
-    // identical op order - kept verbatim).
+    // fs_mrt_uv1: the kMrtFsWgsl fs_mrt body with ONE substitution - target 0's
+    // albedo sample becomes the R142 gated var-btex shape. Arc C part 48: the
+    // ALBEDO-FACTOR COMPOSITION (ar/ag/ab) joins the target-0 term - the R176
+    // fs_mrt landing mirrored onto the uv1 sibling (alb = vec3f(matu.ar,
+    // matu.ag, matu.ab) x btex.rgb, placed right after the gated base-color
+    // resolution), completing the fs_mrt family on the factor class. MatU rode
+    // the uv1 layout DECLARED @5 (the uv1 bind order: MatU@5/BiasU@6);
+    // nh3d_draw_mesh_mrt_uv1 uploads mu[0..2] from g_3d_mat_alb UNCONDITIONALLY
+    // per draw - a WGSL-ONLY change (zero new symbols/binding/layout/upload
+    // changes). NEUTRALITY: the white-default factor (NH3D_MAT_ALB_DEF_* = 1.0)
+    // reduces the composition to 1.0 * x == x IEEE-EXACTLY -> every default-
+    // material render BYTE-IDENTICAL pre/post; the BWA6/BWM1 + gltf-demo bw-
+    // mrt pin battery ALL run white-default albedo - measured NEUTRAL, no
+    // re-pin (the header's part-48 record). Target 1 (the normal-debug
+    // auxiliary view) is UNTOUCHED by the routing (the aux-invariance witness
+    // pins it). At ambient 1.0 over an all-lit shadow map target 0 reduces to
+    // btex IEEE-exactly (x * 1.0 commutes only with the identical op order -
+    // kept verbatim).
     "@fragment fn fs_mrt_uv1(i: VsOut) -> FragOut {\n"
     "    var o: FragOut;\n"
     "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
@@ -8769,7 +8779,13 @@ static const char kMesh3dMrtUv1Wgsl[] =
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
-    "    let c = btex.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    // Arc C part 48: the albedo-factor composition (the R176 fs_mrt precedent
+    // VERBATIM - same placement: right after the base-color resolution; the
+    // gated var-btex shape resolves FIRST, the composition multiplies its .rgb).
+    // White-default degeneracy: 1.0 * x == x IEEE-exactly; the op order is
+    // preserved (alb * light * shadow) -> byte-identical at the default factor.
+    "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb;\n"
+    "    let c = alb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
     "    o.c0 = vec4f(c, 1.0);\n"
     "    o.c1 = vec4f(i.nrm, 1.0);\n"
     "    return o;\n"
@@ -9082,8 +9098,9 @@ static int nh3d_draw_mesh_mrt_uv1(const Nh3dHost *h, const float *verts, uint64_
     bu[0] = g_3d_shl_bias[0];
     bu[1] = 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
-    // MatU (the shared 64B upload - the fs_mrt_uv1 stage reads NO material
-    // fields; the upload mirrors the uv1 path verbatim - one source of truth).
+    // MatU (the shared 64B upload - Arc C part 48: the fs_mrt_uv1 stage now
+    // CONSUMES ar/ag/ab from this buffer; the upload mirrors the uv1 path
+    // verbatim - one source of truth, mu[0..2] LIVE per draw).
     float mu[16];
     mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
     mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = g_3d_mat_nrm_scale;

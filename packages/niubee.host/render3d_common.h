@@ -6465,4 +6465,132 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // casc_uv1-vs-pcf_uv1 byte-identity under the PIN carrier (carried from
 // part-45). Single-threaded-main assumption matches the module.
 
+// ---- ARC C DEEPENING PART 48: FS_MRT_UV1 ALBEDO-FACTOR COMPOSITION (ar/ag/ab) -
+// COMPLETING THE FS_MRT FAMILY ON THE FACTOR CLASS ----------------------------------
+// The capability this section lands: the MRT lane's uv1 sibling (fs_mrt_uv1,
+// kMesh3dMrtUv1Wgsl) composes the material ALBEDO FACTOR into its target-0 term -
+// alb = vec3f(matu.ar, matu.ag, matu.ab) x btex.rgb (the R176 fs_mrt landing
+// MIRRORED onto the uv1 sibling; the same placement: right after the base-color
+// resolution), closing the post-R176 gap-list item (3b) "fs_mrt_uv1's factor
+// composition (the deferred sibling - MatU already declared @5; one-line
+// composition + the BWA6/BWM1 + gltf-demo bw-mrt pin assessment)". The fs_mrt
+// family (target-0 + uv1 sibling) is now COMPLETE on the factor class: both
+// stages compose ar/ag/ab identically (the MRAU2 symmetry leg witnesses the
+// collapse-to-equality).
+//
+// THE FS_MRT_UV1 STATE FINDINGS (verified site-by-site before the landing):
+// (1) MATU ALREADY RODE THE uv1 PIPELINE'S BINDINGS - binding 5 of the shared
+//     16-entry uv1 layout g_3d_uv1_blay (the uv1 bind order: MatU@5/BiasU@6,
+//     the R143 swap vs the main layout's BiasU@5/MatU@6); the bind group
+//     g_3d_uvbg binds g_3d_matub at entry 5 and nh3d_draw_mesh_mrt_uv1 uploads
+//     mu[0..2] from g_3d_mat_alb UNCONDITIONALLY per draw. The stage declared
+//     the struct UNUSED (@5) - so the change is WGSL-ONLY: the composition joins
+//     the existing declarations; zero new C symbols, zero new GPU objects, zero
+//     binding/layout/upload changes.
+// (2) The stage's OWN deltas vs fs_mrt target-0: the base-color sample is the
+//     R142 gated var-btex shape (uv1 -> uv0 -> white-literal), NOT the
+//     unconditional atlas sample; the composition multiplies the RESOLVED
+//     btex.rgb (AFTER the gate), preserving the gated semantics verbatim - the
+//     gate-inert path composes white x factor (the BWM2/gltf-demo bw-mrt-gate-
+//     inert oracle stays neutral at the white default).
+// (3) Target 1 (the normal-debug auxiliary) is UNTOUCHED by the composition
+//     (the MRAU1 aux-invariance leg pins it under the red factor; the standing
+//     BWM1/BWM2 aux legs carry the same invariant).
+//
+// NEUTRALITY (measured, not assumed): the white-default factor (NH3D_MAT_ALB_
+// DEF_* = 1.0) reduces the composition to 1.0 * x == x IEEE-EXACTLY for every
+// texel value (round-to-nearest identity - the part-11/R176 degeneracy
+// mechanism; the op order is preserved: alb * light * shadow), so every render
+// at the DEFAULT material state is BYTE-IDENTICAL pre/post by construction.
+// MEASURED: the host-depth + mrt-demo + gltf-demo suites run pre/post - every
+// PRE-EXISTING witness byte-identical EXCEPT the additive SECTION MRAU lines.
+// NON-WHITE factors now TINT target 0 - output-changing BY DESIGN.
+//
+// PIN BATTERY ASSESSMENT (the staging authority's re-pin question): NO RE-PIN
+// NEEDED - every fs_mrt_uv1 witness runs WHITE-default albedo, so each holds
+// byte-identical under the composition (verified site-by-site, then measured):
+//   - BWA6 (host-depth, MRT-over-alpha precedence): white albedo (restored at
+//     BWA4) -> target 0 = BLUE (0,0,255) EXACTLY holds;
+//   - BWM1/BWM2 (host-depth, MRT composition + gate-inertness): white albedo
+//     -> the uv1-BLUE / white-literal oracles hold;
+//   - gltf-demo bw-mrt-route (BW-M1): white albedo (gdm_set_mat(1,1,1,...) at
+//     the witness head) -> px=(1,1,254) holds;
+//   - gltf-demo bw-mrt-gate-inert (BW-M2): white albedo + the white-literal
+//     btex -> px=(255,255,255) + the vs-route framediff>0 discrimination hold;
+//   - mrt-demo: NO fs_mrt_uv1 usage (the stride-32 MRT lane only).
+// There is NO latent "== baseline"-style pin analogous to the R176 V3 case
+// (that pin broke because V3 ran fs_mrt under a DISTINGUISHABLE material; no
+// uv1 witness does). Tooth C (below) POSITIVELY demonstrates the battery's
+// neutrality: a factor-class mutation that preserves the white-default identity
+// leaves every pin green while the MRAU tint legs fire.
+//
+// WITNESS: scripts/host-depth-check.sh SECTION MRAU (the MRAF convention
+// mirrored onto the uv1 lane: ambient 0.5 + light (0,0,1) -> lam = 1.0 EXACT
+// over the all-lit maps + the GRAY atlas tile 2 -> c = alb x 1.0 = alb EXACTLY;
+// the stride-60 carrier samples tile 2 through uv1): MRAU1 the red-tint oracle
+// (128,0,0) EXACTLY on target 0 (a no-composition stage reads (128,128,128)) +
+// the aux target-1 INVARIANCE ((255,0,0,255) EXACT under the red factor) +
+// determinism framediff=0 + the white-default neutrality (128,128,128) EXACTLY
+// + the red-vs-white output-changing framediff; MRAU2 the SYMMETRY leg (the
+// R174 collapse-witness pattern): at the red factor the fs_mrt_uv1 target-0
+// frame == the fs_mrt target-0 frame (framediff=0 - both stages compose the
+// factor identically; the pre-part-48 pair diverged: fs_mrt_uv1 (128,128,128)
+// vs fs_mrt (128,0,0)); MRAU3 terminal hygiene (the counter at the MRAU0
+// baseline + the base route restored OFF).
+//
+// PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature changes
+// (internal-only: the WGSL source string kMesh3dMrtUv1Wgsl). host.m/host_linux.c/
+// host_win.c/host.blood/package.blood carry NO change. WIN/Linux status: NONE -
+// internal-only (zero replication risk).
+//
+// TEETH (mutation checks, fired + reverted during the arc - three distinct
+// cruxes, each recorded via the leg-3 harness run): (A) the fs_mrt_uv1 alb
+// line reverted to btex.rgb (the composition removed) -> MEASURED: THREE
+// CHECKs fire: MRAU1's red-tint assertion (the frame reads (128,128,128)),
+// MRAU1's output-changing framediff collapse (4232 -> 0), AND MRAU2's
+// symmetry framediff collapse (0 -> 4232 - the regression re-introduces the
+// fs_mrt-vs-fs_mrt_uv1 asymmetry); the pin battery (BWA6/BWM1/BWM2) stays
+// GREEN (white-default neutrality). (B) the composition's G channel SCALED by
+// 1.5 (matu.ag * 1.5 - the LIVE-uniform scale, so the red leg's G channel
+// stays 0 x 1.5 = 0) -> MEASURED: EXACTLY ONE CHECK fires in host-depth:
+// MRAU1's WHITE-neutrality assertion (the white leg reads (128,192,128) -
+// the neutrality crux isolates); the host-depth pin battery stays GREEN (the
+// BWA6/BWM1 BLUE oracles ride channels the scale leaves exact at their
+// asserted bytes - texel G=0; BWM2's white-literal G saturates at 1.0).
+// NOTE (honest scope): the gltf-demo bw-mrt-route oracle IS structurally
+// sensitive to this mutation (its uv1 texel's G channel rides 1/255, which
+// the 1.5x scale lifts to 1.5/255 -> round-to-nearest-even 2/255, breaking
+// px=(1,1,254)) - the battery is NOT vacuous against factor changes; its
+// direct measurement was BLOCKED this arc by a concurrent-domain failure
+// (the base-sam-live witness fails before the bw section even at the clean
+// post-landing state - verified external). The no-re-pin decision rests on
+// the MEASURED byte-identical neutrality (the demo logs pre/post identical),
+// not on this tooth. (C) the composition collapsed to a SINGLE-channel factor
+// (vec3f(matu.ar, matu.ar, matu.ar) - the white-default identity PRESERVED:
+// at the default every channel is 1.0, so the expression is BIT-IDENTICAL to
+// the landed one at every default-state render) -> MEASURED: THREE CHECKs
+// fire (MRAU1 red-tint + output-changing + MRAU2 symmetry) while the
+// host-depth pin battery stays GREEN - and by the bit-identity argument the
+// demo oracles (all white-default) are unreachable by this mutation either:
+// the positive proof that the battery needed no re-pin (a white-neutral
+// factor mutation cannot reach it). All three mutations reverted; the tree
+// returns byte-identical to the pre-mutation state after each (count-asserted
+// slice-scoped edits throughout - the shared-string hazard MEASURED: the
+// composition string occurs NINE times repo-wide, so every edit was
+// slice-scoped to kMesh3dMrtUv1Wgsl between count assertions).
+//
+// CORRECTED RE-RANKED GAP LIST (post-part-48): (1) MR (kind 0) + NRM (kind 1,
+// tangent plumbing) consumption on the cascade/PCF stages incl. the uv1
+// siblings (carried from part-45); (2) the fs_skin family's albedo-factor class
+// (su.color x texc vocabulary - carried from part-45); (3) fs_mrt's ao/emv/
+// unlit vocabulary (the full R134/R135-parity port - the larger slice; NOW ALSO
+// owed by the fs_mrt_uv1 sibling for family parity); (4) multi-material per-draw
+// binding (the R107 decision stands - also the prerequisite for TRUE per-texture
+// sampler granularity); (5) the casc_uv1-vs-pcf_uv1 byte-identity under the PIN
+// carrier (carried from part-45). REMOVED: (3b) fs_mrt_uv1's factor composition
+// - landed here; the fs_mrt family (target-0 + uv1) is COMPLETE on the factor
+// class. (The former item "the demo bridge's per-texture sampler wiring"
+// LANDED in R176 - carried here only as the chain record.) Single-threaded-main
+// assumption matches the module.
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

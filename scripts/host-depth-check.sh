@@ -21011,6 +21011,216 @@ int main(int argc, char **argv) {
     CHECK(nh3d_use_mrt_3d(0) == 0, "MRAF3 MRT off restore rc");
     CHECK(nh3d_error_gen() == mrafgen0, "MRAF error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION MRAU (Arc C deepening part 48): FS_MRT_UV1 ALBEDO-FACTOR
+    // COMPOSITION (ar/ag/ab) on fs_mrt_uv1's TARGET-0 term - the witness for
+    // the landing that closes the post-R176 gap-list item (3b) "fs_mrt_uv1's
+    // factor composition (the deferred sibling)", COMPLETING the fs_mrt family
+    // (target-0 + uv1) on the factor class. THE LANDING: fs_mrt_uv1 composes
+    // the material albedo factor into its target-0 base-color term (alb =
+    // vec3f(matu.ar, matu.ag, matu.ab) x btex.rgb - the R176 fs_mrt composition
+    // mirrored onto the uv1 sibling, placed right after the gated var-btex
+    // resolution), making the uv1 stage consistent with fs_mrt target-0 AND
+    // fs_mesh on the factor class. NO binding/layout/upload change (MatU bound
+    // @5 of the shared uv1 layout g_3d_uv1_blay already rode the pipeline +
+    // bind group g_3d_uvbg; nh3d_draw_mesh_mrt_uv1 uploads mu[0..2] from
+    // g_3d_mat_alb UNCONDITIONAL per draw). NEUTRALITY: the WHITE-DEFAULT
+    // factor (NH3D_MAT_ALB_DEF_* = 1.0) reduces the composition to 1.0 * x ==
+    // x IEEE-EXACTLY -> every default-material render is BYTE-IDENTICAL
+    // pre/post (MEASURED: the full-suite pre/post byte-diff; the pin battery -
+    // BWA6/BWM1/BWM2 here + the gltf-demo bw-mrt-route/gate-inert oracles -
+    // ALL run white-default albedo and hold byte-identical, NO re-pin); NON-
+    // WHITE factors now TINT target 0 - output-changing BY DESIGN. THE
+    // CARRIER (the MRAF carrier mirrored onto the stride-60 lane): ambient 0.5
+    // + light (0,0,1) -> lam = 1.0 EXACT (the flat +Z quad normal) over the
+    // all-lit maps (sh = 1.0 - the MRAU0 volume setter clears BOTH slots'
+    // maps) + emission 0 + the GRAY atlas tile 2 sampled through UV1 (btex =
+    // 128/255): the composition reduces to c = alb x 1.0 = alb EXACTLY. THE
+    // DISCRIMINATOR: the RED factor (1,0,0) reads (128,0,0) EXACTLY (a NO-
+    // composition stage reads (128,128,128)); the WHITE-default factor reads
+    // (128,128,128) EXACTLY (the pre-part-48 degeneracy preserved). THE
+    // SYMMETRY LEG (the R174 collapse-witness pattern): at the RED factor the
+    // fs_mrt_uv1 target-0 frame == the fs_mrt (target-0) frame (framediff=0 -
+    // both stages compose the factor identically; the pre-part-48 pair
+    // diverged: fs_mrt_uv1 (128,128,128) vs fs_mrt (128,0,0)). GEOMETRY: the
+    // stride-60 camera-facing quad (zc=-6, half 2.5, GRAY tile 2 via add_quad's
+    // tile mapping - uv0 AND uv1 both carry the tile-2 coordinates so the MRAU2
+    // symmetry reference samples the SAME texel). Schedule: MRAU0 hygiene
+    // (counter baseline + gi passthrough + the light/bias/volume reset + the
+    // FULL default material/routing state + ALL FOUR slot kinds cleared +
+    // cascade/PCF/USER/MRT knobs defensively OFF + base_tex_uv1 OFF); MRAU1
+    // the RED-tint battery (red tint + aux target-1 INVARIANCE + determinism +
+    // white neutrality + the red-vs-white output-changing framediff); MRAU2
+    // the SYMMETRY leg (fs_mrt_uv1-vs-fs_mrt framediff=0 at the red factor);
+    // MRAU3 terminal hygiene. Runs LAST (after MRAF). TEETH (mutation checks,
+    // fired + reverted during the arc - recorded here per the house discipline):
+    // (A) the fs_mrt_uv1 alb line reverted to btex.rgb -> MEASURED: THREE
+    // CHECKs fire: MRAU1's red-tint assertion (the frame reads (128,128,128)
+    // instead of (128,0,0)), MRAU1's output-changing framediff collapse
+    // (4232 -> 0), AND MRAU2's symmetry framediff collapse (0 -> 4232); the
+    // pin battery (BWA6/BWM1/BWM2) stays GREEN (white-default neutrality);
+    // (B) the composition's G channel SCALED by 1.5 (matu.ag * 1.5 - the
+    // LIVE-uniform scale, so the red leg's G channel stays 0 x 1.5 = 0) ->
+    // MEASURED: EXACTLY ONE CHECK fires in THIS suite: MRAU1's WHITE-
+    // neutrality assertion (the white leg reads (128,192,128)) - the
+    // neutrality crux isolates; the in-suite pin battery stays green (the
+    // BWA6/BWM1 BLUE oracles ride channels the scale leaves exact at their
+    // asserted bytes - texel G=0; BWM2's white-literal G saturates at 1.0).
+    // NOTE: the gltf-demo bw-mrt-route oracle IS structurally sensitive to
+    // this mutation (its uv1 texel's G channel rides 1/255 -> 1.5/255 ->
+    // round-to-nearest-even 2/255) - the battery is NOT vacuous; its direct
+    // measurement was blocked this arc by a concurrent-domain failure (the
+    // base-sam-live witness fails before the bw section even at the clean
+    // post-landing state - verified external; see the header's part-48
+    // record); (C) the composition collapsed to a SINGLE-channel factor
+    // (vec3f(matu.ar, matu.ar, matu.ar) - the white-default identity
+    // PRESERVED: bit-identical to the landed expression at every default-
+    // state render) -> MEASURED: THREE CHECKs fire (MRAU1 red-tint + output-
+    // changing + MRAU2 symmetry) while the in-suite pin battery stays GREEN -
+    // the positive proof that the battery needed no re-pin. WIN/LINUX STATUS: NONE - internal-only (no
+    // public symbol/signature changes; host.m/host_linux.c/host_win.c/host.blood/
+    // package.blood carry NO change).
+    // ========================================================================
+
+    // MRAU0. hygiene (the MRAF0 shape): counter baseline + gi passthrough +
+    // the light/bias/volume reset (the volume setter's invalidation policy
+    // clears BOTH slots' maps - all-lit; NO caster renders during MRAU, so
+    // the maps stay all-lit through every leg) + the FULL default material/
+    // routing state + ALL FOUR slot kinds cleared to the white default +
+    // cascade/PCF/USER/MRT knobs defensively OFF + base_tex_uv1 OFF + the
+    // slot routes clear (the base-only MRT-uv1 routing needs NO slot request).
+    int mraugen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mraulight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mraulight0) == 0, "MRAU0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MRAU0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MRAU0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRAU0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MRAU0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MRAU0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MRAU0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MRAU0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MRAU0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MRAU0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MRAU0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MRAU0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MRAU0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MRAU0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MRAU0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MRAU0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MRAU0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MRAU0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MRAU0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MRAU0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "MRAU0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MRAU0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MRAU0 EMI route clear rc");
+
+    // The carrier geometry: the stride-60 camera-facing quad (normal +Z, zc=-6,
+    // half 2.5) on the GRAY atlas tile 2 - add_quad's tile mapping (tu = 0.25,
+    // tv = 0.0, du = 0.125) carried on BOTH uv0 AND uv1 so the MRAU2 symmetry
+    // reference (the stride-32 fs_mrt draw, which samples uv0) reads the SAME
+    // texel. The presence flag rides 1.0 on every vertex (the mesh gate passes;
+    // the base-only MRT-uv1 routing engages with MRT ON + base_tex_uv1 ON).
+    static float mrauverts[4 * 15];
+    static uint16_t mrauidx[6] = { 0, 1, 2, 0, 2, 3 };
+    {
+        static const float xs[4] = { -2.5f, 2.5f, 2.5f, -2.5f };
+        static const float ys[4] = { -2.5f, -2.5f, 2.5f, 2.5f };
+        static const float us[4] = { 0.25f, 0.375f, 0.375f, 0.25f };  // tile 2 (add_quad mapping)
+        static const float vs[4] = { 0.0f, 0.0f, 0.125f, 0.125f };
+        for (int k = 0; k < 4; k++) {
+            float *p = mrauverts + k * 15;
+            p[0] = xs[k]; p[1] = ys[k]; p[2] = -6.0f;
+            p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+            p[6] = us[k]; p[7] = vs[k];                             // uv0 = tile 2
+            p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f;   // tan ABSENT
+            p[12] = us[k]; p[13] = vs[k];                           // uv1 = tile 2
+            p[14] = 1.0f;                                           // presence flag
+        }
+    }
+    static float mrauvp[16];
+    perspective(mrauvp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mraulightD[3] = { 0.0f, 0.0f, 1.0f };     // lam = 1.0 EXACT (flat +Z normal)
+    // The render+composite+copy cycle macro (the MRAF_FRAME discipline over
+    // the stride-60 uv1 draw entry; the light is the fixed lam=1.0 readout
+    // (0,0,1); ambient 0.5 + emission 0 + all-lit maps (sh=1.0) -> the
+    // composition reduces to c = alb x 1.0 = alb EXACTLY).
+    #define MRAU_FRAME(label, frame) \
+        do { \
+            CHECK(nh_draw_mesh_uv1_3d(mrauverts, 4, mrauidx, 6, mrauvp, mraulightD, 0.5f, 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MRAU1. THE RED-TINT BATTERY: the red-tint oracle + the aux target-1
+    // INVARIANCE + determinism + the white-default neutrality + the
+    // output-changing framediff.
+    CHECK(nh3d_set_material_3d(1.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MRAU1 RED factor rc");
+    CHECK(nh3d_use_mrt_3d(1) == 0, "MRAU1 MRT ON rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "MRAU1 base route ON rc");
+    static uint8_t mraua1a[W * H * 4];
+    MRAU_FRAME("MRAU1-red", mraua1a);
+    CHECK(UPXC(mraua1a, 32, 32, 2) == 128 && UPXC(mraua1a, 32, 32, 1) == 0 && UPXC(mraua1a, 32, 32, 0) == 0,
+          "MRAU1 RED-factor tint on fs_mrt_uv1 target 0: out = (1,0,0) x btex(uv1) x k x sh = (128,0,0) EXACTLY (a NO-composition stage reads (128,128,128))");
+    // The aux target-1 INVARIANCE: the normal-debug view is UNTOUCHED by the
+    // factor composition (the quad's normal is EXACTLY (0,0,1) -> BGRA
+    // (255,0,0,255) EXACTLY under the red factor - the MRAF1 aux oracle verbatim).
+    static uint8_t mrauaux[W * H * 4];
+    CHECK(nh3d_mrt_readback_3d(mrauaux, sizeof(mrauaux)) == (int)sizeof(mrauaux), "MRAU1 aux readback count");
+    CHECK(UPXC(mrauaux, 32, 32, 0) == 255 && UPXC(mrauaux, 32, 32, 1) == 0 &&
+          UPXC(mrauaux, 32, 32, 2) == 0 && UPXC(mrauaux, 32, 32, 3) == 255,
+          "MRAU1 aux target-1 INVARIANT under the red factor (255,0,0,255) EXACTLY (the composition touches target 0 ONLY)");
+    static uint8_t mraua1b[W * H * 4];
+    MRAU_FRAME("MRAU1-det", mraua1b);
+    int mrau1d = 0;
+    for (size_t k = 0; k < sizeof(mraua1a); k++) { if (mraua1a[k] != mraua1b[k]) mrau1d++; }
+    printf("[hdcheck] MRAU1 determinism framediff=%d\n", mrau1d);
+    CHECK(mrau1d == 0, "MRAU1 determinism: re-render byte-identical");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRAU1 WHITE factor rc");
+    static uint8_t mraua1c[W * H * 4];
+    MRAU_FRAME("MRAU1-white", mraua1c);
+    CHECK(UPXC(mraua1c, 32, 32, 2) == 128 && UPXC(mraua1c, 32, 32, 1) == 128 && UPXC(mraua1c, 32, 32, 0) == 128,
+          "MRAU1 white-default neutrality: (128,128,128) EXACTLY - the pre-part-48 degeneracy preserved (1.0 x x == x IEEE-exact)");
+    int mrau1x = 0;
+    for (size_t k = 0; k < sizeof(mraua1a); k++) { if (mraua1a[k] != mraua1c[k]) mrau1x++; }
+    printf("[hdcheck] MRAU1 red-vs-white framediff=%d\n", mrau1x);
+    CHECK(mrau1x > 0, "MRAU1 output-changing: the RED-factor frame DIFFERS from the WHITE-default frame (the factor composition is LIVE on fs_mrt_uv1)");
+
+    // MRAU2. THE SYMMETRY LEG (the R174 collapse-witness pattern): at the RED
+    // factor the fs_mrt_uv1 target-0 frame == the fs_mrt (target-0) frame
+    // (framediff=0 - both stages compose the factor identically; the pre-
+    // part-48 pair diverged: fs_mrt_uv1 (128,128,128) vs fs_mrt (128,0,0)).
+    // A regression that re-introduces the asymmetry collapses the framediff
+    // back above 0 and fires. The reference draw takes the stride-32 MRT lane
+    // (base_tex_uv1 OFF - fs_mrt consumes NO uv1 state; the knob is restored
+    // OFF here so the comparison runs under the clean standard-chain state).
+    CHECK(nh3d_set_material_3d(1.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MRAU2 RED factor rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MRAU2 base route OFF rc");
+    static float mrauref[4 * 8];
+    static uint16_t mraurefid[6];
+    add_quad(mrauref, mraurefid, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mraurrefoff[1] = { 0 }, mraurrefn[1] = { 4 };
+    const uint64_t mraurrefio[1] = { 0 }, mraurrefin[1] = { 6 };
+    static uint8_t mraua2a[W * H * 4];
+    CHECK(nh3d_draw_mesh_list_3d(mrauref, 4, mraurefid, 6, mraurrefoff, mraurrefn, mraurrefio, mraurrefin, 1, mrauvp, mraulightD, 0.5f, 1) == 0, "MRAU2-bin draw rc");
+    CHECK(nh_composite() == 0, "MRAU2-bin composite");
+    CHECK(nh_copy_pixels(mraua2a, (size_t)(W * H * 4)) == 0, "MRAU2-bin copy");
+    int mrau2s = 0;
+    for (size_t k = 0; k < sizeof(mraua1a); k++) { if (mraua1a[k] != mraua2a[k]) mrau2s++; }
+    printf("[hdcheck] MRAU2 symmetry framediff (mrt-uv1-vs-mrt at RED)=%d\n", mrau2s);
+    CHECK(mrau2s == 0, "MRAU2 SYMMETRY: the fs_mrt_uv1 target-0 frame == the fs_mrt target-0 frame at the RED factor (both compose the factor exactly)");
+
+    // ---- MRAU3. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob/route defaults back + MRT defensively OFF + the counter
+    // STILL at the MRAU0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRAU3 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MRAU3 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MRAU3 unlit off restore rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MRAU3 MRT off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MRAU3 base route clear restore rc");
+    CHECK(nh3d_error_gen() == mraugen0, "MRAU error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

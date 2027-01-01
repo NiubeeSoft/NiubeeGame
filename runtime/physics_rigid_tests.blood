@@ -12167,3 +12167,395 @@ test "rigid: R176 limited free-floating hinge chains stay FINITE - the depth gat
         ai = ai + 1u64
     }
 }
+
+// ============================================================================
+// R177 ARC B DEEPENING PART 57 - THE f32 VELOCITY-ULP FLOOR'S DEDICATED CURE
+// WITNESSES. The mechanism + sizing + scope live on RB_F32_FLOOR_MULT's
+// record; the measurement frame is the throwaway probe battery (five scenes:
+// distance d14/d8 + hinge d14 free-fall under gravity, zero-G + anchored
+// controls - deleted before landing, every figure reproducible from these
+// witnesses). The cure: the free-floating face's application deadband rides
+// the component's velocity magnitude ABOVE the ~8.4 m/s activation threshold
+// (where the conservative ulp bound crosses the shipped 1e-6 deadband); the
+// anchored face + the low-speed face stay verbatim. MEASURED at HEAD: the
+// late-window grind caps 196/159/199 of 270 post-kick ticks (distance d14/
+// d8 + hinge d14) with final-pass corrections riding ulp(|vy|) up to 15
+// micro at |vy| ~ 100; POST-CURE: capped 0/0/0, vi_total 16201/13947/16913
+// -> 548/543/570 (25-30x), the zero-G + anchored faces BIT-IDENTICAL.
+// ============================================================================
+
+test "rigid: R177 free-floating deep distance chain GRAVITY - the scoped f32 velocity-ulp floor cures the long-free-fall late-window grind" {
+    let dt = 1.0f32 / 60.0f32
+    let g_down = v3(0.0f32, -20.0f32, 0.0f32)
+    // Twin A: the witness schedule with the observer ON. Twin A2: its
+    // determinism twin. Twin B: the observer OFF - the neutrality face. The
+    // kick rides at tick 30 on the tip body (the R175/R176 schedule verbatim
+    // - 4 m/s class); the window runs 300 ticks so |vy| grows through the
+    // WHOLE ulp regime (tick 30: ~10 m/s; tick 300: ~100 m/s - the R174
+    // PART 3 floor regime extended past the R175 90-tick frame).
+    let wa = rbt_freefloat_chain_world(14u64)
+    let wa2 = rbt_freefloat_chain_world(14u64)
+    let wb = rbt_freefloat_chain_world(14u64)
+    wa.vel_corr_watch = true
+    wa2.vel_corr_watch = true
+    let capped = 0u64
+    let max_viters = 0u64
+    let vi_total = 0u64
+    let corr_max = 0.0f32
+    let spread_max = 0.0f32
+    let vy_max = 0.0f32
+    let lam_max = 0.0f32
+    let stretch_max = 0.0f32
+    let p_dev_max = 0.0f32
+    let neutral = true
+    let finite = true
+    let t = 0u64
+    while t < 300u64 {
+        if t == 30u64 {
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            let _k3 = rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g_down)
+        rigid_step(mut wa2, dt, g_down)
+        rigid_step(mut wb, dt, g_down)
+        // Determinism paramount: element-wise every step (house discipline).
+        assert rigid_states_equal(wa, wa2)
+        // Neutrality face: the observer changes NO solver state.
+        if !rbt_bodies_same(wa, wb) { neutral = false }
+        // The finiteness face: every dynamic field stays a real number,
+        // EVERY step (the R176 NaN-ejection class's loud catcher).
+        let bi = 0u64
+        while bi < wa.bodies.len() {
+            if !rbt_body_finite(wa.bodies[bi]) { finite = false }
+            bi = bi + 1u64
+        }
+        if t >= 30u64 {
+            vi_total = vi_total + wa.last_vel_iters
+            if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+            if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+            let c = wa.last_vel_corr
+            if c > corr_max { corr_max = c }
+            let vy0 = std.f32.abs(wa.bodies[0].lin_vel.y)
+            if vy0 > vy_max { vy_max = vy0 }
+            // Co-motion spread: max |v_i - v_mean| over bodies (the kick
+            // transient's relative motion + the late-window noise class -
+            // the stability face against an injecting scheme).
+            let sx = 0.0f32
+            let sy = 0.0f32
+            let sz = 0.0f32
+            let mi = 0u64
+            while mi < wa.bodies.len() {
+                let b = wa.bodies[mi]
+                sx = sx + b.lin_vel.x
+                sy = sy + b.lin_vel.y
+                sz = sz + b.lin_vel.z
+                mi = mi + 1u64
+            }
+            let nb = wa.bodies.len().to_f32()
+            let mx = sx / nb
+            let my = sy / nb
+            let mz = sz / nb
+            let si = 0u64
+            while si < wa.bodies.len() {
+                let b = wa.bodies[si]
+                let dd = std.f32.abs(b.lin_vel.x - mx) + std.f32.abs(b.lin_vel.y - my) + std.f32.abs(b.lin_vel.z - mz)
+                if dd > spread_max { spread_max = dd }
+                si = si + 1u64
+            }
+            // Structural momentum face: the post-kick total x-momentum is
+            // 4.0 (impulse 4 on the mass-1 tip); the lane's constraint
+            // impulses are equal-and-opposite at each row's two endpoints
+            // (the R174 PART 2 mechanism), so the total stays there to f32
+            // rounding.
+            let px = 0.0f32
+            let pi = 0u64
+            while pi < wa.bodies.len() {
+                px = px + wa.bodies[pi].mass * wa.bodies[pi].lin_vel.x
+                pi = pi + 1u64
+            }
+            let dev = std.f32.abs(px - 4.0f32)
+            if dev > p_dev_max { p_dev_max = dev }
+            let ji = 0u64
+            while ji < wa.joints.len() {
+                let e = rbt_joint_err(wa, ji)
+                if e > stretch_max { stretch_max = e }
+                let j = wa.joints[ji]
+                let li = 0u64
+                while li < 6u64 {
+                    let al = std.f32.abs(j.lam[li])
+                    if al > lam_max { lam_max = al }
+                    li = li + 1u64
+                }
+                ji = ji + 1u64
+            }
+        }
+        t = t + 1u64
+    }
+    // The cure face 1: the grind is GONE - no tick runs the ceiling in the
+    // whole window (MEASURED 0/270 post-kick; pre-R177 the HEAD lane caps
+    // 196/270 from |vy| ~ 31 m/s on - the band fires loudly on a floor
+    // disable/revert).
+    assert capped <= 10u64
+    // The cure face 2: the per-tick ceiling collapses to the one-shot +
+    // residue-collection + no-op-exit regime (MEASURED max 3; HEAD 80).
+    assert max_viters <= 8u64
+    // The cure face 3: the aggregate (MEASURED 548 vs the HEAD 16201 - a
+    // 29.6x collapse; the band keeps ~2.7x margin).
+    assert vi_total <= 1500u64
+    // The cure face 4: the final-pass correction stays sub-deadband every
+    // tick (MEASURED 0.0 - the noise class is collected, not applied; HEAD
+    // rides 15 micro at |vy| ~ 100).
+    assert corr_max < 1.0e-6f32
+    // Regime non-vacuity: the window genuinely reaches the deep floor regime
+    // (MEASURED |vy| ~ 99.7 at tick 299 - the band proves the cure was
+    // exercised WHERE the floor lives, not merely at low speed).
+    assert vy_max > 60.0f32
+    // Stability face: the co-motion spread stays at the kick transient's
+    // scale (MEASURED peak 4.99 - the cure removes churn, it injects none;
+    // the band keeps ~1.6x margin and fires on an injecting scheme).
+    assert spread_max < 8.0f32
+    // Structural momentum conservation (the R175/R176 witness face verbatim).
+    assert p_dev_max < 1.0e-5f32
+    // Constraint containment at the slop deadband every step.
+    assert stretch_max < RBT_TOL_JOINT_LEN
+    // Non-vacuity: the accumulator genuinely loaded under the kick transient.
+    assert lam_max > 1.0e-3f32
+    assert finite
+    assert neutral
+}
+
+test "rigid: R177 free-floating deep hinge chain GRAVITY - the scoped floor cures the rotational lane's grind with the soft-mode transition tick closed" {
+    let dt = 1.0f32 / 60.0f32
+    let g_down = v3(0.0f32, -20.0f32, 0.0f32)
+    // The R176 scene shape under gravity - the rotational lane's floor
+    // regime. The hinge lane's soft rotational modes (R176's measured
+    // lambda_min 0.0124) amplify the noise rhs up to ~80x in the worst
+    // soft-mode projection: HEAD grinds 199/270 ticks AND keeps ONE capped
+    // tick at the |vy| ~ 15 transition (corr 5 micro - the 4x-excess floor
+    // left it uncured; the landed 8x sizing closes it - MEASURED capped 0).
+    let wa = rbt_freefloat_hinge_chain_world(14u64)
+    let wa2 = rbt_freefloat_hinge_chain_world(14u64)
+    let wb = rbt_freefloat_hinge_chain_world(14u64)
+    wa.vel_corr_watch = true
+    wa2.vel_corr_watch = true
+    let capped = 0u64
+    let max_viters = 0u64
+    let vi_total = 0u64
+    let corr_max = 0.0f32
+    let spread_max = 0.0f32
+    let vy_max = 0.0f32
+    let lam_max = 0.0f32
+    let err_max = 0.0f32
+    let p_dev_max = 0.0f32
+    let neutral = true
+    let finite = true
+    let t = 0u64
+    while t < 300u64 {
+        if t == 30u64 {
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            let _k3 = rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g_down)
+        rigid_step(mut wa2, dt, g_down)
+        rigid_step(mut wb, dt, g_down)
+        assert rigid_states_equal(wa, wa2)
+        if !rbt_bodies_same(wa, wb) { neutral = false }
+        let bi = 0u64
+        while bi < wa.bodies.len() {
+            if !rbt_body_finite(wa.bodies[bi]) { finite = false }
+            bi = bi + 1u64
+        }
+        if t >= 30u64 {
+            vi_total = vi_total + wa.last_vel_iters
+            if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+            if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+            let c = wa.last_vel_corr
+            if c > corr_max { corr_max = c }
+            let vy0 = std.f32.abs(wa.bodies[0].lin_vel.y)
+            if vy0 > vy_max { vy_max = vy0 }
+            let sx = 0.0f32
+            let sy = 0.0f32
+            let sz = 0.0f32
+            let mi = 0u64
+            while mi < wa.bodies.len() {
+                let b = wa.bodies[mi]
+                sx = sx + b.lin_vel.x
+                sy = sy + b.lin_vel.y
+                sz = sz + b.lin_vel.z
+                mi = mi + 1u64
+            }
+            let nb = wa.bodies.len().to_f32()
+            let mx = sx / nb
+            let my = sy / nb
+            let mz = sz / nb
+            let si = 0u64
+            while si < wa.bodies.len() {
+                let b = wa.bodies[si]
+                let dd = std.f32.abs(b.lin_vel.x - mx) + std.f32.abs(b.lin_vel.y - my) + std.f32.abs(b.lin_vel.z - mz)
+                if dd > spread_max { spread_max = dd }
+                si = si + 1u64
+            }
+            let px = 0.0f32
+            let pi = 0u64
+            while pi < wa.bodies.len() {
+                px = px + wa.bodies[pi].mass * wa.bodies[pi].lin_vel.x
+                pi = pi + 1u64
+            }
+            let dev = std.f32.abs(px - 4.0f32)
+            if dev > p_dev_max { p_dev_max = dev }
+            let ji = 0u64
+            while ji < wa.joints.len() {
+                let e = rbt_joint_err(wa, ji)
+                if e > err_max { err_max = e }
+                let j = wa.joints[ji]
+                let li = 0u64
+                while li < 6u64 {
+                    let al = std.f32.abs(j.lam[li])
+                    if al > lam_max { lam_max = al }
+                    li = li + 1u64
+                }
+                ji = ji + 1u64
+            }
+        }
+        t = t + 1u64
+    }
+    // The cure faces (the distance witness's template, the rotational lane's
+    // measured figures): capped 0/270 (HEAD 199), max_vi 5 (HEAD 80),
+    // vi_total 570 vs HEAD 16913 (29.7x), corr 0.0 (HEAD 15 micro), the
+    // transition tick CLOSED (the 8x sizing's teeth face).
+    assert capped <= 10u64
+    assert max_viters <= 10u64
+    assert vi_total <= 1500u64
+    assert corr_max < 1.0e-6f32
+    assert vy_max > 60.0f32
+    assert spread_max < 8.0f32
+    assert p_dev_max < 1.0e-5f32
+    assert err_max < RBT_TOL_JOINT_LEN
+    assert lam_max > 1.0e-3f32
+    assert finite
+    assert neutral
+}
+
+test "rigid: R177 zero-G free-floating face bit-identical under the scoped floor - the activation-threshold pin" {
+    let dt = 1.0f32 / 60.0f32
+    let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+    // The R175 scene verbatim (d14, zero-g, kick@30, 120 ticks = 90
+    // post-kick): the floor's activation threshold (~8.4 m/s - where the
+    // conservative ulp bound crosses the shipped deadband) sits ABOVE the
+    // 4 m/s kick class, so this face is BIT-IDENTICAL to the pre-R177
+    // kernel - pinned EXACTLY (the warm_econ/jointdeep discipline): a scope
+    // widening (the floor reaching the low-speed face) shifts vi_total off
+    // 218 and FIRES. The R175 witness above carries the same scene's bands;
+    // this pin is the exact-value face the bands' margins would not catch.
+    let wa = rbt_freefloat_chain_world(14u64)
+    let wa2 = rbt_freefloat_chain_world(14u64)
+    let wb = rbt_freefloat_chain_world(14u64)
+    wa.vel_corr_watch = true
+    wa2.vel_corr_watch = true
+    let capped = 0u64
+    let max_viters = 0u64
+    let vi_total = 0u64
+    let corr_max = 0.0f32
+    let neutral = true
+    let t = 0u64
+    while t < 120u64 {
+        if t == 30u64 {
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            let _k3 = rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g_zero)
+        rigid_step(mut wa2, dt, g_zero)
+        rigid_step(mut wb, dt, g_zero)
+        assert rigid_states_equal(wa, wa2)
+        if !rbt_bodies_same(wa, wb) { neutral = false }
+        if t >= 30u64 {
+            vi_total = vi_total + wa.last_vel_iters
+            if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+            if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+            let c = wa.last_vel_corr
+            if c > corr_max { corr_max = c }
+        }
+        t = t + 1u64
+    }
+    // The exact pins (MEASURED identically at HEAD and post-cure - the
+    // bit-identity face): the 90-tick window's economics are untouched.
+    assert vi_total == 218u64
+    assert capped == 0u64
+    assert max_viters == 3u64
+    assert corr_max == 0.0f32
+    assert neutral
+}
+
+test "rigid: R177 anchored deep chain at high swing speed - the scoped floor leaves the anchored face untouched (the scope pin)" {
+    let dt = 1.0f32 / 60.0f32
+    let g_down = v3(0.0f32, -20.0f32, 0.0f32)
+    // rbt_kick_chain_world (the R30 anchored d14 chain) with a HARD 20 m/s
+    // tip kick - the anchored face's high-speed regime (velocities through
+    // the floor's activation threshold). MEASURED: the anchored face does
+    // NOT exhibit the floor class here - the pendulum regime carries real
+    // velocity dynamics (the residual is signal, not storage noise; the
+    // anchor's reaction path prevents the sustained-converged high-speed
+    // state the floor regime needs) - capped 0/270, max_vi 10, corr 0.0.
+    // The cure leaves it BIT-IDENTICAL - pinned EXACTLY so a scope removal
+    // (the floor reaching the anchored face) shifts the economics and
+    // FIRES; the R30/R33 witnesses above carry the 4 m/s-class anchored
+    // faces, this pin the high-speed one.
+    let wa = rbt_kick_chain_world()
+    let wa2 = rbt_kick_chain_world()
+    let wb = rbt_kick_chain_world()
+    wa.vel_corr_watch = true
+    wa2.vel_corr_watch = true
+    let capped = 0u64
+    let max_viters = 0u64
+    let vi_total = 0u64
+    let corr_max = 0.0f32
+    let stretch_max = 0.0f32
+    let neutral = true
+    let finite = true
+    let t = 0u64
+    while t < 300u64 {
+        if t == 30u64 {
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(20.0f32, 0.0f32, 0.0f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(20.0f32, 0.0f32, 0.0f32))
+            let _k3 = rigid_apply_impulse(mut wb, 13u64, v3(20.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g_down)
+        rigid_step(mut wa2, dt, g_down)
+        rigid_step(mut wb, dt, g_down)
+        assert rigid_states_equal(wa, wa2)
+        if !rbt_bodies_same(wa, wb) { neutral = false }
+        let bi = 0u64
+        while bi < wa.bodies.len() {
+            if !rbt_body_finite(wa.bodies[bi]) { finite = false }
+            bi = bi + 1u64
+        }
+        if t >= 30u64 {
+            vi_total = vi_total + wa.last_vel_iters
+            if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+            if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+            let c = wa.last_vel_corr
+            if c > corr_max { corr_max = c }
+            let ji = 0u64
+            while ji < wa.joints.len() {
+                let e = rbt_joint_err(wa, ji)
+                if e > stretch_max { stretch_max = e }
+                ji = ji + 1u64
+            }
+        }
+        t = t + 1u64
+    }
+    // The exact pins (MEASURED identically at HEAD and post-cure - the
+    // scope-neutrality face): the anchored high-speed economics are
+    // untouched by the cure.
+    assert vi_total == 860u64
+    assert capped == 0u64
+    assert max_viters == 10u64
+    assert corr_max == 0.0f32
+    // Containment sanity: the hard kick's whip stays inside the slop band.
+    assert stretch_max < RBT_TOL_JOINT_LEN
+    assert finite
+    assert neutral
+}
