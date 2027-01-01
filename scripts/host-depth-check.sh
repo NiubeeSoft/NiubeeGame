@@ -18638,6 +18638,259 @@ int main(int argc, char **argv) {
     CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCO3 PCF off restore rc");
     CHECK(nh3d_error_gen() == mcogen0, "MCO error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION MCP (Arc C deepening part 40): MESH-lane PCF OCC-SLOT
+    // CONSUMPTION - the SECOND slice of the post-R168 hostocc follow-up
+    // ("OCC on the PCF stride-32 stage (next-simplest)"). OCC is the SIMPLEST
+    // slot kind (ambient-floor scaling - ao = 1 + (oct.r - 1) * occ_strength
+    // scales the additive ambient floor; no tangent plumbing like NRM, no
+    // metallic/roughness split like MR), and the stride-32 PCF stage is the
+    // next-simplest stage (the R166/R167 EMI landings already gave it MatU +
+    // the slot-rebuild participation). THE LANDING: kMesh3dPcfWgsl gains
+    // bindings 10/11 (occ_tex / occ_samp - APPENDED AFTER the part-37 EMI pair
+    // so every pre-existing binding keeps its number) + the ambient-floor
+    // modulation (the final composition becomes albedo.rgb * (ao * vp.ambient +
+    // (1 - vp.ambient) * lam) * sh + emv - the fs_mesh op order verbatim: the
+    // ao*ambient product FIRST, then the (1-ambient)*lam diffuse addition; the
+    // direct-Lambert term stays UNOCCLUDED, the glTF occlusion-affects-global-
+    // illumination convention); the PCF draw layout grows TEN -> TWELVE
+    // entries; nh3d_pcf_ensure + nh3d_rebind_pcf extend IN LOCKSTEP (the entry
+    // order MIRRORS THE LAYOUT - the R143 silent-wrong class); the mesh PCF
+    // groups' EXISTING slot-rebuild participation (the npf0/npf1 out-pointers,
+    // part-37) becomes REAL OCC-view participation (a kind-2 swap recaptures
+    // binding 10 live through nh3d_rebind_pcf - NO new rebuild site). NO new
+    // public symbol / NO new gate (the part-11 WHITE-DEFAULT DEGENERACY
+    // neutrality mechanism - but NOTE the load-bearing carrier here is the
+    // WHITE TEXEL, NOT a zero strength: g_3d_mat_occ_strength DEFAULTS TO 1.0,
+    // so the white-default OCC texel reduces oct.r to 1.0 -> ao = 1.0
+    // REGARDLESS of occ_strength -> 1.0 * vp.ambient == vp.ambient IEEE-exactly
+    // - NEUTRALITY MEASURED via the full-suite pre/post byte-diff, the part-39
+    // precedent for this exact class).
+    // THE CARRIER (OCC modulates the AMBIENT term - ambient 0 makes it
+    // INVISIBLE, the ST1b anchor precedent): the ISO legs run ambient 0.5 +
+    // light (0,0,1) -> lam = 1.0 EXACT (the flat +Z quad normal) over the
+    // all-lit maps (sh = 1.0 - the MCP0 volume setter clears BOTH slots' maps;
+    // the PCF tap loop averages the cleared depth to 1.0 EXACTLY for ANY
+    // radius) + emission 0 + the GRAY atlas tile (albedo = 128/255): the
+    // composition reduces to c = (128/255) * (ao * 0.5 + 0.5) - the ambient
+    // floor carries ao, the diffuse floor (1-ambient)*lam = 0.5 stays
+    // UNOCCLUDED. The THREE candidate states separate cleanly (every product an
+    // exact integer byte - no .5 boundary): WHITE OCC (ao=1) reads k=1.0 ->
+    // (128,128,128); BLACK OCC at strength 1.0 (ao=0) reads k=0.5 ->
+    // (64,64,64) - a GLOBAL-ao error reads (0,0,0) (the diffuse term would die
+    // too) and a NO-OCC/bare-ambient path reads (128,128,128); BLACK OCC at
+    // strength 0.5 (ao=0.5) reads k=0.75 -> (96,96,96) - a bare-texel ao
+    // (=oct.r=0) AND a global-ao error BOTH read (64,64,64). GEOMETRY: the
+    // add_quad camera-facing quad (zc=-6, half 2.5, GRAY tile 2) covers probe
+    // (32,32) under the standing 60-degree VP. Schedule: MCP0 hygiene (counter
+    // baseline + gi passthrough + the light/bias/volume reset - the volume
+    // setter clears BOTH slots' maps all-lit + the FULL default material/routing
+    // state + ALL FOUR slot kinds cleared to the white default + the cascade/PCF
+    // knobs defensively OFF) + the BLACK OCC upload BEFORE the first MCP1
+    // render. LANE-LIVENESS NOTE (the MCE contrast): unlike the stride-32
+    // cascade lane (never ensured before MCE), the lane IS ALREADY LIVE by MCP
+    // (sections N/P/R3/BWA5/BPX/MPE ensured it) - so the MCP1/MCP2/MCP3 OCC
+    // uploads ride the EXISTING npf0/npf1 slot-rebuild sites (white<->black
+    // recapture through nh3d_rebind_pcf's LIVE view read), making MCP a
+    // REBUILD-PATH witness by construction; the creation-time capture branch
+    // stays covered symmetrically (a lane-not-live run creates at the first
+    // PCF-ON draw, capturing the CURRENT view - the MCE0 shape). MCP1 ISO
+    // consumption + op-order discrimination (the three-state separation above)
+    // + determinism + the white-default neutrality leg; MCP2 ROUTING PIN (the
+    // albedo-factor asymmetry: PCF ON reads (64,64,64) - NO factor composition,
+    // the documented deferral - while the BINARY stage composes the 0.5 factor
+    // and reads (32,32,32); the framediff > 0 pins the fs_mesh_pcf routing -
+    // the MPE3 discipline extended to the OCC carrier state; the ISO legs alone
+    // CANNOT discriminate the stages because the binary lane consumes OCC
+    // identically at factor 1.0, so this pin is MCP's ONLY routing guard);
+    // MCP3 REBUILD PARTICIPATION teeth (the white<->black swaps WHILE the PCF
+    // lane is live - the stale-capture class fires: a missing OCC recapture
+    // keeps the OLD view and reads the previous texel's bytes); MCP4 terminal
+    // hygiene. Runs LAST (after MCO). TEETH (mutation checks, fired + reverted
+    // during the arc - recorded here per the house discipline): (A) the WGSL's
+    // "ao * vp.ambient" reverted to plain "vp.ambient" -> MCP1a's (64,64,64)
+    // assertion fires (the black-OCC frame reads (128,128,128) - the ambient
+    // floor unmodulated); (B) the bind-group entry order broken (occ_samp
+    // captured at binding 10, occ_tex at binding 11 - the type mismatch) -> the
+    // ensure/rebind's CreateBindGroup fails validation -> MCP1's draw rc CHECK
+    // fires (the R117 counter-gate class; the R165/R166/R167/R168 TEETH-C
+    // proved this lane family aborts the process on the type mismatch - exit
+    // 134 SIGABRT); (C) nh3d_rebind_pcf's ge[10] reverted to capture the
+    // module-owned WHITE view instead of the LIVE g_3d_slot_occ_view -> the
+    // black-swap assertions fire (the stale WHITE capture reads (128,128,128)
+    // instead of (64,64,64)). WIN/LINUX STATUS: NONE - the landing is
+    // internal-only (no public symbol/signature changes; host.m/host_linux.c/
+    // host_win.c/host.blood/package.blood carry NO change - the R102/R104
+    // audits are vacuous here, the part-17..39 finding generalized).
+    // ========================================================================
+
+    // MCP0. hygiene: counter baseline + gi passthrough + the light/bias/volume
+    // reset (the volume setter's invalidation policy clears BOTH slots' maps -
+    // binary + cascade - all-lit; NO caster renders during MCP, so the maps
+    // stay all-lit through every leg) + the FULL default material/routing state
+    // + ALL FOUR slot kinds cleared to the white default + the cascade/PCF knobs
+    // defensively OFF + base_tex_uv1 explicitly OFF.
+    int mcpgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mcplight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mcplight0) == 0, "MCP0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MCP0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MCP0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCP0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCP0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCP0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MCP0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MCP0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCP0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MCP0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCP0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCP0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCP0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCP0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCP0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCP0 cascade off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCP0 base_tex_uv1 OFF rc");
+
+    // The carrier geometry: the camera-facing quad (normal +Z, zc=-6, half
+    // 2.5) on the GRAY atlas tile 2 (uniform 128,128,128 texels - the UVs
+    // cover exactly one tile). Single-mesh list form (the MCO convention).
+    static float mcpverts[4 * 8];
+    static uint16_t mcpidx[6];
+    add_quad(mcpverts, mcpidx, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mcpvoff[1] = { 0 }, mcpvn[1] = { 4 };
+    const uint64_t mcpioff[1] = { 0 }, mcpinn[1] = { 6 };
+    static float mcpvp[16];
+    perspective(mcpvp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mcplightD[3] = { 0.0f, 0.0f, 1.0f };     // lam = 1.0 EXACT (flat +Z normal)
+    // The uniform 4x4 BLACK OCC texture (every texel (0,0,0,255) - the
+    // filtering-inert uniform carrier; the MCO shape). oct.r = 0.0 EXACT
+    // (UNORM 0/255). The WHITE default needs NO upload (the module-owned white
+    // view - oct.r = 1.0 EXACT).
+    static uint8_t mcpblack[4 * 4 * 4];
+    {
+        for (int t = 0; t < 16; t++) {
+            mcpblack[t * 4 + 0] = 0;   mcpblack[t * 4 + 1] = 0;   mcpblack[t * 4 + 2] = 0;   mcpblack[t * 4 + 3] = 255;
+        }
+    }
+    // The render+composite+copy cycle macro (the MCO_FRAME discipline; the
+    // light is the fixed lam=1.0 readout (0,0,1); the ambient rides the
+    // parameter - 0.5 feeds the ambient floor the OCC modulates).
+    #define MCP_FRAME(label, amb, frame) \
+        do { \
+            CHECK(nh3d_draw_mesh_list_3d(mcpverts, 4, mcpidx, 6, mcpvoff, mcpvn, mcpioff, mcpinn, 1, mcpvp, mcplightD, (amb), 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MCP1. ISO consumption + op-order discrimination (ambient 0.5 + lam 1.0 +
+    // emission 0 + all-lit + GRAY albedo -> c = (128/255) * (ao * 0.5 + 0.5)).
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCP1 PCF ON r=2 rc");
+    // (a) CONSUMPTION + OP-ORDER: the black OCC upload (kind 2, WHILE the PCF
+    // lane is live - the npf0/npf1 rebuild recaptures binding 10) at the
+    // default strength 1.0 -> ao = 0 -> k = 0.5 -> (64,64,64) EXACTLY. The
+    // THREE candidate paths separate: the CORRECT ambient-floor modulation
+    // reads (64,64,64); a GLOBAL-ao error (ao x the whole composition) reads
+    // (0,0,0) - the diffuse floor would die too; a NO-OCC/bare-ambient path
+    // reads (128,128,128) - the ambient floor unmodulated.
+    CHECK(nh3d_set_slot_texture_3d(2, mcpblack, 4, 4) == 0, "MCP1 black OCC upload rc (PCF lane live)");
+    static uint8_t mcpf1a[W * H * 4];
+    MCP_FRAME("MCP1-occ-black", 0.5f, mcpf1a);
+    CHECK(UPXC(mcpf1a, 32, 32, 2) == 64 && UPXC(mcpf1a, 32, 32, 1) == 64 && UPXC(mcpf1a, 32, 32, 0) == 64,
+          "MCP1 OCC consumption: black texel @ strength 1.0 -> ao=0 -> k=0.5 -> (64,64,64) EXACTLY (global-ao reads (0,0,0); no-OCC reads (128,128,128))");
+    // (b) DETERMINISM: the re-render is byte-identical.
+    static uint8_t mcpf1b[W * H * 4];
+    MCP_FRAME("MCP1-det", 0.5f, mcpf1b);
+    int mcp1d = 0;
+    for (size_t k = 0; k < sizeof(mcpf1a); k++) { if (mcpf1a[k] != mcpf1b[k]) mcp1d++; }
+    printf("[hdcheck] MCP1 determinism framediff=%d\n", mcp1d);
+    CHECK(mcp1d == 0, "MCP1 determinism: re-render byte-identical");
+    // (c) STRENGTH SCALING + OP-ORDER PRECISION: strength 0.5 (black OCC still
+    // uploaded) -> ao = 1 + (0-1)*0.5 = 0.5 -> k = 0.75 -> (96,96,96) EXACTLY.
+    // A bare-texel ao (=oct.r=0) AND a global-ao error BOTH read (64,64,64) -
+    // the (96,96,96) read pins the strength-scaled ambient-floor formula.
+    CHECK(nh3d_set_material_occ_strength_3d(0.5f) == 0, "MCP1 strength 0.5 rc");
+    static uint8_t mcpf1c[W * H * 4];
+    MCP_FRAME("MCP1-occ-half", 0.5f, mcpf1c);
+    CHECK(UPXC(mcpf1c, 32, 32, 2) == 96 && UPXC(mcpf1c, 32, 32, 1) == 96 && UPXC(mcpf1c, 32, 32, 0) == 96,
+          "MCP1 strength scaling: black texel @ strength 0.5 -> ao=0.5 -> k=0.75 -> (96,96,96) EXACTLY (bare-texel/global-ao read (64,64,64))");
+    // (d) WHITE-DEFAULT NEUTRALITY: strength back to 1.0 + the OCC slot cleared
+    // to the white default -> ao = 1 -> k = 1.0 -> (128,128,128) EXACTLY (the
+    // pre-part-40 stage reads the same bytes in this state - the white-texel
+    // degeneracy that keeps every existing render byte-identical).
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCP1 strength default restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCP1 OCC clear-to-white rc (PCF lane live)");
+    static uint8_t mcpf1d[W * H * 4];
+    MCP_FRAME("MCP1-occ-white", 0.5f, mcpf1d);
+    CHECK(UPXC(mcpf1d, 32, 32, 2) == 128 && UPXC(mcpf1d, 32, 32, 1) == 128 && UPXC(mcpf1d, 32, 32, 0) == 128,
+          "MCP1 white-default neutrality: white texel -> ao=1 -> k=1.0 -> (128,128,128) EXACTLY (the pre-part-40 degeneracy preserved)");
+
+    // MCP2. PIN (the stage-routing discrimination via the albedo-factor
+    // asymmetry): albedo factor 0.5 + ambient 0.5 + light (0,0,1) + black OCC
+    // @ strength 1.0 over the all-lit maps (sh = 1.0 EXACT). The PCF STAGE
+    // reads texel x (ao*0.5 + 0.5) x sh (NO albedo-factor composition - the
+    // documented deferral, the part-36/37 cascade/PCF-stage precedent) =
+    // (128/255) x 0.5 = (64,64,64); the BINARY stage composes the factor:
+    // 0.5 x texel x (ao*0.5 + 0.5) x sh = (32,32,32). A fall-through to binary
+    // under PCF ON would read the BINARY bytes AND collapse the framediff to 0
+    // - both assertions fire. (The MPE3 discipline extended to the OCC carrier
+    // state: the ISO legs alone CANNOT discriminate the stages - the binary
+    // lane consumes OCC identically at factor 1.0 - so this pin is MCP's ONLY
+    // routing guard.)
+    CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCP2 albedo factor 0.5 rc");
+    CHECK(nh3d_set_slot_texture_3d(2, mcpblack, 4, 4) == 0, "MCP2 black OCC re-upload rc (PCF lane live)");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCP2 PCF ON rc");
+    static uint8_t mcpf2a[W * H * 4];
+    MCP_FRAME("MCP2-pin-on", 0.5f, mcpf2a);
+    CHECK(UPXC(mcpf2a, 32, 32, 2) == 64 && UPXC(mcpf2a, 32, 32, 1) == 64 && UPXC(mcpf2a, 32, 32, 0) == 64,
+          "MCP2 PIN PCF ON: out = texel x (ao*0.5+0.5) = (64,64,64) EXACTLY (a binary fall-through reads (32,32,32))");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MCP2 PCF OFF rc");
+    static uint8_t mcpf2b[W * H * 4];
+    MCP_FRAME("MCP2-pin-off", 0.5f, mcpf2b);
+    CHECK(UPXC(mcpf2b, 32, 32, 2) == 32 && UPXC(mcpf2b, 32, 32, 1) == 32 && UPXC(mcpf2b, 32, 32, 0) == 32,
+          "MCP2 PIN binary OFF: out = 0.5 x texel x (ao*0.5+0.5) = (32,32,32) EXACTLY (the binary stage's factor composition - unchanged behavior)");
+    int mcp2d = 0;
+    for (size_t k = 0; k < sizeof(mcpf2a); k++) { if (mcpf2a[k] != mcpf2b[k]) mcp2d++; }
+    printf("[hdcheck] MCP2 pin pcf-on-vs-off framediff=%d\n", mcp2d);
+    CHECK(mcp2d > 0, "MCP2 PIN: the PCF-ON frame DIFFERS from the PCF-OFF frame (the draw routed through fs_mesh_pcf - a fall-through collapses the diff to 0)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCP2 albedo factor default restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCP2 PCF ON restore rc");
+
+    // MCP3. REBUILD PARTICIPATION teeth (the rebind-helper discipline): the
+    // kind-2 swaps run WHILE the PCF lane is LIVE (g_3d_pcfbg created by the
+    // earlier PCF sections), so every swap MUST recapture the PCF group's
+    // binding-10 OCC view through the EXISTING npf0/npf1 nh3d_slot_rebuild
+    // sites (nh3d_rebind_pcf reads the view global LIVE after the caller's
+    // swap - part 40 made this site REAL OCC-view participation). (a) black ->
+    // white clear (MCP2 left the slot BLACK): the frame reads (128,128,128); a
+    // stale BLACK capture reads (64,64,64) - the assertion fires.
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCP3 OCC clear-to-white rc (PCF lane live)");
+    static uint8_t mcpf3a[W * H * 4];
+    MCP_FRAME("MCP3-white", 0.5f, mcpf3a);
+    CHECK(UPXC(mcpf3a, 32, 32, 2) == 128 && UPXC(mcpf3a, 32, 32, 1) == 128 && UPXC(mcpf3a, 32, 32, 0) == 128,
+          "MCP3 rebuild teeth: white-default clear reads (128,128,128) EXACTLY (a stale BLACK capture would read (64,64,64))");
+    // (b) white -> black re-upload: the frame reads (64,64,64); a stale WHITE
+    // capture reads (128,128,128) - the assertion fires.
+    CHECK(nh3d_set_slot_texture_3d(2, mcpblack, 4, 4) == 0, "MCP3 black OCC re-upload rc (PCF lane live)");
+    static uint8_t mcpf3b[W * H * 4];
+    MCP_FRAME("MCP3-black", 0.5f, mcpf3b);
+    CHECK(UPXC(mcpf3b, 32, 32, 2) == 64 && UPXC(mcpf3b, 32, 32, 1) == 64 && UPXC(mcpf3b, 32, 32, 0) == 64,
+          "MCP3 rebuild teeth: black re-upload reads (64,64,64) EXACTLY (a stale WHITE capture would read (128,128,128))");
+
+    // ---- MCP4. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob defaults back + ALL FOUR slot kinds cleared to the white
+    // default + the counter STILL at the MCP0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCP4 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCP4 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCP4 unlit off restore rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCP4 occ strength default restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCP4 EMI clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCP4 MR clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCP4 NRM clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCP4 OCC clear restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCP4 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCP4 PCF off restore rc");
+    CHECK(nh3d_error_gen() == mcpgen0, "MCP error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

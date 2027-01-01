@@ -5613,4 +5613,88 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // multi-material per-draw binding. Single-threaded-main assumption matches the
 // module.
 
+// ---- ARC C DEEPENING PART 40: MESH-lane PCF OCC-SLOT CONSUMPTION -----------
+// The capability this section lands: the MESH lane's stride-32 PCF stage
+// (fs_mesh_pcf, kMesh3dPcfWgsl) now CONSUMES the OCC slot texture - the
+// post-R168 hostocc follow-up's SECOND slice ("OCC on the PCF stride-32 stage
+// (next-simplest)"). OCC is the SIMPLEST slot kind (ambient-floor scaling - no
+// tangent plumbing like NRM, no metallic/roughness split like MR), and the
+// stride-32 PCF stage is the next-simplest stage (the R166/R167 EMI landings
+// already gave it MatU + the slot-rebuild participation), so this is the
+// minimal-slice staging the follow-up prescribes. MR/NRM + the uv1 siblings +
+// the cascade-stage MR/NRM are follow-ups.
+//
+// THE LANDING (the part-39 cascade-OCC pattern over the MESH lane's dedicated
+// PCF layout):
+//   - WGSL: kMesh3dPcfWgsl gains bindings 10/11 (occ_tex Float-2D F /
+//     occ_samp Filtering F - APPENDED AFTER the part-37 EMI pair so every
+//     pre-existing binding keeps its number) + the ambient-floor modulation
+//     (oct = textureSample(occ_tex, occ_samp, i.uv); ao = 1 + (oct.r - 1) *
+//     matu.occ_strength sampled BEFORE the shadow block; the final composition
+//     becomes albedo.rgb * (ao * vp.ambient + (1 - vp.ambient) * lam) * sh +
+//     emv - the fs_mesh op order verbatim: the ao*ambient product FIRST, then
+//     the (1-ambient)*lam diffuse addition; the direct-Lambert term stays
+//     UNOCCLUDED, the glTF occlusion-affects-global-illumination convention).
+//     The emission term still ADDS LAST (the part-37 op order unchanged).
+//   - LAYOUT: the PCF draw layout grows TEN -> TWELVE entries (binding 10 OCC
+//     slot texture Float/2D F; binding 11 effective OCC slot sampler
+//     Filtering F - the main lane's binding 8 / 12 entry shapes verbatim).
+//     nh3d_pcf_ensure's bind group + nh3d_rebind_pcf extend IN LOCKSTEP (the
+//     entry order MIRRORS THE LAYOUT EXACTLY - the R143 silent-wrong class;
+//     the R165/R166/R167/R168 TEETH-C type-mismatch abort proves the
+//     discipline load-bearing on this lane family).
+//   - RESOURCES: NO new buffers/uniforms - the bind group captures the OCC
+//     slot view (g_3d_slot_occ_view - the white default until a setter replaces
+//     it per kind) and the EFFECTIVE OCC slot sampler (nh3d_eff_slot_samp
+//     kind 2). The OCC view joins nh3d_pcf_ensure / nh3d_rebind_pcf's fail-
+//     closed precondition (the part-37 EMI-view shape). occ_strength rides the
+//     SHARED g_3d_matub (already bound at binding 7 since part-37) - NO new
+//     upload site.
+//   - REBUILD PARTICIPATION: ZERO new sites - the mesh PCF groups
+//     (g_3d_pcfbg / g_3d_pcfbg1) ALREADY rode nh3d_slot_rebuild as the
+//     SIXTEENTH/SEVENTEENTH out-pointers (part-37); nh3d_rebind_pcf reads the
+//     OCC view global LIVE, so a kind-2 swap recaptures binding 10 through the
+//     SAME npf0/npf1 sites (the part-37 EMI precedent generalized to kind 2).
+//     The resize path (sites 2/7) + the atlas-sampler rebuild already rode the
+//     helper and pick up the new handles automatically.
+//   - ROUTING: UNCHANGED - the PCF knob selection + draw dispatch are
+//     untouched.
+//   - KNOB/GATING DESIGN DECISION (the part-36..39 deviation generalized):
+//     NO new gate. The neutrality mechanism is the part-11 WHITE-DEFAULT
+//     DEGENERACY - but NOTE the load-bearing carrier here is the WHITE TEXEL,
+//     NOT a zero strength: g_3d_mat_occ_strength DEFAULTS TO 1.0 (not 0), so
+//     the ao formula's zero-strength branch is NOT what keeps the default
+//     neutral. The white-default OCC texel reduces oct.r to 1.0, so
+//     ao = 1 + (1.0 - 1.0) * occ_strength = 1.0 REGARDLESS of occ_strength,
+//     and 1.0 * vp.ambient == vp.ambient IEEE-exactly - the DEFAULT output is
+//     byte-identical to the pre-part-40 stage. A gate would ripple further than
+//     the feature (the part-36 rationale verbatim). Neutrality is MEASURED
+//     (the full-suite pre/post byte-diff), not gated.
+//   - PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature
+//     changes (internal-only: the WGSL string + ensure/rebind helpers are
+//     static; the ffi.symbols allowlist is untouched - the part-17..39 finding
+//     generalized). host.m/host_linux.c/host_win.c/host.blood/package.blood
+//     carry NO change.
+//
+// NEUTRALITY (the part-11/36/37/38/39 mechanism, white-texel carrier): the
+// white-default OCC texel reduces ao to 1.0 IEEE-exactly regardless of
+// occ_strength, so the ambient floor is unmodulated and the stage output is
+// value-for-value the pre-part-40 body on EVERY pixel in the default state.
+// Codegen drift is measured, not assumed: the full host-depth + demo suites run
+// pre/post with a byte-identical result on every PRE-EXISTING witness (witness:
+// scripts/host-depth-check.sh SECTION MCP - the new additive OCC-consumption/
+// routing-pin/rebuild/neutrality legs for the PCF stage). Static-audit support:
+// every pre-existing PCF window runs with the OCC slot on the white default
+// (every slot-clear restores it), so ao = 1.0 on every pre-existing PCF frame.
+//
+// REMAINING DEFERRALS (re-ranked post-part-40): OCC/MR/NRM consumption on the
+// uv1 siblings (the cascade-uv1 / pcf_uv1 stages each need their OWN binding
+// triple over their dedicated layouts - the layout growth is wider per stage
+// than this slice); MR (kind 0) + NRM (kind 1, needs tangent plumbing)
+// consumption on the cascade/PCF stages; the gated uv1 EMI sampling (the UvcU
+// emi_uv1 flag); the albedo-factor composition (ar/ag/ab) on the cascade/PCF
+// stages + their uv1 siblings (output-changing for non-white factors - needs
+// its own neutrality design); per-slot sampler application; multi-material
+// per-draw binding. Single-threaded-main assumption matches the module.
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

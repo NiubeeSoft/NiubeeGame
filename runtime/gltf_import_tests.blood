@@ -12026,3 +12026,280 @@ test "gltf: JPEG exotic-mix restart rejection battery (2 cases on the X42 SOF2 m
     assert gtt_jrj_case(GTT_JX42PRSTJ0_BYTES, GTT_JX42PRSTJ0_CODE, GTT_JX42PRSTJ0_NAME)
     assert gtt_jrj_case(GTT_JX42PRSTJ1_BYTES, GTT_JX42PRSTJ1_CODE, GTT_JX42PRSTJ1_NAME)
 }
+
+// PART 45 (Arc A deepening part 45 - non-32px GEOMETRY robustness for the
+// JPEG/exotic decode path; the importgeom R168 gap-list item "EVERY witness
+// uses a 32x32 source" CLOSED for the feasible geometry set). Oracle constants
+// come from runtime/gltf_tex_test_data.blood (PART 45 ADDITION section; the
+// emitter re-verification, the source-parity proof for EVERY asset, the
+// restart-invariance verification, the MCU-grid/partial-MCU map and the band
+// analysis live in its provenance header).
+//
+// THE GAP THIS CLOSES: every JPEG/exotic witness landed so far (PART 20
+// baseline families through PART 44's complete 7x4 restart matrix) uses the
+// SAME 32x32 four-quadrant source. Real glTF textures are arbitrary sizes.
+// This section extends the decode witness matrix to FOUR NEW geometries x
+// three representative mixes (X12 Y(1,2) / X31 Y(3,1) / XMIX asymmetric mixed
+// maxima): 35x29 (non-multiple-of-8 BOTH axes - partial MCUs at the right AND
+// bottom edges), 8x8 (boundary minimum - single MCU, image smaller than the
+// MCU on one or both axes, including TWO FULLY out-of-image luma block
+// columns on W8H8_X31), 64x16 (wide odd aspect - partial column at large
+// width + the clean non-square grid reference) and 64x64 (larger scale).
+// HEADLINE MEASUREMENTS (all vs the landed Pillow ground truths):
+//   (a) every band stays inside its mix's established structural divergence
+//       class - NO geometry-specific explosion anywhere (a clipping defect
+//       would spike the band AT the partial-MCU boundaries): X31 max 2 on ALL
+//       FOUR geometries (IDENTICAL to the 32x32 X31 control band - the
+//       nearest-fallback upsampler matrix is geometry-independent); X12 max
+//       75/77/40 (the fancy-VERTICAL blend class; W35H29 EQUALS the 32x32
+//       X12 control band 75); XMIX max 99/111 (the dual-axis blend class;
+//       the W35H29 argmax (15,11) is the same blend-run intersection the
+//       32x32 asset pinned at delta 122).
+//   (b) the 35x29 X12 RAMP face measures ZERO deviation (0/4060) - BIT-EXACT
+//       at partial-MCU geometry: the full pipeline (MCU layout + replication
+//       + merge + edge clipping) is pinned exactly at the most-stressed
+//       geometry (the R161 ramp-face precedent extended beyond 32x32).
+//   (c) restart==control BYTE-EXACT (gtt_rgba_eq) on W35H29_X12R (DRI=1, 9
+//       RSTs on the 5x2 partial-MCU grid) - the resync machinery composes
+//       with partial-MCU clipping (Pillow's decodes of the pair are
+//       generation-time verified byte-identical).
+//   (d) determinism across all eleven new assets (double decode).
+// runtime/gltf_import.blood stays BYTE-IDENTICAL: the decoder's ceiling MCU
+// grid math ((fw + mcux - 1) / mcux) and the replicate-with-clip
+// (px < fw && py < fh) are geometry-agnostic by construction; the gap was
+// pure witness coverage.
+// ---------------------------------------------------------------------------
+
+// ---- P1: 35x29 non-multiple-of-8 geometry - three mixes (both-axis partial MCUs) ----
+
+test "gltf: JPEG geometry 35x29 X12 decode (quadrants) - measured-divergence witness (partial MCUs both axes)" {
+    // The vertical-only subsampling mix at a size that is a NON-MULTIPLE OF 8
+    // in BOTH axes: MCU 8x16 -> a 5x2 grid whose last column shows 3/8 px and
+    // last row 13/16 rows - the FIRST witness with partial MCUs at the right
+    // AND bottom edges simultaneously (the 32x32 X12 control had a clean
+    // grid). Band max 75 EQUALS the 32x32 X12 control band GTT_JPG_TOL_X12E
+    // = 75: the fancy-VERTICAL blend structure at the y=12 chroma edge
+    // survives intact; the partial-MCU geometry adds NOTHING to the
+    // structural divergence (argmax (0,12) B-channel - the same chroma-edge
+    // class as the 32x32 asset).
+    let img = jpeg_decode(GTT_JG_W35H29_X12_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X12_W && img.h == GTT_JG_W35H29_X12_H
+    assert img.rgba.len() == GTT_JG_W35H29_X12_W * GTT_JG_W35H29_X12_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X12_RGBA, GTT_JG_W35H29_X12_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X31 decode (quadrants) - measured-divergence witness (hx=3 partial grid)" {
+    // The hx=3 mix at a non-multiple-of-8 size: MCU 24x8 -> a 2x4 grid whose
+    // last column shows 11/24 px and last row 5/8 rows. Band max 2 IDENTICAL
+    // to the 32x32 X31 control band GTT_JPG_TOL_X31E = 2: the nearest-
+    // fallback upsampler matrix is GEOMETRY-INDEPENDENT (rounding noise
+    // only - 654/4060 bytes differ; argmax (12,11) sits on an sx=3
+    // chroma-run boundary, the same structural class as the 32x32 face).
+    let img = jpeg_decode(GTT_JG_W35H29_X31_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X31_W && img.h == GTT_JG_W35H29_X31_H
+    assert img.rgba.len() == GTT_JG_W35H29_X31_W * GTT_JG_W35H29_X31_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X31_RGBA, GTT_JG_W35H29_X31_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 XMIX decode (quadrants) - measured-divergence witness (dual-axis blend at partial MCUs)" {
+    // The asymmetric mixed-maxima mix at a non-multiple-of-8 size: MCU 16x16
+    // -> a 3x2 grid whose last column shows 3/16 px and last row 13/16 rows.
+    // Band max 99 (1335/4060), argmax (15,11) R-channel - the SAME
+    // blend-run intersection the 32x32 XMIX control pinned at (15,11) with
+    // delta 122; the amplitude differs because this source's vertical edge
+    // sits at x=17. The dual-axis fancy blend class (Cr vertical at the
+    // y=12 edge, Cb+Cr horizontal at the x-edge) survives intact at
+    // partial-MCU geometry.
+    let img = jpeg_decode(GTT_JG_W35H29_XMIX_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_XMIX_W && img.h == GTT_JG_W35H29_XMIX_H
+    assert img.rgba.len() == GTT_JG_W35H29_XMIX_W * GTT_JG_W35H29_XMIX_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_XMIX_RGBA, GTT_JG_W35H29_XMIX_TOL)
+}
+
+// ---- P2: 8x8 boundary geometry - three mixes (single MCU, image < MCU) ----
+
+test "gltf: JPEG geometry 8x8 X12 decode (quadrants) - measured-divergence witness (half-MCU-row clip)" {
+    // The boundary minimum: a SINGLE MCU (8x16) against an 8x8 image - width
+    // clean, height HALF an MCU row: the second luma block row falls entirely
+    // outside the frame and the chroma sy=2 replication tail is clipped. Band
+    // max 77 (105/256) - the fancy-VERTICAL blend class at the y=4 chroma
+    // edge on the smallest legal geometry.
+    let img = jpeg_decode(GTT_JG_W8H8_X12_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X12_W && img.h == GTT_JG_W8H8_X12_H
+    assert img.rgba.len() == GTT_JG_W8H8_X12_W * GTT_JG_W8H8_X12_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X12_RGBA, GTT_JG_W8H8_X12_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 X31 decode (quadrants) - measured-divergence witness (fully out-of-image block columns)" {
+    // The boundary minimum with EXTREME clipping: a single MCU (24x8) against
+    // an 8x8 image - width shows 8/24 px, so the TWO FULLY OUT-OF-IMAGE luma
+    // block columns (bx=1,2) are still consumed from the entropy stream and
+    // clipped without contaminating ANY in-image pixel (the baseline-lane
+    // counterpart of the R162/R163 out-of-image concern). Band max 2 (53/256)
+    // - rounding noise only.
+    let img = jpeg_decode(GTT_JG_W8H8_X31_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X31_W && img.h == GTT_JG_W8H8_X31_H
+    assert img.rgba.len() == GTT_JG_W8H8_X31_W * GTT_JG_W8H8_X31_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X31_RGBA, GTT_JG_W8H8_X31_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 XMIX decode (quadrants) - measured-divergence witness (both-axes-clipped single MCU)" {
+    // The boundary minimum clipped on BOTH axes: a single MCU (16x16) against
+    // an 8x8 image - 8/16 px visible in each axis, the heterogeneous
+    // replication pairs (Y 1x2 / Cb 2x1 / Cr 2x2) all clipped. Band max 111
+    // (137/256) - the dual-axis fancy blend class at the smallest geometry.
+    let img = jpeg_decode(GTT_JG_W8H8_XMIX_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_XMIX_W && img.h == GTT_JG_W8H8_XMIX_H
+    assert img.rgba.len() == GTT_JG_W8H8_XMIX_W * GTT_JG_W8H8_XMIX_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_XMIX_RGBA, GTT_JG_W8H8_XMIX_TOL)
+}
+
+// ---- P3: 64x16 wide aspect + 64x64 larger scale ----
+
+test "gltf: JPEG geometry 64x16 X31 decode (quadrants) - measured-divergence witness (partial column at large width)" {
+    // The wide odd aspect ratio with a partial column at LARGE width: MCU
+    // 24x8 -> a 3x2 grid whose last column shows 16/24 px, rows clean. Band
+    // max 2 (377/4096) - IDENTICAL to the 32x32 X31 control band: the hx=3
+    // nearest-fallback matrix + the replicate-with-clip path scale without
+    // introducing any geometry-specific divergence.
+    let img = jpeg_decode(GTT_JG_W64H16_X31_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X31_W && img.h == GTT_JG_W64H16_X31_H
+    assert img.rgba.len() == GTT_JG_W64H16_X31_W * GTT_JG_W64H16_X31_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X31_RGBA, GTT_JG_W64H16_X31_TOL)
+}
+
+test "gltf: JPEG geometry 64x16 X12 decode (quadrants) - measured-divergence witness (clean non-square grid)" {
+    // The clean non-square grid reference: MCU 8x16 -> an 8x1 grid with NO
+    // partial MCU on either axis (64 % 8 == 0, 16 % 16 == 0). Band max 40
+    // (1840/4096) - the fancy-VERTICAL blend class at the y=7 chroma edge
+    // (argmax (0,6) B-channel); pins the grid math (mxn=8, myn=1) on a
+    // non-square frame where the MCU grid is exact in both axes.
+    let img = jpeg_decode(GTT_JG_W64H16_X12_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X12_W && img.h == GTT_JG_W64H16_X12_H
+    assert img.rgba.len() == GTT_JG_W64H16_X12_W * GTT_JG_W64H16_X12_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X12_RGBA, GTT_JG_W64H16_X12_TOL)
+}
+
+test "gltf: JPEG geometry 64x64 X31 decode (quadrants) - measured-divergence witness (larger scale)" {
+    // The larger scale: MCU 24x8 -> a 3x8 grid (24 MCUs, 8x the 32x32 X31
+    // workload) whose last column shows 16/24 px. Band max 2 (918/16384) -
+    // rounding noise only at the larger scale: buffer sizing, plane strides
+    // (fw*fh) and the MCU walk all scale correctly beyond the 32x32 class.
+    let img = jpeg_decode(GTT_JG_W64H64_X31_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H64_X31_W && img.h == GTT_JG_W64H64_X31_H
+    assert img.rgba.len() == GTT_JG_W64H64_X31_W * GTT_JG_W64H64_X31_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H64_X31_RGBA, GTT_JG_W64H64_X31_TOL)
+}
+
+// ---- P4: flat-chroma ramp face - BIT-EXACT anchor at partial-MCU geometry ----
+
+test "gltf: JPEG geometry 35x29 X12 ramp decode - BIT-EXACT vs Pillow ground truth (partial-MCU pipeline pin)" {
+    // The flat-chroma ramp face at the MOST-STRESSED geometry: measured ZERO
+    // deviation (0/4060) - BIT-EXACT. Neutral chroma makes fancy == nearest
+    // trivially at ANY ratio (the R161 ramp-face precedent), and extending it
+    // to the 5x2 partial-MCU grid (last column 3/8 px, last row 13/16 rows)
+    // pins the FULL pipeline exactly at partial-MCU geometry: MCU layout +
+    // ceiling grid math + sx/sy replication + YCbCr merge + the
+    // replicate-with-clip edge handling. Every pixel of the frame - including
+    // every pixel inside the partial MCUs - matches Pillow bit-for-bit.
+    let img = jpeg_decode(GTT_JG_W35H29_X12F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X12F_W && img.h == GTT_JG_W35H29_X12F_H
+    assert img.rgba.len() == GTT_JG_W35H29_X12F_W * GTT_JG_W35H29_X12F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X12F_RGBA, GTT_JG_W35H29_X12F_TOL)
+}
+
+// ---- P5: restart composition at partial-MCU geometry ----
+
+test "gltf: JPEG geometry 35x29 X12 restart (DRI=1, 9 RSTs) == control byte-exact (resync x partial-MCU composition witness)" {
+    // THE resync x geometry composition witness: W35H29_X12R carries DRI=1 +
+    // 9 real RSTs (one per MCU boundary) on the 5x2 partial-MCU grid. Each
+    // pair member is the SAME source at the SAME quality on the SAME lane,
+    // one with restarts, one without; Pillow's decodes of the pair are
+    // generation-time verified BYTE-IDENTICAL, so the two Blood decodes MUST
+    // be byte-identical (measured diff 0). A missing DC-predictor reset /
+    // bit-buffer re-prime at an RST boundary would corrupt every block after
+    // it - INCLUDING the partial-MCU blocks at the right/bottom edges; the
+    // identity holds, proving the resync machinery composes with the
+    // replicate-with-clip edge handling (extending the PART 43/44
+    // restart==control identity beyond the 32x32 class).
+    let rst = jpeg_decode(GTT_JG_W35H29_X12R_BYTES)
+    let ctl = jpeg_decode(GTT_JG_W35H29_X12_BYTES)
+    assert rst.ok && ctl.ok
+    assert rst.err == JPEG_OK && ctl.err == JPEG_OK
+    assert rst.w == GTT_JG_W35H29_X12R_W && rst.h == GTT_JG_W35H29_X12R_H
+    assert rst.rgba.len() == GTT_JG_W35H29_X12R_W * GTT_JG_W35H29_X12R_H * 4u64
+    assert gtt_rgba_eq(rst.rgba.view_of(), ctl.rgba.view_of())
+}
+
+// ---- determinism ----
+
+test "gltf: JPEG geometry robustness determinism (11 assets) - double decode element-wise identical" {
+    // The eleven new geometry assets join the determinism contract across
+    // partial-MCU grids, fully out-of-image block columns, the ramp face and
+    // the restart variant - the part-20/42/43/44 tests cover the prior
+    // assets; existing tests stay untouched.
+    let a1 = jpeg_decode(GTT_JG_W35H29_X12_BYTES)
+    let b2 = jpeg_decode(GTT_JG_W35H29_X12_BYTES)
+    assert a1.ok && b2.ok
+    assert gtt_rgba_eq(a1.rgba.view_of(), b2.rgba.view_of())
+    let a3 = jpeg_decode(GTT_JG_W35H29_X31_BYTES)
+    let b4 = jpeg_decode(GTT_JG_W35H29_X31_BYTES)
+    assert a3.ok && b4.ok
+    assert gtt_rgba_eq(a3.rgba.view_of(), b4.rgba.view_of())
+    let a5 = jpeg_decode(GTT_JG_W35H29_XMIX_BYTES)
+    let b6 = jpeg_decode(GTT_JG_W35H29_XMIX_BYTES)
+    assert a5.ok && b6.ok
+    assert gtt_rgba_eq(a5.rgba.view_of(), b6.rgba.view_of())
+    let a7 = jpeg_decode(GTT_JG_W8H8_X12_BYTES)
+    let b8 = jpeg_decode(GTT_JG_W8H8_X12_BYTES)
+    assert a7.ok && b8.ok
+    assert gtt_rgba_eq(a7.rgba.view_of(), b8.rgba.view_of())
+    let a9 = jpeg_decode(GTT_JG_W8H8_X31_BYTES)
+    let b10 = jpeg_decode(GTT_JG_W8H8_X31_BYTES)
+    assert a9.ok && b10.ok
+    assert gtt_rgba_eq(a9.rgba.view_of(), b10.rgba.view_of())
+    let a11 = jpeg_decode(GTT_JG_W8H8_XMIX_BYTES)
+    let b12 = jpeg_decode(GTT_JG_W8H8_XMIX_BYTES)
+    assert a11.ok && b12.ok
+    assert gtt_rgba_eq(a11.rgba.view_of(), b12.rgba.view_of())
+    let c1 = jpeg_decode(GTT_JG_W64H16_X31_BYTES)
+    let d2 = jpeg_decode(GTT_JG_W64H16_X31_BYTES)
+    assert c1.ok && d2.ok
+    assert gtt_rgba_eq(c1.rgba.view_of(), d2.rgba.view_of())
+    let c3 = jpeg_decode(GTT_JG_W64H16_X12_BYTES)
+    let d4 = jpeg_decode(GTT_JG_W64H16_X12_BYTES)
+    assert c3.ok && d4.ok
+    assert gtt_rgba_eq(c3.rgba.view_of(), d4.rgba.view_of())
+    let c5 = jpeg_decode(GTT_JG_W64H64_X31_BYTES)
+    let d6 = jpeg_decode(GTT_JG_W64H64_X31_BYTES)
+    assert c5.ok && d6.ok
+    assert gtt_rgba_eq(c5.rgba.view_of(), d6.rgba.view_of())
+    let c7 = jpeg_decode(GTT_JG_W35H29_X12F_BYTES)
+    let d8 = jpeg_decode(GTT_JG_W35H29_X12F_BYTES)
+    assert c7.ok && d8.ok
+    assert gtt_rgba_eq(c7.rgba.view_of(), d8.rgba.view_of())
+    let c9 = jpeg_decode(GTT_JG_W35H29_X12R_BYTES)
+    let d10 = jpeg_decode(GTT_JG_W35H29_X12R_BYTES)
+    assert c9.ok && d10.ok
+    assert gtt_rgba_eq(c9.rgba.view_of(), d10.rgba.view_of())
+}

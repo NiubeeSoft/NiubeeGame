@@ -967,3 +967,51 @@ jobs:
           if grep -rn "experiments/" runtime/ ; then echo "::error::runtime references experiments"; exit 1; fi
           if grep -rn "experiments/" experiments/*/package.blood ; then echo "::error::an experiment depends on another experiment"; exit 1; fi
           echo "separation OK"
+
+  scene-editor-suite:
+    name: scene editor suite (headless contract fleet)
+    runs-on: ubuntu-latest
+    # Two lanes run back-to-back (~93 headless scenarios, ~540 app launches
+    # each). Local mac reference: ~1.5 min per lane, so even a heavily
+    # throttled shared runner fits comfortably; the ceiling only bounds a
+    # wedged run against the 360-minute default.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          # Retry: transient GitHub 503s have reddened CI twice on this step;
+          # a short retry loop keeps infrastructure hiccups from failing runs.
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh; then ok=1; break; fi
+            echo "Blood install attempt $i failed; retrying in 10s"
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then echo "::error::Blood install failed after 5 attempts"; exit 1; fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch packages
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood pkg fetch
+      # Headless by construction, no display needed: NIUBEE_SCENE_EDITOR_SCRIPT
+      # drives the windowless ui.Window.headless shell (ShellCore handle 0 - it
+      # never calls WindowHost), frames encode into a CPU framebuffer and text
+      # rides the deterministic fallback metrics, so NO xvfb / virtual display /
+      # GPU is required. The pkg/ui linux FFI compiles fail-closed stubs when
+      # the desktop dev headers are absent (ui_linux.h __has_include probes),
+      # which is the anticipated headless-build path.
+      - name: Scene editor suite - default lane (long mktemp WORK)
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          sh scripts/scene-editor-check.sh
+      - name: Scene editor suite - short-WORK lane (path-fits-in-band regime)
+        run: |
+          # Load-bearing second lane (R167): a FIXED SHORT WORK dir makes the
+          # status-bar save-path label FIT the pane band, so cross-run BMP pairs
+          # become path-sensitive - the regime that pins the R166 same-script-
+          # rerun determinism fixes (AV/AW/AX/AY/CB/CD) and arms the R168
+          # positive label-fits witness (inert under the long lane). Both lanes
+          # witness different regimes; neither is a superset of the other.
+          export PATH="$HOME/.blood/bin:$PATH"
+          NIUBEE_SE_WORK=/tmp/wk sh scripts/scene-editor-check.sh
