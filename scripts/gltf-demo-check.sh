@@ -1074,6 +1074,44 @@ SLODFD=$(sed -nE 's/^\[gdg\] slotmip-lod=true.*framediff=([0-9]+).*$/\1/p' "$WOR
 [ -n "$SLODFD" ] || { echo "FAIL: slotmip-lod framediff line missing"; exit 1; }
 [ "$SLODFD" -gt 0 ] || { echo "FAIL: slot chain frame collapsed onto the single-level control (framediff $SLODFD - slot levels not consumed?)"; exit 1; }
 grep -q "\[gdg\] slotmip-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot-mip suite not green"; exit 1; }
+# ARC A PART 55 (FORCED-MINIFICATION FIDELITY - THE TOOTH-B OBSERVABILITY
+# CLOSURE, the last open mipmap item): the R181/R194 routed payloads'
+# byte-identity bars cannot distinguish chain-uploaded from single-level at
+# their witnesses' low LOD (~0.94 texels/px -> level 0 always selected under
+# NEAREST-mipmap), so the chains' CONTENTS (levels 1..N) were never sampled
+# - teeth-path liveness + fail-closed validation only. THIS suite forces
+# minification over GENERATED chain contents. forcemip-gen (the CPU-side
+# content oracle: a one-texel black/white checker crosses the PURE production
+# generator and EVERY texel of the six-level chain equals (128,128,128,255) -
+# level 1 = round_half_up(510/4) = 128 per channel, deeper levels box-filter
+# a uniform 128 back to 128 - the prediction derives from the payload
+# structure + the generator's pinned rounding, never from the chain data
+# itself). forcemip-lod (the GPU-side content sample: the checker uploads
+# through the R194 hand-built production lane under the 9984 bridge at LOD
+# 3.0 EXACTLY and the three probes read the GENERATED chain's level-3 content
+# (128,128,128) EXACTLY - position-independent, every level uniform - while
+# the UNCHANGED single-level entry reads the checker's own palette (pure
+# black/white; the exact clamp-edge texel is backend-convention-dependent so
+# the oracle pins palette purity) and the frames DIFFER - shell-side
+# re-derived > 0: a dropped chain upload collapses them identical).
+# forcemip-inert (the routed-payload content-inertness: the RP scene's REAL
+# imported 64x64 quadrant texture rides the R181 bridge production lane
+# through a centered 32x32-pixel quad -> LOD 1.0 EXACTLY; the four
+# quadrant-center probes - integer texel mapping, convention-independent -
+# read the exact GD2 vocabulary colors AND the chained frame stays
+# BYTE-IDENTICAL to the single-level control - shell-side re-derived == 0:
+# the routed payloads' chains are content-inert under genuine minification,
+# the byte-identity bars' premise witnessed rather than assumed).
+grep -q "\[gdg\] forcemip-gen=true levels=6 bad=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg forced-minification generated-chain content oracle (six levels, every texel (128,128,128,255))"; exit 1; }
+grep -q "\[gdg\] forcemip-lod=true probe=(128,128,128) probe2=(128,128,128) probe3=(128,128,128) ctrl=.*ctrl-pure=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg forced-minification content sample (level 3 (128,128,128) at LOD 3.0 / single-level control palette purity)"; exit 1; }
+FMFD=$(sed -nE 's/^\[gdg\] forcemip-lod=true.*framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$FMFD" ] || { echo "FAIL: forcemip-lod framediff line missing"; exit 1; }
+[ "$FMFD" -gt 0 ] || { echo "FAIL: chain frame collapsed onto the single-level control (framediff $FMFD - generated chain contents not consumed?)"; exit 1; }
+grep -q "\[gdg\] forcemip-inert=true tl=(200,40,40) tr=(40,160,60) bl=(40,80,200) br=(200,180,40)" "$WORK/gpu.out" || { echo "FAIL: GPU leg routed-payload quadrant oracles under forced minification (GD2 vocabulary colors at LOD 1.0)"; exit 1; }
+FMFD2=$(sed -nE 's/^\[gdg\] forcemip-inert=true.*framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$FMFD2" ] || { echo "FAIL: forcemip-inert framediff line missing"; exit 1; }
+[ "$FMFD2" -eq 0 ] || { echo "FAIL: routed-payload chain NOT content-inert under forced minification (framediff $FMFD2 - the mip-invariance premise broken?)"; exit 1; }
+grep -q "\[gdg\] forcemip-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg forced-minification suite not green"; exit 1; }
 # ---- Arc C deepening part 30 (skin-lane PCF variants - INDIVIDUAL witnesses): GPU-leg witnesses ----
 # The verification gap the R156 skinpcf arc recorded: the three non-opaque skin
 # PCF VARIANTS (alpha / uv1 / alpha-uv1) were compiled + routed but witnessed
@@ -1122,4 +1160,4 @@ grep -q "\[gdg\] skmvar-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: G
 grep -q "\[gdg\] skmvar-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg skin-PCF variant suite not green"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det + ARC-C-PART-20 CASCADE+UV1 COMPOSITION witnesses: disc-shadow-footprint/spots/gate-inert-white/det + ARC-C-PART-21 USER+UV1 PRELUDE-CONTRACT witnesses: default-red/route-blue/parity-byte-identical/gate-inert-white/det + ARC-C/A-SLOTMIP slot-lane mipmap witnesses: import/upload/lod-exact-oracle + ARC-C-PART-30 SKIN-PCF-VARIANT witnesses: alpha/uv1/alpha-uv1 individual disc+ab+det + ARC-A-PART-54 NRM-SLOT-SAMPLER witnesses: bridge-rc/enums/neutral)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det + ARC-C-PART-20 CASCADE+UV1 COMPOSITION witnesses: disc-shadow-footprint/spots/gate-inert-white/det + ARC-C-PART-21 USER+UV1 PRELUDE-CONTRACT witnesses: default-red/route-blue/parity-byte-identical/gate-inert-white/det + ARC-C/A-SLOTMIP slot-lane mipmap witnesses: import/upload/lod-exact-oracle + ARC-C-PART-30 SKIN-PCF-VARIANT witnesses: alpha/uv1/alpha-uv1 individual disc+ab+det + ARC-A-PART-54 NRM-SLOT-SAMPLER witnesses: bridge-rc/enums/neutral + ARC-A-PART-55 FORCEMIP forced-minification fidelity witnesses: gen-content-exact/lod-sample-exact/content-inert-byte-identical)"

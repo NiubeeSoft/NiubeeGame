@@ -1405,6 +1405,58 @@ fn gdm_mip_idxs() -> Vec<u16> {
     return qi
 }
 
+/// Arc A deepening part 55 (FORCED-MINIFICATION FIDELITY): the 64x64
+/// ONE-TEXEL BLACK/WHITE checker payload (alpha 255) - the content-bearing
+/// source for the forced-minification oracle. Every 2x2 block holds two
+/// black + two white texels, so the production generator's first halving
+/// lands on round_half_up((2*0 + 2*255)/4) = round_half_up(127.5) = 128
+/// EXACTLY per channel (the generator's pinned q + (2r >= den) rule), and
+/// every deeper level box-filters a UNIFORM 128 input back to 128 (weight
+/// conservation - no brightness drift). The 64-wide dimension is STRUCTURAL
+/// (the demo atlas alignment discipline: 64*4 = 256 respects
+/// COPY_BYTES_PER_ROW_ALIGNMENT - the part-11 errrow finding).
+fn gdm_checker64() -> Vec<u8> {
+    let px = Vec.new<u8>()
+    let y = 0u64
+    while y < 64u64 {
+        let x = 0u64
+        while x < 64u64 {
+            let par = (x + y) % 2u64
+            let v = if par == 0u64 { 0u8 } else { 255u8 }
+            px.push(v)
+            px.push(v)
+            px.push(v)
+            px.push(255u8)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return px
+}
+
+/// Arc A deepening part 55 (FORCED-MINIFICATION FIDELITY): a CENTERED
+/// clip-space quad with caller-chosen half-extents (hx, hy in NDC) and UVs
+/// spanning [0,1]^2 (top-left-origin v-down, the GLB convention) - the
+/// forced-LOD furniture for the routed-payload leg (the screen extent sets
+/// the texels/px ratio; the vertex order mirrors gdm_mip_quad's, so the
+/// SHARED gdm_mip_idxs index set applies unchanged).
+fn gdm_box_quad(hx: f32, hy: f32) -> Vec<f32> {
+    let q = Vec.new<f32>()
+    q.push(-hx); q.push(hy); q.push(0.5f32)
+    q.push(0.0f32); q.push(0.0f32); q.push(1.0f32)
+    q.push(0.0f32); q.push(0.0f32)
+    q.push(hx); q.push(hy); q.push(0.5f32)
+    q.push(0.0f32); q.push(0.0f32); q.push(1.0f32)
+    q.push(1.0f32); q.push(0.0f32)
+    q.push(hx); q.push(-hy); q.push(0.5f32)
+    q.push(0.0f32); q.push(0.0f32); q.push(1.0f32)
+    q.push(1.0f32); q.push(1.0f32)
+    q.push(-hx); q.push(-hy); q.push(0.5f32)
+    q.push(0.0f32); q.push(0.0f32); q.push(1.0f32)
+    q.push(0.0f32); q.push(1.0f32)
+    return q
+}
+
 /// Arc C seam (post-R155 mipgen consumption): the GPU-lane MIPMAP witness
 /// suite (extracted into its own fn - the resolver-budget split; the
 /// gdm_samp_witnesses precedent). Returns 0 when every witness passed; 1 on
@@ -1837,6 +1889,269 @@ fn gdm_slotmip_witnesses(npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.Ni
         return 1u8
     }
     gdg_say("[gdg] slotmip-witnesses green\n")?
+    return 0u8
+}
+
+/// Arc A deepening part 55 (FORCED-MINIFICATION FIDELITY - THE TOOTH-B
+/// OBSERVABILITY CLOSURE, the last open mipmap item): the R181/R194 routed
+/// payloads' byte-identity bars CANNOT distinguish chain-uploaded from
+/// single-level at their witnesses' low LOD (~0.94 texels/px, LOD ~= 0.09 ->
+/// NEAREST-mipmap selects level 0): the chains cross + validate, but their
+/// CONTENTS (levels 1..N) are never sampled - teeth-path liveness +
+/// fail-closed validation, NOT content sampling. This suite closes the gap
+/// with a FORCED-MINIFICATION witness over GENERATED chain contents.
+//
+// P-a GENERATED-CHAIN CONTENT ORACLE (CPU side): a 64x64 ONE-TEXEL
+// BLACK/WHITE checker crosses the PURE production generator (gltf_tex_mips -
+// the same call gdm_upload_handbuilt makes): every 2x2 source block holds
+// two black + two white texels, so level 1 = round_half_up((2*0 + 2*255)/4)
+// = round_half_up(127.5) = 128 EXACTLY per channel (the generator's pinned
+// q + (2r >= den) rule), and every deeper level box-filters a UNIFORM 128
+// input back to 128 (weight conservation - no brightness drift). The oracle
+// pins the FULL chain element-wise: six floor-halving levels, EVERY texel
+// (128,128,128,255) - the prediction derives from the payload structure +
+// the generator's documented rounding, NEVER from the chain data itself
+// (non-circular).
+//
+// P-b FORCED-LOD CONTENT SAMPLE (GPU side, the R194 hand-built lane): the
+// checker uploads through gdm_upload_handbuilt (the part-54 PRODUCTION entry
+// the bw/skmvar payloads ride - generate + concatenate + nh_upload_atlas_mips
+// in ONE call) under the 9984 bridge (NEAREST_MIPMAP_NEAREST); the quad's UVs
+// span [0, 56] -> EXACTLY 8.0 texels/px -> LOD = 3.0 (the mip-lod-proven
+// forcing) -> level 3 selected at EVERY pixel -> the probes read the
+// GENERATED chain's level-3 content (128,128,128) EXACTLY - position-
+// INDEPENDENT (every level is uniform, so no probe placement or clamp-
+// convention sensitivity).
+//
+// P-c SINGLE-LEVEL CONTROL (the teeth): the UNCHANGED nh_upload_atlas entry
+// reads level 0 ALONE under the SAME enums (mipLevelCount 1 -> the mipmap
+// filter INERT) -> the probes land on the checker's own palette (pure
+// BLACK/WHITE - the exact clamp-edge texel is backend-convention-dependent,
+// so the oracle pins PALETTE PURITY, not the edge parity) and the two frames
+// DIFFER (framediff > 0, shell-side re-derived): a dropped chain upload
+// collapses them identical - the chain CONTENT is consumed, not just its
+// shape/size.
+//
+// P-d ROUTED-PAYLOAD CONTENT-INERTNESS (the R181 bridge lane, WHY the
+// low-LOD byte-identity bars hold): the RP scene's REAL imported 64x64
+// quadrant texture (the GD2 vocabulary - TL (200,40,40) / TR (40,160,60) /
+// BL (40,80,200) / BR (200,180,40), 32x32 quadrants on power-of-two texel
+// edges) rides gdm_upload_tex (the R181 PRODUCTION entry the SIX standard
+// bridges use) and draws through a CENTERED 32x32-pixel quad (half-extents
+// 16/224 x 16/140 NDC) -> 2.0 texels/px -> LOD = 1.0 EXACTLY -> level 1
+// selected. The quadrant boundaries sit on power-of-two texel edges at EVERY
+// level (the mip-invariance-by-construction argument), so the chained frame
+// must equal the single-level control BYTE-FOR-BYTE (framediff == 0) AND the
+// four quadrant-center probes (integer texel mapping - convention-
+// independent) read the exact GD2 vocabulary colors: the routed payloads'
+// chains are WITNESSED content-inert under genuine minification, converting
+// the byte-identity bars' premise from an assumption into a measured fact.
+//
+// STYLE: boolean aggregates STAGE through intermediate lets (<= 2 clauses
+// per expression - the R139 resolver-depth lesson). ORDERING: every upload
+// is followed by a rebuild-forcing sampler set BEFORE its draws (the
+// mip-witness discipline). TERMINAL HYGIENE: the atlas-sampler override is
+// cleared + the standing material defaults restored (the slotmip terminus -
+// the module ends in the SAME state this suite entered).
+fn gdm_forcemip_witnesses(npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // ---- carrier state hygiene (the P-c shape) -----------------------------
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(1i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(2i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32)
+    let mrc0 = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1i32, 1.0f32)
+    if mrc0 != 0i32 {
+        gdg_say("[gdg] FAIL forcemip material reset\n")?
+        return 1u8
+    }
+    let prc0 = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0i32)
+    let orc0 = niubee.host.NiubeeDepth3d.nh3d_set_material_occ_strength_3d(1.0f32)
+    if prc0 != 0i32 || orc0 != 0i32 {
+        gdg_say("[gdg] FAIL forcemip pbr/occ reset\n")?
+        return 1u8
+    }
+    // The shared draw furniture: identity view-proj + the (0,0,1) light +
+    // the index set (the P-c furniture).
+    let ide = Vec.filled<f32>(16u64, 0.0f32)
+    ide[0] = 1.0f32; ide[5] = 1.0f32; ide[10] = 1.0f32; ide[15] = 1.0f32
+    let lv3 = Vec.new<f32>()
+    lv3.push(0.0f32); lv3.push(0.0f32); lv3.push(1.0f32)
+    let qi = gdm_mip_idxs()
+    // ---- P-a GENERATED-CHAIN CONTENT ORACLE (CPU side) ---------------------
+    let chk = gdm_checker64()
+    let tm2 = niubee.runtime.gltf_tex_mips(64u64, 64u64, chk.view_of())
+    let fm_n = tm2.len() == 6u64
+    let fm_d0 = tm2[0].w == 32u64 && tm2[0].h == 32u64 && tm2[0].rgba.len() == 4096u64
+    let fm_d1 = tm2[1].w == 16u64 && tm2[1].h == 16u64 && tm2[1].rgba.len() == 1024u64
+    let fm_d2 = tm2[2].w == 8u64 && tm2[2].h == 8u64 && tm2[2].rgba.len() == 256u64
+    let fm_d3 = tm2[3].w == 4u64 && tm2[3].h == 4u64 && tm2[3].rgba.len() == 64u64
+    let fm_d4 = tm2[4].w == 2u64 && tm2[4].h == 2u64 && tm2[4].rgba.len() == 16u64
+    let fm_d5 = tm2[5].w == 1u64 && tm2[5].h == 1u64 && tm2[5].rgba.len() == 4u64
+    let fm_s01 = fm_d0 && fm_d1
+    let fm_s23 = fm_d2 && fm_d3
+    let fm_s45 = fm_d4 && fm_d5
+    let fm_sd = fm_s01 && fm_s23
+    let fm_shape = fm_n && fm_sd && fm_s45
+    // The element-wise content scan: EVERY texel of EVERY level equals the
+    // first-principles prediction (128,128,128,255) - the staged pair keeps
+    // the compare shallow (the R139 discipline).
+    let fmbad = 0u64
+    let mi2 = 0u64
+    while mi2 < tm2.len() {
+        let m2 = tm2[mi2]
+        let k2 = 0u64
+        while k2 + 3u64 < m2.rgba.len() {
+            let c1 = m2.rgba[k2] == 128u8 && m2.rgba[k2 + 1u64] == 128u8
+            let c2 = m2.rgba[k2 + 2u64] == 128u8 && m2.rgba[k2 + 3u64] == 255u8
+            let ok4 = c1 && c2
+            if !ok4 {
+                fmbad = fmbad + 1u64
+            }
+            k2 = k2 + 4u64
+        }
+        mi2 = mi2 + 1u64
+    }
+    let gen_ok = fm_shape && fmbad == 0u64
+    gdg_say("[gdg] forcemip-gen=${gen_ok} levels=${tm2.len()} bad=${fmbad}\n")?
+    if !gen_ok {
+        gdg_say("[gdg] FAIL forcemip-gen (generated-chain content oracle)\n")?
+        return 1u8
+    }
+    // ---- P-b FORCED-LOD CONTENT SAMPLE (GPU side, the R194 lane) -----------
+    let up_f = gdm_upload_handbuilt(chk.view_of(), 64u64, 64u64)
+    let crc_f = niubee.host.NiubeeDepth3d.nh3d_set_atlas_sampler_3d(10497i32, 33071i32, 9984i32, 9985i32)
+    if up_f != 1i32 || crc_f != 0i32 {
+        gdg_say("[gdg] FAIL forcemip upload/setter\n")?
+        return 1u8
+    }
+    let qv8 = gdm_mip_quad(56.0f32)
+    let rc_f = gdm_draw(qv8.view_of(), qv8.len(), qi.view_of(), qi.len(), ide.view_of(), lv3.view_of(), 0.5f32, 1)
+    if rc_f != 0i32 {
+        gdg_say("[gdg] FAIL forcemip draw\n")?
+        return 1u8
+    }
+    let rb_f = gdm_readback(npb_u)
+    if rb_f.len() != npb_u {
+        gdg_say("[gdg] FAIL forcemip readback\n")?
+        return 1u8
+    }
+    let pa = gdg_bgra(rb_f.view_of(), 224i64, 140i64)
+    let pb = gdg_bgra(rb_f.view_of(), 100i64, 60i64)
+    let pc = gdg_bgra(rb_f.view_of(), 350i64, 200i64)
+    let gray_ab = pa == (128u8, 128u8, 128u8) && pb == (128u8, 128u8, 128u8)
+    let gray_ok = gray_ab && pc == (128u8, 128u8, 128u8)
+    // ---- P-c SINGLE-LEVEL CONTROL (the teeth) -------------------------------
+    let up_c = niubee.host.NiubeeRenderTex.nh_upload_atlas(chk.view_of(), 64i32, 64i32)
+    let crc_c = niubee.host.NiubeeDepth3d.nh3d_set_atlas_sampler_3d(10497i32, 33071i32, 9984i32, 9985i32)
+    if up_c != 1i32 || crc_c != 0i32 {
+        gdg_say("[gdg] FAIL forcemip control upload/setter\n")?
+        return 1u8
+    }
+    let rc_c = gdm_draw(qv8.view_of(), qv8.len(), qi.view_of(), qi.len(), ide.view_of(), lv3.view_of(), 0.5f32, 1)
+    if rc_c != 0i32 {
+        gdg_say("[gdg] FAIL forcemip control draw\n")?
+        return 1u8
+    }
+    let rb_c = gdm_readback(npb_u)
+    if rb_c.len() != npb_u {
+        gdg_say("[gdg] FAIL forcemip control readback\n")?
+        return 1u8
+    }
+    let ca = gdg_bgra(rb_c.view_of(), 224i64, 140i64)
+    let cb = gdg_bgra(rb_c.view_of(), 100i64, 60i64)
+    let cc = gdg_bgra(rb_c.view_of(), 350i64, 200i64)
+    let pur_a = ca == (0u8, 0u8, 0u8) || ca == (255u8, 255u8, 255u8)
+    let pur_b = cb == (0u8, 0u8, 0u8) || cb == (255u8, 255u8, 255u8)
+    let pur_c = cc == (0u8, 0u8, 0u8) || cc == (255u8, 255u8, 255u8)
+    let pur_ab = pur_a && pur_b
+    let cpure = pur_ab && pur_c
+    let fd1 = gdm_framediff(rb_f.view_of(), rb_c.view_of(), npb_u)
+    let lod_ok = gray_ok && cpure && fd1 > 0u64
+    gdg_say("[gdg] forcemip-lod=${lod_ok} probe=(${pa.0},${pa.1},${pa.2}) probe2=(${pb.0},${pb.1},${pb.2}) probe3=(${pc.0},${pc.1},${pc.2}) ctrl=(${ca.0},${ca.1},${ca.2}) ctrl-pure=${cpure} framediff=${fd1}\n")?
+    if !lod_ok {
+        gdg_say("[gdg] FAIL forcemip-lod (forced-minification content oracle / single-level control)\n")?
+        return 1u8
+    }
+    // ---- P-d ROUTED-PAYLOAD CONTENT-INERTNESS (the R181 lane) --------------
+    let imp2 = niubee.runtime.gltf_import(gltf.demo.gpu.GDG_RP_SCENE_GLB)
+    let ok2a = imp2.ok && imp2.texs.len() == gltf.demo.gpu.GDG_RP_TEX_N
+    if !ok2a {
+        gdg_say("[gdg] FAIL forcemip-inert import\n")?
+        return 1u8
+    }
+    let trp2 = imp2.texs[0]
+    let ok2b = trp2.w == 64u64 && trp2.h == 64u64 && trp2.mips.len() == 6u64
+    if !ok2b {
+        gdg_say("[gdg] FAIL forcemip-inert shape\n")?
+        return 1u8
+    }
+    let up_i = gdm_upload_tex(trp2)
+    let crc_i = niubee.host.NiubeeDepth3d.nh3d_set_atlas_sampler_3d(10497i32, 33071i32, 9984i32, 9985i32)
+    if up_i != 1i32 || crc_i != 0i32 {
+        gdg_say("[gdg] FAIL forcemip-inert upload/setter\n")?
+        return 1u8
+    }
+    // The centered 32x32-pixel quad: half-extents 16/224 x 16/140 NDC ->
+    // 2.0 texels/px -> LOD = 1.0 EXACTLY -> level 1 under the 9984 bridge.
+    let hx = 16.0f32 / 224.0f32
+    let hy = 16.0f32 / 140.0f32
+    let qb = gdm_box_quad(hx, hy)
+    let rc_i = gdm_draw(qb.view_of(), qb.len(), qi.view_of(), qi.len(), ide.view_of(), lv3.view_of(), 0.5f32, 1)
+    if rc_i != 0i32 {
+        gdg_say("[gdg] FAIL forcemip-inert draw\n")?
+        return 1u8
+    }
+    let rb_i = gdm_readback(npb_u)
+    if rb_i.len() != npb_u {
+        gdg_say("[gdg] FAIL forcemip-inert readback\n")?
+        return 1u8
+    }
+    // Quadrant-center probes: the 32x32-pixel quad spans screen [208,240) x
+    // [124,156); the probes sit 8 pixels inside each quadrant (level-1 texel
+    // (8,8)-family positions - integer texel mapping, >= 8 texels from every
+    // boundary at the finest relevant level).
+    let ptl = gdg_bgra(rb_i.view_of(), 216i64, 132i64)
+    let ptr = gdg_bgra(rb_i.view_of(), 232i64, 132i64)
+    let pbl = gdg_bgra(rb_i.view_of(), 216i64, 148i64)
+    let pbr = gdg_bgra(rb_i.view_of(), 232i64, 148i64)
+    let q_tl = ptl == (200u8, 40u8, 40u8) && ptr == (40u8, 160u8, 60u8)
+    let q_bl = pbl == (40u8, 80u8, 200u8) && pbr == (200u8, 180u8, 40u8)
+    let quad_ok = q_tl && q_bl
+    // The control: the SAME texture's level 0 ALONE through the unchanged
+    // single-level entry under the SAME enums.
+    let up_ic = niubee.host.NiubeeRenderTex.nh_upload_atlas(trp2.rgba.view_of(), 64i32, 64i32)
+    let crc_ic = niubee.host.NiubeeDepth3d.nh3d_set_atlas_sampler_3d(10497i32, 33071i32, 9984i32, 9985i32)
+    if up_ic != 1i32 || crc_ic != 0i32 {
+        gdg_say("[gdg] FAIL forcemip-inert control upload/setter\n")?
+        return 1u8
+    }
+    let rc_ic = gdm_draw(qb.view_of(), qb.len(), qi.view_of(), qi.len(), ide.view_of(), lv3.view_of(), 0.5f32, 1)
+    if rc_ic != 0i32 {
+        gdg_say("[gdg] FAIL forcemip-inert control draw\n")?
+        return 1u8
+    }
+    let rb_ic = gdm_readback(npb_u)
+    if rb_ic.len() != npb_u {
+        gdg_say("[gdg] FAIL forcemip-inert control readback\n")?
+        return 1u8
+    }
+    let fd2 = gdm_framediff(rb_i.view_of(), rb_ic.view_of(), npb_u)
+    let inert_ok = quad_ok && fd2 == 0u64
+    gdg_say("[gdg] forcemip-inert=${inert_ok} tl=(${ptl.0},${ptl.1},${ptl.2}) tr=(${ptr.0},${ptr.1},${ptr.2}) bl=(${pbl.0},${pbl.1},${pbl.2}) br=(${pbr.0},${pbr.1},${pbr.2}) framediff=${fd2}\n")?
+    if !inert_ok {
+        gdg_say("[gdg] FAIL forcemip-inert (routed-payload content-inertness under forced minification)\n")?
+        return 1u8
+    }
+    // Terminal hygiene: clear the atlas-sampler override + restore the
+    // standing material defaults (the slotmip terminus - the module ends in
+    // the SAME state this suite entered).
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_atlas_sampler_3d()
+    let mrc_r = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    if mrc_r != 0i32 {
+        gdg_say("[gdg] FAIL forcemip material restore\n")?
+        return 1u8
+    }
+    gdg_say("[gdg] forcemip-witnesses green\n")?
     return 0u8
 }
 
@@ -4179,6 +4494,27 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
     // (rejection battery + neutrality twin) lives in host-depth-check.sh's
     // SECTION SMI.
     if gdm_slotmip_witnesses(npb_u)? != 0u8 {
+        return 1u8
+    }
+    // Arc A deepening part 55 (FORCED-MINIFICATION FIDELITY - THE TOOTH-B
+    // OBSERVABILITY CLOSURE, the last open mipmap item): the R181/R194 routed
+    // payloads' byte-identity bars cannot distinguish chain-uploaded from
+    // single-level at their witnesses' low LOD (~0.94 texels/px -> NEAREST-
+    // mipmap selects level 0), so the chains' CONTENTS (levels 1..N) were
+    // never sampled - teeth-path liveness + fail-closed validation only. THIS
+    // suite forces minification over GENERATED chain contents: a one-texel
+    // checker's production-generated chain (every level (128,128,128) by the
+    // generator's pinned round-half-up) samples EXACTLY at LOD 3.0 through
+    // the R194 hand-built lane while the single-level control reads the
+    // checker's own palette (the frames DIFFER - a dropped chain collapses
+    // them), AND the RP scene's REAL imported quadrant texture rides the R181
+    // bridge lane through a forced-LOD 1.0 draw where the chained frame stays
+    // BYTE-IDENTICAL to its single-level control (the quadrant boundaries sit
+    // on power-of-two texel edges at every level - the routed payloads'
+    // content-inertness is now WITNESSED, converting the byte-identity bars'
+    // premise from assumption to measured fact). The resolver-budget split
+    // (ONE call statement - the gdm_mip_witnesses precedent).
+    if gdm_forcemip_witnesses(npb_u)? != 0u8 {
         return 1u8
     }
     // Arc C deepening part 30: the SKIN-LANE PCF VARIANTS individual-witness
