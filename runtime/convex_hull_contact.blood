@@ -1803,3 +1803,285 @@ pub fn hull_vs_box_manifold(h: ConvexHull, bc: Vec3, bh: Vec3, bq: Quat, pref: V
         feats: out_feats,
     })
 }
+
+// ============================================================================
+// HULL vs HULL CONTACT KERNEL (Arc B deepening part 75 - mesh-collision wave
+// 3b, the R201 design spec :407-408 kernel half): the full-SAT convex-
+// polyhedra kernel landed as a PURE ADDITIVE function in this same module.
+// NO solver dispatch wiring, NO contact-kind change, physics_rigid.blood
+// UNTOUCHED - unwired library capability (the R197 hull-vs-box / R206 hull-
+// vs-box-manifold kernel-library precedent shape); the kind-16 wiring wave is
+// a later arc. Neutrality by construction: every existing line above is
+// verbatim; the additions are new constants + one struct + private helpers +
+// the kernel, with zero existing callers (verified by grep at landing).
+//
+// WHY A NEW KERNEL (spec :153/:305): hull-vs-hull statics need a NEW full-SAT
+// kernel. The hull-vs-primitive kernels above test ONE polyhedron's faces
+// against a primitive's CLOSED-FORM support interval; two general convex
+// hulls have no closed-form support on arbitrary axes, so EVERY axis needs an
+// explicit vertex-projection pass over BOTH hulls, and the axis set must be
+// the COMPLETE convex-polyhedra separating-axis family:
+//   class 0: hull A's face normals  (a.faces[i].n, array order)
+//   class 1: hull B's face normals  (b.faces[j].n, array order)
+//   class 2: edge-edge cross axes   (e_A x e_B over ALL directed edge pairs,
+//            near-parallel crosses filtered) - the Minkowski-difference prism
+//            face normals. WITHOUT them the axis set is INCOMPLETE: a disjoint
+//            pair can overlap on every face-normal projection (the classic
+//            skew-edge false-accept), and rotated pairs can mis-report the MTV.
+// SAT completeness (Ericson, Real-Time Collision Detection ch.5): two convex
+// polyhedra are disjoint iff SOME axis of that family separates; surviving
+// every axis implies genuine overlap (sound accept).
+//
+// ALGORITHM (exact, deterministic, single-point MTV v1):
+//   For each candidate unit axis N: project both hulls' vertices (fixed pts
+//   order), intervals [loA,hiA] / [loB,hiB]; pen_plus = hiA - loB, pen_minus
+//   = hiB - loA; STRICT separation gate (either term < 0 -> .None, the
+//   rb_sphere_aabb_pen strict-gate precedent - tangency pen == 0 stays a
+//   zero-depth contact); MTV magnitude = min(pen_plus, pen_minus) (the
+//   minimum-translation form - NOT the intersection width; containment reads
+//   the shallowest escape, the hull-vs-box kernel's documented semantics).
+//   Best axis = strict < (LOWEST enumeration index wins ties: class 0 before
+//   class 1 before class 2, array/winding/sequence order within). Orientation:
+//   +N when pen_plus <= pen_minus else -N (ties -> +N) - the direction that
+//   translates B away from A (pushing B along +n separates; pushing A along
+//   -n separates), the HullBoxContact partner convention carried over.
+//   Edge enumeration: the three DIRECTED winding edges per face ((ia->ib),
+//   (ib->ic), (ic->ia)); each undirected edge appears twice (manifold
+//   invariant) with opposite directions - cross(-e, f) = -cross(e, f) is the
+//   SAME axis line and the interval test is sign-symmetric (pen_plus and
+//   pen_minus swap under N -> -N), so duplicates cannot change the result,
+//   only the tie sequence (no dedup - the hull-vs-box kernel's documented
+//   no-dedup precedent; dedup would need an O(E^2) element-wise scan for no
+//   correctness gain).
+//   Degenerate-cross filter: |e_A x e_B|^2 <= HULL_HULL_CROSS_EPS2 skips
+//   near-parallel (noise-amplifying) crosses, same epsilon policy and value
+//   as the box kernel's HULL_BOX_CROSS_EPS2.
+//   Anchor: the closest point of hull A's SURFACE to hull B's CENTROID
+//   (centroid = the fixed-order mean of B's pts) - the hull-vs-primitive
+//   kernels' "anchor on the hull surface nearest the other body's center"
+//   convention carried over; the single-point friction caveat family (R199
+//   observation 1) carries over with it.
+//
+// FEATURE TAG: feat = (class << 22) | sub. Class 0 = A's face normal (sub =
+//   face index < 512); class 1 = B's face normal (sub = face index < 512);
+//   class 2 = edge-cross axis (sub = generation sequence number of SURVIVING
+//   crosses). The shift is 22 (NOT the box kernel's 20): the worst-case
+//   surviving-cross count is (3*512)^2 = 2,359,296 > 2^20 but < 2^22 =
+//   4,194,304, so the pack stays injective over every reachable (class, sub).
+//
+// DETERMINISM CONTRACT: fixed iteration orders (face arrays, winding order,
+//   generation sequence), strict-< argmin ties to the LOWEST index, pure f32
+//   with fixed expression association, no divisions in the axis loop -
+//   identical input bits produce identical output bits (pinned element-wise
+//   in convex_hull_hull_tests.blood).
+//
+// LIMITS (documented; later arcs own these):
+//   - O(F_A*F_B) axis tests x O(V_A+V_B) projections per call (worst case
+//     (3*512)^2 ~ 2.4M axes): fine for load-time / broadphase-gated use with
+//     small hulls, NOT an unguarded per-frame path (the sphere kernel's
+//     documented limit class). The kind-16 wiring wave owns broadphase gating
+//     + any axis-set refinement (unique-edge dedup, support-based pruning) if
+//     real scenes ever demand it.
+//   - Empty/degenerate records fail CLOSED (.None); non-finite inputs are
+//     garbage-in-garbage-out (the engine-wide convention).
+//   - Single-point MTV only (v1, spec :305): a face-face broad overlap still
+//     reports one anchor + one normal - multi-point clipping manifolds for
+//     hull-vs-hull are a LATER rung (the box kernel's manifold arc is the
+//     template); the documented single-point friction caveat applies.
+// ============================================================================
+
+/// Squared-length band for degenerate edge-edge cross filtering (same policy
+/// and value as HULL_BOX_CROSS_EPS2 - a cross axis with squared length <=
+/// this is near-parallel (noise-amplifying) and is skipped).
+pub const HULL_HULL_CROSS_EPS2: f32 = 1.0e-12f32
+
+/// Feature-tag pack layout (see the banner): feat = (class << 22) | sub.
+pub const HULL_HULL_FEAT_SHIFT: u64 = 22u64
+/// Low-22-bits mask for the feat sub-index (2^22 - 1).
+pub const HULL_HULL_FEAT_MASK: u64 = 4194303u64
+/// feat class codes (the high bits after >> HULL_HULL_FEAT_SHIFT).
+pub const HULL_HULL_FEAT_FACE_A: u64 = 0u64
+pub const HULL_HULL_FEAT_FACE_B: u64 = 1u64
+pub const HULL_HULL_FEAT_CROSS: u64 = 2u64
+
+/// One hull-vs-hull contact (single-point MTV v1). Conventions:
+///   - n: unit normal FROM hull A TOWARD hull B (pushing B along +n separates;
+///     the orientation falls out of the winning axis's pen term - the
+///     HullBoxContact convention carried over).
+///   - depth: penetration proxy >= 0 (the minimum-penetration-axis MTV
+///     magnitude; 0 at tangency - the strict-gate precedent; containment
+///     reads the shallowest escape, NOT the intersection width).
+///   - point: the world-space anchor ON hull A's surface (closest point of A's
+///     surface to B's centroid).
+///   - feat: (winning-axis class << 22) | sub - see the pack layout.
+@derive(Copy) pub struct HullHullContact {
+    /// Unit contact normal (convention above).
+    pub n: Vec3
+    /// Penetration proxy (>= 0 in every produced contact).
+    pub depth: f32
+    /// World-space anchor on hull A's surface.
+    pub point: Vec3
+    /// Packed winning-axis identity (provisional, see the banner).
+    pub feat: u32
+}
+
+/// Test ONE unit axis N against hull a vs hull b: returns (separated, pen,
+/// oriented_n). Separated is the STRICT gate (either pen term < 0); pen =
+/// min(pen_plus, pen_minus) is the MTV magnitude along N (correct for
+/// containment too - the intersection width is NOT); oriented_n flips N when
+/// the -N term wins (ties -> +N). Pure f32, fixed expression association, no
+/// divisions (the axes arrive unit; the caller guards every normalize
+/// upstream). Mirrors hull_box_axis_pen with BOTH bodies projected explicitly
+/// (no closed-form support exists for a general hull).
+fn hvh_axis_pen(N: Vec3, a: ConvexHull, b: ConvexHull) -> (bool, f32, Vec3) {
+    // Hull A projection interval (fixed pts order).
+    let loA = v3_dot(N, a.pts[0])
+    let hiA = loA
+    let i = 1u64
+    while i < a.pt_n {
+        let s = v3_dot(N, a.pts[i])
+        if s < loA { loA = s }
+        if s > hiA { hiA = s }
+        i = i + 1u64
+    }
+    // Hull B projection interval (fixed pts order).
+    let loB = v3_dot(N, b.pts[0])
+    let hiB = loB
+    let j = 1u64
+    while j < b.pt_n {
+        let s = v3_dot(N, b.pts[j])
+        if s < loB { loB = s }
+        if s > hiB { hiB = s }
+        j = j + 1u64
+    }
+    let pen_plus = hiA - loB
+    let pen_minus = hiB - loA
+    if (pen_plus < 0.0f32) || (pen_minus < 0.0f32) { return (true, 0.0f32, N) }
+    if pen_plus <= pen_minus { return (false, pen_plus, N) }
+    return (false, pen_minus, v3_scale(N, -1.0f32))
+}
+
+/// Fixed-order centroid of a hull's vertices (the mean of pts[0..pt_n],
+/// accumulated left-to-right then divided once - deterministic; the anchor
+/// convention's "the other body's center"). Callers guarantee pt_n >= 1.
+fn hvh_centroid(h: ConvexHull) -> Vec3 {
+    let acc = v3(0.0f32, 0.0f32, 0.0f32)
+    let i = 0u64
+    while i < h.pt_n {
+        acc = v3_add(acc, h.pts[i])
+        i = i + 1u64
+    }
+    let inv = 1.0f32 / h.pt_n.to_f32()
+    return v3_scale(acc, inv)
+}
+
+/// Hull-vs-hull contact query (pure, fail-closed Option). Returns .None when
+/// the hulls are disjoint (STRICT: any full-SAT axis with a negative pen term
+/// separates - sound reject) or when either record is degenerate (empty face
+/// or vertex list); otherwise the single-point MTV described in the wave-3b
+/// banner (sound accept: the full axis set is complete, so surviving every
+/// axis implies genuine overlap). NOT wired into any solver dispatch or
+/// contact kind - additive by construction (the R197/R206 kernel-library
+/// precedent shape); the kind-16 wiring wave is a later arc.
+pub fn hull_vs_hull_contact(a: ConvexHull, b: ConvexHull) -> Option<HullHullContact> {
+    if (a.face_n == 0u64) || (a.pt_n == 0u64) { return .None }
+    if (b.face_n == 0u64) || (b.pt_n == 0u64) { return .None }
+    // Best-axis tracking (strict < keeps the LOWEST axis index on ties).
+    let best_pen = 1.0e30f32
+    let best_cls = 0u64
+    let best_sub = 0u64
+    let best_n = v3(0.0f32, 1.0f32, 0.0f32)
+    // ---- class 0: A's face normals (array order) ----
+    let fi = 0u64
+    while fi < a.face_n {
+        let t = hvh_axis_pen(a.faces[fi].n, a, b)
+        if t.0 { return .None }
+        if t.1 < best_pen {
+            best_pen = t.1
+            best_cls = HULL_HULL_FEAT_FACE_A
+            best_sub = fi
+            best_n = t.2
+        }
+        fi = fi + 1u64
+    }
+    // ---- class 1: B's face normals (array order) ----
+    let fj = 0u64
+    while fj < b.face_n {
+        let t = hvh_axis_pen(b.faces[fj].n, a, b)
+        if t.0 { return .None }
+        if t.1 < best_pen {
+            best_pen = t.1
+            best_cls = HULL_HULL_FEAT_FACE_B
+            best_sub = fj
+            best_n = t.2
+        }
+        fj = fj + 1u64
+    }
+    // ---- class 2: edge-edge cross axes (A winding edges x B winding edges,
+    // near-parallel crosses filtered; no dedup - see the banner) ----
+    let seq = 0u64
+    let fi2 = 0u64
+    while fi2 < a.face_n {
+        let fc = a.faces[fi2]
+        let ei = 0u64
+        while ei < 3u64 {
+            let ia = if ei == 0u64 { fc.ia } else { if ei == 1u64 { fc.ib } else { fc.ic } }
+            let ib = if ei == 0u64 { fc.ib } else { if ei == 1u64 { fc.ic } else { fc.ia } }
+            let ea = v3_sub(a.pts[ib], a.pts[ia])
+            let fj2 = 0u64
+            while fj2 < b.face_n {
+                let gc = b.faces[fj2]
+                let ej = 0u64
+                while ej < 3u64 {
+                    let ja = if ej == 0u64 { gc.ia } else { if ej == 1u64 { gc.ib } else { gc.ic } }
+                    let jb = if ej == 0u64 { gc.ib } else { if ej == 1u64 { gc.ic } else { gc.ia } }
+                    let eb = v3_sub(b.pts[jb], b.pts[ja])
+                    let cr = v3_cross(ea, eb)
+                    let l2 = v3_dot(cr, cr)
+                    if l2 > HULL_HULL_CROSS_EPS2 {
+                        let N = v3_norm(cr)
+                        let t = hvh_axis_pen(N, a, b)
+                        if t.0 { return .None }
+                        if t.1 < best_pen {
+                            best_pen = t.1
+                            best_cls = HULL_HULL_FEAT_CROSS
+                            best_sub = seq
+                            best_n = t.2
+                        }
+                        seq = seq + 1u64
+                    }
+                    ej = ej + 1u64
+                }
+                fj2 = fj2 + 1u64
+            }
+            ei = ei + 1u64
+        }
+        fi2 = fi2 + 1u64
+    }
+    // Anchor: the closest hull-A surface point to B's centroid (the Phase 2
+    // point-triangle infrastructure; strict < keeps the LOWEST face index).
+    let cb = hvh_centroid(b)
+    let fc0 = a.faces[0]
+    let (anchor, _areg) = hull_closest_on_tri(cb, a.pts[fc0.ia], a.pts[fc0.ib], a.pts[fc0.ic])
+    let dv0 = v3_sub(anchor, cb)
+    let best_d2 = v3_dot(dv0, dv0)
+    let fi3 = 1u64
+    while fi3 < a.face_n {
+        let fc = a.faces[fi3]
+        let (q, _qr) = hull_closest_on_tri(cb, a.pts[fc.ia], a.pts[fc.ib], a.pts[fc.ic])
+        let dv = v3_sub(q, cb)
+        let d2 = v3_dot(dv, dv)
+        if d2 < best_d2 {
+            best_d2 = d2
+            anchor = q
+        }
+        fi3 = fi3 + 1u64
+    }
+    let feat = ((best_cls << HULL_HULL_FEAT_SHIFT) | best_sub).to_u32()
+    return .Some(HullHullContact {
+        n: best_n,
+        depth: best_pen,
+        point: anchor,
+        feat: feat,
+    })
+}

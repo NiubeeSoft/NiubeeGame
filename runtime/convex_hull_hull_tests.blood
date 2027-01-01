@@ -1,0 +1,686 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the hull-vs-hull full-SAT contact kernel
+// (runtime/convex_hull_contact.blood, Arc B deepening part 75 - mesh-collision
+// wave 3b, the R201 design spec :407-408 kernel half; unwired + witnessed per
+// the R197/R206 precedent). Coverage:
+//   - FULL-SAT GOLDEN VALUES on axis-aligned cube hulls: the stacked pair
+//     (exact n/depth/anchor, class-0 feat), the side-by-side pair, the STRICT
+//     separation gate (tangency pen == 0 is a zero-depth contact, a gap
+//     separates), and the CONTAINMENT MTV (the min(pen_plus, pen_minus) form -
+//     the intersection width would under-report - plus the global-tie winner =
+//     faces[0] and the +N tie orientation).
+//   - TETRA vs TETRA (translation-only): the slanted-face MTV golden (depth =
+//     1/sqrt(3), n = the slant normal, anchor = the exact rational projection
+//     of B's centroid onto A's slant face).
+//   - EDGE-EDGE CROSS-AXIS ESSENTIALITY: a generic-rotation pair whose winning
+//     MTV axis is a class-2 cross (face normals alone mis-report it), and a
+//     disjoint pair that ONLY a cross axis rejects (the skew-edge false-accept
+//     the cross family exists to close) - both pinned so removing the cross
+//     loop FAILS them (mutation tooth T2).
+//   - FACE-NORMAL SET ESSENTIALITY: pairs whose winning axes are a class-1 B
+//     face normal and a class-0 A face normal, each absent from the other
+//     classes' directions - dropping either face-normal set changes the
+//     PHYSICAL result (scan-pinned) and FAILS these + the stack golden's
+//     class pin (tooth T1, both variants).
+//   - MTV SIGN ORIENTATION: the stacked golden pins n == (0,1,0) bit-exact -
+//     flipping the MTV sign FAILS it (tooth T3).
+//   - FEATURE-TAG LAYOUT: pack/decode round-trip over the class range with the
+//     shift/mask constants (shift 22: the cross sequence reaches (3*512)^2).
+//   - DETERMINISM: repeated calls and independently rebuilt hulls give
+//     element-wise bit-identical contacts.
+//   - REVERSED-PAIR CONSISTENCY: swapping the arguments mirrors n exactly
+//     (strict-inequality configs) and preserves depth bit-exactly.
+//   - ROTATION COVARIANCE: rotating BOTH hulls by the same quaternion maps the
+//     contact geometry onto the rotated frame (n rotates, depth invariant).
+//   - FAIL-CLOSED: empty records refuse in either argument position.
+//   - PROPERTY SWEEP over pseudo-random cloud hulls x pseudo-random rotated
+//     boxes: a clear-separation band must reject (sound-reject sanity), a deep
+//     overlap band must accept (sound-accept sanity), and every Some carries
+//     depth >= 0, a unit normal, a surface anchor on A, and the broadphase
+//     implication (the hull AABBs overlap).
+// ============================================================================
+
+fn hvh_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Deterministic pseudo-random point cloud (LCG, identical recipe to
+/// convex_hull_box_contact_tests.blood - test-local copy, no cross-file helper
+/// coupling).
+fn hvh_cloud(n: u64, seed: u64) -> Vec<Vec3> {
+    let out = Vec.new<Vec3>()
+    let s = seed * 2654435761u64 % 4294967296u64 + 1u64
+    let i = 0u64
+    while i < n {
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rx = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let ry = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rz = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        out.push(v3(rx, ry, rz))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Axis-aligned cube hull (mesh_cube center c, half-extent h).
+fn hvh_cube_hull(c: Vec3, h: f32) -> ConvexHull {
+    let m = mesh_cube(c, h)
+    let hb = hull_of_mesh(m)
+    if hb is .Some(hu) { return hu }
+    assert false
+    return hvh_none_placeholder()
+}
+
+/// Rotated+translated cube hull: the 8 corners rotated by q about the origin,
+/// translated by c, then hull_build (fixed corner order - deterministic).
+fn hvh_rot_cube_hull(q: Quat, c: Vec3, h: f32) -> ConvexHull {
+    let pts = Vec.new<Vec3>()
+    let i = 0u64
+    while i < 8u64 {
+        let lx = if (i & 1u64) == 0u64 { -h } else { h }
+        let ly = if (i & 2u64) == 0u64 { -h } else { h }
+        let lz = if (i & 4u64) == 0u64 { -h } else { h }
+        let p = quat_rotate(q, v3(lx, ly, lz))
+        pts.push(v3_add(p, c))
+        i = i + 1u64
+    }
+    let hb = hull_build(pts)
+    if hb is .Some(hu) { return hu }
+    assert false
+    return hvh_none_placeholder()
+}
+
+/// Fail-closed placeholder so the helpers have a single exit type (never
+/// reached: every caller runs after a successful build assertion).
+fn hvh_none_placeholder() -> ConvexHull {
+    assert false
+    return ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: 0u64,
+        faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512],
+        face_n: 0u64,
+    }
+}
+
+/// Fail-closed placeholder CONTACT so the Option-binding lets below have a
+/// single exit type (never reached: every caller runs after a None rejection
+/// assertion - the hvh_none_placeholder pattern for contacts).
+fn hvh_contact_placeholder() -> HullHullContact {
+    assert false
+    return HullHullContact {
+        n: v3(0.0f32, 1.0f32, 0.0f32),
+        depth: 0.0f32,
+        point: v3(0.0f32, 0.0f32, 0.0f32),
+        feat: 0u32,
+    }
+}
+
+/// Test-local copy of the kernel's axis test (same expression association) so
+/// the mutation-tooth pre-verification mutants below can re-run the scan with
+/// class subsets WITHOUT touching the kernel (the hbx_cloud test-local-copy
+/// precedent).
+fn hvh_axis_pen_local(N: Vec3, a: ConvexHull, b: ConvexHull) -> (bool, f32, Vec3) {
+    let loA = v3_dot(N, a.pts[0])
+    let hiA = loA
+    let i = 1u64
+    while i < a.pt_n {
+        let s = v3_dot(N, a.pts[i])
+        if s < loA { loA = s }
+        if s > hiA { hiA = s }
+        i = i + 1u64
+    }
+    let loB = v3_dot(N, b.pts[0])
+    let hiB = loB
+    let j = 1u64
+    while j < b.pt_n {
+        let s = v3_dot(N, b.pts[j])
+        if s < loB { loB = s }
+        if s > hiB { hiB = s }
+        j = j + 1u64
+    }
+    let pen_plus = hiA - loB
+    let pen_minus = hiB - loA
+    if (pen_plus < 0.0f32) || (pen_minus < 0.0f32) { return (true, 0.0f32, N) }
+    if pen_plus <= pen_minus { return (false, pen_plus, N) }
+    return (false, pen_minus, v3_scale(N, -1.0f32))
+}
+
+/// Mutation-tooth pre-verification mutant: the kernel's best-axis scan with
+/// each axis class optionally disabled (use_fa = class 0, use_fb = class 1,
+/// use_cr = class 2). Returns None when separated, otherwise (pen, n, cls,
+/// sub). Mirrors hull_vs_hull_contact's enumeration order and tie-breaks
+/// exactly; used ONLY to pick witness configs where each mutation provably
+/// changes the observable result.
+fn hvh_mutant(a: ConvexHull, b: ConvexHull, use_fa: bool, use_fb: bool, use_cr: bool) -> Option<(f32, Vec3, u64, u64)> {
+    if (a.face_n == 0u64) || (a.pt_n == 0u64) { return .None }
+    if (b.face_n == 0u64) || (b.pt_n == 0u64) { return .None }
+    let best_pen = 1.0e30f32
+    let best_cls = 0u64
+    let best_sub = 0u64
+    let best_n = v3(0.0f32, 1.0f32, 0.0f32)
+    if use_fa {
+        let fi = 0u64
+        while fi < a.face_n {
+            let t = hvh_axis_pen_local(a.faces[fi].n, a, b)
+            if t.0 { return .None }
+            if t.1 < best_pen {
+                best_pen = t.1
+                best_cls = HULL_HULL_FEAT_FACE_A
+                best_sub = fi
+                best_n = t.2
+            }
+            fi = fi + 1u64
+        }
+    }
+    if use_fb {
+        let fj = 0u64
+        while fj < b.face_n {
+            let t = hvh_axis_pen_local(b.faces[fj].n, a, b)
+            if t.0 { return .None }
+            if t.1 < best_pen {
+                best_pen = t.1
+                best_cls = HULL_HULL_FEAT_FACE_B
+                best_sub = fj
+                best_n = t.2
+            }
+            fj = fj + 1u64
+        }
+    }
+    if use_cr {
+        let seq = 0u64
+        let fi2 = 0u64
+        while fi2 < a.face_n {
+            let fc = a.faces[fi2]
+            let ei = 0u64
+            while ei < 3u64 {
+                let ia = if ei == 0u64 { fc.ia } else { if ei == 1u64 { fc.ib } else { fc.ic } }
+                let ib = if ei == 0u64 { fc.ib } else { if ei == 1u64 { fc.ic } else { fc.ia } }
+                let ea = v3_sub(a.pts[ib], a.pts[ia])
+                let fj2 = 0u64
+                while fj2 < b.face_n {
+                    let gc = b.faces[fj2]
+                    let ej = 0u64
+                    while ej < 3u64 {
+                        let ja = if ej == 0u64 { gc.ia } else { if ej == 1u64 { gc.ib } else { gc.ic } }
+                        let jb = if ej == 0u64 { gc.ib } else { if ej == 1u64 { gc.ic } else { gc.ia } }
+                        let eb = v3_sub(b.pts[jb], b.pts[ja])
+                        let cr = v3_cross(ea, eb)
+                        let l2 = v3_dot(cr, cr)
+                        if l2 > HULL_HULL_CROSS_EPS2 {
+                            let N = v3_norm(cr)
+                            let t = hvh_axis_pen_local(N, a, b)
+                            if t.0 { return .None }
+                            if t.1 < best_pen {
+                                best_pen = t.1
+                                best_cls = HULL_HULL_FEAT_CROSS
+                                best_sub = seq
+                                best_n = t.2
+                            }
+                            seq = seq + 1u64
+                        }
+                        ej = ej + 1u64
+                    }
+                    fj2 = fj2 + 1u64
+                }
+                ei = ei + 1u64
+            }
+            fi2 = fi2 + 1u64
+        }
+    }
+    return .Some((best_pen, best_n, best_cls, best_sub))
+}
+
+test "hull-hull: axis-aligned stack golden - exact n, depth, anchor, class 0" {
+    let ha = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let hb = hvh_cube_hull(v3(0.0f32, 1.5f32, 0.0f32), 1.0f32)
+    let r = hull_vs_hull_contact(ha, hb)
+    if r is .Some(k) {
+        // Y-family win: pen_plus = 1 - (1.5 - 1) = 0.5 EXACT; the +N term
+        // wins -> n = (0,1,0) BIT-EXACT (both Y-family faces of A orient to
+        // +Y under the pen-term rule, so the golden is face-order independent).
+        assert k.n.x == 0.0f32 && k.n.y == 1.0f32 && k.n.z == 0.0f32
+        assert k.depth == 0.5f32
+        // Anchor: the top-face point under B's centroid (0, 1.5, 0) - the
+        // closest point of A's surface (distance 0.5 beats every side face).
+        assert hvh_close(k.point.x, 0.0f32, 1.0e-5f32)
+        assert hvh_close(k.point.y, 1.0f32, 1.0e-5f32)
+        assert hvh_close(k.point.z, 0.0f32, 1.0e-5f32)
+        // Feature tag: class 0 (A's face normals enumerate before B's and the
+        // crosses; the 0.5 Y-family axes tie and the LOWEST index wins). The
+        // winning face is whichever Y-family face enumerates FIRST; decode
+        // pins the Y-family membership, not the sign.
+        let cls = k.feat.to_u64() >> HULL_HULL_FEAT_SHIFT
+        let sub = k.feat.to_u64() & HULL_HULL_FEAT_MASK
+        assert cls == HULL_HULL_FEAT_FACE_A
+        assert sub < ha.face_n
+        let fc = ha.faces[sub]
+        assert fc.n.x == 0.0f32 && fc.n.z == 0.0f32
+        assert fc.n.y == 1.0f32 || fc.n.y == -1.0f32
+    } else {
+        assert false
+    }
+}
+
+test "hull-hull: axis-aligned side-by-side golden - X axis exact" {
+    let ha = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let hb = hvh_cube_hull(v3(1.5f32, 0.0f32, 0.0f32), 1.0f32)
+    let r = hull_vs_hull_contact(ha, hb)
+    if r is .Some(k) {
+        // X-family win: pen_plus = 1 - 0.5 = 0.5 EXACT -> n = (1,0,0) exact.
+        assert k.n.x == 1.0f32 && k.n.y == 0.0f32 && k.n.z == 0.0f32
+        assert k.depth == 0.5f32
+        let cls = k.feat.to_u64() >> HULL_HULL_FEAT_SHIFT
+        assert cls == HULL_HULL_FEAT_FACE_A
+    } else {
+        assert false
+    }
+}
+
+test "hull-hull: strict separation gate - tangency zero-depth, gap rejects" {
+    let ha = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let bh = 1.0f32
+    // Tangency: B's bottom sits EXACTLY on A's top face plane (y = 2 - 1).
+    // The STRICT gate separates only on pen < 0 -> Some with depth 0.
+    let touch = hull_vs_hull_contact(ha, hvh_cube_hull(v3(0.0f32, 2.0f32, 0.0f32), bh))
+    if touch is .Some(k) {
+        assert k.depth == 0.0f32
+        assert k.n.x == 0.0f32 && k.n.y == 1.0f32 && k.n.z == 0.0f32
+    } else {
+        assert false
+    }
+    // Beyond: strict separation (B's bottom clears A's top by 0.5).
+    assert hull_vs_hull_contact(ha, hvh_cube_hull(v3(0.0f32, 2.5f32, 0.0f32), bh)) is .None
+    // Diagonal gap: disjoint on every axis family -> None.
+    assert hull_vs_hull_contact(ha, hvh_cube_hull(v3(2.5f32, 0.0f32, 0.0f32), bh)) is .None
+}
+
+test "hull-hull: containment MTV - min-pen form, global tie to faces[0]" {
+    let outer = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let inner = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32)
+    let r = hull_vs_hull_contact(outer, inner)
+    if r is .Some(k) {
+        // Every axis ties at min(1 - (-0.5), 0.5 - (-1)) = 1.5 EXACT - the
+        // minimum-translation escape (the intersection width would report
+        // 0.5; the shallowest-escape form reports 1.5).
+        assert k.depth == 1.5f32
+        // Global tie -> the LOWEST enumeration index = outer.faces[0]; the
+        // pen_plus <= pen_minus tie orients to +N.
+        let cls = k.feat.to_u64() >> HULL_HULL_FEAT_SHIFT
+        let sub = k.feat.to_u64() & HULL_HULL_FEAT_MASK
+        assert cls == HULL_HULL_FEAT_FACE_A
+        assert sub == 0u64
+        let fc = outer.faces[0]
+        // The contact normal is the winning face's own normal (+N tie rule).
+        assert hvh_close(k.n.x, fc.n.x, 1.0e-6f32)
+        assert hvh_close(k.n.y, fc.n.y, 1.0e-6f32)
+        assert hvh_close(k.n.z, fc.n.z, 1.0e-6f32)
+        // Anchor: the closest point of outer's surface to inner's centroid
+        // (the origin) - distance 1, ON the surface (build band).
+        let l2 = v3_dot(k.point, k.point)
+        assert hvh_close(l2, 1.0f32, 1.0e-4f32)
+        assert hull_max_outside(outer, k.point) <= HULL_VIOL_EPS + 1.0e-4f32
+    } else {
+        assert false
+    }
+}
+
+test "hull-hull: tetra vs tetra (translation-only) - slant MTV golden" {
+    // Build via explicit points (fail-closed helpers keep the single-exit
+    // pattern): T1 = the corner tetrahedron at the origin; T2 = T1 translated
+    // by (0.5, 0.5, 0) - parallel edges, so EVERY cross axis is degenerate and
+    // the MTV must come from the face families.
+    let p1 = Vec.new<Vec3>()
+    p1.push(v3(0.0f32, 0.0f32, 0.0f32))
+    p1.push(v3(2.0f32, 0.0f32, 0.0f32))
+    p1.push(v3(0.0f32, 2.0f32, 0.0f32))
+    p1.push(v3(0.0f32, 0.0f32, 2.0f32))
+    let t1o = hull_build(p1)
+    let p2 = Vec.new<Vec3>()
+    p2.push(v3(0.5f32, 0.5f32, 0.0f32))
+    p2.push(v3(2.5f32, 0.5f32, 0.0f32))
+    p2.push(v3(0.5f32, 2.5f32, 0.0f32))
+    p2.push(v3(0.5f32, 0.5f32, 2.0f32))
+    let t2o = hull_build(p2)
+    let t1 = if t1o is .Some(x) { x } else { hvh_none_placeholder() }
+    let t2 = if t2o is .Some(x) { x } else { hvh_none_placeholder() }
+    if (t1o is .None) || (t2o is .None) { assert false }
+    let r = hull_vs_hull_contact(t1, t2)
+    if r is .Some(k) {
+        // Slant-face win: the (1,1,1)/sqrt(3) family gives pen = 1/sqrt(3)
+        // ~ 0.57735 (vs 1.5 on the coordinate faces); the +N term wins ->
+        // n = the outward slant normal (all components equal, positive).
+        assert hvh_close(k.depth, 0.5773503f32, 1.0e-4f32)
+        assert k.n.x > 0.0f32 && k.n.y > 0.0f32 && k.n.z > 0.0f32
+        assert hvh_close(k.n.x, k.n.y, 1.0e-4f32)
+        assert hvh_close(k.n.y, k.n.z, 1.0e-4f32)
+        let cls = k.feat.to_u64() >> HULL_HULL_FEAT_SHIFT
+        assert cls == HULL_HULL_FEAT_FACE_A
+        // Anchor: T2's centroid (1, 1, 0.5) projects onto T1's slant face at
+        // the exact rational (5/6, 5/6, 1/3) - distance 0.5/sqrt(3) beats the
+        // z=0 face (0.5) and the x=0/y=0 faces (1).
+        assert hvh_close(k.point.x, 0.8333333f32, 1.0e-4f32)
+        assert hvh_close(k.point.y, 0.8333333f32, 1.0e-4f32)
+        assert hvh_close(k.point.z, 0.3333333f32, 1.0e-4f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull-hull: feature-tag layout - pack/decode round-trip over classes" {
+    // Constants pin the documented layout.
+    assert HULL_HULL_FEAT_SHIFT == 22u64
+    assert HULL_HULL_FEAT_MASK == 4194303u64
+    assert HULL_HULL_FEAT_FACE_A == 0u64
+    assert HULL_HULL_FEAT_FACE_B == 1u64
+    assert HULL_HULL_FEAT_CROSS == 2u64
+    // Worst-case cross sequence (3*512)^2 = 2,359,296 fits the 22-bit sub.
+    assert (3u64 * 512u64) * (3u64 * 512u64) <= HULL_HULL_FEAT_MASK
+    // Round-trip over the class range.
+    let cls = 0u64
+    while cls <= 2u64 {
+        let sub = 123456u64
+        let packed = ((cls << HULL_HULL_FEAT_SHIFT) | sub).to_u32()
+        assert packed.to_u64() >> HULL_HULL_FEAT_SHIFT == cls
+        assert packed.to_u64() & HULL_HULL_FEAT_MASK == sub
+        cls = cls + 1u64
+    }
+}
+
+test "hull-hull: determinism - double call and rebuild are bit-identical" {
+    let ha = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let hb = hvh_rot_cube_hull(quat_from_axis_angle(v3(1.0f32, 2.0f32, 3.0f32), 0.7f32), v3(0.4f32, 0.3f32, 0.0f32), 1.0f32)
+    let r1 = hull_vs_hull_contact(ha, hb)
+    let r2 = hull_vs_hull_contact(ha, hb)
+    if (r1 is .None) || (r2 is .None) { assert false; return }
+    let k1 = if r1 is .Some(x) { x } else { hvh_contact_placeholder() }
+    let k2 = if r2 is .Some(x) { x } else { hvh_contact_placeholder() }
+    assert k1.n.x == k2.n.x && k1.n.y == k2.n.y && k1.n.z == k2.n.z
+    assert k1.depth == k2.depth
+    assert k1.point.x == k2.point.x && k1.point.y == k2.point.y && k1.point.z == k2.point.z
+    assert k1.feat == k2.feat
+    // Independently rebuilt hulls (fresh mesh + build) give the same bits.
+    let ha2 = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let hb2 = hvh_rot_cube_hull(quat_from_axis_angle(v3(1.0f32, 2.0f32, 3.0f32), 0.7f32), v3(0.4f32, 0.3f32, 0.0f32), 1.0f32)
+    let r3 = hull_vs_hull_contact(ha2, hb2)
+    if r3 is .None { assert false; return }
+    let k3 = if r3 is .Some(x) { x } else { hvh_contact_placeholder() }
+    assert k3.n.x == k1.n.x && k3.n.y == k1.n.y && k3.n.z == k1.n.z
+    assert k3.depth == k1.depth
+    assert k3.point.x == k1.point.x && k3.point.y == k1.point.y && k3.point.z == k1.point.z
+    assert k3.feat == k1.feat
+}
+
+test "hull-hull: reversed pair mirrors n and preserves depth" {
+    // Stack config (strict pen inequality 0.5 vs 3.5): swapping the arguments
+    // flips the orientation rule's branch, so n must mirror EXACTLY and the
+    // MTV magnitude is the same min() over swapped terms - bit-identical.
+    let ha = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let hb = hvh_cube_hull(v3(0.0f32, 1.5f32, 0.0f32), 1.0f32)
+    let fwd = hull_vs_hull_contact(ha, hb)
+    let rev = hull_vs_hull_contact(hb, ha)
+    if (fwd is .None) || (rev is .None) { assert false; return }
+    let kf = if fwd is .Some(x) { x } else { hvh_contact_placeholder() }
+    let kr = if rev is .Some(x) { x } else { hvh_contact_placeholder() }
+    assert kr.depth == kf.depth
+    assert hvh_close(kr.n.x, -kf.n.x, 1.0e-5f32)
+    assert hvh_close(kr.n.y, -kf.n.y, 1.0e-5f32)
+    assert hvh_close(kr.n.z, -kf.n.z, 1.0e-5f32)
+    // Rotated config (generic orientation, strict inequality expected).
+    let hb2 = hvh_rot_cube_hull(quat_from_axis_angle(v3(1.0f32, 2.0f32, 3.0f32), 0.7f32), v3(0.4f32, 0.3f32, 0.0f32), 1.0f32)
+    let fwd2 = hull_vs_hull_contact(ha, hb2)
+    let rev2 = hull_vs_hull_contact(hb2, ha)
+    if (fwd2 is .None) || (rev2 is .None) { assert false; return }
+    let kf2 = if fwd2 is .Some(x) { x } else { hvh_contact_placeholder() }
+    let kr2 = if rev2 is .Some(x) { x } else { hvh_contact_placeholder() }
+    assert hvh_close(kr2.depth, kf2.depth, 1.0e-5f32)
+    assert hvh_close(kr2.n.x, -kf2.n.x, 1.0e-4f32)
+    assert hvh_close(kr2.n.y, -kf2.n.y, 1.0e-4f32)
+    assert hvh_close(kr2.n.z, -kf2.n.z, 1.0e-4f32)
+}
+
+test "hull-hull: rotation covariance - both hulls rotate together" {
+    // Rotating BOTH hulls by the same quaternion maps the whole configuration
+    // onto the rotated frame: the contact normal rotates, the depth is
+    // invariant (within quaternion-trig noise - the box kernel's rotation-
+    // invariance precedent).
+    let ha = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let hb = hvh_cube_hull(v3(0.0f32, 1.5f32, 0.0f32), 1.0f32)
+    let base = hull_vs_hull_contact(ha, hb)
+    if base is .None { assert false; return }
+    let kb = if base is .Some(x) { x } else { hvh_contact_placeholder() }
+    let q = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.9f32)
+    let ra = hvh_rot_cube_hull(q, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let rb = hvh_rot_cube_hull(q, quat_rotate(q, v3(0.0f32, 1.5f32, 0.0f32)), 1.0f32)
+    let rot = hull_vs_hull_contact(ra, rb)
+    if rot is .None { assert false; return }
+    let kr = if rot is .Some(x) { x } else { hvh_contact_placeholder() }
+    assert hvh_close(kr.depth, kb.depth, 1.0e-4f32)
+    let en = quat_rotate(q, kb.n)
+    assert hvh_close(kr.n.x, en.x, 1.0e-4f32)
+    assert hvh_close(kr.n.y, en.y, 1.0e-4f32)
+    assert hvh_close(kr.n.z, en.z, 1.0e-4f32)
+}
+
+test "hull-hull: fail-closed - empty records refuse in either position" {
+    // Degenerate records (NOT reachable from hull_build, which fails closed -
+    // the kernel must still refuse them): fully empty, vertices-without-
+    // faces, and faces-without-vertices.
+    let empty = ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: 0u64,
+        faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512],
+        face_n: 0u64,
+    }
+    let verts_no_faces = ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: 4u64,
+        faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512],
+        face_n: 0u64,
+    }
+    let faces_no_verts = ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: 0u64,
+        faces: [HullFace { n: v3(1.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512],
+        face_n: 4u64,
+    }
+    let ha = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let hb = hvh_cube_hull(v3(0.5f32, 0.0f32, 0.0f32), 1.0f32)
+    assert hull_vs_hull_contact(empty, hb) is .None
+    assert hull_vs_hull_contact(ha, empty) is .None
+    assert hull_vs_hull_contact(empty, empty) is .None
+    assert hull_vs_hull_contact(verts_no_faces, hb) is .None
+    assert hull_vs_hull_contact(ha, verts_no_faces) is .None
+    assert hull_vs_hull_contact(faces_no_verts, hb) is .None
+    assert hull_vs_hull_contact(ha, faces_no_verts) is .None
+    // Sanity: the same valid pair still resolves.
+    let sanity = hull_vs_hull_contact(ha, hb)
+    let got = if sanity is .Some(_) { 1u64 } else { 0u64 }
+    assert got == 1u64
+}
+
+test "hull-hull: property sweep - cloud hulls x rotated boxes" {
+    let sep_rejects = 0u64
+    let deep_accepts = 0u64
+    let cfg = 0u64
+    let some_count = 0u64
+    while cfg < 48u64 {
+        let seed = cfg * 7919u64 + 13u64
+        let cloud = hvh_cloud(12u64, seed)
+        let ho = hull_build(cloud)
+        if ho is .None { cfg = cfg + 1u64; continue }
+        let ha = if ho is .Some(x) { x } else { hvh_none_placeholder() }
+        let hab = hull_aabb(ha)
+        // Rotation + translation state from the same LCG stream.
+        let s = seed * 2654435761u64 % 4294967296u64 + 1u64
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let ax = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let ay = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let az = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let ang = (s % 99991u64).to_f32() / 99991.0f32 * 6.2831853f32
+        let bq = quat_from_axis_angle(v3(ax, ay, az), ang)
+        // Band 1 (clear separation): translate far along +X -> must reject.
+        let far_c = v3_add(hab.max, v3(4.0f32, 0.0f32, 0.0f32))
+        let far = hvh_rot_cube_hull(bq, far_c, 0.5f32)
+        if hull_vs_hull_contact(ha, far) is .None { sep_rejects = sep_rejects + 1u64 }
+        // Band 2 (deep overlap): center the box ON the hull's AABB center ->
+        // must accept (the hull center is strictly inside the hull).
+        let mid = v3_scale(v3_add(hab.min, hab.max), 0.5f32)
+        let deep = hvh_rot_cube_hull(bq, mid, 0.5f32)
+        let rd = hull_vs_hull_contact(ha, deep)
+        if rd is .Some(_) { deep_accepts = deep_accepts + 1u64 }
+        // Invariants on the deep contact.
+        if rd is .Some(k) {
+            some_count = some_count + 1u64
+            assert k.depth >= 0.0f32
+            let l2 = v3_dot(k.n, k.n)
+            assert hvh_close(l2, 1.0f32, 1.0e-3f32)
+            // The anchor lies ON hull A's surface (within the build band).
+            assert hull_max_outside(ha, k.point) <= HULL_VIOL_EPS + 1.0e-4f32
+            // Broadphase implication (the SOUND direction): a genuine overlap
+            // implies the hull AABBs overlap.
+            let hbb = hull_aabb(deep)
+            assert aabb3_overlap(hab, hbb)
+            // The class code stays in range.
+            let cls = k.feat.to_u64() >> HULL_HULL_FEAT_SHIFT
+            assert cls <= 2u64
+        }
+        cfg = cfg + 1u64
+    }
+    assert sep_rejects == 48u64
+    assert deep_accepts == 48u64
+    assert some_count > 0u64
+}
+
+test "hull-hull: cross-axis MTV win on a generic rotation (tooth T2)" {
+    // Generic relative orientation: B rotated 0.4 rad about (1,2,3)/sqrt(14),
+    // offset (-1.8,-1.2,-1.2). The winning MTV axis is a class-2 edge-edge
+    // CROSS (sequence 27); dropping the cross loop makes the kernel
+    // mis-report the contact (the scan pre-verification pinned the physical
+    // difference against the no-cross mutant). NOTE: a pair rotated about a
+    // SHARED PRINCIPAL axis cannot exercise this family - for coaxial
+    // rotations every cross reduces to a face normal or the shared axis
+    // (algebraically: e_z x R_z(t)e_i stays in the face set) - the
+    // essentiality needs a GENERIC relative rotation.
+    let ha = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let q = quat_from_axis_angle(v3(0.26726124f32, 0.53452248f32, 0.80178373f32), 0.4f32)
+    let hb = hvh_rot_cube_hull(q, v3(-1.8f32, -1.2f32, -1.2f32), 1.0f32)
+    let r = hull_vs_hull_contact(ha, hb)
+    if r is .Some(k) {
+        let cls = k.feat.to_u64() >> HULL_HULL_FEAT_SHIFT
+        let sub = k.feat.to_u64() & HULL_HULL_FEAT_MASK
+        assert cls == HULL_HULL_FEAT_CROSS
+        // The surviving-cross sequence stays under the directed-edge-pair cap.
+        assert sub < (3u64 * ha.face_n) * (3u64 * hb.face_n)
+        // Golden values (scan-pinned; tolerance covers f32 trig noise).
+        assert hvh_close(k.depth, 0.35131925f32, 1.0e-5f32)
+        assert hvh_close(k.n.x, -0.9527181f32, 1.0e-5f32)
+        assert hvh_close(k.n.y, -0.3038556f32, 1.0e-5f32)
+        assert hvh_close(k.n.z, 0.0f32, 1.0e-5f32)
+        let l2 = v3_dot(k.n, k.n)
+        assert hvh_close(l2, 1.0f32, 1.0e-4f32)
+        // Anchor: A's corner (-1,-1,-1) - the closest surface point to B's
+        // centroid (-1.8,-1.2,-1.2) - and ON A's surface.
+        assert hvh_close(k.point.x, -1.0f32, 1.0e-5f32)
+        assert hvh_close(k.point.y, -1.0f32, 1.0e-5f32)
+        assert hvh_close(k.point.z, -1.0f32, 1.0e-5f32)
+        assert hull_max_outside(ha, k.point) <= HULL_VIOL_EPS + 1.0e-4f32
+    } else {
+        assert false
+    }
+}
+
+test "hull-hull: B-face-normal MTV win absent from A's faces (tooth T1)" {
+    // Same generic rotation, offset (-1.8,-0.6,0.6): the winning axis is a
+    // class-1 B FACE NORMAL (face 5) - a direction absent from A's face set
+    // and from every cross axis, so dropping class 1 changes the PHYSICAL
+    // result (scan-pinned against the no-class-1 mutant). This is the T1
+    // witness for the B-face set; the stack golden's class-0 pin covers the
+    // A-face set's feat sensitivity.
+    let ha = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let q = quat_from_axis_angle(v3(0.26726124f32, 0.53452248f32, 0.80178373f32), 0.4f32)
+    let hb = hvh_rot_cube_hull(q, v3(-1.8f32, -0.6f32, 0.6f32), 1.0f32)
+    let r = hull_vs_hull_contact(ha, hb)
+    if r is .Some(k) {
+        let cls = k.feat.to_u64() >> HULL_HULL_FEAT_SHIFT
+        let sub = k.feat.to_u64() & HULL_HULL_FEAT_MASK
+        assert cls == HULL_HULL_FEAT_FACE_B
+        assert sub < hb.face_n
+        // Decode: the winning face's own normal is parallel to the contact
+        // normal (the orientation rule may flip the sign).
+        let fc = hb.faces[sub]
+        let dn = v3_dot(fc.n, k.n)
+        assert hvh_close(dn * dn, 1.0f32, 1.0e-4f32)
+        // Golden values (scan-pinned).
+        assert hvh_close(k.depth, 0.46453798f32, 1.0e-5f32)
+        assert hvh_close(k.n.x, -0.9266995f32, 1.0e-5f32)
+        assert hvh_close(k.n.y, -0.3235062f32, 1.0e-5f32)
+        assert hvh_close(k.n.z, 0.19123732f32, 1.0e-5f32)
+        // Anchor: (-1,-0.6,0.6) - A's -X face under B's centroid.
+        assert hvh_close(k.point.x, -1.0f32, 1.0e-5f32)
+        assert hvh_close(k.point.y, -0.6f32, 1.0e-5f32)
+        assert hvh_close(k.point.z, 0.6f32, 1.0e-5f32)
+        assert hull_max_outside(ha, k.point) <= HULL_VIOL_EPS + 1.0e-4f32
+    } else {
+        assert false
+    }
+}
+
+test "hull-hull: A-face MTV win with physical sensitivity (tooth T1 variant)" {
+    // Same generic rotation, offset (-1.8,0.0,-1.2): the winning axis is A's
+    // OWN face 0 (the -X family) - and dropping class 0 changes the PHYSICAL
+    // result (scan-pinned against the no-class-0 mutant), so the A-face set's
+    // essentiality is pinned physically here, not just through the stack
+    // golden's feat class.
+    let ha = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let q = quat_from_axis_angle(v3(0.26726124f32, 0.53452248f32, 0.80178373f32), 0.4f32)
+    let hb = hvh_rot_cube_hull(q, v3(-1.8f32, 0.0f32, -1.2f32), 1.0f32)
+    let r = hull_vs_hull_contact(ha, hb)
+    if r is .Some(k) {
+        let cls = k.feat.to_u64() >> HULL_HULL_FEAT_SHIFT
+        let sub = k.feat.to_u64() & HULL_HULL_FEAT_MASK
+        assert cls == HULL_HULL_FEAT_FACE_A
+        assert sub < ha.face_n
+        // Decode: the winning face's own normal is parallel to the contact
+        // normal (the orientation rule may flip the sign).
+        let fc = ha.faces[sub]
+        let dn = v3_dot(fc.n, k.n)
+        assert hvh_close(dn * dn, 1.0f32, 1.0e-4f32)
+        // Golden values (scan-pinned).
+        assert hvh_close(k.depth, 0.6527202f32, 1.0e-5f32)
+        assert hvh_close(k.n.x, -1.0f32, 1.0e-5f32)
+        assert hvh_close(k.n.y, 0.0f32, 1.0e-5f32)
+        assert hvh_close(k.n.z, 0.0f32, 1.0e-5f32)
+        // Anchor: (-1,0,-1) - A's -X face under B's centroid (-1.8,0,-1.2).
+        assert hvh_close(k.point.x, -1.0f32, 1.0e-5f32)
+        assert hvh_close(k.point.y, 0.0f32, 1.0e-5f32)
+        assert hvh_close(k.point.z, -1.0f32, 1.0e-5f32)
+        assert hull_max_outside(ha, k.point) <= HULL_VIOL_EPS + 1.0e-4f32
+    } else {
+        assert false
+    }
+}
+
+test "hull-hull: cross-only separation rejects the skew-edge false-accept (tooth T2)" {
+    // Disjoint pair whose face-normal projections ALL overlap: only an
+    // edge-edge cross axis separates - the classic skew-edge configuration
+    // the cross family exists to close (sound reject). The face-only axis
+    // set WRONGLY accepts with depth ~0.0296; the contrast pin below keeps
+    // this witness from silently degrading into a trivial separation test.
+    let ha = hvh_cube_hull(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let q = quat_from_axis_angle(v3(0.26726124f32, 0.53452248f32, 0.80178373f32), 1.3f32)
+    let hb = hvh_rot_cube_hull(q, v3(-1.8f32, 1.8f32, -1.8f32), 1.0f32)
+    assert hull_vs_hull_contact(ha, hb) is .None
+    // Contrast pin: the face-only mutant accepts (the false-accept the full
+    // kernel's cross family prevents).
+    let face_only = hvh_mutant(ha, hb, true, true, false)
+    let fo_got = if face_only is .Some(_) { 1u64 } else { 0u64 }
+    assert fo_got == 1u64
+}
