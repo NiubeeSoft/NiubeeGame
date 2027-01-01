@@ -583,6 +583,11 @@ test "rigid hulldyn: state_vec conditional lane composition (hull appends 4)" {
     // The conditional-append contract: a hull body APPENDS 4 lossy-fingerprint
     // lanes after the pinned 27 (shape flag, milli(bound_radius), pt_n,
     // face_n); a sphere-only world keeps the pinned layout byte-identically.
+    // (Part 74 W-MP3 note: the hull_aabbs_mp flag lane is guarded on the
+    // kind-18 FIRING condition - a hull body AND an AABB static - so this
+    // ground-only hull world (no static) carries NO W-MP3 lane and stays at
+    // the pinned 39; the hull-body + static worlds gain the lane - see the
+    // far-static neutrality control's +7 accounting below.)
     let mass = 1.0f32
     let h = rhd_cube_hull()
     let mp = hull_mass_props(h, mass)
@@ -1697,8 +1702,12 @@ test "rigid hulldyn: a far-away AABB static leaves a falling hull bit-identical 
     // template, role-reversed): an AABB static no body ever approaches changes
     // NOTHING observable about the hull's stepping - contact build (the
     // broadphase rejects), every solver lane, and the CCD decisions. Only the
-    // state_vec's statics-count lane (index 2) and the six appended static
-    // fingerprint lanes differ (the worlds legitimately differ there).
+    // state_vec's statics-count lane (index 2), the six appended static
+    // fingerprint lanes, AND the W-MP3 flag lane (part 74: this world carries
+    // a hull body AND a static, so kind 18 CAN fire and the hull_aabbs_mp
+    // policy lane appears; the static-less control carries no such lane)
+    // differ (the worlds legitimately differ there). The STEPPING neutrality
+    // above is untouched by the flag lane - it is pure state_vec accounting.
     let wa = rigid_world_new()
     assert rigid_add_hull(mut wa, 1u64, v3(0.0f32, 1000.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
     let wb = rigid_world_new()
@@ -1722,11 +1731,17 @@ test "rigid hulldyn: a far-away AABB static leaves a falling hull bit-identical 
     assert ba.sleeping == bb.sleeping && ba.sleep_ticks == bb.sleep_ticks && ba.had_contact == bb.had_contact
     assert wa.last_substeps == wb.last_substeps
     // state_vec: the static world's vector is the static-less world's PLUS the
-    // six appended static fingerprint lanes; every shared lane matches except
-    // the statics-count lane (index 2: 0 vs 1).
+    // six appended static fingerprint lanes PLUS the W-MP3 flag lane (part 74:
+    // rb_state_flag(hull_aabbs_mp), appended once whenever a hull body AND an
+    // AABB static are present - this world carries both, the control carries
+    // neither the static nor the lane) = +7 total; every shared lane matches
+    // except the statics-count lane (index 2: 0 vs 1). (The sanctioned
+    // scope-marker update family: the part-69 witness pinned +6; the W-MP3
+    // flag lane extends the hull-body+static world's vector by one - the R207
+    // W-MP2 far-static +8->+9 precedent, role-reversed.)
     let va = rigid_state_vec(wa)
     let vb = rigid_state_vec(wb)
-    assert vb.len() == va.len() + 6u64
+    assert vb.len() == va.len() + 7u64
     let i = 0u64
     while i < va.len() {
         if i != 2u64 {
@@ -1745,6 +1760,10 @@ test "rigid hulldyn: a far-away AABB static leaves a falling hull bit-identical 
     assert vb[va.len() + 3u64] == rb_state_milli(sl.max.x)
     assert vb[va.len() + 4u64] == rb_state_milli(sl.max.y)
     assert vb[va.len() + 5u64] == rb_state_milli(sl.max.z)
+    // The W-MP3 flag lane rides AFTER the static fingerprint lanes (this world
+    // carries the defaulted-false hull_aabbs_mp flag - kind 18 can fire but is
+    // opted out).
+    assert vb[va.len() + 6u64] == 0u64
 }
 
 test "rigid hulldyn: kind isolation - sphere, box, and hull rest side by side on one AABB static" {

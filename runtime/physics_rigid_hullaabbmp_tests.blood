@@ -1,0 +1,846 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the Arc B deepening part 74 wiring wave: the
+// multi-point hull manifold kernel (R206, hull_vs_box_manifold) WIRED as the
+// kind-15 ANALOGUE - contact kind 18 (RB_KIND_HULL_AABB_MP), the dynamic-hull-
+// BODY vs STATIC-AABB lane - behind the defaulted-false hull_aabbs_mp world
+// flag (the R205 spec's W-MP3 wave, docs/design-spec-multipoint-hull-manifold-
+// r70.md §5). This is the hulldyn-suite kind-15 family extended one quality
+// rung: the SAME role-reversed hull-body-vs-AABB scene family, now through the
+// MULTI-POINT clipping manifold (up to 4 points, the gravity-preference tie-
+// break, the n-FLIP) instead of the single-point SAT kernel. The headline is
+// the Case C end-to-end LAUNCH FIX: an off-axis penetrating spawn that the
+// single-point lane ejects laterally (the anchor/MTV misalignment torque class)
+// RESTS through the multi-point patch. Coverage map:
+//   - THE HEADLINE (W1): the Case C scene (unit-cube hull body at (0.7, 1.6, 0)
+//     penetrating the unit-cube AABB top by 0.4, off-axis) RESTS with the flag
+//     ON (the hull settles inside the support strip x in [-0.3, 1.0], asleep by
+//     tick 10, ZERO lateral drift) vs the flag-off control's lateral launch
+//     pinned as the regression marker (step-0 torque, vx -> 2.34 by step 60,
+//     the hull off the AABB and falling by step 119).
+//   - FLAG-OFF NEUTRALITY (W2): the single-point lane stays deterministic
+//     (double-run bit-identity) AND reproduces the documented launch baseline
+//     (the caveat class persists with the flag off - the neutrality mandate).
+//   - BUILD-LANE INSPECTION (W3): the direct rb_build_contacts contract -
+//     kind 18, n_pts = 4, the n-FLIP normal convention (partner->body-a = up),
+//     per-point arrays spanning the support strip, the disjoint 256+static fid
+//     band, the stage-7 feature packs, tangent orthonormality, dead-partner
+//     anchors; plus gate soundness (separated builds nothing).
+//   - LIFECYCLE (W4): rest at the expected height + sleep/wake/re-sleep through
+//     the had_contact lane (the kind-15 template, MP-shaped).
+//   - BOUNCE (W5): restitution off an AABB static decays across apexes inside
+//     the closed-form-derived bands, then rests + sleeps.
+//   - FRICTION QUALITY-GAP (W6): the kicked-slide scene - the multi-point lane
+//     decelerates CLEANLY to a stop ON the slab while the single-point lane
+//     picks up chaotic spin and launches off (the R199 friction-at-single-
+//     anchor tip-over class) - two-world comparison.
+//   - KIND ISOLATION (W7): sphere (kind 2) / box (kind 5) / hull (kind 18) rest
+//     side by side on ONE shared static - the MP branch is hull-lane-only and
+//     does not hijack the other routings.
+//   - SERIALIZATION (W8): double-run identity + snapshot round-trip carry the
+//     kind-18 lane AND the flag element-wise.
+//   - FID BAND (W9): the kind-18 cache record decodes to the reserved 256+
+//     static band (disjoint from 128+s AND 192+hsi AND the dynamic codes); lane
+//     exclusivity (a flag-ON world builds NO kind-15 records).
+//   - FAR-STATIC NEUTRALITY (W10): a far AABB static leaves flag-ON stepping
+//     bit-identical to the static-less control (+ the state_vec accounting).
+//   - STATE_VEC (W11): the conditional flag lane appends for hull-body + static
+//     worlds (the precise kind-18 firing condition); hull-less / static-less
+//     worlds keep the pinned layout.
+//   - DETERMINISM (W12): double-run element-wise identity across the contact
+//     regime + rebuilt-hull bit-identity.
+//   - PURGE/REMAP (W13): static removal purges/remaps the kind-18 cache
+//     records (the B9 gate's kind-18 disjunct - the T4 teeth target; kind 18
+//     references the REMOVABLE w.statics lane like kind 15).
+//   - PROPERTY SANITY (W14): a fixed-seed config family through the wired lane
+//     - every built contact is sane (kind 18, n_pts 1..4, unit n, pens >= 0,
+//     contained anchors); far configs reject (broadphase soundness).
+// Teeth mapping (mutate-fire-revert, md5 chain verified):
+//   T1 MP-branch removal (the flag gate never fires) -> W1/W3/W6 fire (the
+//      hull launches / the build reads kind 15 / the friction tumbles);
+//   T2 n-FLIP removal (cn = kernel n, unflipped) -> W1/W3 fire (the inverted
+//      normal gives wrong rest/bounce - the house trap);
+//   T3 state_vec lane removal -> W11 fires (the lane is absent);
+//   T4 purge-gate kind-18 disjunct removal -> W13 fires (stale records survive
+//      the static removal).
+// ============================================================================
+
+const RAH_DT: f32 = 1.0f32 / 60.0f32
+
+fn rah_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn rah_grav() -> Vec3 {
+    return v3(0.0f32, -9.8f32, 0.0f32)
+}
+
+/// The unit-cube hull via the IMPORT seam (mesh_cube -> hull_of_mesh): the
+/// production record shape (AABB [-1,1]^3, half-extent 1.0, top face y = 1.0).
+fn rah_cube_hull() -> ConvexHull {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let ho = hull_of_mesh(m)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    // Unreachable (asserted above); fail-safe empty record keeps the total.
+    return ConvexHull { pts: [v3(0.0f32, 0.0f32, 0.0f32); 256], pt_n: 0u64, faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512], face_n: 0u64 }
+}
+
+/// The standard W3a slab: top face y = 1.0, XZ extent [-2, 2].
+fn rah_slab() -> AABB3 {
+    return AABB3 { min: v3(-2.0f32, -1.0f32, -2.0f32), max: v3(2.0f32, 1.0f32, 2.0f32) }
+}
+
+/// The wide W3a slab (isolation/purge worlds): top face y = 1.0, XZ [-4, 4].
+fn rah_big_slab() -> AABB3 {
+    return AABB3 { min: v3(-4.0f32, -1.0f32, -4.0f32), max: v3(4.0f32, 1.0f32, 4.0f32) }
+}
+
+/// The Case C AABB: the unit cube [-1,1]^3 (top face y = 1.0). The hull's
+/// offset bottom clips against it to the spec's support strip x in [-0.3, 1.0].
+fn rah_unit_aabb() -> AABB3 {
+    return AABB3 { min: v3(-1.0f32, -1.0f32, -1.0f32), max: v3(1.0f32, 1.0f32, 1.0f32) }
+}
+
+/// Stage-7 feature-pack decoders (the convex_hull_boxmp_tests layout; own
+/// copies per the insertion-only discipline - that suite's helpers are
+/// file-private to it).
+fn rah_f_side(f: u32) -> u64 { return f.to_u64() >> 31u64 }
+fn rah_f_ref(f: u32) -> u64 { return (f.to_u64() >> 22u64) & 511u64 }
+fn rah_f_inc(f: u32) -> u64 { return (f.to_u64() >> 13u64) & 511u64 }
+fn rah_f_prov(f: u32) -> u64 { return f.to_u64() & 4095u64 }
+
+/// Deterministic LCG cloud in [-1,1]^3 (the boxmp suite's generator pattern;
+/// own copy per the insertion-only discipline).
+fn rah_cloud(n: u64, seed: u64) -> Vec<Vec3> {
+    let out = Vec.new<Vec3>()
+    let s = seed * 2654435761u64 % 4294967296u64 + 1u64
+    let i = 0u64
+    while i < n {
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rx = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let ry = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rz = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        out.push(v3(rx, ry, rz))
+        i = i + 1u64
+    }
+    return out
+}
+
+test "rigid hullaabbmp: THE HEADLINE - Case C off-axis penetrating spawn RESTS with the flag ON (end-to-end launch fix) vs the flag-off lateral launch" {
+    // The R205 Case C scene: a unit-cube hull BODY spawned at (0.7, 1.6, 0)
+    // penetrates the unit-cube AABB's top face (y = 1.0) by 0.4, OFF-AXIS (the
+    // hull spans x in [-0.3, 1.7]; the support strip is x in [-0.3, 1.0]). The
+    // hull's center (x = 0.7) sits INSIDE the support strip - it SHOULD settle.
+    // The single-point kind-15 lane's closest-point anchor (0, 0.6, 0) sits OFF
+    // the MTV axis, so the normal impulse carries torque (r_a x n != 0) and
+    // ejects the hull laterally (the unphysical launch). The multi-point kind-18
+    // lane distributes the anchors across the patch (x in [-0.3, 1.0]),
+    // balancing the net torque about the center - the hull RESTS. MEASURED
+    // (both legs, mu = 0.8): flag ON rests at (0.7, 1.99), asleep by tick 10,
+    // x NEVER drifts (the normal is +y - zero horizontal shove); flag OFF picks
+    // up step-0 torque (wz = -0.053), vx grows to 2.34 by step 60 (x = 2.30),
+    // and the hull leaves the AABB and falls (step 119: (4.60, -7.80)).
+    // Flag-ON leg (the fix).
+    let won = rigid_world_new()
+    assert rigid_add_static(mut won, rah_unit_aabb())
+    won.static_friction = 0.8f32
+    won.hull_aabbs_mp = true
+    assert rigid_add_hull(mut won, 1u64, v3(0.7f32, 1.6f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let t = 0u64
+    let on_wz0 = 0.0f32
+    while t < 120u64 {
+        rigid_step(mut won, RAH_DT, rah_grav())
+        if t == 0u64 { on_wz0 = won.bodies[0].ang_vel.z }
+        t = t + 1u64
+    }
+    let bon = won.bodies[0]
+    // The torque-balance signature: step-0 angular velocity ~0 (the patch
+    // balances the net torque; the single-point lane's -0.053 is absent).
+    assert std.f32.abs(on_wz0) < 1.0e-4f32
+    // Rest: the hull SETTLES inside the support strip instead of launching.
+    assert rah_close(bon.pos.x, 0.7f32, 1.0e-2f32)
+    assert bon.pos.y > 1.95f32 && bon.pos.y < 2.03f32
+    assert std.f32.abs(bon.lin_vel.x) < 5.0e-2f32
+    assert std.f32.abs(bon.lin_vel.y) < 5.0e-2f32
+    assert std.f32.abs(bon.lin_vel.z) < 5.0e-2f32
+    assert std.f32.abs(bon.ang_vel.z) < 5.0e-2f32
+    assert bon.sleeping
+    // Flag-OFF leg (the documented caveat - the regression contrast).
+    let woff = rigid_world_new()
+    assert rigid_add_static(mut woff, rah_unit_aabb())
+    woff.static_friction = 0.8f32
+    assert rigid_add_hull(mut woff, 1u64, v3(0.7f32, 1.6f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let t2 = 0u64
+    let off_wz0 = 0.0f32
+    let off_x60 = 0.0f32
+    let off_y119 = 0.0f32
+    while t2 < 120u64 {
+        rigid_step(mut woff, RAH_DT, rah_grav())
+        if t2 == 0u64 { off_wz0 = woff.bodies[0].ang_vel.z }
+        if t2 == 60u64 { off_x60 = woff.bodies[0].pos.x }
+        if t2 == 119u64 { off_y119 = woff.bodies[0].pos.y }
+        t2 = t2 + 1u64
+    }
+    // The launch signature: step-0 torque (negative wz), lateral ejection by
+    // step 60, and the hull OFF the AABB (fallen) by step 119.
+    assert off_wz0 < -1.0e-2f32
+    assert off_x60 > 2.0f32
+    assert off_y119 < 0.0f32
+}
+
+test "rigid hullaabbmp: FLAG-OFF neutrality control - the single-point lane stays deterministic and reproduces the documented launch baseline" {
+    // The neutrality mandate pinned IN-SUITE: with hull_aabbs_mp = false (EVERY
+    // pre-W-MP3 world), the kind-15 lane is byte-identical to pre-W-MP3 BY
+    // CONSTRUCTION. Two fresh flag-off worlds stepped identically must agree
+    // element-wise (determinism), AND the trajectory must reproduce the
+    // documented single-point launch signature (the caveat class persists with
+    // the flag off - the W1 contrast leg's baseline).
+    let wa = rigid_world_new()
+    assert rigid_add_static(mut wa, rah_unit_aabb())
+    wa.static_friction = 0.8f32
+    assert rigid_add_hull(mut wa, 1u64, v3(0.7f32, 1.6f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let wb = rigid_world_new()
+    assert rigid_add_static(mut wb, rah_unit_aabb())
+    wb.static_friction = 0.8f32
+    assert rigid_add_hull(mut wb, 1u64, v3(0.7f32, 1.6f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let t = 0u64
+    let xa60 = 0.0f32
+    while t < 120u64 {
+        rigid_step(mut wa, RAH_DT, rah_grav())
+        rigid_step(mut wb, RAH_DT, rah_grav())
+        if t == 60u64 { xa60 = wa.bodies[0].pos.x }
+        t = t + 1u64
+    }
+    // Double-run identity: every body lane bit-identical element-wise (the
+    // determinism culture - no folded hashes).
+    let ba = wa.bodies[0]
+    let bb = wb.bodies[0]
+    assert ba.pos.x == bb.pos.x && ba.pos.y == bb.pos.y && ba.pos.z == bb.pos.z
+    assert ba.lin_vel.x == bb.lin_vel.x && ba.lin_vel.y == bb.lin_vel.y && ba.lin_vel.z == bb.lin_vel.z
+    assert ba.ang_vel.x == bb.ang_vel.x && ba.ang_vel.y == bb.ang_vel.y && ba.ang_vel.z == bb.ang_vel.z
+    assert ba.orient.x == bb.orient.x && ba.orient.y == bb.orient.y && ba.orient.z == bb.orient.z && ba.orient.w == bb.orient.w
+    assert ba.sleeping == bb.sleeping && ba.sleep_ticks == bb.sleep_ticks && ba.had_contact == bb.had_contact
+    assert wa.last_contacts == wb.last_contacts
+    assert wa.last_substeps == wb.last_substeps
+    // The documented launch baseline: the flag-off hull ejects laterally
+    // (x > 2.0 by step 60 - the caveat class the flag ON fixes).
+    assert xa60 > 2.0f32
+}
+
+test "rigid hullaabbmp: kind-18 build-lane inspection - multi-point manifold, n-FLIP, fid band, feat packs (gate soundness)" {
+    // The direct rb_build_contacts contract for the role-reversed MP lane.
+    // Scene: the Case C pose (hull at (0.7, 1.6, 0) penetrating the unit-cube
+    // AABB top by 0.4). MEASURED pins below.
+    let w = rigid_world_new()
+    assert rigid_add_static(mut w, rah_unit_aabb())
+    w.hull_aabbs_mp = true
+    assert rigid_add_hull(mut w, 1u64, v3(0.7f32, 1.6f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let cs = Vec.new<RbContact>()
+    rb_build_contacts(mut w, mut cs)
+    assert cs.len() == 1u64
+    let c = cs[0]
+    assert c.kind == RB_KIND_HULL_AABB_MP
+    assert c.a == 0u64 && c.b == 0u64 && c.s == 0u64
+    // The MULTI-POINT cardinality: 4 points (the clipping manifold, not the
+    // single point - the T1 teeth target reads kind 15 / n_pts 1 if the branch
+    // never fires).
+    assert c.n_pts == 4u64
+    // The n-FLIP pin: partner->body-a = UP (the kernel's hull->box n is DOWN;
+    // the role-reversal negates it - the T2 wrong-flip mutation inverts this).
+    assert std.f32.abs(c.n.x) < 1.0e-6f32
+    assert rah_close(c.n.y, 1.0f32, 1.0e-6f32)
+    assert std.f32.abs(c.n.z) < 1.0e-6f32
+    // The fid band pin: 256 + static index (DISJOINT from 128+s / 192+hsi).
+    assert c.fid == 256u64
+    // Contact-level pen = the worst point (rb_max_pen4); flat => 0.4.
+    assert rah_close(c.pen, 0.4f32, 1.0e-5f32)
+    // Per-point arrays: 4 anchors on the AABB top plane (y = 1.0), equal pens,
+    // contained in the support strip / AABB footprint.
+    let pi = 0u64
+    let minx = 1.0e30f32
+    let maxx = -1.0e30f32
+    while pi < c.n_pts {
+        assert rah_close(c.pens[pi], 0.4f32, 1.0e-5f32)
+        assert rah_close(c.pts[pi].y, 1.0f32, 1.0e-5f32)
+        assert c.pts[pi].x > -0.5f32 && c.pts[pi].x < 1.2f32
+        assert c.pts[pi].z > -1.2f32 && c.pts[pi].z < 1.2f32
+        if c.pts[pi].x < minx { minx = c.pts[pi].x }
+        if c.pts[pi].x > maxx { maxx = c.pts[pi].x }
+        pi = pi + 1u64
+    }
+    // The support strip spans x in [-0.3, 1.0] (the spec's Case C clip): the
+    // min-x anchor is at the hull's -0.3 edge, the max-x at the AABB's 1.0.
+    assert rah_close(minx, -0.3f32, 1.0e-4f32)
+    assert rah_close(maxx, 1.0f32, 1.0e-5f32)
+    // Feature packs: the stage-7 layout, distinct (injective) and disjoint from
+    // the fallback/none sentinels. MEASURED: 8405000 / 8405001 / 8404993 /
+    // 8404996 (all ref_side = 0 - the hull is the geometric authority).
+    assert c.feat[0] == 8405000u32
+    assert c.feat[1] == 8405001u32
+    assert c.feat[2] == 8404993u32
+    assert c.feat[3] == 8404996u32
+    let fi = 0u64
+    while fi < c.n_pts {
+        assert rah_f_side(c.feat[fi]) == 0u64
+        assert c.feat[fi] != HMB_FEAT_FALLBACK
+        assert c.feat[fi] != HMB_FEAT_NONE
+        fi = fi + 1u64
+    }
+    // Tangent orthonormality (the kernel's reference-face in-plane axes).
+    assert rah_close(v3_dot(c.t1, c.t1), 1.0f32, 1.0e-5f32)
+    assert rah_close(v3_dot(c.t2, c.t2), 1.0f32, 1.0e-5f32)
+    assert rah_close(v3_dot(c.t1, c.t2), 0.0f32, 1.0e-5f32)
+    assert rah_close(v3_dot(c.t1, c.n), 0.0f32, 1.0e-5f32)
+    // Dead-partner anchors: pa0 = body pos, pb0 = static center.
+    assert rah_close(c.pa0.y, 1.6f32, 1.0e-5f32)
+    assert rah_close(c.pb0.y, 0.0f32, 1.0e-5f32)
+    assert w.bodies[0].had_contact
+    // GATE SOUNDNESS: a separated hull builds NOTHING (the kernel authority).
+    let w2 = rigid_world_new()
+    assert rigid_add_static(mut w2, rah_unit_aabb())
+    w2.hull_aabbs_mp = true
+    assert rigid_add_hull(mut w2, 1u64, v3(0.0f32, 5.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let cs2 = Vec.new<RbContact>()
+    rb_build_contacts(mut w2, mut cs2)
+    assert cs2.len() == 0u64
+}
+
+test "rigid hullaabbmp: a hull dropped on an AABB static rests and sleeps/wakes/re-sleeps (kind-18 lifecycle)" {
+    // The kind-18 had_contact lane feeds the sleep candidate gate exactly like
+    // the single-point kinds (the kind-15 lifecycle template, MP-shaped); the
+    // hull's island is itself (kind 18 creates no island edge - statics never
+    // join islands). Rest height: slab top 1.0 + half-extent 1.0 - slop ->
+    // COM ~1.99. MEASURED: rests, sleeps within the window; an explicit impulse
+    // wakes (delta_v = J * inv_mass = 2.0); it lands again and RE-SLEEPS.
+    let w = rigid_world_new()
+    assert rigid_add_static(mut w, rah_slab())
+    w.static_friction = 0.5f32
+    w.hull_aabbs_mp = true
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let slept1 = false
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, RAH_DT, rah_grav())
+        if w.bodies[0].sleeping { slept1 = true }
+        t = t + 1u64
+    }
+    assert slept1
+    let b = w.bodies[0]
+    assert b.pos.y > 1.95f32 && b.pos.y < 2.03f32
+    assert std.f32.abs(b.pos.x) < 1.0e-2f32 && std.f32.abs(b.pos.z) < 1.0e-2f32
+    assert w.bodies[0].sleep_ticks >= 8u64
+    // An explicit impulse wakes it (delta_v = J * inv_mass = 2.0).
+    assert rigid_apply_impulse(mut w, 1u64, v3(0.0f32, 2.0f32, 0.0f32))
+    assert !w.bodies[0].sleeping
+    assert rah_close(w.bodies[0].lin_vel.y, 2.0f32, 1.0e-6f32)
+    // It lands again and RE-SLEEPS (the full lifecycle).
+    let slept2 = false
+    let t2 = 0u64
+    while t2 < 300u64 {
+        rigid_step(mut w, RAH_DT, rah_grav())
+        if w.bodies[0].sleeping { slept2 = true }
+        t2 = t2 + 1u64
+    }
+    assert slept2
+}
+
+test "rigid hullaabbmp: restitution bounce off an AABB static dissipates across apexes then rests (kind-18)" {
+    // The kind-18 bounce story (the kind-15 bounce template, MP-shaped): a hull
+    // dropped from y = 4 with restitution 0.5 bounces, each apex decaying by
+    // ~e^2, then rests + sleeps. CLOSED-FORM: fall 4.0 -> rest ~1.99 (drop
+    // ~2.01), impact v = sqrt(2*9.8*2.01) ~ 6.28, rebound e*v ~ 3.14, first
+    // apex ~ rest + (3.14^2 / 19.6) ~ 1.99 + 0.50 ~ 2.49. MEASURED apexes
+    // 2.455 / 2.088 / 1.998 (the discrete-step + f32 residual), rest 1.99.
+    let w = rigid_world_new()
+    assert rigid_add_static(mut w, rah_slab())
+    w.static_restitution = 0.5f32
+    w.static_friction = 0.5f32
+    w.hull_aabbs_mp = true
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 4.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.5f32, 0.5f32, 1.0f32)
+    let prev_vy = 0.0f32
+    let apex0 = 0.0f32
+    let apex1 = 0.0f32
+    let apex_count = 0u64
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, RAH_DT, rah_grav())
+        let b = w.bodies[0]
+        if (prev_vy > 0.0f32) && (b.lin_vel.y <= 0.0f32) {
+            if apex_count == 0u64 { apex0 = b.pos.y }
+            if apex_count == 1u64 { apex1 = b.pos.y }
+            apex_count = apex_count + 1u64
+        }
+        prev_vy = b.lin_vel.y
+        t = t + 1u64
+    }
+    // The first apex inside the closed-form-derived band.
+    assert apex0 > 2.3f32 && apex0 < 2.6f32
+    // Subsequent apexes decay monotonically (the restitution dissipation).
+    assert apex_count >= 2u64
+    assert apex1 < apex0
+    // Final rest + sleep.
+    let bf = w.bodies[0]
+    assert bf.pos.y > 1.95f32 && bf.pos.y < 2.03f32
+    assert bf.sleeping
+}
+
+test "rigid hullaabbmp: kicked-slide friction - the multi-point lane decelerates cleanly while the single-point lane tumbles off (two-world comparison)" {
+    // The R199 friction-at-single-anchor tip-over class (the hullmp W6
+    // template, AABB-static shaped): a hull kicked horizontally on a slab. The
+    // single-point kind-15 lane's friction anchor sits at the closest point
+    // (off-center under rotation), carrying pitch torque with no patch
+    // counter-torque - the hull spins up chaotically and launches off. The
+    // multi-point kind-18 lane distributes the friction anchors, decelerating
+    // CLEANLY to a stop ON the slab. MEASURED (vx kick 2.0, mu 0.8, e 0):
+    //   flag ON : vx 2.0 -> ~0 by step 120, asleep by step 299, stays on the
+    //             slab (x ~ 1.45).
+    //   flag OFF: wz grows to -4.4 by step 120, the hull leaves the slab and
+    //             falls (step 120: y = 0.23; step 299: (17.1, -62.5)).
+    // Flag-ON leg (the clean decel).
+    let won = rigid_world_new()
+    assert rigid_add_static(mut won, AABB3 { min: v3(-3.0f32, -1.0f32, -3.0f32), max: v3(3.0f32, 1.0f32, 3.0f32) })
+    won.static_restitution = 0.0f32
+    won.static_friction = 0.8f32
+    won.hull_aabbs_mp = true
+    assert rigid_add_hull(mut won, 1u64, v3(0.0f32, 1.95f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let b1 = won.bodies[0]
+    b1.lin_vel = v3(2.0f32, 0.0f32, 0.0f32)
+    won.bodies[0] = b1
+    let t = 0u64
+    let on_vx120 = 0.0f32
+    while t < 300u64 {
+        rigid_step(mut won, RAH_DT, rah_grav())
+        if t == 120u64 { on_vx120 = won.bodies[0].lin_vel.x }
+        t = t + 1u64
+    }
+    let bon = won.bodies[0]
+    // Clean decel: near-zero horizontal velocity by step 120, asleep by 299,
+    // still ON the slab (never launched off).
+    assert std.f32.abs(on_vx120) < 1.0e-2f32
+    assert bon.sleeping
+    assert bon.pos.x > -3.0f32 && bon.pos.x < 3.0f32
+    assert bon.pos.y > 1.0f32
+    // Flag-OFF leg (the chaotic tumble + launch).
+    let woff = rigid_world_new()
+    assert rigid_add_static(mut woff, AABB3 { min: v3(-3.0f32, -1.0f32, -3.0f32), max: v3(3.0f32, 1.0f32, 3.0f32) })
+    woff.static_restitution = 0.0f32
+    woff.static_friction = 0.8f32
+    assert rigid_add_hull(mut woff, 1u64, v3(0.0f32, 1.95f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let b0 = woff.bodies[0]
+    b0.lin_vel = v3(2.0f32, 0.0f32, 0.0f32)
+    woff.bodies[0] = b0
+    let t2 = 0u64
+    let off_wz120 = 0.0f32
+    let off_y120 = 0.0f32
+    while t2 < 300u64 {
+        rigid_step(mut woff, RAH_DT, rah_grav())
+        if t2 == 120u64 {
+            off_wz120 = woff.bodies[0].ang_vel.z
+            off_y120 = woff.bodies[0].pos.y
+        }
+        t2 = t2 + 1u64
+    }
+    // Chaotic spin-up + launch off the slab by step 120.
+    assert off_wz120 < -2.0f32
+    assert off_y120 < 1.0f32
+}
+
+test "rigid hullaabbmp: kind isolation - sphere, box, and hull rest side by side on one AABB static (the MP branch is hull-lane-only)" {
+    // The flag-ON MP branch lives in the hull-body static section ONLY: a
+    // sphere (kind 2, the frozen lane) and a box (kind 5, the clip lane) on the
+    // SAME shared static route EXACTLY as they would with the flag off, while
+    // the hull rests through kind 18. Pinned by direct build inspection: the
+    // sphere's contact is kind 2, the box's kind 5, the hull's kind 18 - the MP
+    // branch did not hijack the other routings.
+    let w = rigid_world_new()
+    assert rigid_add_static(mut w, rah_big_slab())
+    w.hull_aabbs_mp = true
+    w.static_friction = 0.5f32
+    // Columns >= 10 units apart (the separation discipline) - here side by side
+    // on the wide slab, each over its own footprint.
+    assert rigid_add_sphere(mut w, 1u64, v3(-3.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_hull(mut w, 3u64, v3(3.0f32, 3.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    // Step until all three have landed (contacts registered).
+    let t = 0u64
+    let landed = false
+    while (t < 300u64) && (!landed) {
+        rigid_step(mut w, RAH_DT, rah_grav())
+        if w.last_contacts >= 3u64 { landed = true }
+        t = t + 1u64
+    }
+    assert landed
+    // Direct build inspection of the resting poses: each shape's contact kind.
+    let cs = Vec.new<RbContact>()
+    rb_build_contacts(mut w, mut cs)
+    let k_sphere = false
+    let k_box = false
+    let k_hullmp = false
+    let ci = 0u64
+    while ci < cs.len() {
+        let cc = cs[ci]
+        if cc.a == 0u64 { if cc.kind == 2u64 { k_sphere = true } }
+        if cc.a == 1u64 { if cc.kind == 5u64 { k_box = true } }
+        if cc.a == 2u64 { if cc.kind == RB_KIND_HULL_AABB_MP { k_hullmp = true } }
+        ci = ci + 1u64
+    }
+    assert k_sphere && k_box && k_hullmp
+    // Each rests at its geometry-derived height (slab top 1.0 + half-extent).
+    let bs = w.bodies[0]
+    let bb = w.bodies[1]
+    let bh = w.bodies[2]
+    assert bs.pos.y > 1.45f32 && bs.pos.y < 1.55f32 // sphere: 1.0 + 0.5 radius
+    assert bb.pos.y > 1.45f32 && bb.pos.y < 1.55f32 // box: 1.0 + 0.5 half
+    assert bh.pos.y > 1.95f32 && bh.pos.y < 2.03f32 // hull: 1.0 + 1.0 half
+}
+
+test "rigid hullaabbmp: double-run identity and snapshot round-trip carry the kind-18 lane and the flag" {
+    // The serialization contract: two identically-built flag-ON worlds step
+    // bit-identically (element-wise), and a snapshot round-trip (restore into a
+    // fresh world) continues identically - the hull_dyn lane, hull_idx field,
+    // AND the hull_aabbs_mp flag ride the snapshot (a restored world under a
+    // different policy diverges by design).
+    let wa = rigid_world_new()
+    assert rigid_add_static(mut wa, rah_slab())
+    wa.static_friction = 0.5f32
+    wa.hull_aabbs_mp = true
+    assert rigid_add_hull(mut wa, 1u64, v3(0.0f32, 3.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let wb = rigid_world_new()
+    assert rigid_add_static(mut wb, rah_slab())
+    wb.static_friction = 0.5f32
+    wb.hull_aabbs_mp = true
+    assert rigid_add_hull(mut wb, 1u64, v3(0.0f32, 3.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 90u64 {
+        rigid_step(mut wa, RAH_DT, rah_grav())
+        rigid_step(mut wb, RAH_DT, rah_grav())
+        t = t + 1u64
+    }
+    assert rigid_states_equal(wa, wb)
+    // Snapshot round-trip: restore into a fresh world, compare, diverge both
+    // forward 30 more steps (the restored world keeps integrating identically).
+    let snap = rigid_snapshot(wa)
+    assert snap.hull_aabbs_mp
+    let wc = rigid_world_new()
+    rigid_restore(mut wc, snap)
+    assert rigid_states_equal(wa, wc)
+    let t2 = 0u64
+    while t2 < 30u64 {
+        rigid_step(mut wa, RAH_DT, rah_grav())
+        rigid_step(mut wc, RAH_DT, rah_grav())
+        t2 = t2 + 1u64
+    }
+    assert rigid_states_equal(wa, wc)
+}
+
+test "rigid hullaabbmp: the kind-18 cache record decodes to the 256+static band (fid-band tooth)" {
+    // The fid-band contract: a kind-18 cache record carries fid = body*1024 +
+    // 256 + static (the DISJOINT band - 128+s is kinds 5/8/12/13/15, 192+hsi is
+    // kind 17, 254 is ground, < 64 dynamic pairs). Lane exclusivity: a flag-ON
+    // world builds NO kind-15 records (the MP branch replaces, not supplements).
+    let w = rigid_world_new()
+    assert rigid_add_static(mut w, rah_slab())
+    w.static_friction = 0.5f32
+    w.hull_aabbs_mp = true
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    let cached = false
+    while (t < 120u64) && (!cached) {
+        rigid_step(mut w, RAH_DT, rah_grav())
+        let ci = 0u64
+        while ci < w.cache.len() {
+            if w.cache[ci].kind == RB_KIND_HULL_AABB_MP { cached = true }
+            ci = ci + 1u64
+        }
+        t = t + 1u64
+    }
+    assert cached
+    // Decode every kind-18 record: body 0, static 0 => fid = 256.
+    let n18 = 0u64
+    let ci2 = 0u64
+    while ci2 < w.cache.len() {
+        let rec = w.cache[ci2]
+        if rec.kind == RB_KIND_HULL_AABB_MP {
+            n18 = n18 + 1u64
+            assert rec.fid == 0u64 * 1024u64 + 256u64 + 0u64
+            let ai = rec.fid / 1024u64
+            let pc = rec.fid % 1024u64
+            assert ai == 0u64
+            assert pc == 256u64
+        }
+        ci2 = ci2 + 1u64
+    }
+    assert n18 >= 1u64
+    // Lane exclusivity: NO kind-15 records in a flag-ON world.
+    let n15 = 0u64
+    let ci3 = 0u64
+    while ci3 < w.cache.len() {
+        if w.cache[ci3].kind == RB_KIND_HULL_AABB { n15 = n15 + 1u64 }
+        ci3 = ci3 + 1u64
+    }
+    assert n15 == 0u64
+}
+
+test "rigid hullaabbmp: a far-away AABB static leaves flag-ON stepping bit-identical to the static-less control" {
+    // The neutrality mandate pinned IN-SUITE (MP-shaped): a flag-ON world whose
+    // AABB static no body ever approaches changes NOTHING observable about the
+    // hull's stepping - the broadphase rejects, every solver lane untouched.
+    // Only the state_vec's statics-count lane (index 2), the six static
+    // fingerprint lanes, AND the W-MP3 flag lane differ (the worlds legitimately
+    // differ there - the static world carries the kind-18 firing condition).
+    // World A: flag-ON hull, NO static (the control).
+    let wa = rigid_world_new()
+    wa.hull_aabbs_mp = true
+    assert rigid_add_hull(mut wa, 1u64, v3(0.0f32, 1000.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // World B: flag-ON hull + a FAR slab (top y = 1.0, ~999 units below the
+    // spawn - the 60-step fall never approaches it; the broadphase rejects).
+    let wb = rigid_world_new()
+    assert rigid_add_static(mut wb, rah_slab())
+    wb.hull_aabbs_mp = true
+    assert rigid_add_hull(mut wb, 1u64, v3(0.0f32, 1000.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let t = 0u64
+    while t < 60u64 {
+        rigid_step(mut wa, RAH_DT, rah_grav())
+        rigid_step(mut wb, RAH_DT, rah_grav())
+        assert wb.last_contacts == 0u64
+        t = t + 1u64
+    }
+    let ba = wa.bodies[0]
+    let bb = wb.bodies[0]
+    assert ba.pos.x == bb.pos.x && ba.pos.y == bb.pos.y && ba.pos.z == bb.pos.z
+    assert ba.lin_vel.x == bb.lin_vel.x && ba.lin_vel.y == bb.lin_vel.y && ba.lin_vel.z == bb.lin_vel.z
+    assert ba.ang_vel.x == bb.ang_vel.x && ba.ang_vel.y == bb.ang_vel.y && ba.ang_vel.z == bb.ang_vel.z
+    assert ba.orient.x == bb.orient.x && ba.orient.y == bb.orient.y && ba.orient.z == bb.orient.z && ba.orient.w == bb.orient.w
+    assert ba.sleeping == bb.sleeping && ba.sleep_ticks == bb.sleep_ticks && ba.had_contact == bb.had_contact
+    assert wa.last_substeps == wb.last_substeps
+}
+
+test "rigid hullaabbmp: state_vec appends the W-MP3 flag lane for hull-body + static worlds only" {
+    // The conditional-append contract (the W-MP2 precedent): the hull_aabbs_mp
+    // flag rides ONE lane whenever kind 18 can FIRE - a hull BODY present AND an
+    // AABB static present. Hull-less worlds AND hull-body-but-static-less worlds
+    // keep the pinned layout byte-identically; the hull-body + static world
+    // gains the lane. MEASURED composition below.
+    // World A: hull body + static (the kind-18 firing condition) -> +1 lane.
+    let wa = rigid_world_new()
+    assert rigid_add_static(mut wa, rah_slab())
+    wa.hull_aabbs_mp = true
+    assert rigid_add_hull(mut wa, 1u64, v3(0.0f32, 3.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let va = rigid_state_vec(wa)
+    // World B: hull body, NO static (the flag is inert) -> NO W-MP3 lane.
+    let wb = rigid_world_new()
+    wb.hull_aabbs_mp = true
+    assert rigid_add_hull(mut wb, 1u64, v3(0.0f32, 3.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let vb = rigid_state_vec(wb)
+    // World A = World B + 6 static lanes + 1 W-MP3 flag lane = +7.
+    assert va.len() == vb.len() + 7u64
+    // The W-MP3 flag lane carries the flag (world A: true -> 1).
+    assert va[vb.len() + 6u64] == 1u64
+    // World C: hull body + static, flag OFF -> the lane is present but 0.
+    let wc = rigid_world_new()
+    assert rigid_add_static(mut wc, rah_slab())
+    assert rigid_add_hull(mut wc, 1u64, v3(0.0f32, 3.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let vc = rigid_state_vec(wc)
+    assert vc.len() == va.len()
+    assert vc[vb.len() + 6u64] == 0u64
+    // World D: sphere-only (no hull body) -> NO W-MP3 lane (the pinned layout).
+    let wd = rigid_world_new()
+    assert rigid_add_static(mut wd, rah_slab())
+    assert rigid_add_sphere(mut wd, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let vd = rigid_state_vec(wd)
+    // The sphere world's vector: header 8 + 27 base + 6 static = 41 (no hull
+    // lanes, no W-MP3 lane - the guard is hull-body presence).
+    assert vd.len() == 41u64
+}
+
+test "rigid hullaabbmp: kind-18 contact-regime determinism - element-wise double-run + rebuilt-hull bit-identity" {
+    // The determinism culture: a tumbling hull drop through the kind-18 lane
+    // (the rotating world-hull transform exercises the kernel's rotated face
+    // normals + cross axes) run twice from identical inputs agrees element-wise
+    // at every step, and a REBUILT hull (fresh import-seam record) produces
+    // bit-identical contacts (the kernel is a pure function of the geometry).
+    let wa = rigid_world_new()
+    assert rigid_add_static(mut wa, rah_slab())
+    wa.static_friction = 0.4f32
+    wa.hull_aabbs_mp = true
+    assert rigid_add_hull(mut wa, 1u64, v3(0.0f32, 4.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.4f32, 1.0f32)
+    let ba0 = wa.bodies[0]
+    ba0.ang_vel = v3(1.5f32, 2.0f32, 0.5f32)
+    wa.bodies[0] = ba0
+    let wb = rigid_world_new()
+    assert rigid_add_static(mut wb, rah_slab())
+    wb.static_friction = 0.4f32
+    wb.hull_aabbs_mp = true
+    assert rigid_add_hull(mut wb, 1u64, v3(0.0f32, 4.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.4f32, 1.0f32)
+    let bb0 = wb.bodies[0]
+    bb0.ang_vel = v3(1.5f32, 2.0f32, 0.5f32)
+    wb.bodies[0] = bb0
+    let t = 0u64
+    let same = true
+    while t < 200u64 {
+        rigid_step(mut wa, RAH_DT, rah_grav())
+        rigid_step(mut wb, RAH_DT, rah_grav())
+        let b1 = wa.bodies[0]
+        let b2 = wb.bodies[0]
+        if (b1.pos.x != b2.pos.x) || (b1.pos.y != b2.pos.y) || (b1.pos.z != b2.pos.z) { same = false }
+        if (b1.lin_vel.x != b2.lin_vel.x) || (b1.ang_vel.z != b2.ang_vel.z) { same = false }
+        if b1.sleeping != b2.sleeping { same = false }
+        t = t + 1u64
+    }
+    assert same
+    assert rigid_states_equal(wa, wb)
+    // Rebuilt-hull bit-identity: a fresh import-seam record builds identical
+    // contacts at the same pose.
+    let h1 = rah_cube_hull()
+    let h2 = rah_cube_hull()
+    let w1 = rigid_world_new()
+    assert rigid_add_static(mut w1, rah_unit_aabb())
+    w1.hull_aabbs_mp = true
+    assert rigid_add_hull(mut w1, 1u64, v3(0.7f32, 1.6f32, 0.0f32), h1, 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let w2 = rigid_world_new()
+    assert rigid_add_static(mut w2, rah_unit_aabb())
+    w2.hull_aabbs_mp = true
+    assert rigid_add_hull(mut w2, 1u64, v3(0.7f32, 1.6f32, 0.0f32), h2, 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let c1 = Vec.new<RbContact>()
+    rb_build_contacts(mut w1, mut c1)
+    let c2 = Vec.new<RbContact>()
+    rb_build_contacts(mut w2, mut c2)
+    assert c1.len() == c2.len()
+    let ci = 0u64
+    while ci < c1.len() {
+        assert c1[ci].kind == c2[ci].kind
+        assert c1[ci].n_pts == c2[ci].n_pts
+        assert c1[ci].fid == c2[ci].fid
+        let pi = 0u64
+        while pi < c1[ci].n_pts {
+            assert c1[ci].pts[pi].x == c2[ci].pts[pi].x
+            assert c1[ci].pts[pi].y == c2[ci].pts[pi].y
+            assert c1[ci].pts[pi].z == c2[ci].pts[pi].z
+            assert c1[ci].pens[pi] == c2[ci].pens[pi]
+            assert c1[ci].feat[pi] == c2[ci].feat[pi]
+            pi = pi + 1u64
+        }
+        ci = ci + 1u64
+    }
+}
+
+test "rigid hullaabbmp: static removal purges and remaps the kind-18 cache records (the B9 purge's kind-18 disjunct)" {
+    // The routing-audit edit's tooth (T4): kind 18's partner code (256+s)
+    // references the REMOVABLE w.statics lane - the B9 purge/remap gate joins
+    // kinds 5/8/15 in admitting it. Without the disjunct, removing a static
+    // would leave a stale kind-18 record behind. Pinned directly: two hulls on
+    // two slabs land and cache (flag ON); removing the LOWER-index slab drops
+    // its record AND shifts the survivor's code down (257 -> 256); removing the
+    // survivor's body drops its record (the generic body-index lane).
+    let w = rigid_world_new()
+    assert rigid_add_static(mut w, rah_big_slab())
+    assert rigid_add_static(mut w, AABB3 { min: v3(10.0f32, -1.0f32, -4.0f32), max: v3(18.0f32, 1.0f32, 4.0f32) })
+    w.static_friction = 0.5f32
+    w.hull_aabbs_mp = true
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_hull(mut w, 2u64, v3(14.0f32, 3.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    let both = false
+    while (t < 120u64) && (!both) {
+        rigid_step(mut w, RAH_DT, rah_grav())
+        if w.last_contacts >= 2u64 { both = true }
+        t = t + 1u64
+    }
+    assert both
+    let n18 = 0u64
+    let ci = 0u64
+    while ci < w.cache.len() {
+        if w.cache[ci].kind == RB_KIND_HULL_AABB_MP { n18 = n18 + 1u64 }
+        ci = ci + 1u64
+    }
+    assert n18 == 2u64
+    // Remove slab 0 (rs = 0): hull-1's record (code 256, si == rs) DROPS;
+    // hull-2's record (code 257, si > rs) REMAPS to 256 (slab B's new index).
+    assert rigid_remove_static(mut w, 0u64)
+    let n18b = 0u64
+    let survivor_fid = 0u64
+    let ci2 = 0u64
+    while ci2 < w.cache.len() {
+        if w.cache[ci2].kind == RB_KIND_HULL_AABB_MP {
+            n18b = n18b + 1u64
+            survivor_fid = w.cache[ci2].fid
+        }
+        ci2 = ci2 + 1u64
+    }
+    assert n18b == 1u64
+    // Hull 2 = body index 1; the remapped code points at slab B's new index 0.
+    assert survivor_fid == 1u64 * 1024u64 + 256u64
+    // Remove hull body id 2 (index 1): its record drops via the generic
+    // body-index lane (ai == ri) - zero kind-18 records remain.
+    assert rigid_remove_body(mut w, 2u64)
+    let n18c = 0u64
+    let ci3 = 0u64
+    while ci3 < w.cache.len() {
+        if w.cache[ci3].kind == RB_KIND_HULL_AABB_MP { n18c = n18c + 1u64 }
+        ci3 = ci3 + 1u64
+    }
+    assert n18c == 0u64
+}
+
+test "rigid hullaabbmp: property sweep - a fixed-seed config family through the wired lane stays sane" {
+    // The property contract: a deterministic LCG config family (hull spawns
+    // around the unit-cube AABB, flag ON) - every BUILT contact is sane (kind
+    // 18, n_pts 1..4, unit normal, pens >= 0, anchors within the expanded
+    // bounds); far configs reject (the broadphase is sound). The kernel stays
+    // pure, so this pins the wired lane's output contract over a spread of
+    // poses, not just the golden scenes.
+    let aabb = rah_unit_aabb()
+    let cloud = rah_cloud(40u64, 91004u64)
+    let i = 0u64
+    let built = 0u64
+    while i < cloud.len() {
+        let off = cloud[i]
+        let w = rigid_world_new()
+        assert rigid_add_static(mut w, aabb)
+        w.hull_aabbs_mp = true
+        // Spawn the hull center offset by the cloud point (scaled) + a base
+        // height; some configs separate (reject), some penetrate (build).
+        let sx = 0.7f32 + off.x * 1.5f32
+        let sy = 1.6f32 + off.y * 1.0f32
+        let sz = off.z * 1.5f32
+        assert rigid_add_hull(mut w, 1u64, v3(sx, sy, sz), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        let cs = Vec.new<RbContact>()
+        rb_build_contacts(mut w, mut cs)
+        let ci = 0u64
+        while ci < cs.len() {
+            let c = cs[ci]
+            assert c.kind == RB_KIND_HULL_AABB_MP
+            assert c.n_pts >= 1u64 && c.n_pts <= 4u64
+            // Unit normal (the kernel's contract).
+            let n2 = v3_dot(c.n, c.n)
+            assert rah_close(n2, 1.0f32, 1.0e-3f32)
+            let pi = 0u64
+            while pi < c.n_pts {
+                assert c.pens[pi] >= 0.0f32
+                // Anchors within the AABB expanded by the hull bound (~1.73).
+                assert c.pts[pi].x > -3.0f32 && c.pts[pi].x < 3.0f32
+                assert c.pts[pi].y > -3.0f32 && c.pts[pi].y < 3.0f32
+                assert c.pts[pi].z > -3.0f32 && c.pts[pi].z < 3.0f32
+                pi = pi + 1u64
+            }
+            built = built + 1u64
+            ci = ci + 1u64
+        }
+        i = i + 1u64
+    }
+    // Non-vacuity: the family builds a meaningful number of contacts.
+    assert built >= 5u64
+    // Far configs reject: a hull far above builds nothing (broadphase sound).
+    let wf = rigid_world_new()
+    assert rigid_add_static(mut wf, aabb)
+    wf.hull_aabbs_mp = true
+    assert rigid_add_hull(mut wf, 1u64, v3(0.0f32, 50.0f32, 0.0f32), rah_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let csf = Vec.new<RbContact>()
+    rb_build_contacts(mut wf, mut csf)
+    assert csf.len() == 0u64
+}
