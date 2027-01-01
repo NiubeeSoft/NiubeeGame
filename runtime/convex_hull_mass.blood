@@ -1,0 +1,326 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Convex-hull mass properties (Arc B deepening part 67, W1 dynamic-hull
+// foundation wave): volume / centroid / inertia-tensor integrals over a
+// ConvexHull's closed triangulated surface - the numerics that turn an
+// imported mesh into a DYNAMIC rigid body (RB_SHAPE_HULL).
+//
+// WHY THIS EXISTS: the R201 refined design spec (docs/design-spec-dynamic-
+// hull-r66.md, §4.1) locked the signed-tetrahedron-fan algorithm as the
+// highest-uncertainty piece of the dynamic-hull ladder and decomposed it as
+// wave W1 - "the cheapest de-risking step (provably neutral, lands the
+// highest-uncertainty numerics, zero frozen-lane contact)". This file IS
+// that numerics: additive by construction (new file, zero callers until
+// rigid_add_hull wires it), pure f32, NO transcendentals (the capsule-
+// inertia precedent), deterministic (fixed face-array order, fixed vertex
+// index order, no hash traversal, no unstable sorts).
+//
+// ALGORITHM (Mirtich-style signed-tet fan, spec §4.1 locked):
+//   1. Reference point o = average of the pt_n vertices (interior for any
+//      full-dimensional hull; the decomposition identity holds for ANY
+//      reference point, interiority only motivates the choice).
+//   2. For each face f IN ARRAY ORDER: triangle (a, b, c) = (pts[ia],
+//      pts[ib], pts[ic]); u = a-o, v = b-o, w = c-o; signed tet volume
+//      t = det(u, v, w) / 6 (outward CCW winding from hull_build makes
+//      t > 0 the norm for interior o - verified on the unit-cube golden).
+//   3. Per-tet second-moment tensor about o, derived from the barycentric
+//      identity integral(lam_i * lam_j dV) = V*(1 + delta_ij)/20 over the
+//      unit-corner tet (x = lam1*u + lam2*v + lam3*w):
+//        C_t = (t/20) * [ (u+v+w)(u+v+w)^T + u*u^T + v*v^T + w*w^T ]
+//      Verified against the known unit-tet values: integral(x^2) = 1/60
+//      = V/10 (diagonal slots get the factor 2 from uu^T + (sum)(sum)^T),
+//      integral(xy) = 1/120 = V/20 (off-diagonal slots get 1).
+//   4. Accumulate V = sum(t), S1 = sum(t*(u+v+w)/4) (first moment; the
+//      tet centroid is o + (u+v+w)/4), C = sum(C_t). SIGN NORMALIZATION:
+//      if V < 0, negate ALL accumulated quantities ONCE (deterministic
+//      winding normalization for hand-built flipped records; hull_build's
+//      outward winding makes V > 0 the norm).
+//   5. Centroid m = o + S1 / V (S1 accumulates the first moment ABOUT o,
+//      i.e. S1 = V*(m - o) - the reference-point trap the translated-cube
+//      witness pins). Inertia about o: I_o = tr(C)*Id - C. Parallel-axis
+//      shift to the centroid with d = o - m: I_c = I_o - V*(|d|^2*Id -
+//      d*d^T). Density scaling: I_mass = (mass/V) * I_c.
+//   6. PRINCIPAL-ALIGNMENT GATE (v1 scope restriction, spec §4.1 step 6):
+//      refuse .None when max|offdiag(I_mass)| > HULL_MASS_ALIGN_EPS *
+//      max(diag(I_mass)). The engine's diagonal-inertia invariant (the
+//      whole solver assumes a DIAGONAL local tensor - rb_inv_inertia_apply
+//      consumes Vec3 diagonals only) cannot be honored for a misaligned
+//      hull without eigen-alignment (W5) or full-tensor solver surgery
+//      (rejected - hottest frozen path). Cubes/boxes/regular-tetrahedra/
+//      octahedra and any hull with three orthogonal symmetry planes through
+//      the centroid pass trivially (their tensors are isotropic or axis-
+//      diagonal in EVERY such frame - zero off-diagonals). Imported
+//      asymmetric meshes are refused fail-closed with a documented
+//      remediation (pre-rotate the mesh into its principal frame, or land
+//      W5) - a scope marker, inverted by W5 in the sanctioned family.
+//   7. inv_inertia = (1/I_mass.xx, 1/I_mass.yy, 1/I_mass.zz); fail-closed
+//      outside the documented absolute diagonal band. bound_radius = max
+//      |pt - m| over vertices (the CCD rotational term's conservative
+//      radius - CENTROID-relative, see the note below); min_extent = min
+//      AABB extent of the vertex cloud (the CCD min-feature consumer,
+//      translation-invariant, gated > 0 by its reader exactly like
+//      rb_ccd_min_feature).
+//
+// BOUND-RADIUS READING (documented refinement of the spec's "|pt - o|"):
+//   spec §4.1 step 7 writes bound_radius = max|pt - o|; §4.2 locks the
+//   storage frame as CENTROID-SHIFTED (body.pos = center of mass) and the
+//   stated purpose is the CCD ROTATIONAL term, which bounds surface-point
+//   travel |omega| * (distance FROM THE COM). The two readings coincide
+//   whenever o = m - every symmetric hull the v1 gate accepts (three
+//   orthogonal symmetry planes force both to the symmetry center) - but
+//   centroid-relative is the sound reading in general, so this module
+//   returns max|pt - m|. For every witness hull here (cube, regular tet,
+//   slab: o = m by symmetry) the two readings are bit-identical.
+//
+// EPSILON POLICY (documented, absolute bands; the unit-scale assumption
+// mirrors HULL_VIOL_EPS in convex_hull.blood):
+//   - HULL_MASS_MIN_VOLUME: accumulated |V| below this band refuses .None
+//     (flat/degenerate hand-built records accumulate V ~ 0; any real hull
+//     of extent >= 0.1 carries V >= ~1e-4, six orders above the band).
+//   - HULL_MASS_ALIGN_EPS: relative off-diagonal gate. Symmetric hulls'
+//     off-diagonals are rounding-level (measured <= ~1e-7 relative on the
+//     cube/tet/slab goldens); genuinely misaligned hulls (a non-isotropic
+//     block rotated past a few degrees) carry off-diagonals >= ~1e-2
+//     relative. 1e-4 sits two orders above the noise floor and two below
+//     the signal floor - pinned by the misalignment tooth witness.
+//   - HULL_MASS_MIN/MAX_DIAGONAL: the inverse lane stays finite and normal
+//     across the f32 range (1/[1e-30, 1e30] = [1e-30, 1e30]); physical
+//     hulls sit ~20 orders inside. Fail-closed outside the band.
+//
+// LIMITS (documented; later waves own these):
+//   - diagonal-local storage ONLY (the alignment gate enforces it; W5's
+//     eigen pre-rotation generalizes to asymmetric hulls),
+//   - no collision (W1 is ballistic/spin-only; contact lanes ride W2+),
+//   - hull_build/hull_of_mesh remain the ONLY sanctioned record producers
+//     (hand-built records reach the degeneracy bands, not past them).
+// ============================================================================
+
+/// Relative off-diagonal alignment gate (spec §4.1 step 6): refuse .None
+/// when max|offdiag(I_mass)| > HULL_MASS_ALIGN_EPS * max(diag(I_mass)).
+/// Derivation: symmetric-hull rounding residuals measure <= ~1e-7 relative
+/// (cube/tet/slab goldens); genuinely misaligned hulls carry >= ~1e-2
+/// relative off-diagonals (a non-isotropic block rotated 45 degrees yields
+/// (Izz-Iyy)/4 ~ 0.125 on the unit witnesses). 1e-4 separates the classes
+/// with two orders of margin on both sides.
+pub const HULL_MASS_ALIGN_EPS: f32 = 1.0e-4f32
+
+/// Absolute accumulated-volume band: |V| below this refuses .None (flat/
+/// degenerate hand-built records). Unit-scale assumption (mirrors
+/// HULL_VIOL_EPS); any real hull of extent >= 0.1 carries V >= ~1e-4.
+pub const HULL_MASS_MIN_VOLUME: f32 = 1.0e-12f32
+
+/// Absolute diagonal band for the inverse lane: I_mass diagonal components
+/// must land in [MIN, MAX] so 1/d stays finite and normal across f32
+/// (physical hulls sit ~20 orders inside; the band only catches numerical
+/// degeneracy and overflow-class garbage).
+pub const HULL_MASS_MIN_DIAGONAL: f32 = 1.0e-30f32
+pub const HULL_MASS_MAX_DIAGONAL: f32 = 1.0e30f32
+
+/// Mass properties of a convex hull at a caller-chosen mass (spec §4.1's
+/// HullMassProps): volume, centroid (INPUT-frame - the caller shifts the
+/// stored geometry by it so body.pos lands the center of mass, §4.2), the
+/// DIAGONAL inverse-inertia tensor in the aligned input frame (the engine's
+/// storage invariant), the COM-relative bounding radius (CCD rotational
+/// term) and the min AABB extent (CCD min feature). Obtained ONLY from
+/// hull_mass_props (fail-closed Option: degenerate/misaligned/non-positive-
+/// mass inputs refuse).
+@derive(Copy) pub struct HullMassProps {
+    /// Total volume (always > 0 after sign normalization; >= the min band).
+    pub volume: f32
+    /// Center of mass in the INPUT frame (the caller's spawn-shift anchor).
+    pub centroid: Vec3
+    /// Diagonal inverse-inertia tensor (1/I.xx, 1/I.yy, 1/I.zz) in the
+    /// aligned INPUT frame - drop-in for RbBody.inv_inertia once the
+    /// geometry is centroid-shifted (§4.2 semantics).
+    pub inv_inertia: Vec3
+    /// Max distance from the CENTROID to a vertex (COM-relative; the CCD
+    /// rotational term's conservative radius - see the banner's note).
+    pub bound_radius: f32
+    /// Min AABB extent of the vertex cloud (translation-invariant; the
+    /// CCD min-feature consumer gates > 0 exactly like rb_ccd_min_feature).
+    pub min_extent: f32
+}
+
+/// Mass properties of a built convex hull at the given mass (fail-closed
+/// Option). Gates, in order: mass > 0 (the `!(x > 0)` idiom also refuses
+/// NaN); non-empty record (pt_n/face_n > 0 - hull_build never produces
+/// those, hand-built records could); accumulated volume >= the min band
+/// (after one deterministic sign normalization); the principal-alignment
+/// gate (the v1 diagonal-storage invariant); the diagonal band for the
+/// inverse lane. Pure function of the input bits - identical inputs produce
+/// bit-identical outputs (the double-call witness pins this). See the
+/// module banner for the full algorithm + derivations.
+pub fn hull_mass_props(h: ConvexHull, mass: f32) -> Option<HullMassProps> {
+    // ---- fail-closed input gates ----
+    if !(mass > 0.0f32) { return .None }
+    if (h.pt_n == 0u64) || (h.face_n == 0u64) { return .None }
+    // ---- step 1: reference point o = vertex average (fixed index order) ----
+    let sx = 0.0f32
+    let sy = 0.0f32
+    let sz = 0.0f32
+    let i = 0u64
+    while i < h.pt_n {
+        let p = h.pts[i]
+        sx = sx + p.x
+        sy = sy + p.y
+        sz = sz + p.z
+        i = i + 1u64
+    }
+    let ninv = 1.0f32 / h.pt_n.to_f32()
+    let o = v3(sx * ninv, sy * ninv, sz * ninv)
+    // ---- steps 2-4: signed-tet fan accumulation (FACE ARRAY ORDER) ----
+    // C is symmetric; the six unique components carry the full tensor (the
+    // mirrored products are IEEE-commutative, so the symmetry is exact).
+    let vol = 0.0f32
+    let s1x = 0.0f32
+    let s1y = 0.0f32
+    let s1z = 0.0f32
+    let cxx = 0.0f32
+    let cyy = 0.0f32
+    let czz = 0.0f32
+    let cxy = 0.0f32
+    let cxz = 0.0f32
+    let cyz = 0.0f32
+    let f = 0u64
+    while f < h.face_n {
+        let fc = h.faces[f]
+        let pa = h.pts[fc.ia]
+        let pb = h.pts[fc.ib]
+        let pc = h.pts[fc.ic]
+        let u = v3_sub(pa, o)
+        let v = v3_sub(pb, o)
+        let w = v3_sub(pc, o)
+        // Signed tet volume t = det(u, v, w) / 6 (o, a, b, c fan).
+        let det = v3_dot(u, v3_cross(v, w))
+        let t = det / 6.0f32
+        vol = vol + t
+        // First moment: the tet centroid is o + (u+v+w)/4, so its first
+        // moment about o is t * (u+v+w) / 4.
+        let svx = u.x + v.x + w.x
+        let svy = u.y + v.y + w.y
+        let svz = u.z + v.z + w.z
+        let q = t * 0.25f32
+        s1x = s1x + q * svx
+        s1y = s1y + q * svy
+        s1z = s1z + q * svz
+        // Second moment about o: C_t = (t/20) * [ss^T + uu^T + vv^T + ww^T]
+        // (the barycentric identity's 1/20; the 0.05f32 literal is the
+        // nearest f32 to 1/20 - the same constant every tet contributes,
+        // so the rounding is systematic and deterministic).
+        let k = t * 0.05f32
+        cxx = cxx + k * (svx * svx + u.x * u.x + v.x * v.x + w.x * w.x)
+        cyy = cyy + k * (svy * svy + u.y * u.y + v.y * v.y + w.y * w.y)
+        czz = czz + k * (svz * svz + u.z * u.z + v.z * v.z + w.z * w.z)
+        cxy = cxy + k * (svx * svy + u.x * u.y + v.x * v.y + w.x * w.y)
+        cxz = cxz + k * (svx * svz + u.x * u.z + v.x * v.z + w.x * w.z)
+        cyz = cyz + k * (svy * svz + u.y * u.z + v.y * v.z + w.y * w.z)
+        f = f + 1u64
+    }
+    // ---- sign normalization (ONE deterministic flip for flipped windings) ----
+    if vol < 0.0f32 {
+        vol = -vol
+        s1x = -s1x
+        s1y = -s1y
+        s1z = -s1z
+        cxx = -cxx
+        cyy = -cyy
+        czz = -czz
+        cxy = -cxy
+        cxz = -cxz
+        cyz = -cyz
+    }
+    // ---- degeneracy band (post-normalization vol >= 0; NaN refuses) ----
+    if !(vol >= HULL_MASS_MIN_VOLUME) { return .None }
+    // ---- step 5: centroid + inertia chain ----
+    // Centroid RECONSTRUCTION (the reference-point trap, pinned by the
+    // translated-cube witness): S1 accumulates the first moment ABOUT o,
+    // i.e. S1 = V*(m - o), so the true centroid is m = o + S1/V - NOT
+    // S1/V alone (that residual is zero ONLY for o-centered hulls; a
+    // translated hull would report a bogus centroid AND a bogus bounding
+    // radius - the exact bug class R190's swapped-barycentric catch pins).
+    let mc = v3(o.x + s1x / vol, o.y + s1y / vol, o.z + s1z / vol)
+    let trc = cxx + cyy + czz
+    // Inertia about o: I_o = tr(C)*Id - C.
+    let io_xx = trc - cxx
+    let io_yy = trc - cyy
+    let io_zz = trc - czz
+    let io_xy = -cxy
+    let io_xz = -cxz
+    let io_yz = -cyz
+    // Parallel-axis shift to the centroid: I_c = I_o - V*(|d|^2*Id - dd^T)
+    // with d = o - m the reference-point offset (NOT m itself - the shift
+    // runs FROM the centroid TO the reference point). Off-diagonal:
+    // (|d|^2*Id - dd^T).xy = -d.x*d.y, hence the PLUS terms.
+    let dx = o.x - mc.x
+    let dy = o.y - mc.y
+    let dz = o.z - mc.z
+    let d2 = dx * dx + dy * dy + dz * dz
+    let ic_xx = io_xx - vol * (d2 - dx * dx)
+    let ic_yy = io_yy - vol * (d2 - dy * dy)
+    let ic_zz = io_zz - vol * (d2 - dz * dz)
+    let ic_xy = io_xy + vol * dx * dy
+    let ic_xz = io_xz + vol * dx * dz
+    let ic_yz = io_yz + vol * dy * dz
+    // Density scaling: I_mass = (mass/V) * I_c.
+    let d = mass / vol
+    let ix_x = d * ic_xx
+    let ix_y = d * ic_yy
+    let ix_z = d * ic_zz
+    let ix_xy = d * ic_xy
+    let ix_xz = d * ic_xz
+    let ix_yz = d * ic_yz
+    // ---- step 6: principal-alignment gate (v1 diagonal-storage invariant) ----
+    let off_a = std.f32.abs(ix_xy)
+    let off_b = std.f32.abs(ix_xz)
+    let off_c = std.f32.abs(ix_yz)
+    let off_max = if off_a > off_b { if off_a > off_c { off_a } else { off_c } } else { if off_b > off_c { off_b } else { off_c } }
+    let diag_a = std.f32.abs(ix_x)
+    let diag_b = std.f32.abs(ix_y)
+    let diag_c = std.f32.abs(ix_z)
+    let diag_max = if diag_a > diag_b { if diag_a > diag_c { diag_a } else { diag_c } } else { if diag_b > diag_c { diag_b } else { diag_c } }
+    if off_max > HULL_MASS_ALIGN_EPS * diag_max { return .None }
+    // ---- step 7: inverse lane (absolute band) + radii ----
+    if !(ix_x >= HULL_MASS_MIN_DIAGONAL) || !(ix_x <= HULL_MASS_MAX_DIAGONAL) { return .None }
+    if !(ix_y >= HULL_MASS_MIN_DIAGONAL) || !(ix_y <= HULL_MASS_MAX_DIAGONAL) { return .None }
+    if !(ix_z >= HULL_MASS_MIN_DIAGONAL) || !(ix_z <= HULL_MASS_MAX_DIAGONAL) { return .None }
+    let inv_x = 1.0f32 / ix_x
+    let inv_y = 1.0f32 / ix_y
+    let inv_z = 1.0f32 / ix_z
+    // bound_radius: max |pt - mc| (CENTROID-relative; squared comparison -
+    // sqrt is monotone, so the argmax is identical and one sqrt suffices).
+    let br2 = 0.0f32
+    let j = 0u64
+    while j < h.pt_n {
+        let dp = v3_sub(h.pts[j], mc)
+        let d2p = v3_dot(dp, dp)
+        if d2p > br2 { br2 = d2p }
+        j = j + 1u64
+    }
+    let bound_radius = std.f32.sqrt(br2)
+    // min_extent: min AABB extent of the vertex cloud (translation-
+    // invariant; computed on the INPUT vertices - the caller's centroid
+    // shift cannot change an extent).
+    let mnx = 1.0e30f32
+    let mny = 1.0e30f32
+    let mnz = 1.0e30f32
+    let mxx = -1.0e30f32
+    let mxy = -1.0e30f32
+    let mxz = -1.0e30f32
+    let k2 = 0u64
+    while k2 < h.pt_n {
+        let p = h.pts[k2]
+        if p.x < mnx { mnx = p.x }
+        if p.y < mny { mny = p.y }
+        if p.z < mnz { mnz = p.z }
+        if p.x > mxx { mxx = p.x }
+        if p.y > mxy { mxy = p.y }
+        if p.z > mxz { mxz = p.z }
+        k2 = k2 + 1u64
+    }
+    let ex = mxx - mnx
+    let ey = mxy - mny
+    let ez = mxz - mnz
+    let min_extent = std.f32.min(std.f32.min(ex, ey), ez)
+    return .Some(HullMassProps { volume: vol, centroid: mc, inv_inertia: v3(inv_x, inv_y, inv_z), bound_radius: bound_radius, min_extent: min_extent })
+}

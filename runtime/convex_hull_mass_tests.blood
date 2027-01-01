@@ -1,0 +1,450 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the convex-hull mass properties (runtime/
+// convex_hull_mass.blood, Arc B deepening part 67 W1 dynamic-hull foundation
+// wave). The spec (docs/design-spec-dynamic-hull-r66.md §4.1) names these
+// goldens as the de-risking core of W1 - the highest-uncertainty numerics of
+// the dynamic-hull ladder, pinned against INDEPENDENT derivations:
+//   - UNIT CUBE [-1,1]^3 golden: I = (2/3)*m per axis, CROSS-CHECKED against
+//     the existing rigid_add_box formula (two independent derivations must
+//     agree - the box lane's closed form vs the tet-fan integral).
+//   - REGULAR TETRAHEDRON: isotropic inverse inertia (the tetrahedral
+//     symmetry group forces an isotropic tensor; inv = 2.5 at m=1, derived
+//     via integral(r^2 dV) = (V/20)*sum|vi|^2 for a centroid-at-origin
+//     tetrahedron - Monte-Carlo cross-checked during development).
+//   - SLAB LIMIT: thin plate recovers the thin-plate moments (I_perp ->
+//     m*b^2/12 in-plane, I_axis -> m*(a^2+b^2)/12 normal).
+//   - SQUARE PYRAMID: the PARALLEL-AXIS witness - the only golden hull with
+//     o != m (vertex average z=0.4 vs volume centroid z=0.5), so a missing
+//     parallel-axis shift FIRES it (exact rationals: I = (7/20, 7/20, 2/5),
+//     inv = (20/7, 20/7, 5/2); the z-shift is invisible in the zz slot -
+//     (|d|^2*Id - dd^T)_zz = 0 for d along z - so the tooth pins xx/yy).
+//   - MISALIGNMENT TOOTH: a non-isotropic block rotated 45 degrees about X
+//     carries Iyz = (Izz-Iyy)/4 ~ 0.125 >> eps*max(diag) -> .None; the
+//     UNROTATED control passes (the gate discriminates rotation, not shape).
+//   - TRANSLATION COVARIANCE: the reference-point trap witness (the bug it
+//     caught during development: S1 = V*(m-o), so m = o + S1/V - returning
+//     S1/V alone is bit-harmless for the inertia chain (only quadratic forms
+//     of the offset enter) but corrupts the centroid field AND the bounding
+//     radius for any translated hull; this witness pins BOTH faces).
+//   - DETERMINISM: double-call + double-build element-wise BIT-identical.
+//   - FAIL-CLOSED: null/flat hand-built records, non-positive and NaN mass.
+// All bands are measured-or-derived with in-comment provenance (f32 literal
+// honesty); exact-geometry values pin tightly, f32-integral residuals carry
+// derivation bands.
+// ============================================================================
+
+const HMT_FACE_ZERO: HullFace = HullFace {
+    n: v3(0.0f32, 0.0f32, 0.0f32),
+    d: 0.0f32,
+    ia: 0u64,
+    ib: 0u64,
+    ic: 0u64,
+}
+
+const HMT_HULL_ZERO: ConvexHull = ConvexHull {
+    pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+    pt_n: 0u64,
+    faces: [HMT_FACE_ZERO; 512],
+    face_n: 0u64,
+}
+
+fn hmt_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Unit-cube hull via the IMPORT seam (mesh_cube -> hull_of_mesh): the same
+/// path an imported mesh rides, so the goldens witness the production record
+/// shape (8 extreme verts / 12 triangles after dedup).
+fn hmt_cube_hull() -> ConvexHull {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let ho = hull_of_mesh(m)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return HMT_HULL_ZERO
+}
+
+/// Regular tetrahedron inscribed in [-1,1]^3 at alternating corners: edge
+/// s = 2*sqrt(2) (s^2 = 8 EXACTLY), centroid at the origin, isotropic
+/// inertia tensor (tetrahedral symmetry).
+fn hmt_tet_hull() -> ConvexHull {
+    let pts = Vec.new<Vec3>()
+    pts.push(v3(1.0f32, 1.0f32, 1.0f32))
+    pts.push(v3(1.0f32, -1.0f32, -1.0f32))
+    pts.push(v3(-1.0f32, 1.0f32, -1.0f32))
+    pts.push(v3(-1.0f32, -1.0f32, 1.0f32))
+    let ho = hull_build(pts)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return HMT_HULL_ZERO
+}
+
+/// Thin slab: x,y in {-1,1}, z in {-thick, +thick} (full thickness 2*thick).
+fn hmt_slab_hull(thick: f32) -> ConvexHull {
+    let pts = Vec.new<Vec3>()
+    let i = 0u64
+    while i < 8u64 {
+        let x = if (i & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let y = if (i & 2u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let z = if (i & 4u64) == 0u64 { -thick } else { thick }
+        pts.push(v3(x, y, z))
+        i = i + 1u64
+    }
+    let ho = hull_build(pts)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return HMT_HULL_ZERO
+}
+
+/// Square pyramid: base [-1,1]^2 at z=0, apex (0,0,2). The parallel-axis
+/// witness: vertex average o = (0,0,0.4) != volume centroid m = (0,0,0.5)
+/// (h/4 from the base), mirror symmetries x/y keep the tensor diagonal.
+fn hmt_pyramid_hull() -> ConvexHull {
+    let pts = Vec.new<Vec3>()
+    pts.push(v3(-1.0f32, -1.0f32, 0.0f32))
+    pts.push(v3(1.0f32, -1.0f32, 0.0f32))
+    pts.push(v3(1.0f32, 1.0f32, 0.0f32))
+    pts.push(v3(-1.0f32, 1.0f32, 0.0f32))
+    pts.push(v3(0.0f32, 0.0f32, 2.0f32))
+    let ho = hull_build(pts)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return HMT_HULL_ZERO
+}
+
+test "hull mass: unit cube golden I=(2/3)m per axis cross-checked against rigid_add_box" {
+    let h = hmt_cube_hull()
+    let mass = 1.0f32
+    let r = hull_mass_props(h, mass)
+    assert r.is_some()
+    if r is .Some(p) {
+        // Volume: side-2 cube => V = 8. MEASURED 7.999999 (f32 accumulation
+        // residual ~1e-6 relative over 12 signed-tet sums); band 1e-5.
+        assert hmt_close(p.volume, 8.0f32, 1.0e-5f32)
+        // Centroid at the origin by symmetry: MEASURED |c| <= 7.5e-9
+        // (rounding-level); band 1e-6.
+        assert std.f32.abs(p.centroid.x) < 1.0e-6f32
+        assert std.f32.abs(p.centroid.y) < 1.0e-6f32
+        assert std.f32.abs(p.centroid.z) < 1.0e-6f32
+        // GOLDEN (independent derivation 1 - closed form): solid cube full
+        // side L=2: I = m*(L^2+L^2)/12 = 8m/12 = (2/3)m per axis => at m=1,
+        // inv = 3/2. MEASURED 1.4999994/1.4999994/1.4999995 (residual ~6e-7
+        // absolute from the 0.05f32 = fl(1/20) constant); band 1e-5.
+        assert hmt_close(p.inv_inertia.x, 1.5f32, 1.0e-5f32)
+        assert hmt_close(p.inv_inertia.y, 1.5f32, 1.0e-5f32)
+        assert hmt_close(p.inv_inertia.z, 1.5f32, 1.0e-5f32)
+        // GOLDEN (independent derivation 2 - the EXISTING engine formula):
+        // rigid_add_box stores inv_Ixx = 3/(m*(hy^2+hz^2)); at half=(1,1,1),
+        // m=1 that is 3/2. The two derivations (box closed form vs tet-fan
+        // volume integral) are independent code paths and MUST agree - the
+        // spec's cross-check mandate. Band 1e-5 (both sides' f32 residuals).
+        let w = rigid_world_new()
+        assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), mass, 0.0f32, 0.0f32, 1.0f32)
+        let bb = w.bodies[0]
+        assert hmt_close(p.inv_inertia.x, bb.inv_inertia.x, 1.0e-5f32)
+        assert hmt_close(p.inv_inertia.y, bb.inv_inertia.y, 1.0e-5f32)
+        assert hmt_close(p.inv_inertia.z, bb.inv_inertia.z, 1.0e-5f32)
+        // bound_radius = max |pt - centroid| = |(1,1,1)| = sqrt(3) =
+        // 1.7320508...; MEASURED 1.7320508 (exact to f32); band 1e-5.
+        assert hmt_close(p.bound_radius, 1.7320508f32, 1.0e-5f32)
+        // min_extent = AABB extent per axis = 2 (EXACT in f32 for +-1
+        // vertices); band 1e-6.
+        assert hmt_close(p.min_extent, 2.0f32, 1.0e-6f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull mass: regular tetrahedron is isotropic (inv = 2.5 at m=1)" {
+    let h = hmt_tet_hull()
+    let r = hull_mass_props(h, 1.0f32)
+    assert r.is_some()
+    if r is .Some(p) {
+        // Volume: cube [-1,1]^3 (V=8) minus four corner tets (legs 2, each
+        // V = 8/6): 8 - 32/6 = 16/6 = 8/3 = 2.6666667. MEASURED 2.6666667;
+        // band 1e-5.
+        assert hmt_close(p.volume, 2.6666667f32, 1.0e-5f32)
+        // Centroid = vertex average = origin (simplex identity; MEASURED
+        // exactly 0.0 on x); band 1e-6.
+        assert std.f32.abs(p.centroid.x) < 1.0e-6f32
+        assert std.f32.abs(p.centroid.y) < 1.0e-6f32
+        assert std.f32.abs(p.centroid.z) < 1.0e-6f32
+        // ISOTROPY GOLDEN (derivation, Monte-Carlo cross-checked during
+        // development): for a centroid-at-origin tetrahedron,
+        // integral(r^2 dV) = (V/20)*sum|vi|^2 (barycentric identity); here
+        // sum|vi|^2 = 12, V = 8/3 => integral = 1.6; I_axis = (2*rho/3)*
+        // integral with rho = m/V = 3/8 => I = 0.4*m => inv = 2.5. (Equivalently
+        // I = m*s^2/20 for edge s: s^2 = 8.) MEASURED 2.4999995 on ALL THREE
+        // slots (isotropic to f32); pairwise-equality band 1e-5, value band
+        // 1e-4 (the residual rides the 0.05f32 constant + the 8/3 division).
+        assert std.f32.abs(p.inv_inertia.x - p.inv_inertia.y) < 1.0e-5f32
+        assert std.f32.abs(p.inv_inertia.y - p.inv_inertia.z) < 1.0e-5f32
+        assert hmt_close(p.inv_inertia.x, 2.5f32, 1.0e-4f32)
+        assert hmt_close(p.inv_inertia.y, 2.5f32, 1.0e-4f32)
+        assert hmt_close(p.inv_inertia.z, 2.5f32, 1.0e-4f32)
+        // bound_radius = |(1,1,1)| = sqrt(3); min_extent = 2 per axis.
+        assert hmt_close(p.bound_radius, 1.7320508f32, 1.0e-5f32)
+        assert hmt_close(p.min_extent, 2.0f32, 1.0e-6f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull mass: thin slab recovers the thin-plate moments (slab limit)" {
+    // Slab: full sides a = b = 2, thickness c = 0.004 (z in +-0.002).
+    // Thin-plate limits (c -> 0): I_axis(z) = m*(a^2+b^2)/12 = 8m/12 =
+    // (2/3)m => inv_zz = 1.5; I_perp(x=y) = m*(b^2+c^2)/12 = m*(4+1.6e-5)/12
+    // = 0.3333347 => inv_xx = inv_yy = 2.9999880. MEASURED inv =
+    // (2.9999883, 2.999988, 1.5000001); bands 1e-4 (in-plane) / 1e-5 (axis).
+    let h = hmt_slab_hull(0.002f32)
+    let r = hull_mass_props(h, 1.0f32)
+    assert r.is_some()
+    if r is .Some(p) {
+        // Volume: 2 * 2 * 0.004 = 0.016 (EXACT in f32: all inputs are small
+        // binary fractions); band 1e-6.
+        assert hmt_close(p.volume, 0.016f32, 1.0e-6f32)
+        assert hmt_close(p.inv_inertia.x, 2.999988f32, 1.0e-4f32)
+        assert hmt_close(p.inv_inertia.y, 2.999988f32, 1.0e-4f32)
+        assert hmt_close(p.inv_inertia.z, 1.5f32, 1.0e-5f32)
+        // Slab character: the THIN axis carries the LARGER moment (smaller
+        // inverse) - the qualitative face of the limit.
+        assert p.inv_inertia.z < p.inv_inertia.x
+        assert p.inv_inertia.z < p.inv_inertia.y
+        // bound_radius = sqrt(1+1+0.002^2) = sqrt(2.000004) = 1.4142156...;
+        // MEASURED 1.414215; band 1e-5. min_extent = 0.004 (EXACT); band 1e-6.
+        assert hmt_close(p.bound_radius, 1.4142156f32, 1.0e-5f32)
+        assert hmt_close(p.min_extent, 0.004f32, 1.0e-6f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull mass: square pyramid parallel-axis witness (o != m, exact rationals)" {
+    // THE PARALLEL-AXIS TOOTH: the only golden hull whose vertex average
+    // o = (0,0,0.4) differs from its volume centroid m = (0,0,0.5) (pyramid
+    // centroid sits h/4 = 0.5 above the base; the vertex average is pulled
+    // down by the four base vertices). Exact rationals (independent
+    // Fraction-based tet decomposition, Monte-Carlo cross-checked):
+    //   V = 8/3, m = (0,0,0.5), I = (7/20, 7/20, 2/5), inv = (20/7, 20/7, 5/2)
+    //   = (2.8571429, 2.8571429, 2.5), bound_radius = 1.5 (EVERY vertex is
+    //   exactly 1.5 from the centroid), min_extent = 2.
+    // A MISSING parallel-axis shift would report I_o instead of I_c: with
+    // d = o - m = (0,0,-0.1), I_o,xx = I_c,xx + V*|d|^2_perp... concretely
+    // (|d|^2*Id - dd^T)_xx = 0.01 => I_o,xx = 0.35 + (8/3)*0.01 = 0.3766667
+    // => inv_xx = 2.6549 vs the correct 2.8571 - a 0.2 gap, 2000x the 1e-4
+    // band. NOTE the z-slot is BLIND to this shift ((|d|^2*Id - dd^T)_zz =
+    // 0.01 - 0.01 = 0 for d along z), so the tooth pins xx/yy.
+    let h = hmt_pyramid_hull()
+    let r = hull_mass_props(h, 1.0f32)
+    assert r.is_some()
+    if r is .Some(p) {
+        assert hmt_close(p.volume, 2.6666667f32, 1.0e-5f32)
+        // Centroid reconstruction (the reference-point trap face): m =
+        // (0,0,0.5), NOT the vertex average (0,0,0.4) and NOT S1/V alone.
+        assert hmt_close(p.centroid.x, 0.0f32, 1.0e-6f32)
+        assert hmt_close(p.centroid.y, 0.0f32, 1.0e-6f32)
+        assert hmt_close(p.centroid.z, 0.5f32, 1.0e-5f32)
+        assert hmt_close(p.inv_inertia.x, 2.8571429f32, 1.0e-4f32)
+        assert hmt_close(p.inv_inertia.y, 2.8571429f32, 1.0e-4f32)
+        assert hmt_close(p.inv_inertia.z, 2.5f32, 1.0e-4f32)
+        assert std.f32.abs(p.inv_inertia.x - p.inv_inertia.y) < 1.0e-5f32
+        // bound_radius = 1.5 EXACTLY (every vertex equidistant from the
+        // centroid - the pyramid's defining property); band 1e-5.
+        assert hmt_close(p.bound_radius, 1.5f32, 1.0e-5f32)
+        assert hmt_close(p.min_extent, 2.0f32, 1.0e-6f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull mass: misaligned hull refused fail-closed (alignment gate tooth)" {
+    // Box half-extents (1,1,0.5) - full sides (2,2,1): unrotated principal
+    // moments Ixx = Iyy = m/12*(4+1) = 5m/12, Izz = m/12*(4+4) = 2m/3 (the
+    // xy block is isotropic, the z block differs). Rotating 45 degrees about
+    // X mixes the NON-isotropic yz block: Iyz' = (Izz-Iyy)*sin*cos =
+    // (2/3-5/12)*0.5 = 0.125 >> HULL_MASS_ALIGN_EPS*max(diag) = 1e-4*(2/3)
+    // = 6.7e-5 -> the gate refuses (.None). The UNROTATED control passes:
+    // the gate discriminates ROTATION, not shape. (A cube would pass rotated
+    // about ANY axis - its tensor is isotropic - which is why the witness
+    // uses the non-cube box.)
+    let c = 0.70710678f32
+    let pts = Vec.new<Vec3>()
+    let i = 0u64
+    while i < 8u64 {
+        let x = if (i & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let y = if (i & 2u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let z = if (i & 4u64) == 0u64 { -0.5f32 } else { 0.5f32 }
+        // 45-degree rotation about X: (x, y*c - z*c, y*c + z*c).
+        pts.push(v3(x, y * c - z * c, y * c + z * c))
+        i = i + 1u64
+    }
+    let ho = hull_build(pts)
+    assert ho.is_some()
+    if ho is .Some(hu) {
+        let r = hull_mass_props(hu, 1.0f32)
+        assert r is .None
+    } else {
+        assert false
+    }
+    // Control: the SAME box unrotated passes the gate (diagonal tensor in
+    // the input frame - the aligned case the v1 storage invariant honors).
+    let pts2 = Vec.new<Vec3>()
+    let j = 0u64
+    while j < 8u64 {
+        let x = if (j & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let y = if (j & 2u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let z = if (j & 4u64) == 0u64 { -0.5f32 } else { 0.5f32 }
+        pts2.push(v3(x, y, z))
+        j = j + 1u64
+    }
+    let ho2 = hull_build(pts2)
+    assert ho2.is_some()
+    if ho2 is .Some(hu2) {
+        let r2 = hull_mass_props(hu2, 1.0f32)
+        assert r2.is_some()
+        if r2 is .Some(p2) {
+            // Ixx = Iyy = 5/12 => inv = 12/5 = 2.4; Izz = 2/3 => inv = 1.5.
+            assert hmt_close(p2.inv_inertia.x, 2.4f32, 1.0e-4f32)
+            assert hmt_close(p2.inv_inertia.y, 2.4f32, 1.0e-4f32)
+            assert hmt_close(p2.inv_inertia.z, 1.5f32, 1.0e-4f32)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "hull mass: degenerate records and non-positive mass refuse fail-closed" {
+    // Null record (hand-built; hull_build never produces it).
+    assert hull_mass_props(HMT_HULL_ZERO, 1.0f32) is .None
+    // FLAT hand-built record: four coplanar points (z=0) with arbitrary
+    // faces - every signed-tet determinant vanishes (all u/v/w have z=0),
+    // so V accumulates to 0 and the min-volume band refuses. (hull_build
+    // itself refuses coplanar inputs; only a hand-built record reaches here.)
+    // Zero-fill construction + element assignment (the fixed-array write
+    // pattern convex_hull.blood's compaction pass uses).
+    let flat = ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: 4u64,
+        faces: [HMT_FACE_ZERO; 512],
+        face_n: 4u64,
+    }
+    flat.pts[0] = v3(0.0f32, 0.0f32, 0.0f32)
+    flat.pts[1] = v3(1.0f32, 0.0f32, 0.0f32)
+    flat.pts[2] = v3(0.0f32, 1.0f32, 0.0f32)
+    flat.pts[3] = v3(1.0f32, 1.0f32, 0.0f32)
+    // Fill the four live faces referencing the coplanar points (indices stay
+    // in bounds; the mass path reads pts + ia/ib/ic only, never n/d).
+    let fi = 0u64
+    while fi < 4u64 {
+        let nw = HullFace {
+            n: v3(0.0f32, 0.0f32, 1.0f32),
+            d: 0.0f32,
+            ia: fi,
+            ib: (fi + 1u64) % 4u64,
+            ic: (fi + 2u64) % 4u64,
+        }
+        flat.faces[fi] = nw
+        fi = fi + 1u64
+    }
+    assert hull_mass_props(flat, 1.0f32) is .None
+    // Mass gates: zero, negative, and NaN all refuse (the `!(mass > 0)`
+    // idiom - NaN is the only value with !(x > 0) && !(x <= 0)).
+    let h = hmt_cube_hull()
+    assert hull_mass_props(h, 0.0f32) is .None
+    assert hull_mass_props(h, -1.0f32) is .None
+    let nan = std.f32.sqrt(-1.0f32)
+    assert hull_mass_props(h, nan) is .None
+    // A valid hull at a valid mass still passes (the refusals above are
+    // input-gated, not state-corrupting).
+    let rok = hull_mass_props(h, 1.0f32)
+    assert rok.is_some()
+}
+
+test "hull mass: double-call and double-build are element-wise bit-identical" {
+    // Determinism contract pinned directly: pure function of the input bits.
+    let h1 = hmt_cube_hull()
+    let h2 = hmt_cube_hull()
+    let r1 = hull_mass_props(h1, 2.5f32)
+    let r2 = hull_mass_props(h1, 2.5f32)
+    let r3 = hull_mass_props(h2, 2.5f32)
+    assert r1.is_some() && r2.is_some() && r3.is_some()
+    if r1 is .Some(a) && r2 is .Some(b) && r3 is .Some(c) {
+        // Double-call on the SAME record: every field bit-identical.
+        assert a.volume == b.volume
+        assert a.centroid.x == b.centroid.x
+        assert a.centroid.y == b.centroid.y
+        assert a.centroid.z == b.centroid.z
+        assert a.inv_inertia.x == b.inv_inertia.x
+        assert a.inv_inertia.y == b.inv_inertia.y
+        assert a.inv_inertia.z == b.inv_inertia.z
+        assert a.bound_radius == b.bound_radius
+        assert a.min_extent == b.min_extent
+        // Double-BUILD from identical input bits: same contract end-to-end.
+        assert a.volume == c.volume
+        assert a.centroid.x == c.centroid.x
+        assert a.centroid.y == c.centroid.y
+        assert a.centroid.z == c.centroid.z
+        assert a.inv_inertia.x == c.inv_inertia.x
+        assert a.inv_inertia.y == c.inv_inertia.y
+        assert a.inv_inertia.z == c.inv_inertia.z
+        assert a.bound_radius == c.bound_radius
+        assert a.min_extent == c.min_extent
+        // Mass scaling sanity at a non-unit mass: inv scales as 1/mass
+        // (I ~ m), so inv(2.5) = inv(1)/2.5 within the f32 residual.
+        let r_unit = hull_mass_props(h1, 1.0f32)
+        if r_unit is .Some(u) {
+            assert hmt_close(a.inv_inertia.x, u.inv_inertia.x / 2.5f32, 1.0e-5f32)
+            assert hmt_close(a.volume, u.volume, 1.0e-6f32)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "hull mass: translation covariance - inertia invariant, centroid follows" {
+    // THE REFERENCE-POINT TRAP WITNESS (caught the m = S1/V-vs-o+S1/V bug
+    // class during development): translating the hull moves o AND m together,
+    // so volume / inertia / radii / extents are INVARIANT (bit-identical on
+    // exact-integer geometry), while the centroid field FOLLOWS the
+    // translation exactly. A missing `o +` in the centroid reconstruction
+    // fails this witness on the centroid AND bound_radius faces (the inertial
+    // chain survives it - only quadratic forms of the offset enter there).
+    let m1 = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let m2 = mesh_cube(v3(5.0f32, -3.0f32, 2.0f32), 1.0f32)
+    let h1 = hull_of_mesh(m1)
+    let h2 = hull_of_mesh(m2)
+    assert h1.is_some() && h2.is_some()
+    if h1 is .Some(a) && h2 is .Some(b) {
+        let r1 = hull_mass_props(a, 1.0f32)
+        let r2 = hull_mass_props(b, 1.0f32)
+        assert r1.is_some() && r2.is_some()
+        if r1 is .Some(p1) && r2 is .Some(p2) {
+            // Invariant lanes: BIT-identical (exact-integer geometry: every
+            // intermediate is a small integer or an exact f32 fraction).
+            assert p1.volume == p2.volume
+            assert p1.inv_inertia.x == p2.inv_inertia.x
+            assert p1.inv_inertia.y == p2.inv_inertia.y
+            assert p1.inv_inertia.z == p2.inv_inertia.z
+            assert p1.bound_radius == p2.bound_radius
+            assert p1.min_extent == p2.min_extent
+            // Centroid follows the translation EXACTLY (MEASURED 5.0/-3.0/2.0
+            // bit-exact: the vertex sums cancel to exact integers).
+            assert p2.centroid.x == 5.0f32
+            assert p2.centroid.y == -3.0f32
+            assert p2.centroid.z == 2.0f32
+            // bound_radius stays sqrt(3) (NOT the world-origin distance
+            // |(6,-4,3)| = sqrt(61) = 7.81 - the bug's signature).
+            assert hmt_close(p2.bound_radius, 1.7320508f32, 1.0e-5f32)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}

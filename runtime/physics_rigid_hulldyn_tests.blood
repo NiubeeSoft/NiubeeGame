@@ -1,0 +1,559 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the Arc B deepening part 67 W1 slice: the
+// DYNAMIC-HULL FOUNDATION - an RB_SHAPE_HULL body that falls under gravity
+// and spins with its inertia-derived tensor, with NO collision (the spec's
+// docs/design-spec-dynamic-hull-r66.md §5 W1 wave: "mass properties +
+// RB_SHAPE_HULL body + ballistic/spin-oracle integration, NO collision").
+// Coverage:
+//   - BALLISTIC: exact semi-implicit-Euler closed form element-wise (the
+//     fixed suite's flight template extended to the hull shape), CCD gate
+//     idle (last_substeps == 1), zero contacts.
+//   - SPIN ORACLE: constant omega -> analytic exponential-map orientation
+//     (the free-flight spin-oracle regime the header documents: the
+//     exponential map is EXACT for piecewise-constant omega), omega torque-
+//     free bit-stable.
+//   - CENTROID-AT-POS: the stored hull is centroid-shifted (body.pos IS the
+//     center of mass, spec §4.2); add-time inverses match hull_mass_props
+//     bit-for-bit; the side-table radii/extents/AABB carry the derived values.
+//   - GROUND PASS-THROUGH (W1 SCOPE MARKER): a hull body falls through the
+//     ground plane bit-exactly on the pure ballistic curve (the ground build
+//     gate is shape-equality and never fires for shape 3). INVERTIBLE by W2
+//     (kind-14 hull-vs-ground lands the contact; this witness then becomes
+//     the rest/witness family's predecessor pin).
+//   - FAIL-CLOSED ADD MATRIX: capacity (bodies + hull_dyn), duplicate id,
+//     mass <= 0 / NaN, misaligned hull (alignment gate), degenerate record -
+//     every refusal leaves BOTH lanes unchanged (atomicity).
+//   - DETERMINISM: double-run element-wise identity + snapshot/restore
+//     round-trip carrying the hull_dyn lane + hull_idx field.
+//   - REMOVAL REMAP: hull_dyn record drop + survivor hull_idx shift riding
+//     the B9 compaction; non-hull removal leaves the lane untouched.
+//   - STATE_VEC: the conditional-append lane composition (hull bodies append
+//     4 lossy-fingerprint lanes; hull-less worlds keep the pinned layout).
+// HAZARD REGISTER (the W1 stage banner's pair-loop note, pinned here): these
+// witnesses NEVER pair a hull body with another dynamic body at close range
+// (the kind-6 else-branch reads degenerate fields until W2's skip gate); the
+// multi-hull/removal worlds keep centers >= 10 units apart, where the
+// degenerate kernel answers "separated" soundly (dist^2 > 0 = sr^2), and the
+// one stepped multi-hull witness asserts last_contacts == 0 as the pin.
+// ============================================================================
+
+const RHD_DT: f32 = 1.0f32 / 60.0f32
+
+// Flight closed-form band: the fixed suite's RBT_TOL_FLIGHT precedent (f32
+// accumulation over 120 incremental steps; MEASURED residual class ~1e-4).
+const RHD_TOL_FLIGHT: f32 = 1.0e-3f32
+
+// Quaternion band: the fixed suite's RBT_TOL_QUAT precedent (per-step
+// renormalization drift ~1e-7 over 60 steps; MEASURED class ~1e-6).
+const RHD_TOL_QUAT: f32 = 1.0e-4f32
+
+const RHD_FACE_ZERO: HullFace = HullFace {
+    n: v3(0.0f32, 0.0f32, 0.0f32),
+    d: 0.0f32,
+    ia: 0u64,
+    ib: 0u64,
+    ic: 0u64,
+}
+
+const RHD_HULL_ZERO: ConvexHull = ConvexHull {
+    pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+    pt_n: 0u64,
+    faces: [RHD_FACE_ZERO; 512],
+    face_n: 0u64,
+}
+
+fn rhd_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn rhd_grav() -> Vec3 {
+    return v3(0.0f32, -9.8f32, 0.0f32)
+}
+
+/// Unit-cube hull via the IMPORT seam (the production record shape).
+fn rhd_cube_hull() -> ConvexHull {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let ho = hull_of_mesh(m)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return RHD_HULL_ZERO
+}
+
+/// Regular tetrahedron (alternating cube corners): isotropic tensor, the
+/// spin-oracle's quality shape (every axis principal).
+fn rhd_tet_hull() -> ConvexHull {
+    let pts = Vec.new<Vec3>()
+    pts.push(v3(1.0f32, 1.0f32, 1.0f32))
+    pts.push(v3(1.0f32, -1.0f32, -1.0f32))
+    pts.push(v3(-1.0f32, 1.0f32, -1.0f32))
+    pts.push(v3(-1.0f32, -1.0f32, 1.0f32))
+    let ho = hull_build(pts)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return RHD_HULL_ZERO
+}
+
+/// Corner tetrahedron ((0,0,0)..(1,0,0)..(0,1,0)..(0,0,1)): the REFUSAL-face
+/// witness - its tensor is NOT diagonal in the input frame (off-diagonal
+/// integrals over the corner geometry), so the alignment gate refuses it at
+/// add time (the fail-closed matrix pins this).
+fn rhd_corner_tet_hull() -> ConvexHull {
+    let pts = Vec.new<Vec3>()
+    pts.push(v3(0.0f32, 0.0f32, 0.0f32))
+    pts.push(v3(1.0f32, 0.0f32, 0.0f32))
+    pts.push(v3(0.0f32, 1.0f32, 0.0f32))
+    pts.push(v3(0.0f32, 0.0f32, 1.0f32))
+    let ho = hull_build(pts)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return RHD_HULL_ZERO
+}
+
+/// Square pyramid (base [-1,1]^2 at z=0, apex (0,0,2)): the centroid-at-pos
+/// witness shape - volume centroid (0,0,0.5) != vertex average (0,0,0.4),
+/// mirror symmetries keep the tensor diagonal (the gate passes it).
+fn rhd_pyramid_hull() -> ConvexHull {
+    let pts = Vec.new<Vec3>()
+    pts.push(v3(-1.0f32, -1.0f32, 0.0f32))
+    pts.push(v3(1.0f32, -1.0f32, 0.0f32))
+    pts.push(v3(1.0f32, 1.0f32, 0.0f32))
+    pts.push(v3(-1.0f32, 1.0f32, 0.0f32))
+    pts.push(v3(0.0f32, 0.0f32, 2.0f32))
+    let ho = hull_build(pts)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return RHD_HULL_ZERO
+}
+
+/// Box half-extents (1,1,0.5) rotated 45 degrees about X: the MISALIGNED
+/// hull the alignment gate refuses (Iyz' = (Izz-Iyy)/4 ~ 0.125 >> eps*diag).
+fn rhd_misaligned_hull() -> ConvexHull {
+    let c = 0.70710678f32
+    let pts = Vec.new<Vec3>()
+    let i = 0u64
+    while i < 8u64 {
+        let x = if (i & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let y = if (i & 2u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let z = if (i & 4u64) == 0u64 { -0.5f32 } else { 0.5f32 }
+        pts.push(v3(x, y * c - z * c, y * c + z * c))
+        i = i + 1u64
+    }
+    let ho = hull_build(pts)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return RHD_HULL_ZERO
+}
+
+/// The determinism witness's shared builder (Blood has no local closures -
+/// the file-level helper is the deterministic construction path both worlds
+/// ride).
+fn rhd_build_flight_world() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    return w
+}
+
+test "rigid hulldyn: ballistic free flight matches the semi-implicit closed form element-wise" {
+    // The fixed suite's flight template (rigid: ballistic free flight) extended
+    // to the hull shape: the integration is shape-agnostic (spec §4.5), so the
+    // SAME closed forms must hold bit-class-identically. Non-zero initial
+    // velocity strengthens the witness (all three lanes move).
+    let w = rigid_world_new()
+    assert rigid_add_hull(mut w, 1u64, v3(1.0f32, 50.0f32, -3.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(3.0f32, -2.0f32, 4.0f32)
+    let g = rhd_grav()
+    let dt = RHD_DT
+    let n_steps = 120u64
+    let k = 0u64
+    while k <= n_steps {
+        let nf = k.to_f32()
+        // v_n = v0 + n*g*dt ; p_n = p0 + n*v0*dt + g*dt^2*n*(n+1)/2 (the
+        // discrete semi-implicit closed form, written WITHOUT reference to
+        // the kernel's incremental loop).
+        let vy = -2.0f32 + (-9.8f32) * dt * nf
+        let coef = (-9.8f32) * dt * dt * nf * (nf + 1.0f32) * 0.5f32
+        let px = 1.0f32 + 3.0f32 * dt * nf
+        let py = 50.0f32 + (-2.0f32) * dt * nf + coef
+        let pz = -3.0f32 + 4.0f32 * dt * nf
+        let b = w.bodies[0]
+        assert rhd_close(b.pos.x, px, RHD_TOL_FLIGHT)
+        assert rhd_close(b.pos.y, py, RHD_TOL_FLIGHT)
+        assert rhd_close(b.pos.z, pz, RHD_TOL_FLIGHT)
+        assert rhd_close(b.lin_vel.x, 3.0f32, RHD_TOL_FLIGHT)
+        assert rhd_close(b.lin_vel.y, vy, RHD_TOL_FLIGHT)
+        assert rhd_close(b.lin_vel.z, 4.0f32, RHD_TOL_FLIGHT)
+        if k < n_steps {
+            rigid_step(mut w, dt, g)
+            // The W1 scope face: no contacts anywhere (no ground/statics in
+            // this world) and the CCD gate IDLE (the hull contributes no
+            // rotational sweep term - shape-gated to BOX/CAPSULE - and no
+            // min feature). Checked POST-step (last_substeps reads 0 from
+            // construction until the first step writes it).
+            assert w.last_contacts == 0u64
+            assert w.last_substeps == 1u64
+        }
+        k = k + 1u64
+    }
+    // Shape/field sanity on the added body (the ballistic path above already
+    // proves the integration; these pin the add-time derivation).
+    let fb = w.bodies[0]
+    assert fb.shape == RB_SHAPE_HULL
+    assert fb.hull_idx == 0u64
+    assert fb.inv_mass == 1.0f32
+    // Cube-hull tensor: isotropic to f32 rounding (MEASURED slots within
+    // 1 ulp: 1.4999994/1.4999994/1.4999995 - the tet-fan integral's face-
+    // order residual, NOT the bit-uniform 3/(m*2h^2) of rigid_add_box's
+    // closed form). The solver's isotropic FAST PATH therefore may not fire
+    // bit-exactly here - the general diagonal path consumes the tensor
+    // correctly either way (both lanes are proven); band 1e-6 pins the
+    // isotropy class.
+    assert std.f32.abs(fb.inv_inertia.x - fb.inv_inertia.y) < 1.0e-6f32
+    assert std.f32.abs(fb.inv_inertia.y - fb.inv_inertia.z) < 1.0e-6f32
+}
+
+test "rigid hulldyn: spin oracle matches the analytic exponential-map orientation" {
+    // The free-flight spin-oracle regime (the header's scheme rationale):
+    // constant omega between impulses makes the per-step exponential map
+    // EXACT, so q_n = exp(0.5*omega*n*dt)(*)q_0 is a genuine analytic
+    // solution. omega = (0.6, 0.8, 0) has |omega| = 1.0 (clean total angle:
+    // 60 steps at dt=1/60 => 1.0 rad). Zero gravity via the step parameter
+    // (pure rotation - no linear kick to band).
+    let w = rigid_world_new()
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), rhd_tet_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let omega = v3(0.6f32, 0.8f32, 0.0f32)
+    w.bodies[0].ang_vel = omega
+    let n_steps = 60u64
+    let t = 0u64
+    while t < n_steps {
+        rigid_step(mut w, RHD_DT, v3(0.0f32, 0.0f32, 0.0f32))
+        // Torque-free: omega stays bit-stable (no contact, no damping).
+        let b = w.bodies[0]
+        assert b.ang_vel.x == omega.x && b.ang_vel.y == omega.y && b.ang_vel.z == omega.z
+        assert w.last_contacts == 0u64
+        assert w.last_substeps == 1u64
+        t = t + 1u64
+    }
+    // Analytic orientation: q_N = quat_from_axis_angle(omega, |omega|*N*dt)
+    // (*) q_0, q_0 = identity. Band: per-step renormalization drift ~1e-7
+    // over 60 steps (MEASURED class ~1e-6); RHD_TOL_QUAT carries margin.
+    let sb = w.bodies[0]
+    let wlen = v3_len(omega)
+    let q_an = quat_from_axis_angle(omega, wlen * n_steps.to_f32() * RHD_DT)
+    assert rhd_close(sb.orient.x, q_an.x, RHD_TOL_QUAT)
+    assert rhd_close(sb.orient.y, q_an.y, RHD_TOL_QUAT)
+    assert rhd_close(sb.orient.z, q_an.z, RHD_TOL_QUAT)
+    assert rhd_close(sb.orient.w, q_an.w, RHD_TOL_QUAT)
+    // The rotation is real (not a numerical no-op): the orientation moved.
+    // (The axis (0.6,0.8,0) has ZERO z-component, so orient.z stays ~0 -
+    // the x-face carries the motion: 0.6*sin(0.5) ~ 0.287.)
+    assert std.f32.abs(sb.orient.x) > 0.1f32
+    // Linear lane stayed put (zero velocity, zero gravity).
+    assert sb.pos.x == 0.0f32 && sb.pos.y == 0.0f32 && sb.pos.z == 0.0f32
+}
+
+test "rigid hulldyn: centroid-at-pos invariant and add-time derivation consistency" {
+    // Spec §4.2: the stored hull is CENTROID-SHIFTED so body.pos IS the
+    // center of mass. The SQUARE PYRAMID is the witness shape: its volume
+    // centroid (0,0,0.5) differs from its vertex average (0,0,0.4) - the
+    // shift is observable - AND it passes the alignment gate (mirror
+    // symmetries keep the tensor diagonal). NOTE the corner tetrahedron
+    // ((0,0,0)..(1,0,0)..) is deliberately NOT used here: its tensor is NOT
+    // diagonal in the input frame, so the alignment gate refuses it at add
+    // time (the fail-closed matrix below pins that refusal face). Spawn at
+    // (10,20,30), mass 2.
+    let h = rhd_pyramid_hull()
+    let mp = hull_mass_props(h, 2.0f32)
+    assert mp.is_some()
+    let w = rigid_world_new()
+    assert rigid_add_hull(mut w, 7u64, v3(10.0f32, 20.0f32, 30.0f32), h, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let b = w.bodies[0]
+    // body.pos IS the spawn point (the COM rides there).
+    assert b.pos.x == 10.0f32 && b.pos.y == 20.0f32 && b.pos.z == 30.0f32
+    assert b.shape == RB_SHAPE_HULL && b.hull_idx == 0u64
+    assert b.inv_mass == 0.5f32
+    // Add-time inverses match hull_mass_props BIT-FOR-BIT (the same call -
+    // rigid_add_hull stores p.inv_inertia verbatim).
+    if mp is .Some(p) {
+        assert b.inv_inertia.x == p.inv_inertia.x
+        assert b.inv_inertia.y == p.inv_inertia.y
+        assert b.inv_inertia.z == p.inv_inertia.z
+        // Mass-scaling sanity: I_mass = (mass/V)*I_c => inv(m=2) = inv(m=1)/2
+        // (inverse inertia scales INVERSELY with mass) within the f32 residual.
+        let mp1 = hull_mass_props(h, 1.0f32)
+        if mp1 is .Some(p1) {
+            assert rhd_close(p.inv_inertia.x, p1.inv_inertia.x / 2.0f32, 1.0e-4f32)
+            assert rhd_close(p.inv_inertia.z, p1.inv_inertia.z / 2.0f32, 1.0e-4f32)
+        }
+        // The side table carries the derived radii/extents.
+        assert w.hull_dyn.len() == 1u64
+        let hd = w.hull_dyn[0]
+        assert hd.bound_radius == p.bound_radius
+        assert hd.min_extent == p.min_extent
+        // The stored hull is centroid-shifted: pin the SHIFT VECTOR via the
+        // vertex average - shifted_avg = orig_avg - centroid. For the pyramid
+        // that is (0,0,0.4) - (0,0,0.5) = (0,0,-0.1): NOTE the vertex average
+        // is NOT the volume centroid for a non-simplex (the corner-tet trap
+        // during development), so the volume-centroid-at-origin invariant is
+        // pinned by the p2.centroid check below instead. Counts ride unchanged
+        // (the shift is a pure translation); band 1e-6.
+        assert hd.hull.pt_n == h.pt_n && hd.hull.face_n == h.face_n
+        let ax = 0.0f32
+        let ay = 0.0f32
+        let az = 0.0f32
+        let vi = 0u64
+        while vi < hd.hull.pt_n {
+            ax = ax + hd.hull.pts[vi].x
+            ay = ay + hd.hull.pts[vi].y
+            az = az + hd.hull.pts[vi].z
+            vi = vi + 1u64
+        }
+        let nn = hd.hull.pt_n.to_f32()
+        assert rhd_close(ax / nn, 0.0f32, 1.0e-6f32)
+        assert rhd_close(ay / nn, 0.0f32, 1.0e-6f32)
+        assert rhd_close(az / nn, -0.1f32, 1.0e-6f32)
+        // Local AABB of the shifted pyramid: x,y in [-1,1], z in [-0.5,1.5]
+        // (base z=0 minus centroid 0.5; apex z=2 minus 0.5); band 1e-6.
+        assert rhd_close(hd.aabb.min.x, -1.0f32, 1.0e-6f32)
+        assert rhd_close(hd.aabb.min.y, -1.0f32, 1.0e-6f32)
+        assert rhd_close(hd.aabb.min.z, -0.5f32, 1.0e-6f32)
+        assert rhd_close(hd.aabb.max.x, 1.0f32, 1.0e-6f32)
+        assert rhd_close(hd.aabb.max.y, 1.0f32, 1.0e-6f32)
+        assert rhd_close(hd.aabb.max.z, 1.5f32, 1.0e-6f32)
+        // bound_radius golden: 1.5 EXACTLY (every pyramid vertex is 1.5 from
+        // the centroid - the mass suite's exact-rational golden); band 1e-5.
+        assert rhd_close(p.bound_radius, 1.5f32, 1.0e-5f32)
+        // min_extent = 2.0 (the cloud spans 2 per axis); band 1e-6.
+        assert rhd_close(p.min_extent, 2.0f32, 1.0e-6f32)
+        // Self-consistency: re-running the mass props on the STORED (shifted)
+        // hull reproduces the same inverse tensor (reference-point invariant
+        // up to f32 rounding on the shifted input bits); band 1e-5.
+        let mp2 = hull_mass_props(hd.hull, 2.0f32)
+        if mp2 is .Some(p2) {
+            assert rhd_close(p2.inv_inertia.x, b.inv_inertia.x, 1.0e-5f32)
+            assert rhd_close(p2.inv_inertia.y, b.inv_inertia.y, 1.0e-5f32)
+            assert rhd_close(p2.inv_inertia.z, b.inv_inertia.z, 1.0e-5f32)
+            assert rhd_close(p2.centroid.x, 0.0f32, 1.0e-6f32)
+            assert rhd_close(p2.centroid.y, 0.0f32, 1.0e-6f32)
+            assert rhd_close(p2.centroid.z, 0.0f32, 1.0e-6f32)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // The refusal face of the SAME pipeline: the corner tetrahedron (tensor
+    // NOT diagonal in the input frame) refuses at add time, lanes untouched.
+    let wr = rigid_world_new()
+    assert !rigid_add_hull(mut wr, 8u64, v3(0.0f32, 5.0f32, 0.0f32), rhd_corner_tet_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert wr.bodies.len() == 0u64 && wr.hull_dyn.len() == 0u64
+}
+
+test "rigid hulldyn: hull body falls through the ground (W1 scope marker, invertible by W2)" {
+    // THE W1 SCOPE MARKER: with the ground enabled, a hull body builds NO
+    // contact (the ground build gate is `shape == SPHERE/BOX/CAPSULE` - never
+    // true for shape 3) and follows the PURE ballistic curve right through
+    // the plane. W2 inverts this pin: kind-14 hull-vs-ground lands the
+    // contact and this witness's successor family pins rest/bounce/sleep.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let g = rhd_grav()
+    let n_steps = 90u64
+    let t = 0u64
+    while t < n_steps {
+        rigid_step(mut w, RHD_DT, g)
+        assert w.last_contacts == 0u64
+        t = t + 1u64
+    }
+    // Pure ballistic closed form (zero initial velocity): p_y(n) = 5 -
+    // 9.8*dt^2*n*(n+1)/2; band RHD_TOL_FLIGHT (the flight precedent).
+    let nf = n_steps.to_f32()
+    let expect_y = 5.0f32 + (-9.8f32) * RHD_DT * RHD_DT * nf * (nf + 1.0f32) * 0.5f32
+    let b = w.bodies[0]
+    assert rhd_close(b.pos.y, expect_y, RHD_TOL_FLIGHT)
+    assert b.pos.x == 0.0f32 && b.pos.z == 0.0f32
+    // The pass-through face: the body is now BELOW the ground plane (a
+    // colliding body could never be here). MEASURED expect_y ~ -6.15.
+    assert b.pos.y < 0.0f32
+    assert w.last_substeps == 1u64
+}
+
+test "rigid hulldyn: fail-closed add matrix refuses without mutating the world" {
+    let w = rigid_world_new()
+    // Happy-path baseline (id 1).
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert w.bodies.len() == 1u64 && w.hull_dyn.len() == 1u64
+    // Duplicate id refuses.
+    assert !rigid_add_hull(mut w, 1u64, v3(9.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert w.bodies.len() == 1u64 && w.hull_dyn.len() == 1u64
+    // Mass gates: zero, negative, NaN (the `!(mass > 0)` idiom).
+    assert !rigid_add_hull(mut w, 2u64, v3(0.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_hull(mut w, 2u64, v3(0.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), -1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let nan = std.f32.sqrt(-1.0f32)
+    assert !rigid_add_hull(mut w, 2u64, v3(0.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), nan, 0.0f32, 0.0f32, 1.0f32)
+    assert w.bodies.len() == 1u64 && w.hull_dyn.len() == 1u64
+    // Misaligned hull refuses (the alignment gate - fail-closed at add time).
+    assert !rigid_add_hull(mut w, 2u64, v3(0.0f32, 5.0f32, 0.0f32), rhd_misaligned_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert w.bodies.len() == 1u64 && w.hull_dyn.len() == 1u64
+    // Degenerate (null) record refuses.
+    assert !rigid_add_hull(mut w, 2u64, v3(0.0f32, 5.0f32, 0.0f32), RHD_HULL_ZERO, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert w.bodies.len() == 1u64 && w.hull_dyn.len() == 1u64
+    // Body capacity: a full world refuses the hull add.
+    let wf = rigid_world_new()
+    let fi = 0u64
+    while fi < RIGID_MAX_BODIES {
+        assert rigid_add_sphere(mut wf, 100u64 + fi, v3(fi.to_f32() * 10.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        fi = fi + 1u64
+    }
+    assert !rigid_add_hull(mut wf, 999u64, v3(0.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert wf.bodies.len() == RIGID_MAX_BODIES && wf.hull_dyn.len() == 0u64
+    // hull_dyn capacity: 16 hulls fit (centers >= 10 apart - the hazard
+    // register's separation discipline), the 17th refuses. NOT stepped (the
+    // pair-loop hazard register applies to stepping, not storage).
+    let wh = rigid_world_new()
+    let hi = 0u64
+    while hi < RIGID_MAX_HULL_DYN {
+        assert rigid_add_hull(mut wh, hi, v3(hi.to_f32() * 10.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        hi = hi + 1u64
+    }
+    assert wh.hull_dyn.len() == RIGID_MAX_HULL_DYN
+    assert !rigid_add_hull(mut wh, 999u64, v3(999.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert wh.bodies.len() == RIGID_MAX_HULL_DYN && wh.hull_dyn.len() == RIGID_MAX_HULL_DYN
+    // The 16 stored records carry their side-table indices in order.
+    let ri = 0u64
+    while ri < RIGID_MAX_HULL_DYN {
+        assert wh.bodies[ri].hull_idx == ri
+        ri = ri + 1u64
+    }
+}
+
+test "rigid hulldyn: determinism double-run identity and snapshot round-trip" {
+    // Two identically-built worlds (hull + ground pass-through flight) step
+    // identically: element-wise state equality (the house determinism proof
+    // - rigid_states_equal compares EVERY lane incl. hull_idx + hull_dyn).
+    let wa = rhd_build_flight_world()
+    let wb = rhd_build_flight_world()
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut wa, RHD_DT, rhd_grav())
+        rigid_step(mut wb, RHD_DT, rhd_grav())
+        t = t + 1u64
+    }
+    assert rigid_states_equal(wa, wb)
+    // Snapshot round-trip: restore into a fresh world, compare, then diverge
+    // both forward 30 more steps (the restored world must keep integrating
+    // identically - the hull_dyn lane + hull_idx rode the snapshot).
+    let snap = rigid_snapshot(wa)
+    let wc = rigid_world_new()
+    rigid_restore(mut wc, snap)
+    assert rigid_states_equal(wa, wc)
+    let t2 = 0u64
+    while t2 < 30u64 {
+        rigid_step(mut wa, RHD_DT, rhd_grav())
+        rigid_step(mut wc, RHD_DT, rhd_grav())
+        t2 = t2 + 1u64
+    }
+    assert rigid_states_equal(wa, wc)
+    // The state-vec fingerprint tracks the divergence-free runs too (lossy
+    // grid; the element-wise proofs above own bit-identity).
+    let sa = rigid_state_vec(wa)
+    let sc = rigid_state_vec(wc)
+    assert sa.len() == sc.len()
+    let li = 0u64
+    let same = true
+    while li < sa.len() {
+        if sa[li] != sc[li] { same = false }
+        li = li + 1u64
+    }
+    assert same
+}
+
+test "rigid hulldyn: removal remaps hull_dyn records and survivor indices" {
+    // Three center-separated hulls (the hazard register's separation
+    // discipline: >= 10 units apart, where the degenerate kind-6 kernel
+    // answers "separated" soundly). One step pins last_contacts == 0 (the
+    // W1 pass-through face for multi-hull worlds; W2's skip gate closes the
+    // class entirely).
+    let w = rigid_world_new()
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hull(mut w, 2u64, v3(10.0f32, 5.0f32, 0.0f32), rhd_tet_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hull(mut w, 3u64, v3(20.0f32, 5.0f32, 0.0f32), rhd_cube_hull(), 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    rigid_step(mut w, RHD_DT, rhd_grav())
+    assert w.last_contacts == 0u64
+    assert w.hull_dyn.len() == 3u64
+    // Remove the MIDDLE hull (id 2, record 1): the record drops, the survivor
+    // above shifts down (id 3: hull_idx 2 -> 1).
+    assert rigid_remove_body(mut w, 2u64)
+    assert w.bodies.len() == 2u64 && w.hull_dyn.len() == 2u64
+    let b1 = rigid_get(w, 1u64)
+    let b3 = rigid_get(w, 3u64)
+    assert b1.is_some() && b3.is_some()
+    if b1 is .Some(y1) && b3 is .Some(y3) {
+        assert y1.hull_idx == 0u64
+        assert y3.hull_idx == 1u64
+        // The shifted survivor is the THIRD hull (mass 2.0 discriminates it
+        // from the first, whose record index also shifted conceptually).
+        assert y3.mass == 2.0f32
+    }
+    // Remove the FIRST hull (id 1, record 0): the last survivor shifts to 0.
+    assert rigid_remove_body(mut w, 1u64)
+    assert w.bodies.len() == 1u64 && w.hull_dyn.len() == 1u64
+    let b3b = rigid_get(w, 3u64)
+    if b3b is .Some(y3b) {
+        assert y3b.hull_idx == 0u64
+    } else {
+        assert false
+    }
+    // Missing id refuses, lanes unchanged.
+    assert !rigid_remove_body(mut w, 999u64)
+    assert w.bodies.len() == 1u64 && w.hull_dyn.len() == 1u64
+    // NON-HULL removal leaves the lane untouched (the rh == RB_HULL_NONE
+    // skip face): a far-away sphere (1000 units - the separation discipline)
+    // joins, is removed, and the hull record + index survive bit-identically.
+    assert rigid_add_sphere(mut w, 50u64, v3(1000.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let hd_before = w.hull_dyn[0].bound_radius
+    assert rigid_remove_body(mut w, 50u64)
+    assert w.bodies.len() == 1u64 && w.hull_dyn.len() == 1u64
+    let b3c = rigid_get(w, 3u64)
+    if b3c is .Some(y3c) {
+        assert y3c.hull_idx == 0u64
+        assert w.hull_dyn[0].bound_radius == hd_before
+    } else {
+        assert false
+    }
+}
+
+test "rigid hulldyn: state_vec conditional lane composition (hull appends 4)" {
+    // The conditional-append contract: a hull body APPENDS 4 lossy-fingerprint
+    // lanes after the pinned 27 (shape flag, milli(bound_radius), pt_n,
+    // face_n); a sphere-only world keeps the pinned layout byte-identically.
+    let mass = 1.0f32
+    let h = rhd_cube_hull()
+    let mp = hull_mass_props(h, mass)
+    assert mp.is_some()
+    let w = rigid_world_new()
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), h, mass, 0.0f32, 0.0f32, 1.0f32)
+    let sv = rigid_state_vec(w)
+    // Header 8 + pinned body base 27 + hull append 4 = 39.
+    assert sv.len() == 39u64
+    // Append lanes start at index 35: shape flag == RB_SHAPE_HULL.
+    assert sv[35] == RB_SHAPE_HULL
+    // milli(bound_radius): the same quantization the format uses (recomputed
+    // here from the mass props - the lane must carry the derived radius).
+    if mp is .Some(p) {
+        let want_br = (p.bound_radius * 1000.0f32 + 10000000.0f32).to_i64().to_u64()
+        assert sv[36] == want_br
+    }
+    // pt_n / face_n of the cube hull (8 / 12 - the import-seam topology).
+    assert sv[37] == 8u64
+    assert sv[38] == 12u64
+    // Control: the sphere world keeps the pinned 27-lane body layout (8+27).
+    let w2 = rigid_world_new()
+    assert rigid_add_sphere(mut w2, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let sv2 = rigid_state_vec(w2)
+    assert sv2.len() == 35u64
+}

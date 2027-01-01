@@ -74,7 +74,16 @@ namespace niubee.runtime
 //                    explicit warm-cache purge/remap, no wake propagation
 //                    (sleepers stay sticky - the B9 stage block records every
 //                    pinned decision and its consequences).
-//   NOT in v1    : convex hulls. Kinematic bodies LANDED in B10 (the flag +
+//   HULL DYN (part 67 W1): dynamic convex-hull bodies LANDED (RB_SHAPE_HULL =
+//                    3 + the hull_dyn side table + rigid_add_hull + the signed-tet
+//                    mass properties in convex_hull_mass.blood). BALLISTIC/SPIN
+//                    ONLY - NO collision lanes yet: hull bodies fall through
+//                    everything (the ground/statics/hull-statics build gates are
+//                    shape-equality checks that never fire for shape 3), and the
+//                    dynamic-pair loop must not see hull bodies until W2's skip
+//                    gate lands. See the W1 stage banner's hazard register.
+//   NOT in v1    : hull COLLISION (any hull-involved contact kind rides W2+).
+//                    Kinematic bodies LANDED in B10 (the flag +
 //                    drive API + carried-body semantics; see the B10 block).
 //                    Continuous collision detection LANDED in B6 as adaptive substepping
 //                    (the B6 stage block records the measured pre-fix
@@ -370,6 +379,30 @@ pub const RB_SHAPE_BOX: u64 = 1u64
 /// Off-axis segments would need a full 3x3 tensor lane - follow-up candidate.
 pub const RB_SHAPE_CAPSULE: u64 = 2u64
 
+/// Dynamic shape discriminator: convex hull (part 67 W1 dynamic-hull
+/// foundation). The geometry rides the hull_dyn SIDE TABLE (RbBody.hull_idx
+/// indexes it - the embedded-hull alternative is disqualified: every by-value
+/// body read would become a ~23.5KB memcpy, spec §4.3). W1 SCOPE MARKER:
+/// ballistic/spin integration ONLY - hull bodies have NO collision lanes yet
+/// (they fall through ground/statics/hull-statics, whose build gates are
+/// shape-equality, and the dynamic-pair loop must not see them until W2's
+/// skip gate lands - see the W1 stage banner's hazard register). The stored
+/// hull is CENTROID-SHIFTED in the aligned local frame (body.pos = center of
+/// mass, spec §4.2); inv_inertia is the diagonal tensor from hull_mass_props
+/// (the alignment gate guarantees the diagonal-storage invariant).
+pub const RB_SHAPE_HULL: u64 = 3u64
+
+/// Side-table sentinel (part 67 W1): a body carrying this hull_idx holds NO
+/// dynamic-hull record (every non-hull body - the defaulted-field idiom keeps
+/// all legacy constructions bit-identical). Mirrors the u64-maximum sentinel
+/// idiom (RB_FEAT_NONE's family): no real hull index can collide with it.
+pub const RB_HULL_NONE: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// Capacity ceiling for dynamic hull records (mirrors RIGID_MAX_HULL_STATICS'
+/// rationale: each record carries a ~23.5KB ConvexHull, so imported-mesh
+/// scenes carry a handful, not hundreds). Overflow fails closed.
+pub const RIGID_MAX_HULL_DYN: u64 = 16u64
+
 /// Feature-identity sentinel (B11): a cache/contact slot carrying this value
 /// holds NO geometric feature (inactive manifold slots; legacy records). The
 /// feature matcher never matches against it - an all-sentinel record lane
@@ -462,6 +495,11 @@ pub const RB_FEAT_TRIVIAL: u32 = 0u32
     /// restores the add-time derived inverse quantities exactly (the
     /// round-trip witness pins the equivalence for all three shapes).
     pub kinematic: bool = false
+    /// Dynamic-hull side-table index (part 67 W1): indexes w.hull_dyn for
+    /// RB_SHAPE_HULL bodies; RB_HULL_NONE for every other body (the
+    /// defaulted-field precedent - lin_damp/kinematic - extends the struct
+    /// without touching any existing literal). Set ONLY by rigid_add_hull.
+    pub hull_idx: u64 = RB_HULL_NONE
 }
 
 /// The standalone rigid world. Statics are AABB3 (collide3d reuse) plus an
@@ -483,6 +521,12 @@ pub struct RigidWorld {
     /// empty-lane precedent). Hull-vs-box/capsule partners and dynamic hull
     /// bodies are later waves.
     pub hull_statics: Vec<RbHullStatic>
+    /// Dynamic convex-hull bodies in insertion order (part 67 W1): the side
+    /// table RbBody.hull_idx indexes. EMPTY for every pre-W1 world - the
+    /// serialization/removal lanes iterate it, so hull-less worlds stay
+    /// byte-identical (the hull_statics empty-lane precedent). W1 scope:
+    /// ballistic/spin storage ONLY; no contact lane reads it yet (W2+).
+    pub hull_dyn: Vec<RbHullDyn>
     /// Whether the infinite ground plane at ground_y participates.
     pub has_ground: bool
     /// Ground plane height (plane normal +Y; only meaningful when has_ground).
@@ -620,7 +664,7 @@ pub struct RigidWorld {
 
 /// Fresh empty rigid world (no ground, no statics, no bodies).
 pub fn rigid_world_new() -> RigidWorld {
-    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), hull_statics: Vec.new<RbHullStatic>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_pos_iters: 0u64, last_jpos_iters: 0u64, last_substeps: 0u64, vel_corr_watch: false, last_vel_corr: 0.0f32, joints: Vec.new<RbJoint>(), vel_budget: 0u64, pos_budget: 0u64, jpos_budget: 0u64, island_sleep: true }
+    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), hull_statics: Vec.new<RbHullStatic>(), hull_dyn: Vec.new<RbHullDyn>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_pos_iters: 0u64, last_jpos_iters: 0u64, last_substeps: 0u64, vel_corr_watch: false, last_vel_corr: 0.0f32, joints: Vec.new<RbJoint>(), vel_budget: 0u64, pos_budget: 0u64, jpos_budget: 0u64, island_sleep: true }
 }
 
 /// Quaternion conjugate (inverse for unit quaternions): rotates world vectors
@@ -990,6 +1034,8 @@ pub const RB_KIND_HULL_CAPSULE: u64 = 13u64
 /// STATIC-ONLY: dynamic hull bodies (an RB_SHAPE_HULL kind) stay a later
 /// wave; hull-vs-box is WIRED as kind 12 (part 64) and hull-vs-capsule as
 /// kind 13 (part 65) - all three primitive shapes collide with hull statics.
+/// (Part 67 W1 update: dynamic hull bodies landed as RB_SHAPE_HULL - see the
+/// W1 stage banner; this lane stays STATIC-only by construction.)
 @derive(Copy) pub struct RbHullStatic {
     /// The built hull (world frame; obtained from hull_build / hull_of_mesh).
     pub hull: ConvexHull
@@ -1012,6 +1058,140 @@ pub fn rigid_add_hull_static(mut w: RigidWorld, hull: ConvexHull) -> bool {
     if (hull.face_n == 0u64) || (hull.pt_n == 0u64) { return false }
     let aabb = hull_aabb(hull)
     w.hull_statics.push(RbHullStatic { hull: hull, aabb: aabb })
+    return true
+}
+
+// ============================================================================
+// ARC B DEEPENING PART 67 - STAGE W1: DYNAMIC-HULL FOUNDATION (ballistic/
+// spin, NO collision). The R201 design spec (docs/design-spec-dynamic-hull-
+// r66.md §5 W1) decomposed the dynamic-hull ladder into waves and named W1
+// "the cheapest de-risking step (provably neutral, lands the highest-
+// uncertainty numerics, zero frozen-lane contact)". THIS STAGE IS W1.
+//
+// LANDED HERE:
+//   - RB_SHAPE_HULL = 3 + the RB_HULL_NONE sentinel + the defaulted hull_idx
+//     field (the lin_damp/kinematic precedent: every existing struct literal
+//     and every legacy construction stays bit-identical),
+//   - the RbHullDyn side-table record + the hull_dyn world lane (EMPTY for
+//     every pre-W1 world; the serialization/removal lanes iterate it),
+//   - rigid_add_hull (fail-closed matrix: capacity, duplicate id, mass <= 0,
+//     hull_mass_props .None - degenerate OR misaligned, hull_dyn capacity),
+//   - the mass properties themselves live in convex_hull_mass.blood (the
+//     signed-tet fan; golden-witnessed against rigid_add_box's independent
+//     box formula - see convex_hull_mass_tests.blood).
+//
+// NOT LANDED HERE (spec wave decomposition - deliberate scope markers):
+//   - NO contact lanes: hull bodies fall through EVERYTHING (the ground/
+//     statics/hull-statics build gates are shape-EQUALITY checks that never
+//     fire for shape 3). W2 lands kind-14 hull-vs-ground.
+//   - NO pair-loop skip gate: the dynamic-pair loop's kind-6 else-branch
+//     assumes "the remaining non-capsule shape is a sphere". A hull body
+//     paired with ANY other body reads it with degenerate fields (radius 0 /
+//     zero half-extents): spatially SEPARATED pairs answer "separated"
+//     soundly (dist^2 > 0 = sr^2 for distinct centers), but COINCIDENT
+//     centers or hull-vs-sphere overlaps within the sphere radius can emit
+//     spurious contacts. W1 witnesses therefore NEVER pair a hull body with
+//     another body (and keep multi-hull worlds center-separated); W2's
+//     mandatory skip gate closes the class entirely.
+//   - NO kinematic/joint refusal gates yet (spec §4.6 assigns them to W2):
+//     rigid_set_kinematic on a hull body would run rb_dynamic_inverses'
+//     CAPSULE fallback on zero lanes (NaN corrupts inv_inertia), and joints
+//     are unproven coupling. Both are caller-reachable only on the new shape;
+//     W2 gates them fail-closed. DO NOT toggle kinematic on hull bodies in W1.
+//   - NO CCD branches (rb_ccd_sweep's rotational term and rb_ccd_min_feature
+//     are shape-gated to BOX/CAPSULE/positive-extent: hull bodies contribute
+//     nothing today - conservative for translation, irrelevant while hulls
+//     collide with nothing).
+//
+// NEUTRALITY ARGUMENT (the provable-neutral construction):
+//   - convex_hull_mass.blood: NEW file, zero callers except its own tests +
+//     rigid_add_hull (new function, no existing caller),
+//   - hull_idx: DEFAULTED inert field (RB_HULL_NONE for every existing body),
+//   - hull_dyn: EMPTY lane for every existing world (all consumers iterate
+//     it; empty iterates nothing),
+//   - rigid_add_hull: NEW function, never called by existing code,
+//   - every edit above is insertion-only (plus doc-comment refreshes, listed
+//     in the arc report); the git diff carries ZERO deletions of executable
+//     code. Existing demos/witnesses stay byte-identical (verified by the
+//     dual-leg rigid-demo diff + the physics-scoped suites).
+//
+// INTEGRATION (shape-agnostic, ZERO changes): the gravity kick, semi-implicit
+// Euler position lane and exponential-map orientation integrate a hull body
+// correctly with no code path touched (the pinned ballistic + spin-oracle
+// witnesses). Sleep bookkeeping excludes free-floating bodies (no contact/
+// joint -> cand=false), so a ballistic hull never sleeps mid-flight.
+// ============================================================================
+
+/// One DYNAMIC convex-hull record (part 67 W1): the hull geometry stored in
+/// the ALIGNED LOCAL FRAME, CENTROID-SHIFTED (body.pos = center of mass,
+/// spec §4.2), plus the precomputed radii/extents the future CCD lanes will
+/// read (bound_radius: COM-relative bounding radius; min_extent: min AABB
+/// extent) and the local-frame AABB itself. Indexed by RbBody.hull_idx.
+@derive(Copy) pub struct RbHullDyn {
+    /// The centroid-shifted hull in the aligned body-local frame.
+    pub hull: ConvexHull
+    /// Max distance from the center of mass to a vertex (CCD rotational
+    /// term's conservative radius - computed centroid-relative).
+    pub bound_radius: f32
+    /// Min AABB extent of the vertex cloud (CCD min feature; the reader
+    /// gates > 0 exactly like rb_ccd_min_feature).
+    pub min_extent: f32
+    /// Local-frame AABB of the shifted hull (broadphase seed for W2+).
+    pub aabb: AABB3
+}
+
+/// Add a dynamic convex-hull body (part 67 W1) - the foundation entry for an
+/// imported mesh as a DYNAMIC collider: hull_build/hull_of_mesh ->
+/// rigid_add_hull. Fail-closed matrix (every refusal leaves the world
+/// UNCHANGED - all validation precedes mutation): body capacity, duplicate
+/// id, !(mass > 0) (also refuses NaN), hull_mass_props .None (degenerate
+/// volume band OR the principal-alignment gate - the v1 diagonal-storage
+/// invariant; remediation: pre-rotate the mesh into its principal frame, or
+/// land W5), hull_dyn capacity.
+///
+/// SEMANTICS (spec §4.2): the stored hull is CENTROID-SHIFTED (vertices
+/// minus the mass-properties centroid) so body.pos IS the center of mass at
+/// spawn; identity orientation means "the aligned frame aligned to world"
+/// (callers wanting a specific appearance compose their own quaternion - the
+/// capsule axis-alignment precedent). inv_mass/inv_inertia derive from the
+/// mass props (the diagonal tensor the alignment gate guarantees).
+///
+/// W1 SCOPE MARKER: ballistic/spin ONLY - this body has NO collision lanes
+/// (it falls through everything; see the W1 stage banner's hazard register
+/// before pairing it with ANY other dynamic body).
+pub fn rigid_add_hull(mut w: RigidWorld, id: u64, pos: Vec3, hull: ConvexHull, mass: f32, restitution: f32, friction: f32, gravity_scale: f32) -> bool {
+    if w.bodies.len() >= RIGID_MAX_BODIES { return false }
+    if w.hull_dyn.len() >= RIGID_MAX_HULL_DYN { return false }
+    if !(mass > 0.0f32) { return false }
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id { return false }
+        i = i + 1u64
+    }
+    // Mass properties FIRST (pure, fail-closed): the alignment gate + the
+    // degeneracy bands refuse before any mutation.
+    let mp = hull_mass_props(hull, mass)
+    if mp is .Some(p) {
+        // Centroid-shift the geometry (fixed vertex order; face indices ride
+        // unchanged - the shift is a pure vertex translation).
+        let shifted = ConvexHull { pts: [v3(0.0f32, 0.0f32, 0.0f32); 256], pt_n: hull.pt_n, faces: hull.faces, face_n: hull.face_n }
+        let si = 0u64
+        while si < hull.pt_n {
+            shifted.pts[si] = v3_sub(hull.pts[si], p.centroid)
+            si = si + 1u64
+        }
+        let hidx = w.hull_dyn.len()
+        w.hull_dyn.push(RbHullDyn { hull: shifted, bound_radius: p.bound_radius, min_extent: p.min_extent, aabb: hull_aabb(shifted) })
+        w.bodies.push(RbBody { id: id, pos: pos, orient: quat_identity(), lin_vel: v3(0.0f32, 0.0f32, 0.0f32), ang_vel: v3(0.0f32, 0.0f32, 0.0f32), radius: 0.0f32, shape: RB_SHAPE_HULL, half_extents: v3(0.0f32, 0.0f32, 0.0f32), mass: mass, inv_mass: 1.0f32 / mass, inv_inertia: p.inv_inertia, restitution: restitution, friction: friction, gravity_scale: gravity_scale, ang_damp: 0.0f32 })
+        // hull_idx rides the defaulted field (the kinematic-field precedent):
+        // copy-out, stamp, copy-back.
+        let bi = w.bodies.len() - 1u64
+        let b = w.bodies[bi]
+        b.hull_idx = hidx
+        w.bodies[bi] = b
+    } else {
+        return false
+    }
     return true
 }
 
@@ -1772,6 +1952,16 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
         o.hull_statics.push(w.hull_statics[hsi])
         hsi = hsi + 1u64
     }
+    // Part 67 W1 lane: dynamic hull records are simulation state (a restored
+    // world must carry the SAME hull geometry + radii or replay would
+    // diverge), copied element-wise like every other lane (the ~23.5KB
+    // ConvexHull copies by value - the Copy-derive discipline).
+    o.hull_dyn = Vec.new<RbHullDyn>()
+    let hdi = 0u64
+    while hdi < w.hull_dyn.len() {
+        o.hull_dyn.push(w.hull_dyn[hdi])
+        hdi = hdi + 1u64
+    }
     o.has_ground = w.has_ground
     o.ground_y = w.ground_y
     o.static_restitution = w.static_restitution
@@ -1857,6 +2047,15 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
         w.hull_statics.push(snap.hull_statics[hsi])
         hsi = hsi + 1u64
     }
+    // Part 67 W1 lane: dynamic hull records restore element-wise (the
+    // snapshot lane's mirror; post-condition rigid_states_equal(w, snap)
+    // holds).
+    w.hull_dyn = Vec.new<RbHullDyn>()
+    let hdi = 0u64
+    while hdi < snap.hull_dyn.len() {
+        w.hull_dyn.push(snap.hull_dyn[hdi])
+        hdi = hdi + 1u64
+    }
     w.has_ground = snap.has_ground
     w.ground_y = snap.ground_y
     w.static_restitution = snap.static_restitution
@@ -1915,6 +2114,9 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     if a.bodies.len() != b.bodies.len() { return false }
     if a.statics.len() != b.statics.len() { return false }
     if a.hull_statics.len() != b.hull_statics.len() { return false }
+    // Part 67 W1 lane: the dynamic-hull side table compares by length here
+    // (element-wise below, the hull_statics pattern).
+    if a.hull_dyn.len() != b.hull_dyn.len() { return false }
     if a.cache.len() != b.cache.len() { return false }
     let i = 0u64
     while i < a.bodies.len() {
@@ -1935,6 +2137,11 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
         if ba.lin_damp != bb.lin_damp { return false }
         if ba.sleeping != bb.sleeping || ba.sleep_ticks != bb.sleep_ticks || ba.had_contact != bb.had_contact { return false }
         if ba.kinematic != bb.kinematic { return false }
+        // Part 67 W1 lane: the side-table index is simulation state (a
+        // restored or diverged body would read a different hull record) -
+        // compared like every other lane (additive: equal for every legacy
+        // body, which carries RB_HULL_NONE on both sides).
+        if ba.hull_idx != bb.hull_idx { return false }
         i = i + 1u64
     }
     let s = 0u64
@@ -1974,6 +2181,37 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
             hfi = hfi + 1u64
         }
         hsi = hsi + 1u64
+    }
+    // Part 67 W1 lane: dynamic hull records compare ELEMENT-WISE (the house
+    // rule - never folded hashes): the radii/extents, the local AABB, the
+    // hull counts, then every live vertex and face plane. A divergence here
+    // means the two runs stored different hull geometry, which determinism
+    // proofs must catch.
+    let hdi = 0u64
+    while hdi < a.hull_dyn.len() {
+        let da = a.hull_dyn[hdi]
+        let db = b.hull_dyn[hdi]
+        if da.bound_radius != db.bound_radius || da.min_extent != db.min_extent { return false }
+        if da.aabb.min.x != db.aabb.min.x || da.aabb.min.y != db.aabb.min.y || da.aabb.min.z != db.aabb.min.z { return false }
+        if da.aabb.max.x != db.aabb.max.x || da.aabb.max.y != db.aabb.max.y || da.aabb.max.z != db.aabb.max.z { return false }
+        if da.hull.pt_n != db.hull.pt_n || da.hull.face_n != db.hull.face_n { return false }
+        let hpi = 0u64
+        while hpi < da.hull.pt_n {
+            let pa = da.hull.pts[hpi]
+            let pb = db.hull.pts[hpi]
+            if pa.x != pb.x || pa.y != pb.y || pa.z != pb.z { return false }
+            hpi = hpi + 1u64
+        }
+        let hfi = 0u64
+        while hfi < da.hull.face_n {
+            let fa = da.hull.faces[hfi]
+            let fb = db.hull.faces[hfi]
+            if fa.n.x != fb.n.x || fa.n.y != fb.n.y || fa.n.z != fb.n.z { return false }
+            if fa.d != fb.d { return false }
+            if fa.ia != fb.ia || fa.ib != fb.ib || fa.ic != fb.ic { return false }
+            hfi = hfi + 1u64
+        }
+        hdi = hdi + 1u64
     }
     let ci = 0u64
     while ci < a.cache.len() {
@@ -17581,6 +17819,10 @@ pub fn rigid_remove_body(mut w: RigidWorld, id: u64) -> bool {
     let ix = rigid_index_of(w, id)
     if ix is .None { return false }
     if ix is .Some(ri) {
+        // Part 67 W1: capture the removed body's side-table index BEFORE
+        // compaction (the remap below reads it; non-hull bodies carry
+        // RB_HULL_NONE and skip the whole branch).
+        let rh = w.bodies[ri].hull_idx
         // Joint fail-closed gate: ANY joint on EITHER side of the body refuses
         // the whole removal (no dangling joint references survive compaction).
         let ji = 0u64
@@ -17600,6 +17842,31 @@ pub fn rigid_remove_body(mut w: RigidWorld, id: u64) -> bool {
             i = i + 1u64
         }
         w.bodies = nb
+        // Part 67 W1 lane: dynamic-hull remap riding the B9 compaction (the
+        // spec §4.3 contract): if the removed body was a hull body, drop its
+        // hull_dyn record and shift every surviving hull body's hull_idx
+        // above the removed slot down. hull_idx values are RECORD indices,
+        // never body indices, so no other lane interacts; the cache never
+        // holds hull-kind records in W1 (no contact lane exists), so the
+        // purge below needs no hull disjunct.
+        if rh != RB_HULL_NONE {
+            let nh = Vec.new<RbHullDyn>()
+            let hi = 0u64
+            while hi < w.hull_dyn.len() {
+                if hi != rh { nh.push(w.hull_dyn[hi]) }
+                hi = hi + 1u64
+            }
+            w.hull_dyn = nh
+            let bi2 = 0u64
+            while bi2 < w.bodies.len() {
+                let bx = w.bodies[bi2]
+                if (bx.hull_idx != RB_HULL_NONE) && (bx.hull_idx > rh) {
+                    bx.hull_idx = bx.hull_idx - 1u64
+                    w.bodies[bi2] = bx
+                }
+                bi2 = bi2 + 1u64
+            }
+        }
         // Joint index remap: surviving joints shift indices above the removed
         // slot (the world sentinel RIGID_JOINT_WORLD = 2^64-1 is never a body
         // index, and the != guard keeps it out of the comparison).
@@ -17855,6 +18122,11 @@ fn rb_state_flag(b: bool) -> u64 {
 ///                  BOX bodies APPEND 4 shape lanes after the 27: shape flag,
 ///                  milli(half_extents.xyz) - sphere-only worlds keep the
 ///                  pinned 27-lane layout exactly (the fixed suite pins it).
+///                  HULL bodies APPEND 4 lanes after the 27 (part 67 W1):
+///                  shape flag, milli(bound_radius), pt_n, face_n - a LOSSY
+///                  fingerprint per this format's contract (full geometry
+///                  identity is owned by rigid_states_equal/rigid_snapshot);
+///                  hull-less worlds keep the pinned layouts byte-identically.
 ///                  DAMPED bodies (lin_damp > 0, R27 lane) APPEND one lane
 ///                  AFTER the shape lanes: milli(lin_damp) - undamped worlds
 ///                  (the default) keep the pinned layouts exactly.
@@ -17918,6 +18190,22 @@ pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
             out.push(rb_state_milli(b.half_extents.x))
             out.push(rb_state_milli(b.half_extents.y))
             out.push(rb_state_milli(b.half_extents.z))
+        }
+        if b.shape == RB_SHAPE_HULL {
+            // Part 67 W1 lane: hull bodies APPEND 4 lanes after the pinned 27
+            // (shape flag + milli(bound_radius) + pt_n + face_n - the
+            // conditional-append pattern the box-shape lane uses; hull-less
+            // worlds keep the pinned layout byte-identically). The bounds
+            // guard keeps a malformed hand-built hull body (shape 3 without a
+            // valid side-table index - caller-validated territory) from
+            // trapping; rigid_add_hull always produces a valid index.
+            if b.hull_idx != RB_HULL_NONE && b.hull_idx < w.hull_dyn.len() {
+                let hd = w.hull_dyn[b.hull_idx]
+                out.push(b.shape)
+                out.push(rb_state_milli(hd.bound_radius))
+                out.push(hd.hull.pt_n)
+                out.push(hd.hull.face_n)
+            }
         }
         if b.lin_damp > 0.0f32 {
             // R27 lane: damped bodies APPEND milli(lin_damp) after the shape
