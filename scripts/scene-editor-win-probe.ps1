@@ -25,6 +25,19 @@
 # (the vary-WORK-paths false-DIFFERS class). They are the cheapest
 # high-coverage steps toward the full port.
 #
+# PART 59 ADDITION (editwinharness2 incremental fleet extension): a THIRD
+# scenario, E (harness L510-521) - cross-run determinism. Reruns scenario
+# A's exact script into a second OUT dir; the saved JSON AND the rendered
+# BMP must both be byte-identical to run 1's (the JSON is snapshotted
+# first because the rerun overwrites the shared save path). Proves the
+# fleet's most-repeated closing gate: same script -> same document AND
+# same render across separate process invocations. Still pure document
+# operations: the BMP check is a byte-level cmp (Assert-ByteEqual), NOT a
+# python3 pixel probe, and the vary-WORK-paths false-DIFFERS class cannot
+# bite because the save-path token is constant across the two runs (the
+# same script file is rerun). Appended AFTER D: the A/B/D blocks stay
+# byte-untouched and the harness relative order (A->B->...->D->E) holds.
+#
 # PROVENANCE / FIDELITY RULES:
 #   - scripts/scene-editor-check.sh is the READ-ONLY source of truth for
 #     scenario content and assertions; it is NEVER modified by this arc
@@ -335,5 +348,48 @@ if ($rDs.Rc -ne 1) { throw "scenario D strict exited $($rDs.Rc) (expected 1)" }
 Assert-Marker -Out $rDs.Out -Pattern '(?m)^\[se\] checks failed' -What "scenario D strict summary"
 Write-Host "scenario D green (refusals pinned, doc untouched, strict exit-1 wiring ok)"
 
-Write-Host "pkg/ui win multi-scenario probe OK: scenarios A(ref)/B/D green (byte-equality + strict exit-1 contracts proven)"
+# ---------------------------------------------------------------
+# Scenario E: cross-run determinism (harness L510-521). Reruns
+# scenario A's EXACT script (a.script - same absolute save path) into a
+# second OUT dir; the saved JSON must be BYTE-IDENTICAL to run 1's
+# (snapshotted first: the rerun overwrites the shared save path,
+# harness L515 cp) AND the rendered BMP must be byte-identical to
+# runA's (harness L520 cmp). Proves the fleet's most-repeated closing
+# gate - same script -> same document AND same render across separate
+# process invocations (no process-state leakage, no uninitialized
+# bytes, no hash-order nondeterminism). The BMP cmp is safe from the
+# vary-WORK-paths false-DIFFERS class ONLY because the save-path token
+# is constant across the two runs (the SAME script file is rerun; the
+# status band renders that token). Appended after D so the A/B/D
+# blocks stay byte-untouched and the harness relative order
+# (A->B->...->D->E) is preserved.
+# ---------------------------------------------------------------
+$aRun1 = Join-Path $WorkRoot "a_run1.json"
+$outA2 = Join-Path $WorkRoot "runA2"
+New-Item -ItemType Directory -Force -Path $outA2 | Out-Null
+# Snapshot BEFORE the rerun (harness L515): the rerun re-saves to the
+# SAME $saveA path, so run 1's artifact must be copied aside first.
+Copy-Item -Path $saveA -Destination $aRun1
+if (-not (Test-Path $aRun1)) { throw "scenario E: snapshot copy failed: $aRun1" }
+$rA2 = Invoke-EditorRun -ScriptPath $scriptA -OutDir $outA2
+Write-Host $rA2.Out
+# Exit-0 gate (harness set -e on L517 made explicit).
+if ($rA2.Rc -ne 0) { throw "scenario E rerun exited $($rA2.Rc) (expected 0 = checks green)" }
+Assert-Marker -Out $rA2.Out -Pattern '(?m)^\[se\] checks green' -What "scenario E rerun"
+# Saved-JSON determinism (harness L519 cmp): snapshot vs overwritten.
+Assert-ByteEqual -LeftPath $aRun1 -RightPath $saveA -What "scenario E JSON determinism"
+# Render determinism (harness L520 cmp): runA vs runA2 BMPs (the rerun
+# writes runA2 only; runA's frame is untouched).
+$bmpA = Join-Path $outA "scene_editor.bmp"
+$bmpA2 = Join-Path $outA2 "scene_editor.bmp"
+Assert-ByteEqual -LeftPath $bmpA -RightPath $bmpA2 -What "scenario E BMP determinism"
+# Additive witnesses (R181 discipline, beyond harness parity): the
+# rerun's save marker must echo the path verbatim (proves THIS run
+# wrote the file - guards the snapshot cmp against a vacuous pass),
+# and the rerun's own BMP witness.
+Assert-Marker -Out $rA2.Out -Pattern ([regex]::Escape("[se] saved path=$saveA")) -What "scenario E rerun save marker"
+Assert-BmpWitness -OutDir $outA2 -What "scenario E rerun"
+Write-Host "scenario E green (rerun: saved JSON + BMP byte-identical across runs)"
+
+Write-Host "pkg/ui win multi-scenario probe OK: scenarios A(ref)/B/D/E green (byte-equality + strict exit-1 + cross-run determinism contracts proven)"
 exit 0
