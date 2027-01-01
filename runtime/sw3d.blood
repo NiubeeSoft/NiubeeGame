@@ -82,9 +82,11 @@ namespace niubee.runtime
 //   lane's full-fidelity path). NRM is inert under unlit (no normal-dependent
 //   term exists - the AO/MR inertness convention). Draws whose mesh lacks
 //   tangents fall back to geometric normals PER TRIANGLE (never silently
-//   wrong). THE GPU MESH LANE IS UNTOUCHED: mesh_flatten skips tangents
-//   (stride-32 layout byte-identical); GPU tangent consumption is a
-//   documented follow-up needing host vertex-state work.
+//   wrong). THE LEGACY STRIDE-32 PATH IS UNTOUCHED: mesh_flatten skips
+//   tangents (stride-32 layout byte-identical); GPU TANGENT CONSUMPTION
+//   LANDED AFTERWARDS (host Arc C part 12: the stride-48 mesh_flatten_tan
+//   stream rides nh_draw_mesh_tan_3d, whose routing activates the
+//   fs_mesh_pbr_tbn stage; Arc C part 15 composed fs_mesh_pbr_tbn_uv1).
 // - SAMPLER APPLICATION (Arc A deepening part 14, CPU arm): the importer's
 //   stored glTF sampler enums (GltfTex.wrap_s/wrap_t/min_filter/mag_filter,
 //   R124 extraction) are now CONSUMED by the base-texture sampling site of
@@ -129,9 +131,11 @@ namespace niubee.runtime
 //   convention ONLY until part 17 (per-slot sampler fields LANDED there -
 //   the TEXCOORD_n prerequisite closed with them); a uv1-routed slot now
 //   samples uv1 through ITS OWN wrap/filter quad under the same mesh gate.
-//   THE GPU MESH LANE IS UNTOUCHED: mesh_flatten AND
+//   THE LEGACY FLATTEN PATHS ARE UNTOUCHED: mesh_flatten AND
 //   mesh_flatten_tan skip uv1 (stride-32/48 layouts byte-identical); GPU
-//   multi-UV is a host vertex-layout follow-up.
+//   MULTI-UV LANDED AFTERWARDS (host Arc C parts 14-15: the stride-60
+//   mesh_flatten_uv1 sibling rides nh_draw_mesh_uv1_3d, whose routing
+//   activates fs_mesh_pbr_uv1 / the composed fs_mesh_pbr_tbn_uv1).
 // - BASE-TEXTURE UV1 ROUTING (Arc A deepening part 16, CPU-only scope):
 //   baseColorTexture's OWN texCoord - the part-15 gap-list silent-ignore
 //   residual - LANDED. The importer parses + validates it (>= 2 refuses
@@ -147,9 +151,12 @@ namespace niubee.runtime
 //   refuses) and never refuses the draw (the fragment stage cannot refuse;
 //   factors-only is the established INERT shape). The R138 sampler enums
 //   (wrap/filter) compose UNCHANGED with the routing - they apply to whatever
-//   uv stream feeds the sample. THE GPU MESH LANE IS UNTOUCHED by this arc:
-//   the host still samples the base atlas with uv0 (GPU multi-UV base-lane
-//   routing is a parallel host-domain follow-up).
+//   uv stream feeds the sample. THE LEGACY STRIDE-32 LANE IS UNTOUCHED by
+//   this arc (it still samples the base atlas with uv0 - no uv1 data exists
+//   there); GPU BASE-LANE ROUTING LANDED AFTERWARDS (host Arc C part 16:
+//   nh3d_set_material_base_tex_uv1_3d's state feeds nh_draw_mesh_uv1_3d's
+//   routing rule - the uv1 variants sample the base atlas through uv1 under
+//   the same per-draw mesh gate).
 // - Normals stay in object space (same convention as the GPU path's shader),
 //   so rotate meshes with mesh_transform before drawing for correct shading.
 // - Caller supplies the depth buffer: a Vec<f32> of fb.w*fb.h cleared to 1.0
@@ -585,9 +592,11 @@ pub struct Sw3DMat {
     // the established INERT shape - EMI passes factors through, OCC passes
     // ao = 1, NRM passes the geometric normal). Defaults false: every
     // pre-existing literal compiles unchanged and renders byte-identically
-    // (no routing => today's expressions verbatim). SCOPE: CPU lane only -
-    // the GPU mesh lane still samples the base atlas with uv0 (multi-UV
-    // base-lane routing is a host follow-up). ----
+    // (no routing => today's expressions verbatim). SCOPE: this flag drives
+    // the CPU lane only - GPU base-lane routing LANDED separately (host Arc
+    // C part 16: nh3d_set_material_base_tex_uv1_3d's state feeds
+    // nh_draw_mesh_uv1_3d's routing rule; the stride-32 family keeps
+    // unconditional uv0 sampling). ----
     /// Base texture samples from uv1 (baseColorTexture.texCoord == 1 routing;
     /// BOTH material entries). Default false.
     pub base_tex_uv1: bool = false

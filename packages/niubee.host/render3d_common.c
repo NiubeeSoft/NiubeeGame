@@ -2448,6 +2448,20 @@ int nh3d_shadow_render_at(const Nh3dHost *h, const float *verts, uint64_t nv,
         if (vert_off[i] > nv || vert_n[i] > nv - vert_off[i]) return 1;
         if (idx_n[i] == 0 || idx_n[i] > MESH3D_MAX_IDX) return 1;
         if (idx_off[i] > ni || idx_n[i] > ni - idx_off[i]) return 1;
+        // Arc C part 56 (INDEX VALUE validation - the R184-reported follow-up
+        // closure): the INDEX CONTRACT (documented on nh3d_shadow_render and
+        // inherited here: every index inside a mesh's idx sub-range is 0-BASED
+        // RELATIVE to that sub-range - the core copies the sub-range to buffer
+        // offset 0) was enforced only on the offset/COUNT ranges. Same
+        // fail-closed form as nh3d_draw_mesh_list_at's part-55 enforcement:
+        // any index value >= vert_n[i] refuses the WHOLE call (rc 1, shadow map
+        // untouched, BEFORE any GPU work - no partial draws; no bind-group/
+        // layout change). Element-wise scan (no folded hashes); worst case
+        // NH3D_MAX_LIST_MESHES * MESH3D_MAX_IDX reads, trivial next to the
+        // per-mesh submits this validation precedes.
+        for (uint64_t j = 0; j < idx_n[i]; j++) {
+            if ((uint64_t)idx[idx_off[i] + j] >= vert_n[i]) return 1;
+        }
         i = i + 1;
     }
     if (!nh3d_ensure(h)) return 1;
@@ -12277,6 +12291,19 @@ int nh3d_shadow_cascade_render_at(const Nh3dHost *h, const float *verts, uint64_
         if (vert_off[i] > nv || vert_n[i] > nv - vert_off[i]) return 1;
         if (idx_n[i] == 0 || idx_n[i] > MESH3D_MAX_IDX) return 1;
         if (idx_off[i] > ni || idx_n[i] > ni - idx_off[i]) return 1;
+        // Arc C part 56 (INDEX VALUE validation - the R184-reported follow-up
+        // closure, the cascade twin of nh3d_shadow_render_at's enforcement):
+        // the header's "0-based-relative index contract" (inherited from
+        // nh3d_shadow_render) requires every index inside a mesh's idx
+        // sub-range to be 0-BASED RELATIVE to that sub-range. Any index value
+        // >= vert_n[i] refuses the WHOLE call (rc 1, BOTH cascade targets
+        // untouched, BEFORE any GPU work - no partial draws; no bind-group/
+        // layout change). Element-wise scan (no folded hashes); worst case
+        // NH3D_MAX_LIST_MESHES * MESH3D_MAX_IDX reads, trivial next to the
+        // per-range per-mesh submits this validation precedes.
+        for (uint64_t j = 0; j < idx_n[i]; j++) {
+            if ((uint64_t)idx[idx_off[i] + j] >= vert_n[i]) return 1;
+        }
         i = i + 1;
     }
     if (!nh3d_ensure(h)) return 1;

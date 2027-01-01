@@ -22767,6 +22767,330 @@ int main(int argc, char **argv) {
     // (no toggle beyond the defensive resets needs restoring).
     CHECK(nh3d_error_gen() == idxvgen0, "IDXV error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION SHIDX (Arc C deepening part 56): FAIL-CLOSED INDEX VALUE
+    // VALIDATION IN THE TWO SHADOW-RENDER SIBLINGS - THE R184-REPORTED
+    // FOLLOW-UP CANDIDATE'S CLOSURE WITNESS. WHAT IT PINS: the INDEX CONTRACT
+    // (render3d_common.h: nh3d_shadow_render carries "the SAME vertex/index
+    // streams and descriptor contract as nh3d_draw_mesh_list (including the
+    // 0-based-relative index contract)"; the cascade header inherits it
+    // verbatim - "Identical descriptor + 0-based-relative index contract")
+    // was DOCUMENTED but UNENFORCED on the index VALUES in BOTH siblings:
+    // their pre-part-56 validation checked only the offset/COUNT ranges (the
+    // identical loop nh3d_draw_mesh_list_at carried until part 55), so an
+    // out-of-range index value passed silently and the native layer dropped
+    // the draw (the R183 draft-witness class: rc 0 + NOTHING rendered). Part
+    // 56 closes it fail-closed in BOTH nh3d_shadow_render_at AND
+    // nh3d_shadow_cascade_render_at's PRE-DISPATCH validation loops: any
+    // index value >= vert_n[i] refuses the WHOLE call (rc 1, targets
+    // untouched, BEFORE any GPU work). This section pins BOTH sides of the
+    // boundary on BOTH siblings: refusals (rc 1 + target-unchanged) AND
+    // acceptance of the contract's max legal index (vert_n - 1), so an
+    // over-strict or under-strict mutation fires.
+    // ORACLE MAPPING (the shadow-lane adaptation of the IDXV design): the
+    // IDXV "FULL-FRAME diff" oracle maps to the SHADOW TARGET(S) - the ONLY
+    // surfaces these calls can mutate (depth-only passes into the slot's
+    // shadow/cascade textures; the scene frame is structurally unreachable -
+    // colorAttachmentCount 0, a different attachment). The unchanged-target
+    // oracle is therefore an ELEMENT-WISE full-texture compare of the
+    // readback lane (nh3d_shadow_readback_3d / nh3d_shadow_cascade_readback_
+    // 3d; NO folded hashes), and the non-vacuity guard counts RECORDED
+    // geometry texels (< 1.0) in the baseline snapshot.
+    // SCENE: the IDXV geometry shape - two half-screen quads (LEFT
+    // x in [-1,0], RIGHT x in [0,1]; +Z normals; CCW-from-+Z winding)
+    // sharing ONE stride-32 vertex stream (LEFT = vertices 0..3, RIGHT =
+    // vertices 4..7) and ONE 12-entry index stream whose BOTH meshes use the
+    // SAME 0-based local indices {0,1,2,0,2,3}. In the shadow lane the
+    // positions are WORLD-space: both quads sit inside the default ortho
+    // volume (half 8 / near 8 / far 40) and face the light (+Z front faces,
+    // not culled).
+    // TWO-DEPTH z PLACEMENT (the cascade band coverage): mesh 0 (LEFT) sits
+    // z=0.5 (view distance ~23.1-24.0 under the pinned defaults - ABOVE the
+    // cascade mid+band, so it records in cascade RANGE 1 only); mesh 1
+    // (RIGHT) moves to z=3.2 (view distance ~20.5-21.5 - INSIDE the overlap
+    // band [mid-band, mid+band] = [20.30, 21.59] at the PINNED blend 0.5 /
+    // volume (8,40): mid = 24 + (8*sqrt(5) - 24)*0.5 = 20.944, band =
+    // NH3D_CASCADE_BLEND_FRAC(0.05) * min(span0, span1) = 0.647), so it
+    // records in BOTH ranges. Result: the static map carries BOTH quads,
+    // cascade range 0 carries mesh 1, cascade range 1 carries BOTH - every
+    // unchanged-target diff oracle below is content-GROUNDED on both
+    // siblings (a single-depth z=0.5 scene left range 0 all-lit, making its
+    // diff vacuous). Margins: mesh 1 sits ~0.2/~0.14 inside the band edges;
+    // mesh 0 sits ~1.5 above mid+band (edge-texel clipping at worst would
+    // still leave both ranges' counts strictly positive). UVs are IRRELEVANT
+    // (fragment-less). Descriptors:
+    // vert_off={0,4}, vert_n={4,4}, idx_off={0,6}, idx_n={6,6}, nmesh=2.
+    // MEASURED (first green run): static union 2989 texels, r0=1928 (mesh 1's
+    // FULL footprint - the tilted light basis shifts mesh 1's light-space
+    // position laterally, so the two quads PARTIALLY OVERLAP in light space:
+    // union 2989 < the disjoint 3854 sum; the Less-composed overlap is
+    // harmless to every diff-based oracle), r1=2989 (both quads).
+    // Fresh shidx* names: collision-scanned zero over the shidx prefix
+    // (case-insensitive) repo-wide before the first run.
+    // SEQUENCE + EXACT ORACLES (static sibling first, then the cascade twin):
+    //   SHIDX0 hygiene: counter baseline + defensive DEFAULT-state resets
+    //     (light/volume/eye/resolution -> the documented conventions; the
+    //     cascade blend pinned 0.5 for the two-depth band coverage; each
+    //     invalidating setter clears the map all-lit, so the baseline starts
+    //     from a known cleared state; resolution pinned 512 so every
+    //     readback count below is deterministic). Material knobs are NOT
+    //     reset: the shadow pipeline is fragment-less and consumes NO
+    //     material state (the IDXV0 resets existed for the main-pipeline
+    //     draws; this section's draws never touch them).
+    //   SHIDX1 baseline VALID shadow render (nmesh=2, all indices 0..3 < 4,
+    //     clear_first=1) -> rc 0; readback snapshot F0 (512^2) + NON-VACUITY
+    //     leg: F0 must contain >= 1 recorded geometry texel (< 1.0) - the
+    //     unchanged-target oracle below is only meaningful if SOMETHING
+    //     rendered.
+    //   SHIDX2 CORRUPTION at mesh-1's sub-range FIRST position: idx[6] = 4
+    //     (== vert_n[1], ONE PAST the last valid vertex 3) + clear_first=1 ->
+    //     rc 1 EXACTLY, then FULL-TARGET ELEMENT-WISE compare vs F0 (NO
+    //     folded hashes): mismatch count asserted 0. The clear_first=1 flag
+    //     is the discrimination amplifier: a fail-open implementation would
+    //     CLEAR the map and render nothing (the R183 draft behavior) -> every
+    //     geometry texel mismatches -> FIRES.
+    //   SHIDX3 BOUNDARY-VALID: restore idx[6] = 3 (== vert_n[1] - 1, the
+    //     contract's MAX legal index) -> rc 0. Pins the refusal as >= vert_n
+    //     (not over-strict): an off-by-one mutation (`>` instead of `>=`)
+    //     accepts IDXV2's value 4 -> SHIDX2's rc oracle FIRES; an over-strict
+    //     mutation rejects 3 -> SHIDX3 FIRES.
+    //   SHIDX4 TAIL-POSITION corruption: idx[11] (mesh-1's LAST index) = 5
+    //     (> vert_n) -> rc 1. Pins the FULL element-wise scan (a
+    //     check-only-first-index mutation returns rc 0 here -> FIRES).
+    //   SHIDX5 SLOT-INDEPENDENT PRE-DISPATCH via nh3d_shadow_render_at_3d:
+    //     (a) control - VALID indices + slot 1 -> rc 0 (the entry itself
+    //     works in this state - slot-1 resources exist from section R3
+    //     onward; without this control an always-refusing mutation would pass
+    //     vacuously); (b) corrupted idx[6] = 4 + slot 1 -> rc 1 (validation
+    //     precedes slot handling / any slot-1 lazy bind-group work).
+    //   SHIDX6 CASCADE TWIN (nh3d_shadow_cascade_render_3d, slot 0): (a)
+    //     baseline VALID cascade render -> rc 0 + BOTH range snapshots
+    //     (range 0 + range 1, each 512^2) + NON-VACUITY: PER-RANGE recorded
+    //     geometry texel counts printed, and EACH range individually > 0
+    //     (the two-depth scene grounds BOTH ranges' content - see SCENE);
+    //     (b) CORRUPTION idx[6] = 4 + clear_first=1 -> rc 1 + BOTH ranges'
+    //     element-wise diffs vs their snapshots == 0 (each target clears
+    //     independently, so a fail-open impl disturbs BOTH); (c) BOUNDARY-
+    //     VALID idx[6] = 3 -> rc 0; (d) TAIL idx[11] = 5 -> rc 1.
+    //   SHIDX7 CASCADE SLOT variant via nh3d_shadow_cascade_render_at_3d:
+    //     (a) control - VALID + slot 1 -> rc 0 (slot-1 cascade resources
+    //     exist from section S2 onward); (b) corrupted idx[6] = 4 + slot 1 ->
+    //     rc 1.
+    //   SHIDX8 counter hygiene: nh3d_error_gen() unchanged across the section
+    //     (argument refusals do NOT touch the device error counter - the
+    //     existing convention: the range refusals never did either).
+    // DISCRIMINATION SUMMARY: missing validation (either sibling) -> the
+    //     corresponding rc + mapdiff oracles FIRE (clear + empty draw);
+    //     clamp/skip mutations -> the mapdiff oracles FIRE (targets change);
+    //     off-by-one `>` -> SHIDX2/SHIDX6(b) rc oracles FIRE; over-strict ->
+    //     SHIDX3/SHIDX6(c) FIRE; check-first-only -> SHIDX4/SHIDX6(d) FIRE;
+    //     post-slot validation -> the slot controls (SHIDX5a/SHIDX7a) keep
+    //     the legs honest.
+    // SCOPE: nh3d_shadow_render_at + nh3d_shadow_cascade_render_at ONLY (the
+    //     R184-reported candidates; the slot-0 wrappers nh3d_shadow_render /
+    //     nh3d_shadow_cascade_render inherit the enforcement, exercised
+    //     through nh3d_shadow_render_3d / nh3d_shadow_cascade_render_3d).
+    //     The SKIN caster siblings (nh3d_shadow_render_skin_at /
+    //     nh3d_shadow_cascade_render_skin_at) carry NO CPU index stream (the
+    //     compute lane's dedicated g_3d_skin_ib; the lane-setup entries own
+    //     that buffer's bounds) - NOT in scope, correctly. The Blood-side
+    //     hd_list_valid mirror keeps its range-only shape (it does not receive
+    //     the idx array); the C core is the authoritative enforcement
+    //     boundary.
+    // STATE DEPENDENCIES: runs immediately after IDXV6. The IDXV section
+    //     left the material/light at its defensive defaults; SHIDX0
+    //     re-establishes the SHADOW-LANE state deterministically (the IDXV
+    //     draws never touched it), INCLUDING the cascade blend pin (0.5 -
+    //     the value MMAT0 left, made EXPLICIT so the two-depth geometry's
+    //     band coverage never depends on an intermediate section's knob).
+    //     Slot-1 shadow + cascade resources exist from sections R3/S2 onward
+    //     (the SHIDX5a/SHIDX7a controls).
+    // TEETH (mutation plan, fired + reverted during the arc - recorded here
+    //     per the house discipline): (A) delete the new index-value inner
+    //     loop in nh3d_shadow_render_at -> SHIDX2's rc + mapdiff oracles FIRE
+    //     (the R183 fail-open returns); (B) the same deletion in
+    //     nh3d_shadow_cascade_render_at -> SHIDX6(b)'s oracles FIRE;
+    //     (C) `>=` -> `>` (off-by-one) in either sibling -> the corresponding
+    //     rc oracle FIRES (value 4 == vert_n accepted); revert -> md5-verified
+    //     byte-identical -> green.
+    // NEUTRALITY: a NEW section appended AFTER IDXV6 (the previous LAST
+    //     section) - zero pre-existing legs touched; the baseline-vs-post
+    //     diff carries ONLY the added SHIDX printf lines (every shipped
+    //     shadow-lane caller passes contract-valid indices - audited: all
+    //     harness streams are add_quad/add_quad_at base_v=0/base_i=0 shapes
+    //     with values 0..3 against vert_n=4; the Blood demos route the
+    //     runtime builders' 0-based streams - the same datasets the R184
+    //     mesh-list audit cleared).
+    // WIN/LINUX STATUS: NONE - internal-only (harness-script + C-core change;
+    //     no public symbol/signature changes; host.m/host_linux.c/
+    //     host_win.c/host.blood/package.blood carry NO change - the part-17..
+    //     55 finding generalized; the C-side enforcement rides the EXISTING
+    //     wrappers on every platform).
+    // ========================================================================
+
+    // ---- SHIDX0. Hygiene (slim, scoped): counter baseline + the SHADOW-LANE
+    // state re-established at the documented DEFAULTS (each setter invalidates
+    // its map all-lit, so SHIDX1's baseline starts from a known cleared
+    // state; the resolution pin makes every readback count deterministic).
+    // NO material-knob resets: the shadow pipeline is fragment-less and
+    // consumes no material state (unlike IDXV0's main-pipeline draws).
+    int shidxgen0 = nh3d_error_gen();
+    static const float shidxLdef[3] = { 0.25f, 0.25f, 1.0f };  // the default light
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "SHIDX0 volume default rc");
+    CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "SHIDX0 eye-dist default rc");
+    CHECK(nh3d_shadow_set_light_3d(shidxLdef) == 0, "SHIDX0 light default rc");
+    // The cascade blend pin (the two-depth geometry's band coverage depends
+    // on it; the KNOB itself stays off - consumption-only, the cascade render
+    // entry never gates on it).
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SHIDX0 cascade knob off + blend 0.5 pinned rc");
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SHIDX0 resolution 512 rc");
+
+    // The geometry: the IDXV shape verbatim (two half-screen quads, one
+    // stride-32 stream, one shared 0-based local index pattern per mesh).
+    static float shidxverts[8 * 8];
+    static uint16_t shidxidx[12];
+    {
+        static const float lx[4] = { -1.0f,  0.0f,  0.0f, -1.0f };
+        static const float rx[4] = {  0.0f,  1.0f,  1.0f,  0.0f };
+        static const float qy[4] = { -1.0f, -1.0f,  1.0f,  1.0f };
+        for (int k = 0; k < 4; k++) {
+            float *pl = shidxverts + k * 8;
+            pl[0] = lx[k]; pl[1] = qy[k]; pl[2] = 0.5f;
+            pl[3] = 0.0f; pl[4] = 0.0f; pl[5] = 1.0f;   // nrm +Z (unused: fragment-less)
+            pl[6] = 0.25f; pl[7] = 0.25f;               // uv0 (unused: fragment-less)
+            float *pr = shidxverts + (4 + k) * 8;
+            pr[0] = rx[k]; pr[1] = qy[k]; pr[2] = 3.2f;  // TWO-DEPTH: mesh 1 inside the cascade overlap band (see SCENE)
+            pr[3] = 0.0f; pr[4] = 0.0f; pr[5] = 1.0f;
+            pr[6] = 0.25f; pr[7] = 0.25f;
+        }
+        // BOTH meshes use the SAME 0-based local indices (the INDEX CONTRACT:
+        // each mesh's indices are relative to ITS OWN vertex sub-range).
+        shidxidx[0] = 0; shidxidx[1] = 1; shidxidx[2] = 2;
+        shidxidx[3] = 0; shidxidx[4] = 2; shidxidx[5] = 3;
+        shidxidx[6] = 0; shidxidx[7] = 1; shidxidx[8] = 2;
+        shidxidx[9] = 0; shidxidx[10] = 2; shidxidx[11] = 3;
+    }
+    const uint64_t shidxvo2[2] = { 0u, 4u }, shidxvn2[2] = { 4u, 4u };
+    const uint64_t shidxio2[2] = { 0u, 6u }, shidxin2[2] = { 6u, 6u };
+
+    // ---- SHIDX1. BASELINE (static sibling, slot 0): the valid two-mesh
+    // shadow render records geometry (rc 0); the snapshot carries recorded
+    // texels (the non-vacuity guard for the unchanged-target oracle).
+    CHECK(nh3d_shadow_render_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1) == 0,
+          "SHIDX1 baseline valid shadow render rc");
+    static float shidxf0[512 * 512];
+    int shidxn1 = nh3d_shadow_readback_3d(shidxf0, (uint64_t)(512 * 512));
+    CHECK(shidxn1 == 512 * 512, "SHIDX1 readback count 512^2");
+    int shidxnc = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (shidxf0[k] < 1.0f) shidxnc++; }
+    printf("[hdcheck] SHIDX1 baseline recorded texels=%d (want > 0)\n", shidxnc);
+    CHECK(shidxnc > 0, "SHIDX1 baseline render RECORDED GEOMETRY (non-vacuity for the unchanged-target oracle)");
+
+    // ---- SHIDX2. THE REFUSAL: mesh-1's sub-range FIRST index corrupted to
+    // vert_n[1] (ONE PAST the last valid vertex) + clear_first=1 -> rc 1 and
+    // the shadow map BYTE-IDENTICAL to F0 (no clear, no partial draw: the
+    // whole call refused pre-dispatch).
+    shidxidx[6] = 4;
+    CHECK(nh3d_shadow_render_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1) == 1,
+          "SHIDX2 out-of-range index value (== vert_n) REFUSED closed (rc 1)");
+    static float shidxf1[512 * 512];
+    int shidxn2 = nh3d_shadow_readback_3d(shidxf1, (uint64_t)(512 * 512));
+    CHECK(shidxn2 == 512 * 512, "SHIDX2 readback count 512^2");
+    int shidxbad = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (shidxf1[k] != shidxf0[k]) shidxbad++; }
+    printf("[hdcheck] SHIDX2 refused-render mapdiff=%d (want 0 - map untouched)\n", shidxbad);
+    CHECK(shidxbad == 0, "SHIDX2 MAP UNTOUCHED: the refused call left NO GPU trace (pre-dispatch validation; a fail-open impl would clear + draw nothing here)");
+    shidxidx[6] = 0;   // restore the contract-valid value
+
+    // ---- SHIDX3. BOUNDARY-VALID: the contract's MAX legal index (vert_n - 1)
+    // is ACCEPTED (the refusal is >= vert_n, not over-strict).
+    shidxidx[6] = 3;
+    CHECK(nh3d_shadow_render_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1) == 0,
+          "SHIDX3 boundary-valid index (vert_n - 1) ACCEPTED (rc 0)");
+    shidxidx[6] = 0;   // restore
+
+    // ---- SHIDX4. TAIL-POSITION corruption: mesh-1's LAST index past vert_n
+    // -> rc 1 (the FULL element-wise scan, not just the first entry).
+    shidxidx[11] = 5;
+    CHECK(nh3d_shadow_render_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1) == 1,
+          "SHIDX4 tail-position out-of-range index REFUSED (full element scan)");
+    shidxidx[11] = 3;  // restore
+
+    // ---- SHIDX5. SLOT-INDEPENDENT PRE-DISPATCH via nh3d_shadow_render_at_3d:
+    // (a) the control - a VALID slot-1 render works in this state (rc 0;
+    // without it an always-refusing mutation would pass vacuously); (b) the
+    // corrupted index + slot 1 -> rc 1 (validation precedes slot handling).
+    CHECK(nh3d_shadow_render_at_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1, 1) == 0,
+          "SHIDX5a slot-1 valid control render rc");
+    shidxidx[6] = 4;
+    CHECK(nh3d_shadow_render_at_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1, 1) == 1,
+          "SHIDX5b slot-1 indexed entry refuses out-of-range index BEFORE slot work");
+    shidxidx[6] = 0;   // restore
+
+    // ---- SHIDX6. CASCADE TWIN (nh3d_shadow_cascade_render_3d, slot 0): the
+    // same battery against BOTH range targets (each clears independently, so
+    // the unchanged-target oracle covers BOTH ranges element-wise).
+    CHECK(nh3d_shadow_cascade_render_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1) == 0,
+          "SHIDX6a baseline valid cascade render rc");
+    static float shidfcr0a[512 * 512], shidfcr1a[512 * 512];
+    int shidxcn1 = nh3d_shadow_cascade_readback_3d(shidfcr0a, (uint64_t)(512 * 512), 0);
+    CHECK(shidxcn1 == 512 * 512, "SHIDX6a range-0 readback count 512^2");
+    int shidxcn2 = nh3d_shadow_cascade_readback_3d(shidfcr1a, (uint64_t)(512 * 512), 1);
+    CHECK(shidxcn2 == 512 * 512, "SHIDX6a range-1 readback count 512^2");
+    int shidxcr0 = 0, shidxcr1 = 0;
+    for (int k = 0; k < 512 * 512; k++) {
+        if (shidfcr0a[k] < 1.0f) shidxcr0++;
+        if (shidfcr1a[k] < 1.0f) shidxcr1++;
+    }
+    printf("[hdcheck] SHIDX6a cascade recorded texels r0=%d r1=%d (each want > 0)\n", shidxcr0, shidxcr1);
+    CHECK(shidxcr0 > 0, "SHIDX6a cascade RANGE-0 recorded geometry (non-vacuity; the two-depth mesh 1)");
+    CHECK(shidxcr1 > 0, "SHIDX6a cascade RANGE-1 recorded geometry (non-vacuity)");
+    // (b) CORRUPTION: idx[6] = 4 + clear_first=1 -> rc 1 + BOTH ranges
+    // element-wise identical to their snapshots.
+    shidxidx[6] = 4;
+    CHECK(nh3d_shadow_cascade_render_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1) == 1,
+          "SHIDX6b cascade out-of-range index value (== vert_n) REFUSED closed (rc 1)");
+    static float shidfcr0b[512 * 512], shidfcr1b[512 * 512];
+    int shidxcn3 = nh3d_shadow_cascade_readback_3d(shidfcr0b, (uint64_t)(512 * 512), 0);
+    CHECK(shidxcn3 == 512 * 512, "SHIDX6b range-0 readback count 512^2");
+    int shidxcn4 = nh3d_shadow_cascade_readback_3d(shidfcr1b, (uint64_t)(512 * 512), 1);
+    CHECK(shidxcn4 == 512 * 512, "SHIDX6b range-1 readback count 512^2");
+    int shidfcbad = 0;
+    for (int k = 0; k < 512 * 512; k++) {
+        if (shidfcr0b[k] != shidfcr0a[k]) shidfcbad++;
+        if (shidfcr1b[k] != shidfcr1a[k]) shidfcbad++;
+    }
+    printf("[hdcheck] SHIDX6b refused-cascade mapdiff (r0+r1)=%d (want 0 - both maps untouched)\n", shidfcbad);
+    CHECK(shidfcbad == 0, "SHIDX6b BOTH CASCADE MAPS UNTOUCHED: the refused call left NO GPU trace (a fail-open impl would clear + draw nothing in EACH range here)");
+    shidxidx[6] = 0;   // restore
+    // (c) BOUNDARY-VALID: the contract's MAX legal index ACCEPTED.
+    shidxidx[6] = 3;
+    CHECK(nh3d_shadow_cascade_render_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1) == 0,
+          "SHIDX6c cascade boundary-valid index (vert_n - 1) ACCEPTED (rc 0)");
+    shidxidx[6] = 0;   // restore
+    // (d) TAIL-POSITION corruption -> rc 1 (the FULL element-wise scan).
+    shidxidx[11] = 5;
+    CHECK(nh3d_shadow_cascade_render_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1) == 1,
+          "SHIDX6d cascade tail-position out-of-range index REFUSED (full element scan)");
+    shidxidx[11] = 3;  // restore
+
+    // ---- SHIDX7. CASCADE SLOT variant via nh3d_shadow_cascade_render_at_3d:
+    // (a) the control - a VALID slot-1 cascade render works in this state
+    // (rc 0; slot-1 cascade resources exist from section S2 onward); (b) the
+    // corrupted index + slot 1 -> rc 1 (validation precedes slot handling).
+    CHECK(nh3d_shadow_cascade_render_at_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1, 1) == 0,
+          "SHIDX7a slot-1 valid cascade control render rc");
+    shidxidx[6] = 4;
+    CHECK(nh3d_shadow_cascade_render_at_3d(shidxverts, 8, shidxidx, 12, shidxvo2, shidxvn2, shidxio2, shidxin2, 2, 1, 1) == 1,
+          "SHIDX7b slot-1 cascade entry refuses out-of-range index BEFORE slot work");
+    shidxidx[6] = 0;   // restore
+
+    // ---- SHIDX8. TERMINAL HYGIENE: the counter STILL at the SHIDX0 baseline
+    // (argument refusals never touch the device error counter - the existing
+    // convention). The shadow-lane state ends at the defaults SHIDX0 set
+    // (light/volume/eye/resolution; no toggle beyond those needs restoring).
+    CHECK(nh3d_error_gen() == shidxgen0, "SHIDX error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
