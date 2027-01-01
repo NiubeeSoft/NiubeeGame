@@ -74,7 +74,7 @@ namespace niubee.runtime
 //                    explicit warm-cache purge/remap, no wake propagation
 //                    (sleepers stay sticky - the B9 stage block records every
 //                    pinned decision and its consequences).
-//   HULL DYN (part 67 W1 + part 68 W2): dynamic convex-hull bodies LANDED
+//   HULL DYN (part 67 W1 + part 68 W2 + part 69 W3a): dynamic convex-hull bodies LANDED
 //                    (RB_SHAPE_HULL = 3 + the hull_dyn side table + rigid_add_hull
 //                    + the signed-tet mass properties in convex_hull_mass.blood).
 //                    W2 landed the FIRST GAME-VISIBLE contact lane: kind 14
@@ -86,9 +86,14 @@ namespace niubee.runtime
 //                    hazard class closed), and the kinematic/joint APIs refuse
 //                    hull bodies fail-closed (spec §4.6 scope markers). See the
 //                    W1 stage banner + the RB_KIND_HULL_GROUND doc.
-//   NOT in v1    : hull COLLISION beyond the ground plane (hull-vs-static-
-//                    primitives ride W3+, hull-vs-dynamic pairs W4, eigen-aligned
-//                    asymmetric hulls W5 - the R201 spec's wave ladder).
+//                    W3a landed the first ROLE-REVERSED lane: kind 15
+//                    RB_KIND_HULL_AABB (dynamic hull vs static AABB via the
+//                    R197 kernel + rb_aabb_to_obb + the n-FLIP; the B9 purge
+//                    gate admits kind 15 on the static side).
+//   NOT in v1    : hull-vs-hull statics (W3b - a new full-SAT kernel lands
+//                    unwired first, R197 precedent), hull-vs-dynamic pairs
+//                    (W4), eigen-aligned asymmetric hulls (W5) - the R201
+//                    spec's wave ladder.
 //                    Kinematic bodies LANDED in B10 (the flag +
 //                    drive API + carried-body semantics; see the B10 block).
 //                    Continuous collision detection LANDED in B6 as adaptive substepping
@@ -1069,6 +1074,49 @@ pub const RB_KIND_HULL_CAPSULE: u64 = 13u64
 /// stay refused in v1 (the pair-loop skip gate - see RB_SHAPE_HULL);
 /// hull-vs-static-primitives ride W3+.
 pub const RB_KIND_HULL_GROUND: u64 = 14u64
+
+/// Contact-kind 15 (Arc B deepening part 69, the W3a wave): dynamic hull vs
+/// STATIC AABB - the first ROLE-REVERSED consumer of the R197 kernel (the
+/// kinds 11/12/13 static-hull lanes ran hull-as-static-partner; here the hull
+/// IS the dynamic body a and an AABB static is the partner). The kernel serves
+/// whole through rb_aabb_to_obb (an AABB IS an identity-rotation OBB - the
+/// kind-5 reuse precedent), with the spec §4.4 W3 role-reversal conventions:
+///   - n-FLIP: the kernel's n runs FROM the hull TOWARD the box = body-a
+///     TOWARD the partner, but RbContact wants FROM the partner TOWARD body-a
+///     (the struct doc's every-kind convention), so the contact normal is the
+///     kernel's n scaled by -1. Kinds 11/12/13 needed NO flip (their hull-
+///     static partner made the kernel's n already partner-to-body-a); this
+///     kind is the first role-reversed consumer - a wrong flip gives inverted
+///     normals -> wrong bounce/rest (the house trap).
+///   - World-frame hull: the kernel consumes WORLD-space hull geometry (the
+///     kinds 11/12/13 hull statics are stored world-frame), so the body-local
+///     hull is transformed per step (pts AND face normals rotated by the body
+///     orientation, positions translated - O(V <= 256) + O(F <= 512), hoisted
+///     ONCE per hull body per step outside the static loop). The kernel's
+///     anchor q.point is then ALREADY world (on the hull surface), so the
+///     block gather's generic r_a = pts - pos needs no adjustment.
+/// Rides the kinds->2 BOX lane downstream with ZERO solver arithmetic changes
+/// (the kinds 12/13/14 discipline, re-verified at every dispatch site): 
+/// velocity phase-1 EXCLUDES it (the frozen single-point lane is sphere-
+/// only), the block-normal sweep + friction pass GATHER it (kinds > 2 minus
+/// kind 11; its static-partner routing mirrors kinds 5/8 - rb_block_dyn_
+/// partner false, mu = w.static_friction), rb_position_pass_box takes it as
+/// a STATIC partner (its dyn_partner list excludes 15 -> single-body push),
+/// and the warm cache ADMITS it like every other box kind. Single-point
+/// manifold (n_pts = 1, the kernel's contract); static material pair (zero
+/// partner velocity/omega, w.static_restitution). fid band 128 + static-index
+/// OVERLAPS kind 5's AABB-static fids - harmless: the cache matches on
+/// (fid, kind, feature) (the B5 ground/static-126 precedent); the B9
+/// purge/remap gate admits kind 15 on the static side (see rb_purge_cache -
+/// the ONE routing-audit edit beyond the build lane: kinds 5/8's 128+s
+/// codes reference the SAME removable w.statics lane kind 15 uses).
+/// DOCUMENTED kernel-contract limitation (R199 observation 1, carried over
+/// from kinds 12/13): the single-point friction anchor sits on the hull
+/// surface, so a SLIDING hull picks up torque - a manifold-shape limitation
+/// of the v1 kernel, NOT a wiring defect. HULL-VS-DYNAMIC pairs stay refused
+/// in v1 (the pair-loop skip gate - W4); hull-vs-hull statics ride W3b (a
+/// new full-SAT kernel lands unwired first, R197 precedent).
+pub const RB_KIND_HULL_AABB: u64 = 15u64
 
 /// One static convex-hull collider (the import<->physics mesh seam's
 /// game-visible record): an immutable hull plus its PRECOMPUTED world AABB
@@ -2680,8 +2728,11 @@ pub const RB_BLOCK_DELTA_EPS: f32 = 1.0e-6f32
 /// (part 64): the kinds->2 BOX lane absorbs it (n_pts = 1, static material
 /// pair, WARM cache like every other box kind - see RB_KIND_HULL_BOX);
 /// kind 13 = hull-static vs capsule (part 65) rides the SAME lane shape
-/// (see RB_KIND_HULL_CAPSULE). n points FROM the partner TOWARD body a in EVERY
-/// kind; pen is the build-time maximum point depth (diagnostic lane).
+/// (see RB_KIND_HULL_CAPSULE); kind 15 = dynamic hull vs AABB static (part
+/// 69 W3a) rides the SAME lane shape with the ROLE-REVERSED n-FLIP (the
+/// kernel's n runs hull->box = body-a->partner; the contact normal negates
+/// it - see RB_KIND_HULL_AABB). n points FROM the partner TOWARD body a in
+/// EVERY kind; pen is the build-time maximum point depth (diagnostic lane).
 ///
 /// CONTACT IDENTITY (CONSUMED by the B5 warm-start cache): fid + the point's
 /// index identify a contact point ACROSS STEPS (fid packs the pair as
@@ -3196,6 +3247,101 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     }
                 }
                 hsi = hsi + 1u64
+            }
+        }
+        // Arc B deepening part 69 (W3a wiring wave): dynamic hull vs STATIC
+        // AABB - kind 15, the first ROLE-REVERSED kernel consumer (spec §4.4
+        // W3: "hull vs AABB static via hull_vs_box_contact + rb_aabb_to_obb +
+        // n-FLIP (kind 15), R199/R200 playbook verbatim"). Mirrors the kind-
+        // 12/13 loops' SHAPE (insertion order, broadphase gate, strict depth
+        // gate, the kernel as the authority behind it, the kinds->2 box-lane
+        // contact shape) with the two role-reversal adjustments the kind-15
+        // doc pins: (1) the n-FLIP (kernel n = hull->box = body-a->partner;
+        // the contact normal is its negation - partner->body-a), and (2) the
+        // world-frame hull transform (the kernel consumes WORLD-space hull
+        // geometry; the body-local hull is transformed ONCE per hull body per
+        // step, hoisted outside the static loop: pts AND face normals rotated
+        // by the body orientation - winding indices are unchanged under
+        // rotation, and face normals arrive unit from hull_build with
+        // quat_rotate preserving unitness up to f32 rounding, the kernel's
+        // class-0 axis contract holds). The kernel's anchor q.point is then
+        // ALREADY world (on the hull surface), so the block gather's generic
+        // r_a = pts - pos needs no adjustment. Broadphase: the per-step
+        // transformed world AABB (min/max over the rotated vertices - the
+        // spec §4.4 W3 lock) vs the static's cached AABB, strict
+        // aabb3_overlap (touching faces do not overlap; the kernel remains
+        // the exact authority behind the gate - an empty pt_n yields the
+        // sentinel AABB which overlaps nothing, fail-closed). Deterministic
+        // order: statics in insertion order. Static material pair (the kinds
+        // 4/5/7/8/12/13 convention): zero partner velocity/omega,
+        // w.static_restitution; cb = sc is dead when wb = 0 (rb_fill_bias's
+        // v_rel collapses to the a-side terms). pa0 = b.pos; pb0 = sc (dead
+        // for a static kind - the position pass reads it only for dyn-partner
+        // kinds, which exclude 15). Side-table guard mirrors the kind-14 lane
+        // (a malformed hand-built hull body builds NOTHING).
+        if b.shape == RB_SHAPE_HULL {
+            if (b.hull_idx != RB_HULL_NONE) && (b.hull_idx < w.hull_dyn.len()) {
+                let hd = w.hull_dyn[b.hull_idx]
+                // World-frame hull copy (value semantics - the hull_build
+                // local-assembly precedent): rotate pts, then face normals.
+                let wh = hd.hull
+                let vi = 0u64
+                while vi < wh.pt_n {
+                    wh.pts[vi] = v3_add(b.pos, quat_rotate(b.orient, wh.pts[vi]))
+                    vi = vi + 1u64
+                }
+                let fi = 0u64
+                while fi < wh.face_n {
+                    wh.faces[fi].n = quat_rotate(b.orient, wh.faces[fi].n)
+                    fi = fi + 1u64
+                }
+                // Per-step transformed world AABB (min/max over the rotated
+                // vertices; the sentinel bounds fail closed for pt_n == 0).
+                let hmnx = 1.0e30f32
+                let hmny = 1.0e30f32
+                let hmnz = 1.0e30f32
+                let hxxx = -1.0e30f32
+                let hxxy = -1.0e30f32
+                let hxzz = -1.0e30f32
+                let hi = 0u64
+                while hi < wh.pt_n {
+                    let v = wh.pts[hi]
+                    if v.x < hmnx { hmnx = v.x }
+                    if v.y < hmny { hmny = v.y }
+                    if v.z < hmnz { hmnz = v.z }
+                    if v.x > hxxx { hxxx = v.x }
+                    if v.y > hxxy { hxxy = v.y }
+                    if v.z > hxzz { hxzz = v.z }
+                    hi = hi + 1u64
+                }
+                let hwa = AABB3 { min: v3(hmnx, hmny, hmnz), max: v3(hxxx, hxxy, hxzz) }
+                let hs = 0u64
+                while hs < w.statics.len() {
+                    if aabb3_overlap(hwa, w.statics[hs]) {
+                        let (sc, sh) = rb_aabb_to_obb(w.statics[hs])
+                        let qc = hull_vs_box_contact(wh, sc, sh, quat_identity())
+                        if qc is .Some(q) {
+                            if q.depth > 0.0f32 {
+                                w.bodies[i].had_contact = true
+                                // n-FLIP (the role-reversal convention): the
+                                // kernel's n runs hull->box = body-a->partner;
+                                // RbContact wants partner->body-a.
+                                let cn = v3_scale(q.n, -1.0f32)
+                                let one_pt: [Vec3; 4] = [q.point, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
+                                let one_pen: [f32; 4] = [q.depth, 0.0f32, 0.0f32, 0.0f32]
+                                // B11 feature lane: the kernel's packed winning-
+                                // axis identity rides slot 0 (single-point
+                                // cardinality makes the slot identity exact -
+                                // the kinds 6/9/10/12/13 precedent).
+                                let one_feat: [u32; 4] = [q.feat, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE]
+                                let tb = rb_tangent_basis(cn)
+                                let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), sc, cn, one_pt, 1u64, w.static_restitution)
+                                out.push(RbContact { a: i, b: 0u64, s: hs, kind: RB_KIND_HULL_AABB, n: cn, pen: q.depth, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: b.pos, pb0: sc, fid: i * 1024u64 + 128u64 + hs, feat: one_feat })
+                            }
+                        }
+                    }
+                    hs = hs + 1u64
+                }
             }
         }
         i = i + 1u64
@@ -17832,10 +17978,14 @@ fn rb_capsule_aabb_pen(p0: Vec3, p1: Vec3, r: f32, box: AABB3) -> (bool, Vec3, f
 /// flag). Records referencing the removed entities DROP; surviving records'
 /// packed fids shift down for the compaction. Kind-dispatched exactly like
 /// the builder's pairing (dynamic pairs 3/6/9/10 carry a body partner code;
-/// grounds 4/7 carry 254; statics 5/8 carry 128+s - the kind half resolves
-/// the ground/static-126 fid collision during the remap). priv: the lint's
-/// bool_param_flag advice on a public two-flag helper - file-internal by
-/// construction (only the two removal APIs call it).
+/// grounds 4/7 carry 254; statics 5/8/15 carry 128+s - the kind half resolves
+/// the ground/static-126 fid collision during the remap. Part 69 W3a: kind
+/// 15 (dynamic hull vs AABB static) joins the static-side drop/remap because
+/// its partner code references the SAME removable w.statics lane kinds 5/8
+/// use - without the disjunct a removed static would leave a stale kind-15
+/// record behind). priv: the lint's bool_param_flag advice on a public
+/// two-flag helper - file-internal by construction (only the two removal
+/// APIs call it).
 priv fn rb_purge_cache(mut w: RigidWorld, has_body: bool, ri: u64, has_static: bool, rs: u64) {
     if w.cache.len() == 0u64 { return }
     let out = Vec.new<RbCacheRec>()
@@ -17852,7 +18002,8 @@ priv fn rb_purge_cache(mut w: RigidWorld, has_body: bool, ri: u64, has_static: b
             }
         }
         if (!drop) && has_static {
-            if (rec.kind == 5u64) || (rec.kind == 8u64) {
+            // Part 69 W3a: kind 15 carries the same 128+s static partner code.
+            if (rec.kind == 5u64) || (rec.kind == 8u64) || (rec.kind == RB_KIND_HULL_AABB) {
                 let si = pc - 128u64
                 if si == rs { drop = true }
             }
@@ -17867,7 +18018,8 @@ priv fn rb_purge_cache(mut w: RigidWorld, has_body: bool, ri: u64, has_static: b
                 }
             }
             if has_static {
-                if (rec.kind == 5u64) || (rec.kind == 8u64) {
+                // Part 69 W3a: kind 15's static partner code shifts with the lane.
+                if (rec.kind == 5u64) || (rec.kind == 8u64) || (rec.kind == RB_KIND_HULL_AABB) {
                     let si = pc2 - 128u64
                     if si > rs { pc2 = pc2 - 1u64 }
                 }
