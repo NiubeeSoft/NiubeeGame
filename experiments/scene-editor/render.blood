@@ -1394,6 +1394,20 @@ fn se_r_edit_field_num(mut fb: niubee.runtime.Framebuffer, field: str, text: str
     niubee.runtime.fb_fill_rect(mut fb, cx, ry + 2u64, 1u64, ROW_H - 4u64, 250u8, 250u8, 250u8)
 }
 
+/// Timeline-key VALUE-edit view (Arc D deepening part 40): the renderer-facing
+/// snapshot of the inline value buffer's target - ACTIVE derives app-side from
+/// the edit buffer's mode (the KeyValState carries no flag of its own), t is
+/// the target key's EXACT stored time (the overlay anchors on se_tl_marker_x's
+/// mapping of it) and chan labels the box (the channel word rides the ':'
+/// separator convention). Built per frame by main.blood's kval_view; the
+/// renderer borrows it. INACTIVE views paint NOTHING - every pre-part-40 frame
+/// stays byte-identical (the additive-witness contract).
+pub struct SeKvalView {
+    pub active: bool
+    pub t: f32
+    pub chan: str
+}
+
 /// Renderer-facing snapshot of the play instance (Arc D play-in-editor): the
 /// loop owns the live SePlay and builds this view per frame; the renderer
 /// borrows it. body_pos carries each physics body's CURRENT simulated
@@ -1536,7 +1550,7 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
 /// into [0, se_tl_scroll_max(nrows)] so a stale offset (a selection change
 /// shrinking the track list) can never read past the table. At tl_scroll = 0
 /// every row lands exactly where it did pre-part-16 (byte-identical).
-fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, tl_scroll: u64, dprev: SeDragPreview) {
+fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, tl_scroll: u64, dprev: SeDragPreview, kval: SeKvalView, edit_text: str, edit_cursor: u64) {
     // Layout-derived geometry (Arc D deepening part 12): every band below
     // reads from the layout instead of absolute constants - the DEFAULT
     // layout reproduces the pre-layout values EXACTLY (the neutrality
@@ -2204,6 +2218,73 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
             niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TL_SB_W, thb, thr, thg, thc)
         }
     }
+    // Timeline-key VALUE-edit overlay (Arc D deepening part 40): while the
+    // inline value buffer edits a scalar key, paint the buffer over the
+    // target key's track row - the Godot track-value shape (the box belongs
+    // on the KEY's row, unlike its two siblings which box the tree/props
+    // rows). Same visual language as the other two overlays (dark fill + 1px
+    // accent borders + caret); the label carries the channel word with the
+    // ':' separator convention (the numeric overlay's form). The box anchors
+    // on the target key's marker x (se_tl_marker_x - the SAME mapping the
+    // markers ride, so box and key never separate) and clamps inside the pane
+    // (guard-before-subtract, the se_tl_marker_hit precedent; SE_LAYOUT_MIN_PANE
+    // keeps every subtraction in range structurally). An off-window target row
+    // clamps into the visible band (the numeric overlay's scroll-clamp
+    // precedent - the buffer still edits the real key; commit routes by EXACT
+    // TIME, never by row). Painted LAST inside the pane (over the markers,
+    // cursor, pips and scrollbar - the edit box owns the region while open).
+    // The ACC border hue is unique inside this pane (no prior pass paints it
+    // here), so the pixel probes can count the overlay as its own region.
+    // INACTIVE views paint NOTHING: every pre-part-40 frame stays byte-
+    // identical (the additive-witness contract). A target track missing from
+    // the active clip (unreachable through the opener - the doc is frozen
+    // until commit) paints NOTHING fail-closed.
+    if kval.active {
+        let kti = 0u64
+        let found_ktr = false
+        let found_kti = 0u64
+        while kti < a.tracks.len() {
+            if a.tracks[kti].channel == kval.chan { found_ktr = true; found_kti = kti }
+            kti = kti + 1u64
+        }
+        if found_ktr && rmax > 0u64 {
+            // Display-row clamp (the numeric overlay's scroll-clamp form):
+            // above-window pins the first visible row, below-window pins the
+            // last (unsigned-safe: the >= gate runs before the subtraction).
+            let disp = 0u64
+            if found_kti >= soff { disp = found_kti - soff }
+            if disp >= rmax { disp = rmax - 1u64 }
+            let ry = row_y + disp * TL_ROW_H
+            // Marker-x anchor (the SAME rounded/clamped mapping the markers
+            // ride - box and key stay aligned by construction).
+            let mx = niubee.runtime.se_tl_marker_x(lay, kval.t, dur)
+            // Box width: the label's char count * 6px font step + 8px pad.
+            let nch = kval.chan.len() + 2u64 + edit_text.len()
+            let bw = nch * 6u64 + 8u64
+            // Horizontal clamp inside the pane: anchor 4px left of the marker
+            // centre, then into [tl_x + 2, tl_x + tl_w - 2 - bw]; the
+            // degenerate over-wide form (bw wider than the inner width) pins
+            // the left edge - the box overflows right, fail-safe (the bitmap
+            // font clips at the framebuffer edge).
+            let bx = 0u64
+            if mx >= 4u64 { bx = mx - 4u64 }
+            let blo = lay.tl_x + 2u64
+            if bx < blo { bx = blo }
+            if bw + 4u64 <= lay.tl_w {
+                let bmax = lay.tl_x + lay.tl_w - 2u64 - bw
+                if bx > bmax { bx = bmax }
+            }
+            // Fill + 1px accent borders (the shared overlay visual language).
+            niubee.runtime.fb_fill_rect(mut fb, bx, ry, bw, TL_ROW_H - 2u64, 40u8, 52u8, 84u8)
+            niubee.runtime.fb_fill_rect(mut fb, bx, ry, bw, 1u64, ACC_R, ACC_G, ACC_B)
+            niubee.runtime.fb_fill_rect(mut fb, bx, ry + TL_ROW_H - 3u64, bw, 1u64, ACC_R, ACC_G, ACC_B)
+            let ctx0 = bx + 4u64
+            se_text(mut fb, "${kval.chan}: ${edit_text}", ctx0.to_f32(), (ry + 2u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
+            // Caret after the typed text (prefix = channel word + ": ").
+            let ccx = ctx0 + (kval.chan.len() + 2u64 + edit_cursor) * 6u64 + 1u64
+            niubee.runtime.fb_fill_rect(mut fb, ccx, ry + 2u64, 1u64, TL_ROW_H - 6u64, 250u8, 250u8, 250u8)
+        }
+    }
 }
 
 /// edit_field (Arc D deepening part 3): non-empty ONLY while a NUMERIC inline
@@ -2242,17 +2323,29 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// hover pick all ride se_preview_cam_pan with it); at (0,0) the preview
 /// paints exactly as before (the neutrality contract - the (0,0)
 /// short-circuit does zero float arithmetic).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan) -> niubee.runtime.Framebuffer {
+/// kval (Arc D deepening part 40) carries the timeline-key VALUE-edit view
+/// into the timeline panel (the overlay boxes the target key's row while the
+/// inline buffer edits it; the string/numeric overlay branches gate on its
+/// active flag for mutual exclusion); inactive views paint NOTHING and every
+/// pre-part-40 frame stays byte-identical (the additive-witness contract).
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, kval: SeKvalView, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed, lay, tree_scroll, hov, dprev)
-    if edit_active && edit_field.len() == 0u64 {
+    // Overlay mutual exclusion (Arc D deepening part 40): the timeline-key
+    // VALUE-edit overlay (painted by se_r_timeline below) owns the frame while
+    // its mode is active - the string/numeric branches gate on !kval.active so
+    // the tree-row field can never paint under an open keyval buffer (the
+    // keyval opener carries field "" - the string-mode discipline - which
+    // would otherwise trip this branch). Inactive kval views gate NOTHING:
+    // every pre-part-40 frame stays byte-identical.
+    if edit_active && !kval.active && edit_field.len() == 0u64 {
         // String-edit overlay: the tree-row field (stage 2). Painted BEFORE
         // the property panel - no overlap (tree vs property regions).
         se_r_edit_field(mut fb, d, selected, collapsed, tree_scroll, edit_text, edit_cursor, lay)
     }
     se_r_props(mut fb, d, selected, lay, prop_scroll, hov, dprev)
-    if edit_active && edit_field.len() > 0u64 {
+    if edit_active && !kval.active && edit_field.len() > 0u64 {
         // Numeric-edit overlay (Arc D deepening part 3): painted AFTER the
         // property panel - se_r_props repaints the whole panel rect, so an
         // earlier pass would be erased (defect caught by the pixel probe
@@ -2279,7 +2372,7 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     // but the paint order keeps the read-out layers independent. The hedit
     // parameters (Arc D deepening part 11) carry the window-only handle-edit
     // selection state into the glyph pass (white selected glyph).
-    se_r_timeline(mut fb, d, selected, anim_clip, anim_chan, anim_cursor, hedit_active, hedit_key_t, hedit_side, lay, tl_scroll, dprev)
+    se_r_timeline(mut fb, d, selected, anim_clip, anim_chan, anim_cursor, hedit_active, hedit_key_t, hedit_side, lay, tl_scroll, dprev, kval, edit_text, edit_cursor)
     // Resize-mode pane indicator (Arc D deepening part 13): painted above the
     // panes, below the menu bar / status (no overlap either way). Inactive =
     // no pixels (the additive-witness contract).

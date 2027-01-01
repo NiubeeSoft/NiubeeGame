@@ -1291,7 +1291,17 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         while jvi < w.joints.len() {
             if (rb_joint_route(w, jvi) & RB_ROUTE_PHASE4) != 0u64 {
                 let jj = w.joints[jvi]
-                let chain_owned = (jj.kind == RB_JOINT_DISTANCE) && (chain_skip[jj.a] == 1u64)
+                // R160 BALL OWNERSHIP SKIP (the distance face's twin): a directly-
+                // solved ball component's three p2p rows took the banded solve -
+                // and that IS the ball's WHOLE visit (a ball has no motor/limit
+                // template rows), so an owned ball stands down ENTIRELY here (the
+                // hinge face keeps its visit for the motor/limit rows - the route
+                // bits skip those hinges' constraint rows inside rb_solve_joint_
+                // velocity). A chain_skip-CLEAR ball (gate miss / solve failure /
+                // shallow class / sphere-bodied) solves here verbatim - the
+                // pre-R160 sequential path.
+                let direct_kinded = (jj.kind == RB_JOINT_DISTANCE) || (jj.kind == RB_JOINT_BALL)
+                let chain_owned = direct_kinded && (chain_skip[jj.a] == 1u64)
                 if !chain_owned {
                     // R156+: the limit-ownership skip (the chain_skip twin on
                     // the LIMIT face): a joint whose limit the banded lane's
@@ -1495,7 +1505,12 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
                 if jj.kind == RB_JOINT_DISTANCE {
                     owned = chain_pos_skip[jj.a] == 1u64
                 } else {
-                    if jj.kind == RB_JOINT_HINGE {
+                    // R160: the BALL joint checks the HINGE position lane's
+                    // DEDICATED map - the lane's row set widened to the ball's
+                    // translation rows (one map, kind-checked ownership; the
+                    // distance lane's chain_pos_skip stays untouched, so neither
+                    // lane misfires the other's marks).
+                    if (jj.kind == RB_JOINT_HINGE) || (jj.kind == RB_JOINT_BALL) {
                         owned = chain_hpos_skip[jj.a] == 1u64
                     }
                 }
@@ -2809,14 +2824,18 @@ fn rb_joint_route(w: RigidWorld, ji: u64) -> u64 {
     if (j.b != RIGID_JOINT_WORLD) && (w.bodies[j.b].shape == RB_SHAPE_SPHERE) { return RB_ROUTE_PHASE4 }
     if j.kind == RB_JOINT_DISTANCE { return RB_ROUTE_BLOCK_LIN }
     // R159 BALL ROUTING (the minimal landing's single source): the ball
-    // joint's three coincidence rows stay ENTIRELY in the sequential lane
-    // (PHASE4 only) - no block merge this round. The block gather reads
-    // BLOCK_LIN (absent here, so the rows are never gathered), and the four
-    // direct-solve lanes kind-filter to distance/hinge (a ball joint touching
-    // a component member fails their joint_isolated gate wholesale), so the
-    // ball rows have EXACTLY ONE owner - the sequential velocity visit plus
-    // the sequential position projection. No double-solve, no dropped row.
-    // Direct-solve integration is a documented follow-up.
+    // joint's three coincidence rows stay OUT of the block system (PHASE4
+    // only) - no block merge. The block gather reads BLOCK_LIN (absent here,
+    // so the rows are never gathered). R160 UPDATE: the two HINGE direct-solve
+    // lanes' row sets widened to the ball's p2p rows (the velocity lane's
+    // banded assembly + the position lane's per-axis tridiagonal), so the
+    // ownership story is now: a deep isolated world-anchored ball chain takes
+    // the direct lanes (their gates mark chain_skip / chain_hpos_skip and the
+    // phase-4 / position-loop ownership skips stand the owned joints down);
+    // EVERY other ball joint (shallow class, gate miss, solve failure, sphere-
+    // bodied, mixed/contacting component) keeps the sequential velocity visit
+    // plus the sequential position projection verbatim. One owner per row at
+    // every depth: no double-solve, no dropped row.
     if j.kind == RB_JOINT_BALL { return RB_ROUTE_PHASE4 }
     return RB_ROUTE_BLOCK_LIN | RB_ROUTE_BLOCK_ANG | RB_ROUTE_PHASE4
 }
@@ -4403,9 +4422,16 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
     let nj = w.joints.len()
     if nj < 2u64 { return applied }
     let n = w.bodies.len()
-    // --- Detection: union-find over the BODY-BODY hinge joints (the R150/R32
-    // detection verbatim - cycle-flagging, union-by-min; world hinges do NOT
-    // merge - they join the row set below and satisfy the anchor gate).
+    // --- Detection: union-find over the BODY-BODY hinge AND ball joints (the
+    // R150/R32 detection verbatim - cycle-flagging, union-by-min; world anchors
+    // do NOT merge - they join the row set below and satisfy the anchor gate).
+    // R160 BALL EXTENSION: the ball joint joins the HINGE component structure -
+    // its three p2p coincidence rows are the SAME constraint class the hinge's
+    // rows 0..2 carry (the R159 sharing: a ball IS the hinge's p2p part without
+    // its angular rows), so the component analysis (cycle flagging, path shape,
+    // anchor presence, isolation) applies unchanged; the row gather below
+    // narrows the ball's rows to the p2p trio (no angular rows, no rotation
+    // subsystem - a ball's rotational DOF are free by contract).
     let parent = Vec.filled<u64>(n, 0u64)
     let pi = 0u64
     while pi < n {
@@ -4416,7 +4442,7 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
     let ji = 0u64
     while ji < nj {
         let j = w.joints[ji]
-        if (j.kind == RB_JOINT_HINGE) && (j.b != RIGID_JOINT_WORLD) {
+        if ((j.kind == RB_JOINT_HINGE) || (j.kind == RB_JOINT_BALL)) && (j.b != RIGID_JOINT_WORLD) {
             let ra = rb_island_find(mut parent, j.a)
             let rb2 = rb_island_find(mut parent, j.b)
             if ra == rb2 {
@@ -4511,7 +4537,25 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
             let rji = 0u64
             while rji < nj {
                 let j = w.joints[rji]
+                // R160 ROW-SET WIDENING (the ball face): the ball joint's THREE
+                // p2p coincidence rows join the row set beside the hinge's five
+                // (the R159 sharing). SPHERE-BODIED balls stay OUT - the
+                // frozen-sphere mandate parity (the position lane's boxy check
+                // mirrored here): a sphere-bodied ball touching a member falls
+                // outside the row set and disqualifies the component wholesale
+                // through the isolation gate below, keeping today's
+                // disqualification semantics for EVERY ball joint. Distance/
+                // spring joints never join (unchanged).
+                let kind_ok = false
                 if j.kind == RB_JOINT_HINGE {
+                    kind_ok = true
+                }
+                if j.kind == RB_JOINT_BALL {
+                    if !rb_joint_sphere_gated(w, rji) {
+                        kind_ok = true
+                    }
+                }
+                if kind_ok {
                     let touches = in_comp[j.a] == 1u64
                     let touches_b = false
                     if j.b != RIGID_JOINT_WORLD {
@@ -5399,9 +5443,16 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
     let nj = w.joints.len()
     if nj < 2u64 { return applied }
     let n = w.bodies.len()
-    // --- Detection: union-find over the BODY-BODY hinge joints (the R150
-    // detection verbatim - cycle-flagging, union-by-min; world hinges do NOT
-    // merge - they join the row set below and satisfy the anchor gate).
+    // --- Detection: union-find over the BODY-BODY hinge AND ball joints (the
+    // R150 detection verbatim - cycle-flagging, union-by-min; world anchors do
+    // NOT merge - they join the row set below and satisfy the anchor gate).
+    // R160 BALL EXTENSION: the ball joint joins the HINGE component structure -
+    // its three p2p coincidence rows are the SAME constraint class the hinge's
+    // rows 0..2 carry (the R159 sharing: a ball IS the hinge's p2p part without
+    // its angular rows), so the component analysis (cycle flagging, path shape,
+    // anchor presence, isolation) applies unchanged; the row gather below
+    // narrows the ball's rows to the p2p trio (the angular-row kind gate keeps
+    // the rotational DOF free by contract, not by the zero-axis degeneracy).
     let parent = Vec.filled<u64>(n, 0u64)
     let pi = 0u64
     while pi < n {
@@ -5412,7 +5463,7 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
     let ji = 0u64
     while ji < nj {
         let j = w.joints[ji]
-        if (j.kind == RB_JOINT_HINGE) && (j.b != RIGID_JOINT_WORLD) {
+        if ((j.kind == RB_JOINT_HINGE) || (j.kind == RB_JOINT_BALL)) && (j.b != RIGID_JOINT_WORLD) {
             let ra = rb_island_find(mut parent, j.a)
             let rb2 = rb_island_find(mut parent, j.b)
             if ra == rb2 {
@@ -5488,7 +5539,15 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
             // joint with a member endpoint - body-body AND world-body (the
             // world hinge joins the row set as the frozen-endpoint anchor;
             // its FIVE constraint rows enter the system, its motor/limit work
-            // stays phase-4 - PART 2's composition grounds). Distance/spring
+            // stays phase-4 - PART 2's composition grounds) AND - R160 - every
+            // NON-SPHERE-GATED BALL joint (its THREE p2p coincidence rows join
+            // beside the hinge's five; the angular-row kind gate below keeps
+            // the ball's rotational DOF free). SPHERE-BODIED balls stay OUT -
+            // the frozen-sphere mandate parity (the position lane's boxy check
+            // mirrored here): a sphere-bodied ball touching a member falls
+            // outside the row set and disqualifies the component wholesale
+            // through the isolation gate below, keeping today's
+            // disqualification semantics for EVERY ball joint. Distance/spring
             // joints never join (the row-set narrowing - the isolation gate
             // below disqualifies any component a non-hinge joint touches).
             let mki = lo
@@ -5500,9 +5559,23 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
             let rji = 0u64
             while rji < nj {
                 let j = w.joints[rji]
+                // R160 ROW-SET WIDENING (the ball face): nested kind gates -
+                // hinges join as before; balls join only when NOT sphere-gated.
+                let kind_ok = false
                 if j.kind == RB_JOINT_HINGE {
+                    kind_ok = true
+                }
+                if j.kind == RB_JOINT_BALL {
+                    if !rb_joint_sphere_gated(w, rji) {
+                        kind_ok = true
+                    }
+                }
+                if kind_ok {
                     let touches = in_comp[j.a] == 1u64
-                    let touches_b = (j.b != RIGID_JOINT_WORLD) && (in_comp[j.b] == 1u64)
+                    let touches_b = false
+                    if j.b != RIGID_JOINT_WORLD {
+                        touches_b = in_comp[j.b] == 1u64
+                    }
                     if touches || touches_b {
                         is_row[rji] = 1u64
                         row_list.push(rji)
@@ -5674,24 +5747,36 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                     // lane sign convention (raw angular part = -t at BOTH
                     // endpoints - the accumulator keeps the phase-4 lane's
                     // value AND sign).
-                    let (t1, t2) = rb_tangent_basis(j.axis)
-                    let ai = 0u64
-                    while ai < 2u64 {
-                        let td = if ai == 0u64 { t1 } else { t2 }
-                        let ngt = v3_scale(td, -1.0f32)
-                        dir.push(td)
-                        cls.push(2u64)
-                        e0l.push(j.a)
-                        e1l.push(e1)
-                        slotl.push(3u64 + ai)
-                        r0l.push(v3(0.0f32, 0.0f32, 0.0f32))
-                        r1l.push(v3(0.0f32, 0.0f32, 0.0f32))
-                        Lg.push(v3(0.0f32, 0.0f32, 0.0f32))
-                        Ag0.push(ngt)
-                        Ag1.push(ngt)
-                        jxl.push(row_list[gli])
-                        axl.push(0u64)
-                        ai = ai + 1u64
+                    // R160 BALL GATE: the angular rows are HINGE-ONLY - a ball
+                    // joint contributes its THREE p2p rows ALONE (all rotational
+                    // DOF free by contract; its zero axis would degenerate the
+                    // tangent basis, so the kind gate pins the contract
+                    // explicitly instead of relying on that degeneracy - the
+                    // R159 sequential-lane gate's twin). Provably neutral for
+                    // hinges: the kind check is true for every existing hinge.
+                    // (The axial limit-stop rows below need has_limits, which is
+                    // structurally false for a ball joint - no setter accepts
+                    // one - so they stay unreachable for balls as well.)
+                    if j.kind == RB_JOINT_HINGE {
+                        let (t1, t2) = rb_tangent_basis(j.axis)
+                        let ai = 0u64
+                        while ai < 2u64 {
+                            let td = if ai == 0u64 { t1 } else { t2 }
+                            let ngt = v3_scale(td, -1.0f32)
+                            dir.push(td)
+                            cls.push(2u64)
+                            e0l.push(j.a)
+                            e1l.push(e1)
+                            slotl.push(3u64 + ai)
+                            r0l.push(v3(0.0f32, 0.0f32, 0.0f32))
+                            r1l.push(v3(0.0f32, 0.0f32, 0.0f32))
+                            Lg.push(v3(0.0f32, 0.0f32, 0.0f32))
+                            Ag0.push(ngt)
+                            Ag1.push(ngt)
+                            jxl.push(row_list[gli])
+                            axl.push(0u64)
+                            ai = ai + 1u64
+                        }
                     }
                     // The axial limit-stop row (row candidates only; the
                     // regime pre-pass above decided rowl). Slot marker 6 = no
@@ -12599,6 +12684,140 @@ pub fn rigid_add_hinge_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3, a
 // + two angular rows + the slide coordinate's limit lane; (4) ball-joint
 // warm-start carry (the cross-step joint cache remains open for ALL kinds -
 // R17 falsified the naive carry).
+// ============================================================================
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R160: DIRECT-SOLVE BALL JOINT INTEGRATION (the
+// physics gap-list #1 post-R159 - the R159 deferral's first follow-up: the
+// ball joint's three coincidence rows join the direct-solve lanes). The T1
+// finding de-risked the landing (removing the PHASE4-only routing line fired
+// NO witness - the ball rows were ALREADY block-compatible), and the R154/R155
+// hinge precedent carried the structure: the ball chain's coincidence rows
+// decompose EXACTLY like the hinge coincidence rows did (path-shaped,
+// endpoint-sign, Thomas-applicable). THIS STAGE LANDS BOTH HALVES.
+//
+// THE GAP: R159 landed the ball joint on the SEQUENTIAL solver only (routing =
+// PHASE4 only; the four direct-solve lanes kind-filtered to distance/hinge and
+// their joint_isolated gates disqualified any component a ball touched). A deep
+// ball chain therefore paid the full sequential tail the R150-R155 arc had
+// closed for the distance and hinge classes - MEASURED pre-R160 (throwaway
+// probe, deleted before landing; the d14 hanging ball chain, gravity swing
+// regime, kicked at window tick 30): velocity lane 80-pass cap EVERY tick
+// (vi_max 80, vi_total 40000 over 500 ticks, capped 500/500, final-pass
+// corrections up to 3057 micro - the R149/R150/R33 plateau band), position
+// lane at its depth-resolved cap (jp_max 52, jp_total 26000), and the chain
+// NEVER sleeping inside a 600-tick settle window (the R25 sphere-chain creep
+// class - the sequential lane's deadband-compliance equilibrium).
+//
+// FORMULATION (the R159 sharing extended to the direct lanes): a ball joint IS
+// the hinge's point-to-point part WITHOUT its angular rows - three scalar
+// coincidence rows along the FIXED WORLD AXES. Both direct lanes' row sets
+// widen from HINGE to HINGE + BALL:
+//   (1) VELOCITY LANE (rb_hinge_chain_direct_solve): the ball contributes its
+//       THREE p2p rows ONLY (slots 0/1/2 - the angular-row section carries an
+//       explicit HINGE-ONLY kind gate, the R159 sequential-lane gate's twin;
+//       the zero axis would degenerate the tangent basis, so the contract is
+//       pinned by kind, not by the degeneracy accident). The five-row hinge
+//       blocks and the three-row ball blocks interleave in joint insertion
+//       order; the K assembly's class-aware gradients (cls-1 linear-at-lever:
+//       L = d, A = r x d), the rhs (-(vn_a - vn_b) . dir), the banded Cholesky
+//       (envelope RB_HINGE_CHAIN_BAND 14 - the worst mixed adjacent-group span
+//       5+3+5-1 = 12 fits), and the cls-1 application (+jv/-jv through
+//       lin_vel + inv_inertia lever term, accumulator lam[0..2] - the SAME
+//       slots the sequential visit writes) all serve the ball rows VERBATIM.
+//       No axial limit-stop rows (has_limits structurally false for balls).
+//   (2) POSITION LANE (rb_hinge_chain_pos_direct_solve): the ball's constraint
+//       is PURE translation coincidence - the per-axis tridiagonal machinery
+//       (the R154 translation system: axis-independent matrix, endpoint-sign
+//       product emerging from the four-term shared-endpoint assembly,
+//       rb_chain_thomas per axis, the R32 share-normalized W J^T application
+//       dp_a = -dir * x_i * w_a / dp_b = +dir * x_i * w_b) serves the ball
+//       rows VERBATIM. The R155 rotation subsystem stays UNTOUCHED: its row
+//       set collects VIOLATED LIMITED hinges (has_limits), structurally empty
+//       for balls - the non-limited component's common face, bit-identical.
+//
+// GATES (conservative by construction - the R33/R34 gates mirrored verbatim):
+//   - union-find detection widens to BODY-BODY ball joints (cycle-flagging,
+//     union-by-min unchanged); world anchors do NOT merge but join the row set
+//     and satisfy the anchor gate (the R33 shape);
+//   - the row-set widening carries a SPHERE-BODIED-BALL EXCLUSION (the frozen-
+//     sphere mandate parity - the position lane's boxy check mirrored into the
+//     velocity lane): a sphere-bodied ball touching a member falls outside the
+//     row set and disqualifies the component wholesale through the isolation
+//     gate - keeping today's disqualification semantics for EVERY ball joint
+//     (hinge components stay byte-identical: no shipped scene creates a ball);
+//   - every R33/R34 gate holds unchanged: acyclic + path-shaped (<= 2 joints
+//     per member, degree counting widened to include balls), depth floors
+//     (velocity >= RB_HINGE_CHAIN_MIN_MEMBERS 3; position > RB_JPOS_DEPTH_FLOOR
+//     8), awake/non-kinematic/inv_mass > 0 members, world-anchored, isolated
+//     (no contact of ANY kind, no joint outside the row set);
+//   - fail-closed at every gate miss / band-envelope hit / degenerate pivot:
+//     the component skips wholesale (the sequential paths handle it verbatim -
+//     the pre-R160 route).
+//
+// OWNERSHIP (the single-owner discipline extended): the routing predicate is
+// UNCHANGED (ball = PHASE4 only - the block gather never collects ball rows).
+// The two direct lanes mark their DEDICATED skip maps on a successful component
+// solve (chain_skip for the velocity lane - the SHARED distance/hinge map, the
+// disjointness argument unchanged because the distance lanes' row sets stay
+// DISTANCE-only; chain_hpos_skip for the position lane - the distance position
+// lane's chain_pos_skip untouched). The phase-4 velocity loop's ownership skip
+// widens from DISTANCE to DISTANCE + BALL (an owned ball stands down ENTIRELY -
+// its three p2p rows ARE its whole visit, no motor/limit template rows remain);
+// the position loop's ownership skip checks chain_hpos_skip for BALL beside
+// HINGE (one map, kind-checked ownership). A chain_skip-CLEAR ball (gate miss /
+// solve failure / shallow class / sphere-bodied / mixed-contacting component)
+// solves sequentially verbatim - the pre-R160 path. No double-solve, no dropped
+// row at any depth.
+//
+// ECONOMICS (MEASURED, throwaway probe; the pinned witness carries the same
+// schedule): the d14 hanging ball chain's swing regime collapses -
+//   velocity lane: vi_max 80 -> 6 (13.3x), vi_total 40000 -> 1981 (20.2x),
+//     capped 500/500 -> 0/500, final-pass correction plateau 3057 micro -> 0.0
+//     on EVERY tick (the one-shot + residue-collection + no-op-exit regime, the
+//     R33 profile);
+//   position lane: jp_max 52 -> 3 (17.3x), jp_total 26000 -> 981 (26.5x);
+//   containment: peak anchor error 1 milli -> 0 milli (the Tikhonov floor);
+//   sleep: the settled chain UNIT-SLEEPS at tick 7 through the existing
+//     joint-lane sleep (pre-R160 it NEVER slept inside a 600-tick window - the
+//     R25 creep class closed at the source: the exact solve removes the
+//     deadband-compliance equilibrium that kept the velocities above the sleep
+//     floor); the kick re-enters the awake swing regime (the island wake rides
+//     the existing R12/B12 lane);
+//   accumulator: lam peaks ~5.07 impulse units (the physical anchor-row scale,
+//     the R33 PART 1(b) class - non-vacuity).
+//
+// NEUTRALITY (additive by construction, MEASURED): no shipped scene creates a
+// ball joint; every existing kind's code path executes unchanged (the detection
+// widening adds a kind check false for every hinge/distance joint; the row-set
+// widening adds a kind check; the angular-row gate is true for every hinge; the
+// ownership skips add kind branches). The 158-test fixed suite + 78-test prop
+// suite pass UNCHANGED (zero re-bases, the R153/R154/R155 standard); the demo
+// output is byte-identical (no shipped scene uses the ball kind).
+//
+// WITNESSES (the fixed suite): CONVERGENCE-COLLAPSE - the d14 ball chain's
+// swing-regime iteration collapse (capped == 0, vi_max <= 12 vs the 80-cap
+// revert, corr < 1e-6, jp_max <= 8 vs the 52-cap revert, anchor < 5 milli,
+// airborne invariant, lam non-vacuity) with determinism twins element-wise
+// every step + observer neutrality + snapshot replay identity. TEETH
+// (recorded, mutate-fire-revert, uncached): (T-A) removing the ball branch
+// from the velocity lane's row-set widening returns the 80-cap sequential tail
+// and FIRES the iteration faces; (T-B) the same removal in the position lane
+// returns the 52-cap position tail and FIRES the jpos face; (T-C) flipping the
+// ball rows' velocity rhs sign diverges the swing to NaN within a handful of
+// ticks and FIRES the determinism face (f32 NaN breaks the element-wise twin
+// identity - the mutation cannot hide behind a band).
+//
+// REMAINING LIMITS (follow-ups, re-ranked): (1) FIXED (weld) joints - the
+// ball's three coincidence rows PLUS the hinge's two angular rows PLUS a third
+// angular row (the full 6-row rigid weld; the limited-hinge rotation
+// subsystem's stability findings apply directly); (2) PRISMATIC (slider)
+// joints - one translational row along the slide axis + two angular rows + the
+// slide coordinate's limit lane; (3) ball-joint warm-start carry (the
+// cross-step joint cache remains open for ALL kinds - R17 falsified the naive
+// carry); (4) a mixed hinge+ball deep-chain witness (the mixed row-set's band
+// envelope is verified fail-closed at assembly but carries no pinned witness
+// yet).
 // ============================================================================
 
 /// Ball (spherical) joint between two dynamic bodies: both share the world

@@ -292,6 +292,47 @@ pub const SE_OP_ANIM_HANDLE_CLEAR: u64 = 41u64
 //     uniformly keeps the grammar form and the keyboard twin (auto-locked
 //     via the app pseudo-range) in agreement mid-play.
 pub const SE_OP_LAYOUT_SET: u64 = 42u64
+// Animation-KEY-VALUE-EDIT opcodes (Arc D deepening part 40): the timeline
+// key VALUE editor family - the R158 gap-list item ("Timeline key VALUE edit")
+// landing its SCALAR lane. Like the ease-edit ops above these are PURE
+// document ops (the commit half) - they dispatch through se_apply like
+// animease - and they join the play-mode edit lock (authoring during play
+// refuses fail-closed, reason=playing; the uniformity precedent R125/R127/
+// R128/R129/R130). Grammar:
+//   animkeyval <node> <clip> <chan> <t> <value>
+//           Set the VALUE of the scalar key at EXACT time t on (node, clip,
+//           chan): the edit reshapes every segment touching the key (the
+//           curve view repaints immediately), one SNAPSHOT history entry per
+//           accepted edit (undo restores the prior value byte-exactly).
+//           Exact-time targeting: the key whose stored time equals t; on
+//           duplicate times the family walk idiom resolves to the LAST match
+//           (the se_anim_key_ease / se_anim_handle precedent - measured, the
+//           historical "first match" doc claim is inaccurate family-wide);
+//           absent key refuses (the animease absent-target form). CHANNEL
+//           SCOPE (the decided boundary): SCALAR lanes only - "rot" is
+//           REFUSED at parse (stricter than animease's rot routing): the
+//           quaternion-typing buffer was investigated-and-rejected for the
+//           rot arc (four-component entry needs a new buffer mode), so the
+//           rot lane stays deferred while the scalar single-f32 case rides
+//           the existing numeric-edit buffer (this arc's staging decision).
+//           Numeric tokens take the STRICT se_parse_num gate (negative t
+//           parses as legal SHAPE but refuses - no key lives at negative
+//           time, the animseek responsibility split; the VALUE may be
+//           negative - position channels admit it, the finiteness gate is
+//           the only value constraint).
+//   animkeyvaledit <node> <clip> <chan> <t>
+//           Open the inline value buffer on the key at EXACT time t (the
+//           scripted twin of the interactive 'v' opener, which resolves the
+//           target through the owning-key-under-cursor walk instead). A UI
+//           operation - the buffer lives APP-SIDE (the editnum opener
+//           precedent), so se_apply REFUSES it through its catch-all and the
+//           editor app dispatches it through se_run_cmd. It joins the play
+//           lock (the editnum opener's membership): opening an edit mid-play
+//           would commit mutations to the frozen document later. The channel
+//           word gates at PARSE exactly like animkeyval's (scalar whitelist
+//           only; "rot" is badline - the deferral stands at every gate).
+pub const SE_OP_ANIM_KEY_VAL: u64 = 43u64
+pub const SE_OP_ANIM_KEYVAL_OPEN: u64 = 44u64
 /// Curve-view DISPLAY sentinel (Arc D deepening part 11): the owning key
 /// carries handles, so its segment samples through the cubic-Bezier lane and
 /// paints in the handle hue. DISPLAY-ONLY - never stored in documents:
@@ -771,6 +812,54 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         let t_opt = se_parse_num(toks[4])
         if t_opt.is_none() { return .None }
         c.op = SE_OP_ANIM_HANDLE_CLEAR
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
+        c.num = t_opt ?? 0.0f32
+        return .Some(c)
+    }
+    // Animation-key-value grammar (Arc D deepening part 40): animkeyval takes
+    // the node + clip names, the target key time and the new value - EXACTLY
+    // 6 tokens, the animease arity shape. CHANNEL GATE (the decided scope
+    // boundary): the SCALAR whitelist ONLY - "rot" is badline HERE (stricter
+    // than animease's rot routing): the quaternion-typing buffer was
+    // investigated-and-rejected for the rot arc, so the rot lane stays
+    // deferred at the parse gate itself (the deferral stands at every gate -
+    // parse, op and app opener alike). Both numeric tokens take the STRICT
+    // se_parse_num gate (exponent forms, garbage and non-finite results are
+    // badline at PARSE; negative t parses as legal SHAPE but the OP refuses
+    // it - no key lives at negative time, the animseek responsibility split;
+    // the VALUE may be negative - position channels admit it). Arity exact
+    // like every other opcode. Slot map: a=node b=clip c=chan num=t py=value.
+    if op == "animkeyval" {
+        if toks.len() != 6u64 { return .None }
+        if !se_anim_channel_ok(toks[3]) { return .None }
+        let t_opt = se_parse_num(toks[4])
+        if t_opt.is_none() { return .None }
+        let v_opt = se_parse_num(toks[5])
+        if v_opt.is_none() { return .None }
+        c.op = SE_OP_ANIM_KEY_VAL
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
+        c.num = t_opt ?? 0.0f32
+        c.py = v_opt ?? 0.0f32
+        return .Some(c)
+    }
+    // Animation-key-value EDIT-OPENER grammar (Arc D deepening part 40):
+    // animkeyvaledit takes the node + clip names, the channel and the target
+    // key time - EXACTLY 5 tokens. Same scalar-only channel gate as
+    // animkeyval ("rot" is badline - the deferral stands at the parse gate);
+    // the time token takes the STRICT se_parse_num gate (negative t parses as
+    // legal SHAPE but the OPENER refuses it - no key lives at negative time).
+    // Arity exact like every other opcode. Slot map: a=node b=clip c=chan
+    // num=t (py/rz/rw stay empty - the opener carries no value payload).
+    if op == "animkeyvaledit" {
+        if toks.len() != 5u64 { return .None }
+        if !se_anim_channel_ok(toks[3]) { return .None }
+        let t_opt = se_parse_num(toks[4])
+        if t_opt.is_none() { return .None }
+        c.op = SE_OP_ANIM_KEYVAL_OPEN
         c.a = toks[1].clone()
         c.b = toks[2].clone()
         c.c = toks[3].clone()
@@ -2509,6 +2598,71 @@ pub fn se_anim_qkey_ease(mut s: EditorSession, move node: str, move clip: str, t
     let pre = s.doc.clone()
     let e_opt: Option<u64> = if ease == SE_EASE_LINEAR { .None } else { .Some(ease) }
     s.doc.anims[ai].tracks[found_ti].qkeys[found_ki].ease = e_opt
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Set the VALUE of an existing SCALAR key (Arc D deepening part 40): the
+/// timeline key VALUE editor's commit half - the R158 gap-list item landing
+/// its scalar lane. Targets the key whose stored time EQUALS t (exact f32
+/// equality - grammar-authored keys round-trip through the SAME se_parse_num
+/// gate, so identical decimals hit bit-identically; on duplicate times the
+/// family walk idiom resolves to the LAST match - the verbatim-identical
+/// walks of se_anim_key_ease / se_anim_handle; the historical "first match"
+/// doc claim is inaccurate family-wide, recorded as an observation).
+/// The edit reshapes EVERY segment touching the key (the outgoing segment
+/// starts at the new value; the incoming segment arrives at it), so the curve
+/// view repaints immediately and play samples the new pose by construction
+/// (the sampler reads the stored v untouched). One SNAPSHOT history entry per
+/// accepted edit (undo restores the prior value byte-exactly). Refused on:
+/// non-whitelisted channel - WHICH INCLUDES "rot" (the scalar-only scope
+/// boundary: se_anim_channel_ok's whitelist excludes it, so the quaternion
+/// lane refuses HERE fail-closed even for pure callers - the rot arc's
+/// investigated-and-rejected quaternion-typing buffer stands deferred, and
+/// this applier never touches qkeys), NON-FINITE value (fail-closed at the op
+/// level for pure callers - the parse-time strict gate completes the chain;
+/// NEGATIVE values are LEGAL - position channels admit them, the finiteness
+/// gate is the only value constraint, the se_anim_key value-domain precedent),
+/// unknown clip/channel, NO KEY AT THE EXACT TIME (the animease absent-target
+/// form), history capacity. Every refusal leaves the document untouched
+/// (capacity checks run BEFORE any mutation - the family discipline).
+pub fn se_anim_key_val(mut s: EditorSession, move node: str, move clip: str, move channel: str, t: f32, v: f32) -> bool {
+    if !se_anim_channel_ok(channel) { return false }
+    if !se_anim_finite(v) { return false }
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    let ai = hit ?? 0u64
+    // Track lookup (found_ti captures the MATCHING slot - the walk-counter
+    // defect class the authoring ops pin).
+    let ti = 0u64
+    let found_t = false
+    let found_ti = 0u64
+    while ti < s.doc.anims[ai].tracks.len() {
+        if s.doc.anims[ai].tracks[ti].channel == channel { found_t = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found_t { return false }
+    // Exact-time key lookup (the FAMILY walk idiom - no early exit, so
+    // duplicate times resolve to the LAST match, the se_anim_key_ease /
+    // se_anim_handle precedent; the qkeys lane is NEVER read here - the
+    // scalar-only scope boundary).
+    let ki = 0u64
+    let found_k = false
+    let found_ki = 0u64
+    while ki < s.doc.anims[ai].tracks[found_ti].keys.len() {
+        if s.doc.anims[ai].tracks[found_ti].keys[ki].t == t { found_k = true; found_ki = ki }
+        ki = ki + 1u64
+    }
+    if !found_k { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    s.doc.anims[ai].tracks[found_ti].keys[found_ki].v = v
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
@@ -4720,6 +4874,23 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         let ok = se_anim_handle_clear(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num)
         return if ok { SE_OK } else { SE_REFUSED }
     }
+    // Animation-key-value op (Arc D deepening part 40): pure document op like
+    // the ease-edit family above - dispatched here, generic rc=1 refusal forms
+    // (the oracle suite pins the exact bool semantics; the app's play lock
+    // adds the reason=playing form on top during play). SCALAR-ONLY scope:
+    // there is NO rot branch (unlike animease's lane routing) - "rot" fails
+    // se_anim_channel_ok inside the applier and refuses fail-closed (the
+    // quaternion-typing deferral stands at the dispatch level too). Slot map:
+    // a=node b=clip c=chan num=t py=value.
+    if cmd.op == SE_OP_ANIM_KEY_VAL {
+        let ok = se_anim_key_val(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num, cmd.py)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    // The animation-key-value OPENER (SE_OP_ANIM_KEYVAL_OPEN, Arc D deepening
+    // part 40) has NO branch here on purpose: it is a UI op (the inline buffer
+    // lives app-side), so it falls through to the catch-all refusal below -
+    // the editnum-opener and timeline-family precedent. The editor app
+    // dispatches it through se_run_cmd.
     // The animation-timeline family (SE_OP_ANIM_SEEK / ANIM_KEYAT / CLIPSEL,
     // Arc D deepening part 5) has NO branch here on purpose: they are UI ops
     // (the cursor and the active clip/channel live app-side), so they fall
@@ -6216,6 +6387,14 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // mid-play would mutate the frozen document.
         || op == SE_OP_ANIM_HANDLE
         || op == SE_OP_ANIM_HANDLE_CLEAR
+        // Key-value editing joins the lock (Arc D deepening part 40): same
+        // uniformity precedent - both halves join. The commit half mutates the
+        // frozen document directly; the opener half (a UI op like the editnum
+        // opener) would commit mutations later, so freezing it uniformly keeps
+        // the grammar form and the keyboard twin (auto-locked via the app
+        // pseudo-range) in agreement mid-play.
+        || op == SE_OP_ANIM_KEY_VAL
+        || op == SE_OP_ANIM_KEYVAL_OPEN
         // Layout resizing joins the lock (Arc D deepening part 12): same
         // uniformity precedent - the pane geometry IS session UI state (the
         // edit/nav/timeline families' contract), and freezing it uniformly

@@ -5048,6 +5048,175 @@ test "scene-editor: animease op semantics - exact-time targeting, byte-neutral l
     assert se_ease_f(SE_EASE_IN_OUT, 0.5f32) == 0.5f32
 }
 
+test "scene-editor: animkeyval grammar parses with exact arity, gates channels/numbers, refuses rot at parse, se_apply dispatches" {
+    // The scalar-only channel gate is STRICTER than animease's: "rot" is
+    // badline HERE (the quaternion-typing deferral stands at the parse gate),
+    // while animease routes it to the qkey lane. Pin both directions.
+    let c0 = se_parse_command("animkeyval Box ride px 0.5 2.5")
+    if c0.is_none() { assert false }
+    let cmd = c0 ?? se_cmd_new_probe()
+    assert cmd.op == SE_OP_ANIM_KEY_VAL
+    assert cmd.a == "Box" && cmd.b == "ride" && cmd.c == "px"
+    assert cmd.num == 0.5f32 && cmd.py == 2.5f32
+    // Negative values parse (position channels admit them - the op's only
+    // value constraint is finiteness).
+    let cn = se_parse_command("animkeyval Box ride pz 0 -3.25")
+    if cn.is_none() { assert false }
+    let cmdn = cn ?? se_cmd_new_probe()
+    assert cmdn.py == -3.25f32
+    // Arity exact (the animease precedent): 5 and 7 tokens refuse.
+    assert se_parse_command("animkeyval").is_none()
+    assert se_parse_command("animkeyval Box ride px 0.5").is_none()
+    assert se_parse_command("animkeyval Box ride px 0.5 2.5 extra").is_none()
+    // Channel gate: bogus + component words refuse; ROT refuses (stricter
+    // than animease - the deferral boundary).
+    assert se_parse_command("animkeyval Box ride bogus 0.5 1").is_none()
+    assert se_parse_command("animkeyval Box ride qx 0.5 1").is_none()
+    assert se_parse_command("animkeyval Box ride rot 0.5 1").is_none()
+    // Numeric gates: garbage / exponent forms / missing tokens are badline.
+    assert se_parse_command("animkeyval Box ride px abc 1").is_none()
+    assert se_parse_command("animkeyval Box ride px 0.5 xyz").is_none()
+    assert se_parse_command("animkeyval Box ride px 1e5 1").is_none()
+    assert se_parse_command("animkeyval Box ride px 0.5 1e-3").is_none()
+    // The OPENER grammar: 5-token arity, same scalar-only gate, slot map
+    // a=node b=clip c=chan num=t (no value payload).
+    let co = se_parse_command("animkeyvaledit Box ride px 0.5")
+    if co.is_none() { assert false }
+    let cmdo = co ?? se_cmd_new_probe()
+    assert cmdo.op == SE_OP_ANIM_KEYVAL_OPEN
+    assert cmdo.a == "Box" && cmdo.b == "ride" && cmdo.c == "px"
+    assert cmdo.num == 0.5f32
+    assert se_parse_command("animkeyvaledit").is_none()
+    assert se_parse_command("animkeyvaledit Box ride px").is_none()
+    assert se_parse_command("animkeyvaledit Box ride px 0.5 extra").is_none()
+    assert se_parse_command("animkeyvaledit Box ride rot 0.5").is_none()
+    assert se_parse_command("animkeyvaledit Box ride bogus 0.5").is_none()
+    assert se_parse_command("animkeyvaledit Box ride px abc").is_none()
+    assert se_parse_command("animkeyvaledit Box ride px 1e5").is_none()
+    // se_apply dispatch: the commit half is a pure document op (rc=OK on the
+    // accepted edit, rc=REFUSED on the absent target); the OPENER half is a
+    // UI op refused through the catch-all (the editnum-opener / timeline-
+    // family precedent - the app dispatches it through se_run_cmd).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, 1.0f32)
+    let okc = se_parse_command("animkeyval Box ride px 0.5 2.5") ?? se_cmd_new_probe()
+    assert se_apply(mut s, okc) == SE_OK
+    let badc = se_parse_command("animkeyval Ghost ride px 0.5 2.5") ?? se_cmd_new_probe()
+    assert se_apply(mut s, badc) == SE_REFUSED
+    let opnc = se_parse_command("animkeyvaledit Box ride px 0.5") ?? se_cmd_new_probe()
+    assert se_apply(mut s, opnc) == SE_REFUSED
+    // Play-lock membership: BOTH halves join the uniform lock (the commit
+    // mutates the frozen document; the opener would commit later).
+    assert se_op_play_locked(SE_OP_ANIM_KEY_VAL)
+    assert se_op_play_locked(SE_OP_ANIM_KEYVAL_OPEN)
+}
+
+test "scene-editor: animkeyval op semantics - exact-time targeting, negative values legal, refusals doc-untouched, undo/redo byte-exact, rot lane untouched" {
+    // Seeded session: px keys (0, v=0), (0.5, v=1), (1, v=2) over duration 1;
+    // a py track with one key (neutrality witness); a rot track with two
+    // qkeys (the lane this applier must NEVER touch).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, 1.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "py".clone(), 0.0f32, 7.0f32)
+    assert se_anim_qkey(mut s, "Box".clone(), "ride".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s, "Box".clone(), "ride".clone(), 1.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    // HAPPY PATH: the middle key takes 5; the stored value lands and the
+    // samplers read it through (endpoint bypass at the key hit, midpoint
+    // hand-computed on BOTH touched segments: [0, 0.5] mid = 2.5, [0.5, 1]
+    // mid = 3.5 - all dyadic-exact).
+    assert se_anim_key_val(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, 5.0f32)
+    assert s.doc.anims[0].tracks[0].keys[1].v == 5.0f32
+    let tr = s.doc.anims[0].tracks[0]
+    assert se_anim_value_at(tr, 0.5f32) == 5.0f32
+    assert se_anim_value_at(tr, 0.25f32) == 2.5f32
+    assert se_anim_value_at(tr, 0.75f32) == 3.5f32
+    let samp = se_anim_sample_at(s.doc, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32)
+    if samp.is_none() { assert false }
+    assert (samp ?? 0.0f32) == 5.0f32
+    // NEGATIVE VALUES ARE LEGAL (position channels admit them - the
+    // finiteness gate is the only value constraint): the first key takes -3.
+    assert se_anim_key_val(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, -3.0f32)
+    assert s.doc.anims[0].tracks[0].keys[0].v == -3.0f32
+    // NEUTRALITY element-wise: the py track, the rot qkeys, the untouched px
+    // ends and the clip shape all keep their committed reads.
+    assert s.doc.anims[0].tracks[0].keys[0].t == 0.0f32
+    assert s.doc.anims[0].tracks[0].keys[2].v == 2.0f32
+    assert s.doc.anims[0].tracks[1].keys[0].v == 7.0f32
+    let q0 = s.doc.anims[0].tracks[2].qkeys[0]
+    let q1 = s.doc.anims[0].tracks[2].qkeys[1]
+    assert q0.w == 1.0f32 && q0.x == 0.0f32
+    assert q1.y == 0.70710678f32 && q1.w == 0.70710678f32
+    assert s.doc.anims[0].duration == 1.0f32
+    // REFUSAL forms leave the document untouched (text equality): no key at
+    // the exact time (0.6 lives between keys), unknown node, unknown clip,
+    // unknown channel, ROT channel (the scalar-only boundary), NON-FINITE
+    // value (nan AND inf), negative t (no key lives there).
+    let before = se_save_text(s)
+    assert !se_anim_key_val(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.6f32, 1.0f32)
+    assert !se_anim_key_val(mut s, "Ghost".clone(), "ride".clone(), "px".clone(), 0.5f32, 1.0f32)
+    assert !se_anim_key_val(mut s, "Box".clone(), "ghost".clone(), "px".clone(), 0.5f32, 1.0f32)
+    assert !se_anim_key_val(mut s, "Box".clone(), "ride".clone(), "bogus".clone(), 0.5f32, 1.0f32)
+    assert !se_anim_key_val(mut s, "Box".clone(), "ride".clone(), "rot".clone(), 0.5f32, 1.0f32)
+    let nan_v = 0.0f32 / 0.0f32
+    assert !se_anim_key_val(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, nan_v)
+    let inf_v = 1.0f32 / 0.0f32
+    assert !se_anim_key_val(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, inf_v)
+    assert !se_anim_key_val(mut s, "Box".clone(), "ride".clone(), "px".clone(), -0.5f32, 1.0f32)
+    assert se_save_text(s) == before
+    // PERSISTENCE: the edited value rides the saved text and round-trips
+    // byte-exactly through open/save.
+    let text_e = se_save_text(s)
+    let reopened = se_open_text(text_e)
+    if reopened.is_none() { assert false }
+    let rs = reopened ?? se_new()
+    assert se_save_text(rs) == text_e
+    assert rs.doc.anims[0].tracks[0].keys[1].v == 5.0f32
+    assert rs.doc.anims[0].tracks[0].keys[0].v == -3.0f32
+    // UNDO/REDO byte-exactness: the LAST accepted edit (-3 on key 0) undoes
+    // back to the pre-edit text exactly; redo re-applies it.
+    let pre_edit = se_save_text(s)
+    assert se_undo(mut s)
+    assert se_save_text(s) != pre_edit
+    assert se_redo(mut s)
+    assert se_save_text(s) == pre_edit
+    // DUPLICATE-TIME resolution (the FAMILY walk idiom - measured, not
+    // assumed): two keys at t=0.75 (the later insert lands BEFORE the earlier
+    // one, so document order is [20, 10]); the exact-time lookup walk has no
+    // early exit, so it resolves to the LAST match - the SAME behavior
+    // se_anim_key_ease / se_anim_handle ride with their verbatim-identical
+    // walks (the historical "first match" doc claim is inaccurate family-wide;
+    // recorded as an observation). The edit takes the last match; the sibling
+    // keeps its value.
+    let s2 = se_new()
+    assert se_add(mut s2, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, 10.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, 20.0f32)
+    // Insert order: [20, 10] (equal times place the new key BEFORE existing).
+    assert s2.doc.anims[0].tracks[0].keys[0].v == 20.0f32
+    assert s2.doc.anims[0].tracks[0].keys[1].v == 10.0f32
+    assert se_anim_key_val(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, 30.0f32)
+    assert s2.doc.anims[0].tracks[0].keys[0].v == 20.0f32
+    assert s2.doc.anims[0].tracks[0].keys[1].v == 30.0f32
+    // ROT LANE UNTOUCHED (the load-bearing scope boundary): a rot-track key
+    // exists at t=0, yet the applier refuses "rot" outright and the qkeys keep
+    // their committed components (no partial mutation).
+    let s3 = se_new()
+    assert se_add(mut s3, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s3, "Door".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_qkey(mut s3, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let before3 = se_save_text(s3)
+    assert !se_anim_key_val(mut s3, "Door".clone(), "spin".clone(), "rot".clone(), 0.0f32, 1.0f32)
+    assert se_save_text(s3) == before3
+    assert s3.doc.anims[0].tracks[0].qkeys[0].w == 1.0f32
+}
+
 test "scene-editor: curve sampling exactness - plotted values match se_anim_value_at element-wise, segment ease attribution, clamp regions, rot qw lane" {
     // Seeded track: keys [(0, v=0, IN), (0.5, v=1, None), (1, v=2, None)] over
     // duration 1 (non-loop). Segment 1 ([0, 0.5]) carries EASE_IN; segment 2

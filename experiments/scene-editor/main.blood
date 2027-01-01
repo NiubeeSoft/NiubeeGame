@@ -58,6 +58,21 @@ namespace scene.editor
 // refuses fail-closed (reason=badnum, doc untouched). The field paints over
 // the PROPERTY panel row it edits. The scripted grammar twin is `editnum
 // <field>` (scenario K).
+// TIMELINE KEY VALUE EDIT (Arc D deepening part 40): 'v' opens the inline
+// value buffer on the OWNING KEY UNDER THE SCRUB CURSOR (the last key with
+// time <= cursor - the 'm'/'h' owning-key rule, so R158's dblclick snap makes
+// the targeting exact: snap onto a key, then 'v'). The buffer prefills with
+// the key's CURRENT stored value; Enter commits through the strict
+// se_parse_num gate into the ANIMKEYVAL command - byte-identical to the
+// `animkeyval` grammar path by construction; Escape cancels (doc untouched);
+// garbage input refuses fail-closed (reason=badnum). The field paints over
+// the target key's track ROW in the timeline pane (the ACC-bordered box
+// anchored on the key's marker x). SCALAR lanes only - the rot lane refuses
+// reason=quatdeferred (the quaternion-typing buffer was investigated-and-
+// rejected for the rot arc; four-component entry needs a new buffer mode).
+// The scripted grammar twins are `animkeyvaledit <node> <clip> <chan> <t>`
+// (opener, explicit-time addressing) and `animkeyval <node> <clip> <chan>
+// <t> <value>` (direct commit) - scenario CE.
 // QUIT GRAMMAR CLOSURE (Arc D deepening part 3): `quit` parsed but dispatched
 // NOWHERE until now (the flagged dead opcode). It now exits cleanly through
 // the app dispatch: headless scripts stop at the quit line and complete the
@@ -353,7 +368,12 @@ namespace scene.editor
 // cursor snap to the key's exact time; dead bands -> reason=nozone; bar track
 // band -> page, the R33 gate mirrored), so only props/preview keep the
 // "unbound" marker now (props fields already open their editor on the FIRST
-// press - a pair has no distinct second target). SINGLE-CLICK PRESERVATION: cl == 1 takes the byte-identical
+// press - a pair has no distinct second target). PART 40 NOTE: the timeline-
+// key VALUE edit landed its SCALAR lane through the 'v' key + the `animkeyval`
+// / `animkeyvaledit` grammar twins (NOT through dblclick - the marker dblclick
+// stays this router's cursor snap, the precision affordance the 'v' targeting
+// rides); the rot lane's value edit stays deferred (the quaternion-typing
+// buffer rejection stands). SINGLE-CLICK PRESERVATION: cl == 1 takes the byte-identical
 // SE_APP_CLICK path (every pre-part-31 marker and pixel stays put); the
 // headless hooks' discrete pointer lines never double-fire by accident (the
 // audit found zero same-target LEFT pairs across A..BH except bb_playlock's
@@ -747,7 +767,7 @@ namespace scene.editor
 // highlights (start/mid/end lifecycle, cross-pane isolation, mid-play
 // exemption, determinism).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -957,6 +977,15 @@ const SE_APP_PAGE_TREE: u64 = 133u64
 const SE_APP_KBD_PAGE_TL: u64 = 134u64
 const SE_APP_KBD_PAGE_PROPS: u64 = 135u64
 const SE_APP_KBD_PAGE_TREE: u64 = 136u64
+// Timeline-key VALUE-edit opener (Arc D deepening part 40): 'v' opens the
+// inline value buffer on the owning key under the scrub cursor (the 'm'/'h'
+// owning-key precedent - R158's dblclick snap makes the cursor targeting
+// exact). Sits ABOVE SE_APP_PSEUDO_BASE, so the blanket play-lock covers it
+// by default (the edit-family contract - the opener would commit mutations
+// later). The grammar twin is `animkeyvaledit` (core opcode
+// SE_OP_ANIM_KEYVAL_OPEN, explicit-time addressing); both converge on ONE
+// handler in se_run_cmd.
+const SE_APP_ANIM_KEYVAL_OPEN: u64 = 137u64
 /// Drag gesture kinds (DragState.kind - the marker witnesses print WORDS via
 /// se_drag_kind_label, never bare numbers).
 const SE_DRAG_KIND_NONE: u64 = 0u64
@@ -1013,6 +1042,15 @@ const SE_EDIT_MODE_ADD: u64 = 1u64
 // grammar `setfield` uses - so the committed path is byte-identical to the
 // script grammar path by construction.
 const SE_EDIT_MODE_NUM: u64 = 2u64
+// Timeline-key VALUE mode (Arc D deepening part 40): targets ONE scalar key
+// of the active clip/channel captured at OPEN time (the KeyValState mirror -
+// node name + clip + channel + the key's EXACT stored time); commit parses
+// the buffer through the strict se_parse_num gate and routes the result
+// through the ANIMKEYVAL command - the exact grammar `animkeyval` uses - so
+// the committed path is byte-identical to the script grammar path by
+// construction. The rot lane stays OUT (the quaternion-typing deferral -
+// the opener refuses "rot" with reason=quatdeferred).
+const SE_EDIT_MODE_KEYVAL: u64 = 3u64
 
 /// App-level dispatch result for the quit grammar opcode (Arc D deepening
 /// part 3): beyond the core result codes (SE_OK/SE_REFUSED/SE_BADLINE =
@@ -1243,6 +1281,34 @@ fn rsz_new() -> ResizeState {
     return ResizeState { active: false, pane: niubee.runtime.SE_PANE_TIMELINE }
 }
 
+/// Loop-owned timeline-key VALUE-edit target (Arc D deepening part 40): the
+/// key the inline value buffer edits - captured AT OPEN time (the HandleState
+/// key_t capture precedent), never re-resolved at commit. NO active flag: the
+/// mode IS the activity (ed.active && ed.mode == SE_EDIT_MODE_KEYVAL derives
+/// it), so a stale capture can never leak into another edit's frame or commit
+/// (every opener fully overwrites ed.mode; the renderer's kval view gates on
+/// the derived flag). The node rides as its NAME (not the selection index -
+/// the selection can move under an open buffer through pointer paths the
+/// binding switch does not cover; the name is stable for the doc's lifetime).
+/// Session-only UI state (no persistence, no play lock of its own - the
+/// opener op carries the lock).
+struct KeyValState {
+    /// Target node NAME (resolved + validated at open).
+    node: str
+    /// Target clip NAME (the active clip at open; grammar form: explicit).
+    clip: str
+    /// Target channel word (scalar whitelist only - "rot" refuses at open).
+    chan: str
+    /// The target key's EXACT stored time (the commit targets it through the
+    /// exact-time applier; duplicate times resolve to the LAST match - the
+    /// family walk idiom the appliers ride).
+    t: f32
+}
+
+fn kval_new() -> KeyValState {
+    return KeyValState { node: "".clone(), clip: "".clone(), chan: "".clone(), t: 0.0f32 }
+}
+
 /// Loop-owned drag-gesture state (Arc D deepening part 14): the engine's
 /// on_drag surface delivers the gesture lifecycle (Start/Move/End/Cancel) but
 /// carries NO editor semantics - THIS struct is the app-side resolution of
@@ -1421,6 +1487,11 @@ struct EditorUi {
     anim_chan: str
     /// Handle-edit selection state (Arc D deepening part 11).
     hnd: HandleState
+    /// Timeline-key VALUE-edit target (Arc D deepening part 40): the key the
+    /// inline value buffer edits, captured at open. Loop-owned like the edit
+    /// buffer and the handle selection (the pkg/ui State stays Copy - m2
+    /// lesson; the renderer receives a derived view per frame).
+    kval: KeyValState
     /// Pane layout (Arc D deepening part 12): the authoritative geometry
     /// every pane draw reads from (se_render_frame takes it as a parameter).
     /// Loop-owned; the DEFAULT reproduces the pre-layout hardcoded geometry
@@ -1471,7 +1542,7 @@ struct EditorUi {
 }
 
 fn ui_new() -> EditorUi {
-    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new(), layout: niubee.runtime.se_layout_default(), rsz: rsz_new(), drg: drg_new(), tl_scroll: 0u64, prop_scroll: 0u64, tl_acc: 0.0f32, prop_acc: 0.0f32, tree_scroll: 0u64, tree_acc: 0.0f32, pan_x: 0i64, pan_y: 0i64 }
+    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new(), kval: kval_new(), layout: niubee.runtime.se_layout_default(), rsz: rsz_new(), drg: drg_new(), tl_scroll: 0u64, prop_scroll: 0u64, tl_acc: 0.0f32, prop_acc: 0.0f32, tree_scroll: 0u64, tree_acc: 0.0f32, pan_x: 0i64, pan_y: 0i64 }
 }
 
 /// Buffer contents as display text; fail-closed to "" on invalid UTF-8 (the
@@ -1490,6 +1561,18 @@ fn ed_text(ed: EditState) -> str {
 fn ed_render_field(eui: EditorUi) -> str {
     if eui.ed.active && eui.ed.mode == SE_EDIT_MODE_NUM { return eui.ed.field.clone() }
     return "".clone()
+}
+
+/// The renderer-facing timeline-key VALUE-edit view (Arc D deepening part 40):
+/// ACTIVE derives from the edit buffer's mode (ed.active && mode == KEYVAL -
+/// KeyValState carries NO flag of its own, so a stale capture can never leak
+/// into another edit's frame); t/chan ride the open-time capture (the overlay
+/// positions on the target key's marker x and labels with the channel word).
+/// Inactive views paint NOTHING - every pre-part-40 frame stays byte-identical
+/// (the additive-witness contract).
+fn kval_view(eui: EditorUi) -> SeKvalView {
+    let act = eui.ed.active && eui.ed.mode == SE_EDIT_MODE_KEYVAL
+    return SeKvalView { active: act, t: eui.kval.t, chan: eui.kval.chan.clone() }
 }
 
 /// Sync the Copy mirror from the authoritative session.
@@ -1592,6 +1675,9 @@ fn se_op_name(op: u64) -> str {
     if op == niubee.runtime.SE_OP_ANIM_ADD_LAYER { return "animaddlayer" }
     if op == niubee.runtime.SE_OP_ANIM_ADD_LAYER_CLEAR { return "animaddlayerclear" }
     if op == niubee.runtime.SE_OP_ANIM_KEY_EASE { return "animease" }
+    if op == niubee.runtime.SE_OP_ANIM_KEY_VAL { return "animkeyval" }
+    if op == niubee.runtime.SE_OP_ANIM_KEYVAL_OPEN { return "animkeyvaledit" }
+    if op == SE_APP_ANIM_KEYVAL_OPEN { return "animkeyvaledit" }
     if op == SE_APP_ANIM_KEYAT { return "animkeyat" }
     if op == SE_APP_ANIM_CLIP_CYCLE { return "animclipcycle" }
     if op == SE_APP_ANIM_TRACK_CYCLE { return "animtrackcycle" }
@@ -2289,6 +2375,35 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             say("[se] edit commit mode=${mode} rc=${rc} field=${field} text=${text}\n")?
             return rc
         }
+        if mode == SE_EDIT_MODE_KEYVAL {
+            // Timeline-key VALUE commit (Arc D deepening part 40): the STRICT
+            // se_parse_num gate runs FIRST - garbage (empty/"abc"/"1.2.3"/
+            // out-of-range) refuses with a diagnostic and leaves the document
+            // untouched. The accepted value routes through the ANIMKEYVAL
+            // command - the exact grammar `animkeyval` uses, parsed by the
+            // SAME helper - so the committed path is byte-identical to the
+            // script grammar path by construction. The target rides the
+            // OPEN-TIME capture (eui.kval - node NAME + clip + chan + the
+            // key's EXACT stored time), NEVER live state (the HandleState
+            // capture-at-entry discipline: pointer paths can move the
+            // selection under an open buffer, the binding switch does not
+            // cover them). The field closes regardless of the outcome (the
+            // string-commit precedent); refusals surface as the REFUSED form.
+            let kv_node = eui.kval.node.clone()
+            let kv_clip = eui.kval.clip.clone()
+            let kv_chan = eui.kval.chan.clone()
+            let kv_t = eui.kval.t
+            let v_opt = niubee.runtime.se_parse_num(text.clone())
+            if v_opt.is_none() {
+                say("[se] refused op=editcommit reason=badnum ch=${kv_chan} t=${niubee.runtime.se_fmt_num(kv_t)} text=${text}\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let val = v_opt ?? 0.0f32
+            let kcommit = niubee.runtime.SeCommand { op: niubee.runtime.SE_OP_ANIM_KEY_VAL, a: kv_node.clone(), b: kv_clip.clone(), c: kv_chan.clone(), num: kv_t, py: val, pz: 0.0f32 }
+            let rc = niubee.runtime.se_apply(mut sess, kcommit)
+            say("[se] edit commit mode=${mode} rc=${rc} ch=${kv_chan} t=${niubee.runtime.se_fmt_num(kv_t)} text=${text}\n")?
+            return rc
+        }
         let commit = niubee.runtime.SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32 }
         if mode == SE_EDIT_MODE_RENAME {
             commit.op = niubee.runtime.SE_OP_RENAME
@@ -2840,6 +2955,151 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         say("[se] refused op=animhandlenudge node=${node} clip=${clip} ch=${chan} reason=refused\n")?
         return niubee.runtime.SE_REFUSED
     }
+    // Timeline-key VALUE-edit opener (Arc D deepening part 40): the 'v' /
+    // `animkeyvaledit` twin - opens the inline value buffer on a scalar key
+    // (the R158 gap-list item's invocation half). TARGET RESOLUTION splits by
+    // form (the KEYAT precedent): the grammar form carries explicit (node,
+    // clip, chan, t) with EXACT-time addressing; the keyboard twin resolves
+    // node from the selection, clip/channel from the loop-owned active state,
+    // and the target time through the OWNING-KEY walk (last key with time <=
+    // cursor - the 'm'/'h' rule, so R158's dblclick snap makes the targeting
+    // exact: snap onto a key, then 'v'). Both converge on ONE shared
+    // validation + prefill site (exact-time key lookup - duplicate times
+    // resolve to the LAST match, the family walk idiom). The rot lane refuses
+    // reason=quatdeferred BEFORE the
+    // owning-key walk (the quaternion-typing deferral stands; the walk would
+    // otherwise read the rot track's EMPTY scalar lane and misreport
+    // reason=nokey). Opening mutates NOTHING (the doc stays untouched until a
+    // commit confirms - the editnum opener precedent); the buffer prefills
+    // with the key's CURRENT stored value via se_fmt_num (plain decimal,
+    // never exponent form, so the prefill always parses back - the as-is
+    // round-trip witness). The commit routes through SE_EDIT_MODE_KEYVAL's
+    // EDIT_COMMIT branch (the ANIMKEYVAL command - byte-identical to the
+    // grammar path by construction).
+    if op == niubee.runtime.SE_OP_ANIM_KEYVAL_OPEN || op == SE_APP_ANIM_KEYVAL_OPEN {
+        let node = "".clone()
+        let clip = "".clone()
+        let chan = "".clone()
+        let nidx = niubee.runtime.SE_NO_SEL
+        let t_target = 0.0f32
+        if op == niubee.runtime.SE_OP_ANIM_KEYVAL_OPEN {
+            // Grammar form: explicit names + exact time (parse gated the
+            // channel word against the SCALAR whitelist - "rot" is badline
+            // at parse, stricter than animease's rot routing).
+            node = cmd.a.clone()
+            let fn_idx = niubee.runtime.se_find(sess.doc, node.clone())
+            if fn_idx.is_none() {
+                say("[se] refused op=animkeyvaledit node=${node} clip=${cmd.b} reason=badnode\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            nidx = fn_idx ?? 0u64
+            clip = cmd.b.clone()
+            if se_clip_index_of(sess, node.clone(), clip.clone()) < 0i64 {
+                say("[se] refused op=animkeyvaledit node=${node} clip=${clip} reason=noclip\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            chan = cmd.c.clone()
+            t_target = cmd.num
+        } else {
+            // Keyboard twin ('v'): live-state resolution + owning-key walk.
+            if sess.selected == niubee.runtime.SE_NO_SEL || sess.selected >= sess.doc.nodes.len() {
+                say("[se] refused op=animkeyvaledit reason=noselection\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            nidx = sess.selected
+            node = sess.doc.nodes[sess.selected].name.clone()
+            clip = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+            if clip.len() == 0u64 {
+                say("[se] refused op=animkeyvaledit node=${node} reason=noclip\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let ci = se_clip_index_of(sess, node.clone(), clip.clone())
+            let a = sess.doc.anims[ci.to_u64()]
+            chan = niubee.runtime.se_anim_active_chan(a, eui.anim_chan.clone())
+            if chan == "rot" {
+                // The rot lane's value is a quaternion: the typed-entry buffer
+                // was investigated-and-rejected for the rot arc (four-component
+                // entry needs a new buffer mode - the documented deferral).
+                // Refuse HERE, before the owning-key walk (which would read
+                // the rot track's EMPTY scalar lane and misreport nokey).
+                say("[se] refused op=animkeyvaledit node=${node} clip=${clip} ch=rot reason=quatdeferred\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            // Owning-key walk per the 'm'/'h' rule (last key with time <=
+            // cursor); the scalar lane only (rot refused above).
+            let ti = 0u64
+            let found_t = false
+            let found_ti = 0u64
+            while ti < a.tracks.len() {
+                if a.tracks[ti].channel == chan { found_t = true; found_ti = ti }
+                ti = ti + 1u64
+            }
+            if !found_t {
+                say("[se] refused op=animkeyvaledit node=${node} clip=${clip} ch=${chan} reason=notrack\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let t_cur = eui.anim_cursor
+            let ki = 0u64
+            let found_k = false
+            let found_kt = 0.0f32
+            while ki < a.tracks[found_ti].keys.len() {
+                if a.tracks[found_ti].keys[ki].t <= t_cur { found_k = true; found_kt = a.tracks[found_ti].keys[ki].t }
+                ki = ki + 1u64
+            }
+            if !found_k {
+                say("[se] refused op=animkeyvaledit node=${node} clip=${clip} ch=${chan} t=${niubee.runtime.se_fmt_num(t_cur)} reason=nokey\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            t_target = found_kt
+        }
+        // SHARED validation + prefill: exact-time key lookup (the FAMILY walk
+        // idiom - no early exit, duplicate times resolve to the LAST match,
+        // the se_anim_key_ease precedent), the key's stored value prefills the
+        // buffer. The grammar form's negative t refuses here naturally (no key
+        // lives at negative time - the animseek responsibility split: parse
+        // admits the shape, the op refuses it).
+        let ci2 = se_clip_index_of(sess, node.clone(), clip.clone())
+        let a2 = sess.doc.anims[ci2.to_u64()]
+        let ti2 = 0u64
+        let found_t2 = false
+        let found_ti2 = 0u64
+        while ti2 < a2.tracks.len() {
+            if a2.tracks[ti2].channel == chan { found_t2 = true; found_ti2 = ti2 }
+            ti2 = ti2 + 1u64
+        }
+        if !found_t2 {
+            say("[se] refused op=animkeyvaledit node=${node} clip=${clip} ch=${chan} reason=notrack\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let ki2 = 0u64
+        let found_k2 = false
+        let found_ki2 = 0u64
+        while ki2 < a2.tracks[found_ti2].keys.len() {
+            if a2.tracks[found_ti2].keys[ki2].t == t_target { found_k2 = true; found_ki2 = ki2 }
+            ki2 = ki2 + 1u64
+        }
+        if !found_k2 {
+            say("[se] refused op=animkeyvaledit node=${node} clip=${clip} ch=${chan} t=${niubee.runtime.se_fmt_num(t_target)} reason=nokey\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let kt = a2.tracks[found_ti2].keys[found_ki2].t
+        let cur_v = a2.tracks[found_ti2].keys[found_ki2].v
+        // Open the buffer (the editnum opener shape): mode KEYVAL, field ""
+        // (the string-mode discipline - the target data lives in eui.kval,
+        // captured at open), the buffer prefills with the CURRENT value.
+        eui.ed.active = true
+        eui.ed.mode = SE_EDIT_MODE_KEYVAL
+        eui.ed.target = nidx
+        eui.ed.field = "".clone()
+        eui.kval.node = node.clone()
+        eui.kval.clip = clip.clone()
+        eui.kval.chan = chan.clone()
+        eui.kval.t = kt
+        eui.ed.buf = std.bytes.of_str(niubee.runtime.se_fmt_num(cur_v))
+        eui.ed.cursor = eui.ed.buf.len()
+        say("[se] anim keyvaledit open node=${node} clip=${clip} ch=${chan} t=${niubee.runtime.se_fmt_num(kt)} v=${niubee.runtime.se_fmt_num(cur_v)}\n")?
+        return niubee.runtime.SE_OK
+    }
     // ------------------------------------------------ Layout ops ---
     // Dock / resizable panel layout (Arc D deepening part 12): the pane
     // geometry lives in the loop-owned SeLayout (eui.layout); the grammar
@@ -3233,12 +3493,19 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     //                  already open the numeric editor on the FIRST press
     //                  (the click router's EDIT_OPEN_NUM route), so a pair
     //                  has no distinct second target - the deferral stands
-    //                  documented. The timeline-key VALUE edit and the blend-
-    //                  window properties still have NO edit affordance (key
-    //                  value editing needs a new buffer mode - the rot-lane
-    //                  note's rejection; blends carry no properties opener
-    //                  and their window BODY is deliberately not a drag
-    //                  target) - documented follow-ups.
+    //                  documented. PART 40 UPDATE: the timeline-key VALUE
+    //                  edit LANDED its SCALAR lane (Arc D deepening part 40)
+    //                  - but NOT through dblclick (the marker dblclick stays
+    //                  R158's cursor snap, the precision affordance the 'v'
+    //                  targeting rides); the invocation is the 'v' key on the
+    //                  owning key under the scrub cursor + the `animkeyval` /
+    //                  `animkeyvaledit` grammar twins. The rot lane's value
+    //                  edit stays deferred (the quaternion-typing buffer was
+    //                  investigated-and-rejected - four-component entry needs
+    //                  a new buffer mode). The blend-window properties still
+    //                  have NO edit affordance (blends carry no properties
+    //                  opener and their window BODY is deliberately not a
+    //                  drag target) - documented follow-up.
     // Play-lock: NO router exemption (unlike CLICK): the landed actions are
     // edit-family (rename / key insert), so mid-play the blanket pseudo-range
     // lock refuses reason=playing uniformly - the drag-act uniformity
@@ -4775,6 +5042,18 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         // unbound). The grammar twin is `animease <node> <clip> <chan> <t>
         // <mode>`; both converge on the core ease-edit op.
         v.key(ui.KeyIn.Char { ch: 109 }, ui.Mods {}, .AnimEaseCycle) // m: cycle ease mode at cursor
+        // Timeline-key VALUE edit entry (Arc D deepening part 40): 'v' (118 -
+        // free: the standing bindings are a/z/y/s/n/o/f/e/r/p/k/c/t/,/./[/]/-
+        // /=/+ plus m/h/g; j=106 stays reserved for the hedit side flip WHILE
+        // that mode is active, investigated, no collision) opens the inline
+        // value buffer on the OWNING KEY UNDER THE SCRUB CURSOR (the last key
+        // with time <= cursor - the SAME owning-key rule 'm'/'h' ride, so R158's
+        // dblclick snap makes the targeting exact: snap onto a key, then 'v').
+        // The rot lane refuses reason=quatdeferred (the quaternion-typing
+        // deferral stands). The grammar twin is `animkeyvaledit`; both converge
+        // on the core opener op. UNBOUND in the editing/hedit/lmode branches
+        // (those modes own every key - the bo_edit witness pins the drop).
+        v.key(ui.KeyIn.Char { ch: 118 }, ui.Mods {}, .AnimKeyValOpen) // v: edit key value at cursor
         // Handle-edit entry (Arc D deepening part 11): 'h' (104 - free: the
         // standing bindings above plus m; j=106 stays free for the side flip
         // WHILE the mode is active) toggles the handle-edit mode on the owning
@@ -5221,6 +5500,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // Ease-cycle queues through the SAME packed FIFO into the same
         // se_run_cmd dispatch (Arc D deepening part 10).
         .AnimEaseCycle => { st_push_act(mut s, SE_APP_ANIM_EASE_CYCLE, 0u64) }
+        // Timeline-key VALUE-edit opener queues through the SAME packed FIFO
+        // into the same se_run_cmd dispatch (Arc D deepening part 40).
+        .AnimKeyValOpen => { st_push_act(mut s, SE_APP_ANIM_KEYVAL_OPEN, 0u64) }
         // Handle-edit actions queue through the SAME packed FIFO into the
         // same se_run_cmd dispatch (Arc D deepening part 11): TOGGLE enters/
         // leaves the mode, SIDE flips the selected handle, NUDGE carries the
@@ -5620,7 +5902,7 @@ fn drain_acts(mut sess: niubee.runtime.EditorSession, mut meshes: Vec<niubee.run
         // Commit messages name the UNDERLYING op (rename/add/setfield),
         // not the edit wrapper - the status line reads like the document.
         let opname = if aop == niubee.runtime.SE_OP_EDIT_COMMIT {
-            if eui.ed.mode == SE_EDIT_MODE_ADD { "add".clone() } else if eui.ed.mode == SE_EDIT_MODE_NUM { "setfield".clone() } else { "rename".clone() }
+            if eui.ed.mode == SE_EDIT_MODE_ADD { "add".clone() } else if eui.ed.mode == SE_EDIT_MODE_NUM { "setfield".clone() } else if eui.ed.mode == SE_EDIT_MODE_KEYVAL { "keyval".clone() } else { "rename".clone() }
         } else { se_op_name(aop) }
         if rc == niubee.runtime.SE_OK { msg = "OK ${opname}".clone() } else { msg = "REFUSED ${opname}".clone(); out.refuses = out.refuses + 1u64 }
         qi = qi + 1u64
@@ -5751,7 +6033,7 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         st_sync_sb(mut st, sess, eui)
         // Render the editor frame and upload it through the external slot.
         let pv = se_play_view(eui.play)
-        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
         let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
         let kind = scene.step_with(st, mut sh, text, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -5916,7 +6198,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -5972,7 +6254,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=hover\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6043,7 +6325,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=scroll\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT scroll".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT scroll".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6086,7 +6368,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=key\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6209,7 +6491,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                     say("[se] ok line=${i} op=drag\n")?
                 }
                 let pv = se_play_view(eui.play)
-                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
                 let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
                 let kind = scene.step_with(st, mut sh, text, draw)
                 let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6242,7 +6524,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=drag\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6305,7 +6587,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=dragcancel\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT dragcancel".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT dragcancel".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6336,7 +6618,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st_sync_sb(mut st, sess, eui)
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6349,7 +6631,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
     }
     // BMP witness of the final frame.
     let pv = se_play_view(eui.play)
-    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
     let bmp = niubee.runtime.fb_to_bmp(fb)
     let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
     std.sys.Fs.write(bmp_path, bmp)?

@@ -15873,6 +15873,48 @@ int main(int argc, char **argv) {
     // emv = 0 -> out = (0,0,1) -> bytes (0,0,255) EXACTLY (integer products -
     // margin-free). The starvation twin (white default -> m = 1) reads
     // (0,0,0) - the oracle discriminates BOTH states exactly.
+    // POST-R159 INVESTIGATION STATUS (Arc C deepening part 31 - the dedicated
+    // root-cause arc; verdict: NOT REPRODUCED on HEAD, characterization
+    // REFINED, NO engine change landed): the anomaly was measured against
+    // code BYTE-IDENTICAL to HEAD (R159's host-domain diff touched this
+    // script ONLY), yet ~20 constructed state histories (fresh process;
+    // single-level kind-0 upload/draw/clear churn; prior shadow render;
+    // resize while the PBR lane is live; atlas + slot sampler overrides;
+    // cascade/tan/uv1 lanes live; all-four-kind churn; bridge-before-upload;
+    // double-upload-without-draw; no-hygiene context) AND the full suite with
+    // THIS warmup REMOVED (SKI2a as the first kind-0 chain cycle; 24
+    // full-suite runs at -O0/-O1, with and without the warmup) ALL consume
+    // level 3 correctly on the FIRST cycle (verified with a level-
+    // discriminator chain - see refinement 1). CODE AUDIT (no engine-side
+    // stale path found): every slot-view capture family (the main/PBR/tan/
+    // uv1/tbnuv1/useruv1 ensures + their rebind helpers) joins the 12-site
+    // rebuild; every rebind reads the views LIVE; g_3d_pbr_ready never
+    // resets; the upload core is fully synchronous (queueWriteBuffer +
+    // submit + poll(TRUE)); the readback fences through composite's
+    // mapAsync; and the payload pointer NEVER reaches the GPU (memcpy into a
+    // fresh malloc staging buffer per upload, then freed) - no code path can
+    // branch on its storage duration/alignment/address. CHARACTERIZATION
+    // REFINEMENTS: (1) ORACLE AMBIGUITY - the carrier's L0-L2 carry B=255 ==
+    // the white default's B, so the starvation frame (0,0,0) is
+    // CONTENT-EQUIVALENT to BOTH "white default bound" AND "uploaded chain
+    // bound but sampled at LOD 0-2"; "reads as if the white default were
+    // bound" is an INFERENCE, not a measurement. A future repro attempt
+    // should use a discriminator chain (L0 B=128 / L1 B=192 / L2 B=64 /
+    // L3 B=0 -> the center byte 127/63/191/255 identifies the sampled level;
+    // 0 = white default) to tell the two states apart. (2) FACT (b)
+    // DOWNGRADED - the array-scope correlation is mechanistically impossible
+    // in the current code (the audit above); treat it as an UNCONFIRMED
+    // CONFOUND (the dev-time variants likely differed incidentally) until a
+    // discriminator-based repro exists. (3) CANDIDATE CLASSES: REFUTED -
+    // engine-side stale-compare/skip-recapture, staging-scope allocation,
+    // readback lag, code drift between observation and HEAD; REMAINING -
+    // (alpha) a wgpu-native v29 / Metal-backend internal issue under a
+    // specific resource history not reachable through the tested API surface
+    // (next step: an instrumented wgpu build or a Metal capture), (beta) a
+    // dev-time experimental-context artifact. DISPOSITION: this warmup STAYS
+    // (mitigation + regression guard; its oracle soundly discriminates the
+    // observed failure mode); a speculative engine fix would be unverifiable
+    // without a repro (the teeth bar).
     {
         CHECK(nh3d_set_material_pbr_3d(1) == 0, "SKI2w pbr on rc");
         CHECK(nh3d_set_material_3d(0.0f, 0.0f, 1.0f, 1.0f, 0.0f) == 0, "SKI2w material rc");

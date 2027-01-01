@@ -9036,3 +9036,183 @@ test "gltf: JPEG classical 4:1:1 cross-lane convergence - SOF2/SOF9/SOF10 elemen
     assert gtt_rgba_eq(pf.rgba.view_of(), paf.rgba.view_of())
     assert gtt_rgba_eq(af.rgba.view_of(), paf.rgba.view_of())
 }
+
+// ---------------------------------------------------------------------------
+// PART 36 (Arc A deepening part 36 - PROGRESSIVE-HUFFMAN (SOF2) DRI+RST
+// witness; the R159 #1 gap-list item RECONCILED first). Oracle constants come
+// from runtime/gltf_tex_test_data.blood (PART 36 ADDITION section, hand-
+// authored via the /tmp generator - provenance comment there). THE
+// RECONCILIATION (measured this arc): the gap claim "Huffman-lane restart-
+// interval oracle coverage unwitnessed" was STALE for the baseline lane -
+// PART 29 (R153) witnessed SOF0+DRI+RST end to end (gray/444/420, restart==
+// control byte-exact, leniency, determinism, integration, 4-case rejection
+// battery), and PARTs 30/32 witnessed the arithmetic lanes (JA9_RST
+// sequential, JA10RST progressive). The REAL remaining sub-case was the
+// PROGRESSIVE-HUFFMAN (SOF2) restart path: every shipped SOF2 asset parsed
+// to DRI=0/RST=0 (Pillow's progressive=True emits no restart_interval), so
+// the per-scan resync machinery (span scan rebuilds rst_pos per scan; the
+// SOF2 loop resets prst_i per scan; boundary seek + bit-buffer re-prime +
+// DC-predictor zeroing / EOBRUN reset) was DEFENSIVE-ONLY on this lane -
+// exactly the state progressive-arithmetic stood in before PART 32. This
+// arc closes it: cjpeg -progressive -sample 1x1,1x1,1x1 -restart 1B emits
+// SOF2 + DRI=1 + 150 real RSTs (10 scans x 15, ALL FOUR progressive scan
+// methods riding restart boundaries - feasibility measured this arc). The
+// witnesses below could NOT exist before (no SOF2 asset carried RSTs):
+//   (a) restart==control BYTE-EXACT identity (gtt_rgba_eq) - THE progressive-
+//       Huffman resync witness: a missing DC-predictor zeroing (DC scans) or
+//       missing bit-buffer re-prime at an RST boundary corrupts every block
+//       after it, breaking the identity at every one of the 150 boundaries
+//       (teeth-measured this arc: dropping either fires 4/7 and 7/7 of these
+//       witnesses). Pillow AND djpeg agree across each pair (generation-time
+//       verified: djpeg PPMs byte-identical, Pillow decodes identical). The
+//       AC scans' EOBRUN-reset face is NEUTRAL on cjpeg assets (measured:
+//       64/64 EOB symbols across the asset carry run=0 - the encoder never
+//       emits EOB-with-run, so peob is always 0 at every boundary; the reset
+//       stays as correct mirror-code, unobservable without an EOB-run
+//       emitter; data-file banner TEETH paragraph).
+//   (b) RST-number leniency: the flattened-RST0 variant (byte surgery, same
+//       length, 130/150 markers changed) decodes byte-identically - the
+//       decoder validates the marker RANGE but not the sequence (T.81 B.2.3
+//       puts the cycling obligation on the encoder). DOCUMENTED REFERENCE
+//       DIVERGENCE (measured this arc): djpeg warns ("found marker 0xd0
+//       instead of RST1") + exits 2 + diverges, Pillow diverges (2678/4096
+//       bytes differ, max channel delta 249) - the leniency witness pins
+//       the BLOOD decoder's own behavior only (full mechanism: jdmarker.c
+//       read_restart_marker -> jpeg_resync_to_restart JWRN_MUST_RESYNC +
+//       destructive action-2 forward scan; data-file banner).
+//   (c) determinism across 150 resync events.
+//   (d) THREE-WAY cross-lane identity: this asset's decode, the JA9_RST
+//       sequential-arithmetic-restart decode and the JA10RST
+//       progressive-arithmetic-restart decode are all BYTE-EXACT (independent
+//       encodes of the SAME ramp source converge through three entropy
+//       lanes; their Pillow truths are byte-identical, generation-time
+//       verified - extends PART 32's two-lane pin to the full SOF0/SOF2/
+//       SOF9/SOF10 restart family).
+//   (e) importer integration: the restart payload rides a GLB bufferView
+//       image/jpeg through the SAME GltfTex + sampler wiring (the dispatch
+//       lives inside gt_resolve_image only - the part-27/29/30/32 precedent).
+//   (f) rejection: JPRSTJ0 truncates the file just before the LAST RST of the
+//       final scan - scans 0..8 intact, every retained MCU of scan 9 complete,
+//       so the seek before MCU 15 finds prst_i exhausted -> JPEG_E_TRUNC (the
+//       SOF2 loop's inline exhaustion branch; the Huffman-progressive analog
+//       of JA10RJ0).
+// ---------------------------------------------------------------------------
+
+test "gltf: progressive-Huffman (SOF2) restart decode - element-wise vs Pillow ground truth (150 resync events)" {
+    // The multi-scan progressive Huffman lane WITH restart markers: 10 scans
+    // (DC_first interleaved / AC_first bands / AC_refines / DC_refine), each
+    // carrying 15 RSTs (DRI=1 on a 16-MCU 4:4:4 grid). The resync path
+    // executes inside EVERY scan method for the first time in the suite.
+    let img = jpeg_decode(GTT_JPG_PRST_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PRST_W && img.h == GTT_JPG_PRST_H
+    assert img.rgba.len() == GTT_JPG_PRST_W * GTT_JPG_PRST_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_PRST_RGBA, GTT_JPG_PRST_TOL)
+}
+
+test "gltf: progressive-Huffman restart==non-restart byte-exact cross-check (DC predictor / bit-buffer re-prime witness)" {
+    // THE progressive-Huffman-lane restart-specific witness. The pair is the
+    // SAME source at the SAME settings, one with DRI=1 + 150 real RSTs, one
+    // without: coefficients are invariant under restart insertion (djpeg PPMs
+    // byte-identical, Pillow decodes identical - both verified at generation
+    // time), so the two decodes MUST be byte-identical. A missing DC-
+    // predictor zeroing (pdc at the DC scans' boundaries) or a missing bit-
+    // buffer re-prime (pst.cur/bitidx) at any of the four scan methods' call
+    // sites corrupts every block after the first boundary - banding that
+    // breaks this identity at every RST (both faces teeth-measured this arc;
+    // the EOBRUN-reset face is neutral on cjpeg assets - 64/64 EOBs run=0,
+    // see the PART 36 banner). Before this arc the witness was IMPOSSIBLE
+    // (no SOF2 asset carried RSTs, so the progressive-Huffman resync path
+    // never executed). This is the progressive-Huffman analog of the JA10RST
+    // and Huffman restart==control checks.
+    let rr = jpeg_decode(GTT_JPG_PRST_BYTES)
+    let rc = jpeg_decode(GTT_JPG_PRST_CTL_BYTES)
+    assert rr.ok && rc.ok
+    assert gtt_rgba_eq(rr.rgba.view_of(), rc.rgba.view_of())
+}
+
+test "gltf: progressive-Huffman RST-number leniency - flattened-RST0 stream decodes identically (documented reference divergence)" {
+    // T.81 B.2.3 puts the RSTn cycling obligation on the ENCODER; the Blood
+    // decoder validates the marker RANGE (D0-D7) but not the sequence. The
+    // asset is the restart file with every RSTn flattened to RST0 (same
+    // length, entropy data untouched; 130/150 markers changed): it must
+    // decode byte-identically to the cycling-number original. DOCUMENTED
+    // REFERENCE DIVERGENCE (measured this arc, data-file banner): libjpeg-
+    // turbo does NOT share this leniency - its read_restart_marker validates
+    // the cycling number and a mismatch triggers jpeg_resync_to_restart's
+    // warning + destructive forward scan (djpeg exits 2, output diverges;
+    // Pillow diverges too). The SAME measurement holds for the JA9_RST and
+    // JA10RST NUM0 variants - this witness pins the BLOOD decoder's own
+    // behavior, not reference agreement. A future hardening that enforces
+    // cycling fires here (conscious re-base).
+    let a = jpeg_decode(GTT_JPG_PRST_NUM0_BYTES)
+    let b = jpeg_decode(GTT_JPG_PRST_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+}
+
+test "gltf: progressive-Huffman restart determinism - double decode element-wise identical (150 resync events)" {
+    // Determinism across the full resync profile: two decodes of the restart
+    // asset produce byte-identical pixels (the part-27/30/32 determinism
+    // precedent extended to the progressive-Huffman lane's 150 boundaries).
+    let a = jpeg_decode(GTT_JPG_PRST_BYTES)
+    let b = jpeg_decode(GTT_JPG_PRST_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+}
+
+test "gltf: progressive-Huffman restart == sequential/progressive-arithmetic restart byte-exact cross-lane identity" {
+    // Coefficient invariance through three independent entropy lanes: the R155
+    // JA9_RST asset (SOF9 sequential arithmetic, DRI=1, 15 RSTs), the R156
+    // JA10RST asset (SOF10 progressive arithmetic, DRI=1, 150 RSTs) and this
+    // asset (SOF2 progressive Huffman, DRI=1, 150 RSTs) are independent
+    // encodes of the SAME ramp source at the SAME quality/sampling; their
+    // Pillow truths are byte-identical (generation-time verified - see the
+    // data-file genealogy note), and the shared reconstruction kernel (f64
+    // IDCT + nearest upsampling) makes the three Blood decodes byte-identical
+    // too. The baseline/progressive and Huffman/arithmetic axes' restart
+    // handling converge on one pixel set (extends PART 32's two-lane pin).
+    // (Dependency: if a future arc regenerates JA9_RST/JA10RST, this pin
+    // re-bases consciously.)
+    let s = jpeg_decode(GTT_JA9_RST_BYTES)
+    let p = jpeg_decode(GTT_JA10RST_BYTES)
+    let h = jpeg_decode(GTT_JPG_PRST_BYTES)
+    assert s.ok && p.ok && h.ok
+    assert gtt_rgba_eq(h.rgba.view_of(), s.rgba.view_of())
+    assert gtt_rgba_eq(h.rgba.view_of(), p.rgba.view_of())
+}
+
+test "gltf: progressive-Huffman restart-interval importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // End-to-end: the progressive-Huffman RESTART payload as a bufferView
+    // image/jpeg rides the SAME GltfTex record + sampler wiring as every
+    // other format (the dispatch lives inside gt_resolve_image only - the
+    // part-27/29/30/32 precedent). The resync path now executes inside the
+    // importer too (150 boundaries per texture resolve).
+    let imp = gltf_import(GTT_JPG_PRST_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_PRST_W && t.h == GTT_JPG_PRST_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_PRST_RGBA, GTT_JPG_PRST_TOL)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: progressive-Huffman restart rejection battery (1 case, exact code + empty payload)" {
+    // JPRSTJ0 - the file truncated JUST BEFORE the LAST RST (@1051, RST6 - the
+    // boundary before MCU 15 of the final AC-refine scan) + EOI appended:
+    // scans 0..8 ride intact and every retained MCU of scan 9 (0..14) holds
+    // COMPLETE data (each restart segment is self-contained), so the failure
+    // is exactly the documented "expected RST missing at a restart boundary"
+    // class - the seek before MCU 15 finds prst_i exhausted -> JPEG_E_TRUNC
+    // (the SOF2 loop's inline exhaustion branch; the Huffman-progressive
+    // analog of JA10RJ0, whose truncation point was chosen the same way).
+    assert gtt_jrj_case(GTT_JPRSTJ0_BYTES, GTT_JPRSTJ0_CODE, GTT_JPRSTJ0_NAME)
+}

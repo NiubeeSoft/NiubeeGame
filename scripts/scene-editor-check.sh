@@ -13086,3 +13086,244 @@ CDP_RC=$?
 set -e
 [ "$CDP_RC" = "0" ] || { echo "FAIL: scenario CD pixel probe"; exit 1; }
 echo "scenario CD green (props no-selection click gate: the pick side refuses norow mirroring se_r_props' early-return (row-resolution + editnum-noselection markers absent, doc-neutral, deterministic), the with-selection control keeps the byte-identical row-resolve + editor-open shape (the gate does not over-fire), position-pinned pixel witnesses pin the paint half (zero INK in the no-selection field band, nonzero with a selection))"
+
+# ---------------------------------------------------------------
+# Scenario CE (Arc D deepening part 40): TIMELINE KEY VALUE EDIT - the R158
+# gap-list item ("Timeline key VALUE edit - needs a new inline-buffer mode")
+# landing its SCALAR lane. The rot arc investigated-and-rejected the
+# quaternion-typing buffer; this arc lands the scalar single-f32 case on the
+# EXISTING numeric-edit buffer machinery (the commit rides the same
+# se_parse_num gate + se_apply routing the setfield commit uses) behind ONE
+# new core applier (se_anim_key_val - exact-time targeting, SNAP history,
+# the animease refusal forms) + ONE new grammar pair (`animkeyval` commits,
+# `animkeyvaledit` opens the buffer) + the 'v' interactive twin (owning-key
+# under the scrub cursor - the 'm'/'h' rule, so R158's dblclick snap makes
+# the targeting exact). CE1: the grammar commit moves the key's value (doc
+# fragment witness), undo restores byte-exactly, determinism rerun. CE2: the
+# BUFFER flow through the grammar opener - open prefills the current value,
+# editclear + edittypes + editcommit commits through the KEYVAL branch; the
+# committed document cmps against a control that sets the SAME value through
+# the `animkeyval` grammar (inline path == grammar path by construction), and
+# the as-is prefill commit (no typing) leaves the doc byte-identical (the
+# formatter's output always parses back). CE3: the INTERACTIVE 'v' twin -
+# `key 118` injection drives the real binding through the owning-key walk;
+# the committed document cmps against the grammar path (convergence). CE4:
+# the refusal battery - absent-target/unknown-node/unknown-clip refusals,
+# bad-channel AND bad-ROT badlines (the parse gate is stricter than animease:
+# "rot" never reaches the op), the opener's nokey form, the commit's badnum
+# form, the play-lock freeze (both halves refuse reason=playing mid-play) -
+# every refusal leaves the doc untouched (pre == post cmp) and strict mode
+# turns them into a failing exit code. CE-pixels: the timeline overlay's
+# position-pinned pixel witness - the ACC border rows paint over the target
+# key's track row mid-edit (measured: 2 x 50 px at y 396/415, x 806..855),
+# the control paints ZERO in the region, determinism rerun byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/ce.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+animadd A walk 1 0
+animkey A walk px 0 0
+animkey A walk px 0.5 1
+animkey A walk px 1 2
+save SCENE_CEPRE
+animkeyval A walk px 0.5 5
+save SCENE_CE1
+undo
+save SCENE_CEUNDO
+EOF
+cat > "$WORK/ce2.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+animadd A walk 1 0
+animkey A walk px 0 0
+animkey A walk px 0.5 1
+animkey A walk px 1 2
+animkeyvaledit A walk px 0.5
+editclear
+edittypes 5
+editcommit
+save SCENE_CE2
+animkeyvaledit A walk px 0
+editcommit
+save SCENE_CE3
+EOF
+cat > "$WORK/cectrl.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+animadd A walk 1 0
+animkey A walk px 0 0
+animkey A walk px 0.5 1
+animkey A walk px 1 2
+animkeyval A walk px 0.5 5
+save SCENE_CECTRL
+EOF
+cat > "$WORK/ceinter.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+animadd A walk 1 0
+animkey A walk px 0 0
+animkey A walk px 0.5 1
+animkey A walk px 1 2
+animseek 0.5
+key 118
+editclear
+edittypes 5
+editcommit
+save SCENE_CEINTER
+EOF
+# NOTE: SCENE_CE4PRE must be substituted BEFORE SCENE_CE4 (the shorter token
+# is a prefix of the longer one - order matters, the K scenario's lesson).
+cat > "$WORK/ce4.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+animadd A walk 1 0
+animkey A walk px 0.5 1
+save SCENE_CE4PRE
+animkeyval A walk px 0.6 9
+animkeyval Ghost walk px 0.5 9
+animkeyval A noclipsuch px 0.5 9
+animkeyval A walk bogus 0.5 9
+animkeyval A walk rot 0.5 9
+animkeyvaledit A walk px 0.6
+play
+animkeyval A walk px 0.5 9
+animkeyvaledit A walk px 0.5
+stop
+animkeyvaledit A walk px 0.5
+editclear
+edittypes abc
+editcommit
+animkeyvaledit A walk px 0.5
+editcancel
+save SCENE_CE4
+EOF
+sed -i '' -e "s|SCENE_CE4PRE|$WORK/ce4_pre.json|" -e "s|SCENE_CE4|$WORK/ce4.json|" -e "s|SCENE_CEPRE|$WORK/ce_pre.json|" -e "s|SCENE_CEUNDO|$WORK/ce_undo.json|" -e "s|SCENE_CE1|$WORK/ce1.json|" -e "s|SCENE_CE2|$WORK/ce2.json|" -e "s|SCENE_CE3|$WORK/ce3.json|" -e "s|SCENE_CECTRL|$WORK/ce_ctrl.json|" -e "s|SCENE_CEINTER|$WORK/ce_inter.json|" "$WORK/ce.script" "$WORK/ce2.script" "$WORK/cectrl.script" "$WORK/ceinter.script" "$WORK/ce4.script" 2>/dev/null || sed -i -e "s|SCENE_CE4PRE|$WORK/ce4_pre.json|" -e "s|SCENE_CE4|$WORK/ce4.json|" -e "s|SCENE_CEPRE|$WORK/ce_pre.json|" -e "s|SCENE_CEUNDO|$WORK/ce_undo.json|" -e "s|SCENE_CE1|$WORK/ce1.json|" -e "s|SCENE_CE2|$WORK/ce2.json|" -e "s|SCENE_CE3|$WORK/ce3.json|" -e "s|SCENE_CECTRL|$WORK/ce_ctrl.json|" -e "s|SCENE_CEINTER|$WORK/ce_inter.json|" "$WORK/ce.script" "$WORK/ce2.script" "$WORK/cectrl.script" "$WORK/ceinter.script" "$WORK/ce4.script"
+mkdir -p "$WORK/runCE" "$WORK/runCE2" "$WORK/runCEctrl" "$WORK/runCEinter" "$WORK/runCE4"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ce.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCE" "$APP" > "$WORK/ce.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ce2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCE2" "$APP" > "$WORK/ce2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cectrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCEctrl" "$APP" > "$WORK/cectrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ceinter.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCEinter" "$APP" > "$WORK/ceinter.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ce4.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCE4" "$APP" > "$WORK/ce4.out" 2>&1
+# CE1: the grammar commit moves the key's value; undo restores byte-exactly.
+grep -q '"t":0.5,"v":1.0' "$WORK/ce_pre.json" || { echo "FAIL: scenario CE pre-edit key not persisted at t=0.5 v=1"; exit 1; }
+grep -q '"t":0.5,"v":5.0' "$WORK/ce1.json" || { echo "FAIL: animkeyval commit not persisted at t=0.5 v=5"; exit 1; }
+grep -q "^\[se] ok line=[0-9]* op=animkeyval" "$WORK/ce.out" || { echo "FAIL: scenario CE animkeyval ok marker missing"; exit 1; }
+cmp "$WORK/ce_pre.json" "$WORK/ce_undo.json" || { echo "FAIL: scenario CE undo did not restore the pre-edit document byte-exactly"; exit 1; }
+# CE2: the buffer flow - open prefills, commit routes through the KEYVAL branch.
+grep -q "^\[se] anim keyvaledit open node=A clip=walk ch=px t=0.5 v=1" "$WORK/ce2.out" || { echo "FAIL: scenario CE buffer-open marker missing"; exit 1; }
+grep -q "^\[se] edit commit mode=3 rc=0 ch=px t=0.5 text=5" "$WORK/ce2.out" || { echo "FAIL: scenario CE keyval-commit marker missing"; exit 1; }
+grep -q "^\[se] edit commit mode=3 rc=0 ch=px t=0 text=0" "$WORK/ce2.out" || { echo "FAIL: scenario CE as-is prefill commit marker missing"; exit 1; }
+cmp "$WORK/ce2.json" "$WORK/ce_ctrl.json" || { echo "FAIL: inline keyval commit != grammar animkeyval path (byte mismatch)"; exit 1; }
+# The as-is prefill commit (no typing) leaves the doc byte-identical (the
+# formatter's output always parses back - the K scenario's round-trip form).
+cmp "$WORK/ce2.json" "$WORK/ce3.json" || { echo "FAIL: as-is prefill commit left a trace in the saved document"; exit 1; }
+# CE3: the interactive 'v' twin converges on the grammar path.
+grep -q "^\[se] anim keyvaledit open node=A clip=walk ch=px t=0.5 v=1" "$WORK/ceinter.out" || { echo "FAIL: scenario CE interactive-open marker missing"; exit 1; }
+grep -q "^\[se] ok line=[0-9]* op=key" "$WORK/ceinter.out" || { echo "FAIL: scenario CE key-injection ok marker missing"; exit 1; }
+cmp "$WORK/ce_inter.json" "$WORK/ce_ctrl.json" || { echo "FAIL: interactive 'v' commit != grammar animkeyval path (byte mismatch)"; exit 1; }
+# CE4: the refusal battery - forms witnessed, doc untouched, strict exit.
+grep -q "^\[se] refused line=[0-9]* op=animkeyval rc=1" "$WORK/ce4.out" || { echo "FAIL: scenario CE animkeyval semantic refusal missing"; exit 1; }
+grep -q "^\[se] badline line=[0-9]* text=animkeyval A walk bogus 0.5 9" "$WORK/ce4.out" || { echo "FAIL: scenario CE bad-channel badline missing"; exit 1; }
+grep -q "^\[se] badline line=[0-9]* text=animkeyval A walk rot 0.5 9" "$WORK/ce4.out" || { echo "FAIL: scenario CE rot-channel badline missing (parse gate stricter than animease?)"; exit 1; }
+grep -q "^\[se] refused op=animkeyvaledit node=A clip=walk ch=px t=0.6 reason=nokey" "$WORK/ce4.out" || { echo "FAIL: scenario CE opener nokey refusal missing"; exit 1; }
+grep -q "^\[se] refused op=animkeyval reason=playing" "$WORK/ce4.out" || { echo "FAIL: scenario CE animkeyval play-lock refusal missing"; exit 1; }
+grep -q "^\[se] refused op=animkeyvaledit reason=playing" "$WORK/ce4.out" || { echo "FAIL: scenario CE opener play-lock refusal missing"; exit 1; }
+grep -q "^\[se] refused op=editcommit reason=badnum ch=px t=0.5 text=abc" "$WORK/ce4.out" || { echo "FAIL: scenario CE badnum commit refusal missing"; exit 1; }
+grep -q "^\[se] edit cancel" "$WORK/ce4.out" || { echo "FAIL: scenario CE cancel marker missing"; exit 1; }
+cmp "$WORK/ce4_pre.json" "$WORK/ce4.json" || { echo "FAIL: scenario CE refusals left a trace in the saved document"; exit 1; }
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ce4.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCE4" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ce4strict.out" 2>&1
+CE4STRICT_RC=$?
+set -e
+[ "$CE4STRICT_RC" != "0" ] || { echo "FAIL: scenario CE strict mode did not fail on refusals"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/ce.out" || { echo "FAIL: scenario CE not green"; tail -5 "$WORK/ce.out"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/ce2.out" || { echo "FAIL: scenario CE2 not green"; tail -5 "$WORK/ce2.out"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/ceinter.out" || { echo "FAIL: scenario CE3 not green"; tail -5 "$WORK/ceinter.out"; exit 1; }
+# Determinism: CE1 + CE2 reruns byte-identical (JSON + BMP).
+mkdir -p "$WORK/runCEb" "$WORK/runCE2b"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ce.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCEb" "$APP" > "$WORK/ceb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ce2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCE2b" "$APP" > "$WORK/ce2b.out" 2>&1
+cmp "$WORK/runCE/scene_editor.bmp" "$WORK/runCEb/scene_editor.bmp" || { echo "FAIL: scenario CE BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/runCE2/scene_editor.bmp" "$WORK/runCE2b/scene_editor.bmp" || { echo "FAIL: scenario CE2 BMP not deterministic across runs"; exit 1; }
+# CE-pixels: the timeline overlay's position-pinned probe. The mid-edit frame
+# (buffer open over the t=0.5 px key) paints the ACC border rows over the
+# target key's track row; the control (no 'v') paints NOTHING in the region.
+# MEASURED on the binary first, then pinned: the box anchors 4px left of the
+# key's marker x (se_tl_marker_x maps t=0.5/dur=1 to x=810 at the default
+# layout), width 50px (label "px: 1.5" = 7 chars * 6 + 8 pad), borders at
+# y 396 (top) and y 415 (bottom) - the px track's row-0 band. The ACC hue is
+# unique inside the timeline pane (rows 56..67 carry pre-existing chrome ACC
+# OUTSIDE the pane - the probe region excludes them by construction).
+cat > "$WORK/ceon.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+animadd A walk 1 0
+animkey A walk px 0 0
+animkey A walk px 0.5 1
+animkey A walk px 1 2
+animseek 0.5
+key 118
+editclear
+edittypes 1.5
+EOF
+cat > "$WORK/cectrlpx.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+animadd A walk 1 0
+animkey A walk px 0 0
+animkey A walk px 0.5 1
+animkey A walk px 1 2
+animseek 0.5
+EOF
+mkdir -p "$WORK/runCEon" "$WORK/runCEctrlpx" "$WORK/runCEon2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ceon.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCEon" "$APP" > "$WORK/ceon.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cectrlpx.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCEctrlpx" "$APP" > "$WORK/cectrlpx.out" 2>&1
+grep -q "^\[se] checks green" "$WORK/ceon.out" || { echo "FAIL: scenario CE-pixels mid-edit not green"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/cectrlpx.out" || { echo "FAIL: scenario CE-pixels control not green"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def count_acc(path):
+    """Count timeline-overlay ACC border pixels (RGB 60,90,160 -> BGR 160,90,60
+    in the 24-bit BMP) inside the position-pinned region x [800,862) y [394,418)
+    - the box se_r_timeline's part-40 pass paints over the target key's row."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(394, 418):
+        base = off + (h - 1 - y) * row
+        for x in range(800, 862):
+            i = base + x * 3
+            if data[i] == 160 and data[i + 1] == 90 and data[i + 2] == 60:
+                n += 1
+    return n
+a = count_acc(work + "/runCEon/scene_editor.bmp")
+b = count_acc(work + "/runCEctrlpx/scene_editor.bmp")
+print("keyval-overlay ACC px: mid-edit=%d control=%d" % (a, b))
+assert a == 100, "mid-edit overlay border pixels wrong (expected the measured 2x50, got %d)" % a
+assert b == 0, "control frame painted overlay pixels in the timeline region (leak?)"
+PYEOF
+CEP_RC=$?
+set -e
+[ "$CEP_RC" = "0" ] || { echo "FAIL: scenario CE-pixels overlay probe"; exit 1; }
+# Determinism: the mid-edit rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ceon.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCEon2" "$APP" > "$WORK/ceon2.out" 2>&1
+cmp "$WORK/runCEon/scene_editor.bmp" "$WORK/runCEon2/scene_editor.bmp" || { echo "FAIL: scenario CE BMP not deterministic across runs"; exit 1; }
+echo "scenario CE green (timeline key VALUE edit: grammar commit + undo byte-exact, buffer-flow open/prefill/commit == grammar path byte-identical, as-is prefill round-trip doc-neutral, interactive 'v' twin converges, refusal battery (absent-target/badnode/noclip/bad-channel/bad-ROT-badline/nokey/badnum/play-lock) doc-untouched + strict exit, overlay ACC border pixel probe (100 mid-edit / 0 control), determinism)"

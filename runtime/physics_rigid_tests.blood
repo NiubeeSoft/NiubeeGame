@@ -9454,3 +9454,175 @@ test "rigid: mixed-kind joint chain (ball + distance + hinge) holds contained an
     // 0.1 keeps ~20x margin).
     assert max_lam > 0.1f32
 }
+
+// ============================================================================
+// R160 BALL-CHAIN DIRECT-SOLVE WITNESS: the physics gap-list #1 post-R159
+// closure (the direct-solve ball integration - the velocity lane's banded
+// p2p-only rows + the position lane's per-axis tridiagonal coincidence rows).
+// The characterization record lives on the R160 stage banner in
+// physics_rigid.blood; this test pins the ENGINE-level collapse on the prize
+// class: the depth-14 hanging BALL chain's gravity sustained-swing regime -
+// MEASURED pre-R160: 80-pass cap EVERY tick (vi_max 80, vi_total 40000 over
+// the 500-tick window, capped 500/500, final-pass corrections up to 3057
+// micro - the R149/R150/R33 plateau band) and the position lane at its
+// depth-resolved cap (jp_max 52, jp_total 26000), the chain NEVER sleeping
+// inside a 600-tick settle window (the R25 sphere-chain creep class). Post-
+// R160: the banded direct solve lands the component's three-row-per-ball
+// system exactly at the phase-2a head and the per-axis Thomas solve lands the
+// position systems - MEASURED: vi_max 6, vi_total 1981 (20.2x), capped 0,
+// corr 0.0 on EVERY tick, jp_max 3, jp_total 981 (26.5x), anchor containment
+// 0 milli, and the settled chain UNIT-SLEEPS at tick 7 through the existing
+// joint-lane sleep (the creep class closed; the kick re-enters the awake
+// swing regime). The teeth (recorded, mutate-fire-revert, uncached): (T-A)
+// removing the ball branch from the velocity lane's row-set widening returns
+// the 80-cap sequential tail and fires the iteration faces; (T-B) the same
+// removal in the position lane returns the 52-cap position tail and fires the
+// jpos face; (T-C) flipping the ball rows' velocity rhs sign feeds the anchors
+// apart and fires the containment face.
+// ============================================================================
+
+/// R160 ball-chain world builder: a depth-14 hanging chain (world anchor + 14
+/// boxes at exact rest spacing - the jointdeep geometry verbatim) joined by
+/// BALLS: a world ball above body 0 (anchor 0.5 above its center - the
+/// pendulum lever) and body-body balls at the shared-face midpoints. NO
+/// ground: the chain stays AIRBORNE through the swing window (MEASURED
+/// contacts_max=0 over the 500-tick window), so the isolation gate's
+/// contact-free face holds and the component takes the direct lanes every
+/// tick. The union-find component spans all 14 members (>=
+/// RB_HINGE_CHAIN_MIN_MEMBERS), world-anchored, path-shaped (<= 2 joints per
+/// member) - the R33 gate's prize class widened to the ball kind.
+fn rbt_ball_chain_world() -> RigidWorld {
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < 14u64 {
+        assert rigid_add_box(mut w, i, v3(0.0f32, 15.0f32 - i.to_f32(), 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_ball_joint_world(mut w, 0u64, v3(0.0f32, 15.5f32, 0.0f32))
+    let j = 1u64
+    while j < 14u64 {
+        assert rigid_add_ball_joint(mut w, j - 1u64, j, v3(0.0f32, 15.5f32 - j.to_f32(), 0.0f32))
+        j = j + 1u64
+    }
+    return w
+}
+
+test "rigid: R160 ball-chain direct-solve lanes collapse the deep-chain swing-regime tails" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Twin A: the witness schedule with the observer ON. Twin A2: its
+    // determinism twin (the equality below covers the corr lane too). Twin B:
+    // the observer OFF - the neutrality face (the recording reads state only;
+    // stepping must stay bit-identical). The window runs FROM SPAWN (no settle
+    // wait): pre-R160 the chain never slept at spawn (the sequential creep
+    // class); post-R160 it unit-sleeps at tick 7 and the tick-30 kick
+    // re-enters the awake swing regime the direct lanes govern.
+    let wa = rbt_ball_chain_world()
+    let wa2 = rbt_ball_chain_world()
+    let wb = rbt_ball_chain_world()
+    wa.vel_corr_watch = true
+    wa2.vel_corr_watch = true
+    let capped = 0u64
+    let max_viters = 0u64
+    let vi_total = 0u64
+    let corr_max = 0.0f32
+    let max_jpos = 0u64
+    let jpos_total = 0u64
+    let anchor_max = 0.0f32
+    let contacts_max = 0u64
+    let lam_max = 0.0f32
+    let neutral = true
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            // The kick carries an OUT-OF-PLANE component (the R33 idiom): the
+            // ball kind has no angular rows at all, so ANY direction excites
+            // the full three-row p2p system - the spatial component keeps the
+            // transient in the general 3D class.
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+            let _k3 = rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step (house discipline).
+        assert rigid_states_equal(wa, wa2)
+        // Neutrality face: the observer changes NO solver state.
+        if !rbt_bodies_same(wa, wb) { neutral = false }
+        if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+        if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+        vi_total = vi_total + wa.last_vel_iters
+        let c = wa.last_vel_corr
+        if c > corr_max { corr_max = c }
+        let jp = wa.last_jpos_iters
+        jpos_total = jpos_total + jp
+        if jp > max_jpos { max_jpos = jp }
+        if wa.last_contacts > contacts_max { contacts_max = wa.last_contacts }
+        // Anchor-coincidence containment + accumulator non-vacuity (the
+        // direct lane writes the lam slots during the transient).
+        let ji = 0u64
+        while ji < wa.joints.len() {
+            let ae = rbt_joint_err(wa, ji)
+            if ae > anchor_max { anchor_max = ae }
+            let j = wa.joints[ji]
+            let li = 0u64
+            while li < 3u64 {
+                let al = std.f32.abs(j.lam[li])
+                if al > lam_max { lam_max = al }
+                li = li + 1u64
+            }
+            ji = ji + 1u64
+        }
+        t = t + 1u64
+    }
+    // Collapse face 1 (velocity): NO tick runs the ceiling anywhere in the
+    // window (pre-R160: EVERY tick capped at 80 - vi_total 40000; post-R160:
+    // the one-shot banded solve converges inside any sane budget and the
+    // EXISTING no-op exit collects the surplus - MEASURED vi_total 1981).
+    assert capped == 0u64
+    // Collapse face 2 (velocity): the per-tick iteration ceiling. MEASURED
+    // max 6 (the kick transient resolves in the one-shot + residue-collection
+    // + no-op-exit regime; the pre-sleep ticks pay vi=1). The bound carries
+    // 2x margin over the measured extreme and fires loudly on a revert (the
+    // geometric tail returns 80 - teeth T-A/T-C).
+    assert max_viters <= 12u64
+    // Collapse face 3 (velocity): the plateau is GONE. MEASURED final-pass
+    // correction 0.0 on EVERY tick (pre-R160: up to 3057 micro - the
+    // R149/R150/R33 plateau band). Anything at or above 1e-6 here means the
+    // geometric tail is back.
+    assert corr_max < 1.0e-6f32
+    // Collapse face 4 (position): the per-tick position-pass ceiling. MEASURED
+    // max 3 (the per-axis Thomas solves land the component's three systems
+    // exactly; the application deadband + the fixed-point exit collect the
+    // residue - MEASURED jpos_total 981 vs the pre-R160 26000 at the 52-cap).
+    // The bound carries ~2.7x margin and fires on a revert (teeth T-B).
+    assert max_jpos <= 8u64
+    // Containment face: the anchor coincidence stays contained through the
+    // swing (MEASURED max 0 milli at the milli print - the Tikhonov floor;
+    // the band carries the R33/R34 5-milli class).
+    assert anchor_max < 0.005f32
+    // Scene invariant: the chain stays AIRBORNE (the isolation gate's
+    // contact-free face; a ground touch would disqualify the component and
+    // shift the window's economics - the witness pins the measured scene).
+    assert contacts_max == 0u64
+    // Non-vacuity: the direct lane genuinely loaded the accumulator slots
+    // during the transient (MEASURED max ~5.07 impulse units - the physical
+    // anchor-row scale, the R33 PART 1(b) class).
+    assert lam_max > 1.0e-3f32
+    // The neutrality face held every step.
+    assert neutral
+    // The snapshot-lane face: the observer config + reading ride
+    // snapshot/restore (replay identity - the R30 template verbatim).
+    let snap = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap)
+    assert rigid_states_equal(wr, wa)
+    let si = 0u64
+    while si < 5u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wr, dt, g)
+        assert rigid_states_equal(wa, wr)
+        si = si + 1u64
+    }
+}
