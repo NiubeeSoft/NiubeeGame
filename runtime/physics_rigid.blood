@@ -3425,6 +3425,167 @@ fn rb_chol_solve(kmat: Vec<f32>, m: u64, rhs: Vec<f32>, mut lam: Vec<f32>) -> bo
 //   the same ticket).
 // ============================================================================
 
+// ============================================================================
+// ARC B DEEPENING - STAGE R176 (part 56): HINGE-LANE FREE-FLOATING MEASUREMENT
+// + THE DEPTH-GATE EXTENSION LANDED (the R174 PART 5 directive's answer).
+// - THE ROTATIONAL CONDITIONING QUESTION, ANSWERED WITH MEASUREMENTS -
+// The R174 PART 5 directive deferred the hinge/weld/prismatic lanes' anchor-
+// gate relaxation behind one question: "the hinge lanes' free-floating
+// conditioning is unmeasured - rotational coupling may differ; measure before
+// extending." THIS ARC measures it - and the measurement answers YES, safe:
+// the hinge-lane VELOCITY lane's free-floating face now admits an UNANCHORED
+// component only at RB_FREEFLOAT_MIN_MEMBERS (4) or deeper (the R175 distance-
+// lane threshold verbatim, now shared by BOTH velocity lanes). The kernel is
+// NOT comment-only this round - the gate is live - but every shipped witness
+// is neutral BY CONSTRUCTION (PART 7: no shipped content carries ANY free-
+// floating deep hinge-lane chain) and the demo stdout is BYTE-IDENTICAL.
+//
+// PART 1 - THE MEASUREMENT FRAME (throwaway probes deleted before landing).
+//   Two instruments, both read-only on solver state (the vel_corr_watch
+//   observer precedent): (a) an ECONOMY sweep - free-floating kind chains
+//   (hinge/weld/prismatic/ball) at depths n = 3/4/8/14, tip kicked at tick 30
+//   (4 m/s class), 90 post-kick ticks, ZERO-G + gravity(-20), the sequential
+//   baseline (HEAD gate) vs the relaxed lane, last_vel_iters economics + joint
+//   error + KE + |lam| + momentum drift + element-wise determinism twins;
+//   (b) a K-CONDITIONING probe - the relaxed lane instrumented to dump, per
+//   component pass inside two tick windows (rest 1-2, post-kick 31-70): the
+//   diagonal spread, the Tikhonov eps, lambda_min/lambda_max via inverse/power
+//   iteration RIDING THE BAND-CHOLESKY as the linear solver (deterministic
+//   ramp seeds, 24 steps), the Cholesky outcome, max|lam| and the residual
+//   ||K x - rhs||_inf - plus ANCHORED controls at every depth/kind (the
+//   reference frame: the anchored lane ships since R30/R33).
+//
+// PART 2 - THE K CONDITIONING RESULT (the directive's core question).
+//   NO NULL MODE, NO SINGULARITY, AT EVERY MEASURED CONFIGURATION: all four
+//   kinds x depths 3..14 x rest/post-kick/limit-engaged windows - the band-
+//   Cholesky succeeded on EVERY pass (ok=1, sing=0 across ~10k probed passes)
+//   and the eigenvalue estimates never diverged. The structural reason (the
+//   peeling argument, verified empirically for every kind's row set): for a
+//   PATH-SHAPED (acyclic, degree <= 2) component the constraint rows peel from
+//   the ends - each joint's row set is linearly independent restricted to a
+//   SINGLE body's 6-dof block (hinge 5 rows: the p2p trio spans the linear
+//   part, the tangent pair the angular; ball 3; weld 6; prismatic 5 - all
+//   independent for ANY lever arm / axis) - so rank(J) = row count REGARDLESS
+//   of anchoring, and K = J W J^T is positive-definite whenever W > 0 (the
+//   member gate requires inv_mass > 0). The R174 distance-lane falsification
+//   ("free-floating K singular" is FALSE) GENERALIZES to the rotational lane.
+//   MEASURED spectra (lambda_min / cond, d14): hinge 0.0124 / 7.4e3, weld
+//   0.0124 / 7.4e3, prismatic 0.0124 / 7.4e3, ball 0.0502 / 4.6e2 - every
+//   lambda_min >= 500x the Tikhonov eps (the solve is NOT regularization-
+//   carried), residuals <= 3.1e-5, impulses bounded (<= 6.84 free-floating).
+//   THE SURPRISE (the reference-frame inversion): the ANCHORED controls are
+//   WORSE conditioned than the free-floating faces at every depth (d14:
+//   anchored lambda_min 3.0e-4 / cond 3.1e5 vs free-floating 1.24e-2 / 7.4e3
+//   - the anchor's reaction path IS the softest low-mode direction, the long-
+//   pendulum winding softening ~n^-4 with depth vs the free-floating ~n^-2),
+//   and the anchored lane has shipped at cond 3.1e5 since R30 with O(1)
+//   convergence - the free-floating face at cond 7.4e3 is 42x BETTER than a
+//   production-proven frame. The rotational DOF introduces NO ill-conditioning
+//   the translational distance lane didn't have; removing the anchor REMOVES
+//   stiffness. The distance lane's R174 record (PD free-floating, 2-4 pass
+//   collapse) and this arc's measurements bracket the same structural class.
+//
+// PART 3 - THE CONVERGENCE RESULT (the prize class is real). MEASURED
+//   (vi_total over the 90 post-kick ticks, sequential -> relaxed):
+//     ZERO-G: hinge d14 3753 -> 269 (14x, maxp 71 -> 3); weld d14/d8
+//       7200 -> 271/280 (26x - the sequential lane GRINDS THE FULL BUDGET at
+//       n >= 8, maxp=80 capped 90/90, the worst sequential face measured in
+//       this repo); prismatic d14 7200 -> 272 (26x); ball d14 6428 -> 273
+//       (23.5x). The depth-3 crossover MEASURES at the R175 value: the hinge
+//       n=3 class has no headroom (271 -> 230, maxp unchanged 4) and GRAVITY
+//       mildly regresses (466 -> 664, capped 2 -> 5 - the f32 velocity-ulp
+//       floor regime, PART 6), while n >= 4 wins in every regime.
+//     GRAVITY: partial collapse + the documented f32-floor residual (hinge
+//       d14 capped 54 -> 26/90 - the distance lane's 58 -> 26 signature
+//       reproduced; weld d14 90 -> 66; no-regression vs sequential: the grind
+//       costs the SAME 80 passes). Determinism element-wise everywhere;
+//       momentum drift <= 1.2e-5 (structural - the rows are equal-and-opposite
+//       at both endpoints, the R174 PART 2 mechanism); containment <= slop.
+//
+// PART 4 - THE LATENT NaN DEFECT FOUND + CURED (the bonus face). The LIMITED
+//   free-floating hinge chain NaN-EJECTS at HEAD: MEASURED - the n=8 planar
+//   limited (+/-0.6) chain kicks at tick 30 and goes ALL-NaN at tick 57 under
+//   the shipped sequential lane (twins identical - not a determinism defect;
+//   the scene itself dies). Mechanism: the R156/P46 kill<->solve injection
+//   cycle ("gains under multi-active excitation and ejects bodies (NaN)") -
+//   cured in the DIRECT lane by the active-set axial-stop composition
+//   (RB_VDIV_AXROW_MIN_ACTIVE = 1, first-contact ownership), but the anchor
+//   gate kept free-floating chains OUT of that lane, so they rode the VERBATIM
+//   unfixed kill (the R156 record's own carve-out: "the kill stays VERBATIM
+//   for shallow/non-component limited hinges"). No shipped content exposes it
+//   (every limited chain ships world-anchored) - a latent class, not a
+//   regression. THE EXTENSION CURES IT: MEASURED - all ten limited-face probe
+//   scenes (hinge planar n=8/14, hinge SPATIAL alternating-axis n=8 - the
+//   "explodes from its first contact" geometry - slide-limited prismatic n=8,
+//   mixed-kind n=8; both gravity regimes) complete 120 ticks stable: bounded
+//   KE, err <= slop (prismatic/mixed err ~ 0.5 = the LEGAL slide displacement
+//   to the bound, not a violation), momentum conserved, deterministic, zero
+//   NaN. The engaged-stop K stays sound: MEASURED - lambda_min RISES as stop
+//   rows engage (hinge n=8: 0.110 -> 0.137 -> 0.182 for 0/1/2 active stops;
+//   slide stops: lambda_min flat 0.1047, cond ~870, ok=1 over ~1300 passes) -
+//   the stop rows ADD stiffness, they never soften. Convergence does NOT
+//   collapse on the limited face (maxp 40-57 ZERO-G - the active-set switching
+//   keeps the GS loop working) - the cure is stability, not speed.
+//
+// PART 5 - THE BAND-ENVELOPE INSERTION-ORDER FINDING (probe artifact, durable
+//   structural note). The world-anchor joint's INSERTION position is the row-
+//   list order, and the band envelope (RB_HINGE_CHAIN_BAND = 14) measures
+//   spans between coupled rows: an ANCHOR-LAST layout puts the world rows at
+//   the list tail, whose span to the head joint's rows exceeds the band at
+//   depth >= 4 and fail-closes the lane wholesale (MEASURED: the first probe
+//   pass lost every anchored n >= 8 scene + the anchored weld entirely to
+//   exactly that; n=3 squeezed under at span exactly 14/8). The SHIPPED idiom
+//   is already correct (rbt_hinge_chain_world / the demo chain / every prop
+//   builder insert the world anchor FIRST - spans <= 11), and the fail-closed
+//   contract makes the wrong order a silent sequential fallback, never a wrong
+//   solve - but the invariant is now recorded: WORLD ANCHORS RIDE FIRST.
+//
+// PART 6 - THE SCOPE + THE THRESHOLD (the staging discipline). ONLY the hinge-
+//   lane VELOCITY gate moved (one disjunction, the R175 distance-lane shape).
+//   The distance POSITION lane + the hinge POSITION lane keep their anchor
+//   gates verbatim (the R175 scope discipline: the velocity lane carries the
+//   prize; the position lane's sequential projection measured fine through the
+//   whole limited battery - the P46 teleport runs WITHOUT the killing cycle
+//   once the velocity lane owns the component, and stayed stable). The
+//   threshold reuses RB_FREEFLOAT_MIN_MEMBERS = 4 (no new magic number): the
+//   hinge lane's crossover measures at the same value (PART 3). TWO honest
+//   asymmetries recorded: (a) the WELD/PRISMATIC depth-3 classes are
+//   catastrophic sequentially (maxp=61 / full grind) yet stay excluded by the
+//   uniform threshold - no shipped content carries them, and a kind-specific
+//   threshold would be a new gate face without a shipped beneficiary; (b) a
+//   depth-3 LIMITED free-floating hinge chain keeps HEAD's NaN exposure (the
+//   cure needs the component IN the lane; threshold 4 excludes it) - theoretical
+//   (no shipped content), recorded as the gap-list successor. The f32 velocity-
+//   ulp floor caveat (R174 PART 3 / R175 PART 5) carries over verbatim.
+//
+// PART 7 - THE NEUTRALITY AUDIT (the R174 PART 4 bar). The extension changes
+//   behavior ONLY for components that are unanchored AND >= 4 members AND
+//   hinge-lane-kinded AND isolated AND contact-free. MEASURED AUDIT: every
+//   shipped hinge/ball/weld/prismatic chain in the fixed suite, the prop suite
+//   and the demo is WORLD-ANCHORED (the survey: rbt_hinge_chain_world, the
+//   ball/prismatic/weld chain builders, rpt_hinge_chain_build, the R35/R156/
+//   P46/mixk families, the demo's hingechain_converge/hinge_swing/hinge_contact
+//   - ALL insert a world anchor joint); no shipped scene carries a free-
+//   floating deep hinge-lane component at ANY depth, anchored or limited.
+//   Neutral by construction; verified by the suites passing UNMODIFIED and the
+//   demo stdout byte-identical on both legs.
+//
+// PART 8 - THE WITNESSES + TEETH. Fixed suite: the prize-class convergence
+//   witness (d14 ZERO-G kick: capped 0, maxp <= 6 vs measured 3, vi_total
+//   <= 600 vs measured 269, momentum + containment + KE + non-vacuity +
+//   determinism + observer-neutrality + snapshot/replay - the R175 witness
+//   template), the threshold-boundary witness (d3 stays sequential, vi_total
+//   271 / maxp 4 pinned EXACTLY - a threshold removal to 3 shifts it to 230
+//   and fires), and the NaN-cure witness (the limited planar + spatial n=8
+//   chains stay FINITE every step - a gate revert re-exposes the tick-57 NaN
+//   ejection and fires). Prop suite: the seeded hinge-chain sweep (depths
+//   4..8, seeded jitter/mass/kick, containment + momentum + determinism +
+//   non-vacuity - the R175 prop template). TEETH recorded: gate revert fires
+//   the prize witness (sequential return 3753) AND the cure witness (NaN);
+//   threshold 3 fires the boundary witness (230); threshold above the prize
+//   depth (15) fires the prize witness via the same sequential return.
+// ============================================================================
+
 /// R30 chain-lane Tikhonov term (relative to the K trace mean - the block
 /// lane's FORM, 100x tighter; the PART 4 grounds: the chain's K has no
 /// rank-deficient manifold class, the anchor gate excludes the translation
@@ -3454,6 +3615,23 @@ const RB_CHAIN_MIN_MEMBERS: u64 = 3u64
 /// shallow class AND one above the depth-3 ground-chain class, so the shallow
 /// and ground-chain witnesses stay sequential (byte-identical) while the deep
 /// free-floating prize class engages the collapse.
+/// R176 ADDENDUM (the hinge-lane re-use - the R174 PART 5 directive's landing):
+/// the SAME threshold now gates the hinge/weld/prismatic/ball VELOCITY lane's
+/// free-floating face too (one constant, one disjunction, both lanes). The
+/// hinge lane's crossover MEASURES at the same value: the depth-3 free-floating
+/// HINGE class has no headroom (ZERO-G sequential maxp=4 vs the direct lane's
+/// 4; GRAVITY the direct lane mildly regresses - vi_total 466 -> 664, capped
+/// 2 -> 5, the f32 velocity-ulp floor regime), while depth >= 4 carries the
+/// live tail (sequential maxp 8/27/71 at n=4/8/14 ZERO-G; the WELD/PRISMATIC
+/// depth-3 classes are catastrophic sequentially - maxp=61 / full-budget grind
+/// - but no shipped content carries ANY free-floating deep hinge-lane chain,
+/// anchored or not, so the excluded class is theoretical; the banner records
+/// the asymmetry + the n=3 limited NaN exposure it leaves uncured). The
+/// rotational conditioning question the R174 PART 5 directive deferred is
+/// ANSWERED on the R176 banner: the free-floating K is NON-SINGULAR at every
+/// measured depth/kind (no rotational null mode; cond <= 7.4e3 at d14, BETTER
+/// than the anchored face's 3.1e5) - the extension is safe on the measured
+/// merits, not merely neutral.
 const RB_FREEFLOAT_MIN_MEMBERS: u64 = 4u64
 
 /// R32 position-lane APPLICATION deadband (LENGTH units - the churn collector
@@ -6646,7 +6824,12 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
             }
             // Gate: path shape (<= 2 hinges per member) + anchored + isolation
             // (no contact of ANY kind, no joint outside the row set).
-            let shape_ok = has_anchor
+            // R176: the anchor gate's free-floating face - an UNANCHORED
+            // component engages only at RB_FREEFLOAT_MIN_MEMBERS or deeper
+            // (the R175 distance-lane threshold verbatim, now shared by BOTH
+            // velocity lanes; the measured crossover + the full characterization
+            // live on the R176 banner below). The anchored gate stays verbatim.
+            let shape_ok = has_anchor || (counts[r2] >= RB_FREEFLOAT_MIN_MEMBERS)
             let di = lo
             while shape_ok && (di < hi) {
                 if degree[members[di]] > 2u64 { shape_ok = false }

@@ -8675,3 +8675,118 @@ test "rigid prop: R175 seeded free-floating deep chains hold containment, struct
     assert rpt_freefloat_chain_run(85005u64)
     assert rpt_freefloat_chain_run(86006u64)
 }
+
+// ============================================================================
+// R176 FREE-FLOATING HINGE-LANE PROPERTY SUITE (the seeded sweep of the
+// depth-gated hinge-lane direct solve's prize class - the R174 PART 5
+// directive's landing robustness face): free-floating hinge chains (NO ground,
+// NO world anchor) at seeded depths 4..=8 with seeded position/mass jitter and
+// a seeded tip kick, under ZERO-G - the clean regime for the structural
+// momentum face (the hinge rows carry the equal-and-opposite mechanism for
+// BOTH classes: the p2p trio delivers +jv/-jv, the angular rows the
+// equal-and-opposite couple). The suite pins that the lane holds across the
+// seeded space: per-step twin determinism, joint-error containment, linear-
+// momentum conservation, bounded dissipative KE, and joint-impulse non-vacuity.
+// The pre-R176 sequential lane ALSO contained these scenes (the anchor gate
+// merely left them sequential); the economics collapse face is pinned by the
+// fixed-suite R176 witness - this suite covers the seeded invariant space the
+// gate change rides through. The LIMITED faces (the NaN-cure class) stay in
+// the fixed suite - the seeded space here is the unlimited component structure.
+// ============================================================================
+
+/// R176 seeded free-floating hinge-chain builder: n = 4..=8 boxes (seeded) in
+/// a vertical column at nominal rest spacing 1.0, seeded x/z jitter + masses,
+/// z-axis hinges at the jittered-center midpoints, NO ground, NO world anchor,
+/// seeded lateral kick on the tip body (the rpt_freefloat_chain_build template
+/// on the rotational lane).
+fn rpt_freefloat_hinge_chain_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let (nd, r2) = rng_below(r, 5u64)
+    let n = 4u64 + nd
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < n {
+        let (jx, r3) = rpt_range(r2, -0.05f32, 0.05f32)
+        let (jz, r4) = rpt_range(r3, -0.05f32, 0.05f32)
+        let (mass, r5) = rpt_range(r4, 0.5f32, 2.0f32)
+        assert rigid_add_box(mut w, i, v3(jx, n.to_f32() - i.to_f32(), jz), v3(0.25f32, 0.25f32, 0.25f32), mass, 0.0f32, 0.5f32, 1.0f32)
+        r2 = r5
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j + 1u64 < n {
+        let ba = w.bodies[j]
+        let bb = w.bodies[j + 1u64]
+        let mid = v3((ba.pos.x + bb.pos.x) * 0.5f32, (ba.pos.y + bb.pos.y) * 0.5f32, (ba.pos.z + bb.pos.z) * 0.5f32)
+        assert rigid_add_hinge_joint(mut w, j, j + 1u64, mid, v3(0.0f32, 0.0f32, 1.0f32))
+        j = j + 1u64
+    }
+    let (kick, _r6) = rpt_range(r2, 1.0f32, 3.0f32)
+    w.bodies[n - 1u64].lin_vel = v3(kick, 0.0f32, 0.0f32)
+    return w
+}
+
+/// R176 seeded free-floating hinge-chain runner: 150 ticks, ZERO-G, twins in
+/// lockstep. Bands set from the MEASURED seeded extremes (see the test record).
+fn rpt_freefloat_hinge_chain_run(seed: u64) -> bool {
+    let wa = rpt_freefloat_hinge_chain_build(seed)
+    let wb = rpt_freefloat_hinge_chain_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+    let n = wa.bodies.len()
+    let m_tip = wa.bodies[n - 1u64].mass
+    let px_target = m_tip * wa.bodies[n - 1u64].lin_vel.x
+    let max_err = 0.0f32
+    let max_lam = 0.0f32
+    let ke_max = 0.0f32
+    let p_dev_max = 0.0f32
+    let t = 0u64
+    while t < 150u64 {
+        rigid_step(mut wa, dt, g_zero)
+        rigid_step(mut wb, dt, g_zero)
+        // Determinism paramount: element-wise every step.
+        assert rigid_states_equal(wa, wb)
+        let ji = 0u64
+        while ji < wa.joints.len() {
+            let e = rpt_joint_err(wa, ji)
+            if e > max_err { max_err = e }
+            let j = wa.joints[ji]
+            let li = 0u64
+            while li < 5u64 {
+                let al = std.f32.abs(j.lam[li])
+                if al > max_lam { max_lam = al }
+                li = li + 1u64
+            }
+            ji = ji + 1u64
+        }
+        let ke = rigid_kinetic_energy(wa)
+        if ke > ke_max { ke_max = ke }
+        // Structural momentum face: the constrained lane's impulses are
+        // equal-and-opposite, so the total x-momentum holds at the kick value.
+        let px = 0.0f32
+        let bi = 0u64
+        while bi < wa.bodies.len() {
+            px = px + wa.bodies[bi].mass * wa.bodies[bi].lin_vel.x
+            bi = bi + 1u64
+        }
+        let dev = std.f32.abs(px - px_target)
+        if dev > p_dev_max { p_dev_max = dev }
+        t = t + 1u64
+    }
+    // Constraint contained element-wise every step (the suite's 50-milli band).
+    assert max_err < RPT_TOL_JOINT_ERR
+    // Structural momentum conservation (fires on a non-conserving scheme).
+    assert p_dev_max < 1.0e-5f32
+    // Stability: KE bounded by the parameter-space kick-energy ceiling plus
+    // the rotational whip reserve (fires on an injecting scheme).
+    assert ke_max < 16.0f32
+    // Non-vacuity: the joints actually loaded (a vacuous run shows ~0).
+    assert max_lam > 0.01f32
+    return true
+}
+
+test "rigid prop: R176 seeded free-floating deep hinge chains hold containment, structural momentum conservation, determinism and non-vacuity over the seeded space" {
+    assert rpt_freefloat_hinge_chain_run(87007u64)
+    assert rpt_freefloat_hinge_chain_run(88008u64)
+    assert rpt_freefloat_hinge_chain_run(89009u64)
+}

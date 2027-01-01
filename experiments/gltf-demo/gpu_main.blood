@@ -3290,6 +3290,17 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
         gdg_say("[gdg] FAIL slot-occ (ambient-floor scaling oracle)\n")?
         return 1u8
     }
+    // Arc A part 52: the sampler-leg witness suite - the DATA leg (the
+    // declared enums ride the GDG_S records verbatim) + the RENDER leg
+    // (the bridged kind-2 OCC sampler is live + discriminating +
+    // restorable). Extracted into its own fn (the resolver's tail-of-run()
+    // expression-depth budget; the gdm_samp_witnesses precedent). The
+    // material/light/slot-texture state stands untouched across the suite's
+    // cycle, so both legs isolate the sampler dimension alone.
+    let sw_rc = gdm_slot_sam_witnesses(imp_s, vs.view_of(), vs.len(), is.view_of(), is.len(), vpv.view_of(), lv1.view_of(), ambx, npb_u, rb_sc.view_of())?
+    if sw_rc != 0u8 {
+        return 1u8
+    }
     // S-d EMI MULTIPLY (exact, per-channel) + UNLIT SURVIVAL (L2-discriminated):
     // clear the OCC slot (white default -> ao = 1), albedo factor 0.5, emission
     // factors (1,1,1). Under L2 (lam = 0 -> k = 0.5) the LIT frame is
@@ -3497,13 +3508,13 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
         gdg_say("[gdg] FAIL slot-refuse (refusal form / no-mutation)\n")?
         return 1u8
     }
-    // S-h TERMINAL HYGIENE: clear every slot kind + restore the default
-    // material state + the strength default (the process ends clean).
-    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(0i32)
-    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(2i32)
-    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32)
-    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(1i32)
-    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_occ_strength_3d(1.0f32)
+    // S-h TERMINAL HYGIENE (extracted into gdm_slot_hygiene - Arc A part 52:
+    // the resolver's tail-of-run() expression-depth budget is exhausted, so
+    // the section's terminal clears ride a dedicated fn; the body is the
+    // standing clear set UNCHANGED plus the bridged sampler overrides - the
+    // bridge's kind-0/2/3 samplers do not leak into the tangent/NRM
+    // sections, and the process still ends clean).
+    let _ = gdm_slot_hygiene()
 
     // ---- Arc C part 12 GPU-lane TANGENT witnesses (the import arc's top
     // follow-up: GPU tangent consumption - the R137 CPU arm's tangent story
@@ -4264,6 +4275,111 @@ fn gdn_oracle_geo(amb: f32, met: f32, rgh: f32, lraw: niubee.runtime.Vec3) -> (u
     return (gdn_byte(cr), gdn_byte(cg), gdn_byte(cb))
 }
 
+/// Arc A deepening part 52: the slot section's TERMINAL HYGIENE (extracted
+/// into its own fn - the resolver's tail-of-run() expression-depth budget;
+/// the gdm_samp_witnesses precedent). The body is the standing S-h clear set
+/// UNCHANGED plus the bridged sampler overrides (the bridge's kind-0/2/3
+/// samplers do not leak into the tangent/NRM sections - the 1x1 white default
+/// makes any residual override render-inert, but the clean-state discipline
+/// is explicit). Returns 0 (the caller discards; every setter here is
+/// idempotent-by-contract).
+fn gdm_slot_hygiene() -> u8 needs { niubee.host.NiubeeDepth3d } {
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_sampler_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_sampler_3d(2i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_sampler_3d(3i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(2i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(1i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_occ_strength_3d(1.0f32)
+    return 0u8
+}
+
+/// Arc A deepening part 52: the GPU-lane SLOT-SAMPLER witness suite
+/// (extracted into its own fn - the resolver's expression-depth budget is
+/// thin at the tail of run(); the gdm_samp_witnesses precedent). Two legs:
+/// (A) DATA - the declared sampler enums ride the GDG_S slot records
+/// VERBATIM (the R124 extraction; the sam-enums precedent): all four
+/// textures reference sampler 0 = REPEAT/REPEAT + NEAREST-min/LINEAR-mag,
+/// the min filter being the ONLY non-default dimension vs the host's fixed
+/// LINEAR convention (wrap matches it, so the wired override differs from
+/// the fixed sampler at the quadrant-boundary bands ONLY; the solid-quadrant
+/// probes stay exact under both - the bilinear-purity discipline). (B)
+/// RENDER - the bridged kind-2 OCC sampler is LIVE and DISCRIMINATING:
+/// clearing it restores the fixed shared sampler and the frame DIFFERS from
+/// the bridged frame (NEAREST snaps the checker's quadrant-boundary band
+/// where the fixed LINEAR sampler blends); re-setting the SAME record enums
+/// returns the bridged frame BYTE-IDENTICALLY (sampler value-equivalence +
+/// determinism under the re-bridge, the sam-neutral precedent). Teeth:
+/// dropping the bridge's sampler wiring fires (B) phase 1 (clear-framediff
+/// 0). Returns 0 when every witness passed; 1 on any failure (the caller
+/// exits).
+fn gdm_slot_sam_witnesses(imp: niubee.runtime.GltfImport, verts: [f32], nfloats: u64, idxs: [u16], ni: u64, vpv: [f32], lv: [f32], amb: f32, npb_u: u64, rb_sc: [u8]) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // (A) DATA leg: the enum oracle (the aggregates stage through
+    // intermediates - the resolver expression-depth discipline).
+    let tmr = imp.texs[1]
+    let tmo = imp.texs[2]
+    let tme = imp.texs[3]
+    let sne_a = tmr.wrap_s == 10497i64 && tmr.wrap_t == 10497i64
+    let sne_b = tmr.min_filter == 9728i64 && tmr.mag_filter == 9985i64
+    let sne_c = tmo.wrap_s == 10497i64 && tmo.wrap_t == 10497i64
+    let sne_d = tmo.min_filter == 9728i64 && tmo.mag_filter == 9985i64
+    let sne_e = tme.wrap_s == 10497i64 && tme.wrap_t == 10497i64
+    let sne_f = tme.min_filter == 9728i64 && tme.mag_filter == 9985i64
+    let sne_g = sne_a && sne_b
+    let sne_h = sne_c && sne_d
+    let sne_i = sne_e && sne_f
+    let sne_j = sne_g && sne_h
+    let sne_ok = sne_j && sne_i
+    gdg_say("[gdg] slot-sam-enums=${sne_ok} mr=(${tmr.wrap_s},${tmr.wrap_t},${tmr.min_filter},${tmr.mag_filter}) occ=(${tmo.wrap_s},${tmo.wrap_t},${tmo.min_filter},${tmo.mag_filter}) emi=(${tme.wrap_s},${tme.wrap_t},${tme.min_filter},${tme.mag_filter})\n")?
+    if !sne_ok {
+        gdg_say("[gdg] FAIL slot-sam-enums (declared sampler enum oracle)\n")?
+        return 1u8
+    }
+    // (B) RENDER leg: the sampler-live teeth (kind-2 clear/re-set cycle).
+    let rcl_sl = niubee.host.NiubeeDepth3d.nh3d_clear_slot_sampler_3d(2i32)
+    if rcl_sl != 0i32 {
+        gdg_say("[gdg] FAIL slot-sam-live clear setter\n")?
+        return 1u8
+    }
+    let rc_sl1 = gdm_draw(verts, nfloats, idxs, ni, vpv, lv, amb, 1)
+    if rc_sl1 != 0i32 {
+        gdg_say("[gdg] FAIL slot-sam-live cleared draw\n")?
+        return 1u8
+    }
+    let rb_sl1 = gdm_readback(npb_u)
+    if rb_sl1.len() != npb_u {
+        gdg_say("[gdg] FAIL slot-sam-live cleared readback\n")?
+        return 1u8
+    }
+    let rset_sl = niubee.host.NiubeeDepth3d.nh3d_set_slot_sampler_3d(2i32, tmo.wrap_s.to_i32(), tmo.wrap_t.to_i32(), tmo.min_filter.to_i32(), tmo.mag_filter.to_i32())
+    if rset_sl != 0i32 {
+        gdg_say("[gdg] FAIL slot-sam-live re-set setter\n")?
+        return 1u8
+    }
+    let rc_sl2 = gdm_draw(verts, nfloats, idxs, ni, vpv, lv, amb, 1)
+    if rc_sl2 != 0i32 {
+        gdg_say("[gdg] FAIL slot-sam-live restored draw\n")?
+        return 1u8
+    }
+    let rb_sl2 = gdm_readback(npb_u)
+    if rb_sl2.len() != npb_u {
+        gdg_say("[gdg] FAIL slot-sam-live restored readback\n")?
+        return 1u8
+    }
+    let sl_live = gdm_framediff(rb_sc, rb_sl1.view_of(), npb_u)
+    let sl_rest = gdm_framediff(rb_sc, rb_sl2.view_of(), npb_u)
+    let sl_a = sl_live > 0u64
+    let sl_b = sl_rest == 0u64
+    let sl_ok = sl_a && sl_b
+    gdg_say("[gdg] slot-sam-live=${sl_ok} clear-framediff=${sl_live} restore-framediff=${sl_rest}\n")?
+    if !sl_ok {
+        gdg_say("[gdg] FAIL slot-sam-live (bridged sampler not live / not restorable?)\n")?
+        return 1u8
+    }
+    return 0u8
+}
+
 /// Arc C part 11: bridge one material's resolved slots to the GPU lane - the
 /// import->GPU counterpart of gltf_mat_slots_wire's consumption rules (tex >=
 /// 0 AND tex_coord == 0 AND in-range AND the rgba buffer spans w*h*4; the
@@ -4271,6 +4387,16 @@ fn gdn_oracle_geo(amb: f32, met: f32, rgh: f32, lraw: niubee.runtime.Vec3) -> (u
 /// prerequisite). Propagates the first non-zero rc (fail-closed); 0 when every
 /// wireable slot uploaded (or was correctly skipped). The KIND encoding mirrors
 /// the runtime GLTF_SLOT_* numbering (0 = MR, 2 = OCC, 3 = EMI).
+/// Arc A deepening part 52: the sampler leg of the bridge - each uploaded
+/// slot ALSO rides its referenced texture's declared sampler enums
+/// (GltfTex.wrap_s/wrap_t/min_filter/mag_filter VERBATIM, the R124 extraction;
+/// the importer applies the spec defaults when the texture references no
+/// sampler, so the record always carries concrete enums) into the kind's
+/// nh3d_set_slot_sampler_3d override - the glTF -> GPU sampler chain's final
+/// link. The sampler lifecycle is INDEPENDENT of the pixel lifecycle (a
+/// sampler failure after a successful upload propagates fail-closed like
+/// every other rc here; the mipmapFilter component stays inert on the
+/// single-level uploads this bridge performs).
 fn gdg_slot_bridge(imp: niubee.runtime.GltfImport, mid: i64) -> i32 needs { niubee.host.NiubeeDepth3d } {
     if mid < 0i64 || mid.to_u64() >= imp.mats.len() {
         return 1i32
@@ -4288,6 +4414,10 @@ fn gdg_slot_bridge(imp: niubee.runtime.GltfImport, mid: i64) -> i32 needs { niub
             if rc != 0i32 {
                 return rc
             }
+            let rs = niubee.host.NiubeeDepth3d.nh3d_set_slot_sampler_3d(0i32, t.wrap_s.to_i32(), t.wrap_t.to_i32(), t.min_filter.to_i32(), t.mag_filter.to_i32())
+            if rs != 0i32 {
+                return rs
+            }
         }
     }
     // NRM (position 1): NEVER bridged - the tangent-frame prerequisite
@@ -4302,6 +4432,10 @@ fn gdg_slot_bridge(imp: niubee.runtime.GltfImport, mid: i64) -> i32 needs { niub
             if rc != 0i32 {
                 return rc
             }
+            let rs = niubee.host.NiubeeDepth3d.nh3d_set_slot_sampler_3d(2i32, t.wrap_s.to_i32(), t.wrap_t.to_i32(), t.min_filter.to_i32(), t.mag_filter.to_i32())
+            if rs != 0i32 {
+                return rs
+            }
         }
     }
     // EMI (position 3): emissiveTexture.
@@ -4312,6 +4446,10 @@ fn gdg_slot_bridge(imp: niubee.runtime.GltfImport, mid: i64) -> i32 needs { niub
             let rc = niubee.host.NiubeeDepth3d.nh3d_set_slot_texture_3d(3i32, t.rgba.view_of(), t.w.to_i32(), t.h.to_i32())
             if rc != 0i32 {
                 return rc
+            }
+            let rs = niubee.host.NiubeeDepth3d.nh3d_set_slot_sampler_3d(3i32, t.wrap_s.to_i32(), t.wrap_t.to_i32(), t.min_filter.to_i32(), t.mag_filter.to_i32())
+            if rs != 0i32 {
+                return rs
             }
         }
     }

@@ -678,9 +678,13 @@
 #          target 0 AND an auxiliary debug view into target 1. CONVENTIONS
 #          (render3d_common.h's MRT section authoritative): target 0 = scene
 #          BGRA8Unorm UNCHANGED (the MRT fragment stage REPLICATES fs_mesh's
-#          shading verbatim - albedo + Lambert + shadow factor - so target 0's
-#          content is byte-identical to the binary variant's output for the
-#          same scene: the neutrality-within-MRT oracle); target 1 = the
+#          base-color shading vocabulary - albedo + Lambert + shadow factor -
+#          so target 0's content is byte-identical to the binary variant's
+#          output for the same scene AT THE DEFAULT MATERIAL STATE: the
+#          neutrality-within-MRT oracle; PART 47 added the albedo-factor
+#          composition (ar/ag/ab) to this term - the ao/emv/unlit vocabulary
+#          stays deferred, see SECTION MRAF + the header's part-47 record);
+#          target 1 = the
 #          module-owned auxiliary BGRA8Unorm (g_3d_mrt_aux, created lazily
 #          from the init-fixed dimensions - the g_3d_depth lifecycle pattern;
 #          content = the normal-debug view vec4f(i.nrm, 1.0), raw components,
@@ -790,10 +794,17 @@
 #          is a distinct texture, not an alias; teeth) + the aux double-read
 #          is identity (framediff=0 - readback stability). V3 PRECEDENCE: user
 #          ON (constant shader re-registered) + PBR ON (distinctive material)
-#          + MRT ON -> the MRT variant WINS: frame == the U0 baseline
-#          (framediff=0) and DIFFERS from U3's user-wins frame (framediff>0 -
-#          teeth); the aux keeps the normal-debug content (the user constant
-#          color appears nowhere). V4 DETERMINISM: double-run framediff=0 on
+#          + MRT ON -> the MRT variant WINS. PART 47 RE-PIN: the pre-part-47
+#          leg asserted frame == the U0 baseline (which held ONLY because
+#          fs_mrt ignored matu entirely); with the albedo-factor composition
+#          landed (SECTION MRAF), fs_mrt TINTS under the distinctive material,
+#          so the leg re-pins to the SAME-STATE pure-MRT reference draw (USER
+#          OFF + PBR OFF, MRT ON, material unchanged): frame == the reference
+#          (framediff=0) AND the reference DIFFERS from the white-default U0
+#          baseline (framediff>0 - the composition is LIVE on fs_mrt) AND the
+#          frame DIFFERS from U3's user-wins frame (framediff>0 - teeth); the
+#          aux keeps the normal-debug content (the user constant color appears
+#          nowhere). V4 DETERMINISM: double-run framediff=0 on
 #          BOTH targets. V5 NEUTRALITY: knob-off redraw == the U0 baseline
 #          (framediff=0 - the MRT variant exists but the default path is
 #          untouched). V6 REFUSALS: enabled outside {0,1} -> rc 1; readback
@@ -7081,11 +7092,21 @@ int main(int argc, char **argv) {
 
     // V3. PRECEDENCE (MRT > USER > PBR > cascade > PCF > binary): with the
     // USER knob ON (the constant shader re-registered over U1c's source) and
-    // PBR ON (distinctive material), the MRT variant STILL WINS - the frame
-    // stays byte-identical to the U0 baseline and DIFFERS from U3's user-wins
-    // frame (THE TEETH: the precedence assert has a distinguishable contrast
-    // reference). The aux keeps the normal-debug content (the user constant
-    // color appears nowhere).
+    // PBR ON (distinctive material), the MRT variant STILL WINS. PART 47 RE-PIN:
+    // the pre-part-47 leg asserted the frame == the U0 baseline BYTE-IDENTICALLY
+    // - which held ONLY because fs_mrt ignored matu ENTIRELY (the distinctive
+    // material was invisible to the MRT stage). With the albedo-factor
+    // composition landed (SECTION MRAF), fs_mrt TINTS under the distinctive
+    // material, so the precedence witness becomes the SAME-STATE reference
+    // draw instead: USER OFF + PBR OFF (MRT stays ON, material unchanged) ->
+    // the pure-MRT frame must be BYTE-IDENTICAL to the user+PBR-on frame (the
+    // knobs are inert under MRT - the precedence contract, now material-state-
+    // aware). PLUS the new asymmetry leg: the pure-MRT frame DIFFERS from the
+    // white-default U0 baseline (framediff>0 - the factor composition is LIVE
+    // on fs_mrt; the pre-part-47 MRT frame equaled the baseline under ANY
+    // material). The frame still DIFFERS from U3's user-wins frame (THE TEETH:
+    // the precedence assert has a distinguishable contrast reference). The aux
+    // keeps the normal-debug content (the user constant color appears nowhere).
     CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "V3 user re-set rc");
     CHECK(nh3d_use_user_shader_3d(1) == 0, "V3 user enable rc");
     CHECK(nh3d_set_material_3d(0.9f, 0.1f, 0.1f, 1.0f, 0.1f) == 0, "V3 material rc");
@@ -7096,22 +7117,35 @@ int main(int argc, char **argv) {
     CHECK(nh_copy_pixels(vprec, (size_t)(W * H * 4)) == 0, "V3 precedence copy");
     static uint8_t vaux3[W * H * 4];
     CHECK(nh3d_mrt_readback_3d(vaux3, sizeof(vaux3)) == (int)sizeof(vaux3), "V3 aux readback count");
+    // PART 47 RE-PIN: the same-state pure-MRT reference (user+PBR knobs OFF,
+    // MRT ON, material unchanged) - the precedence oracle.
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "V3 user disable rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "V3 PBR off rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "V3 reference draw rc");
+    CHECK(nh_composite() == 0, "V3 reference composite");
+    static uint8_t vmrtref[W * H * 4];
+    CHECK(nh_copy_pixels(vmrtref, (size_t)(W * H * 4)) == 0, "V3 reference copy");
     int vdiff3 = 0;
-    for (size_t k = 0; k < sizeof(ubase); k++) { if (ubase[k] != vprec[k]) vdiff3++; }
-    printf("[hdcheck] V3 precedence-vs-baseline framediff=%d\n", vdiff3);
-    CHECK(vdiff3 == 0, "V3 MRT wins with user+PBR also ON (frame == baseline)");
+    for (size_t k = 0; k < sizeof(vprec); k++) { if (vprec[k] != vmrtref[k]) vdiff3++; }
+    printf("[hdcheck] V3 precedence-vs-reference framediff=%d\n", vdiff3);
+    CHECK(vdiff3 == 0, "V3 MRT wins with user+PBR also ON (frame == the same-state pure-MRT reference)");
     int vdiff3b = 0;
     for (size_t k = 0; k < sizeof(uboth); k++) { if (uboth[k] != vprec[k]) vdiff3b++; }
     printf("[hdcheck] V3 precedence-vs-user-wins framediff=%d\n", vdiff3b);
     CHECK(vdiff3b > 0, "V3 precedence frame differs from U3's user-wins frame (teeth)");
+    // PART 47 NEW LEG: the pure-MRT frame DIFFERS from the white-default U0
+    // baseline - the albedo-factor composition is LIVE on fs_mrt (the pre-
+    // part-47 MRT frame equaled the baseline under ANY material state).
+    int vdiff3c = 0;
+    for (size_t k = 0; k < sizeof(ubase); k++) { if (ubase[k] != vmrtref[k]) vdiff3c++; }
+    printf("[hdcheck] V3 reference-vs-baseline framediff=%d\n", vdiff3c);
+    CHECK(vdiff3c > 0, "V3 pure-MRT frame differs from the white-default baseline (the factor composition is LIVE on fs_mrt)");
     // The user constant color (BGRA 255,102,51,255) must NOT appear at the
     // center of the aux target (the user stage was bypassed entirely).
     CHECK(!(UPXC(vaux3, 32, 32, 0) == 255 && UPXC(vaux3, 32, 32, 1) == 102 &&
             UPXC(vaux3, 32, 32, 2) == 51),
           "V3 user bytes absent from the aux target (MRT stage bypassed the user lane)");
-    // Restore hygiene: user off + PBR off + material defaults.
-    CHECK(nh3d_use_user_shader_3d(0) == 0, "V3 user disable rc");
-    CHECK(nh3d_set_material_pbr_3d(0) == 0, "V3 PBR off rc");
+    // Restore hygiene: material defaults (user + PBR already off above).
     CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "V3 material restore rc");
 
     // V4. DETERMINISM: the same MRT frame twice is byte-identical on BOTH
@@ -20812,6 +20846,170 @@ int main(int argc, char **argv) {
         CHECK(nh3d_set_material_unlit_3d(0) == 0, "SAM4 unlit off restore rc");
         CHECK(nh3d_error_gen() == samgen0, "SAM4 error counter unchanged across the whole section");
     }
+
+    // ========================================================================
+    // SECTION MRAF (Arc C deepening part 47): MRT-lane ALBEDO-FACTOR
+    // COMPOSITION (ar/ag/ab) on fs_mrt's TARGET-0 term - the witness for the
+    // landing that closes the post-R174 gap-list item "fs_mrt's factor
+    // composition (carried from part-45)". THE LANDING: fs_mrt composes the
+    // material albedo factor into the target-0 base-color term (alb =
+    // vec3f(matu.ar, matu.ag, matu.ab) x albedo.rgb - the fs_mesh/fs_mesh_
+    // binuv1 composition VERBATIM), making the MRT stage consistent with
+    // fs_mesh on the factor class. NO binding/layout/upload change (MatU
+    // binding 6 already rode the MRT pipeline's shared main layout + bind
+    // group; mu[0..2] uploaded UNCONDITIONAL per draw). NEUTRALITY: the WHITE-
+    // DEFAULT factor (NH3D_MAT_ALB_DEF_* = 1.0) reduces the composition to
+    // 1.0 * x == x IEEE-EXACTLY -> every default-material render is BYTE-
+    // IDENTICAL pre/post (MEASURED: the full-suite pre/post byte-diff; the
+    // section-V neutrality-within-MRT oracle holds at default state); NON-
+    // WHITE factors now TINT target 0 - output-changing BY DESIGN. THE
+    // CARRIER (the MCAF carrier verbatim): ambient 0.5 + light (0,0,1) ->
+    // lam = 1.0 EXACT (the flat +Z quad normal) over the all-lit maps (sh =
+    // 1.0 - the MRAF0 volume setter clears BOTH slots' maps) + emission 0 +
+    // the GRAY atlas tile 2 (btex = 128/255): the composition reduces to
+    // c = alb x 1.0 = alb EXACTLY. THE DISCRIMINATOR: the RED factor (1,0,0)
+    // reads (128,0,0) EXACTLY (a NO-composition stage reads (128,128,128));
+    // the WHITE-default factor reads (128,128,128) EXACTLY (the pre-part-47
+    // degeneracy preserved). THE SYMMETRY LEG (the R174 collapse-witness
+    // pattern): at the RED factor the MRT target-0 frame == the BINARY lane's
+    // frame (framediff=0 - fs_mesh composes the factor identically; the pre-
+    // part-47 pair diverged: binary (128,0,0) vs MRT (128,128,128)).
+    // GEOMETRY: the stride-32 add_quad camera-facing quad (zc=-6, half 2.5,
+    // GRAY tile 2) - the MCAF carrier verbatim. Schedule: MRAF0 hygiene
+    // (counter baseline + gi passthrough + the light/bias/volume reset + the
+    // FULL default material/routing state + ALL FOUR slot kinds cleared +
+    // cascade/PCF/USER/MRT knobs defensively OFF); MRAF1 the RED-tint battery
+    // (red tint + aux target-1 INVARIANCE + determinism + white neutrality +
+    // the red-vs-white output-changing framediff); MRAF2 the SYMMETRY leg
+    // (binary-vs-MRT framediff=0 at the red factor); MRAF3 terminal hygiene.
+    // Runs LAST (after SAM). TEETH (mutation checks, fired + reverted during
+    // the arc - recorded here per the house discipline): (A) the fs_mrt alb
+    // line reverted to albedo.rgb -> MRAF1's red-tint assertion fires (the
+    // MRT frame reads (128,128,128) instead of (128,0,0)) AND MRAF2's
+    // symmetry framediff collapses 0 -> 4232, AND the V3 reference-vs-baseline
+    // asymmetry leg collapses (FOUR CHECKs total); (B) the composition's G
+    // channel SCALED by 1.5 (matu.ag * 1.5 - the LIVE-uniform scale, so the
+    // red leg's G channel stays 0 x 1.5 = 0) -> MRAF1's WHITE-neutrality
+    // assertion fires (the white leg reads (128,192,128)) + V1's neutrality-
+    // within-MRT oracle fires as the standing collateral (TWO CHECKs; the tint
+    // / symmetry / V3 legs stay green - the neutrality crux isolates); (C) the
+    // V3 re-pin reverted to the old "== the U0 baseline" expectation ->
+    // EXACTLY ONE CHECK fires (the re-pinned V3 precedence assertion, framediff
+    // 1728 - the re-pin is load-bearing). WIN/LINUX STATUS: NONE - internal-only (no public symbol/
+    // signature changes; host.m/host_linux.c/host_win.c/host.blood/package.
+    // blood carry NO change).
+    // ========================================================================
+
+    // MRAF0. hygiene (the MCAF0 shape): counter baseline + gi passthrough +
+    // the light/bias/volume reset (the volume setter's invalidation policy
+    // clears BOTH slots' maps - all-lit; NO caster renders during MRAF, so
+    // the maps stay all-lit through every leg) + the FULL default material/
+    // routing state + ALL FOUR slot kinds cleared to the white default +
+    // cascade/PCF/USER/MRT knobs defensively OFF + base_tex_uv1 OFF.
+    int mrafgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mraflight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mraflight0) == 0, "MRAF0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MRAF0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MRAF0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRAF0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MRAF0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MRAF0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MRAF0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MRAF0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MRAF0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MRAF0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MRAF0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MRAF0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MRAF0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MRAF0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MRAF0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MRAF0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MRAF0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MRAF0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MRAF0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MRAF0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "MRAF0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MRAF0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MRAF0 EMI route clear rc");
+
+    // The carrier geometry: the stride-32 add_quad camera-facing quad (normal
+    // +Z, zc=-6, half 2.5) on the GRAY atlas tile 2 (uniform 128,128,128
+    // texels - the MCAF carrier verbatim).
+    static float mrafverts[4 * 8];
+    static uint16_t mrafidx[6];
+    add_quad(mrafverts, mrafidx, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mraffoff[1] = { 0 }, mraffn[1] = { 4 };
+    const uint64_t mraffio[1] = { 0 }, mraffin[1] = { 6 };
+    static float mrafvp[16];
+    perspective(mrafvp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mraflightD[3] = { 0.0f, 0.0f, 1.0f };     // lam = 1.0 EXACT (flat +Z normal)
+    // The render+composite+copy cycle macro (the MCAF_FRAME32 discipline over
+    // the stride-32 draw entry; the light is the fixed lam=1.0 readout
+    // (0,0,1); ambient 0.5 + emission 0 + all-lit maps (sh=1.0) -> the
+    // composition reduces to c = alb x 1.0 = alb EXACTLY).
+    #define MRAF_FRAME(label, frame) \
+        do { \
+            CHECK(nh3d_draw_mesh_list_3d(mrafverts, 4, mrafidx, 6, mraffoff, mraffn, mraffio, mraffin, 1, mrafvp, mraflightD, 0.5f, 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MRAF1. THE RED-TINT BATTERY: the red-tint oracle + the aux target-1
+    // INVARIANCE + determinism + the white-default neutrality + the
+    // output-changing framediff.
+    CHECK(nh3d_set_material_3d(1.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MRAF1 RED factor rc");
+    CHECK(nh3d_use_mrt_3d(1) == 0, "MRAF1 MRT ON rc");
+    static uint8_t mrafa1a[W * H * 4];
+    MRAF_FRAME("MRAF1-red", mrafa1a);
+    CHECK(UPXC(mrafa1a, 32, 32, 2) == 128 && UPXC(mrafa1a, 32, 32, 1) == 0 && UPXC(mrafa1a, 32, 32, 0) == 0,
+          "MRAF1 RED-factor tint on fs_mrt target 0: out = (1,0,0) x btex x k x sh = (128,0,0) EXACTLY (a NO-composition stage reads (128,128,128))");
+    // The aux target-1 INVARIANCE: the normal-debug view is UNTOUCHED by the
+    // factor composition (the quad's normal is EXACTLY (0,0,1) -> BGRA
+    // (255,0,0,255) EXACTLY under the red factor - the V1 aux oracle verbatim).
+    static uint8_t mrafaux[W * H * 4];
+    CHECK(nh3d_mrt_readback_3d(mrafaux, sizeof(mrafaux)) == (int)sizeof(mrafaux), "MRAF1 aux readback count");
+    CHECK(UPXC(mrafaux, 32, 32, 0) == 255 && UPXC(mrafaux, 32, 32, 1) == 0 &&
+          UPXC(mrafaux, 32, 32, 2) == 0 && UPXC(mrafaux, 32, 32, 3) == 255,
+          "MRAF1 aux target-1 INVARIANT under the red factor (255,0,0,255) EXACTLY (the composition touches target 0 ONLY)");
+    static uint8_t mrafa1b[W * H * 4];
+    MRAF_FRAME("MRAF1-det", mrafa1b);
+    int mraf1d = 0;
+    for (size_t k = 0; k < sizeof(mrafa1a); k++) { if (mrafa1a[k] != mrafa1b[k]) mraf1d++; }
+    printf("[hdcheck] MRAF1 determinism framediff=%d\n", mraf1d);
+    CHECK(mraf1d == 0, "MRAF1 determinism: re-render byte-identical");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRAF1 WHITE factor rc");
+    static uint8_t mrafa1c[W * H * 4];
+    MRAF_FRAME("MRAF1-white", mrafa1c);
+    CHECK(UPXC(mrafa1c, 32, 32, 2) == 128 && UPXC(mrafa1c, 32, 32, 1) == 128 && UPXC(mrafa1c, 32, 32, 0) == 128,
+          "MRAF1 white-default neutrality: (128,128,128) EXACTLY - the pre-part-47 degeneracy preserved (1.0 x x == x IEEE-exact)");
+    int mraf1x = 0;
+    for (size_t k = 0; k < sizeof(mrafa1a); k++) { if (mrafa1a[k] != mrafa1c[k]) mraf1x++; }
+    printf("[hdcheck] MRAF1 red-vs-white framediff=%d\n", mraf1x);
+    CHECK(mraf1x > 0, "MRAF1 output-changing: the RED-factor frame DIFFERS from the WHITE-default frame (the factor composition is LIVE on fs_mrt)");
+
+    // MRAF2. THE SYMMETRY LEG (the R174 collapse-witness pattern): at the RED
+    // factor the MRT target-0 frame == the BINARY lane's frame (framediff=0 -
+    // fs_mesh composes the factor identically; the pre-part-47 pair diverged:
+    // binary (128,0,0) vs MRT (128,128,128)). A regression that re-introduces
+    // the asymmetry collapses the framediff back above 0 and fires.
+    CHECK(nh3d_set_material_3d(1.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MRAF2 RED factor rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MRAF2 MRT off rc");
+    static uint8_t mrafa2a[W * H * 4];
+    MRAF_FRAME("MRAF2-bin", mrafa2a);
+    int mraf2s = 0;
+    for (size_t k = 0; k < sizeof(mrafa1a); k++) { if (mrafa1a[k] != mrafa2a[k]) mraf2s++; }
+    printf("[hdcheck] MRAF2 symmetry framediff (MRT-vs-binary at RED)=%d\n", mraf2s);
+    CHECK(mraf2s == 0, "MRAF2 SYMMETRY: the MRT target-0 frame == the binary lane's frame at the RED factor (fs_mrt composes the factor exactly like fs_mesh)");
+
+    // ---- MRAF3. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob defaults back + MRT defensively OFF + the counter
+    // STILL at the MRAF0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MRAF3 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MRAF3 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MRAF3 unlit off restore rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MRAF3 MRT off restore rc");
+    CHECK(nh3d_error_gen() == mrafgen0, "MRAF error counter unchanged across the whole section");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

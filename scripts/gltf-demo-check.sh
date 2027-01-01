@@ -520,9 +520,32 @@ PGD=$(sed -nE 's/^\[gdg\] mat-mr-pbr-consumes=true framediff=([0-9]+).*$/\1/p' "
 # above stay BYTE-IDENTICAL (additive-only greps).
 grep -q "\[gdg\] slot-import=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot scene import shape"; exit 1; }
 grep -q "\[gdg\] slot-fields=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot record oracle (tex/tc/strength element-wise)"; exit 1; }
+# ARC A PART 52 (the demo bridge's sampler leg): the declared glTF sampler
+# enums ride the GDG_S slot records VERBATIM (all four textures reference
+# sampler 0: REPEAT/REPEAT + NEAREST-min/LINEAR-mag - the min filter is the
+# ONLY non-default dimension vs the host's fixed LINEAR convention), and the
+# bridged kind-2 OCC sampler is LIVE + RESTORABLE: clearing it makes the
+# frame DIFFER from the bridged frame (NEAREST snaps the checker's
+# quadrant-boundary band where the fixed LINEAR sampler blends - shell-side
+# re-derived > 0; dropping the bridge's sampler wiring fires this) and
+# re-setting the SAME record enums restores the bridged frame BYTE-
+# IDENTICALLY (restore-framediff = 0).
+grep -q "\[gdg\] slot-sam-enums=true mr=(10497,10497,9728,9985) occ=(10497,10497,9728,9985) emi=(10497,10497,9728,9985)" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot sampler enum oracle (declared enums ride the records verbatim)"; exit 1; }
 grep -q "\[gdg\] slot-neutrality=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot opacity-path neutrality (no-slot render == degenerate frame)"; exit 1; }
 grep -q "\[gdg\] slot-bridge-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot bridge (import records -> texture handles)"; exit 1; }
 grep -q "\[gdg\] slot-occ-oracle=true tl=(150,30,30) tr=(40,160,60) bl=(30,60,150) br=(200,180,40)" "$WORK/gpu.out" || { echo "FAIL: GPU leg OCC ambient-floor scaling exact oracle"; exit 1; }
+# Shell-side arithmetic on the sampler-live teeth (the binary prints both
+# framediffs; re-derived here independently - a zero clear-framediff would
+# mean the bridged OCC sampler was inert OR the bridge never wired it, and a
+# non-zero restore-framediff would mean the re-bridge drifted).
+grep -qE "\[gdg\] slot-sam-live=true clear-framediff=[0-9]+ restore-framediff=[0-9]+" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot sampler-live line missing or not true"; exit 1; }
+SLSL=$(sed -nE 's/^\[gdg\] slot-sam-live=true clear-framediff=([0-9]+) restore-framediff=([0-9]+).*$/\1 \2/p' "$WORK/gpu.out")
+[ -n "$SLSL" ] || { echo "FAIL: slot-sam-live framediff line missing"; exit 1; }
+read SLSLC SLSLR <<SLSLEOF
+$SLSL
+SLSLEOF
+[ "$SLSLC" -gt 0 ] || { echo "FAIL: bridged OCC sampler not discriminating (clear-framediff $SLSLC - the bridge's sampler wiring inert?)"; exit 1; }
+[ "$SLSLR" -eq 0 ] || { echo "FAIL: slot-sam-live re-bridge drifted (restore-framediff $SLSLR)"; exit 1; }
 grep -q "\[gdg\] slot-emi-lit=true tl=(178,138,138) tr=(137,167,142) bl=(10,20,50) br=(178,173,138)" "$WORK/gpu.out" || { echo "FAIL: GPU leg EMI multiply exact oracle (per-channel, black-texel zeroing)"; exit 1; }
 grep -q "\[gdg\] slot-emi-unlit=true survives=true flag-consumed=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg EMI unlit survival + flag consumption"; exit 1; }
 grep -q "\[gdg\] slot-mr-binary-ignore=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg binary-stage MR ignore pin"; exit 1; }

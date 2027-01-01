@@ -3184,10 +3184,14 @@ int nh3d_use_user_shader(const Nh3dHost *h, int enabled);
 // CONVENTIONS TABLE (fixed; extends the Arc C table above):
 //   - TARGET 0: the SCENE COLOR - BGRA8Unorm, UNCHANGED (h->scene_view; every
 //     existing lane keeps drawing into exactly this target). The MRT fragment
-//     stage REPLICATES fs_mesh's shading computation VERBATIM (albedo sample +
+//     stage REPLICATES fs_mesh's base-color shading vocabulary (albedo sample +
 //     Lambert + shadow-factor multiply with the shared BiasU), so target 0's
 //     content is byte-identical to the binary variant's output for the same
-//     scene (the neutrality-within-MRT oracle, section V).
+//     scene AT THE DEFAULT MATERIAL STATE (the neutrality-within-MRT oracle,
+//     section V). Arc C part 47: the albedo-factor composition (ar/ag/ab)
+//     joined the target-0 term (the fs_mesh precedent verbatim - MatU binding
+//     6 already rode the MRT pipeline's shared bind group); the ao/emv/unlit
+//     vocabulary stays absent (deferred - the header's part-47 record).
 //   - TARGET 1: the AUXILIARY view - BGRA8Unorm, MODULE-OWNED (g_3d_mrt_aux,
 //     created lazily at the first MRT draw from h->width/h->height, usage
 //     RenderAttachment|CopySrc - the g_3d_depth lifecycle pattern: hosts in
@@ -3232,8 +3236,10 @@ int nh3d_use_user_shader(const Nh3dHost *h, int enabled);
 // it with MRT would rely on wgpu's undocumented output-count leniency and
 // yield a meaningless (clear-valued) auxiliary view (the probe evidence
 // above); (b) fixed conventions are the house core - MRT needs a deterministic
-// built-in stage that writes BOTH outputs; (c) target 0 replicates fs_mesh
-// byte-exactly, so the MRT frame's scene channel stays comparable to every
+// built-in stage that writes BOTH outputs; (c) target 0 replicates fs_mesh's
+// base-color vocabulary byte-exactly at the default material state (part 47
+// added the albedo-factor composition; the ao/emv/unlit vocabulary stays
+// deferred), so the MRT frame's scene channel stays comparable to every
 // non-MRT frame (the neutrality-within-MRT oracle). Both knobs may sit ON
 // simultaneously (MRT wins) - no refusal needed, no hidden interaction.
 //
@@ -6317,5 +6323,146 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // SAM2's OCC pin covers the field-mapping path; a per-kind single-level
 // filter battery for MR/NRM would re-pin shared code and is declined as
 // redundant). Single-threaded-main assumption matches the module.
+
+// ---- ARC C DEEPENING PART 47: FS_MRT ALBEDO-FACTOR COMPOSITION (ar/ag/ab) -
+// MAKING THE MRT STAGE CONSISTENT WITH FS_MESH ----------------------------------
+// The capability this section lands: the MRT stage's target-0 term (fs_mrt,
+// kMrtFsWgsl) composes the material ALBEDO FACTOR into the base-color term -
+// alb = vec3f(matu.ar, matu.ag, matu.ab) x albedo.rgb (the fs_mesh/fs_mesh_
+// binuv1 composition VERBATIM; the same placement: right after the base-color
+// sample), closing the post-R174 gap-list item "fs_mrt's factor composition
+// (carried from part-45)" - the fs_mrt-vs-fs_mesh factor asymmetry
+// hostalbfactor observed during the part-45 audit CLOSES (target 0 now
+// composes exactly like fs_mesh on the factor class).
+//
+// THE FS_MRT STATE FINDINGS (the part-45 audit's observation, verified
+// site-by-site before the landing):
+// (1) fs_mrt's target-0 replicated fs_mesh's BASE-COLOR vocabulary only
+//     (albedo sample + Lambert + shadow-factor multiply with the shared
+//     BiasU) - the ENTIRE R134 material composition (the albedo factor, the
+//     ao floor, the emission add, the unlit bypass) was absent, so target 0
+//     equaled the binary variant's output ONLY at the default material state
+//     (white factor + zero emission + unlit off + white-default OCC).
+// (2) MATU ALREADY RODE THE MRT PIPELINE'S BINDINGS: the MRT pipeline wraps
+//     the shared main bind-group layout g_3d_main_blay (binding 6 = the MatU
+//     uniform - the round-134 inheritance precedent the layout comment carries
+//     explicitly: "USER/MRT/alpha variants wrap THIS layout object, so they
+//     inherit the extended entries automatically"), and the MRT draw binds the
+//     SHARED g_3d_bg/g_3d_bg1 captures (binding 6 = g_3d_matub; nh3d_draw_
+//     mesh_slot's UNCONDITIONAL per-draw upload writes mu[0..2] from
+//     g_3d_mat_alb LIVE). The change is therefore WGSL-ONLY: the MatU struct +
+//     binding-6 declarations join kMrtFsWgsl (the prelude keeps bindings 0-5 -
+//     the USER lane's module source is UNTOUCHED); zero new C symbols, zero
+//     new GPU objects, zero binding/layout/upload changes.
+// (3) The MRT targets: target 0 = the scene color (h->scene_view, BGRA8Unorm -
+//     the neutrality-within-MRT oracle channel); target 1 = the module-owned
+//     normal-debug auxiliary (g_3d_mrt_aux, content vec4f(i.nrm, 1.0)). The
+//     composition touches TARGET 0 ONLY - target 1 is invariant (the MRAF1 aux
+//     leg pins it under the red factor).
+//
+// NEUTRALITY (measured, not assumed): the white-default factor (NH3D_MAT_ALB_
+// DEF_* = 1.0 - g_3d_mat_alb's initializer) reduces the composition to
+// 1.0 * x == x IEEE-EXACTLY for every texel value (round-to-nearest identity -
+// the part-11 white-default degeneracy mechanism), so every render at the
+// DEFAULT material state is BYTE-IDENTICAL pre/post by construction; NON-WHITE
+// factors now TINT target 0 - output-changing BY DESIGN (the whole point of
+// the landing). MEASURED: the full host-depth + demo suites run pre/post -
+// every PRE-EXISTING witness byte-identical EXCEPT the consciously re-pinned
+// V3 precedence leg (below) + the new SECTION MRAF. The section-V neutrality-
+// within-MRT oracle (V1/V4/V6) holds at default state UNCHANGED.
+//
+// THE V3 RE-PIN (the SU3/MCOE6 discipline): V3's precedence witness asserted
+// "user+PBR+MRT all ON -> frame == the U0 baseline BYTE-IDENTICALLY" - which
+// held ONLY because fs_mrt ignored matu ENTIRELY (the distinctive material
+// (0.9,0.1,0.1) was invisible to the MRT stage). With the composition landed,
+// fs_mrt TINTS under that material, so the leg re-pins to the SAME-STATE
+// reference draw: USER OFF + PBR OFF (MRT stays ON, material unchanged) -> the
+// pure-MRT frame must be BYTE-IDENTICAL to the user+PBR-on frame (the knobs
+// are inert under MRT - the precedence contract, now material-state-aware).
+// PLUS the new asymmetry leg: the pure-MRT frame DIFFERS from the white-
+// default U0 baseline (framediff>0 - the factor composition is LIVE on fs_mrt;
+// the pre-part-47 MRT frame equaled the baseline under ANY material). The
+// user-wins contrast leg (framediff>0) + the aux-absence leg stay verbatim.
+//
+// SCOPE DECISIONS (the task brief's staging authority):
+// (a) FACTOR-ONLY MINIMAL SLICE LANDED. The ao/emv/unlit vocabulary STAYS
+//     ABSENT from fs_mrt (the larger slice): it would require the OCC/EMI slot
+//     textures + samplers consumed on this stage (bindings 8/9/12/13 - present
+//     in the layout but unconsumed today), the unlit early-return shape, and
+//     the ao-floor op order - a full R134/R135-parity port of fs_mesh's body,
+//     not a composition. fs_mrt's documented role is the FIXED minimal
+//     two-output stage (the MRT contract's "fixed conventions are the house
+//     core"); the factor class was the asymmetric piece hostalbfactor flagged.
+// (b) FS_MRT_UV1 DEFERRED (the sibling divergence, recorded): fs_mrt_uv1
+//     (kMesh3dMrtUv1Wgsl) keeps the pre-part-47 body (MatU DECLARED-UNUSED
+//     @5 - the binding is ALREADY there, so landing it is a ONE-LINE
+//     composition + the pin assessment). Deferred because: the task's scope
+//     is fs_mrt target-0; fs_mrt_uv1 carries its OWN witness battery (the
+//     BWA6/BWM1 precedence pins + the gltf-demo bw-mrt-route/gate-inert
+//     oracles) whose re-pin assessment is a separate slice; and the R174
+//     stage+sibling co-landing pattern applied to stages whose siblings were
+//     IN the arc's scope (cascade/PCF + their uv1 siblings). The fs_mrt-vs-
+//     fs_mrt_uv1 divergence is now DOCUMENTED at both source sites.
+// (c) FS_SKIN OUT OF SCOPE (the task brief's explicit exclusion - its albedo
+//     vocabulary is su.color x texc, a separate composition question).
+//
+// WITNESS: scripts/host-depth-check.sh SECTION MRAF (the MCAF carrier
+// verbatim: ambient 0.5 + light (0,0,1) -> lam = 1.0 EXACT over the all-lit
+// maps + the GRAY atlas tile 2 -> c = alb x 1.0 = alb EXACTLY): MRAF1 the
+// red-tint oracle (128,0,0) EXACTLY on target 0 (a no-composition stage reads
+// (128,128,128)) + the aux target-1 INVARIANCE ((255,0,0,255) EXACT under the
+// red factor) + determinism framediff=0 + the white-default neutrality
+// (128,128,128) EXACTLY + the red-vs-white output-changing framediff; MRAF2
+// the SYMMETRY leg (the R174 collapse-witness pattern): at the red factor the
+// MRT target-0 frame == the BINARY lane's frame (framediff=0 - fs_mesh
+// composes the factor identically; the pre-part-47 pair diverged: binary
+// (128,0,0) vs MRT (128,128,128)); MRAF3 terminal hygiene (the counter at the
+// MRAF0 baseline).
+//
+// PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature changes
+// (internal-only: the one WGSL source string kMrtFsWgsl). host.m/host_linux.c/
+// host_win.c/host.blood/package.blood carry NO change (the part-17..46 finding
+// generalized). WIN/Linux status: NONE - internal-only.
+//
+// TEETH (mutation checks, fired + reverted during the arc - three distinct
+// cruxes, each recorded via the leg-3 harness run): (A) the fs_mrt alb line
+// reverted to albedo.rgb -> FOUR CHECKs fire: MRAF1's red-tint assertion (the
+// MRT frame reads (128,128,128) instead of (128,0,0)), MRAF1's output-changing
+// framediff collapse (4232 -> 0), MRAF2's symmetry framediff collapse (0 ->
+// 4232 - the regression re-introduces the asymmetry), AND the V3 reference-
+// vs-baseline asymmetry leg (the pure-MRT frame collapses back onto the
+// baseline); (B) the composition's G channel SCALED by 1.5 (vec3f(matu.ar,
+// matu.ag * 1.5, matu.ab) - the LIVE-uniform scale, so the red leg's G channel
+// stays 0 x 1.5 = 0) -> TWO CHECKs fire: MRAF1's WHITE-neutrality assertion
+// (the white leg reads (128,192,128) - the crux) + V1's neutrality-within-MRT
+// oracle (the standing collateral - it pins the same degeneracy); the tint /
+// symmetry / V3 legs stay GREEN (the neutrality crux isolates). NOTE: an
+// earlier REPLACE-form variant (vec3f(matu.ar, 1.5, matu.ab)) fired four
+// CHECKs instead - it broke the red leg's G channel too (the constant ignores
+// the factor) - and was redesigned to the scaled form for isolation; (C) the
+// V3 re-pin reverted to the old "== the U0 baseline" expectation -> EXACTLY
+// ONE CHECK fires (the re-pinned V3 precedence assertion: the tinted frame !=
+// the baseline, framediff 1728 - the re-pin is load-bearing). All three
+// mutations reverted; the tree returns byte-identical to the pre-mutation
+// state after each (count-asserted slice-scoped edits throughout).
+//
+// CORRECTED RE-RANKED GAP LIST (post-part-47): (1) the demo bridge's per-texture
+// sampler wiring (gdg_slot_bridge - the ONLY unwired link in the glTF -> GPU
+// sampler chain; experiments/ domain, a separate arc); (2) MR (kind 0) + NRM
+// (kind 1, tangent plumbing) consumption on the cascade/PCF stages incl. the
+// uv1 siblings (carried from part-45); (3) the fs_skin family's albedo-factor
+// class (su.color x texc vocabulary - carried from part-45; fs_mrt's factor
+// composition REMOVED - landed here); (3b) fs_mrt_uv1's factor composition
+// (the deferred sibling - MatU already declared @5; one-line composition +
+// the BWA6/BWM1 + gltf-demo bw-mrt pin assessment); (3c) fs_mrt's ao/emv/
+// unlit vocabulary (the full R134/R135-parity port - the larger slice); (4)
+// multi-material per-draw binding (the R107 decision stands - it is also the
+// prerequisite for TRUE per-texture sampler granularity: the per-kind override
+// model mirrors the per-scene module-state architecture exactly like the
+// per-kind slot VIEWS, so a scene with two materials whose OCC textures carry
+// DIFFERENT sampler definitions cannot express both simultaneously today -
+// the same limitation the slot-texture model carries, by design); (5) the
+// casc_uv1-vs-pcf_uv1 byte-identity under the PIN carrier (carried from
+// part-45). Single-threaded-main assumption matches the module.
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

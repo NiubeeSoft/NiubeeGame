@@ -8700,10 +8700,12 @@ static const char kMesh3dAlphaUv1Wgsl[] =
     "}\n";
 
 // MRT-uv1 WGSL: the SAME stride-60 declarations + 16-binding table as
-// kMesh3dAlphaUv1Wgsl (MatU DECLARED-UNUSED here - the fs_mrt body reads no
-// material fields) with the kMrtFsWgsl fragment body substituted: the struct-
-// return FragOut shape (the naga-v29-verified MRT form) with target 0's albedo
-// sample becoming the gated var-btex shape. PRE-VERIFIED end-to-end on real
+// kMesh3dAlphaUv1Wgsl (MatU DECLARED-UNUSED here - the fs_mrt_uv1 body reads
+// no material fields; PART 47 NOTE: fs_mrt itself GAINED the albedo-factor
+// composition while fs_mrt_uv1 stays uncomposed - the deferred sibling, see
+// the header's part-47 record) with the kMrtFsWgsl fragment body substituted:
+// the struct-return FragOut shape (the naga-v29-verified MRT form) with target
+// 0's albedo sample becoming the gated var-btex shape. PRE-VERIFIED end-to-end on real
 // Metal / vendored wgpu-native v29 by the part-18 P0 probe: module parse + the
 // stride-60 vertex state + the TWO-target pipeline + the two-attachment pass +
 // the pixel oracles (c0 = BLUE-via-uv1 EXACT at ambient 1.0 over an all-lit
@@ -8746,8 +8748,11 @@ static const char kMesh3dMrtUv1Wgsl[] =
     "    o.uv1 = i.uv1;\n"
     "    return o;\n"
     "}\n"
-    // fs_mrt_uv1: the kMrtFsWgsl fs_mrt body VERBATIM with ONE substitution -
-    // target 0's albedo sample becomes the R142 gated var-btex shape. Target 1
+    // fs_mrt_uv1: the kMrtFsWgsl fs_mrt body with TWO substitutions - target 0's
+    // albedo sample becomes the R142 gated var-btex shape, and (PART 47 DIVERGENCE)
+    // the stage stays WITHOUT fs_mrt's new albedo-factor composition (the
+    // deferred sibling - MatU rides declared-unused @5; landing it is a one-line
+    // composition + the BWA6/BWM1 + gltf-demo bw-mrt pin assessment). Target 1
     // (the normal-debug auxiliary view) is UNTOUCHED by the routing (the aux-
     // invariance witness pins it). At ambient 1.0 over an all-lit shadow map
     // target 0 reduces to btex IEEE-exactly (x * 1.0 commutes only with the
@@ -12455,23 +12460,56 @@ int nh3d_use_user_shader(const Nh3dHost *h, int enabled) {
 // VERBATIM as its prelude (the main pipeline's vs_mesh + the six-binding
 // table - lane-agnostic content despite the name; single source of truth for
 // the vertex convention across the user + MRT lanes). The target-0 computation
-// REPLICATES fs_mesh VERBATIM (albedo sample + Lambert + shadow-factor
-// multiply with the shared BiasU) so target 0's content is byte-identical to
-// the binary variant's output for the same scene (the neutrality-within-MRT
-// oracle). Target 1 = the normal-debug auxiliary view (raw normal components;
-// the UNORM domain clamps negatives - documented limitation). The STRUCT-RETURN
-// shape is the naga v29-verified MRT form (the comma-separated multi-value
-// return syntax is NOT implemented in naga v29 - Phase-0 probe finding).
+// REPLICATES fs_mesh's BASE-COLOR shading vocabulary (albedo sample + Lambert
+// + shadow-factor multiply with the shared BiasU) so target 0's content is
+// byte-identical to the binary variant's output for the same scene AT THE
+// DEFAULT MATERIAL STATE (the neutrality-within-MRT oracle, section V).
+// Arc C part 47: the ALBEDO-FACTOR COMPOSITION (ar/ag/ab) joins the target-0
+// term - the fs_mesh/fs_mesh_binuv1 precedent VERBATIM (alb = vec3f(matu.ar,
+// matu.ag, matu.ab) x albedo.rgb, placed right after the base-color sample) -
+// closing the post-R174 gap-list item "fs_mrt's factor composition (carried
+// from part-45)". MatU rides the MRT pipeline's bindings ALREADY (binding 6
+// of the shared main layout g_3d_main_blay + the shared g_3d_bg/g_3d_bg1
+// captures; nh3d_draw_mesh_slot uploads mu[0..2] from g_3d_mat_alb
+// UNCONDITIONALLY per draw), so this is a WGSL-ONLY change: the MatU struct +
+// binding-6 declarations join THIS source string (the prelude keeps bindings
+// 0-5 - the USER lane's module source is UNTOUCHED); zero new C symbols, zero
+// new GPU objects, zero binding/layout/upload changes. NEUTRALITY: the white-
+// default factor (NH3D_MAT_ALB_DEF_* = 1.0) reduces the composition to
+// 1.0 * x == x IEEE-EXACTLY -> every default-material render is BYTE-
+// IDENTICAL pre/post; NON-WHITE factors now TINT target 0 - output-changing
+// BY DESIGN (witness SECTION MRAF). The ao/emv/unlit vocabulary STAYS ABSENT
+// (the fs_mrt minimal shading vocabulary - a separate larger slice; see the
+// header's part-47 record). Target 1 = the normal-debug auxiliary view (raw
+// normal components; the UNORM domain clamps negatives - documented
+// limitation; UNTOUCHED by the factor composition). The STRUCT-RETURN shape
+// is the naga v29-verified MRT form (the comma-separated multi-value return
+// syntax is NOT implemented in naga v29 - Phase-0 probe finding).
 static const char kMrtFsWgsl[] =
     "struct FragOut { @location(0) c0: vec4f, @location(1) c1: vec4f };\n"
+    // Arc C part 47: the MatU declaration (the SAME 64B layout as every other
+    // variant - the kMesh3dWgsl struct verbatim) + the binding-6 entry. The
+    // prelude supplies bindings 0-5; this source adds binding 6 (the layout
+    // entry pre-exists: g_3d_main_blay be[6], fragment-only uniform).
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "@group(0) @binding(6) var<uniform> matu: MatU;\n"
     "@fragment fn fs_mrt(i: VsOut) -> FragOut {\n"
     "    var o: FragOut;\n"
     "    let albedo = textureSample(tex, samp, i.uv);\n"
+    // Arc C part 47: the albedo-factor composition (the fs_mesh/fs_mesh_binuv1
+    // precedent VERBATIM - the same placement: right after the base-color
+    // sample). White-default degeneracy: 1.0 * x == x IEEE-exactly.
+    "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * albedo.rgb;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
-    "    let c = albedo.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    "    let c = alb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
     "    o.c0 = vec4f(c, 1.0);\n"
     "    o.c1 = vec4f(i.nrm, 1.0);\n"
     "    return o;\n"
