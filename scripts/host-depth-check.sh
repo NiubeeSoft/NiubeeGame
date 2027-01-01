@@ -23091,6 +23091,311 @@ int main(int argc, char **argv) {
     // (light/volume/eye/resolution; no toggle beyond those needs restoring).
     CHECK(nh3d_error_gen() == shidxgen0, "SHIDX error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION SIBP (Arc C deepening part 56): THE CASCADE-uv1-vs-PCF-uv1 BYTE-
+    // IDENTITY UNDER THE PIN CARRIER - closing the long-carried shader/host
+    // consistency item (the post-part-45 gap-list entry "the casc_uv1-vs-pcf_uv1
+    // byte-identity under the PIN carrier", carried unchanged through parts
+    // 46-55). THE QUESTION: under the established PIN carrier (the MCU3/MPU3
+    // convention), are fs_mesh_casc_uv1 and fs_mesh_pcf_uv1 byte-identical in
+    // their rendered output, or is there a precise documented difference? THIS
+    // SECTION ANSWERS BOTH HALVES WITH ONE CARRIER FAMILY.
+    // (1) UNDER THE PIN CARRIER: BYTE-IDENTICAL (SIBP1: the element-wise
+    // FULL-FRAME framediff == 0 EXACTLY). The two WGSL strings share EVERY
+    // pre-shadow operation VERBATIM (op order included): the R142/R143 gated
+    // var-btex block, the part-45 alb composition (vec3f(matu.ar,matu.ag,
+    // matu.ab) x btex.rgb), the part-38 EMI sample+multiply (select()-routed
+    // coordinate), the part-52 unlit branch, the part-41 OCC sample + ao, the
+    // n/lam/su setup - AND the final composition line is verbatim identical
+    // (c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv). The
+    // ONLY divergence is the shadow term sh - and under the PIN carrier's
+    // ALL-LIT maps (NO caster renders; the volume/light setters clear BOTH
+    // slots' maps all-lit) BOTH techniques degenerate to sh = 1.0 IEEE-exactly:
+    // the cascade stage reads s0 = s1 = 1.0 in whichever range branch fires
+    // (the crossfade mix 1.0 + (1.0 - 1.0) * t = 1.0 exact); the PCF stage's
+    // radius-filtered tap loop averages cnt comparison samples that ALL read
+    // 1.0 (acc/cnt = 1.0 exact). So out = alb * k * 1.0 + emv on BOTH stages -
+    // the identity is a CONSTRUCTED degeneracy of the all-lit carrier, NOT
+    // evidence of a shared shadow path (the MCU3/MPU3 "the stages are byte-
+    // equivalent under it" finding extended from the binuv1 pairs to the uv1
+    // SHADOW PAIR itself - the direct pin this section lands).
+    // (2) UNDER NON-UNIFORM MAPS (a rendered caster): A PRECISE, BY-DESIGN
+    // DIFFERENCE (SIBP2 measures it: framediff > 0). The PCF stage averages a
+    // radius-filtered 5x5 tap box over ONE binary depth map (cref = lsp.z -
+    // bias) -> a SOFT penumbra (strictly-intermediate sh at the footprint
+    // edge); the cascade stage HARD-SELECTS one of TWO range maps by view
+    // distance (vd = casc.near + lsp.z * (casc.far - casc.near); rz linearized
+    // per range) with a boundary crossfade riding the VD domain -> a HARD edge
+    // (sh in {0,1} across the receiver plane). SIBP2's caster frames DIFFER
+    // precisely in the PCF penumbra band around the caster footprint while
+    // agreeing byte-for-byte in the deep-shadow/deep-lit regions (both stages'
+    // oracles read (0,0,0)/(128,128,128) EXACTLY there) - the two techniques
+    // are DISTINCT shadow algorithms sharing one material pipeline; the
+    // difference is the engine's DESIGN (cascade = hard range-selected shadows
+    // + crossfade; PCF = soft percentage-closer filtering), NOT a defect, and
+    // it lives OUTSIDE the PIN carrier's scope BY CONSTRUCTION (the part-45
+    // record's "their shadow paths differ only under non-uniform maps" clause,
+    // now MEASURED rather than asserted).
+    // THE CARRIER: the MCU3/MPU3 PIN carrier VERBATIM (the stride-60 receiver
+    // quad, camera-facing zc=-6 half 2.5 normal +Z, uv0 AND uv1 BOTH on the
+    // GRAY atlas region (128,128,128), tan ABSENT, presence 1.0, the standing
+    // 60-degree VP; PBR OFF + MRT OFF + USER OFF + base_tex_uv1 ON; albedo
+    // factor 0.5; emission E = (100,50,25)/255; the RED EMI slot uploaded
+    // (emv = (100,0,0)); ambient 1.0 + light (0,0,0) (lam = 0); the all-lit
+    // maps; white-default OCC (ao = 1)) for SIBP1, PLUS the UBP3 caster
+    // discipline for SIBP2 (the SAME quad + the caster (0,0,-3) half 0.35 -
+    // BETWEEN the eye (z=24) and the receiver plane z=-6; light (0,0,1) casts
+    // STRAIGHT DOWN, the footprint spans world x/y in [-0.35,0.35]; volume
+    // half 8 / near 8 / far 40; eye 24; ambient 0.5; white albedo + zero
+    // emission -> k = 1.0 EXACT on the lit path). THE ROUTING: the main chain's
+    // precedence (MRT > USER > cascade > PCF > alpha > binuv1) with EXACTLY
+    // ONE shadow knob ON per leg (the MCU3/MPU3/MRNP4 convention): cascade ON
+    // -> nh3d_draw_mesh_casc_uv1; cascade OFF + PCF ON -> nh3d_draw_mesh_
+    // pcf_uv1. Schedule: SIBP0 hygiene (the MCU0 shape + the standing atlas
+    // restore (the UBP0 precedent) + the matub flush + the red EMI upload +
+    // emission E) + SIBP1 THE PAIR PIN (the cascade-ON frame vs the PCF-ON
+    // frame: the (164,64,64) oracle on BOTH legs + determinism on BOTH + the
+    // element-wise FULL-FRAME framediff == 0 - THE byte-identity pin) + SIBP2
+    // THE DOCUMENTED DIFFERENCE (the caster rendered into BOTH map families -
+    // the cascade ranges via nh3d_shadow_cascade_render_3d, the binary map via
+    // nh3d_shadow_render_3d; the deep-shadow (0,0,0) + deep-lit (128,128,128)
+    // oracles on BOTH stages - the stage identity LIVE under casters, the
+    // routing-fall-through defense; the framediff > 0 measurement - the
+    // penumbra-band divergence) + SIBP3 terminal hygiene. Runs LAST (after
+    // SHIDX). TEETH (mutation checks, fired + reverted during the arc -
+    // recorded here per the house discipline): (A) the fs_mesh_casc_uv1 alb
+    // line reverted to btex.rgb -> SIBP1's PAIR framediff FIRES (the cascade
+    // frame reads (228,128,128) vs the PCF frame's (164,64,64) - the part-45
+    // asymmetry class re-fires AT THE PAIR LEVEL, independently of MCU3's own
+    // oracle); revert -> green. (B) the "+ emv" removed from fs_mesh_pcf_uv1
+    // ONLY -> SIBP1's PAIR framediff FIRES (the per-stage gate: one revert
+    // cannot mask another - the MCAF teeth-B discipline); revert -> green.
+    // (C) the nh3d_draw_mesh_casc_uv1 MatU upload site removed -> SIBP1's PAIR
+    // framediff FIRES (the SIBP0 flush left matub at the DEFAULT albedo + ZERO
+    // emission, so the stale read diverges from the live PCF leg - the tooth-B
+    // class at the pair level); revert -> green. The SHADOW-BLOCK mutations
+    // (tap-loop bounds / range selection / crossfade) stay owned by the BPX/
+    // BCA/UBP3 per-stage oracles - under the all-lit PIN carrier every shadow-
+    // block mutation preserves sh = 1.0 (SIBP1 stays GREEN by construction)
+    // and SIBP2's framediff > 0 survives any penumbra reshaping; this section's
+    // scope is the PAIR relationship, not each stage's shadow internals.
+    // WIN/LINUX STATUS: NONE - witness-only landing (zero C/package changes;
+    // host.m/host_linux.c/host_win.c/host.blood/package.blood carry NO change -
+    // the part-17..55 finding generalized; the framediff consumption is the
+    // EXISTING harness-static ubp_diff - no new symbols anywhere).
+    // ========================================================================
+
+    // SIBP0. hygiene: counter baseline + gi passthrough + the light/bias/volume
+    // reset (the volume setter's invalidation policy clears BOTH slots' maps -
+    // binary + cascade - all-lit; NO caster renders until SIBP2, so the maps
+    // stay all-lit through the SIBP1 PIN legs) + the FULL default material/
+    // routing state + ALL FOUR slot kinds cleared to the white default + the
+    // cascade/PCF/MRT/USER knobs defensively OFF + the slot uv1 routes clear +
+    // base_tex_uv1 explicitly OFF + the STANDING atlas re-uploaded (the UBP0
+    // precedent - whatever atlas state the preceding sections left, the GRAY
+    // region must read (128,128,128) for the carrier).
+    int sibpgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float sibplightD[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(sibplightD) == 0, "SIBP0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SIBP0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "SIBP0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SIBP0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SIBP0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SIBP0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SIBP0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SIBP0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SIBP0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "SIBP0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "SIBP0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "SIBP0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "SIBP0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SIBP0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SIBP0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SIBP0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "SIBP0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "SIBP0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SIBP0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "SIBP0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "SIBP0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "SIBP0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "SIBP0 EMI route clear rc");
+    static uint8_t sibpatl[256 * 256 * 4];
+    make_atlas(sibpatl);
+    CHECK(nh_upload_atlas(sibpatl, 256, 256) == 1, "SIBP0 atlas restore upload rc");
+
+    // The carrier geometry: the MCU stride-60 receiver quad verbatim (sibp-
+    // prefixed copies - the isolated-source-string discipline mirrored at the
+    // witness level): camera-facing, zc=-6, half 2.5, normal +Z, uv0 AND uv1
+    // BOTH on the GRAY atlas region (tu=0.25 tv=0.25 du=0.125), tan ABSENT,
+    // the presence flag 1.0. Single-mesh uv1 draw form (the MCU convention).
+    static float sibpverts[4 * 15];
+    static uint16_t sibpidx[6] = { 0, 1, 2, 0, 2, 3 };
+    {
+        static const float xs[4] = { -2.5f, 2.5f, 2.5f, -2.5f };
+        static const float ys[4] = { -2.5f, -2.5f, 2.5f, 2.5f };
+        static const float us[4] = { 0.25f, 0.375f, 0.375f, 0.25f };
+        static const float vs[4] = { 0.25f, 0.25f, 0.375f, 0.375f };
+        for (int k = 0; k < 4; k++) {
+            float *p = sibpverts + k * 15;
+            p[0] = xs[k]; p[1] = ys[k]; p[2] = -6.0f;
+            p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;               // nrm +Z
+            p[6] = us[k]; p[7] = vs[k];                           // uv0 -> GRAY region
+            p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+            p[12] = us[k]; p[13] = vs[k];                         // uv1 -> GRAY region
+            p[14] = 1.0f;                                         // presence flag
+        }
+    }
+    // The matub-flush geometry: the MCU stride-32 twin verbatim (the binary
+    // lane uploads matub with ZERO emission - so the tooth-C mutation "remove
+    // the cascade helper's MatU upload" makes the PIN frame read the DEFAULT
+    // albedo instead of the live PCF leg's composed value; the flush also
+    // decouples the section from prior-section material state).
+    static float sibpflv[4 * 8];
+    static uint16_t sibpfli[6];
+    add_quad(sibpflv, sibpfli, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t sibpfo[1] = { 0 }, sibpfn[1] = { 4 };
+    const uint64_t sibpio[1] = { 0 }, sibpin[1] = { 6 };
+    static float sibpvp[16];
+    perspective(sibpvp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float sibplightZ[3] = { 0.0f, 0.0f, 0.0f };      // the PIN readout light (lam = 0)
+    static float sibplightC[3] = { 0.0f, 0.0f, 1.0f };      // the SIBP2 caster light (lam = 1.0 EXACT)
+    // The emission factor triplet E = (100,50,25)/255 (every product lands on
+    // an integer byte - the MCU shape verbatim) + the uniform 4x4 RED EMI
+    // texture (every texel (255,0,0,255) - the filtering-inert uniform carrier).
+    static const float sibpE[3] = { 100.0f / 255.0f, 50.0f / 255.0f, 25.0f / 255.0f };
+    static uint8_t sibpred[4 * 4 * 4];
+    {
+        for (int t = 0; t < 16; t++) {
+            sibpred[t * 4 + 0] = 255;   sibpred[t * 4 + 1] = 0;   sibpred[t * 4 + 2] = 0;   sibpred[t * 4 + 3] = 255;
+        }
+    }
+    // The render+composite+copy cycle macro (the MCU_FRAME/UBP_F60 discipline
+    // over the uv1 draw entry; the light AND the ambient ride the parameters -
+    // (0,0,0)/1.0 feeds the SIBP1 PIN legs, (0,0,1)/0.5 the SIBP2 caster legs).
+    #define SIBP_FRAME60(label, amb, lt, frame) \
+        do { \
+            CHECK(nh_draw_mesh_uv1_3d(sibpverts, 4, sibpidx, 6, sibpvp, (lt), (amb), 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // SIBP0 cont.: the matub flush + the red EMI upload + the emission factor E.
+    CHECK(nh3d_draw_mesh_list_3d(sibpflv, 4, sibpfli, 6, sibpfo, sibpfn, sibpio, sibpin, 1, sibpvp, sibplightZ, 0.0f, 1) == 0, "SIBP0 matub flush draw rc");
+    CHECK(nh3d_set_material_emission_3d(sibpE[0], sibpE[1], sibpE[2]) == 0, "SIBP0 emission E rc");
+    CHECK(nh3d_set_slot_texture_3d(3, sibpred, 4, 4) == 0, "SIBP0 red EMI upload rc (pre-knob)");
+
+    // ---- SIBP1. THE PAIR PIN UNDER THE PIN CARRIER: the cascade-ON frame vs
+    // the PCF-ON frame, element-wise FULL-FRAME. BOTH legs read the MCU3/MPU3
+    // PIN oracle (164,64,64) EXACTLY (out = 0.5 x texel x 1 + emv: alb = 0.5 x
+    // (128,128,128)/255, k = ao*ambient + (1-ambient)*lam = 1.0 EXACT, sh = 1.0
+    // EXACT on BOTH stages under the all-lit maps - the cascade single-tap/
+    // crossfade and the PCF tap average BOTH degenerate to 1.0, the constructed-
+    // degeneracy mechanism above); the PAIR framediff collapses to 0 - THE
+    // byte-identity pin (a regression re-introducing per-stage divergence in
+    // the shared pipeline collapses it back above 0 and fires).
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "SIBP1 base route ON rc");
+    CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "SIBP1 albedo factor 0.5 rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "SIBP1 cascade ON rc");
+    static uint8_t sibpf1a[W * H * 4], sibpf1b[W * H * 4];
+    SIBP_FRAME60("SIBP1-casc-pin", 1.0f, sibplightZ, sibpf1a);
+    CHECK(UPXC(sibpf1a, 32, 32, 2) == 164 && UPXC(sibpf1a, 32, 32, 1) == 64 && UPXC(sibpf1a, 32, 32, 0) == 64,
+          "SIBP1 cascade-ON PIN oracle: out = 0.5 x texel x 1 + emv = (164,64,64) EXACTLY (fs_mesh_casc_uv1 - the MCU3 pin value)");
+    SIBP_FRAME60("SIBP1-casc-det", 1.0f, sibplightZ, sibpf1b);
+    int sibpd1 = ubp_diff(sibpf1a, sibpf1b);
+    printf("[hdcheck] SIBP1 casc-pin determinism framediff=%d\n", sibpd1);
+    CHECK(sibpd1 == 0, "SIBP1 casc-pin determinism: re-render byte-identical");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SIBP1 cascade OFF rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "SIBP1 PCF ON r=2 rc");
+    static uint8_t sibpf2a[W * H * 4], sibpf2b[W * H * 4];
+    SIBP_FRAME60("SIBP1-pcf-pin", 1.0f, sibplightZ, sibpf2a);
+    CHECK(UPXC(sibpf2a, 32, 32, 2) == 164 && UPXC(sibpf2a, 32, 32, 1) == 64 && UPXC(sibpf2a, 32, 32, 0) == 64,
+          "SIBP1 PCF-ON PIN oracle: out = 0.5 x texel x 1 + emv = (164,64,64) EXACTLY (fs_mesh_pcf_uv1 - the MPU3 pin value)");
+    SIBP_FRAME60("SIBP1-pcf-det", 1.0f, sibplightZ, sibpf2b);
+    int sibpd2 = ubp_diff(sibpf2a, sibpf2b);
+    printf("[hdcheck] SIBP1 pcf-pin determinism framediff=%d\n", sibpd2);
+    CHECK(sibpd2 == 0, "SIBP1 pcf-pin determinism: re-render byte-identical");
+    int sibpd3 = ubp_diff(sibpf1a, sibpf2a);
+    printf("[hdcheck] SIBP1 PAIR framediff (fs_mesh_casc_uv1 vs fs_mesh_pcf_uv1, PIN carrier)=%d (want 0 - BYTE-IDENTICAL)\n", sibpd3);
+    CHECK(sibpd3 == 0, "SIBP1 PAIR BYTE-IDENTITY PIN: the cascade-ON and PCF-ON frames are BYTE-IDENTICAL under the PIN carrier (the shared pre-shadow pipeline + the all-lit-map sh=1.0 degeneracy on BOTH stages; a per-stage divergence regression fires this)");
+
+    // ---- SIBP2. THE DOCUMENTED DIFFERENCE UNDER NON-UNIFORM MAPS: the SAME
+    // carrier under the UBP3 caster discipline (light (0,0,1), ambient 0.5,
+    // white albedo, zero emission -> k = 1.0 EXACT on the lit path; the caster
+    // (0,0,-3) half 0.35 lands its footprint at world x/y in [-0.35,0.35] on
+    // the receiver plane). The caster renders into BOTH map families (the
+    // cascade ranges via nh3d_shadow_cascade_render_3d; the binary map via
+    // nh3d_shadow_render_3d - fresh per family, the UBP3b ordering discipline:
+    // the light setter above cleared BOTH, the cascade pass touches only the
+    // range maps). BOTH stages read the deep-shadow (0,0,0) + deep-lit
+    // (128,128,128) oracles EXACTLY at the probes (32,32)/(50,32) - the stage
+    // identity LIVE under casters (a routing fall-through to binuv1 would read
+    // the flat albedo at the deep-shadow probe and fire). The PAIR framediff is
+    // > 0: the PCF stage's radius-filtered tap average produces strictly-
+    // intermediate sh in the penumbra band around the footprint edge (the r=2
+    // kernel half-window 0.0625 world straddles the edge near pixel column/row
+    // ~35), while the cascade stage's range-selected single tap reads a HARD
+    // 0/1 there - the precise, by-design technique difference (soft PCF vs hard
+    // cascade), MEASURED rather than asserted.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SIBP2 material white rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SIBP2 emission zero rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "SIBP2 volume reset rc (the UBP convention)");
+    CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "SIBP2 eye distance reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SIBP2 bias default restore rc");
+    // The shadow light set LAST among the shadow setters (it clears the maps -
+    // the BPX0/UBP0 ordering discipline; no caster renders until below).
+    CHECK(nh3d_shadow_set_light_3d(sibplightC) == 0, "SIBP2 caster light set rc (clears the maps)");
+    // The caster geometry: the UBP caster verbatim (center (0,0,-3), half
+    // 0.35; stride-32 - the shadow pass is depth-only, the UVs inert).
+    static float sibpcst[4 * 8];
+    static uint16_t sibpcidx[6];
+    add_quad_at(sibpcst, sibpcidx, 0, 0, 0.0f, 0.0f, -3.0f, 0.35f, 0);
+    const uint64_t sibpvo[1] = { 0 }, sibpvN[1] = { 4 };
+    const uint64_t sibpcio[1] = { 0 }, sibpcin[1] = { 6 };
+    // (a) CASCADE-uv1 over the cascade ranges.
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "SIBP2 cascade ON rc");
+    CHECK(nh3d_shadow_cascade_render_3d(sibpcst, 4, sibpcidx, 6, sibpvo, sibpvN, sibpcio, sibpcin, 1, 1) == 0,
+          "SIBP2 caster cascade render rc");
+    static uint8_t sibpf3a[W * H * 4], sibpf3b[W * H * 4];
+    SIBP_FRAME60("SIBP2-casc-lit", 0.5f, sibplightC, sibpf3a);
+    CHECK(UPXC(sibpf3a, 32, 32, 2) == 0 && UPXC(sibpf3a, 32, 32, 1) == 0 && UPXC(sibpf3a, 32, 32, 0) == 0,
+          "SIBP2 casc-uv1 deep-shadow oracle: (0,0,0) EXACTLY (the cascade single-tap reads sh=0 in the footprint)");
+    CHECK(UPXC(sibpf3a, 50, 32, 2) == 128 && UPXC(sibpf3a, 50, 32, 1) == 128 && UPXC(sibpf3a, 50, 32, 0) == 128,
+          "SIBP2 casc-uv1 deep-lit oracle: (128,128,128) EXACTLY (alb x k x sh - k=1.0 EXACT)");
+    // (b) PCF-uv1 over the binary map (fresh render - see the ordering note).
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SIBP2 cascade OFF rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "SIBP2 PCF ON r=2 rc");
+    CHECK(nh3d_shadow_render_3d(sibpcst, 4, sibpcidx, 6, sibpvo, sibpvN, sibpcio, sibpcin, 1, 1) == 0,
+          "SIBP2 caster shadow render rc");
+    SIBP_FRAME60("SIBP2-pcf-lit", 0.5f, sibplightC, sibpf3b);
+    CHECK(UPXC(sibpf3b, 32, 32, 2) == 0 && UPXC(sibpf3b, 32, 32, 1) == 0 && UPXC(sibpf3b, 32, 32, 0) == 0,
+          "SIBP2 pcf-uv1 deep-shadow oracle: (0,0,0) EXACTLY (the PCF tap loop reads sh=0 deep in the footprint)");
+    CHECK(UPXC(sibpf3b, 50, 32, 2) == 128 && UPXC(sibpf3b, 50, 32, 1) == 128 && UPXC(sibpf3b, 50, 32, 0) == 128,
+          "SIBP2 pcf-uv1 deep-lit oracle: (128,128,128) EXACTLY (alb x k x sh - k=1.0 EXACT)");
+    // (c) THE PRECISE DIFFERENCE: the frames DIFFER (the penumbra band) - the
+    // techniques are distinct under non-uniform maps (the by-design difference
+    // the gap item asks to document).
+    int sibpd4 = ubp_diff(sibpf3a, sibpf3b);
+    printf("[hdcheck] SIBP2 caster framediff (fs_mesh_casc_uv1 vs fs_mesh_pcf_uv1)=%d (want > 0 - the penumbra divergence)\n", sibpd4);
+    CHECK(sibpd4 > 0, "SIBP2 TECHNIQUE DIFFERENCE PIN: the caster frames DIFFER (the PCF penumbra softening vs the cascade hard edge - the by-design difference; a unified-shadow-path regression collapses this to 0 and fires)");
+
+    // ---- SIBP3. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob/base-route defaults back + ALL FOUR slot kinds cleared
+    // to the white default + the maps all-lit (the light setter's invalidation)
+    // + the counter STILL at the SIBP0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SIBP3 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SIBP3 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SIBP3 unlit off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SIBP3 base_tex_uv1 OFF restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SIBP3 EMI clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "SIBP3 OCC clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "SIBP3 MR clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "SIBP3 NRM clear restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SIBP3 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "SIBP3 PCF off restore rc");
+    CHECK(nh3d_shadow_set_light_3d(sibplightD) == 0, "SIBP3 shadow all-lit restore rc");
+    CHECK(nh3d_error_gen() == sibpgen0, "SIBP error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
