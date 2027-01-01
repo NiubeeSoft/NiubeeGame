@@ -1309,7 +1309,16 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
                 // slider stands down ENTIRELY here; a chain_skip-CLEAR slider (gate
                 // miss / solve failure / shallow class / LIMITED / sphere-bodied)
                 // solves here verbatim - the pre-R164 sequential path.
-                let direct_kinded = (jj.kind == RB_JOINT_DISTANCE) || (jj.kind == RB_JOINT_BALL) || (jj.kind == RB_JOINT_PRISMATIC)
+                // R165 WELD OWNERSHIP SKIP (the slider face's twin): an owned
+                // weld's SIX velocity rows (three world-axis coincidence + three
+                // world-axis angular) took the banded solve - and that IS the
+                // weld's WHOLE velocity visit (no motor - hinge-only; no limit
+                // surface - no setter accepts one, so the banded lane's row-set
+                // gate's has_limits read is structurally false for every weld).
+                // An owned weld stands down ENTIRELY here; a chain_skip-CLEAR
+                // weld (gate miss / solve failure / shallow class / sphere-bodied)
+                // solves here verbatim - the pre-R165 sequential path.
+                let direct_kinded = (jj.kind == RB_JOINT_DISTANCE) || (jj.kind == RB_JOINT_BALL) || (jj.kind == RB_JOINT_PRISMATIC) || (jj.kind == RB_JOINT_FIXED)
                 let chain_owned = direct_kinded && (chain_skip[jj.a] == 1u64)
                 if !chain_owned {
                     // R156+: the limit-ownership skip (the chain_skip twin on
@@ -2854,14 +2863,21 @@ fn rb_joint_route(w: RigidWorld, ji: u64) -> u64 {
     // R161 FIXED ROUTING (the minimal landing's single source): the weld's
     // SIX rows stay OUT of the block system (PHASE4 only) - no block merge.
     // The block gather reads BLOCK_LIN/BLOCK_ANG (absent here, so the rows
-    // are never gathered); ALL FOUR direct-solve lanes kind-filter to
-    // distance/hinge/ball in their row-set collection, and their
-    // joint_isolated gates disqualify any component a weld touches (a weld
-    // is never is_row, so it falls on the "outside the row set" side of
-    // every gate). The sequential velocity visit + position projection own
-    // every weld row at every depth - one owner per row, no double-solve,
-    // no dropped row. Direct-solve integration is a documented follow-up
-    // (the R157/R158 rotation-subsystem stability findings govern it).
+    // are never gathered). R165 UPDATE: the VELOCITY direct-solve lane's row
+    // set widened to the weld's six rows (three world-axis coincidence +
+    // three world-axis angular - the R164 slider precedent's twin), so the
+    // ownership story is now: a deep isolated world-anchored weld chain takes
+    // the banded velocity lane (its gate marks chain_skip and the phase-4
+    // ownership skip stands the owned weld down); EVERY other weld joint
+    // (shallow class, gate miss, solve failure, sphere-bodied, mixed/
+    // contacting component) keeps the sequential velocity visit verbatim.
+    // The POSITION lane stays SEQUENTIAL for the weld (the full rotational
+    // lock has no position-side direct-solve machinery - the R157/R158
+    // rotation-subsystem findings govern it; the prismatic's deferred half's
+    // twin): the position loop's ownership skip kind-checks to
+    // hinge/ball, so a weld is never chain_hpos_skip-marked and its position
+    // projection always runs sequentially. One owner per row at every depth:
+    // no double-solve, no dropped row.
     if j.kind == RB_JOINT_FIXED { return RB_ROUTE_PHASE4 }
     // R162 PRISMATIC ROUTING (the minimal landing's single source): the
     // slider's FIVE rows (two perpendicular coincidence + three angular) stay
@@ -5503,6 +5519,19 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
     // rides the row-set gate, NOT the detection (a limited slider still merges
     // its bodies, so a mixed component is disqualified wholesale by the
     // isolation gate rather than half-solved).
+    // R165 WELD EXTENSION: the fixed (weld) joint joins the SAME component
+    // structure - its THREE world-axis coincidence rows + THREE world-axis
+    // angular rows are the six-row full lock the banded Cholesky's envelope
+    // covers (the R164 five-row slider block's twin plus one coincidence row;
+    // the worst adjacent-block span 11 (6+6 coupled rows minus one) stays
+    // under the band-14 envelope, and
+    // the fail-closed band verification below catches any unexpected
+    // structure). The component analysis applies unchanged; the row gather
+    // below reuses the standard p2p trio for the weld's coincidence rows (the
+    // BALL's row path - same fixed world axes) and adds a dedicated three-row
+    // world-axis angular branch. The weld has NO limit surface (no setter
+    // accepts one - has_limits is structurally false), so the row-set gate's
+    // has_limits read is defensive parity only.
     let parent = Vec.filled<u64>(n, 0u64)
     let pi = 0u64
     while pi < n {
@@ -5513,7 +5542,7 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
     let ji = 0u64
     while ji < nj {
         let j = w.joints[ji]
-        if ((j.kind == RB_JOINT_HINGE) || (j.kind == RB_JOINT_BALL) || (j.kind == RB_JOINT_PRISMATIC)) && (j.b != RIGID_JOINT_WORLD) {
+        if ((j.kind == RB_JOINT_HINGE) || (j.kind == RB_JOINT_BALL) || (j.kind == RB_JOINT_PRISMATIC) || (j.kind == RB_JOINT_FIXED)) && (j.b != RIGID_JOINT_WORLD) {
             let ra = rb_island_find(mut parent, j.a)
             let rb2 = rb_island_find(mut parent, j.b)
             if ra == rb2 {
@@ -5628,6 +5657,25 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                     }
                 }
                 if j.kind == RB_JOINT_PRISMATIC {
+                    if !j.has_limits {
+                        if !rb_joint_sphere_gated(w, rji) {
+                            kind_ok = true
+                        }
+                    }
+                }
+                // R165 WELD ROW-SET WIDENING: NON-SPHERE-GATED welds join (the
+                // six-row block below - three coincidence + three angular). The
+                // has_limits read is DEFENSIVE PARITY only (no setter accepts a
+                // weld - the limit setters refuse non-hinge/non-prismatic kinds
+                // fail-closed - so has_limits is structurally false for every
+                // weld; the check mirrors the slider's gate shape and keeps a
+                // future field reuse from silently admitting a limit-bearing
+                // weld into a lane that carries no limit rows). A sphere-bodied
+                // weld stays OUT - the frozen-sphere mandate parity the ball
+                // and slider carry (a sphere endpoint touching a member falls
+                // on the "outside the row set" side of the isolation gate
+                // below, disqualifying the component wholesale).
+                if j.kind == RB_JOINT_FIXED {
                     if !j.has_limits {
                         if !rb_joint_sphere_gated(w, rji) {
                             kind_ok = true
@@ -5842,7 +5890,10 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                     // p2p rows: the fixed world axes (slots 0/1/2). R164: gated
                     // OFF for the slider (its TWO tangent coincidence rows above
                     // replace this trio - the slide axis is free there by
-                    // contract); TRUE for every hinge/ball (provably neutral).
+                    // contract); TRUE for every hinge/ball AND - R165 - the weld
+                    // (its THREE coincidence rows ARE this trio verbatim - the
+                    // BALL's row path, same fixed world axes; provably neutral
+                    // for the kinds that rode it before).
                     let ri2 = 0u64
                     while (ri2 < 3u64) && (j.kind != RB_JOINT_PRISMATIC) {
                         let dx = if ri2 == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if ri2 == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
@@ -5894,6 +5945,44 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                             jxl.push(row_list[gli])
                             axl.push(0u64)
                             ai = ai + 1u64
+                        }
+                    }
+                    // R165 WELD angular rows: THREE world-axis alignment rows
+                    // (slots 3/4/5 - the weld's full relative rotational lock
+                    // verbatim from the sequential lane's angular section). The
+                    // row shape is the R164 slider's angular trio VERBATIM -
+                    // dir = the fixed world axis, cls-2 pure-torque gradient
+                    // (raw angular part = -axis at BOTH endpoints, the
+                    // sequential-lane sign convention), zero lever arms, zero
+                    // linear gradient - and the SAME shared K assembly + cls-2
+                    // application carry it (the accumulator slots 3..5 match the
+                    // sequential lane's layout verbatim). The weld's coincidence
+                    // rows ride the standard p2p trio above (no dedicated branch
+                    // needed - they ARE the ball's rows); only the angular pair
+                    // differs from the hinge's tangent basis. Gated FIXED-only -
+                    // provably neutral for every hinge/ball/slider (the kind
+                    // check is false for them). The six-row block (trio + this
+                    // trio) spans <= 11 across adjacent components' coupled rows,
+                    // under the band-14 envelope; the fail-closed band
+                    // verification below catches any unexpected structure.
+                    if j.kind == RB_JOINT_FIXED {
+                        let fi = 0u64
+                        while fi < 3u64 {
+                            let fdir = if fi == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if fi == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
+                            let ngtf = v3_scale(fdir, -1.0f32)
+                            dir.push(fdir)
+                            cls.push(2u64)
+                            e0l.push(j.a)
+                            e1l.push(e1)
+                            slotl.push(3u64 + fi)
+                            r0l.push(v3(0.0f32, 0.0f32, 0.0f32))
+                            r1l.push(v3(0.0f32, 0.0f32, 0.0f32))
+                            Lg.push(v3(0.0f32, 0.0f32, 0.0f32))
+                            Ag0.push(ngtf)
+                            Ag1.push(ngtf)
+                            jxl.push(row_list[gli])
+                            axl.push(0u64)
+                            fi = fi + 1u64
                         }
                     }
                     // The axial limit-stop row (row candidates only; the

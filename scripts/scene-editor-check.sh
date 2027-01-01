@@ -14447,3 +14447,511 @@ cmp "$WORK/ci1_run1.json" "$WORK/ci1.json" || { echo "FAIL: scenario CI saved JS
 cmp "$WORK/runCI/scene_editor.bmp" "$WORK/runCIb/scene_editor.bmp" || { echo "FAIL: scenario CI BMP not deterministic across runs"; exit 1; }
 cmp "$WORK/runCisb/scene_editor.bmp" "$WORK/runCisb2/scene_editor.bmp" || { echo "FAIL: scenario CI-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario CI green (blend-window SHAPE keyboard twin: q/d nudge the cursor-contained blend's start/duration by 0.25 riding se_blend_edit - interactive commit + undo byte-exact, grammar convergence byte-identical, three-press walk + triple undo, refusal battery (noselection/noblend x2/nowin/play-lock x2) doc-untouched + strict exit, editing-mode binding-switch drop witness, S-leg pixel probe (105-byte CUR diff, shade left edge +68 px clip-pinned right, 4185-byte confined diff), D-leg pixel probe (276-byte CUR diff, shade right edge +68 px, 4356-byte confined diff), neutrality control, determinism (JSON + BMP))"
+
+# ---------------------------------------------------------------
+# Scenario CJ (Arc D deepening part 45): BLEND-WINDOW SHAPE KEYBOARD TWIN,
+# NEGATIVE DIRECTION - the editshapekbd gap-list item #3 post-R164 ("Negative-
+# direction keyboard nudge - the twin is positive-only by design ... A
+# bidirectional pair is the natural follow-up if demanded") landing as the
+# completion of the bidirectional keyboard pair. CI landed the POSITIVE twins
+# ('q' start+, 'd' duration+); CJ lands the NEGATIVE twins: TWO new keys -
+# 'w' (119) walks the targeted blend window's START EARLIER by
+# SE_BLEND_SHAPE_STEP (0.25s, dyadic-exact; the negative twin of 'q', ADJACENT
+# to it on the top row - the established adjacent-pair convention ,/. and
+# [/]), 'x' (120) SHRINKS its DURATION (the negative twin of 'd', diagonally
+# below it - the closest free neighbour). ONE opcode reused (139) with the
+# payload space extended 0=start+/1=duration+/2=start-/3=duration- (the
+# AnimHandleNudge direction-payload shape - NO new opcode, NO core diff: the
+# commit rides the EXISTING se_blend_edit applier with the FULL pair, exactly
+# like the positive twins). TARGETING identical by construction (the FIRST
+# document-order blend whose CLOSED window contains the scrub cursor - the 'b'
+# rule). BOUNDARIES fail closed THROUGH THE APPLIER's gates - the single
+# source of truth, no app-layer pre-validation duplicate: start- below 0
+# refuses (start >= 0 gate), duration- refuses AT 0 (duration > 0 gate) -
+# reason=refused, doc untouched, the grammar path's refusal for the same
+# values. UNDO is direction-blind (the SNAP history stores the whole prior
+# doc). MARKER FORMAT UNCHANGED (the dyadic-exact step makes the direction
+# recoverable from the pinned from/to pair - to = from -/+ 0.25 - so NO
+# direction token rides the marker and the positive twin's marker bytes stay
+# byte-identical; witnesses pin full exact strings, AH-safe). CJ1: the
+# interactive start-nudge moves the window earlier (JSON fragment witness
+# start=0.25), undo restores byte-exactly. CJ2: grammar CONVERGENCE - the
+# w-nudge save cmps byte-identically against animblendedit setting the SAME
+# pair. CJ3: the duration nudge shrinks the window (duration=0.75), undo
+# restores. CJ4: the three-press negative walk (0.5 -> 0.25 -> 0 -> REFUSED -
+# the walk lands EXACTLY on the start=0 boundary and the third press fails
+# closed through the applier gate) + two undos return the save byte-identically
+# to the seed. CJ5: the boundary battery - start=0 + w refuses, duration=0.25
+# + x refuses (each sub-leg proves doc-untouched by its own pre/post cmp),
+# strict mode turns them into a failing exit code. CJ6: the just-above-
+# boundary success (duration 0.5 -> 0.25 accepted - the gate is strictly > 0,
+# not >= 0). CJ7: mixed-direction composition (q then w nets to zero through
+# the same applier; undo x2 restores). CJ8: the refusal battery - noselection
+# (empty doc), noblend x2 (blend-free node selected), nowin (cursor outside
+# every window), play-lock x2 (mid-play) - every refusal leaves the doc
+# untouched (pre == post cmp) and strict mode turns them into a failing exit
+# code. CJ-DROP: the binding-switch drop witness - with a numeric field open
+# (editing mode), keys 119/120 type into the buffer instead of nudging (save
+# cmps against the no-key control; zero blendshape markers). CJ-pixels: TWO
+# position-pinned probes, every number MEASURED on the binary first then
+# pinned. S-leg (start- nudge, window [0.5,1.5] clipped at the 1.0s document
+# end): the CUR readout row diff 63 bytes, the violet shade's LEFT edge shifts
+# exactly 68 px LEFT (x[810,945] -> x[742,945], the right edge clip-pinned -
+# the mirror of CI's S-leg), pixel delta +1360 = 68x20 exact, the full-frame
+# diff (4143 bytes) confined to the CUR-digit band y[380,386] + the shade
+# band y[396,415]. D-leg (duration- nudge, window [0,0.5]): the CUR readout
+# row diff 153 bytes, the shade's RIGHT edge retracts exactly 68 px
+# (x[674,809] -> x[674,741], left edge pinned), pixel delta 1340 = 67 full
+# columns + 1 playhead-overwritten column (the cursor at t=0.25 paints a 1px
+# white line at x=742 replacing the seed's shade pixels there - measured,
+# mechanism documented), full-frame diff 4173 bytes, same confinement. Both
+# SEED extents match CI's R164 pins byte-exactly (cross-verified). NEUTRALITY:
+# the control run (seed + select + seek, zero new keys) saves byte-identically
+# to the seed-only state; the new keys are previously-unbound in the default
+# branch (no existing scenario injects 119/120 - verified) and unreachable
+# from every pre-CJ script; HEAD-vs-current binary diffs on the full suite
+# stay byte-identical (the feature is additive by construction; the drag,
+# grammar and positive-nudge paths are preserved - CI re-runs green unchanged).
+# TEETH (mutation targets, verified red-then-reverted): (1) drop the
+# AnimBlendNudgeStartNeg dispatch arm -> cj's w-nudge markers vanish and cj1
+# diverges from the seed (rc=1 fires); (2) flip the sign in the pay==2 branch
+# (n_start = b_os + STEP) -> cj4's walk never reaches the boundary refusal
+# (the third press succeeds instead) - both restored green.
+# ---------------------------------------------------------------
+cat > "$WORK/cj.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save $WORK/cj_pre.json
+select 0
+animseek 1.0
+key 119
+save $WORK/cj1.json
+undo
+save $WORK/cj_undo.json
+EOF
+cat > "$WORK/cjgram.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+animblendedit Box walk run 0.25 1.0
+save $WORK/cj_gram.json
+EOF
+cat > "$WORK/cjdur.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save $WORK/cjdur_pre.json
+select 0
+animseek 1.0
+key 120
+save $WORK/cjdur.json
+undo
+save $WORK/cjdur_undo.json
+EOF
+cat > "$WORK/cjwalk.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save $WORK/cjwalk_pre.json
+select 0
+animseek 1.0
+key 119
+key 119
+key 119
+save $WORK/cjwalk.json
+undo
+undo
+save $WORK/cjwalk_undo.json
+EOF
+cat > "$WORK/cjbnd.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.0 1.0
+save $WORK/cjbnd_a_pre.json
+select 0
+animseek 0.5
+key 119
+save $WORK/cjbnd_a_post.json
+animblendedit Box walk run 0.5 0.25
+save $WORK/cjbnd_b_pre.json
+animseek 0.6
+key 120
+save $WORK/cjbnd_b_post.json
+EOF
+cat > "$WORK/cjjust.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 0.5
+select 0
+animseek 0.6
+key 120
+save $WORK/cjjust.json
+EOF
+cat > "$WORK/cjmik.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save $WORK/cjmik_pre.json
+select 0
+animseek 1.0
+key 113
+key 119
+save $WORK/cjmik.json
+undo
+undo
+save $WORK/cjmik_undo.json
+EOF
+cat > "$WORK/cjref.script" <<EOF
+new
+key 119
+add Box _ 0 0 0
+add Box2 _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+save $WORK/cjref_pre.json
+key 119
+select 1
+key 120
+select 0
+animseek 0.0
+key 119
+play
+key 119
+key 120
+stop
+save $WORK/cjref.json
+EOF
+cat > "$WORK/cjctrl.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+save $WORK/cjctrl.json
+EOF
+cat > "$WORK/cjdrop.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+key 112
+key 119
+key 120
+save $WORK/cjdrop.json
+EOF
+cat > "$WORK/cjdropctrl.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+save $WORK/cjdropctrl.json
+EOF
+mkdir -p "$WORK/runCJ" "$WORK/runCJgram" "$WORK/runCJdur" "$WORK/runCJwalk" "$WORK/runCJbnd" "$WORK/runCJjust" "$WORK/runCJmik" "$WORK/runCJref" "$WORK/runCJctrl" "$WORK/runCJdrop" "$WORK/runCJdropctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cj.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJ" "$APP" > "$WORK/cj.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjgram.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJgram" "$APP" > "$WORK/cjgram.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjdur.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJdur" "$APP" > "$WORK/cjdur.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjwalk.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJwalk" "$APP" > "$WORK/cjwalk.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjbnd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJbnd" "$APP" > "$WORK/cjbnd.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjjust.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJjust" "$APP" > "$WORK/cjjust.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjmik.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJmik" "$APP" > "$WORK/cjmik.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjref.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJref" "$APP" > "$WORK/cjref.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJctrl" "$APP" > "$WORK/cjctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjdrop.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJdrop" "$APP" > "$WORK/cjdrop.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjdropctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJdropctrl" "$APP" > "$WORK/cjdropctrl.out" 2>&1
+# CJ1: the interactive start-nudge moves the window EARLIER; undo restores byte-exactly.
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.5,"duration":1.0}\]' "$WORK/cj_pre.json" || { echo "FAIL: scenario CJ pre-nudge blend not persisted at the seed window"; cat "$WORK/cj_pre.json"; exit 1; }
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.25,"duration":1.0}\]' "$WORK/cj1.json" || { echo "FAIL: w-nudge commit not persisted at start=0.25 duration=1.0"; cat "$WORK/cj1.json"; exit 1; }
+grep -q "^\[se\] anim blendshape node=Box clips=walk/run prop=start from=0.5 to=0.25" "$WORK/cj.out" || { echo "FAIL: scenario CJ start-nudge marker missing"; grep "\[se\] anim" "$WORK/cj.out"; exit 1; }
+cmp "$WORK/cj_pre.json" "$WORK/cj_undo.json" || { echo "FAIL: scenario CJ undo did not restore the pre-nudge document byte-exactly"; exit 1; }
+# CJ2: grammar CONVERGENCE - the w-nudge save cmps byte-identically against
+# animblendedit setting the SAME pair (interactive == scripted path).
+cmp "$WORK/cj1.json" "$WORK/cj_gram.json" || { echo "FAIL: interactive w-nudge commit != grammar animblendedit path (byte mismatch)"; exit 1; }
+# CJ3: the duration nudge shrinks the window; undo restores.
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.5,"duration":0.75}\]' "$WORK/cjdur.json" || { echo "FAIL: x-nudge commit not persisted at start=0.5 duration=0.75"; cat "$WORK/cjdur.json"; exit 1; }
+grep -q "^\[se\] anim blendshape node=Box clips=walk/run prop=duration from=1 to=0.75" "$WORK/cjdur.out" || { echo "FAIL: scenario CJ duration-nudge marker missing"; exit 1; }
+cmp "$WORK/cjdur_pre.json" "$WORK/cjdur_undo.json" || { echo "FAIL: scenario CJ duration undo did not restore byte-exactly"; exit 1; }
+# CJ4: the three-press negative walk lands EXACTLY on the start=0 boundary:
+# 0.5 -> 0.25 -> 0 (accepted - start=0 is legal) -> REFUSED (the third press
+# would write -0.25, the applier's start >= 0 gate fails it closed).
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.0,"duration":1.0}\]' "$WORK/cjwalk.json" || { echo "FAIL: negative walk not persisted at the start=0 boundary"; cat "$WORK/cjwalk.json"; exit 1; }
+[ "$(grep -c '^\[se\] anim blendshape node=Box clips=walk/run prop=start from=' "$WORK/cjwalk.out")" = "2" ] || { echo "FAIL: scenario CJ walk expected 2 start-nudge markers (the third press refuses)"; exit 1; }
+grep -q "^\[se\] anim blendshape node=Box clips=walk/run prop=start from=0.25 to=0" "$WORK/cjwalk.out" || { echo "FAIL: scenario CJ walk boundary-landing marker missing"; exit 1; }
+[ "$(grep -c '^\[se\] refused op=animblendshape node=Box clips=walk/run reason=refused' "$WORK/cjwalk.out")" = "1" ] || { echo "FAIL: scenario CJ walk expected exactly 1 boundary refusal"; exit 1; }
+cmp "$WORK/cjwalk_pre.json" "$WORK/cjwalk_undo.json" || { echo "FAIL: two undos did not restore the pre-walk document byte-exactly"; exit 1; }
+# CJ5: the boundary battery - each sub-leg proves doc-untouched by its own cmp.
+cmp "$WORK/cjbnd_a_pre.json" "$WORK/cjbnd_a_post.json" || { echo "FAIL: CJ boundary start=0 refusal left a trace"; exit 1; }
+cmp "$WORK/cjbnd_b_pre.json" "$WORK/cjbnd_b_post.json" || { echo "FAIL: CJ boundary duration->0 refusal left a trace"; exit 1; }
+[ "$(grep -c '^\[se\] refused op=animblendshape node=Box clips=walk/run reason=refused' "$WORK/cjbnd.out")" = "2" ] || { echo "FAIL: scenario CJ boundary battery expected 2 refusals"; exit 1; }
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjbnd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJbnd" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cjbndstrict.out" 2>&1
+CJBND_RC=$?
+set -e
+[ "$CJBND_RC" != "0" ] || { echo "FAIL: scenario CJ strict mode did not fail on boundary refusals"; exit 1; }
+# CJ6: the just-above-boundary success - duration 0.5 -> 0.25 ACCEPTED (the
+# applier's gate is strictly > 0, not >= 0; the refusal battery above pins the
+# other side).
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.5,"duration":0.25}\]' "$WORK/cjjust.json" || { echo "FAIL: CJ just-above-boundary duration nudge not persisted at 0.25"; cat "$WORK/cjjust.json"; exit 1; }
+grep -q "^\[se\] anim blendshape node=Box clips=walk/run prop=duration from=0.5 to=0.25" "$WORK/cjjust.out" || { echo "FAIL: scenario CJ just-marker missing"; exit 1; }
+# CJ7: mixed-direction composition - q then w nets to zero through the same
+# applier (the save matches the seed window fragment); undo x2 restores.
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.5,"duration":1.0}\]' "$WORK/cjmik.json" || { echo "FAIL: CJ mixed-direction net not at the seed window"; cat "$WORK/cjmik.json"; exit 1; }
+grep -q "^\[se\] anim blendshape node=Box clips=walk/run prop=start from=0.5 to=0.75" "$WORK/cjmik.out" || { echo "FAIL: CJ mix positive marker missing"; exit 1; }
+grep -q "^\[se\] anim blendshape node=Box clips=walk/run prop=start from=0.75 to=0.5" "$WORK/cjmik.out" || { echo "FAIL: CJ mix negative marker missing"; exit 1; }
+cmp "$WORK/cjmik_pre.json" "$WORK/cjmik_undo.json" || { echo "FAIL: CJ mix undos did not restore byte-exactly"; exit 1; }
+# CJ8: the refusal battery - forms witnessed, doc untouched, strict exit.
+grep -q "^\[se\] refused op=animblendshape reason=noselection" "$WORK/cjref.out" || { echo "FAIL: scenario CJ noselection refusal missing"; exit 1; }
+[ "$(grep -c '^\[se\] refused op=animblendshape node=Box2 reason=noblend' "$WORK/cjref.out")" = "2" ] || { echo "FAIL: scenario CJ expected 2 noblend refusals, got $(grep -c '^\[se\] refused op=animblendshape node=Box2 reason=noblend' "$WORK/cjref.out")"; exit 1; }
+grep -q "^\[se\] refused op=animblendshape node=Box t=0 reason=nowin" "$WORK/cjref.out" || { echo "FAIL: scenario CJ nowin refusal missing"; exit 1; }
+[ "$(grep -c '^\[se\] refused op=animblendshape reason=playing' "$WORK/cjref.out")" = "2" ] || { echo "FAIL: scenario CJ expected 2 play-lock refusals (w + x), got $(grep -c '^\[se\] refused op=animblendshape reason=playing' "$WORK/cjref.out")"; exit 1; }
+cmp "$WORK/cjref_pre.json" "$WORK/cjref.json" || { echo "FAIL: scenario CJ refusals left a trace in the saved document"; exit 1; }
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjref.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJref" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cjrefstrict.out" 2>&1
+CJREF_RC=$?
+set -e
+[ "$CJREF_RC" != "0" ] || { echo "FAIL: scenario CJ strict mode did not fail on refusals"; exit 1; }
+# CJ-DROP: the binding-switch drop witness - with a numeric field open
+# (editing mode owns every key), keys 119/120 type into the buffer instead of
+# nudging: the save cmps against the no-key control and ZERO blendshape
+# markers fire. The hedit/lmode drops are structural (those branches bind
+# neither key - no Msg ever queues).
+cmp "$WORK/cjdrop.json" "$WORK/cjdropctrl.json" || { echo "FAIL: CJ-DROP editing-mode drop diverged (w/x leaked into the document?)"; exit 1; }
+if grep -q "blendshape" "$WORK/cjdrop.out"; then echo "FAIL: CJ-DROP blendshape output fired in editing mode (binding switch broken?)"; exit 1; fi
+grep -q "^\[se\] ok line=[0-9]* op=key" "$WORK/cjdrop.out" || { echo "FAIL: CJ-DROP key hook did not report ok"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cj.out" || { echo "FAIL: scenario CJ not green"; tail -5 "$WORK/cj.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cjgram.out" || { echo "FAIL: scenario CJ-gram leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cjdur.out" || { echo "FAIL: scenario CJ-dur leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cjjust.out" || { echo "FAIL: scenario CJ-just leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cjmik.out" || { echo "FAIL: scenario CJ-mix leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cjdrop.out" || { echo "FAIL: scenario CJ-drop leg not green"; exit 1; }
+# Neutrality: the control run (zero nudge keys) saves byte-identically to
+# the seed-only state (select/seek never touch the blend list).
+cmp "$WORK/cj_pre.json" "$WORK/cjctrl.json" || { echo "FAIL: CJ control run diverged from the seed state (select/seek leaked?)"; exit 1; }
+# CJ-pixels: the TWO position-pinned probes (S-leg start- nudge, D-leg
+# duration- nudge). Every number MEASURED on the binary first, then pinned.
+cat > "$WORK/cjsa.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+EOF
+cat > "$WORK/cjsb.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0.5 1.0
+select 0
+animseek 1.0
+key 119
+EOF
+cat > "$WORK/cjda.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0 0.5
+select 0
+animseek 0.25
+EOF
+cat > "$WORK/cjdb.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Box walk run 0 0.5
+select 0
+animseek 0.25
+key 120
+EOF
+mkdir -p "$WORK/runCJsa" "$WORK/runCJsb" "$WORK/runCJda" "$WORK/runCJdb"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjsa.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJsa" "$APP" > "$WORK/cjsa.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjsb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJsb" "$APP" > "$WORK/cjsb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjda.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJda" "$APP" > "$WORK/cjda.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjdb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJdb" "$APP" > "$WORK/cjdb.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cjsa.out" || { echo "FAIL: scenario CJ-pixels S-seed leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cjsb.out" || { echo "FAIL: scenario CJ-pixels S-nudged leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cjda.out" || { echo "FAIL: scenario CJ-pixels D-seed leg not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cjdb.out" || { echo "FAIL: scenario CJ-pixels D-nudged leg not green"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def load(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    rowlen = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, rowlen
+def rows(data, off, w, h, rowlen, y0, y1, x0, x1):
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * rowlen
+        out += data[base + x0*3 : base + x1*3]
+    return bytes(out)
+V = (200, 70, 120)  # BLEND violet (120,70,200) RGB in BMP BGR order
+def shade_xrange(data, off, w, h, rowlen):
+    xs = []
+    for y in range(396, 416):
+        base = off + (h - 1 - y) * rowlen
+        for x in range(w):
+            p = base + x * 3
+            if (data[p], data[p+1], data[p+2]) == V:
+                xs.append(x)
+    return (min(xs), max(xs), len(xs)) if xs else None
+# --- S-leg: start- nudge, window [0.5,1.5] clipped at the 1.0s document end.
+fa, off, w, h, rowlen = load(work + "/runCJsa/scene_editor.bmp")
+fb = open(work + "/runCJsb/scene_editor.bmp", 'rb').read()
+cur_a = rows(fa, off, w, h, rowlen, 378, 390, 640, 956)
+cur_b = rows(fb, off, w, h, rowlen, 378, 390, 640, 956)
+assert cur_a != cur_b, "S-leg CUR readout identical across nudge states (override inert?)"
+row_diff = sum(1 for i in range(len(cur_a)) if cur_a[i] != cur_b[i])
+full_diff = sum(1 for i in range(min(len(fa), len(fb))) if fa[i] != fb[i])
+print("CJ-S CUR row diff=%d full-frame diff=%d" % (row_diff, full_diff))
+assert row_diff == 63, "S-leg CUR row diff wrong (expected the measured 63, got %d)" % row_diff
+assert full_diff == 4143, "S-leg full-frame diff wrong (expected the measured 4143, got %d)" % full_diff
+for y in range(h):
+    ba = off + (h - 1 - y) * rowlen
+    d = sum(1 for i in range(w * 3) if fa[ba + i] != fb[ba + i])
+    if d and not ((380 <= y <= 386) or (396 <= y <= 415)):
+        assert False, "S-leg diff escaped the expected bands at row %d (%d bytes)" % (y, d)
+sl = shade_xrange(fa, off, w, h, rowlen)
+sm = shade_xrange(fb, off, w, h, rowlen)
+assert sl is not None and sm is not None, "S-leg violet shade missing in a state"
+print("CJ-S shade a=%s b=%s" % (str(sl), str(sm)))
+assert sl == (810, 945, 2712), "S-leg seed shade extent wrong (expected (810, 945, 2712) - CI's pin, got %s)" % (sl,)
+assert sm == (742, 945, 4072), "S-leg nudged shade extent wrong (expected (742, 945, 4072), got %s)" % (sm,)
+assert sl[1] == sm[1] and sl[0] - sm[0] == 68, "S-leg shade shift wrong (expected left edge -68 px, right edge clip-pinned)"
+assert sm[2] - sl[2] == 68 * 20, "S-leg shade pixel delta wrong (expected +68x20, got %d)" % (sm[2] - sl[2])
+# --- D-leg: duration- nudge, window [0,0.5] fully inside the document.
+fa, off, w, h, rowlen = load(work + "/runCJda/scene_editor.bmp")
+fb = open(work + "/runCJdb/scene_editor.bmp", 'rb').read()
+cur_a = rows(fa, off, w, h, rowlen, 378, 390, 640, 956)
+cur_b = rows(fb, off, w, h, rowlen, 378, 390, 640, 956)
+assert cur_a != cur_b, "D-leg CUR readout identical across nudge states (override inert?)"
+row_diff = sum(1 for i in range(len(cur_a)) if cur_a[i] != cur_b[i])
+full_diff = sum(1 for i in range(min(len(fa), len(fb))) if fa[i] != fb[i])
+print("CJ-D CUR row diff=%d full-frame diff=%d" % (row_diff, full_diff))
+assert row_diff == 153, "D-leg CUR row diff wrong (expected the measured 153, got %d)" % row_diff
+assert full_diff == 4173, "D-leg full-frame diff wrong (expected the measured 4173, got %d)" % full_diff
+for y in range(h):
+    ba = off + (h - 1 - y) * rowlen
+    d = sum(1 for i in range(w * 3) if fa[ba + i] != fb[ba + i])
+    if d and not ((380 <= y <= 386) or (396 <= y <= 415)):
+        assert False, "D-leg diff escaped the expected bands at row %d (%d bytes)" % (y, d)
+sl = shade_xrange(fa, off, w, h, rowlen)
+sm = shade_xrange(fb, off, w, h, rowlen)
+assert sl is not None and sm is not None, "D-leg violet shade missing in a state"
+print("CJ-D shade a=%s b=%s" % (str(sl), str(sm)))
+assert sl == (674, 809, 2692), "D-leg seed shade extent wrong (expected (674, 809, 2692) - CI's pin, got %s)" % (sl,)
+assert sm == (674, 741, 1352), "D-leg nudged shade extent wrong (expected (674, 741, 1352), got %s)" % (sm,)
+assert sl[0] == sm[0] and sl[1] - sm[1] == 68, "D-leg shade retract wrong (expected right edge -68 px, left edge pinned)"
+# Pixel delta 1340 = 67 full 20px columns + 1 playhead-overwritten column:
+# the cursor at t=0.25 paints a 1px white line at x=742 replacing the seed's
+# shade pixels there (measured; the CI growth leg's +1360 added columns clear
+# of the playhead, so the asymmetry is the rasterizer's, not a regression).
+assert sl[2] - sm[2] == 1340, "D-leg shade pixel delta wrong (expected the measured 1340, got %d)" % (sl[2] - sm[2])
+PYEOF
+CJP_RC=$?
+set -e
+[ "$CJP_RC" = "0" ] || { echo "FAIL: scenario CJ-pixels probe"; exit 1; }
+# Determinism: the CJ1 + pixel-leg reruns byte-identical (JSON + BMP). Same
+# script -> same save path -> the status-bar path label stays identical (the
+# AV scenario's cross-path BMP comparison is a separate latent artifact,
+# documented in the part-45 report - NOT this scenario's concern).
+cp "$WORK/cj1.json" "$WORK/cj1_run1.json"
+mkdir -p "$WORK/runCJb" "$WORK/runCJsb2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cj.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJb" "$APP" > "$WORK/cjb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cjsb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCJsb2" "$APP" > "$WORK/cjsb2.out" 2>&1
+cmp "$WORK/cj1_run1.json" "$WORK/cj1.json" || { echo "FAIL: scenario CJ saved JSON not deterministic across runs"; exit 1; }
+cmp "$WORK/runCJ/scene_editor.bmp" "$WORK/runCJb/scene_editor.bmp" || { echo "FAIL: scenario CJ BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/runCJsb/scene_editor.bmp" "$WORK/runCJsb2/scene_editor.bmp" || { echo "FAIL: scenario CJ-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario CJ green (blend-window SHAPE keyboard twin NEGATIVE direction: w/x nudge the cursor-contained blend's start/duration by -0.25 riding se_blend_edit - interactive commit + undo byte-exact, grammar convergence byte-identical, three-press walk landing EXACTLY on the start=0 boundary + third press refused + double undo, boundary battery (start=0 refusal + duration->0 refusal each doc-untouched + strict exit), just-above-boundary success (gate strictly > 0), mixed-direction composition nets to zero, refusal battery (noselection/noblend x2/nowin/play-lock x2) doc-untouched + strict exit, editing-mode binding-switch drop witness, S-leg pixel probe (63-byte CUR diff, shade left edge -68 px clip-pinned right, +1360=68x20 delta, 4143-byte confined diff), D-leg pixel probe (153-byte CUR diff, shade right edge -68 px, 1340-byte delta with playhead-column mechanism, 4173-byte confined diff), neutrality control, determinism (JSON + BMP))"
