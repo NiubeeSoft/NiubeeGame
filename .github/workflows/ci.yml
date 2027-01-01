@@ -92,6 +92,25 @@ jobs:
           OUT=$(/tmp/test_audio) || { echo "$OUT"; echo "::error::test_audio Layer-1 harness failed"; exit 1; }
           echo "$OUT" | tail -1
           echo "$OUT" | grep -q "ALL GREEN" || { echo "::error::test_audio missing ALL GREEN"; exit 1; }
+      - name: Audio ALSA backend compile + fail-closed check (W3, headless)
+        run: |
+          # HOST-COMPLETION arc 1 wave W3 (r212 spec section 6 W3): the Linux
+          # ALSA backend dlopens libasound at RUNTIME (no alsa headers, no
+          # link-time -lasound), so this step compile-validates audio_alsa.c
+          # with gcc AND runs its fail-closed harness WITHOUT needing
+          # libasound2-dev or a sound card: with neither present (or with no
+          # device) nh_audio_open("alsa") must refuse closed with a negative
+          # code, trap-free. If a device did exist the harness opens, exercises
+          # and closes it cleanly instead - green either way, reporting which
+          # branch ran. The structural pin below fails loudly if the TU ever
+          # regains a direct ALSA header dependency (the linkage decision's
+          # whole point); prose mentions in comments are excluded by the
+          # include-directed pattern.
+          ! grep -n "#include.*asound\|#include.*alsa/" packages/niubee.host/audio_alsa.c
+          cc -std=c11 -Wall -Wextra -Werror -O1 -o /tmp/test_audio_alsa packages/niubee.host/test_audio_alsa.c packages/niubee.host/audio_alsa.c packages/niubee.host/audio_common.c -ldl -lpthread
+          OUT=$(/tmp/test_audio_alsa) || { echo "$OUT"; echo "::error::test_audio_alsa W3 harness failed"; exit 1; }
+          echo "$OUT" | tail -1
+          echo "$OUT" | grep -q "ALL GREEN" || { echo "::error::test_audio_alsa missing ALL GREEN"; exit 1; }
       - name: Quat-demo contract check (quaternion composition ops consumer proof)
         run: sh scripts/quat-demo-check.sh
       - name: Nav-demo contract check (nav stack consumer proof)
