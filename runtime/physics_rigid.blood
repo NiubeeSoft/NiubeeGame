@@ -1109,6 +1109,22 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     // world state); joint-free worlds pay one filled-Vec allocation per
     // substep, the same class as the R29 watch_lv scratch.
     let chain_skip = Vec.filled<u64>(w.bodies.len(), 0u64)
+    // R156+ LIMIT-OWNERSHIP SCRATCH (the per-substep skip map; mirrors the
+    // chain_skip lifecycle - pure scratch, never persisted, never snapshotted).
+    // Filled by rb_hinge_chain_direct_solve for every LIMITED hinge of a
+    // component whose axial limit-stop rows entered the banded system (the
+    // multi-active gate fired): phase 4's sequential limit kill STANDS DOWN
+    // for those joints for the rest of the substep (the direct lane's
+    // per-pass active-set rows own the limit face). The mechanism: the
+    // sequential kill preserves its OWN joint's anchor readouts but injects
+    // a p2p violation into the NEIGHBOR hinge's rows on the shared body
+    // (the two joints' lever arms differ by the body spacing); re-converging
+    // that injection every pass re-excites the limit-active hinge's axial
+    // rate - the kill<->solve cycle gains under multi-active excitation and
+    // ejects bodies (NaN). Ownership removes the injector; the rows land the
+    // stop simultaneously (no sequential injection). Gate miss = the map
+    // stays clear = the proven sequential path verbatim (bit-identical).
+    let chain_limit_own = Vec.filled<u64>(w.joints.len(), 0u64)
     // B15 phase-split velocity iterations (fixed ceiling, fixed order) with
     // the deterministic early exit preserved: a full pass that applies no
     // impulse at all means every constraint is satisfied/separating, so
@@ -1212,7 +1228,7 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         // hinge systems took the exact banded solve); phase 4 keeps the
         // motor/limit template rows for owned hinges (the route bits already
         // skip their constraint rows - no double-solve, no dropped row).
-        if rb_hinge_chain_direct_solve(mut w, contacts, mut chain_skip) { applied = true }
+        if rb_hinge_chain_direct_solve(mut w, contacts, mut chain_skip, mut chain_limit_own) { applied = true }
         if rb_block_normal_sweep(mut w, mut contacts, chain_skip) { applied = true }
         // Phase 2b REMOVED (R133): the legacy sequential lane for jointed-
         // endpoint contacts is gone - those contacts now take the block sweep
@@ -1275,7 +1291,12 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
                 let jj = w.joints[jvi]
                 let chain_owned = (jj.kind == RB_JOINT_DISTANCE) && (chain_skip[jj.a] == 1u64)
                 if !chain_owned {
-                    if rb_solve_joint_velocity(mut w, jvi, dt) { applied = true }
+                    // R156+: the limit-ownership skip (the chain_skip twin on
+                    // the LIMIT face): a joint whose limit the banded lane's
+                    // axial rows own stands down from the sequential kill -
+                    // the motor row (if any) still runs inside the visit.
+                    let limit_owned = chain_limit_own[jvi] == 1u64
+                    if rb_solve_joint_velocity(mut w, jvi, dt, limit_owned) { applied = true }
                 }
             }
             jvi = jvi + 1u64
@@ -5204,6 +5225,71 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
 /// extended - a performance boundary, not a correctness one).
 const RB_HINGE_CHAIN_BAND: u64 = 14u64
 
+/// R156+ velocity-lane limit-stop rows (the deep-limited divergence fix):
+/// the minimum number of SIMULTANEOUSLY AT-BOUND limited hinges (the
+/// POSITION-only predicate - theta at/past a bound within
+/// RIGID_JOINT_SLOP, REGARDLESS of rate) that triggers the axial-row
+/// composition + limit ownership in the banded direct solve. The gate is
+/// POSITION-based because the rate-based count is MASKED by the kill itself
+/// (the kill zeroes the neighbor's rate, hiding its engagement - MEASURED:
+/// the divergent tick's second active hinge reads r~0 while its theta sits
+/// AT the bound). MEASURED neutrality face: the shipped stable zone (the
+/// R35 calibration corners k3.5/b0.30, k4.0/b0.33, k4.5/b0.36) holds
+/// max_atb=1 over the whole swing window - the gate NEVER fires there, so
+/// every shipped limited witness stays bit-identical; the divergent class
+/// fires it from the first multi-bound tick (MEASURED max_atb 12).
+/// TWO branches (the measured stability boundary, see the assembly
+/// pre-pass): (i) this count >= 2 - the multi-bound fight condition (any
+/// axis layout); (ii) the SPATIAL face (any two limited hinges' axes
+/// non-parallel) with n_atb >= 1 - the distinct-axis class where the
+/// SINGLE-contact kill cycle already gains (MEASURED: the planar stable
+/// zone's single-contact stays finite on the sequential path; the
+/// alternating-axis chain explodes from its first contact). Branch (ii)
+/// never fires in the shipped stable zone (PLANAR all-Z by construction -
+/// the R35 builder's restriction), so neutrality holds by construction.
+/// The mechanism record lives on the assembly banner below.
+const RB_VDIV_AXROW_MIN_ACTIVE: u64 = 2u64
+
+/// R156+ limit-at-bound predicate (POSITION-only, the ownership gate's
+/// read): the hinge angle sits at/past a bound (within RIGID_JOINT_SLOP,
+/// the anticipatory band), REGARDLESS of the rate. Deliberately rate-free:
+/// the phase-4 kill zeroes an engaged hinge's outward rate, masking it from
+/// any rate-based counter - the gate must see the GEOMETRIC engagement.
+fn rb_hinge_at_bound(w: RigidWorld, j: RbJoint) -> bool {
+    let ba = w.bodies[j.a]
+    let ob = quat_identity()
+    if j.b != RIGID_JOINT_WORLD {
+        ob = w.bodies[j.b].orient
+    }
+    let theta = rb_hinge_angle(j.axis, ba.orient, ob)
+    return (theta >= j.lim_hi - RIGID_JOINT_SLOP) || (theta <= j.lim_lo + RIGID_JOINT_SLOP)
+}
+
+/// R156+ limit-ACTIVE predicate (the phase-4 velocity-lane limit kill's
+/// condition VERBATIM): the hinge angle sits at/past a bound (within
+/// RIGID_JOINT_SLOP, the anticipatory band) AND the relative rate points
+/// outward through it. The banded direct solve's axial-row composition
+/// reads the SAME predicate, so the row set and the sequential kill's
+/// engagement can never disagree. Side-b's orientation/velocity read live
+/// (the frozen-anchor semantics: a sleeping side contributes zero share).
+fn rb_hinge_limit_active(w: RigidWorld, j: RbJoint) -> bool {
+    let ba = w.bodies[j.a]
+    let ob = quat_identity()
+    if j.b != RIGID_JOINT_WORLD {
+        ob = w.bodies[j.b].orient
+    }
+    let theta = rb_hinge_angle(j.axis, ba.orient, ob)
+    let wa = ba.ang_vel
+    let wb = v3(0.0f32, 0.0f32, 0.0f32)
+    if (j.b != RIGID_JOINT_WORLD) && (!w.bodies[j.b].sleeping) {
+        wb = w.bodies[j.b].ang_vel
+    }
+    let r = v3_dot(v3_sub(wb, wa), j.axis)
+    let at_hi = (theta >= j.lim_hi - RIGID_JOINT_SLOP) && (r > RB_JOINT_VEL_EPS)
+    let at_lo = (theta <= j.lim_lo + RIGID_JOINT_SLOP) && (r < -RB_JOINT_VEL_EPS)
+    return at_hi || at_lo
+}
+
 /// R33 minimum member count for the hinge-chain direct lane: the R150 floor
 /// mirrored (the shallow class converges inside the shipped budget -
 /// MEASURED d=2: zero residual at budget 4 - and no shipped witness is a
@@ -5296,7 +5382,7 @@ fn rb_hinge_band_chol(K: Vec<f32>, m: u64, band: u64, rhs: Vec<f32>, mut lam: Ve
 /// hit / degenerate pivot: the component is skipped wholesale (chain_skip
 /// stays clear for its members - the pre-R33 block path handles them
 /// verbatim).
-fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut chain_skip: Vec<u64>) -> bool {
+fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut chain_skip: Vec<u64>, mut limit_own: Vec<u64>) -> bool {
     let applied = false
     let nj = w.joints.len()
     if nj < 2u64 { return applied }
@@ -5447,12 +5533,95 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
             }
             let go = shape_ok && contact_free && joint_isolated
             if go {
-                // --- Assembly: the five-row hinge system (PART 3). Row lanes:
-                // five rows per hinge (p2p x/y/z slots 0/1/2, angular t1/t2
-                // slots 3/4), hinge-insertion order. The class-aware gradient
-                // extraction mirrors the block sweep VERBATIM.
+                // --- Assembly: the five-row hinge system (PART 3) PLUS the
+                // R156+ AXIAL LIMIT-STOP ROWS (the deep-limited divergence
+                // fix). Row lanes: five rows per hinge (p2p x/y/z slots
+                // 0/1/2, angular t1/t2 slots 3/4), hinge-insertion order; an
+                // ACTIVE limited hinge (rb_hinge_limit_active - the phase-4
+                // kill's own predicate) carries a SIXTH row: the axial stop
+                // (w_b - w_a) . axis -> 0, cls-2 convention with dir = the
+                // hinge axis, slot marker 6 = NO accumulator lane (the stop
+                // is not an accumulated impulse - the phase-4 kill never
+                // accumulated one either). The simultaneous composition is
+                // the fix's mechanism: the sequential phase-4 kill preserves
+                // its OWN joint's anchor readouts but disturbs the NEIGHBOR
+                // hinge's anchor-point readout on the shared body (the two
+                // joints' lever arms differ by the body spacing), injecting
+                // a p2p violation ~|delta|*spacing per kill; the solver
+                // re-converges it every pass, re-exciting the limit-active
+                // hinge's axial rate - the kill<->solve cycle gains under
+                // multi-active excitation and ejects bodies (NaN). Composing
+                // the stop as a constraint row lands it WITH the p2p/angular
+                // rows (no sequential injection; the bearing force rides the
+                // p2p rows' reaction). Gated on RB_VDIV_AXROW_MIN_ACTIVE
+                // simultaneously AT-BOUND limited hinges (the POSITION-only
+                // gate - the rate count is masked by the kill itself): a
+                // single-bound component keeps the proven sequential-kill
+                // path BIT-IDENTICAL (neutrality by construction - MEASURED
+                // the shipped stable zone holds max_atb=1 over the whole
+                // swing window, so no shipped witness ever sees a row).
+                // Fail-closed: the band verification below covers the
+                // six-row blocks (worst span 11 < 14); a hit skips the
+                // component wholesale (the pre-fix path handles it).
                 let nh = row_list.len()
-                let m = nh * 5u64
+                // Pre-pass (deterministic, before any row lands): the
+                // at-bound count (the POSITION gate read - unmaskable by the
+                // kill), the per-hinge row-candidate flags (the kill's own
+                // rate-aware predicate), and the sticky ownership read (any
+                // component limited hinge already marked this substep).
+                // Regime = (n_atb >= gate) || owned_prev: once the component
+                // enters the owned regime it STAYS there for the rest of the
+                // substep (a rate dip must not re-arm the injecting kill
+                // mid-substep), and the rows keep engaging per-pass from the
+                // rate predicate regardless.
+                let rowl = Vec.filled<u64>(nh, 0u64)
+                let n_atb = 0u64
+                let owned_prev = false
+                // The SPATIAL face: any limited hinge whose axis is
+                // non-parallel to the FIRST limited hinge's axis marks the
+                // component spatial (the measured single-contact instability
+                // class - see the RB_VDIV_AXROW_MIN_ACTIVE record).
+                let spatial = false
+                let ref_axis = v3(0.0f32, 0.0f32, 0.0f32)
+                let have_ref = false
+                let api = 0u64
+                while api < nh {
+                    let aj = w.joints[row_list[api]]
+                    if aj.has_limits {
+                        if rb_hinge_at_bound(w, aj) { n_atb = n_atb + 1u64 }
+                        if rb_hinge_limit_active(w, aj) { rowl[api] = 1u64 }
+                        if limit_own[row_list[api]] == 1u64 { owned_prev = true }
+                        if !have_ref {
+                            ref_axis = aj.axis
+                            have_ref = true
+                        } else {
+                            let ad = std.f32.abs(v3_dot(ref_axis, aj.axis))
+                            if ad < 0.999999f32 { spatial = true }
+                        }
+                    }
+                    api = api + 1u64
+                }
+                // TWO-BRANCH gate (the measured stability boundary):
+                //   (i)  n_atb >= MIN - the multi-bound fight condition
+                //        (any axis layout);
+                //   (ii) spatial && n_atb >= 1 - the distinct-axis class,
+                //        where the SINGLE-contact kill cycle already gains
+                //        (MEASURED: the planar stable zone holds max_atb=1
+                //        and stays finite on the sequential path; the
+                //        alternating-axis chain explodes from its first
+                //        contact). owned_prev keeps the regime sticky for
+                //        the substep (a rate dip must not re-arm the
+                //        injecting kill mid-substep).
+                let regime = (n_atb >= RB_VDIV_AXROW_MIN_ACTIVE) || (spatial && (n_atb >= 1u64)) || owned_prev
+                if !regime {
+                    // Gate miss + not yet owned: no rows - the sequential
+                    // kill path handles the component verbatim (bit-identical).
+                    let cpi = 0u64
+                    while cpi < nh {
+                        rowl[cpi] = 0u64
+                        cpi = cpi + 1u64
+                    }
+                }
                 let dir = Vec.new<Vec3>()
                 let cls = Vec.new<u64>()
                 let e0l = Vec.new<u64>()
@@ -5463,6 +5632,8 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                 let Lg = Vec.new<Vec3>()
                 let Ag0 = Vec.new<Vec3>()
                 let Ag1 = Vec.new<Vec3>()
+                let jxl = Vec.new<u64>()
+                let axl = Vec.new<u64>()
                 let gli = 0u64
                 while gli < nh {
                     let j = w.joints[row_list[gli]]
@@ -5482,6 +5653,8 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                         Lg.push(dx)
                         Ag0.push(v3_cross(ra, dx))
                         Ag1.push(v3_cross(rb, dx))
+                        jxl.push(row_list[gli])
+                        axl.push(0u64)
                         ri2 = ri2 + 1u64
                     }
                     // Angular rows: the tangent basis (slots 3/4); the
@@ -5504,10 +5677,32 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                         Lg.push(v3(0.0f32, 0.0f32, 0.0f32))
                         Ag0.push(ngt)
                         Ag1.push(ngt)
+                        jxl.push(row_list[gli])
+                        axl.push(0u64)
                         ai = ai + 1u64
+                    }
+                    // The axial limit-stop row (row candidates only; the
+                    // regime pre-pass above decided rowl). Slot marker 6 = no
+                    // accumulator lane; the cls-2 application branch below
+                    // delivers it as a pure couple along the hinge axis.
+                    if rowl[gli] == 1u64 {
+                        dir.push(j.axis)
+                        cls.push(2u64)
+                        e0l.push(j.a)
+                        e1l.push(e1)
+                        slotl.push(6u64)
+                        r0l.push(v3(0.0f32, 0.0f32, 0.0f32))
+                        r1l.push(v3(0.0f32, 0.0f32, 0.0f32))
+                        Lg.push(v3(0.0f32, 0.0f32, 0.0f32))
+                        let ngt_ax = v3_scale(j.axis, -1.0f32)
+                        Ag0.push(ngt_ax)
+                        Ag1.push(ngt_ax)
+                        jxl.push(row_list[gli])
+                        axl.push(1u64)
                     }
                     gli = gli + 1u64
                 }
+                let m = dir.len()
                 // Dense K (the block sweep's four shared-endpoint terms
                 // verbatim; sleeping endpoints contribute ZERO - the
                 // component gate already requires awake members, the check
@@ -5629,13 +5824,22 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                         // pure-torque -e0/+e1; awake-gated, sentinel-checked).
                         let app_i = 0u64
                         while app_i < m {
-                            let jidx = row_list[app_i / 5u64]
+                            // R156+: the per-row joint map (jxl) replaces the
+                            // fixed 5-rows-per-hinge division - the axial
+                            // limit-stop rows interleave. Axial rows carry NO
+                            // accumulator lane (slot marker 6): the stop is
+                            // applied without a lam write (the phase-4 kill
+                            // never accumulated one either).
+                            let jidx = jxl[app_i]
                             let slot = slotl[app_i]
-                            let lam_old = w.joints[jidx].lam[slot]
+                            let is_ax = axl[app_i]
+                            let lam_old = if is_ax == 0u64 { w.joints[jidx].lam[slot] } else { 0.0f32 }
                             let lam_new = lam_old + x[app_i]
                             let dlt = lam_new - lam_old
                             if (dlt != 0.0f32) && (std.f32.abs(dlt) >= RB_BLOCK_DELTA_EPS) {
-                                w.joints[jidx].lam[slot] = lam_new
+                                if is_ax == 0u64 {
+                                    w.joints[jidx].lam[slot] = lam_new
+                                }
                                 if cls[app_i] == 2u64 {
                                     // ANGULAR row: pure-torque application
                                     // (the block sweep's cls-2 branch verbatim:
@@ -5684,6 +5888,27 @@ fn rb_hinge_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut 
                         while ski < hi {
                             chain_skip[members[ski]] = 1u64
                             ski = ski + 1u64
+                        }
+                        // R156+ LIMIT-OWNERSHIP marking: when the regime
+                        // gate fired this pass, the direct lane owns the
+                        // component's WHOLE limit face for the rest of the
+                        // substep -
+                        // every LIMITED hinge of the component is marked and
+                        // phase 4's sequential kill stands down for it (the
+                        // injector removed; the per-pass active-set rows own
+                        // engagement). Sticky per substep: the map is never
+                        // cleared here, so a later pass whose active count
+                        // dips below the gate keeps the suppression (the
+                        // rows re-engage per-pass from actl regardless).
+                        if regime {
+                            let lmi = 0u64
+                            while lmi < row_list.len() {
+                                let lmj = row_list[lmi]
+                                if w.joints[lmj].has_limits {
+                                    limit_own[lmj] = 1u64
+                                }
+                                lmi = lmi + 1u64
+                            }
                         }
                     }
                 }
@@ -12495,8 +12720,14 @@ fn rb_spring_bias_pass(mut w: RigidWorld, dt: f32) {
 // impulse -lambda*dir on a and +lambda*dir on b gives C_new = C -
 // lambda*k_ang, lambda = C/k_ang. `dt` enters the B13 lanes only (spring
 // augmented mass, motor impulse cap); the rigid rows never read it.
+// `limit_owned` (R156+): when TRUE the B13 limit velocity kills below STAND
+// DOWN for this joint - the banded lane's axial limit-stop rows own the
+// limit face for this substep (the component's multi-bound/spatial gate
+// fired; the sequential kill's neighbor-injection into the shared body's
+// adjacent hinge rows is the divergence mechanism the rows replace). The
+// motor row still runs. Gate miss = FALSE = the shipped kill verbatim.
 // Returns true iff any accumulator moved (the early-exit contract).
-fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32) -> bool {
+fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: bool) -> bool {
     let j = w.joints[ji]
     let ba0 = w.bodies[j.a]
     let awake_a = !ba0.sleeping
@@ -12788,7 +13019,18 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32) -> bool {
     // the angle - the iteration cost is documented in the B13 block). The
     // position pass carries the angle back inside the bounds (no energy
     // injected there). ---
-    if j.has_limits {
+    // R156+: the limit-ownership stand-down. When the banded lane's axial
+    // limit-stop rows own this joint's limit face (limit_owned - the
+    // multi-active gate fired for its component this substep), the
+    // sequential kill below MUST NOT run: it preserves its OWN joint's
+    // anchor readouts but injects a p2p violation into the NEIGHBOR hinge's
+    // rows on the shared body (the lever arms differ by the body spacing),
+    // and re-converging that injection every pass re-excites the limit-
+    // active hinge's axial rate - the kill<->solve cycle that gains under
+    // multi-active excitation (the divergence class). The direct lane's
+    // per-pass active-set rows land the stop simultaneously instead. Gate
+    // miss = limit_owned false = the shipped sequential kill verbatim.
+    if j.has_limits && (!limit_owned) {
         let ba = w.bodies[j.a]
         // Side b's LIVE orientation (a sleeping side keeps its orientation -
         // the frozen-anchor semantics govern impulse shares, not the angle

@@ -5428,6 +5428,126 @@ static int nh3d_slot_upload(const Nh3dHost *h, const uint8_t *px, uint32_t w, ui
     return 1;
 }
 
+/// Arc C seam (post-R155 mipgen consumption): upload ONE FULL mipmap chain
+/// (level 0 + generated levels 1..nlevels-1) into a fresh RGBA8Unorm
+/// CopyDst|TextureBinding texture with mipLevelCount = nlevels. See
+/// render3d_common.h's "FULL MIPMAP-CHAIN UPLOAD" section for the full
+/// contract (payload shape, derived dimensions, validation battery, staging
+/// layout, neutrality). The dimension derivation MIRRORS gltf_tex_mips'
+/// floor-halving chain shape exactly ((w/2, h/2) integer division; a 1-px
+/// axis terminates the chain), so an import-side GltfTex record's chain
+/// crosses byte-for-byte: level k's pixels land in subresource mipLevel k.
+/// Every level's staging rows are expanded into ONE buffer with the
+/// structural 256-alignment (the nh3d_slot_upload errrow discipline - an
+/// unaligned bytesPerRow is the FATAL Path-B abort class); per-level staging
+/// offsets are therefore themselves 256-aligned (the copy-offset alignment
+/// requirement rides along). ONE encoder + ONE submit + poll carries all
+/// level copies (a single atomic upload - the queue-ordering trap does not
+/// apply). Plain creation-error class (NULL fails closed; NO counter-gate -
+/// the nh3d_slot_upload / round-104 BiasU precedent). Returns 1 on success
+/// (the out entries hold the new texture/view; the CALLER owns releasing them
+/// on a later failure); 0 on ANY refusal/failure (both out entries untouched).
+int nh3d_upload_atlas_chain(const Nh3dHost *h, const uint8_t *px, uint64_t px_len,
+                            uint32_t w, uint32_t hgt, uint32_t nlevels,
+                            WGPUTexture *out_tex, WGPUTextureView *out_view) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 0;
+    if (px == NULL || out_tex == NULL || out_view == NULL) return 0;
+    if (w == 0 || hgt == 0) return 0;
+    // Size-overflow guard: w*hgt*4 must stay inside the u32 byte-count domain
+    // (nh3d_set_slot_texture's shape - both dimensions are u32).
+    if ((uint64_t)w * (uint64_t)hgt > (0xFFFFFFFFull - 3ull) / 4ull) return 0;
+    if (nlevels == 0 || nlevels > NH3D_CHAIN_MAX_LEVELS) return 0;
+    // Derive the floor-halving dimension chain + the raw/staging layouts;
+    // reject when the chain cannot halve nlevels-1 times (a 1-px axis
+    // terminates earlier - the gltf_tex_mips contract mirrored).
+    uint32_t lw[NH3D_CHAIN_MAX_LEVELS];
+    uint32_t lh[NH3D_CHAIN_MAX_LEVELS];
+    uint32_t lbpr[NH3D_CHAIN_MAX_LEVELS];
+    uint64_t lraw[NH3D_CHAIN_MAX_LEVELS];
+    uint64_t lstage[NH3D_CHAIN_MAX_LEVELS];
+    uint64_t raw_total = 0;
+    uint64_t stage_total = 0;
+    uint32_t cw = w;
+    uint32_t ch = hgt;
+    for (uint32_t k = 0; k < nlevels; k++) {
+        if (k > 0) {
+            cw = cw / 2u;
+            ch = ch / 2u;
+            if (cw == 0 || ch == 0) return 0;   // chain terminated early
+        }
+        lw[k] = cw;
+        lh[k] = ch;
+        lraw[k] = raw_total;
+        raw_total += (uint64_t)cw * (uint64_t)ch * 4u;
+        uint32_t ab = ((uint64_t)cw * 4u + NH3D_COPY_BYTES_PER_ROW_ALIGN - 1u) / NH3D_COPY_BYTES_PER_ROW_ALIGN * NH3D_COPY_BYTES_PER_ROW_ALIGN;
+        lbpr[k] = ab;
+        lstage[k] = stage_total;
+        stage_total += (uint64_t)ab * (uint64_t)ch;
+    }
+    // EXACT-size validation: a wrong nlevels or a truncated/extended buffer
+    // refuses closed BEFORE any GPU work (the caller builds the concatenation,
+    // so the derived total is the ground truth).
+    if (raw_total != px_len) return 0;
+    // Step 1: the multi-level texture (mipLevelCount = nlevels).
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = (WGPUExtent3D){ .width = w, .height = hgt, .depthOrArrayLayers = 1 };
+    td.mipLevelCount = nlevels;
+    td.format = WGPUTextureFormat_RGBA8Unorm;
+    td.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    WGPUTexture tex = wgpuDeviceCreateTexture(h->device, &td);
+    if (tex == NULL) return 0;
+    // Step 2: the single aligned staging buffer (CopySrc|CopyDst - the
+    // house queue-write-target rule).
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = stage_total;
+    bd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer buf = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (buf == NULL) { wgpuTextureRelease(tex); return 0; }
+    uint8_t *stage = (uint8_t *)malloc((size_t)stage_total);
+    if (stage == NULL) { wgpuBufferRelease(buf); wgpuTextureRelease(tex); return 0; }
+    for (uint32_t j = 0; j < nlevels; j++) {
+        for (uint32_t y = 0; y < lh[j]; y++) {
+            memcpy(stage + (size_t)lstage[j] + (size_t)y * (size_t)lbpr[j],
+                   px + (size_t)lraw[j] + (size_t)y * (size_t)lw[j] * 4u,
+                   (size_t)lw[j] * 4u);
+        }
+    }
+    wgpuQueueWriteBuffer(h->queue, buf, 0, stage, (size_t)stage_total);
+    free(stage);
+    // Step 3: ONE encoder carrying every level's subresource copy (dst.mipLevel
+    // = k; extent = the level's own dimensions; src offset/bpr/rpr = the
+    // level's aligned staging slice). The enc NULL check is defensive (the
+    // slot-upload precedent omits it; a NULL encoder deref inside the copy is
+    // a hard crash - the abort-trap discipline prefers the branch).
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) { wgpuBufferRelease(buf); wgpuTextureRelease(tex); return 0; }
+    for (uint32_t j = 0; j < nlevels; j++) {
+        WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        src.buffer = buf;
+        src.layout.offset = lstage[j];
+        src.layout.bytesPerRow = lbpr[j];
+        src.layout.rowsPerImage = lh[j];
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = tex;
+        dst.mipLevel = j;
+        WGPUExtent3D extent = { .width = lw[j], .height = lh[j], .depthOrArrayLayers = 1 };
+        wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &extent);
+    }
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    wgpuBufferRelease(buf);
+    // Step 4: the WHOLE-texture view (all levels - a NULL descriptor covers
+    // the full resource, mip levels included).
+    WGPUTextureView view = wgpuTextureCreateView(tex, NULL);
+    if (view == NULL) { wgpuTextureRelease(tex); return 0; }
+    *out_tex = tex;
+    *out_view = view;
+    return 1;
+}
+
 /// Arc C part 11: rebuild EVERY live bind group that captures a slot view
 /// (g_3d_bg / g_3d_bg1 / g_3d_pbgb / g_3d_pbgb1) AFTER the caller swapped the
 /// per-kind slot VIEW globals - the rebind helpers read the views LIVE, so the

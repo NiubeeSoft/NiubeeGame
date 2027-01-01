@@ -704,6 +704,40 @@ namespace scene.editor
 // Scenarios BR/BS/BT witness the tree/props/timeline drags (continuous
 // mapping, clamps, tap fall-through, acc mirror, focus, mid-play exemption,
 // small-seed fail-closed, determinism).
+//
+// SCROLLBAR GRAB-HIGHLIGHT (Arc D deepening part 36): the visual affordance
+// the part-35 thumb-drag gesture deferred ("mid-drag thumb tint / ghost
+// track marker" - the gap-list #1 post-R155). While an SBTHUMB drag is LIVE,
+// the dragged pane's thumb paints in a brighter slate (SBGRB 140,155,185 -
+// a luminance lift of the resting SBTHB 95,105,125, ONE tint across all
+// three bars) so the user sees WHICH thumb they are grabbing while it moves
+// under the cursor; the gesture ends (dragup / tap fall-through / cancel)
+// and the thumb returns to SBTHB on the very next frame. THE WIRING:
+// SeDragPreview (render.blood's Copy POD, the part-19 drag-preview channel)
+// gains ONE field - `pane` - and se_drg_preview carries the SBTHUMB kind
+// through it (active + kind + pane, the whole signal; the scroll offset
+// itself rides the app's scroll mirrors, NOT the preview struct); se_r_tree /
+// se_r_props gain the dprev parameter (se_r_timeline already carried it) and
+// each bar paint gates its thumb color through render.blood's se_sb_grabbed
+// triple predicate (active AND kind == SE_DRAG_KIND_SBTHUMB AND pane match -
+// nested ifs, fail-closed). DESIGN DECISION (documented): THUMB TINT, not a
+// ghost track marker - the standard scrollbar idiom, the cleanest fit for
+// the paint layer (one color swap at the existing thumb rect, no new
+// geometry), and the tint FOLLOWS the moving thumb (the grab-offset feedback
+// R155 landed reads as one coherent gesture). CROSS-PANE ISOLATION: the
+// element-wise pane gate tints ONLY the dragged bar (the BS/BT witnesses'
+// shape extended to the highlight - one pane's drag never leaks into
+// another's thumb). NEUTRALITY BY CONSTRUCTION: the predicate's active gate
+// keeps EVERY non-drag frame byte-identical (the resting thumb keeps SBTHB;
+// the HEAD-vs-current binary diffs on representative non-drag scenarios -
+// including other-kind ACTIVE drags, whose previews were already active -
+// prove it empirically); the only frames that differ are SBTHUMB-live
+// frames (the feature). MID-PLAY: pure view state (the drag exemption R155
+// landed covers it) - the highlight paints identically mid-play (the
+// bw_playmid run witnesses it). DOC NEUTRALITY: every run saves
+// byte-identically. Scenarios BU/BV/BW witness the tree/props/timeline
+// highlights (start/mid/end lifecycle, cross-pane isolation, mid-play
+// exemption, determinism).
 
 @derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
 
@@ -4785,7 +4819,10 @@ fn se_blend_drag_target(edge: u64, base_start: f32, base_dur: f32, new_time: f32
 /// frame stays byte-identical (the additive-witness contract). Pure over its
 /// input.
 fn se_drg_preview(d: DragState) -> SeDragPreview {
-    let p = SeDragPreview { active: false, kind: SE_DRAG_KIND_NONE, blend_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, key_t: 0.0f32, side: SE_HEDIT_SIDE_OUT, p_dx: 0.0f32, p_dy: 0.0f32, p_key_t: 0.0f32, clip_i: 0u64, trk_i: 0u64 }
+    // Part 36: `pane` defaults to SE_PANE_COUNT - the fail-closed sentinel
+    // (out of every bar's pane range), so no bar paint ever matches an
+    // un-captured preview; only the SBTHUMB arm below sets it.
+    let p = SeDragPreview { active: false, kind: SE_DRAG_KIND_NONE, pane: niubee.runtime.SE_PANE_COUNT, blend_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, key_t: 0.0f32, side: SE_HEDIT_SIDE_OUT, p_dx: 0.0f32, p_dy: 0.0f32, p_key_t: 0.0f32, clip_i: 0u64, trk_i: 0u64 }
     if d.active && (d.kind == SE_DRAG_KIND_BLENDEDGE || d.kind == SE_DRAG_KIND_BLENDBODY) {
         p.active = true
         p.kind = d.kind
@@ -4818,6 +4855,21 @@ fn se_drg_preview(d: DragState) -> SeDragPreview {
         p.p_key_t = d.p_key_t
         p.clip_i = d.p_clip_i
         p.trk_i = d.p_trk_i
+    }
+    if d.active && d.kind == SE_DRAG_KIND_SBTHUMB {
+        // Part 36 (the R155 gesture's deferred visual affordance): the
+        // SBTHUMB kind rides into the preview as a PURE view-state flag -
+        // active + kind + the grabbed bar's pane id (DragState.pane, captured
+        // at START). The three scrollbar paints gate their grab-highlight
+        // tint on it element-wise (render.blood's se_sb_grabbed), so the
+        // dragged thumb lifts to the brighter SBGRB slate WHILE the gesture
+        // is live and every other frame - including the other two panes'
+        // thumbs mid-drag - stays byte-identical. No provisional-value
+        // payload: the scroll offset itself rides the app's scroll mirrors
+        // (the live-scroll feedback R155 landed), not this struct.
+        p.active = true
+        p.kind = d.kind
+        p.pane = d.pane
     }
     return p
 }

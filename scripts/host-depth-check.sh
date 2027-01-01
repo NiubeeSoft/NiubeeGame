@@ -2692,6 +2692,11 @@ cat > "$WORK/hd_check.c" << 'CEOF'
 
 extern int nh_init_offscreen(int w, int h);
 extern int nh_upload_atlas(const uint8_t *px, uint32_t w, uint32_t h);
+// Arc C seam (post-R155 mipgen consumption): the FULL mipmap-chain upload
+// (level 0 + generated levels 1..nlevels-1 concatenated; floor-halving dims
+// derived host-side; EXACT payload-size validation). See render3d_common.h's
+// FULL MIPMAP-CHAIN UPLOAD section.
+extern int nh_upload_atlas_mips(const uint8_t *px, size_t px_len, uint32_t w, uint32_t h, uint32_t nlevels);
 extern void nh_set_gi(float amb);
 extern int nh_composite(void);
 extern int nh_copy_pixels(uint8_t *dst, size_t n);
@@ -14668,6 +14673,237 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKM9 emission zero restore rc");
     CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKM9 unlit off restore rc");
     CHECK(nh3d_error_gen() == skmgen0, "SKM9 error counter unchanged across the whole section");
+
+    // SECTION MI (Arc C seam / post-R155 mipgen consumption): HOST upload-lane
+    // MIPMAP CHAIN consumption - the import arc's R155 artifacts (GltfTex.mips
+    // + gltf_sampler_mip_pair) crossed the FFI boundary WHOLE for the first
+    // time: nh_upload_atlas_mips uploads level 0 + the generated levels into
+    // ONE multi-level texture (mipLevelCount = nlevels, every level its own
+    // subresource), which makes the part-13 sampler pair's mipmapFilter
+    // MEANINGFUL (inert on single-level textures - the part-13 P0 mip-inert
+    // probe). CARRIER: UNLIT (the early return sits BEFORE the shadow sample
+    // AND the ambient term) + white albedo + zero emission + white-default
+    // slots -> out = raw atlas texel EXACTLY (the SA-section carrier
+    // discipline; shadow-state-independent). SCENE: clip-space quads under
+    // the standing identity view-proj (mavid) whose UVs span [0, S] across
+    // the 64px width - S = 8 gives EXACTLY 8.0 texels/px (LOD = log2(8) =
+    // 3.0, integer-exact in f32) and S = 9.5137 gives LOD ~= 3.25 (the
+    // fractional-LOD pair regime). ORACLE DESIGN: HAND-BUILT SOLID-COLOR
+    // chains (per-level distinct colors) - any within-level tap returns the
+    // level's own color, so every oracle is convention-independent (the
+    // backend's half-texel LINEAR finding cannot move a probe; only the
+    // ACROSS-level selection/blend matters). ORDERING: every upload is
+    // followed by a rebuild-forcing sampler set BEFORE its draws (the
+    // nh_upload_atlas ordering discipline - the upload replaces the atlas
+    // view WITHOUT a bind-group rebuild). Runs LAST (R101-R117 neutrality
+    // convention); the terminal hygiene restores the standing tile atlas.
+    int migen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    CHECK(nh3d_shadow_set_light_3d(madeflight) == 0, "MI0 shadow light reset rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MI0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MI0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "MI0 unlit ON (the witness carrier) rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MI0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MI0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MI0 occ strength default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MI0 slot MR clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MI0 slot NRM clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MI0 slot OCC clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MI0 slot EMI clear rc");
+    // The witness quads (stride-32: pos3 nrm3 uv2; the SAME clip-space
+    // geometry as maquad - vertices +-1, z = 0.5, identity m, +Z normals).
+    // miq8:   u spans [0, 8]      -> 8.0 texels/px -> LOD = 3.0 EXACT.
+    // miq325: u spans [0, 9.5137] -> ~9.51 texels/px -> LOD ~= 3.25.
+    static const float miq8[4 * 8] = {
+        -1.0f,  1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f,
+         1.0f,  1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  8.0f, 0.0f,
+         1.0f, -1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  8.0f, 1.0f,
+        -1.0f, -1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f,
+    };
+    static const float miq325[4 * 8] = {
+        -1.0f,  1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f,
+         1.0f,  1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  9.5137f, 0.0f,
+         1.0f, -1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  9.5137f, 1.0f,
+        -1.0f, -1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f,
+    };
+    #define MI_DRAW(quad) \
+        nh3d_draw_mesh_list_3d((quad), 4, maiidx, 6, mavo, mavn, maioff, macnt, 1, \
+                               mavid, malA, 0.5f, 1)
+    // Solid-level fill helper (n pixels of one RGBA color, row-major; a MACRO
+    // - nested function definitions are not allowed here).
+    #define MI_FILL(p, n, r, g, b) \
+        do { for (int i = 0; i < (n); i++) { (p)[(size_t)i * 4] = (r); (p)[(size_t)i * 4 + 1] = (g); (p)[(size_t)i * 4 + 2] = (b); (p)[(size_t)i * 4 + 3] = 255; } } while (0)
+    // Chain A: four solid levels - 64 RED / 32 GREEN / 16 BLUE / 8 YELLOW
+    // (21760 bytes = 16384 + 4096 + 1024 + 256; the core derives the
+    // floor-halving dims and validates the EXACT total).
+    static uint8_t mich_a[21760];
+    {
+        uint8_t *p = mich_a;
+        MI_FILL(p, 64 * 64, 255, 0, 0);     p += 64 * 64 * 4;
+        MI_FILL(p, 32 * 32, 0, 255, 0);     p += 32 * 32 * 4;
+        MI_FILL(p, 16 * 16, 0, 0, 255);     p += 16 * 16 * 4;
+        MI_FILL(p, 8 * 8, 255, 255, 0);
+    }
+    // Chain B: five solid levels - 64 RED / 32 GREEN / 16 BLUE / 8 BLACK /
+    // 4 WHITE (21824 bytes; the pair-discrimination chain: adjacent levels
+    // 3/4 are the two blend endpoints).
+    static uint8_t mich_b[21824];
+    {
+        uint8_t *p = mich_b;
+        MI_FILL(p, 64 * 64, 255, 0, 0);     p += 64 * 64 * 4;
+        MI_FILL(p, 32 * 32, 0, 255, 0);     p += 32 * 32 * 4;
+        MI_FILL(p, 16 * 16, 0, 0, 255);     p += 16 * 16 * 4;
+        MI_FILL(p, 8 * 8, 0, 0, 0);         p += 8 * 8 * 4;
+        MI_FILL(p, 4 * 4, 255, 255, 255);
+    }
+    // MI1. CHAIN UPLOAD + EXACT LOD SELECTION (the crux): the 4-level chain
+    // uploads (rc 1); the 9984 bridge (NEAREST_MIPMAP_NEAREST -> the
+    // (Nearest, Nearest) pair) selects level 3 at EVERY pixel of the LOD-3.0
+    // quad -> the probes read YELLOW (255,255,0) EXACTLY (BGRA byte order:
+    // B=0 G=255 R=255). Probe placement >= 4px inside the edges (the
+    // derivative helper quads at the border cannot move a solid-level read).
+    CHECK(nh_upload_atlas_mips(mich_a, sizeof(mich_a), 64, 64, 4) == 1, "MI1 chain upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9984, 9985) == 0, "MI1 sampler bridge rc");
+    static uint8_t mifr1[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq8) == 0, "MI1 draw rc");
+        CHECK(nh_composite() == 0, "MI1 composite");
+        CHECK(nh_copy_pixels(mifr1, (size_t)(W * H * 4)) == 0, "MI1 copy");
+        CHECK(UPXC(mifr1, 4, 4, 2) == 255 && UPXC(mifr1, 4, 4, 1) == 255 && UPXC(mifr1, 4, 4, 0) == 0 &&
+              UPXC(mifr1, 32, 32, 2) == 255 && UPXC(mifr1, 32, 32, 1) == 255 && UPXC(mifr1, 32, 32, 0) == 0 &&
+              UPXC(mifr1, 59, 59, 2) == 255 && UPXC(mifr1, 59, 59, 1) == 255 && UPXC(mifr1, 59, 59, 0) == 0,
+              "MI1 LOD-selection EXACT: the minified region samples level 3 YELLOW (not level 0)");
+    }
+    // MI1 CONTROL (the neutrality twin): level 0 ALONE through the UNCHANGED
+    // nh_upload_atlas under the SAME enums - mipLevelCount 1 -> the
+    // mipmapFilter/minFilter are INERT (the part-13 P0 mip-inert probe
+    // mirrored) -> the probes read RED (255,0,0) EXACTLY; the two frames
+    // DIFFER (the teeth: a dropped chain upload collapses them identical).
+    static uint8_t mich_l0[64 * 64 * 4];
+    MI_FILL(mich_l0, 64 * 64, 255, 0, 0);
+    CHECK(nh_upload_atlas(mich_l0, 64, 64) == 1, "MI1 control single-level upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9984, 9985) == 0, "MI1 control sampler rc");
+    static uint8_t mifr1c[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq8) == 0, "MI1 control draw rc");
+        CHECK(nh_composite() == 0, "MI1 control composite");
+        CHECK(nh_copy_pixels(mifr1c, (size_t)(W * H * 4)) == 0, "MI1 control copy");
+        CHECK(UPXC(mifr1c, 4, 4, 2) == 255 && UPXC(mifr1c, 4, 4, 1) == 0 && UPXC(mifr1c, 4, 4, 0) == 0 &&
+              UPXC(mifr1c, 32, 32, 2) == 255 && UPXC(mifr1c, 32, 32, 1) == 0 && UPXC(mifr1c, 32, 32, 0) == 0 &&
+              UPXC(mifr1c, 59, 59, 2) == 255 && UPXC(mifr1c, 59, 59, 1) == 0 && UPXC(mifr1c, 59, 59, 0) == 0,
+              "MI1 control TEETH: single-level reads level 0 RED under the SAME mipmap enums (inertness)");
+        int mi1d = 0;
+        for (size_t k = 0; k < sizeof(mifr1); k++) { if (mifr1[k] != mifr1c[k]) mi1d++; }
+        printf("[hdcheck] MI1 chain-vs-single framediff=%d\n", mi1d);
+        CHECK(mi1d > 0, "MI1 the chain frame DIFFERS from the single-level control (levels consumed)");
+    }
+    // MI2. PAIR DISCRIMINATION (the mipmapFilter is consumed): chain B (5
+    // levels; L3 BLACK / L4 WHITE) + the LOD~=3.25 quad. Under 9984 (NEAREST
+    // across levels) the selection rounds to level 3 -> BLACK (0,0,0) EXACTLY;
+    // under 9987 (LINEAR across levels) the probe BLENDS levels 3/4 by the
+    // fractional weight -> strictly INTERMEDIATE (neither endpoint; the exact
+    // blend byte carries the backend's convention - the band is the
+    // convention-independent claim). The two frames DIFFER (the teeth: a
+    // broken pair mapping collapses them identical).
+    CHECK(nh_upload_atlas_mips(mich_b, sizeof(mich_b), 64, 64, 5) == 1, "MI2 chain upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9984, 9985) == 0, "MI2 nearest bridge rc");
+    static uint8_t mifr2n[W * H * 4], mifr2l[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq325) == 0, "MI2 nearest draw rc");
+        CHECK(nh_composite() == 0, "MI2 nearest composite");
+        CHECK(nh_copy_pixels(mifr2n, (size_t)(W * H * 4)) == 0, "MI2 nearest copy");
+        CHECK(UPXC(mifr2n, 4, 4, 2) == 0 && UPXC(mifr2n, 4, 4, 1) == 0 && UPXC(mifr2n, 4, 4, 0) == 0 &&
+              UPXC(mifr2n, 32, 32, 2) == 0 && UPXC(mifr2n, 32, 32, 1) == 0 && UPXC(mifr2n, 32, 32, 0) == 0 &&
+              UPXC(mifr2n, 59, 59, 2) == 0 && UPXC(mifr2n, 59, 59, 1) == 0 && UPXC(mifr2n, 59, 59, 0) == 0,
+              "MI2 NEAREST-across-levels EXACT: fractional LOD 3.25 rounds to level 3 BLACK");
+    }
+    {
+        CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9987, 9985) == 0, "MI2 linear bridge rc");
+        CHECK(MI_DRAW(miq325) == 0, "MI2 linear draw rc");
+        CHECK(nh_composite() == 0, "MI2 linear composite");
+        CHECK(nh_copy_pixels(mifr2l, (size_t)(W * H * 4)) == 0, "MI2 linear copy");
+        int mi2int = 1;
+        for (int y = 4; y <= 59; y += 1) {
+            for (int x = 4; x <= 59; x += 1) {
+                uint8_t rr = UPXC(mifr2l, x, y, 2);
+                uint8_t gg = UPXC(mifr2l, x, y, 1);
+                if (rr == 0 || rr == 255 || gg == 0 || gg == 255) { mi2int = 0; }
+            }
+        }
+        CHECK(mi2int, "MI2 LINEAR-across-levels: every interior pixel STRICTLY INTERMEDIATE (the blend is real, not an endpoint)");
+        int mi2d = 0;
+        for (size_t k = 0; k < sizeof(mifr2n); k++) { if (mifr2n[k] != mifr2l[k]) mi2d++; }
+        printf("[hdcheck] MI2 nearest-vs-linear framediff=%d linear-center=(%d,%d,%d)\n",
+               mi2d, UPXC(mifr2l, 32, 32, 2), UPXC(mifr2l, 32, 32, 1), UPXC(mifr2l, 32, 32, 0));
+        CHECK(mi2d > 0, "MI2 the NEAREST frame DIFFERS from the LINEAR frame (mipmapFilter consumed)");
+    }
+    // MI3. REJECTION BATTERY (fail-closed BEFORE any GPU work; the counter
+    // must not move): NULL px / zero dims / nlevels 0 / nlevels over the cap /
+    // a chain that cannot halve far enough (1-px axis; over-deep count) /
+    // short payload / long payload / the u32-domain overflow guard. Each
+    // refusal returns 0 with NO state mutation (the counter check covers the
+    // window; MI4's re-upload + redraw covers the behavioral side).
+    int migref = nh3d_error_gen();
+    static uint8_t mich_tiny[256];
+    CHECK(nh_upload_atlas_mips(NULL, 21760, 64, 64, 4) == 0, "MI3 NULL px refused");
+    CHECK(nh_upload_atlas_mips(mich_a, 21760, 0, 64, 4) == 0, "MI3 zero width refused");
+    CHECK(nh_upload_atlas_mips(mich_a, 21760, 64, 0, 4) == 0, "MI3 zero height refused");
+    CHECK(nh_upload_atlas_mips(mich_a, 21760, 64, 64, 0) == 0, "MI3 nlevels 0 refused");
+    CHECK(nh_upload_atlas_mips(mich_a, 21760, 64, 64, 33) == 0, "MI3 nlevels over cap refused");
+    CHECK(nh_upload_atlas_mips(mich_tiny, 256, 1, 64, 2) == 0, "MI3 unhalvable chain (1-px axis) refused");
+    CHECK(nh_upload_atlas_mips(mich_a, 21760, 64, 64, 8) == 0, "MI3 over-deep chain (8 levels on 64px) refused");
+    CHECK(nh_upload_atlas_mips(mich_a, 21759, 64, 64, 4) == 0, "MI3 short payload refused");
+    CHECK(nh_upload_atlas_mips(mich_a, 21761, 64, 64, 4) == 0, "MI3 long payload refused");
+    CHECK(nh_upload_atlas_mips(mich_a, 21760, 0x10000000u, 0x10000000u, 1) == 0, "MI3 u32-domain overflow refused");
+    CHECK(nh3d_error_gen() == migref, "MI3 refusals left the error counter unchanged");
+    // MI4. DETERMINISM + NEUTRALITY-BY-CONSTRUCTION: re-upload chain A +
+    // re-bridge + redraw BYTE-IDENTICAL to MI1's frame (no state drift across
+    // the battery); then nlevels == 1 over the level-0 slice ONLY (16384
+    // bytes) uploads through the SAME entry and renders BYTE-IDENTICALLY to
+    // the MI1 control (the degenerate single-level shape IS the legacy
+    // nh_upload_atlas shape - neutrality by construction).
+    CHECK(nh_upload_atlas_mips(mich_a, sizeof(mich_a), 64, 64, 4) == 1, "MI4 chain re-upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9984, 9985) == 0, "MI4 sampler re-bridge rc");
+    static uint8_t mifr4[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq8) == 0, "MI4 draw rc");
+        CHECK(nh_composite() == 0, "MI4 composite");
+        CHECK(nh_copy_pixels(mifr4, (size_t)(W * H * 4)) == 0, "MI4 copy");
+        int mi4d = 0;
+        for (size_t k = 0; k < sizeof(mifr1); k++) { if (mifr1[k] != mifr4[k]) mi4d++; }
+        printf("[hdcheck] MI4 determinism framediff=%d\n", mi4d);
+        CHECK(mi4d == 0, "MI4 determinism: re-upload + re-draw BYTE-IDENTICAL to MI1");
+    }
+    {
+        CHECK(nh_upload_atlas_mips(mich_a, 64 * 64 * 4, 64, 64, 1) == 1, "MI4 nlevels-1 upload rc");
+        CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9984, 9985) == 0, "MI4 nlevels-1 sampler rc");
+        CHECK(MI_DRAW(miq8) == 0, "MI4 nlevels-1 draw rc");
+        CHECK(nh_composite() == 0, "MI4 nlevels-1 composite");
+        CHECK(nh_copy_pixels(mifr4, (size_t)(W * H * 4)) == 0, "MI4 nlevels-1 copy");
+        int mi4n = 0;
+        for (size_t k = 0; k < sizeof(mifr1c); k++) { if (mifr1c[k] != mifr4[k]) mi4n++; }
+        printf("[hdcheck] MI4 nlevels-1-vs-control framediff=%d\n", mi4n);
+        CHECK(mi4n == 0, "MI4 NEUTRALITY: nlevels-1 through the chain entry == the legacy single-level frame BYTE-IDENTICALLY");
+    }
+    // MI5. RESTORE HYGIENE: the standing tile atlas back (re-upload + the
+    // rebuild-forcing sampler set + a tile-probe sanity draw) + the standing
+    // knob defaults + the counter STILL at the MI0 baseline.
+    static uint8_t mitl[256 * 256 * 4];
+    make_atlas(mitl);
+    CHECK(nh_upload_atlas(mitl, 256, 256) == 1, "MI5 atlas restore upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9985, 9985) == 0, "MI5 atlas restore sampler rc");
+    static uint8_t mifr5[W * H * 4];
+    {
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "MI5 restore draw rc");
+        CHECK(nh_composite() == 0, "MI5 restore composite");
+        CHECK(nh_copy_pixels(mifr5, (size_t)(W * H * 4)) == 0, "MI5 restore copy");
+        CHECK(UPXC(mifr5, 4, 4, 2) == 255 && UPXC(mifr5, 4, 4, 1) == 0 && UPXC(mifr5, 4, 4, 0) == 0 &&
+              UPXC(mifr5, 20, 4, 2) == 128 && UPXC(mifr5, 20, 4, 1) == 128 && UPXC(mifr5, 20, 4, 0) == 128,
+              "MI5 restore sanity: the standing tile atlas samples exactly (tile 0 RED / tile 2 GRAY)");
+    }
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MI5 unlit off restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MI5 emission zero restore rc");
+    CHECK(nh3d_error_gen() == migen0, "MI error counter unchanged across the whole section");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

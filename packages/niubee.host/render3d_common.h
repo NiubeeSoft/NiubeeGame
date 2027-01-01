@@ -1795,6 +1795,54 @@ int nh3d_set_material_occ_strength(const Nh3dHost *h, float strength);
 int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32_t w, uint32_t hgt);
 int nh3d_clear_slot_texture(const Nh3dHost *h, int kind);
 
+// ---- Arc C seam (post-R155 mipgen consumption): FULL MIPMAP-CHAIN UPLOAD ---
+// The import arc's R155 mipgen landed the chain as an IMPORT-SIDE artifact
+// (GltfTex.mips + gltf_sampler_mip_pair); this entry is the HOST upload-lane
+// consumption half: ONE call uploads level 0 AND every generated level into
+// a single RGBA8Unorm texture carrying mipLevelCount = nlevels, so the
+// sampler's mipmapFilter (wired since Arc C part 13 via the
+// (minFilter, mipmapFilter) pair mapping) becomes MEANINGFUL - the levels
+// exist to select between. Payload shape: `px` holds the CONCATENATED chain
+// - level 0 (w*hgt*4 bytes) followed by levels 1..nlevels-1 in descending
+// dimension order (the gltf_tex_mips convention: mips[0] = the FIRST
+// halving), each level row-major RGBA8 top-row-first. The per-level
+// dimensions are DERIVED host-side by floor-halving ((w/2, h/2) integer
+// division, mirroring gltf_tex_mips' chain shape exactly); the caller never
+// passes them. VALIDATION (fail-closed, rc 0 with NO GPU work and the out
+// entries untouched): NULL host/device/queue/px/out; w/hgt zero; the
+// w*hgt*4 u32-domain overflow guard (nh3d_set_slot_texture's shape);
+// nlevels outside [1, NH3D_CHAIN_MAX_LEVELS]; the chain unable to halve
+// nlevels-1 times (a 1-px axis terminates earlier - the same contract
+// gltf_tex_mips encodes); px_len NOT EXACTLY equal to the derived raw byte
+// total (a wrong nlevels or a truncated/extended buffer refuses closed).
+// LAYOUT: every level's staging rows are expanded into ONE staging buffer
+// with bytesPerRow rounded up to NH3D_COPY_BYTES_PER_ROW_ALIGN (256) - the
+// structural errrow-alignment discipline nh3d_slot_upload established (an
+// unaligned bytesPerRow is the FATAL Path-B abort class) - and each level's
+// staging offset is therefore itself a multiple of 256 (the copy-offset
+// alignment requirement rides along). Each level copies to its OWN subresource
+// (dst.mipLevel = k, extent = the level's own dimensions) through ONE encoder
+// + ONE submit + poll (the nh3d_slot_upload sequence; the queue-ordering trap
+// does not apply - this is a single atomic upload, not per-pixel-set pairs).
+// The texture usage is CopyDst|TextureBinding (the nh_upload_atlas /
+// nh3d_slot_upload triple); the view covers the WHOLE texture (all levels -
+// wgpuTextureCreateView(tex, NULL)). Plain creation-error class (NULL fails
+// closed; NO counter-gate - the nh3d_slot_upload / round-104 BiasU precedent).
+// Returns 1 on success (the out entries hold the new texture/view; the CALLER
+// owns releasing them on a later failure); 0 on ANY refusal/failure (both out
+// entries untouched). NEUTRALITY: nlevels == 1 degenerates to EXACTLY the
+// nh_upload_atlas single-level shape (one level, mipLevelCount 1, the same
+// usage/format/copy geometry) - a chain-less consumer is byte-identical by
+// construction. SAMPLER NOTE: this entry creates NO sampler - sampler
+// application stays the part-13 setter family's job (the per-host wrapper's
+// default LINEAR/LINEAR sampler mirrors nh_upload_atlas; the mipmapFilter
+// only becomes meaningful once levels exist, which is this entry's whole
+// contribution). Single-threaded-main assumption matches the lane.
+#define NH3D_CHAIN_MAX_LEVELS 32u
+int nh3d_upload_atlas_chain(const Nh3dHost *h, const uint8_t *px, uint64_t px_len,
+                            uint32_t w, uint32_t hgt, uint32_t nlevels,
+                            WGPUTexture *out_tex, WGPUTextureView *out_view);
+
 // ---- Arc C part 12: GPU TANGENT CONSUMPTION (NRM normal mapping) -----------
 // The import arc's top follow-up closed: "GPU tangent consumption - host
 // vertex-state work (stride-32 -> wider layout or side stream); mesh_flatten

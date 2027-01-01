@@ -11478,6 +11478,10 @@ echo "scenario BQ green (mid-play keyboard paging: tree pages 45 + timeline page
 #   - MID-GESTURE STATE (br_mid): the script ends between dragmove and
 #     dragup - the fine-grained form's purpose: the frame shows the thumb
 #     at the parked offset (y=71, scroll 5) with the gesture still armed.
+#     PART 36 FLIP: the armed gesture now paints the grab-highlight (the
+#     thumb band flips THUMB->GRAB, 1458 px - the ONLY pre-existing probe
+#     the feature flips; every post-drag/non-drag frame stays byte-
+#     identical - the BU/BV/BW scenarios + the neutrality battery pin it).
 #   - DRAG-UP (br_up): from a paged scroll 45, dragging the thumb UP (-27px)
 #     moves 45 -> 40 ("from=45 to=40"), the thumb top lands at y=260.
 #   - CLAMPS BOTH ENDS (br_clamptop / br_clampbot): a far-up drag from 45
@@ -11591,6 +11595,7 @@ def px(t, x, y):
     return (data[i + 2], data[i + 1], data[i])
 THUMB = (95, 105, 125)
 TRACK = (16, 17, 22)
+GRAB = (140, 155, 185)
 down = read_bmp(work + "/runBrDown/scene_editor.bmp")
 # CONTINUOUS DRAG-DOWN: scroll 10 -> thumb top 98 (44 + 297*10/55), bottom
 # 340 (98 + 243 - 1); the continuity pins above/below. GRAB-OFFSET
@@ -11603,10 +11608,13 @@ assert px(down, 274, 97) == TRACK, "BR: track missing above the dragged tree thu
 assert px(down, 274, 340) == THUMB, "BR: tree thumb bottom missing at y=340"
 assert px(down, 274, 341) == TRACK, "BR: track missing below the dragged tree thumb"
 # MID-GESTURE: the parked offset (scroll 5) -> thumb top 71 (44 + 297*5/55).
+# PART 36: the gesture is LIVE at the final frame, so the thumb paints the
+# grab-highlight tint (SBGRB) instead of the resting SBTHB - the deliberate
+# feature flip (the BU scenario witnesses the full lifecycle).
 mid = read_bmp(work + "/runBrMid/scene_editor.bmp")
-assert px(mid, 274, 71) == THUMB, "BR: mid-gesture thumb did not park at y=71 (scroll=5)"
+assert px(mid, 274, 71) == GRAB, "BR: mid-gesture thumb did not park at y=71 (scroll=5)"
 assert px(mid, 274, 70) == TRACK, "BR: track missing above the mid-gesture thumb"
-assert px(mid, 274, 313) == THUMB, "BR: mid-gesture thumb bottom missing at y=313"
+assert px(mid, 274, 313) == GRAB, "BR: mid-gesture thumb bottom missing at y=313"
 assert px(mid, 274, 314) == TRACK, "BR: track missing below the mid-gesture thumb"
 # DRAG-UP: from scroll 45, -27px -> 40; thumb top 260 (44 + 297*40/55).
 up = read_bmp(work + "/runBrUp/scene_editor.bmp")
@@ -11644,7 +11652,7 @@ sdrag = read_bmp(work + "/runBrSmallDrag/scene_editor.bmp")
 for yy in range(0, 588):
     for xx in range(0, 960):
         assert px(sctrl, xx, yy) == px(sdrag, xx, yy), "BR: small-run drag changed the content frame at (%d,%d)" % (xx, yy)
-print("br px ok (drag-down 0->5->10 thumb y=98..340 + grab-offset preserved; mid-gesture y=71..313; drag-up 45->40 y=260..502; top clamp y=44..286; bottom clamp y=341..583; mid-play y=71; small-seed bar-free + frames identical)")
+print("br px ok (drag-down 0->5->10 thumb y=98..340 + grab-offset preserved; mid-gesture y=71..313 GRAB-tinted (part 36); drag-up 45->40 y=260..502; top clamp y=44..286; bottom clamp y=341..583; mid-play y=71; small-seed bar-free + frames identical)")
 PYEOF
 python3 "$WORK/br_px.py" "$WORK"
 BRR_RC=$?
@@ -11653,7 +11661,7 @@ set -e
 # DETERMINISM: the br_down rerun byte-identical.
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/br_down.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBrDown2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/brdown2.out" 2>&1
 cmp "$WORK/runBrDown/scene_editor.bmp" "$WORK/runBrDown2/scene_editor.bmp" || { echo "FAIL: scenario BR BMP not deterministic across runs"; exit 1; }
-echo "scenario BR green (tree thumb-drag: continuous drag-down 0->5->10 with grab-offset preservation (thumb y=98..340), mid-gesture park y=71, drag-up 45->40 (y=260..502), clamps both ends (y=44 top / y=583 bottom-flush), tap fall-through (sel=8 row=8 byte-identical), accumulator mirror (wheel continues 10->11), mid-play exemption (zero refusals, doc-neutral save), small-seed fail-closed (norow + bar-free + frames identical), deterministic)"
+echo "scenario BR green (tree thumb-drag: continuous drag-down 0->5->10 with grab-offset preservation (thumb y=98..340), mid-gesture park y=71 grab-highlight-tinted (part 36), drag-up 45->40 (y=260..502), clamps both ends (y=44 top / y=583 bottom-flush), tap fall-through (sel=8 row=8 byte-identical), accumulator mirror (wheel continues 10->11), mid-play exemption (zero refusals, doc-neutral save), small-seed fail-closed (norow + bar-free + frames identical), deterministic)"
 
 # ---------------------------------------------------------------
 # Scenario BS (Arc D deepening part 35): PROPS-PANE THUMB-DRAG + the
@@ -11875,3 +11883,349 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bt_partial.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBtPartial2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/btpartial2.out" 2>&1
 cmp "$WORK/runBtPartial/scene_editor.bmp" "$WORK/runBtPartial2/scene_editor.bmp" || { echo "FAIL: scenario BT BMP not deterministic across runs"; exit 1; }
 echo "scenario BT green (timeline thumb-drag: partial 0->6 (thumb y=442..494, tree+props pinned), cap y=497..549 bottom-flush with grab-offset preserved, tap fall-through (seek t=2), mid-play exemption, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BU (Arc D deepening part 36): TREE-PANE GRAB-HIGHLIGHT LIFECYCLE
+# - the R155 gesture's deferred visual affordance ("mid-drag thumb tint",
+# the gap-list #1 post-R155). While an SBTHUMB drag is LIVE on the tree
+# pane, the thumb paints the brighter SBGRB slate (140,155,185 - a
+# luminance lift of the resting SBTHB 95,105,125) instead of SBTHB; the
+# gesture ending removes it on the very next frame. THE WIRING (the arc's
+# paint-layer change): SeDragPreview gains ONE field (`pane`) and
+# se_drg_preview carries the SBTHUMB kind through it (active + kind + pane -
+# the whole signal; the scroll offset rides the app's mirrors, NOT the
+# preview struct); se_r_tree/se_r_props gain the dprev parameter (the
+# timeline already carried it) and each bar paint gates its thumb color
+# through render.blood's se_sb_grabbed triple predicate (active AND kind ==
+# SE_DRAG_KIND_SBTHUMB AND pane match - nested ifs, fail-closed). DESIGN
+# DECISION (documented): THUMB TINT, not a ghost track marker - the standard
+# scrollbar idiom, the cleanest fit for the paint layer (one color swap at
+# the existing thumb rect, no new geometry), and the tint FOLLOWS the moving
+# thumb (the R155 grab-offset feedback reads as one coherent gesture).
+# SEED: seed_bl.json (100 flat roots - smax 55, thumb 243px cols 272..277,
+# span 297; dy=+27 moves EXACTLY +5 rows). RUNS:
+#   - START-SHOWS (bu_start): the script ends AT the drag START (zero-move
+#     press held) - the thumb at the BASELINE offset (y 44..286) paints
+#     GRAB (the highlight appears the instant the gesture arms, before any
+#     movement); ZERO SBTHB pixels remain in the bar column (the tint REPLACES
+#     the resting color, never stacks over it).
+#   - MID-PERSISTS (bu_mid): after one MOVE (scroll 5) the tint FOLLOWS the
+#     thumb to its parked position (y 71..313) - the highlight tracks the
+#     live geometry (the R155 feedback + the part-36 affordance as ONE
+#     gesture); track visible above (y 44..70) and below (y 314..583).
+#   - END-REMOVES (bu_end): the dragup closes the gesture - the final frame
+#     carries ZERO GRAB pixels ANYWHERE in the frame and the thumb rests at
+#     the parked offset (y 71..313) in SBTHB (the highlight dies with the
+#     gesture; the saved doc is untouched).
+#   - NON-DRAG CONTROL (bu_ctrl): a plain save frame (no gesture ever) -
+#     ZERO GRAB pixels ANYWHERE and the thumb at the baseline (y 44..286) in
+#     SBTHB (the neutrality contract INSIDE the scenario: the highlight is
+#     drag-only by construction - se_sb_grabbed's active gate).
+#   - DETERMINISM: the bu_mid rerun is byte-identical.
+# NEUTRALITY (the AK-flip battery, run OUT-OF-BAND against the HEAD binary):
+#   every non-drag frame is BYTE-IDENTICAL HEAD-vs-current (the six-scenario
+#   battery: base/page/all-bars/wheel+kbd-page/mid-play/post-drag frames);
+#   the ONLY differing frame shape is the SBTHUMB-live one, quantified here
+#   and in BV/BW (tree: EXACTLY 1458 flipped pixels, ALL thumb->grab, ALL
+#   inside the y 71..313 x 272..277 band - zero other pixels move).
+# TEETH (mutation targets, verified red-then-reverted): (1) disable the
+#   highlight paint (force se_sb_grabbed to return false) -> bu_start/bu_mid
+#   fire (ZERO GRAB pixels; the thumb stays SBTHB mid-drag - the pixel probe
+#   fires); (2) break the pane gate (se_sb_grabbed returns true on active +
+#   kind without the pane match) -> BV's isolation probe fires (the tree +
+#   timeline thumbs tint during a props drag - one pane's drag leaks into
+#   another's thumb). Restore -> green.
+# ---------------------------------------------------------------
+{ echo "dragdown 274 150"; } > "$WORK/bu_start.script"
+{ echo "dragdown 274 150"; echo "dragmove 274 177"; } > "$WORK/bu_mid.script"
+{ echo "dragdown 274 150"; echo "dragmove 274 177"; echo "dragup 274 177"; echo "save $WORK/runBuEnd/BU_END"; } > "$WORK/bu_end.script"
+{ echo "save $WORK/runBuCtrl/BU_CTRL"; } > "$WORK/bu_ctrl.script"
+mkdir -p "$WORK/runBuStart" "$WORK/runBuMid" "$WORK/runBuEnd" "$WORK/runBuCtrl" "$WORK/runBuMid2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bu_start.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBuStart" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bustart.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bu_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBuMid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bumid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bu_end.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBuEnd" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/buend.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bu_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBuCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/buctrl.out" 2>&1
+for f in bustart bumid buend buctrl; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BU $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag start kind=sbthumb pane=tree base=0" "$WORK/bustart.out" || { echo "FAIL: BU start marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=tree from=0 to=5 max=55" "$WORK/bumid.out" || { echo "FAIL: BU mid marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=sbthumb pane=tree final=5" "$WORK/buend.out" || { echo "FAIL: BU end marker missing"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bu_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+GRAB = (140, 155, 185)
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+BAR_X = range(272, 278)
+def grab_pixels(t):
+    out = []
+    for y in range(t[3]):
+        for x in range(t[2]):
+            if px(t, x, y) == GRAB:
+                out.append((x, y))
+    return out
+def band_ok(pixels, xlo, xhi, ylo, yhi):
+    for (x, y) in pixels:
+        if not (xlo <= x < xhi and ylo <= y < yhi):
+            return False
+    return True
+# START-SHOWS: the armed gesture tints the BASELINE thumb (y 44..286, the
+# 243px thumb at scroll 0) - EXACTLY the band, zero SBTHB left in the column.
+start = read_bmp(work + "/runBuStart/scene_editor.bmp")
+gp = grab_pixels(start)
+assert len(gp) == 1458, "BU: start GRAB count %d != 1458 (243 x 6)" % len(gp)
+assert band_ok(gp, 272, 278, 44, 287), "BU: start GRAB leaked outside the baseline thumb band"
+assert px(start, 274, 44) == GRAB and px(start, 274, 286) == GRAB, "BU: start thumb edges not tinted"
+assert px(start, 274, 287) == TRACK, "BU: track missing below the start thumb"
+for xx in BAR_X:
+    assert sum(1 for y in range(44, 584) if px(start, xx, y) == THUMB) == 0, "BU: start column %d kept SBTHB" % xx
+# MID-PERSISTS: after the MOVE the tint FOLLOWS the thumb (scroll 5 ->
+# y 71..313); track above (44..70) + below (314..583).
+mid = read_bmp(work + "/runBuMid/scene_editor.bmp")
+gp = grab_pixels(mid)
+assert len(gp) == 1458, "BU: mid GRAB count %d != 1458" % len(gp)
+assert band_ok(gp, 272, 278, 71, 314), "BU: mid GRAB leaked outside the parked thumb band"
+assert px(mid, 274, 71) == GRAB and px(mid, 274, 313) == GRAB, "BU: mid thumb edges not tinted"
+assert px(mid, 274, 70) == TRACK and px(mid, 274, 314) == TRACK, "BU: track missing around the mid thumb"
+# END-REMOVES: the closed gesture leaves ZERO GRAB pixels ANYWHERE and the
+# thumb rests at the parked offset in SBTHB.
+end = read_bmp(work + "/runBuEnd/scene_editor.bmp")
+assert len(grab_pixels(end)) == 0, "BU: end frame kept GRAB pixels (highlight outlived the gesture?)"
+assert px(end, 274, 71) == THUMB and px(end, 274, 313) == THUMB, "BU: end thumb not resting at y=71..313"
+# NON-DRAG CONTROL: ZERO GRAB pixels ANYWHERE; baseline thumb in SBTHB.
+ctrl = read_bmp(work + "/runBuCtrl/scene_editor.bmp")
+assert len(grab_pixels(ctrl)) == 0, "BU: non-drag control frame painted GRAB (neutrality regressed?)"
+assert px(ctrl, 274, 44) == THUMB and px(ctrl, 274, 286) == THUMB and px(ctrl, 274, 287) == TRACK, "BU: control thumb wrong at baseline"
+print("bu px ok (start tint y=44..286 1458px zero SBTHB in column; mid follows to y=71..313; end zero GRAB + thumb rests SBTHB; control zero GRAB + baseline thumb)")
+PYEOF
+python3 "$WORK/bu_px.py" "$WORK"
+BUU_RC=$?
+set -e
+[ "$BUU_RC" = "0" ] || { echo "FAIL: scenario BU pixel probe"; exit 1; }
+# DETERMINISM: the bu_mid rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bu_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBuMid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bumid2.out" 2>&1
+cmp "$WORK/runBuMid/scene_editor.bmp" "$WORK/runBuMid2/scene_editor.bmp" || { echo "FAIL: scenario BU BMP not deterministic across runs"; exit 1; }
+echo "scenario BU green (tree grab-highlight: start-shows (baseline thumb y=44..286 tinted, 1458px, zero SBTHB in column), mid-persists (tint follows to y=71..313), end-removes (zero GRAB + thumb rests SBTHB), non-drag control (zero GRAB anywhere), deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BV (Arc D deepening part 36): PROPS-PANE GRAB-HIGHLIGHT + the
+# CROSS-PANE ISOLATION witness. The props bar (seed_bp.json: node 0 carries
+# 60 props - smax 38, thumb 231px cols 624..629, span 257) gets the same
+# tint treatment, plus the witness the tree-only seed cannot carry: the
+# element-wise pane gate tints ONLY the dragged bar - the tree + timeline
+# thumbs keep their resting SBTHB through a props drag (one pane's drag
+# never leaks into another's thumb - the BS/BT isolation shape extended to
+# the highlight). RUNS:
+#   - MID + ISOLATION (bv_mid): dy=+128 -> scroll 18 (the truncation pin),
+#     props thumb y 217..447 GRAB (1386px = 231 x 6); the tree thumb
+#     (y 44..286) + the timeline thumb (y 396..448) stay SBTHB with ZERO
+#     GRAB pixels in THEIR columns.
+#   - END-REMOVES (bv_end): the dragup closes the gesture - ZERO GRAB
+#     pixels ANYWHERE; the props thumb rests at y 217..447 in SBTHB.
+#   - NON-DRAG CONTROL (bv_ctrl): the plain selected frame - ZERO GRAB
+#     pixels ANYWHERE; the props thumb at the baseline (y 96..326) in SBTHB.
+# TEETH: see BU's block (the pane-gate mutation fires THIS scenario's
+# isolation probe - the tree/timeline thumbs tint during a props drag).
+# ---------------------------------------------------------------
+{ echo "select 0"; echo "dragdown 626 200"; echo "dragmove 626 328"; } > "$WORK/bv_mid.script"
+{ echo "select 0"; echo "dragdown 626 200"; echo "dragmove 626 328"; echo "dragup 626 328"; echo "save $WORK/runBvEnd/BV_END"; } > "$WORK/bv_end.script"
+{ echo "select 0"; echo "save $WORK/runBvCtrl/BV_CTRL"; } > "$WORK/bv_ctrl.script"
+mkdir -p "$WORK/runBvMid" "$WORK/runBvEnd" "$WORK/runBvCtrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bv_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBvMid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bvmid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bv_end.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBvEnd" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bvend.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bv_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBvCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bvctrl.out" 2>&1
+for f in bvmid bvend bvctrl; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BV $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag start kind=sbthumb pane=props base=0" "$WORK/bvmid.out" || { echo "FAIL: BV mid marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=props from=0 to=18 max=38" "$WORK/bvmid.out" || { echo "FAIL: BV move marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=sbthumb pane=props final=18" "$WORK/bvend.out" || { echo "FAIL: BV end marker missing"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bv_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+GRAB = (140, 155, 185)
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+def grab_pixels(t):
+    out = []
+    for y in range(t[3]):
+        for x in range(t[2]):
+            if px(t, x, y) == GRAB:
+                out.append((x, y))
+    return out
+def band_ok(pixels, xlo, xhi, ylo, yhi):
+    for (x, y) in pixels:
+        if not (xlo <= x < xhi and ylo <= y < yhi):
+            return False
+    return True
+def col_has(t, xlo, xhi, color):
+    for y in range(t[3]):
+        for x in range(xlo, xhi):
+            if px(t, x, y) == color:
+                return True
+    return False
+# MID + ISOLATION: the props thumb (scroll 18 -> y 217..447) tints; the
+# tree + timeline thumbs keep SBTHB with ZERO GRAB in THEIR columns.
+mid = read_bmp(work + "/runBvMid/scene_editor.bmp")
+gp = grab_pixels(mid)
+assert len(gp) == 1386, "BV: mid GRAB count %d != 1386 (231 x 6)" % len(gp)
+assert band_ok(gp, 624, 630, 217, 448), "BV: mid GRAB leaked outside the props thumb band"
+assert px(mid, 626, 217) == GRAB and px(mid, 626, 447) == GRAB, "BV: mid props thumb edges not tinted"
+assert px(mid, 626, 216) == TRACK and px(mid, 626, 448) == TRACK, "BV: track missing around the mid props thumb"
+assert not col_has(mid, 272, 278, GRAB), "BV: tree column tinted during a props drag (isolation regressed?)"
+assert not col_has(mid, 952, 956, GRAB), "BV: tl column tinted during a props drag (isolation regressed?)"
+assert px(mid, 274, 44) == THUMB and px(mid, 274, 286) == THUMB, "BV: tree thumb not resting SBTHB during a props drag"
+assert px(mid, 953, 396) == THUMB and px(mid, 953, 448) == THUMB, "BV: tl thumb not resting SBTHB during a props drag"
+# END-REMOVES: ZERO GRAB pixels ANYWHERE; the props thumb rests SBTHB.
+end = read_bmp(work + "/runBvEnd/scene_editor.bmp")
+assert len(grab_pixels(end)) == 0, "BV: end frame kept GRAB pixels"
+assert px(end, 626, 217) == THUMB and px(end, 626, 447) == THUMB, "BV: end props thumb not resting at y=217..447"
+# NON-DRAG CONTROL: ZERO GRAB pixels ANYWHERE; baseline props thumb SBTHB.
+ctrl = read_bmp(work + "/runBvCtrl/scene_editor.bmp")
+assert len(grab_pixels(ctrl)) == 0, "BV: non-drag control frame painted GRAB"
+assert px(ctrl, 626, 96) == THUMB and px(ctrl, 626, 326) == THUMB and px(ctrl, 626, 327) == TRACK, "BV: control props thumb wrong at baseline"
+print("bv px ok (mid props tint y=217..447 1386px + tree/tl columns GRAB-free and SBTHB; end zero GRAB + thumb rests; control zero GRAB + baseline thumb)")
+PYEOF
+python3 "$WORK/bv_px.py" "$WORK"
+BVV_RC=$?
+set -e
+[ "$BVV_RC" = "0" ] || { echo "FAIL: scenario BV pixel probe"; exit 1; }
+echo "scenario BV green (props grab-highlight: mid tints y=217..447 (1386px) with tree+tl columns GRAB-free and SBTHB (cross-pane isolation), end-removes (zero GRAB + thumb rests), non-drag control (zero GRAB anywhere))"
+
+# ---------------------------------------------------------------
+# Scenario BW (Arc D deepening part 36): TIMELINE-PANE GRAB-HIGHLIGHT + the
+# MID-PLAY witness. The timeline bar (seed_bp.json: node 0's 20-track clip -
+# smax 13, thumb 53px cols 952..955, span 101) gets the same tint treatment,
+# plus the mid-play witness: the drag is PURE view state (the R155 lock
+# exemption covers it) and the highlight is pure view state TOO, so it
+# paints identically mid-play. RUNS:
+#   - MID (bw_mid): dy=+50 -> scroll 6, tl thumb y 442..494 GRAB (212px =
+#     53 x 4); tree + props thumbs stay SBTHB with ZERO GRAB in THEIR
+#     columns (isolation).
+#   - MID-PLAY (bw_playmid, NON-STRICT per the J/BE idiom): play, then the
+#     drag arms + moves and the script ENDS MID-GESTURE mid-play - the
+#     play frame carries the tinted tl thumb (y 442..494) with ZERO
+#     "refused op=drag" markers (the exemption + the highlight together).
+#   - DOC NEUTRALITY (bw_neutral): play, full drag, stop, save - the
+#     post-play save is BYTE-IDENTICAL to bw_base's save (the J/BE idiom:
+#     the highlight touched nothing but view state).
+#   - DETERMINISM: the bw_mid rerun is byte-identical.
+# TEETH: see BU's block (the paint-disable mutation fires THIS scenario's
+# mid probe - the tl thumb stays SBTHB mid-drag).
+# ---------------------------------------------------------------
+{ echo "select 0"; echo "save $WORK/runBwBase/BW_BASE"; } > "$WORK/bw_base.script"
+{ echo "select 0"; echo "dragdown 953 420"; echo "dragmove 953 470"; } > "$WORK/bw_mid.script"
+{ echo "select 0"; echo "play"; echo "dragdown 953 420"; echo "dragmove 953 470"; } > "$WORK/bw_playmid.script"
+{ echo "select 0"; echo "play"; echo "dragdown 953 420"; echo "dragmove 953 470"; echo "dragup 953 470"; echo "stop"; echo "save $WORK/runBwNeutral/BW_NEUTRAL"; } > "$WORK/bw_neutral.script"
+mkdir -p "$WORK/runBwBase" "$WORK/runBwMid" "$WORK/runBwPlaymid" "$WORK/runBwNeutral" "$WORK/runBwMid2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bw_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBwBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bwbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bw_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBwMid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bwmid.out" 2>&1
+# The mid-play run is NON-STRICT per the J/BE idiom (the exemption is the
+# witness; strict mode would fail any unexpected refusal by design).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bw_playmid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBwPlaymid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" "$APP" > "$WORK/bwplaymid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bw_neutral.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBwNeutral" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" "$APP" > "$WORK/bwneutral.out" 2>&1
+for f in bwbase bwmid; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BW $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag start kind=sbthumb pane=timeline base=0" "$WORK/bwmid.out" || { echo "FAIL: BW mid marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=timeline from=0 to=6 max=13" "$WORK/bwmid.out" || { echo "FAIL: BW move marker missing"; exit 1; }
+# MID-PLAY: the exemption holds (ZERO drag refusals) + the lifecycle present.
+grep -q "refused op=drag" "$WORK/bwplaymid.out" && { echo "FAIL: BW mid-play run refused a drag act"; exit 1; }
+grep -q "^\[se] play started" "$WORK/bwplaymid.out" || { echo "FAIL: BW play marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=timeline from=0 to=6 max=13" "$WORK/bwplaymid.out" || { echo "FAIL: BW mid-play move marker missing"; exit 1; }
+# DOC NEUTRALITY: the post-play save == the pre-play base save.
+cmp "$WORK/runBwBase/BW_BASE" "$WORK/runBwNeutral/BW_NEUTRAL" || { echo "FAIL: BW mid-play drag mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bw_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+GRAB = (140, 155, 185)
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+def grab_pixels(t):
+    out = []
+    for y in range(t[3]):
+        for x in range(t[2]):
+            if px(t, x, y) == GRAB:
+                out.append((x, y))
+    return out
+def band_ok(pixels, xlo, xhi, ylo, yhi):
+    for (x, y) in pixels:
+        if not (xlo <= x < xhi and ylo <= y < yhi):
+            return False
+    return True
+def col_has(t, xlo, xhi, color):
+    for y in range(t[3]):
+        for x in range(xlo, xhi):
+            if px(t, x, y) == color:
+                return True
+    return False
+# MID: the tl thumb (scroll 6 -> y 442..494) tints; tree + props stay SBTHB
+# with ZERO GRAB in THEIR columns.
+mid = read_bmp(work + "/runBwMid/scene_editor.bmp")
+gp = grab_pixels(mid)
+assert len(gp) == 212, "BW: mid GRAB count %d != 212 (53 x 4)" % len(gp)
+assert band_ok(gp, 952, 956, 442, 495), "BW: mid GRAB leaked outside the tl thumb band"
+assert px(mid, 953, 442) == GRAB and px(mid, 953, 494) == GRAB, "BW: mid tl thumb edges not tinted"
+assert px(mid, 953, 441) == TRACK and px(mid, 953, 495) == TRACK, "BW: track missing around the mid tl thumb"
+assert not col_has(mid, 272, 278, GRAB), "BW: tree column tinted during a tl drag (isolation regressed?)"
+assert not col_has(mid, 624, 630, GRAB), "BW: props column tinted during a tl drag (isolation regressed?)"
+assert px(mid, 274, 44) == THUMB and px(mid, 274, 286) == THUMB, "BW: tree thumb not resting SBTHB during a tl drag"
+assert px(mid, 626, 96) == THUMB and px(mid, 626, 326) == THUMB, "BW: props thumb not resting SBTHB during a tl drag"
+# MID-PLAY: the tinted tl thumb renders inside the PLAY frame (the chrome
+# bars paint identically mid-play - the BQ precedent; the highlight is pure
+# view state like the drag itself).
+play = read_bmp(work + "/runBwPlaymid/scene_editor.bmp")
+gp = grab_pixels(play)
+assert len(gp) == 212, "BW: mid-play GRAB count %d != 212" % len(gp)
+assert band_ok(gp, 952, 956, 442, 495), "BW: mid-play GRAB leaked outside the tl thumb band"
+assert px(play, 953, 442) == GRAB and px(play, 953, 494) == GRAB, "BW: mid-play tl thumb not tinted"
+print("bw px ok (mid tl tint y=442..494 212px + tree/props columns GRAB-free and SBTHB; mid-play same band inside the play frame)")
+PYEOF
+python3 "$WORK/bw_px.py" "$WORK"
+BWW_RC=$?
+set -e
+[ "$BWW_RC" = "0" ] || { echo "FAIL: scenario BW pixel probe"; exit 1; }
+# DETERMINISM: the bw_mid rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bw_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBwMid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bwmid2.out" 2>&1
+cmp "$WORK/runBwMid/scene_editor.bmp" "$WORK/runBwMid2/scene_editor.bmp" || { echo "FAIL: scenario BW BMP not deterministic across runs"; exit 1; }
+echo "scenario BW green (timeline grab-highlight: mid tints y=442..494 (212px) with tree+props columns GRAB-free and SBTHB (isolation), mid-play tint inside the play frame (zero refusals), doc-neutral save (post-play == base), deterministic)"

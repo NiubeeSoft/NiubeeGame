@@ -243,6 +243,23 @@ const SBTRK_B: u8 = 22u8
 const SBTHB_R: u8 = 95u8
 const SBTHB_G: u8 = 105u8
 const SBTHB_B: u8 = 125u8
+/// Grab-highlight thumb tint (Arc D deepening part 36): the BRIGHTER slate the
+/// dragged pane's thumb paints WHILE its SBTHUMB drag is live - the grab
+/// affordance the R155 thumb-drag gesture deferred ("mid-drag thumb tint":
+/// the user sees WHICH thumb they are grabbing while it moves under the
+/// cursor). ONE tint across all three bars (the SBTRK/SBTHB one-language
+/// precedent extended to the gesture): a luminance lift of the thumb slate
+/// (same hue family, +45/+50/+60 per channel), distinct from EVERY chrome
+/// color (BG, PANEL, INK, DIM, ACC, WARN, CUR, EASE, BLEND, ADDL, the five
+/// curve hues, CV_BZ handle blue, SEL white, RSZ rose, the slate HOV tint,
+/// HGH green, SBTRK track, SBTHB resting thumb, the edit-field dark, the
+/// indent guides, the expand markers) by exact RGB, so the pixel probes count
+/// it as its own region. Painted ONLY while the matching pane's SBTHUMB drag
+/// is ACTIVE (se_sb_grabbed's triple gate): every non-drag frame stays
+/// byte-identical (the neutrality contract - the resting thumb keeps SBTHB).
+const SBGRB_R: u8 = 140u8
+const SBGRB_G: u8 = 155u8
+const SBGRB_B: u8 = 185u8
 
 /// Preview-hover highlight stroke (Arc D deepening part 17): pure green -
 /// the wireframe edge overlay of the mesh node under the pointer in the 3D
@@ -358,9 +375,19 @@ const HGH_B: u8 = 0u8
 ///   TIME axis (p_key_t) reaches it. Sides outside the dragged track keep
 ///   their committed samples (the element-wise per-side gate - the sibling-
 ///   isolation discipline).
+///   PART 36 (Arc D deepening part 36) extends the struct to the SBTHUMB
+///   kind: `pane` names the bar whose thumb the live drag grabbed (the app's
+///   DragState.pane, captured at START), and the three scrollbar paints gate
+///   their grab-highlight tint on it element-wise (se_sb_grabbed) - one
+///   pane's drag tints ITS thumb only (cross-pane isolation, the BS/BT
+///   witnesses' shape). The SBTHUMB payload is PURE view state (the scroll
+///   offset itself rides the app's scroll mirrors, not this struct): active
+///   + kind + pane is the whole highlight signal. Every other kind keeps
+///   pane == SE_PANE_COUNT (fail-closed: no bar paint ever matches it).
 @derive(Copy) pub struct SeDragPreview {
     pub active: bool
     pub kind: u64
+    pub pane: u64
     pub blend_idx: u64
     pub p_start: f32
     pub p_dur: f32
@@ -371,6 +398,19 @@ const HGH_B: u8 = 0u8
     pub p_key_t: f32
     pub clip_i: u64
     pub trk_i: u64
+}
+
+/// Grab-highlight predicate (Arc D deepening part 36): true ONLY while an
+/// SBTHUMB drag is LIVE on the named pane - the triple gate (active AND
+/// kind == SE_DRAG_KIND_SBTHUMB AND pane match) the three scrollbar paints
+/// read before lifting their thumb from SBTHB to SBGRB. Nested ifs (no
+/// short-circuit reliance); fail-closed: an inactive preview, a different
+/// gesture kind, or another pane's drag all return false (every non-drag
+/// frame - and every OTHER pane's thumb mid-drag - stays byte-identical).
+fn se_sb_grabbed(dprev: SeDragPreview, pane: u64) -> bool {
+    if !dprev.active { return false }
+    if dprev.kind != SE_DRAG_KIND_SBTHUMB { return false }
+    return dprev.pane == pane
 }
 
 /// One RGB triple (the curve palette's return shape - Copy POD).
@@ -556,7 +596,13 @@ fn se_r_tree_label(mut fb: niubee.runtime.Framebuffer, text: str, x: u64, y: u64
 /// expanded, hollow ring collapsed). At scroll = 0 the window covers every
 /// visible row and the frame is byte-identical to the pre-part-29 paint
 /// (the neutrality contract).
-fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, lay: niubee.runtime.SeLayout, scroll: u64, hov: SeHover) {
+/// Grab-highlight (Arc D deepening part 36): `dprev` carries the live drag
+/// preview; while an SBTHUMB drag is ACTIVE on THIS pane (se_sb_grabbed),
+/// the thumb paints in the brighter SBGRB slate instead of SBTHB - the R155
+/// gesture's deferred visual affordance. Every other frame (no drag / another
+/// pane's drag / any other gesture kind) keeps the resting thumb
+/// byte-identically (the neutrality contract).
+fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, lay: niubee.runtime.SeLayout, scroll: u64, hov: SeHover, dprev: SeDragPreview) {
     // Panel spans from below the menu bar to above the status line.
     niubee.runtime.fb_fill_rect(mut fb, lay.tree_x, MENUBAR_H + 4u64, lay.tree_w, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
     se_text(mut fb, "SCENE HIERARCHY", (lay.tree_x + 6u64).to_f32(), 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
@@ -664,13 +710,28 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
     // se_tree_row_at_scrolled offset - the R148/R149 picker-threading
     // invariant holds by construction; a press over the bar selects the row
     // behind it exactly as before).
+    // R155 SUPERSESSION NOTE: the passive-only claim above is the part-30
+    // landing state - R155 landed the thumb-drag gesture on this bar (the
+    // click router's select collision resolved by the move-vs-tap carve) and
+    // part 36 paints the grab-highlight (SBGRB) while a drag is live.
     if vrows.len() > TREE_ROWS_CAP && lay.tree_w >= niubee.runtime.SE_TREE_SB_W + 2u64 {
         let sbx = niubee.runtime.se_tree_sb_x(lay)
         let sbh = niubee.runtime.se_tree_sb_track_h()
         let thb = niubee.runtime.se_tree_thumb_h(vrows.len())
         let thy = niubee.runtime.se_tree_thumb_y(vrows.len(), soff)
         niubee.runtime.fb_fill_rect(mut fb, sbx, TREE_ROWS_Y0, niubee.runtime.SE_TREE_SB_W, sbh, SBTRK_R, SBTRK_G, SBTRK_B)
-        niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TREE_SB_W, thb, SBTHB_R, SBTHB_G, SBTHB_B)
+        // Grab-highlight (part 36): the thumb lifts to SBGRB WHILE this
+        // pane's SBTHUMB drag is live; every other frame keeps the resting
+        // SBTHB thumb (se_sb_grabbed's triple gate - fail-closed).
+        let thr = SBTHB_R
+        let thg = SBTHB_G
+        let thc = SBTHB_B
+        if se_sb_grabbed(dprev, niubee.runtime.SE_PANE_TREE) {
+            thr = SBGRB_R
+            thg = SBGRB_G
+            thc = SBGRB_B
+        }
+        niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TREE_SB_W, thb, thr, thg, thc)
     }
 }
 
@@ -693,7 +754,13 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
 /// additive-witness contract). The hover pass reads the SAME scroll offset
 /// through the core's se_prop_row_at_scrolled, so tint and click resolve the
 /// field the pointer actually sees.
-fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, lay: niubee.runtime.SeLayout, scroll: u64, hov: SeHover) {
+/// Grab-highlight (Arc D deepening part 36): `dprev` carries the live drag
+/// preview; while an SBTHUMB drag is ACTIVE on THIS pane (se_sb_grabbed),
+/// the thumb paints in the brighter SBGRB slate instead of SBTHB - the R155
+/// gesture's deferred visual affordance. Every other frame (no drag / another
+/// pane's drag / any other gesture kind) keeps the resting thumb
+/// byte-identically (the neutrality contract).
+fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, lay: niubee.runtime.SeLayout, scroll: u64, hov: SeHover, dprev: SeDragPreview) {
     let px = (lay.prop_x + 6u64).to_f32()
     niubee.runtime.fb_fill_rect(mut fb, lay.prop_x, MENUBAR_H + 4u64, lay.prop_w, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
     se_text(mut fb, "PROPERTIES", px, 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
@@ -806,13 +873,27 @@ fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
     // gesture. The bar changes NO row mapping - paint and pick ride the SAME
     // se_prop_row_at_scrolled offset (a press over the bar resolves the field
     // behind it exactly as before).
+    // R155 SUPERSESSION NOTE: the passive-only claim above is the part-32
+    // landing state - R155 landed the thumb-drag gesture on this bar and
+    // part 36 paints the grab-highlight (SBGRB) while a drag is live.
     if niubee.runtime.se_prop_scroll_max(keys.len(), props.len()) > 0u64 && lay.prop_w >= niubee.runtime.SE_TREE_SB_W + 2u64 {
         let sbx = niubee.runtime.se_props_sb_x(lay)
         let sbh = niubee.runtime.se_props_sb_track_h()
         let thb = niubee.runtime.se_props_thumb_h(keys.len(), props.len())
         let thy = niubee.runtime.se_props_thumb_y(keys.len(), props.len(), scroll)
         niubee.runtime.fb_fill_rect(mut fb, sbx, PROP_ROW_Y, niubee.runtime.SE_TREE_SB_W, sbh, SBTRK_R, SBTRK_G, SBTRK_B)
-        niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TREE_SB_W, thb, SBTHB_R, SBTHB_G, SBTHB_B)
+        // Grab-highlight (part 36): the thumb lifts to SBGRB WHILE this
+        // pane's SBTHUMB drag is live; every other frame keeps the resting
+        // SBTHB thumb (se_sb_grabbed's triple gate - fail-closed).
+        let thr = SBTHB_R
+        let thg = SBTHB_G
+        let thc = SBTHB_B
+        if se_sb_grabbed(dprev, niubee.runtime.SE_PANE_PROPS) {
+            thr = SBGRB_R
+            thg = SBGRB_G
+            thc = SBGRB_B
+        }
+        niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TREE_SB_W, thb, thr, thg, thc)
     }
 }
 
@@ -2015,6 +2096,9 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // scroll input - no thumb-drag gesture. The bar changes NO row mapping -
     // the row walks above read tracks[soff + r] unchanged (a press over the
     // bar resolves the timeline behind it exactly as before).
+    // R155 SUPERSESSION NOTE: the passive-only claim above is the part-32
+    // landing state - R155 landed the thumb-drag gesture on this bar and
+    // part 36 paints the grab-highlight (SBGRB) while a drag is live.
     if nrows > TL_MAX_ROWS && lay.tl_w >= niubee.runtime.SE_TL_SB_W + 2u64 {
         let sbh = niubee.runtime.se_tl_sb_track_h(lay)
         if sbh > 0u64 {
@@ -2022,7 +2106,18 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
             let thb = niubee.runtime.se_tl_thumb_h(nrows, lay)
             let thy = niubee.runtime.se_tl_thumb_y(nrows, soff, lay)
             niubee.runtime.fb_fill_rect(mut fb, sbx, row_y, niubee.runtime.SE_TL_SB_W, sbh, SBTRK_R, SBTRK_G, SBTRK_B)
-            niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TL_SB_W, thb, SBTHB_R, SBTHB_G, SBTHB_B)
+            // Grab-highlight (part 36): the thumb lifts to SBGRB WHILE this
+            // pane's SBTHUMB drag is live; every other frame keeps the
+            // resting SBTHB thumb (se_sb_grabbed's triple gate - fail-closed).
+            let thr = SBTHB_R
+            let thg = SBTHB_G
+            let thc = SBTHB_B
+            if se_sb_grabbed(dprev, niubee.runtime.SE_PANE_TIMELINE) {
+                thr = SBGRB_R
+                thg = SBGRB_G
+                thc = SBGRB_B
+            }
+            niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TL_SB_W, thb, thr, thg, thc)
         }
     }
 }
@@ -2052,6 +2147,12 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// passive track + thumb indicator (the core's se_tl_* / se_props_thumb_*
 /// getters carry the geometry; non-overflowing panes paint NOTHING - every
 /// pre-part-32 frame stays byte-identical).
+/// Part 36 extends the affordance with the GRAB-HIGHLIGHT: `dprev` now also
+/// carries a live SBTHUMB drag (active + kind + pane), and each of the three
+/// bar paints lifts its thumb to the brighter SBGRB slate while ITS pane's
+/// drag is live (se_sb_grabbed's triple gate) - the R155 gesture's deferred
+/// visual feedback. Non-drag frames keep the resting SBTHB thumb
+/// byte-identically (the neutrality contract).
 /// cp (Arc D deepening part 28) carries the persistent middle-button pan
 /// offset into the preview camera (se_r_preview + the hover overlay + the
 /// hover pick all ride se_preview_cam_pan with it); at (0,0) the preview
@@ -2060,13 +2161,13 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
-    se_r_tree(mut fb, d, selected, collapsed, lay, tree_scroll, hov)
+    se_r_tree(mut fb, d, selected, collapsed, lay, tree_scroll, hov, dprev)
     if edit_active && edit_field.len() == 0u64 {
         // String-edit overlay: the tree-row field (stage 2). Painted BEFORE
         // the property panel - no overlap (tree vs property regions).
         se_r_edit_field(mut fb, d, selected, collapsed, tree_scroll, edit_text, edit_cursor, lay)
     }
-    se_r_props(mut fb, d, selected, lay, prop_scroll, hov)
+    se_r_props(mut fb, d, selected, lay, prop_scroll, hov, dprev)
     if edit_active && edit_field.len() > 0u64 {
         // Numeric-edit overlay (Arc D deepening part 3): painted AFTER the
         // property panel - se_r_props repaints the whole panel rect, so an

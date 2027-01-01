@@ -935,6 +935,44 @@ SKLABSDIFF=$(sed -nE 's/^.*sklcons-absent=true.*framediff=([0-9]+).*$/\1/p' "$WO
 [ "$SKLABSDIFF" -gt 0 ] || { echo "FAIL: cascade reset did not remove the skinned caster's shadow (diff $SKLABSDIFF)"; exit 1; }
 grep -q "\[gdg\] sklcons-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-cascade-consumption (skin receiver) determinism"; exit 1; }
 grep -q "\[gdg\] sklcons-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-cascade-consumption (skin receiver) suite not green"; exit 1; }
+# ---- Arc C seam (post-R155 mipgen consumption): GPU-lane MIPMAP witnesses ----
+# The import arc's R155 chain artifact (GltfTex.mips + gltf_sampler_mip_pair)
+# crosses the FFI boundary WHOLE: nh_upload_atlas_mips uploads level 0 + the
+# generated levels into ONE multi-level texture (mipLevelCount = nlevels),
+# making the part-13 sampler pair's mipmapFilter MEANINGFUL. Witnesses:
+# mip-shape (the import-side chain shape: six floor-halving levels 32x32..1x1,
+# element-wise byte counts - EXACT); mip-upload (the real concatenated chain:
+# rc 1 + the 21844-byte payload + 7 levels - EXACT arithmetic); mip-lod (the
+# EXACT LOD-selection oracle: a hand-built SOLID-COLOR chain under the
+# NEAREST-across-levels bridge at LOD 3.0 samples level 3 YELLOW at every
+# probe while the UNCHANGED single-level entry reads level 0 RED under the
+# SAME enums - the mipmapFilter inertness twin; the frames DIFFER - a dropped
+# chain upload collapses them identical); mip-pair (the PAIR discrimination
+# at fractional LOD ~= 3.25: NEAREST-across-levels reads level 3 BLACK
+# EXACTLY - convention-independent; LINEAR-across-levels blends the L3/L4
+# endpoints to a STRICTLY INTERMEDIATE value - the exact blend byte carries
+# the backend's convention so only the band is pinned here; the frames DIFFER
+# - a broken pair mapping collapses them identical); mip-det (twin-render
+# identity). The rejection battery + dimension-derivation teeth + the
+# nlevels-1 neutrality-by-construction pin live in host-depth-check.sh's
+# SECTION MI. The standing [gdg] lines above stay BYTE-IDENTICAL (measured
+# diff against the pre-change capture; additive-only greps).
+grep -q "\[gdg\] mip-shape=true mips=6" "$WORK/gpu.out" || { echo "FAIL: GPU leg mipmap import-side chain shape (six floor-halving levels)"; exit 1; }
+grep -q "\[gdg\] mip-upload=true rc=1 bytes=21844 levels=7" "$WORK/gpu.out" || { echo "FAIL: GPU leg real-chain upload (rc / 21844-byte payload / 7 levels)"; exit 1; }
+grep -q "\[gdg\] mip-lod=true probe=(255,255,0) probe2=(255,255,0) ctrl=(255,0,0)" "$WORK/gpu.out" || { echo "FAIL: GPU leg LOD-selection exact oracle (level 3 YELLOW minified / level 0 RED single-level control)"; exit 1; }
+MIPLODFD=$(sed -nE 's/^\[gdg\] mip-lod=true.*framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$MIPLODFD" ] || { echo "FAIL: mip-lod framediff line missing"; exit 1; }
+[ "$MIPLODFD" -gt 0 ] || { echo "FAIL: chain frame collapsed onto the single-level control (framediff $MIPLODFD - levels not consumed?)"; exit 1; }
+grep -q "\[gdg\] mip-pair=true nearest=(0,0,0) linear=" "$WORK/gpu.out" || { echo "FAIL: GPU leg pair discrimination (NEAREST-across-levels BLACK exact oracle)"; exit 1; }
+MIPPAIR=$(sed -nE 's/^\[gdg\] mip-pair=true nearest=\(0,0,0\) linear=\(([0-9]+),([0-9]+),([0-9]+)\) framediff=([0-9]+).*$/\1 \2 \3 \4/p' "$WORK/gpu.out")
+[ -n "$MIPPAIR" ] || { echo "FAIL: mip-pair linear/framediff line missing"; exit 1; }
+read MIPR MIPG MIPB MIPFD <<MIPEOF
+$MIPPAIR
+MIPEOF
+[ "$MIPR" -gt 0 ] && [ "$MIPR" -lt 255 ] && [ "$MIPG" -gt 0 ] && [ "$MIPG" -lt 255 ] && [ "$MIPB" -gt 0 ] && [ "$MIPB" -lt 255 ] || { echo "FAIL: LINEAR-across-levels probe not strictly intermediate ($MIPPAIR - pair mapping not consumed?)"; exit 1; }
+[ "$MIPFD" -gt 0 ] || { echo "FAIL: NEAREST and LINEAR across-levels frames identical (framediff $MIPFD - mipmapFilter inert?)"; exit 1; }
+grep -q "\[gdg\] mip-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg mipmap determinism"; exit 1; }
+grep -q "\[gdg\] mip-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg mipmap suite not green"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
 echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det + ARC-C-PART-20 CASCADE+UV1 COMPOSITION witnesses: disc-shadow-footprint/spots/gate-inert-white/det + ARC-C-PART-21 USER+UV1 PRELUDE-CONTRACT witnesses: default-red/route-blue/parity-byte-identical/gate-inert-white/det)"

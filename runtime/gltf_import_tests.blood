@@ -8363,3 +8363,166 @@ test "gltf: mipmap determinism - double import of GTT_QUAD_GLB element-wise iden
 }
 
 
+// ---------------------------------------------------------------------------
+// PART 32 (Arc A deepening part 32 - PROGRESSIVE-ARITHMETIC (SOF10) DRI+RST
+// COMBOS: the ja9fix arc's #1-ranked import gap-list item). Oracle constants
+// come from runtime/gltf_tex_test_data.blood (PART 32 ADDITION section;
+// provenance + the emitter-feasibility verification + the measured reference-
+// divergence finding live there).
+//
+// THE GAP THIS CLOSES: every SOF10 scan method carries ja_restart_seek wiring
+// + method-specific statistics/predictor re-init at restart boundaries
+// (DC_first: DC tables + predictors; AC_first/AC_refine: AC table zeroing;
+// DC_refine: QM cursor re-prime only - the start_pass conditionals mirrored),
+// but NO asset had ever exercised them with real RST markers: the R151-era
+// arithmetic assets were sequential-only and the progressive witness
+// (JA10_PROG, part 27) carried no DRI. The R155 ja9fix arc closed the
+// SEQUENTIAL (SOF9) restart path and ranked this item #1 with "emitter
+// feasibility of cjpeg -progressive -restart NB UNVERIFIED" - THIS arc
+// verifies feasibility (cjpeg -progressive -arithmetic -sample 1x1,1x1,1x1
+// -restart 1B emits SOF10 + DAC + DRI=1 + 150 real RSTs: 10 scans x 15, ALL
+// FOUR progressive scan methods riding restart boundaries) and witnesses the
+// path. The witnesses below could NOT exist before (no asset's SOF10 scans
+// carried RSTs):
+//   (a) restart==control BYTE-EXACT identity (gtt_rgba_eq) - THE progressive-
+//       arithmetic resync witness: a missing QM cursor re-prime (jas.c/a/ct)
+//       or statistics/predictor zeroing at an RST boundary corrupts every
+//       block after it, breaking the identity at every one of the 150
+//       boundaries. Pillow AND djpeg agree across each pair (generation-time
+//       verified: djpeg PPMs byte-identical, Pillow decodes identical).
+//   (b) RST-number leniency: the flattened-RST0 variant (byte surgery, same
+//       length, 130/150 markers changed) decodes byte-identically - the
+//       decoder validates the marker RANGE but not the sequence (T.81 B.2.3
+//       puts the cycling obligation on the encoder). DOCUMENTED REFERENCE
+//       DIVERGENCE (measured this arc): djpeg warns ("found marker 0xd0
+//       instead of RST1") + exits 2 + diverges, Pillow diverges (896/1024 px,
+//       max delta 134) - the leniency witness pins the BLOOD decoder's own
+//       behavior only (full mechanism: jdmarker.c read_restart_marker ->
+//       jpeg_resync_to_restart JWRN_MUST_RESYNC + destructive action-2
+//       forward scan; data-file banner).
+//   (c) determinism across 150 resync events.
+//   (d) cross-lane identity: the JA9_RST sequential-restart decode and this
+//       asset's decode are BYTE-EXACT (independent encodes of the same source
+//       converge through two entropy lanes; their Pillow truths are
+//       byte-identical, generation-time verified).
+//   (e) importer integration: the restart payload rides a GLB bufferView
+//       image/jpeg through the SAME GltfTex + sampler wiring (the dispatch
+//       lives inside gt_resolve_image only - the part-27/29/30 precedent).
+//   (f) rejection: JA10RJ0 truncates the file just before the LAST RST of the
+//       final scan - scans 0..8 intact, every retained MCU of scan 9 complete,
+//       so the seek before MCU 15 finds rst_i exhausted -> JPEG_E_TRUNC
+//       (ja_restart_seek's exhaustion branch; the progressive analog of
+//       JA9RJ0).
+// ---------------------------------------------------------------------------
+
+test "gltf: progressive-arithmetic (SOF10) restart decode - element-wise vs Pillow ground truth (150 resync events)" {
+    // The multi-scan progressive arithmetic lane WITH restart markers: 10
+    // scans (DC_first interleaved / AC bands / AC refines / DC_refine), each
+    // carrying 15 RSTs (DRI=1 on a 16-MCU 4:4:4 grid). The resync path
+    // executes inside EVERY scan method for the first time in the suite.
+    let img = jpeg_decode(GTT_JA10RST_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA10RST_W && img.h == GTT_JA10RST_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA10RST_RGBA, GTT_JA_TOL_PRST)
+}
+
+test "gltf: progressive-arithmetic restart==non-restart byte-exact cross-check (QM cursor re-prime witness)" {
+    // THE progressive-arithmetic-lane restart-specific witness. The pair is
+    // the SAME source at the SAME settings, one with DRI=1 + 150 real RSTs,
+    // one without: coefficients are invariant under restart insertion (djpeg
+    // PPMs byte-identical, Pillow decodes identical - both verified at
+    // generation time), so the two decodes MUST be byte-identical. A missing
+    // QM cursor re-prime (jas.c/a/ct reset in ja_restart_seek) or missing
+    // statistics/predictor zeroing at any of the four scan methods' call
+    // sites corrupts every block after the first boundary - banding that
+    // breaks this identity at every RST. Before this arc the witness was
+    // IMPOSSIBLE (no SOF10 asset carried RSTs, so the progressive resync path
+    // never executed). This is the progressive-arithmetic analog of the
+    // JA9_RST sequential-restart and Huffman restart==control checks.
+    let rr = jpeg_decode(GTT_JA10RST_BYTES)
+    let rc = jpeg_decode(GTT_JA10RST_CTL_BYTES)
+    assert rr.ok && rc.ok
+    assert gtt_rgba_eq(rr.rgba.view_of(), rc.rgba.view_of())
+}
+
+test "gltf: progressive-arithmetic RST-number leniency - flattened-RST0 stream decodes identically (documented reference divergence)" {
+    // T.81 B.2.3 puts the RSTn cycling obligation on the ENCODER; the Blood
+    // decoder validates the marker RANGE (D0-D7) but not the sequence. The
+    // asset is the restart file with every RSTn flattened to RST0 (same
+    // length, entropy data untouched; 130/150 markers changed): it must
+    // decode byte-identically to the cycling-number original. DOCUMENTED
+    // REFERENCE DIVERGENCE (measured this arc, data-file banner): libjpeg-
+    // turbo does NOT share this leniency - its read_restart_marker validates
+    // the cycling number and a mismatch triggers jpeg_resync_to_restart's
+    // warning + destructive forward scan (djpeg exits 2, output diverges;
+    // Pillow diverges too). The SAME measurement holds for the sequential
+    // JA9_RST_NUM0 variant - this witness pins the BLOOD decoder's own
+    // behavior, not reference agreement. A future hardening that enforces
+    // cycling fires here (conscious re-base).
+    let a = jpeg_decode(GTT_JA10RST_NUM0_BYTES)
+    let b = jpeg_decode(GTT_JA10RST_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+}
+
+test "gltf: progressive-arithmetic restart determinism - double decode element-wise identical (150 resync events)" {
+    // Determinism across the full resync profile: two decodes of the restart
+    // asset produce byte-identical pixels (the part-27/30 determinism
+    // precedent extended to the progressive lane's 150 boundaries).
+    let a = jpeg_decode(GTT_JA10RST_BYTES)
+    let b = jpeg_decode(GTT_JA10RST_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+}
+
+test "gltf: progressive-arithmetic restart == sequential-arithmetic restart byte-exact cross-lane identity" {
+    // Coefficient invariance through two independent entropy lanes: the R155
+    // JA9_RST asset (SOF9 sequential, DRI=1, 15 RSTs) and this asset (SOF10
+    // progressive, DRI=1, 150 RSTs) are independent encodes of the SAME
+    // source at the SAME quality/sampling; their Pillow truths are
+    // byte-identical (generation-time verified - see the data-file genealogy
+    // note), and the shared reconstruction kernel (f64 IDCT + nearest
+    // upsampling) makes the two Blood decodes byte-identical too. The
+    // sequential and progressive lanes' restart handling converge on one
+    // pixel set. (Dependency: if a future arc regenerates JA9_RST, this pin
+    // re-bases consciously.)
+    let s = jpeg_decode(GTT_JA9_RST_BYTES)
+    let p = jpeg_decode(GTT_JA10RST_BYTES)
+    assert s.ok && p.ok
+    assert gtt_rgba_eq(s.rgba.view_of(), p.rgba.view_of())
+}
+
+test "gltf: progressive-arithmetic restart-interval importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // End-to-end: the progressive-arithmetic RESTART payload as a bufferView
+    // image/jpeg rides the SAME GltfTex record + sampler wiring as every
+    // other format (the dispatch lives inside gt_resolve_image only - the
+    // part-27/29/30 precedent). The resync path now executes inside the
+    // importer too (150 boundaries per texture resolve).
+    let imp = gltf_import(GTT_JA10RST_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JA10RST_W && t.h == GTT_JA10RST_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JA10RST_RGBA, GTT_JA_TOL_PRST)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: progressive-arithmetic restart rejection battery (1 case, exact code + empty payload)" {
+    // JA10RJ0 - the file truncated JUST BEFORE the LAST RST (@904, RST6 - the
+    // boundary before MCU 15 of the final AC-refine scan) + EOI appended:
+    // scans 0..8 ride intact and every retained MCU of scan 9 (0..14) holds
+    // COMPLETE data (each restart segment is self-contained), so the failure
+    // is exactly the documented "expected RST missing at a restart boundary"
+    // class - the seek before MCU 15 finds rst_i exhausted -> JPEG_E_TRUNC
+    // (ja_restart_seek's exhaustion branch; the progressive analog of JA9RJ0,
+    // whose truncation point was chosen the same way).
+    assert gtt_jrj_case(GTT_JA10RJ0_BYTES, GTT_JA10RJ0_CODE, GTT_JA10RJ0_NAME)
+}

@@ -1059,6 +1059,66 @@ int nh_upload_atlas(const uint8_t *px, uint32_t w, uint32_t h) {
 }
 
 
+/// Arc C seam (post-R155 mipgen consumption): uploads an RGBA8 atlas WITH its
+/// full mipmap chain and (re)binds group 0 with tex+sampler - the SIBLING of
+/// nh_upload_atlas whose texture carries mipLevelCount = nlevels (level 0 +
+/// the generated levels 1..nlevels-1 concatenated, floor-halving dimensions
+/// derived host-side; see render3d_common.h's FULL MIPMAP-CHAIN UPLOAD
+/// section for the payload shape + validation battery). The core lives in
+/// render3d_common.c (ONE implementation for all three hosts - the abort-
+/// prone alignment/subresource logic is NOT replicated per host); this
+/// wrapper is the mechanical g_ctx plumbing only. SAMPLER: the default is
+/// IDENTICAL to nh_upload_atlas's (LINEAR/LINEAR, INIT defaults -> the
+/// mipmapFilter sentinel resolves Nearest) - sampler application stays the
+/// part-13 setter family's job (nh3d_set_atlas_sampler_3d builds the
+/// (minFilter, mipmapFilter) pair from the raw glTF enums; the mipmapFilter
+/// only becomes meaningful once levels exist, which is this entry's whole
+/// contribution). LIFECYCLE: mirrors nh_upload_atlas EXACTLY (the old
+/// atex/aview/asamp/ubg are NOT released - live bind groups may still capture
+/// the old view until a rebuild-forcing setter recaptures; the deferred-
+/// cleanup safety profile is the sibling's, by construction). ORDERING: like
+/// nh_upload_atlas, this entry replaces the atlas view WITHOUT triggering a
+/// 3D-lane bind-group rebuild - consumers order a rebuild-forcing setter
+/// (nh3d_set_atlas_sampler_3d or a slot set) after the upload (the demo's
+/// documented discipline). Same g_ctx fill shape as the R96 wrappers (the
+/// per-host field audit - R102: this mac context carries ow/oh, cast to u32).
+/// Returns 1 when the texture bind group is ready, 0 on refusal/failure.
+int nh_upload_atlas_mips(const uint8_t *px, size_t px_len, uint32_t w, uint32_t h, uint32_t nlevels) {
+    if (!g_ctx.ready || px == NULL || w == 0 || h == 0 || nlevels == 0) return 0;
+    Nh3dHost hh;
+    hh.device = g_ctx.device;
+    hh.queue = g_ctx.queue;
+    hh.scene_view = g_ctx.stview;
+    hh.light_view = g_ctx.ltview;
+    hh.atlas_view = g_ctx.aview;
+    hh.sampler = g_ctx.asamp;
+    hh.width = (uint32_t)g_ctx.ow;
+    hh.height = (uint32_t)g_ctx.oh;
+    WGPUTexture ntex = NULL;
+    WGPUTextureView nview = NULL;
+    if (!nh3d_upload_atlas_chain(&hh, px, (uint64_t)px_len, w, h, nlevels, &ntex, &nview)) return 0;
+    g_ctx.atex = ntex;
+    g_ctx.aview = nview;
+    WGPUSamplerDescriptor sdesc = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    sdesc.minFilter = WGPUFilterMode_Linear;
+    sdesc.magFilter = WGPUFilterMode_Linear;
+    g_ctx.asamp = wgpuDeviceCreateSampler(g_ctx.device, &sdesc);
+    WGPUBindGroupEntry e0 = WGPU_BIND_GROUP_ENTRY_INIT;
+    e0.binding = 0; e0.buffer = g_ctx.uniform; e0.offset = 0; e0.size = 16;
+    WGPUBindGroupEntry e1 = WGPU_BIND_GROUP_ENTRY_INIT;
+    e1.binding = 1; e1.textureView = g_ctx.aview;
+    WGPUBindGroupEntry e2 = WGPU_BIND_GROUP_ENTRY_INIT;
+    e2.binding = 2; e2.sampler = g_ctx.asamp;
+    WGPUBindGroupEntry entries[3] = { e0, e1, e2 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_ctx.bgl;
+    bgd.entries = entries;
+    bgd.entryCount = 3;
+    g_ctx.ubg = wgpuDeviceCreateBindGroup(g_ctx.device, &bgd);
+    return g_ctx.ubg != NULL ? 1 : 0;
+}
+
+
 /// Instanced draw: `inst` holds n * 9 floats (center xy, half xy, rgb, uv0 xy).
 /// `offscreen` 1 renders into the readback target (mac path), 0 presents the
 /// window swapchain (Windows path).
