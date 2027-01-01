@@ -9104,3 +9104,353 @@ test "rigid: R34 hinge-chain position-lane direct solver collapses the deep-chai
         si = si + 1u64
     }
 }
+
+// ============================================================================
+// R159 BALL (SPHERICAL) JOINT WITNESSES: the physics feature pivot post-R158.
+// A ball joint constrains the two anchor points to COINCIDE (three per-axis
+// coincidence rows, world x/y/z) while ALL rotation stays free - structurally
+// the hinge's point-to-point part WITHOUT its angular rows. The witnesses pin:
+// the creation/refusal lanes (anchor derivation, sentinel side, the empty
+// setter surface), CONVERGENCE under gravity load (anchor coincidence at the
+// deadband, bounded energy), ROTATIONAL FREEDOM as a bit-exact closed form
+// (a COM-anchored zero-g spin persists EXACTLY - the hinge's off-axis
+// suppression is the discriminator), the two-body kicked pair (momentum
+// conserved element-wise, coincidence held, KE never gains, non-vacuous),
+// determinism (double-run element-wise + snapshot replay), and a mixed-kind
+// chain (ball + distance + hinge in ONE world exercising all three kinds'
+// routing faces). Bands are MEASURED residuals times margin (the probe
+// record: pendulum gain 0.7528 / loss 22.46 / anchor < 0.001; spin scene
+// BIT-EXACT 0.0 on every face; kicked pair dp 1e-5 / ke_loss 0.2177 /
+// lam 0.0702; mixed chain all errors < 0.001 / lam 2.05).
+// ============================================================================
+
+test "rigid: ball joint add APIs derive local anchors and refuse degenerate inputs fail-closed" {
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(1.0f32, 2.0f32, 3.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(-1.0f32, 2.0f32, 3.0f32), 0.5f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Missing ids and self-joint: refused fail-closed (both forms).
+    assert !rigid_add_ball_joint(mut w, 1u64, 9u64, v3(0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_ball_joint(mut w, 1u64, 1u64, v3(0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_ball_joint_world(mut w, 9u64, v3(0.0f32, 0.0f32, 0.0f32))
+    assert w.joints.len() == 0u64
+    // Identity-orientation anchor conversion: la = anchor - pos (exact lanes).
+    // Anchor (0,2,3): side a offset (-1,0,0), side b offset (1,0,0).
+    assert rigid_add_ball_joint(mut w, 1u64, 2u64, v3(0.0f32, 2.0f32, 3.0f32))
+    assert w.joints.len() == 1u64
+    let j0 = w.joints[0]
+    assert j0.kind == RB_JOINT_BALL && j0.a == 0u64 && j0.b == 1u64
+    assert j0.la.x == -1.0f32 && j0.la.y == 0.0f32 && j0.la.z == 0.0f32
+    assert j0.lb.x == 1.0f32 && j0.lb.y == 0.0f32 && j0.lb.z == 0.0f32
+    assert j0.rest == 0.0f32
+    assert j0.axis.x == 0.0f32 && j0.axis.y == 0.0f32 && j0.axis.z == 0.0f32
+    // Rotated-orientation conversion: yaw body id 2 (side b, index 1) by 180
+    // degrees about z; its world offset (1,0,0) maps to local (-1,0,0) (sin(pi)
+    // ~ ulp, checked at 1e-5); side a (identity orientation) keeps the exact
+    // (-1,0,0). Round trip: pos + R*lb must reproduce the world anchor.
+    w.bodies[1].orient = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 3.14159265358979f32)
+    assert rigid_add_ball_joint(mut w, 1u64, 2u64, v3(0.0f32, 2.0f32, 3.0f32))
+    let j1 = w.joints[1]
+    assert rbt_close(j1.la.x, -1.0f32, 1.0e-5f32) && rbt_close(j1.la.y, 0.0f32, 1.0e-5f32) && rbt_close(j1.la.z, 0.0f32, 1.0e-5f32)
+    assert rbt_close(j1.lb.x, -1.0f32, 1.0e-5f32) && rbt_close(j1.lb.y, 0.0f32, 1.0e-5f32) && rbt_close(j1.lb.z, 0.0f32, 1.0e-5f32)
+    let bb1 = w.bodies[1]
+    let pb_check = v3_add(bb1.pos, quat_rotate(bb1.orient, j1.lb))
+    assert rbt_close(pb_check.x, 0.0f32, 1.0e-5f32) && rbt_close(pb_check.y, 2.0f32, 1.0e-5f32) && rbt_close(pb_check.z, 3.0f32, 1.0e-5f32)
+    // World variant: sentinel side + world-point lb lane + local la derivation.
+    // Anchor (5,5,5), body 1 at (1,2,3) identity: la = (4,3,2) exact.
+    assert rigid_add_ball_joint_world(mut w, 1u64, v3(5.0f32, 5.0f32, 5.0f32))
+    let jw = w.joints[2]
+    assert jw.kind == RB_JOINT_BALL && jw.b == RIGID_JOINT_WORLD
+    assert jw.lb.x == 5.0f32 && jw.lb.y == 5.0f32 && jw.lb.z == 5.0f32
+    assert jw.la.x == 4.0f32 && jw.la.y == 3.0f32 && jw.la.z == 2.0f32
+    assert jw.rest == 0.0f32
+    assert jw.axis.x == 0.0f32 && jw.axis.y == 0.0f32 && jw.axis.z == 0.0f32
+    // The ball kind has NO setter surface: springs/limits/motors refuse it
+    // fail-closed (their kind gates), pinning the empty-parameter contract.
+    assert !rigid_set_distance_joint_spring(mut w, 0u64, 10.0f32, 1.0f32)
+    assert !rigid_set_hinge_limits(mut w, 0u64, -1.0f32, 1.0f32)
+    assert !rigid_set_hinge_motor(mut w, 0u64, 2.0f32, 5.0f32)
+    // Capacity: RIGID_MAX_JOINTS bounds the list (overflow refused, both forms).
+    let big = rigid_world_new()
+    let i = 0u64
+    while i < RIGID_MAX_BODIES {
+        assert rigid_add_sphere(mut big, i, v3(i.to_f32(), 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        i = i + 1u64
+    }
+    let ji = 0u64
+    while ji < RIGID_MAX_JOINTS {
+        // Pair (ji, ji+1) for the first 63, then (0, 2) as the 64th - multiple
+        // joints between a pair are allowed (over-constrained but valid).
+        let a_id = if ji < 63u64 { ji } else { 0u64 }
+        let b_id = if ji < 63u64 { ji + 1u64 } else { 2u64 }
+        assert rigid_add_ball_joint(mut big, a_id, b_id, v3(0.0f32, 0.0f32, 0.0f32))
+        ji = ji + 1u64
+    }
+    assert big.joints.len() == RIGID_MAX_JOINTS
+    assert !rigid_add_ball_joint(mut big, 0u64, 1u64, v3(0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_ball_joint_world(mut big, 0u64, v3(0.0f32, 0.0f32, 0.0f32))
+}
+
+test "rigid: ball joint - gravity-loaded world swing holds coincident anchors with bounded energy" {
+    // Box on a WORLD BALL joint (the free-swinging spherical pendulum idiom),
+    // released from horizontal at arm=2, g=20. Pins: total energy bounded
+    // (numerical dissipation only - the coincidence constraint is workless),
+    // anchor coincidence at the deadband EVERY step. The ball's free rotation
+    // mode (the bob spins under the constraint's lever-arm torques - a hinge
+    // would forbid it) adds NO energy channel: the gain face pins the
+    // scheme's no-injection contract on the new kind.
+    let w = rigid_world_new()
+    let anchor = v3(0.0f32, 5.0f32, 0.0f32)
+    let g = 20.0f32
+    let arm = 2.0f32
+    assert rigid_add_box(mut w, 1u64, v3(arm, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_ball_joint_world(mut w, 1u64, anchor)
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -g, 0.0f32)
+    let m = 1.0f32
+    let e0 = rigid_kinetic_energy(w) + m * g * w.bodies[0].pos.y
+    let max_gain = 0.0f32
+    let max_loss = 0.0f32
+    let max_anchor_err = 0.0f32
+    let t = 0u64
+    let ticks = 600u64
+    while t < ticks {
+        rigid_step(mut w, dt, gv)
+        let b = w.bodies[0]
+        let e = rigid_kinetic_energy(w) + m * g * b.pos.y
+        let de = e - e0
+        if de > max_gain { max_gain = de }
+        if -de > max_loss { max_loss = -de }
+        let ae = rbt_joint_err(w, 0u64)
+        if ae > max_anchor_err { max_anchor_err = ae }
+        t = t + 1u64
+    }
+    // Energy: no gain beyond rounding (MEASURED 0.7528 - the free rotation
+    // mode's deadband interaction; 1.5 keeps ~2x margin); loss bounded
+    // (MEASURED 22.46 - the hinge pendulum's 22.48 class; 30.0 keeps ~1.3x,
+    // the documented hinge-pendulum reserve).
+    assert max_gain < 1.5f32
+    assert max_loss < RBT_TOL_PEND_ENERGY
+    // Anchor coincidence at the deadband (MEASURED < 0.001 - sub-slop;
+    // 0.002 keeps ~2x margin).
+    assert max_anchor_err < RBT_TOL_JOINT_LEN
+}
+
+test "rigid: ball joint - all three rotational DOF free (COM-anchored spin persists exactly)" {
+    // BIT-EXACT closed-form witness: a box ball-jointed to the world AT ITS
+    // CENTER (la = 0) given a pure spin kick in zero gravity. The coincidence
+    // rows are INERT by construction (r_a = 0 -> the anchor-point velocity
+    // equals the COM velocity = 0 -> every row's c_dot is exactly 0,
+    // deadband-skipped, accumulators untouched) and NO angular row exists for
+    // the ball kind: all three angular-velocity components persist
+    // BIT-EXACTLY and the COM stays BIT-STILL. The hinge's off-axis
+    // suppression (the fixed suite's hinge-spin scenario B) is the
+    // DISCRIMINATOR: the same scene on a hinge kills the perpendicular
+    // components; the ball kind keeps them - the rotational-DOF contract,
+    // pinned at the rounding floor rather than a band (MEASURED: 0.0 drift,
+    // 0.0 lam, on every tick of the window).
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_ball_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32))
+    w.bodies[0].ang_vel = v3(2.0f32, -3.0f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        let b = w.bodies[0]
+        // Bit-exact persistence (MEASURED: 0.0 drift on every component).
+        assert b.ang_vel.x == 2.0f32
+        assert b.ang_vel.y == -3.0f32
+        assert b.ang_vel.z == 1.0f32
+        assert b.pos.x == 0.0f32
+        assert b.pos.y == 0.0f32
+        assert b.pos.z == 0.0f32
+        // The coincidence rows never fire (MEASURED: lam exactly 0 - the
+        // inert-row contract; any solver action on them moves an accumulator).
+        assert w.joints[0].lam[0] == 0.0f32
+        assert w.joints[0].lam[1] == 0.0f32
+        assert w.joints[0].lam[2] == 0.0f32
+        t = t + 1u64
+    }
+    // Non-vacuity: the body stayed AWAKE through the window (the spin rate
+    // exceeds the angular sleep threshold - the witness proves the SOLVER
+    // left the rotation alone, not that sleep froze it).
+    assert !w.bodies[0].sleeping
+}
+
+/// Seeded-free two-body ball-pair builder (the kicked-pair witness): two
+/// boxes ball-jointed at their shared origin point (both world anchor points
+/// start coincident there by API construction), body a kicked along +z.
+/// Masses are powers of two (inverse masses exact in f32). Called once per
+/// twin (independent constructions).
+fn rbt_ball_pair_build(ma: f32, mb: f32) -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(-0.5f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), ma, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(1.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), mb, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_ball_joint(mut w, 1u64, 2u64, v3(0.0f32, 0.0f32, 0.0f32))
+    w.bodies[0].lin_vel = v3(0.0f32, 0.0f32, 2.0f32)
+    return w
+}
+
+test "rigid: ball joint - two-body kicked pair conserves momentum, holds coincidence, bounds KE, deterministic" {
+    // Two boxes ball-jointed at their shared origin, body a kicked
+    // perpendicular in zero gravity. Pins: linear momentum conserved
+    // element-wise (the equal-and-opposite anchor impulse delivery), anchor
+    // coincidence held EVERY step, KE never gains (the coincidence constraint
+    // is workless/dissipative - it cancels the separation mode), the
+    // constraint genuinely fired (non-vacuity), double-run determinism
+    // element-wise every step + snapshot replay identity (the tick-100 state
+    // restores into a fresh world and replays the remaining window).
+    let ma = 2.0f32
+    let mb = 1.0f32
+    let wa = rbt_ball_pair_build(ma, mb)
+    let wb = rbt_ball_pair_build(ma, mb)
+    let dt = 1.0f32 / 60.0f32
+    let zg = v3(0.0f32, 0.0f32, 0.0f32)
+    let p0x = ma * wa.bodies[0].lin_vel.x + mb * wa.bodies[1].lin_vel.x
+    let p0y = ma * wa.bodies[0].lin_vel.y + mb * wa.bodies[1].lin_vel.y
+    let p0z = ma * wa.bodies[0].lin_vel.z + mb * wa.bodies[1].lin_vel.z
+    let ke0 = rigid_kinetic_energy(wa)
+    let max_dp = 0.0f32
+    let max_ae = 0.0f32
+    let max_ke_gain = 0.0f32
+    let max_ke_loss = 0.0f32
+    let max_lam = 0.0f32
+    let t = 0u64
+    // Phase 1 (ticks 0..99): the twin pair steps in lockstep, element-wise
+    // identity asserted EVERY step (the determinism face).
+    while t < 100u64 {
+        rigid_step(mut wa, dt, zg)
+        rigid_step(mut wb, dt, zg)
+        assert rigid_states_equal(wa, wb)
+        let ba = wa.bodies[0]
+        let bb = wa.bodies[1]
+        let px = ma * ba.lin_vel.x + mb * bb.lin_vel.x - p0x
+        let py = ma * ba.lin_vel.y + mb * bb.lin_vel.y - p0y
+        let pz = ma * ba.lin_vel.z + mb * bb.lin_vel.z - p0z
+        let dp = std.f32.max(std.f32.abs(px), std.f32.max(std.f32.abs(py), std.f32.abs(pz)))
+        if dp > max_dp { max_dp = dp }
+        let ae = rbt_joint_err(wa, 0u64)
+        if ae > max_ae { max_ae = ae }
+        let dke = rigid_kinetic_energy(wa) - ke0
+        if dke > max_ke_gain { max_ke_gain = dke }
+        if -dke > max_ke_loss { max_ke_loss = -dke }
+        let l0 = std.f32.abs(wa.joints[0].lam[0])
+        let l1 = std.f32.abs(wa.joints[0].lam[1])
+        let l2 = std.f32.abs(wa.joints[0].lam[2])
+        let lm = std.f32.max(l0, std.f32.max(l1, l2))
+        if lm > max_lam { max_lam = lm }
+        t = t + 1u64
+    }
+    // Snapshot at tick 100: restore into a fresh world (the replay lane) and
+    // require bit-identity with the captured state.
+    let snap_mid = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap_mid)
+    assert rigid_states_equal(wr, wa)
+    // Phase 2 (ticks 100..299): the primary AND the replayed world step in
+    // lockstep; identity asserted every step (the snapshot-replay face).
+    while t < 300u64 {
+        rigid_step(mut wa, dt, zg)
+        rigid_step(mut wr, dt, zg)
+        assert rigid_states_equal(wa, wr)
+        let ba = wa.bodies[0]
+        let bb = wa.bodies[1]
+        let px = ma * ba.lin_vel.x + mb * bb.lin_vel.x - p0x
+        let py = ma * ba.lin_vel.y + mb * bb.lin_vel.y - p0y
+        let pz = ma * ba.lin_vel.z + mb * bb.lin_vel.z - p0z
+        let dp = std.f32.max(std.f32.abs(px), std.f32.max(std.f32.abs(py), std.f32.abs(pz)))
+        if dp > max_dp { max_dp = dp }
+        let ae = rbt_joint_err(wa, 0u64)
+        if ae > max_ae { max_ae = ae }
+        let dke = rigid_kinetic_energy(wa) - ke0
+        if dke > max_ke_gain { max_ke_gain = dke }
+        if -dke > max_ke_loss { max_ke_loss = -dke }
+        let l0 = std.f32.abs(wa.joints[0].lam[0])
+        let l1 = std.f32.abs(wa.joints[0].lam[1])
+        let l2 = std.f32.abs(wa.joints[0].lam[2])
+        let lm = std.f32.max(l0, std.f32.max(l1, l2))
+        if lm > max_lam { max_lam = lm }
+        t = t + 1u64
+    }
+    // Linear momentum: conserved to rounding (MEASURED 1e-5 - the mass-weighted
+    // impulse application rounds at the ulp level; 1e-4 keeps ~10x margin
+    // while failing loudly on any scheme-level leak).
+    assert max_dp < 1.0e-4f32
+    // Anchor coincidence at the deadband (MEASURED < 0.001 - sub-slop).
+    assert max_ae < RBT_TOL_JOINT_LEN
+    // KE: NEVER gains (MEASURED 0.0 - the coincidence constraint is
+    // workless/dissipative; 1e-3 pins "no gain beyond rounding"); loss
+    // bounded (MEASURED 0.2177 - the separation-mode cancellation; 1.0 keeps
+    // ~4.6x margin).
+    assert max_ke_gain < 1.0e-3f32
+    assert max_ke_loss < 1.0f32
+    // Non-vacuity: the constraint genuinely fired (MEASURED max |lam| 0.0702;
+    // 1e-3 keeps ~70x margin).
+    assert max_lam > 1.0e-3f32
+}
+
+/// Mixed-kind airborne chain builder (the routing-dispatch witness): world-
+/// BALL anchor on box 0 (sequential-lane rows), center DISTANCE rod 1-2
+/// (block-gathered radial row), body-body HINGE 2-3 about z (block-gathered
+/// p2p + angular rows). ONE world exercising all three kinds' routing faces
+/// at once (island union across kinds, per-kind lane dispatch). Called once
+/// per twin.
+fn rbt_mixed_chain_build() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(4.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 3u64, v3(6.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_ball_joint_world(mut w, 1u64, v3(0.0f32, 8.0f32, 0.0f32))
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 2.0f32)
+    assert rigid_add_hinge_joint(mut w, 2u64, 3u64, v3(5.0f32, 8.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    w.bodies[2].lin_vel = v3(0.0f32, 1.5f32, 0.0f32)
+    return w
+}
+
+test "rigid: mixed-kind joint chain (ball + distance + hinge) holds contained and deterministic" {
+    // The integration face: one airborne world carrying ALL THREE joint kinds
+    // at once - the ball's sequential-only rows beside the distance rod's and
+    // the hinge's block-gathered rows, one island unioned across kinds. Pins:
+    // every kind's constraint error contained every step (MEASURED: all three
+    // < 0.001 - sub-slop throughout), the joints genuinely loaded (non-
+    // vacuity), double-run determinism element-wise every step.
+    let wa = rbt_mixed_chain_build()
+    let wb = rbt_mixed_chain_build()
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -20.0f32, 0.0f32)
+    let max_e0 = 0.0f32
+    let max_e1 = 0.0f32
+    let max_e2 = 0.0f32
+    let max_lam = 0.0f32
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut wa, dt, gv)
+        rigid_step(mut wb, dt, gv)
+        assert rigid_states_equal(wa, wb)
+        let e0 = rbt_joint_err(wa, 0u64)
+        let e1 = rbt_joint_err(wa, 1u64)
+        let e2 = rbt_joint_err(wa, 2u64)
+        if e0 > max_e0 { max_e0 = e0 }
+        if e1 > max_e1 { max_e1 = e1 }
+        if e2 > max_e2 { max_e2 = e2 }
+        let ji = 0u64
+        while ji < wa.joints.len() {
+            let si = 0u64
+            while si < 6u64 {
+                let al = std.f32.abs(wa.joints[ji].lam[si])
+                if al > max_lam { max_lam = al }
+                si = si + 1u64
+            }
+            ji = ji + 1u64
+        }
+        t = t + 1u64
+    }
+    // Containment (MEASURED: ball < 0.001, distance < 0.001, hinge < 0.001 -
+    // the bands carry >= 2x margin over the measured extremes).
+    assert max_e0 < RBT_TOL_JOINT_LEN
+    assert max_e1 < RBT_TOL_GCHAIN_STRETCH
+    assert max_e2 < RBT_TOL_JOINT_LEN
+    // Non-vacuity: the joints genuinely loaded (MEASURED max |lam| 2.05;
+    // 0.1 keeps ~20x margin).
+    assert max_lam > 0.1f32
+}

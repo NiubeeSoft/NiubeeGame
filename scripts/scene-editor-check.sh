@@ -12938,21 +12938,26 @@ echo "scenario CB green (timeline double-click: empty-space pair seeks+inserts a
 # distinct second target), so the props dblclick form STAYS the "unbound"
 # recognition marker (SE_OK, the btn family's fail-closed discipline). This
 # scenario pins that contract so a future accidental binding change fires
-# HERE, and it witnesses the R153 no-selection quirk (the props click router
-# resolves field rows even with NO selection - the paint/pick divergence -
-# which fails closed one level down at editnum's noselection refusal). RUNS:
+# HERE, and its nosel leg witnesses the part-39 no-selection gate (RE-BASED:
+# the pre-part-39 R153 quirk - the props click router resolving field rows
+# with NO selection, the paint/pick divergence - is FIXED; the leg now pins
+# the consistent refusal). RUNS:
 #   - PAIRED FIELD (cc_props, STRICT): select 0, two presses at (400,110) -
 #     props row 1 (py): press 1 opens the numeric editor ("edit open mode=num
 #     node=0 field=py"), press 2 prints "dblclick x=400 y=110 pane=props
 #     unbound"; the open is not a commit - the save is byte-identical to the
 #     CB baseline (same seed).
-#   - NO-SELECTION QUIRK (cc_nosel, NON-STRICT): the SAME pair with NO
-#     selection: press 1 STILL resolves the row (the quirk - the click marker
-#     prints) and refuses at editnum's noselection gate; press 2 prints the
-#     unbound marker. The quirk fix (gating the row resolution on the
-#     selection, mirroring se_r_props' early-return) is a separate defect arc
-#     - this leg documents the current semantics consciously, it does not
-#     endorse them.
+#   - NO-SELECTION GATE (cc_nosel, NON-STRICT, RE-BASED in part 39): the SAME
+#     pair with NO selection: press 1 REFUSES norow through the selection-
+#     presence gate (part 39 - the pick side now mirrors se_r_props' early-
+#     return; the pre-part-39 divergent markers "click props row=..." and
+#     "editnum reason=noselection" are ABSENT by construction - the R158-era
+#     leg documented that divergence consciously, this re-base witnesses the
+#     fixed consistent behavior), press 2 keeps the unbound recognition (the
+#     pair gate is click-count based, router-independent). The fix is
+#     MARKER-ONLY: neither the old nor the new behavior opens anything, so
+#     this run's BMP/save stay byte-identical pre/post (scenario CD pins the
+#     consistency claim directly).
 # ---------------------------------------------------------------
 { echo "select 0"; echo "pointer 400 110"; echo "pointer 400 110"; echo "save $WORK/runCcProps/CC_PROPS"; } > "$WORK/cc_props.script"
 { echo "pointer 400 110"; echo "pointer 400 110"; } > "$WORK/cc_nosel.script"
@@ -12965,10 +12970,119 @@ grep -q "^\[se] checks green" "$WORK/ccnosel.out" || { echo "FAIL: scenario CC n
 grep -q "^\[se] click props row=1 field=py$" "$WORK/ccprops.out" || { echo "FAIL: CC props-run click marker missing"; exit 1; }
 grep -q "^\[se] edit open mode=num node=0 field=py$" "$WORK/ccprops.out" || { echo "FAIL: CC props-run edit-open marker missing"; exit 1; }
 grep -q "^\[se] dblclick x=400 y=110 pane=props unbound$" "$WORK/ccprops.out" || { echo "FAIL: CC props-run unbound marker missing"; exit 1; }
-# NO-SELECTION QUIRK: the row resolves anyway (the divergence), editnum refuses.
-grep -q "^\[se] click props row=1 field=py$" "$WORK/ccnosel.out" || { echo "FAIL: CC nosel quirk click marker missing (the router stopped resolving rows without a selection?)"; exit 1; }
-grep -q "^\[se] refused op=editnum reason=noselection$" "$WORK/ccnosel.out" || { echo "FAIL: CC nosel editnum refusal missing"; exit 1; }
+# NO-SELECTION GATE (re-based, part 39): press 1 refuses norow through the
+# selection-presence gate; the old divergent markers are absent (the gate
+# fires before any row resolution / editnum recursion).
+grep -q "^\[se] refused op=click x=400 y=110 reason=norow$" "$WORK/ccnosel.out" || { echo "FAIL: CC nosel gate refusal missing (the part-39 selection gate regressed?)"; exit 1; }
+grep -q "^\[se] click props row=" "$WORK/ccnosel.out" && { echo "FAIL: CC nosel run resolved a field row without a selection (the part-39 gate regressed?)"; exit 1; }
+grep -q "^\[se] refused op=editnum reason=noselection$" "$WORK/ccnosel.out" && { echo "FAIL: CC nosel run reached editnum's noselection gate (norow must refuse first)"; exit 1; }
 grep -q "^\[se] dblclick x=400 y=110 pane=props unbound$" "$WORK/ccnosel.out" || { echo "FAIL: CC nosel unbound marker missing"; exit 1; }
 # DOC NEUTRALITY: the open is not a commit.
 cmp "$WORK/runCbBase/CB_BASE" "$WORK/runCcProps/CC_PROPS" || { echo "FAIL: CC props run mutated the doc"; exit 1; }
-echo "scenario CC green (props double-click deferral guard: the paired field press opens the numeric editor on press 1 and stays the unbound recognizer on press 2 (open is not a commit, doc-neutral), the R153 no-selection quirk witnessed consciously (row resolves without a selection, editnum refuses fail-closed))"
+echo "scenario CC green (props double-click deferral guard: the paired field press opens the numeric editor on press 1 and stays the unbound recognizer on press 2 (open is not a commit, doc-neutral), the no-selection leg RE-BASED in part 39 (press 1 refuses norow through the selection-presence gate - pick matches paint; the old divergent row-resolution + editnum-noselection markers absent; press 2 keeps the unbound recognition))"
+
+# ---------------------------------------------------------------
+# Scenario CD (Arc D deepening part 39): PROPS-PANE NO-SELECTION CLICK GATE -
+# the paint/pick CONSISTENCY fix. Pre-part-39, the props click router resolved
+# field rows through the STATIC field list with NO selection gate, while
+# se_r_props early-returned on no selection (the paint/pick divergence the
+# R158 editdblclk arc located: a no-selection press printed "click props
+# row=1 field=py" then refused one level down at editnum's noselection gate).
+# The fix gates the row resolution on selection presence (mirroring
+# se_r_props' early-return + the tree's norow refusal), so a no-selection
+# press refuses norow like the tree does. The fix is MARKER-ONLY: neither the
+# old nor the new behavior opens anything, so every frame stays byte-identical
+# pre/post (witnessed by the neutrality diff outside this scenario; inside,
+# the nosel frame's props field band paints ZERO INK pixels - the paint half
+# of the consistency claim - while the with-selection control paints the rows
+# the pick resolves). RUNS:
+#   - BASE (cd_base, STRICT control): load the seed, save - the doc-neutral
+#     baseline for both legs.
+#   - NO-SELECTION (cd_nosel, NON-STRICT): ONE press at (400,110) with NO
+#     selection: refuses norow through the gate; the row-resolution marker
+#     and the editnum noselection refusal are ABSENT (the gate fires before
+#     any row resolution / recursion); the save is byte-identical to the base
+#     (a refusal commits nothing); the props field band [96,264) x [290,630)
+#     paints ZERO INK pixels; determinism rerun byte-identical (save + BMP).
+#   - WITH-SELECTION CONTROL (cd_sel, STRICT): the SAME press after `select
+#     0`: the row resolves + the numeric editor opens (byte-identical to the
+#     pre-fix with-selection behavior - the gate does not over-fire); the
+#     field band paints INK glyphs (the rows the pick resolves exist); the
+#     open is not a commit (save byte-identical to the base).
+#   - TEETH (mutations verified red-then-reverted, byte-exact restores):
+#     (1) DROP the selection gate -> the re-based CC nosel leg fires ("FAIL:
+#     CC nosel gate refusal missing" - the norow refusal vanishes; the HEAD
+#     binary's neutrality diff shows the old divergent markers returning:
+#     "click props row=1 field=py" + "editnum reason=noselection"); the suite
+#     exits at CC before CD, and cd_nosel pins the same contract. (2) INVERT
+#     the gate (refuse WHEN a selection IS present) -> the selected-props
+#     witnesses fire starting at AB ("FAIL: AB props-click marker missing" -
+#     the row resolution vanishes); cd_sel pins the same contract. Restore ->
+#     green (86 scenarios).
+# ---------------------------------------------------------------
+{ echo "save $WORK/runCdBase/CD_BASE"; } > "$WORK/cd_base.script"
+{ echo "pointer 400 110"; echo "save $WORK/runCdNosel/CD_NOSSEL"; } > "$WORK/cd_nosel.script"
+{ echo "select 0"; echo "pointer 400 110"; echo "save $WORK/runCdSel/CD_SEL"; } > "$WORK/cd_sel.script"
+mkdir -p "$WORK/runCdBase" "$WORK/runCdNosel" "$WORK/runCdSel" "$WORK/runCdNosel2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cd_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCdBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cdb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cd_nosel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCdNosel" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/cdns.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cd_sel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCdSel" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cdsl.out" 2>&1
+grep -q "^\[se] checks green" "$WORK/cdb.out" || { echo "FAIL: scenario CD base not green"; tail -5 "$WORK/cdb.out"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/cdns.out" || { echo "FAIL: scenario CD nosel not green"; tail -5 "$WORK/cdns.out"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/cdsl.out" || { echo "FAIL: scenario CD sel not green"; tail -5 "$WORK/cdsl.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# NO-SELECTION: the gate refuses norow; NO row resolution, NO editnum recursion.
+grep -q "^\[se] refused op=click x=400 y=110 reason=norow$" "$WORK/cdns.out" || { echo "FAIL: CD nosel gate refusal missing"; exit 1; }
+grep -q "^\[se] click props row=" "$WORK/cdns.out" && { echo "FAIL: CD nosel run resolved a field row without a selection (the part-39 gate regressed?)"; exit 1; }
+grep -q "^\[se] refused op=editnum reason=noselection$" "$WORK/cdns.out" && { echo "FAIL: CD nosel run reached editnum's noselection gate (norow must refuse first)"; exit 1; }
+# WITH-SELECTION CONTROL: the row resolves + the editor opens (pre-fix shape).
+grep -q "^\[se] click props row=1 field=py$" "$WORK/cdsl.out" || { echo "FAIL: CD sel-run click marker missing"; exit 1; }
+grep -q "^\[se] edit open mode=num node=0 field=py$" "$WORK/cdsl.out" || { echo "FAIL: CD sel-run edit-open marker missing"; exit 1; }
+# DOC NEUTRALITY: neither leg commits (the refusal opens nothing; the open is
+# not a commit).
+cmp "$WORK/runCdBase/CD_BASE" "$WORK/runCdNosel/CD_NOSSEL" || { echo "FAIL: CD nosel run mutated the doc"; exit 1; }
+cmp "$WORK/runCdBase/CD_BASE" "$WORK/runCdSel/CD_SEL" || { echo "FAIL: CD sel run mutated the doc"; exit 1; }
+# DETERMINISM: the nosel rerun is byte-identical (save + BMP).
+{ echo "pointer 400 110"; echo "save $WORK/runCdNosel2/CD_NOSSEL2"; } > "$WORK/cd_nosel2.script"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cd_nosel2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCdNosel2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/cdns2.out" 2>&1
+cmp "$WORK/runCdNosel/CD_NOSSEL" "$WORK/runCdNosel2/CD_NOSSEL2" || { echo "FAIL: CD nosel rerun save differs"; exit 1; }
+cmp "$WORK/runCdNosel/scene_editor.bmp" "$WORK/runCdNosel2/scene_editor.bmp" || { echo "FAIL: CD nosel rerun BMP differs"; exit 1; }
+# --- PIXEL PROBE (the paint half of the consistency claim; position-pinned) ---
+# The props field band ([SE_PROP_ROWS_Y0, +12 fields x SE_PROP_ROW_H) x the
+# panel interior) paints ZERO INK in the no-selection frame (se_r_props drew
+# no rows - the pick's norow refusal matches) and NONZERO INK in the with-
+# selection frame (the rows the pick resolves exist). INK = (225,228,235),
+# render.blood's INK_*.
+cat > "$WORK/cd_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+INK = (225, 228, 235)
+def count(t, y0, y1, x0, x1):
+    return sum(1 for y in range(y0, y1) for x in range(x0, x1) if px(t, x, y) == INK)
+# Field band: SE_PROP_ROWS_Y0 = 96, 12 fields x SE_PROP_ROW_H = 14 -> [96,264);
+# panel interior x [290, 630) (prop_x = 288, prop_w = 344).
+nosel = read_bmp(work + "/runCdNosel/scene_editor.bmp")
+sel = read_bmp(work + "/runCdSel/scene_editor.bmp")
+n0 = count(nosel, 96, 264, 290, 630)
+s0 = count(sel, 96, 264, 290, 630)
+assert n0 == 0, "CD: no-selection frame painted %d INK pixels in the field band (paint/pick divergence?)" % n0
+assert s0 > 0, "CD: with-selection frame painted 0 INK pixels in the field band (rows missing?)"
+print("cd px ok (nosel field band: 0 INK - paint drew no rows, pick refuses norow; sel field band: %d INK - the resolved rows exist)" % s0)
+PYEOF
+python3 "$WORK/cd_px.py" "$WORK"
+CDP_RC=$?
+set -e
+[ "$CDP_RC" = "0" ] || { echo "FAIL: scenario CD pixel probe"; exit 1; }
+echo "scenario CD green (props no-selection click gate: the pick side refuses norow mirroring se_r_props' early-return (row-resolution + editnum-noselection markers absent, doc-neutral, deterministic), the with-selection control keeps the byte-identical row-resolve + editor-open shape (the gate does not over-fire), position-pinned pixel witnesses pin the paint half (zero INK in the no-selection field band, nonzero with a selection))"

@@ -234,8 +234,10 @@ namespace niubee.runtime
 //     through thin obstacles, the pre-existing cap contract; no kinematic
 //     joints/motors lane yet - joints ATTACH to kinematic bodies but cannot
 //     DRIVE them). Joints LANDED in B7 and EXPANDED in B13
-//     (distance + hinge; springs/limits/motors); their remaining limits: no
-//     fixed/prismatic/ball types, world-fixed hinge axes only, single-
+//     (distance + hinge; springs/limits/motors) plus the R159 BALL type
+//     (three coincidence rows, sequential lanes only); their remaining
+//     limits: no fixed/prismatic types, no direct-solve ball integration,
+//     world-fixed hinge axes only, single-
 //     revolution limit angles (theta wraps
 //     at +/-pi), body-body motors use the anchor-comoving gauge (O(delta*r)
 //     momentum leak for free-floating pairs), and no motor-disable API. The
@@ -2806,6 +2808,16 @@ fn rb_joint_route(w: RigidWorld, ji: u64) -> u64 {
     if w.bodies[j.a].shape == RB_SHAPE_SPHERE { return RB_ROUTE_PHASE4 }
     if (j.b != RIGID_JOINT_WORLD) && (w.bodies[j.b].shape == RB_SHAPE_SPHERE) { return RB_ROUTE_PHASE4 }
     if j.kind == RB_JOINT_DISTANCE { return RB_ROUTE_BLOCK_LIN }
+    // R159 BALL ROUTING (the minimal landing's single source): the ball
+    // joint's three coincidence rows stay ENTIRELY in the sequential lane
+    // (PHASE4 only) - no block merge this round. The block gather reads
+    // BLOCK_LIN (absent here, so the rows are never gathered), and the four
+    // direct-solve lanes kind-filter to distance/hinge (a ball joint touching
+    // a component member fails their joint_isolated gate wholesale), so the
+    // ball rows have EXACTLY ONE owner - the sequential velocity visit plus
+    // the sequential position projection. No double-solve, no dropped row.
+    // Direct-solve integration is a documented follow-up.
+    if j.kind == RB_JOINT_BALL { return RB_ROUTE_PHASE4 }
     return RB_ROUTE_BLOCK_LIN | RB_ROUTE_BLOCK_ANG | RB_ROUTE_PHASE4
 }
 
@@ -11459,6 +11471,15 @@ pub const RB_JOINT_DISTANCE: u64 = 0u64
 /// rows: 3 point-to-point + 2 angular).
 pub const RB_JOINT_HINGE: u64 = 1u64
 
+/// Joint discriminator: ball / spherical (R159): anchor coincidence ONLY -
+/// three per-axis coincidence rows (world x/y/z), ALL three rotational DOF
+/// free. Structurally the hinge's point-to-point part WITHOUT its angular
+/// rows; no limits, no motor, no axis (the axis lane stays zero). Rides the
+/// sequential velocity + position lanes only (route = PHASE4; the direct-
+/// solve lanes kind-filter to distance/hinge - direct-solve integration is
+/// a documented follow-up).
+pub const RB_JOINT_BALL: u64 = 2u64
+
 /// Capacity ceiling for joints (mirrors RIGID_MAX_BODIES discipline).
 pub const RIGID_MAX_JOINTS: u64 = 64u64
 
@@ -12298,7 +12319,7 @@ pub const RB_VELS_BUDGET_MAX: u64 = 1024u64
 // lanes are the feature's whole parameter surface - index-aligned solver
 // loops and direct field reads beat byte-tight packing here.
 @derive(Copy) pub struct RbJoint {
-    /// Joint kind (RB_JOINT_DISTANCE / RB_JOINT_HINGE).
+    /// Joint kind (RB_JOINT_DISTANCE / RB_JOINT_HINGE / RB_JOINT_BALL).
     pub kind: u64
     /// Body index of side a (always a dynamic body; insertion-stable).
     pub a: u64
@@ -12310,12 +12331,15 @@ pub const RB_VELS_BUDGET_MAX: u64 = 1024u64
     pub lb: Vec3
     /// Rest length (distance joints; hinges keep 0).
     pub rest: f32
-    /// Normalized world-fixed hinge axis (distance joints keep zero).
+    /// Normalized world-fixed hinge axis (distance AND ball joints keep
+    /// zero - a ball joint has no axis; its three rotational DOF are all
+    /// free).
     pub axis: Vec3
     /// Within-step accumulated constraint impulses (row order documented
     /// above; reset per substep by rb_reset_joint_accumulators). Row 5 is
     /// the B13 hinge-motor accumulator (clamped to +/-motor_force*dt);
-    /// distance joints never touch it, plain hinges leave it at zero.
+    /// distance joints never touch it, plain hinges leave it at zero, and
+    /// R159 ball joints never touch rows 3..5 (no angular/motor/limit rows).
     pub lam: [f32; 6] = [0.0f32; 6]
     /// B13 spring stiffness (N/m, distance joints only). 0 with `spring_d`
     /// = the rigid rod (the original row, bit-identical); either positive
@@ -12480,6 +12504,142 @@ pub fn rigid_add_hinge_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3, a
         let ba = w.bodies[ai]
         let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
         w.joints.push(RbJoint { kind: RB_JOINT_HINGE, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: anchor, rest: 0.0f32, axis: na })
+        return true
+    }
+    return false
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R159: BALL (SPHERICAL) JOINT - THE PHYSICS FEATURE
+// PIVOT POST-R158.
+//
+// THE GAP (the Godot-parity joint family): the engine carried distance rods
+// and one-axis hinges (springs/limits/motors on top); MISSING were the fixed
+// (weld), prismatic (slider), and BALL (spherical) types. This stage lands
+// the BALL joint - the most tractable of the three - as a MINIMAL but REAL
+// landing: creation API + sequential-solver integration + convergence
+// witnesses. Fixed/prismatic and direct-solve ball integration stay DEFERRED
+// (see the gap list at the bottom of this block).
+//
+// FORMULATION (pinned: coincidence rows ARE the constraint): a ball joint
+// between two bodies constrains their anchor points to COINCIDE (zero
+// relative translation at the anchor) while allowing ALL rotation - it removes
+// exactly 3 translational DOF. Structurally it IS the hinge's point-to-point
+// part WITHOUT the angular rows: THREE scalar coincidence constraints (one per
+// world axis x/y/z), no angular constraint, no limit, no motor, no axis. The
+// landing REUSES the hinge p2p machinery verbatim rather than adding a
+// dedicated row class: the velocity lane's rows 0..2 loop (rb_solve_joint_
+// velocity) solves the ball's three rows unchanged, and the position lane's
+// non-distance branch (rb_project_joint_position) already projects pure
+// anchor coincidence - the ball joint's whole position constraint. The
+// hinge-only sections (angular rows 3..4, motor row 5, limit velocity kill,
+// limit-angle position lane) carry explicit BALL gates: the kind checks are
+// provably neutral for hinges (true for every existing hinge) and keep the
+// ball's rotational DOF free by contract, not by the zero-axis degeneracy
+// accident.
+//
+// ROUTING (the minimal landing's single source): rb_joint_route gives the
+// ball joint PHASE4 ONLY - no BLOCK_LIN, no BLOCK_ANG. Consequences, all
+// fail-closed: the block gather never collects its rows (it reads BLOCK_LIN);
+// the four direct-solve lanes kind-filter to distance/hinge AND their
+// joint_isolated gates disqualify any component a ball joint touches; the
+// island/wake/remap/state lanes are kind-agnostic (ball joints ride them
+// automatically). The ball rows therefore have EXACTLY ONE owner - the
+// sequential velocity visit plus the sequential position projection. No
+// double-solve, no dropped row. Direct-solve integration is a follow-up (the
+// tridiagonal decomposition the hinge position lane proved would extend to a
+// ball chain's coincidence rows; the velocity-lane banded shape too).
+//
+// API: rigid_add_ball_joint(w, a_id, b_id, anchor) - both bodies share the
+// world anchor point (converted to per-body local offsets, riding the
+// orientations afterwards); rigid_add_ball_joint_world(w, a_id, anchor) -
+// body a swings freely about the fixed world anchor (the free-swinging
+// pendulum idiom). Fail-closed refusals mirror the hinge forms: capacity
+// overflow, missing ids, a == b. No axis parameter (a ball has none); the
+// stored axis lane stays zero. There are NO setters for this kind: springs
+// are distance-only, limits/motors hinge-only (their setters refuse
+// non-hinge kinds fail-closed), so the ball's parameter surface is empty by
+// construction.
+//
+// WITNESSES (the fixed + prop suites): creation/refusal lanes (anchor
+// derivation, sentinel side, kind/axis/rest lanes); CONVERGENCE - a gravity-
+// loaded world-ball swing holds anchor coincidence inside the deadband every
+// step with bounded energy, and a two-body kicked pair keeps coincident
+// anchors with linear momentum conserved element-wise (the equal-and-opposite
+// impulse delivery) and KE bounded (the coincidence constraint is workless/
+// dissipative); ROTATIONAL FREEDOM - a COM-anchored zero-g ball spin keeps
+// ALL THREE angular-velocity components (the hinge's off-axis suppression is
+// the discriminator: the same scene on a hinge kills them); determinism -
+// double-run element-wise identity + snapshot replay. TEETH (recorded,
+// mutate-fire-revert, uncached): (T2) removing the p2p row's side-b impulse
+// application FIRES the two-body pair's momentum face; (T3) storing a nonzero
+// axis at creation AND removing the angular kind gate FIRES the rotational-
+// DOF witness (off-axis spin suppressed); (T1 FALSIFIED as a correctness
+// tooth) removing the PHASE4-only routing line does NOT fire any witness -
+// the ball rows fall through to BLOCK_LIN|BLOCK_ANG and the BLOCK lane
+// absorbs them (the degenerate zero-direction angular rows ride the K
+// assembly's Tikhonov regularization at zero impulse), so the routing line
+// is the SINGLE-OWNERSHIP discipline (one predictable sequential owner), not
+// a correctness requirement - recorded as a mechanism finding, not a tooth.
+//
+// NEUTRALITY (additive by construction): no shipped scene creates a ball
+// joint; every existing kind's code path executes unchanged (the new route
+// line sits AFTER the distance check and BEFORE the hinge fall-through; the
+// three ball gates are kind checks true for every hinge; the position lane
+// gains no code at all). The demo output is byte-identical with vs without
+// the change (proven by the dual-leg check).
+//
+// REMAINING LIMITS (follow-ups, re-ranked): (1) direct-solve ball integration
+// (velocity banded + position tridiagonal lanes - the ball chain's rows
+// decompose like the hinge coincidence rows did in R154/R155); (2) FIXED
+// (weld) joints - the ball's three coincidence rows PLUS the hinge's two
+// angular rows PLUS a third angular row (the full 6-row rigid weld; the
+// limited-hinge rotation subsystem's stability findings apply directly);
+// (3) PRISMATIC (slider) joints - one translational row along the slide axis
+// + two angular rows + the slide coordinate's limit lane; (4) ball-joint
+// warm-start carry (the cross-step joint cache remains open for ALL kinds -
+// R17 falsified the naive carry).
+// ============================================================================
+
+/// Ball (spherical) joint between two dynamic bodies: both share the world
+/// anchor point (converted to per-body local offsets that ride the bodies'
+/// orientations afterwards) and ALL relative rotation is free - the
+/// constraint is the three per-axis coincidence rows alone (the hinge's
+/// point-to-point part without its angular rows; see the R159 block above).
+/// Fail-closed refusals: capacity overflow, missing ids, a == b.
+pub fn rigid_add_ball_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor: Vec3) -> bool {
+    if w.joints.len() >= RIGID_MAX_JOINTS { return false }
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    let ib = rigid_index_of(w, b_id)
+    if ib is .None { return false }
+    if ia is .Some(ai) {
+        if ib is .Some(bi) {
+            if ai == bi { return false }
+            let ba = w.bodies[ai]
+            let bb = w.bodies[bi]
+            let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
+            let lb = quat_rotate(rb_conj(bb.orient), v3_sub(anchor, bb.pos))
+            w.joints.push(RbJoint { kind: RB_JOINT_BALL, a: ai, b: bi, la: la, lb: lb, rest: 0.0f32, axis: v3(0.0f32, 0.0f32, 0.0f32) })
+            return true
+        }
+    }
+    return false
+}
+
+/// Ball joint to a fixed WORLD anchor (free-swinging pendulum idiom): body a
+/// swings freely about the fixed world anchor point - the anchor point rides
+/// body a's local frame, all three rotational DOF stay free. Side b is the
+/// world sentinel (frozen infinite-mass anchor; the `lb` lane carries the
+/// WORLD point). Same refusals as the two-body form.
+pub fn rigid_add_ball_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3) -> bool {
+    if w.joints.len() >= RIGID_MAX_JOINTS { return false }
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    if ia is .Some(ai) {
+        let ba = w.bodies[ai]
+        let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
+        w.joints.push(RbJoint { kind: RB_JOINT_BALL, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: anchor, rest: 0.0f32, axis: v3(0.0f32, 0.0f32, 0.0f32) })
         return true
     }
     return false
@@ -12813,6 +12973,15 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: boo
         return true
     }
     // --- Hinge rows 0..2: point-to-point along the fixed world axes ---
+    // R159 BALL SHARING: the BALL joint falls through to this section and
+    // reuses these three coincidence rows VERBATIM (a ball joint IS the
+    // hinge's p2p part without the angular rows). Its route never carries
+    // BLOCK_LIN (rb_joint_route returns PHASE4 only), so p2p_in_block is
+    // false and the rows always solve HERE sequentially - single ownership.
+    // The angular/motor/limit sections below are HINGE-ONLY: the ball gates
+    // keep them off (their data gates - motor_force/has_limits - are also
+    // structurally zero/false for a ball joint, but the kind gates make the
+    // contract explicit and fail-closed).
     // R134 SPLIT: when the route predicate sends this hinge's point-to-point
     // rows to the block system (the BLOCK_LIN bit - the SAME single source the
     // block gather reads), phase 4 solves ONLY the motor/limit rows (R135:
@@ -12889,8 +13058,15 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: boo
     // for EVERY hinge (merged or not). Sphere-bodied hinges keep the full
     // five-row visit here (route = PHASE4 only).
     let ang_in_block = (rb_joint_route(w, ji) & RB_ROUTE_BLOCK_ANG) != 0u64
+    // R159 BALL GATE: the angular rows are HINGE-ONLY - a ball joint has
+    // three rotational DOF free. (Its zero axis would degenerate the tangent
+    // basis to zero and the rows would be numerically inert anyway, but the
+    // kind gate pins the contract explicitly instead of relying on that
+    // degeneracy.) Provably neutral for hinges: the kind check is true for
+    // every existing hinge.
+    let ang_live = (!ang_in_block) && (j.kind == RB_JOINT_HINGE)
     let ai = 0u64
-    while (ai < 2u64) && !ang_in_block {
+    while (ai < 2u64) && ang_live {
         let dir = if ai == 0u64 { t1 } else { t2 }
         let ba = w.bodies[j.a]
         let wa = v3(0.0f32, 0.0f32, 0.0f32)
@@ -12954,7 +13130,11 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: boo
     // (documented approximation: the per-side compensation leaks O(delta*r)
     // linear momentum for a free-floating pair; ground/contact-supported
     // pairs - the vehicle-axle regime - absorb it physically). ---
-    if j.motor_force > 0.0f32 {
+    // R159 BALL GATE: hinge-only (a ball joint has no motor; motor_force is
+    // structurally zero for it - rigid_set_hinge_motor refuses non-hinge
+    // kinds - but the kind gate makes the contract explicit). Provably
+    // neutral for hinges: the kind check is true for every existing hinge.
+    if (j.kind == RB_JOINT_HINGE) && (j.motor_force > 0.0f32) {
         let ba = w.bodies[j.a]
         let wa = v3(0.0f32, 0.0f32, 0.0f32)
         let wb = v3(0.0f32, 0.0f32, 0.0f32)
@@ -13030,7 +13210,11 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: boo
     // multi-active excitation (the divergence class). The direct lane's
     // per-pass active-set rows land the stop simultaneously instead. Gate
     // miss = limit_owned false = the shipped sequential kill verbatim.
-    if j.has_limits && (!limit_owned) {
+    // R159 BALL GATE: hinge-only (a ball joint has no limits; has_limits is
+    // structurally false for it - rigid_set_hinge_limits refuses non-hinge
+    // kinds - but the kind gate makes the contract explicit). Provably
+    // neutral for hinges: the kind check is true for every existing hinge.
+    if (j.kind == RB_JOINT_HINGE) && j.has_limits && (!limit_owned) {
         let ba = w.bodies[j.a]
         // Side b's LIVE orientation (a sleeping side keeps its orientation -
         // the frozen-anchor semantics govern impulse shares, not the angle
@@ -13090,8 +13274,12 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: boo
 // shape). Distance: correct |d| toward rest along the anchor direction -
 // SKIPPED for B13 springs (the stretch/compliance is PHYSICAL state, not
 // numerical drift; projecting it away would re-rigidize the spring).
-// Hinge: correct the anchor-coincidence error vector (translation-only),
-// then the B13 LIMIT ANGLE lane: when the hinge angle sits outside a bound
+// Hinge (and R159 BALL - the non-distance branch serves BOTH kinds: the
+// translation lane IS pure anchor coincidence, the ball joint's whole
+// constraint): correct the anchor-coincidence error vector (translation-only),
+// then the B13 LIMIT ANGLE lane (HINGE-ONLY - gated by has_limits, which is
+// structurally false for a ball joint: no setter accepts one): when the
+// hinge angle sits outside a bound
 // (beyond the RIGID_JOINT_SLOP deadband), rotate the bodies back inside -
 // each about ITS OWN anchor point's axis line (orientation + position
 // paired, so every anchor point stays exactly put: the coincidence lane's

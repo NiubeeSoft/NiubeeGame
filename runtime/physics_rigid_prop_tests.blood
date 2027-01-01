@@ -6520,3 +6520,146 @@ test "rigid prop: R156 divergence-regime limited chains stay finite, contained, 
     assert rpt_r156_diverge_run(95314u64)
     assert rpt_r156_diverge_run(95315u64)
 }
+
+// ============================================================================
+// R159 BALL (SPHERICAL) JOINT PROPERTY SUITE: seeded ball-jointed box pairs
+// in zero gravity - the coincidence constraint's solver-agnostic invariants
+// over a seeded scenario space (masses, extents, anchor lever arms, launch
+// speed/direction). The ball joint constrains ALL THREE translational DOF at
+// the anchor while leaving rotation free, so ANY launch direction loads the
+// constraint (no tangential-only exclusion like the distance rod's radial
+// component) and the pair spins up through the lever arms. Pins: twin
+// determinism element-wise EVERY step, linear momentum conserved (the
+// equal-and-opposite anchor impulse delivery), KE never gains beyond rounding
+// (the coincidence constraint is workless/dissipative) with bounded loss,
+// anchor coincidence contained every step, non-vacuity on BOTH faces (the
+// pair moved AND the constraint fired). Bands are MEASURED residuals times
+// margin (probe record over seeds 90010/91011/92012: dp <= 1e-6, err < 0.001
+// sub-slop, move >= 0.48, lam >= 0.066, ke_loss <= 0.217, ke_gain = 0.0).
+// ============================================================================
+
+/// Seeded ball-jointed-pair KE-gain cap (MEASURED: 0.0 exactly over the three
+/// probe seeds - the scheme never injects through the coincidence rows;
+/// 1e-3 pins "no gain beyond rounding" while failing loudly on any injection).
+const RPT_TOL_BALL_KE_GAIN: f32 = 1.0e-3f32
+
+/// Seeded ball-jointed-pair KE-loss cap (MEASURED: 0.217 worst - the
+/// separation-mode cancellation, up to ~48% of KE0 for an off-center anchor;
+/// 1.0 keeps ~4.6x margin while pinning "bounded, no explosion").
+const RPT_TOL_BALL_KE_LOSS: f32 = 1.0f32
+
+/// Seeded ball-jointed-pair momentum cap (MEASURED: <= 1e-6 over the probe
+/// seeds - the mass-weighted impulse application rounds at the ulp level;
+/// 1e-4 keeps ~100x margin while failing loudly on any scheme-level leak).
+const RPT_TOL_BALL_MOM: f32 = 1.0e-4f32
+
+/// Seeded ball-jointed-pair non-vacuity floors (MEASURED: move >= 0.48,
+/// max |lam| >= 0.066 over the probe seeds; the bands keep ~4.8x/~6.6x margin
+/// - both faces fail loudly on a dead constraint that never engages).
+const RPT_TOL_BALL_MOVE: f32 = 0.1f32
+const RPT_TOL_BALL_LAM: f32 = 0.01f32
+
+/// Seeded ball-jointed-pair BUILDER: 2 boxes, seeded masses/extents, anchor
+/// at a seeded lerp between the centers (lever arms on BOTH sides - the
+/// spin-up mechanism), seeded launch speed/direction with the COM at rest by
+/// the mass-ratio split. Any launch direction loads the coincidence rows
+/// (all three axes constrained). Called once per twin.
+fn rpt_ball_pair_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    let (ma, r2) = rpt_range(r, 0.5f32, 3.0f32)
+    let (mb, r3) = rpt_range(r2, 0.5f32, 3.0f32)
+    let (ha, r4) = rpt_range(r3, 0.2f32, 0.4f32)
+    let (hb, r5) = rpt_range(r4, 0.2f32, 0.4f32)
+    let (uu, r6) = rpt_range(r5, 0.35f32, 0.65f32)
+    let (speed, r7) = rpt_range(r6, 0.5f32, 2.0f32)
+    let (dx, r8) = rpt_range(r7, -1.0f32, 1.0f32)
+    let (dy, r9) = rpt_range(r8, -1.0f32, 1.0f32)
+    let (dz, r10) = rpt_range(r9, -1.0f32, 1.0f32)
+    r = r10
+    let pa = v3(-1.0f32, 0.0f32, 0.0f32)
+    let pb = v3(1.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 1u64, pa, v3(ha, ha, ha), ma, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 2u64, pb, v3(hb, hb, hb), mb, 0.0f32, 0.0f32, 0.0f32)
+    // Anchor at the seeded lerp between the centers (lever arms BOTH sides).
+    let anchor = v3_add(pa, v3_scale(v3_sub(pb, pa), uu))
+    assert rigid_add_ball_joint(mut w, 1u64, 2u64, anchor)
+    // Seeded direction, normalized (degenerate guard), COM at rest by split.
+    let dv = v3(dx, dy, dz)
+    let dl = v3_len(dv)
+    let dir = if dl > 1.0e-6f32 { v3_norm(dv) } else { v3(0.0f32, 0.0f32, 1.0f32) }
+    let vrel = v3_scale(dir, speed)
+    let mm = ma + mb
+    w.bodies[0].lin_vel = v3_scale(vrel, mb / mm)
+    w.bodies[1].lin_vel = v3_scale(vrel, -ma / mm)
+    return w
+}
+
+fn rpt_ball_pair_run(seed: u64) -> bool {
+    let wa = rpt_ball_pair_build(seed)
+    let wb = rpt_ball_pair_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let zg = v3(0.0f32, 0.0f32, 0.0f32)
+    let ma = wa.bodies[0].mass
+    let mb = wa.bodies[1].mass
+    let px0 = ma * wa.bodies[0].lin_vel.x + mb * wa.bodies[1].lin_vel.x
+    let py0 = ma * wa.bodies[0].lin_vel.y + mb * wa.bodies[1].lin_vel.y
+    let pz0 = ma * wa.bodies[0].lin_vel.z + mb * wa.bodies[1].lin_vel.z
+    let ke0 = rigid_kinetic_energy(wa)
+    let max_dp = 0.0f32
+    let max_err = 0.0f32
+    let max_move = 0.0f32
+    let max_lam = 0.0f32
+    let max_ke_loss = 0.0f32
+    let max_ke_gain = 0.0f32
+    let p0x = wa.bodies[0].pos.x
+    let p0y = wa.bodies[0].pos.y
+    let p0z = wa.bodies[0].pos.z
+    let t = 0u64
+    while t < 150u64 {
+        rigid_step(mut wa, dt, zg)
+        rigid_step(mut wb, dt, zg)
+        // Determinism paramount: element-wise every step (never folded hashes).
+        assert rigid_states_equal(wa, wb)
+        // Momentum drift from the INITIAL state (element-wise, cumulative).
+        let px = ma * wa.bodies[0].lin_vel.x + mb * wa.bodies[1].lin_vel.x
+        let py = ma * wa.bodies[0].lin_vel.y + mb * wa.bodies[1].lin_vel.y
+        let pz = ma * wa.bodies[0].lin_vel.z + mb * wa.bodies[1].lin_vel.z
+        let dp = std.f32.max(std.f32.abs(px - px0), std.f32.max(std.f32.abs(py - py0), std.f32.abs(pz - pz0)))
+        if dp > max_dp { max_dp = dp }
+        // Coincidence containment (the ball's whole constraint).
+        let e = rpt_joint_err(wa, 0u64)
+        if e > max_err { max_err = e }
+        // Non-vacuity face 1: the pair actually moved.
+        let mv = std.f32.max(std.f32.abs(wa.bodies[0].pos.x - p0x), std.f32.max(std.f32.abs(wa.bodies[0].pos.y - p0y), std.f32.abs(wa.bodies[0].pos.z - p0z)))
+        if mv > max_move { max_move = mv }
+        // Non-vacuity face 2: the constraint genuinely fired.
+        let l0 = std.f32.abs(wa.joints[0].lam[0])
+        let l1 = std.f32.abs(wa.joints[0].lam[1])
+        let l2 = std.f32.abs(wa.joints[0].lam[2])
+        let lm = std.f32.max(l0, std.f32.max(l1, l2))
+        if lm > max_lam { max_lam = lm }
+        // Energy faces: no gain beyond rounding; loss bounded.
+        let dke = rigid_kinetic_energy(wa) - ke0
+        if dke > max_ke_gain { max_ke_gain = dke }
+        if -dke > max_ke_loss { max_ke_loss = -dke }
+        t = t + 1u64
+    }
+    // Momentum: the equal-and-opposite anchor impulse delivery (ulp rounding).
+    assert max_dp < RPT_TOL_BALL_MOM
+    // Coincidence contained (measured sub-slop; 0.05 keeps ~50x margin).
+    assert max_err < RPT_TOL_JOINT_ERR
+    // Energy: no gain beyond rounding; loss bounded (bands documented above).
+    assert max_ke_gain < RPT_TOL_BALL_KE_GAIN
+    assert max_ke_loss < RPT_TOL_BALL_KE_LOSS
+    // Non-vacuity: BOTH faces (movement happened AND the constraint fired).
+    assert max_move > RPT_TOL_BALL_MOVE
+    assert max_lam > RPT_TOL_BALL_LAM
+    return true
+}
+
+test "rigid prop: seeded ball-jointed pairs hold coincidence, conserve momentum, and bound energy over seeded scenarios" {
+    assert rpt_ball_pair_run(90010u64)
+    assert rpt_ball_pair_run(91011u64)
+    assert rpt_ball_pair_run(92012u64)
+}

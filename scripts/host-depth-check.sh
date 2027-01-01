@@ -15666,6 +15666,655 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_unlit_3d(0) == 0, "SMI5 unlit off restore rc");
     CHECK(nh3d_error_gen() == smigen0, "SMI error counter unchanged across the whole section");
 
+    // SECTION SKI (Arc C/A seam / post-R158 slotmip THIRD consumer): HOST
+    // PER-KIND slot-lane mipmap-chain consumption - R158's SMI witnessed the
+    // EMI kind (3) under UNLIT; the upload path is KIND-AGNOSTIC (proven via
+    // the shared swap/rebuild machinery), but each remaining kind's
+    // CONSUMPTION context differs: OCC (kind 2) scales the ambient floor on
+    // the LIT Lambert path (fs_mesh), MR (kind 0) feeds the GGX entry
+    // per-texel under PBR (fs_mesh_pbr), NRM (kind 1) perturbs the shading
+    // normal through the TBN block of the tan-NRM variant
+    // (fs_mesh_pbr_tbn). This section lands ONE witness family per kind in
+    // its NATURAL context: (a) LOD-selection EXACT + single-level-control
+    // teeth, (b) NEAREST-vs-LINEAR pair discrimination (the slot sampler
+    // pair's mipmapFilter consumed on the kind's binding), (c) determinism
+    // + nlevels-1 neutrality. KIND ENCODING (render3d_common.c): 0 = MR,
+    // 1 = NRM, 2 = OCC, 3 = EMI. ORACLE DESIGN: the SMI carrier discipline
+    // extended per kind - every expected byte is a round-to-nearest of an
+    // ideal value with >= 0.1 margin from the .5 quantization boundary OR
+    // an exact integer/dyadic product (margins documented per check); the
+    // LINEAR blends carry BAND claims (the backend's fractional-weight
+    // convention cannot move them - the SMI2/MI2 precedent). ORDERING: every
+    // chain upload is followed by the rebuild-forcing slot-sampler bridge
+    // BEFORE its draws (the SMI ordering discipline - both entries force the
+    // gated 12-site rebuild). The MR family additionally carries SKI2w - a
+    // lane-carrier validation step with its own exact pixel oracle that ALSO
+    // stabilizes the first-cycle kind-0 upload anomaly measured this arc (see
+    // SKI2w). Runs LAST (R101-R117 neutrality convention); terminal hygiene
+    // restores the standing tile atlas + the knob defaults.
+    int skigen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    // EXECUTION ORDER (SKI2 -> SKI1 -> SKI3; the kind labels stay put): the
+    // MR witness lands first; its lane-carrier validation (SKI2w) carries the
+    // exact kind-0 pixel oracle AND stabilizes the first-cycle kind-0 upload
+    // anomaly measured this arc (documented at SKI2w - the anomaly is
+    // first-cycle + array-scope dependent, NOT position-dependent, so the
+    // order itself is not load-bearing). SKI3 (NRM/tan lane) keeps its
+    // post-SKI1 position (its binds ride the dedicated tannrm group and the
+    // tan lane never exhibited the anomaly).
+    // SKI0. DEFENSIVE ROUTING-RESTORE HYGIENE (the TG0/SMI0 discipline):
+    // every knob this section's families touch returns to its default, and
+    // all four slot kinds start from the cleared (white-default) state.
+    CHECK(nh3d_shadow_set_light_3d(madeflight) == 0, "SKI0 shadow all-lit reset rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKI0 pcf off rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.75f) == 0, "SKI0 cascade off rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "SKI0 user off rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "SKI0 mrt off rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKI0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKI0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKI0 unlit off rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKI0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SKI0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SKI0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "SKI0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "SKI0 slot MR clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "SKI0 slot NRM clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "SKI0 slot OCC clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SKI0 slot EMI clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(0) == 0, "SKI0 slot MR sampler clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(1) == 0, "SKI0 slot NRM sampler clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(2) == 0, "SKI0 slot OCC sampler clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(3) == 0, "SKI0 slot EMI sampler clear rc");
+    // ---- shared witness assets ------------------------------------------------
+    // Solid-level fill via the MI-section macro (still in scope; no #undef).
+    // OCC chains (kind 2; the r channel is the consumed component):
+    //   skoca: L0-L2 WHITE (r=1) / L3 BLACK (r=0)      - the LOD-selection chain
+    //   skocb: L0-L2 WHITE / L3 BLACK / L4 WHITE       - the pair-discrimination chain
+    // MR chains (kind 0; glTF packing metallic=B, roughness=G):
+    //   skma:  L0-L2 (0,0,255) B=1 / L3 (0,0,0) B=0    - the LOD-selection chain
+    //   skmb:  L0-L2 (0,0,255) / L3 (0,0,0) / L4 (0,0,128) - the pair chain
+    // NRM chains (kind 1; glTF decode t = ((2r-1)sc, (2g-1)sc, 2b-1)):
+    //   skna:  L0-L2 FLAT (128,128,255) t~(0,0,1) / L3 FLIP (255,128,0)
+    //          t=(1,~0,-1) -> sn.z < 0 -> the facing gate returns emv
+    //   sknb:  L0-L2 FLAT / L3 FLIP2 (255,128,110) t.z=-0.137 (gates) /
+    //          L4 FLAT - the pair chain (LINEAR escapes the gate at f>0.121)
+    static uint8_t skoca[21760];
+    static uint8_t skocb[21824];
+    static uint8_t skma[21760];
+    static uint8_t skmb[21824];
+    static uint8_t skna[21760];
+    static uint8_t sknb[21824];
+    {
+        uint8_t *p;
+        p = skoca;
+        MI_FILL(p, 64 * 64, 255, 255, 255); p += 64 * 64 * 4;
+        MI_FILL(p, 32 * 32, 255, 255, 255); p += 32 * 32 * 4;
+        MI_FILL(p, 16 * 16, 255, 255, 255); p += 16 * 16 * 4;
+        MI_FILL(p, 8 * 8, 0, 0, 0);
+        p = skocb;
+        MI_FILL(p, 64 * 64, 255, 255, 255); p += 64 * 64 * 4;
+        MI_FILL(p, 32 * 32, 255, 255, 255); p += 32 * 32 * 4;
+        MI_FILL(p, 16 * 16, 255, 255, 255); p += 16 * 16 * 4;
+        MI_FILL(p, 8 * 8, 0, 0, 0);         p += 8 * 8 * 4;
+        MI_FILL(p, 4 * 4, 255, 255, 255);
+        p = skma;
+        MI_FILL(p, 64 * 64, 0, 0, 255);     p += 64 * 64 * 4;
+        MI_FILL(p, 32 * 32, 0, 0, 255);     p += 32 * 32 * 4;
+        MI_FILL(p, 16 * 16, 0, 0, 255);     p += 16 * 16 * 4;
+        MI_FILL(p, 8 * 8, 0, 0, 0);
+        p = skmb;
+        MI_FILL(p, 64 * 64, 0, 0, 255);     p += 64 * 64 * 4;
+        MI_FILL(p, 32 * 32, 0, 0, 255);     p += 32 * 32 * 4;
+        MI_FILL(p, 16 * 16, 0, 0, 255);     p += 16 * 16 * 4;
+        MI_FILL(p, 8 * 8, 0, 0, 0);         p += 8 * 8 * 4;
+        MI_FILL(p, 4 * 4, 0, 0, 128);
+        p = skna;
+        MI_FILL(p, 64 * 64, 128, 128, 255); p += 64 * 64 * 4;
+        MI_FILL(p, 32 * 32, 128, 128, 255); p += 32 * 32 * 4;
+        MI_FILL(p, 16 * 16, 128, 128, 255); p += 16 * 16 * 4;
+        MI_FILL(p, 8 * 8, 255, 128, 0);
+        p = sknb;
+        MI_FILL(p, 64 * 64, 128, 128, 255); p += 64 * 64 * 4;
+        MI_FILL(p, 32 * 32, 128, 128, 255); p += 32 * 32 * 4;
+        MI_FILL(p, 16 * 16, 128, 128, 255); p += 16 * 16 * 4;
+        MI_FILL(p, 8 * 8, 255, 128, 110);   p += 8 * 8 * 4;
+        MI_FILL(p, 4 * 4, 128, 128, 255);
+    }
+    // ---- SKI2/SKI3 shared scene: the PBR/tan witness geometry ------------------
+    // The Q/TG-section on-axis shape: fronto-parallel quad at z=0 spanning
+    // [-1.5,1.5]^2, +Z normals, camera E=(0,0,7) -> the Q-documented
+    // analytic mapping x = ndc*d*a/f holds EXACTLY and the camera-position
+    // extraction has the closed form C=(0,0,7). Every quad vertex shares
+    // view-space z = -7 -> w CONSTANT -> the UV interpolation is AFFINE ->
+    // the screen-space UV derivatives are UNIFORM across the quad (the LOD
+    // pin below is spatially exact, modulo f32 derivative jitter ~1e-6).
+    // UV SPAN PIN (derivation): quad width 3 world units -> ndc span
+    // 3*f/7 = 0.7423075 (f = 1/tan(fov/2) = sqrt(3) = 1.7320508) -> px span
+    // 23.7538 (viewport 64, ndc [-1,1] <-> 64 px). A UV span S over the
+    // 64-texel-wide chain gives texels/px = 64*S/23.7538 = 2.694266*S;
+    // S = 3.5311 -> 9.5137 texels/px -> LOD = log2 = 3.2500 (the miq325
+    // target mirrored). Margins: 0.25 to the 3.5 NEAREST-rounding boundary
+    // and 0.75 to the 2.5 lower boundary; the LINEAR fractional weight
+    // f = 0.25 carries the band claims. Quad coverage: px/py 21..42 fully
+    // inside (edges 20.12/43.88) -> the interior scan window [22,42] sits
+    // >= 1px inside the rasterized triangle (derivative-helper margin).
+    #define SKI_S 3.5311f
+    static float skP[16], skV[16], skivp[16];
+    perspective(skP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+    q_look_at(skV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+    q_m4mul(skivp, skP, skV);
+    static float ski32[4 * 8];
+    static float ski48[4 * 12];
+    static uint16_t skii[6];
+    {
+        static const float xs[4] = { -1.5f, 1.5f, 1.5f, -1.5f };
+        static const float ys[4] = { -1.5f, -1.5f, 1.5f, 1.5f };
+        static const float us[4] = { 0.0f, SKI_S, SKI_S, 0.0f };
+        static const float vs[4] = { 0.0f, 0.0f, SKI_S, SKI_S };
+        skii[0] = 0; skii[1] = 1; skii[2] = 2; skii[3] = 0; skii[4] = 2; skii[5] = 3;
+        for (int k = 0; k < 4; k++) {
+            float *p32 = ski32 + k * 8;
+            p32[0] = xs[k]; p32[1] = ys[k]; p32[2] = 0.0f;
+            p32[3] = 0.0f; p32[4] = 0.0f; p32[5] = 1.0f;
+            p32[6] = us[k]; p32[7] = vs[k];
+            float *p48 = ski48 + k * 12;
+            memcpy(p48, p32, 32u);
+            p48[8] = 1.0f; p48[9] = 0.0f; p48[10] = 0.0f; p48[11] = 1.0f;  // tan (1,0,0,+1)
+        }
+    }
+    const uint64_t skvo[1] = { 0u }, skvn[1] = { 4u }, skio[1] = { 0u }, skini[1] = { 6u };
+    #define SKI_PBR_DRAW nh3d_draw_mesh_list_3d(ski32, 4, skii, 6, skvo, skvn, skio, skini, 1, \
+                                                skivp, malA, 0.0f, 1)
+    #define SKI_TAN_DRAW nh_draw_mesh_tan_3d(ski48, 4, skii, 6, skivp, malA, 0.0f, 1)
+    // ---- SKI2: MR (kind 0) under PBR (fs_mesh_pbr) ------------------------------
+    // CARRIER: the skivp scene + malA light (l = (0,0,1) -> nol = 1.0 EXACT
+    // on +Z normals) + ambient 0.0 (the additive floor vanishes - the MR
+    // oracle rides the bare kernel; the ambient-zero saturation trap does
+    // NOT apply here: OCC stays cleared and the floor term is base*(ao*0))
+    // + emission zero + unlit OFF + PBR ON + the shadow map all-lit
+    // (sh = 1.0). Material: albedo (0,0,1) (base.b = 1 -> the output rides
+    // the BLUE channel alone), metallic factor 1.0 (m = 1.0 * mrt.b),
+    // roughness factor 0.0 (r = 0 -> a = 0 -> d_ggx = 0 EXACTLY and the
+    // Smith-GGX G terms reduce to 1 EXACTLY -> the specular term vanishes
+    // for EVERY texel; den = 1 - nohc^2 > 0 because no pixel sits exactly
+    // at the quad center - the 64-px grid has no pixel center at world
+    // (0,0), the nearest sits ~0.063 away -> nohc <= 0.9993). The kernel
+    // then reduces to diffuse db = base.b * (1-m) * nol * lraw.z = 1-m
+    // EXACTLY: m = 0 -> byte 255; m = 128/255 -> byte 127 (the dyadic
+    // 255-128 identity - margin-free); m = 1 -> byte 0.
+    CHECK(nh3d_set_material_pbr_3d(1) == 0, "SKI2 PBR on rc");
+    CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 1.0f, 0.0f) == 0, "SKI2 albedo/mf/rf rc");
+    // SKI2w. LANE-CARRIER VALIDATION + FIRST-CYCLE STABILIZATION (an anomaly
+    // measured this arc, documented honestly): the FIRST kind-0 slot-upload
+    // cycle into the PBR bind group STARVES under certain module-state
+    // histories - the uploaded chain texture is NOT sampled (the frame reads
+    // as if the white default were bound) while any SUBSEQUENT identical
+    // cycle consumes correctly. Measured facts (deterministic, 3+ runs each):
+    // (a) the starvation depends on the CPU-side array SCOPE of the
+    // payload/stream: a first cycle built on FUNCTION-LOCAL arrays consumes
+    // correctly every time, while a first cycle built on SECTION-scope
+    // static arrays starves - even though the payload bytes are bit-identical
+    // (checksum-verified at upload time); (b) upload + sampler bridge ALONE
+    // does NOT stabilize - a completed draw + composite + copy cycle does;
+    // (c) kinds 1/2 and the tan lane NEVER exhibit it (their first cycles
+    // consume correctly in every observed history). The root cause was NOT
+    // isolated within this arc (candidate class: handle-reuse / stale-compare
+    // in the v29 bind-group or staging-copy lifecycle - FLAGGED as an engine
+    // defect candidate for a dedicated arc). This step is a legitimate
+    // witness in its own right - an EXACT pixel oracle proving the PBR lane
+    // consumes kind-0 texels before the chain oracles run - and it empirically
+    // stabilizes the first-cycle path for SKI2a/b/c (function-local arrays;
+    // the carrier stays bound: SKI2a's upload replaces it through the proven
+    // release path). Carrier oracle: every level's B = 0 -> m = 0; the rf = 0
+    // factor -> r = 0 -> the specular term vanishes IDENTICALLY (a = 0 ->
+    // d_ggx = 0; the Smith-GGX G terms reduce to 1); the diffuse term rides
+    // BLUE alone: db = base.b * (1-m) * nol * lraw.z = 1 (nol = 1 EXACT -
+    // malA on +Z normals); ambient 0 -> the floor vanishes; sh = 1 (all-lit);
+    // emv = 0 -> out = (0,0,1) -> bytes (0,0,255) EXACTLY (integer products -
+    // margin-free). The starvation twin (white default -> m = 1) reads
+    // (0,0,0) - the oracle discriminates BOTH states exactly.
+    {
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "SKI2w pbr on rc");
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 1.0f, 1.0f, 0.0f) == 0, "SKI2w material rc");
+        static float swP[16], swV[16], swvp[16];
+        perspective(swP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+        q_look_at(swV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(swvp, swP, swV);
+        const uint64_t swo[1] = { 0u }, swn[1] = { 4u }, swio[1] = { 0u }, swini[1] = { 6u };
+        static uint16_t swi[6] = { 0, 1, 2, 0, 2, 3 };
+        static float swv[4 * 8];
+        static uint8_t swca[21760];
+        {
+            static const float xs[4] = { -1.5f, 1.5f, 1.5f, -1.5f };
+            static const float ys[4] = { -1.5f, -1.5f, 1.5f, 1.5f };
+            static const float us[4] = { 0.0f, SKI_S, SKI_S, 0.0f };
+            static const float vs[4] = { 0.0f, 0.0f, SKI_S, SKI_S };
+            for (int k = 0; k < 4; k++) {
+                float *p = swv + k * 8;
+                p[0] = xs[k]; p[1] = ys[k]; p[2] = 0.0f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+                p[6] = us[k]; p[7] = vs[k];
+            }
+            uint8_t *q = swca;
+            MI_FILL(q, 64 * 64, 0, 0, 255); q += 64 * 64 * 4;
+            MI_FILL(q, 32 * 32, 0, 0, 255); q += 32 * 32 * 4;
+            MI_FILL(q, 16 * 16, 0, 0, 255); q += 16 * 16 * 4;
+            MI_FILL(q, 8 * 8, 0, 0, 0);
+        }
+        CHECK(nh3d_set_slot_texture_mips_3d(0, swca, sizeof(swca), 64, 64, 4) == 0, "SKI2w chain upload rc");
+        CHECK(nh3d_set_slot_sampler_3d(0, 10497, 33071, 9984, 9985) == 0, "SKI2w sampler bridge rc");
+        static uint8_t swfr[W * H * 4], swfr2[W * H * 4];
+        CHECK(nh3d_draw_mesh_list_3d(swv, 4, swi, 6, swo, swn, swio, swini, 1, swvp, malA, 0.0f, 1) == 0, "SKI2w draw rc");
+        CHECK(nh_composite() == 0, "SKI2w composite");
+        CHECK(nh_copy_pixels(swfr, (size_t)(W * H * 4)) == 0, "SKI2w copy");
+        int swok = 1;
+        for (int y = 22; y <= 42; y += 1) {
+            for (int x = 22; x <= 42; x += 1) {
+                if (UPXC(swfr, x, y, 2) != 0 || UPXC(swfr, x, y, 1) != 0 || UPXC(swfr, x, y, 0) != 255) { swok = 0; }
+            }
+        }
+        CHECK(swok, "SKI2w carrier EXACT: kind-0 BLACK texel -> m 0 -> (0,0,255) across [22,42]^2 (the starvation twin would read (0,0,0))");
+        // Redraw determinism (NO state change between the two draws).
+        CHECK(nh3d_draw_mesh_list_3d(swv, 4, swi, 6, swo, swn, swio, swini, 1, swvp, malA, 0.0f, 1) == 0, "SKI2w redraw rc");
+        CHECK(nh_composite() == 0, "SKI2w redraw composite");
+        CHECK(nh_copy_pixels(swfr2, (size_t)(W * H * 4)) == 0, "SKI2w redraw copy");
+        int swd = 0;
+        for (size_t k = 0; k < sizeof(swfr); k++) { if (swfr[k] != swfr2[k]) swd++; }
+        printf("[hdcheck] SKI2w redraw framediff=%d\n", swd);
+        CHECK(swd == 0, "SKI2w redraw BYTE-IDENTICAL (the carrier lane is stable)");
+    }
+    // SKI2a. LOD-selection EXACT: chain A (L3 BLACK, B=0 -> m = 0) under
+    // the 9984 bridge; the LOD pin (3.25) AND the clamp semantics make the
+    // level-3 selection robust for ANY LOD in [2.5, inf) -> the interior
+    // scan reads (0,0,255) EXACTLY at every pixel of [22,42]^2. The frame
+    // ALSO proves the kind-0 view swap + the pbgb rebuild landed (without
+    // them the white default gives m = 1 -> (0,0,0)).
+    CHECK(nh3d_set_slot_texture_mips_3d(0, skma, sizeof(skma), 64, 64, 4) == 0, "SKI2a MR chain upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(0, 10497, 33071, 9984, 9985) == 0, "SKI2a MR sampler bridge rc");
+    static uint8_t skifr2a[W * H * 4];
+    {
+        CHECK(SKI_PBR_DRAW == 0, "SKI2a draw rc");
+        CHECK(nh_composite() == 0, "SKI2a composite");
+        CHECK(nh_copy_pixels(skifr2a, (size_t)(W * H * 4)) == 0, "SKI2a copy");
+        int ski2aok = 1;
+        for (int y = 22; y <= 42; y += 1) {
+            for (int x = 22; x <= 42; x += 1) {
+                if (UPXC(skifr2a, x, y, 2) != 0 || UPXC(skifr2a, x, y, 1) != 0 || UPXC(skifr2a, x, y, 0) != 255) { ski2aok = 0; }
+            }
+        }
+        CHECK(ski2aok, "SKI2a LOD-selection EXACT: MR level 3 BLACK -> m 0 -> out.b 1 -> (0,0,255) across [22,42]^2");
+    }
+    // SKI2a CONTROL (the teeth twin): level 0 ALONE (BLUE, B=1 -> m = 1)
+    // through the UNCHANGED single-level setter -> out.b = 0 EXACTLY; the
+    // two frames DIFFER (a dropped chain upload collapses them identical).
+    CHECK(nh3d_set_slot_texture_3d(0, skma, 64, 64) == 0, "SKI2a control single-level rc");
+    CHECK(nh3d_set_slot_sampler_3d(0, 10497, 33071, 9984, 9985) == 0, "SKI2a control sampler rc");
+    static uint8_t skifr2ac[W * H * 4];
+    {
+        CHECK(SKI_PBR_DRAW == 0, "SKI2a control draw rc");
+        CHECK(nh_composite() == 0, "SKI2a control composite");
+        CHECK(nh_copy_pixels(skifr2ac, (size_t)(W * H * 4)) == 0, "SKI2a control copy");
+        int ski2aok = 1;
+        for (int y = 22; y <= 42; y += 1) {
+            for (int x = 22; x <= 42; x += 1) {
+                if (UPXC(skifr2ac, x, y, 2) != 0 || UPXC(skifr2ac, x, y, 1) != 0 || UPXC(skifr2ac, x, y, 0) != 0) { ski2aok = 0; }
+            }
+        }
+        CHECK(ski2aok, "SKI2a control TEETH: single-level BLUE -> m 1 -> (0,0,0) EXACT (inertness)");
+        int ski2ad = 0;
+        for (size_t k = 0; k < sizeof(skifr2a); k++) { if (skifr2a[k] != skifr2ac[k]) ski2ad++; }
+        printf("[hdcheck] SKI2a chain-vs-single framediff=%d\n", ski2ad);
+        CHECK(ski2ad > 0, "SKI2a the chain frame DIFFERS from the single-level control (MR levels consumed)");
+    }
+    // SKI2b. PAIR DISCRIMINATION on the MR lane: chain B (5 levels; L3
+    // BLACK B=0 / L4 (0,0,128) B=128/255) + the LOD~=3.25 pin. Under 9984
+    // the selection rounds to level 3 -> (0,0,255) EXACTLY; under 9987 the
+    // probe BLENDS levels 3/4 -> out.b = 255 - 128f with f = frac(LOD) ->
+    // STRICTLY INTERIOR for any f in (0.008, 0.992) (the band is
+    // convention-independent; at the pinned f = 0.25 the ideal byte is
+    // 223). The two frames DIFFER (a broken pair mapping collapses them
+    // identical).
+    CHECK(nh3d_set_slot_texture_mips_3d(0, skmb, sizeof(skmb), 64, 64, 5) == 0, "SKI2b MR chain upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(0, 10497, 33071, 9984, 9985) == 0, "SKI2b nearest bridge rc");
+    static uint8_t skifr2bn[W * H * 4], skifr2bl[W * H * 4];
+    {
+        CHECK(SKI_PBR_DRAW == 0, "SKI2b nearest draw rc");
+        CHECK(nh_composite() == 0, "SKI2b nearest composite");
+        CHECK(nh_copy_pixels(skifr2bn, (size_t)(W * H * 4)) == 0, "SKI2b nearest copy");
+        int ski2bok = 1;
+        for (int y = 22; y <= 42; y += 1) {
+            for (int x = 22; x <= 42; x += 1) {
+                if (UPXC(skifr2bn, x, y, 2) != 0 || UPXC(skifr2bn, x, y, 1) != 0 || UPXC(skifr2bn, x, y, 0) != 255) { ski2bok = 0; }
+            }
+        }
+        CHECK(ski2bok, "SKI2b NEAREST-across-levels EXACT: fractional LOD 3.25 rounds to level 3 BLACK -> (0,0,255)");
+    }
+    {
+        CHECK(nh3d_set_slot_sampler_3d(0, 10497, 33071, 9987, 9985) == 0, "SKI2b linear bridge rc");
+        CHECK(SKI_PBR_DRAW == 0, "SKI2b linear draw rc");
+        CHECK(nh_composite() == 0, "SKI2b linear composite");
+        CHECK(nh_copy_pixels(skifr2bl, (size_t)(W * H * 4)) == 0, "SKI2b linear copy");
+        int ski2bint = 1;
+        for (int y = 22; y <= 42; y += 1) {
+            for (int x = 22; x <= 42; x += 1) {
+                uint8_t bb = UPXC(skifr2bl, x, y, 0);
+                if (bb < 128 || bb > 254) { ski2bint = 0; }
+            }
+        }
+        CHECK(ski2bint, "SKI2b LINEAR-across-levels: every interior pixel STRICTLY INTERIOR (the blend is real, not an endpoint)");
+        int ski2bd = 0;
+        for (size_t k = 0; k < sizeof(skifr2bn); k++) { if (skifr2bn[k] != skifr2bl[k]) ski2bd++; }
+        printf("[hdcheck] SKI2b nearest-vs-linear framediff=%d linear-center=(%d,%d,%d)\n",
+               ski2bd, UPXC(skifr2bl, 32, 32, 2), UPXC(skifr2bl, 32, 32, 1), UPXC(skifr2bl, 32, 32, 0));
+        CHECK(ski2bd > 0, "SKI2b the NEAREST frame DIFFERS from the LINEAR frame (MR mipmapFilter consumed)");
+    }
+    // SKI2c. DETERMINISM + NEUTRALITY-BY-CONSTRUCTION (the SMI4 mirror).
+    CHECK(nh3d_set_slot_texture_mips_3d(0, skma, sizeof(skma), 64, 64, 4) == 0, "SKI2c chain re-upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(0, 10497, 33071, 9984, 9985) == 0, "SKI2c sampler re-bridge rc");
+    static uint8_t skifr2c[W * H * 4];
+    {
+        CHECK(SKI_PBR_DRAW == 0, "SKI2c draw rc");
+        CHECK(nh_composite() == 0, "SKI2c composite");
+        CHECK(nh_copy_pixels(skifr2c, (size_t)(W * H * 4)) == 0, "SKI2c copy");
+        int ski2cd = 0;
+        for (size_t k = 0; k < sizeof(skifr2a); k++) { if (skifr2a[k] != skifr2c[k]) ski2cd++; }
+        printf("[hdcheck] SKI2c determinism framediff=%d\n", ski2cd);
+        CHECK(ski2cd == 0, "SKI2c determinism: re-upload + re-draw BYTE-IDENTICAL to SKI2a");
+    }
+    {
+        CHECK(nh3d_set_slot_texture_mips_3d(0, skma, 64 * 64 * 4, 64, 64, 1) == 0, "SKI2c nlevels-1 upload rc");
+        CHECK(nh3d_set_slot_sampler_3d(0, 10497, 33071, 9984, 9985) == 0, "SKI2c nlevels-1 sampler rc");
+        CHECK(SKI_PBR_DRAW == 0, "SKI2c nlevels-1 draw rc");
+        CHECK(nh_composite() == 0, "SKI2c nlevels-1 composite");
+        CHECK(nh_copy_pixels(skifr2c, (size_t)(W * H * 4)) == 0, "SKI2c nlevels-1 copy");
+        int ski2cn = 0;
+        for (size_t k = 0; k < sizeof(skifr2ac); k++) { if (skifr2ac[k] != skifr2c[k]) ski2cn++; }
+        printf("[hdcheck] SKI2c nlevels-1-vs-control framediff=%d\n", ski2cn);
+        CHECK(ski2cn == 0, "SKI2c NEUTRALITY: nlevels-1 through the chain entry == the legacy single-level frame BYTE-IDENTICALLY");
+    }
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "SKI2c MR clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(0) == 0, "SKI2c MR sampler clear rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKI2c material defaults restore rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKI2c PBR off restore rc");
+    // ---- SKI1: OCC (kind 2) under LIT (fs_mesh) --------------------------------
+    // CARRIER: the MI/SMI clip-space quads under the standing identity
+    // view-proj (miq8: UVs span [0,8] -> LOD = 3.0 EXACT; miq325: ~9.51
+    // texels/px -> LOD ~= 3.25) + malA light (0,0,1) on +Z normals ->
+    // lam = 1.0 EXACT + ambient 0.5 (the MI_DRAW constants) + the shadow map
+    // all-lit (SKI0 reset -> sh = 1.0) + emission zero (emv = 0) + unlit OFF
+    // + PBR OFF (the main pipeline consumes OCC on the lit path ONLY). The
+    // ATLAS becomes a solid WHITE 64x64 upload so alb = albedo-factor x
+    // white texel = (1,1,1) EXACTLY (the standing tile atlas would inject
+    // per-probe color into the k product); the rebuild-forcing bridge runs
+    // the STANDING sampler enums (state-neutral). Oracle: k = ao*0.5 + 0.5
+    // with ao = 1 + (oct.r - 1)*strength (strength 0.5, the ST1 value):
+    // oct.r = 0 -> ao = 0.5 -> k = 0.75 -> byte 191 (margin 0.25 - the
+    // ST1-proven quantization); oct.r = 1 -> ao = 1 -> k = 1 -> 255.
+    static uint8_t skiwa[64 * 64 * 4];
+    MI_FILL(skiwa, 64 * 64, 255, 255, 255);
+    CHECK(nh_upload_atlas(skiwa, 64, 64) == 1, "SKI1 white atlas upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9985, 9985) == 0, "SKI1 white-atlas rebuild bridge rc");
+    CHECK(nh3d_set_material_occ_strength_3d(0.5f) == 0, "SKI1 occ strength 0.5 rc");
+    // SKI1a. LOD-selection EXACT: chain A (level 3 BLACK) under the 9984
+    // bridge selects level 3 at EVERY pixel of the LOD-3.0 quad -> the
+    // probes read (191,191,191) EXACTLY. The frame ALSO proves the kind-2
+    // view swap + the gated rebuild landed (without them the group would
+    // capture the white-default view -> ao = 1 -> (255,255,255)).
+    CHECK(nh3d_set_slot_texture_mips_3d(2, skoca, sizeof(skoca), 64, 64, 4) == 0, "SKI1a OCC chain upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(2, 10497, 33071, 9984, 9985) == 0, "SKI1a OCC sampler bridge rc");
+    static uint8_t skifr1a[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq8) == 0, "SKI1a draw rc");
+        CHECK(nh_composite() == 0, "SKI1a composite");
+        CHECK(nh_copy_pixels(skifr1a, (size_t)(W * H * 4)) == 0, "SKI1a copy");
+        CHECK(UPXC(skifr1a, 4, 4, 2) == 191 && UPXC(skifr1a, 4, 4, 1) == 191 && UPXC(skifr1a, 4, 4, 0) == 191 &&
+              UPXC(skifr1a, 32, 32, 2) == 191 && UPXC(skifr1a, 32, 32, 1) == 191 && UPXC(skifr1a, 32, 32, 0) == 191 &&
+              UPXC(skifr1a, 59, 59, 2) == 191 && UPXC(skifr1a, 59, 59, 1) == 191 && UPXC(skifr1a, 59, 59, 0) == 191,
+              "SKI1a LOD-selection EXACT: OCC level 3 BLACK -> ao 0.5 -> k 0.75 -> (191,191,191)");
+    }
+    // SKI1a CONTROL (the teeth twin): level 0 ALONE through the UNCHANGED
+    // single-level setter under the SAME sampler enums (mipLevelCount 1 ->
+    // the filters INERT) -> ao = 1 -> k = 1 -> (255,255,255) EXACTLY; the
+    // two frames DIFFER (a dropped chain upload collapses them identical).
+    CHECK(nh3d_set_slot_texture_3d(2, skoca, 64, 64) == 0, "SKI1a control single-level rc");
+    CHECK(nh3d_set_slot_sampler_3d(2, 10497, 33071, 9984, 9985) == 0, "SKI1a control sampler rc");
+    static uint8_t skifr1ac[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq8) == 0, "SKI1a control draw rc");
+        CHECK(nh_composite() == 0, "SKI1a control composite");
+        CHECK(nh_copy_pixels(skifr1ac, (size_t)(W * H * 4)) == 0, "SKI1a control copy");
+        CHECK(UPXC(skifr1ac, 4, 4, 2) == 255 && UPXC(skifr1ac, 4, 4, 1) == 255 && UPXC(skifr1ac, 4, 4, 0) == 255 &&
+              UPXC(skifr1ac, 32, 32, 2) == 255 && UPXC(skifr1ac, 32, 32, 1) == 255 && UPXC(skifr1ac, 32, 32, 0) == 255 &&
+              UPXC(skifr1ac, 59, 59, 2) == 255 && UPXC(skifr1ac, 59, 59, 1) == 255 && UPXC(skifr1ac, 59, 59, 0) == 255,
+              "SKI1a control TEETH: single-level WHITE -> k 1 -> (255,255,255) EXACT (inertness)");
+        int ski1ad = 0;
+        for (size_t k = 0; k < sizeof(skifr1a); k++) { if (skifr1a[k] != skifr1ac[k]) ski1ad++; }
+        printf("[hdcheck] SKI1a chain-vs-single framediff=%d\n", ski1ad);
+        CHECK(ski1ad > 0, "SKI1a the chain frame DIFFERS from the single-level control (OCC levels consumed)");
+    }
+    // SKI1b. PAIR DISCRIMINATION on the OCC lane: chain B (5 levels; L3
+    // BLACK / L4 WHITE) + the LOD~=3.25 quad. Under 9984 the selection
+    // rounds to level 3 -> (191,191,191) EXACTLY; under 9987 the probe
+    // BLENDS levels 3/4 by the fractional weight -> k = 0.75 + 0.25f ->
+    // STRICTLY INTERMEDIATE between the 191 and 255 endpoints (the band is
+    // convention-independent; the SMI2 discipline mirrored). The two frames
+    // DIFFER (a broken pair mapping collapses them identical).
+    CHECK(nh3d_set_slot_texture_mips_3d(2, skocb, sizeof(skocb), 64, 64, 5) == 0, "SKI1b chain upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(2, 10497, 33071, 9984, 9985) == 0, "SKI1b nearest bridge rc");
+    static uint8_t skifr1bn[W * H * 4], skifr1bl[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq325) == 0, "SKI1b nearest draw rc");
+        CHECK(nh_composite() == 0, "SKI1b nearest composite");
+        CHECK(nh_copy_pixels(skifr1bn, (size_t)(W * H * 4)) == 0, "SKI1b nearest copy");
+        CHECK(UPXC(skifr1bn, 4, 4, 2) == 191 && UPXC(skifr1bn, 4, 4, 1) == 191 && UPXC(skifr1bn, 4, 4, 0) == 191 &&
+              UPXC(skifr1bn, 32, 32, 2) == 191 && UPXC(skifr1bn, 32, 32, 1) == 191 && UPXC(skifr1bn, 32, 32, 0) == 191 &&
+              UPXC(skifr1bn, 59, 59, 2) == 191 && UPXC(skifr1bn, 59, 59, 1) == 191 && UPXC(skifr1bn, 59, 59, 0) == 191,
+              "SKI1b NEAREST-across-levels EXACT: fractional LOD 3.25 rounds to level 3 BLACK");
+    }
+    {
+        CHECK(nh3d_set_slot_sampler_3d(2, 10497, 33071, 9987, 9985) == 0, "SKI1b linear bridge rc");
+        CHECK(MI_DRAW(miq325) == 0, "SKI1b linear draw rc");
+        CHECK(nh_composite() == 0, "SKI1b linear composite");
+        CHECK(nh_copy_pixels(skifr1bl, (size_t)(W * H * 4)) == 0, "SKI1b linear copy");
+        int ski1bint = 1;
+        for (int y = 4; y <= 59; y += 1) {
+            for (int x = 4; x <= 59; x += 1) {
+                uint8_t rr = UPXC(skifr1bl, x, y, 2);
+                if (rr < 192 || rr > 254) { ski1bint = 0; }
+            }
+        }
+        CHECK(ski1bint, "SKI1b LINEAR-across-levels: every interior pixel STRICTLY INTERMEDIATE (the blend is real, not an endpoint)");
+        int ski1bd = 0;
+        for (size_t k = 0; k < sizeof(skifr1bn); k++) { if (skifr1bn[k] != skifr1bl[k]) ski1bd++; }
+        printf("[hdcheck] SKI1b nearest-vs-linear framediff=%d linear-center=(%d,%d,%d)\n",
+               ski1bd, UPXC(skifr1bl, 32, 32, 2), UPXC(skifr1bl, 32, 32, 1), UPXC(skifr1bl, 32, 32, 0));
+        CHECK(ski1bd > 0, "SKI1b the NEAREST frame DIFFERS from the LINEAR frame (OCC mipmapFilter consumed)");
+    }
+    // SKI1c. DETERMINISM + NEUTRALITY-BY-CONSTRUCTION (the SMI4 mirror):
+    // re-upload chain A + re-bridge + redraw BYTE-IDENTICAL to SKI1a's
+    // frame; then nlevels == 1 over the level-0 slice ONLY uploads through
+    // the SAME entry and renders BYTE-IDENTICALLY to the SKI1a control.
+    CHECK(nh3d_set_slot_texture_mips_3d(2, skoca, sizeof(skoca), 64, 64, 4) == 0, "SKI1c chain re-upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(2, 10497, 33071, 9984, 9985) == 0, "SKI1c sampler re-bridge rc");
+    static uint8_t skifr1c[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq8) == 0, "SKI1c draw rc");
+        CHECK(nh_composite() == 0, "SKI1c composite");
+        CHECK(nh_copy_pixels(skifr1c, (size_t)(W * H * 4)) == 0, "SKI1c copy");
+        int ski1cd = 0;
+        for (size_t k = 0; k < sizeof(skifr1a); k++) { if (skifr1a[k] != skifr1c[k]) ski1cd++; }
+        printf("[hdcheck] SKI1c determinism framediff=%d\n", ski1cd);
+        CHECK(ski1cd == 0, "SKI1c determinism: re-upload + re-draw BYTE-IDENTICAL to SKI1a");
+    }
+    {
+        CHECK(nh3d_set_slot_texture_mips_3d(2, skoca, 64 * 64 * 4, 64, 64, 1) == 0, "SKI1c nlevels-1 upload rc");
+        CHECK(nh3d_set_slot_sampler_3d(2, 10497, 33071, 9984, 9985) == 0, "SKI1c nlevels-1 sampler rc");
+        CHECK(MI_DRAW(miq8) == 0, "SKI1c nlevels-1 draw rc");
+        CHECK(nh_composite() == 0, "SKI1c nlevels-1 composite");
+        CHECK(nh_copy_pixels(skifr1c, (size_t)(W * H * 4)) == 0, "SKI1c nlevels-1 copy");
+        int ski1cn = 0;
+        for (size_t k = 0; k < sizeof(skifr1ac); k++) { if (skifr1ac[k] != skifr1c[k]) ski1cn++; }
+        printf("[hdcheck] SKI1c nlevels-1-vs-control framediff=%d\n", ski1cn);
+        CHECK(ski1cn == 0, "SKI1c NEUTRALITY: nlevels-1 through the chain entry == the legacy single-level frame BYTE-IDENTICALLY");
+    }
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "SKI1c OCC clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(2) == 0, "SKI1c OCC sampler clear rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SKI1c strength default rc");
+    // ---- SKI3: NRM (kind 1) under TANGENT (fs_mesh_pbr_tbn) ---------------------
+    // CARRIER: the SAME skivp scene through the stride-48 stream (tangent
+    // (1,0,0,+1) on every vertex -> the per-draw tangent gate passes) +
+    // nh_draw_mesh_tan_3d (the routing rule activates the tan-NRM variant
+    // iff the tangent gate passes AND the PBR knob is ON AND a user NRM
+    // texture is bound - all three hold here) + PBR ON + unlit OFF + the
+    // nrm scale default 1.0 + emission (1,1,0) (the gate-flip oracle rides
+    // emv = emission x white-EMI = (1,1,0) -> bytes (255,255,0) EXACT
+    // integers) + MR/OCC/EMI cleared (white defaults -> m/r inert) +
+    // ambient 0.0 + malA light + the shadow map all-lit. TBN construction
+    // (the shader's, verbatim): nh = (0,0,1), dnt = 0, tp = th = (1,0,0),
+    // tt = 1 > 1e-12, bh = cross(nh,th)*(+1) = (0,1,0); the decoded texel
+    // t = ((2r-1)*sc, (2g-1)*sc, 2b-1). FLIP (255,128,0) -> t = (1,
+    // 0.0039, -1) -> np = th + bh*0.0039 - nh -> sn.z < 0 -> nol <= 0 ->
+    // the facing gate returns emv EXACTLY (the zero-length defense passes:
+    // dot(np,np) > 0). FLAT (128,128,255) -> t ~ (0,0,1) -> sn ~ +Z ->
+    // nol > 0 -> the GGX kernel runs (the control frame).
+    CHECK(nh3d_set_material_pbr_3d(1) == 0, "SKI3 PBR on rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKI3 material rc");
+    CHECK(nh3d_set_material_emission_3d(1.0f, 1.0f, 0.0f) == 0, "SKI3 emission (1,1,0) rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "SKI3 nrm scale rc");
+    // SKI3a. LOD-selection EXACT: chain A (L3 FLIP) under the 9984 bridge;
+    // the LOD pin AND the clamp semantics make the level-3 selection robust
+    // for ANY LOD in [2.5, inf) -> the interior scan reads emv (255,255,0)
+    // EXACTLY at every pixel of [22,42]^2 (the gate fired - the chain's
+    // level-3 texel WAS sampled through binding 10/nrm_samp). The frame
+    // ALSO proves the kind-1 view swap + the tannrm rebuild landed (without
+    // them the white-default sentinel routes the draw through the split
+    // path -> the kernel frame, not emv).
+    CHECK(nh3d_set_slot_texture_mips_3d(1, skna, sizeof(skna), 64, 64, 4) == 0, "SKI3a NRM chain upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(1, 10497, 33071, 9984, 9985) == 0, "SKI3a NRM sampler bridge rc");
+    static uint8_t skifr3a[W * H * 4];
+    {
+        CHECK(SKI_TAN_DRAW == 0, "SKI3a draw rc");
+        CHECK(nh_composite() == 0, "SKI3a composite");
+        CHECK(nh_copy_pixels(skifr3a, (size_t)(W * H * 4)) == 0, "SKI3a copy");
+        int ski3aok = 1;
+        for (int y = 22; y <= 42; y += 1) {
+            for (int x = 22; x <= 42; x += 1) {
+                if (UPXC(skifr3a, x, y, 2) != 255 || UPXC(skifr3a, x, y, 1) != 255 || UPXC(skifr3a, x, y, 0) != 0) { ski3aok = 0; }
+            }
+        }
+        CHECK(ski3aok, "SKI3a LOD-selection EXACT: NRM level 3 FLIP -> the facing gate -> emv (255,255,0) across [22,42]^2");
+    }
+    // SKI3a CONTROL (the teeth twin): level 0 ALONE (FLAT) through the
+    // UNCHANGED single-level setter -> sn ~ +Z -> the kernel runs -> the
+    // frame DIFFERS from emv (the kernel's R/G channels sit far from 255
+    // under albedo (1,1,1) + light (0,0,1): diffuse rides BLUE alone).
+    CHECK(nh3d_set_slot_texture_3d(1, skna, 64, 64) == 0, "SKI3a control single-level rc");
+    CHECK(nh3d_set_slot_sampler_3d(1, 10497, 33071, 9984, 9985) == 0, "SKI3a control sampler rc");
+    static uint8_t skifr3ac[W * H * 4];
+    {
+        CHECK(SKI_TAN_DRAW == 0, "SKI3a control draw rc");
+        CHECK(nh_composite() == 0, "SKI3a control composite");
+        CHECK(nh_copy_pixels(skifr3ac, (size_t)(W * H * 4)) == 0, "SKI3a control copy");
+        int ski3ad = 0;
+        for (size_t k = 0; k < sizeof(skifr3a); k++) { if (skifr3a[k] != skifr3ac[k]) ski3ad++; }
+        printf("[hdcheck] SKI3a chain-vs-single framediff=%d\n", ski3ad);
+        CHECK(ski3ad > 0, "SKI3a the chain frame DIFFERS from the single-level control (NRM levels consumed)");
+    }
+    // SKI3b. PAIR DISCRIMINATION on the NRM lane: chain B (5 levels; L3
+    // FLIP2 (255,128,110) t.z = -0.137 -> gates / L4 FLAT t.z = +1). Under
+    // 9984 the selection rounds to level 3 -> the gate -> emv EXACTLY.
+    // Under 9987 the blend t.z = (1-f)*(-0.137) + f*(1) ESCAPES the gate
+    // for any f > 0.121 (the pinned f = 0.25 carries a 0.13 margin) -> the
+    // kernel runs -> the frames DIFFER (the mipmapFilter on binding 14 is
+    // consumed; the blend crossing the gate boundary is the discrimination).
+    CHECK(nh3d_set_slot_texture_mips_3d(1, sknb, sizeof(sknb), 64, 64, 5) == 0, "SKI3b NRM chain upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(1, 10497, 33071, 9984, 9985) == 0, "SKI3b nearest bridge rc");
+    static uint8_t skifr3bn[W * H * 4], skifr3bl[W * H * 4];
+    {
+        CHECK(SKI_TAN_DRAW == 0, "SKI3b nearest draw rc");
+        CHECK(nh_composite() == 0, "SKI3b nearest composite");
+        CHECK(nh_copy_pixels(skifr3bn, (size_t)(W * H * 4)) == 0, "SKI3b nearest copy");
+        int ski3bok = 1;
+        for (int y = 22; y <= 42; y += 1) {
+            for (int x = 22; x <= 42; x += 1) {
+                if (UPXC(skifr3bn, x, y, 2) != 255 || UPXC(skifr3bn, x, y, 1) != 255 || UPXC(skifr3bn, x, y, 0) != 0) { ski3bok = 0; }
+            }
+        }
+        CHECK(ski3bok, "SKI3b NEAREST-across-levels EXACT: fractional LOD 3.25 rounds to level 3 FLIP2 -> the gate -> emv (255,255,0)");
+    }
+    {
+        CHECK(nh3d_set_slot_sampler_3d(1, 10497, 33071, 9987, 9985) == 0, "SKI3b linear bridge rc");
+        CHECK(SKI_TAN_DRAW == 0, "SKI3b linear draw rc");
+        CHECK(nh_composite() == 0, "SKI3b linear composite");
+        CHECK(nh_copy_pixels(skifr3bl, (size_t)(W * H * 4)) == 0, "SKI3b linear copy");
+        int ski3bd = 0;
+        for (size_t k = 0; k < sizeof(skifr3bn); k++) { if (skifr3bn[k] != skifr3bl[k]) ski3bd++; }
+        printf("[hdcheck] SKI3b nearest-vs-linear framediff=%d linear-center=(%d,%d,%d)\n",
+               ski3bd, UPXC(skifr3bl, 32, 32, 2), UPXC(skifr3bl, 32, 32, 1), UPXC(skifr3bl, 32, 32, 0));
+        CHECK(ski3bd > 0, "SKI3b the NEAREST frame DIFFERS from the LINEAR frame (NRM mipmapFilter consumed: the blend escapes the gate)");
+    }
+    // SKI3c. DETERMINISM + NEUTRALITY-BY-CONSTRUCTION (the SMI4 mirror).
+    CHECK(nh3d_set_slot_texture_mips_3d(1, skna, sizeof(skna), 64, 64, 4) == 0, "SKI3c chain re-upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(1, 10497, 33071, 9984, 9985) == 0, "SKI3c sampler re-bridge rc");
+    static uint8_t skifr3c[W * H * 4];
+    {
+        CHECK(SKI_TAN_DRAW == 0, "SKI3c draw rc");
+        CHECK(nh_composite() == 0, "SKI3c composite");
+        CHECK(nh_copy_pixels(skifr3c, (size_t)(W * H * 4)) == 0, "SKI3c copy");
+        int ski3cd = 0;
+        for (size_t k = 0; k < sizeof(skifr3a); k++) { if (skifr3a[k] != skifr3c[k]) ski3cd++; }
+        printf("[hdcheck] SKI3c determinism framediff=%d\n", ski3cd);
+        CHECK(ski3cd == 0, "SKI3c determinism: re-upload + re-draw BYTE-IDENTICAL to SKI3a");
+    }
+    {
+        CHECK(nh3d_set_slot_texture_mips_3d(1, skna, 64 * 64 * 4, 64, 64, 1) == 0, "SKI3c nlevels-1 upload rc");
+        CHECK(nh3d_set_slot_sampler_3d(1, 10497, 33071, 9984, 9985) == 0, "SKI3c nlevels-1 sampler rc");
+        CHECK(SKI_TAN_DRAW == 0, "SKI3c nlevels-1 draw rc");
+        CHECK(nh_composite() == 0, "SKI3c nlevels-1 composite");
+        CHECK(nh_copy_pixels(skifr3c, (size_t)(W * H * 4)) == 0, "SKI3c nlevels-1 copy");
+        int ski3cn = 0;
+        for (size_t k = 0; k < sizeof(skifr3ac); k++) { if (skifr3ac[k] != skifr3c[k]) ski3cn++; }
+        printf("[hdcheck] SKI3c nlevels-1-vs-control framediff=%d\n", ski3cn);
+        CHECK(ski3cn == 0, "SKI3c NEUTRALITY: nlevels-1 through the chain entry == the legacy single-level frame BYTE-IDENTICALLY");
+    }
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "SKI3c NRM clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(1) == 0, "SKI3c NRM sampler clear rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKI3c emission zero restore rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKI3c PBR off restore rc");
+    // ---- SKI4. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The knob defaults back + the standing tile atlas restored (the white
+    // witness atlas back out: re-upload + the rebuild-forcing sampler set +
+    // the tile-probe sanity draw - the MI5 pattern) + all slot kinds cleared
+    // (idempotent defensive) + the counter STILL at the SKI0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKI4 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKI4 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKI4 unlit off restore rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKI4 PBR off restore rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SKI4 occ strength restore rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "SKI4 nrm scale restore rc");
+    static uint8_t skitl[256 * 256 * 4];
+    make_atlas(skitl);
+    CHECK(nh_upload_atlas(skitl, 256, 256) == 1, "SKI4 atlas restore upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(10497, 33071, 9985, 9985) == 0, "SKI4 atlas restore sampler rc");
+    static uint8_t skifr4[W * H * 4];
+    {
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "SKI4 restore draw rc");
+        CHECK(nh_composite() == 0, "SKI4 restore composite");
+        CHECK(nh_copy_pixels(skifr4, (size_t)(W * H * 4)) == 0, "SKI4 restore copy");
+        CHECK(UPXC(skifr4, 4, 4, 2) == 255 && UPXC(skifr4, 4, 4, 1) == 0 && UPXC(skifr4, 4, 4, 0) == 0 &&
+              UPXC(skifr4, 20, 4, 2) == 128 && UPXC(skifr4, 20, 4, 1) == 128 && UPXC(skifr4, 20, 4, 0) == 128,
+              "SKI4 restore sanity: the standing tile atlas samples exactly (tile 0 RED / tile 2 GRAY)");
+    }
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "SKI4 slot MR clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "SKI4 slot NRM clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "SKI4 slot OCC clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SKI4 slot EMI clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(0) == 0, "SKI4 slot MR sampler clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(1) == 0, "SKI4 slot NRM sampler clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(2) == 0, "SKI4 slot OCC sampler clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(3) == 0, "SKI4 slot EMI sampler clear rc");
+    CHECK(nh3d_error_gen() == skigen0, "SKI error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

@@ -8784,3 +8784,255 @@ test "gltf: JPEG 4:1:1 cross-lane convergence - SOF2/SOF9/SOF10 element-wise ide
     assert gtt_rgba_eq(pf.rgba.view_of(), paf.rgba.view_of())
     assert gtt_rgba_eq(af.rgba.view_of(), paf.rgba.view_of())
 }
+// ---------------------------------------------------------------------------
+// PART 35 (Arc A deepening part 35 - TRUE CLASSICAL 4:1:1 (Y hx=4) oracle
+// coverage: the R158 progressive-4:1:1 arc's TAXONOMY finding, ranked import
+// gap-list #1 post-R158). The house's "4:1:1" family (PART 33/34, GTT_JPG_
+// 411*) is Y(2,1) - classically 4:2:2. THIS section witnesses the TRUE
+// classical 4:1:1: Y(4,1), chroma QUARTERED horizontally (hx=4), vertical
+// full - a DIFFERENT divisor on the shared replication kernel (sx = Hmax/Hc =
+// 4, vs the house family's sx=2) that had never been exercised on any lane.
+// Oracle constants come from runtime/gltf_tex_test_data.blood (PART 35
+// ADDITION section, hand-authored via the /tmp generator - provenance comment
+// there). Ground truths are PILLOW'S OWN DECODE of the embedded cjpeg
+// `-sample 4x1,1x1,1x1` encodes (the png_decode/jpeg_decode oracle culture).
+// HEADLINE MECHANISM (measured this arc): libjpeg-turbo's fancy upsampler has
+// NO filter for the 4:1 horizontal ratio and FALLS BACK TO NEAREST-neighbor
+// (djpeg with/without -nosmooth produce byte-identical output on these
+// assets), so the structural fancy-vs-nearest divergence that set the PART
+// 33/34 bands (max 113) VANISHES here: the quadrant faces pin a MEASURED
+// element-wise tolerance band of 2 (rounding noise only - the diff map is
+// SCATTERED, not edge-confined blends); the flat-chroma faces measure
+// BIT-EXACT per lane (tol 0). Rejections: JRJ9 - the hx=4 variant of the R157
+// JRJ8 divisor-illegal surgery (Cb hv patched 0x11 -> 0x31 against Hmax=4:
+// 4 % 3 != 0).
+// ---------------------------------------------------------------------------
+
+test "gltf: JPEG classical 4:1:1 (hx=4) decode (quadrants) - measured-divergence witness (nearest-upsample fallback)" {
+    // The true-classical-4:1:1 quadrant asset (Y h4v1, Cb/Cr full resolution):
+    // four flat saturated regions meeting at sharp chroma edges on BOTH axes.
+    // The vertical edge (x=16) sits exactly on a CHROMA-SAMPLE boundary (hx=4
+    // samples cover 4-pixel runs; sample 3->4 boundary) - the nearest
+    // replication must switch there, and an sx error shifts it visibly. The
+    // horizontal edge (y=12 - OFF the 8-row MCU grid, the R157 teeth-driven
+    // placement carried over) pins the FULL vertical chroma resolution.
+    // BAND MECHANISM (the headline result): libjpeg-turbo's fancy upsampler
+    // has no 4:1-ratio filter and falls back to nearest (MEASURED: djpeg
+    // fancy == nosmooth byte-identical on this asset), so Pillow does NOT
+    // blend at the chroma edges here - unlike the house h2v1 family whose
+    // band was the structural 113 blend. Both decoders switch CLEANLY at
+    // x=16 (row 24: (0,3,254)->(255,251,0) in BOTH) and y=12 (col 8: delta
+    // <=2 rounding only). Measured diff map: 796/4096 bytes differ, max
+    // delta 2, SCATTERED (323 near-edge / 473 far - IDCT + color-conversion
+    // rounding, not edge blends), pinned as GTT_JPG_TOL_C411E.
+    let img = jpeg_decode(GTT_JPG_C411_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_C411_W && img.h == GTT_JPG_C411_H
+    assert img.rgba.len() == GTT_JPG_C411_W * GTT_JPG_C411_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_C411_RGBA, GTT_JPG_TOL_C411E)
+}
+
+test "gltf: JPEG classical 4:1:1 (hx=4) decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma classical-4:1:1 face (the R157/R158 flat-face
+    // analogue): a grayscale ramp whose YCbCr conversion yields a NEUTRAL
+    // (flat 128) chroma plane. With the fancy fallback already nearest for
+    // this ratio AND neutral chroma, fancy == nearest trivially - the only
+    // divergence sources left are IDCT + color-conversion rounding, measured
+    // ZERO deviation on all four lanes (tol-0 pin follows the
+    // GTT_JPG_TOL_GRAY / GTT_JPG_TOL_411F precedent). This exercises the
+    // hx=4 MCU layout (32x8 interleaved - ONE MCU column at 32px width), the
+    // sx=4 subsampled-plane replication, and the YCbCr merge under exact
+    // agreement. Division of labor with the quadrant face: neutral chroma is
+    // invisible to THIS face - the chroma-geometry mutations (plane swap,
+    // sx/sy errors) are caught by the quadrant band.
+    let img = jpeg_decode(GTT_JPG_C411F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_C411F_W && img.h == GTT_JPG_C411F_H
+    assert img.rgba.len() == GTT_JPG_C411F_W * GTT_JPG_C411F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_C411F_RGBA, GTT_JPG_TOL_C411F)
+}
+
+test "gltf: JPEG classical 4:1:1 determinism - double decode element-wise identical" {
+    // DETERMINISM IS PARAMOUNT: same input -> identical output bytes. Each
+    // baseline classical-4:1:1 asset is decoded twice and compared
+    // element-wise (gtt_rgba_eq, the exact lane - never a folded hash).
+    let a = jpeg_decode(GTT_JPG_C411_BYTES)
+    let b = jpeg_decode(GTT_JPG_C411_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_C411F_BYTES)
+    let d = jpeg_decode(GTT_JPG_C411F_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+test "gltf: JPEG classical 4:1:1 importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // The R141 format-agnosticism proof extended to classical 4:1:1: the JPEG
+    // pixels ride the SAME GltfTex record + sampler wiring as PNG/4:4:4/4:2:0
+    // and the house h2v1 "4:1:1" family (the dispatch lives inside
+    // gt_resolve_image only - sampling factors never reach the texture layer).
+    let imp = gltf_import(GTT_JPG_C411_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_C411_W && t.h == GTT_JPG_C411_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_C411_RGBA, GTT_JPG_TOL_C411E)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: JPEG classical 4:1:1 divisor-illegal sampling rejection on hx=4 frame (JRJ9, exact code + empty payload)" {
+    // The hx=4 variant of the R157 JRJ8 witness: GTT_JPG_C411_BYTES with the
+    // Cb hv byte patched 0x11 -> 0x31 (h factor 3). With Y's hx=4 present the
+    // frame maxima stay Hmax=4, and 4 % 3 != 0 makes the frame
+    // divisor-ILLEGAL. The documented divisor boundary (SOF parse, before any
+    // allocation) refuses JPEG_E_FORMAT with an EMPTY payload - the divisor
+    // check now carries a witness ON AN hx=4 FRAME (JRJ8 exercised it with
+    // Hmax=3 against Y hx=2).
+    assert gtt_jrj_case(GTT_JRJ9_BYTES, GTT_JRJ9_CODE, GTT_JRJ9_NAME)
+}
+
+test "gltf: JPEG progressive (SOF2) classical 4:1:1 decode (quadrants) - measured-divergence witness" {
+    // The progressive-lane classical-4:1:1 quadrant asset: the R157 teeth-
+    // driven source through cjpeg -progressive's multi-scan Huffman structure.
+    // The shared post-walk reconstruction kernel's sx=4 nearest replication
+    // meets the same nearest fallback on Pillow's side (no 4:1 fancy filter):
+    // deviations are rounding-only, IDENTICAL band to the baseline lane (796/
+    // 4096 bytes; max 2), pinned as GTT_JPG_PROG_TOL_C411E. Blood switches
+    // cleanly at x=16 and y=12 where the source edges sit (edge-dump verified
+    // in the data-file section header).
+    let img = jpeg_decode(GTT_JPG_PROG_C411_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_C411_W && img.h == GTT_JPG_PROG_C411_H
+    assert img.rgba.len() == GTT_JPG_PROG_C411_W * GTT_JPG_PROG_C411_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_PROG_C411_RGBA, GTT_JPG_PROG_TOL_C411E)
+}
+
+test "gltf: JPEG progressive (SOF2) classical 4:1:1 decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The progressive-lane neutral-chroma face: flat-128 chroma + the
+    // nearest fallback make this bit-exact against Pillow's single-pass
+    // decode (measured ZERO deviation, tol 0 - the GTT_JPG_PROG_TOL_411F
+    // precedent). Pins the multi-scan accumulation path at hx=4.
+    let img = jpeg_decode(GTT_JPG_PROG_C411F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_C411F_W && img.h == GTT_JPG_PROG_C411F_H
+    assert img.rgba.len() == GTT_JPG_PROG_C411F_W * GTT_JPG_PROG_C411F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_PROG_C411F_RGBA, GTT_JPG_PROG_TOL_C411F)
+}
+
+test "gltf: JPEG sequential-arithmetic (SOF9) classical 4:1:1 decode (quadrants) - measured-divergence witness" {
+    // The sequential-arithmetic-lane classical-4:1:1 quadrant asset: cjpeg
+    // -arithmetic's single interleaved scan (Ss=0..Se=63, DAC-specified QM
+    // tables) through the SAME shared post-walk kernel. Same rounding-only
+    // band as the other lanes (796/4096 bytes; max 2), pinned as
+    // GTT_JA9_TOL_C411E.
+    let img = jpeg_decode(GTT_JA9_C411_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA9_C411_W && img.h == GTT_JA9_C411_H
+    assert img.rgba.len() == GTT_JA9_C411_W * GTT_JA9_C411_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA9_C411_RGBA, GTT_JA9_TOL_C411E)
+}
+
+test "gltf: JPEG sequential-arithmetic (SOF9) classical 4:1:1 decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The SOF9 neutral-chroma face: single-scan QM accumulation -> shared
+    // kernel, bit-exact against Pillow (measured ZERO deviation, tol 0).
+    let img = jpeg_decode(GTT_JA9_C411F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA9_C411F_W && img.h == GTT_JA9_C411F_H
+    assert img.rgba.len() == GTT_JA9_C411F_W * GTT_JA9_C411F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA9_C411F_RGBA, GTT_JA9_TOL_C411F)
+}
+
+test "gltf: JPEG progressive-arithmetic (SOF10) classical 4:1:1 decode (quadrants) - measured-divergence witness" {
+    // The progressive-arithmetic-lane classical-4:1:1 quadrant asset: cjpeg
+    // -progressive -arithmetic's multi-scan QM structure (DAC re-
+    // specification between scans) through the shared post-walk kernel. Same
+    // rounding-only band (796/4096 bytes; max 2), pinned as
+    // GTT_JA10_TOL_C411E.
+    let img = jpeg_decode(GTT_JA10_C411_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA10_C411_W && img.h == GTT_JA10_C411_H
+    assert img.rgba.len() == GTT_JA10_C411_W * GTT_JA10_C411_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA10_C411_RGBA, GTT_JA10_TOL_C411E)
+}
+
+test "gltf: JPEG progressive-arithmetic (SOF10) classical 4:1:1 decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The SOF10 neutral-chroma face: multi-scan QM accumulation -> shared
+    // kernel, bit-exact against Pillow (measured ZERO deviation, tol 0).
+    let img = jpeg_decode(GTT_JA10_C411F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA10_C411F_W && img.h == GTT_JA10_C411F_H
+    assert img.rgba.len() == GTT_JA10_C411F_W * GTT_JA10_C411F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA10_C411F_RGBA, GTT_JA10_TOL_C411F)
+}
+
+test "gltf: JPEG classical 4:1:1 lane determinism - double decode element-wise identical" {
+    // DETERMINISM IS PARAMOUNT: same input -> identical output bytes. Each of
+    // the six part-35 lane assets is decoded twice and compared element-wise
+    // (gtt_rgba_eq, the exact lane - never a folded hash).
+    let a = jpeg_decode(GTT_JPG_PROG_C411_BYTES)
+    let b = jpeg_decode(GTT_JPG_PROG_C411_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_PROG_C411F_BYTES)
+    let d = jpeg_decode(GTT_JPG_PROG_C411F_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+    let e = jpeg_decode(GTT_JA9_C411_BYTES)
+    let f = jpeg_decode(GTT_JA9_C411_BYTES)
+    assert e.ok && f.ok
+    assert gtt_rgba_eq(e.rgba.view_of(), f.rgba.view_of())
+    let g = jpeg_decode(GTT_JA9_C411F_BYTES)
+    let h = jpeg_decode(GTT_JA9_C411F_BYTES)
+    assert g.ok && h.ok
+    assert gtt_rgba_eq(g.rgba.view_of(), h.rgba.view_of())
+    let i = jpeg_decode(GTT_JA10_C411_BYTES)
+    let j = jpeg_decode(GTT_JA10_C411_BYTES)
+    assert i.ok && j.ok
+    assert gtt_rgba_eq(i.rgba.view_of(), j.rgba.view_of())
+    let k = jpeg_decode(GTT_JA10_C411F_BYTES)
+    let l = jpeg_decode(GTT_JA10_C411F_BYTES)
+    assert k.ok && l.ok
+    assert gtt_rgba_eq(k.rgba.view_of(), l.rgba.view_of())
+}
+
+test "gltf: JPEG classical 4:1:1 cross-lane convergence - SOF2/SOF9/SOF10 element-wise identical" {
+    // The cross-lane finding pinned at hx=4: the same classical-4:1:1 source
+    // at the same quality decodes to ELEMENT-WISE IDENTICAL pixels through
+    // all three entropy lanes (multi-scan Huffman progressive / single-scan
+    // QM arithmetic / multi-scan QM arithmetic) - measured THIS arc on both
+    // faces (Pillow's ground truths are byte-identical across lanes, AND
+    // Blood's decodes agree exactly - the shared post-walk kernel's sx=4
+    // replication holds identically on every lane, exactly as the hx=2/hx=1
+    // families did). TEETH: a mutation breaking any one lane's scan-
+    // accumulation OR reconstruction path fires this witness even if that
+    // lane's own tolerance band still passed.
+    let p = jpeg_decode(GTT_JPG_PROG_C411_BYTES)
+    let a = jpeg_decode(GTT_JA9_C411_BYTES)
+    let pa = jpeg_decode(GTT_JA10_C411_BYTES)
+    assert p.ok && a.ok && pa.ok
+    assert gtt_rgba_eq(p.rgba.view_of(), a.rgba.view_of())
+    assert gtt_rgba_eq(p.rgba.view_of(), pa.rgba.view_of())
+    assert gtt_rgba_eq(a.rgba.view_of(), pa.rgba.view_of())
+    let pf = jpeg_decode(GTT_JPG_PROG_C411F_BYTES)
+    let af = jpeg_decode(GTT_JA9_C411F_BYTES)
+    let paf = jpeg_decode(GTT_JA10_C411F_BYTES)
+    assert pf.ok && af.ok && paf.ok
+    assert gtt_rgba_eq(pf.rgba.view_of(), af.rgba.view_of())
+    assert gtt_rgba_eq(pf.rgba.view_of(), paf.rgba.view_of())
+    assert gtt_rgba_eq(af.rgba.view_of(), paf.rgba.view_of())
+}
