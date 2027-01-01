@@ -30,9 +30,13 @@ trap 'rm -rf "$TMP"' EXIT
 blood build demo.three.main --dev --target aarch64-linux-android --emit ir -o "$TMP/ir" > /dev/null
 "$CLANG" -c "$DIR/packages/niubee.host/host_linux.c" -I "$V/include" -I "$DIR/packages/niubee.host" -o "$TMP/hl.o"
 "$CLANG" -c "$DIR/packages/niubee.host/render3d_common.c" -I "$V/include" -I "$DIR/packages/niubee.host" -o "$TMP/rc.o"
-# Bionic has no separate pthread library; vulkan/dl/m come from the sysroot.
-"$CLANG" -shared -o "$TMP/spike-android.so" "$TMP"/ir/*.ll "$TMP/hl.o" "$TMP/rc.o" \
-    -L "$V/lib" -lwgpu_native -ldl -lvulkan -lm
+# W5: audio device-playback foundation + AAudio backend - the spike job now
+# compile+link-validates them too (same pinned NDK as the apk pipeline).
+"$CLANG" -std=c11 -Wall -Wextra -Werror -c "$DIR/packages/niubee.host/audio_common.c" -I "$DIR/packages/niubee.host" -o "$TMP/ac.o"
+"$CLANG" -std=c11 -Wall -Wextra -Werror -c "$DIR/packages/niubee.host/audio_aaudio.c" -I "$DIR/packages/niubee.host" -o "$TMP/aa.o"
+# Bionic has no separate pthread library; vulkan/dl/m/aaudio come from the sysroot.
+"$CLANG" -shared -o "$TMP/spike-android.so" "$TMP"/ir/*.ll "$TMP/hl.o" "$TMP/rc.o" "$TMP/ac.o" "$TMP/aa.o" \
+    -L "$V/lib" -lwgpu_native -ldl -lvulkan -lm -laaudio
 file "$TMP/spike-android.so"
 cp "$TMP/spike-android.so" "${ANDROID_SPIKE_OUT:-/tmp/spike-android.so}"
 echo "android spike link OK -> ${ANDROID_SPIKE_OUT:-/tmp/spike-android.so}"

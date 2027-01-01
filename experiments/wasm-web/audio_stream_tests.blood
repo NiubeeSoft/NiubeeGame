@@ -1,0 +1,95 @@
+namespace wasm.web
+
+// W5 (r212 design spec section 6) web-lane chunk-renderer pins: the pure
+// mixer-graph streaming function niubee_audio_stream_chunk that feeds the
+// browser AudioWorklet lane. Everything here is native-runnable pure math
+// (no device, no clock): determinism via TWO independent buffer runs compared
+// ELEMENT-WISE (house rule - never folded hashes), non-silence energy, the
+// length contract, and every fail-closed guard. The browser-side half
+// (worklet receives frames) is pinned by scripts/webgame_cdp_test.js.
+
+const AST_SR: u32 = 48000u32
+const AST_CHUNK: u64 = 4800u64 // 100 ms at 48 kHz
+
+/// Two INDEPENDENT runs of the same (t_frames, max_frames, sr) into two
+/// buffers; returns true iff every written sample matches element-wise and
+/// both runs wrote the same nonzero count. R52 discipline: each run is a full
+/// independent invocation, never a reused buffer.
+fn ast_double_run_agree(t_frames: u64, sr: u32) -> bool {
+    let a: [f32; 4800] = [0.0f32; 4800]
+    let b: [f32; 4800] = [0.0f32; 4800]
+    // Calls the plain core helper (the @export wrapper is callable only from
+    // test bodies per the toolchain's service-wiring rule; the wrapper is a
+    // pure delegation, so pinning the core pins the export's behaviour).
+    let na = audio_stream_chunk_core(mut a, t_frames, AST_CHUNK, sr)
+    let nb = audio_stream_chunk_core(mut b, t_frames, AST_CHUNK, sr)
+    if na == 0u64 || nb == 0u64 { return false }
+    if na != nb { return false }
+    let i = 0u64
+    while i < na {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+test "wasm web audio: chunk renderer is deterministic (element-wise double run)" {
+    assert ast_double_run_agree(0u64, AST_SR)
+    // A mid-stream position exercises the seek modulo on all three voices.
+    assert ast_double_run_agree(123457u64, AST_SR)
+    // A huge absolute position must not overflow or degrade the seek math.
+    assert ast_double_run_agree(1000000007u64, AST_SR)
+}
+
+test "wasm web audio: chunk renders non-silent mixer output within headroom" {
+    let buf: [f32; 4800] = [0.0f32; 4800]
+    let n = niubee_audio_stream_chunk(mut buf, 0u64, AST_CHUNK, AST_SR)
+    assert n == AST_CHUNK
+    // Energy: the three-voice bed through the bus chain must be audible.
+    let energy = 0.0f32
+    let i = 0u64
+    while i < n {
+        let s = buf[i]
+        let m = if s < 0.0f32 { -s } else { s }
+        energy = energy + m
+        // Headroom: the mix (volumes <= 0.9 x bus 0.8 x master 1.0) can never
+        // approach clipping; anything beyond 1.0 would be a kernel regression.
+        assert m <= 1.0f32
+        i = i + 1u64
+    }
+    assert energy > 1.0f32
+}
+
+test "wasm web audio: chunk length contract and fail-closed guards" {
+    // Request larger than the buffer: copy stops at the buffer size (the
+    // kernel rendered ~max frames, so the cap is what binds).
+    let small: [f32; 10] = [0.0f32; 10]
+    let ns = niubee_audio_stream_chunk(mut small, 0u64, 10000u64, AST_SR)
+    assert ns == 10u64
+    // Bad args refuse closed with 0 - never trap (D3 doctrine at the boundary).
+    let buf: [f32; 64] = [0.0f32; 64]
+    assert niubee_audio_stream_chunk(mut buf, 0u64, AST_CHUNK, 0u32) == 0u64
+    assert niubee_audio_stream_chunk(mut buf, 0u64, 0u64, AST_SR) == 0u64
+    // (The empty-buffer guard - cap == 0 - is unreachable from native tests:
+    // Blood rejects zero-length array literals. It stays in the export as
+    // defense-in-depth for the JS ABI, where a zero-length memory view is
+    // constructible.)
+}
+
+test "wasm web audio: device-rate synthesis stays valid at 44.1 kHz (D5)" {
+    // The web lane synthesises at the DEVICE rate; a different device rate
+    // must still yield a valid, non-silent, in-headroom chunk.
+    let buf: [f32; 4410] = [0.0f32; 4410]
+    let n = niubee_audio_stream_chunk(mut buf, 0u64, 4410u64, 44100u32)
+    assert n > 0u64 && n <= 4410u64
+    let energy = 0.0f32
+    let i = 0u64
+    while i < n {
+        let s = buf[i]
+        let m = if s < 0.0f32 { -s } else { s }
+        assert m <= 1.0f32
+        energy = energy + m
+        i = i + 1u64
+    }
+    assert energy > 1.0f32
+}

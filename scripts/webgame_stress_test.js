@@ -10,7 +10,7 @@
 //
 // Checks:
 //   1. page loads and reaches the running state
-//   2. all runtime assets serve (web.wasm, manifest.json, icon.svg) - no 404s
+//   2. all runtime assets serve (web.wasm, manifest.json, icon.svg, audio-worklet.js) - no 404s
 //   3. rapid "New Level" spam doesn't break the loop
 //   4. holding left+right simultaneously keeps state sane
 //   5. a sustained jump hold advances the simulation without error
@@ -146,7 +146,7 @@ async function main() {
     // 2. Assets serve (no 404s / empty responses).
     const assets = await evaluate(`(async () => {
       const out = {};
-      for (const u of ["web.wasm", "manifest.json", "icon.svg"]) {
+      for (const u of ["web.wasm", "manifest.json", "icon.svg", "audio-worklet.js"]) {
         try { const r = await fetch(u); const b = await r.arrayBuffer(); out[u] = { status: r.status, bytes: b.byteLength }; }
         catch (e) { out[u] = { status: -1, bytes: 0 }; }
       }
@@ -154,7 +154,8 @@ async function main() {
     })()`, true);
     const assetsOk = assets["web.wasm"].status === 200 && assets["web.wasm"].bytes > 1000
       && assets["manifest.json"].status === 200 && assets["manifest.json"].bytes > 0
-      && assets["icon.svg"].status === 200 && assets["icon.svg"].bytes > 0;
+      && assets["icon.svg"].status === 200 && assets["icon.svg"].bytes > 0
+      && assets["audio-worklet.js"].status === 200 && assets["audio-worklet.js"].bytes > 100;
     check("all runtime assets serve (no 404)", assetsOk, JSON.stringify(assets));
 
     // 3. Rapid New Level spam.

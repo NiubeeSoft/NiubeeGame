@@ -39,9 +39,16 @@ blood build demo.three.main --dev --target aarch64-linux-android --emit ir -o "$
 "$CC" -c "$APP/native/android_app.c" -o "$TMP/app.o"
 "$CC" -c "$DIR/packages/niubee.host/host_linux.c" -I "$V/include" -I "$DIR/packages/niubee.host" -o "$TMP/hl.o"
 "$CC" -c "$DIR/packages/niubee.host/render3d_common.c" -I "$V/include" -I "$DIR/packages/niubee.host" -o "$TMP/rc.o"
+# W5: the audio device-playback foundation (ring/registry/null backend) + the
+# AAudio backend ("aaudio", registered as the Android platform default by its
+# load-time constructor). Both compile warning-clean under the pinned NDK; the
+# strict flags pin that here in CI too. libaaudio is already linked below (the
+# MA4 smoke beep used it before the engine backend existed).
+"$CC" -std=c11 -Wall -Wextra -Werror -c "$DIR/packages/niubee.host/audio_common.c" -I "$DIR/packages/niubee.host" -o "$TMP/ac.o"
+"$CC" -std=c11 -Wall -Wextra -Werror -c "$DIR/packages/niubee.host/audio_aaudio.c" -I "$DIR/packages/niubee.host" -o "$TMP/aa.o"
 mkdir -p "$TMP/lib/arm64-v8a"
 # Bionic has no separate pthread library; vulkan/dl/m come from the sysroot.
-"$CC" -shared -o "$TMP/lib/arm64-v8a/libniubee.so" "$TMP"/ir/*.ll "$TMP/app.o" "$TMP/hl.o" "$TMP/rc.o" \
+"$CC" -shared -o "$TMP/lib/arm64-v8a/libniubee.so" "$TMP"/ir/*.ll "$TMP/app.o" "$TMP/hl.o" "$TMP/rc.o" "$TMP/ac.o" "$TMP/aa.o" \
     -L "$V/lib" -lwgpu_native -ldl -lvulkan -lm -laaudio
 cp "$V/lib/libwgpu_native.so" "$TMP/lib/arm64-v8a/"
 

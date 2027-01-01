@@ -40,7 +40,8 @@
     procedurally generated level (with GI light pass) on the CPU; this page blits the
     pixels to a canvas via <code>putImageData</code>. Runs in any browser including
     <strong>Android/iOS</strong>. Touch the buttons or use <kbd>←</kbd> <kbd>→</kbd> <kbd>Space</kbd>;
-    tap &#8635; for a fresh random level, or the speaker to mute sound.
+    tap &#8635; for a fresh random level, or the speaker to mute sound. A looping
+    synth bed from the engine's mixer graph streams through an <code>AudioWorklet</code>.
   </p>
   <div id="stage">
     <canvas id="screen" width="448" height="280" tabindex="0"></canvas>
@@ -190,6 +191,31 @@
             } catch (e) { audioCtx = null; }
           }
           if (audioCtx && audioCtx.state === "suspended") { audioCtx.resume().catch(() => {}); }
+          // W5 (r212 spec section 6): lazily attach the mixer-stream
+          // AudioWorklet once the context exists (the gesture-unlock pattern
+          // above is preserved - this only ever runs from a user gesture).
+          // Browsers without AudioWorklet keep the one-shot SFX path only;
+          // every failure is swallowed silently (the browser tests fail on
+          // ANY console noise, and an unsupported worklet must never log).
+          if (audioCtx && !workletNode && audioCtx.audioWorklet && window.AudioWorkletNode) {
+            audioCtx.audioWorklet.addModule("audio-worklet.js").then(() => {
+              try {
+                workletNode = new AudioWorkletNode(audioCtx, "niubee-stream");
+                workletNode.port.onmessage = (e) => {
+                  const d = e.data;
+                  if (d && d.cmd === "stats") {
+                    streamStats.framesPlayed = d.framesPlayed;
+                    streamStats.chunksReceived = d.chunksReceived;
+                    streamStats.underruns = d.underruns;
+                    streamStats.dropped = d.dropped;
+                  }
+                };
+                workletNode.connect(audioCtx.destination);
+                workletReady = true;
+                streamNextMs = performance.now(); // first pump posts immediately
+              } catch (e) { workletNode = null; workletReady = false; }
+            }).catch(() => { /* worklet module unavailable: SFX-only degradation */ });
+          }
         }
         function playSfx(kind) {
           if (muted || !audioCtx) return;
@@ -213,6 +239,72 @@
         addEventListener("pointerdown", unlockAudio, { once: true });
         addEventListener("touchstart", unlockAudio, { once: true });
 
+        // --- W5: mixer-graph streaming through the AudioWorklet lane --------
+        // The main thread renders mono f32 chunks of the engine's audio_comp
+        // MIXER GRAPH (web.blood niubee_audio_stream_chunk -> aud_render_frame,
+        // the sole advancer per D6) synthesised at the DEVICE rate (D5), and
+        // posts them to the "niubee-stream" worklet, which plays them out
+        // continuously (exact silence on underrun - the D2 semantics mirrored
+        // on the web lane). Continuity is owned HERE: tFrames advances by the
+        // frames each chunk actually rendered, so chunks join seamlessly even
+        // when the kernel's dt*sr rounding lands +/-1 off the request. Pacing
+        // is wall-clock debt (~125 ms chunks); long gaps (tab hidden / device
+        // slept) skip the backlog instead of burst-rendering it, mirroring the
+        // simulation's pause behaviour. Mute-gated: while muted the pump stops
+        // and the worklet emits silence; unmuting resumes seamlessly because
+        // the stream position is preserved.
+        const STREAM_CAP = 8192; // max frames per chunk (covers sr/8 to ~65 kHz)
+        const streamPtr = instance.exports.blood_alloc(STREAM_CAP * 4, 1);
+        let workletNode = null;
+        let workletReady = false;
+        let streamT = 0;           // absolute frame position of the next chunk
+        let streamNextMs = 0;      // wall-clock deadline for the next pump
+        let streamChunksPosted = 0;
+        let streamFramesPosted = 0;
+        let streamStats = { framesPlayed: 0, chunksReceived: 0, underruns: 0, dropped: 0 };
+        function pumpStream(nowMs) {
+          if (!audioCtx || !workletReady || !workletNode || muted) return;
+          const sr = audioCtx.sampleRate | 0;
+          if (sr <= 0) return;
+          const chunk = Math.min(STREAM_CAP, Math.max(512, Math.round(sr / 8)));
+          if (streamNextMs === 0) streamNextMs = nowMs;
+          // Long gap (tab hidden / device slept): skip the backlog instead of
+          // burst-rendering it (mirrors the simulation's pause behaviour); the
+          // stream POSITION is preserved, so playback resumes seamlessly.
+          if (nowMs - streamNextMs > 500) streamNextMs = nowMs;
+          // POST-AHEAD scheduling: keep one full chunk of deadline lookahead so
+          // the worklet queue never approaches zero between postings. Just-in-
+          // time posting (deadline == now) starves the queue at EVERY chunk
+          // boundary (rAF granularity 16.7 ms > 0) - measured as ~1 underrun
+          // event per chunk, i.e. crackle on real hardware. One chunk of
+          // lookahead holds the queue at ~chunk +/- rAF jitter, safely positive.
+          let guard = 0;
+          while (streamNextMs <= nowMs + (chunk * 1000) / sr && guard < 4) {
+            guard += 1;
+            let n = 0;
+            try {
+              // Slice ABI: a Blood `mut out: [f32]` parameter marshals as a
+              // (ptr, len) PAIR (the niubee_sfx_pcm precedent), so the buffer
+              // capacity comes before t_frames here.
+              n = Number(instance.exports.niubee_audio_stream_chunk(streamPtr, STREAM_CAP, BigInt(Math.round(streamT)), BigInt(chunk), sr));
+            } catch (e) { return; }
+            if (n > 0) {
+              // Copy OUT of wasm memory before posting: transferring a view
+              // onto the wasm heap would detach it (memory grows as the game
+              // renders), and the worklet consumes asynchronously anyway.
+              const src = new Float32Array(instance.exports.memory.buffer, streamPtr, n);
+              const copy = new Float32Array(src);
+              try {
+                workletNode.port.postMessage({ cmd: "chunk", buf: copy }, [copy.buffer]);
+                streamChunksPosted += 1;
+                streamFramesPosted += n;
+                streamT += n;
+              } catch (e) { /* port closed: stop pumping this session */ workletReady = false; }
+            }
+            streamNextMs += (n > 0 ? (n * 1000) / sr : (chunk * 1000) / sr);
+          }
+        }
+
         // Read-only debug/test hook for automated browser verification (e.g.
         // scripts/webgame_cdp_test.js). Exposes live state without altering any
         // behaviour; safe to ignore in production.
@@ -225,11 +317,45 @@
           get collected() { return hookCollected; },
           get total() { return hookTotal; },
           get progress() { return { levelsCleared: levelsCleared, totalOrbsAll: totalOrbsAll }; },
-          get audio() { return { ready: !!audioCtx, state: audioCtx ? audioCtx.state : "none" }; },
+          get audio() {
+            return {
+              ready: !!audioCtx,
+              state: audioCtx ? audioCtx.state : "none",
+              // W5 mixer-stream lane state (additive: ready/state unchanged,
+              // so existing consumers of this hook see no difference).
+              stream: {
+                supported: !!(window.AudioWorkletNode && audioCtx && audioCtx.audioWorklet),
+                workletReady: workletReady,
+                chunksPosted: streamChunksPosted,
+                framesPosted: streamFramesPosted,
+                tFrames: Math.round(streamT),
+                stats: streamStats,
+              },
+            };
+          },
           get muted() { return muted; },
           sfxBytes: (kind) => {
             try { return Number(instance.exports.niubee_sfx_pcm(sfxPtr, SFX_CAP, kind, audioCtx ? (audioCtx.sampleRate | 0) : 48000)); }
             catch (e) { return -1; }
+          },
+          // Ask the worklet for fresh consumption stats (fire-and-forget; the
+          // reply lands in audio.stream.stats via port.onmessage). Poll twice
+          // with a small delay when reading automated checks.
+          refreshStreamStats: () => {
+            if (workletNode) { try { workletNode.port.postMessage({ cmd: "stats" }); } catch (e) { /* silent */ } }
+          },
+          // Render one mixer-stream chunk SYNCHRONOUSLY and return it as a
+          // plain array, for automated determinism checks (two identical
+          // calls must match element-wise - the browser-side counterpart of
+          // the Blood audio_stream_tests pins). Uses the pump's scratch
+          // buffer; safe because JS is single-threaded between pumps.
+          audioStreamChunk: (tFrames, maxFrames) => {
+            try {
+              const n = Number(instance.exports.niubee_audio_stream_chunk(streamPtr, STREAM_CAP, BigInt(tFrames), BigInt(maxFrames), audioCtx ? (audioCtx.sampleRate | 0) : 48000)); // (ptr, len, t, max, sr) slice-ABI pair
+              if (n <= 0) return { n: 0, samples: [] };
+              const v = new Float32Array(instance.exports.memory.buffer, streamPtr, n);
+              return { n: n, samples: Array.from(v) };
+            } catch (e) { return { n: -1, samples: [] }; }
           }
         };
 
@@ -280,6 +406,9 @@
           // rAF so input feedback stays instant even between simulation ticks.
           if (keys.jump === 1 && prevJump === 0) playSfx(1);
           prevJump = keys.jump;
+          // W5: pump the mixer-graph stream into the AudioWorklet (no-op until
+          // the gesture-unlocked context + worklet are ready; mute-gated).
+          pumpStream(nowMs);
           // Render every rAF with the interpolated entry point: alpha is the
           // accumulator remainder (millipercent), so motion blends smoothly
           // between simulation ticks at any display refresh rate.

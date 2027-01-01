@@ -293,3 +293,117 @@ pub fn niubee_sfx_pcm(mut out: [u8], kind: u32, sr: u32) -> u64 {
     }
     need
 }
+
+// ---- W5 (r212 design spec section 6): MIXER-GRAPH STREAMING for the web lane
+//
+// niubee_sfx_pcm above proves device playback for ONE-SHOT synthesised sounds;
+// this pair upgrades the lane to CONTINUOUS streaming of the audio_comp MIXER
+// GRAPH (three players + a named bus volume chain + master) through the
+// browser's AudioContext lane (index.html pumps it into an AudioWorklet).
+// Locked-decision compliance:
+//   - D5: streams are synthesised HERE at the DEVICE rate (JS supplies
+//     AudioContext.sampleRate); no resampler anywhere.
+//   - D6: aud_render_frame is the SOLE advancer - never paired with aud_step.
+//   - Stateless by lane design (the FFI guide pins "no mutable globals"; the
+//     existing exports re-simulate per call for the same reason): each call
+//     rebuilds the bed world and SEEKS every player to its absolute sample
+//     position derived from t_frames, so JS owns continuity (it advances its
+//     clock by the RETURNED frame count) and wasm stays a pure deterministic
+//     function - identical (t_frames, max_frames, sr) yields bit-identical
+//     output on every platform (pinned element-wise in audio_stream_tests).
+//   - Fail-closed (D3 doctrine at the boundary): bad args (sr 0, zero frames,
+//     empty buffer) return 0; nothing here traps.
+
+/// Build the looping "bed" mixer graph into `w`: one named bus ("bed", volume
+/// 0.8) under the implicit master, and three global emitters (max_dist <= 0,
+/// positioned at the listener, so full gain = volume x bus chain x master)
+/// routed through that bus - bass (A2-C3-E3-G2 quarters, 1.6 s loop), lead
+/// (A4-C5-E5-A5 eighths, 1.2 s loop) and pad (A3-C4-E4, 2.4 s loop); the LCM
+/// 4.8 s cycle lets the mix evolve instead of repeating every bar. Streams are
+/// synthesised at the device rate `sr` (D5). Returns the three stream lengths
+/// in SAMPLES (the caller needs them for the per-player seek modulo).
+fn audio_bed_build(mut w: niubee.runtime.AudioWorld, sr: u32) -> (u64, u64, u64) {
+    let _ = niubee.runtime.aud_add_bus(mut w, niubee.runtime.AudBus { name: "bed".clone(), volume: 0.8f32, parent: 0u64 })
+    // Bass voice: low sine sweep-free quarters (sequence_to_pcm holds each note
+    // at its start frequency, like the level-clear arpeggio above).
+    let bnotes = Vec.new<niubee.runtime.Note>()
+    bnotes.push(niubee.runtime.Note { freq: 110.0f32, dur: 0.4f32, square: false, vol: 0.9f32 })
+    bnotes.push(niubee.runtime.Note { freq: 130.81f32, dur: 0.4f32, square: false, vol: 0.9f32 })
+    bnotes.push(niubee.runtime.Note { freq: 164.81f32, dur: 0.4f32, square: false, vol: 0.9f32 })
+    bnotes.push(niubee.runtime.Note { freq: 98.0f32, dur: 0.4f32, square: false, vol: 0.9f32 })
+    let bass = niubee.runtime.sequence_to_pcm(bnotes, sr)
+    let nb = bass.len()
+    let _ = niubee.runtime.aud_add_player(mut w, 1u64, niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, true)
+    let _ = niubee.runtime.aud_set_stream(mut w, 1u64, bass.view_of())
+    let _ = niubee.runtime.aud_set_player_bus(mut w, 1u64, 1u64)
+    // Lead voice: faster arpeggio eighths.
+    let lnotes = Vec.new<niubee.runtime.Note>()
+    lnotes.push(niubee.runtime.Note { freq: 440.0f32, dur: 0.3f32, square: false, vol: 0.5f32 })
+    lnotes.push(niubee.runtime.Note { freq: 523.25f32, dur: 0.3f32, square: false, vol: 0.5f32 })
+    lnotes.push(niubee.runtime.Note { freq: 659.25f32, dur: 0.3f32, square: false, vol: 0.5f32 })
+    lnotes.push(niubee.runtime.Note { freq: 880.0f32, dur: 0.3f32, square: false, vol: 0.5f32 })
+    let lead = niubee.runtime.sequence_to_pcm(lnotes, sr)
+    let nl = lead.len()
+    let _ = niubee.runtime.aud_add_player(mut w, 2u64, niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), 0.35f32, 0.0f32, true)
+    let _ = niubee.runtime.aud_set_stream(mut w, 2u64, lead.view_of())
+    let _ = niubee.runtime.aud_set_player_bus(mut w, 2u64, 1u64)
+    // Pad voice: slower harmonic bed underneath.
+    let pnotes = Vec.new<niubee.runtime.Note>()
+    pnotes.push(niubee.runtime.Note { freq: 220.0f32, dur: 0.8f32, square: false, vol: 0.6f32 })
+    pnotes.push(niubee.runtime.Note { freq: 261.63f32, dur: 0.8f32, square: false, vol: 0.6f32 })
+    pnotes.push(niubee.runtime.Note { freq: 329.63f32, dur: 0.8f32, square: false, vol: 0.6f32 })
+    let pad = niubee.runtime.sequence_to_pcm(pnotes, sr)
+    let np = pad.len()
+    let _ = niubee.runtime.aud_add_player(mut w, 3u64, niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), 0.3f32, 0.0f32, true)
+    let _ = niubee.runtime.aud_set_stream(mut w, 3u64, pad.view_of())
+    let _ = niubee.runtime.aud_set_player_bus(mut w, 3u64, 1u64)
+    return (nb, nl, np)
+}
+
+/// Render the next chunk of the continuous mixer-graph stream into `out`
+/// (mono f32 at the device rate) and return the frames WRITTEN. `t_frames` is
+/// the absolute sample index where this chunk starts (JS owns the clock and
+/// advances it by the returned count, so chunks join seamlessly); `sr` is the
+/// device sample rate (D5). The kernel derives its own sample count from
+/// dt*sr and may land +/-1 off `max_frames` under f32 rounding - the returned
+/// count is authoritative, never assumed. Bad args (sr 0, max_frames 0, empty
+/// buffer) return 0 (fail-closed, D3 doctrine). Deterministic: identical args
+/// yield bit-identical output (pure function; pinned in audio_stream_tests).
+///
+/// The body lives in the plain helper audio_stream_chunk_core so the package's
+/// tests can call it directly (@export functions are callable only from test
+/// bodies / main per the toolchain's service-wiring rule).
+fn audio_stream_chunk_core(mut out: [f32], t_frames: u64, max_frames: u64, sr: u32) -> u64 {
+    if sr == 0u32 { return 0u64 }
+    if max_frames == 0u64 { return 0u64 }
+    let cap = out.len()
+    if cap == 0u64 { return 0u64 }
+    let want = if max_frames < cap { max_frames } else { cap }
+    let w = niubee.runtime.aud_world_new(niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), sr.to_u64())
+    let (nb, nl, np) = audio_bed_build(mut w, sr)
+    // Seek every player to its loop position at absolute frame t_frames
+    // (whole-stream loops: position = t mod stream_n, in seconds), then start.
+    let sr_f = sr.to_f32()
+    niubee.runtime.aud_seek(mut w, 1u64, (t_frames % nb).to_f32() / sr_f)
+    niubee.runtime.aud_seek(mut w, 2u64, (t_frames % nl).to_f32() / sr_f)
+    niubee.runtime.aud_seek(mut w, 3u64, (t_frames % np).to_f32() / sr_f)
+    let _ = niubee.runtime.aud_play(mut w, 1u64)
+    let _ = niubee.runtime.aud_play(mut w, 2u64)
+    let _ = niubee.runtime.aud_play(mut w, 3u64)
+    // D6: the render is the SOLE advancer of the playheads.
+    let dt = want.to_f32() / sr_f
+    let fr = niubee.runtime.aud_render_frame(mut w, dt)
+    let n = fr.len()
+    let c = if n < cap { n } else { cap }
+    let k = 0u64
+    while k < c {
+        out[k] = fr[k]
+        k = k + 1u64
+    }
+    return c
+}
+
+@export("niubee_audio_stream_chunk")
+pub fn niubee_audio_stream_chunk(mut out: [f32], t_frames: u64, max_frames: u64, sr: u32) -> u64 {
+    return audio_stream_chunk_core(mut out, t_frames, max_frames, sr)
+}

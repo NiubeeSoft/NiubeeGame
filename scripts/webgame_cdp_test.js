@@ -15,6 +15,9 @@
 //   5. dispatching ArrowRight / ArrowLeft / Space key events flips the game's
 //      internal key state (keydown sets it, keyup clears it) — i.e. the real
 //      keyboard input path works end-to-end in a browser.
+//   7c. W5 mixer-graph streaming (r212 spec section 6): the AudioWorklet lane
+//      loads, receives wasm-rendered mixer chunks, and its process() consumes
+//      frames; chunk renders are deterministic + non-silent (element-wise).
 //
 // Exits 0 on success, 1 on any failure. Requires experiments/wasm-web/web.wasm
 // (built automatically if missing) and a headless Chromium (Playwright's
@@ -240,6 +243,45 @@ async function main() {
     check("page synthesises level-clear SFX via wasm", sfxClear > 0, `bytes=${sfxClear}`);
     const audioInfo = await evaluate("JSON.stringify(window.__niubee.audio)");
     check("audio subsystem reachable without error", typeof audioInfo === "string" && audioInfo.length > 0, String(audioInfo));
+
+    // 7c. W5 (r212 spec section 6) MIXER-GRAPH STREAMING: the page renders the
+    //     engine's audio_comp mixer graph (aud_render_frame output, synthesised
+    //     at the device rate) into an AudioWorklet lane. Headless has no audible
+    //     output device, so this verifies the STREAMING CHAIN end-to-end: the
+    //     worklet module loaded, the main thread posted wasm-rendered chunks,
+    //     and the worklet's own process() CONSUMED frames - the spec's
+    //     acceptance criterion "the worklet receives frames".
+    await evaluate("window.__niubee.refreshStreamStats()");
+    await sleep(400);
+    await evaluate("window.__niubee.refreshStreamStats()");
+    await sleep(200);
+    const st0 = JSON.parse(await evaluate("JSON.stringify(window.__niubee.audio.stream)"));
+    check("AudioWorklet module loaded (workletReady)", st0.workletReady === true, JSON.stringify(st0).slice(0, 140));
+    check("mixer stream posted wasm-rendered chunks", st0.chunksPosted > 0 && st0.framesPosted > 0, `chunks=${st0.chunksPosted} frames=${st0.framesPosted}`);
+    // Let the worklet consume, then require forward progress in ITS OWN
+    // counters (proves process() ran, not just that messages were posted).
+    await sleep(700);
+    await evaluate("window.__niubee.refreshStreamStats()");
+    await sleep(200);
+    const st1 = JSON.parse(await evaluate("JSON.stringify(window.__niubee.audio.stream)"));
+    check("worklet consumed streamed frames (framesPlayed advanced)",
+      st1.stats.framesPlayed > 0 && st1.stats.chunksReceived > 0,
+      `received=${st1.stats.chunksReceived} played=${st1.stats.framesPlayed} underruns=${st1.stats.underruns}`);
+    // Determinism + non-silence: two identical synchronous chunk renders must
+    // match element-wise (browser-side counterpart of the Blood
+    // audio_stream_tests pins; house rule - element-wise, never folded).
+    const det = await evaluate(`(() => {
+      const a = window.__niubee.audioStreamChunk(0, 2400);
+      const b = window.__niubee.audioStreamChunk(0, 2400);
+      if (a.n <= 0 || b.n <= 0 || a.n !== b.n) return { ok: false, why: "n " + a.n + "/" + b.n };
+      let energy = 0;
+      for (let i = 0; i < a.n; i++) {
+        if (a.samples[i] !== b.samples[i]) return { ok: false, why: "mismatch at " + i };
+        energy += Math.abs(a.samples[i]);
+      }
+      return { ok: energy > 1.0, n: a.n, energy: Math.round(energy * 100) / 100 };
+    })()`);
+    check("mixer stream chunk deterministic + non-silent (element-wise)", det.ok === true, JSON.stringify(det).slice(0, 100));
 
     // 8. PWA: the page links a web app manifest that serves valid JSON, so the
     //    game can be installed to the home screen as a standalone app.
