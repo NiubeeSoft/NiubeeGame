@@ -348,7 +348,12 @@ namespace scene.editor
 // window properties have NO edit affordance yet (key editing is drag-retime
 // only; blends carry no properties opener) - those panes print the "unbound"
 // recognition marker (SE_OK, the btn family's discipline) and stay documented
-// follow-ups. SINGLE-CLICK PRESERVATION: cl == 1 takes the byte-identical
+// follow-ups. PART 38 EXTENDED THE SET to the timeline pane (empty space ->
+// seek + key insert at the clicked time via the 'k' applier; on-marker ->
+// cursor snap to the key's exact time; dead bands -> reason=nozone; bar track
+// band -> page, the R33 gate mirrored), so only props/preview keep the
+// "unbound" marker now (props fields already open their editor on the FIRST
+// press - a pair has no distinct second target). SINGLE-CLICK PRESERVATION: cl == 1 takes the byte-identical
 // SE_APP_CLICK path (every pre-part-31 marker and pixel stays put); the
 // headless hooks' discrete pointer lines never double-fire by accident (the
 // audit found zero same-target LEFT pairs across A..BH except bb_playlock's
@@ -588,8 +593,11 @@ namespace scene.editor
 // instead of selecting the row behind it; the R152 note's tree case is the
 // motivating one), and the DBLCLICK router gates the tree branch too (the
 // pair's second press pages instead of mixing a page-step with an uninvited
-// rename overlay; timeline/props need no dblclick gate - their dblclick
-// form resolves no row, the "unbound" marker mutates NOTHING); (d) ACT SHAPE
+// rename overlay; PART 38 extended the gate to the timeline branch - its
+// dblclick form now resolves rows, so the bar's track band pages there too
+// instead of inserting a key at the clamped axis end; props still needs no
+// gate - its dblclick form resolves no row, the "unbound" marker mutates
+// NOTHING); (d) ACT SHAPE
 // - three new pseudo-ops (PAGE_TL/PAGE_PROPS/PAGE_TREE, the pane rides the
 // opcode per the SCROLL_* family precedent), the direction rides the payload
 // (0 = up, 1 = down; drain passes it through - no decode arm); the dispatch
@@ -904,10 +912,11 @@ const SE_APP_SCROLL_TREE: u64 = 129u64
 // outside-close-then-select shape stays byte-exact). The payload packs the
 // window-space point as x * 1000 + y (the ClickAt encoding; the drain decodes
 // with integer division). Sits ABOVE SE_APP_PSEUDO_BASE WITHOUT a router
-// exemption (unlike CLICK): the landed action is edit-family (rename), so the
-// blanket play lock refuses it mid-play uniformly reason=playing - the drag
-// acts' uniformity precedent; the view-only select sub-action stays reachable
-// mid-play through the single-click router (unchanged).
+// exemption (unlike CLICK): the landed actions are edit-family (rename; part
+// 38 adds the timeline key insert), so the blanket play lock refuses them
+// mid-play uniformly reason=playing - the drag acts' uniformity precedent;
+// the view-only sub-actions stay reachable mid-play through the single-click
+// router where their own family allows (unchanged).
 const SE_APP_DBLCLICK: u64 = 130u64
 // Scrollbar track-band page-step acts (Arc D deepening part 33): the
 // track-band click gesture - the interactive complement to the R150/R152
@@ -3175,20 +3184,47 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     //                  (SE_APP_EDIT_OPEN_RENAME - the F2 / ctx-menu item's
     //                  applier; the overlay opens on the node's row and the
     //                  doc stays untouched until a commit confirms)
+    //   timeline    -> PART 38 (Arc D deepening part 38): the track-row band
+    //                  and the curve frame both resolve (the click router's
+    //                  OWN zone resolution mirrored); a press ON a painted key
+    //                  marker SNAPS the scrub cursor to the key's EXACT time
+    //                  (SE_OP_ANIM_SEEK - the precision affordance: single-
+    //                  click seeks the raw x, the pair pins the owning key's
+    //                  time so 'm'/'h' target it exactly), a press on EMPTY
+    //                  space SEEKS then INSERTS a key at the clicked time
+    //                  (SE_OP_ANIM_SEEK + SE_APP_ANIM_KEYAT - the 'k' /
+    //                  ctx-menu "Key At" applier; the self-contained seek
+    //                  keeps the act independent of the first press's cursor
+    //                  state, the tree branch's select-redo shape), and the
+    //                  dead bands refuse reason=nozone (the click router's
+    //                  own form). The bar's TRACK band pages (the R33 tree
+    //                  gate mirrored - the second press of the pair pages
+    //                  instead of inserting a key at the clamped axis end).
+    //                  The key-hit walk mirrors the drag-start resolver
+    //                  EXACTLY (same lane split, same scroll window, same
+    //                  painted footprint) minus the hedit gate - markers paint
+    //                  unconditionally, so the classifier must too.
     //   gaps/chrome -> refused reason=nopane (the click router's own form)
-    //   props / timeline / preview -> the "unbound" recognition marker (SE_OK -
+    //   props / preview -> the "unbound" recognition marker (SE_OK -
     //                  the btn family's fail-closed recognition discipline: a
     //                  well-formed press on a pane without a double-click
-    //                  binding is not malformed input). The timeline-key value
-    //                  edit and the blend-window properties have NO edit
-    //                  affordance yet (key editing is drag-retime only; blends
-    //                  have no properties opener) - documented follow-ups.
-    // Play-lock: NO router exemption (unlike CLICK): the landed action is
-    // edit-family (rename), so mid-play the blanket pseudo-range lock refuses
-    // reason=playing uniformly - the drag-act uniformity precedent. The
-    // view-only select sub-action stays reachable mid-play through the
-    // single-click router (unchanged). Coordinates ride the ClickAt-style
-    // packed payload (the drain decodes with integer division).
+    //                  binding is not malformed input). The props FIELD rows
+    //                  already open the numeric editor on the FIRST press
+    //                  (the click router's EDIT_OPEN_NUM route), so a pair
+    //                  has no distinct second target - the deferral stands
+    //                  documented. The timeline-key VALUE edit and the blend-
+    //                  window properties still have NO edit affordance (key
+    //                  value editing needs a new buffer mode - the rot-lane
+    //                  note's rejection; blends carry no properties opener
+    //                  and their window BODY is deliberately not a drag
+    //                  target) - documented follow-ups.
+    // Play-lock: NO router exemption (unlike CLICK): the landed actions are
+    // edit-family (rename / key insert), so mid-play the blanket pseudo-range
+    // lock refuses reason=playing uniformly - the drag-act uniformity
+    // precedent. The view-only sub-actions (select, seek) stay reachable
+    // mid-play through the single-click router where their own family allows
+    // (unchanged). Coordinates ride the ClickAt-style packed payload (the
+    // drain decodes with integer division).
     if op == SE_APP_DBLCLICK {
         let x = cmd.num.to_u64()
         let y = cmd.py.to_u64()
@@ -3228,6 +3264,122 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             if rc != niubee.runtime.SE_OK { return rc }
             let er = niubee.runtime.SeCommand { op: SE_APP_EDIT_OPEN_RENAME, a: "".clone(), b: "".clone(), num: 0.0f32, py: 0.0f32, pz: 0.0f32 }
             return se_run_cmd(mut sess, er, mut meshes, mut eui)?
+        }
+        if pane == niubee.runtime.SE_PANE_TIMELINE {
+            // Timeline double-click (Arc D deepening part 38): see the action-
+            // set comment above. Structure mirrors the CLICK router's timeline
+            // branch (ONE active-clip resolution per press, the same zone
+            // geometry, the same fail-closed forms) extended with the key-marker
+            // classifier the drag-start resolver already owns.
+            let nrows_all = 0u64
+            let total_tracks = 0u64
+            let ci = -1i64
+            if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
+                let nname = sess.doc.nodes[sess.selected].name.clone()
+                let active = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+                if active.len() > 0u64 {
+                    let c2 = se_clip_index_of(sess, nname, active)
+                    if c2 >= 0i64 {
+                        ci = c2
+                        total_tracks = sess.doc.anims[c2.to_u64()].tracks.len()
+                        nrows_all = total_tracks
+                    }
+                }
+            }
+            // Track-band interception (the R33 tree gate mirrored): the SECOND
+            // press of a pair on the timeline bar's TRACK band pages instead of
+            // resolving the zone behind it (the first press already paged via
+            // the CLICK router; without this gate the pair would mix a page-
+            // step with an uninvited key insert at the clamped axis end - the
+            // bar's column overlaps the row band's y span, so the zone resolver
+            // alone would NOT miss it). The THUMB band falls through to the
+            // snap/add pair exactly as before (a press over the bar keeps
+            // resolving the point behind it - the R152 passive decision).
+            // Non-overflowing clips classify NONE (byte-identical fall-through).
+            let tlband = niubee.runtime.se_tl_sb_band_at(eui.layout, nrows_all, eui.tl_scroll, x, y)
+            if tlband == niubee.runtime.SE_SB_BAND_ABOVE || tlband == niubee.runtime.SE_SB_BAND_BELOW {
+                let dir = if tlband == niubee.runtime.SE_SB_BAND_ABOVE { 0u64 } else { 1u64 }
+                let pg = niubee.runtime.SeCommand { op: SE_APP_PAGE_TL, a: "".clone(), b: "".clone(), num: dir.to_f32(), py: 0.0f32, pz: 0.0f32 }
+                return se_run_cmd(mut sess, pg, mut meshes, mut eui)?
+            }
+            // Zone resolution: the click router's OWN form (the painted-row
+            // count capped at the renderer's rmax; the curve frame shares the
+            // time axis). The dead bands refuse nozone through BOTH dispatches
+            // (the BI norow shape extended to the timeline).
+            let nrows = if nrows_all < TL_MAX_ROWS { nrows_all } else { TL_MAX_ROWS }
+            let ry = niubee.runtime.se_layout_row_y(eui.layout)
+            let in_rows = nrows > 0u64 && y >= ry && y < ry + nrows * niubee.runtime.SE_TL_ROW_H
+            let in_curve = y >= niubee.runtime.se_layout_cv_y0(eui.layout) && y < niubee.runtime.se_layout_cv_y1(eui.layout)
+            if !in_rows && !in_curve {
+                say("[se] refused op=dblclick x=${x} y=${y} pane=timeline reason=nozone\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let dur = se_active_dur(sess, eui)
+            // Key-marker hit walk: the drag-start resolver's shape MINUS the
+            // hedit gate and the drg bookkeeping (markers paint unconditionally
+            // - render.blood pass 3 - so the classifier must resolve them
+            // unconditionally too). Display row r maps to track soff + r (the
+            // scroll window the paint rides); the lane split ("rot" -> qkeys)
+            // and the painted footprint (se_tl_marker_x/y0/hit) are the SAME
+            // core getters the grab uses, so the dblclick classifier and the
+            // drag grab can never disagree about WHICH key is under the point.
+            let smax = niubee.runtime.se_tl_scroll_max(total_tracks)
+            let soff = eui.tl_scroll
+            if soff > smax { soff = smax }
+            let grabbed = false
+            let g_t = 0.0f32
+            let g_node = "".clone()
+            let g_clip = "".clone()
+            let g_chan = "".clone()
+            let r = 0u64
+            while r < nrows && !grabbed {
+                if ci >= 0i64 {
+                    let ti = soff + r
+                    if ti < total_tracks {
+                        let tr = sess.doc.anims[ci.to_u64()].tracks[ti]
+                        let is_rot = tr.channel == "rot"
+                        let n_keys = if is_rot { tr.qkeys.len() } else { tr.keys.len() }
+                        let k = 0u64
+                        while k < n_keys && !grabbed {
+                            let kt = if is_rot { tr.qkeys[k].t } else { tr.keys[k].t }
+                            let mx = niubee.runtime.se_tl_marker_x(eui.layout, kt, dur)
+                            if niubee.runtime.se_tl_marker_hit(eui.layout, r, mx, x, y) {
+                                grabbed = true
+                                g_node = sess.doc.nodes[sess.selected].name.clone()
+                                g_clip = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+                                g_chan = tr.channel.clone()
+                                g_t = kt
+                            }
+                            k = k + 1u64
+                        }
+                    }
+                }
+                r = r + 1u64
+            }
+            if grabbed {
+                // SNAP path: pin the scrub cursor to the grabbed key's EXACT
+                // time (the seek clamp is the animseek precedent - a key beyond
+                // the duration pins the end). Doc-neutral (cursor is view state);
+                // the following 'm'/'h' target the owning key precisely.
+                say("[se] dblclick timeline snap node=${g_node} clip=${g_clip} ch=${g_chan} t=${niubee.runtime.se_fmt_num(g_t)}\n")?
+                let sk = niubee.runtime.SeCommand { op: niubee.runtime.SE_OP_ANIM_SEEK, a: "".clone(), b: "".clone(), num: g_t, py: 0.0f32, pz: 0.0f32 }
+                return se_run_cmd(mut sess, sk, mut meshes, mut eui)?
+            }
+            // ADD path: seek to the clicked time (self-contained - the pair's
+            // cursor state is NOT trusted, the tree branch's select-redo shape)
+            // THEN insert a key there through the 'k' applier (sampled value on
+            // existing tracks, first-key capture otherwise; SNAP history makes
+            // the insert undoable). The equal-times-before insert policy means
+            // a press NEAR a marker still lands its own key - the SNAP branch
+            // above owns the on-marker case, so the pair never mints a
+            // near-duplicate silently.
+            let t = niubee.runtime.se_timeline_time_at(eui.layout, x, dur)
+            say("[se] dblclick timeline add x=${x} y=${y} t=${niubee.runtime.se_fmt_num(t)}\n")?
+            let sk = niubee.runtime.SeCommand { op: niubee.runtime.SE_OP_ANIM_SEEK, a: "".clone(), b: "".clone(), num: t, py: 0.0f32, pz: 0.0f32 }
+            let rc = se_run_cmd(mut sess, sk, mut meshes, mut eui)?
+            if rc != niubee.runtime.SE_OK { return rc }
+            let ka = niubee.runtime.SeCommand { op: SE_APP_ANIM_KEYAT, a: "".clone(), b: "".clone(), num: 0.0f32, py: 0.0f32, pz: 0.0f32 }
+            return se_run_cmd(mut sess, ka, mut meshes, mut eui)?
         }
         if pane == niubee.runtime.SE_PANE_COUNT {
             say("[se] refused op=dblclick x=${x} y=${y} reason=nopane\n")?

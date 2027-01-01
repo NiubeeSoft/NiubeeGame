@@ -8629,3 +8629,158 @@ test "gltf: JPEG divisor-illegal sampling-factor rejection (JRJ8, exact code + e
     // would have accepted each component individually.
     assert gtt_jrj_case(GTT_JRJ8_BYTES, GTT_JRJ8_CODE, GTT_JRJ8_NAME)
 }
+
+// ---------------------------------------------------------------------------
+// PART 34 (Arc A deepening part 34 - PROGRESSIVE/ARITHMETIC 4:1:1 oracle
+// coverage). Oracle constants come from runtime/gltf_tex_test_data.blood
+// (PART 34 ADDITION section, hand-authored via the /tmp generator -
+// provenance comment there). Ground truths are PILLOW'S OWN DECODE of the
+// embedded cjpeg 4:1:1 encodes (the png_decode/jpeg_decode oracle culture);
+// the quadrant faces pin MEASURED element-wise tolerance bands (the
+// structural fancy-vs-nearest chroma-upsampling divergence - identical band
+// to the R157 baseline 4:1:1 face: max 113, 347/4096 bytes differ); the
+// flat-chroma faces measure BIT-EXACT per lane (neutral chroma: fancy ==
+// nearest exactly). The cross-lane test pins that all three entropy lanes
+// (multi-scan Huffman SOF2 / single-scan QM SOF9 / multi-scan QM SOF10)
+// converge to element-wise identical reconstruction through the shared
+// post-walk kernel. Rejections: none added - the divisor-illegal sampling
+// validation is lane-independent (pre-dispatch SOF parse), already covered
+// by the R157 JRJ8 witness.
+// ---------------------------------------------------------------------------
+
+test "gltf: JPEG progressive (SOF2) 4:1:1 decode (quadrants) - measured-divergence witness" {
+    // The progressive-lane 4:1:1 quadrant asset: the R157 teeth-driven source
+    // (sharp chroma edges on BOTH axes, horizontal edge at y=12 OFF the MCU
+    // grid) through cjpeg -progressive's multi-scan Huffman structure. The
+    // shared post-walk reconstruction kernel's nearest replication (sx=2, sy=1
+    // for the subsampled chroma planes) meets libjpeg-turbo's fancy upsampler
+    // exactly as on the baseline lane: deviations confined to the boundary
+    // bands (347/4096 bytes; max 113 = the blue<->yellow blend channel at the
+    // bottom-right edge), pinned as GTT_JPG_PROG_TOL_411E. Blood switches
+    // cleanly at x=16 and y=12 where the source edges sit (edge-dump verified
+    // in the data-file section header).
+    let img = jpeg_decode(GTT_JPG_PROG_411_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_411_W && img.h == GTT_JPG_PROG_411_H
+    assert img.rgba.len() == GTT_JPG_PROG_411_W * GTT_JPG_PROG_411_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_PROG_411_RGBA, GTT_JPG_PROG_TOL_411E)
+}
+
+test "gltf: JPEG progressive (SOF2) 4:1:1 decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The progressive-lane neutral-chroma face: the grayscale ramp's flat-128
+    // chroma makes fancy upsampling equal nearest-neighbor EXACTLY, so this
+    // pins the multi-scan accumulation path (DC-first + SA refinement scans
+    // -> raw-coefficient buffer -> single dequant+IDCT+upsample) bit-exactly
+    // against Pillow's single-pass decode. Measured ZERO deviation (tol 0,
+    // the GTT_JPG_TOL_GRAY / R157 GTT_JPG_TOL_411F precedent).
+    let img = jpeg_decode(GTT_JPG_PROG_411F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_PROG_411F_W && img.h == GTT_JPG_PROG_411F_H
+    assert img.rgba.len() == GTT_JPG_PROG_411F_W * GTT_JPG_PROG_411F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_PROG_411F_RGBA, GTT_JPG_PROG_TOL_411F)
+}
+
+test "gltf: JPEG sequential-arithmetic (SOF9) 4:1:1 decode (quadrants) - measured-divergence witness" {
+    // The sequential-arithmetic-lane 4:1:1 quadrant asset: cjpeg -arithmetic's
+    // single interleaved scan (Ss=0..Se=63, DAC-specified QM tables) through
+    // the SAME shared post-walk kernel (the arithmetic lane routes every scan
+    // through it, sequential included). Same structural divergence band as
+    // the other lanes (347/4096 bytes; max 113), pinned as GTT_JA9_TOL_411E.
+    let img = jpeg_decode(GTT_JA9_411_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA9_411_W && img.h == GTT_JA9_411_H
+    assert img.rgba.len() == GTT_JA9_411_W * GTT_JA9_411_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA9_411_RGBA, GTT_JA9_TOL_411E)
+}
+
+test "gltf: JPEG sequential-arithmetic (SOF9) 4:1:1 decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The SOF9 neutral-chroma face: single-scan QM accumulation -> shared
+    // kernel, bit-exact against Pillow (measured ZERO deviation, tol 0).
+    let img = jpeg_decode(GTT_JA9_411F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA9_411F_W && img.h == GTT_JA9_411F_H
+    assert img.rgba.len() == GTT_JA9_411F_W * GTT_JA9_411F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA9_411F_RGBA, GTT_JA9_TOL_411F)
+}
+
+test "gltf: JPEG progressive-arithmetic (SOF10) 4:1:1 decode (quadrants) - measured-divergence witness" {
+    // The progressive-arithmetic-lane 4:1:1 quadrant asset: cjpeg
+    // -progressive -arithmetic's multi-scan QM structure (DAC re-specification
+    // between scans) through the shared post-walk kernel. Same structural
+    // divergence band (347/4096 bytes; max 113), pinned as GTT_JA10_TOL_411E.
+    let img = jpeg_decode(GTT_JA10_411_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA10_411_W && img.h == GTT_JA10_411_H
+    assert img.rgba.len() == GTT_JA10_411_W * GTT_JA10_411_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA10_411_RGBA, GTT_JA10_TOL_411E)
+}
+
+test "gltf: JPEG progressive-arithmetic (SOF10) 4:1:1 decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The SOF10 neutral-chroma face: multi-scan QM accumulation -> shared
+    // kernel, bit-exact against Pillow (measured ZERO deviation, tol 0).
+    let img = jpeg_decode(GTT_JA10_411F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA10_411F_W && img.h == GTT_JA10_411F_H
+    assert img.rgba.len() == GTT_JA10_411F_W * GTT_JA10_411F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA10_411F_RGBA, GTT_JA10_TOL_411F)
+}
+
+test "gltf: JPEG 4:1:1 lane determinism - double decode element-wise identical" {
+    // DETERMINISM IS PARAMOUNT: same input -> identical output bytes. Each of
+    // the six part-34 assets is decoded twice and compared element-wise
+    // (gtt_rgba_eq, the exact lane - never a folded hash).
+    let a = jpeg_decode(GTT_JPG_PROG_411_BYTES)
+    let b = jpeg_decode(GTT_JPG_PROG_411_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_PROG_411F_BYTES)
+    let d = jpeg_decode(GTT_JPG_PROG_411F_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+    let e = jpeg_decode(GTT_JA9_411_BYTES)
+    let f = jpeg_decode(GTT_JA9_411_BYTES)
+    assert e.ok && f.ok
+    assert gtt_rgba_eq(e.rgba.view_of(), f.rgba.view_of())
+    let g = jpeg_decode(GTT_JA9_411F_BYTES)
+    let h = jpeg_decode(GTT_JA9_411F_BYTES)
+    assert g.ok && h.ok
+    assert gtt_rgba_eq(g.rgba.view_of(), h.rgba.view_of())
+    let i = jpeg_decode(GTT_JA10_411_BYTES)
+    let j = jpeg_decode(GTT_JA10_411_BYTES)
+    assert i.ok && j.ok
+    assert gtt_rgba_eq(i.rgba.view_of(), j.rgba.view_of())
+    let k = jpeg_decode(GTT_JA10_411F_BYTES)
+    let l = jpeg_decode(GTT_JA10_411F_BYTES)
+    assert k.ok && l.ok
+    assert gtt_rgba_eq(k.rgba.view_of(), l.rgba.view_of())
+}
+
+test "gltf: JPEG 4:1:1 cross-lane convergence - SOF2/SOF9/SOF10 element-wise identical" {
+    // The cross-lane finding pinned: the same 4:1:1 source at the same quality
+    // decodes to ELEMENT-WISE IDENTICAL pixels through all three entropy lanes
+    // (multi-scan Huffman progressive / single-scan QM arithmetic / multi-scan
+    // QM arithmetic) - measured THIS arc on both faces (Pillow's ground truths
+    // are byte-identical across lanes, AND Blood's decodes agree exactly).
+    // TEETH: a mutation breaking any one lane's scan-accumulation path fires
+    // this witness even if that lane's own tolerance band still passed.
+    let p = jpeg_decode(GTT_JPG_PROG_411_BYTES)
+    let a = jpeg_decode(GTT_JA9_411_BYTES)
+    let pa = jpeg_decode(GTT_JA10_411_BYTES)
+    assert p.ok && a.ok && pa.ok
+    assert gtt_rgba_eq(p.rgba.view_of(), a.rgba.view_of())
+    assert gtt_rgba_eq(p.rgba.view_of(), pa.rgba.view_of())
+    assert gtt_rgba_eq(a.rgba.view_of(), pa.rgba.view_of())
+    let pf = jpeg_decode(GTT_JPG_PROG_411F_BYTES)
+    let af = jpeg_decode(GTT_JA9_411F_BYTES)
+    let paf = jpeg_decode(GTT_JA10_411F_BYTES)
+    assert pf.ok && af.ok && paf.ok
+    assert gtt_rgba_eq(pf.rgba.view_of(), af.rgba.view_of())
+    assert gtt_rgba_eq(pf.rgba.view_of(), paf.rgba.view_of())
+    assert gtt_rgba_eq(af.rgba.view_of(), paf.rgba.view_of())
+}

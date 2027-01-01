@@ -14679,6 +14679,573 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKM9 unlit off restore rc");
     CHECK(nh3d_error_gen() == skmgen0, "SKM9 error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION SKN (Arc C deepening part 30): SKIN-LANE PCF VARIANTS - THE THREE
+    // NON-OPAQUE INDIVIDUAL WITNESSES. Post-R156 the skin RENDER lane compiles +
+    // routes ALL FOUR PCF variants (opaque / alpha / uv1 / alpha-uv1 - the
+    // twelve-way selection (alpha < 1 ? transparent : opaque) x (base_uv1_eff ?
+    // uv1 : binary) x (casc_eff ? cascade : (pcf_eff ? pcf : binary))), but
+    // SECTION SKM witnessed ONLY the OPAQUE variant end-to-end: the three
+    // non-opaque variants shared the tap model verbatim and their alpha/uv1
+    // dimensions were witnessed on the BINARY/cascade lanes (BE3c alpha-uv1 on
+    // the binary lane; the SKL four-way cascade selection). THE RESIDUAL (this
+    // arc's target): each variant's PCF CONSUMPTION individually - the alpha
+    // variant's coverage composition riding the output alpha THROUGH the tap
+    // average, the uv1 variant's uv1-routed atlas sample multiplying the albedo
+    // UNDER the tap average, and the alpha-uv1 pair composing BOTH over the
+    // dedicated PCF lane. STAGING: a witness arc (the capability exists -
+    // compiled + routed); NO production code changes, ZERO new public symbols
+    // (every entry below is a standing allowlisted symbol). WITNESS CARRIER: the
+    // SKM BPX discrimination geometry RE-DERIVED in-section (the caster
+    // (0.3,0,0.5) half 0.3 casts through the skin lane into the slot-0 BINARY
+    // map; the receiver plane z=0 half 2.0 receives; camera E=(0,0,7) fovy 60;
+    // light (0,0,1) lam = 1.0 EXACT on the +Z normals; the shadow spans world x
+    // in [0,0.6] with its EDGE crossing the screen center - the r=2 kernel
+    // straddling it yields STRICTLY INTERMEDIATE factors where the binary single
+    // tap is EXTREME). ROUTING INPUTS (the twelve-way matrix's dimensions, each
+    // forced by ONE documented setter family): ALPHA = color[3] < 1.0 at the
+    // render call (the part-10 transparency convention); UV1 = the SHARED
+    // base_tex_uv1 material state (nh3d_set_material_base_tex_uv1) ANDed with
+    // the uv1 PRESENCE latch (nh3d_compute_skin_uv1 + re-pose - the part-24
+    // routing rule verbatim); PCF = the SHARED knob g_3d_pcf_on with the cascade
+    // knob OFF (precedence cascade > pcf > binary). AMBIENT 0.0 passthrough
+    // throughout (c = alb * lam * sh composed by each variant's coverage path -
+    // the B channel carries the factor). SCHEDULE: SKN0 hygiene + defensive
+    // restore + ATLAS RESTORE (the BE0 discipline - the mesh-lane sections may
+    // have left their own atlas live; the skin lane tracks the LIVE atlas).
+    // SKN1 INDEPENDENT RE-CAST (the center texel matches the closed-form depth
+    // oracle; TEETH: a dead cast leaves every downstream black/gray class
+    // vacuous). SKN2 ALPHA VARIANT (albedo (0,0,1,0.75) -> fs_skin_alpha_pcf:
+    // deep-shadow B==2 EXACT + deep-lit B==193 EXACT - the closed-form coverage
+    // composition 0.75*sh + 0.25*clear_b over the (0.012,0.012,0.024) clear,
+    // BOTH blend paths agreeing with NO halfway case at the extremes; mid
+    // STRICTLY INTERMEDIATE - THE CAPABILITY; TEETH: an alpha-ignoring routing
+    // (the opaque PCF variant) reads B==0/255 -> the coverage oracles fire).
+    // SKN2b A/B DISCRIMINATION (PCF OFF -> fs_skin_alpha binary: EVERY differing
+    // pixel binary EXTREME {2,193} + PCF STRICTLY INTERMEDIATE + R/G identical;
+    // deep-extreme CONVERGENCE). SKN2c CLOSED-FORM SPLIT ORACLE (the SKM4 port:
+    // pcf_oracle over the readback map predicts the coverage-composed byte within
+    // +-1 UNORM on both stages). SKN3 UV1 VARIANT (texon ON + base_tex_uv1 ON +
+    // uv1 -> GRAY tile 2 + white albedo -> fs_skin_uv1_pcf: PURE-GRAY
+    // classification - deep-shadow (0,0,0) / deep-lit (128,128,128) EXACT / mid
+    // strictly intermediate pure-gray; TEETH: a uv0-sampling misroute (the
+    // receiver's uv0 lands in tile 0 RED) reads (sh,0,0) - NOT pure gray -> the
+    // lit/mid counts fire; a zero-filled vout1 samples uv (0,0) -> tile 0 RED ->
+    // fires). SKN3b A/B (PCF OFF -> fs_skin_uv1 binary - ALSO uv1-routed, so the
+    // frames differ ONLY at the penumbra band: binary EXTREME {0,128} + PCF
+    // strictly intermediate + gray purity preserved on both stages). SKN4
+    // ALPHA-UV1 VARIANT (albedo (0,0,1,0.5) -> fs_skin_alpha_uv1_pcf: deep-
+    // shadow B==3 EXACT + deep-lit B==67 EXACT - the closed-form 0.5*(128/255)*sh
+    // + 0.5*clear_b composition, NO halfway case at the k/25 levels; mid
+    // strictly intermediate; TEETH: a uv1-ignoring selection -> the alpha-binary
+    // variant -> uv0 RED -> alb (0,0,0) -> B==3 EVERYWHERE -> the lit oracle
+    // fires). SKN4b A/B (binary extremes {3,67}). SKN4c CLOSED-FORM SPLIT ORACLE
+    // (the SKN2c port). SKN5 DETERMINISM (the FULL chain re-run of SKN4's frame -
+    // re-cast + re-setup + re-pose + uv1 re-upload + re-pose + re-render -
+    // BYTE-IDENTICAL). SKN6 refusal battery (NULL host / pre-pose U2 with the
+    // knob ON / counter unchanged - the SKM8 shape). SKN7 TERMINAL HYGIENE (the
+    // standing knob defaults restored + the atlas-sampler override cleared - the
+    // BE6 shape + the counter STILL at the SKN0 baseline). CROSS-LEG IDENTITY:
+    // the demo leg's gdm_skmvar_suite (glb_skmvar_data.blood) carries the SAME
+    // extreme oracle bytes (alpha (2,193) / uv1 (0,0,0)+(128,128,128) / alpha-uv1
+    // (3,67)) on the demo camera. BGRA read order: [+0]=B [+1]=G [+2]=R [+3]=A.
+    // ========================================================================
+
+    // SKN0. hygiene: counter baseline + gi passthrough + the DEFENSIVE default
+    // restore (slot 0's light/volume/eye/bias/resolution - idempotent same-value
+    // sets; pcf_oracle's cref hardcodes the 0.002 bias and its texel indices
+    // hardcode 512, so both restores are LOAD-BEARING for SKN2c/SKN4c) + the
+    // ROUTING hygiene (PBR/cascade/user/mrt all OFF; PCF OFF at the baseline) +
+    // the SKIN-LANE material hygiene (texon OFF / emission ZERO / unlit OFF /
+    // base_tex_uv1 OFF - the SKM0 shape extended with the part-24 route flag).
+    int skngen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    static float smn_L[3] = { 0.0f, 0.0f, 1.0f };   // lam = 1.0 EXACT on +Z normals
+    CHECK(nh3d_shadow_set_light_3d(smn_L) == 0, "SKN0 light default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "SKN0 volume default restore rc");
+    CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "SKN0 eye distance default restore rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKN0 bias default restore rc");
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SKN0 resolution default restore rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKN0 PBR off rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKN0 cascade off rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "SKN0 user off rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "SKN0 mrt off rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKN0 skin texon off rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKN0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKN0 unlit off rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKN0 base_tex_uv1 off rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKN0 pcf off (baseline) rc");
+    // THE ATLAS RESTORE (the BE0 discipline): the mesh-lane sections between BE
+    // and here may have left their OWN atlas live; the skin lane's bind groups
+    // re-capture the CURRENT atlas view on every rebuild, so the uv1 witnesses
+    // start from the standing tile atlas (tile 0 RED / tile 1 BLUE / rest GRAY)
+    // re-uploaded + the rebuild-forcing CLAMP+LINEAR sampler set (the set
+    // rebuilds EVERY live group - the skin PCF group included - recapturing the
+    // fresh view; the neutral enums express today's fixed convention).
+    static uint8_t smnatl[256 * 256 * 4];
+    make_atlas(smnatl);
+    CHECK(nh_upload_atlas(smnatl, 256, 256) == 1, "SKN0 atlas restore upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "SKN0 atlas restore sampler rc");
+
+    // The SKN camera (the SKM BPX on-axis shape RE-DERIVED in-section) + the
+    // scene streams: the CASTER quad (skin lane, stride-8 setup format: pos3
+    // nrm3 uv2; bone0 w=1, identity inverse-bind, IDENTITY pose -> vout == vin
+    // bit-exact) and the RECEIVER quad (the BPX receiver plane; uv0 rides tile 0
+    // RED via add_quad_at's tile argument - the uv1 witnesses' misroute teeth;
+    // the correct route samples uv1, never uv0).
+    static float smnP[16], smnV[16], smnvp[16];
+    perspective(smnP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+    q_look_at(smnV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+    q_m4mul(smnvp, smnP, smnV);
+    enum { SKN_NV = 4, SKN_NI = 6, SKN_NJ = 1 };
+    static float smncverts[SKN_NV * 8], smncattrs[SKN_NV * 8], sknbind[SKN_NJ * 16];
+    static uint16_t smncidx[SKN_NI];
+    static float smnpose_id[SKN_NJ * 16];
+    add_quad_at(smncverts, smncidx, 0, 0, 0.3f, 0.0f, 0.5f, 0.3f, 0);   // the BPX caster
+    memset(smncattrs, 0, sizeof(smncattrs));
+    for (int k = 0; k < SKN_NV; k++) smncattrs[k * 8] = 1.0f;   // bone0 w=1
+    memset(sknbind, 0, sizeof(sknbind));
+    sknbind[0] = sknbind[5] = sknbind[10] = sknbind[15] = 1.0f;
+    memset(smnpose_id, 0, sizeof(smnpose_id));
+    smnpose_id[0] = smnpose_id[5] = smnpose_id[10] = smnpose_id[15] = 1.0f;
+    static float smnvverts[SKN_NV * 8], smnvattrs[SKN_NV * 8];
+    static uint16_t smnvidx[SKN_NI];
+    add_quad_at(smnvverts, smnvidx, 0, 0, 0.0f, 0.0f, 0.0f, 2.0f, 0);   // the BPX receiver plane (uv0 -> tile 0 RED)
+    memset(smnvattrs, 0, sizeof(smnvattrs));
+    for (int k = 0; k < SKN_NV; k++) smnvattrs[k * 8] = 1.0f;   // bone0 w=1
+    // The uv1 stream (the part-24 provision): GRAY tile 2 coords well inside the
+    // uniform-tile margins (u[0.27,0.33] v[0.03,0.09] - the BE3 proven values;
+    // the bilinear taps stay in-tile -> the sampled texel IS (128,128,128)).
+    // Vertex order mirrors add_quad_at (BL,BR,TR,TL).
+    static float smnuv1[SKN_NV * 2] = {
+        0.27f, 0.03f,   // BL
+        0.33f, 0.03f,   // BR
+        0.33f, 0.09f,   // TR
+        0.27f, 0.09f,   // TL
+    };
+    // The albedo factors: ALPHA = (0,0,1,0.75) (flat blue + coverage 0.75);
+    // UV1 = white opaque (the atlas term carries the factor); ALPHA-UV1 =
+    // (0,0,1,0.5) (flat blue x GRAY texel -> (0,0,128/255) + coverage 0.5).
+    static float smncolA[4] = { 0.0f, 0.0f, 1.0f, 0.75f };
+    static float smncolW[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    static float smncolH[4] = { 0.0f, 0.0f, 1.0f, 0.5f };
+
+    // SKN1. INDEPENDENT RE-CAST: the CASTER through the skin lane into the
+    // slot-0 BINARY target (clear_first=1), read back. The center texel matches
+    // the closed-form depth oracle within 0.002 (the SKM1 face - d = 24 - 0.5 =
+    // 23.5 under L=(0,0,1); rz = (23.5-8)/32 = 0.484375); the footprint
+    // non-trivial but small (a single quad). TEETH: a dead cast leaves the map
+    // all-lit -> every downstream black/gray class vacuous.
+    CHECK(nh3d_compute_skin_setup_3d(smncverts, SKN_NV, smncattrs, sknbind, SKN_NJ, smncidx, SKN_NI) == 0, "SKN1 caster setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(smnpose_id, SKN_NJ) == 0, "SKN1 caster pose id rc");
+    CHECK(nh3d_shadow_render_skin_3d(1) == 0, "SKN1 skinned binary cast rc");
+    static float smnmap[512 * 512];
+    int smnn = nh3d_shadow_readback_3d(smnmap, (uint64_t)(512 * 512));
+    CHECK(smnn == 512 * 512, "SKN1 map readback count");
+    int smnc_texel = sh_texel_v(smn_L, 0.3f, 0.0f, 0.5f, 8.0f);
+    float smnc_e = sh_expected_depth_v(smn_L, 0.3f, 0.0f, 0.5f, 8.0f, 40.0f);
+    int smnnon = 0;
+    for (int i = 0; i < 512 * 512; i++) { if (smnmap[i] < 1.0f) smnnon++; }
+    printf("[hdcheck] SKN1 center=%.9f want=%.9f nonlit=%d\n",
+           (double)smnmap[smnc_texel], (double)smnc_e, smnnon);
+    CHECK(fabsf(smnmap[smnc_texel] - smnc_e) <= 0.002f, "SKN1: the caster center texel matches the closed-form depth oracle");
+    CHECK(smnnon > 0 && smnnon < 512 * 512 / 4, "SKN1 footprint non-trivial but small (a single quad)");
+
+    // SKN2. ALPHA VARIANT (THE CAPABILITY #1): the RECEIVER re-seeds + identity
+    // pose, then draws with albedo (0,0,1,0.75) under the PCF knob ON (r=2) ->
+    // color[3] < 1.0 routes through fs_skin_alpha_pcf (the coverage composition
+    // rides the output alpha on EVERY return path; the lit path's shadow term is
+    // the PCF tap model). The scan classifies every pixel: the receiver class is
+    // R<=2 && G<=2 (the fragment's src rgb r=g=0 ALWAYS - flat blue albedo +
+    // zero emission - so the blend leaves R,G at the coverage-composed clear
+    // residue; the background (3,3,6) carries R=3 -> excluded). Within the
+    // class: deep-shadow B==2 EXACT (the closed form 0.75*0 + 0.25*clear_b over
+    // the (0.012,0.012,0.024) clear - BOTH blend paths agree, NO halfway case),
+    // deep-lit B==193 EXACT (0.75*1 + 0.25*clear_b), mid STRICTLY INTERMEDIATE
+    // 2<B<193 (the tap average - THE CAPABILITY: the binary single tap can NEVER
+    // produce these). Ambient 0.0 passthrough (c = alb * sh composed by the
+    // coverage path). TEETH: an alpha-ignoring routing (the OPAQUE PCF variant)
+    // reads B==0/255 extremes -> the coverage oracles fire; a broken PCF tap
+    // leaves NO mid pixel.
+    CHECK(nh3d_compute_skin_setup_3d(smnvverts, SKN_NV, smnvattrs, sknbind, SKN_NJ, smnvidx, SKN_NI) == 0, "SKN2 receiver setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(smnpose_id, SKN_NJ) == 0, "SKN2 receiver pose id rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "SKN2 PCF ON r=2 rc");
+    CHECK(nh3d_compute_skin_render_3d(smnvp, smncolA, smn_L, 0.0f, 1) == 0, "SKN2 alpha-PCF receiver render rc");
+    CHECK(nh_composite() == 0, "SKN2 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKN2 copy rc");
+    static uint8_t smfa1[W * H * 4];
+    memcpy(smfa1, px, sizeof(smfa1));
+    int smn2_blk = 0, smn2_lit = 0, smn2_mid = 0, smn2_rg_r = -1, smn2_rg_g = -1;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smfa1[i + 2] > 2 || smfa1[i + 1] > 2) continue;   // receiver class (R,G residues)
+            if (smn2_rg_r < 0) { smn2_rg_r = smfa1[i + 2]; smn2_rg_g = smfa1[i + 1]; }
+            if (smfa1[i] == 2) smn2_blk++;
+            else if (smfa1[i] == 193) smn2_lit++;
+            else if (smfa1[i] > 2 && smfa1[i] < 193) smn2_mid++;
+        }
+    }
+    printf("[hdcheck] SKN2 alpha-pcf blk=%d lit=%d mid=%d rg=(%d,%d)\n",
+           smn2_blk, smn2_lit, smn2_mid, smn2_rg_r, smn2_rg_g);
+    CHECK(smn2_blk > 0, "SKN2: deep-shadow pixels read B==2 EXACTLY (the closed-form coverage composition 0.75*0 + 0.25*clear_b)");
+    CHECK(smn2_lit > 0, "SKN2: deep-lit pixels read B==193 EXACTLY (0.75*1 + 0.25*clear_b - the coverage rides the output alpha)");
+    CHECK(smn2_mid > 0, "SKN2: penumbra pixels read STRICTLY INTERMEDIATE (the tap average composes THROUGH the coverage path - THE CAPABILITY)");
+
+    // SKN2b. A/B DISCRIMINATION: the SAME scene re-drawn with the PCF knob OFF
+    // (the binary single tap through fs_skin_alpha). The frames DIFFER exactly
+    // where the r=2 kernel straddles the shadow edge; EVERY differing pixel:
+    // F2 (binary) B EXTREME {2,193} + F1 (PCF) B STRICTLY INTERMEDIATE + the R/G
+    // residues identical; the deep-extreme pixels CONVERGE byte-identical across
+    // the two stages (the SKM3 pattern over the alpha variant).
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "SKN2b PCF OFF rc");
+    CHECK(nh3d_compute_skin_render_3d(smnvp, smncolA, smn_L, 0.0f, 1) == 0, "SKN2b binary-alpha redraw rc");
+    CHECK(nh_composite() == 0, "SKN2b composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKN2b copy rc");
+    static uint8_t smfa2[W * H * 4];
+    memcpy(smfa2, px, sizeof(smfa2));
+    int smn2xdiff = 0, smn2xmid = 0, smn2xext = 0, smn2xhue = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smfa1[i] != smfa2[i] || smfa1[i + 1] != smfa2[i + 1] || smfa1[i + 2] != smfa2[i + 2]) {
+                smn2xdiff++;
+                if ((smfa2[i] == 2 || smfa2[i] == 193) && smfa1[i] > 2 && smfa1[i] < 193) smn2xmid++;
+                if (smfa2[i] == 2 || smfa2[i] == 193) smn2xext++;
+                if (smfa1[i + 1] == smfa2[i + 1] && smfa1[i + 2] == smfa2[i + 2]) smn2xhue++;
+            }
+        }
+    }
+    printf("[hdcheck] SKN2b alpha A/B diff=%d mid=%d ext=%d hue=%d\n", smn2xdiff, smn2xmid, smn2xext, smn2xhue);
+    CHECK(smn2xdiff > 0, "SKN2b: the penumbra band exists (alpha-PCF != alpha-binary under rendered shadowing)");
+    CHECK(smn2xmid == smn2xdiff, "SKN2b: EVERY differing pixel: binary B EXTREME {2,193} + PCF B STRICTLY INTERMEDIATE (the tap average composes through the coverage)");
+    CHECK(smn2xext == smn2xdiff, "SKN2b: EVERY differing pixel: binary B in {2,193} (the single tap is extreme)");
+    CHECK(smn2xhue == smn2xdiff, "SKN2b: EVERY differing pixel: R/G residues identical (no uv/hue mis-route)");
+    int smn2conv = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smfa1[i] == smfa2[i] && (smfa1[i] == 2 || smfa1[i] == 193) && smfa1[i + 1] <= 2 && smfa1[i + 2] <= 2) smn2conv++;
+        }
+    }
+    printf("[hdcheck] SKN2b converged-extreme pixels=%d\n", smn2conv);
+    CHECK(smn2conv > 0, "SKN2b: deep-extreme pixels CONVERGE across the two stages (the SKM3 pattern)");
+
+    // SKN2c. CLOSED-FORM SPLIT ORACLE (the SKM4 port): for up to six scan-order
+    // penumbra probes PLUS the first deep-shadow and the first deep-lit probe,
+    // the analytic pixel-center unproject + sh_uv port + pcf_oracle over the
+    // READBACK map predicts the COVERAGE-COMPOSED byte within +-1 UNORM on BOTH
+    // stages (exp = round(255*(0.75*sh + 0.25*6/255)) - the quantized-dst model;
+    // the two blend paths differ by <= 0.03 bytes and the deep extremes are
+    // path-invariant: 2 and 193). TEETH: a wrong tap offset / a wrong texel
+    // field / a wrong bias / a wrong coverage composition breaks the prediction.
+    {
+        float smnf_f = 1.0f / tanf(1.0471976f * 0.5f);
+        int pr_x[8], pr_y[8], pr_kind[8];
+        int pr_n = 0;
+        int taken_blk = 0, taken_lit = 0;
+        for (int y = 0; y < H && pr_n < 8; y++) {
+            for (int x = 0; x < W && pr_n < 8; x++) {
+                size_t i = ((size_t)y * W + (size_t)x) * 4;
+                if (smfa1[i + 2] > 2 || smfa1[i + 1] > 2) continue;
+                if (smfa1[i] > 2 && smfa1[i] < 193 && (smfa2[i] == 2 || smfa2[i] == 193)) {
+                    if (pr_n < 6) { pr_x[pr_n] = x; pr_y[pr_n] = y; pr_kind[pr_n] = 0; pr_n++; }
+                } else if (smfa1[i] == 2 && !taken_blk) {
+                    taken_blk = 1; pr_x[pr_n] = x; pr_y[pr_n] = y; pr_kind[pr_n] = 1; pr_n++;
+                } else if (smfa1[i] == 193 && !taken_lit) {
+                    taken_lit = 1; pr_x[pr_n] = x; pr_y[pr_n] = y; pr_kind[pr_n] = 2; pr_n++;
+                }
+            }
+        }
+        int smn2_probes = 0, smn2_orc_ok = 0, smn2_bin_ok = 0;
+        for (int p = 0; p < pr_n; p++) {
+            int x = pr_x[p], y = pr_y[p];
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            // The pixel-center world point on the z=0 plane (analytic inverse).
+            float ndc_x = ((float)x + 0.5f) / 32.0f - 1.0f;
+            float ndc_y = 1.0f - ((float)y + 0.5f) / 32.0f;
+            float wx = ndc_x * 7.0f / smnf_f;
+            float wy = ndc_y * 7.0f / smnf_f;
+            // sh_uv's structure with smn_L=(0,0,1) substituted: eye (0,0,24),
+            // ortho half 8; the plane z=0: d=24 -> rz = (24-8)/32.
+            float u = (wx / 8.0f) * 0.5f + 0.5f;
+            float v = 0.5f - (wy / 8.0f) * 0.5f;
+            float rz = (24.0f - 0.0f - 8.0f) / (40.0f - 8.0f);
+            float sh_pcf = pcf_oracle(smnmap, u, v, rz, 2);
+            float sh_bin = pcf_oracle(smnmap, u, v, rz, 0);
+            int exp_pcf = (int)lrintf(255.0f * (0.75f * sh_pcf + 0.25f * (6.0f / 255.0f)));
+            int exp_bin = (int)lrintf(255.0f * (0.75f * sh_bin + 0.25f * (6.0f / 255.0f)));
+            int got_pcf = smfa1[i];
+            int got_bin = smfa2[i];
+            printf("[hdcheck] SKN2c probe(%d,%d) kind=%d pcf orc=%d got=%d bin orc=%d got=%d\n",
+                   x, y, pr_kind[p], exp_pcf, got_pcf, exp_bin, got_bin);
+            smn2_probes++;
+            if (abs(got_pcf - exp_pcf) <= 1) smn2_orc_ok++;
+            if (abs(got_bin - exp_bin) <= 1) smn2_bin_ok++;
+        }
+        printf("[hdcheck] SKN2c oracle probes=%d pcf-ok=%d bin-ok=%d\n", smn2_probes, smn2_orc_ok, smn2_bin_ok);
+        CHECK(smn2_probes >= 3, "SKN2c: the probe set is non-vacuous (penumbra + extremes present)");
+        CHECK(smn2_orc_ok == smn2_probes, "SKN2c: EVERY probe's PCF byte matches the coverage-composed closed-form oracle within +-1 UNORM");
+        CHECK(smn2_bin_ok == smn2_probes, "SKN2c: EVERY probe's binary byte matches the coverage-composed single-tap oracle within +-1 UNORM");
+    }
+
+    // SKN3. UV1 VARIANT (THE CAPABILITY #2): texon ON + the SHARED base_tex_uv1
+    // route ON + the uv1 stream uploaded (GRAY tile 2 - the presence latch; the
+    // upload RESETS the pose state - U2 discipline -> re-pose) + WHITE albedo,
+    // PCF ON (r=2) -> fs_skin_uv1_pcf (the gated atlas sample rides i.uv1 + the
+    // PCF tap model; the TWO-buffer vertex state binds the vout1 passthrough).
+    // The scan classifies PURE-GRAY pixels (R==G==B - the GRAY texel multiplies
+    // the white factor so EVERY channel carries sh identically; the background
+    // (3,3,6) is NOT pure gray -> excluded): deep-shadow (0,0,0) EXACT /
+    // deep-lit (128,128,128) EXACT (round(128*sh) - the GRAY texel 128/255 x 255
+    // = 128 exact) / mid strictly intermediate pure-gray. TEETH: a uv0-sampling
+    // misroute (the receiver's uv0 lands in tile 0 RED) reads (sh,0,0) - NOT pure
+    // gray -> the lit/mid counts fire; a zero-filled vout1 samples uv (0,0) ->
+    // tile 0 RED -> fires.
+    CHECK(nh3d_set_skin_texture_3d(1) == 0, "SKN3 texon ON rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "SKN3 base_tex_uv1 ON rc");
+    CHECK(nh3d_compute_skin_setup_3d(smnvverts, SKN_NV, smnvattrs, sknbind, SKN_NJ, smnvidx, SKN_NI) == 0, "SKN3 receiver setup rc");
+    CHECK(nh3d_compute_skin_uv1_3d(smnuv1, SKN_NV) == 0, "SKN3 uv1 upload rc");
+    CHECK(nh3d_compute_skin_pose_3d(smnpose_id, SKN_NJ) == 0, "SKN3 re-pose rc (the uv1 upload reset the pose state)");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "SKN3 PCF ON r=2 rc");
+    CHECK(nh3d_compute_skin_render_3d(smnvp, smncolW, smn_L, 0.0f, 1) == 0, "SKN3 uv1-PCF receiver render rc");
+    CHECK(nh_composite() == 0, "SKN3 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKN3 copy rc");
+    static uint8_t smfu1[W * H * 4];
+    memcpy(smfu1, px, sizeof(smfu1));
+    int smn3_blk = 0, smn3_lit = 0, smn3_mid = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smfu1[i] != smfu1[i + 1] || smfu1[i + 1] != smfu1[i + 2]) continue;   // pure gray only
+            if (smfu1[i] == 0) smn3_blk++;
+            else if (smfu1[i] == 128) smn3_lit++;
+            else if (smfu1[i] > 0 && smfu1[i] < 128) smn3_mid++;
+        }
+    }
+    printf("[hdcheck] SKN3 uv1-pcf blk=%d lit=%d mid=%d\n", smn3_blk, smn3_lit, smn3_mid);
+    CHECK(smn3_blk > 0, "SKN3: deep-shadow pixels read (0,0,0) EXACTLY (pure gray - the uv1-routed GRAY texel x sh 0)");
+    CHECK(smn3_lit > 0, "SKN3: deep-lit pixels read (128,128,128) EXACTLY (the uv1-routed GRAY texel x sh 1 - THE UV1 DIMENSION: a uv0 misroute would read (255,0,0) RED, NOT pure gray)");
+    CHECK(smn3_mid > 0, "SKN3: penumbra pixels read STRICTLY INTERMEDIATE pure-gray (the tap average composes UNDER the uv1-routed albedo - THE CAPABILITY)");
+
+    // SKN3b. A/B DISCRIMINATION: the SAME scene re-drawn with the PCF knob OFF
+    // (fs_skin_uv1 - the binary uv1 variant, ALSO uv1-routed, so the frames
+    // differ ONLY at the penumbra band). EVERY differing pixel: F2 (binary) B
+    // EXTREME {0,128} + F1 (PCF) B STRICTLY INTERMEDIATE + gray purity preserved
+    // on BOTH stages; the deep-extreme pixels CONVERGE byte-identical.
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "SKN3b PCF OFF rc");
+    CHECK(nh3d_compute_skin_render_3d(smnvp, smncolW, smn_L, 0.0f, 1) == 0, "SKN3b binary-uv1 redraw rc");
+    CHECK(nh_composite() == 0, "SKN3b composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKN3b copy rc");
+    static uint8_t smfu2[W * H * 4];
+    memcpy(smfu2, px, sizeof(smfu2));
+    int smn3xdiff = 0, smn3xmid = 0, smn3xext = 0, smn3xpure = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smfu1[i] != smfu2[i] || smfu1[i + 1] != smfu2[i + 1] || smfu1[i + 2] != smfu2[i + 2]) {
+                smn3xdiff++;
+                if ((smfu2[i] == 0 || smfu2[i] == 128) && smfu1[i] > 0 && smfu1[i] < 128) smn3xmid++;
+                if (smfu2[i] == 0 || smfu2[i] == 128) smn3xext++;
+                if (smfu1[i] == smfu1[i + 1] && smfu1[i + 1] == smfu1[i + 2] &&
+                    smfu2[i] == smfu2[i + 1] && smfu2[i + 1] == smfu2[i + 2]) smn3xpure++;
+            }
+        }
+    }
+    printf("[hdcheck] SKN3b uv1 A/B diff=%d mid=%d ext=%d pure=%d\n", smn3xdiff, smn3xmid, smn3xext, smn3xpure);
+    CHECK(smn3xdiff > 0, "SKN3b: the penumbra band exists (uv1-PCF != uv1-binary under rendered shadowing)");
+    CHECK(smn3xmid == smn3xdiff, "SKN3b: EVERY differing pixel: binary B EXTREME {0,128} + PCF B STRICTLY INTERMEDIATE (the tap average composes under the uv1-routed albedo)");
+    CHECK(smn3xext == smn3xdiff, "SKN3b: EVERY differing pixel: binary B in {0,128} (the single tap is extreme)");
+    CHECK(smn3xpure == smn3xdiff, "SKN3b: EVERY differing pixel: gray purity preserved on BOTH stages (no channel mis-route)");
+    int smn3conv = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smfu1[i] == smfu2[i] && (smfu1[i] == 0 || smfu1[i] == 128) &&
+                smfu1[i] == smfu1[i + 1] && smfu1[i + 1] == smfu1[i + 2]) smn3conv++;
+        }
+    }
+    printf("[hdcheck] SKN3b converged-extreme pixels=%d\n", smn3conv);
+    CHECK(smn3conv > 0, "SKN3b: deep-extreme pixels CONVERGE across the two stages (the SKM3 pattern)");
+
+    // SKN4. ALPHA-UV1 VARIANT (THE CAPABILITY #3): the SAME uv1 setup (texon ON
+    // + base_tex_uv1 ON + uv1 present - no re-setup needed: the presence latch
+    // persists across renders) + albedo (0,0,1,0.5) -> fs_skin_alpha_uv1_pcf
+    // (the coverage composition + the uv1-routed base sample + the PCF tap model
+    // - BOTH dimensions composing over the dedicated PCF lane). Closed form:
+    // alb = (0,0,1) x (128/255) = (0,0,128/255); cov = clamp(0.5 x 1.0) = 0.5;
+    // c = alb * sh; the blend over the clear gives B = round(64*sh + 3) (the
+    // quantized-dst model; the float path differs by <= 0.06 - NO halfway case
+    // at the k/25 levels {3,16,29,41,52,54,67}): deep-shadow B==3 EXACT,
+    // deep-lit B==67 EXACT, mid strictly intermediate. The receiver class is
+    // R<=2 && G<=2 (the src rgb r=g=0 ALWAYS - the flat blue albedo zeroes r/g
+    // BEFORE the texel multiply; the background R=3 excluded). TEETH: a
+    // uv1-ignoring selection -> the alpha-binary variant -> uv0 RED -> alb
+    // (0,0,0) -> B==3 EVERYWHERE -> the lit oracle fires; an alpha-ignoring
+    // selection -> the opaque uv1 variant -> B==0/128 extremes -> the coverage
+    // oracles fire.
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "SKN4 PCF ON r=2 rc");
+    CHECK(nh3d_compute_skin_render_3d(smnvp, smncolH, smn_L, 0.0f, 1) == 0, "SKN4 alpha-uv1-PCF receiver render rc");
+    CHECK(nh_composite() == 0, "SKN4 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKN4 copy rc");
+    static uint8_t smfh1[W * H * 4];
+    memcpy(smfh1, px, sizeof(smfh1));
+    int smn4_blk = 0, smn4_lit = 0, smn4_mid = 0, smn4_rg_r = -1, smn4_rg_g = -1;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smfh1[i + 2] > 2 || smfh1[i + 1] > 2) continue;   // receiver class (R,G residues)
+            if (smn4_rg_r < 0) { smn4_rg_r = smfh1[i + 2]; smn4_rg_g = smfh1[i + 1]; }
+            if (smfh1[i] == 3) smn4_blk++;
+            else if (smfh1[i] == 67) smn4_lit++;
+            else if (smfh1[i] > 3 && smfh1[i] < 67) smn4_mid++;
+        }
+    }
+    printf("[hdcheck] SKN4 alpha-uv1-pcf blk=%d lit=%d mid=%d rg=(%d,%d)\n",
+           smn4_blk, smn4_lit, smn4_mid, smn4_rg_r, smn4_rg_g);
+    CHECK(smn4_blk > 0, "SKN4: deep-shadow pixels read B==3 EXACTLY (the closed-form coverage composition 0.5*0 + 0.5*clear_b)");
+    CHECK(smn4_lit > 0, "SKN4: deep-lit pixels read B==67 EXACTLY (0.5*(128/255) + 0.5*clear_b - BOTH dimensions composing: the uv1-routed albedo x the coverage)");
+    CHECK(smn4_mid > 0, "SKN4: penumbra pixels read STRICTLY INTERMEDIATE (the tap average composes through BOTH the uv1 albedo AND the coverage - THE CAPABILITY)");
+
+    // SKN4b. A/B DISCRIMINATION: the SAME scene re-drawn with the PCF knob OFF
+    // (fs_skin_alpha_uv1 - the binary alpha-uv1 variant). EVERY differing pixel:
+    // F2 (binary) B EXTREME {3,67} + F1 (PCF) B STRICTLY INTERMEDIATE + the R/G
+    // residues identical; the deep-extreme pixels CONVERGE byte-identical.
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "SKN4b PCF OFF rc");
+    CHECK(nh3d_compute_skin_render_3d(smnvp, smncolH, smn_L, 0.0f, 1) == 0, "SKN4b binary-alpha-uv1 redraw rc");
+    CHECK(nh_composite() == 0, "SKN4b composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKN4b copy rc");
+    static uint8_t smfh2[W * H * 4];
+    memcpy(smfh2, px, sizeof(smfh2));
+    int smn4xdiff = 0, smn4xmid = 0, smn4xext = 0, smn4xhue = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smfh1[i] != smfh2[i] || smfh1[i + 1] != smfh2[i + 1] || smfh1[i + 2] != smfh2[i + 2]) {
+                smn4xdiff++;
+                if ((smfh2[i] == 3 || smfh2[i] == 67) && smfh1[i] > 3 && smfh1[i] < 67) smn4xmid++;
+                if (smfh2[i] == 3 || smfh2[i] == 67) smn4xext++;
+                if (smfh1[i + 1] == smfh2[i + 1] && smfh1[i + 2] == smfh2[i + 2]) smn4xhue++;
+            }
+        }
+    }
+    printf("[hdcheck] SKN4b alpha-uv1 A/B diff=%d mid=%d ext=%d hue=%d\n", smn4xdiff, smn4xmid, smn4xext, smn4xhue);
+    CHECK(smn4xdiff > 0, "SKN4b: the penumbra band exists (alpha-uv1-PCF != alpha-uv1-binary under rendered shadowing)");
+    CHECK(smn4xmid == smn4xdiff, "SKN4b: EVERY differing pixel: binary B EXTREME {3,67} + PCF B STRICTLY INTERMEDIATE (the tap average composes through both dimensions)");
+    CHECK(smn4xext == smn4xdiff, "SKN4b: EVERY differing pixel: binary B in {3,67} (the single tap is extreme)");
+    CHECK(smn4xhue == smn4xdiff, "SKN4b: EVERY differing pixel: R/G residues identical (no uv/hue mis-route)");
+    int smn4conv = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            if (smfh1[i] == smfh2[i] && (smfh1[i] == 3 || smfh1[i] == 67) && smfh1[i + 1] <= 2 && smfh1[i + 2] <= 2) smn4conv++;
+        }
+    }
+    printf("[hdcheck] SKN4b converged-extreme pixels=%d\n", smn4conv);
+    CHECK(smn4conv > 0, "SKN4b: deep-extreme pixels CONVERGE across the two stages (the SKM3 pattern)");
+
+    // SKN4c. CLOSED-FORM SPLIT ORACLE (the SKN2c port): the same probe set
+    // predicts the COVERAGE-COMPOSED byte exp = round(255*(0.5*(128/255)*sh +
+    // 0.5*6/255)) = round(64*sh + 3) within +-1 UNORM on BOTH stages (the deep
+    // extremes are path-invariant: 3 and 67; the k/25 levels carry NO halfway
+    // case). TEETH: a wrong tap offset / a wrong texel field / a wrong coverage
+    // composition / a uv1 mis-route breaks the prediction.
+    {
+        float smnf_f = 1.0f / tanf(1.0471976f * 0.5f);
+        int pr_x[8], pr_y[8], pr_kind[8];
+        int pr_n = 0;
+        int taken_blk = 0, taken_lit = 0;
+        for (int y = 0; y < H && pr_n < 8; y++) {
+            for (int x = 0; x < W && pr_n < 8; x++) {
+                size_t i = ((size_t)y * W + (size_t)x) * 4;
+                if (smfh1[i + 2] > 2 || smfh1[i + 1] > 2) continue;
+                if (smfh1[i] > 3 && smfh1[i] < 67 && (smfh2[i] == 3 || smfh2[i] == 67)) {
+                    if (pr_n < 6) { pr_x[pr_n] = x; pr_y[pr_n] = y; pr_kind[pr_n] = 0; pr_n++; }
+                } else if (smfh1[i] == 3 && !taken_blk) {
+                    taken_blk = 1; pr_x[pr_n] = x; pr_y[pr_n] = y; pr_kind[pr_n] = 1; pr_n++;
+                } else if (smfh1[i] == 67 && !taken_lit) {
+                    taken_lit = 1; pr_x[pr_n] = x; pr_y[pr_n] = y; pr_kind[pr_n] = 2; pr_n++;
+                }
+            }
+        }
+        int smn4_probes = 0, smn4_orc_ok = 0, smn4_bin_ok = 0;
+        for (int p = 0; p < pr_n; p++) {
+            int x = pr_x[p], y = pr_y[p];
+            size_t i = ((size_t)y * W + (size_t)x) * 4;
+            float ndc_x = ((float)x + 0.5f) / 32.0f - 1.0f;
+            float ndc_y = 1.0f - ((float)y + 0.5f) / 32.0f;
+            float wx = ndc_x * 7.0f / smnf_f;
+            float wy = ndc_y * 7.0f / smnf_f;
+            float u = (wx / 8.0f) * 0.5f + 0.5f;
+            float v = 0.5f - (wy / 8.0f) * 0.5f;
+            float rz = (24.0f - 0.0f - 8.0f) / (40.0f - 8.0f);
+            float sh_pcf = pcf_oracle(smnmap, u, v, rz, 2);
+            float sh_bin = pcf_oracle(smnmap, u, v, rz, 0);
+            int exp_pcf = (int)lrintf(255.0f * (0.5f * (128.0f / 255.0f) * sh_pcf + 0.5f * (6.0f / 255.0f)));
+            int exp_bin = (int)lrintf(255.0f * (0.5f * (128.0f / 255.0f) * sh_bin + 0.5f * (6.0f / 255.0f)));
+            int got_pcf = smfh1[i];
+            int got_bin = smfh2[i];
+            printf("[hdcheck] SKN4c probe(%d,%d) kind=%d pcf orc=%d got=%d bin orc=%d got=%d\n",
+                   x, y, pr_kind[p], exp_pcf, got_pcf, exp_bin, got_bin);
+            smn4_probes++;
+            if (abs(got_pcf - exp_pcf) <= 1) smn4_orc_ok++;
+            if (abs(got_bin - exp_bin) <= 1) smn4_bin_ok++;
+        }
+        printf("[hdcheck] SKN4c oracle probes=%d pcf-ok=%d bin-ok=%d\n", smn4_probes, smn4_orc_ok, smn4_bin_ok);
+        CHECK(smn4_probes >= 3, "SKN4c: the probe set is non-vacuous (penumbra + extremes present)");
+        CHECK(smn4_orc_ok == smn4_probes, "SKN4c: EVERY probe's PCF byte matches the coverage-composed closed-form oracle within +-1 UNORM");
+        CHECK(smn4_bin_ok == smn4_probes, "SKN4c: EVERY probe's binary byte matches the coverage-composed single-tap oracle within +-1 UNORM");
+    }
+
+    // SKN5. DETERMINISM: the FULL chain re-run of SKN4's frame - re-cast the
+    // CASTER + re-setup the RECEIVER + identity pose + uv1 re-upload (the re-setup
+    // reset the presence latch) + re-pose + re-render with the PCF knob ON ->
+    // BYTE-IDENTICAL to SKN4's F1 frame (no state drift across the sub-section;
+    // the uv1 provision path included).
+    CHECK(nh3d_compute_skin_setup_3d(smncverts, SKN_NV, smncattrs, sknbind, SKN_NJ, smncidx, SKN_NI) == 0, "SKN5 re-setup caster rc");
+    CHECK(nh3d_compute_skin_pose_3d(smnpose_id, SKN_NJ) == 0, "SKN5 re-pose caster rc");
+    CHECK(nh3d_shadow_render_skin_3d(1) == 0, "SKN5 re-cast rc");
+    CHECK(nh3d_compute_skin_setup_3d(smnvverts, SKN_NV, smnvattrs, sknbind, SKN_NJ, smnvidx, SKN_NI) == 0, "SKN5 re-setup receiver rc");
+    CHECK(nh3d_compute_skin_pose_3d(smnpose_id, SKN_NJ) == 0, "SKN5 re-pose receiver rc");
+    CHECK(nh3d_compute_skin_uv1_3d(smnuv1, SKN_NV) == 0, "SKN5 uv1 re-upload rc");
+    CHECK(nh3d_compute_skin_pose_3d(smnpose_id, SKN_NJ) == 0, "SKN5 re-pose after uv1 upload rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "SKN5 PCF ON rc");
+    CHECK(nh3d_compute_skin_render_3d(smnvp, smncolH, smn_L, 0.0f, 1) == 0, "SKN5 alpha-uv1 re-render rc");
+    CHECK(nh_composite() == 0, "SKN5 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKN5 copy rc");
+    int smn5diff = 0;
+    for (size_t k = 0; k < sizeof(smfh1); k++) { if (smfh1[k] != px[k]) smn5diff++; }
+    printf("[hdcheck] SKN5 determinism framediff=%d\n", smn5diff);
+    CHECK(smn5diff == 0, "SKN5 determinism: full chain re-run BYTE-IDENTICAL to SKN4's frame");
+
+    // SKN6. refusal battery + no-mutation (counter must not move): the NULL-host
+    // core form + the PRE-POSE U2 form WITH THE KNOB ON (a re-setup resets the
+    // pose state -> the entry refuses until a fresh pose; it never draws
+    // undefined skinned content through the uv1 PCF lane either).
+    int skngen6 = nh3d_error_gen();
+    CHECK(nh3d_compute_skin_render(NULL, smnvp, smncolH, smn_L, 0.0f, 1) == 1, "SKN6 NULL host refused (core)");
+    CHECK(nh3d_compute_skin_setup_3d(smnvverts, SKN_NV, smnvattrs, sknbind, SKN_NJ, smnvidx, SKN_NI) == 0, "SKN6 re-setup rc");
+    CHECK(nh3d_compute_skin_render_3d(smnvp, smncolH, smn_L, 0.0f, 1) == 1, "SKN6 pre-pose refused with PCF ON (U2 form)");
+    CHECK(nh3d_compute_skin_pose_3d(smnpose_id, SKN_NJ) == 0, "SKN6 re-pose rc");
+    CHECK(nh3d_compute_skin_render_3d(smnvp, smncolH, smn_L, 0.0f, 1) == 0, "SKN6 post-re-pose accepted");
+    CHECK(nh3d_error_gen() == skngen6, "SKN6 refusals left the counter unchanged");
+
+    // SKN7. TERMINAL HYGIENE: the standing knob defaults restored (PCF off /
+    // base_tex_uv1 off / texon off / unlit off / emission zero / material
+    // defaults / cascade off defensive) + the atlas-sampler override cleared (the
+    // BE6 shape - the host-owned sampler capture returns through another rebuild)
+    // + the counter STILL at the SKN0 baseline (the whole section's GPU windows
+    // left it untouched on the clean path).
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKN7 PCF off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "SKN7 base_tex_uv1 restore rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "SKN7 skin texon off restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SKN7 unlit off restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SKN7 emission zero restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SKN7 material defaults restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKN7 cascade off restore rc");
+    CHECK(nh3d_clear_atlas_sampler_3d() == 0, "SKN7 atlas-sampler clear rc");
+    CHECK(nh3d_error_gen() == skngen0, "SKN7 error counter unchanged across the whole section");
+
     // SECTION MI (Arc C seam / post-R155 mipgen consumption): HOST upload-lane
     // MIPMAP CHAIN consumption - the import arc's R155 artifacts (GltfTex.mips
     // + gltf_sampler_mip_pair) crossed the FFI boundary WHOLE for the first

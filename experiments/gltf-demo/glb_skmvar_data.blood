@@ -1,0 +1,590 @@
+// --------------------------------------------------------------------
+// Arc C deepening part 30 (skin-lane PCF variants - INDIVIDUAL witnesses):
+// the GPU-leg witness suite for experiments/gltf-demo - the verification gap
+// the R156 skinpcf arc recorded: "the three non-opaque/non-uv1 skin PCF
+// VARIANTS (alpha, uv1, alpha-uv1) are compiled + routed but not individually
+// witnessed end-to-end (SKM exercises the opaque binary variant; the other
+// three share the tap model verbatim and their alpha/uv1 dimensions are
+// witnessed on the binary/cascade lanes)". THIS suite witnesses EACH of the
+// three remaining variants' PCF CONSUMPTION end-to-end over the DEDICATED
+// 8-entry PCF lane (the twelve-way routing's three dimensions forced by their
+// documented setter families):
+//   ALPHA      = color[3] < 1.0 at the render call (the part-10 transparency
+//                convention) -> fs_skin_alpha_pcf: the coverage composition
+//                rides the output alpha THROUGH the tap average. Oracle: the
+//                closed-form src-over over the (0.012,0.012,0.024) clear gives
+//                deep-shadow B==2 EXACTLY (0.75*0 + 0.25*clear_b) and
+//                deep-lit B==193 EXACTLY (0.75*1 + 0.25*clear_b) - CROSS-LEG
+//                IDENTITY with host-depth-check.sh SECTION SKN2 (blk=16
+//                B==2 / lit=994 B==193 on the 64x64 leg). TEETH: an
+//                alpha-ignoring routing (the opaque PCF variant) reads B==0/255
+//                -> the oracle fires.
+//   UV1        = the SHARED base_tex_uv1 material state ANDed with the uv1
+//                PRESENCE latch (nh3d_compute_skin_uv1 + re-pose - the part-24
+//                routing rule) -> fs_skin_uv1_pcf: the uv1-routed atlas sample
+//                multiplies the albedo UNDER the tap average. Oracle: PURE-GRAY
+//                classification - deep-shadow (0,0,0) EXACTLY and deep-lit
+//                (128,128,128) EXACTLY (the GRAY texel 128/255 x 255 = 128) -
+//                CROSS-LEG IDENTITY with host-depth-check.sh SECTION SKN3
+//                (blk=16 / lit=994 pure-gray). TEETH: the receiver's uv0 rides
+//                tile 0 RED of the witness atlas, so a uv0-sampling misroute
+//                reads (255,0,0)-family - NOT pure gray -> the lit oracle
+//                fires; a zero-filled vout1 samples uv (0,0) -> tile 0 RED ->
+//                fires.
+//   ALPHA-UV1  = BOTH dimensions composing -> fs_skin_alpha_uv1_pcf. Oracle:
+//                alb = (0,0,1) x (128/255), cov = 0.5 -> deep-shadow B==3
+//                EXACTLY and deep-lit B==67 EXACTLY (round(64*sh + 3)) -
+//                CROSS-LEG IDENTITY with host-depth-check.sh SECTION SKN4
+//                (blk=16 B==3 / lit=994 B==67). TEETH: a uv1-ignoring selection
+//                -> the alpha-binary variant -> uv0 RED -> alb (0,0,0) ->
+//                B==3 EVERYWHERE -> the lit oracle fires; an alpha-ignoring
+//                selection -> the opaque uv1 variant -> B==0/128 -> fires.
+// EACH variant carries an A/B discrimination scan (the SAME scene re-drawn
+// with the PCF knob OFF - the binary sibling variant: EVERY differing pixel
+// binary-B EXTREME in the variant's extreme pair + PCF-B STRICTLY
+// INTERMEDIATE - the tap average is the discriminator; the SKM3/SKN2b pattern)
+// and the suite closes with a FULL-CHAIN determinism re-run of the alpha-uv1
+// frame (re-cast + re-setup + re-pose + uv1 re-upload + re-pose + re-render -
+// BYTE-IDENTICAL). The closed-form split oracles (pcf_oracle over the readback
+// map predicting the coverage-composed byte within +-1 UNORM on both stages) +
+// the refusal battery + the resize-capture participation live in
+// host-depth-check.sh's SECTION SKN.
+// SUITE SHAPE (the gdm_sklcons_suite carrier): the SAME quad geometry family
+// (the SKLC caster verbatim - centered (0.3,0.8,0.5), half 0.3, the shadow
+// spanning world x in [0,0.6], y in [0.5,1.1] on the receiver plane z=0 under
+// L=(0,0,1); the SKLR receiver - centered (-0.2,0.8,0), half 1.0, covering
+// both probes with margin). The WITNESS ATLAS is hand-built in-suite (64x64,
+// 2x2 tiles of 32px: tile 0 RED / tile 1 BLUE / tiles 2-3 GRAY - RGBA byte
+// order, the nh_upload_atlas input convention; 64 wide is STRUCTURAL - 64*4 =
+// 256 respects COPY_BYTES_PER_ROW_ALIGNMENT) + the rebuild-forcing CLAMP+
+// LINEAR sampler bridge (the BE0/sam-neutral enums). The uv1 stream lands in
+// tile 2 GRAY well inside the uniform-tile margins (u[0.15,0.35] -> x[9.6,
+// 22.4], v[0.65,0.85] -> y[41.6,54.4]; >= 9px margins - the bilinear taps stay
+// in-tile -> the sampled texel IS the tile color). Namespace gltf.demo.gpu
+// VERBATIM (run()'s unqualified calls resolve unchanged); the resolver-budget
+// split follows the R142-R152 glb_*_data.blood precedent (gpu_main.blood
+// carries ONE call statement). HAND-AUTHORED (not generated): every constant
+// below is a dyadic-exact value derived inline (the SKL geometry family reused
+// verbatim; the pose is identity - the SK/SKC/SKCD/SKL family shape).
+// --------------------------------------------------------------------
+
+namespace gltf.demo.gpu
+
+// The uv1 stream for the SKLR receiver (stride-2 f32 per vertex; the vertex
+// order mirrors SKLR_VERTS: BL,BR,TR,TL): GRAY tile 2 coords well inside the
+// uniform-tile margins (u[0.15,0.35] v[0.65,0.85] on the 64-wide witness
+// atlas -> x[9.6,22.4] y[41.6,54.4], tile 2 spans x[0,32) y[32,64)).
+pub const SKMV_UV1: [f32; 8] = [
+    0.15f32, 0.65f32,   // BL
+    0.35f32, 0.65f32,   // BR
+    0.35f32, 0.85f32,   // TR
+    0.15f32, 0.85f32    // TL
+]
+
+/// Arc C part 30: the 64x64 witness atlas builder (the part-30 uv1 carrier):
+/// 2x2 tiles of 32px - tile 0 (x<32,y<32) RED / tile 1 (x>=32,y<32) BLUE /
+/// tiles 2-3 (y>=32) GRAY (RGBA byte order - the nh_upload_atlas input
+/// convention; the readback is BGRA but the atlas upload consumes RGBA). The
+/// receiver's uv0 = (0,0) lands in tile 0 RED (the misroute teeth); the uv1
+/// stream lands in tile 2 GRAY (the correct route). Solid tiles -> ANY filter
+/// mode returns the tile color for in-tile uv (the sampler bridge is
+/// oracle-independent here).
+fn gdm_skmvar_atlas() -> Vec<u8> {
+    let atl = Vec.new<u8>()
+    let y = 0u64
+    while y < 64u64 {
+        let x = 0u64
+        while x < 64u64 {
+            if x < 32u64 && y < 32u64 {
+                atl.push(255u8)   // tile 0: RED
+                atl.push(0u8)
+                atl.push(0u8)
+                atl.push(255u8)
+            } else if y < 32u64 {
+                atl.push(0u8)     // tile 1: BLUE
+                atl.push(0u8)
+                atl.push(255u8)
+                atl.push(255u8)
+            } else {
+                atl.push(128u8)   // tiles 2/3: GRAY
+                atl.push(128u8)
+                atl.push(128u8)
+                atl.push(255u8)
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return atl
+}
+
+/// Arc C part 30: the A/B discrimination scan (the SKN2b/3b/4b compressed
+/// form): count the DIFFERING pixels (any channel) + the MID pixels (F2's B
+/// byte EXTREME in the variant's extreme pair (e0,e1) AND F1's B byte
+/// STRICTLY INTERMEDIATE between them - the tap average is the discriminator).
+/// BGRA raw bytes (i+0 = B, i+1 = G, i+2 = R); element-wise compares only
+/// (never folded hashes). Returns (diff, mid).
+fn gdm_skmvar_ab(rb1: [u8], rb2: [u8], npb: u64, e0: u8, e1: u8) -> (u64, u64) {
+    let fd = 0u64
+    let fm = 0u64
+    let i = 0u64
+    while i < npb {
+        let b1 = rb1[i]
+        let b2 = rb2[i]
+        if b1 != b2 || rb1[i + 1] != rb2[i + 1] || rb1[i + 2] != rb2[i + 2] {
+            fd = fd + 1u64
+            if (b2 == e0 || b2 == e1) && b1 > e0 && b1 < e1 {
+                fm = fm + 1u64
+            }
+        }
+        i = i + 4u64
+    }
+    return (fd, fm)
+}
+
+// Arc C part 30: the SKIN-LANE PCF VARIANTS individual-witness suite.
+// Schedule:
+//   SKMV0 the documented default shadow state (volume half 8 / near 8 / far 40
+//        / eye 24 / bias default; light lv LAST so the invalidation clear lands
+//        whatever the setters touched) + the carrier state (PBR OFF / MRT OFF /
+//        unlit OFF / albedo WHITE / emission ZERO / mat-alpha 1.0 / every slot
+//        route CLEAR / base_tex_uv1 OFF / texon OFF) + cascade OFF + the
+//        WITNESS ATLAS upload + the rebuild-forcing CLAMP+LINEAR sampler bridge
+//        (the recapture of the fresh atlas view - the ordering discipline).
+//   SKMV1 the SKINNED BINARY CAST: seed the skinning lane with the SKLC caster
+//        stream + identity pose -> nh3d_shadow_render_skin_3d(1) renders the
+//        caster into the slot-0 BINARY map (the R156 PCF lane's shadow source).
+//   SKMV2 ALPHA VARIANT (THE CAPABILITY #1): re-seed the RECEIVER + identity
+//        pose, PCF ON (r=2), albedo (0,0,1,0.75) -> fs_skin_alpha_pcf. The
+//        deep-shadow probe (0.3,0.8,0) reads B==2 EXACTLY and the deep-lit
+//        probe (-0.7,0.8,0) reads B==193 EXACTLY (the closed-form coverage
+//        composition - CROSS-LEG IDENTITY with host-depth SKN2). Then the A/B
+//        scan (PCF OFF -> fs_skin_alpha binary: every differing pixel binary
+//        EXTREME {2,193} + PCF STRICTLY INTERMEDIATE).
+//   SKMV3 UV1 VARIANT (THE CAPABILITY #2): texon ON + base_tex_uv1 ON + the
+//        uv1 stream uploaded (the presence latch; the upload RESETS the pose
+//        state -> re-pose) + WHITE albedo, PCF ON -> fs_skin_uv1_pcf. The
+//        deep-shadow probe reads (0,0,0) EXACTLY and the deep-lit probe reads
+//        (128,128,128) EXACTLY (PURE-GRAY - CROSS-LEG IDENTITY with host-depth
+//        SKN3; the uv0-RED teeth). Then the A/B scan (PCF OFF -> fs_skin_uv1
+//        binary - ALSO uv1-routed: extremes {0,128}).
+//   SKMV4 ALPHA-UV1 VARIANT (THE CAPABILITY #3): the SAME uv1 setup (the
+//        presence latch persists across renders) + albedo (0,0,1,0.5), PCF ON
+//        -> fs_skin_alpha_uv1_pcf. The deep-shadow probe reads B==3 EXACTLY and
+//        the deep-lit probe reads B==67 EXACTLY (BOTH dimensions composing -
+//        CROSS-LEG IDENTITY with host-depth SKN4). Then the A/B scan (PCF OFF
+//        -> fs_skin_alpha_uv1 binary: extremes {3,67}).
+//   SKMV5 DETERMINISM: the FULL chain re-run of SKMV4's frame (re-cast + re-
+//        setup receiver + re-pose + uv1 re-upload + re-pose + re-render) ->
+//        BYTE-IDENTICAL (no state drift; the uv1 provision path included).
+//   Terminal hygiene: the standing knob defaults restored (PCF off / base_tex_uv1
+//        off / texon off / unlit off / material defaults / cascade off / shadow
+//        state back to the documented defaults / the atlas-sampler override
+//        cleared - the host-owned sampler capture returns).
+fn gdm_skmvar_suite(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // ---- SKMV0a. carrier state (the SKL suite verbatim): PBR OFF + MRT OFF +
+    // UNLIT OFF + albedo WHITE + emission ZERO + mat-alpha 1.0; every slot
+    // route CLEAR; base_tex_uv1 OFF; texon OFF (the flat-albedo oracle for the
+    // alpha variants; the uv1 variants turn it ON themselves). ----
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(1i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(2i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32)
+    let mrc_v = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    if mrc_v != 0i32 {
+        gdg_say("[gdg] FAIL skmvar material reset\n")?
+        return 1u8
+    }
+    let rpc_v = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let mrtn_v = niubee.host.NiubeeDepth3d.nh3d_use_mrt_3d(0)
+    let st_v_a = rpc_v == 0i32 && mrtn_v == 0i32
+    if !st_v_a {
+        gdg_say("[gdg] FAIL skmvar knob resets\n")?
+        return 1u8
+    }
+    let src_v_0 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(0i32, 0i32)
+    let src_v_1 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(1i32, 0i32)
+    let src_v_2 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(2i32, 0i32)
+    let src_v_3 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(3i32, 0i32)
+    let src_v_o = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let src_v_ab = src_v_0 == 0i32 && src_v_1 == 0i32
+    let src_v_cd = src_v_2 == 0i32 && src_v_3 == 0i32
+    let src_v_e = src_v_ab && src_v_cd
+    let src_v_ok = src_v_e && src_v_o == 0i32
+    if !src_v_ok {
+        gdg_say("[gdg] FAIL skmvar route clears\n")?
+        return 1u8
+    }
+    // ---- SKMV0b. SKIN-LANE hygiene + shadow state (the documented volume
+    // convention; the light lv LAST so the invalidation clear lands the map
+    // ALL-LIT whatever the setters touched) + cascade OFF + the PCF knob OFF at
+    // the baseline (each variant turns it ON itself). ----
+    let stx_v = niubee.host.NiubeeDepth3d.nh3d_set_skin_texture_3d(0i32)
+    let unl_v = niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(0i32)
+    let stx_v_ok = stx_v == 0i32 && unl_v == 0i32
+    if !stx_v_ok {
+        gdg_say("[gdg] FAIL skmvar skin hygiene\n")?
+        return 1u8
+    }
+    let sv_v = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let sew_v = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let sres_v = niubee.host.NiubeeDepth3d.nh3d_shadow_set_resolution_3d(512i32)
+    let sbias_v = niubee.host.NiubeeDepth3d.nh3d_shadow_set_bias_3d(0.002f32)
+    let slw_v = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    let cas_v = niubee.host.NiubeeDepth3d.nh3d_shadow_set_cascade_3d(0i32, 0.5f32)
+    let pcf_v0 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(0i32, 1.0f32)
+    let sh_v_a = sv_v == 0i32 && sew_v == 0i32
+    let sh_v_b = sres_v == 0i32 && sbias_v == 0i32
+    let sh_v_c = slw_v == 0i32 && cas_v == 0i32
+    let sh_v_ok = sh_v_a && sh_v_b && sh_v_c && pcf_v0 == 0i32
+    if !sh_v_ok {
+        gdg_say("[gdg] FAIL skmvar shadow reset\n")?
+        return 1u8
+    }
+    // ---- SKMV0c. THE WITNESS ATLAS + the rebuild-forcing sampler bridge (the
+    // BE0/sam-neutral enums: ClampToEdge + Linear/Linear - the recapture of the
+    // fresh atlas view; the skin PCF lane captures it lazily at its FIRST PCF
+    // draw, which follows this upload). ----
+    let atl_v = gdm_skmvar_atlas()
+    let up_v = niubee.host.NiubeeRenderTex.nh_upload_atlas(atl_v.view_of(), 64i32, 64i32)
+    if up_v <= 0i32 {
+        gdg_say("[gdg] FAIL skmvar atlas upload\n")?
+        return 1u8
+    }
+    let crc_v = niubee.host.NiubeeDepth3d.nh3d_set_atlas_sampler_3d(33071i32, 33071i32, 9985i32, 9985i32)
+    if crc_v != 0i32 {
+        gdg_say("[gdg] FAIL skmvar sampler bridge\n")?
+        return 1u8
+    }
+    // ---- SKMV1. THE SKINNED BINARY CAST: seed the skinning lane with the
+    // SKLC caster stream + identity pose -> nh3d_shadow_render_skin_3d(1)
+    // renders the caster into the slot-0 BINARY map (the R156 PCF lane's shadow
+    // source; the R156 entry over the compute-written vout). ----
+    let sk_setup_v = niubee.host.NiubeeDepth3d.nh3d_compute_skin_setup_3d(gltf.demo.gpu.SKLC_VERTS, 4u64, gltf.demo.gpu.SKL_ATTRS, gltf.demo.gpu.SKL_INVBIND, 1u64, gltf.demo.gpu.SKL_IDX, 6u64)
+    if sk_setup_v != 0i32 {
+        gdg_say("[gdg] FAIL skmvar skin setup\n")?
+        return 1u8
+    }
+    let sk_pose_v = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKL_POSE_ID, 1u64)
+    if sk_pose_v != 0i32 {
+        gdg_say("[gdg] FAIL skmvar skin pose\n")?
+        return 1u8
+    }
+    let sk_cast_v = niubee.host.NiubeeDepth3d.nh3d_shadow_render_skin_3d(1i32)
+    if sk_cast_v != 0i32 {
+        gdg_say("[gdg] FAIL skmvar skinned binary cast\n")?
+        return 1u8
+    }
+    // The probe anchors (world space): the DEEP-SHADOW probe (0.3,0.8,0) inside
+    // the caster footprint; the DEEP-LIT probe (-0.7,0.8,0) outside it. Both on
+    // the receiver plane z=0.
+    let ps_v = gdg_project(vp, niubee.runtime.v3(0.3f32, 0.8f32, 0.0f32), GDG_W, GDG_H)
+    if !ps_v.2 {
+        gdg_say("[gdg] FAIL skmvar shadow projection\n")?
+        return 1u8
+    }
+    let pl_v = gdg_project(vp, niubee.runtime.v3(-0.7f32, 0.8f32, 0.0f32), GDG_W, GDG_H)
+    let pl_v_ok = pl_v.2
+    if !pl_v_ok {
+        gdg_say("[gdg] FAIL skmvar lit projection\n")?
+        return 1u8
+    }
+    // The albedo factors: ALPHA (0,0,1,0.75) / UV1 white (1,1,1,1) / ALPHA-UV1
+    // (0,0,1,0.5).
+    let colsA_v = Vec.new<f32>()
+    colsA_v.push(0.0f32)
+    colsA_v.push(0.0f32)
+    colsA_v.push(1.0f32)
+    colsA_v.push(0.75f32)
+    let colsW_v = Vec.new<f32>()
+    colsW_v.push(1.0f32)
+    colsW_v.push(1.0f32)
+    colsW_v.push(1.0f32)
+    colsW_v.push(1.0f32)
+    let colsH_v = Vec.new<f32>()
+    colsH_v.push(0.0f32)
+    colsH_v.push(0.0f32)
+    colsH_v.push(1.0f32)
+    colsH_v.push(0.5f32)
+    let amb_v = 0.0f32
+    // ---- SKMV2. ALPHA VARIANT (THE CAPABILITY #1): re-seed the RECEIVER +
+    // identity pose, PCF ON (r=2), albedo (0,0,1,0.75) -> color[3] < 1.0 routes
+    // through fs_skin_alpha_pcf. The closed-form coverage composition over the
+    // (0.012,0.012,0.024) clear: deep-shadow B==2 EXACTLY (0.75*0 +
+    // 0.25*clear_b) + deep-lit B==193 EXACTLY (0.75*1 + 0.25*clear_b); the R/G
+    // residues stay <= 2 (the src rgb r=g=0 always). CROSS-LEG IDENTITY:
+    // host-depth-check.sh SECTION SKN2 (blk=16 B==2 / lit=994 B==193). ----
+    let rv_setup_v = niubee.host.NiubeeDepth3d.nh3d_compute_skin_setup_3d(gltf.demo.gpu.SKLR_VERTS, 4u64, gltf.demo.gpu.SKL_ATTRS, gltf.demo.gpu.SKL_INVBIND, 1u64, gltf.demo.gpu.SKL_IDX, 6u64)
+    if rv_setup_v != 0i32 {
+        gdg_say("[gdg] FAIL skmvar receiver setup\n")?
+        return 1u8
+    }
+    let rv_pose_v = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKL_POSE_ID, 1u64)
+    if rv_pose_v != 0i32 {
+        gdg_say("[gdg] FAIL skmvar receiver pose\n")?
+        return 1u8
+    }
+    let pcf_on_v = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(1i32, 2.0f32)
+    if pcf_on_v != 0i32 {
+        gdg_say("[gdg] FAIL skmvar PCF on\n")?
+        return 1u8
+    }
+    let rc_v_a1 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_render_3d(vpv, colsA_v.view_of(), lv, amb_v, 1i32)
+    if rc_v_a1 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar-alpha draw\n")?
+        return 1u8
+    }
+    let rb_v_a1 = gdm_readback(npb_u)
+    if rb_v_a1.len() != npb_u {
+        gdg_say("[gdg] FAIL skmvar-alpha readback\n")?
+        return 1u8
+    }
+    let px_v_as = gdg_bgra(rb_v_a1.view_of(), ps_v.0.to_i64(), ps_v.1.to_i64())
+    let px_v_al = gdg_bgra(rb_v_a1.view_of(), pl_v.0.to_i64(), pl_v.1.to_i64())
+    let sp_v_a = px_v_as.2 == 2u8 && px_v_as.0 <= 2u8 && px_v_as.1 <= 2u8
+    let pl_v_a = px_v_al.2 == 193u8 && px_v_al.0 <= 2u8 && px_v_al.1 <= 2u8
+    let alpha_disc_v = sp_v_a && pl_v_a
+    gdg_say("[gdg] skmvar-alpha-disc=${alpha_disc_v} shadow=(${px_v_as.0},${px_v_as.1},${px_v_as.2}) lit=(${px_v_al.0},${px_v_al.1},${px_v_al.2})\n")?
+    if !alpha_disc_v {
+        gdg_say("[gdg] FAIL skmvar-alpha-disc (the coverage composition did not ride the PCF tap average - an alpha-ignoring routing would read B==0/255)\n")?
+        return 1u8
+    }
+    // The A/B scan: PCF OFF -> fs_skin_alpha binary (the single tap: B EXTREME
+    // {2,193}); EVERY differing pixel: binary EXTREME + PCF STRICTLY
+    // INTERMEDIATE (the tap average is the discriminator).
+    let pcf_off_v = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(0i32, 2.0f32)
+    if pcf_off_v != 0i32 {
+        gdg_say("[gdg] FAIL skmvar PCF off (alpha A/B)\n")?
+        return 1u8
+    }
+    let rc_v_a2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_render_3d(vpv, colsA_v.view_of(), lv, amb_v, 1i32)
+    if rc_v_a2 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar-alpha A/B draw\n")?
+        return 1u8
+    }
+    let rb_v_a2 = gdm_readback(npb_u)
+    if rb_v_a2.len() != npb_u {
+        gdg_say("[gdg] FAIL skmvar-alpha A/B readback\n")?
+        return 1u8
+    }
+    let ab_v_a = gdm_skmvar_ab(rb_v_a1.view_of(), rb_v_a2.view_of(), npb_u, 2u8, 193u8)
+    let alpha_ab_v = ab_v_a.0 > 0u64 && ab_v_a.1 == ab_v_a.0
+    gdg_say("[gdg] skmvar-alpha-ab=${alpha_ab_v} diff=${ab_v_a.0} mid=${ab_v_a.1}\n")?
+    if !alpha_ab_v {
+        gdg_say("[gdg] FAIL skmvar-alpha-ab (the alpha-PCF vs alpha-binary frames did not discriminate at the penumbra band)\n")?
+        return 1u8
+    }
+    // ---- SKMV3. UV1 VARIANT (THE CAPABILITY #2): texon ON + base_tex_uv1 ON +
+    // the uv1 stream uploaded (the presence latch; the upload RESETS the pose
+    // state -> re-pose) + WHITE albedo, PCF ON -> fs_skin_uv1_pcf (the uv1-
+    // routed atlas sample x the PCF tap average). PURE-GRAY oracles: deep-
+    // shadow (0,0,0) EXACTLY + deep-lit (128,128,128) EXACTLY (the GRAY texel).
+    // CROSS-LEG IDENTITY: host-depth-check.sh SECTION SKN3. TEETH: the uv0
+    // teeth (tile 0 RED) - a misroute reads (255,0,0)-family, NOT pure gray. ----
+    let tex_v = niubee.host.NiubeeDepth3d.nh3d_set_skin_texture_3d(1i32)
+    let buv_v = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(1i32)
+    let tex_v_ok = tex_v == 0i32 && buv_v == 0i32
+    if !tex_v_ok {
+        gdg_say("[gdg] FAIL skmvar uv1 route setup\n")?
+        return 1u8
+    }
+    let rv_setup_v2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_setup_3d(gltf.demo.gpu.SKLR_VERTS, 4u64, gltf.demo.gpu.SKL_ATTRS, gltf.demo.gpu.SKL_INVBIND, 1u64, gltf.demo.gpu.SKL_IDX, 6u64)
+    if rv_setup_v2 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar uv1 receiver setup\n")?
+        return 1u8
+    }
+    let uv_up_v = niubee.host.NiubeeDepth3d.nh3d_compute_skin_uv1_3d(gltf.demo.gpu.SKMV_UV1, 4u64)
+    if uv_up_v != 0i32 {
+        gdg_say("[gdg] FAIL skmvar uv1 upload\n")?
+        return 1u8
+    }
+    let rv_pose_v2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKL_POSE_ID, 1u64)
+    if rv_pose_v2 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar uv1 re-pose\n")?
+        return 1u8
+    }
+    let pcf_on_v2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(1i32, 2.0f32)
+    if pcf_on_v2 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar PCF on (uv1)\n")?
+        return 1u8
+    }
+    let rc_v_u1 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_render_3d(vpv, colsW_v.view_of(), lv, amb_v, 1i32)
+    if rc_v_u1 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar-uv1 draw\n")?
+        return 1u8
+    }
+    let rb_v_u1 = gdm_readback(npb_u)
+    if rb_v_u1.len() != npb_u {
+        gdg_say("[gdg] FAIL skmvar-uv1 readback\n")?
+        return 1u8
+    }
+    let px_v_us = gdg_bgra(rb_v_u1.view_of(), ps_v.0.to_i64(), ps_v.1.to_i64())
+    let px_v_ul = gdg_bgra(rb_v_u1.view_of(), pl_v.0.to_i64(), pl_v.1.to_i64())
+    let sp_v_u = px_v_us.0 == 0u8 && px_v_us.1 == 0u8 && px_v_us.2 == 0u8
+    let pl_v_u = px_v_ul.0 == 128u8 && px_v_ul.1 == 128u8 && px_v_ul.2 == 128u8
+    let uv1_disc_v = sp_v_u && pl_v_u
+    gdg_say("[gdg] skmvar-uv1-disc=${uv1_disc_v} shadow=(${px_v_us.0},${px_v_us.1},${px_v_us.2}) lit=(${px_v_ul.0},${px_v_ul.1},${px_v_ul.2})\n")?
+    if !uv1_disc_v {
+        gdg_say("[gdg] FAIL skmvar-uv1-disc (the uv1-routed albedo did not multiply the PCF tap average - a uv0 misroute would read (255,0,0)-family, NOT pure gray)\n")?
+        return 1u8
+    }
+    // The A/B scan: PCF OFF -> fs_skin_uv1 binary (ALSO uv1-routed - the frames
+    // differ ONLY at the penumbra band: B EXTREME {0,128}).
+    let pcf_off_v2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(0i32, 2.0f32)
+    if pcf_off_v2 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar PCF off (uv1 A/B)\n")?
+        return 1u8
+    }
+    let rc_v_u2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_render_3d(vpv, colsW_v.view_of(), lv, amb_v, 1i32)
+    if rc_v_u2 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar-uv1 A/B draw\n")?
+        return 1u8
+    }
+    let rb_v_u2 = gdm_readback(npb_u)
+    if rb_v_u2.len() != npb_u {
+        gdg_say("[gdg] FAIL skmvar-uv1 A/B readback\n")?
+        return 1u8
+    }
+    let ab_v_u = gdm_skmvar_ab(rb_v_u1.view_of(), rb_v_u2.view_of(), npb_u, 0u8, 128u8)
+    let uv1_ab_v = ab_v_u.0 > 0u64 && ab_v_u.1 == ab_v_u.0
+    gdg_say("[gdg] skmvar-uv1-ab=${uv1_ab_v} diff=${ab_v_u.0} mid=${ab_v_u.1}\n")?
+    if !uv1_ab_v {
+        gdg_say("[gdg] FAIL skmvar-uv1-ab (the uv1-PCF vs uv1-binary frames did not discriminate at the penumbra band)\n")?
+        return 1u8
+    }
+    // ---- SKMV4. ALPHA-UV1 VARIANT (THE CAPABILITY #3): the SAME uv1 setup
+    // (the presence latch persists across renders - no re-setup) + albedo
+    // (0,0,1,0.5), PCF ON -> fs_skin_alpha_uv1_pcf (BOTH dimensions composing:
+    // the uv1-routed albedo x the coverage). Closed form: alb = (0,0,128/255),
+    // cov = 0.5 -> deep-shadow B==3 EXACTLY + deep-lit B==67 EXACTLY
+    // (round(64*sh + 3)); the R/G residues stay <= 2. CROSS-LEG IDENTITY:
+    // host-depth-check.sh SECTION SKN4. ----
+    let pcf_on_v3 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(1i32, 2.0f32)
+    if pcf_on_v3 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar PCF on (alpha-uv1)\n")?
+        return 1u8
+    }
+    let rc_v_h1 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_render_3d(vpv, colsH_v.view_of(), lv, amb_v, 1i32)
+    if rc_v_h1 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar-auv1 draw\n")?
+        return 1u8
+    }
+    let rb_v_h1 = gdm_readback(npb_u)
+    if rb_v_h1.len() != npb_u {
+        gdg_say("[gdg] FAIL skmvar-auv1 readback\n")?
+        return 1u8
+    }
+    let px_v_hs = gdg_bgra(rb_v_h1.view_of(), ps_v.0.to_i64(), ps_v.1.to_i64())
+    let px_v_hl = gdg_bgra(rb_v_h1.view_of(), pl_v.0.to_i64(), pl_v.1.to_i64())
+    let sp_v_h = px_v_hs.2 == 3u8 && px_v_hs.0 <= 2u8 && px_v_hs.1 <= 2u8
+    let pl_v_h = px_v_hl.2 == 67u8 && px_v_hl.0 <= 2u8 && px_v_hl.1 <= 2u8
+    let auv1_disc_v = sp_v_h && pl_v_h
+    gdg_say("[gdg] skmvar-auv1-disc=${auv1_disc_v} shadow=(${px_v_hs.0},${px_v_hs.1},${px_v_hs.2}) lit=(${px_v_hl.0},${px_v_hl.1},${px_v_hl.2})\n")?
+    if !auv1_disc_v {
+        gdg_say("[gdg] FAIL skmvar-auv1-disc (BOTH dimensions did not compose over the PCF tap average - a uv1-ignoring selection reads B==3 EVERYWHERE, an alpha-ignoring one reads B==0/128)\n")?
+        return 1u8
+    }
+    // The A/B scan: PCF OFF -> fs_skin_alpha_uv1 binary (B EXTREME {3,67}).
+    let pcf_off_v3 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(0i32, 2.0f32)
+    if pcf_off_v3 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar PCF off (alpha-uv1 A/B)\n")?
+        return 1u8
+    }
+    let rc_v_h2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_render_3d(vpv, colsH_v.view_of(), lv, amb_v, 1i32)
+    if rc_v_h2 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar-auv1 A/B draw\n")?
+        return 1u8
+    }
+    let rb_v_h2 = gdm_readback(npb_u)
+    if rb_v_h2.len() != npb_u {
+        gdg_say("[gdg] FAIL skmvar-auv1 A/B readback\n")?
+        return 1u8
+    }
+    let ab_v_h = gdm_skmvar_ab(rb_v_h1.view_of(), rb_v_h2.view_of(), npb_u, 3u8, 67u8)
+    let auv1_ab_v = ab_v_h.0 > 0u64 && ab_v_h.1 == ab_v_h.0
+    gdg_say("[gdg] skmvar-auv1-ab=${auv1_ab_v} diff=${ab_v_h.0} mid=${ab_v_h.1}\n")?
+    if !auv1_ab_v {
+        gdg_say("[gdg] FAIL skmvar-auv1-ab (the alpha-uv1-PCF vs alpha-uv1-binary frames did not discriminate at the penumbra band)\n")?
+        return 1u8
+    }
+    // ---- SKMV5. DETERMINISM: the FULL chain re-run of SKMV4's frame - re-cast
+    // the caster + re-setup the receiver + identity pose + uv1 re-upload (the
+    // re-setup reset the presence latch) + re-pose + PCF ON + re-render ->
+    // BYTE-IDENTICAL to SKMV4's frame (no state drift; the uv1 provision path
+    // included). ----
+    let sk_setup_v2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_setup_3d(gltf.demo.gpu.SKLC_VERTS, 4u64, gltf.demo.gpu.SKL_ATTRS, gltf.demo.gpu.SKL_INVBIND, 1u64, gltf.demo.gpu.SKL_IDX, 6u64)
+    if sk_setup_v2 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar det re-setup\n")?
+        return 1u8
+    }
+    let sk_pose_v2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKL_POSE_ID, 1u64)
+    if sk_pose_v2 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar det re-pose\n")?
+        return 1u8
+    }
+    let sk_cast_v2 = niubee.host.NiubeeDepth3d.nh3d_shadow_render_skin_3d(1i32)
+    if sk_cast_v2 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar det re-cast\n")?
+        return 1u8
+    }
+    let rv_setup_v3 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_setup_3d(gltf.demo.gpu.SKLR_VERTS, 4u64, gltf.demo.gpu.SKL_ATTRS, gltf.demo.gpu.SKL_INVBIND, 1u64, gltf.demo.gpu.SKL_IDX, 6u64)
+    if rv_setup_v3 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar det receiver re-setup\n")?
+        return 1u8
+    }
+    let rv_pose_v3 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKL_POSE_ID, 1u64)
+    if rv_pose_v3 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar det receiver re-pose\n")?
+        return 1u8
+    }
+    let uv_up_v2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_uv1_3d(gltf.demo.gpu.SKMV_UV1, 4u64)
+    if uv_up_v2 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar det uv1 re-upload\n")?
+        return 1u8
+    }
+    let rv_pose_v4 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKL_POSE_ID, 1u64)
+    if rv_pose_v4 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar det re-pose after uv1\n")?
+        return 1u8
+    }
+    let pcf_on_v4 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(1i32, 2.0f32)
+    if pcf_on_v4 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar det PCF on\n")?
+        return 1u8
+    }
+    let rc_v_h3 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_render_3d(vpv, colsH_v.view_of(), lv, amb_v, 1i32)
+    if rc_v_h3 != 0i32 {
+        gdg_say("[gdg] FAIL skmvar det draw\n")?
+        return 1u8
+    }
+    let rb_v_h3 = gdm_readback(npb_u)
+    if rb_v_h3.len() != npb_u {
+        gdg_say("[gdg] FAIL skmvar det readback\n")?
+        return 1u8
+    }
+    let fd_v_det = gdm_framediff(rb_v_h1.view_of(), rb_v_h3.view_of(), npb_u)
+    let det_v_ok = fd_v_det == 0u64
+    gdg_say("[gdg] skmvar-det=${det_v_ok} framediff=${fd_v_det}\n")?
+    if !det_v_ok {
+        gdg_say("[gdg] FAIL skmvar-det (the full chain re-run drifted from the discriminated frame)\n")?
+        return 1u8
+    }
+    // ---- Terminal hygiene (the SKL suite shape): PCF off + base_tex_uv1 off +
+    // texon off + unlit off + the carrier state restored + cascade off + the
+    // shadow state back to the documented defaults + the atlas-sampler override
+    // cleared (the host-owned sampler capture returns through another rebuild).
+    // ----
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_pcf_3d(0i32, 1.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_skin_texture_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(0i32)
+    let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_cascade_3d(0i32, 0.5f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_atlas_sampler_3d()
+    gdg_say("[gdg] skmvar-witnesses green\n")?
+    return 0u8
+}

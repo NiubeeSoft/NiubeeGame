@@ -997,6 +997,52 @@ SLODFD=$(sed -nE 's/^\[gdg\] slotmip-lod=true.*framediff=([0-9]+).*$/\1/p' "$WOR
 [ -n "$SLODFD" ] || { echo "FAIL: slotmip-lod framediff line missing"; exit 1; }
 [ "$SLODFD" -gt 0 ] || { echo "FAIL: slot chain frame collapsed onto the single-level control (framediff $SLODFD - slot levels not consumed?)"; exit 1; }
 grep -q "\[gdg\] slotmip-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot-mip suite not green"; exit 1; }
+# ---- Arc C deepening part 30 (skin-lane PCF variants - INDIVIDUAL witnesses): GPU-leg witnesses ----
+# The verification gap the R156 skinpcf arc recorded: the three non-opaque skin
+# PCF VARIANTS (alpha / uv1 / alpha-uv1) were compiled + routed but witnessed
+# only collectively (SKM exercised the OPAQUE variant). THIS suite witnesses
+# EACH variant's PCF CONSUMPTION end-to-end over the dedicated 8-entry PCF lane:
+# skmvar-alpha-disc (the coverage composition riding the output alpha THROUGH
+# the tap average: deep-shadow B==2 EXACTLY + deep-lit B==193 EXACTLY - the
+# closed-form src-over over the (0.012,0.012,0.024) clear; CROSS-LEG IDENTITY
+# with host-depth-check.sh SECTION SKN2's blk/lit classes); skmvar-alpha-ab (the
+# A/B discrimination: PCF ON vs OFF differ at the penumbra band and EVERY
+# differing pixel is binary-EXTREME {2,193} + PCF-STRICTLY-INTERMEDIATE - the
+# shell re-derives diff > 0 AND mid == diff independently); skmvar-uv1-disc (the
+# uv1-routed atlas sample multiplying the albedo UNDER the tap average: PURE-GRAY
+# (0,0,0)/(128,128,128) EXACTLY - CROSS-LEG IDENTITY with SKN3; the uv0 teeth:
+# a misroute reads (255,0,0)-family, NOT pure gray); skmvar-uv1-ab (extremes
+# {0,128}); skmvar-auv1-disc (BOTH dimensions composing: B==3/B==67 EXACTLY -
+# CROSS-LEG IDENTITY with SKN4); skmvar-auv1-ab (extremes {3,67}); skmvar-det
+# (the full chain re-run byte-identical). The closed-form split oracles + the
+# refusal battery live in host-depth-check.sh's SECTION SKN. The standing [gdg]
+# lines above stay BYTE-IDENTICAL (additive-only greps).
+grep -q "\[gdg\] skmvar-alpha-disc=true shadow=(1,1,2) lit=(1,1,193)" "$WORK/gpu.out" || { echo "FAIL: GPU leg skin-PCF alpha variant discrimination (the coverage composition did not ride the PCF tap average - an alpha-ignoring routing reads B==0/255)"; exit 1; }
+SKMAAB=$(sed -nE 's/^\[gdg\] skmvar-alpha-ab=true diff=([0-9]+) mid=([0-9]+).*$/\1 \2/p' "$WORK/gpu.out")
+[ -n "$SKMAAB" ] || { echo "FAIL: skmvar-alpha-ab line missing"; exit 1; }
+read SKMAD SKMAM <<SKMAEOF
+$SKMAAB
+SKMAEOF
+[ "$SKMAD" -gt 0 ] || { echo "FAIL: alpha A/B diff zero (the alpha-PCF frame collapsed onto the alpha-binary frame - the tap average inert?)"; exit 1; }
+[ "$SKMAM" = "$SKMAD" ] || { echo "FAIL: alpha A/B mid ($SKMAM) != diff ($SKMAD) - a differing pixel was not binary-extreme + PCF-intermediate"; exit 1; }
+grep -q "\[gdg\] skmvar-uv1-disc=true shadow=(0,0,0) lit=(128,128,128)" "$WORK/gpu.out" || { echo "FAIL: GPU leg skin-PCF uv1 variant discrimination (the uv1-routed albedo did not multiply the PCF tap average - a uv0 misroute reads (255,0,0)-family)"; exit 1; }
+SKMUAB=$(sed -nE 's/^\[gdg\] skmvar-uv1-ab=true diff=([0-9]+) mid=([0-9]+).*$/\1 \2/p' "$WORK/gpu.out")
+[ -n "$SKMUAB" ] || { echo "FAIL: skmvar-uv1-ab line missing"; exit 1; }
+read SKMUD SKMUM <<SKMUEOF
+$SKMUAB
+SKMUEOF
+[ "$SKMUD" -gt 0 ] || { echo "FAIL: uv1 A/B diff zero (the uv1-PCF frame collapsed onto the uv1-binary frame - the tap average inert?)"; exit 1; }
+[ "$SKMUM" = "$SKMUD" ] || { echo "FAIL: uv1 A/B mid ($SKMUM) != diff ($SKMUD) - a differing pixel was not binary-extreme + PCF-intermediate"; exit 1; }
+grep -q "\[gdg\] skmvar-auv1-disc=true shadow=(2,2,3) lit=(2,2,67)" "$WORK/gpu.out" || { echo "FAIL: GPU leg skin-PCF alpha-uv1 variant discrimination (BOTH dimensions did not compose over the PCF tap average - a uv1-ignoring selection reads B==3 everywhere)"; exit 1; }
+SKMUHAB=$(sed -nE 's/^\[gdg\] skmvar-auv1-ab=true diff=([0-9]+) mid=([0-9]+).*$/\1 \2/p' "$WORK/gpu.out")
+[ -n "$SKMUHAB" ] || { echo "FAIL: skmvar-auv1-ab line missing"; exit 1; }
+read SKMHD SKMHM <<SKMHEOF
+$SKMUHAB
+SKMHEOF
+[ "$SKMHD" -gt 0 ] || { echo "FAIL: alpha-uv1 A/B diff zero (the alpha-uv1-PCF frame collapsed onto the alpha-uv1-binary frame - the tap average inert?)"; exit 1; }
+[ "$SKMHM" = "$SKMHD" ] || { echo "FAIL: alpha-uv1 A/B mid ($SKMHM) != diff ($SKMHD) - a differing pixel was not binary-extreme + PCF-intermediate"; exit 1; }
+grep -q "\[gdg\] skmvar-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg skin-PCF variant determinism"; exit 1; }
+grep -q "\[gdg\] skmvar-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg skin-PCF variant suite not green"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det + ARC-C-PART-20 CASCADE+UV1 COMPOSITION witnesses: disc-shadow-footprint/spots/gate-inert-white/det + ARC-C-PART-21 USER+UV1 PRELUDE-CONTRACT witnesses: default-red/route-blue/parity-byte-identical/gate-inert-white/det + ARC-C/A-SLOTMIP slot-lane mipmap witnesses: import/upload/lod-exact-oracle)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det + ARC-C-PART-20 CASCADE+UV1 COMPOSITION witnesses: disc-shadow-footprint/spots/gate-inert-white/det + ARC-C-PART-21 USER+UV1 PRELUDE-CONTRACT witnesses: default-red/route-blue/parity-byte-identical/gate-inert-white/det + ARC-C/A-SLOTMIP slot-lane mipmap witnesses: import/upload/lod-exact-oracle + ARC-C-PART-30 SKIN-PCF-VARIANT witnesses: alpha/uv1/alpha-uv1 individual disc+ab+det)"

@@ -9488,9 +9488,15 @@ echo "scenario BH green (auto-scroll-to-reveal: select 50 reveals +6 minimal (bo
 # (idempotent) + the EXISTING rename-field applier (SE_APP_EDIT_OPEN_RENAME -
 # the F2 / ctx-menu item's opener; overlay opens on the node's row, doc
 # untouched until a commit confirms, commit routes through the plain RENAME
-# grammar with SNAP history). Timeline-key value editing and blend-window
-# properties have NO edit affordance yet -> the "unbound" recognition marker
-# (SE_OK, the btn family's discipline) + documented follow-ups.
+# grammar with SNAP history). PART 38 RE-BASE (the deliberate kind): the
+# timeline pane gained its double-click action in scenario CB (empty space
+# inserts a key at the clicked time; an on-marker press snaps the cursor to
+# the key's exact time), so this scenario's timeline leg moved OFF the live
+# zone onto the DEAD band, where the pair now refuses reason=nozone through
+# BOTH dispatches - the old "unbound" pin at (810,420) was the live-zone
+# placeholder this arc replaced. Timeline-key VALUE editing and blend-window
+# properties still have NO edit affordance -> the props/preview "unbound"
+# markers remain + documented follow-ups (scenario CC pins the props side).
 # SINGLE-CLICK PRESERVATION: cl == 1 takes the byte-identical SE_APP_CLICK
 # path; the audit found ZERO same-target LEFT down-event pairs across A..BH
 # except bb_playlock's right+middle (different buttons - pkg/ui's button
@@ -9525,8 +9531,11 @@ echo "scenario BH green (auto-scroll-to-reveal: select 50 reveals +6 minimal (bo
 #     Enter through the REAL key bindings print "edit commit mode=0 rc=0
 #     text=Z"; the saved doc grows the rename element-wise (node 2 = "Z")
 #     and undo restores the baseline save BYTE-EXACTLY (SNAP history).
-#   - UNBOUND PANES (bi_unbound): a timeline double-click prints the click
-#     seek (liveness) + "dblclick x=810 y=420 pane=timeline unbound" (SE_OK).
+#   - DEAD-BAND FAIL-CLOSED (bi_unbound, NON-STRICT per the part-38 re-base):
+#     a timeline dead-band double-click refuses reason=nozone through BOTH
+#     the click and the dblclick dispatch ("refused op=click/dblclick
+#     x=810 y=360 pane=timeline reason=nozone"); the pre-part-38 leg pinned
+#     the "unbound" marker at (810,420) - the live-zone placeholder CB owns.
 #   - FAIL-CLOSED FORMS (bi_norow, NON-STRICT): a header-band double-click
 #     refuses reason=norow through BOTH the click and the dblclick dispatch.
 #   - PLAY-LOCK (bi_playlock, NON-STRICT): mid-play the first press still
@@ -9550,7 +9559,7 @@ echo "scenario BH green (auto-scroll-to-reveal: select 50 reveals +6 minimal (bo
 { echo "pointer 100 70"; echo "save $WORK/runBiSingle/BI_SINGLE"; } > "$WORK/bi_single.script"
 { echo "select 0"; echo "pointer 10 10"; echo "pointer 100 70"; echo "pointer 100 70"; echo "save $WORK/runBiPairguard/BI_PAIR"; } > "$WORK/bi_pairguard.script"
 { echo "pointer 100 70"; echo "pointer 100 70"; echo "key 127"; echo "key 90"; echo "key 13"; echo "save $WORK/runBiConfirm/BI_CONFIRM"; echo "undo"; echo "save $WORK/runBiConfirm/BI_UNDO"; } > "$WORK/bi_confirm.script"
-{ echo "select 0"; echo "pointer 810 420"; echo "pointer 810 420"; echo "save $WORK/runBiUnbound/BI_UNB"; } > "$WORK/bi_unbound.script"
+{ echo "select 0"; echo "pointer 810 360"; echo "pointer 810 360"; echo "save $WORK/runBiUnbound/BI_UNB"; } > "$WORK/bi_unbound.script"
 { echo "pointer 100 30"; echo "pointer 100 30"; } > "$WORK/bi_norow.script"
 { echo "play"; echo "pointer 100 70"; echo "pointer 100 70"; echo "stop"; } > "$WORK/bi_playlock.script"
 mkdir -p "$WORK/runBiBase" "$WORK/runBiDbl" "$WORK/runBiSingle" "$WORK/runBiPairguard" "$WORK/runBiConfirm" "$WORK/runBiUnbound" "$WORK/runBiNorow" "$WORK/runBiPlaylock" "$WORK/runBiDbl2"
@@ -9559,8 +9568,9 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_dbl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_single.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiSingle" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bisingle.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_pairguard.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiPairguard" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bipair.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_confirm.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiConfirm" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/biconfirm.out" 2>&1
-NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_unbound.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiUnbound" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/biunbound.out" 2>&1
-# The norow and play-lock runs are NON-STRICT (the J/BB idiom): the refusal
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_unbound.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiUnbound" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/biunbound.out" 2>&1
+# The unbound (part-38 re-base: dead-band nozone), norow and play-lock runs
+# are NON-STRICT (the J/BB idiom): the refusal
 # forms are the witnesses; strict mode would fail them by design.
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_norow.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiNorow" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/binorow.out" 2>&1
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiPlaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/biplaylock.out" 2>&1
@@ -9584,9 +9594,10 @@ NPG=$(grep -c "^\[se] click tree sel=2 row=2$" "$WORK/bipair.out")
 grep -Eq "dblclick|edit open" "$WORK/bipair.out" && { echo "FAIL: BI pair-guard misfired a double-click (the gate regressed?)"; exit 1; }
 # CONFIRM: the commit routes through the existing rename applier.
 grep -q "^\[se] edit commit mode=0 rc=0 text=Z$" "$WORK/biconfirm.out" || { echo "FAIL: BI confirm commit marker missing"; exit 1; }
-# UNBOUND: the timeline pane recognizes the double-click without a binding.
-grep -q "^\[se] click timeline x=810 y=420" "$WORK/biunbound.out" || { echo "FAIL: BI unbound-run timeline seek (liveness) missing"; exit 1; }
-grep -q "^\[se] dblclick x=810 y=420 pane=timeline unbound$" "$WORK/biunbound.out" || { echo "FAIL: BI unbound marker missing"; exit 1; }
+# DEAD-BAND (part-38 re-base): the timeline dead band refuses through BOTH
+# dispatches (the live-zone action set lives in scenario CB now).
+grep -q "^\[se] refused op=click x=810 y=360 pane=timeline reason=nozone$" "$WORK/biunbound.out" || { echo "FAIL: BI unbound-run click nozone refusal missing"; exit 1; }
+grep -q "^\[se] refused op=dblclick x=810 y=360 pane=timeline reason=nozone$" "$WORK/biunbound.out" || { echo "FAIL: BI unbound-run dblclick nozone refusal missing"; exit 1; }
 # FAIL-CLOSED: the header band refuses through BOTH dispatches.
 grep -q "^\[se] refused op=click x=100 y=30 reason=norow$" "$WORK/binorow.out" || { echo "FAIL: BI norow click refusal missing"; exit 1; }
 grep -q "^\[se] refused op=dblclick x=100 y=30 reason=norow$" "$WORK/binorow.out" || { echo "FAIL: BI norow dblclick refusal missing"; exit 1; }
@@ -9672,7 +9683,7 @@ set -e
 # DETERMINISM: the bi_dbl rerun byte-identical.
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_dbl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiDbl2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bidbl2.out" 2>&1
 cmp "$WORK/runBiDbl/scene_editor.bmp" "$WORK/runBiDbl2/scene_editor.bmp" || { echo "FAIL: scenario BI BMP not deterministic across runs"; exit 1; }
-echo "scenario BI green (double-click: clicks-counter discrimination via the pair gate, tree double-click opens the rename overlay at the node's row (dark fill + borders + caret pinned), single-click byte-preserves the select-only frame, pair-guard keeps the ah_close2 shape exact, confirm routes to the existing rename applier with undo byte-fidelity, unbound panes recognize, norow + play-lock refuse fail-closed, doc-neutral until confirm, deterministic)"
+echo "scenario BI green (double-click: clicks-counter discrimination via the pair gate, tree double-click opens the rename overlay at the node's row (dark fill + borders + caret pinned), single-click byte-preserves the select-only frame, pair-guard keeps the ah_close2 shape exact, confirm routes to the existing rename applier with undo byte-fidelity, timeline dead-band refuses nozone through both dispatches (part-38 re-base of the unbound placeholder), norow + play-lock refuse fail-closed, doc-neutral until confirm, deterministic)"
 
 # ---------------------------------------------------------------
 # Scenario BJ (Arc D deepening part 32): TIMELINE-PANE SCROLLBAR AFFORDANCE -
@@ -12682,3 +12693,282 @@ CAC_RC=$?
 set -e
 [ "$CAC_RC" = "0" ] || { echo "FAIL: scenario CA pixel probe"; exit 1; }
 echo "scenario CA green (drag CANCEL lifecycle: before-frame tint+ghost live, cancel clears tint+ghost on tree/props/timeline (zero anywhere + cancel marker), thumb rests SBTHB at the dragged offset (no revert - the END shape))"
+
+# ---------------------------------------------------------------
+# Scenario CB (Arc D deepening part 38): TIMELINE-PANE DOUBLE-CLICK - the
+# R157 gap-list item "timeline key double-click" lands its action set on the
+# timeline pane (the tree pane's R31 precedent extended: the pair routes to
+# EXISTING appliers only - no new editing machinery). THE ACTION SET:
+#   - EMPTY space in the track-row band or the curve frame -> SEEK to the
+#     clicked time (self-contained - the act does NOT trust the first press's
+#     cursor state, the tree branch's select-redo shape) THEN INSERT a key
+#     there through the 'k' / ctx-menu "Key At" applier (SE_APP_ANIM_KEYAT -
+#     sampled value on existing tracks, first-key capture otherwise; SNAP
+#     history makes the insert undoable). The equal-times-before insert policy
+#     means a press NEAR a marker still lands its own key - the on-marker case
+#     below owns the footprint, so the pair never mints a near-duplicate
+#     silently.
+#   - ON a painted key marker -> SNAP the scrub cursor to the key's EXACT
+#     time (SE_OP_ANIM_SEEK - the precision affordance: single-click seeks the
+#     raw x, the pair pins the owning key's time so 'm'/'h' target it exactly).
+#     Doc-neutral (the cursor is view state). The hit walk mirrors the
+#     drag-start resolver EXACTLY (same lane split "rot"->qkeys, same scroll
+#     window, same painted footprint se_tl_marker_x/y0/hit) minus the hedit
+#     gate - markers paint unconditionally, so the classifier must too.
+#   - DEAD bands (the header band and everything between the row band and the
+#     curve frame) -> refused reason=nozone through BOTH dispatches (the BI
+#     norow shape extended; the click router's own form).
+#   - the bar's TRACK band -> the SECOND press pages (the R33 tree gate
+#     mirrored - without it the pair would mix a page-step with an uninvited
+#     key insert at the clamped axis end, the bar column overlapping the row
+#     band's y span). The THUMB band falls through to the snap/add pair
+#     (the R152 passive decision stands).
+# PLAY-LOCK: the DBLCLICK act sits under the blanket pseudo-range lock WITHOUT
+# exemption (the landed actions are edit-family), so mid-play it refuses
+# reason=playing uniformly BEFORE the router runs (the BI playlock shape);
+# the first press's CLICK stays exempt at the act level and its inner animseek
+# refuses reason=playing one level down (the established visible-but-refused
+# chain). SEEDS: seed_ab.json (AB's - Root + walk clip, px/py tracks, duration
+# 2; geometry tx0=674 tx1=946 ry=396 row pitch 22, markers 4x4 WARN at the
+# key times) + seed_bp.json (BP's - node 0's 20-track clip, timeline smax 13,
+# thumb 53px cols 952..955) + seed_cbrot.json (CB's own - Root + a px track +
+# a rot qkey track, the lane-split witness). RUNS:
+#   - INSERT (cb_ins, STRICT): two presses at (810,420) - empty row-band space
+#     at t=1 - print the press-1 click seek, then "dblclick timeline add", the
+#     self-contained seek redo (from=1, idempotent) and the keyat marker
+#     (ch=px t=1 v=2 - the sampled midpoint of 0->4 over 2s); the saved doc
+#     grows the px track element-wise ({0,0},{1,2},{2,4}) with py untouched.
+#   - UNDO (cb_undo): the insert is one SNAP entry - undo restores the
+#     baseline save BYTE-EXACTLY.
+#   - SINGLE PRESERVATION (cb_sgl, STRICT): one press prints the click seek
+#     ONLY (zero dblclick/keyat markers); the point keeps the playhead white
+#     (250,250,250) where the pair paints the marker - the single-vs-double
+#     contrast IS the continuity witness; doc-neutral.
+#   - SNAP scalar (cb_snap, STRICT): two presses at (675,406) - 1px right of
+#     the px track's t=0 marker footprint [672,676)x[404,408) - print the
+#     press-1 seek (t=0.007352, the raw x) then the snap marker (t=0 EXACT)
+#     and the seek redo (from=0.007352 - the movement IS the witness);
+#     doc-neutral (WARN total stays 64).
+#   - SNAP rot-lane (cb_rot, STRICT, seed_cbrot): the SAME off-by-one press on
+#     the rot track's t=0 qkey marker (row 1, band [426,430)) snaps ch=rot
+#     t=0 - the lane split (qkeys vs keys) resolves through the shared walk.
+#   - NOZONE (cb_nozone, NON-STRICT per the J/BB idiom): the dead-band pair
+#     refuses reason=nozone through BOTH dispatches.
+#   - TRACK-BAND (cb_tbl, STRICT, seed_bp): two presses at (953,540) - the
+#     BELOW band at scroll 0 (thumb [396,449)) AND at scroll 7 (thumb
+#     [450,503), post-first-page) - page twice (tl=7 then tl=13, the cap
+#     clamp), ZERO click-timeline/dblclick/keyat markers, doc-neutral. The
+#     point choice is load-bearing: a point the first page moves the thumb
+#     UNDER turns the second press into a thumb tap (the drag Pass gate owns
+#     it before the pair gate ever sees it - the moving-thumb interaction is
+#     recorded as an observation, not chased).
+#   - PLAY-LOCK (cb_playlock, NON-STRICT): select, play, the pair - the first
+#     press prints the click marker then its inner animseek refuses
+#     reason=playing; the second refuses op=dblclick reason=playing at the act
+#     gate; ZERO keyat markers; the post-stop save is byte-identical to the
+#     baseline (the J/BE idiom).
+#   - DOC NEUTRALITY: cb_sgl/cb_snap/cb_rot/cb_playstop saves are
+#     byte-identical to cb_base; cb_tbl's is byte-identical to cb_tblbase.
+#   - DETERMINISM: the cb_ins rerun is byte-identical (save + BMP).
+# PIXEL PROBES (position-pinned, measured on the binary first): the insert
+#   frame carries 80 WARN pixels total / 48 in the row-0 band (three 4x4
+#   markers: the two baseline keys + the new one AT the clicked x - px(810,406)
+#   = WARN), the single frame keeps 64 (two markers) with px(810,406) = the
+#   playhead white, the snap frame keeps 64 (no insert).
+# TEETH (mutation targets, verified red-then-reverted): (1) drop the ADD
+#   path's KEYAT recursion (return SE_OK after the seek) -> cb_ins fires (no
+#   keyat marker; the doc cmp fails - the gesture recognizes but never edits);
+#   (2) shift the hit classifier off the painted footprint (se_tl_marker_hit
+#   fed x+100) -> cb_snap/cb_rot fire (no snap marker; the ADD path mints a
+#   near-duplicate key at the off-marker time instead - the classifier is
+#   load-bearing for BOTH branches). Restore -> green.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v): return {"t": t, "v": v}
+def qkey(t, x, y, z, w): return {"t": t, "qx": x, "qy": y, "qz": z, "qw": w}
+def node(name):
+    return {"name": name, "parent": "", "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {"version": 3, "nodes": [node("Root")], "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+       "anims": [{"node": "Root", "name": "walk", "duration": 2.0, "is_loop": False,
+        "tracks": [{"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 4.0)], "qkeys": []},
+                   {"channel": "rot", "keys": [], "qkeys": [qkey(0.0, 0.0, 0.0, 0.0, 1.0), qkey(2.0, 0.0, 0.7071, 0.0, 0.7071)]}]}]}
+with open(work + "/seed_cbrot.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_cbrot.json written (Root + px track + rot qkey track)")
+PYEOF
+{ echo "select 0"; echo "save $WORK/runCbBase/CB_BASE"; } > "$WORK/cb_base.script"
+{ echo "select 0"; echo "pointer 810 420"; echo "pointer 810 420"; echo "save $WORK/runCbIns/CB_INS"; } > "$WORK/cb_ins.script"
+{ echo "select 0"; echo "pointer 810 420"; echo "pointer 810 420"; echo "save $WORK/runCbIns2/CB_INS2"; } > "$WORK/cb_ins2.script"
+{ echo "select 0"; echo "pointer 810 420"; echo "pointer 810 420"; echo "save $WORK/runCbUndo/CB_INS3"; echo "undo"; echo "save $WORK/runCbUndo/CB_UNDO"; } > "$WORK/cb_undo.script"
+{ echo "select 0"; echo "pointer 810 420"; echo "save $WORK/runCbSgl/CB_SGL"; } > "$WORK/cb_sgl.script"
+{ echo "select 0"; echo "pointer 675 406"; echo "pointer 675 406"; echo "save $WORK/runCbSnap/CB_SNAP"; } > "$WORK/cb_snap.script"
+{ echo "select 0"; echo "pointer 675 428"; echo "pointer 675 428"; echo "save $WORK/runCbRot/CB_ROT"; } > "$WORK/cb_rot.script"
+{ echo "select 0"; echo "pointer 810 360"; echo "pointer 810 360"; } > "$WORK/cb_nozone.script"
+{ echo "select 0"; echo "save $WORK/runCbTblBase/CB_TBLBASE"; } > "$WORK/cb_tblbase.script"
+{ echo "select 0"; echo "pointer 953 540"; echo "pointer 953 540"; echo "save $WORK/runCbTbl/CB_TBL"; } > "$WORK/cb_tbl.script"
+{ echo "select 0"; echo "play"; echo "pointer 810 420"; echo "pointer 810 420"; echo "stop"; echo "save $WORK/runCbPlaylock/CB_PLAYSTOP"; } > "$WORK/cb_playlock.script"
+mkdir -p "$WORK/runCbBase" "$WORK/runCbIns" "$WORK/runCbIns2" "$WORK/runCbUndo" "$WORK/runCbSgl" "$WORK/runCbSnap" "$WORK/runCbRot" "$WORK/runCbNozone" "$WORK/runCbTblBase" "$WORK/runCbTbl" "$WORK/runCbPlaylock"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_ins.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbIns" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbins.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_ins2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbIns2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbins2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbUndo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbundo.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_sgl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbSgl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbsgl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_snap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbSnap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbsnap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_rot.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbRot" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_cbrot.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbrot.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_nozone.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbNozone" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/cbnozone.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_tblbase.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbTblBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbtblbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_tbl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbTbl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cbtbl.out" 2>&1
+# The nozone and play-lock runs are NON-STRICT (the J/BB idiom): the refusal
+# forms are the witnesses; strict mode would fail them by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cb_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCbPlaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/cbplaylock.out" 2>&1
+for f in cbbase cbins cbins2 cbundo cbsgl cbsnap cbrot cbtblbase cbtbl; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario CB $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] checks green" "$WORK/cbnozone.out" || { echo "FAIL: scenario CB nozone not green"; tail -5 "$WORK/cbnozone.out"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/cbplaylock.out" || { echo "FAIL: scenario CB playlock not green"; tail -5 "$WORK/cbplaylock.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# INSERT: press-1 seek, the add marker, the self-contained seek redo, the keyat.
+grep -q "^\[se] click timeline x=810 y=420 t=1$" "$WORK/cbins.out" || { echo "FAIL: CB insert-run press-1 seek missing"; exit 1; }
+grep -q "^\[se] dblclick timeline add x=810 y=420 t=1$" "$WORK/cbins.out" || { echo "FAIL: CB add marker missing"; exit 1; }
+grep -q "^\[se] anim seek t=1 from=1$" "$WORK/cbins.out" || { echo "FAIL: CB self-contained seek redo missing"; exit 1; }
+grep -q "^\[se] anim keyat node=Root clip=walk ch=px t=1 v=2$" "$WORK/cbins.out" || { echo "FAIL: CB keyat marker missing"; exit 1; }
+# SINGLE PRESERVATION: the click seek only - never the double family.
+grep -q "^\[se] click timeline x=810 y=420 t=1$" "$WORK/cbsgl.out" || { echo "FAIL: CB single-run click marker missing"; exit 1; }
+grep -Eq "dblclick timeline|anim keyat" "$WORK/cbsgl.out" && { echo "FAIL: CB single run fired the double-click family"; exit 1; }
+# SNAP scalar: the raw-x seek then the exact-time snap (the from= proves movement).
+grep -q "^\[se] click timeline x=675 y=406 t=0.007352$" "$WORK/cbsnap.out" || { echo "FAIL: CB snap-run press-1 seek missing"; exit 1; }
+grep -q "^\[se] dblclick timeline snap node=Root clip=walk ch=px t=0$" "$WORK/cbsnap.out" || { echo "FAIL: CB snap marker missing"; exit 1; }
+grep -q "^\[se] anim seek t=0 from=0.007352$" "$WORK/cbsnap.out" || { echo "FAIL: CB snap seek-redo missing (cursor did not move?)"; exit 1; }
+# SNAP rot-lane: the qkeys lane resolves through the shared walk.
+grep -q "^\[se] dblclick timeline snap node=Root clip=walk ch=rot t=0$" "$WORK/cbrot.out" || { echo "FAIL: CB rot-snap marker missing"; exit 1; }
+grep -q "^\[se] anim seek t=0 from=0.007352$" "$WORK/cbrot.out" || { echo "FAIL: CB rot-snap seek-redo missing"; exit 1; }
+# NOZONE: the dead band refuses through BOTH dispatches.
+grep -q "^\[se] refused op=click x=810 y=360 pane=timeline reason=nozone$" "$WORK/cbnozone.out" || { echo "FAIL: CB nozone click refusal missing"; exit 1; }
+grep -q "^\[se] refused op=dblclick x=810 y=360 pane=timeline reason=nozone$" "$WORK/cbnozone.out" || { echo "FAIL: CB nozone dblclick refusal missing"; exit 1; }
+# TRACK-BAND: pages twice (the R33 gate mirrored), zero zone resolution.
+grep -q "^\[se] page tl=7 max=13$" "$WORK/cbtbl.out" || { echo "FAIL: CB trackband first-page marker missing"; exit 1; }
+grep -q "^\[se] page tl=13 max=13$" "$WORK/cbtbl.out" || { echo "FAIL: CB trackband second-page marker missing"; exit 1; }
+grep -Eq "click timeline|dblclick timeline|anim keyat" "$WORK/cbtbl.out" && { echo "FAIL: CB trackband run leaked a zone resolution"; exit 1; }
+# PLAY-LOCK: the act-level refusal + the inner family refusal; zero inserts.
+grep -q "^\[se] click timeline x=810 y=420 t=1$" "$WORK/cbplaylock.out" || { echo "FAIL: CB playlock press-1 click marker missing"; exit 1; }
+grep -q "^\[se] refused op=animseek reason=playing$" "$WORK/cbplaylock.out" || { echo "FAIL: CB playlock inner animseek refusal missing"; exit 1; }
+grep -q "^\[se] refused op=dblclick reason=playing$" "$WORK/cbplaylock.out" || { echo "FAIL: CB playlock act-level refusal missing"; exit 1; }
+grep -q "anim keyat" "$WORK/cbplaylock.out" && { echo "FAIL: CB playlock run inserted a key mid-play"; exit 1; }
+# --- DOC NEUTRALITY (the view-only legs never commit) ---
+cmp "$WORK/runCbBase/CB_BASE" "$WORK/runCbSgl/CB_SGL" || { echo "FAIL: CB single run mutated the doc"; exit 1; }
+cmp "$WORK/runCbBase/CB_BASE" "$WORK/runCbSnap/CB_SNAP" || { echo "FAIL: CB snap run mutated the doc"; exit 1; }
+cmp "$WORK/runCbBase/CB_BASE" "$WORK/runCbPlaylock/CB_PLAYSTOP" || { echo "FAIL: CB playlock run mutated the doc"; exit 1; }
+cmp "$WORK/runCbTblBase/CB_TBLBASE" "$WORK/runCbTbl/CB_TBL" || { echo "FAIL: CB trackband run mutated the doc"; exit 1; }
+# INSERT mutates and UNDO restores byte-exactly (the SNAP history).
+cmp "$WORK/runCbBase/CB_BASE" "$WORK/runCbIns/CB_INS" >/dev/null 2>&1 && { echo "FAIL: CB insert did not mutate the doc"; exit 1; }
+cmp "$WORK/runCbBase/CB_BASE" "$WORK/runCbUndo/CB_UNDO" || { echo "FAIL: CB insert undo did not restore the baseline"; exit 1; }
+# DETERMINISM: the insert rerun is byte-identical (save + BMP).
+cmp "$WORK/runCbIns/CB_INS" "$WORK/runCbIns2/CB_INS2" || { echo "FAIL: CB insert rerun save differs"; exit 1; }
+cmp "$WORK/runCbIns/scene_editor.bmp" "$WORK/runCbIns2/scene_editor.bmp" || { echo "FAIL: CB insert rerun BMP differs"; exit 1; }
+# Element-wise: the insert grows the px track only; the undone doc verbatim-restores.
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+ins = json.load(open(work + "/runCbIns/CB_INS"))
+undo = json.load(open(work + "/runCbUndo/CB_UNDO"))
+def trk(doc, ch):
+    for t in doc["anims"][0]["tracks"]:
+        if t["channel"] == ch:
+            return t
+    raise AssertionError("CB: track %s missing" % ch)
+px = [(k["t"], k["v"]) for k in trk(ins, "px")["keys"]]
+assert px == [(0.0, 0.0), (1.0, 2.0), (2.0, 4.0)], "CB: inserted px keys %r" % (px,)
+py = [(k["t"], k["v"]) for k in trk(ins, "py")["keys"]]
+assert py == [(0.0, 1.0), (2.0, 1.0)], "CB: py track churned %r" % (py,)
+upx = [(k["t"], k["v"]) for k in trk(undo, "px")["keys"]]
+assert upx == [(0.0, 0.0), (2.0, 4.0)], "CB: undone px keys %r" % (upx,)
+print("cb doc ok (insert grows px element-wise {0,0},{1,2},{2,4}; py untouched; undo restores)")
+PYEOF
+CBC_RC=$?
+set -e
+[ "$CBC_RC" = "0" ] || { echo "FAIL: scenario CB doc probe"; exit 1; }
+# --- PIXEL PROBES (position-pinned; the R140/R142 lesson) ---
+cat > "$WORK/cb_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+WARN = (220, 120, 60)   # key-marker orange (render.blood WARN_*)
+PLAYHEAD = (250, 250, 250)  # cursor white
+def count(t, color, y0, y1, x0, x1):
+    return sum(1 for y in range(y0, y1) for x in range(x0, x1) if px(t, x, y) == color)
+ins = read_bmp(work + "/runCbIns/scene_editor.bmp")
+sgl = read_bmp(work + "/runCbSgl/scene_editor.bmp")
+snap = read_bmp(work + "/runCbSnap/scene_editor.bmp")
+# INSERT: three markers on row 0 (the two baseline keys + the new one AT the
+# clicked x), py row unchanged, total WARN 64 -> 80.
+assert count(ins, WARN, 396, 418, 640, 956) == 48, "CB: insert row-0 WARN %d != 48" % count(ins, WARN, 396, 418, 640, 956)
+assert count(ins, WARN, 0, 600, 0, 960) == 80, "CB: insert total WARN %d != 80" % count(ins, WARN, 0, 600, 0, 960)
+assert px(ins, 810, 406) == WARN, "CB: insert px(810,406) %r != WARN (new marker at the clicked x?)" % (px(ins, 810, 406),)
+assert px(ins, 674, 406) == WARN and px(ins, 946, 406) == WARN, "CB: insert lost a baseline marker"
+# SINGLE: two markers only; the clicked point keeps the playhead white.
+assert count(sgl, WARN, 0, 600, 0, 960) == 64, "CB: single total WARN %d != 64" % count(sgl, WARN, 0, 600, 0, 960)
+assert px(sgl, 810, 406) == PLAYHEAD, "CB: single px(810,406) %r != playhead white" % (px(sgl, 810, 406),)
+# SNAP: doc-neutral - the marker total stays 64.
+assert count(snap, WARN, 0, 600, 0, 960) == 64, "CB: snap total WARN %d != 64" % count(snap, WARN, 0, 600, 0, 960)
+print("cb px ok (insert: row-0 48 + total 80 WARN, new marker at px(810,406); single: 64 WARN + playhead white at the clicked point; snap: 64 WARN)")
+PYEOF
+python3 "$WORK/cb_px.py" "$WORK"
+CBP_RC=$?
+set -e
+[ "$CBP_RC" = "0" ] || { echo "FAIL: scenario CB pixel probe"; exit 1; }
+echo "scenario CB green (timeline double-click: empty-space pair seeks+inserts a key at the clicked time through the 'k' applier (element-wise doc growth + undo byte-fidelity + determinism), on-marker pair snaps the cursor to the key's exact time (scalar + rot-lane, doc-neutral), dead-band pair refuses nozone through both dispatches, track-band pair pages twice (R33 gate mirrored, zero zone leak), single-click preserves the seek-only frame (playhead-white contrast pinned), mid-play refuses at both the act gate and the inner family (zero inserts, doc-neutral), position-pinned pixel witnesses)"
+
+# ---------------------------------------------------------------
+# Scenario CC (Arc D deepening part 38): PROPS-PANE DOUBLE-CLICK - the
+# DEFERRAL GUARD. The props field rows already open the numeric editor on the
+# FIRST press (the click router's EDIT_OPEN_NUM route - the pair has no
+# distinct second target), so the props dblclick form STAYS the "unbound"
+# recognition marker (SE_OK, the btn family's fail-closed discipline). This
+# scenario pins that contract so a future accidental binding change fires
+# HERE, and it witnesses the R153 no-selection quirk (the props click router
+# resolves field rows even with NO selection - the paint/pick divergence -
+# which fails closed one level down at editnum's noselection refusal). RUNS:
+#   - PAIRED FIELD (cc_props, STRICT): select 0, two presses at (400,110) -
+#     props row 1 (py): press 1 opens the numeric editor ("edit open mode=num
+#     node=0 field=py"), press 2 prints "dblclick x=400 y=110 pane=props
+#     unbound"; the open is not a commit - the save is byte-identical to the
+#     CB baseline (same seed).
+#   - NO-SELECTION QUIRK (cc_nosel, NON-STRICT): the SAME pair with NO
+#     selection: press 1 STILL resolves the row (the quirk - the click marker
+#     prints) and refuses at editnum's noselection gate; press 2 prints the
+#     unbound marker. The quirk fix (gating the row resolution on the
+#     selection, mirroring se_r_props' early-return) is a separate defect arc
+#     - this leg documents the current semantics consciously, it does not
+#     endorse them.
+# ---------------------------------------------------------------
+{ echo "select 0"; echo "pointer 400 110"; echo "pointer 400 110"; echo "save $WORK/runCcProps/CC_PROPS"; } > "$WORK/cc_props.script"
+{ echo "pointer 400 110"; echo "pointer 400 110"; } > "$WORK/cc_nosel.script"
+mkdir -p "$WORK/runCcProps" "$WORK/runCcNosel"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cc_props.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCcProps" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ccprops.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cc_nosel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCcNosel" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ccnosel.out" 2>&1
+grep -q "^\[se] checks green" "$WORK/ccprops.out" || { echo "FAIL: scenario CC props not green"; tail -5 "$WORK/ccprops.out"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/ccnosel.out" || { echo "FAIL: scenario CC nosel not green"; tail -5 "$WORK/ccnosel.out"; exit 1; }
+# PAIRED FIELD: the first press opens the editor; the second stays unbound.
+grep -q "^\[se] click props row=1 field=py$" "$WORK/ccprops.out" || { echo "FAIL: CC props-run click marker missing"; exit 1; }
+grep -q "^\[se] edit open mode=num node=0 field=py$" "$WORK/ccprops.out" || { echo "FAIL: CC props-run edit-open marker missing"; exit 1; }
+grep -q "^\[se] dblclick x=400 y=110 pane=props unbound$" "$WORK/ccprops.out" || { echo "FAIL: CC props-run unbound marker missing"; exit 1; }
+# NO-SELECTION QUIRK: the row resolves anyway (the divergence), editnum refuses.
+grep -q "^\[se] click props row=1 field=py$" "$WORK/ccnosel.out" || { echo "FAIL: CC nosel quirk click marker missing (the router stopped resolving rows without a selection?)"; exit 1; }
+grep -q "^\[se] refused op=editnum reason=noselection$" "$WORK/ccnosel.out" || { echo "FAIL: CC nosel editnum refusal missing"; exit 1; }
+grep -q "^\[se] dblclick x=400 y=110 pane=props unbound$" "$WORK/ccnosel.out" || { echo "FAIL: CC nosel unbound marker missing"; exit 1; }
+# DOC NEUTRALITY: the open is not a commit.
+cmp "$WORK/runCbBase/CB_BASE" "$WORK/runCcProps/CC_PROPS" || { echo "FAIL: CC props run mutated the doc"; exit 1; }
+echo "scenario CC green (props double-click deferral guard: the paired field press opens the numeric editor on press 1 and stays the unbound recognizer on press 2 (open is not a commit, doc-neutral), the R153 no-selection quirk witnessed consciously (row resolves without a selection, editnum refuses fail-closed))"
