@@ -90,6 +90,27 @@ namespace niubee.runtime
 //                    RB_KIND_HULL_AABB (dynamic hull vs static AABB via the
 //                    R197 kernel + rb_aabb_to_obb + the n-FLIP; the B9 purge
 //                    gate admits kind 15 on the static side).
+//   MULTIPOINT (part 71 W-MP1 + part 72 W-MP2): the multi-point hull manifold
+//                    quality rung (the R205 spec, docs/design-spec-multipoint-
+//                    hull-manifold-r70.md). W-MP1 landed the clipping-manifold
+//                    kernel hull_vs_box_manifold (convex_hull_contact.blood,
+//                    UNWIRED, provably neutral by construction); W-MP2 WIRES it
+//                    as kind 17 RB_KIND_HULL_BOX_MP behind the defaulted-false
+//                    hull_statics_mp world flag - opt-in, so every pre-W-MP2
+//                    world stays byte-identical BY CONSTRUCTION. Flag ON: the
+//                    kind-12 build lane's box loop calls the kernel with
+//                    pref = normalize(-gravity) - the gravity-preference
+//                    tie-break that resolves the R205 Case E sink-through
+//                    crux WITHIN the tie-survival window (the canonical
+//                    exact-tie spawn still sinks end-to-end: the first-step
+//                    integration drop g*dt^2 = 0.0027 at 60Hz exceeds the
+//                    kernel's 0.001 comparison band - the follow-up W-MP2.1
+//                    band wave owns it; see the hullmp suite's W2 pin) - and
+//                    fills up to 4 points riding the kinds-3/5/14 multi-point
+//                    solver lanes (ZERO solver arithmetic changes; the routing
+//                    audit found zero edits beyond the audit). Kind 16 stays
+//                    RESERVED for W3b hull-vs-hull statics. See the
+//                    RB_KIND_HULL_BOX_MP doc + physics_rigid_hullmp_tests.
 //   NOT in v1    : hull-vs-hull statics (W3b - a new full-SAT kernel lands
 //                    unwired first, R197 precedent), hull-vs-dynamic pairs
 //                    (W4), eigen-aligned asymmetric hulls (W5) - the R201
@@ -532,6 +553,26 @@ pub struct RigidWorld {
     /// empty-lane precedent). Hull-vs-box/capsule partners and dynamic hull
     /// bodies are later waves.
     pub hull_statics: Vec<RbHullStatic>
+    /// W-MP2 opt-in flag (Arc B deepening part 72; DEFAULTED FALSE - the
+    /// rigid_world_new defaulted-field precedent, so no existing literal is
+    /// touched): when true, the kind-12 build lane's hull-static vs box loop
+    /// calls the R206 hull_vs_box_manifold kernel and fills kind 17
+    /// RB_KIND_HULL_BOX_MP (multi-point, up to 4 points, the gravity-
+    /// preference tie-break) instead of the single-point kind 12; when false
+    /// (EVERY pre-W-MP2 world) the lane is byte-identical to pre-W-MP2 BY
+    /// CONSTRUCTION. Caller configuration like island_sleep - copied by
+    /// snapshot/restore and compared by rigid_states_equal (a replay under a
+    /// different policy diverges by design). The quality rung: addresses the
+    /// R205 §2.4 caveat classes (the Case E sink-through, the anchor/MTV
+    /// launch, the friction-at-single-anchor tip-over) that the single-point
+    /// manifold carries. SCOPE HONESTY (the W-MP2 wiring wave's finding): the
+    /// Case E sink-through fix lands END-TO-END within the tie-survival
+    /// window; the canonical exact-tie spawn still sinks because the first-
+    /// step integration drop exceeds the kernel's 0.001 gravity-comparison
+    /// band (the follow-up W-MP2.1 band wave owns it - see the hullmp suite's
+    /// W1/W2 pins + the R205 spec). The friction tip-over class closes
+    /// cleanly (the hullmp suite's W6 two-world witness).
+    pub hull_statics_mp: bool = false
     /// Dynamic convex-hull bodies in insertion order (part 67 W1): the side
     /// table RbBody.hull_idx indexes. EMPTY for every pre-W1 world - the
     /// serialization/removal lanes iterate it, so hull-less worlds stay
@@ -1022,6 +1063,8 @@ pub const RB_KIND_HULL_SPHERE: u64 = 11u64
 /// (the B5 ground/static-126 precedent), and hull statics have no removal
 /// API (R196) so no remap hazard. Capsule partners landed as kind 13
 /// (part 65 - see RB_KIND_HULL_CAPSULE).
+/// (Part 72 W-MP2: the MULTI-POINT counterpart is kind 17
+/// RB_KIND_HULL_BOX_MP, gated on the hull_statics_mp world flag.)
 pub const RB_KIND_HULL_BOX: u64 = 12u64
 
 /// Contact-kind 13 (Arc B deepening part 65, the kind-13 wiring wave):
@@ -1117,6 +1160,33 @@ pub const RB_KIND_HULL_GROUND: u64 = 14u64
 /// in v1 (the pair-loop skip gate - W4); hull-vs-hull statics ride W3b (a
 /// new full-SAT kernel lands unwired first, R197 precedent).
 pub const RB_KIND_HULL_AABB: u64 = 15u64
+
+/// Contact-kind 17 (Arc B deepening part 72, the W-MP2 wiring wave): the
+/// MULTI-POINT hull-static vs dynamic-BOX kind - the R206 hull_vs_box_manifold
+/// kernel's (W-MP1) first solver consumer, behind the defaulted-false
+/// hull_statics_mp world flag (opt-in; every pre-W-MP2 world stays byte-
+/// identical BY CONSTRUCTION). SAME ROLES AS KIND 12 (hull STATIC partner,
+/// box DYNAMIC body a): the kernel's n runs FROM the hull TOWARD the box =
+/// partner-to-body-a, so NO flip (the kind-12 convention; the kind-15
+/// role-reversal flip does NOT apply - kind 17 is not role-reversed). The
+/// manifold carries n_pts = 1..4 points (the stage-8 grazing fallback
+/// guarantees >= 1) with per-point anchors/pens/feats riding the kinds-3/5/14
+/// multi-point lanes - ZERO solver arithmetic changes (verified generic: the
+/// block sweep gathers a row per point, friction solves per point, the
+/// position pass splits by 1/n_pts, the warm cache matches (fid, kind,
+/// feature)). fid band 192 + hull-index - DISJOINT from every existing band
+/// (dynamic-pair codes < RIGID_MAX_BODIES = 64, static-partner 128+s, ground
+/// 254) AND from kind 12's 128+s band (the kind disambiguates the cache key
+/// anyway - the B5 ground/static-126 precedent - but the distinct band keeps
+/// the decode unambiguous). Hull statics have NO removal API (R196) => NO
+/// purge/remap-gate edit (unlike kind 15's removable-statics reference).
+/// Rides the kinds->2 BOX lane downstream: velocity phase-1 EXCLUDES it (the
+/// frozen single-point lane is sphere-only), the block-normal sweep +
+/// friction pass GATHER it (kinds > 2 minus kind 11), rb_position_pass_box
+/// takes it as a STATIC partner (its dyn_partner list excludes 17 ->
+/// single-body push), and the warm cache ADMITS it like every other box kind.
+/// Kind 16 stays RESERVED for W3b hull-vs-hull statics (the R201 plan).
+pub const RB_KIND_HULL_BOX_MP: u64 = 17u64
 
 /// One static convex-hull collider (the import<->physics mesh seam's
 /// game-visible record): an immutable hull plus its PRECOMPUTED world AABB
@@ -1458,7 +1528,11 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     }
     // --- Collision pass (stages 2 + 3) ---
     let contacts = Vec.new<RbContact>()
-    rb_build_contacts(mut w, mut contacts)
+    // W-MP2: the step's gravity rides into the build lane (the MP branch's
+    // pref = normalize(-gravity)); the defaulted parameter keeps every
+    // direct-inspection call site compiling untouched (the parameter is
+    // provably never read while hull_statics_mp is false).
+    rb_build_contacts(mut w, mut contacts, gravity)
     w.last_contacts = contacts.len()
     // Warm-start seeding (B5): matched prior-step contacts seed this step's
     // accumulators BEFORE the solve (box kinds only; sphere kinds 0/1/2 stay
@@ -2111,6 +2185,10 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
     // R132 lane: the sleep policy is caller configuration that a restored
     // world must keep (a replay under a different policy diverges by design).
     o.island_sleep = w.island_sleep
+    // W-MP2 lane: the multi-point policy is caller configuration that a
+    // restored world must keep (a replay under a different contact-generation
+    // policy diverges by design), copied like the rest.
+    o.hull_statics_mp = w.hull_statics_mp
     return o
 }
 
@@ -2176,6 +2254,9 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
     w.pos_budget = snap.pos_budget
     w.jpos_budget = snap.jpos_budget
     w.island_sleep = snap.island_sleep
+    // W-MP2 lane: the multi-point policy restores element-wise (the snapshot
+    // lane's mirror; post-condition rigid_states_equal(w, snap) holds).
+    w.hull_statics_mp = snap.hull_statics_mp
 }
 
 /// Element-wise full-state equality (EVERY lane: per-body pos/orient/vels/
@@ -2202,6 +2283,11 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     if a.pos_budget != b.pos_budget { return false }
     if a.jpos_budget != b.jpos_budget { return false }
     if a.island_sleep != b.island_sleep { return false }
+    // W-MP2 lane: the multi-point policy is simulation configuration (a
+    // restored or diverged world must run the same contact-generation policy
+    // or the replay would diverge) - compared like every other lane
+    // (additive: false == false for every legacy world).
+    if a.hull_statics_mp != b.hull_statics_mp { return false }
     if a.bodies.len() != b.bodies.len() { return false }
     if a.statics.len() != b.statics.len() { return false }
     if a.hull_statics.len() != b.hull_statics.len() { return false }
@@ -2950,7 +3036,16 @@ fn rb_sphere_box_pen(sp: Vec3, sr: f32, bc: Vec3, bh: Vec3, bq: Quat) -> (bool, 
 /// DISPATCH: the sphere lanes (kinds 0/1/2) are the frozen v1 code paths -
 /// byte-identical for sphere-only worlds; box lanes (3/4/5) and the mixed
 /// lane (6) add manifolds on top.
-fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
+// W-MP2: the optional third parameter carries the STEP'S GRAVITY for the
+// kind-17 MP branch's pref = normalize(-gravity) (the R205 §4.3 plumbing:
+// "passed through rigid_step's existing parameter path"). The zero-vec
+// default keeps every direct-inspection call site (the fixed suites'
+// rb_build_contacts probes) compiling untouched; those worlds carry
+// hull_statics_mp = false, so the MP branch never runs and the parameter is
+// provably never read (neutrality by construction). A zero/degenerate
+// gravity would yield a zero pref - the kernel's documented enumeration-
+// order tie-break fallback (fail-closed).
+fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>, gravity: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)) {
     let i = 0u64
     while i < w.bodies.len() {
         let b = w.bodies[i]
@@ -3166,6 +3261,48 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                 }
                 let hbx_aabb = AABB3 { min: v3(mnx, mny, mnz), max: v3(mxx, mxy, mxz) }
                 if aabb3_overlap(hbx_aabb, hsr.aabb) {
+                    // Arc B deepening part 72 (W-MP2 wiring wave): the
+                    // MULTI-POINT branch - gated on w.hull_statics_mp (the
+                    // defaulted-false flag, so every pre-W-MP2 world falls
+                    // through to the untouched kind-12 path below BY
+                    // CONSTRUCTION). Calls the R206 hull_vs_box_manifold
+                    // kernel (the W-MP1 clipping manifold) with
+                    // pref = normalize(-gravity) - the step's gravity, the
+                    // GRAVITY-PREFERENCE tie-break that resolves the R205
+                    // Case E crux (the enumeration-order tie picked the
+                    // horizontal escape axis and sank the box THROUGH the
+                    // hull; the preference picks the SUPPORTING top-face
+                    // patch instead). Zero/degenerate gravity => zero pref =>
+                    // the kernel's documented enumeration-order fallback
+                    // (fail-closed). The kernel is the authority behind the
+                    // broadphase exactly like the single-point path; its n
+                    // runs FROM the hull TOWARD the box = partner-to-body-a
+                    // (NO flip - the kind-12 convention; kind 17 is NOT
+                    // role-reversed like kind 15). The strict pen gate
+                    // mirrors kind 12's depth > 0 (tangency builds nothing).
+                    if w.hull_statics_mp {
+                        let pref = v3_norm(v3_scale(gravity, -1.0f32))
+                        let m = hull_vs_box_manifold(hsr.hull, b.pos, b.half_extents, b.orient, pref)
+                        if m is .Some(mm) {
+                            let mp_pen = rb_max_pen4(mm.pens, mm.n_pts)
+                            if mp_pen > 0.0f32 {
+                                w.bodies[i].had_contact = true
+                                // Static material pair (the kinds 4/5/7/8/12/13
+                                // convention): zero partner velocity/omega; pb0
+                                // is dead for a static kind (the position pass
+                                // reads it only for dyn-partner kinds, which
+                                // exclude 17). pa0 = pb0 = b.pos (the kinds
+                                // 12/13 dead-partner convention). Tangents ride
+                                // the kernel's reference-face in-plane axes
+                                // (stage 9); feats ride the kernel's per-point
+                                // stage-7 packs (HMB_FEAT_NONE in unused slots).
+                                let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), b.pos, mm.n, mm.pts, mm.n_pts, w.static_restitution)
+                                out.push(RbContact { a: i, b: 0u64, s: hsi, kind: RB_KIND_HULL_BOX_MP, n: mm.n, pen: mp_pen, n_pts: mm.n_pts, pts: mm.pts, pens: mm.pens, bias: bias, t1: mm.t1, t2: mm.t2, pa0: b.pos, pb0: b.pos, fid: i * 1024u64 + 192u64 + hsi, feat: mm.feats })
+                            }
+                        }
+                        hsi = hsi + 1u64
+                        continue
+                    }
                     let qc = hull_vs_box_contact(hsr.hull, b.pos, b.half_extents, b.orient)
                     if qc is .Some(q) {
                         if q.depth > 0.0f32 {
@@ -18474,6 +18611,15 @@ fn rb_state_flag(b: bool) -> u64 {
 ///                  lanes (milli spring_k/spring_d/lim_lo/lim_hi/motor_speed/
 ///                  motor_force + has_limits flag); plain joints keep the
 ///                  pinned 13-lane layout exactly.
+///   per hull static (8, part 61 - CONDITIONAL append after the statics;
+///                  hull-less worlds keep the pinned layout byte-identically):
+///                  pt_n, face_n, milli(aabb.min.xyz), milli(aabb.max.xyz);
+///                  THEN the W-MP2 flag lane (1, also conditional on hull
+///                  statics being present): rb_state_flag(hull_statics_mp) -
+///                  0 = the shipped single-point kind-12 lane, 1 = the opt-in
+///                  multi-point kind-17 lane (the quality rung). Two peers
+///                  differing ONLY in the flag compare same-length
+///                  element-wise (the lane is the discriminator).
 /// Insertion order throughout. LOSSY (milli grid) - desync diagnosis and
 /// fingerprint comparison only; never use for bit-identity proofs.
 pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
@@ -18581,6 +18727,15 @@ pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
         out.push(rb_state_milli(hsr.aabb.max.y))
         out.push(rb_state_milli(hsr.aabb.max.z))
         hsi = hsi + 1u64
+    }
+    // W-MP2 lane (CONDITIONAL append - the established pattern): the
+    // hull_statics_mp flag rides ONE lane whenever hull statics are present
+    // (hull-less worlds keep the pinned layout byte-identically; hull-world
+    // vectors gain this lane - the sanctioned scope-marker update family).
+    // Value: rb_state_flag(w.hull_statics_mp) - 0 = the shipped single-point
+    // kind-12 lane, 1 = the opt-in multi-point kind-17 lane.
+    if w.hull_statics.len() > 0u64 {
+        out.push(rb_state_flag(w.hull_statics_mp))
     }
     // B7 joint lanes (appended AFTER statics; joint-less worlds keep the
     // pinned layout exactly - the established conditional-append pattern the

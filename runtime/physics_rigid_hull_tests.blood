@@ -18,9 +18,10 @@ namespace niubee.runtime
 //     would read 6, with it 64: the reading discriminates the two).
 //   - SERIALIZATION: double-run identity + snapshot/restore round-trip carry
 //     the hull-static lane element-wise (rigid_states_equal compares it);
-//     rigid_state_vec APPENDS exactly eight lossy-fingerprint lanes per hull
-//     static (the conditional-append pattern - hull-less worlds keep the
-//     pinned layout byte-identically).
+//     rigid_state_vec APPENDS eight lossy-fingerprint lanes per hull static
+//     PLUS the W-MP2 flag lane once per hull-static world (part 72: the
+//     conditional-append pattern - hull-less worlds keep the pinned layout
+//     byte-identically).
 //   - FAIL-CLOSED ADD: degenerate records + capacity overflow refuse.
 //   - GATE SOUNDNESS: an overlapping-AABB-but-separated sphere builds NO
 //     contact (the kernel is the authority behind the broadphase); an INSIDE
@@ -243,7 +244,7 @@ test "rigid hull: double-run identity and snapshot round-trip carry the hull-sta
     assert rigid_states_equal(wa, wc)
 }
 
-test "rigid hull: state_vec appends exactly eight lanes per hull static and none otherwise" {
+test "rigid hull: state_vec appends the eight fingerprint lanes plus the W-MP2 flag lane per hull-static world and none otherwise" {
     let w = rigid_world_new()
     assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
     let v0 = rigid_state_vec(w)
@@ -252,9 +253,13 @@ test "rigid hull: state_vec appends exactly eight lanes per hull static and none
     rht_add_cube_hull(mut w)
     let v1 = rigid_state_vec(w)
     // Conditional append: +8 lanes per hull static (pt_n, face_n,
-    // milli(aabb.min.xyz), milli(aabb.max.xyz)) - hull-less worlds keep the
-    // pinned layout byte-identically.
-    assert v1.len() == 43u64
+    // milli(aabb.min.xyz), milli(aabb.max.xyz)) PLUS the W-MP2 flag lane
+    // (part 72: rb_state_flag(hull_statics_mp), appended once whenever hull
+    // statics are present - this world carries the defaulted-false flag) =
+    // +9 total. Hull-less worlds keep the pinned layout byte-identically.
+    // (The sanctioned scope-marker update family: the part-61 witness pinned
+    // +8; the W-MP2 flag lane extends every hull-static world's vector by one.)
+    assert v1.len() == 44u64
     assert v1[35u64] == 8u64 // pt_n (the cube hull: 8 vertices)
     assert v1[36u64] == 12u64 // face_n (the cube hull: 12 triangles on 6 planes)
     assert v1[37u64] == 9999000u64 // milli(aabb.min.x) = -1.0
@@ -263,6 +268,7 @@ test "rigid hull: state_vec appends exactly eight lanes per hull static and none
     assert v1[40u64] == 10001000u64 // milli(aabb.max.x) = +1.0
     assert v1[41u64] == 10001000u64 // milli(aabb.max.y) = +1.0
     assert v1[42u64] == 10001000u64 // milli(aabb.max.z) = +1.0
+    assert v1[43u64] == 0u64 // the W-MP2 flag lane (hull_statics_mp = false)
     // Prefix identity: the hull lanes append AFTER the pinned layout.
     let i = 0u64
     while i < 35u64 {
@@ -483,10 +489,13 @@ test "rigid hull: a far-away hull static leaves stepping bit-identical to the hu
     assert wa.last_contacts == wb.last_contacts
     assert wa.last_substeps == wb.last_substeps
     // state_vec: the hull world's vector is the hull-less world's vector PLUS
-    // the eight appended fingerprint lanes (prefix identity).
+    // the eight appended fingerprint lanes PLUS the W-MP2 flag lane (part 72:
+    // rb_state_flag(hull_statics_mp), appended once per hull-static world;
+    // this control world carries the defaulted-false flag) = +9 (prefix
+    // identity over the shared prefix).
     let va = rigid_state_vec(wa)
     let vb = rigid_state_vec(wb)
-    assert vb.len() == va.len() + 8u64
+    assert vb.len() == va.len() + 9u64
     let i = 0u64
     while i < va.len() {
         assert vb[i] == va[i]
