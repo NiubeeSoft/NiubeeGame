@@ -17933,6 +17933,497 @@ int main(int argc, char **argv) {
     CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MPE4 PCF off restore rc");
     CHECK(nh3d_error_gen() == mpegen0, "MPE error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION MCU (Arc C deepening part 38): MESH-lane CASCADE-uv1 EMI-SLOT
+    // CONSUMPTION - the first slice of the post-R166 gap-list #1 item ("The two
+    // uv1 siblings' MatU upload sites ... ONE upload-site pattern unlocks both
+    // EMI extensions"). THE LANDING: kMesh3dCascUv1Wgsl gains the MatU struct
+    // (kMesh3dWgsl verbatim; fs_mesh_casc_uv1 reads ONLY er/eg/eb) + bindings
+    // 9/10/11 (matu uniform / emi_tex / emi_samp - APPENDED AFTER UvcU@8) +
+    // the emission term (emv = vec3f(er,eg,eb) x emt.rgb sampled at i.uv - the
+    // fs_mesh_binuv1 uv0 convention - BEFORE the shadow block; the output ADDS
+    // emv LAST - the part-36 op order verbatim); the cascade-uv1 draw layout
+    // grows 9 -> TWELVE entries; nh3d_casc_uv1_ensure + nh3d_rebind_casc_uv1
+    // extend IN LOCKSTEP (the entry order MIRRORS THE LAYOUT - the R143
+    // silent-wrong class); THE CRUX vs part-36: nh3d_draw_mesh_casc_uv1 gains
+    // a NEW MatU upload site (the nh3d_draw_mesh_slot Round-134 shape verbatim,
+    // MINUS the camera extraction - cam* rides zero, the stage reads ONLY
+    // er/eg/eb and the main path's non-PBR branches leave mcam zero the same
+    // way); the cascade-uv1 group's EXISTING slot-rebuild participation (the
+    // NINTH out-pointer ncu0, part-20) becomes REAL slot-view participation
+    // (the extended rebind helper recaptures the EMI view/sampler LIVE - NO
+    // signature change). NO new public symbol / NO new gate (the part-11
+    // WHITE-DEFAULT DEGENERACY neutrality mechanism: the zero-default emission
+    // factors reduce emv to 0.0 IEEE-exactly - x + 0.0 == x for every
+    // non-negative x, and the cascade-uv1 output is never -0.0; the white-
+    // default EMI texel reduces the multiply to emv even with non-zero factors
+    // - NEUTRALITY MEASURED via the full-suite pre/post byte-diff, the
+    // part-36/37 precedent for this exact class).
+    // THE CARRIER: the stride-60 receiver quad (camera-facing, zc=-6, half
+    // 2.5, normal +Z) with uv0 AND uv1 BOTH on the GRAY atlas tile 2 (the
+    // add_quad tile-2 mapping verbatim - the gated base sample reads the SAME
+    // gray texel whichever arm fires; the EMI witness does not depend on the
+    // base routing - BPX/BCA own that discrimination) + the presence flag 1.0
+    // under the standing 60-degree VP. THE ROUTING: PBR OFF + MRT OFF + USER
+    // OFF + base_tex_uv1 ON + cascade ON -> nh3d_draw_mesh_uv1's base-only
+    // branch routes through nh3d_draw_mesh_casc_uv1 (the part-20 composition).
+    // Schedule: MCU0 hygiene (counter baseline + gi passthrough + the
+    // light/bias/volume reset - the volume setter clears BOTH slots' maps
+    // all-lit + the FULL default material/routing state + ALL FOUR slot kinds
+    // cleared to the white default + the cascade/PCF/MRT/USER knobs defensively
+    // OFF + the slot uv1 routes clear) + the stride-32 MATUB FLUSH draw (the
+    // binary lane uploads matub with ZERO emission - so the tooth-B mutation
+    // "remove the helper's MatU upload" makes the ISO frame read BLACK instead
+    // of a stale prior-section value; the flush also decouples the section from
+    // prior-section material state) + the red EMI upload + emission E. LANE-
+    // LIVENESS NOTE (the MCE contrast): unlike the stride-32 cascade lane (never
+    // ensured before MCE), the cascade-uv1 lane IS ALREADY LIVE by MCU (section
+    // BCA ensured it) - so the MCU0 red upload rides the EXISTING ncu0 slot-
+    // rebuild site (white->red recapture through nh3d_rebind_casc_uv1's LIVE
+    // view read), making MCU a REBUILD-PATH witness by construction; the
+    // creation-time capture branch stays covered symmetrically (a
+    // lane-not-live run creates at the first cascade-ON draw, capturing the
+    // CURRENT view - the MCE0 shape). MCU1 ISO multiply discrimination (factor
+    // x red texel = (100,0,0) EXACT - a bare-texel pass-through reads
+    // (255,0,0), a bare-factor no-sample path reads (100,50,25)) + determinism
+    // + the zero-factor neutrality leg (emission 0 + red EMI set reads BLACK
+    // EXACTLY - the pre-part-38 degeneracy preserved); MCU2 REBUILD
+    // PARTICIPATION teeth (the red->green swap + the clear-to-white WHILE the
+    // cascade-uv1 lane is live - the stale-capture class fires: a missing EMI
+    // recapture in the rebind helper keeps the OLD view and reads the previous
+    // texel's bytes); MCU3 PIN (cascade ON reads (228,128,128) EXACT = texel +
+    // emv; cascade OFF falls through to binuv1 reading (164,64,64) EXACT =
+    // 0.5 x texel + emv - the binary stage's factor composition; the framediff
+    // > 0 pins the routing); MCU4 terminal hygiene. Runs LAST (after MPE).
+    // TEETH (mutation checks, fired + reverted during the arc - recorded here
+    // per the house discipline): (A) the WGSL's "+ emv" removed -> MCU1a's
+    // (100,0,0) assertion fires (the ISO frame reads BLACK); (B) the draw
+    // helper's MatU upload site removed -> MCU1a's assertion fires (the flush
+    // left matub's emission at zero, so the stale-zero read is BLACK); (C) the
+    // bind-group entry order broken (emi_samp captured at binding 10, emi_tex
+    // at binding 11 - the type mismatch) -> the ensure/rebind's CreateBindGroup
+    // fails validation -> MCU1's draw rc CHECK fires (the R117 counter-gate
+    // class; the R165 TEETH-C proved this lane family aborts the process on the
+    // type mismatch - exit 134 SIGABRT). WIN/LINUX STATUS: NONE - the landing
+    // is internal-only (no public symbol/signature changes; host.m/host_linux.c/
+    // host_win.c/host.blood/package.blood carry NO change - the R102/R104
+    // audits are vacuous here, the part-17..37 finding generalized).
+    // ========================================================================
+
+    // MCU0. hygiene: counter baseline + gi passthrough + the light/bias/volume
+    // reset (the volume setter's invalidation policy clears BOTH slots' maps -
+    // binary + cascade - all-lit; NO caster renders during MCU, so the maps
+    // stay all-lit through the PIN leg) + the FULL default material/routing
+    // state + ALL FOUR slot kinds cleared to the white default + the cascade/
+    // PCF/MRT/USER knobs defensively OFF + the slot uv1 routes clear +
+    // base_tex_uv1 explicitly OFF.
+    int mcugen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mculight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mculight0) == 0, "MCU0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MCU0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MCU0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCU0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCU0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCU0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MCU0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MCU0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCU0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MCU0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCU0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCU0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCU0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCU0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCU0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCU0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MCU0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MCU0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCU0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MCU0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "MCU0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCU0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCU0 EMI route clear rc");
+
+    // The carrier geometry: the stride-60 receiver quad (camera-facing, zc=-6,
+    // half 2.5, normal +Z) with uv0 AND uv1 BOTH on the GRAY atlas tile 2 (the
+    // add_quad tile-2 mapping verbatim - tu=0.25 tv=0.25 du=0.125) + the
+    // presence flag 1.0 (the per-draw gate passes). Single-mesh uv1 draw form
+    // (the BPX convention).
+    static float mcuverts[4 * 15];
+    static uint16_t mcuidx[6] = { 0, 1, 2, 0, 2, 3 };
+    {
+        static const float xs[4] = { -2.5f, 2.5f, 2.5f, -2.5f };
+        static const float ys[4] = { -2.5f, -2.5f, 2.5f, 2.5f };
+        static const float us[4] = { 0.25f, 0.375f, 0.375f, 0.25f };
+        static const float vs[4] = { 0.25f, 0.25f, 0.375f, 0.375f };
+        for (int k = 0; k < 4; k++) {
+            float *p = mcuverts + k * 15;
+            p[0] = xs[k]; p[1] = ys[k]; p[2] = -6.0f;
+            p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;               // nrm +Z
+            p[6] = us[k]; p[7] = vs[k];                           // uv0 -> GRAY tile
+            p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+            p[12] = us[k]; p[13] = vs[k];                         // uv1 -> GRAY tile
+            p[14] = 1.0f;                                         // presence flag
+        }
+    }
+    // The matub-flush geometry: the stride-32 twin (the add_quad tile-2 shape
+    // verbatim - the MCE carrier) drawn once through the BINARY lane with ZERO
+    // emission, so the shared g_3d_matub carries a known zero-emission state
+    // before the ISO legs (the tooth-B defense below).
+    static float mcuflv[4 * 8];
+    static uint16_t mcufli[6];
+    add_quad(mcuflv, mcufli, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mcufvo[1] = { 0 }, mcufvn[1] = { 4 };
+    const uint64_t mcufio[1] = { 0 }, mcufin[1] = { 6 };
+    static float mcuvp[16];
+    perspective(mcuvp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mculightZ[3] = { 0.0f, 0.0f, 0.0f };      // the pure-factor readout light (lam = 0)
+    // The emission factor triplet E = (100,50,25)/255 (every product lands on
+    // an integer byte - no .5 quantization boundary within 0.2 of any assert -
+    // the MCE/MPE shape verbatim).
+    static const float mcuE[3] = { 100.0f / 255.0f, 50.0f / 255.0f, 25.0f / 255.0f };
+    // The uniform 4x4 RED + GREEN EMI textures (every texel (255,0,0,255) /
+    // (0,255,0,255) - the filtering-inert uniform carriers; the MCE shape).
+    static uint8_t mcured[4 * 4 * 4];
+    static uint8_t mcugreen[4 * 4 * 4];
+    {
+        for (int t = 0; t < 16; t++) {
+            mcured[t * 4 + 0] = 255;   mcured[t * 4 + 1] = 0;   mcured[t * 4 + 2] = 0;   mcured[t * 4 + 3] = 255;
+            mcugreen[t * 4 + 0] = 0;   mcugreen[t * 4 + 1] = 255;   mcugreen[t * 4 + 2] = 0;   mcugreen[t * 4 + 3] = 255;
+        }
+    }
+    // The render+composite+copy cycle macro (the MCE_FRAME discipline over the
+    // uv1 draw entry; the light is the fixed pure-factor readout (0,0,0); the
+    // ambient rides the parameter - 0.0 isolates emv on the ISO legs, 1.0 feeds
+    // the PIN leg's albedo term).
+    #define MCU_FRAME(label, amb, frame) \
+        do { \
+            CHECK(nh_draw_mesh_uv1_3d(mcuverts, 4, mcuidx, 6, mcuvp, mculightZ, (amb), 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MCU0 cont.: the matub flush (the binary-lane stride-32 draw with ZERO
+    // emission - the unconditional Round-134 upload leaves matub's er/eg/eb at
+    // 0.0, so a mutated-away upload site in the uv1 helper reads BLACK on the
+    // ISO legs instead of a stale prior-section value) + the red EMI upload +
+    // the emission factor E. The cascade-uv1 lane is ALREADY LIVE (section BCA
+    // ensured it), so the kind-3 swap rides the EXISTING ncu0 slot-rebuild site
+    // (white->red recapture through nh3d_rebind_casc_uv1's LIVE view read - the
+    // REBUILD-PATH witness, the MPE note's shape).
+    CHECK(nh3d_draw_mesh_list_3d(mcuflv, 4, mcufli, 6, mcufvo, mcufvn, mcufio, mcufin, 1, mcuvp, mculightZ, 0.0f, 1) == 0, "MCU0 matub flush draw rc");
+    CHECK(nh3d_set_material_emission_3d(mcuE[0], mcuE[1], mcuE[2]) == 0, "MCU0 emission E rc");
+    CHECK(nh3d_set_slot_texture_3d(3, mcured, 4, 4) == 0, "MCU0 red EMI upload rc (pre-knob)");
+
+    // MCU1. ISO legs (the emv isolation: ambient 0.0 + light (0,0,0) -> the
+    // albedo term vanishes -> out = emv EXACTLY; the range selection + crossfade
+    // run over the all-lit maps but their factor multiplies zero -
+    // routing-independent, the MCE pure-factor-readout convention).
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "MCU1 base route ON rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCU1 cascade ON rc");
+    // (a) MULTIPLY DISCRIMINATION: factor E x red texel -> (100,0,0) EXACTLY.
+    // The THREE candidate paths separate: the CORRECT multiply reads (100,0,0);
+    // a BARE-TEXEL pass-through (emv = emt.rgb, no factor) reads (255,0,0) -
+    // the RED-channel assertion fires; a BARE-FACTOR path (no sample at all)
+    // reads (100,50,25) - the GREEN/BLUE assertions fire.
+    static uint8_t mcuf1a[W * H * 4];
+    MCU_FRAME("MCU1-iso-red", 0.0f, mcuf1a);
+    CHECK(UPXC(mcuf1a, 32, 32, 2) == 100 && UPXC(mcuf1a, 32, 32, 1) == 0 && UPXC(mcuf1a, 32, 32, 0) == 0,
+          "MCU1 ISO multiply: out = factor x red texel = (100,0,0) EXACTLY (bare-texel reads 255; bare-factor reads (100,50,25))");
+    // (b) DETERMINISM: the re-render is byte-identical.
+    static uint8_t mcuf1b[W * H * 4];
+    MCU_FRAME("MCU1-det", 0.0f, mcuf1b);
+    int mcu1d = 0;
+    for (size_t k = 0; k < sizeof(mcuf1a); k++) { if (mcuf1a[k] != mcuf1b[k]) mcu1d++; }
+    printf("[hdcheck] MCU1 determinism framediff=%d\n", mcu1d);
+    CHECK(mcu1d == 0, "MCU1 determinism: re-render byte-identical");
+    // (c) ZERO-FACTOR NEUTRALITY: emission 0 + the red EMI STILL uploaded ->
+    // out = BLACK EXACTLY (the zero-default degeneracy that keeps every
+    // existing render byte-identical - the pre-part-38 stage read the same
+    // black in this state).
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCU1 emission zero rc");
+    static uint8_t mcuf1c[W * H * 4];
+    MCU_FRAME("MCU1-zeroE", 0.0f, mcuf1c);
+    CHECK(UPXC(mcuf1c, 32, 32, 2) == 0 && UPXC(mcuf1c, 32, 32, 1) == 0 && UPXC(mcuf1c, 32, 32, 0) == 0,
+          "MCU1 zero-factor neutrality: emission 0 + red EMI set reads BLACK EXACTLY (the pre-part-38 degeneracy preserved)");
+    CHECK(nh3d_set_material_emission_3d(mcuE[0], mcuE[1], mcuE[2]) == 0, "MCU1 emission E restore rc");
+
+    // MCU2. REBUILD PARTICIPATION teeth (the rebind-helper discipline): the
+    // kind-3 swaps run WHILE the cascade-uv1 lane is LIVE (g_3d_cascuv1_bg
+    // created by section BCA), so every swap MUST recapture the group's
+    // binding-10 EMI view through the EXISTING ncu0 nh3d_slot_rebuild site
+    // (nh3d_rebind_casc_uv1 reads the view global LIVE after the caller's swap
+    // - part 38 made this site REAL slot-view participation). (a) red -> green:
+    // the frame reads (0,50,0); a stale RED capture reads (100,0,0) - the
+    // assertion fires.
+    CHECK(nh3d_set_slot_texture_3d(3, mcugreen, 4, 4) == 0, "MCU2 green EMI swap rc (cascade-uv1 lane live)");
+    static uint8_t mcuf2a[W * H * 4];
+    MCU_FRAME("MCU2-green", 0.0f, mcuf2a);
+    CHECK(UPXC(mcuf2a, 32, 32, 1) == 50 && UPXC(mcuf2a, 32, 32, 2) == 0 && UPXC(mcuf2a, 32, 32, 0) == 0,
+          "MCU2 rebuild teeth: green swap reads (0,50,0) EXACTLY (a stale RED capture would read (100,0,0))");
+    // (b) clear-to-white: the frame reads (100,50,25); a stale GREEN capture
+    // reads (0,50,0) - the assertion fires.
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCU2 EMI clear-to-white rc (cascade-uv1 lane live)");
+    static uint8_t mcuf2b[W * H * 4];
+    MCU_FRAME("MCU2-white", 0.0f, mcuf2b);
+    CHECK(UPXC(mcuf2b, 32, 32, 2) == 100 && UPXC(mcuf2b, 32, 32, 1) == 50 && UPXC(mcuf2b, 32, 32, 0) == 25,
+          "MCU2 rebuild teeth: white-default clear reads (100,50,25) EXACTLY (a stale GREEN capture would read (0,50,0))");
+    // (c) red re-upload (the symmetry leg - repeated swaps stay coherent).
+    CHECK(nh3d_set_slot_texture_3d(3, mcured, 4, 4) == 0, "MCU2 red EMI re-upload rc");
+    static uint8_t mcuf2c[W * H * 4];
+    MCU_FRAME("MCU2-red2", 0.0f, mcuf2c);
+    CHECK(UPXC(mcuf2c, 32, 32, 2) == 100 && UPXC(mcuf2c, 32, 32, 1) == 0 && UPXC(mcuf2c, 32, 32, 0) == 0,
+          "MCU2 rebuild symmetry: red re-upload reads (100,0,0) EXACTLY");
+
+    // MCU3. PIN (the stage-routing discrimination): albedo factor 0.5 +
+    // ambient 1.0 + light (0,0,0) over the all-lit maps (sh = 1.0 EXACT - every
+    // range's comparison samples the cleared 1.0 depth). The CASCADE-uv1 STAGE
+    // reads texel x sh + emv (NO albedo-factor composition - the documented
+    // deferral) = (128+100, 128, 128) = (228,128,128); the BINUV1 FALL-THROUGH
+    // composes the factor: 0.5 x texel x sh + emv = (64+100, 64, 64) =
+    // (164,64,64). A fall-through to binuv1 under cascade ON would read the
+    // BINUV1 bytes AND collapse the framediff to 0 - both assertions fire.
+    CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCU3 albedo factor 0.5 rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCU3 cascade ON rc");
+    static uint8_t mcuf3a[W * H * 4];
+    MCU_FRAME("MCU3-pin-on", 1.0f, mcuf3a);
+    CHECK(UPXC(mcuf3a, 32, 32, 2) == 228 && UPXC(mcuf3a, 32, 32, 1) == 128 && UPXC(mcuf3a, 32, 32, 0) == 128,
+          "MCU3 PIN cascade ON: out = texel x 1 + emv = (228,128,128) EXACTLY (a binuv1 fall-through reads (164,64,64))");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCU3 cascade OFF rc");
+    static uint8_t mcuf3b[W * H * 4];
+    MCU_FRAME("MCU3-pin-off", 1.0f, mcuf3b);
+    CHECK(UPXC(mcuf3b, 32, 32, 2) == 164 && UPXC(mcuf3b, 32, 32, 1) == 64 && UPXC(mcuf3b, 32, 32, 0) == 64,
+          "MCU3 PIN binuv1 OFF: out = 0.5 x texel x 1 + emv = (164,64,64) EXACTLY (the binary stage's factor composition - unchanged behavior)");
+    int mcu3d = 0;
+    for (size_t k = 0; k < sizeof(mcuf3a); k++) { if (mcuf3a[k] != mcuf3b[k]) mcu3d++; }
+    printf("[hdcheck] MCU3 pin cascade-on-vs-off framediff=%d\n", mcu3d);
+    CHECK(mcu3d > 0, "MCU3 PIN: the cascade-ON frame DIFFERS from the cascade-OFF frame (the draw routed through fs_mesh_casc_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCU3 cascade ON restore rc");
+
+    // ---- MCU4. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob/route defaults back + ALL FOUR slot kinds cleared to the
+    // white default + the counter STILL at the MCU0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCU4 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCU4 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCU4 unlit off restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCU4 EMI clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCU4 MR clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCU4 NRM clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCU4 OCC clear restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCU4 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCU4 PCF off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCU4 base_tex_uv1 OFF restore rc");
+    CHECK(nh3d_error_gen() == mcugen0, "MCU error counter unchanged across the whole section");
+
+    // ========================================================================
+    // SECTION MPU (Arc C deepening part 38): MESH-lane PCF-uv1 EMI-SLOT
+    // CONSUMPTION - the second slice of the post-R166 gap-list #1 item (the ONE
+    // upload-site pattern applied to the SECOND sibling). THE LANDING:
+    // kMesh3dPcfUv1Wgsl gains the MatU struct (kMesh3dWgsl verbatim;
+    // fs_mesh_pcf_uv1 reads ONLY er/eg/eb) + bindings 8/9/10 (matu uniform /
+    // emi_tex / emi_samp - APPENDED AFTER UvcU@7) + the emission term (emv =
+    // vec3f(er,eg,eb) x emt.rgb sampled at i.uv BEFORE the tap loop; the output
+    // ADDS emv LAST - the part-37 op order verbatim); the PCF-uv1 draw layout
+    // grows 8 -> ELEVEN entries; nh3d_pcf_uv1_ensure + nh3d_rebind_pcf_uv1
+    // extend IN LOCKSTEP (the entry order MIRRORS THE LAYOUT - the R143
+    // silent-wrong class); nh3d_draw_mesh_pcf_uv1 gains the SAME NEW MatU
+    // upload site as MCU's sibling (cam* rides zero); the PCF-uv1 group's
+    // EXISTING slot-rebuild participation (the EIGHTH out-pointer npc0,
+    // part-19) becomes REAL slot-view participation (NO signature change). NO
+    // new public symbol / NO new gate (the part-11 WHITE-DEFAULT DEGENERACY
+    // neutrality mechanism - the MCU header's rationale verbatim). THE CARRIER:
+    // the MCU stride-60 receiver quad verbatim (mpu-prefixed copies). THE
+    // ROUTING: PBR OFF + MRT OFF + USER OFF + base_tex_uv1 ON + cascade OFF +
+    // PCF ON -> nh3d_draw_mesh_uv1's base-only branch routes through
+    // nh3d_draw_mesh_pcf_uv1 (the part-19 composition). Schedule: MPU0 hygiene
+    // (the MCU0 shape + the cascade knob defensively OFF so the PCF branch
+    // owns the routing) + the matub flush + the red EMI upload + emission E.
+    // LANE-LIVENESS NOTE: the PCF-uv1 lane IS ALREADY LIVE by MPU (section BPX
+    // ensured it) - the MPU0 red upload rides the EXISTING npc0 slot-rebuild
+    // site (the REBUILD-PATH witness, the MCU note's shape). MPU1 ISO multiply
+    // discrimination + determinism + the zero-factor neutrality leg; MPU2
+    // REBUILD PARTICIPATION teeth (the red->green swap + the clear-to-white);
+    // MPU3 PIN (PCF ON reads (228,128,128) EXACT = texel + emv; PCF OFF falls
+    // through to binuv1 reading (164,64,64) EXACT; the framediff > 0 pins the
+    // routing); MPU4 terminal hygiene. Runs LAST (after MCU). TEETH: the MCU
+    // battery's three cruxes apply to THIS sibling's strings/helpers too ((A)
+    // the WGSL's "+ emv" removed; (B) the draw helper's MatU upload removed -
+    // the flush makes the stale read BLACK; (C) the bind-group entry order
+    // broken - the counter-gate/rc class). WIN/LINUX STATUS: NONE - the
+    // internal-only landing (the MCU header's status verbatim).
+    // ========================================================================
+
+    // MPU0. hygiene: the MCU0 shape (counter baseline + gi passthrough + the
+    // light/bias/volume reset + the FULL default material/routing state + ALL
+    // FOUR slot kinds cleared + the cascade/PCF/MRT/USER knobs defensively OFF +
+    // the slot uv1 routes clear + base_tex_uv1 explicitly OFF).
+    int mpugen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mpulight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mpulight0) == 0, "MPU0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MPU0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MPU0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MPU0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MPU0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MPU0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MPU0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MPU0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MPU0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MPU0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MPU0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MPU0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MPU0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MPU0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MPU0 cascade off defensive rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MPU0 PCF off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MPU0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MPU0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MPU0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MPU0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "MPU0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MPU0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MPU0 EMI route clear rc");
+
+    // The carrier geometry: the MCU stride-60 receiver quad verbatim (mpu-
+    // prefixed copies - the isolated-source-string discipline mirrored at the
+    // witness level).
+    static float mpuverts[4 * 15];
+    static uint16_t mpuidx[6] = { 0, 1, 2, 0, 2, 3 };
+    {
+        static const float xs[4] = { -2.5f, 2.5f, 2.5f, -2.5f };
+        static const float ys[4] = { -2.5f, -2.5f, 2.5f, 2.5f };
+        static const float us[4] = { 0.25f, 0.375f, 0.375f, 0.25f };
+        static const float vs[4] = { 0.25f, 0.25f, 0.375f, 0.375f };
+        for (int k = 0; k < 4; k++) {
+            float *p = mpuverts + k * 15;
+            p[0] = xs[k]; p[1] = ys[k]; p[2] = -6.0f;
+            p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;               // nrm +Z
+            p[6] = us[k]; p[7] = vs[k];                           // uv0 -> GRAY tile
+            p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+            p[12] = us[k]; p[13] = vs[k];                         // uv1 -> GRAY tile
+            p[14] = 1.0f;                                         // presence flag
+        }
+    }
+    // The matub-flush geometry: the MCU stride-32 twin verbatim.
+    static float mpufbv[4 * 8];
+    static uint16_t mpufbi[6];
+    add_quad(mpufbv, mpufbi, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mpufvo[1] = { 0 }, mpufvn[1] = { 4 };
+    const uint64_t mpufio[1] = { 0 }, mpufin[1] = { 6 };
+    static float mpuvp[16];
+    perspective(mpuvp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mpulightZ[3] = { 0.0f, 0.0f, 0.0f };      // the pure-factor readout light (lam = 0)
+    // The emission factor triplet E + the uniform 4x4 RED/GREEN EMI textures
+    // (the MCU shapes verbatim).
+    static const float mpuE[3] = { 100.0f / 255.0f, 50.0f / 255.0f, 25.0f / 255.0f };
+    static uint8_t mpured[4 * 4 * 4];
+    static uint8_t mpgreen[4 * 4 * 4];
+    {
+        for (int t = 0; t < 16; t++) {
+            mpured[t * 4 + 0] = 255;   mpured[t * 4 + 1] = 0;   mpured[t * 4 + 2] = 0;   mpured[t * 4 + 3] = 255;
+            mpgreen[t * 4 + 0] = 0;   mpgreen[t * 4 + 1] = 255;   mpgreen[t * 4 + 2] = 0;   mpgreen[t * 4 + 3] = 255;
+        }
+    }
+    // The render+composite+copy cycle macro (the MCU_FRAME discipline over the
+    // uv1 draw entry).
+    #define MPU_FRAME(label, amb, frame) \
+        do { \
+            CHECK(nh_draw_mesh_uv1_3d(mpuverts, 4, mpuidx, 6, mpuvp, mpulightZ, (amb), 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MPU0 cont.: the matub flush (the MCU0 cont.'s rationale verbatim) + the
+    // red EMI upload + the emission factor E. The PCF-uv1 lane is ALREADY LIVE
+    // (section BPX ensured it), so the kind-3 swap rides the EXISTING npc0
+    // slot-rebuild site (the REBUILD-PATH witness).
+    CHECK(nh3d_draw_mesh_list_3d(mpufbv, 4, mpufbi, 6, mpufvo, mpufvn, mpufio, mpufin, 1, mpuvp, mpulightZ, 0.0f, 1) == 0, "MPU0 matub flush draw rc");
+    CHECK(nh3d_set_material_emission_3d(mpuE[0], mpuE[1], mpuE[2]) == 0, "MPU0 emission E rc");
+    CHECK(nh3d_set_slot_texture_3d(3, mpured, 4, 4) == 0, "MPU0 red EMI upload rc (pre-knob)");
+
+    // MPU1. ISO legs (the emv isolation: ambient 0.0 + light (0,0,0) -> the
+    // albedo term vanishes -> out = emv EXACTLY; the tap loop runs over the
+    // all-lit maps but its factor multiplies zero - routing-independent).
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "MPU1 base route ON rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MPU1 PCF ON r=2 rc");
+    // (a) MULTIPLY DISCRIMINATION: factor E x red texel -> (100,0,0) EXACTLY
+    // (the MCU1a discrimination battery verbatim).
+    static uint8_t mpuf1a[W * H * 4];
+    MPU_FRAME("MPU1-iso-red", 0.0f, mpuf1a);
+    CHECK(UPXC(mpuf1a, 32, 32, 2) == 100 && UPXC(mpuf1a, 32, 32, 1) == 0 && UPXC(mpuf1a, 32, 32, 0) == 0,
+          "MPU1 ISO multiply: out = factor x red texel = (100,0,0) EXACTLY (bare-texel reads 255; bare-factor reads (100,50,25))");
+    // (b) DETERMINISM: the re-render is byte-identical.
+    static uint8_t mpuf1b[W * H * 4];
+    MPU_FRAME("MPU1-det", 0.0f, mpuf1b);
+    int mpu1d = 0;
+    for (size_t k = 0; k < sizeof(mpuf1a); k++) { if (mpuf1a[k] != mpuf1b[k]) mpu1d++; }
+    printf("[hdcheck] MPU1 determinism framediff=%d\n", mpu1d);
+    CHECK(mpu1d == 0, "MPU1 determinism: re-render byte-identical");
+    // (c) ZERO-FACTOR NEUTRALITY: emission 0 + the red EMI STILL uploaded ->
+    // out = BLACK EXACTLY (the pre-part-38 degeneracy preserved).
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MPU1 emission zero rc");
+    static uint8_t mpuf1c[W * H * 4];
+    MPU_FRAME("MPU1-zeroE", 0.0f, mpuf1c);
+    CHECK(UPXC(mpuf1c, 32, 32, 2) == 0 && UPXC(mpuf1c, 32, 32, 1) == 0 && UPXC(mpuf1c, 32, 32, 0) == 0,
+          "MPU1 zero-factor neutrality: emission 0 + red EMI set reads BLACK EXACTLY (the pre-part-38 degeneracy preserved)");
+    CHECK(nh3d_set_material_emission_3d(mpuE[0], mpuE[1], mpuE[2]) == 0, "MPU1 emission E restore rc");
+
+    // MPU2. REBUILD PARTICIPATION teeth (the MCU2 battery verbatim over the
+    // EXISTING npc0 site - part 38 made it REAL slot-view participation).
+    CHECK(nh3d_set_slot_texture_3d(3, mpgreen, 4, 4) == 0, "MPU2 green EMI swap rc (PCF-uv1 lane live)");
+    static uint8_t mpuf2a[W * H * 4];
+    MPU_FRAME("MPU2-green", 0.0f, mpuf2a);
+    CHECK(UPXC(mpuf2a, 32, 32, 1) == 50 && UPXC(mpuf2a, 32, 32, 2) == 0 && UPXC(mpuf2a, 32, 32, 0) == 0,
+          "MPU2 rebuild teeth: green swap reads (0,50,0) EXACTLY (a stale RED capture would read (100,0,0))");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MPU2 EMI clear-to-white rc (PCF-uv1 lane live)");
+    static uint8_t mpuf2b[W * H * 4];
+    MPU_FRAME("MPU2-white", 0.0f, mpuf2b);
+    CHECK(UPXC(mpuf2b, 32, 32, 2) == 100 && UPXC(mpuf2b, 32, 32, 1) == 50 && UPXC(mpuf2b, 32, 32, 0) == 25,
+          "MPU2 rebuild teeth: white-default clear reads (100,50,25) EXACTLY (a stale GREEN capture would read (0,50,0))");
+    CHECK(nh3d_set_slot_texture_3d(3, mpured, 4, 4) == 0, "MPU2 red EMI re-upload rc");
+    static uint8_t mpuf2c[W * H * 4];
+    MPU_FRAME("MPU2-red2", 0.0f, mpuf2c);
+    CHECK(UPXC(mpuf2c, 32, 32, 2) == 100 && UPXC(mpuf2c, 32, 32, 1) == 0 && UPXC(mpuf2c, 32, 32, 0) == 0,
+          "MPU2 rebuild symmetry: red re-upload reads (100,0,0) EXACTLY");
+
+    // MPU3. PIN (the MCU3 battery verbatim over the PCF knob): albedo factor
+    // 0.5 + ambient 1.0 + light (0,0,0) over the all-lit maps (sh = 1.0 EXACT -
+    // every tap compares against the cleared 1.0 depth). The PCF-uv1 STAGE
+    // reads texel x sh + emv (NO albedo-factor composition - the documented
+    // deferral) = (228,128,128); the BINUV1 FALL-THROUGH composes the factor =
+    // (164,64,64). A fall-through to binuv1 under PCF ON would read the BINUV1
+    // bytes AND collapse the framediff to 0 - both assertions fire.
+    CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MPU3 albedo factor 0.5 rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MPU3 PCF ON rc");
+    static uint8_t mpuf3a[W * H * 4];
+    MPU_FRAME("MPU3-pin-on", 1.0f, mpuf3a);
+    CHECK(UPXC(mpuf3a, 32, 32, 2) == 228 && UPXC(mpuf3a, 32, 32, 1) == 128 && UPXC(mpuf3a, 32, 32, 0) == 128,
+          "MPU3 PIN PCF ON: out = texel x 1 + emv = (228,128,128) EXACTLY (a binuv1 fall-through reads (164,64,64))");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MPU3 PCF OFF rc");
+    static uint8_t mpuf3b[W * H * 4];
+    MPU_FRAME("MPU3-pin-off", 1.0f, mpuf3b);
+    CHECK(UPXC(mpuf3b, 32, 32, 2) == 164 && UPXC(mpuf3b, 32, 32, 1) == 64 && UPXC(mpuf3b, 32, 32, 0) == 64,
+          "MPU3 PIN binuv1 OFF: out = 0.5 x texel x 1 + emv = (164,64,64) EXACTLY (the binary stage's factor composition - unchanged behavior)");
+    int mpu3d = 0;
+    for (size_t k = 0; k < sizeof(mpuf3a); k++) { if (mpuf3a[k] != mpuf3b[k]) mpu3d++; }
+    printf("[hdcheck] MPU3 pin pcf-on-vs-off framediff=%d\n", mpu3d);
+    CHECK(mpu3d > 0, "MPU3 PIN: the PCF-ON frame DIFFERS from the PCF-OFF frame (the draw routed through fs_mesh_pcf_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MPU3 PCF ON restore rc");
+
+    // ---- MPU4. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The MCU4 battery verbatim (mpu-prefixed).
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MPU4 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MPU4 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MPU4 unlit off restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MPU4 EMI clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MPU4 MR clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MPU4 NRM clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MPU4 OCC clear restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MPU4 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MPU4 PCF off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MPU4 base_tex_uv1 OFF restore rc");
+    CHECK(nh3d_error_gen() == mpugen0, "MPU error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

@@ -1806,13 +1806,16 @@ int nh3d_set_material_alpha(const Nh3dHost *h, float alpha);
 // Arc C deepening part 36 (see the ARC-C-DEEPENING-PART-36 section at the
 // file's end); the MESH lane's stride-32 PCF stage (fs_mesh_pcf) landed EMI
 // consumption in Arc C deepening part 37 (see the ARC-C-DEEPENING-PART-37
-// section at the file's end). STILL DEFERRED post-part-37: the mesh lane's
-// PCF-uv1 sibling (fs_mesh_pcf_uv1 - its draw helper uploads NO MatU today,
-// the casc_uv1 deferral shape) + the cascade uv1 sibling (fs_mesh_casc_uv1)
-// slot consumption, OCC/MR/NRM consumption on every previously-deferred lane,
-// and the albedo-factor composition on the mesh cascade/PCF stages (their
-// MatU ar/ag/ab stay IGNORED - landing them would change existing renders
-// whose albedo factor differs from white).
+// section at the file's end); BOTH mesh-lane uv1 siblings (fs_mesh_pcf_uv1 +
+// fs_mesh_casc_uv1) landed EMI consumption in Arc C deepening part 38 (see the
+// ARC-C-DEEPENING-PART-38 section at the file's end - the shared MatU upload
+// site unlocked both). STILL DEFERRED post-part-38: OCC/MR/NRM consumption on
+// every previously-deferred lane, the gated uv1 EMI sampling (the UvcU emi_uv1
+// flag stays unused - the uv1 siblings' EMI samples ride uv0, the fs_mesh_
+// binuv1 convention), and the albedo-factor composition on the mesh
+// cascade/PCF stages incl. their uv1 siblings (their MatU ar/ag/ab stay
+// IGNORED - landing them would change existing renders whose albedo factor
+// differs from white).
 //
 // PRE-VERIFICATION RECORD (the standalone real-Metal probe, /tmp throwaway -
 // deleted after landing): (a) the 10-entry layout + bind groups + pipelines on
@@ -5426,5 +5429,102 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // (output-changing for non-white factors - needs its own neutrality design);
 // per-slot sampler application; multi-material per-draw binding.
 // Single-threaded-main assumption matches the module.
+
+// ---- ARC C DEEPENING PART 38: MESH-lane uv1-SIBLING EMI-SLOT CONSUMPTION ----
+// The capability this section lands: BOTH mesh-lane uv1 siblings - the PCF-uv1
+// stage (fs_mesh_pcf_uv1, kMesh3dPcfUv1Wgsl) AND the cascade-uv1 stage
+// (fs_mesh_casc_uv1, kMesh3dCascUv1Wgsl) - now CONSUME the EMI slot texture.
+// This closes the post-R166 gap-list #1 item ("The two uv1 siblings' MatU
+// upload sites ... ONE upload-site pattern unlocks both EMI extensions"): the
+// part-36/37 stride-32 landings deferred these siblings because their DEDICATED
+// draw helpers upload NO MatU (unlike nh3d_draw_mesh_slot's unconditional
+// Round-134 upload); part 38 adds the shared upload site to BOTH helpers and
+// extends both dedicated layouts in lockstep.
+//
+// THE LANDING (the part-36/37 extension pattern over the uv1 siblings'
+// dedicated resources - ONE pattern, TWO applications):
+//   - WGSL: kMesh3dPcfUv1Wgsl gains the MatU struct (kMesh3dWgsl's verbatim -
+//     the SAME 64B layout; fs_mesh_pcf_uv1 reads ONLY er/eg/eb) + bindings
+//     8/9/10 (matu uniform / emi_tex / emi_samp - APPENDED AFTER UvcU@7 so
+//     every pre-existing binding keeps its number); kMesh3dCascUv1Wgsl gains
+//     the same struct + bindings 9/10/11 (appended after UvcU@8). Both stages
+//     sample emt at i.uv (uv0) BEFORE the shadow block - the fs_mesh_binuv1
+//     convention verbatim (its EMI sample stays on uv0 too) - and ADD emv LAST
+//     (the part-36/37 op order verbatim). The gated uv1 EMI sampling (the
+//     UvcU emi_uv1 flag) stays a SEPARATE feature - documented deferral.
+//   - LAYOUT: the PCF-uv1 layout grows 8 -> ELEVEN entries; the cascade-uv1
+//     layout grows 9 -> TWELVE (MatU uniform F / EMI slot texture Float-2D F /
+//     effective EMI slot sampler Filtering F - the main lane's entry shapes
+//     verbatim). nh3d_pcf_uv1_ensure + nh3d_rebind_pcf_uv1 and
+//     nh3d_casc_uv1_ensure + nh3d_rebind_casc_uv1 extend IN LOCKSTEP (the
+//     entry order MIRRORS THE LAYOUT EXACTLY - the R143 silent-wrong class;
+//     the R165 TEETH-C type-mismatch abort proves the discipline load-bearing
+//     on this lane family).
+//   - RESOURCES / THE NEW UPLOAD SITE: NO new buffers/uniforms - the bind
+//     groups capture the SHARED g_3d_matub (64B), the EMI slot view
+//     (g_3d_slot_emi_view - the white default until a setter replaces it) and
+//     the EFFECTIVE EMI slot sampler (nh3d_eff_slot_samp kind 3). The MatU
+//     buffer + EMI view join both ensures'/rebinds' fail-closed precondition
+//     (the part-36/37 shape). THE CRUX vs part-36/37: the uv1 draw helpers
+//     (nh3d_draw_mesh_pcf_uv1 / nh3d_draw_mesh_casc_uv1) gain a NEW MatU upload
+//     site each - the nh3d_draw_mesh_slot's Round-134 unconditional upload
+//     shape verbatim, MINUS the camera extraction (cam* rides ZERO: the stages
+//     read ONLY er/eg/eb, and the main path's non-PBR branches leave mcam zero
+//     the same way - NO new fail-closed vp_cam refusal on these binary-family
+//     lanes). The ONE upload-site pattern applied twice = the gap item's
+//     "ONE upload-site pattern unlocks both" verdict realized.
+//   - REBUILD PARTICIPATION: NO signature change - BOTH uv1 groups ALREADY rode
+//     nh3d_slot_rebuild (the EIGHTH/NINTH out-pointers npc0/ncu0, part-19/20)
+//     for the stale-atlas-view hygiene; with the extended layouts capturing the
+//     EMI slot view + effective EMI slot sampler, that participation becomes
+//     REAL slot-view participation (a kind-3 swap recaptures them live through
+//     the extended rebind helpers - the part-36/37 precedent). The resize path
+//     (sites 16/17) + the atlas-sampler rebuild (sites 12/13) ALREADY rode the
+//     same helpers and pick up the new handles automatically (ZERO new capture
+//     sites there). NOTE the asymmetry vs part-36: both uv1 lanes are typically
+//     ALREADY LIVE by the time a consumer reaches this code (any earlier
+//     base-only PCF/cascade-ON draw ensures them - sections BPX/BCA), so the
+//     rebuild site is the PRIMARY recapture path for them.
+//   - ROUTING: UNCHANGED - the uv1 base-only routing (PBR OFF + base route +
+//     MRT/USER > cascade > PCF > alpha precedence inside nh3d_draw_mesh_uv1) +
+//     the draw dispatch are untouched.
+//   - KNOB/GATING DESIGN DECISION (the part-36/37 deviation generalized): NO
+//     new gate. The established neutrality mechanism is the part-11 WHITE-
+//     DEFAULT DEGENERACY: the zero-default emission factors reduce emv to 0.0
+//     IEEE-exactly (x + 0.0 == x for every non-negative x - both stages'
+//     outputs are never -0.0: btex/lam/sh >= 0), and the white-default EMI
+//     texel reduces the multiply to emv even when factors are non-zero. A gate
+//     would ripple further than the feature (the part-36 rationale verbatim).
+//     Neutrality is therefore MEASURED (the full-suite pre/post byte-diff), not
+//     gated.
+//   - PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature
+//     changes (internal-only: the WGSL strings + ensure/rebind/draw helpers are
+//     static; the ffi.symbols allowlist is untouched - the part-17..37 finding
+//     generalized). host.m/host_linux.c/host_win.c/host.blood/package.blood
+//     carry NO change.
+//
+// NEUTRALITY (two layers, the part-11/36/37 mechanism): (i) the DEFAULT
+// material state (zero emission) makes emv 0.0 IEEE-exactly on EVERY pixel -
+// the stage output is value-for-value the pre-part-38 body; (ii) the white-
+// default EMI texel reduces the multiply to emv IEEE-exactly even with non-zero
+// factors. Codegen drift is measured, not assumed (the part-11 framediff=0
+// precedent for this exact class): the full host-depth + demo suites run
+// pre/post with a byte-identical result on every PRE-EXISTING witness (witness:
+// scripts/host-depth-check.sh SECTION MCU + SECTION MPU - the new additive
+// discrimination/rebuild/pin legs for both siblings). Static-audit support:
+// every pre-existing uv1 base-only window (sections BV/BW/BPX/BCA/BUC/BD) runs
+// with ZERO emission (the emission setters all sit after those sections and
+// restore to zero), and the EMI slot rides the white default there (every
+// slot-clear restores it), so emv = 0.0 x white = 0.0 on every pre-existing
+// uv1 frame.
+//
+// REMAINING DEFERRALS (re-ranked post-part-38): the gated uv1 EMI sampling
+// (the UvcU emi_uv1 flag - the uv1 siblings + binuv1 all sample EMI on uv0
+// today; routing it through uv1 needs the select() vocabulary the PBR variants
+// own); OCC/MR/NRM consumption on the PCF/cascade stages incl. the uv1
+// siblings; the albedo-factor composition (ar/ag/ab) on the cascade/PCF stages
+// + their uv1 siblings (output-changing for non-white factors - needs its own
+// neutrality design); per-slot sampler application; multi-material per-draw
+// binding. Single-threaded-main assumption matches the module.
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

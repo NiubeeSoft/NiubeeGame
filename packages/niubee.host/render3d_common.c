@@ -280,6 +280,10 @@ static WGPURenderPipeline g_3d_pipe_mrt_uv1;
 // view at binding 3, so it JOINS the resize rebuild list across the three
 // rebuild paths as a NEW capture site) + its OWN 8-byte PCFP uniform buffer
 // (g_3d_pcfuv1_ub - the stride-32 PCF lane's g_3d_pcfub stays untouched).
+// Arc C deepening part 38 grew the layout to ELEVEN entries (the MatU uniform +
+// EMI slot texture/sampler at bindings 8/9/10 - the part-37 stride-32 PCF
+// extension pattern) and added the helper's MatU upload site (cam* rides zero -
+// the stage reads ONLY er/eg/eb).
 // TENTATIVE defs of the part-19 globals the resize path references before the
 // section's real definitions (the skinning-lane tentative-def pattern above;
 // the ready flag merges with its zero-initializer exactly).
@@ -311,6 +315,10 @@ static WGPUBuffer g_3d_pcfuv1_ub;
 // path). TENTATIVE defs of the part-20 globals the resize path references
 // before the section's real definitions (the skinning-lane tentative-def
 // pattern above; the ready flag merges with its zero-initializer exactly).
+// Arc C deepening part 38 grew the layout to TWELVE entries (the MatU uniform +
+// EMI slot texture/sampler at bindings 9/10/11 - the part-36 stride-32 cascade
+// extension pattern) and added the helper's MatU upload site (cam* rides zero -
+// the stage reads ONLY er/eg/eb).
 static int nh3d_casc_uv1_ensure(const Nh3dHost *h);
 static WGPUBindGroup nh3d_rebind_casc_uv1(const Nh3dHost *h, WGPUTextureView v0, WGPUTextureView v1);
 static int nh3d_draw_mesh_casc_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
@@ -5686,10 +5694,17 @@ int nh3d_upload_atlas_chain(const Nh3dHost *h, const uint8_t *px, uint64_t px_le
 // parents).
 // Arc C part 19: the PCF-uv1 variant's DEDICATED group joins as the EIGHTH
 // capture site (skip condition: g_3d_pcf_uv1_ready - a non-live lane keeps its
-// NULL group; it captures NO slot view/sampler - the dedicated 8-entry layout
-// carries none - but it JOINS here for the same stale-atlas-view hygiene every
-// other mesh-lane family enjoys: the rebind helpers recapture the CURRENT
+// NULL group; it captures NO slot view/sampler - the dedicated layout carried
+// none pre-part-38 - but it JOINS here for the same stale-atlas-view hygiene
+// every other mesh-lane family enjoys: the rebind helpers recapture the CURRENT
 // atlas view live, so any slot-state swap leaves no stale capture behind).
+// Arc C deepening part 38 (MESH-lane uv1-sibling EMI consumption): the PCF-uv1
+// group's participation becomes REAL slot-view participation - the extended
+// 11-entry layout now captures the EMI slot view at binding 9 + the effective
+// EMI slot sampler at binding 10, so a kind-3 swap recaptures them live through
+// nh3d_rebind_pcf_uv1 (which reads the view/sampler globals LIVE after the
+// caller's swap - the part-36/37 stride-32 precedent); NO signature change (the
+// site already rode this helper for the atlas sampler).
 // Arc C part 21: the USER+uv1 variant's DEDICATED group joins as the TENTH
 // capture site (skip condition: g_3d_user_uv1_ready - a non-live lane keeps its
 // NULL group; it captures the slot views at bindings 7/8/9 exactly like the
@@ -5747,9 +5762,14 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
     // Arc C part 20: the CASCADE-uv1 variant's DEDICATED bind group joins as
     // the NINTH out-pointer (BOTH slot-0 cascade views passed EXPLICITLY - the
     // sites 11/12 rebind shape; skip condition g_3d_casc_uv1_ready - a non-
-    // live lane keeps its NULL group). The dedicated layout captures no slot
-    // view/sampler - participation here is the stale-atlas-view hygiene every
-    // other mesh-lane family member enjoys (the part-19 rationale verbatim).
+    // live lane keeps its NULL group). The dedicated layout captured no slot
+    // view/sampler pre-part-38 - participation here was the stale-atlas-view
+    // hygiene every other mesh-lane family member enjoyed (the part-19 rationale
+    // verbatim). Arc C deepening part 38: the extended 12-entry layout now
+    // captures the EMI slot view at binding 10 + the effective EMI slot sampler
+    // at binding 11, so this site becomes REAL slot-view participation too (a
+    // kind-3 swap recaptures them live through nh3d_rebind_casc_uv1 - the
+    // part-36/37 stride-32 precedent; NO signature change).
     if (ok && g_3d_casc_uv1_ready) { *ncu0 = nh3d_rebind_casc_uv1(h, g_3d_shviewc[0][0], g_3d_shviewc[0][1]); ok = ok && (*ncu0 != NULL); }
     // Arc C part 21: the USER+uv1 variant's DEDICATED bind group (slot-0 view -
     // the user-uv1 entry has no indexed-slot form; skip condition
@@ -9026,6 +9046,24 @@ static const char kMesh3dPcfUv1Wgsl[] =
     "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
     "struct PCFP { radius: f32, texel: f32 };\n"
     "struct BiasU { bias: f32 };\n"
+    // Arc C deepening part 38 (MESH-lane PCF-uv1 EMI consumption): the MatU
+    // material uniform joins the PCF-uv1 stage - the SAME 64B layout the main
+    // lane declares (kMesh3dWgsl's struct verbatim; the shared g_3d_matub
+    // buffer object, uploaded per draw by nh3d_draw_mesh_pcf_uv1's NEW upload
+    // site - the part-36/37 stride-32 landings' NO-new-upload-site finding does
+    // NOT hold here: this dedicated draw helper uploads NO MatU today).
+    // fs_mesh_pcf_uv1 reads ONLY er/eg/eb (the emission triplet); ar/ag/ab/
+    // metallic/roughness/cam*/unlit stay IGNORED here (the albedo-factor
+    // composition is a SEPARATE feature - landing it would change every
+    // existing PCF-uv1 render whose albedo factor differs from white, breaking
+    // the neutrality mandate; documented deferral - the part-36/37 cascade/PCF
+    // stage precedent).
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
     // UvcU: the SAME 20B five-field layout as the part-14/16/17/18 variants.
     // This stage consumes ONLY the FIFTH field base_uv1 (@16) - the slot flags
     // ride unused (the binary family has NO slot select() routing; slot
@@ -9039,6 +9077,21 @@ static const char kMesh3dPcfUv1Wgsl[] =
     "@group(0) @binding(5) var<uniform> pcf: PCFP;\n"
     "@group(0) @binding(6) var<uniform> biasu: BiasU;\n"
     "@group(0) @binding(7) var<uniform> uvc: UvcU;\n"
+    // Arc C deepening part 38: bindings 8/9/10 carry the MatU uniform + the
+    // EMI slot texture/sampler (the part-37 stride-32 PCF extension pattern
+    // over the uv1 sibling's DEDICATED 8-entry layout - the new bindings APPEND
+    // AFTER UvcU@7 so every pre-existing binding keeps its number). The
+    // DEFAULT captures bind the module-owned white-default EMI view + the
+    // effective EMI slot sampler (nh3d_eff_slot_samp kind 3 - the host's shared
+    // sampler until a setter replaces it); the zero-default emission factors
+    // reduce emv to 0.0 IEEE-exactly (x + 0.0 == x for every non-negative x -
+    // the PCF output is never -0.0: btex/lam/sh are all >= 0), so the DEFAULT
+    // state is byte-identical to the pre-part-38 stage (the part-11
+    // white-default degeneracy mechanism, the part-36/37 precedent for this
+    // exact class).
+    "@group(0) @binding(8) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(10) var emi_samp: sampler;\n"
     // vs_mesh_pcf_uv1: the stride-60 vertex stage - IDENTICAL to
     // vs_mesh_alpha_uv1/vs_mesh_binuv1 (tangent/presence declared-not-
     // forwarded; uv1 @4 -> VsOut @3). A distinct entry name keeps the module
@@ -9066,6 +9119,18 @@ static const char kMesh3dPcfUv1Wgsl[] =
     "    } else if (uvc.base_tex0 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
+    // Arc C deepening part 38 (EMI slot consumption): the emission factor
+    // triplet x the EMI slot texel (the part-37 stride-32 PCF op order verbatim
+    // - ONE sample feeds all three channels; the sample sits BEFORE the tap
+    // loop so the multiplied emv rides EVERY path - the stage has NO early
+    // return). The UV is i.uv (uv0) - the fs_mesh_binuv1 convention verbatim
+    // (its EMI sample stays on uv0 too; the gated uv1 EMI sampling via the
+    // UvcU emi_uv1 flag is a SEPARATE feature - documented deferral). The
+    // WHITE-default EMI texel reduces the multiply to emv IEEE-exactly; the
+    // zero-default emission factors reduce emv to 0.0 (the neutrality
+    // mechanism above).
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
@@ -9084,16 +9149,21 @@ static const char kMesh3dPcfUv1Wgsl[] =
     "        }\n"
     "    }\n"
     "    let sh = acc / cnt;\n"
-    "    let c = btex.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    // Part 38: the emission term ADDS LAST (never multiplied - the part-37
+    // stride-32 PCF op order verbatim); the default-state degeneracy (+ 0.0)
+    // is the neutrality mechanism documented at the binding table above.
+    "    let c = btex.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
-    "}\n";
+"}\n";
 
 /// Arc C part 19: lazy creation of the PCF-uv1 pipeline variant. SHARES the
 /// part-14 multi-UV variant's stride-60 vertex buffer + UvcU uniform by
 /// routing through nh3d_uv1_ensure (the binuv1 DRY precedent - the one-time
 /// lazy waste of the sibling PBR-uv1 pipeline is the accepted class), but
-/// carries its OWN 8-entry bind-group layout (the PCF variant's 7 bindings +
-/// UvcU@7 - the R144 probe's dedicated shape), its OWN bind group, and its
+/// carries its OWN bind-group layout (the PCF variant's 7 bindings + UvcU@7 -
+/// the R144 probe's dedicated shape; Arc C deepening part 38 grew it to ELEVEN
+/// entries with the MatU uniform + EMI slot texture/sampler at bindings 8/9/10
+/// - the part-37 stride-32 PCF extension pattern), its OWN bind group, and its
 /// OWN 8-byte PCFP uniform buffer (the stride-32 PCF lane's resources stay
 /// untouched - nh3d_pcf_ensure is NEVER called from this path). The pipeline
 /// carries the STANDARD depth convention (write ENABLED - the PCF stage is
@@ -9109,6 +9179,12 @@ static int nh3d_pcf_uv1_ensure(const Nh3dHost *h) {
     if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
     if (g_3d_ubuf == NULL || g_3d_shview == NULL || g_3d_svsamp == NULL) return 0;
     if (g_3d_uvcub == NULL) return 0;
+    // Arc C deepening part 38: the MatU buffer + the EMI slot view join the
+    // precondition (the bind group captures them at bindings 8/9 - a NULL
+    // textureView would be a Path-B abort; nh3d_ensure creates BOTH on its
+    // critical path - the matub/slot-white precedents - so this is the
+    // defensive fail-closed check, the nh3d_pcf_ensure part-37 shape).
+    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL) return 0;
     int gen0 = nh3d_error_gen();
     // The DEDICATED PCFP uniform buffer (8B: radius + texel, two plain f32
     // fields - no padding trap; the C-side upload order matches exactly - the
@@ -9118,13 +9194,17 @@ static int nh3d_pcf_uv1_ensure(const Nh3dHost *h) {
     bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_3d_pcfuv1_ub = wgpuDeviceCreateBuffer(h->device, &bd);
     if (g_3d_pcfuv1_ub == NULL || nh3d_error_gen() != gen0) return 0;
-    // The DEDICATED 8-entry layout: bindings 0-6 MIRROR nh3d_pcf_ensure's
+    // The DEDICATED 11-entry layout: bindings 0-6 MIRROR nh3d_pcf_ensure's
     // entries exactly (same types/visibility/order - binding 0 keeps
     // Vertex|Fragment because vs_mesh_pcf_uv1 AND fs_mesh_pcf_uv1 both read
     // the VP uniform), binding 7 adds the UvcU uniform (the binding-5/6 entry
-    // shape verbatim). The R144 probe's dedicated shape, re-verified by the
+    // shape verbatim. Arc C deepening part 38: bindings 8/9/10 add the MatU
+    // uniform + the EMI slot texture/sampler (fragment-only; the entry shapes
+    // mirror nh3d_pcf_ensure's part-37 binding 7/8/9 entries exactly - the
+    // R143 silent-wrong class: the bind-group ENTRY ORDER below MIRRORS THIS
+    // LAYOUT EXACTLY). The R144 probe's dedicated shape, re-verified by the
     // part-19 P0 probe on real Metal/v29.
-    WGPUBindGroupLayoutEntry be[8];
+    WGPUBindGroupLayoutEntry be[11];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -9141,8 +9221,14 @@ static int nh3d_pcf_uv1_ensure(const Nh3dHost *h) {
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[8] = (WGPUBindGroupLayoutEntry){ .binding = 8, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[9] = (WGPUBindGroupLayoutEntry){ .binding = 9, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[10] = (WGPUBindGroupLayoutEntry){ .binding = 10, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 8;
+    bld.entries = be; bld.entryCount = 11;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     if (blay == NULL || nh3d_error_gen() != gen0) return 0;
     // Store the layout for the resize path's bind-group rebuild (g_3d_pcfuv1_bg
@@ -9215,10 +9301,13 @@ static int nh3d_pcf_uv1_ensure(const Nh3dHost *h) {
     // The DEDICATED bind group: bindings 0-4 bind the SAME core resources as
     // the PCF variant's g_3d_pcfbg (same offsets/sizes), binding 5 the
     // DEDICATED PCFP uniform, binding 6 the shared BiasU uniform, binding 7
-    // the shared UvcU uniform. The ENTRY ORDER MIRRORS THE LAYOUT EXACTLY
+    // the shared UvcU uniform. Arc C deepening part 38: bindings 8/9/10 add
+    // the shared MatU buffer + the LIVE EMI slot view + the effective EMI slot
+    // sampler (the part-37 stride-32 PCF-ensure shape - the entry order
+    // MIRRORS THE LAYOUT EXACTLY). The ENTRY ORDER MIRRORS THE LAYOUT EXACTLY
     // (the R143 MatU@5/BiasU@6 silent-wrong class: the layout above is the
     // single source of truth).
-    WGPUBindGroupEntry ge[8];
+    WGPUBindGroupEntry ge[11];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
@@ -9227,8 +9316,11 @@ static int nh3d_pcf_uv1_ensure(const Nh3dHost *h) {
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_pcfuv1_ub, .offset = 0, .size = 8 };
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
     ge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = g_3d_uvcub, .offset = 0, .size = 20 };
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .buffer = g_3d_matub, .offset = 0, .size = 64 };   // part 38: shared MatU (live)
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };               // part 38: EMI slot view (LIVE - the kind-3 swap lands here)
+    ge[10] = (WGPUBindGroupEntry){ .binding = 10, .sampler = nh3d_eff_slot_samp(h, 3) };           // part 38: effective EMI slot sampler (live)
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 8;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 11;
     int gen2 = nh3d_error_gen();
     g_3d_pcfuv1_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_pcfuv1_bg == NULL || nh3d_error_gen() != gen2) return 0;
@@ -9247,7 +9339,14 @@ static WGPUBindGroup nh3d_rebind_pcf_uv1(const Nh3dHost *h, WGPUTextureView nvie
     if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
     if (nview == NULL || g_3d_svsamp == NULL || g_3d_pcfuv1_ub == NULL || g_3d_biasub == NULL) return NULL;
     if (g_3d_uvcub == NULL) return NULL;
-    WGPUBindGroupEntry ge[8];
+    // Arc C deepening part 38: the MatU buffer + the EMI slot view join the
+    // precondition (the entries below capture them - the fail-closed shape,
+    // the nh3d_rebind_pcf part-37 shape). Since part 38 this helper ALSO
+    // recaptures the EMI slot view + effective EMI slot sampler LIVE (the
+    // layout now captures them at bindings 9/10 - REAL slot-view
+    // participation; the part-37 stride-32 precedent).
+    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL) return NULL;
+    WGPUBindGroupEntry ge[11];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
@@ -9256,8 +9355,11 @@ static WGPUBindGroup nh3d_rebind_pcf_uv1(const Nh3dHost *h, WGPUTextureView nvie
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_pcfuv1_ub, .offset = 0, .size = 8 };
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
     ge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = g_3d_uvcub, .offset = 0, .size = 20 };
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .buffer = g_3d_matub, .offset = 0, .size = 64 };   // part 38: shared MatU (live)
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };               // part 38: EMI slot view (LIVE - the kind-3 swap lands here)
+    ge[10] = (WGPUBindGroupEntry){ .binding = 10, .sampler = nh3d_eff_slot_samp(h, 3) };           // part 38: effective EMI slot sampler (live)
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_pcfuv1_blay; bgd.entries = ge; bgd.entryCount = 8;
+    bgd.layout = g_3d_pcfuv1_blay; bgd.entries = ge; bgd.entryCount = 11;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -9267,9 +9369,15 @@ static WGPUBindGroup nh3d_rebind_pcf_uv1(const Nh3dHost *h, WGPUTextureView nvie
 /// (the VP/BiasU/UvcU uploads, the clear_first light-target black clear, the
 /// depth-carrying single-target pass) with THREE deltas: (1) the PCFP upload
 /// (the stride-32 PCF path's shape verbatim - radius from the module state,
-/// texel = 1/shadow-resolution - into the DEDICATED g_3d_pcfuv1_ub); (2) NO
-/// MatU upload (fs_mesh_pcf_uv1 reads NO material fields - the parent stage
-/// composes no material vocabulary); (3) the pipeline/bind group are the
+/// texel = 1/shadow-resolution - into the DEDICATED g_3d_pcfuv1_ub); (2) the
+/// MatU upload (Arc C deepening part 38 LIFTED the old "NO MatU upload" delta:
+/// fs_mesh_pcf_uv1 now consumes the EMI slot via the extended layout, so this
+/// helper uploads the shared g_3d_matub UNCONDITIONALLY per draw - the
+/// nh3d_draw_mesh_slot's Round-134 upload shape verbatim, MINUS the camera
+/// extraction: cam* rides ZERO because fs_mesh_pcf_uv1 reads ONLY er/eg/eb and
+/// the main path's non-PBR branches leave mcam zero the same way - NO new
+/// fail-closed vp_cam refusal on this binary-family lane); (3) the
+/// pipeline/bind group are the
 /// DEDICATED objects (g_3d_pipe_pcf_uv1 / g_3d_pcfuv1_bg - NOT the shared
 /// g_3d_uvbg). `verts` is the stride-60 stream; `base_on` is the per-draw
 /// base-uv1 field value (computed ONCE by the routing rule). Returns 0 on
@@ -9295,6 +9403,23 @@ static int nh3d_draw_mesh_pcf_uv1(const Nh3dHost *h, const float *verts, uint64_
     bu[0] = g_3d_shl_bias[0];
     bu[1] = 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
+    // MatU (Arc C deepening part 38: the NEW upload site for this helper -
+    // the nh3d_draw_mesh_slot's Round-134 unconditional upload shape verbatim,
+    // MINUS the camera extraction: cam* rides ZERO because fs_mesh_pcf_uv1
+    // reads ONLY er/eg/eb and the main path's non-PBR branches leave mcam zero
+    // the same way - NO new fail-closed vp_cam refusal on this binary-family
+    // lane). Upload order matches the WGSL struct EXACTLY (sixteen plain f32
+    // fields): ar@0 ag@4 ab@8 alpha@12, metallic@16 roughness@20 occ_strength@
+    // 24 pad2@28, camx@32 camy@36 camz@40 pad@44, er@48 eg@52 eb@56 unlit@60.
+    // The DEFAULT module state (white albedo / zero emission / unlit off) makes
+    // this upload byte-inert for consumers that never call the material setters
+    // (the part-11 white-default degeneracy - the neutrality mechanism).
+    float mu[16];
+    mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
+    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = g_3d_mat_nrm_scale;
+    mu[8] = 0.0f;             mu[9] = 0.0f;            mu[10] = 0.0f;                  mu[11] = 0.0f;
+    mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     // PCFP (the stride-32 PCF path's upload shape verbatim: radius from the
     // module state, texel = 1/shadow-resolution - into the DEDICATED buffer).
     float pub[2];
@@ -9431,6 +9556,24 @@ static const char kMesh3dCascUv1Wgsl[] =
     // half-width (all derived from the slot's CURRENT state at upload time).
     "struct CascU { near: f32, far: f32, mid: f32, band: f32 };\n"
     "struct BiasU { bias: f32 };\n"
+    // Arc C deepening part 38 (MESH-lane CASCADE-uv1 EMI consumption): the
+    // MatU material uniform joins the cascade-uv1 stage - the SAME 64B layout
+    // the main lane declares (kMesh3dWgsl's struct verbatim; the shared
+    // g_3d_matub buffer object, uploaded per draw by nh3d_draw_mesh_casc_uv1's
+    // NEW upload site - the part-36/37 stride-32 landings' NO-new-upload-site
+    // finding does NOT hold here: this dedicated draw helper uploads NO MatU
+    // today). fs_mesh_casc_uv1 reads ONLY er/eg/eb (the emission triplet);
+    // ar/ag/ab/metallic/roughness/cam*/unlit stay IGNORED here (the albedo-
+    // factor composition is a SEPARATE feature - landing it would change every
+    // existing cascade-uv1 render whose albedo factor differs from white,
+    // breaking the neutrality mandate; documented deferral - the part-36/37
+    // cascade/PCF stage precedent).
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
     // UvcU: the SAME 20B five-field layout as the part-14/16/17/18/19 variants.
     // This stage consumes ONLY the FIFTH field base_uv1 (@16) - the slot flags
     // ride unused (the binary family has NO slot select() routing; slot
@@ -9445,6 +9588,21 @@ static const char kMesh3dCascUv1Wgsl[] =
     "@group(0) @binding(6) var<uniform> casc: CascU;\n"
     "@group(0) @binding(7) var<uniform> biasu: BiasU;\n"
     "@group(0) @binding(8) var<uniform> uvc: UvcU;\n"
+    // Arc C deepening part 38: bindings 9/10/11 carry the MatU uniform + the
+    // EMI slot texture/sampler (the part-36 stride-32 cascade extension pattern
+    // over the uv1 sibling's DEDICATED 9-entry layout - the new bindings APPEND
+    // AFTER UvcU@8 so every pre-existing binding keeps its number). The
+    // DEFAULT captures bind the module-owned white-default EMI view + the
+    // effective EMI slot sampler (nh3d_eff_slot_samp kind 3 - the host's shared
+    // sampler until a setter replaces it); the zero-default emission factors
+    // reduce emv to 0.0 IEEE-exactly (x + 0.0 == x for every non-negative x -
+    // the cascade output is never -0.0: btex/lam/sh are all >= 0), so the
+    // DEFAULT state is byte-identical to the pre-part-38 stage (the part-11
+    // white-default degeneracy mechanism, the part-36/37 precedent for this
+    // exact class).
+    "@group(0) @binding(9) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(10) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(11) var emi_samp: sampler;\n"
     // vs_mesh_casc_uv1: the stride-60 vertex stage - IDENTICAL to
     // vs_mesh_pcf_uv1/vs_mesh_alpha_uv1/vs_mesh_binuv1 (tangent/presence
     // declared-not-forwarded; uv1 @4 -> VsOut @3). A distinct entry name keeps
@@ -9473,6 +9631,18 @@ static const char kMesh3dCascUv1Wgsl[] =
     "    } else if (uvc.base_tex0 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
+    // Arc C deepening part 38 (EMI slot consumption): the emission factor
+    // triplet x the EMI slot texel (the part-36 stride-32 cascade op order
+    // verbatim - ONE sample feeds all three channels; the sample sits BEFORE
+    // the shadow block so the multiplied emv rides EVERY path - the stage has
+    // NO early return). The UV is i.uv (uv0) - the fs_mesh_binuv1 convention
+    // verbatim (its EMI sample stays on uv0 too; the gated uv1 EMI sampling via
+    // the UvcU emi_uv1 flag is a SEPARATE feature - documented deferral). The
+    // WHITE-default EMI texel reduces the multiply to emv IEEE-exactly; the
+    // zero-default emission factors reduce emv to 0.0 (the neutrality
+    // mechanism above).
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
@@ -9492,17 +9662,24 @@ static const char kMesh3dCascUv1Wgsl[] =
     "        let s1 = textureSampleCompare(shadow_tex1, csamp, su, rz1 - biasu.bias);\n"
     "        sh = s0 + (s1 - s0) * t;\n"
     "    }\n"
-    "    let c = btex.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    // Part 38: the emission term ADDS LAST (never multiplied - the part-36
+    // stride-32 cascade op order verbatim); the default-state degeneracy
+    // (+ 0.0) is the neutrality mechanism documented at the binding table
+    // above.
+    "    let c = btex.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
-    "}\n";
+"}\n";
 
 /// Arc C part 20: lazy creation of the CASCADE-uv1 pipeline variant. SHARES
 /// the part-14 multi-UV variant's stride-60 vertex buffer + UvcU uniform by
 /// routing through nh3d_uv1_ensure (the binuv1/pcfuv1 DRY precedent - the
 /// one-time lazy waste of the sibling pipelines is the accepted class), but
-/// carries its OWN 9-entry bind-group layout (the cascade variant's 8 bindings
+/// carries its OWN bind-group layout (the cascade variant's 8 bindings
 /// - TWO depth textures + CascU - + UvcU@8 - the R144 probe's dedicated shape,
-/// re-verified by the part-20 P0 probe), its OWN bind group, and its OWN 16-byte
+/// re-verified by the part-20 P0 probe; Arc C deepening part 38 grew it to
+/// TWELVE entries with the MatU uniform + EMI slot texture/sampler at bindings
+/// 9/10/11 - the part-36 stride-32 cascade extension pattern), its OWN bind
+/// group, and its OWN 16-byte
 /// CascU uniform buffer (the stride-32 cascade lane's g_3d_cascub stays
 /// untouched - nh3d_casc_ensure is NEVER called from this path). The pipeline
 /// carries the STANDARD depth convention (write ENABLED - the cascade stage is
@@ -9519,6 +9696,12 @@ static int nh3d_casc_uv1_ensure(const Nh3dHost *h) {
     if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
     if (g_3d_ubuf == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL) return 0;
     if (g_3d_uvcub == NULL) return 0;
+    // Arc C deepening part 38: the MatU buffer + the EMI slot view join the
+    // precondition (the bind group captures them at bindings 9/10 - a NULL
+    // textureView would be a Path-B abort; nh3d_ensure creates BOTH on its
+    // critical path - the matub/slot-white precedents - so this is the
+    // defensive fail-closed check, the nh3d_casc_ensure part-36 shape).
+    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL) return 0;
     // Slot 0's cascade resource set must exist (the bind group captures BOTH
     // views - the nh3d_casc_ensure precondition verbatim).
     if (!nh3d_shadow_ensure_cascade(h, 0)) return 0;
@@ -9532,13 +9715,17 @@ static int nh3d_casc_uv1_ensure(const Nh3dHost *h) {
     bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_3d_cascuv1_cb = wgpuDeviceCreateBuffer(h->device, &bd);
     if (g_3d_cascuv1_cb == NULL || nh3d_error_gen() != gen0) return 0;
-    // The DEDICATED 9-entry layout: bindings 0-7 MIRROR nh3d_casc_ensure's
+    // The DEDICATED 12-entry layout: bindings 0-7 MIRROR nh3d_casc_ensure's
     // entries exactly (same types/visibility/order - binding 0 keeps
     // Vertex|Fragment because vs_mesh_casc_uv1 AND fs_mesh_casc_uv1 both read
     // the VP uniform), binding 8 adds the UvcU uniform (the binding-6/7 entry
-    // shape verbatim). The R144 probe's dedicated shape, re-verified by the
+    // shape verbatim. Arc C deepening part 38: bindings 9/10/11 add the MatU
+    // uniform + the EMI slot texture/sampler (fragment-only; the entry shapes
+    // mirror nh3d_casc_ensure's part-36 binding 8/9/10 entries exactly - the
+    // R143 silent-wrong class: the bind-group ENTRY ORDER below MIRRORS THIS
+    // LAYOUT EXACTLY). The R144 probe's dedicated shape, re-verified by the
     // part-20 P0 probe on real Metal/v29.
-    WGPUBindGroupLayoutEntry be[9];
+    WGPUBindGroupLayoutEntry be[12];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -9557,8 +9744,14 @@ static int nh3d_casc_uv1_ensure(const Nh3dHost *h) {
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[8] = (WGPUBindGroupLayoutEntry){ .binding = 8, .visibility = WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[9] = (WGPUBindGroupLayoutEntry){ .binding = 9, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[10] = (WGPUBindGroupLayoutEntry){ .binding = 10, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[11] = (WGPUBindGroupLayoutEntry){ .binding = 11, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 9;
+    bld.entries = be; bld.entryCount = 12;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     if (blay == NULL || nh3d_error_gen() != gen0) return 0;
     // Store the layout for the resize path's bind-group rebuild (g_3d_cascuv1_bg
@@ -9632,10 +9825,14 @@ static int nh3d_casc_uv1_ensure(const Nh3dHost *h) {
     // the cascade variant's g_3d_cbgb (same offsets/sizes), bindings 3/4 slot
     // 0's two cascade views, binding 5 the shared comparison sampler, binding
     // 6 the DEDICATED CascU uniform, binding 7 the shared BiasU uniform,
-    // binding 8 the shared UvcU uniform. The ENTRY ORDER MIRRORS THE LAYOUT
+    // binding 8 the shared UvcU uniform. Arc C deepening part 38: bindings
+    // 9/10/11 add the shared MatU buffer + the LIVE EMI slot view + the
+    // effective EMI slot sampler (the part-36 stride-32 cascade-ensure shape -
+    // the entry order MIRRORS THE LAYOUT EXACTLY). The ENTRY ORDER MIRRORS THE
+    // LAYOUT
     // EXACTLY (the R143 MatU@5/BiasU@6 silent-wrong class: the layout above is
     // the single source of truth).
-    WGPUBindGroupEntry ge[9];
+    WGPUBindGroupEntry ge[12];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
@@ -9645,8 +9842,11 @@ static int nh3d_casc_uv1_ensure(const Nh3dHost *h) {
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_cascuv1_cb, .offset = 0, .size = 16 };
     ge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
     ge[8] = (WGPUBindGroupEntry){ .binding = 8, .buffer = g_3d_uvcub, .offset = 0, .size = 20 };
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .buffer = g_3d_matub, .offset = 0, .size = 64 };   // part 38: shared MatU (live)
+    ge[10] = (WGPUBindGroupEntry){ .binding = 10, .textureView = g_3d_slot_emi_view };              // part 38: EMI slot view (LIVE - the kind-3 swap lands here)
+    ge[11] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 3) };            // part 38: effective EMI slot sampler (live)
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 9;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 12;
     int gen2 = nh3d_error_gen();
     g_3d_cascuv1_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_cascuv1_bg == NULL || nh3d_error_gen() != gen2) return 0;
@@ -9666,7 +9866,14 @@ static WGPUBindGroup nh3d_rebind_casc_uv1(const Nh3dHost *h, WGPUTextureView v0,
     if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
     if (v0 == NULL || v1 == NULL || g_3d_svsamp == NULL || g_3d_cascuv1_cb == NULL || g_3d_biasub == NULL) return NULL;
     if (g_3d_uvcub == NULL) return NULL;
-    WGPUBindGroupEntry ge[9];
+    // Arc C deepening part 38: the MatU buffer + the EMI slot view join the
+    // precondition (the entries below capture them - the fail-closed shape,
+    // the nh3d_rebind_casc part-36 shape). Since part 38 this helper ALSO
+    // recaptures the EMI slot view + effective EMI slot sampler LIVE (the
+    // layout now captures them at bindings 10/11 - REAL slot-view
+    // participation; the part-36 stride-32 precedent).
+    if (g_3d_matub == NULL || g_3d_slot_emi_view == NULL) return NULL;
+    WGPUBindGroupEntry ge[12];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };  // part 13: effective atlas sampler
@@ -9676,8 +9883,11 @@ static WGPUBindGroup nh3d_rebind_casc_uv1(const Nh3dHost *h, WGPUTextureView v0,
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_cascuv1_cb, .offset = 0, .size = 16 };
     ge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
     ge[8] = (WGPUBindGroupEntry){ .binding = 8, .buffer = g_3d_uvcub, .offset = 0, .size = 20 };
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .buffer = g_3d_matub, .offset = 0, .size = 64 };   // part 38: shared MatU (live)
+    ge[10] = (WGPUBindGroupEntry){ .binding = 10, .textureView = g_3d_slot_emi_view };              // part 38: EMI slot view (LIVE - the kind-3 swap lands here)
+    ge[11] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 3) };            // part 38: effective EMI slot sampler (live)
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_cascuv1_blay; bgd.entries = ge; bgd.entryCount = 9;
+    bgd.layout = g_3d_cascuv1_blay; bgd.entries = ge; bgd.entryCount = 12;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -9688,9 +9898,14 @@ static WGPUBindGroup nh3d_rebind_casc_uv1(const Nh3dHost *h, WGPUTextureView v0,
 /// depth-carrying single-target pass) with THREE deltas: (1) the CascU upload
 /// (the stride-32 cascade path's shape verbatim - nh3d_cascade_params_at(0)
 /// derives the split from the slot's CURRENT near/far + blend at call time -
-/// into the DEDICATED g_3d_cascuv1_cb); (2) NO PCFP/MatU upload
-/// (fs_mesh_casc_uv1 reads NO material fields - the parent stage composes no
-/// material vocabulary); (3) the pipeline/bind group are the DEDICATED objects
+/// into the DEDICATED g_3d_cascuv1_cb); (2) the MatU upload (Arc C deepening
+/// part 38 LIFTED the old "NO MatU upload" delta: fs_mesh_casc_uv1 now consumes
+/// the EMI slot via the extended layout, so this helper uploads the shared
+/// g_3d_matub UNCONDITIONALLY per draw - the nh3d_draw_mesh_slot's Round-134
+/// upload shape verbatim, MINUS the camera extraction: cam* rides ZERO because
+/// fs_mesh_casc_uv1 reads ONLY er/eg/eb and the main path's non-PBR branches
+/// leave mcam zero the same way - NO new fail-closed vp_cam refusal on this
+/// binary-family lane); (3) the pipeline/bind group are the DEDICATED objects
 /// (g_3d_pipe_casc_uv1 / g_3d_cascuv1_bg - NOT the shared g_3d_uvbg). `verts`
 /// is the stride-60 stream; `base_on` is the per-draw base-uv1 field value
 /// (computed ONCE by the routing rule). Returns 0 on success, 1 on
@@ -9717,6 +9932,23 @@ static int nh3d_draw_mesh_casc_uv1(const Nh3dHost *h, const float *verts, uint64
     bu[0] = g_3d_shl_bias[0];
     bu[1] = 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
+    // MatU (Arc C deepening part 38: the NEW upload site for this helper -
+    // the nh3d_draw_mesh_slot's Round-134 unconditional upload shape verbatim,
+    // MINUS the camera extraction: cam* rides ZERO because fs_mesh_casc_uv1
+    // reads ONLY er/eg/eb and the main path's non-PBR branches leave mcam zero
+    // the same way - NO new fail-closed vp_cam refusal on this binary-family
+    // lane). Upload order matches the WGSL struct EXACTLY (sixteen plain f32
+    // fields): ar@0 ag@4 ab@8 alpha@12, metallic@16 roughness@20 occ_strength@
+    // 24 pad2@28, camx@32 camy@36 camz@40 pad@44, er@48 eg@52 eb@56 unlit@60.
+    // The DEFAULT module state (white albedo / zero emission / unlit off) makes
+    // this upload byte-inert for consumers that never call the material setters
+    // (the part-11 white-default degeneracy - the neutrality mechanism).
+    float mu[16];
+    mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
+    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = g_3d_mat_nrm_scale;
+    mu[8] = 0.0f;             mu[9] = 0.0f;            mu[10] = 0.0f;                  mu[11] = 0.0f;
+    mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     // CascU (the stride-32 cascade path's upload shape verbatim: the split
     // DERIVED from the slot's CURRENT near/far + blend at call time - one
     // source of truth - into the DEDICATED buffer).

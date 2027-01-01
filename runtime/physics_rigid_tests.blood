@@ -11294,3 +11294,321 @@ test "rigid: R165 weld-chain banded direct solver collapses the deep-chain loade
         si = si + 1u64
     }
 }
+
+// ============================================================================
+// R167 WELD/PRISMATIC POSITION-LANE DIRECT-SOLVE COMPOSITION WITNESS SUITE
+// (the physics gap-list #1 post-R166 closure - the position-lane half the
+// R164/R165 velocity landings deferred at the rotation-subsystem wall, now
+// unblocked by the R166 first-contact ownership cure). The characterization
+// record lives on the R167 stage banner in physics_rigid.blood; these tests
+// pin the ENGINE-level collapse on the prize class:
+//   (1) the depth-14 hanging PRISMATIC chain's KICKED position tail - the
+//       documented deferred half (MEASURED pre-R167: jpos_total 22568 over
+//       the 500-tick window, jp_max 48 EVERY tick through the whole window -
+//       the sustained propagation-rate-limited plateau the R149/R150 class
+//       carried into the position lane). Post-R167: the banded sub-lane lands
+//       the component's coincidence rows (two tangent rows per slider) exactly
+//       at the position-loop head - MEASURED: jpos_total 978 (a 23.1x
+//       collapse), jp_max 2, perpendicular anchor containment TIGHTENED 5x
+//       (999 -> 198 micro), the slide DOF genuinely riding through (31.3
+//       units of travel - the unlimited-slide contract holds), KE bounded,
+//       the velocity lane's economics UNCHANGED (vi_total 2314, vi_max 9 -
+//       the R164 recorded figures hold verbatim).
+//   (2) the depth-14 hanging WELD chain's spawn/kick position transient
+//       (MEASURED pre-R167: jpos_total 1174, jp_max 48 confined to bucket 0
+//       - the weld's fully rigid velocity lock leaves the position lane
+//       nearly idle, the transient the only workload). Post-R167: the weld's
+//       trio rides the per-axis tridiagonal verbatim - MEASURED: jpos_total
+//       516 (2.3x), jp_max 2, containment held.
+//   (3) the OWNERSHIP TWIN's load-bearing face: a deep weld chain's owned
+//       component recovers an accumulated orientation violation (the angular
+//       alignment lane has no direct-lane row set - it keeps its sequential
+//       visit with the translation face skipped; the velocity rows alone
+//       cannot recover an accumulated angle - the R161 finding extended to
+//       the owned face).
+// TEETH (recorded, mutate-fire-revert, uncached - ALL VERIFIED THIS STAGE):
+//   (T-A) reverting the position lane's row-set widening (weld/slider
+//   excluded from the row set) returns the sustained position tail and FIRES
+//   witness (1)'s iteration faces (MEASURED jp_max 2 -> 48, jpos_total 978 ->
+//   22568) AND witness (2)'s (516 -> 1174);
+//   (T-B) skipping the slider's tangent rows in the banded gather (loop bound
+//   2 -> 0) leaves the perpendicular coincidence unenforced while the
+//   sequential visit stands down for the owned component - the perp-
+//   containment face FIRES;
+//   (T-C) removing the ownership twin's angular-only visit leaves the
+//   accumulated orientation violation standing - witness (3)'s recovery face
+//   FIRES (MEASURED 0.05 rad -> unrecovered).
+// ============================================================================
+
+test "rigid: R167 prismatic-chain position-lane banded sub-lane collapses the deep-chain kicked position tail" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Twin A: the witness schedule with the observer ON. Twin A2: its
+    // determinism twin. Twin B: the observer OFF - the neutrality face. The
+    // window runs FROM SPAWN with the tick-30 kick (the R164 schedule
+    // verbatim - the sustained position tail needs BOTH the gravity stress
+    // and the kick's excitation: MEASURED the un-kicked chain settles to
+    // jpos_total 816, the kicked one carries 22568 pre-R167).
+    let wa = rbt_prism_chain_world()
+    let wa2 = rbt_prism_chain_world()
+    let wb = rbt_prism_chain_world()
+    wa.vel_corr_watch = true
+    wa2.vel_corr_watch = true
+    let capped = 0u64
+    let max_viters = 0u64
+    let vi_total = 0u64
+    let max_jpos = 0u64
+    let jpos_total = 0u64
+    let perp_max = 0.0f32
+    let ang_max = 0.0f32
+    let ke_max = 0.0f32
+    let slide_max = 0.0f32
+    let contacts_max = 0u64
+    let neutral = true
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+            let _k3 = rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step (house discipline).
+        assert rigid_states_equal(wa, wa2)
+        // Neutrality face: the observer changes NO solver state.
+        if !rbt_bodies_same(wa, wb) { neutral = false }
+        if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+        if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+        vi_total = vi_total + wa.last_vel_iters
+        let jp = wa.last_jpos_iters
+        jpos_total = jpos_total + jp
+        if jp > max_jpos { max_jpos = jp }
+        if wa.last_contacts > contacts_max { contacts_max = wa.last_contacts }
+        let ke = rigid_kinetic_energy(wa)
+        if ke > ke_max { ke_max = ke }
+        // Containment + free-DOF faces (every joint, every step).
+        let ji = 0u64
+        while ji < wa.joints.len() {
+            let pe = rbt_slider_perp_err(wa, ji)
+            if pe > perp_max { perp_max = pe }
+            let ae = rbt_weld_ang_err(wa, ji)
+            if ae > ang_max { ang_max = ae }
+            let sc = std.f32.abs(rbt_slider_slide_coord(wa, ji))
+            if sc > slide_max { slide_max = sc }
+            ji = ji + 1u64
+        }
+        t = t + 1u64
+    }
+    // Collapse face 1 (position): the per-tick position-pass ceiling. MEASURED
+    // max 2 (the banded sub-lane lands the component's coincidence system in
+    // one shot; the application deadband + the fixed-point exit collect the
+    // residue). Pre-R167: 48 EVERY tick (the sustained plateau). The bound
+    // carries 3x margin and fires loudly on a revert (teeth T-A).
+    assert max_jpos <= 6u64
+    // Collapse face 2 (position): the window total. MEASURED 978 (a 23.1x
+    // collapse from the pre-R167 22568). The bound carries ~2.5x margin and
+    // fires on a revert (22568 >> 2500).
+    assert jpos_total <= 2500u64
+    // Velocity-lane regression (the R164 face): the trajectory shift from the
+    // new position lane does NOT move the velocity economics in this window
+    // (MEASURED vi_total 2314, vi_max 9 - the R164 recorded figures hold
+    // verbatim; the exact solve dominates and the position corrections sit
+    // below the deadband).
+    assert capped == 0u64
+    assert max_viters <= 12u64
+    // Containment face 1 (perpendicular coincidence): the perpendicular anchor
+    // error stays inside the milli floor every step (MEASURED max 198 micro -
+    // the banded solve lands the two tangent rows; the band is TIGHTENED 5x
+    // from the pre-R167 999 micro sequential residue).
+    assert perp_max < RBT_TOL_JOINT_LEN
+    // Containment face 2 (angular alignment): unchanged (the angular lane is
+    // untouched by this arc - the ownership twin keeps it sequential).
+    // MEASURED max 64 micro.
+    assert ang_max < RBT_TOL_JOINT_LEN
+    // Stability face: KE stays BOUNDED across the whole window - no energy
+    // injection (MEASURED peak 8.0 - the R164 figure verbatim; the band
+    // carries ~2.5x margin).
+    assert ke_max < 20.0f32
+    // Free-DOF face (the unlimited-slide contract - the R162/T3 face extended
+    // to the banded lane): the slide coordinate GENUINELY rides through (the
+    // kick's x-component slides the tip; MEASURED 31.3 units of travel). A
+    // slide-constraining bug in the banded lane would pin it near zero and
+    // FIRE this.
+    assert slide_max > 1.0f32
+    // Scene invariant: the chain stays AIRBORNE (the isolation gate's
+    // contact-free face; the witness pins the measured scene).
+    assert contacts_max == 0u64
+    // The neutrality face held every step.
+    assert neutral
+    // The snapshot-lane face: the observer config + reading ride
+    // snapshot/restore (replay identity - the R30/R160/R164 template verbatim).
+    let snap = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap)
+    assert rigid_states_equal(wr, wa)
+    let si = 0u64
+    while si < 5u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wr, dt, g)
+        assert rigid_states_equal(wa, wr)
+        si = si + 1u64
+    }
+}
+
+test "rigid: R167 weld-chain position-lane direct composition collapses the deep-chain spawn/kick position transient" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // The R165 schedule verbatim (FROM SPAWN, tick-30 kick). The weld's
+    // fully rigid velocity lock leaves the position lane nearly idle in this
+    // scene (MEASURED pre-R167: jpos_total 1174 confined to bucket 0 - the
+    // spawn settling + the kick transient); the composition collapses the
+    // transient's pass profile (jp_max 48 -> 2) and the total (1174 -> 516).
+    let wa = rbt_weld_chain_world()
+    let wa2 = rbt_weld_chain_world()
+    let wb = rbt_weld_chain_world()
+    wa.vel_corr_watch = true
+    wa2.vel_corr_watch = true
+    let capped = 0u64
+    let max_viters = 0u64
+    let max_jpos = 0u64
+    let jpos_total = 0u64
+    let anchor_max = 0.0f32
+    let ang_max = 0.0f32
+    let ke_max = 0.0f32
+    let contacts_max = 0u64
+    let neutral = true
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+            let _k3 = rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wa2)
+        if !rbt_bodies_same(wa, wb) { neutral = false }
+        if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+        if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+        let jp = wa.last_jpos_iters
+        jpos_total = jpos_total + jp
+        if jp > max_jpos { max_jpos = jp }
+        if wa.last_contacts > contacts_max { contacts_max = wa.last_contacts }
+        let ke = rigid_kinetic_energy(wa)
+        if ke > ke_max { ke_max = ke }
+        let ji = 0u64
+        while ji < wa.joints.len() {
+            let ae = rbt_joint_err(wa, ji)
+            if ae > anchor_max { anchor_max = ae }
+            let ge = rbt_weld_ang_err(wa, ji)
+            if ge > ang_max { ang_max = ge }
+            ji = ji + 1u64
+        }
+        t = t + 1u64
+    }
+    // Collapse face 1 (position): the per-tick pass ceiling. MEASURED max 2
+    // (pre-R167: 48 in bucket 0). The bound carries 3x margin and fires on a
+    // revert (teeth T-A).
+    assert max_jpos <= 6u64
+    // Collapse face 2 (position): the window total. MEASURED 516 (pre-R167:
+    // 1174). The bound carries ~1.5x margin over the measured extreme and
+    // fires on a revert (1174 > 800).
+    assert jpos_total <= 800u64
+    // Velocity-lane regression (the R165 face): MEASURED vi_total 553, vi_max
+    // 9 - the R165 recorded figures hold verbatim.
+    assert capped == 0u64
+    assert max_viters <= 12u64
+    // Containment faces: the anchor coincidence AND the angular alignment stay
+    // inside the milli floor every step (MEASURED anchor max 2 micro, angular
+    // max 3 micro - the weld's full lock holds tighter than the slider's).
+    assert anchor_max < RBT_TOL_JOINT_LEN
+    assert ang_max < RBT_TOL_JOINT_LEN
+    // Stability face: KE bounded (MEASURED peak ~0 - the fully rigid chain
+    // absorbs the kick within the tick, the R165 figure verbatim).
+    assert ke_max < 20.0f32
+    // Scene invariant: AIRBORNE.
+    assert contacts_max == 0u64
+    assert neutral
+    let snap = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap)
+    assert rigid_states_equal(wr, wa)
+    let si = 0u64
+    while si < 5u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wr, dt, g)
+        assert rigid_states_equal(wa, wr)
+        si = si + 1u64
+    }
+}
+
+test "rigid: R167 deep weld chain - the owned component's angular alignment lane recovers an accumulated orientation violation" {
+    // The OWNERSHIP TWIN's load-bearing face (the R161 finding extended to
+    // the owned component): the position lane's direct solve owns the weld's
+    // TRANSLATION rows, but the ANGULAR alignment lane (the rot_off lock) has
+    // no direct-lane row set - it keeps its sequential visit with the
+    // translation face skipped. The velocity rows lock the relative RATE but
+    // cannot recover an ACCUMULATED angle (the R161 diagnosis verbatim), so
+    // this witness pins the recovery on a DEEP (owned) chain: a 0.05 rad
+    // anchor-preserving orientation nudge on the tip body at tick 2 (the
+    // chain is awake and the component owned from spawn - the stressed
+    // gravity-load regime), recovered inside the deadband class within the
+    // window and HELD. The translation error stays ZERO through the nudge
+    // (the paired form keeps the tip's anchor exactly put - the violation is
+    // PURELY angular, the R161 idiom). TEETH (T-C): removing the ownership
+    // twin's angular-only visit leaves the violation standing and FIRES this.
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let wa = rbt_weld_chain_world()
+    let wb = rbt_weld_chain_world()
+    let t = 0u64
+    while t < 2u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        t = t + 1u64
+    }
+    // Perturb: rotate the tip body (13) about ITS OWN anchor point (joint 13's
+    // b-side anchor) by 0.05 rad about z - the paired position+orientation
+    // form keeps pb EXACTLY put (the translation error stays zero).
+    let bb = wa.bodies[13]
+    let j13 = wa.joints[13]
+    let pb = v3_add(bb.pos, quat_rotate(bb.orient, j13.lb))
+    let qrot = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 0.05f32)
+    bb.pos = v3_add(pb, quat_rotate(qrot, v3_sub(bb.pos, pb)))
+    bb.orient = quat_normalize(quat_mul(qrot, bb.orient))
+    wa.bodies[13] = bb
+    let bb2 = wb.bodies[13]
+    let pb2 = v3_add(bb2.pos, quat_rotate(bb2.orient, j13.lb))
+    bb2.pos = v3_add(pb2, quat_rotate(qrot, v3_sub(bb2.pos, pb2)))
+    bb2.orient = quat_normalize(quat_mul(qrot, bb2.orient))
+    wb.bodies[13] = bb2
+    let ge0 = rbt_weld_ang_err(wa, 13u64)
+    // The violation is genuinely present at injection (~0.05 rad).
+    assert ge0 > 0.04f32
+    // Recovery window: the angular-only visit lands it inside the deadband
+    // class fast (beta_box = 1.0, ~one visit) and holds it through the
+    // continuation.
+    let t2 = 0u64
+    let max_ge_after = 0.0f32
+    let max_ae_after = 0.0f32
+    while t2 < 60u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        let ge = rbt_weld_ang_err(wa, 13u64)
+        if ge > max_ge_after { max_ge_after = ge }
+        let ae = rbt_joint_err(wa, 13u64)
+        if ae > max_ae_after { max_ae_after = ae }
+        t2 = t2 + 1u64
+    }
+    // The angular violation recovered inside the deadband class (MEASURED:
+    // 0.05 rad -> sub-milli within the window; 0.002 keeps ~400x margin -
+    // the R161 band verbatim).
+    assert max_ge_after < 0.002f32
+    // The translation containment held through the nudge + recovery (the
+    // nudge is anchor-preserving; the direct lane lands any residue).
+    assert max_ae_after < RBT_TOL_JOINT_LEN
+}

@@ -1528,12 +1528,34 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
                     // translation rows (one map, kind-checked ownership; the
                     // distance lane's chain_pos_skip stays untouched, so neither
                     // lane misfires the other's marks).
-                    if (jj.kind == RB_JOINT_HINGE) || (jj.kind == RB_JOINT_BALL) {
+                    // R167: the WELD and SLIDER joints join the same kind-checked
+                    // ownership read - the position lane's row set widened to
+                    // their coincidence rows (the weld's trio rides the per-axis
+                    // path; the slider's tangent pair rides the banded sub-lane),
+                    // ONE map, the distance lane's chain_pos_skip untouched.
+                    if (jj.kind == RB_JOINT_HINGE) || (jj.kind == RB_JOINT_BALL) || (jj.kind == RB_JOINT_FIXED) || (jj.kind == RB_JOINT_PRISMATIC) {
                         owned = chain_hpos_skip[jj.a] == 1u64
                     }
                 }
                 if !owned {
-                    if rb_project_joint_position(mut w, pji) { jpos_moved = true }
+                    if rb_project_joint_position(mut w, pji, false) { jpos_moved = true }
+                } else {
+                    // R167 OWNERSHIP TWIN (the translation-face split): an owned
+                    // weld/slider's TRANSLATION rows took the direct lane, but its
+                    // ANGULAR alignment lane (the rot_off lock) has NO direct-lane
+                    // row set - it is not a coincidence row - so it keeps its
+                    // sequential visit here with the translation face skipped
+                    // (the angular rotation is anchor-preserving for the joint's
+                    // OWN anchors, so it cannot invalidate the translation
+                    // solution; any neighbour-anchor perturbation it causes is
+                    // re-collected by the next pass's direct solve - the per-pass
+                    // re-solve Newton refinement, the R35 structural order).
+                    // Hinge/ball own their WHOLE visit (no angular position lane
+                    // exists for them - the hinge's angular rows are velocity-
+                    // lane work); distance owns its radial row (no angular lane).
+                    if (jj.kind == RB_JOINT_FIXED) || (jj.kind == RB_JOINT_PRISMATIC) {
+                        if rb_project_joint_position(mut w, pji, true) { jpos_moved = true }
+                    }
                 }
             }
             pji = pji + 1u64
@@ -4344,6 +4366,129 @@ fn rb_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut ch
 // ============================================================================
 
 // ============================================================================
+// ARC B DEEPENING - STAGE R167 (part 47): THE WELD/PRISMATIC POSITION-LANE
+// DIRECT-SOLVE COMPOSITION - the position half the R164/R165 velocity
+// landings DEFERRED at the rotation-subsystem wall ("the full rotational lock
+// has no position-side machinery and building one would walk straight into
+// the deferred rotation-subsystem instability"), NOW UNBLOCKED by the R166
+// first-contact ownership cure (RB_VDIV_AXROW_MIN_ACTIVE 2 -> 1; the phase-4
+// kill x position-lane teleport gain cycle broken; the K-conditioning
+// hypothesis falsified - cond ~3 at every geometry).
+//
+// PART 0 - THE MEASUREMENT THAT SHAPED THE COMPOSITION (throwaway probe
+//   package, deleted before landing): the depth-14 hanging chains' POSITION-
+//   lane profiles under the R164/R165 witness schedule (gravity + tick-30
+//   kick, 500 ticks):
+//   (a) the PRISMATIC chain carries a SUSTAINED position tail: jpos_total
+//       22568, jp_max 48 EVERY tick through the whole window (the un-kicked
+//       chain settles to 816 - the tail needs BOTH the gravity stress and the
+//       kick's excitation; the R26 drift class's timescale - no damping lane);
+//   (b) the WELD chain's tail is a ONE-SHOT spawn/kick transient: jpos_total
+//       1174 confined to bucket 0 (the fully rigid six-row velocity lock keeps
+//       the chain's relative geometry exact, leaving the position lane nearly
+//       idle - jp_max 1 on every later tick);
+//   (c) THE STRUCTURAL FINDING: the ANGULAR alignment lane NEVER ENGAGES in
+//       deep chains - the angular error stays <= 409 micro-rad across EVERY
+//       variant (zero slop engagements over the whole window; the velocity
+//       lane's three world-axis angular rows hold the rot_off lock two orders
+//       of magnitude below the position lane's 1-milli deadband). The
+//       translation coincidence rows are the SOLE driver of the position
+//       workload. D3 (the large-angle linearization breakdown physkcond
+//       characterized on the rotation subsystem) is therefore MOOT for the
+//       prize class: the angular half does NOT need to enter the rotation
+//       subsystem to collect the convergence prize, and forcing it there
+//       would buy nothing while re-exposing the D3 residual class.
+//
+// PART 1 - THE COMPOSITION (the measured driver gets the direct lane; the
+//   proven angular lane keeps its sequential visit):
+//   (a) DETECTION + ROW SET (the velocity lane's R164/R165 gates mirrored
+//       VERBATIM): the weld AND slider join the union-find component structure
+//       and the row set - NON-SPHERE-GATED welds (their trio IS the standard
+//       p2p trio) and UNLIMITED NON-SPHERE-GATED sliders (their tangent pair).
+//       A LIMITED slider stays OUT wholesale (its slide-limit projection is a
+//       sequential-only position row; the isolation gate disqualifies a mixed
+//       component - the velocity lane's row-set parity). The weld's has_limits
+//       read is defensive parity (structurally false).
+//   (b) TRANSLATION HALF - TWO SUB-LANES behind one structural fork: a
+//       component carrying ANY prismatic joint takes the BANDED sub-lane (the
+//       slider's tangent-basis rows are not world-axis aligned - the slide axis
+//       is free by contract - so the per-axis path's axis-independent matrix
+//       does not apply): one banded system over ALL the component's coincidence
+//       rows (three per weld/hinge/ball joint, two per slider), K = J W J^T
+//       with W = diag(inv_mass) ONLY (the position lane's translation-only
+//       weight - the angular terms stay out), the velocity lane's four-term
+//       shared-endpoint assembly scaled by dot(dir_i, dir_j), the band-14
+//       envelope fail-closed-verified, relative Tikhonov, rb_hinge_band_chol,
+//       and the R32 application shape verbatim (share-normalized per-body
+//       inverse-mass weights, NO second normalization - PART 1 of the R34
+//       banner's falsification guard). PD by the leaf-independence argument
+//       (the tip body's tangent pair pins its lambdas - t1/t2 orthogonal BY
+//       CONSTRUCTION - cascading inward; the slide null mode lives in J's
+//       MOTION domain, not in K's lambda space). Every OTHER component (the
+//       weld/hinge/ball face) keeps the PROVEN per-axis tridiagonal VERBATIM -
+//       the weld's rows ride it as ordinary p2p rows, zero arithmetic changes
+//       (neutrality by construction).
+//   (c) ANGULAR HALF - THE OWNERSHIP TWIN (the translation-face split): an
+//       owned weld/slider's angular alignment lane has NO direct-lane row set
+//       (it is not a coincidence row), so it keeps its SEQUENTIAL visit with
+//       the translation face skipped (rb_project_joint_position's third
+//       parameter; the single shipped call site passes false verbatim). The
+//       angular rotation is anchor-preserving for the joint's OWN anchors (the
+//       R35 decomposition property extended), so it cannot invalidate the
+//       translation solution; any neighbour-anchor perturbation it causes is
+//       re-collected by the next pass's direct solve - the per-pass re-solve
+//       Newton refinement (physkcond's outlook (b)), bounding D3 without ever
+//       relying on one-shot landing at large excess. The ROTATION SUBSYSTEM is
+//       UNTOUCHED (weld/prismatic carry no limit rows; R166's cure governs
+//       LIMITED hinges, whose ownership regime is unchanged).
+//   (d) OWNERSHIP MARKING: the solved component's members mark
+//       chain_hpos_skip (the all-or-nothing contract); the joint loop's
+//       kind-checked ownership read widens to FIXED/PRISMATIC, and the
+//       ownership twin runs the angular-only visit for owned weld/slider
+//       joints. Hinge/ball own their WHOLE visit (no angular position lane);
+//       distance owns its radial row (no angular lane).
+//
+// PART 2 - THE ECONOMICS (measured post-landing, the pinned witnesses carry
+//   the figures): the prismatic chain's position tail collapses 23.1x
+//   (jpos_total 22568 -> 978, jp_max 48 -> 2 EVERY-tick sustained plateau ->
+//   the one-shot + residue-collection regime) with the perpendicular anchor
+//   containment TIGHTENED 5x (999 -> 198 micro) and the slide DOF genuinely
+//   riding through (31.3 units of travel - the unlimited-slide contract
+//   holds); the weld chain's transient collapses 2.3x (1174 -> 516, jp_max
+//   48 -> 2). The VELOCITY economics are UNCHANGED (vi_total 553 weld / 2314
+//   prismatic, vi_max 9 - the R164/R165 recorded figures hold verbatim: the
+//   exact velocity solve dominates and the position corrections sit below the
+//   deadband, so the trajectory feeding the velocity lane does not shift in
+//   the window). FACTORIZATION COST: the banded form is O(m * band^2 / 2) -
+//   m spans 2H..3H (H = 14: m = 28-42 rows, ~1-4k flops/pass at the envelope
+//   band; the true scalar band ~5 for the slider blocks) vs the capped
+//   capped sequential descent's O(H) visits x up-to-48 passes).
+//
+// PART 3 - THE DOCUMENTED SHIFT CLASS (the R32 "conscious-shift" precedent
+//   extended): settled-state workloads can shift slightly - the no-gravity
+//   kick probe variant's total moved 517 -> 696 while its per-tick ceiling
+//   collapsed 14 -> 2 (the one-shot + residue-collection regime spends a few
+//   more passes collecting sub-deadband residue than the sequential lane's
+//   partial progress). The CEILING (the binding metric) collapses at every
+//   face; the totals' shift is the Tikhonov-floor-vs-deadband-landing class,
+//   documented and NOT chased to bit-identity.
+//
+// NEUTRALITY FACES (the regression discipline): sphere CONTACT kinds 0/1/2
+//   byte-identical (contacts never enter this joint system); shallow
+//   weld/slider scenes byte-identical (the depth floor > 8 members misses
+//   every shipped one - the R161-R163 tests and the prop-suite pairs are all
+//   shallow; the demo carries NO weld/prismatic/ball joint at all - grep-
+//   verified); pure hinge/ball/distance components byte-identical (has_prism
+//   false - the per-axis path verbatim; the detection widening merges only
+//   the new kinds' body-body joints, which no shipped deep scene carries);
+//   limited/sphere-bodied joints excluded wholesale (the row-set gates); the
+//   R164/R165 chain witnesses' BAND asserts hold (verified green - their
+//   recorded MEASURED velocity figures hold verbatim per PART 2); determinism
+//   twins bit-identical (fixed-order loops, no hash dependence); wasip1
+//   byte-identical (pure computation).
+// ============================================================================
+
+// ============================================================================
 // ARC B DEEPENING - STAGE R35 (part 35): THE LIMITED-HINGE POSITION FACE -
 // THE ROTATION SUBSYSTEM (the physics gap-list #1 post-R154 - the last hinge
 // position class still sequential). The R150-R154 direct-solve line CLOSED the
@@ -4472,6 +4617,18 @@ fn rb_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut ch
 /// miss / off-band hit / degenerate pivot: the component is skipped wholesale
 /// (chain_hpos_skip stays clear for its members - the pre-R34 sequential path
 /// handles them verbatim).
+/// R167 EXTENSION (the weld/prismatic position-lane composition - see the
+/// stage banner above): the row set widens to NON-SPHERE-GATED welds and
+/// UNLIMITED NON-SPHERE-GATED sliders (limited sliders stay OUT wholesale -
+/// the slide-limit projection is sequential-only); a component carrying ANY
+/// prismatic joint takes the BANDED translation sub-lane (all coincidence
+/// rows in one banded system - the slider's tangent pair is not world-axis
+/// aligned), every other component keeps the per-axis tridiagonal VERBATIM
+/// (the weld's trio rides it as ordinary p2p rows). The angular alignment lane
+/// stays SEQUENTIAL via the joint loop's ownership twin (an owned weld/slider
+/// skips only its translation face there) - the rotation subsystem is
+/// untouched (weld/prismatic carry no limit rows; PART 0(c)'s measurement:
+/// the angular lane never engages in deep chains).
 fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut chain_hpos_skip: Vec<u64>) -> bool {
     let applied = false
     let nj = w.joints.len()
@@ -4497,7 +4654,16 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
     let ji = 0u64
     while ji < nj {
         let j = w.joints[ji]
-        if ((j.kind == RB_JOINT_HINGE) || (j.kind == RB_JOINT_BALL)) && (j.b != RIGID_JOINT_WORLD) {
+        // R167 DETECTION WIDENING (the position-lane twin of the velocity
+        // lane's R164/R165 detection): the weld AND slider join the component
+        // structure - their coincidence rows are the SAME point-to-point
+        // constraint class the hinge/ball rows carry (the weld's trio IS the
+        // ball's trio verbatim; the slider's tangent pair is the trio minus
+        // the slide-axis row), so the component analysis (cycle flagging,
+        // path shape, anchor presence, isolation) applies unchanged. The row
+        // gather below narrows the kinds' row sets (weld: the standard p2p
+        // trio; slider: the two tangent-basis rows via the banded sub-lane).
+        if ((j.kind == RB_JOINT_HINGE) || (j.kind == RB_JOINT_BALL) || (j.kind == RB_JOINT_FIXED) || (j.kind == RB_JOINT_PRISMATIC)) && (j.b != RIGID_JOINT_WORLD) {
             let ra = rb_island_find(mut parent, j.a)
             let rb2 = rb_island_find(mut parent, j.b)
             if ra == rb2 {
@@ -4608,6 +4774,33 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
                 if j.kind == RB_JOINT_BALL {
                     if !rb_joint_sphere_gated(w, rji) {
                         kind_ok = true
+                    }
+                }
+                // R167 ROW-SET WIDENING (the position-lane twin of the velocity
+                // lane's R164/R165 gates, mirrored VERBATIM): NON-SPHERE-GATED
+                // welds join (their THREE world-axis coincidence rows ARE the
+                // standard p2p trio - no dedicated branch needed); UNLIMITED,
+                // NON-SPHERE-GATED sliders join (their TWO tangent-basis rows
+                // ride the banded sub-lane below). A LIMITED slider stays OUT -
+                // its slide-limit projection is a sequential-only position row
+                // the direct lane does not carry, and a limited slider touching
+                // a member falls on the "outside the row set" side of the
+                // isolation gate below, disqualifying the component wholesale
+                // (the fail-closed parity the sphere-bodied ball carries). The
+                // weld's has_limits read is DEFENSIVE PARITY only (no setter
+                // accepts one - structurally false for every weld).
+                if j.kind == RB_JOINT_FIXED {
+                    if !j.has_limits {
+                        if !rb_joint_sphere_gated(w, rji) {
+                            kind_ok = true
+                        }
+                    }
+                }
+                if j.kind == RB_JOINT_PRISMATIC {
+                    if !j.has_limits {
+                        if !rb_joint_sphere_gated(w, rji) {
+                            kind_ok = true
+                        }
                     }
                 }
                 if kind_ok {
@@ -4931,100 +5124,182 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
                     Wb.push(imb)
                     gli = gli + 1u64
                 }
-                let A = Vec.filled<f32>(H * H, 0.0f32)
-                let asm_i = 0u64
-                while asm_i < H {
-                    let asm_j = 0u64
-                    while asm_j < H {
-                        let kjk = 0.0f32
-                        if ea[asm_i] == ea[asm_j] { kjk = kjk + Wa[asm_i] }
-                        if (eb[asm_j] != RIGID_JOINT_WORLD) && (ea[asm_i] == eb[asm_j]) { kjk = kjk - Wa[asm_i] }
-                        if (eb[asm_i] != RIGID_JOINT_WORLD) && (eb[asm_i] == ea[asm_j]) { kjk = kjk - Wb[asm_i] }
-                        if (eb[asm_i] != RIGID_JOINT_WORLD) && (eb[asm_i] == eb[asm_j]) { kjk = kjk + Wb[asm_i] }
-                        A[asm_i * H + asm_j] = kjk
-                        asm_j = asm_j + 1u64
+                // R167 TRANSLATION SUB-LANE BRANCH (the weld/prismatic position
+                // composition's structural fork): a component carrying ANY
+                // prismatic joint takes the BANDED sub-lane below (the slider's
+                // tangent-basis rows are not world-axis aligned - the slide axis
+                // is free by contract - so the per-axis path's axis-independent
+                // matrix does not apply); every other component (the weld/hinge/
+                // ball face) keeps the PROVEN per-axis tridiagonal verbatim
+                // (neutrality by construction - the weld's rows ride it as
+                // ordinary p2p rows, no arithmetic changes).
+                let has_prism = false
+                let hpi = 0u64
+                while hpi < H {
+                    if w.joints[row_list[hpi]].kind == RB_JOINT_PRISMATIC {
+                        has_prism = true
                     }
-                    asm_i = asm_i + 1u64
+                    hpi = hpi + 1u64
                 }
-                // Off-band verification (the PART 0d confirmation's
-                // belt-and-braces): any |i-j| > 1 entry non-zero = unexpected
-                // structure -> fail-closed skip.
-                let offband_ok = true
-                let vi = 0u64
-                while offband_ok && (vi < H) {
-                    let vk = 0u64
-                    while offband_ok && (vk < H) {
-                        let span = if vi > vk { vi - vk } else { vk - vi }
-                        if (span > 1u64) && (A[vi * H + vk] != 0.0f32) { offband_ok = false }
-                        vk = vk + 1u64
+                if has_prism {
+                    // --- R167 BANDED SUB-LANE (the prismatic-carrying face): the
+                    // component's coincidence rows ride ONE banded system. Row
+                    // lanes: three rows per weld/hinge/ball joint (world x/y/z
+                    // slots - the standard p2p trio), TWO rows per slider (the
+                    // tangent basis t1/t2 - the slide axis carries NO row, the
+                    // free DOF riding through untouched), joint-insertion order.
+                    // The worst adjacent-block span (two welds: 6+6-1 = 11;
+                    // slider blocks are narrower) stays under the band-14
+                    // envelope (the velocity lane's R165 analysis verbatim);
+                    // the fail-closed band verification below catches any
+                    // unexpected structure. K = J W J^T with W = diag(inv_mass)
+                    // ONLY (the position lane's translation-only weight - the
+                    // angular terms stay out: the coincidence rows never couple
+                    // inertia), the velocity lane's four-term shared-endpoint
+                    // assembly scaled by dot(dir_i, dir_j) (its cls-1 shape
+                    // minus the angular part). PD by the leaf-independence
+                    // argument (the tip body's tangent pair pins its lambdas -
+                    // t1/t2 are orthogonal BY CONSTRUCTION - cascading inward;
+                    // the slide null mode lives in J's MOTION domain, not in
+                    // K's lambda space: the tip cascade grounds it). Relative
+                    // Tikhonov + rb_hinge_band_chol (the fail-closed pivot
+                    // contract). The application mirrors the R32 shape EXACTLY
+                    // (dp_a = -dir * x * w_a, dp_b = +dir * x * w_b - share-
+                    // normalized per-body inverse-mass weights, NO second
+                    // normalization - the PART 1 falsification guard verbatim);
+                    // the tangent displacements are perpendicular to the slide
+                    // axis, so the slide coordinate rides through (the
+                    // unlimited-slide contract holds - the R162/T3 face). The
+                    // skip-mark fires on solve success regardless of the
+                    // deadband outcome (the R32 placement verbatim). Fail-closed
+                    // at every gate miss (band hit / degenerate pivot): the
+                    // component keeps the FULL sequential path (no translation,
+                    // no mark - the all-or-nothing contract).
+                    let dir = Vec.new<Vec3>()
+                    let e0l = Vec.new<u64>()
+                    let e1l = Vec.new<u64>()
+                    let wal = Vec.new<f32>()
+                    let wbl = Vec.new<f32>()
+                    let jxl = Vec.new<u64>()
+                    let rxi = 0u64
+                    while rxi < H {
+                        let j = w.joints[row_list[rxi]]
+                        let e1 = if j.b != RIGID_JOINT_WORLD { j.b } else { RB_BLOCK_NO_PARTNER }
+                        let wa_r = Wa[rxi]
+                        let wb_r = Wb[rxi]
+                        if j.kind == RB_JOINT_PRISMATIC {
+                            let (pt1, pt2) = rb_tangent_basis(j.axis)
+                            let ci = 0u64
+                            while ci < 2u64 {
+                                let cdir = if ci == 0u64 { pt1 } else { pt2 }
+                                dir.push(cdir)
+                                e0l.push(j.a)
+                                e1l.push(e1)
+                                wal.push(wa_r)
+                                wbl.push(wb_r)
+                                jxl.push(row_list[rxi])
+                                ci = ci + 1u64
+                            }
+                        } else {
+                            let ri3 = 0u64
+                            while ri3 < 3u64 {
+                                let dx = if ri3 == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if ri3 == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
+                                dir.push(dx)
+                                e0l.push(j.a)
+                                e1l.push(e1)
+                                wal.push(wa_r)
+                                wbl.push(wb_r)
+                                jxl.push(row_list[rxi])
+                                ri3 = ri3 + 1u64
+                            }
+                        }
+                        rxi = rxi + 1u64
                     }
-                    vi = vi + 1u64
-                }
-                if offband_ok {
-                    // Relative Tikhonov (RB_CHAIN_REG_REL - the R30 PART 4
-                    // regularization class carried over) + the bands.
-                    let trace = 0.0f32
-                    let ti = 0u64
-                    while ti < H {
-                        trace = trace + A[ti * H + ti]
-                        ti = ti + 1u64
+                    let m = dir.len()
+                    // Dense K assembly (the velocity lane's four-term
+                    // shared-endpoint rule, the cls-1 translation face: the
+                    // inv_mass term scaled by dot(dir_i, dir_j); NO angular
+                    // terms - the position lane's W is diagonal inv_mass).
+                    let KB = Vec.filled<f32>(m * m, 0.0f32)
+                    let kj = 0u64
+                    while kj < m {
+                        let kk = 0u64
+                        while kk < m {
+                            let ddot = v3_dot(dir[kj], dir[kk])
+                            let kjk = 0.0f32
+                            if e0l[kj] == e0l[kk] { kjk = kjk + wal[kj] * ddot }
+                            if (e1l[kk] != RB_BLOCK_NO_PARTNER) && (e0l[kj] == e1l[kk]) { kjk = kjk - wal[kj] * ddot }
+                            if (e1l[kj] != RB_BLOCK_NO_PARTNER) && (e1l[kj] == e0l[kk]) { kjk = kjk - wbl[kj] * ddot }
+                            if (e1l[kj] != RB_BLOCK_NO_PARTNER) && (e1l[kj] == e1l[kk]) { kjk = kjk + wbl[kj] * ddot }
+                            KB[kj * m + kk] = kjk
+                            kk = kk + 1u64
+                        }
+                        kj = kj + 1u64
                     }
-                    let eps = RB_CHAIN_REG_REL * trace / H.to_f32()
-                    let aa = Vec.filled<f32>(H, 0.0f32)
-                    let bb = Vec.filled<f32>(H, 0.0f32)
-                    let cc = Vec.filled<f32>(H, 0.0f32)
-                    let bi2 = 0u64
-                    while bi2 < H {
-                        bb[bi2] = A[bi2 * H + bi2] + eps
-                        if bi2 > 0u64 { aa[bi2] = A[bi2 * H + (bi2 - 1u64)] }
-                        if bi2 + 1u64 < H { cc[bi2] = A[bi2 * H + (bi2 + 1u64)] }
-                        bi2 = bi2 + 1u64
+                    // Band verification (the R165 envelope): any |kj-kk| >
+                    // RB_HINGE_CHAIN_BAND entry non-zero = unexpected structure
+                    // (an insertion order the envelope does not cover) ->
+                    // fail-closed skip (the component keeps the sequential path
+                    // wholesale).
+                    let band_ok = true
+                    let vi = 0u64
+                    while band_ok && (vi < m) {
+                        let vk = 0u64
+                        while band_ok && (vk < m) {
+                            let span = if vi > vk { vi - vk } else { vk - vi }
+                            if (span > RB_HINGE_CHAIN_BAND) && (KB[vi * m + vk] != 0.0f32) { band_ok = false }
+                            vk = vk + 1u64
+                        }
+                        vi = vi + 1u64
                     }
-                    // --- Per-axis solve + apply (the three independent systems).
-                    // The bands are read-borrowed by rb_chain_thomas (the caller
-                    // keeps them), so all three axes re-use them. The axes are
-                    // DECOUPLED under both the matrix AND the application (an
-                    // axis-k correction moves positions along axis k only, leaving
-                    // the other axes' rhs e[other] untouched), so solving+applying
-                    // each axis in sequence is exact.
-                    let all_solved = true
-                    let axis = 0u64
-                    while axis < 3u64 {
-                        let dir = if axis == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if axis == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
-                        let rhs = Vec.filled<f32>(H, 0.0f32)
+                    if band_ok {
+                        // Relative Tikhonov (RB_CHAIN_REG_REL - the R30 PART 4
+                        // regularization class carried over).
+                        let trace_b = 0.0f32
+                        let ti = 0u64
+                        while ti < m {
+                            trace_b = trace_b + KB[ti * m + ti]
+                            ti = ti + 1u64
+                        }
+                        let eps_b = RB_CHAIN_REG_REL * trace_b / m.to_f32()
+                        let ei = 0u64
+                        while ei < m {
+                            KB[ei * m + ei] = KB[ei * m + ei] + eps_b
+                            ei = ei + 1u64
+                        }
+                        // rhs: the anchor error projected onto each row's
+                        // direction (the per-axis path's evec convention -
+                        // coincidence drives e -> 0; the sign matches the
+                        // application's share split, the isolated row landing
+                        // its excess exactly at beta=1).
+                        let rhs_b = Vec.filled<f32>(m, 0.0f32)
                         let rhi = 0u64
-                        while rhi < H {
-                            let j = w.joints[row_list[rhi]]
+                        while rhi < m {
+                            let j = w.joints[jxl[rhi]]
                             let (pa, pb, _, _) = rb_joint_anchors(w, j)
                             let evec = v3_sub(pa, pb)
-                            let ek = if axis == 0u64 { evec.x } else { if axis == 1u64 { evec.y } else { evec.z } }
-                            rhs[rhi] = ek
+                            rhs_b[rhi] = v3_dot(evec, dir[rhi])
                             rhi = rhi + 1u64
                         }
-                        let x = Vec.filled<f32>(H, 0.0f32)
-                        let solved = rb_chain_thomas(aa, bb, cc, H, rhs, mut x)
-                        if solved {
-                            // --- Application: mirror the R32 distance-lane shape
-                            // EXACTLY (dp_a = -dir * x_i * w_a, dp_b = +dir * x_i
-                            // * w_b - share-normalized per-body inverse-mass
-                            // weights, NO second normalization - PART 1's
-                            // falsification guard). The application deadband
-                            // (RB_POS_CHAIN_DELTA_EPS on the position-delta
-                            // magnitude - the R32 churn collector) collects the
-                            // quadratic-convergence residue; awake-gated
-                            // defensively (the component gate already requires
-                            // awake members). Translation-only (the coincidence
-                            // rows never rotate).
+                        let x = Vec.filled<f32>(m, 0.0f32)
+                        if rb_hinge_band_chol(KB, m, RB_HINGE_CHAIN_BAND, rhs_b, mut x) {
+                            // Application: the R32 shape verbatim (share-
+                            // normalized per-body inverse-mass weights, NO
+                            // second normalization). The application deadband
+                            // (RB_POS_CHAIN_DELTA_EPS - the R32 churn collector)
+                            // collects the f32 noise-floor residue so the
+                            // fixed-point exit fires; awake-gated defensively
+                            // (the component gate already requires awake
+                            // members). Translation-only (the coincidence rows
+                            // never rotate).
                             let app_i = 0u64
-                            while app_i < H {
+                            while app_i < m {
                                 let xi = x[app_i]
                                 if xi != 0.0f32 {
-                                    let jidx = row_list[app_i]
+                                    let jidx = jxl[app_i]
                                     let j = w.joints[jidx]
-                                    let wa = Wa[app_i]
-                                    let wb = Wb[app_i]
-                                    let dpa = v3_scale(dir, -xi * wa)
-                                    let dpb = v3_scale(dir, xi * wb)
+                                    let dpa = v3_scale(dir[app_i], -xi * wal[app_i])
+                                    let dpb = v3_scale(dir[app_i], xi * wbl[app_i])
                                     let da_len = v3_len(dpa)
                                     let db_len = v3_len(dpb)
                                     if (da_len >= RB_POS_CHAIN_DELTA_EPS) || (db_len >= RB_POS_CHAIN_DELTA_EPS) {
@@ -5046,20 +5321,148 @@ fn rb_hinge_chain_pos_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, 
                                 }
                                 app_i = app_i + 1u64
                             }
-                        } else {
-                            all_solved = false
+                            // Solve succeeded: the component's rows are owned by
+                            // the direct lane for this substep (skip-mark
+                            // regardless of the deadband outcome - the R32
+                            // placement verbatim).
+                            let ski = lo
+                            while ski < hi {
+                                chain_hpos_skip[members[ski]] = 1u64
+                                ski = ski + 1u64
+                            }
                         }
-                        axis = axis + 1u64
                     }
-                    if all_solved {
-                        // Solve succeeded: the component's rows are owned by the
-                        // direct lane for this substep (skip-mark regardless of
-                        // the deadband outcome - a converged component's sequential
-                        // descent would be a no-op too; the R32 placement verbatim).
-                        let ski = lo
-                        while ski < hi {
-                            chain_hpos_skip[members[ski]] = 1u64
-                            ski = ski + 1u64
+                } else {
+                    let A = Vec.filled<f32>(H * H, 0.0f32)
+                    let asm_i = 0u64
+                    while asm_i < H {
+                        let asm_j = 0u64
+                        while asm_j < H {
+                            let kjk = 0.0f32
+                            if ea[asm_i] == ea[asm_j] { kjk = kjk + Wa[asm_i] }
+                            if (eb[asm_j] != RIGID_JOINT_WORLD) && (ea[asm_i] == eb[asm_j]) { kjk = kjk - Wa[asm_i] }
+                            if (eb[asm_i] != RIGID_JOINT_WORLD) && (eb[asm_i] == ea[asm_j]) { kjk = kjk - Wb[asm_i] }
+                            if (eb[asm_i] != RIGID_JOINT_WORLD) && (eb[asm_i] == eb[asm_j]) { kjk = kjk + Wb[asm_i] }
+                            A[asm_i * H + asm_j] = kjk
+                            asm_j = asm_j + 1u64
+                        }
+                        asm_i = asm_i + 1u64
+                    }
+                    // Off-band verification (the PART 0d confirmation's
+                    // belt-and-braces): any |i-j| > 1 entry non-zero = unexpected
+                    // structure -> fail-closed skip.
+                    let offband_ok = true
+                    let vi = 0u64
+                    while offband_ok && (vi < H) {
+                        let vk = 0u64
+                        while offband_ok && (vk < H) {
+                            let span = if vi > vk { vi - vk } else { vk - vi }
+                            if (span > 1u64) && (A[vi * H + vk] != 0.0f32) { offband_ok = false }
+                            vk = vk + 1u64
+                        }
+                        vi = vi + 1u64
+                    }
+                    if offband_ok {
+                        // Relative Tikhonov (RB_CHAIN_REG_REL - the R30 PART 4
+                        // regularization class carried over) + the bands.
+                        let trace = 0.0f32
+                        let ti = 0u64
+                        while ti < H {
+                            trace = trace + A[ti * H + ti]
+                            ti = ti + 1u64
+                        }
+                        let eps = RB_CHAIN_REG_REL * trace / H.to_f32()
+                        let aa = Vec.filled<f32>(H, 0.0f32)
+                        let bb = Vec.filled<f32>(H, 0.0f32)
+                        let cc = Vec.filled<f32>(H, 0.0f32)
+                        let bi2 = 0u64
+                        while bi2 < H {
+                            bb[bi2] = A[bi2 * H + bi2] + eps
+                            if bi2 > 0u64 { aa[bi2] = A[bi2 * H + (bi2 - 1u64)] }
+                            if bi2 + 1u64 < H { cc[bi2] = A[bi2 * H + (bi2 + 1u64)] }
+                            bi2 = bi2 + 1u64
+                        }
+                        // --- Per-axis solve + apply (the three independent systems).
+                        // The bands are read-borrowed by rb_chain_thomas (the caller
+                        // keeps them), so all three axes re-use them. The axes are
+                        // DECOUPLED under both the matrix AND the application (an
+                        // axis-k correction moves positions along axis k only, leaving
+                        // the other axes' rhs e[other] untouched), so solving+applying
+                        // each axis in sequence is exact.
+                        let all_solved = true
+                        let axis = 0u64
+                        while axis < 3u64 {
+                            let dir = if axis == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if axis == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
+                            let rhs = Vec.filled<f32>(H, 0.0f32)
+                            let rhi = 0u64
+                            while rhi < H {
+                                let j = w.joints[row_list[rhi]]
+                                let (pa, pb, _, _) = rb_joint_anchors(w, j)
+                                let evec = v3_sub(pa, pb)
+                                let ek = if axis == 0u64 { evec.x } else { if axis == 1u64 { evec.y } else { evec.z } }
+                                rhs[rhi] = ek
+                                rhi = rhi + 1u64
+                            }
+                            let x = Vec.filled<f32>(H, 0.0f32)
+                            let solved = rb_chain_thomas(aa, bb, cc, H, rhs, mut x)
+                            if solved {
+                                // --- Application: mirror the R32 distance-lane shape
+                                // EXACTLY (dp_a = -dir * x_i * w_a, dp_b = +dir * x_i
+                                // * w_b - share-normalized per-body inverse-mass
+                                // weights, NO second normalization - PART 1's
+                                // falsification guard). The application deadband
+                                // (RB_POS_CHAIN_DELTA_EPS on the position-delta
+                                // magnitude - the R32 churn collector) collects the
+                                // quadratic-convergence residue; awake-gated
+                                // defensively (the component gate already requires
+                                // awake members). Translation-only (the coincidence
+                                // rows never rotate).
+                                let app_i = 0u64
+                                while app_i < H {
+                                    let xi = x[app_i]
+                                    if xi != 0.0f32 {
+                                        let jidx = row_list[app_i]
+                                        let j = w.joints[jidx]
+                                        let wa = Wa[app_i]
+                                        let wb = Wb[app_i]
+                                        let dpa = v3_scale(dir, -xi * wa)
+                                        let dpb = v3_scale(dir, xi * wb)
+                                        let da_len = v3_len(dpa)
+                                        let db_len = v3_len(dpb)
+                                        if (da_len >= RB_POS_CHAIN_DELTA_EPS) || (db_len >= RB_POS_CHAIN_DELTA_EPS) {
+                                            let ba = w.bodies[j.a]
+                                            if !ba.sleeping {
+                                                let ba2 = w.bodies[j.a]
+                                                ba2.pos = v3_add(ba2.pos, dpa)
+                                                w.bodies[j.a] = ba2
+                                            }
+                                            if j.b != RIGID_JOINT_WORLD {
+                                                if !w.bodies[j.b].sleeping {
+                                                    let bb2 = w.bodies[j.b]
+                                                    bb2.pos = v3_add(bb2.pos, dpb)
+                                                    w.bodies[j.b] = bb2
+                                                }
+                                            }
+                                            applied = true
+                                        }
+                                    }
+                                    app_i = app_i + 1u64
+                                }
+                            } else {
+                                all_solved = false
+                            }
+                            axis = axis + 1u64
+                        }
+                        if all_solved {
+                            // Solve succeeded: the component's rows are owned by the
+                            // direct lane for this substep (skip-mark regardless of
+                            // the deadband outcome - a converged component's sequential
+                            // descent would be a no-op too; the R32 placement verbatim).
+                            let ski = lo
+                            while ski < hi {
+                                chain_hpos_skip[members[ski]] = 1u64
+                                ski = ski + 1u64
+                            }
                         }
                     }
                 }
@@ -14362,7 +14765,14 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32, limit_owned: boo
 // A full pass over the gated joint set in which NO visit returns true is the
 // lane's fixed point - the caller's exit induction (see the rb_step_once
 // joint-lane block).
-fn rb_project_joint_position(mut w: RigidWorld, ji: u64) -> bool {
+/// R167 THIRD PARAMETER (skip_translation): the ownership twin's flag - when
+/// TRUE the caller has already direct-solved this joint's TRANSLATION rows
+/// (the coincidence face + the slide-limit projection); the visit runs ONLY
+/// the remaining faces (the hinge limit-angle lane - unreachable for the
+/// callers that pass true - and the weld/slider ANGULAR alignment lane). The
+/// single shipped call site passes FALSE verbatim (bit-identical); the
+/// ownership twin passes TRUE for owned weld/slider joints only.
+fn rb_project_joint_position(mut w: RigidWorld, ji: u64, skip_translation: bool) -> bool {
     let j = w.joints[ji]
     let ba0 = w.bodies[j.a]
     let ima = if ba0.sleeping { 0.0f32 } else { ba0.inv_mass }
@@ -14411,73 +14821,81 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) -> bool {
         }
         return moved
     } else {
-        // R162 PRISMATIC SLIDE PROJECTION: the slider's anchor error keeps its
-        // FREE slide-axis component untouched - the lane corrects ONLY the two
-        // constrained translations (project the error onto the tangent plane
-        // perpendicular to the slide axis). The correction moves both bodies
-        // along e_perp, so the slide coordinate (the error's axial component)
-        // rides through EXACTLY (a perpendicular displacement cannot change
-        // it); a settled slider that has legitimately slid far away is NOT
-        // re-constrained (its e_perp sits at the deadband while its axial
-        // component grows unbounded - the unlimited-slide contract). FALSE for
-        // every existing kind (hinge/ball/weld keep the full error vector):
-        // provably neutral.
-        let e0 = v3_sub(pa, pb)
-        let e = if j.kind == RB_JOINT_PRISMATIC { v3_sub(e0, v3_scale(j.axis, v3_dot(e0, j.axis))) } else { e0 }
-        let elen = v3_len(e)
-        if elen > RIGID_JOINT_SLOP {
-            let corr = beta_j
-            if ima > 0.0f32 {
-                let ba = w.bodies[j.a]
-                ba.pos = v3_sub(ba.pos, v3_scale(e, corr * ima / total))
-                w.bodies[j.a] = ba
-                moved = true
-            }
-            if imb > 0.0f32 {
-                let bb = w.bodies[j.b]
-                bb.pos = v3_add(bb.pos, v3_scale(e, corr * imb / total))
-                w.bodies[j.b] = bb
-                moved = true
-            }
-        }
-        // --- R163 PRISMATIC SLIDE LIMIT (position level): the TRANSLATION
-        // TWIN of the B13 limit-angle lane below. Clamp the slide coordinate
-        // s = (pb - pa) . axis into [lim_lo, lim_hi] by translating BOTH
-        // bodies along the slide axis (inverse-mass split, the distance
-        // lane's shape): body a moves +corr*share_a along the axis, body b
-        // moves -corr*share_b (share = inverse-mass fraction; frozen/sleeping
-        // sides take zero share - the world sentinel absorbs everything
-        // alone), net slide change = -corr (the excess removed; beta_j=1 lands
-        // it exactly on the bound). PURE translation along the axis: the
-        // PERPENDICULAR coincidence error is untouched (the displacement is
-        // axis-parallel, so e_perp is invariant) and the orientations are
-        // untouched (the rotational lock holds); NO velocity injected (the
-        // no-energy-injection philosophy extended to the slide sector). The
-        // deadband is RIGID_JOINT_SLOP (the limit-angle lane's verbatim):
-        // sub-deadband excess counts as satisfied. Gated PRISMATIC-only +
-        // has_limits - disjoint from the hinge limit-angle lane below by
-        // kind: provably neutral for every other kind. ---
-        if (j.kind == RB_JOINT_PRISMATIC) && j.has_limits {
-            let (pa_s, pb_s, _, _) = rb_joint_anchors(w, j)
-            let s = v3_dot(v3_sub(pb_s, pa_s), j.axis)
-            let excess_hi = s - j.lim_hi
-            let excess_lo = j.lim_lo - s
-            // At most one bound can be violated (lo <= hi validated); pick
-            // the violated one, signed as the slide excess to remove.
-            let excess = if excess_hi > RIGID_JOINT_SLOP { excess_hi } else { if excess_lo > RIGID_JOINT_SLOP { -excess_lo } else { 0.0f32 } }
-            if excess != 0.0f32 {
-                let corr = excess * beta_j
+        // R167 TRANSLATION-FACE GATE (the ownership twin): the direct lane
+        // owns the coincidence rows AND the slide-limit projection for an
+        // owned weld/slider; this visit skips both (the angular alignment
+        // lane below still runs - see the call site's ownership twin). The
+        // FALSE path is the shipped sequence VERBATIM (neutrality by
+        // construction - the gate is false for every pre-R167 call).
+        if !skip_translation {
+            // R162 PRISMATIC SLIDE PROJECTION: the slider's anchor error keeps its
+            // FREE slide-axis component untouched - the lane corrects ONLY the two
+            // constrained translations (project the error onto the tangent plane
+            // perpendicular to the slide axis). The correction moves both bodies
+            // along e_perp, so the slide coordinate (the error's axial component)
+            // rides through EXACTLY (a perpendicular displacement cannot change
+            // it); a settled slider that has legitimately slid far away is NOT
+            // re-constrained (its e_perp sits at the deadband while its axial
+            // component grows unbounded - the unlimited-slide contract). FALSE for
+            // every existing kind (hinge/ball/weld keep the full error vector):
+            // provably neutral.
+            let e0 = v3_sub(pa, pb)
+            let e = if j.kind == RB_JOINT_PRISMATIC { v3_sub(e0, v3_scale(j.axis, v3_dot(e0, j.axis))) } else { e0 }
+            let elen = v3_len(e)
+            if elen > RIGID_JOINT_SLOP {
+                let corr = beta_j
                 if ima > 0.0f32 {
                     let ba = w.bodies[j.a]
-                    ba.pos = v3_add(ba.pos, v3_scale(j.axis, corr * ima / total))
+                    ba.pos = v3_sub(ba.pos, v3_scale(e, corr * ima / total))
                     w.bodies[j.a] = ba
                     moved = true
                 }
                 if imb > 0.0f32 {
                     let bb = w.bodies[j.b]
-                    bb.pos = v3_sub(bb.pos, v3_scale(j.axis, corr * imb / total))
+                    bb.pos = v3_add(bb.pos, v3_scale(e, corr * imb / total))
                     w.bodies[j.b] = bb
                     moved = true
+                }
+            }
+            // --- R163 PRISMATIC SLIDE LIMIT (position level): the TRANSLATION
+            // TWIN of the B13 limit-angle lane below. Clamp the slide coordinate
+            // s = (pb - pa) . axis into [lim_lo, lim_hi] by translating BOTH
+            // bodies along the slide axis (inverse-mass split, the distance
+            // lane's shape): body a moves +corr*share_a along the axis, body b
+            // moves -corr*share_b (share = inverse-mass fraction; frozen/sleeping
+            // sides take zero share - the world sentinel absorbs everything
+            // alone), net slide change = -corr (the excess removed; beta_j=1 lands
+            // it exactly on the bound). PURE translation along the axis: the
+            // PERPENDICULAR coincidence error is untouched (the displacement is
+            // axis-parallel, so e_perp is invariant) and the orientations are
+            // untouched (the rotational lock holds); NO velocity injected (the
+            // no-energy-injection philosophy extended to the slide sector). The
+            // deadband is RIGID_JOINT_SLOP (the limit-angle lane's verbatim):
+            // sub-deadband excess counts as satisfied. Gated PRISMATIC-only +
+            // has_limits - disjoint from the hinge limit-angle lane below by
+            // kind: provably neutral for every other kind. ---
+            if (j.kind == RB_JOINT_PRISMATIC) && j.has_limits {
+                let (pa_s, pb_s, _, _) = rb_joint_anchors(w, j)
+                let s = v3_dot(v3_sub(pb_s, pa_s), j.axis)
+                let excess_hi = s - j.lim_hi
+                let excess_lo = j.lim_lo - s
+                // At most one bound can be violated (lo <= hi validated); pick
+                // the violated one, signed as the slide excess to remove.
+                let excess = if excess_hi > RIGID_JOINT_SLOP { excess_hi } else { if excess_lo > RIGID_JOINT_SLOP { -excess_lo } else { 0.0f32 } }
+                if excess != 0.0f32 {
+                    let corr = excess * beta_j
+                    if ima > 0.0f32 {
+                        let ba = w.bodies[j.a]
+                        ba.pos = v3_add(ba.pos, v3_scale(j.axis, corr * ima / total))
+                        w.bodies[j.a] = ba
+                        moved = true
+                    }
+                    if imb > 0.0f32 {
+                        let bb = w.bodies[j.b]
+                        bb.pos = v3_sub(bb.pos, v3_scale(j.axis, corr * imb / total))
+                        w.bodies[j.b] = bb
+                        moved = true
+                    }
                 }
             }
         }

@@ -283,11 +283,65 @@
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
+# LANES (part 47): default = long mktemp WORK (the status-bar save-path label
+# clips past the pane edge); NIUBEE_SE_WORK=<short /tmp path> pins a FIXED
+# short WORK dir so the label FITS the band - the path-fits-in-band regime
+# that pins the R166 same-script-rerun determinism fixes (see the WORK setup
+# below). The short-WORK lane is ADDITIVE: zero product change, the default
+# lane stays byte-identical.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+# Short-WORK suite lane (Arc D deepening part 47): the status bar paints the
+# session save path VERBATIM (experiments/scene-editor/render.blood se_r_status,
+# x=560 y=588), so any pair of runs whose save paths differ is a
+# path-DEPENDENT witness whenever the label fits the status band. Under
+# mktemp's long paths the label clips past the pane edge and the dependence
+# is MASKED (the R166 cross-save-path BMP class, 6 scenarios AV/AW/AX/AY/CB/CD
+# fixed via same-script reruns); NIUBEE_SE_WORK pins a FIXED SHORT WORK dir
+# to exercise the path-fits-in-band regime DELIBERATELY, pinning those fixes
+# in CI. macOS mktemp IGNORES TMPDIR (editaudit part-46 measurement), so the
+# override must be a fixed path, not a temp-dir knob. Unset -> the normal
+# mktemp lane (byte-identical behavior; the short-WORK lane is additive).
+# Usage: NIUBEE_SE_WORK=/tmp/wk sh scripts/scene-editor-check.sh
+if [ -n "${NIUBEE_SE_WORK:-}" ]; then
+    WORK="$NIUBEE_SE_WORK"
+    case "$WORK" in
+        /tmp/*) ;;
+        *) echo "FAIL: NIUBEE_SE_WORK must be an absolute /tmp/... path (got '$WORK')"; exit 1 ;;
+    esac
+    case "$WORK" in
+        */) echo "FAIL: NIUBEE_SE_WORK must not end with / (got '$WORK')"; exit 1 ;;
+    esac
+    # rm -rf safety: '/tmp/..' and '/tmp/.' match the /tmp/* shape above but
+    # would wipe ALL of /tmp - refuse dot-segments outright.
+    case "$WORK" in
+        *..*) echo "FAIL: NIUBEE_SE_WORK must not contain '..' (got '$WORK')"; exit 1 ;;
+    esac
+    if [ "$WORK" = "/tmp/." ]; then
+        echo "FAIL: NIUBEE_SE_WORK must not be '/tmp/.' (got '$WORK')"; exit 1
+    fi
+    # The lane exists to exercise the SHORT-path regime: a long override
+    # defeats its purpose (the label clips again) AND guards the rm -rf
+    # below against fat-fingered paths. Measured bound: a 16-char WORK keeps
+    # the deepest save path (~46 chars incl. the run subdir) fully visible
+    # at px < 960 (editaudit: /tmp/wk3-class dirs put the label end at 770).
+    WLEN=${#WORK}
+    if [ "$WLEN" -gt 16 ]; then
+        echo "FAIL: NIUBEE_SE_WORK too long ($WLEN chars > 16) - the short-WORK lane needs a SHORT dir so the status-bar save-path label FITS the band"
+        exit 1
+    fi
+    rm -rf "$WORK"
+    mkdir -p "$WORK"
+    SHORT_WORK_LANE=1
+else
+    WORK=$(mktemp -d)
+    SHORT_WORK_LANE=0
+fi
+trap 'rc=$?; if [ "$SHORT_WORK_LANE" = "1" ] && [ "$rc" != "0" ]; then echo "short-WORK lane FAILED (rc=$rc); WORK kept at $WORK for inspection"; else rm -rf "$WORK"; fi' EXIT
+if [ "$SHORT_WORK_LANE" = "1" ]; then
+    echo "== SHORT-WORK lane: fixed WORK=$WORK (${#WORK} chars) - status-bar save-path labels FIT the band (path-fits-in-band regime; pins the R166 same-script-rerun determinism fixes) =="
+fi
 
 echo "== stage 1: runtime check + core oracle tests =="
 (cd runtime && blood check > "$WORK/check.out" 2>&1) || { echo "FAIL: runtime blood check"; tail -5 "$WORK/check.out"; exit 1; }
