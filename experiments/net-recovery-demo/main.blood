@@ -1,0 +1,320 @@
+namespace net.recovery.demo
+
+// W3 Layer-2 proof of record (host-completion arc 2; design-spec-net-transport-b1.md §5 Layer 2,
+// §6 W3): TWO PROCESSES on one machine running the desync RECOVERY LOOP over REAL loopback UDP -
+// a scripted wire corruption at tick 137 (the run-net-demo.js CORRUPT_TICK=137 shape) detected at
+// the next beat (140), localized exactly (input index 137), healed (authoritative-suffix adoption
+// + transition-aware replay re-anchor), confirmed by mutual RESYNC fingerprints and snapped - with
+// both sides converging element-wise afterwards. This is the W2 demo's shape plus the opt-in W3
+// recovery layer (ntl_recovery_enable); the W2 structural warmup gap still fires (timeouts==2) and
+// the recovery loop must validate it BENIGN (benign_checks==1, no recovery) before the real
+// mid-match desync arrives - the O-2/F1 distinction, witnessed over a real socket.
+//
+// Protocol recap (net_recovery.blood carries the full record): PULSE frames (one fingerprint per
+// beat boundary) are the detection channel; a mismatch opens an episode - an EXCHANGE frame
+// (beat slice + applied input history) localizes via net_beat_compare and classifies via
+// ls_input_diff; transport divergence heals by authoritative-suffix adoption (the LOWER peer id
+// wins wholesale - Q-1 default 6) + ls_replay re-anchor (R18 transition-aware); mutual RESYNC
+// fingerprints confirm; ntl_peer_reset snaps the frozen window. Simulation divergence would be
+// FATAL (this witness never produces one). Recovery frames ride OUTSIDE the INPUT seq stream
+// (seq 0, seq_out untouched) so the peer reorder watermarks stay contiguous.
+//
+// The script: the host lane holds right (codec word 2), the dial lane stays idle (word 0), so the
+// clean merged history carries right-held (word 2) - the JS-proven wall-pinnable baseline. The
+// HOST overrides the WIRE words at ticks 137..139 with left-only (word 1) AT EMISSION ONLY (its
+// own scheduled words stay clean), so the dial applies left-only where the host applies
+// right-held - the guaranteed-state-difference pair. After the snap at beat 140, both sides
+// re-execute the frozen window from buffered/fresh words and converge.
+//
+// Inherited W2 disciplines: drain-based pacing (D-2), eprintln-only output (linear fd), bounded
+// spin loops (iteration cap + wall deadline), clamped history prints (O-1), steps as a LOWER
+// bound with the applied-history tokens as the element-wise cross-process contract (F2).
+
+/// Shared match parameters (both processes MUST agree - MATCH_START refuses mismatches).
+const NTL3_SEED: u64 = 42u64
+const NTL3_ROOM: str = "w3-lan-room"
+const NTL3_DELAY: u64 = 2u64
+const NTL3_BEAT_INTERVAL: u64 = 10u64
+// The structural stalls at ticks D..2D-1 expire on this horizon; it must comfortably exceed the
+// shell's host-start-to-dial-start gap so phase 1 never times out spuriously (W2 precedent).
+const NTL3_TIMEOUT_NS: u64 = 3000000000u64
+/// Gated ticks per side (past the disputed beat 140 + resume margin).
+const NTL3_TICKS: u64 = 160u64
+/// The run-net-demo.js CORRUPT_TICK=137 shape: a three-tick wire burst at 137..139 replaced with
+/// left-only (word 1) against the clean right-held (word 2) merged history.
+const NTL3_CORRUPT_TICK: u64 = 137u64
+const NTL3_CORRUPT_BURST: u64 = 3u64
+const NTL3_CLEAN_WORD_HOST: u64 = 2u64
+const NTL3_CLEAN_WORD_DIAL: u64 = 0u64
+const NTL3_CORRUPT_WORD: u64 = 1u64
+/// The disputed-beat localization pins (beat 140 => index 13; first divergent input 137).
+const NTL3_EXPECT_BEAT_IDX: u64 = 13u64
+const NTL3_EXPECT_INPUT_IDX: u64 = 137u64
+const NTL3_EXPECT_ANCHOR: u64 = 140u64
+// Spin bounds: the wall deadline is the primary hang backstop; the iteration cap converts any
+// clock misbehavior into a bounded return (W2 precedent).
+const NTL3_ITER_CAP: u64 = 50000000u64
+const NTL3_WALL_NS: u64 = 90000000000u64
+/// Peer ids: the HOST is the LOWER id => the authoritative side (Q-1 default 6); the DIAL (id 2)
+/// adopts the host's suffix during the heal.
+const NTL3_HOST_ID: u64 = 1u64
+const NTL3_DIAL_ID: u64 = 2u64
+/// Settling polls after the horizon is reached (stragglers land microseconds after the final
+/// step on loopback; the count is far above any healthy-path residual).
+const NTL3_SETTLE: u64 = 50u64
+
+/// The shared match config for one local peer id (ephemeral loopback bind, IPv4 per D4).
+fn ntl3_cfg(local_id: u64) -> niubee.net.NtlConfig {
+    return niubee.net.NtlConfig {
+        addr: std.sys.SocketAddr.localhost(0u16),
+        seed: NTL3_SEED,
+        room_hash: niubee.net.ntl_room_hash(NTL3_ROOM),
+        delay: NTL3_DELAY,
+        beat_interval: NTL3_BEAT_INTERVAL,
+        timeout_ns: NTL3_TIMEOUT_NS,
+        local_id: local_id,
+    }
+}
+
+/// Phase 1 (host): poll until the peer's MATCH_START arrives (join + route recorded) and our
+/// reply is out (the W2 phase-1 shape, unchanged). Returns "joined", "wall" or "itercap".
+fn ntl3_phase1_host(mut drv: niubee.net.NtlDriver) -> str needs { std.sys.Net, std.sys.Clock } {
+    let replied: bool = false
+    let deadline: u64 = std.sys.Clock.now() + NTL3_WALL_NS
+    let iter: u64 = 0u64
+    let end: str = "itercap"
+    while iter < NTL3_ITER_CAP {
+        let _p: u64 = niubee.net.ntl_poll_once(mut drv)
+        if !replied && drv.stats.handshakes >= 1u64 && drv.routes.len() >= 1u64 {
+            replied = niubee.net.ntl_send_match_start(mut drv, drv.routes[0].addr)
+        }
+        if replied && drv.stats.handshakes >= 1u64 {
+            end = "joined"
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            end = "wall"
+            break
+        }
+        iter = iter + 1u64
+    }
+    return end
+}
+
+/// Phase 1 (dial): send the initiating MATCH_START at the argv-supplied host address, then poll
+/// until the host's reply joins it (the W2 phase-1 shape, unchanged). Returns "joined",
+/// "send_fail", "wall" or "itercap".
+fn ntl3_phase1_dial(mut drv: niubee.net.NtlDriver, target: std.sys.SocketAddr) -> str needs { std.sys.Net, std.sys.Clock } {
+    let ms_sent: bool = niubee.net.ntl_send_match_start(mut drv, target)
+    if !ms_sent { return "send_fail" }
+    let deadline: u64 = std.sys.Clock.now() + NTL3_WALL_NS
+    let iter: u64 = 0u64
+    let end: str = "itercap"
+    while iter < NTL3_ITER_CAP {
+        let _p: u64 = niubee.net.ntl_poll_once(mut drv)
+        if drv.stats.handshakes >= 1u64 {
+            end = "joined"
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            end = "wall"
+            break
+        }
+        iter = iter + 1u64
+    }
+    return end
+}
+
+/// Phase 2/3: arm the recovery layer, queue the scripted words with per-cycle top-up (the
+/// post-snap queue-gap cover), and poll until the horizon is reached in an idle state plus the
+/// settling window - or a cap fires. The host additionally queues the wire-corruption burst
+/// (emission-only override; its own scheduled words stay clean). Returns "complete", "wall" or
+/// "itercap".
+fn ntl3_phase2(mut drv: niubee.net.NtlDriver, is_host: bool) -> str needs { std.sys.Net, std.sys.Clock } {
+    if !niubee.net.ntl_recovery_enable(mut drv) { return "enable_fail" }
+    if is_host {
+        // The corruption burst: wire ticks 137..139 carry left-only instead of the clean
+        // right-held word. Queued now (post-handshake, pre-emission) - stale ticks refuse.
+        let c: u64 = 0u64
+        while c < NTL3_CORRUPT_BURST {
+            let tick: u64 = NTL3_CORRUPT_TICK + c
+            if !niubee.net.ntl_recovery_corrupt(mut drv, tick, NTL3_CORRUPT_WORD) { return "corrupt_fail" }
+            c = c + 1u64
+        }
+    }
+    let deadline: u64 = std.sys.Clock.now() + NTL3_WALL_NS
+    let iter: u64 = 0u64
+    let settle: u64 = 0u64
+    let end: str = "itercap"
+    let clean_word: u64 = if is_host { NTL3_CLEAN_WORD_HOST } else { NTL3_CLEAN_WORD_DIAL }
+    while iter < NTL3_ITER_CAP {
+        // Top-up the scripted queue from the current execution tick (stale/duplicate refusals
+        // skip silently): this is what makes the post-snap re-execution deterministic regardless
+        // of greedy batch-step overshoot (the W2 F2 lesson).
+        let t: u64 = drv.peers.exec_tick
+        while t < NTL3_TICKS {
+            let _q: bool = niubee.net.ntl_queue_own_word(mut drv, t, clean_word)
+            t = t + 1u64
+        }
+        let _p: u64 = niubee.net.ntl_poll_once(mut drv)
+        if drv.stats.steps >= NTL3_TICKS && drv.rec.state == niubee.net.NTLC_RC_IDLE {
+            settle = settle + 1u64
+            if settle >= NTL3_SETTLE {
+                end = "complete"
+                break
+            }
+        } else {
+            settle = 0u64
+        }
+        if std.sys.Clock.now() >= deadline {
+            end = "wall"
+            break
+        }
+        iter = iter + 1u64
+    }
+    return end
+}
+
+/// Collect the observable end state as plain values (including the first NTL3_TICKS applied input
+/// words as a decimal token list - the element-wise cross-process contract), CONSUME the linear
+/// driver (O-7), then print the contract + history + verdict lines (eprintln cannot fail, so
+/// printing after the close is linear-clean and trap-free). The verdict gates the full W3 local
+/// contract: complete termination, steps >= the horizon (a LOWER bound - F2), one handshake, zero
+/// refusals, the structural warmup-gap witness PRESERVED (timeouts==2) and validated benign
+// (benign_checks>=1 - each side's structural timeout validates independently, so the count
+// carries the host/dial startup skew - recoveries not yet claimed), the forced-desync recovery witness (exactly one
+/// recovery, localized at beat 13 / input 137, anchor 140, idle state, no fatal), the recovery
+/// wire flow (pulses/exchanges/resyncs all emitted) and the single-level assumption (level 0).
+/// Cross-process equality (history tokens, localization, exit codes) is asserted by
+/// scripts/net-recovery-check.sh. Answers the process exit code (0/1).
+fn ntl3_finish(move drv: niubee.net.NtlDriver, is_host: bool, end: str) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    let fp: u64 = niubee.runtime.world_fingerprint(drv.session.s.world)
+    let steps: u64 = drv.stats.steps
+    let handshakes: u64 = drv.stats.handshakes
+    let timeouts: u64 = drv.stats.timeouts
+    let frames_in: u64 = drv.stats.frames_in
+    let frames_parsed: u64 = drv.stats.frames_parsed
+    let refused: u64 = drv.stats.frames_refused
+    let sends_out: u64 = drv.stats.sends_out
+    let resync: bool = drv.peers.resync_pending
+    let level: u64 = niubee.runtime.ls_level(drv.session)
+    let rec_state: u64 = drv.rec.state
+    let fatal_kind: u64 = drv.rec.fatal_kind
+    let recoveries: u64 = drv.rec.recoveries
+    let benign: u64 = drv.rec.benign_checks
+    let pulses: u64 = drv.rec.pulses_out
+    let exchanges: u64 = drv.rec.exchanges_out
+    let resyncs: u64 = drv.rec.resyncs_out
+    let reports: u64 = drv.rec.reports_out
+    let beat_idx: u64 = drv.rec.beat_idx
+    let input_idx: u64 = drv.rec.input_idx
+    let anchor: u64 = drv.rec.anchor_tick
+    let tag: str = if is_host { "host" } else { "dial" }
+    // The applied input history for ticks 0..NTL3_TICKS-1 as space-separated decimal words: the
+    // element-wise cross-process contract. Clamped to the applied history length (the W2 O-1
+    // lesson: a degraded run prints its partial history and fails loudly, never traps).
+    let hist_len: u64 = drv.session.inputs.len()
+    let hist_cap: u64 = if hist_len < NTL3_TICKS { hist_len } else { NTL3_TICKS }
+    let hist_line: str = ""
+    let k: u64 = 0u64
+    while k < hist_cap {
+        let w: u64 = drv.session.inputs[k]
+        if k > 0u64 {
+            hist_line = "${hist_line} ${w}"
+        } else {
+            hist_line = "${w}"
+        }
+        k = k + 1u64
+    }
+    niubee.net.ntl_close(move drv)
+    std.sys.Stdio.eprintln("NTL3 ${tag} fp=${fp} steps=${steps} handshakes=${handshakes} timeouts=${timeouts} frames_in=${frames_in} frames_parsed=${frames_parsed} refused=${refused} sends_out=${sends_out} resync=${resync} level=${level} end=${end}")
+    std.sys.Stdio.eprintln("NTL3 ${tag} rec state=${rec_state} fatal=${fatal_kind} recoveries=${recoveries} benign=${benign} pulses=${pulses} exchanges=${exchanges} resyncs=${resyncs} reports=${reports} beat_idx=${beat_idx} input_idx=${input_idx} anchor=${anchor}")
+    std.sys.Stdio.eprintln("NTL3 ${tag} hist=${hist_line}")
+    let green: bool = end == "complete"
+        && steps >= NTL3_TICKS
+        && handshakes == 1u64
+        && refused == 0u64
+        && timeouts == 2u64
+        && !resync
+        && level == 0u64
+        && rec_state == niubee.net.NTLC_RC_IDLE
+        && fatal_kind == niubee.net.NTLC_FK_NONE
+        && recoveries == 1u64
+        && benign >= 1u64
+        && pulses >= 1u64
+        && exchanges >= 2u64
+        && resyncs >= 1u64
+        && reports == 0u64
+        && beat_idx == NTL3_EXPECT_BEAT_IDX
+        && input_idx == NTL3_EXPECT_INPUT_IDX
+        && anchor == NTL3_EXPECT_ANCHOR
+    if green {
+        std.sys.Stdio.eprintln("NTL3 ${tag} checks green")
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("NTL3 ${tag} checks RED")
+    return 1u8
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let role: str = if args.len() > 0u64 { args[0] } else { "" }
+    if role == "host" {
+        let cfg: niubee.net.NtlConfig = ntl3_cfg(NTL3_HOST_ID)
+        let drv_r: Option<niubee.net.NtlDriver> = niubee.net.ntl_open(move cfg)
+        match move drv_r {
+            Option.Some(drv) => {
+                // The handoff line: the check script extracts this port WHILE we run
+                // (eprintln is unbuffered and cannot fail, so the linear fd stays clean).
+                let port_dec: u64 = drv.port.to_u64()
+                std.sys.Stdio.eprintln("NTL3 host port=${port_dec}")
+                let p1: str = ntl3_phase1_host(mut drv)
+                let end: str = if p1 == "joined" { ntl3_phase2(mut drv, true) } else { p1 }
+                return ntl3_finish(move drv, true, end)
+            },
+            Option.None => {
+                std.sys.Stdio.eprintln("NTL3 host fp=0 steps=0 handshakes=0 timeouts=0 frames_in=0 frames_parsed=0 refused=0 sends_out=0 resync=false level=0 end=open_fail")
+                std.sys.Stdio.eprintln("NTL3 host rec state=0 fatal=0 recoveries=0 benign=0 pulses=0 exchanges=0 resyncs=0 reports=0 beat_idx=0 input_idx=0 anchor=0")
+                std.sys.Stdio.eprintln("NTL3 host checks RED")
+                return 1u8
+            },
+        }
+    }
+    if role == "dial" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("NTL3 dial arg_fail")
+            std.sys.Stdio.eprintln("NTL3 dial checks RED")
+            return 1u8
+        }
+        let port_r: Option<u64> = try { Option.Some(std.num.parse_u64(args[1])?) } catch { _ => Option.None }
+        if port_r.is_none() {
+            std.sys.Stdio.eprintln("NTL3 dial arg_fail")
+            std.sys.Stdio.eprintln("NTL3 dial checks RED")
+            return 1u8
+        }
+        let port_u64: u64 = port_r ?? 0u64
+        if port_u64 > 65535u64 {
+            std.sys.Stdio.eprintln("NTL3 dial arg_fail")
+            std.sys.Stdio.eprintln("NTL3 dial checks RED")
+            return 1u8
+        }
+        let target: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port_u64.to_u16())
+        let cfg: niubee.net.NtlConfig = ntl3_cfg(NTL3_DIAL_ID)
+        let drv_r: Option<niubee.net.NtlDriver> = niubee.net.ntl_open(move cfg)
+        match move drv_r {
+            Option.Some(drv) => {
+                let p1: str = ntl3_phase1_dial(mut drv, target)
+                let end: str = if p1 == "joined" { ntl3_phase2(mut drv, false) } else { p1 }
+                return ntl3_finish(move drv, false, end)
+            },
+            Option.None => {
+                std.sys.Stdio.eprintln("NTL3 dial fp=0 steps=0 handshakes=0 timeouts=0 frames_in=0 frames_parsed=0 refused=0 sends_out=0 resync=false level=0 end=open_fail")
+                std.sys.Stdio.eprintln("NTL3 dial rec state=0 fatal=0 recoveries=0 benign=0 pulses=0 exchanges=0 resyncs=0 reports=0 beat_idx=0 input_idx=0 anchor=0")
+                std.sys.Stdio.eprintln("NTL3 dial checks RED")
+                return 1u8
+            },
+        }
+    }
+    std.sys.Stdio.eprintln("NTL3 usage: net-recovery-demo host | dial <port>")
+    return 1u8
+}

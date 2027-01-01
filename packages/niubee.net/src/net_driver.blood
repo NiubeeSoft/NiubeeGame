@@ -26,6 +26,12 @@ namespace niubee.net
 //   experiments/net-transport-demo (W2 Layer 2).
 // - Recovery frame types (BEAT/STATE_REQ/STATE_RES/DESYNC_REPORT/RESYNC) parse and count but
 //   do not dispatch yet - the W3 recovery loop owns them. PING/PONG likewise count only.
+//   [W3 ACTIVATION, host-completion arc 2 wave W3]: the recovery loop (net_recovery.blood) now
+//   owns the BEAT (PULSE/EXCHANGE modes) and RESYNC dispatch behind the opt-in ntl_recovery_enable
+//   gate; with recovery DISABLED every new branch stays cold and the driver behavior is
+//   bit-identical to W1/W2 (the W2 structural witness pins stay green untouched). STATE_REQ/
+//   STATE_RES and inbound DESYNC_REPORT remain parse-and-count; the recovery layer EMITS
+//   DESYNC_REPORT on simulation-divergence classification. Protocol record: net_recovery.blood.
 // - Peers are discovered in-band: both sides send MATCH_START (each carrying its self-address
 //   lanes); routing uses the kernel-observed source address (DatagramInfo.addr, proven
 //   readable in W1), never the advertised lanes - advertised lanes are W2+ discovery fuel.
@@ -90,8 +96,9 @@ pub struct NtlPeerRoute {
 
 /// The driver holder (W1 frozen): the linear bound socket, its ephemeral port, the config,
 /// the pure peer state machine, the lockstep session, the outbound seq counter, the stats,
-/// the peer routes and the scripted own-word queue. Constructed only through ntl_open,
-/// consumed only through ntl_close (linear-fd discipline, O-7).
+/// the peer routes, the scripted own-word queue and the W3 recovery state holder (opt-in;
+/// inert until ntl_recovery_enable). Constructed only through ntl_open, consumed only through
+/// ntl_close (linear-fd discipline, O-7).
 pub struct NtlDriver {
     pub fd: std.os.Fd
     pub port: u16
@@ -102,6 +109,7 @@ pub struct NtlDriver {
     pub stats: NtlStats
     pub routes: Vec<NtlPeerRoute>
     pub own_queue: Vec<NtlQueuedWord>
+    pub rec: NtlRecovery
 }
 
 /// Deque the scripted own word for a tick (exact-tick lookup, position-preserving rebuild on
@@ -145,12 +153,44 @@ priv fn ntl_emit_input(mut drv: NtlDriver, tick: u64, word: u64) -> u64 needs { 
     return reached
 }
 
+/// Emit one arbitrary frame to every known route (W3 recovery emitter): the generic sibling of
+/// ntl_emit_input used by the recovery layer (PULSE/EXCHANGE/RESYNC/DESYNC_REPORT). Each send is
+/// individually fail-closed (D7); returns the number of routes reached. W3 stat-semantics note
+/// (extends the W2 O-6 observation): unlike INPUT emissions, recovery emissions COUNT in
+/// sends_out (per route reached) - visible only when recovery is enabled, so the W1/W2 pins are
+/// untouched.
+///
+/// W3 seq-space rule (empirically pinned by the Layer-1 recovery suite): recovery frames ride
+/// OUTSIDE the INPUT seq-reorder stream - they carry seq 0 and do NOT advance seq_out, so the
+/// INPUT stream stays contiguous and the per-peer seq watermark is unaffected. An interleaved
+/// recovery frame that consumed a seq would punch a hole in the INPUT stream the receiver's
+/// reorder buffer waits on forever (the first Layer-1 run stalled at tick 12 - exactly the
+/// first emission after the first beat-10 pulse). v1 has no reorder for recovery types
+/// (loopback/SimNet deliver in order; datagram-level loss is covered by the bounded episode
+/// retry), so a constant seq is honest here.
+pub fn ntl_emit_frame(mut drv: NtlDriver, kind: u64, tick: u64, lanes: Vec<u64>) -> u64 needs { std.sys.Net } {
+    let frame: Vec<u8> = ntl_frame_pack(kind, 0u64, tick, lanes)
+    let reached: u64 = 0u64
+    let i: u64 = 0u64
+    while i < drv.routes.len() {
+        let sent_r: Option<u64> = try {
+            let n: u64 = std.sys.Net.send_to(drv.fd, drv.routes[i].addr, frame.view_of())?
+            Option.Some(n)
+        } catch { _ => Option.None }
+        if sent_r.is_some() { reached = reached + 1u64 } else { drv.stats.frames_refused = drv.stats.frames_refused + 1u64 }
+        i = i + 1u64
+    }
+    drv.stats.sends_out = drv.stats.sends_out + reached
+    return reached
+}
+
 /// Dispatch one parsed frame (W1 frozen): MATCH_START validates the six match parameters
 /// against the local config, joins the peer table and records the route on success; INPUT
 /// routes by the kernel-observed source address into the peer machine's reorder buffers;
-/// the recovery types (BEAT/STATE_REQ/STATE_RES/DESYNC_REPORT/RESYNC) and PING/PONG parse,
-/// count and stop (W3 owns them). Returns true when the frame counted as dispatched.
-priv fn ntl_dispatch_frame(mut drv: NtlDriver, kind: u64, seq: u64, tick: u64, lanes: Vec<u64>, src: std.sys.SocketAddr) -> bool {
+/// the W3 recovery types (BEAT/RESYNC) dispatch into the recovery layer behind the enabled
+/// gate; STATE_REQ/STATE_RES, inbound DESYNC_REPORT and PING/PONG parse, count and stop.
+/// Returns true when the frame counted as dispatched.
+priv fn ntl_dispatch_frame(mut drv: NtlDriver, kind: u64, seq: u64, tick: u64, lanes: Vec<u64>, src: std.sys.SocketAddr) -> bool needs { std.sys.Net, std.sys.Clock } {
     if kind == NTL_TYPE_MATCH_START {
         let ms_r: Option<NtlMatchStart> = ntl_match_start_unpack(lanes)
         if ms_r.is_none() { return false }
@@ -205,8 +245,19 @@ priv fn ntl_dispatch_frame(mut drv: NtlDriver, kind: u64, seq: u64, tick: u64, l
         }
         return false
     }
-    // BEAT / STATE_REQ / STATE_RES / DESYNC_REPORT / RESYNC / PING-PONG: parse-and-count
-    // only in W1 (the W3 recovery loop owns dispatch).
+    // W3 recovery activation: BEAT (PULSE/EXCHANGE) and RESYNC dispatch into the recovery layer.
+    // With recovery disabled the W1 count-only behavior is preserved bit-identically.
+    if kind == NTL_TYPE_BEAT {
+        if !drv.rec.enabled { return true }
+        return ntl_recovery_on_beat(mut drv, tick, lanes, src)
+    }
+    if kind == NTL_TYPE_RESYNC {
+        if !drv.rec.enabled { return true }
+        return ntl_recovery_on_resync(mut drv, tick, lanes, src)
+    }
+    // STATE_REQ / STATE_RES / DESYNC_REPORT (inbound) / PING-PONG: parse-and-count only
+    // (the recovery layer emits DESYNC_REPORT on simulation divergence; field-level naming via
+    // STATE_REQ/STATE_RES is a recorded W3 gap).
     return true
 }
 
@@ -260,6 +311,7 @@ pub fn ntl_open(move cfg: NtlConfig) -> Option<NtlDriver> needs { std.sys.Net } 
                 },
                 routes: Vec.new<NtlPeerRoute>(),
                 own_queue: Vec.new<NtlQueuedWord>(),
+                rec: ntl_recovery_new(),
             }
             return Option.Some(drv)
         },
@@ -328,6 +380,8 @@ pub fn ntl_send_match_start(mut drv: NtlDriver, target: std.sys.SocketAddr) -> b
 /// the timeout decision (D5: it paces the driver, never the kernel). Returns the number of
 /// inbound datagrams that parsed successfully (dispatch outcomes stay visible in the stats).
 pub fn ntl_poll_once(mut drv: NtlDriver) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    // W3 snap-cooldown anchor: the recovery counter BEFORE the drain (see below).
+    let rec_before: u64 = drv.rec.recoveries
     // Drain phase: clear-before-receive keeps the O-5 payload offset at zero every pass.
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
     let processed: u64 = 0u64
@@ -361,11 +415,35 @@ pub fn ntl_poll_once(mut drv: NtlDriver) -> u64 needs { std.sys.Net, std.sys.Clo
             }
         }
     }
+    // W3 snap cooldown (empirically pinned by the Layer-2 recovery demo): a recovery snap
+    // mid-drain re-anchors the execution tick DOWN to the disputed beat, but the scripted
+    // own-word queue was topped up against the PRE-snap execution tick - the re-executed
+    // ticks' words may be absent from the queue (consumed pre-freeze, stale-refused while
+    // the freeze held the higher execution tick). Gating pauses for exactly ONE poll cycle
+    // so the consumer's next top-up (now at the post-snap execution tick, where those
+    // words are no longer stale) refills the queue before re-execution begins; without the
+    // pause the re-executed ticks dequeue-miss, their t+delay emissions never happen and
+    // the peer stalls into the timeout path (the W3 demo's first run: timeouts 4, benign
+    // 3, ticks past the snap idle-filled). Inert when recovery is disabled (the counter
+    // never moves).
+    if drv.rec.recoveries != rec_before {
+        return processed
+    }
     // Gating phase: bounded step loop (NTLC_POLL_MAX_STEPS converts any runaway into a
     // bounded return; the stall path breaks on an unexpired timeout horizon).
     let guard: u64 = 0u64
     while guard < NTLC_POLL_MAX_STEPS {
         guard = guard + 1u64
+        // W3 freeze: an active episode (or a FATAL halt) gates nothing - the JS freeze
+        // semantics hold the session still while the disagreement resolves. Inert when the
+        // recovery layer is disabled (state stays IDLE forever).
+        if drv.rec.state != NTLC_RC_IDLE { break }
+        // W3 resync_pending validation trigger (edge-consumed, O-2/F1): the D5 loss-path flag
+        // is a TRIGGER TO CHECK, never a verdict - the EXCHANGE beat comparison decides
+        // benign-vs-real. Checked every cycle so a timeout-set or white-box flag both fire.
+        if drv.rec.enabled && !drv.rec.armed && drv.peers.resync_pending {
+            let _vr: bool = ntl_recovery_note_resync(mut drv)
+        }
         let t: u64 = drv.peers.exec_tick
         // Schedule phase: the word sampled for t goes out as INPUT{t + delay}.
         let qw: Option<u64> = ntl_dequeue_queued(mut drv, t)
@@ -374,7 +452,10 @@ pub fn ntl_poll_once(mut drv: NtlDriver) -> u64 needs { std.sys.Net, std.sys.Clo
             let sched_t: u64 = if t > NTLC_U64_MAX - drv.cfg.delay { NTLC_U64_MAX } else { t + drv.cfg.delay }
             let ok: bool = ntl_peer_schedule_own(mut drv.peers, sched_t, w)
             if ok {
-                let _reached: u64 = ntl_emit_input(mut drv, sched_t, w)
+                // W3 scripted wire-corruption override (witness hook): the wire word is replaced
+                // AT EMISSION ONLY - the clean word stays scheduled (the JS corruptBurst shape).
+                let w_out: u64 = ntl_recovery_wire_word(drv.rec, sched_t) ?? w
+                let _reached: u64 = ntl_emit_input(mut drv, sched_t, w_out)
             }
         }
         // Gate phase: ready -> step; stalled -> note + timeout evaluation.
@@ -391,10 +472,22 @@ pub fn ntl_poll_once(mut drv: NtlDriver) -> u64 needs { std.sys.Net, std.sys.Clo
         }
         if ready is Option.Some(lanes) {
             if lanes.len() != 1u64 { break }
+            let beats_before: u64 = drv.session.beat.beats.len()
             let (l, r, j, jh) = niubee.runtime.net_input_unpack(lanes[0])
             niubee.runtime.ls_step(mut drv.session, niubee.runtime.Input { left: l, right: r, jump: j, jump_held: jh })
             drv.stats.steps = drv.stats.steps + 1u64
+            // W3 pulse publication on a newly recorded beat (the detection channel; Q-1 default
+            // 5 keeps the full slice exchange off the periodic path).
+            if drv.rec.enabled && drv.routes.len() > 0u64 && drv.session.beat.beats.len() > beats_before {
+                ntl_recovery_on_new_beat(mut drv)
+            }
         }
+    }
+    // W3 episode progression (bounded retry / deadline): the clock is read once per cycle here
+    // and ONLY for the recovery horizon (D5: it paces the driver, never the kernel).
+    if drv.rec.enabled && drv.rec.state == NTLC_RC_ACTIVE {
+        let now_r: u64 = std.sys.Clock.now()
+        ntl_recovery_progress(mut drv, now_r)
     }
     return processed
 }
@@ -423,4 +516,24 @@ pub fn ntl_run(mut drv: NtlDriver, ticks: u64) -> u64 needs { std.sys.Net, std.s
 /// linear type forbids.
 pub fn ntl_close(move drv: NtlDriver) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move drv.fd)
+}
+
+/// Enable the W3 recovery layer (opt-in gate): with recovery disabled the driver is
+/// bit-identical to W1/W2 (every recovery branch is guarded by rec.enabled / rec.state).
+/// Idempotent - enabling twice is a no-op success. Enabling mid-match is legal (the loop arms
+/// at the next trigger).
+pub fn ntl_recovery_enable(mut drv: NtlDriver) -> bool {
+    drv.rec.enabled = true
+    return true
+}
+
+/// Queue one scripted wire-corruption override (the run-net-demo.js CORRUPT_TICK witness hook):
+/// refuses (false, zero mutation) on a stale tick (below the execution tick - consumed history)
+/// and delegates the structural refusals (duplicate tick, NTLC_CORRUPT_MAX saturation) to the
+/// recovery holder. The override replaces the wire word AT EMISSION ONLY; the scheduled own word
+/// stays clean, so the corrupting peer applies the clean merge while the peer applies the
+/// corrupted one - the guaranteed-divergence shape the JS prototype pins.
+pub fn ntl_recovery_corrupt(mut drv: NtlDriver, tick: u64, word: u64) -> bool {
+    if tick < drv.peers.exec_tick { return false }
+    return ntl_recovery_set_corrupt(mut drv.rec, tick, word)
 }

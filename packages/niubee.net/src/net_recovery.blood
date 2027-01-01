@@ -1,0 +1,563 @@
+namespace niubee.net
+
+// Desync recovery loop (host-completion arc 2, wave W3; design-spec-net-transport-b1.md §6 W3,
+// D3 types 2/5/6, Q-1 defaults 5 and 6). Ports the net-demo JS recovery protocol
+// (experiments/net-demo/index.html:20-45, scripts/run-net-demo.js phase 2) into Blood over the
+// W1 wire: beat publication on mismatch -> BEAT exchange -> ls_input_diff classify (transport vs
+// simulation divergence) -> heal (authoritative suffix adoption + transition-aware ls_replay
+// re-anchor, per R18) -> RESYNC fingerprint confirmation -> snap-and-replay the frozen window
+// (ntl_peer_reset, the W1 post-heal re-anchor). The recovery layer is OPT-IN (ntl_recovery_enable):
+// with recovery disabled the driver behaves exactly as W1/W2 left it (the W2 structural witness
+// pins stay green untouched). Every failure path is fail-closed: refusals are counters and .None
+// values, a dead peer is a retry-exhausted FATAL, nothing traps. The wall clock enters ONLY as
+// opaque now_ns arguments supplied by the driver (D5 discipline).
+//
+// WIRE LAYOUT (W3 owns the type-2 BEAT payload interpretation - W1 parsed and counted only; the
+// D3 "beats slice" content rides the EXCHANGE mode):
+//   PULSE    [0][fp]                                  - one lane fingerprint per beat boundary;
+//            the frame tick names the beat's world tick. Detection channel (Q-1 default 5 keeps
+//            the full slice exchange off the periodic path).
+//   EXCHANGE [1][n_beats][beats...][n_inputs][inputs...] - the recovery exchange: the sender's
+//            beat slice (net_beat_compare localization) AND applied input history (ls_input_diff
+//            classification + the heal suffix source). Frame tick = the sender's exec tick.
+//   RESYNC   [from_tick][upto][fp] (W1-frozen 3-lane layout) - post-heal fingerprint at the
+//            disputed beat for mutual confirmation.
+//   DESYNC_REPORT (W1-frozen 6-lane layout) - emitted on simulation-divergence classification
+//            (kind 1) for log visibility; receivers count it (the symmetric protocol classifies
+//            independently, so acting on a report would be redundant).
+//
+// THE O-2/F1 STRUCTURAL-GAP DISTINCTION (the key W3 design challenge): resync_pending is a
+// TRIGGER TO CHECK, never a verdict. When the D5 loss path fires (timeout idle-fill), the flag
+// rises; the recovery layer answers with an EXCHANGE and compares beat lists. The W2 structural
+// warmup gap (each side's first D emissions lost across processes; ticks D..2D-1 idle-filled)
+// leaves the merged histories SYMMETRIC (idle OR idle is idle on both sides), so the comparison
+// finds no mismatch and the episode exits benign: no freeze beyond one exchange round-trip, no
+// heal, no snap, resync_pending preserved as the historical witness (timeouts==2 stays true).
+// A REAL mid-match divergence (scripted wire corruption, asymmetric idle-fill) makes the beat
+// lists differ, and only then does the loop heal. The edge-triggered armed flag consumes one
+// validation per resync_pending rise; the flag itself drops only through the post-heal reset.
+//
+// Authority (Q-1 default 6): the LOWER peer id is authoritative wholesale-adopt - the higher-id
+// peer replaces its divergent suffix with the authoritative history up to the disputed beat,
+// both sides rebuild transition-aware via ls_replay (R18), and mutual RESYNC fingerprints confirm
+// convergence before the snap. Simulation divergence (identical histories, differing beats) is
+// FATAL by construction (a determinism bug must halt, never mask - the JS prototype's verdict).
+
+/// Recovery state: idle (normal operation; also the disabled state).
+pub const NTLC_RC_IDLE: u64 = 0u64
+
+/// Recovery state: an episode is in progress - gating is frozen (the JS freeze semantics) while
+/// the EXCHANGE/RESYNC flow resolves the disagreement.
+pub const NTLC_RC_ACTIVE: u64 = 1u64
+
+/// Recovery state: fatal - the session halts (simulation divergence, RESYNC mismatch, retry
+/// exhaustion or a broken beat/tick mapping). Fail-closed: a halted session never masks a bug.
+pub const NTLC_RC_FATAL: u64 = 2u64
+
+/// Fatal kind: none.
+pub const NTLC_FK_NONE: u64 = 0u64
+
+/// Fatal kind: simulation divergence (histories identical, fingerprints differ).
+pub const NTLC_FK_SIM_DIVERGENCE: u64 = 1u64
+
+/// Fatal kind: the confirming RESYNC fingerprint disagreed with the local healed fingerprint.
+pub const NTLC_FK_RESYNC_MISMATCH: u64 = 2u64
+
+/// Fatal kind: the bounded retry budget expired without resolution (a dead peer is fatal, never
+/// an infinite freeze - D7).
+pub const NTLC_FK_RETRY_EXHAUSTED: u64 = 3u64
+
+/// Fatal kind: the disputed beat's anchor mapping is broken (the exec tick sits below the beat
+/// anchor - e.g. a level transition reset the world-tick numbering; v1 recovery assumes a
+/// single-level match, recorded gap). Refusing to heal beats healing on a wrong anchor.
+pub const NTLC_FK_ANCHOR_BROKEN: u64 = 4u64
+
+/// Sentinel index meaning "not yet known" (beat_idx / input_idx / pulse_tick).
+pub const NTLC_NO_IDX: u64 = NTLC_U64_MAX
+
+/// Sentinel field index for a DESYNC_REPORT without field-level naming (the STATE_REQ/STATE_RES
+/// escalation is a recorded W3 gap; the report still carries beat/input localization).
+pub const NTLC_FIELD_UNNAMED: u64 = NTLC_U64_MAX
+
+/// Scripted wire-corruption hook capacity (witness surface; generous above any burst).
+pub const NTLC_CORRUPT_MAX: u64 = 64u64
+
+/// Bounded retries per episode phase before the retry-exhausted FATAL (D7 liveness bound).
+pub const NTLC_RECOVERY_MAX_RETRY: u64 = 8u64
+
+/// BEAT payload mode: periodic single-fingerprint pulse (detection channel).
+pub const NTLC_PULSE_MODE: u64 = 0u64
+
+/// BEAT payload mode: full recovery exchange (beat slice + applied input history).
+pub const NTLC_EXCHANGE_MODE: u64 = 1u64
+
+/// The recovery state holder (W3 frozen shape): episode state, the disputed-beat localization
+/// witness, the heal bookkeeping, the bounded retry clocks, the cached peer pulse, the scripted
+/// wire-corruption hook and the observable counters. Element-wise comparable, no folded hashes.
+pub struct NtlRecovery {
+    pub enabled: bool
+    pub state: u64
+    pub fatal_kind: u64
+    pub armed: bool
+    pub beat_idx: u64
+    pub input_idx: u64
+    pub anchor_tick: u64
+    pub healed: bool
+    pub healed_fp: u64
+    pub peer_id: u64
+    pub retries: u64
+    pub wait_since_ns: u64
+    pub pending_have: bool
+    pub pending_upto: u64
+    pub pending_fp: u64
+    pub pulse_tick: u64
+    pub pulse_fp: u64
+    pub recoveries: u64
+    pub benign_checks: u64
+    pub pulses_out: u64
+    pub exchanges_out: u64
+    pub resyncs_out: u64
+    pub reports_out: u64
+    pub corrupt_ticks: Vec<u64>
+    pub corrupt_word: u64
+}
+
+/// Fresh recovery holder: disabled, idle, no episode, no witness values, empty corruption hook.
+/// Composes empty-vector initialization only.
+pub fn ntl_recovery_new() -> NtlRecovery {
+    return NtlRecovery {
+        enabled: false,
+        state: NTLC_RC_IDLE,
+        fatal_kind: NTLC_FK_NONE,
+        armed: false,
+        beat_idx: NTLC_NO_IDX,
+        input_idx: NTLC_NO_IDX,
+        anchor_tick: 0u64,
+        healed: false,
+        healed_fp: 0u64,
+        peer_id: NTLC_NO_PEER,
+        retries: 0u64,
+        wait_since_ns: 0u64,
+        pending_have: false,
+        pending_upto: 0u64,
+        pending_fp: 0u64,
+        pulse_tick: NTLC_NO_IDX,
+        pulse_fp: 0u64,
+        recoveries: 0u64,
+        benign_checks: 0u64,
+        pulses_out: 0u64,
+        exchanges_out: 0u64,
+        resyncs_out: 0u64,
+        reports_out: 0u64,
+        corrupt_ticks: Vec.new<u64>(),
+        corrupt_word: 0u64,
+    }
+}
+
+/// Queue one scripted wire-corruption override (the run-net-demo.js corruptBurst witness hook):
+/// the wire word for `tick` is replaced by `word` AT EMISSION ONLY - the scheduled own word stays
+/// clean, so the corrupting peer applies the clean merge while the peer applies the corrupted one
+/// (the JS shape: ownWords clean, wire corrupted). Refuses (false, zero mutation) on a duplicate
+/// tick and on NTLC_CORRUPT_MAX saturation; the stale-tick check lives at the driver edge (it
+/// knows the execution tick).
+pub fn ntl_recovery_set_corrupt(mut rec: NtlRecovery, tick: u64, word: u64) -> bool {
+    if rec.corrupt_ticks.len() >= NTLC_CORRUPT_MAX { return false }
+    let i: u64 = 0u64
+    while i < rec.corrupt_ticks.len() {
+        if rec.corrupt_ticks[i] == tick { return false }
+        i = i + 1u64
+    }
+    rec.corrupt_ticks.push(tick)
+    rec.corrupt_word = word
+    return true
+}
+
+/// The wire word override for a tick (pure lookup, zero mutation): .None when the tick is not
+/// corrupted - the emission path falls back to the clean scheduled word.
+pub fn ntl_recovery_wire_word(rec: NtlRecovery, tick: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rec.corrupt_ticks.len() {
+        if rec.corrupt_ticks[i] == tick { return Option.Some(rec.corrupt_word) }
+        i = i + 1u64
+    }
+    return Option.None
+}
+
+/// PULSE payload build (W3 type-2 mode 0): [mode, fp].
+pub fn ntl_payload_pulse(fp: u64) -> Vec<u64> {
+    let l: Vec<u64> = Vec.new<u64>()
+    l.push(NTLC_PULSE_MODE)
+    l.push(fp)
+    return l
+}
+
+/// EXCHANGE payload build (W3 type-2 mode 1): [mode, n_beats, beats..., n_inputs, inputs...].
+/// The beat slice and the applied input history ride together so one datagram carries both the
+/// localization (net_beat_compare) and the classification + heal suffix (ls_input_diff).
+pub fn ntl_payload_exchange(move beats: Vec<u64>, move inputs: Vec<u64>) -> Vec<u64> {
+    let l: Vec<u64> = Vec.new<u64>()
+    l.push(NTLC_EXCHANGE_MODE)
+    l.push(beats.len())
+    let i: u64 = 0u64
+    while i < beats.len() {
+        l.push(beats[i])
+        i = i + 1u64
+    }
+    l.push(inputs.len())
+    let j: u64 = 0u64
+    while j < inputs.len() {
+        l.push(inputs[j])
+        j = j + 1u64
+    }
+    return l
+}
+
+/// PULSE payload unpack: refuses .None unless the mode is 0 and exactly two lanes are present
+/// (fail-closed, zero mutation).
+pub fn ntl_pulse_unpack(lanes: Vec<u64>) -> Option<u64> {
+    if lanes.len() != 2u64 { return Option.None }
+    if lanes[0] != NTLC_PULSE_MODE { return Option.None }
+    return Option.Some(lanes[1])
+}
+
+/// EXCHANGE payload unpack: refuses .None unless the mode is 1, the input-count lane is present
+/// and the lane count matches the declared layout EXACTLY (no trailing garbage - fail-closed).
+/// n_beats == 0 is VALID: a pre-first-beat sender (a match younger than one beat interval)
+/// carries an empty beat list, and comparing against an empty list is trivially benign (the
+/// Layer-1 suite pins this - refusing it deadlocked the early-match validation episode).
+/// Returns (beats, inputs); the counts are read length-guarded so no read traps.
+pub fn ntl_exchange_unpack(lanes: Vec<u64>) -> Option<(Vec<u64>, Vec<u64>)> {
+    // Minimum layout: [mode][n_beats=0][n_inputs=0] - three lanes (a pre-first-beat sender with
+    // an empty history is valid; see the n_beats note below).
+    if lanes.len() < 3u64 { return Option.None }
+    if lanes[0] != NTLC_EXCHANGE_MODE { return Option.None }
+    let n_beats: u64 = lanes[1]
+    if lanes.len() < 2u64 + n_beats + 1u64 { return Option.None }
+    let n_inputs: u64 = lanes[2u64 + n_beats]
+    if lanes.len() != 2u64 + n_beats + 1u64 + n_inputs { return Option.None }
+    let beats: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < n_beats {
+        beats.push(lanes[2u64 + i])
+        i = i + 1u64
+    }
+    let inputs: Vec<u64> = Vec.new<u64>()
+    let j: u64 = 0u64
+    while j < n_inputs {
+        inputs.push(lanes[3u64 + n_beats + j])
+        j = j + 1u64
+    }
+    return Option.Some((beats, inputs))
+}
+
+/// Beat-index mapping for a pulse tick (single-level assumption, documented gap): beats[i] is
+/// recorded when the world tick lands on (i+1)*interval, so the inverse is tick/interval - 1.
+/// Refuses .None for a non-beat tick, a tick below the first interval and a zero interval
+/// (fail-closed; cross-transition tick resets break the mapping - the anchor guard catches it).
+pub fn ntl_beat_index_for_tick(beat_tick: u64, interval: u64) -> Option<u64> {
+    if interval == 0u64 { return Option.None }
+    if beat_tick < interval { return Option.None }
+    if beat_tick % interval != 0u64 { return Option.None }
+    return Option.Some(beat_tick / interval - 1u64)
+}
+
+/// RESYNC verification (pure): the confirming window matches the local heal iff the upto equals
+/// the disputed anchor and the fingerprint equals the local healed fingerprint.
+pub fn ntl_verify_resync(upto: u64, fp: u64, anchor: u64, healed_fp: u64) -> bool {
+    return upto == anchor && fp == healed_fp
+}
+
+/// Route index for a source address (NTLC_MAX_PEERS when unknown - the ntl_slot_index
+/// convention). Pure probe, zero mutation.
+priv fn ntl_recovery_route_index(drv: NtlDriver, src: std.sys.SocketAddr) -> u64 {
+    let i: u64 = 0u64
+    while i < drv.routes.len() {
+        if drv.routes[i].addr == src { return i }
+        i = i + 1u64
+    }
+    return NTLC_MAX_PEERS
+}
+
+/// Start a recovery episode (the single entry point): refuses (false, zero mutation) unless the
+/// machine is idle and at least one route exists; otherwise anchors the retry clock, freezes the
+/// gating (state ACTIVE) and emits the EXCHANGE carrying the local beat slice + applied history.
+/// The peer id falls back to the first route when no receipt has named it yet (v1 single-peer).
+pub fn ntl_recovery_start_episode(mut drv: NtlDriver) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if drv.rec.state != NTLC_RC_IDLE { return false }
+    if drv.routes.len() == 0u64 { return false }
+    if drv.rec.peer_id == NTLC_NO_PEER { drv.rec.peer_id = drv.routes[0].peer_id }
+    drv.rec.state = NTLC_RC_ACTIVE
+    drv.rec.retries = 0u64
+    drv.rec.wait_since_ns = std.sys.Clock.now()
+    drv.rec.healed = false
+    drv.rec.pending_have = false
+    drv.rec.pending_upto = 0u64
+    drv.rec.pending_fp = 0u64
+    let lanes: Vec<u64> = ntl_payload_exchange(drv.session.beat.beats.clone(), drv.session.inputs.clone())
+    let _reached: u64 = ntl_emit_frame(mut drv, NTL_TYPE_BEAT, drv.peers.exec_tick, lanes)
+    drv.rec.exchanges_out = drv.rec.exchanges_out + 1u64
+    return true
+}
+
+/// The resync_pending validation trigger (edge-consumed): when the D5 loss path has flagged the
+/// session and no episode is running, answer the flag with an EXCHANGE and let the beat
+/// comparison decide benign-vs-real (the O-2/F1 distinction). Consumes `armed` only on a started
+/// episode; the resync_pending flag itself is preserved until the post-heal reset drops it.
+pub fn ntl_recovery_note_resync(mut drv: NtlDriver) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if !drv.rec.enabled { return false }
+    if drv.rec.state != NTLC_RC_IDLE { return false }
+    if !drv.peers.resync_pending { return false }
+    let ok: bool = ntl_recovery_start_episode(mut drv)
+    if ok { drv.rec.armed = true }
+    return ok
+}
+
+/// Pulse publication on a newly recorded beat (the detection channel): emits the PULSE carrying
+/// the latest fingerprint, then runs the publication-side comparison against the cached peer
+/// pulse (the JS "checked both on receipt and on publication" convention - it covers the
+/// ahead/behind race where a peer pulse arrives before the local beat exists). A mismatch starts
+/// an episode when idle.
+pub fn ntl_recovery_on_new_beat(mut drv: NtlDriver) needs { std.sys.Net, std.sys.Clock } {
+    if drv.rec.state != NTLC_RC_IDLE { return }
+    let beats_len: u64 = drv.session.beat.beats.len()
+    if beats_len == 0u64 { return }
+    let fp: u64 = drv.session.beat.beats[beats_len - 1u64]
+    let beat_tick: u64 = drv.session.s.world.tick
+    let lanes: Vec<u64> = ntl_payload_pulse(fp)
+    let _reached: u64 = ntl_emit_frame(mut drv, NTL_TYPE_BEAT, beat_tick, lanes)
+    drv.rec.pulses_out = drv.rec.pulses_out + 1u64
+    // Publication-side comparison against the cached peer pulse for the same beat tick.
+    if drv.rec.pulse_tick == beat_tick && drv.rec.pulse_fp != fp {
+        let _started: bool = ntl_recovery_start_episode(mut drv)
+    }
+}
+
+/// Dispatch one inbound BEAT frame (W3 activation of type 2): PULSE detection or EXCHANGE
+/// processing. Unknown sources refuse (fail-closed drop, mirroring the INPUT routing rule);
+/// malformed payloads refuse; with recovery disabled the driver never calls this (count-only).
+/// Returns true when the frame counted as dispatched.
+pub fn ntl_recovery_on_beat(mut drv: NtlDriver, tick: u64, lanes: Vec<u64>, src: std.sys.SocketAddr) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let ri: u64 = ntl_recovery_route_index(drv, src)
+    if ri == NTLC_MAX_PEERS { return false }
+    if lanes.len() == 0u64 { return false }
+    if lanes[0] == NTLC_PULSE_MODE {
+        let fp_r: Option<u64> = ntl_pulse_unpack(lanes)
+        if fp_r.is_none() { return false }
+        let fp: u64 = fp_r ?? 0u64
+        drv.rec.peer_id = drv.routes[ri].peer_id
+        // Cache the pulse for the publication-side comparison, then compare against the local
+        // beat list when that beat already exists (a peer-ahead pulse stays cached only).
+        drv.rec.pulse_tick = tick
+        drv.rec.pulse_fp = fp
+        if drv.rec.state != NTLC_RC_IDLE { return true }
+        let bi: Option<u64> = ntl_beat_index_for_tick(tick, drv.cfg.beat_interval)
+        if bi.is_some() {
+            let i: u64 = bi ?? 0u64
+            if i < drv.session.beat.beats.len() && drv.session.beat.beats[i] != fp {
+                let _started: bool = ntl_recovery_start_episode(mut drv)
+            }
+        }
+        return true
+    }
+    if lanes[0] == NTLC_EXCHANGE_MODE {
+        let ex_r: Option<(Vec<u64>, Vec<u64>)> = ntl_exchange_unpack(lanes)
+        if ex_r.is_none() { return false }
+        drv.rec.peer_id = drv.routes[ri].peer_id
+        // An idle machine answering an EXCHANGE joins the episode first (the symmetric
+        // beginRecovery: both sides exchange, neither waits to be asked).
+        if drv.rec.state == NTLC_RC_IDLE {
+            let _started: bool = ntl_recovery_start_episode(mut drv)
+        }
+        if drv.rec.state != NTLC_RC_ACTIVE { return true }
+        if ex_r is Option.Some(pair) {
+            let carried_beats: Vec<u64> = pair.0
+            let carried_inputs: Vec<u64> = pair.1
+            // Localize: the first mismatched beat (vec_first_diff sentinel contract).
+            let k: u64 = niubee.runtime.net_beat_compare(drv.session.beat, carried_beats)
+            let own_len: u64 = drv.session.beat.beats.len()
+            let min_len: u64 = if own_len < carried_beats.len() { own_len } else { carried_beats.len() }
+            if k >= min_len {
+                // Benign: the beat lists agree - the resync_pending flag was the structural
+                // warmup gap (O-2/F1), not a real desync. Exit without healing; the flag stays
+                // as the historical witness and `armed` stays consumed (no re-trigger storm).
+                drv.rec.benign_checks = drv.rec.benign_checks + 1u64
+                drv.rec.state = NTLC_RC_IDLE
+                return true
+            }
+            // Classify: transport (input histories differ) vs simulation (identical histories,
+            // differing fingerprints - the JS prototype's FATAL verdict).
+            let idx: u64 = niubee.runtime.ls_input_diff(drv.session, carried_inputs)
+            let own_in_len: u64 = drv.session.inputs.len()
+            let in_min: u64 = if own_in_len < carried_inputs.len() { own_in_len } else { carried_inputs.len() }
+            if idx < in_min {
+                let _healed: bool = ntl_recovery_heal(mut drv, k, idx, carried_inputs)
+                return true
+            }
+            // Simulation divergence: report (kind 1) and halt. Field-level naming via
+            // STATE_REQ/STATE_RES is a recorded W3 gap; the report still localizes the beat.
+            let local_fp: u64 = if k < own_len { drv.session.beat.beats[k] } else { 0u64 }
+            let peer_fp: u64 = if k < carried_beats.len() { carried_beats[k] } else { 0u64 }
+            let rep: Vec<u64> = ntl_payload_desync_report(1u64, k, in_min, NTLC_FIELD_UNNAMED, local_fp, peer_fp)
+            let _reached: u64 = ntl_emit_frame(mut drv, NTL_TYPE_DESYNC_REPORT, drv.peers.exec_tick, rep)
+            drv.rec.reports_out = drv.rec.reports_out + 1u64
+            drv.rec.state = NTLC_RC_FATAL
+            drv.rec.fatal_kind = NTLC_FK_SIM_DIVERGENCE
+        }
+        return true
+    }
+    return false
+}
+
+/// Dispatch one inbound RESYNC frame (W3 activation of type 6): mutual confirmation of the heal.
+/// A RESYNC arriving before the local heal is buffered (the reorder cover: the peer may confirm
+/// before our own exchange processing lands); a verified match snaps the session; a mismatch is
+/// FATAL. Returns true when the frame counted as dispatched.
+pub fn ntl_recovery_on_resync(mut drv: NtlDriver, tick: u64, lanes: Vec<u64>, src: std.sys.SocketAddr) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let ri: u64 = ntl_recovery_route_index(drv, src)
+    if ri == NTLC_MAX_PEERS { return false }
+    let w_r: Option<NtlResyncWindow> = ntl_resync_unpack(lanes)
+    if w_r.is_none() { return false }
+    drv.rec.peer_id = drv.routes[ri].peer_id
+    if drv.rec.state != NTLC_RC_ACTIVE { return true }
+    if w_r is Option.Some(w) {
+        if !drv.rec.healed {
+            // Reorder cover: buffer the confirmation for the post-heal check.
+            drv.rec.pending_have = true
+            drv.rec.pending_upto = w.upto
+            drv.rec.pending_fp = w.fp
+            return true
+        }
+        if ntl_verify_resync(w.upto, w.fp, drv.rec.anchor_tick, drv.rec.healed_fp) {
+            ntl_recovery_snap(mut drv)
+            return true
+        }
+        drv.rec.state = NTLC_RC_FATAL
+        drv.rec.fatal_kind = NTLC_FK_RESYNC_MISMATCH
+    }
+    return true
+}
+
+/// Heal the transport divergence (the heal-write lane): anchor at the disputed beat, adopt the
+/// authoritative suffix (higher peer id) or truncate to the anchor (lower/id-authoritative),
+/// rebuild the world transition-aware via ls_replay (R18), re-anchor the beat tracker at the
+/// healed fingerprint and emit the confirming RESYNC. Guards refuse to heal on a broken anchor
+/// mapping (FATAL, zero world mutation). The pending RESYNC (reorder cover) is verified here too.
+priv fn ntl_recovery_heal(mut drv: NtlDriver, k: u64, idx: u64, carried: Vec<u64>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let interval: u64 = drv.cfg.beat_interval
+    // Saturating anchor computation (fail-closed; sane configs never reach the guard).
+    if interval == 0u64 || k + 1u64 > NTLC_U64_MAX / interval {
+        drv.rec.state = NTLC_RC_FATAL
+        drv.rec.fatal_kind = NTLC_FK_ANCHOR_BROKEN
+        return false
+    }
+    let anchor: u64 = (k + 1u64) * interval
+    // Anchor guards: the exec tick must sit at or past the anchor (single-level assumption), and
+    // both histories must span it (the disputed beat exists on both sides by construction).
+    if anchor > drv.peers.exec_tick {
+        drv.rec.state = NTLC_RC_FATAL
+        drv.rec.fatal_kind = NTLC_FK_ANCHOR_BROKEN
+        return false
+    }
+    if carried.len() < anchor || drv.session.inputs.len() < anchor {
+        drv.rec.state = NTLC_RC_FATAL
+        drv.rec.fatal_kind = NTLC_FK_ANCHOR_BROKEN
+        return false
+    }
+    // Heal-write lane: the HIGHER peer id adopts the authoritative suffix wholesale (Q-1 default
+    // 6); the lower/id-authoritative side truncates its overshoot tail to the anchor. Both end
+    // with inputs.length == anchor and identical prefixes (the first-diff contract).
+    if drv.cfg.local_id > drv.rec.peer_id {
+        let healed: Vec<u64> = Vec.new<u64>()
+        let i: u64 = 0u64
+        while i < idx {
+            healed.push(drv.session.inputs[i])
+            i = i + 1u64
+        }
+        let j: u64 = idx
+        while j < anchor {
+            healed.push(carried[j])
+            j = j + 1u64
+        }
+        drv.session.inputs = healed
+    } else {
+        drv.session.inputs.truncate(anchor)
+    }
+    // Transition-aware re-anchor (R18): replay the healed history from the base seed under the
+    // canonical advance rule - the rebuilt world is bit-identical to the authoritative side's.
+    let gs: niubee.runtime.GameSession = niubee.runtime.ls_replay(drv.session, anchor)
+    drv.session.s = gs
+    // Beat re-anchor: drop the disputed and later beats, record the healed fingerprint at the
+    // disputed index (direct push - net_beat_record's tick modulo breaks across level boundaries;
+    // the R18 transition-awareness lives in the replay, not in the beat cadence).
+    drv.session.beat.beats.truncate(k)
+    let fp: u64 = niubee.runtime.world_fingerprint(gs.world)
+    drv.session.beat.beats.push(fp)
+    drv.rec.beat_idx = k
+    drv.rec.input_idx = idx
+    drv.rec.anchor_tick = anchor
+    drv.rec.healed = true
+    drv.rec.healed_fp = fp
+    // Confirm: publish the post-heal fingerprint at the disputed beat (the JS RESYNC step).
+    let res: Vec<u64> = ntl_payload_resync(idx, anchor, fp)
+    let _reached: u64 = ntl_emit_frame(mut drv, NTL_TYPE_RESYNC, anchor, res)
+    drv.rec.resyncs_out = drv.rec.resyncs_out + 1u64
+    // Reorder cover: a confirmation buffered before the heal verifies now.
+    if drv.rec.pending_have {
+        let pu: u64 = drv.rec.pending_upto
+        let pf: u64 = drv.rec.pending_fp
+        drv.rec.pending_have = false
+        if ntl_verify_resync(pu, pf, anchor, fp) {
+            ntl_recovery_snap(mut drv)
+        } else {
+            drv.rec.state = NTLC_RC_FATAL
+            drv.rec.fatal_kind = NTLC_FK_RESYNC_MISMATCH
+        }
+    }
+    return true
+}
+
+/// Snap the session after a verified RESYNC (the JS verifyResync convergence): the peer machine
+/// re-anchors at the disputed beat (word maps truncated below it, execution tick re-based, warmup
+/// window re-armed, stall/resync state cleared - the W1 post-heal reset), the episode closes and
+/// the recovery counter rises. The localization witness (beat_idx/input_idx/anchor_tick) is kept
+/// for the observability surface.
+priv fn ntl_recovery_snap(mut drv: NtlDriver) {
+    let anchor: u64 = drv.rec.anchor_tick
+    let _reset: bool = ntl_peer_reset(mut drv.peers, anchor)
+    drv.rec.state = NTLC_RC_IDLE
+    drv.rec.recoveries = drv.rec.recoveries + 1u64
+    drv.rec.healed = false
+    drv.rec.armed = false
+    drv.rec.pending_have = false
+    drv.rec.pending_upto = 0u64
+    drv.rec.pending_fp = 0u64
+}
+
+/// Episode progression (called each poll cycle while ACTIVE): re-emits the current-phase frame
+/// on the timeout horizon and converts retry exhaustion into the bounded FATAL (D7: a dead peer
+/// is a visible refusal, never an infinite freeze). The clock is the driver-supplied now_ns.
+pub fn ntl_recovery_progress(mut drv: NtlDriver, now_ns: u64) needs { std.sys.Net, std.sys.Clock } {
+    if drv.rec.state != NTLC_RC_ACTIVE { return }
+    let horizon: u64 = if drv.rec.wait_since_ns > NTLC_U64_MAX - drv.cfg.timeout_ns {
+        drv.rec.wait_since_ns
+    } else {
+        drv.rec.wait_since_ns + drv.cfg.timeout_ns
+    }
+    if now_ns < horizon { return }
+    drv.rec.retries = drv.rec.retries + 1u64
+    if drv.rec.retries > NTLC_RECOVERY_MAX_RETRY {
+        drv.rec.state = NTLC_RC_FATAL
+        drv.rec.fatal_kind = NTLC_FK_RETRY_EXHAUSTED
+        return
+    }
+    drv.rec.wait_since_ns = now_ns
+    if !drv.rec.healed {
+        let lanes: Vec<u64> = ntl_payload_exchange(drv.session.beat.beats.clone(), drv.session.inputs.clone())
+        let _reached: u64 = ntl_emit_frame(mut drv, NTL_TYPE_BEAT, drv.peers.exec_tick, lanes)
+        drv.rec.exchanges_out = drv.rec.exchanges_out + 1u64
+    } else {
+        let res: Vec<u64> = ntl_payload_resync(drv.rec.input_idx, drv.rec.anchor_tick, drv.rec.healed_fp)
+        let _reached: u64 = ntl_emit_frame(mut drv, NTL_TYPE_RESYNC, drv.rec.anchor_tick, res)
+        drv.rec.resyncs_out = drv.rec.resyncs_out + 1u64
+    }
+}

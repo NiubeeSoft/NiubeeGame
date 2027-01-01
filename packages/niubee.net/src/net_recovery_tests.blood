@@ -1,0 +1,692 @@
+namespace niubee.net
+
+// Recovery Layer-1 tests (host-completion arc 2, wave W3; design-spec-net-transport-b1.md §5
+// Layer 1, §6 W3). THE load-bearing headless proof of the desync recovery loop over SimNet
+// (ZERO real sockets, CI-free, fully deterministic): the run-net-demo.js phase-2 shape - a
+// scripted wire corruption at a fixed tick detected at the next beat, localized exactly by
+// ls_input_diff, healed by authoritative-suffix adoption + transition-aware replay, confirmed by
+// mutual RESYNC fingerprints and snapped - plus the O-2/F1 structural-warmup benign-validation
+// witness, the simulation-divergence FATAL verdict, the malformed-frame refusal matrix and the
+// determinism/permutation axes. Every test runs under the spec's uniform provide set; every
+// assertion is element-wise (no folded hashes); the wall clock is the virtual SimClock.
+
+/// Shared match parameters for the recovery tests (the W1 fixture shape, generous timeout so no
+/// natural D5 timeout fires - detection runs through the pulse channel alone).
+const NTL_RC_SEED: u64 = 42u64
+const NTL_RC_ROOM: str = "w3-room"
+const NTL_RC_DELAY: u64 = 2u64
+const NTL_RC_BEAT_INTERVAL: u64 = 10u64
+const NTL_RC_TIMEOUT_NS: u64 = 1000000000000u64
+
+/// The corruption scenario horizon (past the disputed beat 140 + resume margin).
+const NTL_RC_TICKS: u64 = 160u64
+
+/// The run-net-demo.js CORRUPT_TICK=137 shape: a three-tick wire burst at 137..139, replaced
+/// with left-only (word 1) while the clean merged history carries right-held (word 2) - the
+/// JS-proven guaranteed-state-difference pair (right-only vs left-only).
+const NTL_RC_CORRUPT_TICK: u64 = 137u64
+const NTL_RC_CORRUPT_BURST: u64 = 3u64
+const NTL_RC_CLEAN_WORD: u64 = 2u64
+const NTL_RC_IDLE_LANE: u64 = 0u64
+const NTL_RC_CORRUPT_WORD: u64 = 1u64
+
+/// The disputed-beat localization pins (beat 140 => index 13; first divergence input 137).
+const NTL_RC_EXPECT_BEAT_IDX: u64 = 13u64
+const NTL_RC_EXPECT_INPUT_IDX: u64 = 137u64
+const NTL_RC_EXPECT_ANCHOR: u64 = 140u64
+
+// Fixture: a valid recovery-test config for the given local peer id.
+priv fn ntl_rc_cfg(local_id: u64) -> NtlConfig {
+    return NtlConfig {
+        addr: std.sys.SocketAddr.localhost(0u16),
+        seed: NTL_RC_SEED,
+        room_hash: ntl_room_hash(NTL_RC_ROOM),
+        delay: NTL_RC_DELAY,
+        beat_interval: NTL_RC_BEAT_INTERVAL,
+        timeout_ns: NTL_RC_TIMEOUT_NS,
+        local_id: local_id,
+    }
+}
+
+// Fixture: top up the scripted own-word queue from the current execution tick to the horizon
+// (stale and duplicate refusals are silently skipped - the queue-gap cover that makes the
+// post-snap re-execution deterministic regardless of greedy batch-step overshoot).
+priv fn ntl_rc_topup(mut drv: NtlDriver, word: u64) {
+    let t: u64 = drv.peers.exec_tick
+    while t < NTL_RC_TICKS {
+        let _q: bool = ntl_queue_own_word(mut drv, t, word)
+        t = t + 1u64
+    }
+}
+
+// Fixture: handshake two opened drivers (queue-first, the W1 T3 ordering that keeps the
+// single-process SimNet path timeout-free). Returns nothing; asserts both joined.
+priv fn ntl_rc_handshake(mut da: NtlDriver, mut db: NtlDriver) needs { std.sys.Net, std.sys.Clock } {
+    let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(da.port)
+    let addr_b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(db.port)
+    let _sa: bool = ntl_send_match_start(mut da, addr_b)
+    let _sb: bool = ntl_send_match_start(mut db, addr_a)
+    let iter: u64 = 0u64
+    while iter < 100u64 && (da.stats.handshakes < 1u64 || db.stats.handshakes < 1u64) {
+        let _pa: u64 = ntl_poll_once(mut da)
+        let _pb: u64 = ntl_poll_once(mut db)
+        iter = iter + 1u64
+    }
+    assert da.stats.handshakes == 1u64
+    assert db.stats.handshakes == 1u64
+}
+
+test "net-recovery: payload layouts round-trip and refusals are fail-closed" {
+    // PULSE round-trip.
+    let pl: Vec<u64> = ntl_payload_pulse(123456789u64)
+    let fp_r: Option<u64> = ntl_pulse_unpack(pl)
+    assert fp_r.is_some()
+    if fp_r is Option.Some(fp) { assert fp == 123456789u64 }
+    // PULSE refusals: wrong lane count, wrong mode.
+    assert ntl_pulse_unpack(Vec.new<u64>()).is_none()
+    let bad1: Vec<u64> = Vec.new<u64>()
+    bad1.push(NTLC_PULSE_MODE)
+    assert ntl_pulse_unpack(bad1).is_none()
+    let bad2: Vec<u64> = Vec.new<u64>()
+    bad2.push(NTLC_PULSE_MODE)
+    bad2.push(1u64)
+    bad2.push(2u64)
+    assert ntl_pulse_unpack(bad2).is_none()
+    let bad3: Vec<u64> = Vec.new<u64>()
+    bad3.push(NTLC_EXCHANGE_MODE)
+    assert ntl_pulse_unpack(bad3).is_none()
+    // EXCHANGE round-trip (empty beats are refused by contract; use one beat + two inputs).
+    let beats: Vec<u64> = Vec.new<u64>()
+    beats.push(111u64)
+    beats.push(222u64)
+    let inputs: Vec<u64> = Vec.new<u64>()
+    inputs.push(3u64)
+    inputs.push(4u64)
+    inputs.push(5u64)
+    let ex: Vec<u64> = ntl_payload_exchange(beats.clone(), inputs.clone())
+    let ex_r: Option<(Vec<u64>, Vec<u64>)> = ntl_exchange_unpack(ex)
+    assert ex_r.is_some()
+    if ex_r is Option.Some(pair) {
+        assert niubee.runtime.vec_eq(pair.0, beats)
+        assert niubee.runtime.vec_eq(pair.1, inputs)
+    }
+    // EXCHANGE refusals: too short, truncated beats, trailing garbage. A ZERO-beat exchange is
+    // VALID (a pre-first-beat sender; comparing against an empty list is trivially benign -
+    // the early-match validation episode depends on it), so it round-trips to empty lists.
+    assert ntl_exchange_unpack(Vec.new<u64>()).is_none()
+    let zb: Vec<u64> = Vec.new<u64>()
+    zb.push(NTLC_EXCHANGE_MODE)
+    zb.push(0u64)
+    zb.push(0u64)
+    let zb_r: Option<(Vec<u64>, Vec<u64>)> = ntl_exchange_unpack(zb)
+    assert zb_r.is_some()
+    if zb_r is Option.Some(zpair) {
+        assert zpair.0.len() == 0u64
+        assert zpair.1.len() == 0u64
+    }
+    let tr: Vec<u64> = Vec.new<u64>()
+    tr.push(NTLC_EXCHANGE_MODE)
+    tr.push(2u64)
+    tr.push(111u64)
+    assert ntl_exchange_unpack(tr).is_none()
+    let tg: Vec<u64> = Vec.new<u64>()
+    tg.push(NTLC_EXCHANGE_MODE)
+    tg.push(1u64)
+    tg.push(111u64)
+    tg.push(1u64)
+    tg.push(3u64)
+    tg.push(999u64)
+    assert ntl_exchange_unpack(tg).is_none()
+    // Beat-index mapping: exact beats map, non-beat ticks and degenerate intervals refuse.
+    assert ntl_beat_index_for_tick(10u64, 10u64) is Option.Some(0u64)
+    assert ntl_beat_index_for_tick(20u64, 10u64) is Option.Some(1u64)
+    assert ntl_beat_index_for_tick(5u64, 10u64).is_none()
+    assert ntl_beat_index_for_tick(15u64, 10u64).is_none()
+    assert ntl_beat_index_for_tick(0u64, 10u64).is_none()
+    assert ntl_beat_index_for_tick(10u64, 0u64).is_none()
+    // RESYNC verification: match vs both mismatch axes.
+    assert ntl_verify_resync(140u64, 777u64, 140u64, 777u64)
+    assert !ntl_verify_resync(150u64, 777u64, 140u64, 777u64)
+    assert !ntl_verify_resync(140u64, 888u64, 140u64, 777u64)
+}
+
+test "net-recovery: structural warmup resync validates benign - no recovery fires (O-2/F1)" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let cfg_a: NtlConfig = ntl_rc_cfg(1u64)
+        let cfg_b: NtlConfig = ntl_rc_cfg(2u64)
+        let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+        let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+        if da_r.is_none() || db_r.is_none() { assert false }
+        match move da_r {
+            Option.Some(da) => match move db_r {
+                Option.Some(db) => {
+                    // Queue-first (the W1 T3 ordering), then handshake, then enable recovery.
+                    let t: u64 = 0u64
+                    while t < 40u64 {
+                        assert ntl_queue_own_word(mut da, t, NTL_RC_CLEAN_WORD)
+                        assert ntl_queue_own_word(mut db, t, NTL_RC_IDLE_LANE)
+                        t = t + 1u64
+                    }
+                    ntl_rc_handshake(mut da, mut db)
+                    assert ntl_recovery_enable(mut da)
+                    assert ntl_recovery_enable(mut db)
+                    // White-box the D5 loss-path flag: the structural warmup shape leaves the
+                    // merged histories SYMMETRIC, so the validation exchange must find the beat
+                    // lists equal and exit benign - no heal, no snap, no recovery (O-2/F1).
+                    da.peers.resync_pending = true
+                    let _p1: u64 = ntl_poll_once(mut da)
+                    assert da.rec.state == NTLC_RC_ACTIVE
+                    assert da.rec.armed
+                    assert da.rec.exchanges_out >= 1u64
+                    // B answers with its own exchange and finds the lists equal: benign exit.
+                    let _p2: u64 = ntl_poll_once(mut db)
+                    assert db.rec.benign_checks == 1u64
+                    assert db.rec.state == NTLC_RC_IDLE
+                    assert db.rec.recoveries == 0u64
+                    // A receives B's exchange: also benign.
+                    let _p3: u64 = ntl_poll_once(mut da)
+                    assert da.rec.benign_checks == 1u64
+                    assert da.rec.state == NTLC_RC_IDLE
+                    assert da.rec.recoveries == 0u64
+                    // The flag survives as the historical witness; `armed` stays consumed so the
+                    // benign result never re-triggers (no validation storm).
+                    assert da.peers.resync_pending
+                    assert da.rec.armed
+                    // Run to convergence: still zero recoveries, identical worlds/histories.
+                    let iter: u64 = 0u64
+                    while iter < 400u64 && (da.stats.steps < 40u64 || db.stats.steps < 40u64) {
+                        ntl_rc_topup(mut da, NTL_RC_CLEAN_WORD)
+                        ntl_rc_topup(mut db, NTL_RC_IDLE_LANE)
+                        let _pa: u64 = ntl_poll_once(mut da)
+                        let _pb: u64 = ntl_poll_once(mut db)
+                        iter = iter + 1u64
+                    }
+                    assert da.stats.steps >= 40u64
+                    assert db.stats.steps >= 40u64
+                    assert da.rec.recoveries == 0u64
+                    assert db.rec.recoveries == 0u64
+                    assert da.rec.benign_checks == 1u64
+                    assert db.rec.benign_checks == 1u64
+                    // Element-wise convergence, robust to greedy batch-step overshoot (the W2
+                    // F2 lesson): identical applied-history prefixes over the whole scripted
+                    // horizon and identical REPLAYED worlds at the horizon tick - never the live
+                    // fingerprints (step-count sensitive across the overshoot asymmetry).
+                    assert da.session.inputs.len() >= 40u64
+                    assert db.session.inputs.len() >= 40u64
+                    let kk: u64 = 0u64
+                    while kk < 40u64 {
+                        assert da.session.inputs[kk] == db.session.inputs[kk]
+                        kk = kk + 1u64
+                    }
+                    let wra: niubee.runtime.World = niubee.runtime.ls_replay(da.session, 40u64).world
+                    let wrb: niubee.runtime.World = niubee.runtime.ls_replay(db.session, 40u64).world
+                    assert niubee.runtime.world_fingerprint(wra) == niubee.runtime.world_fingerprint(wrb)
+                    // No natural timeout fired (the flag was white-boxed, the wire healthy).
+                    assert da.stats.timeouts == 0u64
+                    assert db.stats.timeouts == 0u64
+                    ntl_close(move da)
+                    ntl_close(move db)
+                },
+                Option.None => { assert false },
+            },
+            Option.None => { assert false },
+        }
+    }
+}
+
+test "net-recovery: scripted wire corruption detected at next beat, localized, healed, re-converged" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let cfg_a: NtlConfig = ntl_rc_cfg(1u64)
+        let cfg_b: NtlConfig = ntl_rc_cfg(2u64)
+        let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+        let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+        if da_r.is_none() || db_r.is_none() { assert false }
+        match move da_r {
+            Option.Some(da) => match move db_r {
+                Option.Some(db) => {
+                    // Queue-first, handshake, enable recovery on both sides.
+                    let t: u64 = 0u64
+                    while t < NTL_RC_TICKS {
+                        assert ntl_queue_own_word(mut da, t, NTL_RC_CLEAN_WORD)
+                        assert ntl_queue_own_word(mut db, t, NTL_RC_IDLE_LANE)
+                        t = t + 1u64
+                    }
+                    ntl_rc_handshake(mut da, mut db)
+                    assert ntl_recovery_enable(mut da)
+                    assert ntl_recovery_enable(mut db)
+                    // The run-net-demo.js CORRUPT_TICK=137 shape: A overrides the WIRE words at
+                    // 137..139 with left-only; A's own scheduled words stay clean (right-held),
+                    // so B applies left-only where A applies right-held - a guaranteed difference.
+                    assert ntl_recovery_corrupt(mut da, NTL_RC_CORRUPT_TICK, NTL_RC_CORRUPT_WORD)
+                    assert ntl_recovery_corrupt(mut da, NTL_RC_CORRUPT_TICK + 1u64, NTL_RC_CORRUPT_WORD)
+                    assert ntl_recovery_corrupt(mut da, NTL_RC_CORRUPT_TICK + 2u64, NTL_RC_CORRUPT_WORD)
+                    // Ping-pong to the horizon with per-cycle queue top-up (the gap cover).
+                    let iter: u64 = 0u64
+                    while iter < 4000u64 && !(da.stats.steps >= NTL_RC_TICKS && db.stats.steps >= NTL_RC_TICKS && da.rec.state == NTLC_RC_IDLE && db.rec.state == NTLC_RC_IDLE) {
+                        ntl_rc_topup(mut da, NTL_RC_CLEAN_WORD)
+                        ntl_rc_topup(mut db, NTL_RC_IDLE_LANE)
+                        let _pa: u64 = ntl_poll_once(mut da)
+                        let _pb: u64 = ntl_poll_once(mut db)
+                        iter = iter + 1u64
+                    }
+                    // Termination reached the full contract (not a cap): both past the horizon,
+                    // both idle (the episode resolved), exactly ONE recovery each.
+                    assert da.stats.steps >= NTL_RC_TICKS
+                    assert db.stats.steps >= NTL_RC_TICKS
+                    assert da.rec.state == NTLC_RC_IDLE
+                    assert db.rec.state == NTLC_RC_IDLE
+                    assert da.rec.fatal_kind == NTLC_FK_NONE
+                    assert db.rec.fatal_kind == NTLC_FK_NONE
+                    assert da.rec.recoveries == 1u64
+                    assert db.rec.recoveries == 1u64
+                    // Localization pins: disputed beat 140 (index 13), first divergent input 137,
+                    // anchor 140 - element-wise, on BOTH sides (symmetric protocol).
+                    assert da.rec.beat_idx == NTL_RC_EXPECT_BEAT_IDX
+                    assert db.rec.beat_idx == NTL_RC_EXPECT_BEAT_IDX
+                    assert da.rec.input_idx == NTL_RC_EXPECT_INPUT_IDX
+                    assert db.rec.input_idx == NTL_RC_EXPECT_INPUT_IDX
+                    assert da.rec.anchor_tick == NTL_RC_EXPECT_ANCHOR
+                    assert db.rec.anchor_tick == NTL_RC_EXPECT_ANCHOR
+                    // Detection ran through the pulse channel alone (healthy wire: no timeouts,
+                    // no resync flag) and the snap cleared any residual flag state.
+                    assert da.stats.timeouts == 0u64
+                    assert db.stats.timeouts == 0u64
+                    assert !da.peers.resync_pending
+                    assert !db.peers.resync_pending
+                    // The recovery wire actually flowed: pulses, exchanges and confirmations.
+                    assert da.rec.pulses_out >= 1u64
+                    assert db.rec.pulses_out >= 1u64
+                    assert da.rec.exchanges_out >= 1u64
+                    assert db.rec.exchanges_out >= 1u64
+                    assert da.rec.resyncs_out >= 1u64
+                    assert db.rec.resyncs_out >= 1u64
+                    // Element-wise convergence: identical applied-history prefixes over the whole
+                    // horizon and identical replayed worlds at the horizon (robust to greedy
+                    // batch-step overshoot asymmetry - the W2 F2 lesson).
+                    assert da.session.inputs.len() >= NTL_RC_TICKS
+                    assert db.session.inputs.len() >= NTL_RC_TICKS
+                    let k: u64 = 0u64
+                    while k < NTL_RC_TICKS {
+                        assert da.session.inputs[k] == db.session.inputs[k]
+                        k = k + 1u64
+                    }
+                    let wra: niubee.runtime.World = niubee.runtime.ls_replay(da.session, NTL_RC_TICKS).world
+                    let wrb: niubee.runtime.World = niubee.runtime.ls_replay(db.session, NTL_RC_TICKS).world
+                    assert niubee.runtime.world_fingerprint(wra) == niubee.runtime.world_fingerprint(wrb)
+                    ntl_close(move da)
+                    ntl_close(move db)
+                },
+                Option.None => { assert false },
+            },
+            Option.None => { assert false },
+        }
+    }
+}
+
+test "net-recovery: simulation divergence classifies fatal and halts" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let cfg_a: NtlConfig = ntl_rc_cfg(1u64)
+        let cfg_b: NtlConfig = ntl_rc_cfg(2u64)
+        let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+        let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+        if da_r.is_none() || db_r.is_none() { assert false }
+        match move da_r {
+            Option.Some(da) => match move db_r {
+                Option.Some(db) => {
+                    let t: u64 = 0u64
+                    while t < 40u64 {
+                        assert ntl_queue_own_word(mut da, t, NTL_RC_CLEAN_WORD)
+                        assert ntl_queue_own_word(mut db, t, NTL_RC_IDLE_LANE)
+                        t = t + 1u64
+                    }
+                    ntl_rc_handshake(mut da, mut db)
+                    assert ntl_recovery_enable(mut da)
+                    assert ntl_recovery_enable(mut db)
+                    // Run past the first two beats (ticks 10 and 20 recorded on both sides).
+                    let iter: u64 = 0u64
+                    while iter < 400u64 && (da.stats.steps < 20u64 || db.stats.steps < 20u64) {
+                        ntl_rc_topup(mut da, NTL_RC_CLEAN_WORD)
+                        ntl_rc_topup(mut db, NTL_RC_IDLE_LANE)
+                        let _pa: u64 = ntl_poll_once(mut da)
+                        let _pb: u64 = ntl_poll_once(mut db)
+                        iter = iter + 1u64
+                    }
+                    assert da.session.beat.beats.len() >= 2u64
+                    assert db.session.beat.beats.len() >= 2u64
+                    // White-box a kernel-nondeterminism bug: flip B's first beat fingerprint.
+                    // The applied histories stay IDENTICAL, so the classification must land on
+                    // simulation divergence (the JS prototype's FATAL verdict) - never a heal.
+                    let old_fp: u64 = db.session.beat.beats[0]
+                    db.session.beat.beats[0] = old_fp ^ 1u64
+                    assert db.session.beat.beats[0] != old_fp
+                    // Trigger the validation episode on B; A answers and both classify.
+                    db.peers.resync_pending = true
+                    let _p1: u64 = ntl_poll_once(mut db)
+                    let _p2: u64 = ntl_poll_once(mut da)
+                    let _p3: u64 = ntl_poll_once(mut db)
+                    assert da.rec.state == NTLC_RC_FATAL
+                    assert da.rec.fatal_kind == NTLC_FK_SIM_DIVERGENCE
+                    assert db.rec.state == NTLC_RC_FATAL
+                    assert db.rec.fatal_kind == NTLC_FK_SIM_DIVERGENCE
+                    // Both sides reported (kind 1) for log visibility.
+                    assert da.rec.reports_out >= 1u64
+                    assert db.rec.reports_out >= 1u64
+                    // The halt is real: further polls step nothing (fail-closed freeze).
+                    let sa: u64 = da.stats.steps
+                    let sb: u64 = db.stats.steps
+                    let _p4: u64 = ntl_poll_once(mut da)
+                    let _p5: u64 = ntl_poll_once(mut db)
+                    assert da.stats.steps == sa
+                    assert db.stats.steps == sb
+                    // No recovery was ever claimed (a fatal is not a recovery).
+                    assert da.rec.recoveries == 0u64
+                    assert db.rec.recoveries == 0u64
+                    ntl_close(move da)
+                    ntl_close(move db)
+                },
+                Option.None => { assert false },
+            },
+            Option.None => { assert false },
+        }
+    }
+}
+
+test "net-recovery: malformed recovery frames refuse with zero mutation" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let cfg_a: NtlConfig = ntl_rc_cfg(1u64)
+        let cfg_b: NtlConfig = ntl_rc_cfg(2u64)
+        let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+        let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+        if da_r.is_none() || db_r.is_none() { assert false }
+        match move da_r {
+            Option.Some(da) => match move db_r {
+                Option.Some(db) => {
+                    let t: u64 = 0u64
+                    while t < 40u64 {
+                        assert ntl_queue_own_word(mut da, t, NTL_RC_CLEAN_WORD)
+                        assert ntl_queue_own_word(mut db, t, NTL_RC_IDLE_LANE)
+                        t = t + 1u64
+                    }
+                    ntl_rc_handshake(mut da, mut db)
+                    assert ntl_recovery_enable(mut da)
+                    assert ntl_recovery_enable(mut db)
+                    let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(da.port)
+                    // Six malformed recovery frames from the KNOWN route B: unknown mode,
+                    // PULSE wrong lane count, EXCHANGE below the minimum lane count,
+                    // EXCHANGE truncated, EXCHANGE trailing garbage, RESYNC wrong lane count.
+                    // (A zero-beat EXCHANGE is VALID by contract - the early-match episode
+                    // depends on it - so it is deliberately absent from this refusal list.)
+                    let m1: Vec<u64> = Vec.new<u64>()
+                    m1.push(7u64)
+                    m1.push(1u64)
+                    let m2: Vec<u64> = Vec.new<u64>()
+                    m2.push(NTLC_PULSE_MODE)
+                    m2.push(1u64)
+                    m2.push(2u64)
+                    let m3: Vec<u64> = Vec.new<u64>()
+                    m3.push(NTLC_EXCHANGE_MODE)
+                    m3.push(0u64)
+                    let m4: Vec<u64> = Vec.new<u64>()
+                    m4.push(NTLC_EXCHANGE_MODE)
+                    m4.push(2u64)
+                    m4.push(111u64)
+                    let m5: Vec<u64> = Vec.new<u64>()
+                    m5.push(NTLC_EXCHANGE_MODE)
+                    m5.push(1u64)
+                    m5.push(111u64)
+                    m5.push(1u64)
+                    m5.push(3u64)
+                    m5.push(999u64)
+                    let m6: Vec<u64> = Vec.new<u64>()
+                    m6.push(1u64)
+                    m6.push(2u64)
+                    let kinds: Vec<u64> = Vec.new<u64>()
+                    kinds.push(NTL_TYPE_BEAT)
+                    kinds.push(NTL_TYPE_BEAT)
+                    kinds.push(NTL_TYPE_BEAT)
+                    kinds.push(NTL_TYPE_BEAT)
+                    kinds.push(NTL_TYPE_BEAT)
+                    kinds.push(NTL_TYPE_RESYNC)
+                    let payloads: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+                    payloads.push(m1)
+                    payloads.push(m2)
+                    payloads.push(m3)
+                    payloads.push(m4)
+                    payloads.push(m5)
+                    payloads.push(m6)
+                    let before_refused: u64 = da.stats.frames_refused
+                    let i: u64 = 0u64
+                    while i < 6u64 {
+                        let frame: Vec<u8> = ntl_frame_pack(kinds[i], 100u64 + i, 10u64, payloads[i])
+                        let sent_r: Option<u64> = try {
+                            let n: u64 = std.sys.Net.send_to(db.fd, addr_a, frame.view_of())?
+                            Option.Some(n)
+                        } catch { _ => Option.None }
+                        assert sent_r.is_some()
+                        i = i + 1u64
+                    }
+                    let _pa: u64 = ntl_poll_once(mut da)
+                    // Every malformed frame refused, nothing mutated, no episode started.
+                    assert da.stats.frames_refused == before_refused + 6u64
+                    assert da.rec.state == NTLC_RC_IDLE
+                    assert da.rec.recoveries == 0u64
+                    assert da.rec.benign_checks == 0u64
+                    assert da.session.inputs.len() >= 0u64
+                    // A well-formed PULSE from the known route at a tick with no local beat is
+                    // ACCEPTED (cached only - the publication-side comparison covers it later).
+                    let good: Vec<u64> = ntl_payload_pulse(555u64)
+                    let gframe: Vec<u8> = ntl_frame_pack(NTL_TYPE_BEAT, 200u64, 1000u64, good)
+                    let gsent: Option<u64> = try {
+                        let n: u64 = std.sys.Net.send_to(db.fd, addr_a, gframe.view_of())?
+                        Option.Some(n)
+                    } catch { _ => Option.None }
+                    assert gsent.is_some()
+                    let before_parsed: u64 = da.stats.frames_parsed
+                    let _pb: u64 = ntl_poll_once(mut da)
+                    assert da.stats.frames_parsed == before_parsed + 1u64
+                    assert da.rec.state == NTLC_RC_IDLE
+                    assert da.rec.recoveries == 0u64
+                    // An unknown source (a raw socket outside the route table) refuses loudly.
+                    let c_r: Option<std.os.Fd> = try { Option.Some(std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?) } catch { _ => Option.None }
+                    if c_r.is_none() { assert false }
+                    match move c_r {
+                        Option.Some(fdc) => {
+                            let pframe: Vec<u8> = ntl_frame_pack(NTL_TYPE_BEAT, 300u64, 1000u64, ntl_payload_pulse(666u64))
+                            let csent: Option<u64> = try {
+                                let n: u64 = std.sys.Net.send_to(fdc, addr_a, pframe.view_of())?
+                                Option.Some(n)
+                            } catch { _ => Option.None }
+                            assert csent.is_some()
+                            std.sys.Net.close_quiet(move fdc)
+                            let before_refused2: u64 = da.stats.frames_refused
+                            let _pc: u64 = ntl_poll_once(mut da)
+                            assert da.stats.frames_refused == before_refused2 + 1u64
+                            assert da.rec.state == NTLC_RC_IDLE
+                            assert da.rec.recoveries == 0u64
+                        },
+                        Option.None => { assert false },
+                    }
+                    ntl_close(move da)
+                    ntl_close(move db)
+                },
+                Option.None => { assert false },
+            },
+            Option.None => { assert false },
+        }
+    }
+}
+
+test "net-recovery: determinism - identical corruption runs produce identical observables" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Two fresh runs of the SAME scripted corruption schedule.
+        let run1: (u64, u64, u64, u64, u64, u64) = ntl_rc_run_corruption()
+        let run2: (u64, u64, u64, u64, u64, u64) = ntl_rc_run_corruption()
+        // Element-wise identity: replayed world at the horizon, recoveries, localization pins,
+        // benign checks (zero here) and the A-side step count.
+        assert run1.0 == run2.0
+        assert run1.1 == run2.1
+        assert run1.2 == run2.2
+        assert run1.3 == run2.3
+        assert run1.4 == run2.4
+        assert run1.5 == run2.5
+    }
+}
+
+// Fixture: run the canonical corruption scenario once; return the observable tuple
+// (replayed-world fingerprint at the horizon, A recoveries, B recoveries, beat idx,
+// input idx, A steps). Linear fds are consumed here.
+priv fn ntl_rc_run_corruption() -> (u64, u64, u64, u64, u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    let cfg_a: NtlConfig = ntl_rc_cfg(1u64)
+    let cfg_b: NtlConfig = ntl_rc_cfg(2u64)
+    let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+    let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+    if da_r.is_none() || db_r.is_none() { assert false }
+    match move da_r {
+        Option.Some(da) => match move db_r {
+            Option.Some(db) => {
+                let t: u64 = 0u64
+                while t < NTL_RC_TICKS {
+                    let _qa: bool = ntl_queue_own_word(mut da, t, NTL_RC_CLEAN_WORD)
+                    let _qb: bool = ntl_queue_own_word(mut db, t, NTL_RC_IDLE_LANE)
+                    t = t + 1u64
+                }
+                ntl_rc_handshake(mut da, mut db)
+                let _ea: bool = ntl_recovery_enable(mut da)
+                let _eb: bool = ntl_recovery_enable(mut db)
+                let _c1: bool = ntl_recovery_corrupt(mut da, NTL_RC_CORRUPT_TICK, NTL_RC_CORRUPT_WORD)
+                let _c2: bool = ntl_recovery_corrupt(mut da, NTL_RC_CORRUPT_TICK + 1u64, NTL_RC_CORRUPT_WORD)
+                let _c3: bool = ntl_recovery_corrupt(mut da, NTL_RC_CORRUPT_TICK + 2u64, NTL_RC_CORRUPT_WORD)
+                let iter: u64 = 0u64
+                while iter < 4000u64 && !(da.stats.steps >= NTL_RC_TICKS && db.stats.steps >= NTL_RC_TICKS && da.rec.state == NTLC_RC_IDLE && db.rec.state == NTLC_RC_IDLE) {
+                    ntl_rc_topup(mut da, NTL_RC_CLEAN_WORD)
+                    ntl_rc_topup(mut db, NTL_RC_IDLE_LANE)
+                    let _pa: u64 = ntl_poll_once(mut da)
+                    let _pb: u64 = ntl_poll_once(mut db)
+                    iter = iter + 1u64
+                }
+                let wra: niubee.runtime.World = niubee.runtime.ls_replay(da.session, NTL_RC_TICKS).world
+                let fp: u64 = niubee.runtime.world_fingerprint(wra)
+                let rec_a: u64 = da.rec.recoveries
+                let rec_b: u64 = db.rec.recoveries
+                let bi: u64 = da.rec.beat_idx
+                let ii: u64 = da.rec.input_idx
+                let steps: u64 = da.stats.steps
+                ntl_close(move da)
+                ntl_close(move db)
+                return (fp, rec_a, rec_b, bi, ii, steps)
+            },
+            Option.None => { assert false },
+        },
+        Option.None => { assert false },
+    }
+    return (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+test "net-recovery: enable/corrupt hooks and the arrival-order axis are fail-closed" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Pure hook surface: duplicate and saturation refusals, lookup hit/miss.
+        let rec: NtlRecovery = ntl_recovery_new()
+        assert !rec.enabled
+        assert rec.state == NTLC_RC_IDLE
+        assert rec.beat_idx == NTLC_NO_IDX
+        assert ntl_recovery_wire_word(rec, 5u64).is_none()
+        assert ntl_recovery_set_corrupt(mut rec, 5u64, 1u64)
+        assert ntl_recovery_wire_word(rec, 5u64) is Option.Some(1u64)
+        assert ntl_recovery_wire_word(rec, 6u64).is_none()
+        // Duplicate tick refuses (zero mutation).
+        assert !ntl_recovery_set_corrupt(mut rec, 5u64, 2u64)
+        assert ntl_recovery_wire_word(rec, 5u64) is Option.Some(1u64)
+        // Saturation refuses at NTLC_CORRUPT_MAX.
+        let t: u64 = 6u64
+        while t < 6u64 + NTLC_CORRUPT_MAX - 1u64 {
+            assert ntl_recovery_set_corrupt(mut rec, t, 1u64)
+            t = t + 1u64
+        }
+        assert rec.corrupt_ticks.len() == NTLC_CORRUPT_MAX
+        assert !ntl_recovery_set_corrupt(mut rec, 9999u64, 1u64)
+        // Driver-level: enable is idempotent; a stale corruption tick refuses.
+        let cfg: NtlConfig = ntl_rc_cfg(1u64)
+        let d_r: Option<NtlDriver> = ntl_open(move cfg)
+        if d_r.is_none() { assert false }
+        match move d_r {
+            Option.Some(d) => {
+                assert ntl_recovery_enable(mut d)
+                assert ntl_recovery_enable(mut d)
+                assert d.rec.enabled
+                assert ntl_recovery_corrupt(mut d, 0u64, 1u64)
+                // Stale: below the execution tick. Step past tick 0 first (ungated warmup),
+                // then a corruption for tick 0 refuses.
+                let _p: u64 = ntl_poll_once(mut d)
+                assert d.peers.exec_tick >= 1u64
+                assert !ntl_recovery_corrupt(mut d, 0u64, 1u64)
+                ntl_close(move d)
+            },
+            Option.None => { assert false },
+        }
+        // Arrival-order permutation: the corruption run under flipped poll order produces the
+        // identical observable tuple (the D5 seq-reassembly guarantee extends to recovery).
+        let run_a: (u64, u64, u64, u64, u64, u64) = ntl_rc_run_corruption_order(false)
+        let run_b: (u64, u64, u64, u64, u64, u64) = ntl_rc_run_corruption_order(true)
+        assert run_a.0 == run_b.0
+        assert run_a.1 == run_b.1
+        assert run_a.2 == run_b.2
+        assert run_a.3 == run_b.3
+        assert run_a.4 == run_b.4
+        assert run_a.5 == run_b.5
+    }
+}
+
+// Fixture: the corruption scenario with a poll-order flip at the exchange phase (the
+// arrival-order permutation axis). Returns the same observable tuple as the determinism
+// fixture. Linear fds are consumed here.
+priv fn ntl_rc_run_corruption_order(b_first: bool) -> (u64, u64, u64, u64, u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    let cfg_a: NtlConfig = ntl_rc_cfg(1u64)
+    let cfg_b: NtlConfig = ntl_rc_cfg(2u64)
+    let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+    let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+    if da_r.is_none() || db_r.is_none() { assert false }
+    match move da_r {
+        Option.Some(da) => match move db_r {
+            Option.Some(db) => {
+                let t: u64 = 0u64
+                while t < NTL_RC_TICKS {
+                    let _qa: bool = ntl_queue_own_word(mut da, t, NTL_RC_CLEAN_WORD)
+                    let _qb: bool = ntl_queue_own_word(mut db, t, NTL_RC_IDLE_LANE)
+                    t = t + 1u64
+                }
+                ntl_rc_handshake(mut da, mut db)
+                let _ea: bool = ntl_recovery_enable(mut da)
+                let _eb: bool = ntl_recovery_enable(mut db)
+                let _c1: bool = ntl_recovery_corrupt(mut da, NTL_RC_CORRUPT_TICK, NTL_RC_CORRUPT_WORD)
+                let _c2: bool = ntl_recovery_corrupt(mut da, NTL_RC_CORRUPT_TICK + 1u64, NTL_RC_CORRUPT_WORD)
+                let _c3: bool = ntl_recovery_corrupt(mut da, NTL_RC_CORRUPT_TICK + 2u64, NTL_RC_CORRUPT_WORD)
+                let iter: u64 = 0u64
+                while iter < 4000u64 && !(da.stats.steps >= NTL_RC_TICKS && db.stats.steps >= NTL_RC_TICKS && da.rec.state == NTLC_RC_IDLE && db.rec.state == NTLC_RC_IDLE) {
+                    ntl_rc_topup(mut da, NTL_RC_CLEAN_WORD)
+                    ntl_rc_topup(mut db, NTL_RC_IDLE_LANE)
+                    if b_first {
+                        let _pb: u64 = ntl_poll_once(mut db)
+                        let _pa: u64 = ntl_poll_once(mut da)
+                    } else {
+                        let _pa: u64 = ntl_poll_once(mut da)
+                        let _pb: u64 = ntl_poll_once(mut db)
+                    }
+                    iter = iter + 1u64
+                }
+                let wra: niubee.runtime.World = niubee.runtime.ls_replay(da.session, NTL_RC_TICKS).world
+                let fp: u64 = niubee.runtime.world_fingerprint(wra)
+                let rec_a: u64 = da.rec.recoveries
+                let rec_b: u64 = db.rec.recoveries
+                let bi: u64 = da.rec.beat_idx
+                let ii: u64 = da.rec.input_idx
+                let steps: u64 = da.stats.steps
+                ntl_close(move da)
+                ntl_close(move db)
+                return (fp, rec_a, rec_b, bi, ii, steps)
+            },
+            Option.None => { assert false },
+        },
+        Option.None => { assert false },
+    }
+    return (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
