@@ -38,6 +38,37 @@
 # same script file is rerun). Appended AFTER D: the A/B/D blocks stay
 # byte-untouched and the harness relative order (A->B->...->D->E) holds.
 #
+# PART 60 ADDITION (editwinprobe4 FINAL incremental probe-fleet round): TWO
+# more scenarios close out the editor probe-fleet extension:
+#   - scenario C (harness L449-478): undo-all lands on the EMPTY document -
+#     a self-contained 7-op setup + undo x5 must reproduce a fresh new+save
+#     run's document BYTE-FOR-BYTE. Nearly free: 2 runs + cmp, ZERO new
+#     helpers (reuses Assert-ByteEqual/Assert-Marker/Invoke-EditorRun).
+#   - scenario S (harness L524-541): legacy v2 seed migrates on open - the
+#     OPTIONAL NIUBEE_SCENE_EDITOR_SCENE seed-open contract (main.blood
+#     run_headless L6357 -> SE_OP_OPEN -> si_load_migrated); a v2 seed opens
+#     through migration, a seed edit persists, and the save stamps the
+#     CURRENT schema (version 3). Needs ONE additive helper change: a -Scene
+#     param on Invoke-EditorRun that sets/clears NIUBEE_SCENE_EDITOR_SCENE
+#     with the same explicit-clear discipline as STRICT (R187 lesson), so the
+#     seed never leaks into another scenario. The v2 seed heredoc is written
+#     with an EXPLICIT trailing LF (byte-identical to the harness on every
+#     platform; Set-Content would append CRLF on Windows and the seed is
+#     whole-file JSON-parsed, not line-trimmed like the scenario scripts).
+# ORDERING: C and S are APPENDED AFTER E (final order A->B->D->E->C->S),
+# NOT inserted at their harness positions. This keeps every existing block
+# byte-untouched AND unmoved (strongest neutrality) and is INERT because C
+# is fully self-contained - it reads no other scenario's artifacts and
+# writes none they consume (the probe's only cross-scenario dependency
+# remains E->A). C-before-S mutual harness order is preserved. The part-59
+# "harness relative order holds" note above described the A/B/D/E subset at
+# that time; the appended C/S extend the fleet without disturbing it.
+# This is the FINAL incremental round: after C+S the fleet proves every
+# cheap assertion-primitive class (byte-equality, strict/non-zero exit,
+# cross-run determinism, undo-all-to-empty, seed-open migration); the
+# remaining harness scenarios need pixel probes, glTF assets, or interactive
+# panes, so incremental extension stops here (R186/R187 verdict).
+#
 # PROVENANCE / FIDELITY RULES:
 #   - scripts/scene-editor-check.sh is the READ-ONLY source of truth for
 #     scenario content and assertions; it is NEVER modified by this arc
@@ -158,7 +189,7 @@ function Assert-Marker {
 # captured string, return output + exit code. The OUT dir must already
 # exist (caller's job - the app never creates it).
 function Invoke-EditorRun {
-    param([string]$ScriptPath, [string]$OutDir, [switch]$Strict)
+    param([string]$ScriptPath, [string]$OutDir, [switch]$Strict, [string]$Scene = "")
     if (-not (Test-Path $OutDir)) {
         throw "OUT dir does not pre-exist (app never creates it): $OutDir"
     }
@@ -168,6 +199,14 @@ function Invoke-EditorRun {
     # clear it explicitly between scenarios so state never leaks.
     if ($Strict) { $env:NIUBEE_SCENE_EDITOR_STRICT = "1" }
     else { $env:NIUBEE_SCENE_EDITOR_STRICT = $null }
+    # SCENE (part 60, additive): the optional seed-open contract
+    # (main.blood run_headless L6357: NIUBEE_SCENE_EDITOR_SCENE -> SE_OP_OPEN
+    # before the script runs). Mirrors the STRICT discipline: set ONLY for
+    # the seeding run, cleared explicitly on EVERY call so the seed can never
+    # leak into a later scenario (and a stray external value can never leak
+    # INTO one). Existing A/B/D/E calls pass no -Scene and are unaffected.
+    if ($Scene) { $env:NIUBEE_SCENE_EDITOR_SCENE = $Scene }
+    else { $env:NIUBEE_SCENE_EDITOR_SCENE = $null }
     $out = & $ExePath 2>&1 | Out-String
     return @{ Out = $out; Rc = $LASTEXITCODE }
 }
@@ -391,5 +430,123 @@ Assert-Marker -Out $rA2.Out -Pattern ([regex]::Escape("[se] saved path=$saveA"))
 Assert-BmpWitness -OutDir $outA2 -What "scenario E rerun"
 Write-Host "scenario E green (rerun: saved JSON + BMP byte-identical across runs)"
 
-Write-Host "pkg/ui win multi-scenario probe OK: scenarios A(ref)/B/D/E green (byte-equality + strict exit-1 + cross-run determinism contracts proven)"
+# ---------------------------------------------------------------
+# Scenario C: undo-all lands on the EMPTY document (harness
+# L449-478). A self-contained setup (its OWN 7-op script - NOT a reuse
+# of A/B's artifacts), then undo x5 back to the bare 'new' document and
+# save; a SECOND run of a fresh new+save script produces the empty
+# reference. The two saved documents must be BYTE-IDENTICAL (harness
+# L477 cmp) - undo-all must restore the fresh empty document exactly.
+# Appended after E (NOT inserted between B and D): every existing block
+# stays byte-untouched AND unmoved, which is safe because C is fully
+# self-contained - it reads no other scenario's artifacts and writes
+# none they consume (the probe's only cross-scenario dependency remains
+# E->A). C-before-S mutual harness order is preserved below.
+# ---------------------------------------------------------------
+$saveC = Join-Path $WorkRoot "c.json"
+$saveEmpty = Join-Path $WorkRoot "empty.json"
+$outC = Join-Path $WorkRoot "runC"
+$outEmpty = Join-Path $WorkRoot "runEmpty"
+New-Item -ItemType Directory -Force -Path $outC | Out-Null
+New-Item -ItemType Directory -Force -Path $outEmpty | Out-Null
+$linesC = @(
+    "new",
+    "add Root _ 0 0 0",
+    "add A Root 1 0 0",
+    "select 1",
+    "setprop speed 4.5",
+    "setfield 1 px 2.25",
+    "rename 1 Alpha",
+    "undo",
+    "undo",
+    "undo",
+    "undo",
+    "undo",
+    "save $saveC"
+)
+$scriptC = Join-Path $WorkRoot "c.script"
+Write-ScenarioScript -Path $scriptC -Lines $linesC
+$linesEmpty = @(
+    "new",
+    "save $saveEmpty"
+)
+$scriptEmpty = Join-Path $WorkRoot "empty.script"
+Write-ScenarioScript -Path $scriptEmpty -Lines $linesEmpty
+# Run 1: the undo-all scenario (harness L474).
+$rC = Invoke-EditorRun -ScriptPath $scriptC -OutDir $outC
+Write-Host $rC.Out
+if ($rC.Rc -ne 0) { throw "scenario C exited $($rC.Rc) (expected 0 = checks green)" }
+Assert-Marker -Out $rC.Out -Pattern '(?m)^\[se\] checks green' -What "scenario C"
+Assert-Marker -Out $rC.Out -Pattern ([regex]::Escape("[se] saved path=$saveC")) -What "scenario C save marker"
+if (-not (Test-Path $saveC)) { throw "scenario C: saved JSON missing at $saveC" }
+Assert-BmpWitness -OutDir $outC -What "scenario C"
+# Run 2: the fresh empty-document reference (harness L475; the harness
+# names this OUT dir runE - unrelated to scenario E). Additive witnesses
+# beyond harness parity: the harness only greps c.out, but the reference
+# run must also succeed for empty.json to exist.
+$rEmpty = Invoke-EditorRun -ScriptPath $scriptEmpty -OutDir $outEmpty
+Write-Host $rEmpty.Out
+if ($rEmpty.Rc -ne 0) { throw "scenario C reference (empty) run exited $($rEmpty.Rc) (expected 0)" }
+Assert-Marker -Out $rEmpty.Out -Pattern '(?m)^\[se\] checks green' -What "scenario C empty reference"
+Assert-Marker -Out $rEmpty.Out -Pattern ([regex]::Escape("[se] saved path=$saveEmpty")) -What "scenario C empty reference save marker"
+if (-not (Test-Path $saveEmpty)) { throw "scenario C: empty reference JSON missing at $saveEmpty" }
+Assert-BmpWitness -OutDir $outEmpty -What "scenario C empty reference"
+# The harness core claim (L477): undo-all == fresh empty document,
+# byte-exact. Distinct save paths are safe here exactly as in scenario B
+# (the serialized document does not embed the session save path).
+Assert-ByteEqual -LeftPath $saveC -RightPath $saveEmpty -What "scenario C undo-all-to-empty"
+Write-Host "scenario C green (undo-all restores the fresh empty document byte-exactly)"
+
+# ---------------------------------------------------------------
+# Scenario S: legacy v2 seed migrates on open (harness L524-541). The
+# OPTIONAL seed-open contract (NIUBEE_SCENE_EDITOR_SCENE, main.blood
+# run_headless L6357 -> SE_OP_OPEN -> si_load_migrated): a v2-schema
+# seed (no name/notes/props) opens through the migration path, the
+# script edits the migrated document, and the save stamps the CURRENT
+# schema (version 3). This is the fleet's only seed-open + migration
+# coverage - no existing Windows probe exercises NIUBEE_SCENE_EDITOR_SCENE.
+# Requires the additive -Scene param on Invoke-EditorRun (part 60); the
+# seed is written with an EXPLICIT trailing LF (byte-identical to the
+# harness heredoc on EVERY platform - Set-Content would append CRLF on
+# Windows, and the seed is whole-file JSON-parsed, not line-trimmed).
+# Appended last: S is the final scenario, and the -Scene helper clears
+# NIUBEE_SCENE_EDITOR_SCENE on every OTHER call, so the seed can never
+# leak forward into a future append or backward into C (which runs
+# earlier with no -Scene).
+# ---------------------------------------------------------------
+$saveS = Join-Path $WorkRoot "s.json"
+$seedV2 = Join-Path $WorkRoot "seed_v2.json"
+$outS = Join-Path $WorkRoot "runS"
+New-Item -ItemType Directory -Force -Path $outS | Out-Null
+# v2 seed: version 2, one node (Legacy), no name/notes/props (the v2
+# shape SceneDocV2 mirrors). Byte-faithful replica of harness L528.
+$seedJson = '{"version":2,"nodes":[{"name":"Legacy","parent":"","px":0.0,"py":0.0,"pz":0.0,"qx":0.0,"qy":0.0,"qz":0.0,"qw":1.0,"has_body":false,"body_half":0.5,"body_grav":1.0,"body_trigger":false,"lc_flags":0,"mesh":-1}],"statics":[],"boxes":[]}'
+# Explicit LF terminator, no platform newline translation (see header).
+[System.IO.File]::WriteAllText($seedV2, $seedJson + "`n")
+if (-not (Test-Path $seedV2)) { throw "scenario S: seed write failed: $seedV2" }
+if ((Get-Item $seedV2).Length -eq 0) { throw "scenario S: seed is empty: $seedV2" }
+$linesS = @(
+    "add Kid Legacy 1 0 0",
+    "save $saveS"
+)
+$scriptS = Join-Path $WorkRoot "s.script"
+Write-ScenarioScript -Path $scriptS -Lines $linesS
+$rS = Invoke-EditorRun -ScriptPath $scriptS -OutDir $outS -Scene $seedV2
+Write-Host $rS.Out
+if ($rS.Rc -ne 0) { throw "scenario S exited $($rS.Rc) (expected 0 = checks green)" }
+# Seed-open marker (harness L537): the v2 seed opened as 1 node / 0 props.
+Assert-Marker -Out $rS.Out -Pattern '(?m)^\[se\] opened nodes=1 props=0' -What "scenario S v2 seed open marker"
+Assert-Marker -Out $rS.Out -Pattern '(?m)^\[se\] checks green' -What "scenario S"
+# Additive witness (R181 discipline): the save marker echoes the path.
+Assert-Marker -Out $rS.Out -Pattern ([regex]::Escape("[se] saved path=$saveS")) -What "scenario S save marker"
+if (-not (Test-Path $saveS)) { throw "scenario S: saved JSON missing at $saveS" }
+$sText = Get-Content $saveS -Raw
+# Migration stamped the current schema (harness L539).
+if (-not $sText.Contains('"version":3')) { throw "scenario S: migration did not stamp version 3" }
+# The seed edit persisted onto the migrated document (harness L540).
+if (-not $sText.Contains('"name":"Kid","parent":"Legacy"')) { throw "scenario S: seed edit not persisted" }
+Assert-BmpWitness -OutDir $outS -What "scenario S"
+Write-Host "scenario S green (v2 seed migrated on open, edit persisted, version 3 stamped)"
+
+Write-Host "pkg/ui win multi-scenario probe OK: scenarios A(ref)/B/D/E/C/S green (byte-equality + strict exit-1 + cross-run determinism + undo-all-to-empty + v2-seed migration contracts proven)"
 exit 0
