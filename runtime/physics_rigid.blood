@@ -74,15 +74,21 @@ namespace niubee.runtime
 //                    explicit warm-cache purge/remap, no wake propagation
 //                    (sleepers stay sticky - the B9 stage block records every
 //                    pinned decision and its consequences).
-//   HULL DYN (part 67 W1): dynamic convex-hull bodies LANDED (RB_SHAPE_HULL =
-//                    3 + the hull_dyn side table + rigid_add_hull + the signed-tet
-//                    mass properties in convex_hull_mass.blood). BALLISTIC/SPIN
-//                    ONLY - NO collision lanes yet: hull bodies fall through
-//                    everything (the ground/statics/hull-statics build gates are
-//                    shape-equality checks that never fire for shape 3), and the
-//                    dynamic-pair loop must not see hull bodies until W2's skip
-//                    gate lands. See the W1 stage banner's hazard register.
-//   NOT in v1    : hull COLLISION (any hull-involved contact kind rides W2+).
+//   HULL DYN (part 67 W1 + part 68 W2): dynamic convex-hull bodies LANDED
+//                    (RB_SHAPE_HULL = 3 + the hull_dyn side table + rigid_add_hull
+//                    + the signed-tet mass properties in convex_hull_mass.blood).
+//                    W2 landed the FIRST GAME-VISIBLE contact lane: kind 14
+//                    RB_KIND_HULL_GROUND (penetrating-vertex enumeration, the
+//                    kind-4 template) - a hull body falls/rests/bounces/sleeps
+//                    on the ground plane through the kinds>2 box lane with ZERO
+//                    solver arithmetic changes. The dynamic-pair loop SKIPS hull
+//                    bodies (the mandatory W2 skip gate; the kind-6 else-branch
+//                    hazard class closed), and the kinematic/joint APIs refuse
+//                    hull bodies fail-closed (spec §4.6 scope markers). See the
+//                    W1 stage banner + the RB_KIND_HULL_GROUND doc.
+//   NOT in v1    : hull COLLISION beyond the ground plane (hull-vs-static-
+//                    primitives ride W3+, hull-vs-dynamic pairs W4, eigen-aligned
+//                    asymmetric hulls W5 - the R201 spec's wave ladder).
 //                    Kinematic bodies LANDED in B10 (the flag +
 //                    drive API + carried-body semantics; see the B10 block).
 //                    Continuous collision detection LANDED in B6 as adaptive substepping
@@ -883,6 +889,15 @@ pub fn rigid_set_kinematic(mut w: RigidWorld, id: u64, enabled: bool) -> bool {
     while i < w.bodies.len() {
         if w.bodies[i].id == id {
             let b = w.bodies[i]
+            // Part 68 W2 refusal gate (spec §4.6.1): the kinematic toggle
+            // REFUSES hull bodies - rb_dynamic_inverses has NO hull branch, so
+            // the DISABLE restore would run its CAPSULE fallback on zero lanes
+            // (radius 0 / zero half-extents) and corrupt inv_inertia with NaN;
+            // v1 defers rather than duplicating the mass-props call (the
+            // restore must reproduce the add-time tensor bit-exactly).
+            // Fail-closed: false, zero state change. SCOPE MARKER (invertible
+            // when a hull kinematic round-trip witness lands, W5+).
+            if b.shape == RB_SHAPE_HULL { return false }
             if enabled {
                 b.kinematic = true
                 b.inv_mass = 0.0f32
@@ -1026,6 +1041,34 @@ pub const RB_KIND_HULL_BOX: u64 = 12u64
 /// multi-point lanes decelerate cleanly; a multi-point capsule manifold is
 /// a later wave).
 pub const RB_KIND_HULL_CAPSULE: u64 = 13u64
+
+/// Contact-kind 14 (Arc B deepening part 68, the W2 wave): dynamic hull vs
+/// the GROUND PLANE - the first GAME-VISIBLE dynamic-hull contact. The
+/// manifold is a penetrating-VERTEX enumeration (the kind-4 box-ground
+/// template): the lowest feature of a CONVEX polytope against a horizontal
+/// plane is always attained at a vertex (or an edge/face containing
+/// vertices), so vertex enumeration is COMPLETE for a hull - no kernel, no
+/// broadphase (O(pt_n <= 256) per hull body per step, the handful-of-hulls
+/// class RIGID_MAX_HULL_DYN bounds). Rides the kinds->2 BOX lane downstream
+/// with ZERO solver arithmetic changes (spec §4.5, verified generic):
+/// velocity phase-1 EXCLUDES it (the frozen single-point lane is sphere-
+/// only), the block-normal sweep + friction pass GATHER it (kinds > 2 minus
+/// kind 11; its static-partner routing mirrors kinds 4/7 - rb_block_dyn_
+/// partner false, mu = w.static_friction), rb_position_pass_box takes it as
+/// a STATIC partner (its dyn_partner list excludes 14 -> single-body push),
+/// and the warm cache ADMITS it like every other box kind. Multi-point
+/// manifold (n_pts <= 4, the kind-4 cap; a flat rest enumerates exactly the
+/// 4 bottom vertices); n = up; anchors = the penetrating vertices; fid band
+/// 254 (ground) OVERLAPS kinds 1/4/7 ground fids - harmless: the cache
+/// matches on (fid, kind, feature) (the B5 ground/static-126 precedent).
+/// feat = the penetrating VERTEX INDEX (kind-4 parity: body-local, stable
+/// under rotation/translation - B11's strongest feature class, which also
+/// drives the warm cache's cross-step feature matching under tumbling).
+/// Static material pair (the kinds 4/7 convention): zero partner
+/// velocity/omega, bias via w.static_restitution. HULL-VS-DYNAMIC pairs
+/// stay refused in v1 (the pair-loop skip gate - see RB_SHAPE_HULL);
+/// hull-vs-static-primitives ride W3+.
+pub const RB_KIND_HULL_GROUND: u64 = 14u64
 
 /// One static convex-hull collider (the import<->physics mesh seam's
 /// game-visible record): an immutable hull plus its PRECOMPUTED world AABB
@@ -2924,6 +2967,53 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), gnd_c, v3(0.0f32, 1.0f32, 0.0f32), gp_pts, gp_n, w.static_restitution)
                     out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 7u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: rb_max_pen4(gp_pens, gp_n), n_pts: gp_n, pts: gp_pts, pens: gp_pens, bias: bias, t1: v3(1.0f32, 0.0f32, 0.0f32), t2: v3(0.0f32, 0.0f32, 1.0f32), pa0: b.pos, pb0: gnd_c, fid: i * 1024u64 + 254u64, feat: gp_feats })
                 }
+            } else if b.shape == RB_SHAPE_HULL {
+                // Kind 14 (hull-ground, part 68 W2): penetrating-vertex
+                // enumeration against the ground plane - the kind-4 box-
+                // ground template extended to the hull shape. COMPLETENESS
+                // (pinned per spec §4.4): the lowest point of a CONVEX
+                // polytope against a horizontal plane is always attained at
+                // a vertex (an edge/face at the minimum contains its
+                // vertices), so enumerating the vertices misses no ground
+                // contact. World vertices in FIXED pts order
+                // (pos + quat_rotate(orient, hull.pts[vi])); penetrating
+                // vertices (ground_y - v.y > 0, the strict kind-4 gate)
+                // capped at 4 (the kind-4 cap; a flat rest never reaches it
+                // - exactly 4 bottom vertices). feat = the penetrating
+                // VERTEX INDEX (kind-4 parity, B11's strongest feature
+                // class). Side-table bounds guard: a malformed hand-built
+                // hull body (shape 3 without a valid hull_idx - caller-
+                // validated territory) builds NOTHING (fail-closed; the
+                // state_vec lane's guard idiom). Static material pair (the
+                // kinds 4/7 convention): zero partner velocity/omega,
+                // w.static_restitution; pa0 = pb0 per the kinds 12/13
+                // dead-partner convention (pb0 is dead for a static kind -
+                // the position pass reads it only for dyn-partner kinds).
+                if (b.hull_idx != RB_HULL_NONE) && (b.hull_idx < w.hull_dyn.len()) {
+                    let hd = w.hull_dyn[b.hull_idx]
+                    let gp_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+                    let gp_pens: [f32; 4] = [0.0f32; 4]
+                    let gp_feats: [u32; 4] = [RB_FEAT_NONE; 4]
+                    let gp_n = 0u64
+                    let vi = 0u64
+                    while (vi < hd.hull.pt_n) && (gp_n < 4u64) {
+                        let v = v3_add(b.pos, quat_rotate(b.orient, hd.hull.pts[vi]))
+                        let pen = w.ground_y - v.y
+                        if pen > 0.0f32 {
+                            gp_pts[gp_n] = v
+                            gp_pens[gp_n] = pen
+                            gp_feats[gp_n] = vi.to_u32()
+                            gp_n = gp_n + 1u64
+                        }
+                        vi = vi + 1u64
+                    }
+                    if gp_n > 0u64 {
+                        w.bodies[i].had_contact = true
+                        let gnd_c = v3(0.0f32, w.ground_y, 0.0f32)
+                        let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), gnd_c, v3(0.0f32, 1.0f32, 0.0f32), gp_pts, gp_n, w.static_restitution)
+                        out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: RB_KIND_HULL_GROUND, n: v3(0.0f32, 1.0f32, 0.0f32), pen: rb_max_pen4(gp_pens, gp_n), n_pts: gp_n, pts: gp_pts, pens: gp_pens, bias: bias, t1: v3(1.0f32, 0.0f32, 0.0f32), t2: v3(0.0f32, 0.0f32, 1.0f32), pa0: b.pos, pb0: b.pos, fid: i * 1024u64 + 254u64, feat: gp_feats })
+                    }
+                }
             }
         }
         let s = 0u64
@@ -3116,7 +3206,19 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
         while k < w.bodies.len() {
             let bj = w.bodies[j]
             let bk = w.bodies[k]
-            if (bj.shape == RB_SHAPE_SPHERE) && (bk.shape == RB_SHAPE_SPHERE) {
+            if (bj.shape == RB_SHAPE_HULL) || (bk.shape == RB_SHAPE_HULL) {
+                // Part 68 W2 SKIP GATE (spec §4.4, MANDATORY - the
+                // :2876/:2960 hazard class): hull bodies build NO dynamic-
+                // dynamic contacts in v1. Without this disjunct a hull body
+                // paired with ANY other body falls into the kind-6 else-
+                // branch below reading garbage sphere/box fields (radius 0 /
+                // zero half-extents - the silent-wrong class: coincident
+                // centers or overlaps emit spurious contacts). The disjunct
+                // is FALSE for every existing shape -> zero behavior change
+                // for kinds 0-10. SCOPE MARKER (invertible when dynamic
+                // pairs land, W4): a hull body beside a box simply does not
+                // interact - the pair-pass-through witness pins it.
+            } else if (bj.shape == RB_SHAPE_SPHERE) && (bk.shape == RB_SHAPE_SPHERE) {
                 let d = v3_sub(bj.pos, bk.pos)
                 let rsum = bj.radius + bk.radius
                 let d2 = v3_dot(d, d)
@@ -13768,7 +13870,7 @@ pub const RIGID_CCD_BUDGET_FRAC: f32 = 0.5f32
 /// volume, so their sweep carries no omega term (a spinning sphere's surface
 /// moves but its swept VOLUME does not). Deterministic pure function of the
 /// body state.
-fn rb_ccd_sweep(b: RbBody, dt: f32, gravity: Vec3) -> f32 {
+fn rb_ccd_sweep(w: RigidWorld, b: RbBody, dt: f32, gravity: Vec3) -> f32 {
     let vl = v3_len(b.lin_vel)
     // B10: a kinematic body takes NO gravity acceleration term - its motion
     // is prescribed constant velocity between steps (the drive lane), so its
@@ -13788,6 +13890,18 @@ fn rb_ccd_sweep(b: RbBody, dt: f32, gravity: Vec3) -> f32 {
         // is required here where spheres carry none).
         let hl = v3_len(b.half_extents)
         rot = v3_len(b.ang_vel) * (hl + b.radius)
+    } else if b.shape == RB_SHAPE_HULL {
+        // Part 68 W2: the hull's occupied volume is NOT rotation-invariant
+        // (the box/capsule template): bound_radius (COM-relative max vertex
+        // distance, computed at add time) bounds any surface point's
+        // rotational travel |omega|*r*dt. The side table rides the world
+        // parameter (the rb_ccd_min_feature pattern - a hull body's radii
+        // live OFF-body); the bounds guard keeps a malformed hand-built hull
+        // body (shape 3 without a valid index) at zero rot term (caller-
+        // validated territory; rigid_add_hull always produces a valid index).
+        if (b.hull_idx != RB_HULL_NONE) && (b.hull_idx < w.hull_dyn.len()) {
+            rot = v3_len(b.ang_vel) * w.hull_dyn[b.hull_idx].bound_radius
+        }
     }
     return (vl + ga + rot) * dt
 }
@@ -13838,6 +13952,18 @@ fn rb_ccd_min_feature(w: RigidWorld) -> f32 {
             // cross-section through the spine); the segment length never
             // narrows it. Sleepers included - they are tunnel targets.
             m = 2.0f32 * b.radius
+        } else if b.shape == RB_SHAPE_HULL {
+            // Part 68 W2: the hull body's min feature is its stored
+            // min_extent (min AABB extent of the vertex cloud, computed at
+            // add time); the reader gates > 0 exactly like every other lane
+            // (a degenerate flat hull contributes nothing - transparent to
+            // discrete detection by construction). Sleepers included - they
+            // are tunnel targets (tunnel-target parity). Bounds guard: a
+            // malformed hand-built hull body contributes nothing (the
+            // state_vec lane's guard idiom).
+            if (b.hull_idx != RB_HULL_NONE) && (b.hull_idx < w.hull_dyn.len()) {
+                m = w.hull_dyn[b.hull_idx].min_extent
+            }
         }
         if (m > 0.0f32) && (m < best) { best = m }
         i = i + 1u64
@@ -13860,7 +13986,7 @@ fn rb_ccd_substeps(w: RigidWorld, dt: f32, gravity: Vec3) -> u64 {
     while i < w.bodies.len() {
         let b = w.bodies[i]
         if !b.sleeping {
-            let sw = rb_ccd_sweep(b, dt, gravity)
+            let sw = rb_ccd_sweep(w, b, dt, gravity)
             if sw > dmax { dmax = sw }
         }
         i = i + 1u64
@@ -15052,6 +15178,13 @@ pub fn rigid_add_distance_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor_
     if ia is .Some(ai) {
         if ib is .Some(bi) {
             if ai == bi { return false }
+            // Part 68 W2 refusal gate (spec §4.6.2): joints REFUSE hull
+            // bodies - anchors are shape-generic so the coupling would
+            // mechanically work, but it is UNPROVEN (block-row interaction,
+            // island wake, sleep drag) and deserves its own witness wave
+            // rather than a silent admission. Fail-closed: false, zero state
+            // change. SCOPE MARKER (invertible when the joint-hull wave lands).
+            if (w.bodies[ai].shape == RB_SHAPE_HULL) || (w.bodies[bi].shape == RB_SHAPE_HULL) { return false }
             let ba = w.bodies[ai]
             let bb = w.bodies[bi]
             let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor_a, ba.pos))
@@ -15074,6 +15207,11 @@ pub fn rigid_add_distance_joint_center(mut w: RigidWorld, a_id: u64, b_id: u64, 
     if ia is .Some(ai) {
         if ib is .Some(bi) {
             if ai == bi { return false }
+            // Part 68 W2 refusal gate (spec §4.6.2): explicit per-site face
+            // of the hull refusal (the delegate rigid_add_distance_joint
+            // carries the same gate - this one keeps every public joint API
+            // auditable site-by-site).
+            if (w.bodies[ai].shape == RB_SHAPE_HULL) || (w.bodies[bi].shape == RB_SHAPE_HULL) { return false }
             let pa = w.bodies[ai].pos
             let pb = w.bodies[bi].pos
             return rigid_add_distance_joint(mut w, a_id, b_id, pa, pb, rest)
@@ -15098,6 +15236,10 @@ pub fn rigid_add_distance_joint_world(mut w: RigidWorld, a_id: u64, body_anchor:
     let ia = rigid_index_of(w, a_id)
     if ia is .None { return false }
     if ia is .Some(ai) {
+        // Part 68 W2 refusal gate (spec §4.6.2): joints refuse hull bodies
+        // (the body side; the world anchor is a frozen point). See the
+        // two-body form's gate comment for the full rationale.
+        if w.bodies[ai].shape == RB_SHAPE_HULL { return false }
         let ba = w.bodies[ai]
         let la = quat_rotate(rb_conj(ba.orient), v3_sub(body_anchor, ba.pos))
         w.joints.push(RbJoint { kind: RB_JOINT_DISTANCE, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: world_anchor, rest: rest, axis: v3(0.0f32, 0.0f32, 0.0f32) })
@@ -15115,6 +15257,10 @@ pub fn rigid_add_distance_joint_center_world(mut w: RigidWorld, a_id: u64, world
     let ia = rigid_index_of(w, a_id)
     if ia is .None { return false }
     if ia is .Some(ai) {
+        // Part 68 W2 refusal gate (spec §4.6.2): joints refuse hull bodies
+        // (the body side; the world anchor is a frozen point). See the
+        // two-body form's gate comment for the full rationale.
+        if w.bodies[ai].shape == RB_SHAPE_HULL { return false }
         w.joints.push(RbJoint { kind: RB_JOINT_DISTANCE, a: ai, b: RIGID_JOINT_WORLD, la: v3(0.0f32, 0.0f32, 0.0f32), lb: world_anchor, rest: rest, axis: v3(0.0f32, 0.0f32, 0.0f32) })
         return true
     }
@@ -15137,6 +15283,9 @@ pub fn rigid_add_hinge_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor: Ve
     if ia is .Some(ai) {
         if ib is .Some(bi) {
             if ai == bi { return false }
+            // Part 68 W2 refusal gate (spec §4.6.2): joints REFUSE hull
+            // bodies - see rigid_add_distance_joint's gate comment.
+            if (w.bodies[ai].shape == RB_SHAPE_HULL) || (w.bodies[bi].shape == RB_SHAPE_HULL) { return false }
             let na = v3_scale(axis, 1.0f32 / al)
             let ba = w.bodies[ai]
             let bb = w.bodies[bi]
@@ -15159,6 +15308,10 @@ pub fn rigid_add_hinge_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3, a
     let ia = rigid_index_of(w, a_id)
     if ia is .None { return false }
     if ia is .Some(ai) {
+        // Part 68 W2 refusal gate (spec §4.6.2): joints refuse hull bodies
+        // (the body side; the world anchor is a frozen point). See the
+        // two-body form's gate comment for the full rationale.
+        if w.bodies[ai].shape == RB_SHAPE_HULL { return false }
         let na = v3_scale(axis, 1.0f32 / al)
         let ba = w.bodies[ai]
         let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
@@ -15409,6 +15562,9 @@ pub fn rigid_add_ball_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor: Vec
     if ia is .Some(ai) {
         if ib is .Some(bi) {
             if ai == bi { return false }
+            // Part 68 W2 refusal gate (spec §4.6.2): joints REFUSE hull
+            // bodies - see rigid_add_distance_joint's gate comment.
+            if (w.bodies[ai].shape == RB_SHAPE_HULL) || (w.bodies[bi].shape == RB_SHAPE_HULL) { return false }
             let ba = w.bodies[ai]
             let bb = w.bodies[bi]
             let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
@@ -15430,6 +15586,10 @@ pub fn rigid_add_ball_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3) ->
     let ia = rigid_index_of(w, a_id)
     if ia is .None { return false }
     if ia is .Some(ai) {
+        // Part 68 W2 refusal gate (spec §4.6.2): joints refuse hull bodies
+        // (the body side; the world anchor is a frozen point). See the
+        // two-body form's gate comment for the full rationale.
+        if w.bodies[ai].shape == RB_SHAPE_HULL { return false }
         let ba = w.bodies[ai]
         let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
         w.joints.push(RbJoint { kind: RB_JOINT_BALL, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: anchor, rest: 0.0f32, axis: v3(0.0f32, 0.0f32, 0.0f32) })
@@ -15541,6 +15701,9 @@ pub fn rigid_add_fixed_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor: Ve
     if ia is .Some(ai) {
         if ib is .Some(bi) {
             if ai == bi { return false }
+            // Part 68 W2 refusal gate (spec §4.6.2): joints REFUSE hull
+            // bodies - see rigid_add_distance_joint's gate comment.
+            if (w.bodies[ai].shape == RB_SHAPE_HULL) || (w.bodies[bi].shape == RB_SHAPE_HULL) { return false }
             let ba = w.bodies[ai]
             let bb = w.bodies[bi]
             let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
@@ -15564,6 +15727,10 @@ pub fn rigid_add_fixed_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3) -
     let ia = rigid_index_of(w, a_id)
     if ia is .None { return false }
     if ia is .Some(ai) {
+        // Part 68 W2 refusal gate (spec §4.6.2): joints refuse hull bodies
+        // (the body side; the world anchor is a frozen point). See the
+        // two-body form's gate comment for the full rationale.
+        if w.bodies[ai].shape == RB_SHAPE_HULL { return false }
         let ba = w.bodies[ai]
         let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
         let roff = rb_conj(ba.orient)
@@ -15706,6 +15873,9 @@ pub fn rigid_add_prismatic_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor
     if ia is .Some(ai) {
         if ib is .Some(bi) {
             if ai == bi { return false }
+            // Part 68 W2 refusal gate (spec §4.6.2): joints REFUSE hull
+            // bodies - see rigid_add_distance_joint's gate comment.
+            if (w.bodies[ai].shape == RB_SHAPE_HULL) || (w.bodies[bi].shape == RB_SHAPE_HULL) { return false }
             let na = v3_scale(axis, 1.0f32 / al)
             let ba = w.bodies[ai]
             let bb = w.bodies[bi]
@@ -15734,6 +15904,10 @@ pub fn rigid_add_prismatic_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec
     let ia = rigid_index_of(w, a_id)
     if ia is .None { return false }
     if ia is .Some(ai) {
+        // Part 68 W2 refusal gate (spec §4.6.2): joints refuse hull bodies
+        // (the body side; the world anchor is a frozen point). See the
+        // two-body form's gate comment for the full rationale.
+        if w.bodies[ai].shape == RB_SHAPE_HULL { return false }
         let na = v3_scale(axis, 1.0f32 / al)
         let ba = w.bodies[ai]
         let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
@@ -17721,6 +17895,15 @@ priv fn rb_purge_cache(mut w: RigidWorld, has_body: bool, ri: u64, has_static: b
 /// the existing kind-9 dispatch's behavior, mirrored for adjacency parity).
 /// Side-effect free (had_contact untouched): safe to call between steps.
 fn rb_pair_touches(bj: RbBody, bk: RbBody) -> bool {
+    // Part 68 W2 (routing-audit finding): hull bodies build NO dynamic-
+    // dynamic edges (the pair loop's skip gate) - adjacency parity mirrors
+    // the skip EXACTLY. Without this disjunct the kind-6 fallback below
+    // reads the hull's degenerate radius/half-extent fields: a coincident-
+    // center hull+sphere pair would emit a spurious island edge at removal
+    // time (the silent-wrong class, removal face - rb_sphere_box_pen's
+    // inside-escape answers "touching" for the degenerate box). False for
+    // every existing shape -> zero behavior change.
+    if (bj.shape == RB_SHAPE_HULL) || (bk.shape == RB_SHAPE_HULL) { return false }
     if (bj.shape == RB_SHAPE_SPHERE) && (bk.shape == RB_SHAPE_SPHERE) {
         let d = v3_sub(bj.pos, bk.pos)
         let rsum = bj.radius + bk.radius
