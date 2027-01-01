@@ -1659,6 +1659,186 @@ fn gdm_mip_witnesses(npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.Niubee
     return 0u8
 }
 
+/// Arc C/A seam (post-R156 hostmip, SECOND consumer): the GPU-lane SLOT-LANE
+/// MIPMAP witness suite - R156 closed the mipmap seam for the BASE atlas
+/// (gdm_mip_witnesses); this suite closes it for the SLOT textures:
+/// nh3d_set_slot_texture_mips_3d uploads ONE per-kind slot texture WITH its
+/// full chain (level 0 + the generated levels in ONE multi-level texture),
+/// which makes the part-13 slot sampler pair's mipmapFilter MEANINGFUL on
+/// the slot bindings. The upload core lives ONCE in render3d_common.c (the
+/// entry delegates to nh3d_upload_atlas_chain - the R156 core reuse).
+/// EXACT-ORACLE DESIGN: the carrier state (UNLIT ON + BLACK albedo + WHITE
+/// emission) reduces fs_mesh to out = emv = emission x emi_texel = the EMI
+/// texel EXACTLY (the unlit early return sits before the shadow sample AND
+/// the ambient term; the black albedo zeroes the atlas term - the atlas
+/// content is IRRELEVANT). STYLE: boolean aggregates STAGE through
+/// intermediate lets (<= 2 clauses per expression - the R139 resolver-depth
+/// lesson). ORDERING: the slot-texture setter swaps the view AND rebuilds
+/// every live capturing group, and the slot-sampler setter rebuilds again -
+/// BOTH entries force the rebuild (unlike nh_upload_atlas_mips, which does
+/// NOT rebuild the 3D lane); the sampler bridge still follows the upload for
+/// explicitness (the mip-witness discipline mirrored).
+fn gdm_slotmip_witnesses(npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // ---- P-a IMPORT-SIDE: the SLOT texture carries its chain -------------
+    // The UV scene's 64x64 texture rides an EMI slot record (kind 3, the
+    // gdm_uv1_witnesses anchor) and decodes WITH its generated chain (the
+    // R155 format-agnostic post-decode path serves EVERY texture - slot
+    // kinds included): levels 32x32 .. 1x1 (six floor-halving steps), each
+    // level's rgba holding exactly w*h*4 bytes.
+    let imp_sm = niubee.runtime.gltf_import(gltf.demo.gpu.GDG_U_SCENE_GLB)
+    let ok_sm_a = imp_sm.ok && imp_sm.texs.len() == gltf.demo.gpu.GDG_U_TEX_N
+    if !ok_sm_a {
+        gdg_say("[gdg] FAIL slotmip-import\n")?
+        return 1u8
+    }
+    let tsm = imp_sm.texs[0]
+    let sm_n = tsm.mips.len() == 6u64
+    let sm_d = tsm.w == 64u64 && tsm.h == 64u64
+    let sm_d0 = tsm.mips[0].w == 32u64 && tsm.mips[0].h == 32u64 && tsm.mips[0].rgba.len() == 4096u64
+    let sm_d1 = tsm.mips[1].w == 16u64 && tsm.mips[1].h == 16u64 && tsm.mips[1].rgba.len() == 1024u64
+    let sm_d2 = tsm.mips[2].w == 8u64 && tsm.mips[2].h == 8u64 && tsm.mips[2].rgba.len() == 256u64
+    let sm_d3 = tsm.mips[3].w == 4u64 && tsm.mips[3].h == 4u64 && tsm.mips[3].rgba.len() == 64u64
+    let sm_d4 = tsm.mips[4].w == 2u64 && tsm.mips[4].h == 2u64 && tsm.mips[4].rgba.len() == 16u64
+    let sm_d5 = tsm.mips[5].w == 1u64 && tsm.mips[5].h == 1u64 && tsm.mips[5].rgba.len() == 4u64
+    let sm_s01 = sm_d0 && sm_d1
+    let sm_s23 = sm_d2 && sm_d3
+    let sm_s45 = sm_d4 && sm_d5
+    let sm_sall = sm_s01 && sm_s23 && sm_s45
+    let sm_ok = sm_n && sm_d && sm_sall
+    gdg_say("[gdg] slotmip-import=${sm_ok} dims=${tsm.w}x${tsm.h} mips=${tsm.mips.len()}\n")?
+    if !sm_ok {
+        gdg_say("[gdg] FAIL slotmip-import (slot-texture import-side chain shape oracle)\n")?
+        return 1u8
+    }
+    // ---- P-b REAL-CHAIN UPLOAD (the slot record's chain crosses whole) ---
+    // Level 0 + the six generated levels concatenated in descending dimension
+    // order (the GltfTex.mips convention); nlevels = 1 + mips.len() = 7; the
+    // payload must hold EXACTLY the derived raw byte total (21844 = 16384 +
+    // 4096 + 1024 + 256 + 64 + 16 + 4 - the core's exact-size validation, the
+    // mip-upload twin). The EMI slot (kind 3) receives it (rc 0).
+    let spay = Vec.new<u8>()
+    let sj0 = 0u64
+    while sj0 < tsm.rgba.len() {
+        spay.push(tsm.rgba[sj0])
+        sj0 = sj0 + 1u64
+    }
+    let smi = 0u64
+    while smi < tsm.mips.len() {
+        let m = tsm.mips[smi]
+        let k = 0u64
+        while k < m.rgba.len() {
+            spay.push(m.rgba[k])
+            k = k + 1u64
+        }
+        smi = smi + 1u64
+    }
+    let snlvl = tsm.mips.len() + 1u64
+    let sup = niubee.host.NiubeeDepth3d.nh3d_set_slot_texture_mips_3d(3i32, spay.view_of(), tsm.w.to_i32(), tsm.h.to_i32(), snlvl.to_i32())
+    let sup_ok = sup == 0i32 && spay.len() == 21844u64
+    gdg_say("[gdg] slotmip-upload=${sup_ok} rc=${sup} bytes=${spay.len()} levels=${snlvl}\n")?
+    if !sup_ok {
+        gdg_say("[gdg] FAIL slotmip-upload (real-chain slot upload rc / payload size)\n")?
+        return 1u8
+    }
+    // ---- carrier state (the EMI-unlit oracle carrier) --------------------
+    // BLACK albedo zeroes the atlas term (the atlas content becomes
+    // IRRELEVANT); WHITE emission + UNLIT reduces fs_mesh to out = emv =
+    // emission x emi_texel = the EMI texel EXACTLY. PBR off (the binary
+    // stage consumes EMI; the PBR variant's MR entry stays untouched).
+    let mrc = gdm_set_mat(0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1i32, 1.0f32)
+    if mrc != 0i32 {
+        gdg_say("[gdg] FAIL slotmip material reset\n")?
+        return 1u8
+    }
+    let prc = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0i32)
+    if prc != 0i32 {
+        gdg_say("[gdg] FAIL slotmip pbr off\n")?
+        return 1u8
+    }
+    // ---- P-c LOD SELECTION (the exact oracle) ----------------------------
+    // Chain A: four SOLID levels (64 RED / 32 GREEN / 16 BLUE / 8 YELLOW)
+    // uploaded into the EMI slot; the quad's UVs span [0, 56] -> EXACTLY
+    // 8.0 texels/px (56*64/448) -> LOD = 3.0; the 9984 slot-sampler bridge
+    // (NEAREST_MIPMAP_NEAREST -> the (Nearest, Nearest) pair) selects level
+    // 3 at EVERY pixel -> the probe reads YELLOW (255,255,0) EXACTLY under
+    // any within-level convention (solid levels). The CONTROL re-uploads
+    // level 0 ALONE through the UNCHANGED single-level slot setter under the
+    // SAME enums: mipLevelCount 1 -> the mipmapFilter/minFilter are INERT ->
+    // the probe reads RED (255,0,0) EXACTLY; the two frames DIFFER (the
+    // teeth: a dropped chain upload collapses the frames to identical).
+    let sla0 = gdm_solid(64u64, 64u64, 255u8, 0u8, 0u8)
+    let sla1 = gdm_solid(32u64, 32u64, 0u8, 255u8, 0u8)
+    let sla2 = gdm_solid(16u64, 16u64, 0u8, 0u8, 255u8)
+    let sla3 = gdm_solid(8u64, 8u64, 255u8, 255u8, 0u8)
+    let scha_lo = gdm_cat2(sla0.view_of(), sla1.view_of())
+    let scha_hi = gdm_cat2(sla2.view_of(), sla3.view_of())
+    let scha = gdm_cat2(scha_lo.view_of(), scha_hi.view_of())
+    let su_a = niubee.host.NiubeeDepth3d.nh3d_set_slot_texture_mips_3d(3i32, scha.view_of(), 64i32, 64i32, 4i32)
+    let sc_a = niubee.host.NiubeeDepth3d.nh3d_set_slot_sampler_3d(3i32, 10497i32, 33071i32, 9984i32, 9985i32)
+    if su_a != 0i32 || sc_a != 0i32 {
+        gdg_say("[gdg] FAIL slotmip-lod upload/setter\n")?
+        return 1u8
+    }
+    let ide = Vec.filled<f32>(16u64, 0.0f32)
+    ide[0] = 1.0f32; ide[5] = 1.0f32; ide[10] = 1.0f32; ide[15] = 1.0f32
+    let lv3 = Vec.new<f32>()
+    lv3.push(0.0f32); lv3.push(0.0f32); lv3.push(1.0f32)
+    let sqi = gdm_mip_idxs()
+    let qv8 = gdm_mip_quad(56.0f32)
+    let rc_a = gdm_draw(qv8.view_of(), qv8.len(), sqi.view_of(), sqi.len(), ide.view_of(), lv3.view_of(), 0.5f32, 1)
+    if rc_a != 0i32 {
+        gdg_say("[gdg] FAIL slotmip-lod draw\n")?
+        return 1u8
+    }
+    let rb_a = gdm_readback(npb_u)
+    if rb_a.len() != npb_u {
+        gdg_say("[gdg] FAIL slotmip-lod readback\n")?
+        return 1u8
+    }
+    // The control: level 0 alone through the UNCHANGED single-level entry.
+    let su_c = niubee.host.NiubeeDepth3d.nh3d_set_slot_texture_3d(3i32, sla0.view_of(), 64i32, 64i32)
+    let sc_c = niubee.host.NiubeeDepth3d.nh3d_set_slot_sampler_3d(3i32, 10497i32, 33071i32, 9984i32, 9985i32)
+    if su_c != 0i32 || sc_c != 0i32 {
+        gdg_say("[gdg] FAIL slotmip-lod control upload/setter\n")?
+        return 1u8
+    }
+    let rc_c = gdm_draw(qv8.view_of(), qv8.len(), sqi.view_of(), sqi.len(), ide.view_of(), lv3.view_of(), 0.5f32, 1)
+    if rc_c != 0i32 {
+        gdg_say("[gdg] FAIL slotmip-lod control draw\n")?
+        return 1u8
+    }
+    let rb_c = gdm_readback(npb_u)
+    if rb_c.len() != npb_u {
+        gdg_say("[gdg] FAIL slotmip-lod control readback\n")?
+        return 1u8
+    }
+    let pa = gdg_bgra(rb_a.view_of(), 224i64, 140i64)
+    let pb = gdg_bgra(rb_a.view_of(), 100i64, 60i64)
+    let ca = gdg_bgra(rb_c.view_of(), 224i64, 140i64)
+    let lod_a = pa == (255u8, 255u8, 0u8)
+    let lod_b = pb == (255u8, 255u8, 0u8)
+    let lod_c = ca == (255u8, 0u8, 0u8)
+    let fd_lod = gdm_framediff(rb_a.view_of(), rb_c.view_of(), npb_u)
+    let lod_ok = lod_a && lod_b && lod_c && fd_lod > 0u64
+    gdg_say("[gdg] slotmip-lod=${lod_ok} probe=(${pa.0},${pa.1},${pa.2}) probe2=(${pb.0},${pb.1},${pb.2}) ctrl=(${ca.0},${ca.1},${ca.2}) framediff=${fd_lod}\n")?
+    if !lod_ok {
+        gdg_say("[gdg] FAIL slotmip-lod (slot LOD-selection oracle / single-level control)\n")?
+        return 1u8
+    }
+    // Terminal hygiene: clear the EMI slot texture + sampler override + the
+    // standing material defaults (the module ends neutral - the mip-witness
+    // terminal-hygiene shape extended to the slot lane).
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_sampler_3d(3i32)
+    let mrc_r = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    if mrc_r != 0i32 {
+        gdg_say("[gdg] FAIL slotmip material restore\n")?
+        return 1u8
+    }
+    gdg_say("[gdg] slotmip-witnesses green\n")?
+    return 0u8
+}
+
 /// Arc C part 14: the GPU-lane MULTI-UV witness suite (extracted into its own
 /// fn - the resolver's expression-depth budget is thin at the tail of run();
 /// a dedicated function keeps every witness expression well inside it; the
@@ -3875,6 +4055,22 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
     // deep lane (rejection battery + dimension-derivation teeth) lives in
     // host-depth-check.sh's SECTION MI.
     if gdm_mip_witnesses(npb_u)? != 0u8 {
+        return 1u8
+    }
+    // Arc C/A seam (post-R156 hostmip, SECOND consumer): the GPU-lane SLOT-
+    // LANE MIPMAP witness suite - the R155 chain artifact now crosses the FFI
+    // boundary whole for the SLOT textures too (nh3d_set_slot_texture_mips_3d:
+    // level 0 + the generated levels in ONE multi-level per-kind texture), and
+    // the part-13 slot sampler pair's mipmapFilter becomes MEANINGFUL on the
+    // slot bindings. Witnesses: the import-side chain shape on a SLOT record
+    // (the UV scene's EMI texture carries six floor-halving levels), the real
+    // concatenated chain upload (rc + payload size), and an EXACT LOD-
+    // selection oracle (the EMI-unlit carrier: the minified region samples
+    // level 3, NOT level 0 - with the unchanged single-level slot setter
+    // reading level 0 under the SAME enums). The exact-oracle deep lane
+    // (rejection battery + neutrality twin) lives in host-depth-check.sh's
+    // SECTION SMI.
+    if gdm_slotmip_witnesses(npb_u)? != 0u8 {
         return 1u8
     }
     gdg_say("[gdg] checks green\n")?

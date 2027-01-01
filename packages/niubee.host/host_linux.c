@@ -1531,6 +1531,44 @@ int nh3d_set_slot_texture_3d(int kind, const uint8_t *px, int w, int h) {
     return nh3d_set_slot_texture(&hh, kind, px, (uint32_t)w, (uint32_t)h);
 }
 
+// Arc C/A seam (post-R156 hostmip, SECOND consumer): the SLOT-LANE FULL
+// mipmap-chain setter (per-kind; the sibling of nh3d_set_slot_texture_3d
+// whose texture carries mipLevelCount = nlevels - level 0 + the generated
+// levels 1..nlevels-1 CONCATENATED in `px`, the SAME payload shape as
+// nh_upload_atlas_mips; per-level dimensions derived host-side by floor-
+// halving). The upload core lives ONCE in render3d_common.c
+// (nh3d_set_slot_texture_chain -> nh3d_upload_atlas_chain reuse); this
+// wrapper is the mechanical g_ctx plumbing only. The part-13 slot sampler
+// pair's mipmapFilter becomes MEANINGFUL on the slot bindings once levels
+// exist (inert on the single-level textures nh3d_set_slot_texture_3d
+// uploads). LIFECYCLE: rollback-safe (the old state survives any failure
+// byte-identically; a stale view can never survive into a draw). The int-
+// domain dimension guard runs BEFORE the u32 cast (negative/zero refuse
+// closed here; the core re-validates independently - defense in depth).
+// Same g_ctx fill shape as the R96 wrappers (the per-host field audit -
+// R102: this linux context carries ow/oh, cast to u32). Returns 0 on
+// success, 1 on refusal/failure. See render3d_common.h's SLOT-LANE FULL
+// MIPMAP-CHAIN UPLOAD section. LINUX NOTE: replicated but NOT compiled in
+// the macOS arm64 dev loop (the standing per-host gap - the vendor-linux
+// lib is absent here); the wrapper is a mechanical copy of the mac shape
+// with the linux field names (verified against this file's
+// nh3d_set_slot_texture_3d fill).
+int nh3d_set_slot_texture_mips_3d(int kind, const uint8_t *px, size_t px_len, int w, int h, int nlevels) {
+    if (!g_ctx.ready) return 1;
+    if (w <= 0 || h <= 0 || nlevels <= 0) return 1;
+    nh_gi_ensure();
+    Nh3dHost hh;
+    hh.device = g_ctx.device;
+    hh.queue = g_ctx.queue;
+    hh.scene_view = g_ctx.stview;
+    hh.light_view = g_ctx.ltview;
+    hh.atlas_view = g_ctx.aview;
+    hh.sampler = g_ctx.asamp;
+    hh.width = (uint32_t)g_ctx.ow;
+    hh.height = (uint32_t)g_ctx.oh;
+    return nh3d_set_slot_texture_chain(&hh, kind, px, (uint64_t)px_len, (uint32_t)w, (uint32_t)h, (uint32_t)nlevels);
+}
+
 // Arc C part 11: the GPU-lane SLOT-TEXTURE clear setter (restore the white
 // default for one kind; idempotent - clearing an already-default kind is rc 0
 // with NO work). Same KIND encoding + validation as nh3d_set_slot_texture_3d.

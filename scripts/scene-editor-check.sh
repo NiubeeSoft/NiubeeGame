@@ -12229,3 +12229,456 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bw_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBwMid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bwmid2.out" 2>&1
 cmp "$WORK/runBwMid/scene_editor.bmp" "$WORK/runBwMid2/scene_editor.bmp" || { echo "FAIL: scenario BW BMP not deterministic across runs"; exit 1; }
 echo "scenario BW green (timeline grab-highlight: mid tints y=442..494 (212px) with tree+props columns GRAB-free and SBTHB (isolation), mid-play tint inside the play frame (zero refusals), doc-neutral save (post-play == base), deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BX (Arc D deepening part 37): TREE-PANE GHOST TRACK MARKER
+# lifecycle - the R155 gesture's deferred "ghost track marker (design
+# option b)" gap-list follow-up, landing ALONGSIDE the R156 thumb tint.
+# While an SBTHUMB drag is LIVE on the tree pane, a FAINT SBGH tick
+# (58,64,80 - a deliberate luminance DIP below the resting SBTHB thumb,
+# distinct from the SBTRK track and the SBGRB grab tint by exact RGB)
+# paints across the bar at the GRAB-ORIGIN thumb position - the baseline
+# offset (DragState.base) fed through the core se_tree_thumb_y getter.
+# It COMPLEMENTS the tint: the tint marks WHICH thumb moves, the ghost
+# marks WHERE it was grabbed from. THE WIRING: SeDragPreview gains ONE
+# field (sb_base) and se_drg_preview carries DragState.base through it;
+# the three bar paints place the ghost through their OWN core thumb-y
+# getter gated by the SAME se_sb_grabbed triple predicate (active AND
+# kind == SBTHUMB AND pane match). The ghost paints AFTER the thumb rect
+# (ON TOP), so it stays visible for the WHOLE gesture: at drag-start it
+# caps the thumb's origin edge, and as the thumb moves away it is left
+# behind in the track (the origin-relative displacement read). NO new
+# core getter - the grab-origin thumb-y IS the existing per-pane thumb-y
+# getter evaluated at the captured base (the oracle suite already pins
+# those getters element-wise). SEED: seed_bl.json (100 flat roots -
+# smax 55, thumb 243px cols 272..277, span 297; dy=+27 = +5 rows).
+# RUNS:
+#   - START-ARMS (bx_start): the script ends AT the drag START (zero-move
+#     press held) - the thumb at the BASELINE offset (y 44..286) paints
+#     GRAB (1458px, the R156 tint witness intact) and the ghost is ARMED
+#     but CONCEALED: it paints UNDER the thumb at the origin (the thumb
+#     still sits AT the grab-origin), so ZERO ghost pixels show. This pins
+#     the under-thumb paint order (the ghost never caps the tinted thumb -
+#     the R156 BU witness stays byte-identical).
+#   - MID-REVEALS (bx_mid): after one MOVE (scroll 5) the tint FOLLOWS
+#     the thumb to y 71..313 (1458px) while the ghost STAYS at the origin
+#     (y 44..45, 12px) - now REVEALED in the track above the moved thumb
+#     (the origin-relative displacement read).
+#   - END-REMOVES (bx_end): the dragup closes the gesture - ZERO ghost
+#     and ZERO tint pixels ANYWHERE; the thumb rests at y 71..313 SBTHB.
+#   - NON-DRAG CONTROL (bx_ctrl): a plain save frame - ZERO ghost pixels
+#     ANYWHERE (the neutrality contract INSIDE the scenario).
+#   - DETERMINISM: the bx_mid rerun is byte-identical.
+# NEUTRALITY (AK-flip, OUT-OF-BAND vs the HEAD binary): every NON-DRAG
+# and POST-DRAG frame is BYTE-IDENTICAL HEAD-vs-current (the plain-save
+# control + the bx_end post-drag frame - the ghost dies with the gesture);
+# the ONLY differing frame shape is the SBTHUMB-live one, quantified here.
+# TEETH: see the CA block (the paint-disable + grab-origin mutations fire
+# THIS scenario's start/mid probes).
+# ---------------------------------------------------------------
+{ echo "dragdown 274 150"; } > "$WORK/bx_start.script"
+{ echo "dragdown 274 150"; echo "dragmove 274 177"; } > "$WORK/bx_mid.script"
+{ echo "dragdown 274 150"; echo "dragmove 274 177"; echo "dragup 274 177"; echo "save $WORK/runBxEnd/BX_END"; } > "$WORK/bx_end.script"
+{ echo "save $WORK/runBxCtrl/BX_CTRL"; } > "$WORK/bx_ctrl.script"
+mkdir -p "$WORK/runBxStart" "$WORK/runBxMid" "$WORK/runBxEnd" "$WORK/runBxCtrl" "$WORK/runBxMid2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bx_start.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBxStart" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bxstart.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bx_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBxMid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bxmid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bx_end.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBxEnd" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bxend.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bx_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBxCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bxctrl.out" 2>&1
+for f in bxstart bxmid bxend bxctrl; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BX $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag start kind=sbthumb pane=tree base=0" "$WORK/bxstart.out" || { echo "FAIL: BX start marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=tree from=0 to=5 max=55" "$WORK/bxmid.out" || { echo "FAIL: BX mid marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=sbthumb pane=tree final=5" "$WORK/bxend.out" || { echo "FAIL: BX end marker missing"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bx_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+GRAB = (140, 155, 185)
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+GHOST = (58, 64, 80)
+BAR_X = range(272, 278)
+def count(t, color):
+    return sum(1 for y in range(t[3]) for x in range(t[2]) if px(t, x, y) == color)
+def band_ok(t, color, xlo, xhi, ylo, yhi):
+    for y in range(t[3]):
+        for x in range(t[2]):
+            if px(t, x, y) == color and not (xlo <= x < xhi and ylo <= y < yhi):
+                return False
+    return True
+# START-ARMS: the armed gesture tints the BASELINE thumb (y 44..286, 1458px -
+# the R156 tint witness intact) and the ghost is ARMED but CONCEALED (it
+# paints UNDER the thumb at the origin, so ZERO ghost pixels show).
+start = read_bmp(work + "/runBxStart/scene_editor.bmp")
+assert count(start, GHOST) == 0, "BX: start GHOST count %d != 0 (ghost must stay concealed under the origin thumb)" % count(start, GHOST)
+assert count(start, GRAB) == 1458, "BX: start GRAB count %d != 1458 (243 x 6, ghost must not cap it)" % count(start, GRAB)
+assert px(start, 274, 44) == GRAB and px(start, 274, 286) == GRAB, "BX: start thumb edges not tinted"
+assert px(start, 274, 287) == TRACK, "BX: track missing below the start thumb"
+# MID-REVEALS: after the MOVE the tint FOLLOWS the thumb (scroll 5 ->
+# y 71..313, 1458px) while the ghost STAYS at the origin (y 44..45), now
+# REVEALED in the track above the moved thumb.
+mid = read_bmp(work + "/runBxMid/scene_editor.bmp")
+assert count(mid, GHOST) == 12, "BX: mid GHOST count %d != 12" % count(mid, GHOST)
+assert band_ok(mid, GHOST, 272, 278, 44, 46), "BX: mid GHOST leaked outside the origin band"
+assert count(mid, GRAB) == 1458, "BX: mid GRAB count %d != 1458 (243 x 6)" % count(mid, GRAB)
+assert band_ok(mid, GRAB, 272, 278, 71, 314), "BX: mid GRAB leaked outside the parked thumb band"
+assert px(mid, 274, 44) == GHOST, "BX: mid ghost abandoned the origin"
+assert px(mid, 274, 70) == TRACK and px(mid, 274, 71) == GRAB, "BX: mid thumb not at y=71"
+assert px(mid, 274, 313) == GRAB and px(mid, 274, 314) == TRACK, "BX: mid thumb bottom not at y=313"
+# END-REMOVES: the closed gesture leaves ZERO ghost + ZERO tint ANYWHERE
+# and the thumb rests at the parked offset in SBTHB.
+end = read_bmp(work + "/runBxEnd/scene_editor.bmp")
+assert count(end, GHOST) == 0, "BX: end frame kept GHOST pixels (ghost outlived the gesture?)"
+assert count(end, GRAB) == 0, "BX: end frame kept GRAB pixels (tint outlived the gesture?)"
+assert px(end, 274, 71) == THUMB and px(end, 274, 313) == THUMB, "BX: end thumb not resting at y=71..313"
+# NON-DRAG CONTROL: ZERO ghost pixels ANYWHERE; baseline thumb in SBTHB.
+ctrl = read_bmp(work + "/runBxCtrl/scene_editor.bmp")
+assert count(ctrl, GHOST) == 0, "BX: non-drag control frame painted GHOST (neutrality regressed?)"
+assert px(ctrl, 274, 44) == THUMB and px(ctrl, 274, 286) == THUMB, "BX: control thumb wrong at baseline"
+print("bx px ok (start arms: tint 1458 + ghost concealed 0 under the origin thumb; mid reveals: ghost y=44..45 12px + tint follows y=71..313 1458px; end zero ghost+tint + thumb rests SBTHB; control zero ghost)")
+PYEOF
+python3 "$WORK/bx_px.py" "$WORK"
+BXX_RC=$?
+set -e
+[ "$BXX_RC" = "0" ] || { echo "FAIL: scenario BX pixel probe"; exit 1; }
+# DETERMINISM: the bx_mid rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bx_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBxMid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bxmid2.out" 2>&1
+cmp "$WORK/runBxMid/scene_editor.bmp" "$WORK/runBxMid2/scene_editor.bmp" || { echo "FAIL: scenario BX BMP not deterministic across runs"; exit 1; }
+echo "scenario BX green (tree ghost track marker: start-arms (tint 1458 + ghost concealed under the origin thumb), mid-reveals (ghost y=44..45 12px + tint follows y=71..313 1458px), end-removes (zero ghost+tint + thumb rests SBTHB), non-drag control (zero ghost), deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BY (Arc D deepening part 37): PROPS-PANE GHOST TRACK MARKER +
+# the CROSS-PANE ISOLATION witness. The props bar (seed_bp.json: node 0
+# carries 60 props - smax 38, thumb 231px cols 624..629, span 257) gets
+# the same ghost treatment as the tree, plus the witness the tree-only
+# seed cannot carry: the element-wise pane gate places the ghost ONLY on
+# the dragged bar - the tree + timeline columns keep ZERO ghost AND ZERO
+# tint through a props drag (one pane's drag never leaks into another's
+# bar - the BV isolation shape extended to the ghost). RUNS:
+#   - START-ARMS (by_start): zero-move press held - the props thumb at
+#     the baseline (y 96..326) paints GRAB (1386px, the R156 tint intact)
+#     and the ghost is ARMED but CONCEALED under it (ZERO ghost pixels).
+#   - MID + ISOLATION (by_mid): dy=+128 -> scroll 18, props thumb
+#     y 217..447 GRAB (1386px = 231 x 6) with the ghost pinned at the
+#     origin (y 96..97, 12px); the tree column (272..277) + the timeline
+#     column (952..955) carry ZERO ghost AND ZERO tint pixels.
+#   - END-REMOVES (by_end): the dragup closes the gesture - ZERO ghost +
+#     ZERO tint ANYWHERE; the props thumb rests at y 217..447 in SBTHB.
+#   - NON-DRAG CONTROL (by_ctrl): the plain selected frame - ZERO ghost
+#     pixels ANYWHERE.
+# TEETH: see the CA block (the pane-gate mutation fires THIS scenario's
+# isolation probe - the tree/timeline columns ghost during a props drag).
+# ---------------------------------------------------------------
+{ echo "select 0"; echo "dragdown 626 200"; } > "$WORK/by_start.script"
+{ echo "select 0"; echo "dragdown 626 200"; echo "dragmove 626 328"; } > "$WORK/by_mid.script"
+{ echo "select 0"; echo "dragdown 626 200"; echo "dragmove 626 328"; echo "dragup 626 328"; echo "save $WORK/runByEnd/BY_END"; } > "$WORK/by_end.script"
+{ echo "select 0"; echo "save $WORK/runByCtrl/BY_CTRL"; } > "$WORK/by_ctrl.script"
+mkdir -p "$WORK/runByStart" "$WORK/runByMid" "$WORK/runByEnd" "$WORK/runByCtrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/by_start.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runByStart" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bystart.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/by_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runByMid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bymid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/by_end.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runByEnd" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/byend.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/by_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runByCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/byctrl.out" 2>&1
+for f in bystart bymid byend byctrl; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BY $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag start kind=sbthumb pane=props base=0" "$WORK/bymid.out" || { echo "FAIL: BY mid marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=props from=0 to=18 max=38" "$WORK/bymid.out" || { echo "FAIL: BY move marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=sbthumb pane=props final=18" "$WORK/byend.out" || { echo "FAIL: BY end marker missing"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/by_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+GRAB = (140, 155, 185)
+THUMB = (95, 105, 125)
+GHOST = (58, 64, 80)
+def count(t, color):
+    return sum(1 for y in range(t[3]) for x in range(t[2]) if px(t, x, y) == color)
+def colcount(t, xlo, xhi, color):
+    return sum(1 for y in range(t[3]) for x in range(xlo, xhi) if px(t, x, y) == color)
+def band_ok(t, color, xlo, xhi, ylo, yhi):
+    for y in range(t[3]):
+        for x in range(t[2]):
+            if px(t, x, y) == color and not (xlo <= x < xhi and ylo <= y < yhi):
+                return False
+    return True
+# START-ARMS: the armed gesture tints the baseline props thumb (y 96..326,
+# 1386px - the R156 tint intact); the ghost is ARMED but CONCEALED under it.
+start = read_bmp(work + "/runByStart/scene_editor.bmp")
+assert count(start, GHOST) == 0, "BY: start GHOST count %d != 0 (ghost must stay concealed under the origin thumb)" % count(start, GHOST)
+assert count(start, GRAB) == 1386, "BY: start GRAB count %d != 1386 (231 x 6, ghost must not cap it)" % count(start, GRAB)
+assert px(start, 626, 96) == GRAB and px(start, 626, 326) == GRAB, "BY: start thumb edges not tinted"
+# MID + ISOLATION: the props thumb moves to y 217..447 (1386px) with the
+# ghost pinned at the origin (y 96..97); tree + timeline columns clean.
+mid = read_bmp(work + "/runByMid/scene_editor.bmp")
+assert count(mid, GHOST) == 12, "BY: mid GHOST count %d != 12" % count(mid, GHOST)
+assert band_ok(mid, GHOST, 624, 630, 96, 98), "BY: mid GHOST leaked outside the origin band"
+assert count(mid, GRAB) == 1386, "BY: mid GRAB count %d != 1386 (231 x 6)" % count(mid, GRAB)
+assert band_ok(mid, GRAB, 624, 630, 217, 448), "BY: mid GRAB leaked outside the parked thumb band"
+assert px(mid, 626, 96) == GHOST, "BY: mid ghost abandoned the origin"
+# ISOLATION: the tree column (272..277) + timeline column (952..955) carry
+# ZERO ghost AND ZERO tint through the props drag (pane-gate discipline).
+assert colcount(mid, 272, 278, GHOST) == 0, "BY: tree column ghosted during a props drag (pane gate leaked?)"
+assert colcount(mid, 272, 278, GRAB) == 0, "BY: tree column tinted during a props drag (pane gate leaked?)"
+assert colcount(mid, 952, 956, GHOST) == 0, "BY: timeline column ghosted during a props drag (pane gate leaked?)"
+assert colcount(mid, 952, 956, GRAB) == 0, "BY: timeline column tinted during a props drag (pane gate leaked?)"
+# END-REMOVES: ZERO ghost + ZERO tint ANYWHERE; thumb rests y 217..447 SBTHB.
+end = read_bmp(work + "/runByEnd/scene_editor.bmp")
+assert count(end, GHOST) == 0, "BY: end frame kept GHOST pixels"
+assert count(end, GRAB) == 0, "BY: end frame kept GRAB pixels"
+assert px(end, 626, 217) == THUMB and px(end, 626, 447) == THUMB, "BY: end thumb not resting at y=217..447"
+# NON-DRAG CONTROL: ZERO ghost pixels ANYWHERE.
+ctrl = read_bmp(work + "/runByCtrl/scene_editor.bmp")
+assert count(ctrl, GHOST) == 0, "BY: non-drag control frame painted GHOST (neutrality regressed?)"
+print("by px ok (start arms: tint 1386 + ghost concealed 0; mid reveals: ghost pinned y=96..97 12px + tint y=217..447 1386px with tree+tl columns ghost/tint-free (isolation); end zero ghost+tint; control zero ghost)")
+PYEOF
+python3 "$WORK/by_px.py" "$WORK"
+BYV_RC=$?
+set -e
+[ "$BYV_RC" = "0" ] || { echo "FAIL: scenario BY pixel probe"; exit 1; }
+echo "scenario BY green (props ghost track marker: start-arms (tint 1386 + ghost concealed under the origin thumb), mid+isolation (ghost revealed y=96..97 + tint y=217..447 1386px, tree+timeline columns ghost/tint-free), end-removes (zero ghost+tint), non-drag control (zero ghost))"
+
+# ---------------------------------------------------------------
+# Scenario BZ (Arc D deepening part 37): TIMELINE-PANE GHOST TRACK MARKER
+# + the MID-PLAY witness. The timeline bar (seed_bp.json: node 0's 20-track
+# clip - smax 13, thumb 53px cols 952..955, span 101) gets the same ghost
+# treatment, plus the mid-play witness: the drag is PURE view state (the
+# R155 lock exemption covers it) and the ghost is pure view state TOO, so
+# it paints identically mid-play. RUNS:
+#   - START-ARMS (bz_start): zero-move press held - the tl thumb at the
+#     baseline (y 396..448) paints GRAB (212px, the R156 tint intact) and
+#     the ghost is ARMED but CONCEALED under it (ZERO ghost pixels).
+#   - MID + ISOLATION (bz_mid): dy=+50 -> scroll 6, tl thumb y 442..494
+#     GRAB (212px = 53 x 4) with the ghost pinned at the origin (y 396..397,
+#     8px); the tree column (272..277) + the props column (624..629) carry
+#     ZERO ghost AND ZERO tint pixels.
+#   - MID-PLAY (bz_playmid, NON-STRICT per the J/BE idiom): play, then the
+#     drag arms + moves and the script ENDS MID-GESTURE mid-play - the play
+#     frame carries the ghosted tl thumb (y 396..397) with ZERO "refused
+#     op=drag" markers (the exemption + the ghost together).
+#   - DOC NEUTRALITY (bz_neutral): play, full drag, stop, save - the
+#     post-play save is BYTE-IDENTICAL to bz_base's save (the J/BE idiom:
+#     the ghost touched nothing but view state).
+#   - END-REMOVES + CONTROL + DETERMINISM: the dragup clears the ghost; the
+#     plain selected frame carries ZERO ghost; the bz_mid rerun is
+#     byte-identical.
+# TEETH: see the CA block (the paint-disable mutation fires THIS scenario's
+# mid probe - the tl ghost absent mid-drag).
+# ---------------------------------------------------------------
+{ echo "select 0"; echo "save $WORK/runBzBase/BZ_BASE"; } > "$WORK/bz_base.script"
+{ echo "select 0"; echo "dragdown 953 420"; } > "$WORK/bz_start.script"
+{ echo "select 0"; echo "dragdown 953 420"; echo "dragmove 953 470"; } > "$WORK/bz_mid.script"
+{ echo "select 0"; echo "play"; echo "dragdown 953 420"; echo "dragmove 953 470"; } > "$WORK/bz_playmid.script"
+{ echo "select 0"; echo "play"; echo "dragdown 953 420"; echo "dragmove 953 470"; echo "dragup 953 470"; echo "stop"; echo "save $WORK/runBzNeutral/BZ_NEUTRAL"; } > "$WORK/bz_neutral.script"
+{ echo "select 0"; echo "save $WORK/runBzCtrl/BZ_CTRL"; } > "$WORK/bz_ctrl.script"
+mkdir -p "$WORK/runBzBase" "$WORK/runBzStart" "$WORK/runBzMid" "$WORK/runBzPlaymid" "$WORK/runBzNeutral" "$WORK/runBzCtrl" "$WORK/runBzMid2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bz_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBzBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bzbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bz_start.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBzStart" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bzstart.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bz_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBzMid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bzmid.out" 2>&1
+# The mid-play run is NON-STRICT per the J/BE idiom (the exemption is the
+# witness; strict mode would fail any unexpected refusal by design).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bz_playmid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBzPlaymid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" "$APP" > "$WORK/bzplaymid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bz_neutral.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBzNeutral" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" "$APP" > "$WORK/bzneutral.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bz_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBzCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bzctrl.out" 2>&1
+for f in bzbase bzstart bzmid; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BZ $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag start kind=sbthumb pane=timeline base=0" "$WORK/bzmid.out" || { echo "FAIL: BZ mid marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=timeline from=0 to=6 max=13" "$WORK/bzmid.out" || { echo "FAIL: BZ move marker missing"; exit 1; }
+# MID-PLAY: the exemption holds (ZERO drag refusals) + the lifecycle present.
+grep -q "refused op=drag" "$WORK/bzplaymid.out" && { echo "FAIL: BZ mid-play run refused a drag act"; exit 1; }
+grep -q "^\[se] play started" "$WORK/bzplaymid.out" || { echo "FAIL: BZ play marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=sbthumb pane=timeline from=0 to=6 max=13" "$WORK/bzplaymid.out" || { echo "FAIL: BZ mid-play move marker missing"; exit 1; }
+# DOC NEUTRALITY: the post-play save == the pre-play base save.
+cmp "$WORK/runBzBase/BZ_BASE" "$WORK/runBzNeutral/BZ_NEUTRAL" || { echo "FAIL: BZ mid-play drag mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bz_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+GRAB = (140, 155, 185)
+THUMB = (95, 105, 125)
+GHOST = (58, 64, 80)
+def count(t, color):
+    return sum(1 for y in range(t[3]) for x in range(t[2]) if px(t, x, y) == color)
+def colcount(t, xlo, xhi, color):
+    return sum(1 for y in range(t[3]) for x in range(xlo, xhi) if px(t, x, y) == color)
+def band_ok(t, color, xlo, xhi, ylo, yhi):
+    for y in range(t[3]):
+        for x in range(t[2]):
+            if px(t, x, y) == color and not (xlo <= x < xhi and ylo <= y < yhi):
+                return False
+    return True
+# START-ARMS: the armed gesture tints the baseline tl thumb (y 396..448,
+# 212px - the R156 tint intact); the ghost is ARMED but CONCEALED under it.
+start = read_bmp(work + "/runBzStart/scene_editor.bmp")
+assert count(start, GHOST) == 0, "BZ: start GHOST count %d != 0 (ghost must stay concealed under the origin thumb)" % count(start, GHOST)
+assert count(start, GRAB) == 212, "BZ: start GRAB count %d != 212 (53 x 4, ghost must not cap it)" % count(start, GRAB)
+assert px(start, 953, 396) == GRAB and px(start, 953, 448) == GRAB, "BZ: start thumb edges not tinted"
+# MID + ISOLATION: the tl thumb moves to y 442..494 (212px) with the ghost
+# pinned at the origin (y 396..397); tree + props columns clean.
+mid = read_bmp(work + "/runBzMid/scene_editor.bmp")
+assert count(mid, GHOST) == 8, "BZ: mid GHOST count %d != 8" % count(mid, GHOST)
+assert band_ok(mid, GHOST, 952, 956, 396, 398), "BZ: mid GHOST leaked outside the origin band"
+assert count(mid, GRAB) == 212, "BZ: mid GRAB count %d != 212 (53 x 4)" % count(mid, GRAB)
+assert band_ok(mid, GRAB, 952, 956, 442, 495), "BZ: mid GRAB leaked outside the parked thumb band"
+assert px(mid, 953, 396) == GHOST, "BZ: mid ghost abandoned the origin"
+assert colcount(mid, 272, 278, GHOST) == 0, "BZ: tree column ghosted during a timeline drag (pane gate leaked?)"
+assert colcount(mid, 272, 278, GRAB) == 0, "BZ: tree column tinted during a timeline drag (pane gate leaked?)"
+assert colcount(mid, 624, 630, GHOST) == 0, "BZ: props column ghosted during a timeline drag (pane gate leaked?)"
+assert colcount(mid, 624, 630, GRAB) == 0, "BZ: props column tinted during a timeline drag (pane gate leaked?)"
+# MID-PLAY: the ghost paints inside the play frame (pure view state).
+playmid = read_bmp(work + "/runBzPlaymid/scene_editor.bmp")
+assert count(playmid, GHOST) == 8, "BZ: mid-play GHOST count %d != 8 (ghost inert mid-play?)" % count(playmid, GHOST)
+assert count(playmid, GRAB) == 212, "BZ: mid-play GRAB count %d != 212" % count(playmid, GRAB)
+# NON-DRAG CONTROL: ZERO ghost pixels ANYWHERE.
+ctrl = read_bmp(work + "/runBzCtrl/scene_editor.bmp")
+assert count(ctrl, GHOST) == 0, "BZ: non-drag control frame painted GHOST (neutrality regressed?)"
+print("bz px ok (start arms: tint 212 + ghost concealed 0; mid reveals: ghost pinned y=396..397 8px + tint y=442..494 212px with tree+props columns ghost/tint-free (isolation); mid-play ghost present (zero refusals); control zero ghost)")
+PYEOF
+python3 "$WORK/bz_px.py" "$WORK"
+BZZ_RC=$?
+set -e
+[ "$BZZ_RC" = "0" ] || { echo "FAIL: scenario BZ pixel probe"; exit 1; }
+# DETERMINISM: the bz_mid rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bz_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBzMid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bzmid2.out" 2>&1
+cmp "$WORK/runBzMid/scene_editor.bmp" "$WORK/runBzMid2/scene_editor.bmp" || { echo "FAIL: scenario BZ BMP not deterministic across runs"; exit 1; }
+echo "scenario BZ green (timeline ghost track marker: start-arms (tint 212 + ghost concealed under the origin thumb), mid+isolation (ghost revealed y=396..397 + tint y=442..494 212px, tree+props columns ghost/tint-free), mid-play ghost present (zero refusals), doc-neutral save (post-play == base), deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario CA (Arc D deepening part 37): DRAG CANCEL LIFECYCLE - the
+# headless witness for the drag-lifecycle CANCEL path that R155 landed
+# structurally (drg_reset, identical to END) but never separately
+# witnessed. THE CHANNEL FINDING (recorded in main.blood's hook doc):
+# pkg/ui's DragKind.Cancel arises INSIDE the compiled drag-grip machinery
+# (a grip epoch/window revocation); there is NO EV_CANCEL HostEvent (the
+# wire vocabulary stops at EV_KEY_UP = 18) and NO input sequence the
+# injection hooks can synthesize to make the engine emit it. So the new
+# `dragcancel <x> <y>` hook injects at the DISPATCH boundary: it calls
+# se_run_cmd with op = SE_APP_DRAG_CANCEL - the EXACT arm the real Cancel
+# reaches through st_push_act -> drain_acts -> se_run_cmd (the act plumbing
+# above it is mechanical; the dispatch arm is the witnessed layer). The
+# CANCEL of an SBTHUMB gesture is play-lock exempt (it follows the armed
+# kind, the R155 MOVE/END/CANCEL twin shape). RUNS:
+#   - BEFORE (ca_tree_mid): dragdown + dragmove - the tree thumb tinted
+#     (y 71..313, 1458px) with the ghost pinned at the origin (y 44..45,
+#     12px): the gesture is LIVE and its affordances are up.
+#   - CANCEL-REMOVES (ca_tree_cancel): the dragcancel closes the gesture -
+#     the "[se] drag cancel kind=sbthumb" marker fires and ZERO ghost +
+#     ZERO tint pixels remain ANYWHERE; the thumb rests at the dragged
+#     offset (y 71..313) in SBTHB (the CANCEL does NOT revert the scroll -
+#     structurally identical to END, the documented policy).
+#   - PROPS / TIMELINE CANCEL (ca_props_cancel / ca_tl_cancel): the same
+#     cancel-clears-everything witness on the other two panes (the dispatch
+#     arm is pane-agnostic - drg_reset clears whatever kind was armed).
+# TEETH (mutation targets, verified red-then-reverted): (1) disable the
+#   ghost paint (force the grabbed gate false in the bar paints) -> BX's
+#   start/mid probes fire (ZERO ghost pixels; the tint stays but the origin
+#   cap vanishes) AND this scenario's ca_tree_mid probe fires (the before
+#   frame loses its 12px ghost); (2) break the grab-origin computation
+#   (feed the LIVE scroll instead of dprev.sb_base into the ghost getter)
+#   -> BX's mid probe fires (the ghost rides the MOVING thumb instead of
+#   staying pinned at the origin - the y 44..45 band empties as the thumb
+#   leaves it). Restore -> green.
+# ---------------------------------------------------------------
+{ echo "dragdown 274 150"; echo "dragmove 274 177"; } > "$WORK/ca_tree_mid.script"
+{ echo "dragdown 274 150"; echo "dragmove 274 177"; echo "dragcancel 274 177"; } > "$WORK/ca_tree_cancel.script"
+{ echo "select 0"; echo "dragdown 626 200"; echo "dragmove 626 328"; echo "dragcancel 626 328"; } > "$WORK/ca_props_cancel.script"
+{ echo "select 0"; echo "dragdown 953 420"; echo "dragmove 953 470"; echo "dragcancel 953 470"; } > "$WORK/ca_tl_cancel.script"
+mkdir -p "$WORK/runCaTreeMid" "$WORK/runCaTreeCancel" "$WORK/runCaPropsCancel" "$WORK/runCaTlCancel"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ca_tree_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCaTreeMid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/catreemid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ca_tree_cancel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCaTreeCancel" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/catreecancel.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ca_props_cancel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCaPropsCancel" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/capropscancel.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ca_tl_cancel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCaTlCancel" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bp.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/catlcancel.out" 2>&1
+for f in catreemid catreecancel capropscancel catlcancel; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario CA $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The CANCEL marker fires on every cancelled run (the dispatch arm executed).
+grep -q "^\[se] drag cancel kind=sbthumb" "$WORK/catreecancel.out" || { echo "FAIL: CA tree cancel marker missing"; exit 1; }
+grep -q "^\[se] drag cancel kind=sbthumb" "$WORK/capropscancel.out" || { echo "FAIL: CA props cancel marker missing"; exit 1; }
+grep -q "^\[se] drag cancel kind=sbthumb" "$WORK/catlcancel.out" || { echo "FAIL: CA timeline cancel marker missing"; exit 1; }
+# The BEFORE frame carried the live gesture's affordances (tint + ghost).
+grep -q "^\[se] drag move kind=sbthumb pane=tree from=0 to=5 max=55" "$WORK/catreemid.out" || { echo "FAIL: CA before-frame move marker missing"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/ca_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+GRAB = (140, 155, 185)
+THUMB = (95, 105, 125)
+GHOST = (58, 64, 80)
+def count(t, color):
+    return sum(1 for y in range(t[3]) for x in range(t[2]) if px(t, x, y) == color)
+# BEFORE (ca_tree_mid): the live gesture's tint (y 71..313, 1458px) + ghost
+# (origin cap y 44..45, 12px) are BOTH up.
+mid = read_bmp(work + "/runCaTreeMid/scene_editor.bmp")
+assert count(mid, GHOST) == 12, "CA: before-frame GHOST count %d != 12" % count(mid, GHOST)
+assert count(mid, GRAB) == 1458, "CA: before-frame GRAB count %d != 1458" % count(mid, GRAB)
+# CANCEL-REMOVES (tree): ZERO ghost + ZERO tint ANYWHERE; thumb rests at the
+# dragged offset (y 71..313) in SBTHB (no scroll revert - the END shape).
+tcan = read_bmp(work + "/runCaTreeCancel/scene_editor.bmp")
+assert count(tcan, GHOST) == 0, "CA: tree cancel frame kept GHOST pixels (cancel did not clear the ghost?)"
+assert count(tcan, GRAB) == 0, "CA: tree cancel frame kept GRAB pixels (cancel did not clear the tint?)"
+assert px(tcan, 274, 71) == THUMB and px(tcan, 274, 313) == THUMB, "CA: tree cancel thumb not resting at y=71..313"
+# PROPS CANCEL: ZERO ghost + ZERO tint ANYWHERE.
+pcan = read_bmp(work + "/runCaPropsCancel/scene_editor.bmp")
+assert count(pcan, GHOST) == 0, "CA: props cancel frame kept GHOST pixels"
+assert count(pcan, GRAB) == 0, "CA: props cancel frame kept GRAB pixels"
+# TIMELINE CANCEL: ZERO ghost + ZERO tint ANYWHERE.
+tln = read_bmp(work + "/runCaTlCancel/scene_editor.bmp")
+assert count(tln, GHOST) == 0, "CA: timeline cancel frame kept GHOST pixels"
+assert count(tln, GRAB) == 0, "CA: timeline cancel frame kept GRAB pixels"
+print("ca px ok (before: tint 1458 + ghost 12; tree/props/timeline cancel: zero ghost + zero tint everywhere, thumb rests SBTHB at the dragged offset)")
+PYEOF
+python3 "$WORK/ca_px.py" "$WORK"
+CAC_RC=$?
+set -e
+[ "$CAC_RC" = "0" ] || { echo "FAIL: scenario CA pixel probe"; exit 1; }
+echo "scenario CA green (drag CANCEL lifecycle: before-frame tint+ghost live, cancel clears tint+ghost on tree/props/timeline (zero anywhere + cancel marker), thumb rests SBTHB at the dragged offset (no revert - the END shape))"

@@ -615,6 +615,31 @@ extern service NiubeeDepth3d {
     /// invalidation clear (consumption, not contents). Returns 0 on success,
     /// 1 on refusal/failure. See render3d_common.h's ARC-C-PART-11 section.
     fn nh3d_set_slot_texture_3d(kind: i32, @ptr px: [u8], w: i32, h: i32) -> i32 = "nh3d_set_slot_texture_3d"
+    /// Arc C/A seam (post-R156 hostmip, SECOND consumer): the GPU-lane SLOT-
+    /// TEXTURE FULL MIPMAP-CHAIN setter (per-kind; the sibling of
+    /// nh3d_set_slot_texture_3d whose texture carries mipLevelCount =
+    /// nlevels). `px` carries the CONCATENATED chain - level 0 (w*h*4 bytes)
+    /// followed by the generated levels 1..nlevels-1 in descending dimension
+    /// order (the GltfTex.mips convention: mips[0] = the FIRST halving);
+    /// per-level dimensions are DERIVED host-side by floor-halving (the
+    /// gltf_tex_mips chain shape mirrored), so `nlevels` = 1 + mips.len()
+    /// and the buffer must hold EXACTLY the derived raw byte total (a wrong
+    /// count or a truncated/extended buffer refuses closed with rc 1, no GPU
+    /// work). KIND mirrors the runtime GLTF_SLOT_* numbering EXACTLY (0 = MR,
+    /// 1 = NRM, 2 = OCC, 3 = EMI). The texture carries mipLevelCount =
+    /// nlevels (every level lands in its own subresource), which makes the
+    /// part-13 slot sampler pair's mipmapFilter (nh3d_set_slot_sampler_3d)
+    /// MEANINGFUL on the slot bindings (inert on the single-level textures
+    /// nh3d_set_slot_texture_3d uploads). LIFECYCLE: rollback-safe (the old
+    /// state survives any failure byte-identically; a stale view can never
+    /// survive into a draw); the upload aligns bytesPerRow structurally.
+    /// NEUTRALITY: nlevels == 1 degenerates to exactly the single-level slot
+    /// shape; slot textures WITHOUT chains keep calling
+    /// nh3d_set_slot_texture_3d UNCHANGED. FAIL-CLOSED: NULL host / unknown
+    /// kind / NULL pixels / zero dimensions / size overflow -> rc 1 with NO
+    /// state mutation and NO GPU work. Returns 0 on success, 1 on refusal/failure.
+    /// See render3d_common.h's SLOT-LANE FULL MIPMAP-CHAIN UPLOAD section.
+    fn nh3d_set_slot_texture_mips_3d(kind: i32, px: [u8], w: i32, h: i32, nlevels: i32) -> i32 = "nh3d_set_slot_texture_mips_3d"
     /// Arc C part 11: the GPU-lane SLOT-TEXTURE clear setter (restore the
     /// white default for one kind; idempotent - clearing an already-default
     /// kind is rc 0 with NO work). Same KIND encoding + validation as

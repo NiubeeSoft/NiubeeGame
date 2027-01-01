@@ -8526,3 +8526,106 @@ test "gltf: progressive-arithmetic restart rejection battery (1 case, exact code
     // whose truncation point was chosen the same way).
     assert gtt_jrj_case(GTT_JA10RJ0_BYTES, GTT_JA10RJ0_CODE, GTT_JA10RJ0_NAME)
 }
+
+// ---------------------------------------------------------------------------
+// PART 33 (Arc A deepening part 33 - 4:1:1 CHROMA-SUBSAMPLING oracle
+// coverage). Oracle constants come from runtime/gltf_tex_test_data.blood
+// (PART 33 ADDITION section, hand-authored via the /tmp generator -
+// provenance comment there). Ground truths are PILLOW'S OWN DECODE of the
+// embedded cjpeg 4:1:1 encodes (the png_decode/jpeg_decode oracle culture);
+// bit-exactness is NOT expected on the quadrant face (libjpeg-turbo fancy
+// upsampling vs this decoder's nearest replication - structural divergence
+// documented in gltf_import.blood's JPEG banner), so the pixel oracles pin
+// MEASURED element-wise tolerance bands; the flat-chroma face measures
+// BIT-EXACT (neutral chroma: fancy == nearest exactly). Rejections assert
+// the fail-closed JPEG_E_* code AND empty payload vectors.
+// ---------------------------------------------------------------------------
+
+test "gltf: JPEG 4:1:1 decode (quadrants) - measured-divergence witness (h-only fancy upsampling)" {
+    // The 4:1:1 quadrant asset (Y h2v1, Cb/Cr full resolution): four flat
+    // saturated regions meeting at sharp chroma edges on BOTH axes. The
+    // vertical edge (x=16) stresses the h2v1 replication; the horizontal
+    // edge (y=12 - DELIBERATELY off the 8-row MCU grid, so a v-replication
+    // mutation shifts it visibly; see the data-file section header) pins the
+    // FULL vertical chroma resolution that distinguishes 4:1:1 from 4:2:0.
+    // libjpeg-turbo's default fancy upsampler blends HORIZONTALLY across the
+    // chroma edges while this decoder replicates nearest-neighbor - a
+    // STRUCTURAL divergence (documented in the JPEG banner), not a decode
+    // error. Measured diff map: deviations confined to the boundary bands
+    // (347/4096 bytes differ; the max 113 delta is the blue<->yellow blend
+    // channel at the bottom-right edge), pinned as GTT_JPG_TOL_411E.
+    // Edge-dump verification: Blood switches cleanly at x=16 exactly where
+    // the source edge sits; the clean VERTICAL switch in BOTH decoders at
+    // y=12 independently corroborates the 4:1:1 geometry (no vertical
+    // interpolation exists at full v chroma resolution).
+    let img = jpeg_decode(GTT_JPG_411_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_411_W && img.h == GTT_JPG_411_H
+    assert img.rgba.len() == GTT_JPG_411_W * GTT_JPG_411_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_411_RGBA, GTT_JPG_TOL_411E)
+}
+
+test "gltf: JPEG 4:1:1 decode (flat-chroma ramp) - BIT-EXACT vs Pillow ground truth" {
+    // The uniform-chroma 4:1:1 face (the part-20 4:2:0F analogue): a
+    // grayscale ramp whose YCbCr conversion yields a NEUTRAL (flat 128)
+    // chroma plane, so fancy upsampling equals nearest-neighbor EXACTLY and
+    // the only divergence sources left are IDCT + color-conversion rounding -
+    // measured ZERO deviation (both pipelines agree on the smooth ramp; the
+    // tol-0 pin follows the GTT_JPG_TOL_GRAY precedent). This exercises the
+    // 4:1:1 MCU layout (16x8 interleaved), subsampled-plane replication, and
+    // YCbCr merge under exact agreement. Division of labor with the quadrant
+    // face: neutral chroma is invisible to THIS face - the chroma-geometry
+    // mutations (plane swap, sx/sy errors) are caught by the quadrant band.
+    let img = jpeg_decode(GTT_JPG_411F_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_411F_W && img.h == GTT_JPG_411F_H
+    assert img.rgba.len() == GTT_JPG_411F_W * GTT_JPG_411F_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_411F_RGBA, GTT_JPG_TOL_411F)
+}
+
+test "gltf: JPEG 4:1:1 determinism - double decode element-wise identical" {
+    // DETERMINISM IS PARAMOUNT: same input -> identical output bytes. Each
+    // 4:1:1 asset is decoded twice and compared element-wise (gtt_rgba_eq,
+    // the exact lane - never a folded hash).
+    let a = jpeg_decode(GTT_JPG_411_BYTES)
+    let b = jpeg_decode(GTT_JPG_411_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_411F_BYTES)
+    let d = jpeg_decode(GTT_JPG_411F_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+}
+
+test "gltf: JPEG 4:1:1 importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // The R141 format-agnosticism proof extended to 4:1:1: the JPEG pixels
+    // ride the SAME GltfTex record + sampler wiring as PNG/4:4:4/4:2:0 (the
+    // dispatch lives inside gt_resolve_image only - sampling factors never
+    // reach the texture layer).
+    let imp = gltf_import(GTT_JPG_411_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_411_W && t.h == GTT_JPG_411_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_411_RGBA, GTT_JPG_TOL_411E)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: JPEG divisor-illegal sampling-factor rejection (JRJ8, exact code + empty payload)" {
+    // The sampling-factor validation lane witness: GTT_JPG_411_BYTES with
+    // the Cb hv byte patched 0x11 -> 0x31 (h factor 3) makes the frame
+    // divisor-ILLEGAL (Hmax=3 does not divide Y's hx=2). The documented
+    // divisor boundary (SOF parse, before any allocation) refuses
+    // JPEG_E_FORMAT with an EMPTY payload - the hx/vy range checks alone
+    // would have accepted each component individually.
+    assert gtt_jrj_case(GTT_JRJ8_BYTES, GTT_JRJ8_CODE, GTT_JRJ8_NAME)
+}

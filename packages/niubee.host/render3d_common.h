@@ -1843,6 +1843,36 @@ int nh3d_upload_atlas_chain(const Nh3dHost *h, const uint8_t *px, uint64_t px_le
                             uint32_t w, uint32_t hgt, uint32_t nlevels,
                             WGPUTexture *out_tex, WGPUTextureView *out_view);
 
+// ---- Arc C/A seam (post-R156 hostmip, SECOND consumer): SLOT-LANE FULL ----
+// MIPMAP-CHAIN UPLOAD. The entry above closed the mipmap seam for the BASE
+// atlas; this sibling closes it for the SLOT textures (the OCC/MR/EMI/NRM
+// kinds nh3d_set_slot_texture serves). Payload shape + validation battery +
+// staging layout are IDENTICAL to nh3d_upload_atlas_chain's contract above
+// (the concatenated chain, the derived floor-halving dimensions, the exact-
+// size px_len validation, the structural 256-alignment, ONE encoder + ONE
+// submit + poll) - the upload core is REUSED VERBATIM (nh3d_set_slot_texture_
+// chain delegates step 1 to nh3d_upload_atlas_chain; the slot lane adds NO
+// second chain implementation). The LIFECYCLE is nh3d_set_slot_texture's
+// VERBATIM: build FIRST -> swap the kind's view global -> rebuild every live
+// capturing group through the GATED 12-site helper (the rebind helpers read
+// the views LIVE, so the swap-first ordering lands the NEW handles) ->
+// install -> release the replaced USER texture/view; on ANY failure the
+// globals restore, the rebuilt groups release, the new texture/view release,
+// and the OLD state survives byte-identically. VALIDATION mirrors
+// nh3d_set_slot_texture (NULL host/device/queue, unknown kind, NULL pixels,
+// zero dimensions, the w*hgt*4 u32-domain overflow guard -> rc 1 with NO
+// mutation) PLUS the chain core's battery (nlevels outside [1,
+// NH3D_CHAIN_MAX_LEVELS], an unhalvable chain, px_len NOT exactly the derived
+// raw total). NEUTRALITY: nlevels == 1 degenerates to EXACTLY the single-
+// level slot shape (the MI4 atlas-lane result mirrored); slot textures
+// WITHOUT chains keep calling nh3d_set_slot_texture UNCHANGED - this entry
+// is ADDITIVE (gated on the caller passing a non-empty chain). SAMPLER NOTE:
+// no sampler is created here - the part-13 slot sampler pair's mipmapFilter
+// (nh3d_set_slot_sampler_3d) becomes MEANINGFUL once levels exist. Returns
+// 0 on success, 1 on refusal/failure. Single-threaded-main assumption.
+int nh3d_set_slot_texture_chain(const Nh3dHost *h, int kind, const uint8_t *px, uint64_t px_len,
+                                uint32_t w, uint32_t hgt, uint32_t nlevels);
+
 // ---- Arc C part 12: GPU TANGENT CONSUMPTION (NRM normal mapping) -----------
 // The import arc's top follow-up closed: "GPU tangent consumption - host
 // vertex-state work (stride-32 -> wider layout or side stream); mesh_flatten

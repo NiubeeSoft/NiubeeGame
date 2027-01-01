@@ -5746,6 +5746,111 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     return 0;
 }
 
+/// Arc C/A seam (post-R156 hostmip, SECOND consumer): the SLOT-LANE FULL
+/// MIPMAP-CHAIN setter - the per-kind sibling of nh3d_set_slot_texture whose
+/// texture carries mipLevelCount = nlevels (level 0 + the generated levels
+/// 1..nlevels-1 CONCATENATED in the payload; the SAME payload shape +
+/// validation battery as nh3d_upload_atlas_chain's FULL MIPMAP-CHAIN UPLOAD
+/// contract). THE SEAM: R156 closed the mipmap seam for the BASE atlas
+/// (nh_upload_atlas_mips); this entry closes it for the SLOT textures
+/// (MR/NRM/OCC/EMI) - the import side's GltfTex.mips chains (R155 mipgen,
+/// format-agnostic post-decode, populated for EVERY decoded texture incl.
+/// the four slot kinds) now cross the FFI boundary whole for the slot kinds
+/// too, and the part-13 slot sampler pair's mipmapFilter (nh3d_set_slot_
+/// sampler_3d -> nh3d_sampler_from_enums) becomes MEANINGFUL on the slot
+/// bindings (it was probe-measured INERT on the single-level textures
+/// nh3d_set_slot_texture uploads). UPLOAD CORE REUSE: step 1 delegates to
+/// nh3d_upload_atlas_chain VERBATIM - the slot lane adds NO second chain
+/// implementation (the abort-prone alignment/subresource logic lives ONCE in
+/// the shared C layer; the R156 one-implementation-for-all-three-hosts
+/// discipline extends). LIFECYCLE: the nh3d_set_slot_texture lifecycle
+/// VERBATIM (build FIRST -> swap the kind's view global -> rebuild every live
+/// capturing group through the GATED 12-site helper -> install -> release the
+/// replaced USER texture/view; on ANY failure the globals restore, the
+/// rebuilt groups release, the new texture/view release, and the OLD state
+/// survives byte-identically - a stale view can never survive into a draw).
+/// VALIDATION mirrors nh3d_set_slot_texture (NULL host/device/queue, unknown
+/// kind, NULL pixels, zero dimensions, the w*hgt*4 u32-domain overflow guard
+/// -> rc 1 with NO mutation) PLUS the chain core's own battery (nlevels
+/// outside [1, NH3D_CHAIN_MAX_LEVELS], a chain unable to halve nlevels-1
+/// times, px_len NOT EXACTLY the derived raw byte total - all refuse closed
+/// BEFORE any GPU work). NEUTRALITY: nlevels == 1 degenerates to EXACTLY the
+/// single-level slot shape (the MI4 atlas-lane neutrality-by-construction
+/// result mirrored); slot textures WITHOUT chains keep calling
+/// nh3d_set_slot_texture UNCHANGED - this entry is ADDITIVE (gated on the
+/// caller passing a non-empty chain), so every existing consumer is
+/// byte-identical by construction. SAMPLER NOTE: this entry creates NO
+/// sampler - sampler application stays the part-13 setter family's job (the
+/// mipmapFilter only becomes meaningful once levels exist, which is this
+/// entry's whole contribution). Returns 0 on success, 1 on refusal/failure.
+/// NO invalidation clear (consumption, not contents - the R103/R104
+/// rationale). Single-threaded-main assumption matches the lane.
+int nh3d_set_slot_texture_chain(const Nh3dHost *h, int kind, const uint8_t *px, uint64_t px_len,
+                                uint32_t w, uint32_t hgt, uint32_t nlevels) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (kind < 0 || kind > 3) return 1;   // same KIND encoding as nh3d_set_slot_texture
+    if (px == NULL) return 1;
+    // Dimension guards mirror nh3d_set_slot_texture (fail-closed BEFORE any
+    // state mutation or GPU work; the chain core re-validates independently -
+    // defense in depth, the wrapper/core split precedent).
+    if (w == 0 || hgt == 0) return 1;
+    if ((uint64_t)w * (uint64_t)hgt > (0xFFFFFFFFull - 3ull) / 4ull) return 1;
+    if (!nh3d_ensure(h)) return 1;
+    if (g_3d_slot_white_view == NULL) return 1;   // defensive (ensure creates it)
+    // Step 1: build the replacement CHAIN texture - the R156 core VERBATIM
+    // (every validation/staging/copy discipline rides along; the out entries
+    // hold the new texture/view; the CALLER owns releasing them on a later
+    // failure - the same ownership contract as nh3d_slot_upload).
+    WGPUTexture ntex = NULL;
+    WGPUTextureView nview = NULL;
+    if (!nh3d_upload_atlas_chain(h, px, px_len, w, hgt, nlevels, &ntex, &nview)) return 1;
+    // Step 2: swap the kind's view global (the rebind helpers read it live).
+    WGPUTexture otext = NULL;
+    WGPUTextureView oview = NULL;
+    if (kind == 0)      { otext = g_3d_slot_mr_tex;  oview = g_3d_slot_mr_view;  g_3d_slot_mr_tex = ntex;  g_3d_slot_mr_view = nview; }
+    else if (kind == 1) { otext = g_3d_slot_nrm_tex; oview = g_3d_slot_nrm_view; g_3d_slot_nrm_tex = ntex; g_3d_slot_nrm_view = nview;
+        }
+    else if (kind == 2) { otext = g_3d_slot_occ_tex; oview = g_3d_slot_occ_view; g_3d_slot_occ_tex = ntex; g_3d_slot_occ_view = nview; }
+    else                { otext = g_3d_slot_emi_tex; oview = g_3d_slot_emi_view; g_3d_slot_emi_tex = ntex; g_3d_slot_emi_view = nview; }
+    // Step 3: rebuild every live capturing group (GATED window).
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0)) {
+        // Rollback: restore the globals, release the rebuilt groups + the new
+        // texture/view; the OLD state was never touched.
+        if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
+        else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
+        else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
+        else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
+        nh3d_slot_release12(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0);
+        wgpuTextureViewRelease(nview);
+        wgpuTextureDestroy(ntex);
+        wgpuTextureRelease(ntex);
+        return 1;
+    }
+    // Step 4: install (release the old groups FIRST - they reference the old
+    // view; the dependency order the resize path's step 4 established).
+    if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
+    if (nb1 != NULL) { if (g_3d_bg1 != NULL) wgpuBindGroupRelease(g_3d_bg1); g_3d_bg1 = nb1; }
+    if (np0 != NULL) { if (g_3d_pbgb != NULL) wgpuBindGroupRelease(g_3d_pbgb); g_3d_pbgb = np0; }
+    if (np1 != NULL) { if (g_3d_pbgb1 != NULL) wgpuBindGroupRelease(g_3d_pbgb1); g_3d_pbgb1 = np1; }
+    if (nt0 != NULL) { if (g_3d_tnbgb != NULL) wgpuBindGroupRelease(g_3d_tnbgb); g_3d_tnbgb = nt0; }
+    if (nu0 != NULL) { if (g_3d_uvbg != NULL) wgpuBindGroupRelease(g_3d_uvbg); g_3d_uvbg = nu0; }
+    if (ntu0 != NULL) { if (g_3d_tbn_uvbg != NULL) wgpuBindGroupRelease(g_3d_tbn_uvbg); g_3d_tbn_uvbg = ntu0; }
+    if (npc0 != NULL) { if (g_3d_pcfuv1_bg != NULL) wgpuBindGroupRelease(g_3d_pcfuv1_bg); g_3d_pcfuv1_bg = npc0; }
+    if (ncu0 != NULL) { if (g_3d_cascuv1_bg != NULL) wgpuBindGroupRelease(g_3d_cascuv1_bg); g_3d_cascuv1_bg = ncu0; }
+    if (nuu0 != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nuu0; }
+    if (nsc0 != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nsc0; }
+    if (nsp0 != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nsp0; }
+    // Step 5: release the replaced USER texture/view (the white default is
+    // module-owned and NEVER released; the groups no longer reference the old
+    // view - step 4 released every capturing group that did).
+    if (oview != NULL && oview != g_3d_slot_white_view) {
+        wgpuTextureViewRelease(oview);
+        if (otext != NULL) { wgpuTextureDestroy(otext); wgpuTextureRelease(otext); }
+    }
+    return 0;
+}
+
 /// Arc C part 11: the SLOT-TEXTURE clear setter (restore the white default for
 /// one kind). Idempotent: clearing an already-default kind is rc 0 with NO
 /// work (the view-equality check short-circuits). Same KIND encoding +

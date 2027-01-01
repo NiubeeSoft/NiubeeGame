@@ -260,6 +260,33 @@ const SBTHB_B: u8 = 125u8
 const SBGRB_R: u8 = 140u8
 const SBGRB_G: u8 = 155u8
 const SBGRB_B: u8 = 185u8
+/// Ghost track marker (Arc D deepening part 37): the FAINT slate tick painted
+/// across the bar at the GRAB-ORIGIN thumb position WHILE an SBTHUMB drag is
+/// live - the R155 gesture's deferred "ghost track marker (design option b)"
+/// gap-list follow-up. It complements the R156 grab-highlight: the tint marks
+/// WHICH thumb moves, the ghost tick marks WHERE it was grabbed from, so the
+/// user reads the drag as origin-relative displacement. ONE muted slate
+/// across all three bars (the SBTRK/SBTHB/SBGRB one-language precedent): a
+/// deliberate luminance DIP below the resting thumb (same hue family, roughly
+/// half its per-channel value), faint enough to read as a reference ghost yet
+/// clearly lifted above the SBTRK track, and distinct from EVERY chrome color
+/// by exact RGB (the SBGRB distinctness audit extended), so the pixel probes
+/// count it as its own region. Painted ONLY while the matching pane's SBTHUMB
+/// drag is ACTIVE (se_sb_grabbed's triple gate), BEFORE the thumb rect (UNDER
+/// it): the tick is concealed while the thumb still sits AT the origin
+/// (drag-start) and is revealed in the track the moment the thumb moves away -
+/// the origin-relative displacement read. Painting UNDER (not over) the thumb
+/// keeps the R156 grab-highlight witness byte-identical (the tinted thumb's
+/// footprint is never capped by the ghost): every non-drag frame stays
+/// byte-identical (the neutrality contract).
+const SBGH_R: u8 = 58u8
+const SBGH_G: u8 = 64u8
+const SBGH_B: u8 = 80u8
+/// Ghost tick height (pixels): the vertical extent of the grab-origin marker
+/// across the track. 2px - visible against the track without outweighing the
+/// thumb (the task's "1-2px line in a muted color" band, upper end for a
+/// countable witness footprint).
+const SBGH_H: u64 = 2u64
 
 /// Preview-hover highlight stroke (Arc D deepening part 17): pure green -
 /// the wireframe edge overlay of the mesh node under the pointer in the 3D
@@ -384,10 +411,21 @@ const HGH_B: u8 = 0u8
 ///   offset itself rides the app's scroll mirrors, not this struct): active
 ///   + kind + pane is the whole highlight signal. Every other kind keeps
 ///   pane == SE_PANE_COUNT (fail-closed: no bar paint ever matches it).
+///   PART 37 (Arc D deepening part 37) adds ONE SBTHUMB-only field: `sb_base`
+///   carries the GRAB-ORIGIN baseline scroll offset (DragState.base, captured
+///   at START). The three scrollbar paints feed it through their OWN core
+///   thumb-y getter (se_tree_thumb_y / se_props_thumb_y / se_tl_thumb_y at
+///   scroll = sb_base) to place the GHOST TRACK MARKER - the faint tick at
+///   where the thumb was grabbed from - so the ghost stays pinned at the
+///   origin while the tinted thumb moves away from it. It rides ONLY the
+///   se_sb_grabbed triple gate (active AND kind == SBTHUMB AND pane match),
+///   so every other kind leaves it at its 0 default and never reads it
+///   (fail-closed: no bar paint consults it off-gate).
 @derive(Copy) pub struct SeDragPreview {
     pub active: bool
     pub kind: u64
     pub pane: u64
+    pub sb_base: u64
     pub blend_idx: u64
     pub p_start: f32
     pub p_dur: f32
@@ -726,10 +764,25 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
         let thr = SBTHB_R
         let thg = SBTHB_G
         let thc = SBTHB_B
-        if se_sb_grabbed(dprev, niubee.runtime.SE_PANE_TREE) {
+        let grabbed = se_sb_grabbed(dprev, niubee.runtime.SE_PANE_TREE)
+        if grabbed {
             thr = SBGRB_R
             thg = SBGRB_G
             thc = SBGRB_B
+            // Ghost track marker (part 37): a faint SBGH tick across the
+            // track at the GRAB-ORIGIN thumb-y - the baseline offset
+            // (dprev.sb_base) fed through THIS pane's core thumb-y getter
+            // (the SAME se_tree_thumb_y the resting thumb rides, at the
+            // captured base instead of the live scroll). Painted BEFORE the
+            // thumb rect below (UNDER it): the tick is concealed while the
+            // thumb still sits AT the origin (drag-start) and is revealed in
+            // the track the moment the thumb moves away - the origin-relative
+            // displacement read. Painting UNDER (not over) the thumb keeps the
+            // R156 grab-highlight witness byte-identical (the tinted thumb's
+            // footprint is never capped). END/CANCEL clears dprev and the tick
+            // dies with the tint.
+            let ghy = niubee.runtime.se_tree_thumb_y(vrows.len(), dprev.sb_base)
+            niubee.runtime.fb_fill_rect(mut fb, sbx, ghy, niubee.runtime.SE_TREE_SB_W, SBGH_H, SBGH_R, SBGH_G, SBGH_B)
         }
         niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TREE_SB_W, thb, thr, thg, thc)
     }
@@ -888,10 +941,25 @@ fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
         let thr = SBTHB_R
         let thg = SBTHB_G
         let thc = SBTHB_B
-        if se_sb_grabbed(dprev, niubee.runtime.SE_PANE_PROPS) {
+        let grabbed = se_sb_grabbed(dprev, niubee.runtime.SE_PANE_PROPS)
+        if grabbed {
             thr = SBGRB_R
             thg = SBGRB_G
             thc = SBGRB_B
+            // Ghost track marker (part 37): a faint SBGH tick across the
+            // track at the GRAB-ORIGIN thumb-y - the baseline offset
+            // (dprev.sb_base) fed through THIS pane's core thumb-y getter
+            // (the SAME se_props_thumb_y the resting thumb rides, at the
+            // captured base instead of the live scroll). Painted BEFORE the
+            // thumb rect below (UNDER it): the tick is concealed while the
+            // thumb still sits AT the origin (drag-start) and is revealed in
+            // the track the moment the thumb moves away - the origin-relative
+            // displacement read. Painting UNDER (not over) the thumb keeps the
+            // R156 grab-highlight witness byte-identical (the tinted thumb's
+            // footprint is never capped). END/CANCEL clears dprev and the tick
+            // dies with the tint.
+            let ghy = niubee.runtime.se_props_thumb_y(keys.len(), props.len(), dprev.sb_base)
+            niubee.runtime.fb_fill_rect(mut fb, sbx, ghy, niubee.runtime.SE_TREE_SB_W, SBGH_H, SBGH_R, SBGH_G, SBGH_B)
         }
         niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TREE_SB_W, thb, thr, thg, thc)
     }
@@ -2112,10 +2180,26 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
             let thr = SBTHB_R
             let thg = SBTHB_G
             let thc = SBTHB_B
-            if se_sb_grabbed(dprev, niubee.runtime.SE_PANE_TIMELINE) {
+            let grabbed = se_sb_grabbed(dprev, niubee.runtime.SE_PANE_TIMELINE)
+            if grabbed {
                 thr = SBGRB_R
                 thg = SBGRB_G
                 thc = SBGRB_B
+                // Ghost track marker (part 37): a faint SBGH tick across the
+                // track at the GRAB-ORIGIN thumb-y - the baseline offset
+                // (dprev.sb_base) fed through THIS pane's core thumb-y getter
+                // (the SAME se_tl_thumb_y the resting thumb rides, at the
+                // captured base instead of the live scroll). Painted BEFORE the
+                // thumb rect below (UNDER it): the tick is concealed while the
+                // thumb still sits AT the origin (drag-start) and is revealed in
+                // the track the moment the thumb moves away - the origin-relative
+                // displacement read. The timeline track is SE_TL_SB_W wide (the
+                // 4px flush form - the tick spans the same column). Painting
+                // UNDER (not over) the thumb keeps the R156 grab-highlight witness
+                // byte-identical. END/CANCEL clears dprev and the tick dies with
+                // the tint.
+                let ghy = niubee.runtime.se_tl_thumb_y(nrows, dprev.sb_base, lay)
+                niubee.runtime.fb_fill_rect(mut fb, sbx, ghy, niubee.runtime.SE_TL_SB_W, SBGH_H, SBGH_R, SBGH_G, SBGH_B)
             }
             niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TL_SB_W, thb, thr, thg, thc)
         }

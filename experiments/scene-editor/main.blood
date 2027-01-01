@@ -4822,7 +4822,7 @@ fn se_drg_preview(d: DragState) -> SeDragPreview {
     // Part 36: `pane` defaults to SE_PANE_COUNT - the fail-closed sentinel
     // (out of every bar's pane range), so no bar paint ever matches an
     // un-captured preview; only the SBTHUMB arm below sets it.
-    let p = SeDragPreview { active: false, kind: SE_DRAG_KIND_NONE, pane: niubee.runtime.SE_PANE_COUNT, blend_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, key_t: 0.0f32, side: SE_HEDIT_SIDE_OUT, p_dx: 0.0f32, p_dy: 0.0f32, p_key_t: 0.0f32, clip_i: 0u64, trk_i: 0u64 }
+    let p = SeDragPreview { active: false, kind: SE_DRAG_KIND_NONE, pane: niubee.runtime.SE_PANE_COUNT, sb_base: 0u64, blend_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, key_t: 0.0f32, side: SE_HEDIT_SIDE_OUT, p_dx: 0.0f32, p_dy: 0.0f32, p_key_t: 0.0f32, clip_i: 0u64, trk_i: 0u64 }
     if d.active && (d.kind == SE_DRAG_KIND_BLENDEDGE || d.kind == SE_DRAG_KIND_BLENDBODY) {
         p.active = true
         p.kind = d.kind
@@ -4867,9 +4867,17 @@ fn se_drg_preview(d: DragState) -> SeDragPreview {
         // thumbs mid-drag - stays byte-identical. No provisional-value
         // payload: the scroll offset itself rides the app's scroll mirrors
         // (the live-scroll feedback R155 landed), not this struct.
+        // Part 37 (the ghost track marker): `sb_base` carries the GRAB-ORIGIN
+        // baseline scroll offset (DragState.base, captured at START) so the
+        // three bar paints can place the faint origin tick through their own
+        // core thumb-y getter (render.blood's SBGH paint, gated by the SAME
+        // se_sb_grabbed triple predicate). It is PURE view state too - the
+        // live scroll still rides the app's mirrors; sb_base only anchors the
+        // ghost to where the thumb was grabbed from.
         p.active = true
         p.kind = d.kind
         p.pane = d.pane
+        p.sb_base = d.base
     }
     return p
 }
@@ -6062,6 +6070,69 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             let pv = se_play_view(eui.play)
             let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
+            let kind = scene.step_with(st, mut sh, text, draw)
+            let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+            st.frames += 1u64
+            i = i + 1u64
+            continue
+        }
+        // Drag CANCEL (Arc D deepening part 37): the headless witness for the
+        // drag-lifecycle CANCEL path - the gesture-ending twin of dragup that
+        // the engine raises when a grip is revoked rather than released. THE
+        // CHANNEL FINDING: pkg/ui's DragKind.Cancel arises INSIDE the compiled
+        // drag-grip machinery (a grip epoch/window revocation); there is NO
+        // EV_CANCEL HostEvent (the wire vocabulary stops at EV_KEY_UP = 18)
+        // and NO input sequence the injection hooks can synthesize to make the
+        // engine emit it. So this hook injects at the DISPATCH boundary: it
+        // calls se_run_cmd with op = SE_APP_DRAG_CANCEL - the EXACT arm the
+        // real Cancel reaches through st_push_act -> drain_acts -> se_run_cmd
+        // (the act plumbing above it is mechanical; the dispatch arm is the
+        // witnessed layer: drg_reset clears the gesture, the R156 tint and the
+        // part-37 ghost marker die with it on the very next frame). Form:
+        // `dragcancel <x> <y>` - EXACTLY 3 tokens, coordinates bounds-gated
+        // fail-closed like the fine-grained drag forms. The point rides the
+        // command's num/py slots (the CANCEL arm itself ignores them - it only
+        // resets - but the shape stays uniform with the drag family). A CANCEL
+        // with NO live gesture is a silent no-op (the dispatch's inactive-gesture
+        // arm), never a refusal.
+        if se_has_prefix(line, "dragcancel ") {
+            let toks = se_inject_split(line)
+            if toks.len() != 3u64 {
+                say("[se] badline line=${i} text=${line}\n")?
+                fails = fails + 1u64
+                i = i + 1u64
+                continue
+            }
+            let cx_opt: Option<u64> = try { .Some(std.num.parse_u64(toks[1])?) } catch { _ => .None }
+            let cy_opt: Option<u64> = try { .Some(std.num.parse_u64(toks[2])?) } catch { _ => .None }
+            let bad = false
+            if cx_opt.is_none() || cy_opt.is_none() { bad = true }
+            let cx0 = cx_opt ?? 0u64
+            let cy0 = cy_opt ?? 0u64
+            if !bad && (cx0 >= SE_WIN_W || cy0 >= SE_WIN_H) { bad = true }
+            if bad {
+                say("[se] badline line=${i} text=${line}\n")?
+                fails = fails + 1u64
+                i = i + 1u64
+                continue
+            }
+            // Dispatch the CANCEL through the SAME se_run_cmd entry the act
+            // drain rides (the grammar path's shape: one command, one sync,
+            // one render+present frame).
+            let ccmd = niubee.runtime.SeCommand { op: SE_APP_DRAG_CANCEL, a: "".clone(), b: "".clone(), num: cx0.to_f32(), py: cy0.to_f32(), pz: 0.0f32 }
+            let crc = se_run_cmd(mut sess, ccmd, mut meshes, mut eui)?
+            st.lay = eui.layout
+            st_sync(mut st, sess)
+            st_sync_sb(mut st, sess, eui)
+            if crc != niubee.runtime.SE_OK {
+                say("[se] refused line=${i} op=dragcancel rc=${crc}\n")?
+                fails = fails + 1u64
+            } else {
+                say("[se] ok line=${i} op=dragcancel\n")?
+            }
+            let pv = se_play_view(eui.play)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT dragcancel".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())

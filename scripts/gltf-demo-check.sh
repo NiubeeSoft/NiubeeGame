@@ -973,6 +973,30 @@ MIPEOF
 [ "$MIPFD" -gt 0 ] || { echo "FAIL: NEAREST and LINEAR across-levels frames identical (framediff $MIPFD - mipmapFilter inert?)"; exit 1; }
 grep -q "\[gdg\] mip-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg mipmap determinism"; exit 1; }
 grep -q "\[gdg\] mip-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg mipmap suite not green"; exit 1; }
+# ---- Arc C/A seam (post-R156 hostmip SECOND consumer): GPU-lane SLOT-LANE MIPMAP witnesses ----
+# R156 closed the mipmap seam for the BASE atlas; this closes it for the SLOT
+# textures: nh3d_set_slot_texture_mips_3d uploads ONE per-kind slot texture
+# WITH its full chain (the upload core lives ONCE in render3d_common.c - the
+# entry delegates to nh3d_upload_atlas_chain), which makes the part-13 slot
+# sampler pair's mipmapFilter MEANINGFUL on the slot bindings. Witnesses:
+# slotmip-import (the UV scene's EMI slot record carries six floor-halving
+# levels 32x32..1x1 - element-wise byte counts, EXACT); slotmip-upload (the
+# real concatenated chain through the NEW slot entry: rc 0 + the 21844-byte
+# payload + 7 levels - EXACT arithmetic); slotmip-lod (the EMI-unlit carrier:
+# BLACK albedo zeroes the atlas term, so out = emission x emi_texel = the EMI
+# texel EXACTLY; the minified quad samples level 3 YELLOW under the 9984 slot-
+# sampler bridge, while the UNCHANGED single-level slot setter reads level 0
+# RED under the SAME enums - the frames DIFFER, a dropped chain upload
+# collapses them identical). The rejection battery + the nlevels-1 neutrality
+# twin live in host-depth-check.sh's SECTION SMI. The standing [gdg] lines
+# above stay BYTE-IDENTICAL (additive-only greps).
+grep -q "\[gdg\] slotmip-import=true dims=64x64 mips=6" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot-mip import-side chain shape (the EMI slot texture carries six floor-halving levels)"; exit 1; }
+grep -q "\[gdg\] slotmip-upload=true rc=0 bytes=21844 levels=7" "$WORK/gpu.out" || { echo "FAIL: GPU leg real-chain slot upload (rc / 21844-byte payload / 7 levels)"; exit 1; }
+grep -q "\[gdg\] slotmip-lod=true probe=(255,255,0) probe2=(255,255,0) ctrl=(255,0,0)" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot LOD-selection exact oracle (level 3 YELLOW minified / level 0 RED single-level control)"; exit 1; }
+SLODFD=$(sed -nE 's/^\[gdg\] slotmip-lod=true.*framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$SLODFD" ] || { echo "FAIL: slotmip-lod framediff line missing"; exit 1; }
+[ "$SLODFD" -gt 0 ] || { echo "FAIL: slot chain frame collapsed onto the single-level control (framediff $SLODFD - slot levels not consumed?)"; exit 1; }
+grep -q "\[gdg\] slotmip-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg slot-mip suite not green"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det + ARC-C-PART-20 CASCADE+UV1 COMPOSITION witnesses: disc-shadow-footprint/spots/gate-inert-white/det + ARC-C-PART-21 USER+UV1 PRELUDE-CONTRACT witnesses: default-red/route-blue/parity-byte-identical/gate-inert-white/det)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det + ARC-C-PART-20 CASCADE+UV1 COMPOSITION witnesses: disc-shadow-footprint/spots/gate-inert-white/det + ARC-C-PART-21 USER+UV1 PRELUDE-CONTRACT witnesses: default-red/route-blue/parity-byte-identical/gate-inert-white/det + ARC-C/A-SLOTMIP slot-lane mipmap witnesses: import/upload/lod-exact-oracle)"

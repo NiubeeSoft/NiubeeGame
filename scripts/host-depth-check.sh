@@ -2743,6 +2743,11 @@ extern int nh_draw_mesh_tan_3d(const float *verts, uint64_t nv, const uint16_t *
 extern int nh3d_set_material_nrm_scale_3d(float scale);
 extern int nh3d_set_slot_texture_3d(int kind, const uint8_t *px, int w, int h);
 extern int nh3d_clear_slot_texture_3d(int kind);
+// Arc C/A seam (post-R156 hostmip, SECOND consumer): the SLOT-LANE FULL
+// mipmap-chain setter wrapper (the per-kind sibling of nh3d_set_slot_texture_3d
+// whose texture carries mipLevelCount = nlevels; the concatenated-chain
+// payload shape mirrors nh_upload_atlas_mips).
+extern int nh3d_set_slot_texture_mips_3d(int kind, const uint8_t *px, size_t px_len, int w, int h, int nlevels);
 // Arc C part 13: the GPU-lane SAMPLER setters (per-texture sampler objects
 // from the stored glTF enums; the core lives in render3d_common.c).
 extern int nh3d_set_atlas_sampler_3d(int wrap_s, int wrap_t, int min_filter, int mag_filter);
@@ -14904,6 +14909,195 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_unlit_3d(0) == 0, "MI5 unlit off restore rc");
     CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MI5 emission zero restore rc");
     CHECK(nh3d_error_gen() == migen0, "MI error counter unchanged across the whole section");
+
+    // SECTION SMI (Arc C/A seam / post-R156 hostmip SECOND consumer): HOST
+    // SLOT-LANE MIPMAP CHAIN consumption - R156 closed the mipmap seam for
+    // the BASE atlas (SECTION MI); this section closes it for the SLOT
+    // textures: nh3d_set_slot_texture_mips_3d uploads ONE per-kind slot
+    // texture WITH its full chain (level 0 + the generated levels in ONE
+    // multi-level texture, mipLevelCount = nlevels), which makes the part-13
+    // SLOT sampler pair's mipmapFilter MEANINGFUL on the slot bindings (it
+    // was probe-measured INERT on the single-level textures
+    // nh3d_set_slot_texture_3d uploads). UPLOAD CORE REUSE: the entry
+    // delegates to nh3d_upload_atlas_chain (the R156 core) - the chain
+    // implementation lives ONCE in the shared C layer. CARRIER: EMI under
+    // UNLIT with BLACK albedo + WHITE emission -> out = emv = emission x
+    // emi_texel = the EMI texel EXACTLY (the unlit early return sits before
+    // the shadow sample AND the ambient term; the black albedo zeroes the
+    // atlas term - the atlas content is IRRELEVANT; the SA-section carrier
+    // discipline extended to the slot lane). SCENE: the SAME clip-space quads
+    // as SECTION MI (miq8: UVs span [0, 8] -> LOD = 3.0 EXACT; miq325:
+    // ~9.51 texels/px -> LOD ~= 3.25 fractional) under the standing identity
+    // view-proj. ORACLE DESIGN: the SAME HAND-BUILT SOLID-COLOR chains as
+    // SECTION MI (mich_a: 64 RED / 32 GREEN / 16 BLUE / 8 YELLOW; mich_b:
+    // 64 RED / 32 GREEN / 16 BLUE / 8 BLACK / 4 WHITE) - any within-level
+    // tap returns the level's own color, so every oracle is convention-
+    // independent. ORDERING: the slot-texture setter swaps the view AND
+    // rebuilds every live capturing group (the rebind helpers read the views
+    // LIVE), and the slot-sampler setter rebuilds again - BOTH entries force
+    // the rebuild (unlike nh_upload_atlas_mips, which does NOT rebuild the
+    // 3D lane); the sampler bridge still follows the upload for explicitness.
+    // Runs AFTER SECTION MI (which restores the standing atlas); terminal
+    // hygiene restores the slot state + material defaults.
+    int smigen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    CHECK(nh3d_shadow_set_light_3d(madeflight) == 0, "SMI0 shadow light reset rc");
+    CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "SMI0 material (BLACK albedo) rc");
+    CHECK(nh3d_set_material_emission_3d(1.0f, 1.0f, 1.0f) == 0, "SMI0 emission WHITE rc");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "SMI0 unlit ON (the witness carrier) rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SMI0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SMI0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SMI0 occ strength default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "SMI0 slot MR clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "SMI0 slot NRM clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "SMI0 slot OCC clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SMI0 slot EMI clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(3) == 0, "SMI0 slot EMI sampler clear rc");
+    // SMI1. EMI CHAIN UPLOAD + EXACT LOD SELECTION (the crux): the 4-level
+    // chain uploads into the EMI slot (kind 3; rc 0); the 9984 slot-sampler
+    // bridge (NEAREST_MIPMAP_NEAREST -> the (Nearest, Nearest) pair) selects
+    // level 3 at EVERY pixel of the LOD-3.0 quad -> the probes read YELLOW
+    // (255,255,0) EXACTLY (BGRA byte order: B=0 G=255 R=255). The frame ALSO
+    // proves the per-kind VIEW SWAP + the 12-site rebuild landed (without
+    // the swap/rebuild the group would still capture the white-default view
+    // -> the frame would read WHITE (255,255,255), not YELLOW). Probe
+    // placement >= 4px inside the edges (the MI-section convention).
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, sizeof(mich_a), 64, 64, 4) == 0, "SMI1 EMI chain upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(3, 10497, 33071, 9984, 9985) == 0, "SMI1 EMI sampler bridge rc");
+    static uint8_t smfr1[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq8) == 0, "SMI1 draw rc");
+        CHECK(nh_composite() == 0, "SMI1 composite");
+        CHECK(nh_copy_pixels(smfr1, (size_t)(W * H * 4)) == 0, "SMI1 copy");
+        CHECK(UPXC(smfr1, 4, 4, 2) == 255 && UPXC(smfr1, 4, 4, 1) == 255 && UPXC(smfr1, 4, 4, 0) == 0 &&
+              UPXC(smfr1, 32, 32, 2) == 255 && UPXC(smfr1, 32, 32, 1) == 255 && UPXC(smfr1, 32, 32, 0) == 0 &&
+              UPXC(smfr1, 59, 59, 2) == 255 && UPXC(smfr1, 59, 59, 1) == 255 && UPXC(smfr1, 59, 59, 0) == 0,
+              "SMI1 LOD-selection EXACT: the minified region samples EMI level 3 YELLOW (not level 0)");
+    }
+    // SMI1 CONTROL (the neutrality twin): level 0 ALONE through the UNCHANGED
+    // single-level slot setter under the SAME sampler enums - mipLevelCount 1
+    // -> the mipmapFilter/minFilter are INERT (the part-13 P0 mip-inert probe
+    // mirrored) -> the probes read RED (255,0,0) EXACTLY; the two frames
+    // DIFFER (the teeth: a dropped chain upload collapses them identical).
+    CHECK(nh3d_set_slot_texture_3d(3, mich_l0, 64, 64) == 0, "SMI1 control single-level slot rc");
+    CHECK(nh3d_set_slot_sampler_3d(3, 10497, 33071, 9984, 9985) == 0, "SMI1 control sampler rc");
+    static uint8_t smfr1c[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq8) == 0, "SMI1 control draw rc");
+        CHECK(nh_composite() == 0, "SMI1 control composite");
+        CHECK(nh_copy_pixels(smfr1c, (size_t)(W * H * 4)) == 0, "SMI1 control copy");
+        CHECK(UPXC(smfr1c, 4, 4, 2) == 255 && UPXC(smfr1c, 4, 4, 1) == 0 && UPXC(smfr1c, 4, 4, 0) == 0 &&
+              UPXC(smfr1c, 32, 32, 2) == 255 && UPXC(smfr1c, 32, 32, 1) == 0 && UPXC(smfr1c, 32, 32, 0) == 0 &&
+              UPXC(smfr1c, 59, 59, 2) == 255 && UPXC(smfr1c, 59, 59, 1) == 0 && UPXC(smfr1c, 59, 59, 0) == 0,
+              "SMI1 control TEETH: single-level slot reads level 0 RED under the SAME mipmap enums (inertness)");
+        int smi1d = 0;
+        for (size_t k = 0; k < sizeof(smfr1); k++) { if (smfr1[k] != smfr1c[k]) smi1d++; }
+        printf("[hdcheck] SMI1 chain-vs-single framediff=%d\n", smi1d);
+        CHECK(smi1d > 0, "SMI1 the chain frame DIFFERS from the single-level control (slot levels consumed)");
+    }
+    // SMI2. PAIR DISCRIMINATION on the SLOT lane (the mipmapFilter is
+    // consumed): chain B (5 levels; L3 BLACK / L4 WHITE) + the LOD~=3.25
+    // quad. Under 9984 (NEAREST across levels) the selection rounds to level
+    // 3 -> BLACK (0,0,0) EXACTLY; under 9987 (LINEAR across levels) the
+    // probe BLENDS levels 3/4 by the fractional weight -> strictly
+    // INTERMEDIATE (neither endpoint; the exact blend byte carries the
+    // backend's convention - the band is the convention-independent claim,
+    // the MI2 discipline mirrored). The two frames DIFFER (the teeth: a
+    // broken pair mapping collapses them identical).
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_b, sizeof(mich_b), 64, 64, 5) == 0, "SMI2 chain upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(3, 10497, 33071, 9984, 9985) == 0, "SMI2 nearest bridge rc");
+    static uint8_t smfr2n[W * H * 4], smfr2l[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq325) == 0, "SMI2 nearest draw rc");
+        CHECK(nh_composite() == 0, "SMI2 nearest composite");
+        CHECK(nh_copy_pixels(smfr2n, (size_t)(W * H * 4)) == 0, "SMI2 nearest copy");
+        CHECK(UPXC(smfr2n, 4, 4, 2) == 0 && UPXC(smfr2n, 4, 4, 1) == 0 && UPXC(smfr2n, 4, 4, 0) == 0 &&
+              UPXC(smfr2n, 32, 32, 2) == 0 && UPXC(smfr2n, 32, 32, 1) == 0 && UPXC(smfr2n, 32, 32, 0) == 0 &&
+              UPXC(smfr2n, 59, 59, 2) == 0 && UPXC(smfr2n, 59, 59, 1) == 0 && UPXC(smfr2n, 59, 59, 0) == 0,
+              "SMI2 NEAREST-across-levels EXACT: fractional LOD 3.25 rounds to level 3 BLACK");
+    }
+    {
+        CHECK(nh3d_set_slot_sampler_3d(3, 10497, 33071, 9987, 9985) == 0, "SMI2 linear bridge rc");
+        CHECK(MI_DRAW(miq325) == 0, "SMI2 linear draw rc");
+        CHECK(nh_composite() == 0, "SMI2 linear composite");
+        CHECK(nh_copy_pixels(smfr2l, (size_t)(W * H * 4)) == 0, "SMI2 linear copy");
+        int smi2int = 1;
+        for (int y = 4; y <= 59; y += 1) {
+            for (int x = 4; x <= 59; x += 1) {
+                uint8_t rr = UPXC(smfr2l, x, y, 2);
+                uint8_t gg = UPXC(smfr2l, x, y, 1);
+                if (rr == 0 || rr == 255 || gg == 0 || gg == 255) { smi2int = 0; }
+            }
+        }
+        CHECK(smi2int, "SMI2 LINEAR-across-levels: every interior pixel STRICTLY INTERMEDIATE (the blend is real, not an endpoint)");
+        int smi2d = 0;
+        for (size_t k = 0; k < sizeof(smfr2n); k++) { if (smfr2n[k] != smfr2l[k]) smi2d++; }
+        printf("[hdcheck] SMI2 nearest-vs-linear framediff=%d linear-center=(%d,%d,%d)\n",
+               smi2d, UPXC(smfr2l, 32, 32, 2), UPXC(smfr2l, 32, 32, 1), UPXC(smfr2l, 32, 32, 0));
+        CHECK(smi2d > 0, "SMI2 the NEAREST frame DIFFERS from the LINEAR frame (slot mipmapFilter consumed)");
+    }
+    // SMI3. REJECTION BATTERY (fail-closed BEFORE any GPU work; the counter
+    // must not move): NULL px / unknown kind / negative kind / zero width /
+    // negative height / nlevels 0 / negative nlevels / nlevels over the cap /
+    // a chain that cannot halve far enough (1-px axis; over-deep count) /
+    // short payload / long payload / the u32-domain overflow guard. Each
+    // refusal returns rc 1 with NO state mutation (the counter check covers
+    // the window; SMI4's re-upload + redraw covers the behavioral side).
+    int smgref = nh3d_error_gen();
+    CHECK(nh3d_set_slot_texture_mips_3d(3, NULL, 21760, 64, 64, 4) == 1, "SMI3 NULL px refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(4, mich_a, sizeof(mich_a), 64, 64, 4) == 1, "SMI3 unknown kind 4 refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(-1, mich_a, sizeof(mich_a), 64, 64, 4) == 1, "SMI3 negative kind refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, sizeof(mich_a), 0, 64, 4) == 1, "SMI3 zero width refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, sizeof(mich_a), 64, -1, 4) == 1, "SMI3 negative height refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, sizeof(mich_a), 64, 64, 0) == 1, "SMI3 nlevels 0 refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, sizeof(mich_a), 64, 64, -1) == 1, "SMI3 negative nlevels refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, sizeof(mich_a), 64, 64, 33) == 1, "SMI3 nlevels over cap refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_tiny, 256, 1, 64, 2) == 1, "SMI3 unhalvable chain (1-px axis) refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, sizeof(mich_a), 64, 64, 8) == 1, "SMI3 over-deep chain (8 levels on 64px) refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, 21759, 64, 64, 4) == 1, "SMI3 short payload refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, 21761, 64, 64, 4) == 1, "SMI3 long payload refused");
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, sizeof(mich_a), 0x10000000, 0x10000000, 1) == 1, "SMI3 u32-domain overflow refused");
+    CHECK(nh3d_error_gen() == smgref, "SMI3 refusals left the error counter unchanged");
+    // SMI4. DETERMINISM + NEUTRALITY-BY-CONSTRUCTION: re-upload chain A +
+    // re-bridge + redraw BYTE-IDENTICAL to SMI1's frame (no state drift
+    // across the battery); then nlevels == 1 over the level-0 slice ONLY
+    // (16384 bytes) uploads through the SAME entry and renders BYTE-
+    // IDENTICALLY to the SMI1 control (the degenerate single-level shape IS
+    // the legacy nh3d_set_slot_texture_3d shape - neutrality by
+    // construction, the MI4 atlas-lane result mirrored on the slot lane).
+    CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, sizeof(mich_a), 64, 64, 4) == 0, "SMI4 chain re-upload rc");
+    CHECK(nh3d_set_slot_sampler_3d(3, 10497, 33071, 9984, 9985) == 0, "SMI4 sampler re-bridge rc");
+    static uint8_t smfr4[W * H * 4];
+    {
+        CHECK(MI_DRAW(miq8) == 0, "SMI4 draw rc");
+        CHECK(nh_composite() == 0, "SMI4 composite");
+        CHECK(nh_copy_pixels(smfr4, (size_t)(W * H * 4)) == 0, "SMI4 copy");
+        int smi4d = 0;
+        for (size_t k = 0; k < sizeof(smfr1); k++) { if (smfr1[k] != smfr4[k]) smi4d++; }
+        printf("[hdcheck] SMI4 determinism framediff=%d\n", smi4d);
+        CHECK(smi4d == 0, "SMI4 determinism: re-upload + re-draw BYTE-IDENTICAL to SMI1");
+    }
+    {
+        CHECK(nh3d_set_slot_texture_mips_3d(3, mich_a, 64 * 64 * 4, 64, 64, 1) == 0, "SMI4 nlevels-1 upload rc");
+        CHECK(nh3d_set_slot_sampler_3d(3, 10497, 33071, 9984, 9985) == 0, "SMI4 nlevels-1 sampler rc");
+        CHECK(MI_DRAW(miq8) == 0, "SMI4 nlevels-1 draw rc");
+        CHECK(nh_composite() == 0, "SMI4 nlevels-1 composite");
+        CHECK(nh_copy_pixels(smfr4, (size_t)(W * H * 4)) == 0, "SMI4 nlevels-1 copy");
+        int smi4n = 0;
+        for (size_t k = 0; k < sizeof(smfr1c); k++) { if (smfr1c[k] != smfr4[k]) smi4n++; }
+        printf("[hdcheck] SMI4 nlevels-1-vs-control framediff=%d\n", smi4n);
+        CHECK(smi4n == 0, "SMI4 NEUTRALITY: nlevels-1 through the chain entry == the legacy single-level slot frame BYTE-IDENTICALLY");
+    }
+    // SMI5. RESTORE HYGIENE: the EMI slot texture + sampler override clear
+    // (white default + host-owned sampler back) + the standing material
+    // defaults (unlit OFF, white albedo, zero emission) + the counter STILL
+    // at the SMI0 baseline.
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "SMI5 EMI clear rc");
+    CHECK(nh3d_clear_slot_sampler_3d(3) == 0, "SMI5 EMI sampler clear rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "SMI5 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "SMI5 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "SMI5 unlit off restore rc");
+    CHECK(nh3d_error_gen() == smigen0, "SMI error counter unchanged across the whole section");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
