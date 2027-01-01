@@ -1,0 +1,446 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the Arc B deepening part 61 slice: the convex-
+// hull Phase-3 MINIMAL VERTICAL SLICE - an imported mesh (hull_of_mesh) acting
+// as a STATIC collider (rigid_add_hull_static) against ONE dynamic sphere
+// (kind 11, RB_KIND_HULL_SPHERE) through the existing frozen solver lane.
+// Coverage:
+//   - END-TO-END REST + PARITY: a sphere dropped onto a hull_of_mesh cube
+//     hull rests at the AABB-static control's rest height (element-wise
+//     closeness - the two lanes compute the same axis-aligned-top-face
+//     geometry through different expression forms, so bit-identity is NOT
+//     claimed, only physical equivalence within a measured margin).
+//   - BOUNCE DISSIPATION: restitution off a hull static decays across apexes
+//     inside the closed-form-derived bands.
+//   - CCD: the thin hull's extent feeds rb_ccd_min_feature - the substep gate
+//     engages at the CAP for a fast sphere (without the hull contribution it
+//     would read 6, with it 64: the reading discriminates the two).
+//   - SERIALIZATION: double-run identity + snapshot/restore round-trip carry
+//     the hull-static lane element-wise (rigid_states_equal compares it);
+//     rigid_state_vec APPENDS exactly eight lossy-fingerprint lanes per hull
+//     static (the conditional-append pattern - hull-less worlds keep the
+//     pinned layout byte-identically).
+//   - FAIL-CLOSED ADD: degenerate records + capacity overflow refuse.
+//   - GATE SOUNDNESS: an overlapping-AABB-but-separated sphere builds NO
+//     contact (the kernel is the authority behind the broadphase); an INSIDE
+//     sphere takes the escape path (depth > 0 -> contact -> position push).
+//   - SLEEP: a sphere resting on a hull static falls asleep through the
+//     kind-11 had_contact lane and wakes on impulse.
+//   - KINEMATIC PARITY: a kinematic sphere passes through hull statics
+//     bit-identically to AABB statics (zero-share structural).
+//   - SCOPE PIN: box bodies build NO kind-11 contacts (sphere-only partner
+//     in this slice - honest scope, not a silent gap).
+//   - NEUTRALITY CONTROL: a far-away hull static leaves stepping BIT-IDENTICAL
+//     to the hull-less control (the additive-by-construction mandate pinned
+//     in-suite, complementing the repo-wide demo byte-diff).
+// ============================================================================
+
+const RHT_DT: f32 = 1.0f32 / 60.0f32
+
+/// Zero face for hand-built degenerate hull records (mirrors convex_hull.blood's
+/// private HULL_FACE_ZERO; the test file cannot see that const).
+const RHT_FACE_ZERO: HullFace = HullFace {
+    n: v3(0.0f32, 0.0f32, 0.0f32),
+    d: 0.0f32,
+    ia: 0u64,
+    ib: 0u64,
+    ic: 0u64,
+}
+
+fn rht_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn rht_grav() -> Vec3 {
+    return v3(0.0f32, -9.8f32, 0.0f32)
+}
+
+/// The unit-cube hull via the IMPORT seam (mesh_cube -> hull_of_mesh): the
+/// slice's whole point is that an imported mesh becomes a collider.
+fn rht_cube_hull() -> ConvexHull {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let ho = hull_of_mesh(m)
+    assert ho.is_some()
+    if ho is .Some(got) { return got }
+    // Unreachable (asserted above); fail-safe dummy keeps the return total.
+    return ConvexHull { pts: [v3(0.0f32, 0.0f32, 0.0f32); 256], pt_n: 0u64, faces: [RHT_FACE_ZERO; 512], face_n: 0u64 }
+}
+
+fn rht_add_cube_hull(mut w: RigidWorld) {
+    let h = rht_cube_hull()
+    assert rigid_add_hull_static(mut w, h)
+}
+
+test "rigid hull: hull_of_mesh cube static stops a dropping sphere at the AABB-control rest height" {
+    // Hull lane: the imported-mesh collider.
+    let w = rigid_world_new()
+    rht_add_cube_hull(mut w)
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let contact_seen = false
+    let t = 0u64
+    while t < 240u64 {
+        rigid_step(mut w, RHT_DT, rht_grav())
+        if w.last_contacts > 0u64 { contact_seen = true }
+        t = t + 1u64
+    }
+    assert contact_seen
+    let b = w.bodies[0]
+    // Rest band: hull top face y = 1 + radius 0.5, slop 0.01 -> center y
+    // in [1.47, 1.52]; the vertical drop stays exactly on the axis (the
+    // kernel's n.x/n.z are 0*inv = exact zeros -> zero tangential push).
+    assert rht_close(b.pos.y, 1.495f32, 0.03f32)
+    assert b.pos.x == 0.0f32 && b.pos.z == 0.0f32
+    assert std.f32.abs(b.lin_vel.x) < 0.05f32 && std.f32.abs(b.lin_vel.y) < 0.05f32 && std.f32.abs(b.lin_vel.z) < 0.05f32
+    // Control lane: the SAME scene with the equivalent AABB static (kind 2,
+    // the frozen lane). Parity: element-wise closeness - the hull kernel and
+    // rb_sphere_aabb_pen compute the same axis-aligned-top-face geometry
+    // through different expression forms (division vs reciprocal multiply),
+    // so bit-identity is NOT claimed; the trajectories must agree physically.
+    let w2 = rigid_world_new()
+    assert rigid_add_static(mut w2, AABB3 { min: v3(-1.0f32, -1.0f32, -1.0f32), max: v3(1.0f32, 1.0f32, 1.0f32) })
+    assert rigid_add_sphere(mut w2, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 240u64 {
+        rigid_step(mut w2, RHT_DT, rht_grav())
+        t2 = t2 + 1u64
+    }
+    let b2 = w2.bodies[0]
+    assert rht_close(b.pos.y, b2.pos.y, 1.0e-3f32)
+    assert rht_close(b.pos.x, b2.pos.x, 1.0e-3f32)
+    assert rht_close(b.pos.z, b2.pos.z, 1.0e-3f32)
+    assert rht_close(b.lin_vel.x, b2.lin_vel.x, 1.0e-3f32)
+    assert rht_close(b.lin_vel.y, b2.lin_vel.y, 1.0e-3f32)
+    assert rht_close(b.lin_vel.z, b2.lin_vel.z, 1.0e-3f32)
+    assert w.tick == w2.tick
+}
+
+test "rigid hull: restitution bounce off a hull static dissipates across apexes" {
+    let w = rigid_world_new()
+    // ENGINE-WIDE STATIC-CONTACT CONVENTION (pinned here for the record):
+    // static contacts take the WORLD-level static_restitution/static_friction
+    // pair - the body's own restitution applies to DYNAMIC pairs only (the
+    // frozen solver's kind!=0 branch; kinds 1/2/4/5/7/8 all follow it). Kind
+    // 11 inherits the convention through the frozen lane, so the bounce
+    // needs the world knob set (the body value rides along harmlessly).
+    w.static_restitution = 0.6f32
+    rht_add_cube_hull(mut w)
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.6f32, 0.0f32, 1.0f32)
+    let t0 = 0u64
+    let found = false
+    let apex1 = 0.0f32
+    let apex2 = 0.0f32
+    let t = 0u64
+    while t < 130u64 {
+        rigid_step(mut w, RHT_DT, rht_grav())
+        let y = w.bodies[0].pos.y
+        if (!found) && (w.last_contacts > 0u64) {
+            t0 = t
+            found = true
+        }
+        if found {
+            let rel = t - t0
+            if (rel <= 40u64) && (y > apex1) { apex1 = y }
+            if (rel > 40u64) && (rel <= 90u64) && (y > apex2) { apex2 = y }
+        }
+        t = t + 1u64
+    }
+    assert found
+    // Closed-form derivation: impact speed ~5.4 (fall 1.5), e_pair = 0.6
+    // (static_restitution 0 -> body restitution wins), rebound ~3.2 ->
+    // rise ~0.53 -> apex1 ~2.03; apex2 ~ 1.5 + 0.6^2*0.53 ~ 1.69. The bands
+    // carry the discretization margin; scheme-level bugs deviate by O(dt).
+    assert apex1 > 1.75f32 && apex1 < 2.35f32
+    assert apex2 < apex1 - 0.1f32
+    assert apex2 > 1.5f32
+}
+
+test "rigid hull: CCD substep gate engages at cap because the thin hull feeds min_feature" {
+    let w = rigid_world_new()
+    // Thin slab hull: extents (4, 0.1, 4) - the 0.1 y-extent is the tunnel
+    // target that drives the CCD budget.
+    let slab = mesh_box_tile(v3(0.0f32, 0.0f32, 0.0f32), 2.0f32, 0.05f32, 2.0f32, 0u64)
+    let ho = hull_of_mesh(slab)
+    assert ho.is_some()
+    if ho is .Some(h) {
+        assert rigid_add_hull_static(mut w, h)
+    }
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 20.0f32, 0.0f32), 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(0.0f32, -300.0f32, 0.0f32)
+    rigid_step(mut w, RHT_DT, rht_grav())
+    // Entry sweep ~5.0; hull min extent 0.1 -> budget 0.05 -> n = 101 -> CAP
+    // 64. WITHOUT the hull-extent contribution the min feature would be the
+    // sphere diameter 2.0 -> budget 1.0 -> n = 6: the cap reading
+    // discriminates the two (the tooth removes the hull scan and reads 6).
+    assert w.last_substeps == 64u64
+    let contact_seen = false
+    let t = 0u64
+    while t < 240u64 {
+        rigid_step(mut w, RHT_DT, rht_grav())
+        if w.last_contacts > 0u64 { contact_seen = true }
+        t = t + 1u64
+    }
+    assert contact_seen
+    let b = w.bodies[0]
+    // Contained: the sphere rests ON the slab (top y = 0.05 + r 1.0 - slop),
+    // never plummets through it.
+    assert b.pos.y > 0.5f32
+    assert rht_close(b.pos.y, 1.045f32, 0.06f32)
+}
+
+test "rigid hull: double-run identity and snapshot round-trip carry the hull-static lane element-wise" {
+    // Run A: 90 ticks, snapshot, 90 more (mid-bounce state: the world-level
+    // restitution drives static-contact bounce - the body value applies to
+    // dynamic pairs only - keeping the snapshot meaningful).
+    let wa = rigid_world_new()
+    wa.static_restitution = 0.4f32
+    rht_add_cube_hull(mut wa)
+    assert rigid_add_sphere(mut wa, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    let t = 0u64
+    while t < 90u64 {
+        rigid_step(mut wa, RHT_DT, rht_grav())
+        t = t + 1u64
+    }
+    let snap = rigid_snapshot(wa)
+    let t2 = 0u64
+    while t2 < 90u64 {
+        rigid_step(mut wa, RHT_DT, rht_grav())
+        t2 = t2 + 1u64
+    }
+    // Run B: fresh world, 90 ticks (DISCARDED by the restore), restore the
+    // snapshot, 90 more. states_equal compares EVERY lane incl. the new
+    // hull-static lane (a restore that dropped the hulls diverges loudly).
+    let wb = rigid_world_new()
+    wb.static_restitution = 0.4f32
+    rht_add_cube_hull(mut wb)
+    assert rigid_add_sphere(mut wb, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    let t3 = 0u64
+    while t3 < 90u64 {
+        rigid_step(mut wb, RHT_DT, rht_grav())
+        t3 = t3 + 1u64
+    }
+    rigid_restore(mut wb, snap)
+    let t4 = 0u64
+    while t4 < 90u64 {
+        rigid_step(mut wb, RHT_DT, rht_grav())
+        t4 = t4 + 1u64
+    }
+    assert rigid_states_equal(wa, wb)
+    // Run C: the uninterrupted double-run (determinism incl. the hull lane).
+    let wc = rigid_world_new()
+    wc.static_restitution = 0.4f32
+    rht_add_cube_hull(mut wc)
+    assert rigid_add_sphere(mut wc, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    let t5 = 0u64
+    while t5 < 180u64 {
+        rigid_step(mut wc, RHT_DT, rht_grav())
+        t5 = t5 + 1u64
+    }
+    assert rigid_states_equal(wa, wc)
+}
+
+test "rigid hull: state_vec appends exactly eight lanes per hull static and none otherwise" {
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let v0 = rigid_state_vec(w)
+    // Pinned layout: header 8 + sphere body 27 (no shape/damp lanes).
+    assert v0.len() == 35u64
+    rht_add_cube_hull(mut w)
+    let v1 = rigid_state_vec(w)
+    // Conditional append: +8 lanes per hull static (pt_n, face_n,
+    // milli(aabb.min.xyz), milli(aabb.max.xyz)) - hull-less worlds keep the
+    // pinned layout byte-identically.
+    assert v1.len() == 43u64
+    assert v1[35u64] == 8u64 // pt_n (the cube hull: 8 vertices)
+    assert v1[36u64] == 12u64 // face_n (the cube hull: 12 triangles on 6 planes)
+    assert v1[37u64] == 9999000u64 // milli(aabb.min.x) = -1.0
+    assert v1[38u64] == 9999000u64 // milli(aabb.min.y) = -1.0
+    assert v1[39u64] == 9999000u64 // milli(aabb.min.z) = -1.0
+    assert v1[40u64] == 10001000u64 // milli(aabb.max.x) = +1.0
+    assert v1[41u64] == 10001000u64 // milli(aabb.max.y) = +1.0
+    assert v1[42u64] == 10001000u64 // milli(aabb.max.z) = +1.0
+    // Prefix identity: the hull lanes append AFTER the pinned layout.
+    let i = 0u64
+    while i < 35u64 {
+        assert v1[i] == v0[i]
+        i = i + 1u64
+    }
+}
+
+test "rigid hull: add refuses degenerate hulls and capacity overflow" {
+    let w = rigid_world_new()
+    let bad_empty = ConvexHull { pts: [v3(0.0f32, 0.0f32, 0.0f32); 256], pt_n: 0u64, faces: [RHT_FACE_ZERO; 512], face_n: 0u64 }
+    assert !rigid_add_hull_static(mut w, bad_empty)
+    let bad_noface = ConvexHull { pts: [v3(0.0f32, 0.0f32, 0.0f32); 256], pt_n: 4u64, faces: [RHT_FACE_ZERO; 512], face_n: 0u64 }
+    assert !rigid_add_hull_static(mut w, bad_noface)
+    assert w.hull_statics.len() == 0u64
+    // Capacity: 16 accepted (RIGID_MAX_HULL_STATICS), the 17th refused.
+    let i = 0u64
+    while i < 17u64 {
+        let h = rht_cube_hull()
+        let ok = rigid_add_hull_static(mut w, h)
+        if i < 16u64 {
+            assert ok
+        } else {
+            assert !ok
+        }
+        i = i + 1u64
+    }
+    assert w.hull_statics.len() == 16u64
+    // The cached AABB is the hull's world bounds (precomputed at add time).
+    assert w.hull_statics[0u64].aabb.min.x == -1.0f32
+    assert w.hull_statics[0u64].aabb.max.y == 1.0f32
+}
+
+test "rigid hull: overlapping-AABB-but-separated sphere builds no kind-11 contact; inside sphere escapes" {
+    // Leg 1: sphere AABB overlaps the hull AABB on every axis, but the shapes
+    // are SEPARATED (corner-edge distance 0.0566 > r 0.05) -> the kernel is
+    // the authority behind the broadphase gate; overlap alone builds nothing.
+    let w = rigid_world_new()
+    rht_add_cube_hull(mut w)
+    assert rigid_add_sphere(mut w, 1u64, v3(1.04f32, 1.04f32, 0.0f32), 0.05f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    rigid_step(mut w, RHT_DT, v3(0.0f32, 0.0f32, 0.0f32))
+    assert w.last_contacts == 0u64
+    let b = w.bodies[0]
+    // Zero gravity + zero velocity: the integrator is a no-op -> bit-still.
+    assert b.pos.x == 1.04f32 && b.pos.y == 1.04f32 && b.pos.z == 0.0f32
+    // Leg 2: a sphere INSIDE the hull takes the escape path (contained
+    // branch: depth = r + plane_dist = 1.2 > 0 -> contact built; the position
+    // pass pushes it out along the shallowest face's normal).
+    let w2 = rigid_world_new()
+    rht_add_cube_hull(mut w2)
+    assert rigid_add_sphere(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.2f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    rigid_step(mut w2, RHT_DT, v3(0.0f32, 0.0f32, 0.0f32))
+    assert w2.last_contacts == 1u64
+    let b2 = w2.bodies[0]
+    let moved = std.f32.abs(b2.pos.x) + std.f32.abs(b2.pos.y) + std.f32.abs(b2.pos.z)
+    assert moved > 0.1f32
+}
+
+test "rigid hull: sphere resting on a hull static sleeps and wakes on impulse" {
+    let w = rigid_world_new()
+    rht_add_cube_hull(mut w)
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, RHT_DT, rht_grav())
+        t = t + 1u64
+    }
+    // The kind-11 had_contact marking feeds the sleep candidate gate exactly
+    // like kinds 1/2; the sphere's island is itself (kind 11 creates no
+    // island edge), so the shipped island policy qualifies it alone.
+    assert w.bodies[0].sleeping
+    assert w.bodies[0].sleep_ticks >= 8u64
+    // An explicit impulse wakes it (the frozen wake semantics).
+    assert rigid_apply_impulse(mut w, 1u64, v3(0.0f32, 1.5f32, 0.0f32))
+    assert !w.bodies[0].sleeping
+}
+
+test "rigid hull: kinematic sphere passes through hull statics exactly like AABB statics" {
+    // Hull lane: prescribed motion, zero-share contact response (the B10
+    // structural invariant extended to kind 11 - no solver code path changes).
+    let wa = rigid_world_new()
+    rht_add_cube_hull(mut wa)
+    assert rigid_add_sphere(mut wa, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wa, 1u64, true)
+    wa.bodies[0].lin_vel = v3(0.0f32, -2.0f32, 0.0f32)
+    let seen_a = false
+    let t = 0u64
+    while t < 60u64 {
+        rigid_step(mut wa, RHT_DT, rht_grav())
+        if wa.last_contacts > 0u64 { seen_a = true }
+        t = t + 1u64
+    }
+    // AABB control lane.
+    let wb = rigid_world_new()
+    assert rigid_add_static(mut wb, AABB3 { min: v3(-1.0f32, -1.0f32, -1.0f32), max: v3(1.0f32, 1.0f32, 1.0f32) })
+    assert rigid_add_sphere(mut wb, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wb, 1u64, true)
+    wb.bodies[0].lin_vel = v3(0.0f32, -2.0f32, 0.0f32)
+    let seen_b = false
+    let t2 = 0u64
+    while t2 < 60u64 {
+        rigid_step(mut wb, RHT_DT, rht_grav())
+        if wb.last_contacts > 0u64 { seen_b = true }
+        t2 = t2 + 1u64
+    }
+    // Contacts ARE detected in both lanes (the sphere sweeps the hull/AABB
+    // region) yet the mover is untouched: BIT-identical prescribed motion.
+    assert seen_a && seen_b
+    let ba = wa.bodies[0]
+    let bb = wb.bodies[0]
+    assert ba.pos.x == bb.pos.x && ba.pos.y == bb.pos.y && ba.pos.z == bb.pos.z
+    assert ba.lin_vel.x == bb.lin_vel.x && ba.lin_vel.y == bb.lin_vel.y && ba.lin_vel.z == bb.lin_vel.z
+    // The drive is exact linear motion: y = 3 - 2 * (60/60) = 1.0.
+    assert rht_close(ba.pos.y, 1.0f32, 1.0e-5f32)
+}
+
+test "rigid hull: box bodies build no kind-11 contacts (sphere-only scope pin)" {
+    // Honest scope: this slice's kernel is hull-vs-SPHERE only. A box body
+    // near a hull static builds NOTHING (no kind exists for it) and free-
+    // falls - the pin makes the scope boundary observable, not silent.
+    let w = rigid_world_new()
+    rht_add_cube_hull(mut w)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let any_contact = false
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, RHT_DT, rht_grav())
+        if w.last_contacts > 0u64 { any_contact = true }
+        t = t + 1u64
+    }
+    assert !any_contact
+    // Free fall for 2s: y = 3 - 4.9*4 = -16.6 (the box fell THROUGH/PAST the
+    // hull's location untouched).
+    assert w.bodies[0].pos.y < -5.0f32
+}
+
+test "rigid hull: a far-away hull static leaves stepping bit-identical to the hull-less control" {
+    // The neutrality mandate pinned IN-SUITE: a hull static that no body ever
+    // approaches changes NOTHING observable - contact build (broadphase
+    // reject), CCD budget (its 2.0 extent never undercuts the sphere's 1.0),
+    // and every solver lane. Only the lossy state_vec fingerprint grows.
+    let wa = rigid_world_new()
+    assert rigid_add_sphere(mut wa, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut wa, RHT_DT, rht_grav())
+        t = t + 1u64
+    }
+    let wb = rigid_world_new()
+    assert rigid_add_sphere(mut wb, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Far hull: extents 2.0 > the sphere's 1.0 -> the CCD min feature stays
+    // the sphere's -> identical substep decisions.
+    let far = mesh_cube(v3(100.0f32, 100.0f32, 100.0f32), 1.0f32)
+    let ho = hull_of_mesh(far)
+    assert ho.is_some()
+    if ho is .Some(h) {
+        assert rigid_add_hull_static(mut wb, h)
+    }
+    let t2 = 0u64
+    while t2 < 120u64 {
+        rigid_step(mut wb, RHT_DT, rht_grav())
+        t2 = t2 + 1u64
+    }
+    // BIT-identical body state (same code path, same inputs -> same bits).
+    let ba = wa.bodies[0]
+    let bb = wb.bodies[0]
+    assert ba.pos.x == bb.pos.x && ba.pos.y == bb.pos.y && ba.pos.z == bb.pos.z
+    assert ba.lin_vel.x == bb.lin_vel.x && ba.lin_vel.y == bb.lin_vel.y && ba.lin_vel.z == bb.lin_vel.z
+    assert ba.ang_vel.x == bb.ang_vel.x && ba.ang_vel.y == bb.ang_vel.y && ba.ang_vel.z == bb.ang_vel.z
+    assert ba.orient.x == bb.orient.x && ba.orient.y == bb.orient.y && ba.orient.z == bb.orient.z && ba.orient.w == bb.orient.w
+    assert ba.sleeping == bb.sleeping && ba.sleep_ticks == bb.sleep_ticks && ba.had_contact == bb.had_contact
+    assert wa.last_contacts == wb.last_contacts
+    assert wa.last_substeps == wb.last_substeps
+    // state_vec: the hull world's vector is the hull-less world's vector PLUS
+    // the eight appended fingerprint lanes (prefix identity).
+    let va = rigid_state_vec(wa)
+    let vb = rigid_state_vec(wb)
+    assert vb.len() == va.len() + 8u64
+    let i = 0u64
+    while i < va.len() {
+        assert vb[i] == va[i]
+        i = i + 1u64
+    }
+}

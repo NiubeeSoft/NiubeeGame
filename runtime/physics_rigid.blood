@@ -474,6 +474,15 @@ pub struct RigidWorld {
     pub bodies: Vec<RbBody>
     /// Static AABB colliders in insertion order.
     pub statics: Vec<AABB3>
+    /// Static convex-hull colliders in insertion order (Arc B deepening part
+    /// 61, Phase-3 minimal vertical slice): the game-visible path for imported
+    /// meshes (hull_of_mesh -> rigid_add_hull_static -> kind-11 contacts
+    /// against dynamic spheres). Empty for every pre-hull world - the contact
+    /// build, the CCD min-feature scan, and the serialization lanes all
+    /// iterate it, so hull-less worlds stay byte-identical (the joints
+    /// empty-lane precedent). Hull-vs-box/capsule partners and dynamic hull
+    /// bodies are later waves.
+    pub hull_statics: Vec<RbHullStatic>
     /// Whether the infinite ground plane at ground_y participates.
     pub has_ground: bool
     /// Ground plane height (plane normal +Y; only meaningful when has_ground).
@@ -611,7 +620,7 @@ pub struct RigidWorld {
 
 /// Fresh empty rigid world (no ground, no statics, no bodies).
 pub fn rigid_world_new() -> RigidWorld {
-    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_pos_iters: 0u64, last_jpos_iters: 0u64, last_substeps: 0u64, vel_corr_watch: false, last_vel_corr: 0.0f32, joints: Vec.new<RbJoint>(), vel_budget: 0u64, pos_budget: 0u64, jpos_budget: 0u64, island_sleep: true }
+    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), hull_statics: Vec.new<RbHullStatic>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_pos_iters: 0u64, last_jpos_iters: 0u64, last_substeps: 0u64, vel_corr_watch: false, last_vel_corr: 0.0f32, joints: Vec.new<RbJoint>(), vel_budget: 0u64, pos_budget: 0u64, jpos_budget: 0u64, island_sleep: true }
 }
 
 /// Quaternion conjugate (inverse for unit quaternions): rotates world vectors
@@ -916,6 +925,57 @@ pub fn rigid_set_ground(mut w: RigidWorld, y: f32) {
     w.ground_y = y
 }
 
+/// Capacity ceiling for static convex-hull colliders (Arc B deepening part
+/// 61, Phase-3 minimal vertical slice): each hull static carries a ~23.5KB
+/// ConvexHull (pts[256] + faces[512]), so the ceiling sits far below
+/// RIGID_MAX_STATICS - imported-mesh collision scenes carry a handful of
+/// hulls, not hundreds. Overflow fails closed (the RIGID_MAX_STATICS
+/// discipline).
+pub const RIGID_MAX_HULL_STATICS: u64 = 16u64
+
+/// Contact-kind 11 (Arc B deepening part 61): hull-static vs dynamic sphere.
+/// The FROZEN kind-2 lane absorbs this kind downstream - rb_solve_contact_
+/// velocity's static branch (static material pair, zero partner share, the
+/// exact r_a = -n*radius sphere lever) and rb_position_pass's single-body
+/// path - so the slice adds ZERO solver arithmetic. Single-point manifold
+/// (n_pts = 0, the kinds-0/1/2 convention); cold like the sphere kinds (the
+/// warm-cache exclusions keep kind 11 out of the accumulator lanes - the
+/// kernel's feat tag is cache-shaped for a future warm-start wave, which
+/// will reserve the disjoint partner-code band 512+h then).
+pub const RB_KIND_HULL_SPHERE: u64 = 11u64
+
+/// One static convex-hull collider (the import<->physics mesh seam's
+/// game-visible record): an immutable hull plus its PRECOMPUTED world AABB
+/// (the broadphase gate and the CCD min-feature scan read the AABB; hull
+/// statics never change after add, so the cached AABB cannot go stale).
+/// STATIC-ONLY in this slice: dynamic hull bodies (an RB_SHAPE_HULL kind)
+/// and hull-vs-box/capsule partners are later waves (the latter need the
+/// kernels R190 deferred - full SAT or GJK+EPA).
+@derive(Copy) pub struct RbHullStatic {
+    /// The built hull (world frame; obtained from hull_build / hull_of_mesh).
+    pub hull: ConvexHull
+    /// World-space AABB of the hull vertices (computed at add time).
+    pub aabb: AABB3
+}
+
+/// Add a static convex-hull collider - the game-visible entry for imported
+/// meshes: hull_of_mesh(imported mesh) -> rigid_add_hull_static. Fail-closed:
+/// refuses capacity overflow and empty/degenerate records (face_n == 0 or
+/// pt_n == 0 - hull_build/hull_of_mesh never produce those, but a hand-built
+/// record could; the remaining geometry is caller-validated territory, the
+/// engine-wide NaN-velocity convention). Hull statics have no id space
+/// (index-keyed like AABB statics); this slice ships NO removal API - removal
+/// rides a later wave (nothing references hull indices across compaction
+/// today: the warm cache never holds kind-11 records and body compaction
+/// cannot shift hull indices).
+pub fn rigid_add_hull_static(mut w: RigidWorld, hull: ConvexHull) -> bool {
+    if w.hull_statics.len() >= RIGID_MAX_HULL_STATICS { return false }
+    if (hull.face_n == 0u64) || (hull.pt_n == 0u64) { return false }
+    let aabb = hull_aabb(hull)
+    w.hull_statics.push(RbHullStatic { hull: hull, aabb: aabb })
+    return true
+}
+
 /// Index of a body by stable id (None when absent).
 pub fn rigid_index_of(w: RigidWorld, id: u64) -> Option<u64> {
     let i = 0u64
@@ -1212,7 +1272,10 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         // Phase 1: sphere kinds (frozen path, list order).
         let ci = 0u64
         while ci < contacts.len() {
-            if contacts[ci].kind <= 2u64 {
+            // Arc B part 61: kind 11 (hull-static vs sphere) JOINS the frozen
+            // single-point lane - the disjunct is false for every existing
+            // kind, so kinds 0-10 route exactly as before.
+            if (contacts[ci].kind <= 2u64) || (contacts[ci].kind == RB_KIND_HULL_SPHERE) {
                 if rb_solve_contact_velocity(mut w, contacts[ci]) { applied = true }
             }
             ci = ci + 1u64
@@ -1252,7 +1315,11 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         let fi = 0u64
         let friction_applied = false
         while fi < contacts.len() {
-            if contacts[fi].kind > 2u64 {
+            // Arc B part 61: kind 11 is EXCLUDED from the box-lane friction
+            // pass - it carries its friction INSIDE the frozen solver (the
+            // kinds-1/2 static_friction precedent); the conjunct is true for
+            // every existing kind, so kinds 3-10 route exactly as before.
+            if (contacts[fi].kind > 2u64) && (contacts[fi].kind != RB_KIND_HULL_SPHERE) {
                 if rb_friction_lane(mut w, mut contacts, fi) { applied = true; friction_applied = true }
             }
             fi = fi + 1u64
@@ -1409,7 +1476,11 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         pos_moved = false
         let ci = 0u64
         while ci < contacts.len() {
-            if contacts[ci].kind <= 2u64 {
+            // Arc B part 61: kind 11 joins the SPHERE position lane (the
+            // frozen RIGID_POS_ITERS ceiling + rb_position_pass's single-body
+            // path via the kind-11 rb_contact_geometry case); the disjunct is
+            // false for every existing kind.
+            if (contacts[ci].kind <= 2u64) || (contacts[ci].kind == RB_KIND_HULL_SPHERE) {
                 if sphere_live {
                     if rb_position_pass(mut w, contacts[ci]) { pos_moved = true }
                 }
@@ -1652,6 +1723,16 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
         o.statics.push(w.statics[s])
         s = s + 1u64
     }
+    // Arc B part 61 lane: hull statics are simulation state (a restored
+    // world must collide against the SAME hulls or replay would diverge),
+    // copied element-wise like every other lane (the ~23.5KB ConvexHull
+    // copies by value - the Copy-derive discipline the whole engine runs on).
+    o.hull_statics = Vec.new<RbHullStatic>()
+    let hsi = 0u64
+    while hsi < w.hull_statics.len() {
+        o.hull_statics.push(w.hull_statics[hsi])
+        hsi = hsi + 1u64
+    }
     o.has_ground = w.has_ground
     o.ground_y = w.ground_y
     o.static_restitution = w.static_restitution
@@ -1729,6 +1810,14 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
         w.statics.push(snap.statics[s])
         s = s + 1u64
     }
+    // Arc B part 61 lane: hull statics restore element-wise (the snapshot
+    // lane's mirror; post-condition rigid_states_equal(w, snap) holds).
+    w.hull_statics = Vec.new<RbHullStatic>()
+    let hsi = 0u64
+    while hsi < snap.hull_statics.len() {
+        w.hull_statics.push(snap.hull_statics[hsi])
+        hsi = hsi + 1u64
+    }
     w.has_ground = snap.has_ground
     w.ground_y = snap.ground_y
     w.static_restitution = snap.static_restitution
@@ -1786,6 +1875,7 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     if a.island_sleep != b.island_sleep { return false }
     if a.bodies.len() != b.bodies.len() { return false }
     if a.statics.len() != b.statics.len() { return false }
+    if a.hull_statics.len() != b.hull_statics.len() { return false }
     if a.cache.len() != b.cache.len() { return false }
     let i = 0u64
     while i < a.bodies.len() {
@@ -1816,6 +1906,35 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
         if sa.max.x != sb.max.x || sa.max.y != sb.max.y || sa.max.z != sb.max.z { return false }
         if sa.one_way != sb.one_way || sa.layer != sb.layer || sa.mask != sb.mask { return false }
         s = s + 1u64
+    }
+    // Arc B part 61 lane: hull statics compare ELEMENT-WISE (the house rule
+    // - never folded hashes): the cached AABB, the hull counts, then every
+    // live vertex and face plane. A divergence here means the two runs built
+    // different hull geometry, which determinism proofs must catch.
+    let hsi = 0u64
+    while hsi < a.hull_statics.len() {
+        let ha = a.hull_statics[hsi]
+        let hb = b.hull_statics[hsi]
+        if ha.aabb.min.x != hb.aabb.min.x || ha.aabb.min.y != hb.aabb.min.y || ha.aabb.min.z != hb.aabb.min.z { return false }
+        if ha.aabb.max.x != hb.aabb.max.x || ha.aabb.max.y != hb.aabb.max.y || ha.aabb.max.z != hb.aabb.max.z { return false }
+        if ha.hull.pt_n != hb.hull.pt_n || ha.hull.face_n != hb.hull.face_n { return false }
+        let hpi = 0u64
+        while hpi < ha.hull.pt_n {
+            let pa = ha.hull.pts[hpi]
+            let pb = hb.hull.pts[hpi]
+            if pa.x != pb.x || pa.y != pb.y || pa.z != pb.z { return false }
+            hpi = hpi + 1u64
+        }
+        let hfi = 0u64
+        while hfi < ha.hull.face_n {
+            let fa = ha.hull.faces[hfi]
+            let fb = hb.hull.faces[hfi]
+            if fa.n.x != fb.n.x || fa.n.y != fb.n.y || fa.n.z != fb.n.z { return false }
+            if fa.d != fb.d { return false }
+            if fa.ia != fb.ia || fa.ib != fb.ib || fa.ic != fb.ic { return false }
+            hfi = hfi + 1u64
+        }
+        hsi = hsi + 1u64
     }
     let ci = 0u64
     while ci < a.cache.len() {
@@ -2234,7 +2353,10 @@ pub const RB_BLOCK_DELTA_EPS: f32 = 1.0e-6f32
 /// R133: the distance-joint rows and jointed-endpoint contacts are included, the
 /// legacy rb_solve_box_contact lane is retired - and position-route through
 /// rb_position_pass_box; the dynamic-partner sleeper checks extend to 9/10;
-/// kinds 7/8 take the static-friction lane). n points FROM the partner TOWARD body a in EVERY
+/// kinds 7/8 take the static-friction lane). Kind 11 = hull-static vs sphere
+/// (Arc B part 61): the FROZEN kind-2 lane absorbs it (n_pts = 0, single
+/// point, static material pair, cold cache - see RB_KIND_HULL_SPHERE); the
+/// sphere is the only partner in this slice. n points FROM the partner TOWARD body a in EVERY
 /// kind; pen is the build-time maximum point depth (diagnostic lane).
 ///
 /// CONTACT IDENTITY (CONSUMED by the B5 warm-start cache): fid + the point's
@@ -2351,6 +2473,17 @@ fn rb_contact_geometry(w: RigidWorld, c: RbContact) -> (Vec3, f32) {
     if c.kind == 2u64 {
         let b = w.bodies[c.a]
         return rb_sphere_aabb_pen(b.pos, b.radius, w.statics[c.s])
+    }
+    if c.kind == RB_KIND_HULL_SPHERE {
+        // Arc B part 61: live hull-vs-sphere geometry (the kind-2 live
+        // recompute precedent - positions moved during the velocity
+        // iterations). Separated => the kind-2 parity fallback (up, 0).
+        let b = w.bodies[c.a]
+        let qc = hull_vs_sphere_contact(w.hull_statics[c.s].hull, b.pos, b.radius)
+        if qc is .Some(q) {
+            return (q.n, q.depth)
+        }
+        return (v3(0.0f32, 1.0f32, 0.0f32), 0.0f32)
     }
     let ba = w.bodies[c.a]
     let bb = w.bodies[c.b]
@@ -2547,6 +2680,35 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                 }
             }
             s = s + 1u64
+        }
+        // Arc B part 61 (Phase-3 minimal vertical slice): kind 11
+        // (hull-static vs dynamic SPHERE - the slice's only partner). The
+        // frozen kind-2 lane absorbs this kind downstream (rb_solve_contact_
+        // velocity's static branch + rb_position_pass's single-body path -
+        // ZERO solver arithmetic changes); the build gate mirrors kind 2's
+        // strict pen > 0 (tangency yields depth 0 and builds nothing).
+        // Broadphase: the PRECOMPUTED hull AABB vs the sphere's AABB (strict
+        // aabb3_overlap - separation on any axis is a sound reject; the
+        // kernel remains the exact authority behind the gate). The kernel is
+        // O(F) per call - fine behind this gate for the handful-of-hulls
+        // class this slice targets. Deterministic order: hull statics in
+        // insertion order, after the body's ground/statics contacts.
+        if b.shape == RB_SHAPE_SPHERE {
+            let hsi = 0u64
+            while hsi < w.hull_statics.len() {
+                let hsr = w.hull_statics[hsi]
+                let sph_aabb = AABB3 { min: v3_sub(b.pos, v3(b.radius, b.radius, b.radius)), max: v3_add(b.pos, v3(b.radius, b.radius, b.radius)) }
+                if aabb3_overlap(sph_aabb, hsr.aabb) {
+                    let qc = hull_vs_sphere_contact(hsr.hull, b.pos, b.radius)
+                    if qc is .Some(q) {
+                        if q.depth > 0.0f32 {
+                            w.bodies[i].had_contact = true
+                            out.push(RbContact { a: i, b: 0u64, s: hsi, kind: RB_KIND_HULL_SPHERE, n: q.n, pen: q.depth })
+                        }
+                    }
+                }
+                hsi = hsi + 1u64
+            }
         }
         i = i + 1u64
     }
@@ -7800,7 +7962,12 @@ fn rb_block_normal_sweep(mut w: RigidWorld, mut contacts: Vec<RbContact>, chain_
             let ci = 0u64
             while ci < contacts.len() {
                 let c = contacts[ci]
-                if c.kind > 2u64 {
+                // Arc B part 61: kind 11 is EXCLUDED from the block-row gather
+                // (it is a frozen-lane single-point kind; structurally it
+                // would contribute zero rows via n_pts = 0 anyway - the
+                // exclusion makes the routing explicit, and the conjunct is
+                // true for every existing kind).
+                if (c.kind > 2u64) && (c.kind != RB_KIND_HULL_SPHERE) {
                     let dynp = rb_block_dyn_partner(c.kind)
                     let e1 = if dynp { c.b } else { RB_BLOCK_NO_PARTNER }
                     let mine_a = (c.a == i)
@@ -9864,7 +10031,10 @@ fn rb_warm_seed(w: RigidWorld, dt: f32, mut contacts: Vec<RbContact>) {
     let ci = 0u64
     while ci < contacts.len() {
         let ck = contacts[ci].kind
-        if ck > 2u64 {
+        // Arc B part 61: kind 11 stays COLD like the sphere kinds (the
+        // frozen-path mandate extended - no accumulator lanes are read for
+        // it; the conjunct is true for every existing kind).
+        if (ck > 2u64) && (ck != RB_KIND_HULL_SPHERE) {
             let hit = rb_cache_find(w.cache, contacts[ci].fid, ck)
             if hit is .Some(hi) {
                 let rec = w.cache[hi]
@@ -9962,7 +10132,13 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
     let ci = 0u64
     while (ci < contacts.len()) && (out.len() < RIGID_MAX_CACHE) {
         let c = contacts[ci]
-        if c.kind > 2u64 {
+        // Arc B part 61: kind 11 records are NEVER stored (cold like the
+        // sphere kinds; the frozen solver writes no pn/pt accumulators for
+        // it, so a record could only carry zeros - the exclusion keeps the
+        // cache lane clean and the conjunct is true for every existing
+        // kind). A future warm-start wave reserves the disjoint partner-code
+        // band 512+h before re-admitting this kind to the cache.
+        if (c.kind > 2u64) && (c.kind != RB_KIND_HULL_SPHERE) {
             // Sleeper invariant: records for contacts with a sleeping body
             // drop here (the frozen-obstacle parity across the step boundary;
             // a later wake seeds cold - no stale impulse resurrection).
@@ -13233,6 +13409,20 @@ fn rb_ccd_min_feature(w: RigidWorld) -> f32 {
         let m = std.f32.min(std.f32.min(ex, ey), ez)
         if (m > 0.0f32) && (m < best) { best = m }
         s = s + 1u64
+    }
+    // Arc B part 61: hull statics contribute their cached AABB extents under
+    // the same positive-extent rule as AABB statics - without this a fast
+    // sphere tunnels through thin hulls (the B6 guarantee extended to the
+    // hull lane; empty hull_statics changes nothing).
+    let hsi = 0u64
+    while hsi < w.hull_statics.len() {
+        let hst = w.hull_statics[hsi].aabb
+        let hex = hst.max.x - hst.min.x
+        let hey = hst.max.y - hst.min.y
+        let hez = hst.max.z - hst.min.z
+        let hm = std.f32.min(std.f32.min(hex, hey), hez)
+        if (hm > 0.0f32) && (hm < best) { best = hm }
+        hsi = hsi + 1u64
     }
     let i = 0u64
     while i < w.bodies.len() {
@@ -17586,6 +17776,26 @@ pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
         out.push(rb_state_milli(st.max.y))
         out.push(rb_state_milli(st.max.z))
         s = s + 1u64
+    }
+    // Arc B part 61 hull-static lanes (CONDITIONAL append after the pinned
+    // statics lanes - the established box-shape/B13-joint-extension pattern:
+    // hull-less worlds keep the pinned layout byte-identically). Per hull
+    // (8): pt_n, face_n, milli(aabb.min.xyz), milli(aabb.max.xyz) - a LOSSY
+    // fingerprint (counts + extent) for desync diagnosis only; full geometry
+    // identity is owned by rigid_states_equal/rigid_snapshot (element-wise),
+    // per this format's lossy contract.
+    let hsi = 0u64
+    while hsi < w.hull_statics.len() {
+        let hsr = w.hull_statics[hsi]
+        out.push(hsr.hull.pt_n)
+        out.push(hsr.hull.face_n)
+        out.push(rb_state_milli(hsr.aabb.min.x))
+        out.push(rb_state_milli(hsr.aabb.min.y))
+        out.push(rb_state_milli(hsr.aabb.min.z))
+        out.push(rb_state_milli(hsr.aabb.max.x))
+        out.push(rb_state_milli(hsr.aabb.max.y))
+        out.push(rb_state_milli(hsr.aabb.max.z))
+        hsi = hsi + 1u64
     }
     // B7 joint lanes (appended AFTER statics; joint-less worlds keep the
     // pinned layout exactly - the established conditional-append pattern the
