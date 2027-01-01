@@ -29,8 +29,9 @@ namespace niubee.runtime
 //     kind-11 had_contact lane and wakes on impulse.
 //   - KINEMATIC PARITY: a kinematic sphere passes through hull statics
 //     bit-identically to AABB statics (zero-share structural).
-//   - SCOPE PIN: box bodies build NO kind-11 contacts (sphere-only partner
-//     in this slice - honest scope, not a silent gap).
+//   - SCOPE PINS (part 64 INVERSION): box bodies rest on hull statics through
+//     kind 12 (the inverted original sphere-only scope pin) and capsule bodies
+//     build no hull contacts (the honest remainder - the R198 kernel unwired).
 //   - NEUTRALITY CONTROL: a far-away hull static leaves stepping BIT-IDENTICAL
 //     to the hull-less control (the additive-by-construction mandate pinned
 //     in-suite, complementing the repo-wide demo byte-diff).
@@ -376,10 +377,16 @@ test "rigid hull: kinematic sphere passes through hull statics exactly like AABB
     assert rht_close(ba.pos.y, 1.0f32, 1.0e-5f32)
 }
 
-test "rigid hull: box bodies build no kind-11 contacts (sphere-only scope pin)" {
-    // Honest scope: this slice's kernel is hull-vs-SPHERE only. A box body
-    // near a hull static builds NOTHING (no kind exists for it) and free-
-    // falls - the pin makes the scope boundary observable, not silent.
+test "rigid hull: box bodies build kind-12 contacts and rest on the hull (scope pin INVERTED by part 64)" {
+    // Scope-pin INVERSION (part 64, R197 section-5 D0): this witness ORIGINALLY
+    // pinned the part-61 scope boundary - its own comment declared it a scope
+    // marker ("this slice's kernel is hull-vs-SPHERE only ... the pin makes
+    // the scope boundary observable, not silent"). Wave 2 legitimately MOVED
+    // that seam: the hull-vs-box kernel (R197) is now WIRED as kind 12, so the
+    // same drop now builds contacts and rests at the expected height. The
+    // honest remainder (capsules still build no hull contacts - the R198
+    // kernel stays unwired) gets its OWN pin below, preserving the witness's
+    // original property (the scope boundary observable, not silent).
     let w = rigid_world_new()
     rht_add_cube_hull(mut w)
     assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
@@ -390,9 +397,36 @@ test "rigid hull: box bodies build no kind-11 contacts (sphere-only scope pin)" 
         if w.last_contacts > 0u64 { any_contact = true }
         t = t + 1u64
     }
+    assert any_contact
+    // Rest band: hull top face y = 1.0 + half-extent 0.5 - slop 0.01 -> center
+    // y ~1.49; the drop stays exactly on the axis (the winning SAT axis is the
+    // axis-aligned top-face normal - n.x/n.z are exact zeros -> zero tangential
+    // push, the sphere witness's on-axis argument carrying over).
+    let b = w.bodies[0]
+    assert rht_close(b.pos.y, 1.495f32, 0.03f32)
+    assert b.pos.x == 0.0f32 && b.pos.z == 0.0f32
+    assert std.f32.abs(b.lin_vel.x) < 0.05f32 && std.f32.abs(b.lin_vel.y) < 0.05f32 && std.f32.abs(b.lin_vel.z) < 0.05f32
+}
+
+test "rigid hull: capsule bodies build no hull contacts (capsule scope pin - the honest remainder)" {
+    // The honest-remainder observability face of the part-64 inversion (R197
+    // section-5 D0): the hull-vs-capsule kernel EXISTS (R198) but stays
+    // UNWIRED - a capsule body near a hull static builds NOTHING and free-
+    // falls, exactly like the pre-part-64 box pin. When kind 13 lands, THIS
+    // pin inverts the same way ⑩ did (the scope-marker property preserved).
+    let w = rigid_world_new()
+    rht_add_cube_hull(mut w)
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.0f32, 0.5f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let any_contact = false
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, RHT_DT, rht_grav())
+        if w.last_contacts > 0u64 { any_contact = true }
+        t = t + 1u64
+    }
     assert !any_contact
-    // Free fall for 2s: y = 3 - 4.9*4 = -16.6 (the box fell THROUGH/PAST the
-    // hull's location untouched).
+    // Free fall for 2s: y = 3 - 4.9*4 = -16.6 (the capsule fell THROUGH/PAST
+    // the hull's location untouched).
     assert w.bodies[0].pos.y < -5.0f32
 }
 

@@ -1,0 +1,535 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the Arc B deepening part 64 wiring wave: the
+// hull-vs-box kernel (R197) WIRED as contact kind 12 (RB_KIND_HULL_BOX) -
+// an imported-mesh hull static acting as a collider against a dynamic BOX
+// through the kinds->2 box lane (block-normal sweep + friction + static
+// single-body position push + warm cache). This is the R196-suite pattern
+// extended one partner-shape rung: the sphere suite pinned kind 11, this
+// suite pins kind 12 end-to-end. Coverage:
+//   - END-TO-END REST + PARITY: a box dropped onto a hull_of_mesh cube hull
+//     rests at the AABB-static control's rest height (element-wise closeness
+//     - the SAT kernel and the clip manifold compute the same axis-aligned-
+//     top-face geometry through different expression forms, so bit-identity
+//     is NOT claimed, only physical equivalence within a measured margin).
+//   - BOUNCE DISSIPATION: restitution off a hull static decays across apexes
+//     inside the closed-form-derived bands.
+//   - GATE SOUNDNESS: an overlapping-AABB-but-separated ROTATED box builds NO
+//     contact (the corner-edge separating axis is a genuine edge-cross SAT
+//     axis - the kernel is the authority behind the broadphase); an INSIDE
+//     box takes the containment-MTV escape path.
+//   - SERIALIZATION: double-run identity + snapshot/restore round-trip carry
+//     the hull-static lane element-wise with kind-12 traffic in flight.
+//   - FAIL-CLOSED + FID BAND: a degenerate (zero-extent) box record builds
+//     nothing (the kernel's guard); the kind-12 cache record decodes to the
+//     reserved 128+hull-index band (the kind-5 fid overlap is disambiguated
+//     by the cache's (fid, kind, feature) key - the B5 ground/static-126
+//     precedent).
+//   - SCOPE-PIN INVERSION: lives in physics_rigid_hull_tests.blood (witness
+//     ⑩ inverted to pin kind-12 rest + the NEW capsule pass-through pin -
+//     R197 section-5 D0); the KIND-ISOLATION witness below pins the three
+//     partner shapes side by side.
+//   - KIND ISOLATION: spheres rest through kind 11, boxes through kind 12,
+//     capsules build nothing and pass through (the honest remainder).
+//   - KINEMATIC PARITY: a kinematic box passes through hull statics
+//     bit-identically to AABB statics (zero-share structural).
+//   - NEUTRALITY CONTROL: a far-away hull static leaves stepping BIT-IDENTICAL
+//     to the hull-less control (the additive-by-construction mandate pinned
+//     in-suite, complementing the repo-wide demo byte-diff).
+//   - STATE_VEC: the conditional hull-static lanes append after the pinned
+//     layout with box bodies present (prefix identity + fingerprint tail).
+// ============================================================================
+
+const RHX_DT: f32 = 1.0f32 / 60.0f32
+
+fn rhx_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn rhx_grav() -> Vec3 {
+    return v3(0.0f32, -9.8f32, 0.0f32)
+}
+
+/// The unit-cube hull via the IMPORT seam (mesh_cube -> hull_of_mesh): the
+/// same record the sphere suite uses (AABB [-1,1]^3, top face y = 1.0).
+fn rhx_cube_hull() -> ConvexHull {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let ho = hull_of_mesh(m)
+    assert ho.is_some()
+    if ho is .Some(got) { return got }
+    // Unreachable (asserted above); fail-safe empty record keeps the return total.
+    return ConvexHull { pts: [v3(0.0f32, 0.0f32, 0.0f32); 256], pt_n: 0u64, faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512], face_n: 0u64 }
+}
+
+fn rhx_add_cube_hull(mut w: RigidWorld) {
+    let h = rhx_cube_hull()
+    assert rigid_add_hull_static(mut w, h)
+}
+
+test "rigid hullbox: box dropped on a hull static rests at the AABB-control height (end-to-end kind-12)" {
+    // Hull lane: the imported-mesh collider vs the dynamic box.
+    let w = rigid_world_new()
+    rhx_add_cube_hull(mut w)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let contact_seen = false
+    let t = 0u64
+    while t < 240u64 {
+        rigid_step(mut w, RHX_DT, rhx_grav())
+        if w.last_contacts > 0u64 { contact_seen = true }
+        t = t + 1u64
+    }
+    assert contact_seen
+    let b = w.bodies[0]
+    // Rest band: hull top face y = 1.0 + half-extent 0.5 - slop 0.01 -> center
+    // y ~1.49; the vertical drop stays exactly on the axis (the winning SAT
+    // axis is the axis-aligned top-face normal -> zero tangential push).
+    assert rhx_close(b.pos.y, 1.495f32, 0.03f32)
+    assert b.pos.x == 0.0f32 && b.pos.z == 0.0f32
+    assert std.f32.abs(b.lin_vel.x) < 0.05f32 && std.f32.abs(b.lin_vel.y) < 0.05f32 && std.f32.abs(b.lin_vel.z) < 0.05f32
+    // Control lane: the SAME scene with the equivalent AABB static (kind 5,
+    // the clip-manifold lane). Parity: element-wise closeness - the SAT kernel
+    // and rb_manifold_box_pair compute the same axis-aligned-top-face geometry
+    // through different expression forms, so bit-identity is NOT claimed; the
+    // trajectories must agree physically.
+    let w2 = rigid_world_new()
+    assert rigid_add_static(mut w2, AABB3 { min: v3(-1.0f32, -1.0f32, -1.0f32), max: v3(1.0f32, 1.0f32, 1.0f32) })
+    assert rigid_add_box(mut w2, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 240u64 {
+        rigid_step(mut w2, RHX_DT, rhx_grav())
+        t2 = t2 + 1u64
+    }
+    let b2 = w2.bodies[0]
+    assert rhx_close(b.pos.y, b2.pos.y, 1.0e-3f32)
+    assert rhx_close(b.pos.x, b2.pos.x, 1.0e-3f32)
+    assert rhx_close(b.pos.z, b2.pos.z, 1.0e-3f32)
+    assert rhx_close(b.lin_vel.x, b2.lin_vel.x, 1.0e-3f32)
+    assert rhx_close(b.lin_vel.y, b2.lin_vel.y, 1.0e-3f32)
+    assert rhx_close(b.lin_vel.z, b2.lin_vel.z, 1.0e-3f32)
+    assert w.tick == w2.tick
+}
+
+test "rigid hullbox: restitution bounce off a hull static dissipates across apexes" {
+    let w = rigid_world_new()
+    // ENGINE-WIDE STATIC-CONTACT CONVENTION (the sphere suite's pinned record,
+    // carried over): static contacts take the WORLD-level static_restitution/
+    // static_friction pair - the body's own restitution applies to DYNAMIC
+    // pairs only. Kind 12 rides the box lane's static material pair (the
+    // kinds 4/5/7/8 precedent), so the bounce needs the world knob set.
+    w.static_restitution = 0.6f32
+    rhx_add_cube_hull(mut w)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.6f32, 0.0f32, 1.0f32)
+    let t0 = 0u64
+    let found = false
+    let apex1 = 0.0f32
+    let apex2 = 0.0f32
+    let t = 0u64
+    while t < 130u64 {
+        rigid_step(mut w, RHX_DT, rhx_grav())
+        let y = w.bodies[0].pos.y
+        if (!found) && (w.last_contacts > 0u64) {
+            t0 = t
+            found = true
+        }
+        if found {
+            let rel = t - t0
+            if (rel <= 40u64) && (y > apex1) { apex1 = y }
+            if (rel > 40u64) && (rel <= 90u64) && (y > apex2) { apex2 = y }
+        }
+        t = t + 1u64
+    }
+    assert found
+    // Closed-form derivation (the sphere witness's, carried over): impact
+    // speed ~5.4 (box bottom falls 2.5 -> 1.0), e_pair = 0.6 (static
+    // restitution), rebound ~3.2 -> rise ~0.53 -> apex1 ~2.03; apex2 ~
+    // 1.5 + 0.6^2*0.53 ~ 1.69. The bands carry the discretization margin;
+    // scheme-level bugs deviate by O(dt).
+    assert apex1 > 1.75f32 && apex1 < 2.35f32
+    assert apex2 < apex1 - 0.1f32
+    assert apex2 > 1.5f32
+}
+
+test "rigid hullbox: overlapping-AABB-but-separated rotated box builds no kind-12 contact; inside box escapes" {
+    // Leg 1: the box's world AABB overlaps the hull AABB on every axis, but
+    // the 45-degree-rotated box is SEPARATED from the hull's corner edge -
+    // the separating axis is a genuine edge-cross SAT axis (hull vertical
+    // edge x box axis), which neither the broadphase nor a reduced axis set
+    // could see; the kernel is the authority behind the broadphase gate.
+    let w = rigid_world_new()
+    rhx_add_cube_hull(mut w)
+    assert rigid_add_box(mut w, 1u64, v3(1.04f32, 1.04f32, 0.0f32), v3(0.05f32, 0.05f32, 0.05f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    w.bodies[0].orient = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 3.14159265f32 * 0.25f32)
+    rigid_step(mut w, RHX_DT, v3(0.0f32, 0.0f32, 0.0f32))
+    assert w.last_contacts == 0u64
+    let b = w.bodies[0]
+    // Zero gravity + zero velocity: the integrator is a no-op -> bit-still.
+    assert b.pos.x == 1.04f32 && b.pos.y == 1.04f32 && b.pos.z == 0.0f32
+    // Leg 2: a box INSIDE the hull takes the containment-MTV escape path
+    // (depth = 1.2 on every axis -> the minimum-translation magnitude; the
+    // position pass pushes it out along the winning axis).
+    let w2 = rigid_world_new()
+    rhx_add_cube_hull(mut w2)
+    assert rigid_add_box(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.2f32, 0.2f32, 0.2f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    rigid_step(mut w2, RHX_DT, v3(0.0f32, 0.0f32, 0.0f32))
+    assert w2.last_contacts == 1u64
+    let b2 = w2.bodies[0]
+    let moved = std.f32.abs(b2.pos.x) + std.f32.abs(b2.pos.y) + std.f32.abs(b2.pos.z)
+    assert moved > 0.1f32
+}
+
+test "rigid hullbox: double-run identity and snapshot round-trip carry the kind-12 lane" {
+    // Run A: 90 ticks, snapshot, 90 more (mid-bounce state: the world-level
+    // restitution drives static-contact bounce - the body value applies to
+    // dynamic pairs only - keeping the snapshot meaningful).
+    let wa = rigid_world_new()
+    wa.static_restitution = 0.4f32
+    rhx_add_cube_hull(mut wa)
+    assert rigid_add_box(mut wa, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    let t = 0u64
+    while t < 90u64 {
+        rigid_step(mut wa, RHX_DT, rhx_grav())
+        t = t + 1u64
+    }
+    let snap = rigid_snapshot(wa)
+    let t2 = 0u64
+    while t2 < 90u64 {
+        rigid_step(mut wa, RHX_DT, rhx_grav())
+        t2 = t2 + 1u64
+    }
+    // Run B: fresh world, 90 ticks (DISCARDED by the restore), restore the
+    // snapshot, 90 more. states_equal compares EVERY lane incl. the hull-
+    // static lane (a restore that dropped the hull diverges loudly).
+    let wb = rigid_world_new()
+    wb.static_restitution = 0.4f32
+    rhx_add_cube_hull(mut wb)
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    let t3 = 0u64
+    while t3 < 90u64 {
+        rigid_step(mut wb, RHX_DT, rhx_grav())
+        t3 = t3 + 1u64
+    }
+    rigid_restore(mut wb, snap)
+    let t4 = 0u64
+    while t4 < 90u64 {
+        rigid_step(mut wb, RHX_DT, rhx_grav())
+        t4 = t4 + 1u64
+    }
+    assert rigid_states_equal(wa, wb)
+    // Run C: the uninterrupted double-run (determinism incl. the hull lane).
+    let wc = rigid_world_new()
+    wc.static_restitution = 0.4f32
+    rhx_add_cube_hull(mut wc)
+    assert rigid_add_box(mut wc, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    let t5 = 0u64
+    while t5 < 180u64 {
+        rigid_step(mut wc, RHX_DT, rhx_grav())
+        t5 = t5 + 1u64
+    }
+    assert rigid_states_equal(wa, wc)
+}
+
+test "rigid hullbox: a degenerate zero-extent box record builds no kind-12 contact (kernel fail-closed)" {
+    // The kernel's guard (any half-extent <= 0 -> .None) reached THROUGH the
+    // solver: a hand-stamped degenerate box near the hull builds NOTHING and
+    // free-falls - the fail-closed Option contract observable end-to-end.
+    let w = rigid_world_new()
+    rhx_add_cube_hull(mut w)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Direct-field override (the API form of a hand-built record): the y
+    // half-extent collapses to zero AFTER the add-time validation.
+    w.bodies[0].half_extents.y = 0.0f32
+    let any_contact = false
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, RHX_DT, rhx_grav())
+        if w.last_contacts > 0u64 { any_contact = true }
+        t = t + 1u64
+    }
+    assert !any_contact
+    // Free fall for 2s: y = 3 - 4.9*4 = -16.6 (the slab fell THROUGH/PAST the
+    // hull's location untouched).
+    assert w.bodies[0].pos.y < -5.0f32
+}
+
+test "rigid hullbox: the kind-12 cache record decodes to the reserved 128+hull band" {
+    // The fid-band tooth's witness: kind 12's fid (i*1024 + 128 + hsi)
+    // OVERLAPS kind 5's AABB-static fids - harmless because the cache matches
+    // on (fid, kind, feature) (the B5 ground/static-126 precedent). This pins
+    // the band's encoding AND the kind disambiguation observably: after the
+    // box lands, the cache holds a kind-12 record whose fid decodes to
+    // (body 0, hull 0 -> code 128), and NO kind-5 record exists (the world
+    // carries no AABB statics).
+    let w = rigid_world_new()
+    rhx_add_cube_hull(mut w)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Step to the FIRST contact step and inspect there: the box lands at
+    // ~tick 34 (fall 1.5 to the top face) with a ~5 m/s impact - far above
+    // the sleep floor - so the sleeper invariant (which drops records of
+    // sleeping bodies) cannot interfere at this window. A LATER window would
+    // race the RIGID_SLEEP_TICKS=8 quiet-tick count (the resting box sleeps
+    // ~8 substeps after landing and its records drop - the Q2 preserve-drop
+    // policy working as designed).
+    let t = 0u64
+    let landed = false
+    while (t < 120u64) && (!landed) {
+        rigid_step(mut w, RHX_DT, rhx_grav())
+        if w.last_contacts > 0u64 { landed = true }
+        t = t + 1u64
+    }
+    assert landed
+    assert w.last_contacts > 0u64
+    let saw12 = false
+    let saw5 = false
+    let ci = 0u64
+    while ci < w.cache.len() {
+        let rec = w.cache[ci]
+        if rec.kind == RB_KIND_HULL_BOX {
+            saw12 = true
+            // Decode: body index = fid / 1024; partner code = fid % 1024.
+            let body_ix = rec.fid / 1024u64
+            let code = rec.fid % 1024u64
+            assert body_ix == 0u64
+            // Hull index 0 -> the band floor exactly; the band stays inside
+            // [128, 128 + RIGID_MAX_HULL_STATICS) for every legal hull.
+            assert code == 128u64
+            assert (code >= 128u64) && (code < 128u64 + RIGID_MAX_HULL_STATICS)
+        }
+        if rec.kind == 5u64 { saw5 = true }
+        ci = ci + 1u64
+    }
+    assert saw12
+    assert !saw5
+}
+
+test "rigid hullbox: kind isolation - spheres rest through kind 11, boxes through kind 12, capsules pass through" {
+    // Three parallel mini-worlds (no cross-talk): the wiring wave's scope,
+    // pinned shape-by-shape. The sphere/box legs reproduce the two suites'
+    // rest bands independently; the capsule leg is the honest remainder (the
+    // R198 kernel stays unwired - kind 13 is its wiring wave).
+    // Sphere leg (kind 11).
+    let ws = rigid_world_new()
+    rhx_add_cube_hull(mut ws)
+    assert rigid_add_sphere(mut ws, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let ts = 0u64
+    while ts < 240u64 {
+        rigid_step(mut ws, RHX_DT, rhx_grav())
+        ts = ts + 1u64
+    }
+    assert rhx_close(ws.bodies[0].pos.y, 1.495f32, 0.03f32)
+    // Box leg (kind 12).
+    let wb = rigid_world_new()
+    rhx_add_cube_hull(mut wb)
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let tb = 0u64
+    while tb < 240u64 {
+        rigid_step(mut wb, RHX_DT, rhx_grav())
+        tb = tb + 1u64
+    }
+    assert rhx_close(wb.bodies[0].pos.y, 1.495f32, 0.03f32)
+    // Capsule leg (unwired remainder): builds NOTHING, free-falls.
+    let wc = rigid_world_new()
+    rhx_add_cube_hull(mut wc)
+    assert rigid_add_capsule(mut wc, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.0f32, 0.5f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let tc = 0u64
+    while tc < 120u64 {
+        rigid_step(mut wc, RHX_DT, rhx_grav())
+        tc = tc + 1u64
+    }
+    assert wc.bodies[0].pos.y < -5.0f32
+}
+
+test "rigid hullbox: kinematic box passes through hull statics exactly like AABB statics" {
+    // Hull lane: prescribed motion, zero-share contact response (the B10
+    // structural invariant extended to kind 12 - the kinematic body's
+    // inv_mass = 0 absorbs every impulse and the single-body position push
+    // totals zero).
+    let wa = rigid_world_new()
+    rhx_add_cube_hull(mut wa)
+    assert rigid_add_box(mut wa, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wa, 1u64, true)
+    wa.bodies[0].lin_vel = v3(0.0f32, -2.0f32, 0.0f32)
+    let seen_a = false
+    let t = 0u64
+    while t < 60u64 {
+        rigid_step(mut wa, RHX_DT, rhx_grav())
+        if wa.last_contacts > 0u64 { seen_a = true }
+        t = t + 1u64
+    }
+    // AABB control lane.
+    let wb = rigid_world_new()
+    assert rigid_add_static(mut wb, AABB3 { min: v3(-1.0f32, -1.0f32, -1.0f32), max: v3(1.0f32, 1.0f32, 1.0f32) })
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wb, 1u64, true)
+    wb.bodies[0].lin_vel = v3(0.0f32, -2.0f32, 0.0f32)
+    let seen_b = false
+    let t2 = 0u64
+    while t2 < 60u64 {
+        rigid_step(mut wb, RHX_DT, rhx_grav())
+        if wb.last_contacts > 0u64 { seen_b = true }
+        t2 = t2 + 1u64
+    }
+    // Contacts ARE detected in both lanes (the box sweeps the hull/AABB
+    // region) yet the mover is untouched: BIT-identical prescribed motion.
+    assert seen_a && seen_b
+    let ba = wa.bodies[0]
+    let bb = wb.bodies[0]
+    assert ba.pos.x == bb.pos.x && ba.pos.y == bb.pos.y && ba.pos.z == bb.pos.z
+    assert ba.lin_vel.x == bb.lin_vel.x && ba.lin_vel.y == bb.lin_vel.y && ba.lin_vel.z == bb.lin_vel.z
+    // The drive is exact linear motion: y = 3 - 2 * (60/60) = 1.0.
+    assert rhx_close(ba.pos.y, 1.0f32, 1.0e-5f32)
+}
+
+test "rigid hullbox: a far-away hull static leaves stepping bit-identical to the hull-less control" {
+    // The neutrality mandate pinned IN-SUITE (the sphere suite's control,
+    // box-shaped): a hull static that no body ever approaches changes NOTHING
+    // observable - contact build (broadphase reject), CCD budget (its 2.0
+    // extent never undercuts the box's 1.0 full extent), and every solver
+    // lane. Only the lossy state_vec fingerprint grows.
+    let wa = rigid_world_new()
+    assert rigid_add_box(mut wa, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut wa, RHX_DT, rhx_grav())
+        t = t + 1u64
+    }
+    let wb = rigid_world_new()
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Far hull: extents 2.0 > the box's 1.0 full extent -> the CCD min feature
+    // stays the box's -> identical substep decisions.
+    let far = mesh_cube(v3(100.0f32, 100.0f32, 100.0f32), 1.0f32)
+    let ho = hull_of_mesh(far)
+    assert ho.is_some()
+    if ho is .Some(h) {
+        assert rigid_add_hull_static(mut wb, h)
+    }
+    let t2 = 0u64
+    while t2 < 120u64 {
+        rigid_step(mut wb, RHX_DT, rhx_grav())
+        t2 = t2 + 1u64
+    }
+    // BIT-identical body state (same code path, same inputs -> same bits).
+    let ba = wa.bodies[0]
+    let bb = wb.bodies[0]
+    assert ba.pos.x == bb.pos.x && ba.pos.y == bb.pos.y && ba.pos.z == bb.pos.z
+    assert ba.lin_vel.x == bb.lin_vel.x && ba.lin_vel.y == bb.lin_vel.y && ba.lin_vel.z == bb.lin_vel.z
+    assert ba.ang_vel.x == bb.ang_vel.x && ba.ang_vel.y == bb.ang_vel.y && ba.ang_vel.z == bb.ang_vel.z
+    assert ba.orient.x == bb.orient.x && ba.orient.y == bb.orient.y && ba.orient.z == bb.orient.z && ba.orient.w == bb.orient.w
+    assert ba.sleeping == bb.sleeping && ba.sleep_ticks == bb.sleep_ticks && ba.had_contact == bb.had_contact
+    assert wa.last_contacts == wb.last_contacts
+    assert wa.last_substeps == wb.last_substeps
+    // state_vec: the hull world's vector is the hull-less world's vector PLUS
+    // the eight appended fingerprint lanes (prefix identity).
+    let va = rigid_state_vec(wa)
+    let vb = rigid_state_vec(wb)
+    assert vb.len() == va.len() + 8u64
+    let i = 0u64
+    while i < va.len() {
+        assert vb[i] == va[i]
+        i = i + 1u64
+    }
+}
+
+test "rigid hullbox: box resting on a hull static sleeps and wakes on impulse" {
+    // The kind-12 had_contact lane feeds the sleep candidate gate exactly
+    // like kinds 1/2/5 (the sphere suite's sleep witness, box-shaped); the
+    // box's island is itself (kind 12 creates no island edge - statics never
+    // join islands), so the shipped island policy qualifies it alone. This
+    // witness is the had_contact tooth's target (D4 item 2).
+    let w = rigid_world_new()
+    rhx_add_cube_hull(mut w)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, RHX_DT, rhx_grav())
+        t = t + 1u64
+    }
+    assert w.bodies[0].sleeping
+    assert w.bodies[0].sleep_ticks >= 8u64
+    // An explicit impulse wakes it (the frozen wake semantics).
+    assert rigid_apply_impulse(mut w, 1u64, v3(0.0f32, 1.5f32, 0.0f32))
+    assert !w.bodies[0].sleeping
+}
+
+test "rigid hullbox: sliding friction on a hull static removes horizontal momentum (two-world comparison)" {
+    // The friction-lane witness (D4 item 4's target scene): a box kicked
+    // horizontally onto the hull top, compared against a mu = 0 CONTROL.
+    // MEASURED behavior class (documented, not pinned tightly): the
+    // single-point kernel's friction anchor sits BELOW the box center, so
+    // the friction impulse carries a pitch torque - the box tips and tumbles
+    // off the hull edge (the R197 kernel contract's documented single-point
+    // limitation; the multi-point clip lanes decelerate cleanly instead -
+    // the AABB control of this scene stops at x ~0.35). The witness pins the
+    // ROBUST face - momentum removal - with the deepjitter precedent's
+    // generous-band discipline for chaotic classes, not a tight trajectory.
+    // Control world: mu = 0 - the box slides freely, leaves the hull and
+    // free-falls with its horizontal velocity EXACTLY preserved.
+    let w0 = rigid_world_new()
+    rhx_add_cube_hull(mut w0)
+    assert rigid_add_box(mut w0, 1u64, v3(0.0f32, 1.6f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    w0.bodies[0].lin_vel = v3(2.0f32, 0.0f32, 0.0f32)
+    let t0 = 0u64
+    while t0 < 240u64 {
+        rigid_step(mut w0, RHX_DT, rhx_grav())
+        t0 = t0 + 1u64
+    }
+    // Friction world: the WORLD static_friction pair (the static-contact
+    // convention - kinds 4/5/7/8 precedent).
+    let w1 = rigid_world_new()
+    w1.static_friction = 0.8f32
+    rhx_add_cube_hull(mut w1)
+    assert rigid_add_box(mut w1, 1u64, v3(0.0f32, 1.6f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    w1.bodies[0].lin_vel = v3(2.0f32, 0.0f32, 0.0f32)
+    let t1 = 0u64
+    while t1 < 240u64 {
+        rigid_step(mut w1, RHX_DT, rhx_grav())
+        t1 = t1 + 1u64
+    }
+    let b0 = w0.bodies[0]
+    let b1 = w1.bodies[0]
+    // Control: exact free slide - vx preserved through the fall (2.0).
+    // Control: free slide - vx preserved through the fall (MEASURED 2.0576:
+    // the edge-exit transient flicks the box slightly outward as the kernel's
+    // anchor transitions from the top face to the edge - the winning axis
+    // tilts for a few ticks; the 0.1 band carries it).
+    assert rhx_close(b0.lin_vel.x, 2.0f32, 0.1f32)
+    // Friction world: STRICTLY less horizontal momentum at the window end
+    // (MEASURED 1.42 vs the control's 2.06 - the friction lane acted; a
+    // mu-read revert returns the control's value and fires this).
+    assert std.f32.abs(b1.lin_vel.x) < std.f32.abs(b0.lin_vel.x) - 0.1f32
+    // Containment: no explosion, no tunneling class (the tumble falls but
+    // stays finite - the far-away-hull witness's bit-still class is separate).
+    assert (b1.pos.x < 50.0f32) && (b1.pos.y > -100.0f32)
+}
+
+test "rigid hullbox: state_vec composes the hull-static lanes after the pinned layout with box bodies present" {
+    // The conditional-append pattern with the NEW partner shape: the hull
+    // lanes append AFTER the body lanes regardless of the body's shape, so a
+    // hull+box world's vector is the box-only world's vector PLUS exactly the
+    // eight fingerprint lanes (prefix identity + the cube hull's pinned tail).
+    let w_box = rigid_world_new()
+    assert rigid_add_box(mut w_box, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let v_box = rigid_state_vec(w_box)
+    let w_hull = rigid_world_new()
+    assert rigid_add_box(mut w_hull, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    rhx_add_cube_hull(mut w_hull)
+    let v_hull = rigid_state_vec(w_hull)
+    assert v_hull.len() == v_box.len() + 8u64
+    let i = 0u64
+    while i < v_box.len() {
+        assert v_hull[i] == v_box[i]
+        i = i + 1u64
+    }
+    // The cube hull's fingerprint tail (the sphere suite's pinned values).
+    let o = v_box.len()
+    assert v_hull[o] == 8u64 // pt_n (the cube hull: 8 vertices)
+    assert v_hull[o + 1u64] == 12u64 // face_n (the cube hull: 12 triangles on 6 planes)
+    assert v_hull[o + 2u64] == 9999000u64 // milli(aabb.min.x) = -1.0
+    assert v_hull[o + 3u64] == 9999000u64 // milli(aabb.min.y) = -1.0
+    assert v_hull[o + 4u64] == 9999000u64 // milli(aabb.min.z) = -1.0
+    assert v_hull[o + 5u64] == 10001000u64 // milli(aabb.max.x) = +1.0
+    assert v_hull[o + 6u64] == 10001000u64 // milli(aabb.max.y) = +1.0
+    assert v_hull[o + 7u64] == 10001000u64 // milli(aabb.max.z) = +1.0
+}
+

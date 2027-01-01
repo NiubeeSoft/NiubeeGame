@@ -944,13 +944,29 @@ pub const RIGID_MAX_HULL_STATICS: u64 = 16u64
 /// will reserve the disjoint partner-code band 512+h then).
 pub const RB_KIND_HULL_SPHERE: u64 = 11u64
 
+/// Contact-kind 12 (Arc B deepening part 64, the kind-12 wiring wave):
+/// hull-static vs dynamic BOX - the R197 hull-vs-box kernel's first solver
+/// consumer. Rides the kinds->2 BOX lane downstream: velocity phase-1 EXCLUDES
+/// it (the frozen single-point lane is sphere-only), the block-normal sweep +
+/// friction pass GATHER it (kinds > 2 minus kind 11), rb_position_pass_box
+/// takes it as a STATIC partner (its dyn_partner list excludes 12 -> single-
+/// body push), and the warm cache ADMITS it like every other box kind.
+/// Single-point manifold (n_pts = 1, the kernel's contract); the kernel's n
+/// already runs FROM the hull TOWARD the box (the partner-to-body-a
+/// convention - NO flip). fid band 128 + hull-index OVERLAPS kind 5's
+/// AABB-static fids - harmless: the cache matches on (fid, kind, feature)
+/// (the B5 ground/static-126 precedent), and hull statics have no removal
+/// API (R196) so no remap hazard. Capsule partners stay deferred (kind 13,
+/// the R198 kernel's wiring wave).
+pub const RB_KIND_HULL_BOX: u64 = 12u64
+
 /// One static convex-hull collider (the import<->physics mesh seam's
 /// game-visible record): an immutable hull plus its PRECOMPUTED world AABB
 /// (the broadphase gate and the CCD min-feature scan read the AABB; hull
 /// statics never change after add, so the cached AABB cannot go stale).
-/// STATIC-ONLY in this slice: dynamic hull bodies (an RB_SHAPE_HULL kind)
-/// and hull-vs-box/capsule partners are later waves (the latter need the
-/// kernels R190 deferred - full SAT or GJK+EPA).
+/// STATIC-ONLY: dynamic hull bodies (an RB_SHAPE_HULL kind) stay a later
+/// wave; hull-vs-box is WIRED as kind 12 (part 64) and hull-vs-capsule's
+/// kernel exists unwired (R198 - kind 13 is its wiring wave).
 @derive(Copy) pub struct RbHullStatic {
     /// The built hull (world frame; obtained from hull_build / hull_of_mesh).
     pub hull: ConvexHull
@@ -2356,7 +2372,10 @@ pub const RB_BLOCK_DELTA_EPS: f32 = 1.0e-6f32
 /// kinds 7/8 take the static-friction lane). Kind 11 = hull-static vs sphere
 /// (Arc B part 61): the FROZEN kind-2 lane absorbs it (n_pts = 0, single
 /// point, static material pair, cold cache - see RB_KIND_HULL_SPHERE); the
-/// sphere is the only partner in this slice. n points FROM the partner TOWARD body a in EVERY
+/// sphere is the only partner in this slice. Kind 12 = hull-static vs box
+/// (part 64): the kinds->2 BOX lane absorbs it (n_pts = 1, static material
+/// pair, WARM cache like every other box kind - see RB_KIND_HULL_BOX);
+/// capsule partners stay deferred (the R198 kernel's wiring wave). n points FROM the partner TOWARD body a in EVERY
 /// kind; pen is the build-time maximum point depth (diagnostic lane).
 ///
 /// CONTACT IDENTITY (CONSUMED by the B5 warm-start cache): fid + the point's
@@ -2704,6 +2723,67 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                         if q.depth > 0.0f32 {
                             w.bodies[i].had_contact = true
                             out.push(RbContact { a: i, b: 0u64, s: hsi, kind: RB_KIND_HULL_SPHERE, n: q.n, pen: q.depth })
+                        }
+                    }
+                }
+                hsi = hsi + 1u64
+            }
+        }
+        // Arc B deepening part 64 (kind-12 wiring wave): hull-static vs
+        // dynamic BOX - the R197 kernel's first solver consumer. Mirrors the
+        // kind-11 loop above (insertion order, strict depth gate, the kernel
+        // as the authority behind the broadphase) but fills the contact in
+        // the kinds->2 BOX-lane SHAPE (n_pts = 1 + bias/tangent/anchor lanes)
+        // because kind 12 rides the box lane downstream (see RB_KIND_HULL_BOX).
+        // Broadphase: the EXACT box world AABB (min/max over the 8
+        // rb_box_vertex corners, vi 0..7 fixed order) vs the hull's cached
+        // AABB, strict aabb3_overlap - separation on any axis is a sound
+        // reject. Deterministic order: hull statics in insertion order, after
+        // the body's ground/statics contacts.
+        if b.shape == RB_SHAPE_BOX {
+            let hsi = 0u64
+            while hsi < w.hull_statics.len() {
+                let hsr = w.hull_statics[hsi]
+                let mnx = 1.0e30f32
+                let mny = 1.0e30f32
+                let mnz = 1.0e30f32
+                let mxx = -1.0e30f32
+                let mxy = -1.0e30f32
+                let mxz = -1.0e30f32
+                let vi = 0u64
+                while vi < 8u64 {
+                    let v = rb_box_vertex(b, vi)
+                    if v.x < mnx { mnx = v.x }
+                    if v.y < mny { mny = v.y }
+                    if v.z < mnz { mnz = v.z }
+                    if v.x > mxx { mxx = v.x }
+                    if v.y > mxy { mxy = v.y }
+                    if v.z > mxz { mxz = v.z }
+                    vi = vi + 1u64
+                }
+                let hbx_aabb = AABB3 { min: v3(mnx, mny, mnz), max: v3(mxx, mxy, mxz) }
+                if aabb3_overlap(hbx_aabb, hsr.aabb) {
+                    let qc = hull_vs_box_contact(hsr.hull, b.pos, b.half_extents, b.orient)
+                    if qc is .Some(q) {
+                        if q.depth > 0.0f32 {
+                            w.bodies[i].had_contact = true
+                            let one_pt: [Vec3; 4] = [q.point, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
+                            let one_pen: [f32; 4] = [q.depth, 0.0f32, 0.0f32, 0.0f32]
+                            // B11 feature lane: the kernel's packed winning-axis
+                            // identity rides slot 0 (single-point cardinality makes
+                            // the slot identity exact - the kinds 6/9/10 precedent,
+                            // with the kernel's richer feat value instead of the
+                            // trivial sentinel).
+                            let one_feat: [u32; 4] = [q.feat, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE]
+                            let tb = rb_tangent_basis(q.n)
+                            // Static material pair (the kinds 4/5/7/8 convention):
+                            // zero partner velocity/omega; cb is dead when wb = 0
+                            // (rb_fill_bias's v_rel collapses to the a-side terms),
+                            // so pb0 = b.pos carries no information either way (the
+                            // position pass reads pb0 only for dyn-partner kinds,
+                            // which exclude 12).
+                            let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), b.pos, q.n, one_pt, 1u64, w.static_restitution)
+                            out.push(RbContact { a: i, b: 0u64, s: hsi, kind: RB_KIND_HULL_BOX, n: q.n, pen: q.depth, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: b.pos, pb0: b.pos, fid: i * 1024u64 + 128u64 + hsi, feat: one_feat })
                         }
                     }
                 }
@@ -9942,8 +10022,10 @@ pub const RIGID_CACHE_IDLE_MAX: u64 = 48u64
 @derive(Copy) pub struct RbCacheRec {
     /// Contact identity: a_idx*1024 + partner_code (RbContact.fid, OBB arc).
     pub fid: u64
-    /// Contact kind (3/4/5/6): disambiguates the ground/static-126 fid
-    /// collision (see the stage header's matching-key note).
+    /// Contact kind (box/capsule kinds; kind 11 excluded cold, kind 12
+    /// admitted from part 64): disambiguates the ground/static-126 fid
+    /// collision AND the kind-5/kind-12 static-band overlap (see the stage
+    /// header's matching-key note - the cache matches on (fid, kind, feature)).
     pub kind: u64
     /// Accumulated normal impulses carried from the previous step.
     pub pn: [f32; 4] = [0.0f32; 4]
