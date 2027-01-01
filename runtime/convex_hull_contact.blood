@@ -568,3 +568,405 @@ pub fn hull_vs_box_contact(h: ConvexHull, bc: Vec3, bh: Vec3, bq: Quat) -> Optio
         feat: feat,
     })
 }
+
+// ============================================================================
+// HULL vs CAPSULE CONTACT KERNEL (Arc B deepening part 63, mesh-collision
+// wave 3): the capsule sibling of the sphere/box kernels - hull vs capsule
+// (a line segment plus a radius) landed as a PURE ADDITIVE function in this
+// same module. NO solver dispatch wiring, NO contact-kind change,
+// physics_rigid.blood UNTOUCHED - unwired library capability (the R190
+// hull-vs-sphere / R197 hull-vs-box kernel-library precedent shape); the
+// kind-13 wiring wave is a later arc. Neutrality by construction: every
+// existing line above is verbatim; the additions are new constants + one
+// struct + private helpers + the kernel, with zero existing callers.
+//
+// WHY DISTANCE REDUCTION (the R197 ~:390 deferral, resolved here): a capsule
+// C = segment S (+) ball(r) is CONVEX but NOT a polyhedron (its surface is a
+// cylinder plus two spherical caps). Full SAT needs a FINITE axis set -
+// available for polyhedron-vs-polyhedron (the box kernel) but NOT for a smooth
+// body (the capsule's surface normals range over a continuum); GJK+EPA was
+// rejected by the engine's determinism culture (the box kernel's banner: no
+// iterative simplex growth, no EPA polytope expansion, no termination-epsilon
+// tuning). The exact reduction instead uses the Minkowski identity
+//     distance(H, C) = max(distance(H, S) - r, 0)
+// (C = S (+) B_r, so the hull-capsule distance is the hull-SEGMENT distance
+// minus r, floored at 0); overlap <=> distance(H, S) <= r. This mirrors the
+// engine's OWN capsule kernels (rb_capsule_sphere_pen / rb_capsule_capsule_pen
+// use segment-distance with depth = rsum - dist) and the R197 note "capsule =
+// segment + radius relates to hull-vs-segment + hull-vs-sphere work."
+//
+// ALGORITHM (exact, deterministic, single-point manifold v1):
+//   STEP 0 (fail-closed): radius <= 0, a degenerate segment (|B-A|^2 <=
+//     HULL_CAPSULE_SEG_EPS2 - a zero-length capsule IS a sphere, which
+//     hull_vs_sphere_contact owns), or an empty hull record => .None.
+//   STEP 1 (regime classification): a Cyrus-Beck clip of the segment against
+//     every face half-space, banded with the Phase 1 HULL_VIOL_EPS, so the
+//     clipped interval is EXACTLY {t in [0,1] : hull_contains(seg_a + t*u)} -
+//     the same band hull_contains uses, bit-for-bit. A non-empty clipped
+//     interval => the segment INTERSECTS the hull (regime 2); a parallel face
+//     the whole segment sits beyond of refuses; else the segment is strictly
+//     OUTSIDE (regime 1).
+//   STEP 2a (regime 1 - exact closest distance): the segment misses the hull,
+//     so distance(H,S) = min over faces of distance(T_f, S), and each
+//     triangle-segment distance decomposes (fixed enumeration order, strict-<
+//     ties to the LOWEST index) into two candidate families:
+//       (1) the two endpoint-to-hull distances point_tri(A,H) / point_tri(B,H)
+//           (Phase 2 hull_closest_on_tri min-over-faces; catches s* an
+//           endpoint, h* anywhere on the surface - including a face interior);
+//       (2) the per-face segment-segment distances over the three directed
+//           edges (catches h* on an edge OR vertex - a vertex is subsumed: an
+//           incident edge's closest point is never farther than the vertex).
+//     The decomposition is COMPLETE with just these two families: the true
+//     closest pair (h*, s*) has s* an endpoint (family 1) or h* on an
+//     edge/vertex (family 2); the remaining case - h* in a face INTERIOR with
+//     s* interior - forces the segment parallel to that face plane at the
+//     perpendicular distance h, and then EITHER an endpoint projects inside
+//     the face (family 1 attains h) OR the projection crosses the face
+//     boundary, so the segment passes above a boundary edge at distance h
+//     (family 2 attains h). A dedicated parallel-interior candidate family
+//     was designed and then REMOVED as dead weight: it could only ever TIE
+//     families 1/2 and lose the enumeration order, never winning strictly
+//     (the part-63 review's completeness finding). Separation gate STRICT:
+//     d > r => .None (the
+//     rb_sphere_aabb_pen d2 > r*r / hull_vs_box pen < 0 precedent; tangency
+//     d == r yields a zero-depth contact). Else Some: depth = r - d, n =
+//     normalize(s* - h*) FROM the hull's closest surface feature TOWARD the
+//     capsule's closest spine point (the HullSphereContact / HullBoxContact
+//     partner-to-body convention), anchor = h*, feat packs the winning family.
+//   STEP 2b (regime 2 - shallowest-face escape): the segment pierces the hull,
+//     distance(H,S) = 0 and the naive depth r would UNDER-report the escape
+//     (the box kernel's containment-width lesson). Mirror the sphere kernel's
+//     inside-path DEGENERATE precedent, adapted to the segment: for each face,
+//     the translation sliding the WHOLE capsule clear of that face's plane
+//     along its outward normal is
+//         t_f = d_f - min(dot(n_f, A), dot(n_f, B)) + r
+//     (the capsule's min extent along n_f is min-endpoint-dot - r, and the
+//     segment's min is at an endpoint because dot(n_f, .) is linear on S).
+//     f_min = argmin t_f (strict-<, lowest face index), n = n_{f_min} (OUTWARD
+//     - the escape direction), depth = t_{f_min}, anchor = the closest point
+//     of f_min's triangle to the segment midpoint. SINGLE-POINT v1 CONTRACT
+//     (documented limit): this is a shallowest-face escape, NOT the globally
+//     optimal MTV (which would need the Minkowski-difference boundary of
+//     H (-) S); the kinds-6/9/10 single-point precedent and the sphere-kernel
+//     inside path carry the same documented limit.
+//   FEATURE TAG (provisional identity, the sphere/box precedent): feat =
+//     (class << 20) | sub with class in {0,1,2}: class 0 = endpoint win
+//     (regime 1, sub = winning face index < 512), class 1 = edge win (regime
+//     1, sub = (face_idx << 2) | edge_slot < 2048), class 2 = regime-2
+//     shallowest-face escape (sub = face index < 512). Injective over distinct
+//     winning features, a deterministic function of the build-time geometry +
+//     the fixed enumeration order (no hash-order dependence); like the
+//     sphere/box tags it identifies the WINNING feature instance, not a
+//     canonical global id (the endpoint family does not pack WHICH endpoint -
+//     the anchor point carries that spatially; warm-cache identity refinement
+//     is a consumer-side concern for the wiring wave).
+//
+// DETERMINISM CONTRACT: fixed iteration orders (faces array order; within
+// regime 1 the candidate families evaluate in the documented order endpoints
+// (A then B), then edges (face order x winding slot 0/1/2)),
+// strict-< argmin ties to the LOWEST index, pure f32 with fixed expression
+// association, guarded divisions (every denominator proven nonzero by its
+// branch guard; the eps filters run before every normalize) - identical input
+// bits produce identical output bits (pinned element-wise in
+// convex_hull_capsule_contact_tests.blood).
+//
+// EPSILON POLICY: the regime clip REUSES the Phase 1 HULL_VIOL_EPS band (a
+// segment point within the band outside a face reads INSIDE, matching
+// hull_contains bit-for-bit). HULL_CAPSULE_PAR_EPS (1e-7) bands the segment-
+// vs-face-plane parallel test in the regime clip (at or below it the segment
+// is treated parallel to the face plane; the half-space test decides whether
+// the whole segment sits beyond that face). HULL_CAPSULE_SEG_EPS2 (1e-12,
+// squared) refuses a numerically-point segment (the sphere kernel owns that
+// case). The distance gates are EXACT (no band): separation is the strict
+// d > r test. These bands are the same documented class as hull_contains'
+// HULL_VIOL_EPS and the box kernel's HULL_BOX_CROSS_EPS2.
+//
+// LIMITS (documented; later arcs own these):
+//   - O(face_n) point-triangle + segment-segment evaluations per call
+//     (face_n <= 512): fine for load-time / broadphase-gated use, NOT an
+//     unguarded per-frame path.
+//   - Single-point manifold only (contract above); regime 2 is a shallowest-
+//     face escape, not the optimal MTV.
+//   - radius <= 0 / degenerate segment fail CLOSED (.None); non-finite inputs
+//     are garbage-in-garbage-out (the engine-wide convention - no NaN guards
+//     anywhere in the rigid path either).
+// ============================================================================
+
+/// Squared-length band below which a capsule segment is numerically a point
+/// (a zero-length capsule IS a sphere; hull_vs_sphere_contact owns that case,
+/// so this kernel refuses rather than shadow it). Mirrors the Phase 1
+/// HULL_DEDUP_EPS2 / box-kernel HULL_BOX_CROSS_EPS2 band class.
+pub const HULL_CAPSULE_SEG_EPS2: f32 = 1.0e-12f32
+
+/// Parallel-test band for the segment-vs-face-plane angle: |dot(n_f, u)| at or
+/// below this treats the segment as parallel to the face plane (the half-space
+/// test decides the regime clip - a parallel face the whole segment sits
+/// beyond of refuses the intersection outright). Unit-scale assumption,
+/// documented.
+pub const HULL_CAPSULE_PAR_EPS: f32 = 1.0e-7f32
+
+/// Feature-tag pack layout (see the banner): feat = (class << 20) | sub.
+/// Class 0 = endpoint win (sub = face index < 512); class 1 = edge win (sub =
+/// (face_idx << 2) | edge_slot < 2048); class 2 = regime-2 shallowest-face
+/// escape (sub = face index < 512).
+pub const HULL_CAPS_FEAT_SHIFT: u64 = 20u64
+/// Low-20-bits mask for the feat sub-index (2^20 - 1).
+pub const HULL_CAPS_FEAT_MASK: u64 = 1048575u64
+/// feat class codes (the high bits after >> HULL_CAPS_FEAT_SHIFT).
+pub const HULL_CAPS_FEAT_FACE: u64 = 0u64
+pub const HULL_CAPS_FEAT_EDGE: u64 = 1u64
+pub const HULL_CAPS_FEAT_ESCAPE: u64 = 2u64
+
+/// One hull-vs-capsule contact (single-point manifold v1). Conventions:
+///   - n: unit normal FROM the hull TOWARD the capsule (regime 1:
+///     normalize(s* - h*), the closest-feature pair direction; regime 2: the
+///     escape face's OUTWARD normal). Pushing the capsule along +n separates
+///     (the HullSphereContact / HullBoxContact partner-to-body convention).
+///   - depth: penetration proxy >= 0 (regime 1: r - d; regime 2: the
+///     shallowest-face escape translation). 0 at tangency (strict gate).
+///   - point: the world-space anchor ON the hull surface.
+///   - feat: (winning-feature class << 20) | sub - see the pack layout.
+@derive(Copy) pub struct HullCapsuleContact {
+    /// Unit contact normal (convention above).
+    pub n: Vec3
+    /// Penetration proxy (>= 0 in every produced contact).
+    pub depth: f32
+    /// World-space anchor on the hull surface.
+    pub point: Vec3
+    /// Packed winning-feature identity (provisional, see the banner).
+    pub feat: u32
+}
+
+/// Clamp a scalar into [0, 1] (local helper; mirrors the engine's rb_clamp01 -
+/// inlined to keep this module self-contained, the rb_obb_radius precedent).
+fn hcc_clamp01(t: f32) -> f32 {
+    return if t < 0.0f32 { 0.0f32 } else { if t > 1.0f32 { 1.0f32 } else { t } }
+}
+
+/// Closest points between segments [p0a, p1a] and [p0b, p1b] plus the SQUARED
+/// distance (Ericson, Real-Time Collision Detection ch. 5 - the general case
+/// with the two endpoint-clamp corrections; degenerate zero-length segments
+/// handled per the reference). Mirrors the engine's rb_seg_seg_closest.
+/// Deterministic: fixed branch order, no epsilon beyond the reference's
+/// exact-zero degeneracy tests.
+fn hcc_seg_seg_closest(p0a: Vec3, p1a: Vec3, p0b: Vec3, p1b: Vec3) -> (Vec3, Vec3, f32) {
+    let d1 = v3_sub(p1a, p0a)
+    let d2 = v3_sub(p1b, p0b)
+    let r = v3_sub(p0a, p0b)
+    let a = v3_dot(d1, d1)
+    let e = v3_dot(d2, d2)
+    let f = v3_dot(d2, r)
+    if (a <= 0.0f32) && (e <= 0.0f32) {
+        return (p0a, p0b, v3_dot(r, r))
+    }
+    if a <= 0.0f32 {
+        let tc = if e > 0.0f32 { hcc_clamp01(f / e) } else { 0.0f32 }
+        let pb = v3_add(p0b, v3_scale(d2, tc))
+        let diff = v3_sub(p0a, pb)
+        return (p0a, pb, v3_dot(diff, diff))
+    }
+    let c = v3_dot(d1, r)
+    if e <= 0.0f32 {
+        let sc = hcc_clamp01(-c / a)
+        let pa = v3_add(p0a, v3_scale(d1, sc))
+        let diff = v3_sub(pa, p0b)
+        return (pa, p0b, v3_dot(diff, diff))
+    }
+    let b = v3_dot(d1, d2)
+    let den = a * e - b * b
+    let s0 = if den != 0.0f32 { hcc_clamp01((b * f - c * e) / den) } else { 0.0f32 }
+    let t0 = (b * s0 + f) / e
+    if t0 < 0.0f32 {
+        let sc = hcc_clamp01(-c / a)
+        let pa = v3_add(p0a, v3_scale(d1, sc))
+        let diff = v3_sub(pa, p0b)
+        return (pa, p0b, v3_dot(diff, diff))
+    }
+    if t0 > 1.0f32 {
+        let sc = hcc_clamp01((b - c) / a)
+        let pa = v3_add(p0a, v3_scale(d1, sc))
+        let pb = p1b
+        let diff = v3_sub(pa, pb)
+        return (pa, pb, v3_dot(diff, diff))
+    }
+    let pa = v3_add(p0a, v3_scale(d1, s0))
+    let pb = v3_add(p0b, v3_scale(d2, t0))
+    let diff = v3_sub(pa, pb)
+    return (pa, pb, v3_dot(diff, diff))
+}
+
+/// Closest point on the hull SURFACE to query point q (min over faces of
+/// hull_closest_on_tri; strict-< keeps the LOWEST face index). Returns
+/// (closest_point, squared_distance, winning_face_index). Phase 2's point-
+/// triangle infrastructure; the sphere kernel's outside path is the same
+/// minimization gated on separation.
+fn hcc_closest_hull_point(h: ConvexHull, q: Vec3) -> (Vec3, f32, u64) {
+    let fc0 = h.faces[0]
+    let (q0, _r0) = hull_closest_on_tri(q, h.pts[fc0.ia], h.pts[fc0.ib], h.pts[fc0.ic])
+    let dv0 = v3_sub(q0, q)
+    let best_d2 = v3_dot(dv0, dv0)
+    let best_q = q0
+    let best_f = 0u64
+    let fi = 1u64
+    while fi < h.face_n {
+        let fc = h.faces[fi]
+        let (p, _r) = hull_closest_on_tri(q, h.pts[fc.ia], h.pts[fc.ib], h.pts[fc.ic])
+        let dv = v3_sub(p, q)
+        let d2 = v3_dot(dv, dv)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_q = p
+            best_f = fi
+        }
+        fi = fi + 1u64
+    }
+    return (best_q, best_d2, best_f)
+}
+
+/// Hull-vs-capsule contact query (pure, fail-closed Option). Returns .None
+/// when separated (regime 1 strict d > r; regime 2 never separates - the
+/// segment pierces the hull) or when the capsule/hull record is degenerate
+/// (radius <= 0, numerically-point segment, empty face/vertex list); otherwise
+/// the single-point manifold described in the wave-3 banner. NOT wired into
+/// any solver dispatch or contact kind - additive by construction (the
+/// R190/R197 kernel-library precedent).
+pub fn hull_vs_capsule_contact(h: ConvexHull, seg_a: Vec3, seg_b: Vec3, radius: f32) -> Option<HullCapsuleContact> {
+    // ---- STEP 0: fail-closed guards ----
+    if radius <= 0.0f32 { return .None }
+    let u = v3_sub(seg_b, seg_a)
+    let uu = v3_dot(u, u)
+    if uu <= HULL_CAPSULE_SEG_EPS2 { return .None }
+    if (h.face_n == 0u64) || (h.pt_n == 0u64) { return .None }
+
+    // ---- STEP 1: Cyrus-Beck regime clip (band = HULL_VIOL_EPS, so the
+    // clipped interval is EXACTLY {t in [0,1] : hull_contains(seg_a + t*u)}).
+    // Entering faces shrink t1, exiting faces grow t0; a face the whole
+    // segment sits beyond of (parallel case) refuses outright. ----
+    let t0 = 0.0f32
+    let t1 = 1.0f32
+    let i_clip = 0u64
+    let alive = true
+    while (i_clip < h.face_n) && alive {
+        let fc = h.faces[i_clip]
+        let denom = v3_dot(fc.n, u)
+        let num = fc.d + HULL_VIOL_EPS - v3_dot(fc.n, seg_a)
+        if denom > HULL_CAPSULE_PAR_EPS {
+            let tc = num / denom
+            if tc < t1 { t1 = tc }
+        } else { if denom < -HULL_CAPSULE_PAR_EPS {
+                let tc = num / denom
+                if tc > t0 { t0 = tc }
+            } else {
+                // Parallel to this face: dot(n_f, .) is constant on the
+                // segment, so one endpoint test decides the whole segment.
+                if v3_dot(fc.n, seg_a) > fc.d + HULL_VIOL_EPS { alive = false }
+            }
+        }
+        if t0 > t1 { alive = false }
+        i_clip = i_clip + 1u64
+    }
+
+    if !alive {
+        // ---- REGIME 1: the segment strictly misses the hull. Exact closest
+        // distance = min over the two candidate families (fixed order,
+        // strict-< lowest index). ----
+        let best_d2 = 1.0e30f32
+        let best_cls = 0u64
+        let best_sub = 0u64
+        let best_h = v3(0.0f32, 0.0f32, 0.0f32)
+        let best_s = v3(0.0f32, 0.0f32, 0.0f32)
+        // (1) endpoint A then endpoint B: closest hull point to each endpoint
+        //     (catches s* an endpoint, h* anywhere incl. a face interior).
+        let (ha, da2, fa) = hcc_closest_hull_point(h, seg_a)
+        best_d2 = da2
+        best_cls = HULL_CAPS_FEAT_FACE
+        best_sub = fa
+        best_h = ha
+        best_s = seg_a
+        let (hb, db2, fb) = hcc_closest_hull_point(h, seg_b)
+        if db2 < best_d2 {
+            best_d2 = db2
+            best_cls = HULL_CAPS_FEAT_FACE
+            best_sub = fb
+            best_h = hb
+            best_s = seg_b
+        }
+        // (2) edges: per-face segment-segment distances (face order x winding
+        //     slot 0/1/2; catches h* on an edge or vertex).
+        let fi = 0u64
+        while fi < h.face_n {
+            let fc = h.faces[fi]
+            let ei = 0u64
+            while ei < 3u64 {
+                let ia = if ei == 0u64 { fc.ia } else { if ei == 1u64 { fc.ib } else { fc.ic } }
+                let ib = if ei == 0u64 { fc.ib } else { if ei == 1u64 { fc.ic } else { fc.ia } }
+                let cp = hcc_seg_seg_closest(h.pts[ia], h.pts[ib], seg_a, seg_b)
+                if cp.2 < best_d2 {
+                    best_d2 = cp.2
+                    best_cls = HULL_CAPS_FEAT_EDGE
+                    best_sub = (fi << 2u64) | ei
+                    best_h = cp.0
+                    best_s = cp.1
+                }
+                ei = ei + 1u64
+            }
+            fi = fi + 1u64
+        }
+        // NOTE (completeness): a parallel-interior candidate family is NOT
+        // needed here. When the closest pair (h*, s*) has s* interior and h*
+        // in a face interior, the segment must run parallel to that face and
+        // the distance is the perpendicular plane distance h - but then EITHER
+        // an endpoint projects inside the face (family 1 gives h) OR the
+        // projection crosses the face boundary, so the segment passes above a
+        // boundary edge at distance h (family 2 gives h). Families 1+2 already
+        // attain the true minimum in EVERY regime-1 configuration; a dedicated
+        // parallel family could only ever TIE them and lose the enumeration
+        // order, so it was removed as dead weight (the part-63 review).
+        // Separation gate STRICT (tangency d == r yields a zero-depth contact -
+        // the rb_sphere_aabb_pen d2 > r*r / hull_vs_box pen < 0 precedent).
+        if best_d2 > radius * radius { return .None }
+        let dist = std.f32.sqrt(best_d2)
+        // Fail-closed: dist == 0 is unreachable for a built hull in regime 1
+        // (a touching segment clips into regime 2), but a zero divisor must
+        // never trap (the sphere kernel's guard verbatim).
+        if dist <= 0.0f32 { return .None }
+        // Endpoint / edge win: n = normalize(s* - h*), |s* - h*| == dist.
+        let nrm = v3_scale(v3_sub(best_s, best_h), 1.0f32 / dist)
+        let feat = ((best_cls << HULL_CAPS_FEAT_SHIFT) | best_sub).to_u32()
+        return .Some(HullCapsuleContact {
+            n: nrm,
+            depth: radius - dist,
+            point: best_h,
+            feat: feat,
+        })
+    }
+    // ---- REGIME 2: the segment pierces the hull. Shallowest-face escape
+    // (the sphere kernel's inside-path DEGENERATE precedent, adapted to the
+    // segment): t_f = d_f - min(dot(n_f, A), dot(n_f, B)) + r per face;
+    // f_min = argmin t_f (strict-<, lowest face index). ----
+    let best_t = 1.0e30f32
+    let best_f = 0u64
+    let fi3 = 0u64
+    while fi3 < h.face_n {
+        let fc = h.faces[fi3]
+        let da = v3_dot(fc.n, seg_a)
+        let db = v3_dot(fc.n, seg_b)
+        let min_dot = if da < db { da } else { db }
+        let t_f = fc.d - min_dot + radius
+        if t_f < best_t {
+            best_t = t_f
+            best_f = fi3
+        }
+        fi3 = fi3 + 1u64
+    }
+    let fmc = h.faces[best_f]
+    let mid = v3_scale(v3_add(seg_a, seg_b), 0.5f32)
+    let (anchor, _ar) = hull_closest_on_tri(mid, h.pts[fmc.ia], h.pts[fmc.ib], h.pts[fmc.ic])
+    let feat = ((HULL_CAPS_FEAT_ESCAPE << HULL_CAPS_FEAT_SHIFT) | best_f).to_u32()
+    return .Some(HullCapsuleContact {
+        n: fmc.n,
+        depth: best_t,
+        point: anchor,
+        feat: feat,
+    })
+}
