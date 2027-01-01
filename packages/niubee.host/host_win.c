@@ -6,6 +6,7 @@
 #include <webgpu/wgpu.h>
 #include <windows.h>
 #include "render3d_common.h"
+#include "audio_wasapi.h"
 
 // Fallback VK codes for toolchains whose windows headers lack them (the CI
 // windows build reported VK_W etc. undeclared); #ifndef keeps SDK-defined
@@ -304,6 +305,13 @@ static LRESULT CALLBACK nh_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int nh_init(int w, int h, const char *title) {
+    // W4 (r212 spec section 6): register the WASAPI audio backend + platform
+    // default BEFORE anything else can reach the audio registry. Idempotent -
+    // under GCC-family toolchains the load-time constructor in audio_wasapi.c
+    // already registered it (the duplicate is refused and ignored); under
+    // MSVC there is no constructor attribute, so this call is the guarantee.
+    // Every Windows consumer initializes the host before any audio call.
+    nh_audio_wasapi_register();
     if (g_ctx.ready) return 1;
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
