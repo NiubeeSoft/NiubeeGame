@@ -547,29 +547,37 @@ SLSLEOF
 [ "$SLSLC" -gt 0 ] || { echo "FAIL: bridged OCC sampler not discriminating (clear-framediff $SLSLC - the bridge's sampler wiring inert?)"; exit 1; }
 [ "$SLSLR" -eq 0 ] || { echo "FAIL: slot-sam-live re-bridge drifted (restore-framediff $SLSLR)"; exit 1; }
 # ARC A PART 53 (the atlas lane's BASE-TEXTURE sampler wiring - the final
-# texture class whose declared sampler rode no wiring): tex 0's declared
-# sampler enums ride the GD2 record VERBATIM (REPEAT/REPEAT + NEAREST-min/
-# LINEAR-mag - NON-default vs the host's fixed CLAMP+LINEAR convention in BOTH
-# dimensions), and the bridged atlas sampler is RENDER-NEUTRAL on this witness
-# scene (the measured finding - INVERTED from the slot-sam-live discrimination
-# shape): the 256x256 atlas minifies to ~0.32 px/texel at the 448x280 target,
-# so the quadrant-boundary blend band is sub-pixel and the edge fragments stay
-# in-domain - clearing the override keeps the frame BYTE-IDENTICAL to the
-# mat-degenerate reference (clear-framediff = 0; a future asset/projection
-# change that makes the scene sampler-sensitive FIRES this) and re-setting the
-# SAME record enums restores it BYTE-IDENTICALLY (restore-framediff = 0). The
-# DISCRIMINATING atlas-sampler mechanism stays witnessed by the part-13 suite
+# texture class whose declared sampler rode no wiring) + PART 55 RE-PIN (the
+# R181 deferred item resolved): tex 0's declared sampler enums ride the GD2
+# record VERBATIM (REPEAT/REPEAT + NEAREST-min/LINEAR-mag - NON-default vs the
+# host's fixed CLAMP+LINEAR convention in BOTH dimensions), and the run()
+# main-scene upload now RIDES gdm_upload_tex (part 55 - the generated chain
+# crosses the FFI boundary on the demo's last single-level production path).
+# GD2 MINIFIES (~0.32 px/texel, LOD ~1.6), so with the chain present the two
+# atlas sampler states select/filter differently (the bridged declared
+# (Nearest-min, Nearest-mipmap) sampler vs the fixed shared (Linear-min,
+# Nearest-mipmap-sentinel) sampler) - the witness takes the DISCRIMINATION
+# shape (the slot-sam-live precedent, INVERTED from the R177-R181 neutrality
+# pin that held only while the upload was single-level): clearing the override
+# makes the frame DIFFER from the mat-degenerate reference (clear-framediff >
+# 0, shell-side re-derived; measured 972 at the re-pin - a ZERO clear-
+# framediff FIRES this: the chain stopped crossing / an un-routing regression,
+# or the sampler went inert) and re-setting the SAME record enums restores the
+# reference frame BYTE-IDENTICALLY (restore-framediff = 0). The interior
+# quadrant probes stay BIT-EXACT under the routed chain (solid quadrants are
+# mip-invariant - every standing oracle above/below proves it live); the
+# WITHIN-LEVEL discriminating mechanism stays witnessed by the part-13 suite
 # (sam-filter/sam-repeat) + the slot-sam-live precedent (coarse 8x8 checker).
 grep -q "\[gdg] base-sam-bridge-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg base-texture sampler bridge"; exit 1; }
 grep -q "\[gdg] base-sam-enums=true base=(10497,10497,9728,9985)" "$WORK/gpu.out" || { echo "FAIL: GPU leg base sampler enum oracle (declared enums ride the record verbatim)"; exit 1; }
-grep -qE "\[gdg] base-sam-neutral=true clear-framediff=[0-9]+ restore-framediff=[0-9]+" "$WORK/gpu.out" || { echo "FAIL: GPU leg base sampler-neutral line missing or not true"; exit 1; }
-BSAM=$(sed -nE 's/^\[gdg] base-sam-neutral=true clear-framediff=([0-9]+) restore-framediff=([0-9]+).*$/\1 \2/p' "$WORK/gpu.out")
-[ -n "$BSAM" ] || { echo "FAIL: base-sam-neutral framediff line missing"; exit 1; }
+grep -qE "\[gdg] base-sam-live=true clear-framediff=[0-9]+ restore-framediff=[0-9]+" "$WORK/gpu.out" || { echo "FAIL: GPU leg base sampler-live line missing or not true"; exit 1; }
+BSAM=$(sed -nE 's/^\[gdg] base-sam-live=true clear-framediff=([0-9]+) restore-framediff=([0-9]+).*$/\1 \2/p' "$WORK/gpu.out")
+[ -n "$BSAM" ] || { echo "FAIL: base-sam-live framediff line missing"; exit 1; }
 read BSAMC BSAMR <<BSAMLEOF
 $BSAM
 BSAMLEOF
-[ "$BSAMC" -eq 0 ] || { echo "FAIL: bridged atlas sampler changed the frame (clear-framediff $BSAMC - the witness scene is no longer sampler-invariant; assess re-pin scope)"; exit 1; }
-[ "$BSAMR" -eq 0 ] || { echo "FAIL: base-sam-neutral re-set drifted (restore-framediff $BSAMR)"; exit 1; }
+[ "$BSAMC" -gt 0 ] || { echo "FAIL: routed chain + bridged atlas sampler not discriminating (clear-framediff $BSAMC - the chain stopped crossing (un-routed regression?) or the sampler went inert)"; exit 1; }
+[ "$BSAMR" -eq 0 ] || { echo "FAIL: base-sam-live re-set drifted (restore-framediff $BSAMR)"; exit 1; }
 grep -q "\[gdg] slot-emi-lit=true tl=(178,138,138) tr=(137,167,142) bl=(10,20,50) br=(178,173,138)" "$WORK/gpu.out" || { echo "FAIL: GPU leg EMI multiply exact oracle (per-channel, black-texel zeroing)"; exit 1; }
 grep -q "\[gdg\] slot-emi-unlit=true survives=true flag-consumed=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg EMI unlit survival + flag consumption"; exit 1; }
 grep -q "\[gdg\] slot-mr-binary-ignore=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg binary-stage MR ignore pin"; exit 1; }

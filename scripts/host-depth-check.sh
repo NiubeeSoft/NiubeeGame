@@ -22403,6 +22403,166 @@ int main(int argc, char **argv) {
     CHECK(nh3d_shadow_set_light_3d(ubplA) == 0, "UBP4 shadow all-lit restore rc");
     CHECK(nh3d_error_gen() == ubpgen0, "UBP error counter unchanged across the whole section");
 
+    // ========================================================================
+    // SECTION MMAT (Arc C deepening part 54): PER-DRAW LIVE MATERIAL
+    // CONSUMPTION - THE MULTI-MATERIAL WORKAROUND'S LOAD-BEARING CONTRACT.
+    // WHAT IT PINS: the R107 multi-material story is a PER-SCENE module-state
+    // family (render3d_common.h's INTEGRATION-SHAPE DECISION: "a GLOBAL
+    // MATERIAL STATE KNOB family ... NOT a per-draw mesh-list-descriptor
+    // extension"; per-draw materials explicitly deferred). The DOCUMENTED
+    // WORKAROUND for multi-material scenes is therefore per-mesh draws with
+    // the setters BETWEEN draws - and that workaround is sound ONLY because
+    // the module state is consumed LIVE AT EVERY DRAW inside one frame (the
+    // MatU upload in nh3d_draw_mesh_slot is UNCONDITIONAL per draw - the
+    // BiasU per-draw pattern; no stale-buffer window). Every standing section
+    // pins setter->next-draw effectiveness through SEQUENTIAL readbacks (each
+    // frame carries ONE material state); NONE pins TWO draws with DIFFERENT
+    // states inside ONE frame under a SINGLE readback - the shape that
+    // discriminates per-draw live consumption from frame-start-cached /
+    // lazy / composite-time consumption. That is exactly the upload path a
+    // future per-draw-binding arc (the R107 keystone) would restructure, so
+    // MMAT is its regression guard.
+    // SCENE: two half-screen clip-space quads (LEFT x in [-1,0], RIGHT
+    // x in [0,1]; identity VP; z=0.5; +Z normals; CCW-from-+Z winding), both
+    // sampling the IDENTICAL uniform GRAY atlas region u,v in [0.25,0.375]^2
+    // (tile 18; every bilinear tap INCLUDING edge bleed lands on gray tiles
+    // - only tiles 0/1 carry color, far from this region). The ONLY difference
+    // between the halves is the material state set BETWEEN the two draws.
+    // SEQUENCE + EXACT ORACLES: state X = unlit ON + emission (0.2,0.2,0.2)
+    // -> draw LEFT (clear): out = alb x texel + emv = 128/255 + 0.2 ->
+    // (179,179,179) EXACTLY (the UBP2 precedent bytes: the same gray texel +
+    // 0.2 emission under unlit measured 179 there). Setter swap. State Y =
+    // unlit OFF + emission zero -> draw RIGHT (no clear): the lit path with
+    // k = 0.5 + (1-0.5) x 1.0 = 1.0 EXACT (light (0,0,1) on +Z normals),
+    // sh = 1 (the map cleared all-lit by MMAT0's light setter), ao = 1 (white
+    // OCC slot default) -> (128,128,128) EXACTLY (the MA1 raw-texel identity).
+    // Alpha = 1.0 -> 255 on BOTH paths (fs_mesh returns vec4f(c, 1.0) on its
+    // unlit AND lit returns). ORACLE FORM: FULL-FRAME ELEMENT-WISE compare
+    // (NO folded hashes) - every pixel of the left half == (B,G,R,A) =
+    // (179,179,179,255), every pixel of the right half == (128,128,128,255),
+    // the mismatch count asserted 0. DISCRIMINATION: frame-start-CACHED
+    // consumption renders the right half (179...) != 128 -> FIRES; lazy /
+    // composite-time consumption renders the left half (128...) != 179 ->
+    // FIRES; a missing/stale MatU upload renders both halves at the stale
+    // state -> the left oracle FIRES.
+    // SCOPE: the FACTOR class (MatU) only - the slot-texture/sampler switching
+    // dimension rides the SAME per-scene setter pattern and is witnessed
+    // across draws by SECTION ST/SA (their rebuild windows are counter-gated);
+    // MMAT does not duplicate them.
+    // OBSERVATION RECORDED DURING THE LANDING (not fixed here - a shared-path
+    // behavior change owes its own arc): the first draft's draw-R used GLOBAL
+    // index values (4..7) against a 4-vertex sub-range; nh3d_draw_mesh_list_at
+    // validates the offset/COUNT ranges but NEVER the index VALUES against
+    // vert_n - the out-of-range draw returned rc 0 and rendered NOTHING (the
+    // right half stayed at the scene clear color (0.012,0.012,0.024) ->
+    // (B,G,R,A)=(6,3,3,255), which the full-frame oracle caught exactly). The
+    // witness now follows the documented INDEX CONTRACT (0-based per call);
+    // the fail-open index-value validation stays a reported candidate.
+    // TEETH (mutation plan, fired + reverted during the arc - recorded here
+    // per the house discipline): skip the matub queue-write in
+    // nh3d_draw_mesh_slot (render3d_common.c) -> MMAT1's left-half oracle
+    // FIRES (the stale buffer carries UBP3b's last upload: white/zero/off ->
+    // both halves read (128,128,128)); the shared-path sections fire too
+    // (EXPECTED - the mutation is on the shared upload, documented at landing
+    // time); revert -> md5-verified byte-identical -> green.
+    // NEUTRALITY: a NEW section appended AFTER UBP4 (the previous LAST
+    // section) - zero pre-existing legs touched; the baseline-vs-post diff
+    // carries ONLY the added MMAT printf lines. WIN/LINUX STATUS: NONE -
+    // internal-only (harness-script-only change; no public symbol/signature
+    // changes; host.m/host_linux.c/host_win.c/host.blood/package.blood carry
+    // NO change - the part-17..53 finding generalized).
+    // ========================================================================
+
+    // ---- MMAT0. Hygiene (the UBP0 shape, scoped): counter baseline + gi
+    // passthrough + the light reset (clears the maps -> all-lit) + the FULL
+    // default material state + the knobs defensively OFF + the standing atlas
+    // re-upload + the neutral CLAMP+LINEAR sampler rebuild trigger.
+    int mmatgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mmatlA[3] = { 0.0f, 0.0f, 1.0f };   // lam = 1.0 EXACT (+Z normals)
+    CHECK(nh3d_shadow_set_light_3d(mmatlA) == 0, "MMAT0 shadow all-lit reset rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MMAT0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MMAT0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MMAT0 unlit off rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MMAT0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MMAT0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MMAT0 occ strength default rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MMAT0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MMAT0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MMAT0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MMAT0 USER off defensive rc");
+    static uint8_t mmatatl[256 * 256 * 4];
+    make_atlas(mmatatl);
+    CHECK(nh_upload_atlas(mmatatl, 256, 256) == 1, "MMAT0 atlas restore upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "MMAT0 atlas-sampler rebuild trigger rc");
+
+    // The geometry: two half-screen clip-space quads sharing ONE stride-32
+    // vertex stream (LEFT = vertices 0..3, RIGHT = vertices 4..7) + ONE SHARED
+    // 0-based index stream (the INDEX CONTRACT: each draw call's indices are
+    // 0-based relative to ITS OWN vertex sub-range - the C core copies the
+    // sub-range to buffer offset 0, the occlusion scene's documented contract;
+    // both quads use local vertices 0..3, so both draws share mmatidx[0..5]).
+    // Fresh mmat* names: collision-scanned zero over the mmat prefix repo-wide
+    // before the first run.
+    static float mmatverts[8 * 8];
+    static uint16_t mmatidx[6];
+    {
+        static const float lx[4] = { -1.0f,  0.0f,  0.0f, -1.0f };
+        static const float rx[4] = {  0.0f,  1.0f,  1.0f,  0.0f };
+        static const float qy[4] = { -1.0f, -1.0f,  1.0f,  1.0f };
+        static const float qu[4] = { 0.25f, 0.375f, 0.375f, 0.25f };
+        static const float qv[4] = { 0.25f, 0.25f, 0.375f, 0.375f };
+        for (int k = 0; k < 4; k++) {
+            float *pl = mmatverts + k * 8;
+            pl[0] = lx[k]; pl[1] = qy[k]; pl[2] = 0.5f;
+            pl[3] = 0.0f; pl[4] = 0.0f; pl[5] = 1.0f;   // nrm +Z
+            pl[6] = qu[k]; pl[7] = qv[k];               // uv0 -> GRAY region
+            float *pr = mmatverts + (4 + k) * 8;
+            pr[0] = rx[k]; pr[1] = qy[k]; pr[2] = 0.5f;
+            pr[3] = 0.0f; pr[4] = 0.0f; pr[5] = 1.0f;
+            pr[6] = qu[k]; pr[7] = qv[k];
+        }
+        mmatidx[0] = 0; mmatidx[1] = 1; mmatidx[2] = 2;
+        mmatidx[3] = 0; mmatidx[4] = 2; mmatidx[5] = 3;
+    }
+    static float mmatvp[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    const uint64_t mmato1[1] = { 0u }, mmatn1[1] = { 4u };
+    const uint64_t mmatio1[1] = { 0u }, mmatin1[1] = { 6u };
+
+    // ---- MM1. THE TWO-DRAW FRAME: state X on draw 1 (LEFT), the setter swap
+    // BETWEEN the draws, state Y on draw 2 (RIGHT), ONE composite + copy.
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "MMAT1 state X unlit on rc");
+    CHECK(nh3d_set_material_emission_3d(0.2f, 0.2f, 0.2f) == 0, "MMAT1 state X emission rc");
+    CHECK(nh3d_draw_mesh_list_3d(mmatverts, 4, mmatidx, 6, mmato1, mmatn1, mmatio1, mmatin1, 1,
+                                 mmatvp, mmatlA, 0.5f, 1) == 0, "MMAT1 draw-L rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MMAT1 state Y unlit off rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MMAT1 state Y emission zero rc");
+    CHECK(nh3d_draw_mesh_list_3d(mmatverts + 32, 4, mmatidx, 6, mmato1, mmatn1, mmatio1, mmatin1, 1,
+                                 mmatvp, mmatlA, 0.5f, 0) == 0, "MMAT1 draw-R rc");
+    CHECK(nh_composite() == 0, "MMAT1 composite");
+    static uint8_t mmatfr[W * H * 4];
+    CHECK(nh_copy_pixels(mmatfr, (size_t)(W * H * 4)) == 0, "MMAT1 copy");
+    // The full-frame element-wise oracle (NO folded hashes): the mismatch
+    // count is the assertable; the printf carries the measured figure.
+    int mmatbad = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            int want = (x < 32) ? 179 : 128;
+            if (UPXC(mmatfr, x, y, 2) != want || UPXC(mmatfr, x, y, 1) != want ||
+                UPXC(mmatfr, x, y, 0) != want || UPXC(mmatfr, x, y, 3) != 255) {
+                mmatbad++;
+            }
+        }
+    }
+    printf("[hdcheck] MMAT1 two-draw frame mismatches=%d (left half want 179, right half want 128)\n", mmatbad);
+    CHECK(mmatbad == 0, "MMAT1 PER-DRAW LIVE CONSUMPTION: both halves carry THEIR OWN draw-time material state EXACTLY (left=unlit+EMI (179,179,179,255), right=lit-default (128,128,128,255)) - the R107 per-mesh-setter-interleave workaround's load-bearing contract");
+
+    // ---- MMAT2. TERMINAL HYGIENE: the material defaults back + the counter
+    // STILL at the MMAT0 baseline.
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MMAT2 unlit off restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MMAT2 emission zero restore rc");
+    CHECK(nh3d_error_gen() == mmatgen0, "MMAT error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

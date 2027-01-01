@@ -89,8 +89,9 @@ namespace niubee.runtime
 //      semantics below), DEGENERATE animations (no samplers or no channels -
 //      GLTF_R_ANIMATION_SKIPPED per entry), KHR_materials_unlit acceptance
 //      (the flag is STORED on GltfMat.unlit and reported per material -
-//      GLTF_R_UNLIT_STORED - but the render path ignores it today; see the
-//      KHR EXTENSIONS section below for the storage-vs-render honesty note),
+//      GLTF_R_UNLIT_STORED - and HONORED by both render paths: the sw3d
+//      material entries (part 9) and the GPU mesh lane (Round-134 + the R181
+//      shadow-stage bypass); see the KHR EXTENSIONS section below),
 //      NON-BASECOLOR texture slots (part 8: parsed + stored + reported per
 //      material via GLTF_R_SLOT_*_STORED; part 12: the sw3d material entries
 //      consume the MR/OCC/EMI slot textures via gltf_mat_slots_wire; part 13:
@@ -285,9 +286,13 @@ namespace niubee.runtime
 //   CLOSED (Arc A deepening part 9): the material-aware sw3d entries
 //   (fb_draw_mesh_3d_sw_mat / fb_draw_mesh_3d_sw_pbr_mat, fed via
 //   gltf_mat_to_sw3d) HONOR the flag - unlit bypasses the lighting term
-//   entirely (out = albedo-term + emission). The GPU mesh lane still ignores
-//   it (separate renderer follow-up); MaterialDef itself carries no unlit
-//   knob (the sw3d lane's Sw3DMat record does).
+//   entirely (out = albedo-term + emission). The GPU half CLOSED afterwards:
+//   nh3d_set_material_unlit_3d (Round-134) feeds the shared MatU module
+//   state and EVERY material-consuming stage carries the unlit early return
+//   - fs_mesh / fs_mesh_pbr (Round-134), the alpha/MRT/tbn/uv1 variants, the
+//   four shadow stages (R181: fs_mesh_pcf / fs_mesh_cascade + their uv1
+//   siblings) and the fs_skin* family. MaterialDef itself still carries no
+//   unlit knob (the sw3d lane's Sw3DMat record does).
 // CURATED + REJECTED PAYLOADS: malformed curated-extension payloads refuse
 //   GLTF_E_EXT_PAYLOAD (semantic violations: negative emissiveStrength,
 //   transform texCoord above the site's lane ceiling - base 0, slot 1 since
@@ -505,10 +510,18 @@ namespace niubee.runtime
 // verbatim). Part 26: morph TANGENT DELTAS LANDED too - a target's tangent
 // DIRECTION blends alongside position/normal (renormalize-when-nonzero, the
 // normal treatment) while the handedness rides the base frame verbatim; a
-// tangent-less base keeps its absent frame (the delta is inert). THE GPU MESH
-// LANE IS UNTOUCHED: mesh_flatten SKIPS tangents (stride-32 layout
-// byte-identical); GPU tangent consumption is a documented follow-up needing
-// host vertex-state work. CONSUMPTION: the sw3d PBR material entry builds a
+// tangent-less base keeps its absent frame (the delta is inert). THE LEGACY
+// STRIDE-32 PATH IS UNTOUCHED: mesh_flatten SKIPS tangents (stride-32 layout
+// byte-identical - the neutrality pin still stands). GPU TANGENT CONSUMPTION
+// LANDED AFTER this banner was written (host Arc C part 12): the stride-48
+// stream mesh_flatten_tan produces rides nh_draw_mesh_tan_3d, whose routing
+// rule activates the fs_mesh_pbr_tbn stage (the R137-mirrored TBN
+// construction) when ALL THREE hold - the per-draw tangent gate (EVERY
+// vertex's tan_w != 0), the PBR knob ON, and a bound NRM slot texture -
+// every other state splits back to stride-32 (the plumbing-inertness
+// contract); Arc C part 15 composed the tan+uv1 variant fs_mesh_pbr_tbn_uv1
+// (the TBN block's NRM sample coordinate routed through uv1).
+// CONSUMPTION: the sw3d PBR material entry builds a
 // per-pixel TBN from the perspective-correct interpolated frame (Gram-Schmidt
 // renormalization + handedness-folded bitangent) and perturbs the shading
 // normal per the normalTexture convention (sw3d.blood's part-13 banner).
@@ -577,9 +590,10 @@ namespace niubee.runtime
 //   LANDED in the morph deepening (see the morph section below); part 26 added
 //   the TANGENT delta lane (see the Morph tangent treatment below). STILL OUT:
 //   GPU morphing/skinning (CPU bake only; a GPU path would need host changes -
-//   zero-host is this arc's contract), GPU TANGENT consumption (mesh_flatten
-//   skips tangents - stride-32 layout untouched; a follow-up needing host
-//   vertex-state work).
+//   zero-host is this arc's contract). GPU TANGENT consumption LEFT this list
+//   afterwards - it LANDED host-side (Arc C part 12: nh_draw_mesh_tan_3d +
+//   fs_mesh_pbr_tbn consume the stride-48 tangent stream; see the TANGENT
+//   ATTRIBUTE banner above for the full record).
 // - Morph scope decisions (morph arc, documented): POSITION + NORMAL + TANGENT
 //   delta application (part 26 added TANGENT); target capacity cap
 //   GLTF_MORPH_MAX_TARGETS (64) with
@@ -978,9 +992,10 @@ pub const GLTF_R_TEXTURE_SKIPPED: u64 = 2u64
 pub const GLTF_R_ANIMATION_SKIPPED: u64 = 3u64
 pub const GLTF_R_EMPTY_MESH: u64 = 4u64
 pub const GLTF_R_NO_NORMAL: u64 = 5u64
-/// KHR_materials_unlit accepted: the flag is STORED on GltfMat.unlit but the
-/// GPU mesh lane ignores it (part 9: the material-aware sw3d entries HONOR
-/// it - see gltf_mat_to_sw3d + sw3d.blood; storage-vs-render honesty report;
+/// KHR_materials_unlit accepted: the flag is STORED on GltfMat.unlit and
+/// HONORED by both render paths (part 9: the material-aware sw3d entries -
+/// see gltf_mat_to_sw3d + sw3d.blood; Round-134 + R181: the GPU mesh lane's
+/// material-consuming stages; storage-vs-render honesty report;
 /// index = material index). See the KHR EXTENSIONS section of the banner.
 pub const GLTF_R_UNLIT_STORED: u64 = 6u64
 /// Non-baseColor texture slots (part 8): the slot is PARSED + STORED on
@@ -1046,9 +1061,10 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
 /// f64 rounding at store). `unlit` stores the KHR_materials_unlit flag; NO
 /// render path honored it when this record shipped; part 9 CLOSED the CPU
 /// half: gltf_mat_to_sw3d feeds the flag (and the factor surface) into the
-/// material-aware sw3d entries, which bypass lighting for unlit materials
-/// (MaterialDef itself still carries no unlit knob; the GPU mesh lane still
-/// ignores the flag - separate renderer follow-up).
+/// material-aware sw3d entries, which bypass lighting for unlit materials;
+/// the GPU half CLOSED afterwards (Round-134 + the R181 shadow-stage bypass -
+/// every material-consuming stage honors it; see the unlit field note).
+/// MaterialDef itself still carries no unlit knob.
 @derive(Copy) pub struct GltfMat {
     pub albedo_r: f32
     pub albedo_g: f32
@@ -1101,9 +1117,11 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
     /// KHR_materials_unlit flag (curated KHR arc): true when the material
     /// declared the extension. STORED + REPORTED (GLTF_R_UNLIT_STORED); the
     /// material-aware sw3d entries HONOR it via gltf_mat_to_sw3d (part 9),
-    /// the GPU mesh lane ignores it (KNOWN follow-up: unlit bypass needs a
-    /// host-layer mesh-stage shader change, out of this import-side file's
-    /// domain; documented at the source for future arcs; deferred by design).
+    /// and the GPU mesh lane HONORS it too since Round-134: the
+    /// nh3d_set_material_unlit_3d setter feeds the shared MatU state and
+    /// EVERY material-consuming stage carries the unlit early return
+    /// (fs_mesh / fs_mesh_pbr + the alpha/MRT/tbn/uv1 variants, the four
+    /// shadow stages since R181, the fs_skin* family).
     pub unlit: bool
 }
 
@@ -1122,9 +1140,12 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
 /// Schema (spec 5.5.1 textureInfo objects): kind selects the slot (fixed
 /// table order, GLTF_SLOT_* constants); `tex` indexes GltfImport.texs AFTER
 /// resolution (-1 = absent, source-less, or payload-skipped); `tex_coord`
-/// stores the slot's texCoord VERBATIM (data-first: the mesh lane carries
-/// TEXCOORD_0 only, but refusing texCoord > 0 here would reject assets for a
-/// field nothing reads yet - see the MATERIAL SLOTS banner); `scale` is
+/// stores the slot's texCoord VERBATIM (data-first: part 8's STORE-do-not-
+/// refuse decision - the slot's UV-set identity is pure reference metadata;
+/// part 15 made the stored value LOAD-BEARING for tex_coord == 1 - the wire
+/// routes it - and the GPU side routes uv1 slots via nh3d_set_slot_uv1_3d;
+/// tex_coord >= 2 stays stored-but-unwired - see the MATERIAL SLOTS banner's
+/// texCoord DECISION); `scale` is
 /// meaningful for the NORMAL slot only (spec default 1.0 elsewhere) and
 /// `strength` for the OCCLUSION slot only (spec default 1.0 elsewhere) -
 /// kind-gated at parse, so stray keys on other slots fall into the
@@ -1991,10 +2012,12 @@ fn gt_parse_mat_exts(n: std.json.DocNode, mut err: u64) -> Option<(f64, bool)> {
 /// when no transform is declared. Any OTHER extension name refuses
 /// GLTF_E_EXTENSION; extensionsRequired presence refuses too. The
 /// transform's OWN texCoord field validates against `max_tc` - the caller's
-/// lane ceiling (part 18): the BASE site passes 0 (its bake targets
-/// TEXCOORD_0 only - the pre-part-18 refusal, unchanged) and the SLOT site
-/// passes 1 (the lane carries TEXCOORD_1 since R139; a tex_coord == 1
-/// slot's transform bakes onto uv1 at build time). Above the ceiling
+/// lane ceiling (part 18): the BASE site passes 0 (the transform's own
+/// texCoord must be 0 there - the pre-part-18 refusal, unchanged; part 19
+/// KEPT the ceiling while moving the BAKE TARGET to the textureInfo's
+/// texCoord: baseColorTexture.texCoord == 1 bakes onto TEXCOORD_1) and the
+/// SLOT site passes 1 (the lane carries TEXCOORD_1 since R139; a tex_coord
+/// == 1 slot's transform bakes onto uv1 at build time). Above the ceiling
 /// refuses GLTF_E_EXT_PAYLOAD (the structural two-set capacity boundary).
 fn gt_parse_texinfo_exts(n: std.json.DocNode, max_tc: u64, mut err: u64) -> Option<GtUvTx> {
     if n.get("extensionsRequired").is_some() {
@@ -2123,12 +2146,15 @@ fn gt_parse_texinfo_exts(n: std.json.DocNode, max_tc: u64, mut err: u64) -> Opti
                             if tv is .Some(tx) {
                                 if tx > max_tc {
                                     // Above the caller's lane ceiling: the
-                                    // base site's 0 (TEXCOORD_0-only bake,
-                                    // unchanged) or the slot site's 1 (part
-                                    // 18 - the lane carries TEXCOORD_1 since
-                                    // R139). >= 2 exceeds the two-set lane
-                                    // capacity - refuse (fail-closed, the
-                                    // exact E_EXT_PAYLOAD code retained).
+                                    // base site's 0 (the transform's own
+                                    // texCoord validates against 0 - ceiling
+                                    // unchanged; part 19 moved the bake TARGET
+                                    // to the textureInfo's texCoord) or the
+                                    // slot site's 1 (part 18 - the lane
+                                    // carries TEXCOORD_1 since R139). >= 2
+                                    // exceeds the two-set lane capacity -
+                                    // refuse (fail-closed, the exact
+                                    // E_EXT_PAYLOAD code retained).
                                     err = GLTF_E_EXT_PAYLOAD
                                     return .None
                                 }
@@ -15629,11 +15655,13 @@ pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
 /// `let mat = gltf_mat_slots_wire(gltf_mat_to_sw3d(gm), imp, mid)`.
 ///
 /// CONSUMPTION SCOPE (mirrors sw3d.blood's part-12 banner exactly):
-/// - MR / NRM / OCC / EMI slots with tex >= 0 AND tex_coord == 0 are wired.
-///   The mesh lane carries TEXCOORD_0 only, so a slot declaring another UV set
-///   cannot be sampled correctly and stays UNWIRED (the documented TEXCOORD_n
-///   prerequisite - wrong-UV-set sampling would be silently wrong; the GD7
-///   witness asset's OCC slot is exactly this case: texCoord 1).
+/// - MR / NRM / OCC / EMI slots with tex >= 0 are wired (tex_coord 0 OR 1 -
+///   part 15 extended the wire past its original tex_coord == 0 scope).
+///   HISTORICAL (part 12): the lane THEN carried TEXCOORD_0 only, so a slot
+///   declaring another UV set could not be sampled correctly and stayed
+///   UNWIRED (the documented TEXCOORD_n prerequisite - wrong-UV-set sampling
+///   would be silently wrong; the GD7 witness asset's OCC slot is exactly
+///   this case: texCoord 1).
 ///   PART 15 UPDATE (TEXCOORD_1 plumbing): tex_coord == 1 slots NOW WIRE -
 ///   the mesh lane carries a second UV set (MeshVert.uv1_* fed by the
 ///   importer's TEXCOORD_1 lane) and the record gains the slot's uv1 ROUTING

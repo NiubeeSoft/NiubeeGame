@@ -2624,19 +2624,25 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
     }
     // Neutralize the composite ambient floor (see the header note).
     niubee.host.NiubeeRenderLight.nh_set_gi(1.0f32)
-    // Arc A part 52 (MIPMAP PRODUCTION ROUTING - ASSESSED, DELIBERATELY
-    // SINGLE-LEVEL HERE): this main-scene upload STAYS on the single-level
-    // nh_upload_atlas entry. Measured this arc: routing it through
-    // gdm_upload_tex (the routed entry the standard asset bridges ride) makes
-    // the GD2 scene MINIFY - the base-sam-neutral witness fires
-    // (clear-framediff 0 -> 972) because the scene's LOD > 0 lets the two
-    // sampler states select different levels. The standard asset bridges'
-    // quads sit at ~0.94 texels/px (LOD ~= 0.09 -> level 0 stays selected ->
-    // byte-identical, measured); THIS scene does not. Routing it would need a
-    // conscious witness re-pin (the base-sam family's neutrality pin is the
-    // scene's sampler-invariance claim) - a future arc's decision, not a
-    // silent render change. See the gdm_upload_tex doc.
-    let up = niubee.host.NiubeeRenderTex.nh_upload_atlas(t.rgba.view_of(), t.w.to_i32(), t.h.to_i32())
+    // Arc A deepening part 55 (MAIN-SCENE MIPMAP ROUTING - CONSCIOUS RE-PIN,
+    // resolving the R181 deferred item): this main-scene upload now rides
+    // gdm_upload_tex - the SAME routed entry the six standard asset bridges
+    // have carried since R181 - so the GD2 texture's generated chain crosses
+    // the FFI boundary on the demo's ONLY remaining single-level production
+    // path. The output change is DELIBERATE + DOCUMENTED (R181 measured it;
+    // part 55 assessed it): GD2 MINIFIES (~0.32 px/texel, LOD ~1.6), so once
+    // the chain exists the two atlas sampler states select/filter differently
+    // (the bridged declared (Nearest-min, Nearest-mipmap) sampler vs the fixed
+    // shared (Linear-min, Nearest-mipmap-sentinel) sampler) - the quadrant-
+    // seam band renders LOD-filtered instead of level-0 aliased. Interior
+    // probes stay BIT-EXACT (solid quadrants are mip-invariant - every
+    // standing oracle below proves it live); the base-sam witness RE-PINNED
+    // to the discrimination shape (base-sam-live, the slot-sam-live
+    // precedent) - its old neutrality claim held only while this upload was
+    // single-level. Statement-neutral replacement (the resolver-budget
+    // discipline - R181 proved this exact swap compiles). See the
+    // gdm_upload_tex doc + the gdm_base_sam_witnesses doc.
+    let up = gdm_upload_tex(t)
     gdg_say("[gdg] upload=${up}\n")?
     if up <= 0 {
         gdg_say("[gdg] FAIL upload\n")?
@@ -4309,10 +4315,14 @@ fn gdm_tex_chain(t: niubee.runtime.GltfTex) -> Vec<u8> {
 /// rebuild-forcing sampler set (the documented discipline). SAMPLER
 /// NEUTRALITY: whether the new levels are SAMPLED is the sampler pair's
 /// business - mipmapFilter is inert on single-level textures, and
-/// across-level selection only moves off level 0 under genuine minification
-/// (the demo bridges' quads sit at ~0.94 texels/px -> LOD ~= 0.09 -> level 0
-/// stays selected; the routed renders stay byte-identical, measured by
-/// scripts/gltf-demo-check.sh).
+/// across-level selection only moves off level 0 under genuine minification.
+/// The six standard asset bridges' quads sit at ~0.94 texels/px (LOD ~= 0.09
+/// -> level 0 stays selected -> their routed renders stay byte-identical,
+/// measured by scripts/gltf-demo-check.sh). The run() MAIN scene (part 55)
+/// DOES minify (~0.32 px/texel, LOD ~1.6): its routed render moves off level
+/// 0 - the DELIBERATE output change the base-sam-live witness re-pin
+/// documents (the seam band renders LOD-filtered instead of level-0 aliased;
+/// interior probes stay bit-exact).
 fn gdm_upload_tex(t: niubee.runtime.GltfTex) -> i32 needs { niubee.host.NiubeeRenderTex } {
     if t.mips.len() == 0u64 {
         return niubee.host.NiubeeRenderTex.nh_upload_atlas(t.rgba.view_of(), t.w.to_i32(), t.h.to_i32())
@@ -4808,7 +4818,8 @@ fn gdm_deg_oracle(rb: [u8], ptl: (f32, f32, bool), ptr: (f32, f32, bool), pbl: (
     return 0u8
 }
 
-/// Arc A deepening part 53: the GPU-lane BASE-SAMPLER witness suite (extracted
+/// Arc A deepening part 53 (RE-PINNED part 55 - the R181 deferred item's
+/// conscious decision): the GPU-lane BASE-SAMPLER witness suite (extracted
 /// into its own fn - the resolver's expression-depth budget is thin at run()'s
 /// mid-body too; the gdm_slot_sam_witnesses precedent). Two legs:
 /// (A) DATA - tex 0's declared sampler enums ride the GD2 record VERBATIM (the
@@ -4816,31 +4827,39 @@ fn gdm_deg_oracle(rb: [u8], ptl: (f32, f32, bool), ptr: (f32, f32, bool), pbl: (
 /// REPEAT/REPEAT + NEAREST-min/LINEAR-mag - the same declaration the GDG_S
 /// slot assets carry, and NON-default vs the host's fixed CLAMP+LINEAR
 /// convention in BOTH the wrap and the within-level-min dimensions.
-/// (B) RENDER - the NEUTRALITY pin (the measured finding, INVERTED from the
-/// slot-sam-live discrimination shape): clearing the override restores the
-/// host's fixed shared sampler and the frame stays BYTE-IDENTICAL to the rb_a
-/// reference (clear-framediff == 0); re-setting the SAME record enums returns
-/// the reference frame BYTE-IDENTICALLY (restore-framediff == 0 -
-/// determinism under the re-set). WHY the pin is neutrality, NOT
-/// discrimination: the GD2 witness scene is sampler-INVARIANT at the demo's
-/// projection scale - the 256x256 atlas minifies to ~82 screen px (~0.32
-/// px/texel at the 448x280 target), so the quadrant-boundary blend band (1
-/// texel wide) is SUB-PIXEL and misses the fragment grid, and the edge
-/// fragments stay in-domain (REPEAT == CLAMP there); the declared
-/// REPEAT/NEAREST-min sampler and the fixed CLAMP/LINEAR convention therefore
-/// render IDENTICALLY (measured, both directions - the first draft of this
-/// leg asserted the slot-sam-live discrimination shape and FIRED, proving the
-/// invariance empirically). The DISCRIMINATING mechanism (the atlas sampler
-/// observably affects rendering when the scene demands it) stays witnessed by
-/// the part-13 suite (sam-filter/sam-repeat on the out-of-domain-UV RP/MIRROR
-/// assets) and the slot-sam-live precedent (the coarse 8x8 OCC checker whose
-/// boundary bands ARE pixel-scale). The pin's teeth: a future asset/projection
-/// change that makes the scene sampler-sensitive FIRES it (framediff > 0),
-/// flagging the wiring as output-changing before it ships silently. The suite
-/// leaves the bridged sampler INSTALLED (the re-set restores the wiring's
-/// state); the material state stands untouched (both legs isolate the sampler
-/// dimension alone). Returns 0 when every witness passed; 1 on any failure
-/// (the caller exits).
+/// (B) RENDER - the DISCRIMINATION pin (the slot-sam-live shape; the part-55
+/// CONSCIOUS RE-PIN of the R177-R181 NEUTRALITY pin): the run() main-scene
+/// upload now rides gdm_upload_tex (part 55 - the generated chain crosses the
+/// FFI boundary on the demo's last single-level production path), and GD2
+/// MINIFIES (~82 screen px for the 256x256 atlas at the 448x280 target -
+/// ~0.32 px/texel, LOD ~1.6), so across-level selection is LIVE: the bridged
+/// declared sampler ((Nearest-min, Nearest-mipmap, REPEAT) - the glTF
+/// 9728/10497 mapping) and the fixed shared sampler ((Linear-min,
+/// Nearest-mipmap-sentinel, CLAMP)) select/filter DIFFERENTLY once the levels
+/// exist, and clearing the override makes the frame DIFFER from the rb_a
+/// reference (clear-framediff > 0 - measured 972 at the re-pin; R181 measured
+/// the SAME firing when it TRIED the routing and deferred it). Re-setting the
+/// SAME record enums returns the reference frame BYTE-IDENTICALLY
+/// (restore-framediff == 0 - determinism under the re-set). WHY the pin
+/// flipped: the old neutrality claim (clear-framediff == 0) held ONLY while
+/// the main-scene upload was single-level (mipmapFilter inert - the R177-R181
+/// measured finding; the first draft of this leg asserted the discrimination
+/// shape pre-routing and FIRED, proving the invariance empirically THEN). The
+/// routed chain makes the scene LOD-sensitive BY DESIGN: the quadrant-seam
+/// band renders LOD-filtered instead of level-0 aliased (the assessment
+/// recorded at the run() upload site), while every interior probe stays
+/// BIT-EXACT (solid quadrants are mip-invariant - the standing oracles prove
+/// it live). The pin's teeth (both directions): clear-framediff == 0 FIRES
+/// (the chain stopped crossing - an un-routing regression - or the sampler
+/// went inert); a nonzero restore-framediff FIRES (the re-set drifted). The
+/// WITHIN-LEVEL discriminating mechanism (NEAREST snaps where LINEAR blends at
+/// the quadrant-boundary bands) stays witnessed by the part-13 suite
+/// (sam-filter/sam-repeat on the out-of-domain-UV RP/MIRROR assets) and the
+/// slot-sam-live precedent (the coarse 8x8 OCC checker whose boundary bands
+/// ARE pixel-scale). The suite leaves the bridged sampler INSTALLED (the
+/// re-set restores the wiring's state); the material state stands untouched
+/// (both legs isolate the sampler dimension alone). Returns 0 when every
+/// witness passed; 1 on any failure (the caller exits).
 fn gdm_base_sam_witnesses(imp: niubee.runtime.GltfImport, verts: [f32], nfloats: u64, idxs: [u16], ni: u64, vpv: [f32], lv: [f32], amb: f32, npb_u: u64, rb_ref: [u8]) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
     // (A) DATA leg: the enum oracle (the aggregates stage through
     // intermediates - the resolver expression-depth discipline).
@@ -4853,46 +4872,48 @@ fn gdm_base_sam_witnesses(imp: niubee.runtime.GltfImport, verts: [f32], nfloats:
         gdg_say("[gdg] FAIL base-sam-enums (declared sampler enum oracle)\n")?
         return 1u8
     }
-    // (B) RENDER leg: the neutrality pin (atlas clear/re-set cycle; both
-    // framediffs must be ZERO - the scene is sampler-invariant at this scale).
+    // (B) RENDER leg: the discrimination pin (atlas clear/re-set cycle;
+    // clear-framediff > 0 - the routed chain makes the two sampler states
+    // select/filter differently - and restore-framediff == 0, the
+    // slot-sam-live shape).
     let rcl_bs = niubee.host.NiubeeDepth3d.nh3d_clear_atlas_sampler_3d()
     if rcl_bs != 0i32 {
-        gdg_say("[gdg] FAIL base-sam-neutral clear setter\n")?
+        gdg_say("[gdg] FAIL base-sam-live clear setter\n")?
         return 1u8
     }
     let rc_bs1 = gdm_draw(verts, nfloats, idxs, ni, vpv, lv, amb, 1)
     if rc_bs1 != 0i32 {
-        gdg_say("[gdg] FAIL base-sam-neutral cleared draw\n")?
+        gdg_say("[gdg] FAIL base-sam-live cleared draw\n")?
         return 1u8
     }
     let rb_bs1 = gdm_readback(npb_u)
     if rb_bs1.len() != npb_u {
-        gdg_say("[gdg] FAIL base-sam-neutral cleared readback\n")?
+        gdg_say("[gdg] FAIL base-sam-live cleared readback\n")?
         return 1u8
     }
     let rset_bs = niubee.host.NiubeeDepth3d.nh3d_set_atlas_sampler_3d(tb.wrap_s.to_i32(), tb.wrap_t.to_i32(), tb.min_filter.to_i32(), tb.mag_filter.to_i32())
     if rset_bs != 0i32 {
-        gdg_say("[gdg] FAIL base-sam-neutral re-set setter\n")?
+        gdg_say("[gdg] FAIL base-sam-live re-set setter\n")?
         return 1u8
     }
     let rc_bs2 = gdm_draw(verts, nfloats, idxs, ni, vpv, lv, amb, 1)
     if rc_bs2 != 0i32 {
-        gdg_say("[gdg] FAIL base-sam-neutral restored draw\n")?
+        gdg_say("[gdg] FAIL base-sam-live restored draw\n")?
         return 1u8
     }
     let rb_bs2 = gdm_readback(npb_u)
     if rb_bs2.len() != npb_u {
-        gdg_say("[gdg] FAIL base-sam-neutral restored readback\n")?
+        gdg_say("[gdg] FAIL base-sam-live restored readback\n")?
         return 1u8
     }
     let bs_live = gdm_framediff(rb_ref, rb_bs1.view_of(), npb_u)
     let bs_rest = gdm_framediff(rb_ref, rb_bs2.view_of(), npb_u)
-    let bs_a = bs_live == 0u64
+    let bs_a = bs_live > 0u64
     let bs_b = bs_rest == 0u64
     let bs_ok = bs_a && bs_b
-    gdg_say("[gdg] base-sam-neutral=${bs_ok} clear-framediff=${bs_live} restore-framediff=${bs_rest}\n")?
+    gdg_say("[gdg] base-sam-live=${bs_ok} clear-framediff=${bs_live} restore-framediff=${bs_rest}\n")?
     if !bs_ok {
-        gdg_say("[gdg] FAIL base-sam-neutral (the bridged atlas sampler changed this scene's frame - the witness scene is no longer sampler-invariant?)\n")?
+        gdg_say("[gdg] FAIL base-sam-live (the routed chain + bridged atlas sampler must DISCRIMINATE: clear-framediff > 0 expected - zero means the chain stopped crossing (un-routed regression?) or the sampler went inert; a nonzero restore-framediff means the re-set drifted)\n")?
         return 1u8
     }
     return 0u8
