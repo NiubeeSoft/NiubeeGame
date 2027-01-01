@@ -3260,6 +3260,93 @@ fn rb_chol_solve(kmat: Vec<f32>, m: u64, rhs: Vec<f32>, mut lam: Vec<f32>) -> bo
 // safety net for gated-out sphere chains (shallow / contacted / non-anchored),
 // where it remains load-bearing - removing it would be a separate re-based change.
 // ============================================================================
+// ============================================================================
+// ARC B DEEPENING - STAGE R174 (part 54): THE JOINT-LANE CONVERGENCE-RATE LEVER
+// - THE FREE-FLOATING CHAIN COVERAGE MAP + THE ANCHOR-GATE RELAXATION STUDY -
+// DEFERRED (the post-R173 physics gap-list item #1, phys-warmstart4's redirect:
+// "the REAL lever is R29 candidate d - the joint-lane tridiagonal/direct solver
+// ... where iteration-economics effort should go"). This arc mapped WHERE the
+// SEQUENTIAL joint lane still dominates the convergence tail and experimentally
+// validated an extension to collapse it; the extension is NOT landed - it
+// collides with a shipped demo witness (PART 4). The kernel ships FUNCTIONALLY
+// BYTE-IDENTICAL (this record is comment-only - the R173 deferral-record
+// precedent). The distance VELOCITY lane's WORLD-ANCHORED gate is UNCHANGED.
+//
+// PART 1 - THE COVERAGE MAP (the study's core finding, MEASURED with a
+//   throwaway probe deleted before landing). The ~0.96/pass sequential tail R29
+//   characterized is NOT uniform across the joint lanes - it lives ONLY in the
+//   contexts the direct lane's gates exclude. The velocity-lane map:
+//     - WORLD-ANCHORED deep chains (>= 3 members, isolated, path-shaped):
+//       DIRECT since R150/R153/R160/R164/R165/R167 (MEASURED: the d14 kick
+//       chain runs max 3 passes, capped 0/90 - the R30 collapse holds).
+//     - FREE-FLOATING deep chains (no world anchor, isolated, path-shaped):
+//       SEQUENTIAL - the WORLD-ANCHORED gate excludes them wholesale. THIS is
+//       the live tail. MEASURED (d14 free-floating, kicked at tick 30): the
+//       full 80-pass ceiling on 58 of 90 post-kick ticks - the ~0.96/pass
+//       diffusion, alive.
+//     - SHALLOW (< 3 members) / CONTACTED / cyclic / branching components:
+//       sequential BY DESIGN or structure (the per-body block solve converges
+//       the shallow class exactly - MEASURED d2 anchored max 3 passes; the
+//       isolation / cycle / path-shape gates are intentional).
+//   The POSITION lane is NOT the bounding tail anywhere (MEASURED: the
+//   free-floating d14's joint-position lane peaks at 10 passes, far under its
+//   52-pass adaptive budget) - the velocity lane carries the prize.
+//
+// PART 2 - THE FALSIFIED PREMISE + THE VALIDATED RELAXATION (experiment only,
+//   NOT landed). The anchor gate's stated ground (R30 PART 3: "the free-
+//   floating chain's K carries the uniform-translation null mode (singular)")
+//   is FALSE for K = J M^-1 J^T: the uniform-translation mode is orthogonal to
+//   the constraint-force space (the range of J^T - every distance row's gradient
+//   is equal-and-opposite at its two endpoints, so the total constraint impulse
+//   is identically ZERO for any lam, i.e. momentum is conserved structurally),
+//   hence it is NOT a null mode of K. An acyclic path component's K is
+//   positive-definite anchored OR free-floating. MEASURED (throwaway gate
+//   relaxation, reverted): removing the anchor gate for the distance VELOCITY
+//   lane collapses the free-floating d14 kick transient (capped ticks 58 -> 26
+//   over 90; the early window converges in 3-4 passes); a ZERO-G free-floating
+//   d14 converges the ENTIRE window (capped 0/120, max 3 passes - the pivot
+//   guard never fires); the determinism twin is element-wise equal throughout;
+//   the shipped TEST suites pass UNMODIFIED (rigid fixed 179, rigid prop 90,
+//   phys prop 7 - no TEST scene is a free-floating isolated deep chain).
+//
+// PART 3 - THE BOUNDED f32 CAVEAT (measured). In the LONG-free-fall regime
+//   (~1.5 s of fall, |vy| ~ 30 m/s) the relaxed lane grinds the full 80 passes
+//   on the remaining ticks. Mechanism: a BOUNDED f32 precision floor - the
+//   application step rounds small impulse corrections against ~30 m/s
+//   velocities at ulp(30) ~ 2e-6, ABOVE the 1e-6 application deadband, so the
+//   per-pass correction never drops below the deadband and the no-op exit never
+//   fires (MEASURED final-pass corr 1.9e-6 .. 3.8e-6, matching ulp). A
+//   cancellation-free rhs ((v0-v1).nd vs v0.nd - v1.nd) does NOT cure it (the
+//   noise is the velocity STORAGE ulp, not the dot-product form). The grinding
+//   costs the SAME 80 passes as the sequential fallback (no regression) and
+//   perturbs the state only at the ~3e-6 m/s level - the f32 engine's precision
+//   limit surfacing, not a new defect.
+//
+// PART 4 - WHY DEFERRED (the staging bar's neutrality face - the decisive
+//   finding). The relaxation is NOT neutral to a SHIPPED DEMO witness: the R133
+//   merged_chain scene (a 3-box ground chain with NO world anchor, vel_budget=8,
+//   the middle box kicked) engages the direct lane during its airborne transient
+//   ticks - it IS a free-floating distance chain, the prize class itself -
+//   shifting its printed iteration economics iters 43 -> 42 (MEASURED against
+//   the clean-HEAD worktree build; the demo stdout is therefore NOT
+//   byte-identical). No principled neutral formulation exists within this arc's
+//   domain: excluding merged_chain would require an ad hoc free-floating depth
+//   threshold (a magic number that risks the prize class) or a conscious
+//   merged_chain re-pin (demo ownership + the lead's call). Per the staging
+//   authority ("neutral to shipped witnesses" is REQUIRED; otherwise defer), the
+//   extension is DEFERRED. The anchor gate stays verbatim.
+//
+// PART 5 - RE-ENTRY (the re-ranked gap list). A future arc can land the
+//   relaxation by EITHER (a) a free-floating depth threshold above the shallow
+//   class (needs a principled value + lead sign-off + a full re-measure), or
+//   (b) a conscious merged_chain re-pin (needs demo ownership + the lead) - in
+//   BOTH cases after resolving or bounding the PART 3 f32 floor (a co-moving-
+//   frame projection subtracting the center-of-mass velocity, or a velocity-
+//   magnitude-aware deadband; each needs its own arc). The position-lane and
+//   hinge-lane anchor gates stay untouched (the position lane converges fine
+//   sequentially at 10 passes; the hinge lanes' free-floating conditioning is
+//   unmeasured - rotational coupling may differ; measure before extending).
+// ============================================================================
 
 /// R30 chain-lane Tikhonov term (relative to the K trace mean - the block
 /// lane's FORM, 100x tighter; the PART 4 grounds: the chain's K has no

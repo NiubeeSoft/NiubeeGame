@@ -13372,3 +13372,560 @@ test "gltf: JPEG geometry progressive/arithmetic determinism (18 assets) - doubl
     assert c17.ok && d18.ok
     assert gtt_rgba_eq(c17.rgba.view_of(), d18.rgba.view_of())
 }
+
+// PART 50 (Arc A deepening part 50 - RESTART x PROGRESSIVE/ARITHMETIC-LANE x
+// NON-32PX GEOMETRY; the importproggeom post-R173 gap-list item #1 CLOSED:
+// "Restart x progressive/arithmetic lane x non-32px geometry (e.g. W35H29
+// X12 SOF2 + DRI=1 RSTs - multi-scan resync at partial MCUs; resync is
+// lane-shared but the composition unwitnessed)". Oracle constants come from
+// runtime/gltf_tex_test_data.blood (PART 50 ADDITION section; the emitter
+// re-verification, the source-parity proof, the per-scan RST distribution map,
+// the restart-invariance verification and the djpeg oracle-soundness note live
+// in its provenance header).
+//
+// THE GAP THIS CLOSES: PART 46 landed restart markers at non-32px geometries
+// on the BASELINE lane only; PART 49 landed the SOF2/SOF9/SOF10 entropy lanes
+// at non-32px geometries with NO restarts. The resync machinery (DC-predictor
+// reset / bit-buffer re-prime at every RST boundary) is lane-shared, but its
+// composition with the LANE-SPECIFIC entropy paths - multi-scan AC visits for
+// progressive, QM-cursor for arithmetic - at PARTIAL-MCU geometries was
+// unwitnessed. This section lands EIGHTEEN restart assets: the EXACT PART 49
+// geometry x mix x lane grid, each extended with DRI=1 + `-restart 1B`:
+//   W35H29 (most-stressed, BOTH-axis partial MCUs) x {X12, X31, XMIX} x
+//     {SOF2, SOF9, SOF10} = 9 quadrant faces.
+//   W8H8 (boundary minimum) x X31 x {SOF2, SOF9, SOF10} = 3 - DEGENERATE
+//     DRI-only (single MCU, NO interior boundary, ZERO RSTs on every lane -
+//     the R170/PART 46 finding extended from the baseline lane).
+//   W64H16 (wide odd aspect) x X31 x {SOF2, SOF9, SOF10} = 3.
+//   W64H64 (larger scale) x X31 x {SOF2, SOF9, SOF10} = 3 - the densest
+//     multi-scan resync grid in the family (390 RSTs across 10 scans).
+// HEADLINE MEASUREMENTS (all vs the landed Pillow ground truths):
+//   (a) every band EQUALS its geometry x mix's PART 49 control band EXACTLY
+//       (max delta AND diff-count AND argmax): W35H29 X12 75 (1085/4060) /
+//       X31 2 (654/4060) / XMIX 99 (1335/4060); W8H8 X31 2 (53/256);
+//       W64H16 X31 2 (377/4096); W64H64 X31 2 (918/16384) - because restart==
+//       lane-control is BYTE-EXACT below, the resync mechanism adds NOTHING
+//       beyond the mix/geometry-specific structural divergence on ANY lane.
+//   (b) restart==lane-control BYTE-EXACT identity (gtt_rgba_eq) across 18
+//       pairs AND restart==baseline-control across 18 pairs - Pillow's decodes
+//       of every triple are generation-time verified bit-identical (18/18 x 2),
+//       so the Blood decodes MUST be byte-identical. A missing DC-predictor
+//       reset / bit-buffer re-prime at an INTRA-SCAN RST boundary would corrupt
+//       every block after it - INCLUDING the partial-MCU blocks at the
+//       right/bottom edges, the fully out-of-image block columns and the
+//       larger-scale buffers. The progressive assets carry 78-390 resync
+//       events that the baseline lane never sees (libjpeg-turbo counts the
+//       restart interval over the COMPONENT block grid within progressive
+//       scans - see the PART 50 ADDITION RST distribution map).
+//   (c) determinism across all eighteen new assets (double decode).
+// SCOPE NOTE: XMIX at W8H8/W64H16/W64H64 x lanes x restart deferred (the
+// reconstruction divisor math is mix-shared and the resync mechanism is
+// entropy-level; X12+X31+XMIX at W35H29 cover the vertical-subsample,
+// horizontal-subsample and heterogeneous-replication classes under resync).
+// runtime/gltf_import.blood stays BYTE-IDENTICAL: the resync machinery composes
+// correctly with the lane entropy paths at partial MCUs on every combination;
+// the gap was pure witness coverage (the `-restart 1B` + lane-flag invocations
+// are confirmed by 21/21 control regenerations + 6/6 restart-baseline
+// regenerations - see the PART 50 ADDITION provenance header - and the SOF/DRI/
+// RST structure parsed per asset, never assumed).
+// ---------------------------------------------------------------------------
+
+// ---- P1: restart x lane quadrant faces - measured-divergence witnesses ----
+
+test "gltf: JPEG geometry 35x29 X12 progressive-Huffman RESTART (DRI=1, 130 RSTs) decode (quadrants) - multi-scan resync at partial MCUs" {
+    // The vy=2 luma mix on the progressive-Huffman lane UNDER RESTARTS at the
+    // most-stressed geometry: MCU 8x16, grid 5x2, 10 scans with 130 RSTs -
+    // libjpeg-turbo recurs the restart interval WITHIN every scan (interleaved
+    // scans: 9 RSTs on the frame MCU grid; luma scans: 19 RSTs on the 5x4 luma
+    // block grid). The multi-scan AC walks must resync (DC-predictor reset +
+    // bit-buffer re-prime) at up to 130 intra-frame positions while skipping
+    // the partially out-of-image bottom MCU row. Band max 75 (1085/4060,
+    // argmax (0,12) ch2) IDENTICAL to the W35H29_X12 control band: the
+    // fancy-VERTICAL blend class at the y=12 chroma edge survives intact under
+    // multi-scan resync.
+    let img = jpeg_decode(GTT_JG_W35H29_X12_P2R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X12_P2R_W && img.h == GTT_JG_W35H29_X12_P2R_H
+    assert img.rgba.len() == GTT_JG_W35H29_X12_P2R_W * GTT_JG_W35H29_X12_P2R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X12_RGBA, GTT_JG_W35H29_X12_P2R_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X12 sequential-arithmetic RESTART (DRI=1, 9 RSTs) decode (quadrants) - resync on the single-scan arithmetic lane" {
+    // The vy=2 luma mix on the sequential-arithmetic lane under restarts: the
+    // SINGLE interleaved scan + DAC QM tables with 9 RSTs (the baseline-lane
+    // count - one scan, frame-MCU-grid boundaries). The JA9 path (QM cursor +
+    // single-scan MCU walk) must resync at every RST while walking the
+    // partially out-of-image bottom MCU row. Band max 75 (1085/4060) IDENTICAL
+    // to the control band - the arithmetic QM context adds NOTHING to the
+    // structural divergence under resync.
+    let img = jpeg_decode(GTT_JG_W35H29_X12_A9R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X12_A9R_W && img.h == GTT_JG_W35H29_X12_A9R_H
+    assert img.rgba.len() == GTT_JG_W35H29_X12_A9R_W * GTT_JG_W35H29_X12_A9R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X12_RGBA, GTT_JG_W35H29_X12_A9R_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X12 progressive-arithmetic RESTART (DRI=1, 130 RSTs) decode (quadrants) - multi-scan resync + QM context at partial MCUs" {
+    // The vy=2 luma mix on the progressive-arithmetic lane under restarts:
+    // 10 scans + DAC QM tables + 130 RSTs - the multi-scan machinery, the
+    // arithmetic context AND the partial bottom MCU row composing with
+    // intra-scan resync simultaneously. Band max 75 (1085/4060) IDENTICAL to
+    // the control band.
+    let img = jpeg_decode(GTT_JG_W35H29_X12_A10R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X12_A10R_W && img.h == GTT_JG_W35H29_X12_A10R_H
+    assert img.rgba.len() == GTT_JG_W35H29_X12_A10R_W * GTT_JG_W35H29_X12_A10R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X12_RGBA, GTT_JG_W35H29_X12_A10R_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X31 progressive-Huffman RESTART (DRI=1, 118 RSTs) decode (quadrants) - component-block-grid resync on the hx=3 mix" {
+    // The hx=3 mix (24px-wide MCU, clipped second column) on the
+    // progressive-Huffman lane under restarts: MCU 24x8, grid 2x4, 10 scans
+    // with 118 RSTs - the luma scans carry 19 RSTs each (the 5x4 luma block
+    // grid), the chroma scans 7 (the 2x4 chroma block grid), the interleaved
+    // scans 7 (the frame MCU grid). Band max 2 (654/4060, argmax (12,11) ch2)
+    // IDENTICAL to the W35H29_X31 control band: the nearest-fallback upsampler
+    // matrix is geometry-, lane- AND resync-independent (rounding noise only).
+    let img = jpeg_decode(GTT_JG_W35H29_X31_P2R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X31_P2R_W && img.h == GTT_JG_W35H29_X31_P2R_H
+    assert img.rgba.len() == GTT_JG_W35H29_X31_P2R_W * GTT_JG_W35H29_X31_P2R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X31_RGBA, GTT_JG_W35H29_X31_P2R_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X31 sequential-arithmetic RESTART (DRI=1, 7 RSTs) decode (quadrants) - resync on the arithmetic lane (hx=3)" {
+    // The hx=3 mix on the sequential-arithmetic lane under restarts: single
+    // interleaved scan + DAC QM tables + 7 RSTs (the baseline count) on the
+    // 2x4 partial-MCU grid. Band max 2 (654/4060) IDENTICAL to the control
+    // band.
+    let img = jpeg_decode(GTT_JG_W35H29_X31_A9R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X31_A9R_W && img.h == GTT_JG_W35H29_X31_A9R_H
+    assert img.rgba.len() == GTT_JG_W35H29_X31_A9R_W * GTT_JG_W35H29_X31_A9R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X31_RGBA, GTT_JG_W35H29_X31_A9R_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 X31 progressive-arithmetic RESTART (DRI=1, 118 RSTs) decode (quadrants) - multi-scan resync + QM context (hx=3)" {
+    // The hx=3 mix on the progressive-arithmetic lane under restarts: 10 scans
+    // + DAC + 118 RSTs on the 2x4 partial-MCU grid. Band max 2 (654/4060)
+    // IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W35H29_X31_A10R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_X31_A10R_W && img.h == GTT_JG_W35H29_X31_A10R_H
+    assert img.rgba.len() == GTT_JG_W35H29_X31_A10R_W * GTT_JG_W35H29_X31_A10R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_X31_RGBA, GTT_JG_W35H29_X31_A10R_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 XMIX progressive-Huffman RESTART (DRI=1, 78 RSTs) decode (quadrants) - heterogeneous-replication resync at partial MCUs" {
+    // The asymmetric mixed-maxima mix Y(2,1)/Cb(1,2)/Cr(1,1) on the
+    // progressive-Huffman lane under restarts: MCU 16x16, grid 3x2, 10 scans
+    // with 78 RSTs - the per-component block grids differ per axis (luma
+    // scans visit 10 of the 12 padded luma blocks -> 9 RSTs; Cb scans the
+    // 3x4 chroma block grid -> 11; Cr scans the 3x2 grid -> 5; interleaved
+    // scans the frame grid -> 5). The Cb vy=2 partial bottom row puts
+    // out-of-image chroma blocks into the frame under intra-scan resync. Band
+    // max 99 (1335/4060, argmax (15,11) ch0) IDENTICAL to the control band:
+    // the dual-axis blend class survives intact.
+    let img = jpeg_decode(GTT_JG_W35H29_XMIX_P2R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_XMIX_P2R_W && img.h == GTT_JG_W35H29_XMIX_P2R_H
+    assert img.rgba.len() == GTT_JG_W35H29_XMIX_P2R_W * GTT_JG_W35H29_XMIX_P2R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_XMIX_RGBA, GTT_JG_W35H29_XMIX_P2R_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 XMIX sequential-arithmetic RESTART (DRI=1, 5 RSTs) decode (quadrants) - resync on the arithmetic lane (XMIX)" {
+    // The asymmetric mixed-maxima mix on the sequential-arithmetic lane under
+    // restarts: single interleaved scan + DAC QM tables + 5 RSTs (the baseline
+    // count) on the 3x2 partial-MCU grid. Band max 99 (1335/4060) IDENTICAL to
+    // the control band.
+    let img = jpeg_decode(GTT_JG_W35H29_XMIX_A9R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_XMIX_A9R_W && img.h == GTT_JG_W35H29_XMIX_A9R_H
+    assert img.rgba.len() == GTT_JG_W35H29_XMIX_A9R_W * GTT_JG_W35H29_XMIX_A9R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_XMIX_RGBA, GTT_JG_W35H29_XMIX_A9R_TOL)
+}
+
+test "gltf: JPEG geometry 35x29 XMIX progressive-arithmetic RESTART (DRI=1, 78 RSTs) decode (quadrants) - multi-scan resync + QM context (XMIX)" {
+    // The asymmetric mixed-maxima mix on the progressive-arithmetic lane under
+    // restarts: 10 scans + DAC + 78 RSTs on the 3x2 partial-MCU grid. Band max
+    // 99 (1335/4060) IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W35H29_XMIX_A10R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W35H29_XMIX_A10R_W && img.h == GTT_JG_W35H29_XMIX_A10R_H
+    assert img.rgba.len() == GTT_JG_W35H29_XMIX_A10R_W * GTT_JG_W35H29_XMIX_A10R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W35H29_XMIX_RGBA, GTT_JG_W35H29_XMIX_A10R_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 X31 progressive-Huffman RESTART (DRI=1, 0 RSTs) decode (quadrants) - degenerate single-MCU resync on the multi-scan lane" {
+    // The boundary minimum with EXTREME clipping on the progressive-Huffman
+    // lane under restarts: a single MCU (24x8) against an 8x8 image has NO
+    // interior boundary, so `-restart 1B` emits DRI=1 but ZERO RSTs on EVERY
+    // one of the 10 scans - the degenerate resync grid on the multi-scan lane
+    // (the R170/PART 46 baseline-lane finding extended). The TWO FULLY
+    // OUT-OF-IMAGE luma block columns are still consumed from the entropy
+    // stream across all 10 scans, inside a restart-less span per scan. Band
+    // max 2 (53/256, argmax (4,6) ch1) IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W8H8_X31_P2R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X31_P2R_W && img.h == GTT_JG_W8H8_X31_P2R_H
+    assert img.rgba.len() == GTT_JG_W8H8_X31_P2R_W * GTT_JG_W8H8_X31_P2R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X31_RGBA, GTT_JG_W8H8_X31_P2R_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 X31 sequential-arithmetic RESTART (DRI=1, 0 RSTs) decode (quadrants) - degenerate single-MCU resync on the arithmetic lane" {
+    // The same extreme-clipping geometry on the sequential-arithmetic lane
+    // under restarts: DRI=1 + ZERO RSTs on the single interleaved scan - the
+    // out-of-image consumption happens ENTIRELY inside one restart-less span
+    // with the QM cursor active. Band max 2 (53/256) IDENTICAL to the control
+    // band.
+    let img = jpeg_decode(GTT_JG_W8H8_X31_A9R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X31_A9R_W && img.h == GTT_JG_W8H8_X31_A9R_H
+    assert img.rgba.len() == GTT_JG_W8H8_X31_A9R_W * GTT_JG_W8H8_X31_A9R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X31_RGBA, GTT_JG_W8H8_X31_A9R_TOL)
+}
+
+test "gltf: JPEG geometry 8x8 X31 progressive-arithmetic RESTART (DRI=1, 0 RSTs) decode (quadrants) - degenerate single-MCU resync on both lanes" {
+    // The same extreme-clipping geometry on the progressive-arithmetic lane
+    // under restarts: DRI=1 + ZERO RSTs across all 10 scans - 10 scans + DAC +
+    // out-of-image block columns + the degenerate resync grid simultaneously.
+    // Band max 2 (53/256) IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W8H8_X31_A10R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W8H8_X31_A10R_W && img.h == GTT_JG_W8H8_X31_A10R_H
+    assert img.rgba.len() == GTT_JG_W8H8_X31_A10R_W * GTT_JG_W8H8_X31_A10R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W8H8_X31_RGBA, GTT_JG_W8H8_X31_A10R_TOL)
+}
+
+test "gltf: JPEG geometry 64x16 X31 progressive-Huffman RESTART (DRI=1, 90 RSTs) decode (quadrants) - multi-scan resync at large width" {
+    // The wide odd aspect on the progressive-Huffman lane under restarts: MCU
+    // 24x8, grid 3x2, last column 16/24 px AT LARGE WIDTH, 10 scans with 90
+    // RSTs - the measured per-scan pattern [5, 15, 5, 5, 15, 15, 5, 5, 5, 15]:
+    // luma scans carry 15 RSTs (the 8x2 luma block grid), the chroma and
+    // interleaved scans 5 (the 3x2 chroma / frame MCU grids). Band max 2
+    // (377/4096, argmax (33,6) ch2) IDENTICAL to the control band: the hx=3
+    // nearest-fallback matrix scales without resync-specific divergence.
+    let img = jpeg_decode(GTT_JG_W64H16_X31_P2R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X31_P2R_W && img.h == GTT_JG_W64H16_X31_P2R_H
+    assert img.rgba.len() == GTT_JG_W64H16_X31_P2R_W * GTT_JG_W64H16_X31_P2R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X31_RGBA, GTT_JG_W64H16_X31_P2R_TOL)
+}
+
+test "gltf: JPEG geometry 64x16 X31 sequential-arithmetic RESTART (DRI=1, 5 RSTs) decode (quadrants) - resync on the arithmetic lane (wide aspect)" {
+    // The wide odd aspect on the sequential-arithmetic lane under restarts:
+    // single interleaved scan + DAC QM tables + 5 RSTs (the baseline count) on
+    // the 3x2 grid. Band max 2 (377/4096) IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W64H16_X31_A9R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X31_A9R_W && img.h == GTT_JG_W64H16_X31_A9R_H
+    assert img.rgba.len() == GTT_JG_W64H16_X31_A9R_W * GTT_JG_W64H16_X31_A9R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X31_RGBA, GTT_JG_W64H16_X31_A9R_TOL)
+}
+
+test "gltf: JPEG geometry 64x16 X31 progressive-arithmetic RESTART (DRI=1, 90 RSTs) decode (quadrants) - multi-scan resync + QM context (wide aspect)" {
+    // The wide odd aspect on the progressive-arithmetic lane under restarts:
+    // 10 scans + DAC + 90 RSTs on the 3x2 grid. Band max 2 (377/4096)
+    // IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W64H16_X31_A10R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H16_X31_A10R_W && img.h == GTT_JG_W64H16_X31_A10R_H
+    assert img.rgba.len() == GTT_JG_W64H16_X31_A10R_W * GTT_JG_W64H16_X31_A10R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H16_X31_RGBA, GTT_JG_W64H16_X31_A10R_TOL)
+}
+
+test "gltf: JPEG geometry 64x64 X31 progressive-Huffman RESTART (DRI=1, 390 RSTs) decode (quadrants) - densest multi-scan resync grid in the family" {
+    // The larger scale on the progressive-Huffman lane under restarts: MCU
+    // 24x8, grid 3x8 (24 MCUs), 10 scans with 390 RSTs - THE DENSEST RESYNC
+    // GRID IN THE FAMILY (luma scans 63 = the 8x8 luma block grid; interleaved
+    // and chroma scans 23 = the frame/chroma grids). Buffer sizing, plane
+    // strides and the MCU walk all survive 390 resync events at the larger
+    // scale, including the partial last column (16/24 px). Band max 2
+    // (918/16384, argmax (24,24) ch0) IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W64H64_X31_P2R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H64_X31_P2R_W && img.h == GTT_JG_W64H64_X31_P2R_H
+    assert img.rgba.len() == GTT_JG_W64H64_X31_P2R_W * GTT_JG_W64H64_X31_P2R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H64_X31_RGBA, GTT_JG_W64H64_X31_P2R_TOL)
+}
+
+test "gltf: JPEG geometry 64x64 X31 sequential-arithmetic RESTART (DRI=1, 23 RSTs) decode (quadrants) - resync on the arithmetic lane (larger scale)" {
+    // The larger scale on the sequential-arithmetic lane under restarts:
+    // single interleaved scan + DAC QM tables + 23 RSTs (the baseline-lane
+    // count - the LARGEST single-scan resync grid in the family) over the 3x8
+    // grid. Band max 2 (918/16384) IDENTICAL to the control band.
+    let img = jpeg_decode(GTT_JG_W64H64_X31_A9R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H64_X31_A9R_W && img.h == GTT_JG_W64H64_X31_A9R_H
+    assert img.rgba.len() == GTT_JG_W64H64_X31_A9R_W * GTT_JG_W64H64_X31_A9R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H64_X31_RGBA, GTT_JG_W64H64_X31_A9R_TOL)
+}
+
+test "gltf: JPEG geometry 64x64 X31 progressive-arithmetic RESTART (DRI=1, 390 RSTs) decode (quadrants) - densest multi-scan resync + QM context" {
+    // The larger scale on the progressive-arithmetic lane under restarts: 10
+    // scans + DAC + 390 RSTs over the 3x8 grid - the densest resync x QM
+    // composition in the family. Band max 2 (918/16384) IDENTICAL to the
+    // control band.
+    let img = jpeg_decode(GTT_JG_W64H64_X31_A10R_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JG_W64H64_X31_A10R_W && img.h == GTT_JG_W64H64_X31_A10R_H
+    assert img.rgba.len() == GTT_JG_W64H64_X31_A10R_W * GTT_JG_W64H64_X31_A10R_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JG_W64H64_X31_RGBA, GTT_JG_W64H64_X31_A10R_TOL)
+}
+
+// ---- P2: restart==lane-control byte-exact cross-check (the core composition witness) ----
+
+test "gltf: JPEG geometry restart==lane-control byte-exact cross-check, 18 pairs (resync x lane-entropy composition witness)" {
+    // THE resync x lane-entropy composition witness: for every geometry x mix
+    // x lane, the restart asset's Blood decode equals its PART 49 lane-control
+    // decode BYTE-EXACTLY (Pillow's decodes of both are generation-time
+    // verified bit-identical - the PART 50 ADDITION provenance header - so the
+    // two Blood decodes MUST be byte-identical). A missing DC-predictor reset
+    // / bit-buffer re-prime at an INTRA-SCAN RST boundary (progressive lanes:
+    // 78-390 such boundaries per asset) would corrupt every block after it -
+    // INCLUDING the partial-MCU blocks at the right/bottom edges, the fully
+    // out-of-image block columns and the larger-scale buffers.
+    let r1 = jpeg_decode(GTT_JG_W35H29_X12_P2R_BYTES)
+    let c1 = jpeg_decode(GTT_JG_W35H29_X12_P2_BYTES)
+    assert r1.ok && c1.ok
+    assert gtt_rgba_eq(r1.rgba.view_of(), c1.rgba.view_of())
+    let r2 = jpeg_decode(GTT_JG_W35H29_X12_A9R_BYTES)
+    let c2 = jpeg_decode(GTT_JG_W35H29_X12_A9_BYTES)
+    assert r2.ok && c2.ok
+    assert gtt_rgba_eq(r2.rgba.view_of(), c2.rgba.view_of())
+    let r3 = jpeg_decode(GTT_JG_W35H29_X12_A10R_BYTES)
+    let c3 = jpeg_decode(GTT_JG_W35H29_X12_A10_BYTES)
+    assert r3.ok && c3.ok
+    assert gtt_rgba_eq(r3.rgba.view_of(), c3.rgba.view_of())
+    let r4 = jpeg_decode(GTT_JG_W35H29_X31_P2R_BYTES)
+    let c4 = jpeg_decode(GTT_JG_W35H29_X31_P2_BYTES)
+    assert r4.ok && c4.ok
+    assert gtt_rgba_eq(r4.rgba.view_of(), c4.rgba.view_of())
+    let r5 = jpeg_decode(GTT_JG_W35H29_X31_A9R_BYTES)
+    let c5 = jpeg_decode(GTT_JG_W35H29_X31_A9_BYTES)
+    assert r5.ok && c5.ok
+    assert gtt_rgba_eq(r5.rgba.view_of(), c5.rgba.view_of())
+    let r6 = jpeg_decode(GTT_JG_W35H29_X31_A10R_BYTES)
+    let c6 = jpeg_decode(GTT_JG_W35H29_X31_A10_BYTES)
+    assert r6.ok && c6.ok
+    assert gtt_rgba_eq(r6.rgba.view_of(), c6.rgba.view_of())
+    let r7 = jpeg_decode(GTT_JG_W35H29_XMIX_P2R_BYTES)
+    let c7 = jpeg_decode(GTT_JG_W35H29_XMIX_P2_BYTES)
+    assert r7.ok && c7.ok
+    assert gtt_rgba_eq(r7.rgba.view_of(), c7.rgba.view_of())
+    let r8 = jpeg_decode(GTT_JG_W35H29_XMIX_A9R_BYTES)
+    let c8 = jpeg_decode(GTT_JG_W35H29_XMIX_A9_BYTES)
+    assert r8.ok && c8.ok
+    assert gtt_rgba_eq(r8.rgba.view_of(), c8.rgba.view_of())
+    let r9 = jpeg_decode(GTT_JG_W35H29_XMIX_A10R_BYTES)
+    let c9 = jpeg_decode(GTT_JG_W35H29_XMIX_A10_BYTES)
+    assert r9.ok && c9.ok
+    assert gtt_rgba_eq(r9.rgba.view_of(), c9.rgba.view_of())
+    let r10 = jpeg_decode(GTT_JG_W8H8_X31_P2R_BYTES)
+    let c10 = jpeg_decode(GTT_JG_W8H8_X31_P2_BYTES)
+    assert r10.ok && c10.ok
+    assert gtt_rgba_eq(r10.rgba.view_of(), c10.rgba.view_of())
+    let r11 = jpeg_decode(GTT_JG_W8H8_X31_A9R_BYTES)
+    let c11 = jpeg_decode(GTT_JG_W8H8_X31_A9_BYTES)
+    assert r11.ok && c11.ok
+    assert gtt_rgba_eq(r11.rgba.view_of(), c11.rgba.view_of())
+    let r12 = jpeg_decode(GTT_JG_W8H8_X31_A10R_BYTES)
+    let c12 = jpeg_decode(GTT_JG_W8H8_X31_A10_BYTES)
+    assert r12.ok && c12.ok
+    assert gtt_rgba_eq(r12.rgba.view_of(), c12.rgba.view_of())
+    let r13 = jpeg_decode(GTT_JG_W64H16_X31_P2R_BYTES)
+    let c13 = jpeg_decode(GTT_JG_W64H16_X31_P2_BYTES)
+    assert r13.ok && c13.ok
+    assert gtt_rgba_eq(r13.rgba.view_of(), c13.rgba.view_of())
+    let r14 = jpeg_decode(GTT_JG_W64H16_X31_A9R_BYTES)
+    let c14 = jpeg_decode(GTT_JG_W64H16_X31_A9_BYTES)
+    assert r14.ok && c14.ok
+    assert gtt_rgba_eq(r14.rgba.view_of(), c14.rgba.view_of())
+    let r15 = jpeg_decode(GTT_JG_W64H16_X31_A10R_BYTES)
+    let c15 = jpeg_decode(GTT_JG_W64H16_X31_A10_BYTES)
+    assert r15.ok && c15.ok
+    assert gtt_rgba_eq(r15.rgba.view_of(), c15.rgba.view_of())
+    let r16 = jpeg_decode(GTT_JG_W64H64_X31_P2R_BYTES)
+    let c16 = jpeg_decode(GTT_JG_W64H64_X31_P2_BYTES)
+    assert r16.ok && c16.ok
+    assert gtt_rgba_eq(r16.rgba.view_of(), c16.rgba.view_of())
+    let r17 = jpeg_decode(GTT_JG_W64H64_X31_A9R_BYTES)
+    let c17 = jpeg_decode(GTT_JG_W64H64_X31_A9_BYTES)
+    assert r17.ok && c17.ok
+    assert gtt_rgba_eq(r17.rgba.view_of(), c17.rgba.view_of())
+    let r18 = jpeg_decode(GTT_JG_W64H64_X31_A10R_BYTES)
+    let c18 = jpeg_decode(GTT_JG_W64H64_X31_A10_BYTES)
+    assert r18.ok && c18.ok
+    assert gtt_rgba_eq(r18.rgba.view_of(), c18.rgba.view_of())
+}
+
+// ---- P3: restart==baseline-control byte-exact cross-check (full triangle closure) ----
+
+test "gltf: JPEG geometry restart==baseline-control byte-exact cross-check, 18 pairs (full resync-lane-geometry triangle)" {
+    // The full-triangle closure: every restart asset's Blood decode ALSO
+    // equals its PART 45 BASELINE control decode byte-exactly (Pillow verified
+    // the triple restart==lane==baseline bit-identical at generation time, and
+    // PART 49 P4 pinned lane==baseline on the Blood side). Together with P2
+    // this witnesses the complete convergence: the resync machinery, the lane
+    // entropy paths and the partial-MCU reconstruction kernel compose into ONE
+    // geometry-independent decode on every combination.
+    let b1 = jpeg_decode(GTT_JG_W35H29_X12_P2R_BYTES)
+    let z1 = jpeg_decode(GTT_JG_W35H29_X12_BYTES)
+    assert b1.ok && z1.ok
+    assert gtt_rgba_eq(b1.rgba.view_of(), z1.rgba.view_of())
+    let b2 = jpeg_decode(GTT_JG_W35H29_X12_A9R_BYTES)
+    assert b2.ok
+    assert gtt_rgba_eq(b2.rgba.view_of(), z1.rgba.view_of())
+    let b3 = jpeg_decode(GTT_JG_W35H29_X12_A10R_BYTES)
+    assert b3.ok
+    assert gtt_rgba_eq(b3.rgba.view_of(), z1.rgba.view_of())
+    let b4 = jpeg_decode(GTT_JG_W35H29_X31_P2R_BYTES)
+    let z4 = jpeg_decode(GTT_JG_W35H29_X31_BYTES)
+    assert b4.ok && z4.ok
+    assert gtt_rgba_eq(b4.rgba.view_of(), z4.rgba.view_of())
+    let b5 = jpeg_decode(GTT_JG_W35H29_X31_A9R_BYTES)
+    assert b5.ok
+    assert gtt_rgba_eq(b5.rgba.view_of(), z4.rgba.view_of())
+    let b6 = jpeg_decode(GTT_JG_W35H29_X31_A10R_BYTES)
+    assert b6.ok
+    assert gtt_rgba_eq(b6.rgba.view_of(), z4.rgba.view_of())
+    let b7 = jpeg_decode(GTT_JG_W35H29_XMIX_P2R_BYTES)
+    let z7 = jpeg_decode(GTT_JG_W35H29_XMIX_BYTES)
+    assert b7.ok && z7.ok
+    assert gtt_rgba_eq(b7.rgba.view_of(), z7.rgba.view_of())
+    let b8 = jpeg_decode(GTT_JG_W35H29_XMIX_A9R_BYTES)
+    assert b8.ok
+    assert gtt_rgba_eq(b8.rgba.view_of(), z7.rgba.view_of())
+    let b9 = jpeg_decode(GTT_JG_W35H29_XMIX_A10R_BYTES)
+    assert b9.ok
+    assert gtt_rgba_eq(b9.rgba.view_of(), z7.rgba.view_of())
+    let b10 = jpeg_decode(GTT_JG_W8H8_X31_P2R_BYTES)
+    let z10 = jpeg_decode(GTT_JG_W8H8_X31_BYTES)
+    assert b10.ok && z10.ok
+    assert gtt_rgba_eq(b10.rgba.view_of(), z10.rgba.view_of())
+    let b11 = jpeg_decode(GTT_JG_W8H8_X31_A9R_BYTES)
+    assert b11.ok
+    assert gtt_rgba_eq(b11.rgba.view_of(), z10.rgba.view_of())
+    let b12 = jpeg_decode(GTT_JG_W8H8_X31_A10R_BYTES)
+    assert b12.ok
+    assert gtt_rgba_eq(b12.rgba.view_of(), z10.rgba.view_of())
+    let b13 = jpeg_decode(GTT_JG_W64H16_X31_P2R_BYTES)
+    let z13 = jpeg_decode(GTT_JG_W64H16_X31_BYTES)
+    assert b13.ok && z13.ok
+    assert gtt_rgba_eq(b13.rgba.view_of(), z13.rgba.view_of())
+    let b14 = jpeg_decode(GTT_JG_W64H16_X31_A9R_BYTES)
+    assert b14.ok
+    assert gtt_rgba_eq(b14.rgba.view_of(), z13.rgba.view_of())
+    let b15 = jpeg_decode(GTT_JG_W64H16_X31_A10R_BYTES)
+    assert b15.ok
+    assert gtt_rgba_eq(b15.rgba.view_of(), z13.rgba.view_of())
+    let b16 = jpeg_decode(GTT_JG_W64H64_X31_P2R_BYTES)
+    let z16 = jpeg_decode(GTT_JG_W64H64_X31_BYTES)
+    assert b16.ok && z16.ok
+    assert gtt_rgba_eq(b16.rgba.view_of(), z16.rgba.view_of())
+    let b17 = jpeg_decode(GTT_JG_W64H64_X31_A9R_BYTES)
+    assert b17.ok
+    assert gtt_rgba_eq(b17.rgba.view_of(), z16.rgba.view_of())
+    let b18 = jpeg_decode(GTT_JG_W64H64_X31_A10R_BYTES)
+    assert b18.ok
+    assert gtt_rgba_eq(b18.rgba.view_of(), z16.rgba.view_of())
+}
+
+// ---- P4: determinism ----
+
+test "gltf: JPEG geometry restart-lane determinism (18 assets) - double decode element-wise identical" {
+    // The eighteen new restart x lane assets join the determinism contract
+    // across partial-MCU grids, degenerate DRI-only resync grids, the wide
+    // aspect and the larger scale - the part-46/49 determinism tests cover the
+    // prior assets; existing tests stay untouched.
+    let a1 = jpeg_decode(GTT_JG_W35H29_X12_P2R_BYTES)
+    let b2 = jpeg_decode(GTT_JG_W35H29_X12_P2R_BYTES)
+    assert a1.ok && b2.ok
+    assert gtt_rgba_eq(a1.rgba.view_of(), b2.rgba.view_of())
+    let a3 = jpeg_decode(GTT_JG_W35H29_X12_A9R_BYTES)
+    let b4 = jpeg_decode(GTT_JG_W35H29_X12_A9R_BYTES)
+    assert a3.ok && b4.ok
+    assert gtt_rgba_eq(a3.rgba.view_of(), b4.rgba.view_of())
+    let a5 = jpeg_decode(GTT_JG_W35H29_X12_A10R_BYTES)
+    let b6 = jpeg_decode(GTT_JG_W35H29_X12_A10R_BYTES)
+    assert a5.ok && b6.ok
+    assert gtt_rgba_eq(a5.rgba.view_of(), b6.rgba.view_of())
+    let a7 = jpeg_decode(GTT_JG_W35H29_X31_P2R_BYTES)
+    let b8 = jpeg_decode(GTT_JG_W35H29_X31_P2R_BYTES)
+    assert a7.ok && b8.ok
+    assert gtt_rgba_eq(a7.rgba.view_of(), b8.rgba.view_of())
+    let a9 = jpeg_decode(GTT_JG_W35H29_X31_A9R_BYTES)
+    let b10 = jpeg_decode(GTT_JG_W35H29_X31_A9R_BYTES)
+    assert a9.ok && b10.ok
+    assert gtt_rgba_eq(a9.rgba.view_of(), b10.rgba.view_of())
+    let a11 = jpeg_decode(GTT_JG_W35H29_X31_A10R_BYTES)
+    let b12 = jpeg_decode(GTT_JG_W35H29_X31_A10R_BYTES)
+    assert a11.ok && b12.ok
+    assert gtt_rgba_eq(a11.rgba.view_of(), b12.rgba.view_of())
+    let a13 = jpeg_decode(GTT_JG_W35H29_XMIX_P2R_BYTES)
+    let b14 = jpeg_decode(GTT_JG_W35H29_XMIX_P2R_BYTES)
+    assert a13.ok && b14.ok
+    assert gtt_rgba_eq(a13.rgba.view_of(), b14.rgba.view_of())
+    let a15 = jpeg_decode(GTT_JG_W35H29_XMIX_A9R_BYTES)
+    let b16 = jpeg_decode(GTT_JG_W35H29_XMIX_A9R_BYTES)
+    assert a15.ok && b16.ok
+    assert gtt_rgba_eq(a15.rgba.view_of(), b16.rgba.view_of())
+    let a17 = jpeg_decode(GTT_JG_W35H29_XMIX_A10R_BYTES)
+    let b18 = jpeg_decode(GTT_JG_W35H29_XMIX_A10R_BYTES)
+    assert a17.ok && b18.ok
+    assert gtt_rgba_eq(a17.rgba.view_of(), b18.rgba.view_of())
+    let c1 = jpeg_decode(GTT_JG_W8H8_X31_P2R_BYTES)
+    let d2 = jpeg_decode(GTT_JG_W8H8_X31_P2R_BYTES)
+    assert c1.ok && d2.ok
+    assert gtt_rgba_eq(c1.rgba.view_of(), d2.rgba.view_of())
+    let c3 = jpeg_decode(GTT_JG_W8H8_X31_A9R_BYTES)
+    let d4 = jpeg_decode(GTT_JG_W8H8_X31_A9R_BYTES)
+    assert c3.ok && d4.ok
+    assert gtt_rgba_eq(c3.rgba.view_of(), d4.rgba.view_of())
+    let c5 = jpeg_decode(GTT_JG_W8H8_X31_A10R_BYTES)
+    let d6 = jpeg_decode(GTT_JG_W8H8_X31_A10R_BYTES)
+    assert c5.ok && d6.ok
+    assert gtt_rgba_eq(c5.rgba.view_of(), d6.rgba.view_of())
+    let c7 = jpeg_decode(GTT_JG_W64H16_X31_P2R_BYTES)
+    let d8 = jpeg_decode(GTT_JG_W64H16_X31_P2R_BYTES)
+    assert c7.ok && d8.ok
+    assert gtt_rgba_eq(c7.rgba.view_of(), d8.rgba.view_of())
+    let c9 = jpeg_decode(GTT_JG_W64H16_X31_A9R_BYTES)
+    let d10 = jpeg_decode(GTT_JG_W64H16_X31_A9R_BYTES)
+    assert c9.ok && d10.ok
+    assert gtt_rgba_eq(c9.rgba.view_of(), d10.rgba.view_of())
+    let c11 = jpeg_decode(GTT_JG_W64H16_X31_A10R_BYTES)
+    let d12 = jpeg_decode(GTT_JG_W64H16_X31_A10R_BYTES)
+    assert c11.ok && d12.ok
+    assert gtt_rgba_eq(c11.rgba.view_of(), d12.rgba.view_of())
+    let c13 = jpeg_decode(GTT_JG_W64H64_X31_P2R_BYTES)
+    let d14 = jpeg_decode(GTT_JG_W64H64_X31_P2R_BYTES)
+    assert c13.ok && d14.ok
+    assert gtt_rgba_eq(c13.rgba.view_of(), d14.rgba.view_of())
+    let c15 = jpeg_decode(GTT_JG_W64H64_X31_A9R_BYTES)
+    let d16 = jpeg_decode(GTT_JG_W64H64_X31_A9R_BYTES)
+    assert c15.ok && d16.ok
+    assert gtt_rgba_eq(c15.rgba.view_of(), d16.rgba.view_of())
+    let c17 = jpeg_decode(GTT_JG_W64H64_X31_A10R_BYTES)
+    let d18 = jpeg_decode(GTT_JG_W64H64_X31_A10R_BYTES)
+    assert c17.ok && d18.ok
+    assert gtt_rgba_eq(c17.rgba.view_of(), d18.rgba.view_of())
+}

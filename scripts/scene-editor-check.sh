@@ -15433,3 +15433,126 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cm.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCm2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cm2.out" 2>&1
 cmp "$WORK/runCm/scene_editor.bmp" "$WORK/runCm2/scene_editor.bmp" || { echo "FAIL: scenario CM BMP not deterministic across runs"; exit 1; }
 echo "scenario CM green (live-copy punctuation re-baseline witness: node renamed A(B)=C + zero props + one clip renders '(' (7 px) ')' (7 px) '=' (10 px) in the props NAME line, '(' (7 px) ')' (7 px) in the inspector's \"(NONE)\" line and '=' (10 px) in the timeline footer's \"-= SEEK\" - the three part-52 appended glyphs at their LIVE sites, every legacy anchor unchanged, full-frame delta exactly 48 ink px, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario CN (Arc D deepening part 54): TREE-LABEL CHARSET-COMPLETION GLYPH
+# WITNESS - the counterpart of CL/CM on the OTHER font. Those scenarios pin
+# font.blood's 5x7 charset in the props/inspector/timeline copy; the tree pane
+# rides the SEPARATE 3x5 uitext font (se_r_tree_label -> uitext_glyph_cp),
+# whose charset lacked ALL ASCII punctuation before this arc - the CL "A+B#C!"
+# and CM "A(B)=C" renames painted BLANK tree cells (the editcharset2 '+'
+# observation). Part 54 appended twenty-four punctuation glyphs to
+# UITEXT_FONT_TABLE (indices 64..87, append-only) and repaired three
+# misaligned UITEXT_LATIN1_CODES entries; this scenario witnesses the landing
+# IN THE TREE PANE ITSELF: a node renamed "A+B#C!-D.E" carries '+', '#', '!',
+# '-' and '.' into the tree row label. Geometry (derived from the shipped
+# constants, the BF probe's idiom): tree_x=4 -> x0=tree_x+4=8, INDENT=10,
+# depth-1 marker mx=x0+INDENT=18, label tx=mx+8=26; row 1 at ry=TREE_ROWS_Y0
+# +1*ROW_H=44+12=56, glyphs at ry+2 -> y=58; the 3x5 cell advances 4px
+# (CELL_W+TRACKING), ink (235,235,235) (se_r_tree_label's fb_set_pixel, BGR
+# -identical since R=G=B). Expected ink: '+' 7 px ([2,2,7,2,2] full cross),
+# '#' 12 px ([5,7,5,7,5] two verticals + two bars), '!' 4 px ([2,2,2,0,2]
+# stem + dot), '-' 3 px ([0,0,7,0,0] midline bar), '.' 1 px ([0,0,0,0,2]
+# baseline dot); anchors 'A' 10 / 'B' 10 / 'C' 7 / 'D' 10 / 'E' 10 px (the
+# PRE-EXISTING 3x5 bitmaps pin the cell geometry - a wrong x-derivation fails
+# loudly, never masks a charset gap).
+# TEETH: zero any new glyph's rows in ui_text.blood (single-line mutation, the
+# R172 discipline) or drop its char from UITEXT_PUNCT_CODES and its cell count
+# falls - the mutation fires here.
+# NEUTRALITY / OLD-vs-NEW: the append is INERT for every OTHER scenario (no
+# rendered tree label uses the new chars - all other node names are
+# alphanumeric). The CL and CM frames DO repaint in their tree regions (their
+# renamed nodes' punctuation cells blank->ink) but NO probe reads those
+# regions (CL probes the props NAME line at x>=294; CM probes props/inspector/
+# timeline-footer cells; both determinism checks are same-script reruns, so
+# both sides repaint identically) - zero witness values changed, nothing
+# re-pinned. The Latin-1 code repair touches codepoints no scenario or test
+# string exercises (suite-inert by construction, pinned by the runtime unit
+# tests).
+# ---------------------------------------------------------------
+cat > "$WORK/cn.script" <<'EOF'
+new
+add Root _ 0 0 0
+add N Root 1 0 0
+select 1
+rename 1 A+B#C!-D.E
+save CN_TREE
+EOF
+sed -i '' "s|CN_TREE|$WORK/runCn/CN_TREE|" "$WORK/cn.script" 2>/dev/null || sed -i "s|CN_TREE|$WORK/runCn/CN_TREE|" "$WORK/cn.script"
+# BOTH run dirs pre-created (the CK idiom): the rerun's OUT dir must exist
+# or the app's BMP dump fails with IoError under set -e (silent abort).
+mkdir -p "$WORK/runCn" "$WORK/runCn2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cn.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCn" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cn.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cn.out" || { echo "FAIL: scenario CN not green"; tail -5 "$WORK/cn.out"; exit 1; }
+OKN=$(grep -c "^\[se\] ok line=" "$WORK/cn.out")
+[ "$OKN" = "6" ] || { echo "FAIL: scenario CN expected 6 ok lines, got $OKN"; exit 1; }
+test -s "$WORK/runCn/CN_TREE" || { echo "FAIL: scenario CN save missing"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-J capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import sys
+work = sys.argv[1]
+data = open(work + "/runCn/scene_editor.bmp", "rb").read()
+assert data[0:2] == b"BM", "CN: not a BMP"
+off = int.from_bytes(data[10:14], "little")
+w = int.from_bytes(data[18:22], "little")
+h = int.from_bytes(data[22:26], "little")
+row = ((w * 3 + 3) // 4) * 4
+def px(x, y):
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+TREE_INK_BGR = (235, 235, 235)  # se_r_tree_label INK RGB (235,235,235), BGR-identical
+def cell_ink(cx0, cy0):
+    n = 0
+    for yy in range(cy0, cy0 + 5):
+        for xx in range(cx0, cx0 + 3):
+            if px(xx, yy) == TREE_INK_BGR:
+                n += 1
+    return n
+# Geometry: tree_x=4 -> x0=8, INDENT=10, depth-1 label tx=26; row 1 glyphs
+# at y=58 (ry=44+12, +2 offset); 4px cell pitch, 3x5 windows.
+Y = 58
+TX = 26
+# Legacy anchors FIRST: 'A' (cell 0), 'B' (cell 2), 'C' (cell 4), 'D' (cell
+# 7), 'E' (cell 9) carry the PRE-EXISTING 3x5 bitmaps - their exact counts
+# (10/10/7/10/10 px) pin the cell geometry. If these miss, the probe's
+# x-derivation is wrong, not the font (a wrong derivation must fail loudly,
+# never mask a charset gap).
+a = cell_ink(TX + 0*4, Y)
+b = cell_ink(TX + 2*4, Y)
+c = cell_ink(TX + 4*4, Y)
+d = cell_ink(TX + 7*4, Y)
+e = cell_ink(TX + 9*4, Y)
+assert a == 10, "CN: 'A' anchor cell ink=%d != 10 (geometry derivation wrong?)" % a
+assert b == 10, "CN: 'B' anchor cell ink=%d != 10 (geometry derivation wrong?)" % b
+assert c == 7, "CN: 'C' anchor cell ink=%d != 7 (geometry derivation wrong?)" % c
+assert d == 10, "CN: 'D' anchor cell ink=%d != 10 (geometry derivation wrong?)" % d
+assert e == 10, "CN: 'E' anchor cell ink=%d != 10 (geometry derivation wrong?)" % e
+# The part-54 witnesses: '+', '#', '!', '-', '.' in the NEW tree-label charset.
+plus = cell_ink(TX + 1*4, Y)
+hash = cell_ink(TX + 3*4, Y)
+bang = cell_ink(TX + 5*4, Y)
+minus = cell_ink(TX + 6*4, Y)
+period = cell_ink(TX + 8*4, Y)
+assert plus == 7, ("CN: '+' glyph missing in the TREE label (part-54 charset "
+    "gap reopened? '+' cell ink=%d, expected 7)" % plus)
+assert hash == 12, ("CN: '#' glyph missing in the TREE label (part-54 charset "
+    "gap reopened? '#' cell ink=%d, expected 12)" % hash)
+assert bang == 4, ("CN: '!' glyph missing in the TREE label (part-54 charset "
+    "gap reopened? '!' cell ink=%d, expected 4)" % bang)
+assert minus == 3, ("CN: '-' glyph missing in the TREE label (part-54 charset "
+    "gap reopened? '-' cell ink=%d, expected 3)" % minus)
+assert period == 1, ("CN: '.' glyph missing in the TREE label (part-54 charset "
+    "gap reopened? '.' cell ink=%d, expected 1)" % period)
+print("cn tree glyph witness ok ('+' 7 / '#' 12 / '!' 4 / '-' 3 / '.' 1 px; anchors 'A' 10 / 'B' 10 / 'C' 7 / 'D' 10 / 'E' 10 - tree-label charset completion rendered)")
+PYEOF
+CNP_RC=$?
+set -e
+[ "$CNP_RC" = "0" ] || { echo "FAIL: scenario CN pixel probe"; exit 1; }
+# DETERMINISM: the same-script rerun byte-identical (the house idiom; the
+# save path is baked into the script, so the status-bar label stays
+# identical at any WORK length - the R166 discipline).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cn.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCn2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cn2.out" 2>&1
+cmp "$WORK/runCn/scene_editor.bmp" "$WORK/runCn2/scene_editor.bmp" || { echo "FAIL: scenario CN BMP not deterministic across runs"; exit 1; }
+echo "scenario CN green (tree-label charset-completion glyph witness: node renamed A+B#C!-D.E renders '+' (7 px), '#' (12 px), '!' (4 px), '-' (3 px) and '.' (1 px) in the TREE row label via the part-54 appended 3x5 glyphs - the CL/CM punctuation class that rendered blank in the tree pane now paints, legacy 'A'(10)/'B'(10)/'C'(7)/'D'(10)/'E'(10) anchors pin the cell geometry, deterministic)"

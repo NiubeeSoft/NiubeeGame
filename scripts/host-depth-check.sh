@@ -17501,15 +17501,15 @@ int main(int argc, char **argv) {
     // -> out = emv EXACTLY (the shadow block runs but its factor multiplies
     // zero - routing-independent, the S-section pure-factor-readout light
     // convention inverted). THE PIN leg runs ambient 1.0 + light (0,0,0) +
-    // albedo factor 0.5 + the GRAY atlas tile: the cascade stage reads
-    // texel x sh + emv (NO albedo-factor composition - the documented
-    // deferral: landing ar/ag/ab would change every existing cascade render
-    // whose factor differs from white) while the binary stage reads
-    // 0.5 x texel x sh + emv - the two stages' outputs DIFFER at the SAME
-    // state over the all-lit maps (cleared by the MCE0 volume setter; NO
-    // caster renders during MCE), pinning the stage routing (a fall-through
-    // to binary under cascade ON would collapse the framediff to 0 AND read
-    // the binary bytes). GEOMETRY: the add_quad camera-facing quad (zc=-6,
+    // albedo factor 0.5 + the GRAY atlas tile: RE-PINNED part 45 - BOTH the
+    // cascade stage AND the binary stage now compose the albedo factor
+    // (0.5 x texel x sh + emv = (164,64,64) on BOTH legs over the all-lit
+    // maps; the OLD pin read (228,128,128) on the cascade leg = NO
+    // composition - the documented deferral this arc CLOSES) and the
+    // framediff COLLAPSES TO 0 - the symmetry witness (the uniform-map
+    // carrier no longer discriminates stage identity; routing stays
+    // witnessed by the ISO legs + the non-uniform-map carriers elsewhere).
+    // GEOMETRY: the add_quad camera-facing quad (zc=-6,
     // half 2.5, GRAY tile 2) covers probe (32,32) under the standing 60-degree
     // VP (the harness perspective shape). Schedule: MCE0 hygiene (counter
     // baseline + gi passthrough + the light/bias/volume reset - the volume
@@ -17666,19 +17666,27 @@ int main(int argc, char **argv) {
     CHECK(UPXC(mcef2c, 32, 32, 2) == 100 && UPXC(mcef2c, 32, 32, 1) == 0 && UPXC(mcef2c, 32, 32, 0) == 0,
           "MCE2 rebuild symmetry: red re-upload reads (100,0,0) EXACTLY");
 
-    // MCE3. PIN (the stage-routing discrimination): albedo factor 0.5 +
-    // ambient 1.0 + light (0,0,0) over the all-lit maps. The CASCADE stage
-    // reads texel x sh + emv (NO albedo-factor composition - the documented
-    // deferral) = (128+100, 128, 128) = (228,128,128); the BINARY stage
-    // composes the factor: 0.5 x texel x sh + emv = (64+100, 64, 64) =
-    // (164,64,64). A fall-through to binary under cascade ON would read the
-    // BINARY bytes AND collapse the framediff to 0 - both assertions fire.
+    // MCE3. PIN (RE-PINNED part 45 - the albedo-factor SYMMETRY witness):
+    // ambient 1.0 + light (0,0,0) + factor 0.5 + the GRAY atlas tile + the red
+    // EMI (emv = (100,0,0)) over the all-lit maps. OLD (pre-part-45): the
+    // fs_mesh_cascade STAGE read texel x 1 + emv (NO albedo-factor composition
+    // - the documented deferral) = (228,128,128) while the binary stage
+    // composed the factor = (164,64,64); framediff > 0 pinned the stage
+    // identity. NEW (part 45): fs_mesh_cascade COMPOSES the factor (alb =
+    // vec3f(ar,ag,ab) x btex/albedo.rgb - the binuv1 composition verbatim):
+    // BOTH legs read 0.5 x texel x 1 + emv = (164,64,64) and the framediff
+    // COLLAPSES TO 0 - the symmetry witness (a regression re-introducing
+    // asymmetry on this stage collapses it back above 0 and fires). The
+    // uniform-map carrier no longer discriminates STAGE IDENTITY (the stages
+    // are byte-equivalent under it - the intended end state); routing stays
+    // witnessed by the ISO legs + the non-uniform-map carriers elsewhere in
+    // the suite.
     CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCE3 albedo factor 0.5 rc");
     CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCE3 cascade ON rc");
     static uint8_t mcef3a[W * H * 4];
     MCE_FRAME("MCE3-pin-on", 1.0f, mcef3a);
-    CHECK(UPXC(mcef3a, 32, 32, 2) == 228 && UPXC(mcef3a, 32, 32, 1) == 128 && UPXC(mcef3a, 32, 32, 0) == 128,
-          "MCE3 PIN cascade ON: out = texel x 1 + emv = (228,128,128) EXACTLY (a binary fall-through reads (164,64,64))");
+    CHECK(UPXC(mcef3a, 32, 32, 2) == 164 && UPXC(mcef3a, 32, 32, 1) == 64 && UPXC(mcef3a, 32, 32, 0) == 64,
+          "MCE3 PIN cascade ON (RE-PINNED part 45): out = 0.5 x texel x 1 + emv = (164,64,64) EXACTLY - fs_mesh_cascade NOW composes the albedo factor (the OLD pin read (228,128,128) = NO composition; the binary stage bytes are now MATCHED, not opposed)");
     CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCE3 cascade OFF rc");
     static uint8_t mcef3b[W * H * 4];
     MCE_FRAME("MCE3-pin-off", 1.0f, mcef3b);
@@ -17687,7 +17695,7 @@ int main(int argc, char **argv) {
     int mce3d = 0;
     for (size_t k = 0; k < sizeof(mcef3a); k++) { if (mcef3a[k] != mcef3b[k]) mce3d++; }
     printf("[hdcheck] MCE3 pin cascade-on-vs-off framediff=%d\n", mce3d);
-    CHECK(mce3d > 0, "MCE3 PIN: the cascade-ON frame DIFFERS from the cascade-OFF frame (the draw routed through fs_mesh_cascade - a fall-through collapses the diff to 0)");
+    CHECK(mce3d == 0, "MCE3 PIN (RE-PINNED part 45): the cascade-ON frame is BYTE-IDENTICAL to the cascade-OFF frame - fs_mesh_cascade now composes the factor EXACTLY like the binary stage (the collapse to 0 IS the symmetry witness; the OLD framediff > 0 discriminated the NO-composition asymmetry)");
     CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCE3 cascade ON restore rc");
 
     // ---- MCE4. TERMINAL RESTORE HYGIENE -----------------------------------------
@@ -17739,13 +17747,14 @@ int main(int argc, char **argv) {
     // routing-independent, the MCE pure-factor-readout convention). THE PIN
     // leg runs ambient 1.0 + light (0,0,0) + albedo factor 0.5 + the GRAY
     // atlas tile over the all-lit maps (sh = 1.0 EXACT - every tap compares
-    // against the cleared 1.0 depth): the PCF stage reads texel x sh + emv
-    // (NO albedo-factor composition - the documented deferral, the part-36
-    // cascade-stage precedent) = (228,128,128) while the binary stage
-    // composes the factor: 0.5 x texel x sh + emv = (164,64,64) - the two
-    // stages' outputs DIFFER at the SAME state, pinning the stage routing (a
-    // fall-through to binary under PCF ON would collapse the framediff to 0
-    // AND read the binary bytes). GEOMETRY: the add_quad camera-facing quad
+    // against the cleared 1.0 depth): RE-PINNED part 45 - BOTH the PCF stage
+    // AND the binary stage now compose the albedo factor (0.5 x texel x sh +
+    // emv = (164,64,64) on BOTH legs; the OLD pin read (228,128,128) on the
+    // PCF leg = NO composition - the documented deferral this arc CLOSES) and
+    // the framediff COLLAPSES TO 0 - the symmetry witness (the uniform-map
+    // carrier no longer discriminates stage identity; routing stays witnessed
+    // by the ISO legs + the non-uniform-map carriers elsewhere).
+    // GEOMETRY: the add_quad camera-facing quad
     // (zc=-6, half 2.5, GRAY tile 2) covers probe (32,32) under the standing
     // 60-degree VP. Schedule: MPE0 hygiene (counter baseline + gi passthrough
     // + the light/bias/volume reset - the volume setter clears BOTH slots'
@@ -17915,19 +17924,26 @@ int main(int argc, char **argv) {
     CHECK(UPXC(mpef2c, 32, 32, 2) == 100 && UPXC(mpef2c, 32, 32, 1) == 0 && UPXC(mpef2c, 32, 32, 0) == 0,
           "MPE2 rebuild symmetry: red re-upload reads (100,0,0) EXACTLY");
 
-    // MPE3. PIN (the stage-routing discrimination): albedo factor 0.5 +
-    // ambient 1.0 + light (0,0,0) over the all-lit maps (sh = 1.0 EXACT). The
-    // PCF STAGE reads texel x sh + emv (NO albedo-factor composition - the
-    // documented deferral) = (128+100, 128, 128) = (228,128,128); the BINARY
-    // stage composes the factor: 0.5 x texel x sh + emv = (64+100, 64, 64) =
-    // (164,64,64). A fall-through to binary under PCF ON would read the
-    // BINARY bytes AND collapse the framediff to 0 - both assertions fire.
+    // MPE3. PIN (RE-PINNED part 45 - the albedo-factor SYMMETRY witness):
+    // ambient 1.0 + light (0,0,0) + factor 0.5 + the GRAY atlas tile + the red
+    // EMI (emv = (100,0,0)) over the all-lit maps. OLD (pre-part-45): the
+    // fs_mesh_pcf STAGE read texel x 1 + emv (NO albedo-factor composition -
+    // the documented deferral) = (228,128,128) while the binary stage composed
+    // the factor = (164,64,64); framediff > 0 pinned the stage identity. NEW
+    // (part 45): fs_mesh_pcf COMPOSES the factor (alb = vec3f(ar,ag,ab) x
+    // btex/albedo.rgb - the binuv1 composition verbatim): BOTH legs read 0.5 x
+    // texel x 1 + emv = (164,64,64) and the framediff COLLAPSES TO 0 - the
+    // symmetry witness (a regression re-introducing asymmetry on this stage
+    // collapses it back above 0 and fires). The uniform-map carrier no longer
+    // discriminates STAGE IDENTITY (the stages are byte-equivalent under it -
+    // the intended end state); routing stays witnessed by the ISO legs + the
+    // non-uniform-map carriers elsewhere in the suite.
     CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MPE3 albedo factor 0.5 rc");
     CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MPE3 PCF ON rc");
     static uint8_t mpef3a[W * H * 4];
     MPE_FRAME("MPE3-pin-on", 1.0f, mpef3a);
-    CHECK(UPXC(mpef3a, 32, 32, 2) == 228 && UPXC(mpef3a, 32, 32, 1) == 128 && UPXC(mpef3a, 32, 32, 0) == 128,
-          "MPE3 PIN PCF ON: out = texel x 1 + emv = (228,128,128) EXACTLY (a binary fall-through reads (164,64,64))");
+    CHECK(UPXC(mpef3a, 32, 32, 2) == 164 && UPXC(mpef3a, 32, 32, 1) == 64 && UPXC(mpef3a, 32, 32, 0) == 64,
+          "MPE3 PIN PCF ON (RE-PINNED part 45): out = 0.5 x texel x 1 + emv = (164,64,64) EXACTLY - fs_mesh_pcf NOW composes the albedo factor (the OLD pin read (228,128,128) = NO composition; the binary stage bytes are now MATCHED, not opposed)");
     CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MPE3 PCF OFF rc");
     static uint8_t mpef3b[W * H * 4];
     MPE_FRAME("MPE3-pin-off", 1.0f, mpef3b);
@@ -17936,7 +17952,7 @@ int main(int argc, char **argv) {
     int mpe3d = 0;
     for (size_t k = 0; k < sizeof(mpef3a); k++) { if (mpef3a[k] != mpef3b[k]) mpe3d++; }
     printf("[hdcheck] MPE3 pin pcf-on-vs-off framediff=%d\n", mpe3d);
-    CHECK(mpe3d > 0, "MPE3 PIN: the PCF-ON frame DIFFERS from the PCF-OFF frame (the draw routed through fs_mesh_pcf - a fall-through collapses the diff to 0)");
+    CHECK(mpe3d == 0, "MPE3 PIN (RE-PINNED part 45): the PCF-ON frame is BYTE-IDENTICAL to the PCF-OFF frame - fs_mesh_pcf now composes the factor EXACTLY like the binary stage (the collapse to 0 IS the symmetry witness; the OLD framediff > 0 discriminated the NO-composition asymmetry)");
     CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MPE3 PCF ON restore rc");
 
     // ---- MPE4. TERMINAL RESTORE HYGIENE -----------------------------------------
@@ -18011,10 +18027,11 @@ int main(int argc, char **argv) {
     // PARTICIPATION teeth (the red->green swap + the clear-to-white WHILE the
     // cascade-uv1 lane is live - the stale-capture class fires: a missing EMI
     // recapture in the rebind helper keeps the OLD view and reads the previous
-    // texel's bytes); MCU3 PIN (cascade ON reads (228,128,128) EXACT = texel +
-    // emv; cascade OFF falls through to binuv1 reading (164,64,64) EXACT =
-    // 0.5 x texel + emv - the binary stage's factor composition; the framediff
-    // > 0 pins the routing); MCU4 terminal hygiene. Runs LAST (after MPE).
+    // texel's bytes); MCU3 PIN (RE-PINNED part 45 - the albedo-factor
+    // SYMMETRY witness: BOTH cascade-uv1 AND binuv1 now compose the 0.5
+    // factor and read (164,64,64) EXACT; the OLD pin read (228,128,128) on
+    // the cascade-uv1 leg = NO composition; the framediff COLLAPSES TO 0 -
+    // the symmetry witness); MCU4 terminal hygiene. Runs LAST (after MPE).
     // TEETH (mutation checks, fired + reverted during the arc - recorded here
     // per the house discipline): (A) the WGSL's "+ emv" removed -> MCU1a's
     // (100,0,0) assertion fires (the ISO frame reads BLACK); (B) the draw
@@ -18195,20 +18212,27 @@ int main(int argc, char **argv) {
     CHECK(UPXC(mcuf2c, 32, 32, 2) == 100 && UPXC(mcuf2c, 32, 32, 1) == 0 && UPXC(mcuf2c, 32, 32, 0) == 0,
           "MCU2 rebuild symmetry: red re-upload reads (100,0,0) EXACTLY");
 
-    // MCU3. PIN (the stage-routing discrimination): albedo factor 0.5 +
-    // ambient 1.0 + light (0,0,0) over the all-lit maps (sh = 1.0 EXACT - every
-    // range's comparison samples the cleared 1.0 depth). The CASCADE-uv1 STAGE
-    // reads texel x sh + emv (NO albedo-factor composition - the documented
-    // deferral) = (128+100, 128, 128) = (228,128,128); the BINUV1 FALL-THROUGH
-    // composes the factor: 0.5 x texel x sh + emv = (64+100, 64, 64) =
-    // (164,64,64). A fall-through to binuv1 under cascade ON would read the
-    // BINUV1 bytes AND collapse the framediff to 0 - both assertions fire.
+    // MCU3. PIN (RE-PINNED part 45 - the albedo-factor SYMMETRY witness):
+    // ambient 1.0 + light (0,0,0) + factor 0.5 + the GRAY atlas tile + the red
+    // EMI (emv = (100,0,0)) over the all-lit maps. OLD (pre-part-45): the
+    // fs_mesh_casc_uv1 STAGE read texel x 1 + emv (NO albedo-factor
+    // composition - the documented deferral) = (228,128,128) while the binuv1
+    // stage composed the factor = (164,64,64); framediff > 0 pinned the stage
+    // identity. NEW (part 45): fs_mesh_casc_uv1 COMPOSES the factor (alb =
+    // vec3f(ar,ag,ab) x btex/albedo.rgb - the binuv1 composition verbatim):
+    // BOTH legs read 0.5 x texel x 1 + emv = (164,64,64) and the framediff
+    // COLLAPSES TO 0 - the symmetry witness (a regression re-introducing
+    // asymmetry on this stage collapses it back above 0 and fires). The
+    // uniform-map carrier no longer discriminates STAGE IDENTITY (the stages
+    // are byte-equivalent under it - the intended end state); routing stays
+    // witnessed by the ISO legs + the non-uniform-map carriers elsewhere in
+    // the suite.
     CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCU3 albedo factor 0.5 rc");
     CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCU3 cascade ON rc");
     static uint8_t mcuf3a[W * H * 4];
     MCU_FRAME("MCU3-pin-on", 1.0f, mcuf3a);
-    CHECK(UPXC(mcuf3a, 32, 32, 2) == 228 && UPXC(mcuf3a, 32, 32, 1) == 128 && UPXC(mcuf3a, 32, 32, 0) == 128,
-          "MCU3 PIN cascade ON: out = texel x 1 + emv = (228,128,128) EXACTLY (a binuv1 fall-through reads (164,64,64))");
+    CHECK(UPXC(mcuf3a, 32, 32, 2) == 164 && UPXC(mcuf3a, 32, 32, 1) == 64 && UPXC(mcuf3a, 32, 32, 0) == 64,
+          "MCU3 PIN cascade ON (RE-PINNED part 45): out = 0.5 x texel x 1 + emv = (164,64,64) EXACTLY - fs_mesh_casc_uv1 NOW composes the albedo factor (the OLD pin read (228,128,128) = NO composition; the binuv1 stage bytes are now MATCHED, not opposed)");
     CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCU3 cascade OFF rc");
     static uint8_t mcuf3b[W * H * 4];
     MCU_FRAME("MCU3-pin-off", 1.0f, mcuf3b);
@@ -18217,7 +18241,7 @@ int main(int argc, char **argv) {
     int mcu3d = 0;
     for (size_t k = 0; k < sizeof(mcuf3a); k++) { if (mcuf3a[k] != mcuf3b[k]) mcu3d++; }
     printf("[hdcheck] MCU3 pin cascade-on-vs-off framediff=%d\n", mcu3d);
-    CHECK(mcu3d > 0, "MCU3 PIN: the cascade-ON frame DIFFERS from the cascade-OFF frame (the draw routed through fs_mesh_casc_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(mcu3d == 0, "MCU3 PIN (RE-PINNED part 45): the cascade-ON frame is BYTE-IDENTICAL to the cascade-OFF frame - fs_mesh_casc_uv1 now composes the factor EXACTLY like the binuv1 stage (the collapse to 0 IS the symmetry witness; the OLD framediff > 0 discriminated the NO-composition asymmetry)");
     CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCU3 cascade ON restore rc");
 
     // ---- MCU4. TERMINAL RESTORE HYGIENE -----------------------------------------
@@ -18406,19 +18430,27 @@ int main(int argc, char **argv) {
     CHECK(UPXC(mpuf2c, 32, 32, 2) == 100 && UPXC(mpuf2c, 32, 32, 1) == 0 && UPXC(mpuf2c, 32, 32, 0) == 0,
           "MPU2 rebuild symmetry: red re-upload reads (100,0,0) EXACTLY");
 
-    // MPU3. PIN (the MCU3 battery verbatim over the PCF knob): albedo factor
-    // 0.5 + ambient 1.0 + light (0,0,0) over the all-lit maps (sh = 1.0 EXACT -
-    // every tap compares against the cleared 1.0 depth). The PCF-uv1 STAGE
-    // reads texel x sh + emv (NO albedo-factor composition - the documented
-    // deferral) = (228,128,128); the BINUV1 FALL-THROUGH composes the factor =
-    // (164,64,64). A fall-through to binuv1 under PCF ON would read the BINUV1
-    // bytes AND collapse the framediff to 0 - both assertions fire.
+    // MPU3. PIN (RE-PINNED part 45 - the albedo-factor SYMMETRY witness):
+    // ambient 1.0 + light (0,0,0) + factor 0.5 + the GRAY atlas tile + the red
+    // EMI (emv = (100,0,0)) over the all-lit maps. OLD (pre-part-45): the
+    // fs_mesh_pcf_uv1 STAGE read texel x 1 + emv (NO albedo-factor composition
+    // - the documented deferral) = (228,128,128) while the binuv1 stage
+    // composed the factor = (164,64,64); framediff > 0 pinned the stage
+    // identity. NEW (part 45): fs_mesh_pcf_uv1 COMPOSES the factor (alb =
+    // vec3f(ar,ag,ab) x btex/albedo.rgb - the binuv1 composition verbatim):
+    // BOTH legs read 0.5 x texel x 1 + emv = (164,64,64) and the framediff
+    // COLLAPSES TO 0 - the symmetry witness (a regression re-introducing
+    // asymmetry on this stage collapses it back above 0 and fires). The
+    // uniform-map carrier no longer discriminates STAGE IDENTITY (the stages
+    // are byte-equivalent under it - the intended end state); routing stays
+    // witnessed by the ISO legs + the non-uniform-map carriers elsewhere in
+    // the suite.
     CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MPU3 albedo factor 0.5 rc");
     CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MPU3 PCF ON rc");
     static uint8_t mpuf3a[W * H * 4];
     MPU_FRAME("MPU3-pin-on", 1.0f, mpuf3a);
-    CHECK(UPXC(mpuf3a, 32, 32, 2) == 228 && UPXC(mpuf3a, 32, 32, 1) == 128 && UPXC(mpuf3a, 32, 32, 0) == 128,
-          "MPU3 PIN PCF ON: out = texel x 1 + emv = (228,128,128) EXACTLY (a binuv1 fall-through reads (164,64,64))");
+    CHECK(UPXC(mpuf3a, 32, 32, 2) == 164 && UPXC(mpuf3a, 32, 32, 1) == 64 && UPXC(mpuf3a, 32, 32, 0) == 64,
+          "MPU3 PIN PCF ON (RE-PINNED part 45): out = 0.5 x texel x 1 + emv = (164,64,64) EXACTLY - fs_mesh_pcf_uv1 NOW composes the albedo factor (the OLD pin read (228,128,128) = NO composition; the binuv1 stage bytes are now MATCHED, not opposed)");
     CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MPU3 PCF OFF rc");
     static uint8_t mpuf3b[W * H * 4];
     MPU_FRAME("MPU3-pin-off", 1.0f, mpuf3b);
@@ -18427,7 +18459,7 @@ int main(int argc, char **argv) {
     int mpu3d = 0;
     for (size_t k = 0; k < sizeof(mpuf3a); k++) { if (mpuf3a[k] != mpuf3b[k]) mpu3d++; }
     printf("[hdcheck] MPU3 pin pcf-on-vs-off framediff=%d\n", mpu3d);
-    CHECK(mpu3d > 0, "MPU3 PIN: the PCF-ON frame DIFFERS from the PCF-OFF frame (the draw routed through fs_mesh_pcf_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(mpu3d == 0, "MPU3 PIN (RE-PINNED part 45): the PCF-ON frame is BYTE-IDENTICAL to the PCF-OFF frame - fs_mesh_pcf_uv1 now composes the factor EXACTLY like the binuv1 stage (the collapse to 0 IS the symmetry witness; the OLD framediff > 0 discriminated the NO-composition asymmetry)");
     CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MPU3 PCF ON restore rc");
 
     // ---- MPU4. TERMINAL RESTORE HYGIENE -----------------------------------------
@@ -18716,13 +18748,14 @@ int main(int argc, char **argv) {
     // stays covered symmetrically (a lane-not-live run creates at the first
     // PCF-ON draw, capturing the CURRENT view - the MCE0 shape). MCP1 ISO
     // consumption + op-order discrimination (the three-state separation above)
-    // + determinism + the white-default neutrality leg; MCP2 ROUTING PIN (the
-    // albedo-factor asymmetry: PCF ON reads (64,64,64) - NO factor composition,
-    // the documented deferral - while the BINARY stage composes the 0.5 factor
-    // and reads (32,32,32); the framediff > 0 pins the fs_mesh_pcf routing -
-    // the MPE3 discipline extended to the OCC carrier state; the ISO legs alone
-    // CANNOT discriminate the stages because the binary lane consumes OCC
-    // identically at factor 1.0, so this pin is MCP's ONLY routing guard);
+    // + determinism + the white-default neutrality leg; MCP2 ROUTING PIN
+    // (RE-PINNED part 45 - the albedo-factor SYMMETRY witness: BOTH the PCF
+    // stage AND the binary stage now compose the 0.5 factor and read
+    // (32,32,32) EXACT; the OLD pin read (64,64,64) on the PCF leg = NO
+    // composition - the documented deferral this arc CLOSES; the framediff
+    // COLLAPSES TO 0 - the symmetry witness; the uniform-map carrier no
+    // longer discriminates stage identity - routing stays witnessed by the
+    // ISO legs + the non-uniform-map carriers elsewhere);
     // MCP3 REBUILD PARTICIPATION teeth (the white<->black swaps WHILE the PCF
     // lane is live - the stale-capture class fires: a missing OCC recapture
     // keeps the OLD view and reads the previous texel's bytes); MCP4 terminal
@@ -18844,25 +18877,27 @@ int main(int argc, char **argv) {
     CHECK(UPXC(mcpf1d, 32, 32, 2) == 128 && UPXC(mcpf1d, 32, 32, 1) == 128 && UPXC(mcpf1d, 32, 32, 0) == 128,
           "MCP1 white-default neutrality: white texel -> ao=1 -> k=1.0 -> (128,128,128) EXACTLY (the pre-part-40 degeneracy preserved)");
 
-    // MCP2. PIN (the stage-routing discrimination via the albedo-factor
-    // asymmetry): albedo factor 0.5 + ambient 0.5 + light (0,0,1) + black OCC
-    // @ strength 1.0 over the all-lit maps (sh = 1.0 EXACT). The PCF STAGE
-    // reads texel x (ao*0.5 + 0.5) x sh (NO albedo-factor composition - the
-    // documented deferral, the part-36/37 cascade/PCF-stage precedent) =
-    // (128/255) x 0.5 = (64,64,64); the BINARY stage composes the factor:
-    // 0.5 x texel x (ao*0.5 + 0.5) x sh = (32,32,32). A fall-through to binary
-    // under PCF ON would read the BINARY bytes AND collapse the framediff to 0
-    // - both assertions fire. (The MPE3 discipline extended to the OCC carrier
-    // state: the ISO legs alone CANNOT discriminate the stages - the binary
-    // lane consumes OCC identically at factor 1.0 - so this pin is MCP's ONLY
-    // routing guard.)
+    // MCP2. PIN (RE-PINNED part 45 - the albedo-factor SYMMETRY witness):
+    // ambient 0.5 + light (0,0,1) + factor 0.5 + black OCC @ strength 1.0
+    // (ao=0 -> k=0.5) over the all-lit maps. OLD (pre-part-45): the
+    // fs_mesh_pcf STAGE read btex x (ao*0.5+0.5) (NO albedo-factor composition
+    // - the documented deferral) = (64,64,64) while the binary stage composed
+    // the factor = (32,32,32); framediff > 0 pinned the stage identity. NEW
+    // (part 45): fs_mesh_pcf COMPOSES the factor (alb = vec3f(ar,ag,ab) x
+    // btex/albedo.rgb - the binuv1 composition verbatim): BOTH legs read 0.5 x
+    // btex x (ao*0.5+0.5) = (32,32,32) and the framediff COLLAPSES TO 0 - the
+    // symmetry witness (a regression re-introducing asymmetry on this stage
+    // collapses it back above 0 and fires). The uniform-map carrier no longer
+    // discriminates STAGE IDENTITY (the stages are byte-equivalent under it -
+    // the intended end state); routing stays witnessed by the ISO legs + the
+    // non-uniform-map carriers elsewhere in the suite.
     CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCP2 albedo factor 0.5 rc");
     CHECK(nh3d_set_slot_texture_3d(2, mcpblack, 4, 4) == 0, "MCP2 black OCC re-upload rc (PCF lane live)");
     CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCP2 PCF ON rc");
     static uint8_t mcpf2a[W * H * 4];
     MCP_FRAME("MCP2-pin-on", 0.5f, mcpf2a);
-    CHECK(UPXC(mcpf2a, 32, 32, 2) == 64 && UPXC(mcpf2a, 32, 32, 1) == 64 && UPXC(mcpf2a, 32, 32, 0) == 64,
-          "MCP2 PIN PCF ON: out = texel x (ao*0.5+0.5) = (64,64,64) EXACTLY (a binary fall-through reads (32,32,32))");
+    CHECK(UPXC(mcpf2a, 32, 32, 2) == 32 && UPXC(mcpf2a, 32, 32, 1) == 32 && UPXC(mcpf2a, 32, 32, 0) == 32,
+          "MCP2 PIN PCF ON (RE-PINNED part 45): out = 0.5 x btex x (ao*0.5+0.5) = (32,32,32) EXACTLY - fs_mesh_pcf NOW composes the albedo factor (the OLD pin read (64,64,64) = NO composition; the binary stage bytes are now MATCHED, not opposed)");
     CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MCP2 PCF OFF rc");
     static uint8_t mcpf2b[W * H * 4];
     MCP_FRAME("MCP2-pin-off", 0.5f, mcpf2b);
@@ -18871,7 +18906,7 @@ int main(int argc, char **argv) {
     int mcp2d = 0;
     for (size_t k = 0; k < sizeof(mcpf2a); k++) { if (mcpf2a[k] != mcpf2b[k]) mcp2d++; }
     printf("[hdcheck] MCP2 pin pcf-on-vs-off framediff=%d\n", mcp2d);
-    CHECK(mcp2d > 0, "MCP2 PIN: the PCF-ON frame DIFFERS from the PCF-OFF frame (the draw routed through fs_mesh_pcf - a fall-through collapses the diff to 0)");
+    CHECK(mcp2d == 0, "MCP2 PIN (RE-PINNED part 45): the PCF-ON frame is BYTE-IDENTICAL to the PCF-OFF frame - fs_mesh_pcf now composes the factor EXACTLY like the binary stage (the collapse to 0 IS the symmetry witness; the OLD framediff > 0 discriminated the NO-composition asymmetry)");
     CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCP2 albedo factor default restore rc");
     CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCP2 PCF ON restore rc");
 
@@ -18982,15 +19017,18 @@ int main(int argc, char **argv) {
     // neutrality leg; MCOU2 CASCADE-uv1 REBUILD PARTICIPATION teeth (the
     // white<->black swaps WHILE the cascade-uv1 lane is live - the stale-capture
     // class fires: a missing OCC recapture keeps the OLD view and reads the
-    // previous texel's bytes); MCOU3 CASCADE-uv1 ROUTING PIN (the albedo-factor
-    // asymmetry: cascade-uv1 reads (64,64,64) - NO factor composition, the
-    // documented deferral - while the BINUV1 fall-through composes the 0.5
-    // factor and reads (32,32,32); the framediff > 0 pins the fs_mesh_casc_uv1
-    // routing - the MCP2 discipline extended to the uv1 sibling; the ISO legs
-    // alone CANNOT discriminate because binuv1 consumes OCC identically at
-    // factor 1.0); MCOU4 PCF-uv1 ISO (the same battery under cascade OFF + PCF
+    // previous texel's bytes); MCOU3 CASCADE-uv1 ROUTING PIN (RE-PINNED part
+    // 45 - the albedo-factor SYMMETRY witness: BOTH cascade-uv1 AND binuv1
+    // now compose the 0.5 factor and read (32,32,32) EXACT; the OLD pin read
+    // (64,64,64) on the cascade-uv1 leg = NO composition - the documented
+    // deferral this arc CLOSES; the framediff COLLAPSES TO 0 - the symmetry
+    // witness; the uniform-map carrier no longer discriminates stage identity
+    // - routing stays witnessed by the ISO legs + the non-uniform-map
+    // carriers elsewhere);
+    // MCOU4 PCF-uv1 ISO (the same battery under cascade OFF + PCF
     // ON); MCOU5 PCF-uv1 REBUILD teeth; MCOU6 PCF-uv1 ROUTING PIN (the same
-    // factor-asymmetry pin against the binuv1 fall-through); MCOU7 terminal
+    // factor-SYMMETRY pin against the binuv1 fall-through - RE-PINNED part
+    // 45); MCOU7 terminal
     // hygiene. Runs LAST (after MCP). TEETH (mutation checks, fired + reverted
     // during the arc - recorded here per the house discipline): (A) the WGSL's
     // "ao * vp.ambient" reverted to plain "vp.ambient" -> MCOU1a's (64,64,64)
@@ -19173,25 +19211,28 @@ int main(int argc, char **argv) {
     CHECK(UPXC(mcouf2b, 32, 32, 2) == 128 && UPXC(mcouf2b, 32, 32, 1) == 128 && UPXC(mcouf2b, 32, 32, 0) == 128,
           "MCOU2 rebuild teeth: white-default clear reads (128,128,128) EXACTLY (a stale BLACK capture would read (64,64,64))");
 
-    // MCOU3. CASCADE-uv1 PIN (the stage-routing discrimination via the
-    // albedo-factor asymmetry): albedo factor 0.5 + ambient 0.5 + light
-    // (0,0,1) + black OCC @ strength 1.0 over the all-lit maps (sh = 1.0
-    // EXACT). The CASCADE-uv1 STAGE reads btex x (ao*0.5 + 0.5) x sh (NO
-    // albedo-factor composition - the documented deferral, the part-38
-    // cascade/PCF-stage precedent) = (128/255) x 0.5 = (64,64,64); the BINUV1
-    // FALL-THROUGH composes the factor: 0.5 x btex x (ao*0.5 + 0.5) x sh =
-    // (32,32,32). A fall-through to binuv1 under cascade ON would read the
-    // BINUV1 bytes AND collapse the framediff to 0 - both assertions fire.
-    // (The MCP2 discipline extended to the uv1 sibling: the ISO legs alone
-    // CANNOT discriminate the stages - binuv1 consumes OCC identically at
-    // factor 1.0 - so this pin is MCOU1-3's ONLY routing guard.)
+    // MCOU3. PIN (RE-PINNED part 45 - the albedo-factor SYMMETRY witness):
+    // ambient 0.5 + light (0,0,1) + factor 0.5 + black OCC @ strength 1.0
+    // (ao=0 -> k=0.5) over the all-lit maps. OLD (pre-part-45): the
+    // fs_mesh_casc_uv1 STAGE read btex x (ao*0.5+0.5) (NO albedo-factor
+    // composition - the documented deferral) = (64,64,64) while the binuv1
+    // stage composed the factor = (32,32,32); framediff > 0 pinned the stage
+    // identity. NEW (part 45): fs_mesh_casc_uv1 COMPOSES the factor (alb =
+    // vec3f(ar,ag,ab) x btex/albedo.rgb - the binuv1 composition verbatim):
+    // BOTH legs read 0.5 x btex x (ao*0.5+0.5) = (32,32,32) and the framediff
+    // COLLAPSES TO 0 - the symmetry witness (a regression re-introducing
+    // asymmetry on this stage collapses it back above 0 and fires). The
+    // uniform-map carrier no longer discriminates STAGE IDENTITY (the stages
+    // are byte-equivalent under it - the intended end state); routing stays
+    // witnessed by the ISO legs + the non-uniform-map carriers elsewhere in
+    // the suite.
     CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCOU3 albedo factor 0.5 rc");
     CHECK(nh3d_set_slot_texture_3d(2, mcoublack, 4, 4) == 0, "MCOU3 black OCC re-upload rc (cascade-uv1 lane live)");
     CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOU3 cascade ON rc");
     static uint8_t mcouf3a[W * H * 4];
     MCOU_FRAME("MCOU3-pin-on", 0.5f, mcouf3a);
-    CHECK(UPXC(mcouf3a, 32, 32, 2) == 64 && UPXC(mcouf3a, 32, 32, 1) == 64 && UPXC(mcouf3a, 32, 32, 0) == 64,
-          "MCOU3 PIN cascade ON: out = btex x (ao*0.5+0.5) = (64,64,64) EXACTLY (a binuv1 fall-through reads (32,32,32))");
+    CHECK(UPXC(mcouf3a, 32, 32, 2) == 32 && UPXC(mcouf3a, 32, 32, 1) == 32 && UPXC(mcouf3a, 32, 32, 0) == 32,
+          "MCOU3 PIN cascade ON (RE-PINNED part 45): out = 0.5 x btex x (ao*0.5+0.5) = (32,32,32) EXACTLY - fs_mesh_casc_uv1 NOW composes the albedo factor (the OLD pin read (64,64,64) = NO composition; the binuv1 stage bytes are now MATCHED, not opposed)");
     CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOU3 cascade OFF rc");
     static uint8_t mcouf3b[W * H * 4];
     MCOU_FRAME("MCOU3-pin-off", 0.5f, mcouf3b);
@@ -19200,7 +19241,7 @@ int main(int argc, char **argv) {
     int mcou3d = 0;
     for (size_t k = 0; k < sizeof(mcouf3a); k++) { if (mcouf3a[k] != mcouf3b[k]) mcou3d++; }
     printf("[hdcheck] MCOU3 pin cascade-on-vs-off framediff=%d\n", mcou3d);
-    CHECK(mcou3d > 0, "MCOU3 PIN: the cascade-ON frame DIFFERS from the cascade-OFF frame (the draw routed through fs_mesh_casc_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(mcou3d == 0, "MCOU3 PIN (RE-PINNED part 45): the cascade-ON frame is BYTE-IDENTICAL to the cascade-OFF frame - fs_mesh_casc_uv1 now composes the factor EXACTLY like the binuv1 stage (the collapse to 0 IS the symmetry witness; the OLD framediff > 0 discriminated the NO-composition asymmetry)");
     CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOU3 albedo factor default restore rc");
     CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOU3 cascade ON restore rc");
 
@@ -19262,19 +19303,28 @@ int main(int argc, char **argv) {
     CHECK(UPXC(mcouf5b, 32, 32, 2) == 128 && UPXC(mcouf5b, 32, 32, 1) == 128 && UPXC(mcouf5b, 32, 32, 0) == 128,
           "MCOU5 rebuild teeth: white-default clear reads (128,128,128) EXACTLY (a stale BLACK capture would read (64,64,64))");
 
-    // MCOU6. PCF-uv1 PIN (the albedo-factor asymmetry, the MCOU3 shape under
-    // the PCF routing): albedo factor 0.5 + black OCC @ strength 1.0 + PCF ON
-    // (cascade OFF): the PCF-uv1 STAGE reads (64,64,64) (NO factor
-    // composition); the BINUV1 FALL-THROUGH (PCF OFF) composes the factor and
-    // reads (32,32,32). A fall-through under PCF ON would read the BINUV1
-    // bytes AND collapse the framediff to 0 - both assertions fire.
+    // MCOU6. PIN (RE-PINNED part 45 - the albedo-factor SYMMETRY witness):
+    // ambient 0.5 + light (0,0,1) + factor 0.5 + black OCC @ strength 1.0
+    // (ao=0 -> k=0.5) over the all-lit maps. OLD (pre-part-45): the
+    // fs_mesh_pcf_uv1 STAGE read btex x (ao*0.5+0.5) (NO albedo-factor
+    // composition - the documented deferral) = (64,64,64) while the binuv1
+    // stage composed the factor = (32,32,32); framediff > 0 pinned the stage
+    // identity. NEW (part 45): fs_mesh_pcf_uv1 COMPOSES the factor (alb =
+    // vec3f(ar,ag,ab) x btex/albedo.rgb - the binuv1 composition verbatim):
+    // BOTH legs read 0.5 x btex x (ao*0.5+0.5) = (32,32,32) and the framediff
+    // COLLAPSES TO 0 - the symmetry witness (a regression re-introducing
+    // asymmetry on this stage collapses it back above 0 and fires). The
+    // uniform-map carrier no longer discriminates STAGE IDENTITY (the stages
+    // are byte-equivalent under it - the intended end state); routing stays
+    // witnessed by the ISO legs + the non-uniform-map carriers elsewhere in
+    // the suite.
     CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCOU6 albedo factor 0.5 rc");
     CHECK(nh3d_set_slot_texture_3d(2, mcoublack, 4, 4) == 0, "MCOU6 black OCC re-upload rc (PCF lane live)");
     CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCOU6 PCF ON rc");
     static uint8_t mcouf6a[W * H * 4];
     MCOU_FRAME("MCOU6-pin-on", 0.5f, mcouf6a);
-    CHECK(UPXC(mcouf6a, 32, 32, 2) == 64 && UPXC(mcouf6a, 32, 32, 1) == 64 && UPXC(mcouf6a, 32, 32, 0) == 64,
-          "MCOU6 PIN PCF ON: out = btex x (ao*0.5+0.5) = (64,64,64) EXACTLY (a binuv1 fall-through reads (32,32,32))");
+    CHECK(UPXC(mcouf6a, 32, 32, 2) == 32 && UPXC(mcouf6a, 32, 32, 1) == 32 && UPXC(mcouf6a, 32, 32, 0) == 32,
+          "MCOU6 PIN PCF ON (RE-PINNED part 45): out = 0.5 x btex x (ao*0.5+0.5) = (32,32,32) EXACTLY - fs_mesh_pcf_uv1 NOW composes the albedo factor (the OLD pin read (64,64,64) = NO composition; the binuv1 stage bytes are now MATCHED, not opposed)");
     CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MCOU6 PCF OFF rc");
     static uint8_t mcouf6b[W * H * 4];
     MCOU_FRAME("MCOU6-pin-off", 0.5f, mcouf6b);
@@ -19283,7 +19333,7 @@ int main(int argc, char **argv) {
     int mcou6d = 0;
     for (size_t k = 0; k < sizeof(mcouf6a); k++) { if (mcouf6a[k] != mcouf6b[k]) mcou6d++; }
     printf("[hdcheck] MCOU6 pin pcf-on-vs-off framediff=%d\n", mcou6d);
-    CHECK(mcou6d > 0, "MCOU6 PIN: the PCF-ON frame DIFFERS from the PCF-OFF frame (the draw routed through fs_mesh_pcf_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(mcou6d == 0, "MCOU6 PIN (RE-PINNED part 45): the PCF-ON frame is BYTE-IDENTICAL to the PCF-OFF frame - fs_mesh_pcf_uv1 now composes the factor EXACTLY like the binuv1 stage (the collapse to 0 IS the symmetry witness; the OLD framediff > 0 discriminated the NO-composition asymmetry)");
     CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOU6 albedo factor default restore rc");
     CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCOU6 PCF ON restore rc");
 
@@ -19608,12 +19658,14 @@ int main(int argc, char **argv) {
     // [0.25,0.375]^2 centers on the BLACK columns (ao=0 -> k=0.5 ->
     // (64,64,64) EXACTLY - the wide black region makes both oracles
     // probe-offset robust). Flag OFF -> the OCC samples uv0; flag ON -> the
-    // OCC samples uv1. THE ROUTING PIN (the MCOU3 albedo-factor asymmetry):
-    // at factor 0.5 the casc_uv1 STAGE reads (64,64,64) (NO factor
-    // composition - the documented deferral) while the binuv1 FALL-THROUGH
-    // composes the factor and reads (32,32,32) - the framediff > 0 pins that
-    // the cascade-ON admission landed on fs_mesh_casc_uv1 (the ISO legs alone
-    // cannot discriminate: binuv1 consumes OCC identically at factor 1.0).
+    // OCC samples uv1. THE ROUTING PIN (RE-PINNED part 45 - the MCOU3
+    // albedo-factor SYMMETRY witness): at factor 0.5 BOTH the casc_uv1 STAGE
+    // AND the binuv1 FALL-THROUGH now compose the factor and read (32,32,32)
+    // EXACT (the OLD pin read (64,64,64) on the casc_uv1 leg = NO composition
+    // - the documented deferral this arc CLOSES); the framediff COLLAPSES TO
+    // 0 - the symmetry witness (the uniform-map carrier no longer
+    // discriminates stage identity; routing stays witnessed by the ISO legs +
+    // the non-uniform-map carriers elsewhere).
     // Schedule: MCOS0 hygiene (the MCOV0 shape verbatim + the matub flush +
     // the split-column OCC re-upload - MCOV3 cleared the slot) ; MCOS1
     // CASCADE-uv1 GATING ISO (flag-off neutrality leg + determinism + flag-on
@@ -19788,25 +19840,28 @@ int main(int argc, char **argv) {
     CHECK(mcso1r == 0, "MCOS1 flag-off restores the neutrality frame BYTE-IDENTICALLY (bidirectional)");
     CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOS1 cascade off restore rc");
 
-    // MCOS2. CASCADE-uv1 + BINUV1 ROUTING PIN (the MCOU3 albedo-factor
-    // asymmetry): albedo factor 0.5 + occ route ON + the split-column OCC.
-    // (a) cascade ON: the occ_casc admission lands the draw on fs_mesh_casc_
-    // uv1, which reads btex x (ao*0.5 + 0.5) x sh (NO albedo-factor
-    // composition - the documented deferral); flag ON -> the uv1 BLACK column
-    // -> ao=0 -> (128/255) x 0.5 = (64,64,64) EXACTLY. A binuv1 fall-through
-    // would compose the factor and read (32,32,32) - the assertion fires.
-    // (b) cascade OFF: the occ_bin admission lands the draw on the binuv1
-    // FALL-THROUGH, which composes the factor: 0.5 x btex x (ao*0.5 + 0.5) x
-    // sh = (32,32,32) EXACTLY (flag ON -> uv1 BLACK -> ao=0). The framediff
-    // > 0 pins the stage identity (the ISO legs alone cannot discriminate -
-    // binuv1 consumes OCC identically at factor 1.0).
+    // MCOS2. PIN (RE-PINNED part 45 - the albedo-factor SYMMETRY witness):
+    // ambient 0.5 + light (0,0,1) + factor 0.5 + the split-column OCC via uv1
+    // (ao=0 -> k=0.5) over the all-lit maps. OLD (pre-part-45): the
+    // fs_mesh_casc_uv1 STAGE read btex x (ao*0.5+0.5) (NO albedo-factor
+    // composition - the documented deferral) = (64,64,64) while the binuv1
+    // stage composed the factor = (32,32,32); framediff > 0 pinned the stage
+    // identity. NEW (part 45): fs_mesh_casc_uv1 COMPOSES the factor (alb =
+    // vec3f(ar,ag,ab) x btex/albedo.rgb - the binuv1 composition verbatim):
+    // BOTH legs read 0.5 x btex x (ao*0.5+0.5) = (32,32,32) and the framediff
+    // COLLAPSES TO 0 - the symmetry witness (a regression re-introducing
+    // asymmetry on this stage collapses it back above 0 and fires). The
+    // uniform-map carrier no longer discriminates STAGE IDENTITY (the stages
+    // are byte-equivalent under it - the intended end state); routing stays
+    // witnessed by the ISO legs + the non-uniform-map carriers elsewhere in
+    // the suite.
     CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCOS2 albedo factor 0.5 rc");
     CHECK(nh3d_set_slot_uv1_3d(2, 1) == 0, "MCOS2 OCC route ON rc");
     CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOS2 cascade ON rc");
     static uint8_t mcsf2a[W * H * 4];
     MCOS_FRAME("MCOS2-pin-casc", 0.5f, mcsf2a);
-    CHECK(UPXC(mcsf2a, 32, 32, 2) == 64 && UPXC(mcsf2a, 32, 32, 1) == 64 && UPXC(mcsf2a, 32, 32, 0) == 64,
-          "MCOS2 PIN cascade ON: out = btex x (ao*0.5+0.5) = (64,64,64) EXACTLY (a binuv1 fall-through reads (32,32,32))");
+    CHECK(UPXC(mcsf2a, 32, 32, 2) == 32 && UPXC(mcsf2a, 32, 32, 1) == 32 && UPXC(mcsf2a, 32, 32, 0) == 32,
+          "MCOS2 PIN cascade ON (RE-PINNED part 45): out = 0.5 x btex x (ao*0.5+0.5) = (32,32,32) EXACTLY - fs_mesh_casc_uv1 NOW composes the albedo factor (the OLD pin read (64,64,64) = NO composition; the binuv1 stage bytes are now MATCHED, not opposed)");
     CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOS2 cascade OFF rc");
     static uint8_t mcsf2b[W * H * 4];
     MCOS_FRAME("MCOS2-pin-bin", 0.5f, mcsf2b);
@@ -19815,7 +19870,7 @@ int main(int argc, char **argv) {
     int mcso2d = 0;
     for (size_t k = 0; k < sizeof(mcsf2a); k++) { if (mcsf2a[k] != mcsf2b[k]) mcso2d++; }
     printf("[hdcheck] MCOS2 pin cascade-on-vs-off framediff=%d\n", mcso2d);
-    CHECK(mcso2d > 0, "MCOS2 PIN: the cascade-ON frame DIFFERS from the cascade-OFF frame (the cascade-ON draw routed through fs_mesh_casc_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(mcso2d == 0, "MCOS2 PIN (RE-PINNED part 45): the cascade-ON frame is BYTE-IDENTICAL to the cascade-OFF frame - fs_mesh_casc_uv1 now composes the factor EXACTLY like the binuv1 stage (the collapse to 0 IS the symmetry witness; the OLD framediff > 0 discriminated the NO-composition asymmetry)");
     CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOS2 albedo factor default restore rc");
     CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCOS2 OCC route OFF rc");
 
@@ -19906,13 +19961,17 @@ int main(int argc, char **argv) {
     // byte-identically); MCOE5 COMBINED-ACCEPTANCE leg (occ + emi BOTH route
     // ON -> ADMITTED - pre-part-44 the combination REFUSED; out = emt(uv1) =
     // BLACK EXACTLY under the ISO carrier - the occ flag rides invisibly at
-    // ambient 0); MCOE6 ROUTING PIN (the MCOS2 albedo-factor asymmetry:
-    // factor 0.5 + ambient 0.5 + light (0,0,1) + emission 0.4 + the GRAY
-    // atlas tile at uv1: cascade ON reads (128,128,128) EXACTLY [NO factor
-    // composition - the documented deferral] while the binuv1 fall-through
-    // composes the factor and reads (64,64,64) EXACTLY; framediff > 0 pins
-    // the stage identity. NOTE: pcf_uv1 shares casc_uv1's no-factor-
-    // composition bytes (128 under PCF ON) - its gating proof is MCOE2's ISO
+    // ambient 0); MCOE6 ROUTING PIN (RE-PINNED part 45 - the MCOS2
+    // albedo-factor SYMMETRY witness: factor 0.5 + ambient 0.5 + light
+    // (0,0,1) + emission 0.4 + the GRAY atlas tile at uv1: BOTH cascade ON
+    // (fs_mesh_casc_uv1) AND the binuv1 fall-through now compose the factor
+    // and read (64,64,64) EXACTLY (the OLD pin read (128,128,128) on the
+    // cascade leg = NO composition - the documented deferral this arc
+    // CLOSES); the framediff COLLAPSES TO 0 - the symmetry witness (the
+    // uniform-map carrier no longer discriminates stage identity; routing
+    // stays witnessed by MCOE1-3's ISO legs + the non-uniform-map carriers
+    // elsewhere). NOTE: pcf_uv1 now shares casc_uv1's factor-composition
+    // bytes TOO (64 under PCF ON) - its gating proof remains MCOE2's ISO
     // leg; the two shadow paths differ only under non-uniform maps, out of
     // scope); MCOE7 terminal hygiene + the counter STILL at the MCOE0
     // baseline. Runs LAST (after MCOS). TEETH (mutation checks, fired +
@@ -20216,31 +20275,29 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCOE5 OCC route OFF rc");
     CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCOE5 EMI route OFF rc");
 
-    // MCOE6. ROUTING PIN (the MCOS2 albedo-factor asymmetry): albedo factor
-    // 0.5 + ambient 0.5 + light (0,0,1) -> lam = 1.0 EXACT + emission 0.4 +
-    // the GRAY atlas tile at uv1 (btex = 128/255; the base route stays ON in
-    // BOTH legs) + the OCC white default (ao=1 -> k=1.0) + ALL-LIT maps
-    // (sh=1.0) + the EMI route ON (the flag-on leg - emt(uv1) = BLACK ->
-    // emv = 0). (a) cascade ON: the gated_casc admission lands the draw on
-    // fs_mesh_casc_uv1, which reads btex x k x sh (NO albedo-factor
-    // composition - the documented deferral) -> (128,128,128) EXACTLY. A
-    // binuv1 fall-through would compose the factor and read (64,64,64) - the
-    // assertion fires. (b) cascade OFF: the gated_bin admission lands the
-    // draw on the binuv1 FALL-THROUGH, which composes the factor: 0.5 x btex
-    // x k x sh -> (64,64,64) EXACTLY. The framediff > 0 pins the stage
-    // identity (the ISO legs alone cannot discriminate - under the emv carrier
-    // all three stages read identically). NOTE: pcf_uv1 shares casc_uv1's
-    // no-factor-composition bytes (128 under PCF ON) - its gating proof is
-    // MCOE2's ISO leg; the two shadow paths differ only under non-uniform
-    // maps, out of scope.
+    // MCOE6. PIN (RE-PINNED part 45 - the albedo-factor SYMMETRY witness):
+    // ambient 0.5 + light (0,0,1) + factor 0.5 + emission 0.4 + the GRAY atlas
+    // tile at uv1 (emt(uv1)=BLACK -> emv=0; white-default OCC -> k=1.0) over
+    // the all-lit maps. OLD (pre-part-45): the fs_mesh_casc_uv1 STAGE read
+    // btex x k x sh (NO albedo-factor composition - the documented deferral) =
+    // (128,128,128) while the binuv1 stage composed the factor = (64,64,64);
+    // framediff > 0 pinned the stage identity. NEW (part 45): fs_mesh_casc_uv1
+    // COMPOSES the factor (alb = vec3f(ar,ag,ab) x btex/albedo.rgb - the
+    // binuv1 composition verbatim): BOTH legs read 0.5 x btex x k x sh =
+    // (64,64,64) and the framediff COLLAPSES TO 0 - the symmetry witness (a
+    // regression re-introducing asymmetry on this stage collapses it back
+    // above 0 and fires). The uniform-map carrier no longer discriminates
+    // STAGE IDENTITY (the stages are byte-equivalent under it - the intended
+    // end state); routing stays witnessed by the ISO legs + the
+    // non-uniform-map carriers elsewhere in the suite.
     CHECK(nh3d_set_material_3d(0.5f, 0.5f, 0.5f, 0.0f, 1.0f) == 0, "MCOE6 albedo factor 0.5 rc");
     CHECK(nh3d_set_material_emission_3d(0.4f, 0.4f, 0.4f) == 0, "MCOE6 emission 0.4 rc");
     CHECK(nh3d_set_slot_uv1_3d(3, 1) == 0, "MCOE6 EMI route ON rc");
     CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCOE6 cascade ON rc");
     static uint8_t mcoef6a[W * H * 4];
     MCOE_FRAME("MCOE6-pin-casc", mcoeLightD, 0.5f, mcoef6a);
-    CHECK(UPXC(mcoef6a, 32, 32, 2) == 128 && UPXC(mcoef6a, 32, 32, 1) == 128 && UPXC(mcoef6a, 32, 32, 0) == 128,
-          "MCOE6 PIN cascade ON: out = btex x k x sh = (128,128,128) EXACTLY (a binuv1 fall-through reads (64,64,64))");
+    CHECK(UPXC(mcoef6a, 32, 32, 2) == 64 && UPXC(mcoef6a, 32, 32, 1) == 64 && UPXC(mcoef6a, 32, 32, 0) == 64,
+          "MCOE6 PIN cascade ON (RE-PINNED part 45): out = 0.5 x btex x k x sh = (64,64,64) EXACTLY - fs_mesh_casc_uv1 NOW composes the albedo factor (the OLD pin read (128,128,128) = NO composition; the binuv1 stage bytes are now MATCHED, not opposed)");
     CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCOE6 cascade OFF rc");
     static uint8_t mcoef6b[W * H * 4];
     MCOE_FRAME("MCOE6-pin-bin", mcoeLightD, 0.5f, mcoef6b);
@@ -20249,7 +20306,7 @@ int main(int argc, char **argv) {
     int mcoe6d = 0;
     for (size_t k = 0; k < sizeof(mcoef6a); k++) { if (mcoef6a[k] != mcoef6b[k]) mcoe6d++; }
     printf("[hdcheck] MCOE6 pin cascade-on-vs-off framediff=%d\n", mcoe6d);
-    CHECK(mcoe6d > 0, "MCOE6 PIN: the cascade-ON frame DIFFERS from the cascade-OFF frame (the cascade-ON draw routed through fs_mesh_casc_uv1 - a fall-through collapses the diff to 0)");
+    CHECK(mcoe6d == 0, "MCOE6 PIN (RE-PINNED part 45): the cascade-ON frame is BYTE-IDENTICAL to the cascade-OFF frame - fs_mesh_casc_uv1 now composes the factor EXACTLY like the binuv1 stage (the collapse to 0 IS the symmetry witness; the OLD framediff > 0 discriminated the NO-composition asymmetry)");
     CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCOE6 albedo factor default restore rc");
     CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCOE6 emission zero restore rc");
     CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCOE6 EMI route OFF rc");
@@ -20261,6 +20318,258 @@ int main(int argc, char **argv) {
     CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCOE7 EMI clear restore rc");
     CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCOE7 OCC clear restore rc");
     CHECK(nh3d_error_gen() == mcoegen0, "MCOE error counter unchanged across the whole section");
+
+    // ========================================================================
+    // SECTION MCAF (Arc C deepening part 45): MESH-lane ALBEDO-FACTOR
+    // COMPOSITION (ar/ag/ab) on the cascade/PCF stages + their uv1 siblings -
+    // the witness for the landing that closes the post-R173 hostuv1emi
+    // follow-up #3. THE LANDING: fs_mesh_cascade + fs_mesh_pcf +
+    // fs_mesh_casc_uv1 + fs_mesh_pcf_uv1 compose the material albedo factor
+    // into the base-color term (alb = vec3f(matu.ar, matu.ag, matu.ab) x
+    // btex/albedo.rgb - the fs_mesh_binuv1 composition VERBATIM), making all
+    // four stages consistent with binuv1/fs_mesh. NO binding/layout/upload
+    // change (MatU already rides all four stages with mu[0..2] uploaded LIVE
+    // from g_3d_mat_alb). NEUTRALITY: the WHITE-DEFAULT factor (NH3D_MAT_ALB_DEF_*
+    // = 1.0) reduces the composition to 1.0 * x == x IEEE-EXACTLY -> every
+    // default-state render is BYTE-IDENTICAL pre/post (MEASURED: the full-
+    // suite pre/post byte-diff); NON-WHITE factors now TINT the base color -
+    // output-changing BY DESIGN (the point of the landing). THE CARRIER (the
+    // MCO/MCP lighting carrier verbatim): ambient 0.5 + light (0,0,1) ->
+    // lam = 1.0 EXACT (the flat +Z quad normal) over the all-lit maps (sh =
+    // 1.0 - the MCAF0 volume setter clears BOTH slots' maps) + white-default
+    // OCC (ao = 1 -> k = 1.0) + emission 0 (emv = 0) + the GRAY atlas tile
+    // (btex = 128/255): the composition reduces to c = alb x 1.0 = alb
+    // EXACTLY. THE DISCRIMINATOR: the RED factor (1,0,0) reads (128,0,0)
+    // EXACTLY (a NO-composition stage reads (128,128,128) - the assertion
+    // fires; every product an exact integer byte - no .5 boundary); the
+    // WHITE-default factor reads (128,128,128) EXACTLY (the pre-part-45
+    // degeneracy preserved). GEOMETRY: the stride-32 add_quad camera-facing
+    // quad (zc=-6, half 2.5, GRAY tile 2) + the stride-60 uv1 twin (the MCOS
+    // carrier verbatim - uv1 on the GRAY atlas tile 2 [0.25,0.375]^2 + the
+    // presence flag 1.0; base_tex_uv1 ON -> btex samples uv1). Schedule:
+    // MCAF0 hygiene (counter baseline + gi passthrough + the light/bias/
+    // volume reset + the FULL default material/routing state + ALL FOUR slot
+    // kinds cleared to the white default + the cascade/PCF knobs defensively
+    // OFF); MCAF1 stride-32 CASCADE (red tint + determinism + white
+    // neutrality + the red-vs-white output-changing framediff); MCAF2
+    // stride-32 PCF (the same battery); MCAF3 CASCADE-uv1 (the same battery
+    // over the uv1 entry); MCAF4 PCF-uv1 (the same battery); MCAF5 terminal
+    // hygiene. Runs LAST (after MCOE). TEETH (mutation checks, fired +
+    // reverted during the arc - recorded here per the house discipline): (A)
+    // the fs_mesh_cascade alb line reverted to albedo.rgb -> MCAF1's red-tint
+    // assertion fires (the cascade frame reads (128,128,128) instead of
+    // (128,0,0)); (B) the fs_mesh_pcf_uv1 alb line reverted to btex.rgb ->
+    // MCAF4's red-tint assertion fires (the per-stage gate: one revert cannot
+    // mask another); (C) the MCOE6 re-pin reverted to the old (128,128,128)
+    // expectation -> the re-pinned MCOE6 CHECK fires (64 != 128 - the re-pin
+    // is load-bearing). WIN/LINUX STATUS: NONE - the landing is internal-only
+    // (no public symbol/signature changes; host.m/host_linux.c/host_win.c/
+    // host.blood/package.blood carry NO change - the part-17..44 finding
+    // generalized).
+    // ========================================================================
+
+    // MCAF0. hygiene (the MCO0 shape): counter baseline + gi passthrough +
+    // the light/bias/volume reset (the volume setter's invalidation policy
+    // clears BOTH slots' maps - binary + cascade - all-lit; NO caster renders
+    // during MCAF, so the maps stay all-lit through every leg) + the FULL
+    // default material/routing state + ALL FOUR slot kinds cleared to the
+    // white default + the cascade/PCF knobs defensively OFF + base_tex_uv1
+    // explicitly OFF.
+    int mcagen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float mcaflight0[3] = { 0.25f, 0.25f, 1.0f };   // the DEFAULT light
+    CHECK(nh3d_shadow_set_light_3d(mcaflight0) == 0, "MCAF0 shadow light reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "MCAF0 bias default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 22.0f, 40.0f) == 0, "MCAF0 volume reset rc (clears the maps all-lit)");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCAF0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCAF0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCAF0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MCAF0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MCAF0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "MCAF0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "MCAF0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCAF0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCAF0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCAF0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCAF0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "MCAF0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCAF0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "MCAF0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "MCAF0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCAF0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "MCAF0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "MCAF0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "MCAF0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "MCAF0 EMI route clear rc");
+
+    // The carrier geometry: the stride-32 add_quad camera-facing quad (normal
+    // +Z, zc=-6, half 2.5) on the GRAY atlas tile 2 (uniform 128,128,128
+    // texels - the UVs cover exactly one tile; the MCO carrier verbatim) +
+    // the stride-60 uv1 twin (the MCOS carrier verbatim - fresh mcaf* names:
+    // uv1 on the GRAY atlas tile 2 [0.25,0.375]^2 + the presence flag 1.0).
+    static float mcafverts[4 * 8];
+    static uint16_t mcafidz[6];
+    add_quad(mcafverts, mcafidz, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t mcaffoff[1] = { 0 }, mcaffn[1] = { 4 };
+    const uint64_t mcaffio[1] = { 0 }, mcaffin[1] = { 6 };
+    static float mcaffvp[16];
+    perspective(mcaffvp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float mcaflightD[3] = { 0.0f, 0.0f, 1.0f };     // lam = 1.0 EXACT (flat +Z normal)
+    static float mcauverts[4 * 15];
+    static uint16_t mcauidx[6] = { 0, 1, 2, 0, 2, 3 };
+    {
+        static const float xs[4] = { -2.5f, 2.5f, 2.5f, -2.5f };
+        static const float ys[4] = { -2.5f, -2.5f, 2.5f, 2.5f };
+        static const float u0s[4] = { 0.0625f, 0.1875f, 0.1875f, 0.0625f };
+        static const float v0s[4] = { 0.0625f, 0.0625f, 0.1875f, 0.1875f };
+        static const float u1s[4] = { 0.25f, 0.375f, 0.375f, 0.25f };
+        static const float v1s[4] = { 0.25f, 0.25f, 0.375f, 0.375f };
+        for (int k = 0; k < 4; k++) {
+            float *p = mcauverts + k * 15;
+            p[0] = xs[k]; p[1] = ys[k]; p[2] = -6.0f;
+            p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;               // nrm +Z
+            p[6] = u0s[k]; p[7] = v0s[k];                         // uv0 (unused: base route ON -> uv1)
+            p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+            p[12] = u1s[k]; p[13] = v1s[k];                       // uv1 -> GRAY atlas tile 2
+            p[14] = 1.0f;                                         // presence flag
+        }
+    }
+    // The render+composite+copy cycle macros (the MCO_FRAME / MCOS_FRAME
+    // discipline over the two draw entries; the light is the fixed lam=1.0
+    // readout (0,0,1); ambient 0.5 + white-default OCC (ao=1 -> k=1.0) +
+    // all-lit maps (sh=1.0) + emission 0 (emv=0) -> c = alb x 1.0 = alb
+    // EXACTLY).
+    #define MCAF_FRAME32(label, frame) \
+        do { \
+            CHECK(nh3d_draw_mesh_list_3d(mcafverts, 4, mcafidz, 6, mcaffoff, mcaffn, mcaffio, mcaffin, 1, mcaffvp, mcaflightD, 0.5f, 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+    #define MCAF_FRAME60(label, frame) \
+        do { \
+            CHECK(nh_draw_mesh_uv1_3d(mcauverts, 4, mcauidx, 6, mcaffvp, mcaflightD, 0.5f, 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // MCAF1. STRIDE-32 CASCADE: the red-tint oracle + determinism + the
+    // white-default neutrality + the output-changing framediff.
+    CHECK(nh3d_set_material_3d(1.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MCAF1 RED factor rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCAF1 cascade ON rc");
+    static uint8_t mcaff1a[W * H * 4];
+    MCAF_FRAME32("MCAF1-red", mcaff1a);
+    CHECK(UPXC(mcaff1a, 32, 32, 2) == 128 && UPXC(mcaff1a, 32, 32, 1) == 0 && UPXC(mcaff1a, 32, 32, 0) == 0,
+          "MCAF1 RED-factor tint on fs_mesh_cascade: out = (1,0,0) x btex x k x sh = (128,0,0) EXACTLY (a NO-composition stage reads (128,128,128))");
+    static uint8_t mcaff1b[W * H * 4];
+    MCAF_FRAME32("MCAF1-det", mcaff1b);
+    int mcaf1d = 0;
+    for (size_t k = 0; k < sizeof(mcaff1a); k++) { if (mcaff1a[k] != mcaff1b[k]) mcaf1d++; }
+    printf("[hdcheck] MCAF1 determinism framediff=%d\n", mcaf1d);
+    CHECK(mcaf1d == 0, "MCAF1 determinism: re-render byte-identical");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCAF1 WHITE factor rc");
+    static uint8_t mcaff1c[W * H * 4];
+    MCAF_FRAME32("MCAF1-white", mcaff1c);
+    CHECK(UPXC(mcaff1c, 32, 32, 2) == 128 && UPXC(mcaff1c, 32, 32, 1) == 128 && UPXC(mcaff1c, 32, 32, 0) == 128,
+          "MCAF1 white-default neutrality: (128,128,128) EXACTLY - the pre-part-45 degeneracy preserved (1.0 x x == x IEEE-exact)");
+    int mcaf1x = 0;
+    for (size_t k = 0; k < sizeof(mcaff1a); k++) { if (mcaff1a[k] != mcaff1c[k]) mcaf1x++; }
+    printf("[hdcheck] MCAF1 red-vs-white framediff=%d\n", mcaf1x);
+    CHECK(mcaf1x > 0, "MCAF1 output-changing: the RED-factor frame DIFFERS from the WHITE-default frame (the factor composition is LIVE on fs_mesh_cascade)");
+
+    // MCAF2. STRIDE-32 PCF: the MCAF1 battery under the PCF routing.
+    CHECK(nh3d_set_material_3d(1.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MCAF2 RED factor rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCAF2 cascade OFF rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCAF2 PCF ON rc");
+    static uint8_t mcaff2a[W * H * 4];
+    MCAF_FRAME32("MCAF2-red", mcaff2a);
+    CHECK(UPXC(mcaff2a, 32, 32, 2) == 128 && UPXC(mcaff2a, 32, 32, 1) == 0 && UPXC(mcaff2a, 32, 32, 0) == 0,
+          "MCAF2 RED-factor tint on fs_mesh_pcf: out = (1,0,0) x btex x k x sh = (128,0,0) EXACTLY (a NO-composition stage reads (128,128,128))");
+    static uint8_t mcaff2b[W * H * 4];
+    MCAF_FRAME32("MCAF2-det", mcaff2b);
+    int mcaf2d = 0;
+    for (size_t k = 0; k < sizeof(mcaff2a); k++) { if (mcaff2a[k] != mcaff2b[k]) mcaf2d++; }
+    printf("[hdcheck] MCAF2 determinism framediff=%d\n", mcaf2d);
+    CHECK(mcaf2d == 0, "MCAF2 determinism: re-render byte-identical");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCAF2 WHITE factor rc");
+    static uint8_t mcaff2c[W * H * 4];
+    MCAF_FRAME32("MCAF2-white", mcaff2c);
+    CHECK(UPXC(mcaff2c, 32, 32, 2) == 128 && UPXC(mcaff2c, 32, 32, 1) == 128 && UPXC(mcaff2c, 32, 32, 0) == 128,
+          "MCAF2 white-default neutrality: (128,128,128) EXACTLY - the pre-part-45 degeneracy preserved (1.0 x x == x IEEE-exact)");
+    int mcaf2x = 0;
+    for (size_t k = 0; k < sizeof(mcaff2a); k++) { if (mcaff2a[k] != mcaff2c[k]) mcaf2x++; }
+    printf("[hdcheck] MCAF2 red-vs-white framediff=%d\n", mcaf2x);
+    CHECK(mcaf2x > 0, "MCAF2 output-changing: the RED-factor frame DIFFERS from the WHITE-default frame (the factor composition is LIVE on fs_mesh_pcf)");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MCAF2 PCF off restore rc");
+
+    // MCAF3. CASCADE-uv1: the MCAF1 battery over the uv1 draw entry (base
+    // route ON -> btex samples uv1 = the GRAY atlas tile; the cascade-ON
+    // admission lands the draw on fs_mesh_casc_uv1 - the MCU3 routing).
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "MCAF3 base route ON rc");
+    CHECK(nh3d_set_material_3d(1.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MCAF3 RED factor rc");
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "MCAF3 cascade ON rc");
+    static uint8_t mcaff3a[W * H * 4];
+    MCAF_FRAME60("MCAF3-red", mcaff3a);
+    CHECK(UPXC(mcaff3a, 32, 32, 2) == 128 && UPXC(mcaff3a, 32, 32, 1) == 0 && UPXC(mcaff3a, 32, 32, 0) == 0,
+          "MCAF3 RED-factor tint on fs_mesh_casc_uv1: out = (1,0,0) x btex x k x sh = (128,0,0) EXACTLY (a NO-composition stage reads (128,128,128))");
+    static uint8_t mcaff3b[W * H * 4];
+    MCAF_FRAME60("MCAF3-det", mcaff3b);
+    int mcaf3d = 0;
+    for (size_t k = 0; k < sizeof(mcaff3a); k++) { if (mcaff3a[k] != mcaff3b[k]) mcaf3d++; }
+    printf("[hdcheck] MCAF3 determinism framediff=%d\n", mcaf3d);
+    CHECK(mcaf3d == 0, "MCAF3 determinism: re-render byte-identical");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCAF3 WHITE factor rc");
+    static uint8_t mcaff3c[W * H * 4];
+    MCAF_FRAME60("MCAF3-white", mcaff3c);
+    CHECK(UPXC(mcaff3c, 32, 32, 2) == 128 && UPXC(mcaff3c, 32, 32, 1) == 128 && UPXC(mcaff3c, 32, 32, 0) == 128,
+          "MCAF3 white-default neutrality: (128,128,128) EXACTLY - the pre-part-45 degeneracy preserved (1.0 x x == x IEEE-exact)");
+    int mcaf3x = 0;
+    for (size_t k = 0; k < sizeof(mcaff3a); k++) { if (mcaff3a[k] != mcaff3c[k]) mcaf3x++; }
+    printf("[hdcheck] MCAF3 red-vs-white framediff=%d\n", mcaf3x);
+    CHECK(mcaf3x > 0, "MCAF3 output-changing: the RED-factor frame DIFFERS from the WHITE-default frame (the factor composition is LIVE on fs_mesh_casc_uv1)");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCAF3 cascade off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCAF3 base route OFF restore rc");
+
+    // MCAF4. PCF-uv1: the MCAF1 battery under the PCF-uv1 routing (base
+    // route ON; cascade OFF + PCF ON -> fs_mesh_pcf_uv1 - the MPU3 routing).
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "MCAF4 base route ON rc");
+    CHECK(nh3d_set_material_3d(1.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MCAF4 RED factor rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "MCAF4 PCF ON rc");
+    static uint8_t mcaff4a[W * H * 4];
+    MCAF_FRAME60("MCAF4-red", mcaff4a);
+    CHECK(UPXC(mcaff4a, 32, 32, 2) == 128 && UPXC(mcaff4a, 32, 32, 1) == 0 && UPXC(mcaff4a, 32, 32, 0) == 0,
+          "MCAF4 RED-factor tint on fs_mesh_pcf_uv1: out = (1,0,0) x btex x k x sh = (128,0,0) EXACTLY (a NO-composition stage reads (128,128,128))");
+    static uint8_t mcaff4b[W * H * 4];
+    MCAF_FRAME60("MCAF4-det", mcaff4b);
+    int mcaf4d = 0;
+    for (size_t k = 0; k < sizeof(mcaff4a); k++) { if (mcaff4a[k] != mcaff4b[k]) mcaf4d++; }
+    printf("[hdcheck] MCAF4 determinism framediff=%d\n", mcaf4d);
+    CHECK(mcaf4d == 0, "MCAF4 determinism: re-render byte-identical");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCAF4 WHITE factor rc");
+    static uint8_t mcaff4c[W * H * 4];
+    MCAF_FRAME60("MCAF4-white", mcaff4c);
+    CHECK(UPXC(mcaff4c, 32, 32, 2) == 128 && UPXC(mcaff4c, 32, 32, 1) == 128 && UPXC(mcaff4c, 32, 32, 0) == 128,
+          "MCAF4 white-default neutrality: (128,128,128) EXACTLY - the pre-part-45 degeneracy preserved (1.0 x x == x IEEE-exact)");
+    int mcaf4x = 0;
+    for (size_t k = 0; k < sizeof(mcaff4a); k++) { if (mcaff4a[k] != mcaff4c[k]) mcaf4x++; }
+    printf("[hdcheck] MCAF4 red-vs-white framediff=%d\n", mcaf4x);
+    CHECK(mcaf4x > 0, "MCAF4 output-changing: the RED-factor frame DIFFERS from the WHITE-default frame (the factor composition is LIVE on fs_mesh_pcf_uv1)");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MCAF4 PCF off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCAF4 base route OFF restore rc");
+
+    // ---- MCAF5. TERMINAL RESTORE HYGIENE -----------------------------------------
+    // The material/knob/base-route defaults back + ALL FOUR slot kinds cleared
+    // to the white default + the counter STILL at the MCAF0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MCAF5 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MCAF5 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MCAF5 unlit off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "MCAF5 base_tex_uv1 OFF restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "MCAF5 EMI clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "MCAF5 OCC clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "MCAF5 MR clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "MCAF5 NRM clear restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MCAF5 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MCAF5 PCF off restore rc");
+    CHECK(nh3d_error_gen() == mcagen0, "MCAF error counter unchanged across the whole section");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

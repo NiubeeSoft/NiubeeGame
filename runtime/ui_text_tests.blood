@@ -735,3 +735,106 @@ test "ui render cp: fr-style label paints over the baseline" {
     ui_render_draw_state(mut fb, w, t, 2u64, false, false)
     assert uit_lit_pixels(fb) > base_lit
 }
+
+// ---------------------------------------------------------------------------
+// Arc D deepening part 54 (tree-label charset completion): the ASCII
+// punctuation class resolves through the appended table entries (indices
+// 64..87), the six documented non-compressibles stay refused, the frozen u8
+// path keeps its unsupported-char contract, and the Latin-1 code-alignment
+// repair serves every table entry through its own codepoint.
+
+test "ui text cp: ascii punctuation resolves through the appended table" {
+    // Spot pins: the designed bitmaps themselves (not just alignment).
+    assert uitext_glyph_cp(0x2Bu32).unwrap_or([0u8; 5]) == [2u8, 2u8, 7u8, 2u8, 2u8] // +
+    assert uitext_glyph_cp(0x23u32).unwrap_or([0u8; 5]) == [5u8, 7u8, 5u8, 7u8, 5u8] // #
+    assert uitext_glyph_cp(0x21u32).unwrap_or([0u8; 5]) == [2u8, 2u8, 2u8, 0u8, 2u8] // !
+    assert uitext_glyph_cp(0x2Du32).unwrap_or([0u8; 5]) == [0u8, 0u8, 7u8, 0u8, 0u8] // -
+    assert uitext_glyph_cp(0x2Eu32).unwrap_or([0u8; 5]) == [0u8, 0u8, 0u8, 0u8, 2u8] // .
+    assert uitext_glyph_cp(0x5Fu32).unwrap_or([0u8; 5]) == [0u8, 0u8, 0u8, 0u8, 7u8] // _
+    assert uitext_glyph_cp(0x3Au32).unwrap_or([0u8; 5]) == [0u8, 2u8, 0u8, 2u8, 0u8] // :
+    assert uitext_glyph_cp(0x28u32).unwrap_or([0u8; 5]) == [4u8, 2u8, 2u8, 2u8, 4u8] // (
+    assert uitext_glyph_cp(0x29u32).unwrap_or([0u8; 5]) == [1u8, 2u8, 2u8, 2u8, 1u8] // )
+    assert uitext_glyph_cp(0x3Du32).unwrap_or([0u8; 5]) == [0u8, 7u8, 0u8, 7u8, 0u8] // =
+    // Alignment invariant: every punct code resolves to its OWN appended
+    // entry (index 64+i) - a shifted table or a misaligned code fails here.
+    let i = 0u64
+    while i < UITEXT_PUNCT_CODES.len() {
+        let g = uitext_glyph_cp(UITEXT_PUNCT_CODES[i].to_u32())
+        assert g.is_some()
+        assert g.unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[64u64 + i]
+        i = i + 1u64
+    }
+    // The six documented non-compressibles stay refused (deferred, not lost).
+    assert uitext_glyph_cp(0x25u32).is_none() // %
+    assert uitext_glyph_cp(0x40u32).is_none() // @
+    assert uitext_glyph_cp(0x26u32).is_none() // &
+    assert uitext_glyph_cp(0x7Bu32).is_none() // {
+    assert uitext_glyph_cp(0x7Du32).is_none() // }
+    assert uitext_glyph_cp(0x7Eu32).is_none() // ~
+    // ¡ ¿ also stay out (no tree-copy incidence; font.blood carries them).
+    assert uitext_glyph_cp(0xA1u32).is_none()
+    assert uitext_glyph_cp(0xBFu32).is_none()
+    // The frozen u8 path is untouched: extended chars live in the cp path
+    // only (the Latin-1 precedent - uitext_glyph(0xB7) was already None).
+    assert uitext_glyph(43u8).is_none() // '+' still None through the u8 path
+    assert uitext_glyph(35u8).is_none() // '#' still None (the legacy contract)
+    // Legacy anchors: the table head is bit-identical.
+    assert uitext_glyph('A').unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[1]
+    assert UITEXT_FONT_TABLE.len() == 88u64
+    assert UITEXT_PUNCT_CODES.len() == 24u64
+}
+
+test "ui text cp: latin-1 code alignment repair serves every entry" {
+    // The part-54 audit repair: the three misaligned codes now resolve onto
+    // their OWN table entries (index-aligned with UITEXT_FONT_TABLE[37..64]).
+    assert uitext_glyph_cp(0xCBu32).unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[49] // Ë -> E_DIAER
+    assert uitext_glyph_cp(0xCCu32).unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[51] // Ì -> I_GRAVE
+    assert uitext_glyph_cp(0xCDu32).unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[50] // Í -> I_ACUTE
+    assert uitext_glyph_cp(0xCFu32).unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[53] // Ï -> I_DIAER
+    assert uitext_glyph_cp(0xDCu32).unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[61] // Ü -> U_DIAER
+    // Out-of-subject chars fail closed (font.blood parity: neither served).
+    assert uitext_glyph_cp(0xD0u32).is_none() // Ð
+    assert uitext_glyph_cp(0xDDu32).is_none() // Ý
+    // The lowercase fold rides the repaired codes too.
+    assert uitext_glyph_cp(0xEBu32).unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[49] // ë -> Ë
+    assert uitext_glyph_cp(0xECu32).unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[51] // ì -> Ì
+    assert uitext_glyph_cp(0xFCu32).unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[61] // ü -> Ü
+    // Full alignment sweep: every served Latin-1 code resolves to its own
+    // entry - the invariant the repair restored (first-match is unique: no
+    // duplicate codes remain in the array).
+    let i = 0u64
+    while i < UITEXT_LATIN1_CODES.len() {
+        let g = uitext_glyph_cp(UITEXT_LATIN1_CODES[i].to_u32())
+        assert g.is_some()
+        assert g.unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[37u64 + i]
+        i = i + 1u64
+    }
+    // Legacy stability: the table head and byte metric untouched.
+    assert uitext_glyph('A').unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[1]
+    assert uitext_width("Niubee", 2u64) == 46u64
+}
+
+test "ui render cp: ascii punctuation label paints over the baseline" {
+    let t = uit_theme()
+    let wb = uit_label_world("")
+    let fb_base = fb_new(64u64, 64u64)
+    fb_clear(mut fb_base, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb_base, wb, t, 2u64, false, false)
+    let base_lit = uit_lit_pixels(fb_base)
+    // A punctuation-bearing label adds lit pixels over the baseline (the
+    // tree-label charset gap closed through the renderer's cp path too).
+    let w = uit_label_world("P+Q#R!")
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb, w, t, 2u64, false, false)
+    assert uit_lit_pixels(fb) > base_lit
+    // Double-run identity on the punctuation label.
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb2, w, t, 2u64, false, false)
+    let i = 0u64
+    while i < fb.px.len() {
+        assert fb.px[i] == fb2.px[i]
+        i = i + 1u64
+    }
+}

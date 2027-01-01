@@ -6066,17 +6066,95 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // CHECK fires (rc 0 != 1); (E) the presence gate's emi conjunct removed ->
 // MCOE4's partial-uv1 + emi leg ADMITS (rc 0) and the refusal CHECK fires.
 //
-// REMAINING DEFERRALS (re-ranked post-part-44): MR (kind 0) + NRM (kind 1,
+// ---- ARC C DEEPENING PART 45: ALBEDO-FACTOR COMPOSITION (ar/ag/ab) ON THE
+// CASCADE/PCF STAGES + THEIR uv1 SIBLINGS ---------------------------------------
+// The capability this section lands: the MESH lane's stride-32 CASCADE stage
+// (fs_mesh_cascade) + stride-32 PCF stage (fs_mesh_pcf) AND their two uv1
+// siblings (fs_mesh_casc_uv1 + fs_mesh_pcf_uv1) compose the material ALBEDO
+// FACTOR into the base-color term - alb = vec3f(matu.ar, matu.ag, matu.ab) x
+// btex/albedo.rgb, the fs_mesh_binuv1 composition VERBATIM (the same
+// placement: right after the base-color sample, before the EMI/OCC samples;
+// every other term keeps its position - the ao/sh/emv op order is PRESERVED).
+// This closes the post-R173 hostuv1emi follow-up #3 ("Albedo-factor
+// composition (ar/ag/ab) on the cascade/PCF stages + uv1 siblings") - the
+// casc/pcf-vs-binuv1 factor asymmetry the MCOE6/MCP2-style pins documented
+// CLOSES (all four stages now compose exactly like binuv1/fs_mesh).
+//
+// NO binding/layout/upload change: MatU already rides ALL FOUR stages'
+// bindings (stride-32: @7 pcf / @8 cascade via nh3d_draw_mesh_slot's
+// UNCONDITIONAL per-draw upload - the part-36/37 finding; uv1 siblings: @8
+// pcf_uv1 / @9 casc_uv1 via their dedicated draw helpers' upload sites - the
+// part-38 landing), and EVERY upload site already writes mu[0..2] from
+// g_3d_mat_alb LIVE (nh3d_set_material_3d's state). The change is WGSL-ONLY
+// (four source strings) - zero new C symbols, zero new GPU objects.
+//
+// NEUTRALITY (measured, not assumed): the white-default factor (NH3D_MAT_ALB_DEF_*
+// = 1.0 - g_3d_mat_alb's initializer) reduces the composition to
+// 1.0 * x == x IEEE-EXACTLY for every texel value (round-to-nearest identity -
+// the part-11 white-default degeneracy mechanism), so every render at the
+// DEFAULT factor state is BYTE-IDENTICAL pre/post by construction; NON-WHITE
+// factors now TINT the base color on these four stages - output-changing BY
+// DESIGN (the whole point of the landing). MEASURED: the full host-depth +
+// demo suites run pre/post with a byte-identical result on every PRE-EXISTING
+// witness (the demo's cascade/PCF sections - BCA/BPX/SKE/SKL/SKCD - all run
+// albedo WHITE; its non-white-factor sections ride fs_mesh/PBR lanes that
+// already composed the factor); the host-depth suite differs ONLY at the nine
+// re-pinned factor-asymmetry pins (framediff 6348 -> 0) + the new SECTION
+// MCAF. Witness: scripts/host-depth-check.sh SECTION MCAF (the red-tint
+// oracle (128,0,0) EXACTLY per stage over the GRAY atlas tile at k=1.0 - a
+// no-composition stage reads (128,128,128); the white-default neutrality leg
+// (128,128,128) EXACTLY; determinism framediff=0 - all FOUR stages).
+//
+// THE NINE PIN RE-PINS (old-vs-new, the SU3/MCOV2 discipline): nine pins
+// documented the factor asymmetry as their routing discriminator - each one's
+// shadow-ON leg asserted the NO-composition bytes while its binary/binuv1 leg
+// asserted the composed bytes, and framediff > 0 pinned the stage identity.
+// With the composition landed, BOTH legs of every pin compose identically:
+//   - MCE3/MPE3/MCU3/MPU3 (the EMI-carrier pins, ambient 1.0 + light (0,0,0)
+//     + factor 0.5 + red EMI): the ON leg re-pins (228,128,128) -> (164,64,64)
+//     = 0.5 x texel x sh + emv (the composed bytes); framediff > 0 -> == 0.
+//   - MCP2/MCOU3/MCOU6/MCOS2 (the OCC-carrier pins, ambient 0.5 + light
+//     (0,0,1) + black OCC + factor 0.5): the ON leg re-pins (64,64,64) ->
+//     (32,32,32) = 0.5 x btex x (ao*0.5+0.5) x sh; framediff > 0 -> == 0.
+//   - MCOE6 (the EMI-carrier pin, ambient 0.5 + light (0,0,1) + emission 0.4
+//     + gray uv1 tile + factor 0.5): the ON leg re-pins (128,128,128) ->
+//     (64,64,64) = 0.5 x btex x k x sh; framediff > 0 -> == 0.
+// The framediff COLLAPSE TO ZERO IS THE SYMMETRY WITNESS (a regression that
+// re-introduces asymmetry on any one stage collapses it back above 0 and
+// fires). COST (honest): the uniform-map carriers no longer discriminate
+// STAGE IDENTITY (the stages are now byte-equivalent under them - the
+// intended end state); routing stays witnessed by the ISO/gating batteries
+// (MCOE1-3/MCOV/MCOS) + the non-uniform-map carriers elsewhere in the suite
+// (the caster-rendered shadow sections - the shadow paths still differ under
+// non-uniform maps).
+//
+// PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature changes
+// (internal-only: the four WGSL source strings; the ffi.symbols allowlist is
+// untouched - the part-17..44 finding generalized). host.m/host_linux.c/
+// host_win.c/host.blood/package.blood carry NO change.
+//
+// TEETH (mutation checks, fired + reverted during the arc - recorded in
+// SECTION MCAF's header per the house discipline): (A) the fs_mesh_cascade
+// alb line reverted to albedo.rgb -> MCAF1's red-tint assertion fires (the
+// cascade frame reads (128,128,128) instead of (128,0,0)); (B) the fs_mesh_
+// pcf_uv1 alb line reverted to btex.rgb -> MCAF4's red-tint assertion fires
+// (per-stage gate: the composition is per-stage, one revert cannot mask
+// another); (C) the MCOE6 re-pin reverted to the old (128,128,128)
+// expectation -> the re-pinned MCOE6 CHECK fires (64 != 128 - the re-pin is
+// load-bearing). WIN/LINUX STATUS: NONE - internal-only.
+//
+// REMAINING DEFERRALS (re-ranked post-part-45): MR (kind 0) + NRM (kind 1,
 // needs tangent plumbing) consumption on the cascade/PCF stages incl. the
 // uv1 siblings (the mr/emi/nrm kinds still refuse the PBR-OFF scoped
-// exceptions - mr's routing lives in the PBR variants only); the
-// albedo-factor composition (ar/ag/ab) on the cascade/PCF stages + their uv1
-// siblings (output-changing for non-white factors - needs its own neutrality
-// design; the MCOE6 routing pin documents the factor-composition asymmetry
-// casc_uv1/pcf_uv1 vs binuv1 that this deferral preserves); per-slot sampler
+// exceptions - mr's routing lives in the PBR variants only); the SAME
+// albedo-factor class on the stages OUTSIDE this arc's scope: fs_skin's
+// family (the skinning lane's albedo vocabulary is su.color x texc - MatU
+// ar/ag/ab ride unused by design, a separate composition question) + fs_mrt
+// (the MRT target-0 replicates fs_mesh WITHOUT the factor composition -
+// observed during the part-45 audit, out of scope); per-slot sampler
 // application; multi-material per-draw binding; the casc_uv1-vs-pcf_uv1
-// byte-identity under the PIN carrier (both lack the factor composition -
-// their shadow paths differ only under non-uniform maps, out of MCOE's
-// scope). Single-threaded-main assumption matches the module.
+// byte-identity under the PIN carrier (BOTH now compose the factor
+// identically - their shadow paths differ only under non-uniform maps, out
+// of the pins' scope). Single-threaded-main assumption matches the module.
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

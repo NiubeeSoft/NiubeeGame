@@ -4201,12 +4201,18 @@ static const char kMesh3dPcfWgsl[] =
     // material uniform joins the PCF stage - the SAME 64B layout the main
     // lane declares (kMesh3dWgsl's struct verbatim; the shared g_3d_matub
     // buffer object, uploaded UNCONDITIONALLY per draw by nh3d_draw_mesh_slot
-    // - NO new upload site). fs_mesh_pcf reads ONLY er/eg/eb (the emission
-    // triplet); ar/ag/ab/metallic/roughness/cam*/unlit stay IGNORED here (the
-    // albedo-factor composition is a SEPARATE feature - landing it would
-    // change every existing PCF render whose albedo factor differs from
-    // white, breaking the neutrality mandate; documented deferral - the
-    // part-36 cascade-stage precedent).
+    // - NO new upload site). fs_mesh_pcf reads er/eg/eb (the emission
+    // triplet) + - since Arc C deepening part 45 (albedo-factor composition)
+    // - ar/ag/ab: the base-color term composes the material albedo factor
+    // (alb = vec3f(matu.ar, matu.ag, matu.ab) * albedo.rgb - the
+    // fs_mesh_binuv1 composition VERBATIM). The WHITE-default factor
+    // (NH3D_MAT_ALB_DEF_* = 1.0) reduces the multiply to albedo.rgb
+    // IEEE-exactly (1.0 * x == x), so the DEFAULT state stays byte-identical
+    // (the part-11 white-default degeneracy mechanism; NEUTRALITY MEASURED
+    // via the full-suite pre/post byte-diff). NON-WHITE factors now TINT the
+    // base color - output-changing BY DESIGN (the SECTION MCAF witness +
+    // the re-pinned MCE3/MCP2 pins: the casc/pcf-vs-binary factor
+    // asymmetry CLOSES). metallic/roughness/cam*/unlit stay IGNORED here.
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
@@ -4269,6 +4275,17 @@ static const char kMesh3dPcfWgsl[] =
     // is safe.
     "@fragment fn fs_mesh_pcf(i: VsOut) -> @location(0) vec4f {\n"
     "    let albedo = textureSample(tex, samp, i.uv);\n"
+    // Arc C deepening part 45 (albedo-factor composition): the material
+    // albedo factor x the base texel - the fs_mesh_binuv1 composition
+    // VERBATIM (vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb mirrored onto
+    // this stage's albedo sample; the op order PRESERVED - the factor rides
+    // the base-color SOURCE, every other term keeps its position). The
+    // WHITE-default factor reduces the multiply to albedo.rgb IEEE-exactly
+    // (1.0 * x == x for every x - the part-11 white-default degeneracy), so
+    // the DEFAULT state is byte-identical to the pre-part-45 stage; NON-WHITE
+    // factors TINT the base color (output-changing BY DESIGN - the SECTION
+    // MCAF witness + the re-pinned MCE3/MCP2 pins measure it).
+    "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * albedo.rgb;\n"
     // Arc C deepening part 37 (EMI slot consumption): the emission factor
     // triplet x the EMI slot texel (the fs_mesh op order verbatim - ONE sample
     // feeds all three channels; the sample sits BEFORE the shadow block so the
@@ -4315,7 +4332,7 @@ static const char kMesh3dPcfWgsl[] =
     // vp.ambient IEEE-exactly and the DEFAULT output is byte-identical to the
     // pre-part-40 stage (the neutrality mechanism documented at the binding
     // table above).
-    "    let c = albedo.rgb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
     "}\n";
 
@@ -9201,12 +9218,18 @@ static const char kMesh3dPcfUv1Wgsl[] =
     // buffer object, uploaded per draw by nh3d_draw_mesh_pcf_uv1's NEW upload
     // site - the part-36/37 stride-32 landings' NO-new-upload-site finding does
     // NOT hold here: this dedicated draw helper uploads NO MatU today).
-    // fs_mesh_pcf_uv1 reads ONLY er/eg/eb + occ_strength (the emission triplet
-    // + the OCC strength since part 41); ar/ag/ab/metallic/roughness/cam*/
-    // unlit stay IGNORED here (the albedo-factor composition is a SEPARATE
-    // feature - landing it would change every existing PCF-uv1 render whose
-    // albedo factor differs from white, breaking the neutrality mandate;
-    // documented deferral - the part-36/37 cascade/PCF stage precedent).
+    // fs_mesh_pcf_uv1 reads er/eg/eb + occ_strength (the emission triplet +
+    // the OCC strength since part 41) + - since Arc C deepening part 45
+    // (albedo-factor composition) - ar/ag/ab: the base-color term composes
+    // the material albedo factor (alb = vec3f(matu.ar, matu.ag, matu.ab) *
+    // btex.rgb - the fs_mesh_binuv1 composition VERBATIM). The WHITE-default
+    // factor (NH3D_MAT_ALB_DEF_* = 1.0) reduces the multiply to btex.rgb
+    // IEEE-exactly (1.0 * x == x), so the DEFAULT state stays byte-identical
+    // (the part-11 white-default degeneracy mechanism; NEUTRALITY MEASURED
+    // via the full-suite pre/post byte-diff). NON-WHITE factors now TINT the
+    // base color - output-changing BY DESIGN (the SECTION MCAF witness +
+    // the re-pinned MPU3/MCOU6 pins: the casc/pcf-vs-binuv1 factor
+    // asymmetry CLOSES). metallic/roughness/cam*/unlit stay IGNORED here.
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
@@ -9291,6 +9314,16 @@ static const char kMesh3dPcfUv1Wgsl[] =
     "    } else if (uvc.base_tex0 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
+    // Arc C deepening part 45 (albedo-factor composition): the material
+    // albedo factor x the gated btex - the fs_mesh_binuv1 composition
+    // VERBATIM (same placement as binuv1: right after the btex block, before
+    // the EMI sample). The WHITE-default factor reduces the multiply to
+    // btex.rgb IEEE-exactly (1.0 * x == x - the part-11 white-default
+    // degeneracy), so the DEFAULT state is byte-identical to the pre-part-45
+    // stage; NON-WHITE factors TINT the base color (output-changing BY
+    // DESIGN - the SECTION MCAF witness + the re-pinned MPU3/MCOU6 pins
+    // measure it).
+    "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb;\n"
     // Arc C deepening part 38 (EMI slot consumption): the emission factor
     // triplet x the EMI slot texel (the part-37 stride-32 PCF op order verbatim
     // - ONE sample feeds all three channels; the sample sits BEFORE the tap
@@ -9352,7 +9385,7 @@ static const char kMesh3dPcfUv1Wgsl[] =
     // == vp.ambient IEEE-exactly and the DEFAULT output is byte-identical to
     // the pre-part-41 stage (the neutrality mechanism documented at the binding
     // table above).
-    "    let c = btex.rgb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
 "}\n";
 
@@ -9795,13 +9828,19 @@ static const char kMesh3dCascUv1Wgsl[] =
     // g_3d_matub buffer object, uploaded per draw by nh3d_draw_mesh_casc_uv1's
     // NEW upload site - the part-36/37 stride-32 landings' NO-new-upload-site
     // finding does NOT hold here: this dedicated draw helper uploads NO MatU
-    // today). fs_mesh_casc_uv1 reads ONLY er/eg/eb + occ_strength (the
-    // emission triplet + the OCC strength since part 41); ar/ag/ab/metallic/
-    // roughness/cam*/unlit stay IGNORED here (the albedo-factor composition is
-    // a SEPARATE feature - landing it would change every existing cascade-uv1
-    // render whose albedo factor differs from white, breaking the neutrality
-    // mandate; documented deferral - the part-36/37 cascade/PCF stage
-    // precedent).
+    // today). fs_mesh_casc_uv1 reads er/eg/eb + occ_strength (the emission
+    // triplet + the OCC strength since part 41) + - since Arc C deepening
+    // part 45 (albedo-factor composition) - ar/ag/ab: the base-color term
+    // composes the material albedo factor (alb = vec3f(matu.ar, matu.ag,
+    // matu.ab) * btex.rgb - the fs_mesh_binuv1 composition VERBATIM). The
+    // WHITE-default factor (NH3D_MAT_ALB_DEF_* = 1.0) reduces the multiply to
+    // btex.rgb IEEE-exactly (1.0 * x == x), so the DEFAULT state stays
+    // byte-identical (the part-11 white-default degeneracy mechanism;
+    // NEUTRALITY MEASURED via the full-suite pre/post byte-diff). NON-WHITE
+    // factors now TINT the base color - output-changing BY DESIGN (the
+    // SECTION MCAF witness + the re-pinned MCU3/MCOS2/MCOE6 pins: the
+    // casc-vs-binuv1 factor asymmetry CLOSES). metallic/roughness/cam*/unlit
+    // stay IGNORED here.
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
@@ -9888,6 +9927,16 @@ static const char kMesh3dCascUv1Wgsl[] =
     "    } else if (uvc.base_tex0 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
+    // Arc C deepening part 45 (albedo-factor composition): the material
+    // albedo factor x the gated btex - the fs_mesh_binuv1 composition
+    // VERBATIM (same placement as binuv1: right after the btex block, before
+    // the EMI sample). The WHITE-default factor reduces the multiply to
+    // btex.rgb IEEE-exactly (1.0 * x == x - the part-11 white-default
+    // degeneracy), so the DEFAULT state is byte-identical to the pre-part-45
+    // stage; NON-WHITE factors TINT the base color (output-changing BY
+    // DESIGN - the SECTION MCAF witness + the re-pinned MCU3/MCOS2/MCOE6
+    // pins measure it).
+    "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb;\n"
     // Arc C deepening part 38 (EMI slot consumption): the emission factor
     // triplet x the EMI slot texel (the part-36 stride-32 cascade op order
     // verbatim - ONE sample feeds all three channels; the sample sits BEFORE
@@ -9951,7 +10000,7 @@ static const char kMesh3dCascUv1Wgsl[] =
     // 1.0 * vp.ambient == vp.ambient IEEE-exactly and the DEFAULT output is
     // byte-identical to the pre-part-41 stage (the neutrality mechanism
     // documented at the binding table above).
-    "    let c = btex.rgb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
 "}\n";
 
@@ -11456,11 +11505,18 @@ static const char kMesh3dCascadeWgsl[] =
     // material uniform joins the cascade stage - the SAME 64B layout the main
     // lane declares (kMesh3dWgsl's struct verbatim; the shared g_3d_matub
     // buffer object, uploaded UNCONDITIONALLY per draw by nh3d_draw_mesh_slot
-    // - NO new upload site). fs_mesh_cascade reads ONLY er/eg/eb (the emission
-    // triplet); ar/ag/ab/metallic/roughness/cam*/unlit stay IGNORED here (the
-    // albedo-factor composition is a SEPARATE feature - landing it would
-    // change every existing cascade render whose albedo factor differs from
-    // white, breaking the neutrality mandate; documented deferral).
+    // - NO new upload site). fs_mesh_cascade reads er/eg/eb (the emission
+    // triplet) + - since Arc C deepening part 45 (albedo-factor composition)
+    // - ar/ag/ab: the base-color term composes the material albedo factor
+    // (alb = vec3f(matu.ar, matu.ag, matu.ab) * albedo.rgb - the
+    // fs_mesh_binuv1 composition VERBATIM). The WHITE-default factor
+    // (NH3D_MAT_ALB_DEF_* = 1.0) reduces the multiply to albedo.rgb
+    // IEEE-exactly (1.0 * x == x), so the DEFAULT state stays byte-identical
+    // (the part-11 white-default degeneracy mechanism; NEUTRALITY MEASURED
+    // via the full-suite pre/post byte-diff). NON-WHITE factors now TINT the
+    // base color - output-changing BY DESIGN (the SECTION MCAF witness +
+    // the re-pinned MCE3/MCOE6-style pins: the casc/pcf-vs-binary factor
+    // asymmetry CLOSES). metallic/roughness/cam*/unlit stay IGNORED here.
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
@@ -11526,6 +11582,17 @@ static const char kMesh3dCascadeWgsl[] =
     // textureSampleCompare (hard select); inside: BOTH + the linear mix.
     "@fragment fn fs_mesh_cascade(i: VsOut) -> @location(0) vec4f {\n"
     "    let albedo = textureSample(tex, samp, i.uv);\n"
+    // Arc C deepening part 45 (albedo-factor composition): the material
+    // albedo factor x the base texel - the fs_mesh_binuv1 composition
+    // VERBATIM (vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb mirrored onto
+    // this stage's albedo sample; the op order PRESERVED - the factor rides
+    // the base-color SOURCE, every other term keeps its position). The
+    // WHITE-default factor reduces the multiply to albedo.rgb IEEE-exactly
+    // (1.0 * x == x for every x - the part-11 white-default degeneracy), so
+    // the DEFAULT state is byte-identical to the pre-part-45 stage; NON-WHITE
+    // factors TINT the base color (output-changing BY DESIGN - the SECTION
+    // MCAF witness + the re-pinned MCE3/MCOE6-style pins measure it).
+    "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * albedo.rgb;\n"
     // Arc C deepening part 36 (EMI slot consumption): the emission factor
     // triplet x the EMI slot texel (the fs_mesh op order verbatim - ONE sample
     // feeds all three channels; the sample sits BEFORE the shadow block so the
@@ -11572,7 +11639,7 @@ static const char kMesh3dCascadeWgsl[] =
     // white-default texel reduces ao to 1.0, so 1.0 * vp.ambient == vp.ambient
     // IEEE-exactly and the DEFAULT output is byte-identical to the pre-part-39
     // stage (the neutrality mechanism documented at the binding table above).
-    "    let c = albedo.rgb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
 "}\n";
 
