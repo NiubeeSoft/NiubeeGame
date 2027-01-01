@@ -5,30 +5,37 @@ namespace niubee.runtime
 // multi-point hull manifold kernel (R206, hull_vs_box_manifold) WIRED as
 // contact kind 17 (RB_KIND_HULL_BOX_MP) behind the defaulted-false
 // hull_statics_mp world flag - the R205 spec's W-MP2 wave (docs/design-spec-
-// multipoint-hull-manifold-r70.md §5). This is the hullbox-suite pattern
-// extended one quality rung: the same hull-static vs dynamic-box scene family,
-// now through the MULTI-POINT clipping manifold (up to 4 points, the gravity-
-// preference tie-break) instead of the single-point SAT kernel. Coverage map:
+// multipoint-hull-manifold-r70.md §5). Part 73 (W-MP2.1) EXTENDED this suite:
+// the gravity-comparison band refinement that closes the canonical sink-through
+// (W2 inverted into its closure witness + the W17 window map). This is the
+// hullbox-suite pattern extended one quality rung: the same hull-static vs
+// dynamic-box scene family, now through the MULTI-POINT clipping manifold (up
+// to 4 points, the gravity-preference tie-break) instead of the single-point
+// SAT kernel. Coverage map:
 //   - THE HEADLINE (W1): the Case E-class offset penetrating spawn RESTS with
 //     the flag ON (end-to-end sink-through fix) vs the flag-off control's
-//     sink-through pinned as the regression marker. SPAWN-WINDOW HONESTY: the
-//     canonical exact-tie spawn (0.9, 0.9, 0) sits OUTSIDE the tie-survival
-//     window - the first-step integration drop (g*dt^2 = 0.00272 at 60Hz)
-//     exceeds the kernel's 0.001 gravity-comparison band, so the top face
-//     leaves the tie set after one step and the escape axis wins (W2 pins the
-//     residual gap end-to-end + the kernel-level mechanism). The headline
-//     witness uses the in-window spawn (0.9, 0.902, 0): post-integration the
-//     pens differ by 0.0007 <= the band, the gravity cascade picks the
-//     SUPPORTING top-face patch, and the box rests at step 0 with ZERO
-//     horizontal drift. Window derivation: ON-rests for Y0 in ~[0.902,
-//     0.9027] (measured; theory [0.899 + g*dt^2, 0.9 + g*dt^2) shifted by
-//     f32 rounding), OFF-sinks below ~0.9027, both-rest above (the single-
-//     point MTV picks the top face outright - no caveat class).
-//   - RESIDUAL GAP (W2): the canonical exact-tie Case E still sinks end-to-end
-//     with the flag ON (band 0.001 < drop 0.00272) - pinned as the regression
-//     marker for the follow-up band wave (W-MP2.1); the KERNEL-level mechanism
-//     is pinned correct at the exact spawn (n = +y, 4 points - the W-MP1
-//     golden) with the single-point kernel's +x divergence-by-design contrast.
+//     sink-through pinned as the regression marker. The witness uses the
+//     (0.9, 0.902, 0) spawn: post-integration the pens differ by 0.0007 <=
+//     the band, the gravity cascade picks the SUPPORTING top-face patch, and
+//     the box rests at step 0 with ZERO horizontal drift. W-MP2.1 (part 73)
+//     widened the kernel's gravity-comparison band to 0.005 (~1.8x over the
+//     first-step integration drop g*dt^2 = 0.00272 at 60Hz), moving the
+//     window's lower edge from ~0.902 down to ~0.898 - the canonical exact-tie
+//     spawn (0.9, 0.9, 0) moved from OUTSIDE to INSIDE the window (W2 is its
+//     closure witness, W17 the window map). Window derivation: ON-rests for
+//     Y0 in ~[0.898, ...) (measured; theory lower edge 0.9 + g*dt^2 - band,
+//     shifted by the ~0.0003 f32 rounding), OFF-sinks below ~0.9027, both-rest
+//     above (the single-point MTV picks the top face outright - no caveat
+//     class).
+//   - HEADLINE CLOSED (W2 - the R207 residual-gap marker INVERTED): the
+//     canonical exact-tie Case E spawn (0.9, 0.9, 0) now RESTS end-to-end with
+//     the flag ON (W-MP2.1's band widening: 0.005 > the 0.00272 drop, so the
+//     tie set survives the solver's build-after-integration ordering); MEASURED
+//     rescue within step 0, rest (0.9, 1.39), asleep by tick 7. The KERNEL-
+//     level mechanism stays pinned at the exact spawn (n = +y, 4 points - the
+//     W-MP1 golden) with the single-point kernel's +x divergence-by-design
+//     contrast. The R207 arc pinned this spawn as a residual gap (a red-on-
+//     purpose scope marker); this inversion is the sanctioned flip.
 //   - BUILD-LANE INSPECTION (W3): the direct rb_build_contacts contract -
 //     kind 17, n_pts = 4, the no-flip normal convention, per-point arrays,
 //     the 192+hull fid band, the stage-7 feature packs, tangent orthonormality.
@@ -64,6 +71,12 @@ namespace niubee.runtime
 //   - PROPERTY SANITY (W16): a fixed-seed config family through the wired
 //     lane - Some => sane (unit n, pens >= 0, n_pts 1..4, contained anchors);
 //     far configs reject (broadphase soundness).
+//   - WINDOW MAP (W17, part 73 W-MP2.1): the band-behavior pin - the flag-ON
+//     rest window's lower edge moved down by ~the band width (measured boundary
+//     between 0.8975 SINK and 0.898 REST), the canonical spawn in-window, the
+//     below-edge leg still sinks (the band has finite width), and the flag-off
+//     control still sinks at the canonical spawn (the band never leaks
+//     off-flag).
 // ============================================================================
 
 const RHM_DT: f32 = 1.0f32 / 60.0f32
@@ -123,14 +136,16 @@ fn rhm_cloud(n: u64, seed: u64) -> Vec<Vec3> {
 test "rigid hullmp: THE HEADLINE - Case E-class offset penetrating spawn RESTS with the flag ON (end-to-end sink-through fix in the tie-survival window)" {
     // The R205 Case E scene family (deep offset penetrating spawn, mu = 0.8)
     // at the IN-WINDOW height (0.9, 0.902, 0): post-integration the y/x pen
-    // difference is 0.0007 <= the kernel's 0.001 gravity-comparison band, so
-    // the tie set carries BOTH the +x escape family AND the +y top family and
-    // the gravity preference picks the SUPPORTING top-face patch. MEASURED:
-    // the position pass rescues the box WITHIN STEP 0 (y 0.8993 -> 1.39, the
-    // 0.49 correction along +y split by n_pts = 4), x stays EXACTLY 0.9 (the
-    // normal is +y - zero horizontal shove, the sink-through mechanism's
-    // signature absent), the box sleeps by tick 20. The canonical exact-tie
-    // spawn (0.9, 0.9, 0) sits OUTSIDE the window - see W2's residual-gap pin.
+    // difference is 0.0007 <= the kernel's gravity-comparison band (0.005 since
+    // W-MP2.1; the old 0.001 band carried it too), so the tie set carries BOTH
+    // the +x escape family AND the +y top family and the gravity preference
+    // picks the SUPPORTING top-face patch. MEASURED: the position pass rescues
+    // the box WITHIN STEP 0 (y 0.8993 -> 1.39, the 0.49 correction along +y
+    // split by n_pts = 4), x stays EXACTLY 0.9 (the normal is +y - zero
+    // horizontal shove, the sink-through mechanism's signature absent), the box
+    // sleeps by tick 20. The canonical exact-tie spawn (0.9, 0.9, 0) sat
+    // OUTSIDE the old band-0.001 window; W-MP2.1's widening moved it INSIDE
+    // (W2 is its closure witness, W17 the window map).
     // Flag-ON leg.
     let w = rigid_world_new()
     rhm_add_cube_hull(mut w)
@@ -176,19 +191,21 @@ test "rigid hullmp: THE HEADLINE - Case E-class offset penetrating spawn RESTS w
     assert rhm_close(b2.pos.x, 1.39f32, 0.01f32)
 }
 
-test "rigid hullmp: canonical exact-tie Case E residual gap - flag ON still sinks end-to-end (band 0.001 < drop 0.00272); kernel mechanism pinned correct" {
-    // THE RESIDUAL-GAP REGRESSION MARKER (the wiring wave's headline finding).
-    // The canonical R205 Case E spawn (0.9, 0.9, 0) is the EXACT tie (pen_y ==
-    // pen_x == 0.5). At the kernel level the gravity-preference cascade fixes
-    // it (the W-MP1 golden: n = +y, 4 points - pinned below). But the solver
-    // builds contacts AFTER integration: the first-step drop (g*dt^2 =
-    // 9.8/3600 = 0.00272 at 60Hz) pushes pen_y to 0.5027 - OUTSIDE the 0.001
-    // comparison band - so the top face leaves the tie set and the +x escape
-    // family wins outright. END-TO-END the canonical spawn therefore STILL
-    // sinks with the flag ON (MEASURED: final (1.39, -18.86) at 120 steps -
-    // bit-identical to the flag-off trajectory). When the follow-up band wave
-    // (W-MP2.1) widens the gravity-comparison band, THIS LEG INVERTS (the
-    // sanctioned scope-marker family: the boundary observable, not silent).
+test "rigid hullmp: THE HEADLINE CLOSED (W-MP2.1) - canonical exact-tie Case E spawn RESTS end-to-end with the flag ON (band 0.005 > drop 0.00272); kernel mechanism + single-point contrast pinned" {
+    // THE W-MP2.1 CLOSURE WITNESS - this test's R207 predecessor pinned the
+    // canonical exact-tie Case E spawn (0.9, 0.9, 0) as a RESIDUAL GAP (flag ON
+    // still sank: the first-step integration drop g*dt^2 = 9.8/3600 = 0.00272
+    // at 60Hz pushed pen_y to 0.5027 against pen_x 0.5, OUTSIDE the kernel's
+    // 0.001 gravity-comparison band, so the top face left the tie set and the
+    // +x escape axis won - the literal sink-through). W-MP2.1 widened
+    // HMB_REF_FACE_TOL to 0.005 (~1.8x over the drop, margin for the ~0.0003
+    // f32 rounding shift): the tie set now survives the integrator's
+    // build-after-integration ordering and THIS LEG INVERTS (the sanctioned
+    // scope-marker family: the boundary observable, not silent). MEASURED post-
+    // widening: the position pass rescues the box WITHIN STEP 0 (y 0.8973 ->
+    // 1.39), x stays EXACTLY 0.9 (the +y normal never shoves x - the sink-
+    // through mechanism's signature absent), rest height 1.3900001, all
+    // velocities exactly 0.0, ASLEEP by tick 7 (sleep_ticks 8 at 240).
     // Kernel-level mechanism pin (the fix works at the exact spawn).
     let hu = rhm_cube_hull()
     let bh = v3(0.4f32, 0.4f32, 0.4f32)
@@ -207,20 +224,39 @@ test "rigid hullmp: canonical exact-tie Case E residual gap - flag ON still sink
     } else {
         assert false
     }
-    // End-to-end residual gap: flag ON at the canonical spawn still sinks.
+    // End-to-end closure: flag ON at the canonical spawn RESTS (the headline).
     let w = rigid_world_new()
     rhm_add_cube_hull(mut w)
     w.hull_statics_mp = true
     w.static_friction = 0.8f32
     assert rigid_add_box(mut w, 1u64, v3(0.9f32, 0.9f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let contact_seen = false
+    let rescued_at_step0 = false
+    let slept = false
+    let sleep_at = 0u64
     let t = 0u64
-    while t < 120u64 {
+    while t < 240u64 {
         rigid_step(mut w, RHM_DT, rhm_grav())
+        if w.last_contacts > 0u64 { contact_seen = true }
+        if (t == 0u64) && (w.bodies[0].pos.y > 1.3f32) { rescued_at_step0 = true }
+        if (!slept) && (w.bodies[0].sleeping) { slept = true; sleep_at = t }
         t = t + 1u64
     }
+    assert contact_seen
+    assert rescued_at_step0
     let b = w.bodies[0]
-    assert b.pos.y < -15.0f32
-    assert rhm_close(b.pos.x, 1.39f32, 0.01f32)
+    // Rest: the supporting height (hull top 1.0 + half 0.4 - slop 0.01 = 1.39;
+    // MEASURED 1.3900001), ZERO horizontal drift (the +y normal never shoves
+    // x; the sink-through class had x = 1.39 + free-fall - this is its closure),
+    // quiet velocity, asleep fast (MEASURED tick 7; the band carries a generous
+    // bound - the class observable is asleep-at-all vs the sink class's never).
+    assert rhm_close(b.pos.x, 0.9f32, 1.0e-5f32)
+    assert rhm_close(b.pos.y, 1.39f32, 5.0e-3f32)
+    assert std.f32.abs(b.lin_vel.x) < 1.0e-5f32
+    assert std.f32.abs(b.lin_vel.y) < 1.0e-5f32
+    assert std.f32.abs(b.ang_vel.z) < 1.0e-5f32
+    assert slept
+    assert sleep_at <= 20u64
 }
 
 test "rigid hullmp: build-lane inspection - kind 17 fills n_pts/per-point arrays/fid band/feat packs (direct rb_build_contacts)" {
@@ -931,4 +967,71 @@ test "rigid hullmp: property sanity sweep - fixed-seed config family through the
     let csf = Vec.new<RbContact>()
     rb_build_contacts(mut wf, mut csf, rhm_grav())
     assert csf.len() == 0u64
+}
+test "rigid hullmp: W-MP2.1 window map - the flag-ON rest window's lower edge moved down by the band widening (canonical spawn in-window); below-edge sinks; flag-off unchanged" {
+    // THE BAND-BEHAVIOR WITNESS (W-MP2.1's observable window map). MEASURED at
+    // band 0.005 (120-step legs, mu = 0.8, Case E scene family): flag-ON RESTS
+    // for Y0 in [0.898, ...] - the boundary sits between 0.8975 (SINK, final
+    // y ~-18.87) and 0.898 (REST, y 1.39, x EXACTLY 0.9); theory's lower edge
+    // is 0.9 + g*dt^2 - band = 0.89772 and the ~0.0003 f32 rounding shift
+    // matches the old band's measured offset (old window [~0.902, 0.9027] at
+    // band 0.001 - the lower edge moved down by ~the band width, and the
+    // canonical 0.9 spawn moved from OUTSIDE to INSIDE). ABOVE 0.90272 BOTH
+    // lanes rest (pen_y < pen_x: the single-point MTV picks the top face
+    // outright - no caveat class; 0.903 pinned below). The flag-OFF control at
+    // the canonical spawn still sinks (the band lives ONLY in the flag-ON
+    // kernel lane - the neutrality cross-pin; W12 pins the flag-off bits).
+    // Leg 1: the in-window rest family (flag ON).
+    let rests: [f32; 6] = [0.898f32, 0.899f32, 0.9f32, 0.9005f32, 0.9027f32, 0.903f32]
+    let i = 0u64
+    while i < 6u64 {
+        let y0 = rests[i]
+        let w = rigid_world_new()
+        rhm_add_cube_hull(mut w)
+        w.hull_statics_mp = true
+        w.static_friction = 0.8f32
+        assert rigid_add_box(mut w, 1u64, v3(0.9f32, y0, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+        let t = 0u64
+        while t < 120u64 {
+            rigid_step(mut w, RHM_DT, rhm_grav())
+            t = t + 1u64
+        }
+        let b = w.bodies[0]
+        // Rest: supporting height, ZERO horizontal drift (the +y normal's
+        // signature; MEASURED x EXACTLY 0.9 at every in-window spawn).
+        assert rhm_close(b.pos.y, 1.39f32, 5.0e-3f32)
+        assert rhm_close(b.pos.x, 0.9f32, 1.0e-5f32)
+        i = i + 1u64
+    }
+    // Leg 2: the below-edge leg (flag ON) - 0.8975 sits BELOW the widened
+    // window's lower edge and still sinks (the band has FINITE width: a too-
+    // wide mutation toward infinite would rest here too and fire this leg;
+    // the T2 tooth's separation face lives at the kernel level).
+    let wb = rigid_world_new()
+    rhm_add_cube_hull(mut wb)
+    wb.hull_statics_mp = true
+    wb.static_friction = 0.8f32
+    assert rigid_add_box(mut wb, 1u64, v3(0.9f32, 0.8975f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 120u64 {
+        rigid_step(mut wb, RHM_DT, rhm_grav())
+        t2 = t2 + 1u64
+    }
+    let bb = wb.bodies[0]
+    assert bb.pos.y < -15.0f32
+    assert rhm_close(bb.pos.x, 1.39f32, 0.01f32)
+    // Leg 3: the flag-OFF control at the canonical spawn - still sinks (the
+    // widened band never leaks into the shipped single-point lane).
+    let wo = rigid_world_new()
+    rhm_add_cube_hull(mut wo)
+    wo.static_friction = 0.8f32
+    assert rigid_add_box(mut wo, 1u64, v3(0.9f32, 0.9f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    let t3 = 0u64
+    while t3 < 120u64 {
+        rigid_step(mut wo, RHM_DT, rhm_grav())
+        t3 = t3 + 1u64
+    }
+    let bo = wo.bodies[0]
+    assert bo.pos.y < -15.0f32
+    assert rhm_close(bo.pos.x, 1.39f32, 0.01f32)
 }
