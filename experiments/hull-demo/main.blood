@@ -1,0 +1,422 @@
+namespace hull.demo
+
+// ============================================================================
+// Headless hull-collision consumer proof (Arc B ladder end-to-end): the FIRST
+// shipped demo that CONSUMES the mesh-collision capability built across the
+// static-collider story (R200 kinds 11/12/13), the dynamic-hull waves
+// (W1/W2/W3a kinds 14/15) and the multi-point hull manifold quality rungs
+// (R206-R209 kinds 17/18 behind the defaulted-false world flags). Every
+// witness is a deterministic scenario stepped a fixed number of ticks with
+// truncated milli-unit integer text (the rigid-demo net_milli idiom - byte-
+// stable across native and wasm32-wasip1, no float formatting):
+//   1. hull_ground       - kind 14: a dynamic cube-hull body (mesh_cube ->
+//                          hull_of_mesh -> rigid_add_hull) dropped onto the
+//                          ground plane contacts, rests at the slop-band
+//                          height and sleeps through the had_contact lane;
+//   2. box_hull_mp       - kind 17 (hull_statics_mp = true): the Case E
+//                          canonical exact-tie spawn (0.9, 0.9, 0) RESTS
+//                          end-to-end (rescued within step 0, rest (0.9, 1.39),
+//                          asleep fast) - the W-MP2.1 sink-through fix;
+//   3. box_hull_sp_sink  - kind 12 control (flag OFF): the SAME scene sinks
+//                          through (the documented single-point caveat class,
+//                          the regression marker the flag-on path exists to
+//                          fix - final y ~ -18.86 at 120 steps);
+//   4. hull_aabb_mp      - kind 18 (hull_aabbs_mp = true): the Case C off-axis
+//                          penetrating spawn (0.7, 1.6, 0) RESTS inside the
+//                          support strip (zero step-0 torque, zero lateral
+//                          drift, asleep fast) - the W-MP3 launch fix;
+//   5. hull_aabb_sp_launch - kind 15 control (flag OFF): the SAME scene's
+//                          single-point lateral launch (step-0 torque, x > 2
+//                          by step 60, fallen by step 119 - the caveat class);
+//   6. sphere_hull       - kind 11: a sphere dynamic body rests on a hull
+//                          static (the frozen single-point lane, flag-
+//                          independent);
+//   7. capsule_hull      - kind 13: a capsule dynamic body rests on a hull
+//                          static (the single-point lane unchanged - the
+//                          capsule manifold is a later wave);
+//   8. dual              - double-run bit-identity over the WHOLE battery
+//                          (element-wise, rigid_states_equal - never folded
+//                          hashes);
+//   9. snapshot          - mid-flight snapshot restore replays identically
+//                          (the ground-drop ballistic + contact regime).
+// The demo CONSUMES existing runtime capability only - it adds NO physics
+// code (the separation lint's experiments->runtime direction). Hull bodies
+// here NEVER pair with other dynamic bodies (the W2 skip gate: hull-vs-
+// dynamic pairs build no contacts); every hull body faces a static or the
+// ground plane.
+// ============================================================================
+
+const HMD_DT: f32 = 1.0f32 / 60.0f32
+const HMD_GROUND_TICKS: u64 = 300u64
+const HMD_SNAP_AT: u64 = 10u64
+const HMD_SNAP_REST: u64 = 290u64
+const HMD_CASEE_TICKS: u64 = 240u64
+const HMD_SINK_TICKS: u64 = 120u64
+const HMD_CASEC_TICKS: u64 = 120u64
+const HMD_SHAPE_TICKS: u64 = 240u64
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Local Vec3 constructor (the runtime namespace exports v3; keep calls terse).
+fn v3d(x: f32, y: f32, z: f32) -> niubee.runtime.Vec3 {
+    return niubee.runtime.v3(x, y, z)
+}
+
+/// Truncated milli-units as a signed integer (deterministic decimal text).
+fn hmd_milli(v: f32) -> i64 {
+    return (v * 1000.0f32).to_i64()
+}
+
+fn hmd_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn hmd_grav() -> niubee.runtime.Vec3 {
+    return v3d(0.0f32, -9.8f32, 0.0f32)
+}
+
+/// Unit-cube hull via the IMPORT seam (mesh_cube -> hull_of_mesh): the same
+/// record the hull suites use (AABB [-1,1]^3, top face y = 1.0). Rebuilt per
+/// world (the rebuilt-hull bit-identity is pinned in the hullmp suite's W15).
+fn hmd_cube_hull() -> niubee.runtime.ConvexHull {
+    let m = niubee.runtime.mesh_cube(v3d(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let ho = niubee.runtime.hull_of_mesh(m)
+    assert ho.is_some()
+    if ho is .Some(got) { return got }
+    // Unreachable (asserted above); fail-safe empty record keeps the total.
+    return niubee.runtime.ConvexHull { pts: [v3d(0.0f32, 0.0f32, 0.0f32); 256], pt_n: 0u64, faces: [niubee.runtime.HullFace { n: v3d(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512], face_n: 0u64 }
+}
+
+// ------------------------------------------------------------- witnesses ---
+
+@derive(Copy) struct HmdGroundWit {
+    contact: bool
+    y: f32
+    sleeping: bool
+}
+
+@derive(Copy) struct HmdCaseEWit {
+    contact: bool
+    rescued: bool
+    x: f32
+    y: f32
+    sleep_at: u64
+    sleeping: bool
+}
+
+@derive(Copy) struct HmdSinkWit {
+    x: f32
+    y: f32
+}
+
+@derive(Copy) struct HmdCaseCWit {
+    wz0: f32
+    x: f32
+    y: f32
+    sleep_at: u64
+    sleeping: bool
+}
+
+@derive(Copy) struct HmdLaunchWit {
+    wz0: f32
+    x60: f32
+    y119: f32
+}
+
+@derive(Copy) struct HmdShapeWit {
+    y: f32
+    sleeping: bool
+}
+
+// ------------------------------------------------------------- scenarios ---
+
+/// 1. Kind-14 world: ground plane + one dynamic cube-hull body dropped from
+/// y = 5 (the hulldyn ground-rest witness's scene, friction 0.5).
+fn hmd_ground_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_friction = 0.5f32
+    assert niubee.runtime.rigid_add_hull(mut w, 1u64, v3d(0.0f32, 5.0f32, 0.0f32), hmd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    return w
+}
+
+/// Steps the ground drop; returns the contact/rest/sleep witness.
+fn hmd_run_ground(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> HmdGroundWit {
+    let contact = false
+    let t = 0u64
+    while t < HMD_GROUND_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if w.last_contacts > 0u64 { contact = true }
+        t = t + 1u64
+    }
+    let b = w.bodies[0]
+    return HmdGroundWit { contact: contact, y: b.pos.y, sleeping: b.sleeping }
+}
+
+/// Snapshot leg on the ground drop: 10 ticks, capture, 290 more; restore into
+/// a fresh world and replay the remaining 290 - element-wise identity against
+/// the uninterrupted world required (the ballistic + contact replay tooth).
+fn hmd_run_ground_snapshot(dt: f32, g: niubee.runtime.Vec3) -> bool {
+    let w = hmd_ground_world()
+    let t = 0u64
+    while t < HMD_SNAP_AT {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    let snap = niubee.runtime.rigid_snapshot(w)
+    let t2 = 0u64
+    while t2 < HMD_SNAP_REST {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        t2 = t2 + 1u64
+    }
+    let rw = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_restore(mut rw, snap)
+    let t3 = 0u64
+    while t3 < HMD_SNAP_REST {
+        niubee.runtime.rigid_step(mut rw, dt, g)
+        t3 = t3 + 1u64
+    }
+    return niubee.runtime.rigid_states_equal(rw, w)
+}
+
+/// 2/3. Case E world family: hull static + box dynamic at the canonical
+/// exact-tie spawn (0.9, 0.9, 0), half 0.4, mu = 0.8. The flag parameter
+/// selects the kind-17 multi-point lane (true) or the kind-12 single-point
+/// control (false).
+fn hmd_casee_world(mp: bool) -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_hull_static(mut w, hmd_cube_hull())
+    w.hull_statics_mp = mp
+    w.static_friction = 0.8f32
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(0.9f32, 0.9f32, 0.0f32), v3d(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    return w
+}
+
+/// Steps the flag-ON Case E scene (the sink-through fix leg): rescue within
+/// step 0, rest (0.9, 1.39), asleep fast.
+fn hmd_run_casee(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> HmdCaseEWit {
+    let contact = false
+    let rescued = false
+    let slept = false
+    let sleep_at = 0u64
+    let t = 0u64
+    while t < HMD_CASEE_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if w.last_contacts > 0u64 { contact = true }
+        if (t == 0u64) && (w.bodies[0].pos.y > 1.3f32) { rescued = true }
+        if (!slept) && (w.bodies[0].sleeping) { slept = true; sleep_at = t }
+        t = t + 1u64
+    }
+    let b = w.bodies[0]
+    return HmdCaseEWit { contact: contact, rescued: rescued, x: b.pos.x, y: b.pos.y, sleep_at: sleep_at, sleeping: b.sleeping }
+}
+
+/// Steps the flag-OFF Case E scene (the sink-through regression marker): the
+/// single-point lane's +x escape shove, then free fall.
+fn hmd_run_sink(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> HmdSinkWit {
+    let t = 0u64
+    while t < HMD_SINK_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    let b = w.bodies[0]
+    return HmdSinkWit { x: b.pos.x, y: b.pos.y }
+}
+
+/// 4/5. Case C world family: unit-cube AABB static + unit-cube hull BODY at
+/// the off-axis penetrating spawn (0.7, 1.6, 0), mu = 0.8. The flag selects
+/// the kind-18 multi-point lane (true) or the kind-15 single-point control
+/// (false).
+fn hmd_casec_world(mp: bool) -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_static(mut w, niubee.runtime.AABB3 { min: v3d(-1.0f32, -1.0f32, -1.0f32), max: v3d(1.0f32, 1.0f32, 1.0f32) })
+    w.static_friction = 0.8f32
+    w.hull_aabbs_mp = mp
+    assert niubee.runtime.rigid_add_hull(mut w, 1u64, v3d(0.7f32, 1.6f32, 0.0f32), hmd_cube_hull(), 1.0f32, 0.0f32, 0.8f32, 1.0f32)
+    return w
+}
+
+/// Steps the flag-ON Case C scene (the launch-fix leg): zero step-0 torque,
+/// rest inside the support strip, asleep fast.
+fn hmd_run_casec(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> HmdCaseCWit {
+    let wz0 = 0.0f32
+    let slept = false
+    let sleep_at = 0u64
+    let t = 0u64
+    while t < HMD_CASEC_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if t == 0u64 { wz0 = w.bodies[0].ang_vel.z }
+        if (!slept) && (w.bodies[0].sleeping) { slept = true; sleep_at = t }
+        t = t + 1u64
+    }
+    let b = w.bodies[0]
+    return HmdCaseCWit { wz0: wz0, x: b.pos.x, y: b.pos.y, sleep_at: sleep_at, sleeping: b.sleeping }
+}
+
+/// Steps the flag-OFF Case C scene (the lateral-launch marker): step-0
+/// torque, lateral ejection by step 60, fallen by step 119.
+fn hmd_run_launch(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> HmdLaunchWit {
+    let wz0 = 0.0f32
+    let x60 = 0.0f32
+    let y119 = 0.0f32
+    let t = 0u64
+    while t < HMD_CASEC_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if t == 0u64 { wz0 = w.bodies[0].ang_vel.z }
+        if t == 60u64 { x60 = w.bodies[0].pos.x }
+        if t == 119u64 { y119 = w.bodies[0].pos.y }
+        t = t + 1u64
+    }
+    return HmdLaunchWit { wz0: wz0, x60: x60, y119: y119 }
+}
+
+/// 6. Kind-11 world: hull static + sphere dynamic dropped from y = 3 (the
+/// frozen single-point lane - flag-independent).
+fn hmd_sphere_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_hull_static(mut w, hmd_cube_hull())
+    w.hull_statics_mp = true
+    assert niubee.runtime.rigid_add_sphere(mut w, 1u64, v3d(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    return w
+}
+
+/// 7. Kind-13 world: hull static + capsule dynamic dropped from y = 3 (the
+/// single-point lane unchanged - the capsule manifold is a later wave).
+fn hmd_capsule_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_hull_static(mut w, hmd_cube_hull())
+    w.hull_statics_mp = true
+    assert niubee.runtime.rigid_add_capsule(mut w, 1u64, v3d(0.0f32, 3.0f32, 0.0f32), v3d(0.0f32, 0.5f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    return w
+}
+
+/// Shared shape runner: steps the drop and returns the rest/sleep witness.
+fn hmd_run_shape(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> HmdShapeWit {
+    let t = 0u64
+    while t < HMD_SHAPE_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    let b = w.bodies[0]
+    return HmdShapeWit { y: b.pos.y, sleeping: b.sleeping }
+}
+
+// ------------------------------------------------------------------- main ---
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let dt = HMD_DT
+    let g = hmd_grav()
+
+    // 1. Kind-14 ground drop: contact + slop-band rest + sleep. MEASURED
+    //    rest center y ~0.99 (cube bottom vertex at pos.y - 1; equilibrium
+    //    penetration ~ slop 0.01).
+    let gw = hmd_ground_world()
+    let gwit = hmd_run_ground(mut gw, dt, g)
+    let g_contact = gwit.contact
+    let g_y = gwit.y
+    let g_sleep = gwit.sleeping
+    let ok_g = g_contact && hmd_close(g_y, 0.99f32, 0.03f32) && g_sleep
+    say("[hull] hull_ground contact=${g_contact} rest_y=${hmd_milli(g_y)} sleep=${g_sleep} ok=${ok_g}\n")?
+
+    // 2. Kind-17 Case E (flag ON): the W-MP2.1 sink-through fix. MEASURED:
+    //    rescued within step 0, rest (0.9, 1.39), asleep by tick 7.
+    let ew = hmd_casee_world(true)
+    let ewit = hmd_run_casee(mut ew, dt, g)
+    let e_contact = ewit.contact
+    let e_rescued = ewit.rescued
+    let e_x = ewit.x
+    let e_y = ewit.y
+    let e_sleepat = ewit.sleep_at
+    let e_sleep = ewit.sleeping
+    let ok_e = e_contact && e_rescued && hmd_close(e_x, 0.9f32, 1.0e-5f32) && hmd_close(e_y, 1.39f32, 5.0e-3f32) && e_sleep && (e_sleepat <= 20u64)
+    say("[hull] box_hull_mp rescued=${e_rescued} rest_x=${hmd_milli(e_x)} rest_y=${hmd_milli(e_y)} sleep_at=${e_sleepat} ok=${ok_e}\n")?
+
+    // 3. Kind-12 control (flag OFF): the sink-through regression marker.
+    //    MEASURED (the W12 baseline pin): final (1.39, -18.863325) at 120.
+    let kw = hmd_casee_world(false)
+    let kwit = hmd_run_sink(mut kw, dt, g)
+    let s_x = kwit.x
+    let s_y = kwit.y
+    let ok_s = hmd_close(s_x, 1.39f32, 0.01f32) && (s_y < -15.0f32)
+    say("[hull] box_hull_sp_sink final_x=${hmd_milli(s_x)} final_y=${hmd_milli(s_y)} ok=${ok_s}\n")?
+
+    // 4. Kind-18 Case C (flag ON): the W-MP3 launch fix. MEASURED: rests at
+    //    (0.7, 1.99), asleep by tick 10, x NEVER drifts.
+    let cw = hmd_casec_world(true)
+    let cwit = hmd_run_casec(mut cw, dt, g)
+    let c_wz0 = cwit.wz0
+    let c_x = cwit.x
+    let c_y = cwit.y
+    let c_sleepat = cwit.sleep_at
+    let c_sleep = cwit.sleeping
+    let ok_c = (std.f32.abs(c_wz0) < 1.0e-4f32) && hmd_close(c_x, 0.7f32, 1.0e-2f32) && (c_y > 1.95f32) && (c_y < 2.03f32) && c_sleep && (c_sleepat <= 20u64)
+    say("[hull] hull_aabb_mp rest_x=${hmd_milli(c_x)} rest_y=${hmd_milli(c_y)} sleep_at=${c_sleepat} wz0=${hmd_milli(c_wz0)} ok=${ok_c}\n")?
+
+    // 5. Kind-15 control (flag OFF): the lateral-launch marker. MEASURED:
+    //    step-0 wz ~-0.053, x ~2.34 by step 60, fallen (y ~-7.80) by 119.
+    let ow = hmd_casec_world(false)
+    let owit = hmd_run_launch(mut ow, dt, g)
+    let o_wz0 = owit.wz0
+    let o_x60 = owit.x60
+    let o_y119 = owit.y119
+    let ok_o = (o_wz0 < -1.0e-2f32) && (o_x60 > 2.0f32) && (o_y119 < 0.0f32)
+    say("[hull] hull_aabb_sp_launch wz0=${hmd_milli(o_wz0)} x60=${hmd_milli(o_x60)} y119=${hmd_milli(o_y119)} ok=${ok_o}\n")?
+
+    // 6. Kind-11 sphere on hull static: MEASURED rest ~1.495 (hull top 1.0 +
+    //    radius 0.5 - slop band), asleep.
+    let spw = hmd_sphere_world()
+    let spwit = hmd_run_shape(mut spw, dt, g)
+    let sp_y = spwit.y
+    let sp_sleep = spwit.sleeping
+    let ok_sp = hmd_close(sp_y, 1.495f32, 0.03f32) && sp_sleep
+    say("[hull] sphere_hull rest_y=${hmd_milli(sp_y)} sleep=${sp_sleep} ok=${ok_sp}\n")?
+
+    // 7. Kind-13 capsule on hull static: MEASURED rest ~1.99 (hull top 1.0 +
+    //    half-axis 0.5 + radius 0.5 - slop band), asleep.
+    let cpw = hmd_capsule_world()
+    let cpwit = hmd_run_shape(mut cpw, dt, g)
+    let cp_y = cpwit.y
+    let cp_sleep = cpwit.sleeping
+    let ok_cp = hmd_close(cp_y, 1.99f32, 0.03f32) && cp_sleep
+    say("[hull] capsule_hull rest_y=${hmd_milli(cp_y)} sleep=${cp_sleep} ok=${ok_cp}\n")?
+
+    // 8. Dual battery: every scene re-run on a FRESH world with the identical
+    //    schedule; element-wise state identity required (never folded hashes).
+    let gw2 = hmd_ground_world()
+    let _g2wit = hmd_run_ground(mut gw2, dt, g)
+    let ew2 = hmd_casee_world(true)
+    let _e2wit = hmd_run_casee(mut ew2, dt, g)
+    let kw2 = hmd_casee_world(false)
+    let _k2wit = hmd_run_sink(mut kw2, dt, g)
+    let cw2 = hmd_casec_world(true)
+    let _c2wit = hmd_run_casec(mut cw2, dt, g)
+    let ow2 = hmd_casec_world(false)
+    let _o2wit = hmd_run_launch(mut ow2, dt, g)
+    let spw2 = hmd_sphere_world()
+    let _sp2wit = hmd_run_shape(mut spw2, dt, g)
+    let cpw2 = hmd_capsule_world()
+    let _cp2wit = hmd_run_shape(mut cpw2, dt, g)
+    let dual = true
+    if !niubee.runtime.rigid_states_equal(gw, gw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(ew, ew2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(kw, kw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(ow, ow2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(spw, spw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(cpw, cpw2) { dual = false }
+    say("[hull] dual=${dual}\n")?
+
+    // 9. Snapshot round-trip on the ground drop (mid-flight ballistic state
+    //    at tick 10, replayed through the contact regime).
+    let ok_snap = hmd_run_ground_snapshot(dt, g)
+    say("[hull] snapshot_replay=${ok_snap}\n")?
+
+    let ok = ok_g && ok_e && ok_s && ok_c && ok_o && ok_sp && ok_cp && dual && ok_snap
+    if ok { say("[hull] checks green\n")? }
+    if !ok { say("[hull] checks FAILED\n")? }
+    0u8
+}
