@@ -1,0 +1,425 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the hull-vs-box/OBB contact kernel
+// (runtime/convex_hull_contact.blood, Arc B deepening part 62 - mesh-collision
+// wave 2, the kernel R190 deferred). Coverage:
+//   - FULL-SAT GOLDEN VALUES on the unit-cube hull (mesh_cube half-extent
+//     1 -> [-1,1]^3, axis-exact in f32 under an identity quaternion, where
+//     every cross axis is either axis-aligned or exactly filtered): face
+//     contact (exact normal/depth, class-0 feat with a decoded face normal),
+//     STRICT separation gate (tangency pen == 0 is a zero-depth contact, a
+//     gap separates), CONTAINMENT MTV (the min(pen_plus, pen_minus) form -
+//     the intersection width would under-report 0.5 against the true 1.25
+//     escape - plus the global-tie winner = faces[0] and the +N tie
+//     orientation), and the ORIENTATION rule (a box under the hull flips to
+//     the -N term: n == (0,-1,0) bit-exact).
+//   - ROTATION INVARIANCE: a 90-degree-about-Y turn of a square-cross-section
+//     box maps the geometry onto itself, so the contact must agree within
+//     f32 quaternion-trig noise (tolerance-pinned; the near-Y cross axes of
+//     a rotated box carry ulp-level noise that can challenge exact ties -
+//     documented in the witness).
+//   - EPSILON FILTER PROBE: the 90-degree rotation makes hull-edge x box-axis
+//     crosses near-parallel (squared length ~1e-16 < HULL_BOX_CROSS_EPS2):
+//     they must be filtered (no noise-amplified garbage axis) and the result
+//     stay sane.
+//   - FAIL-CLOSED: zero/negative half-extents refuse; an empty hull record
+//     refuses.
+//   - DETERMINISM: repeated calls and independently rebuilt hulls give
+//     element-wise bit-identical contacts.
+//   - FEATURE-TAG LAYOUT: pack/decode round-trip over the class range with
+//     the shift/mask constants.
+//   - PROPERTY SWEEP over a pseudo-random cloud hull x pseudo-random boxes:
+//     a clear-separation band must reject (sound-reject sanity), a deep-
+//     containment band must accept (sound-accept sanity), and every Some
+//     carries depth >= 0, a unit normal, a surface anchor, and the broadphase
+//     implication (the epsilon-widened box AABB overlaps the hull AABB).
+// ============================================================================
+
+fn hbx_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Deterministic pseudo-random point cloud (LCG, identical recipe to
+/// convex_hull_contact_tests.blood - test-local copy, no cross-file helper
+/// coupling).
+fn hbx_cloud(n: u64, seed: u64) -> Vec<Vec3> {
+    let out = Vec.new<Vec3>()
+    let s = seed * 2654435761u64 % 4294967296u64 + 1u64
+    let i = 0u64
+    while i < n {
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rx = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let ry = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rz = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        out.push(v3(rx, ry, rz))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Unit-cube hull: mesh_cube(center, 1.0) spans [-1,1]^3 (half-extent 1).
+fn hbx_cube_hull() -> ConvexHull {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let h = hull_of_mesh(m)
+    if h is .Some(hu) { return hu }
+    assert false
+    return hbx_none_placeholder()
+}
+
+/// Fail-closed placeholder so the helper has a single exit type (never
+/// reached: every caller runs after a successful build assertion).
+fn hbx_none_placeholder() -> ConvexHull {
+    assert false
+    return ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: 0u64,
+        faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512],
+        face_n: 0u64,
+    }
+}
+
+/// 90-degree rotation about +Y (the invariance/probe quaternion).
+fn hbx_quat_y90() -> Quat {
+    return quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 3.14159265f32 * 0.5f32)
+}
+
+test "hull-box: face contact is exact golden on the cube top face" {
+    let hu = hbx_cube_hull()
+    // Box resting INTO the top face (y=1 plane), offset OFF both face
+    // diagonals (the sphere-golden XZ pair) so the anchor sits strictly
+    // INSIDE one top-face triangle. Identity quaternion: every cross axis is
+    // axis-aligned or exactly filtered -> all interval math is f32-exact.
+    let bc = v3(0.25f32, 1.25f32, 0.125f32)
+    let bh = v3(0.5f32, 0.5f32, 0.5f32)
+    let r = hull_vs_box_contact(hu, bc, bh, quat_identity())
+    if r is .Some(k) {
+        // Y-family win: pen_plus = 1 - (1.25 - 0.5) = 0.25 EXACT; the +N
+        // term wins -> n = (0,1,0) BIT-EXACT.
+        assert k.n.x == 0.0f32 && k.n.y == 1.0f32 && k.n.z == 0.0f32
+        assert k.depth == 0.25f32
+        // Anchor: the top-face point under the box center (closest surface
+        // point to the box center; same XZ as the sphere golden).
+        assert hbx_close(k.point.x, 0.25f32, 1.0e-5f32)
+        assert hbx_close(k.point.y, 1.0f32, 1.0e-5f32)
+        assert hbx_close(k.point.z, 0.125f32, 1.0e-5f32)
+        // Feature tag: class 0 (a hull face normal wins the enumeration-
+        // order tie among the exact 0.25 Y-family axes). The winning face is
+        // whichever Y-family face enumerates FIRST (top or bottom - both tie
+        // at 0.25); the CONTACT normal is oriented to (0,1,0) above while
+        // the face's OWN normal may be either sign, so decode pins the
+        // Y-family membership, not the sign.
+        let cls = k.feat.to_u64() >> HULL_BOX_FEAT_SHIFT
+        let sub = k.feat.to_u64() & HULL_BOX_FEAT_MASK
+        assert cls == HULL_BOX_FEAT_FACE
+        assert sub < hu.face_n
+        let fc = hu.faces[sub]
+        assert fc.n.x == 0.0f32 && fc.n.z == 0.0f32
+        assert fc.n.y == 1.0f32 || fc.n.y == -1.0f32
+    } else {
+        assert false
+    }
+}
+
+test "hull-box: strict separation gate - tangency is a zero-depth contact" {
+    let hu = hbx_cube_hull()
+    let bh = v3(0.5f32, 0.5f32, 0.5f32)
+    // Tangency: the box bottom sits EXACTLY on the y=1 plane (1.5 - 0.5).
+    // The STRICT gate separates only on pen < 0 -> Some with depth 0.
+    let touch = hull_vs_box_contact(hu, v3(0.0f32, 1.5f32, 0.0f32), bh, quat_identity())
+    if touch is .Some(k) {
+        assert k.depth == 0.0f32
+        assert k.n.x == 0.0f32 && k.n.y == 1.0f32 && k.n.z == 0.0f32
+    } else {
+        assert false
+    }
+    // Beyond: strict separation (the box bottom clears the hull top by 0.1).
+    assert hull_vs_box_contact(hu, v3(0.0f32, 1.6f32, 0.0f32), bh, quat_identity()) is .None
+}
+
+test "hull-box: containment reports the true MTV escape, not the intersection width" {
+    let hu = hbx_cube_hull()
+    // Small box DEAD CENTER in the cube hull: every axis ties at
+    // pen = min(1-(-0.25), 0.25-(-1)) = 1.25 (the intersection width would
+    // under-report 0.5 - the min(pen_plus, pen_minus) form is the correct
+    // MTV magnitude). Global tie -> the FIRST axis (faces[0]) wins with the
+    // +N tie orientation; feat packs class 0 / sub 0 BIT-EXACTLY.
+    let r = hull_vs_box_contact(hu, v3(0.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), quat_identity())
+    if r is .Some(k) {
+        assert k.depth == 1.25f32
+        assert k.feat == 0u32
+        let fc0 = hu.faces[0]
+        assert k.n.x == fc0.n.x && k.n.y == fc0.n.y && k.n.z == fc0.n.z
+        // The anchor lies ON the hull surface at unit distance from the
+        // center (every face plane ties; the lowest face index wins).
+        assert hbx_close(std.f32.sqrt(v3_dot(k.point, k.point)), 1.0f32, 1.0e-4f32)
+        assert hull_max_outside(hu, k.point) <= HULL_VIOL_EPS
+    } else {
+        assert false
+    }
+}
+
+test "hull-box: orientation flips to -N when the box penetrates from below" {
+    let hu = hbx_cube_hull()
+    // Box UNDER the hull: the -N term (hiB - loH = -0.7 - (-1) = 0.3) wins
+    // over +N (2.7) -> n = (0,-1,0) BIT-EXACT (push the box further down to
+    // escape through the bottom face). Every Y-family axis instance agrees
+    // on this oriented normal, so the witness is enumeration-order-proof.
+    let r = hull_vs_box_contact(hu, v3(0.0f32, -1.2f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), quat_identity())
+    if r is .Some(k) {
+        assert k.n.x == 0.0f32 && k.n.y == -1.0f32 && k.n.z == 0.0f32
+        // Tolerance, not bit-exact: f32(1.2) is inexact (1.20000004768), so
+        // the kernel's pen_minus = (cd + r) - loH lands 6e-8 below the 0.3f32
+        // literal - the two-rounding difference is the documented f32 reality
+        // of the closed-form support interval, not an algorithmic error.
+        assert hbx_close(k.depth, 0.3f32, 1.0e-5f32)
+        // Anchor: the bottom-face point under the box center.
+        assert hbx_close(k.point.x, 0.0f32, 1.0e-5f32)
+        assert hbx_close(k.point.y, -1.0f32, 1.0e-5f32)
+        assert hbx_close(k.point.z, 0.0f32, 1.0e-5f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull-box: 90-degree Y rotation of a square-cross-section box preserves the contact" {
+    let hu = hbx_cube_hull()
+    // A 90-degree-about-Y turn maps a square-cross-section box onto itself,
+    // so the contact must agree with the unrotated config. TOLERANCE-pinned
+    // (not bit-exact): the rotated box's near-Y cross axes carry ulp-level
+    // quaternion-trig noise (~1e-8 direction error) that can challenge exact
+    // Y-family ties by an ulp - the PHYSICS is invariant, the bits are not
+    // guaranteed across the noise band (documented limit).
+    let bc = v3(0.25f32, 1.25f32, 0.125f32)
+    let bh = v3(0.5f32, 0.5f32, 0.5f32)
+    let plain = hull_vs_box_contact(hu, bc, bh, quat_identity())
+    let turned = hull_vs_box_contact(hu, bc, bh, hbx_quat_y90())
+    if (plain is .Some(a)) && (turned is .Some(b)) {
+        assert hbx_close(a.n.x, b.n.x, 1.0e-4f32)
+        assert hbx_close(a.n.y, b.n.y, 1.0e-4f32)
+        assert hbx_close(a.n.z, b.n.z, 1.0e-4f32)
+        assert hbx_close(a.depth, b.depth, 1.0e-4f32)
+        assert hbx_close(a.point.x, b.point.x, 1.0e-4f32)
+        assert hbx_close(a.point.y, b.point.y, 1.0e-4f32)
+        assert hbx_close(a.point.z, b.point.z, 1.0e-4f32)
+        // Both configs resolve to the same physics: an up-normal, the exact
+        // 0.25 depth (within the noise band).
+        assert hbx_close(a.depth, 0.25f32, 1.0e-4f32)
+        assert hbx_close(b.depth, 0.25f32, 1.0e-4f32)
+        assert hbx_close(b.n.y, 1.0f32, 1.0e-4f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull-box: near-parallel cross axes are filtered (epsilon policy probe)" {
+    let hu = hbx_cube_hull()
+    // The 90-degree rotation makes hull-edge x box-axis crosses near-
+    // parallel (squared length ~1e-16 < HULL_BOX_CROSS_EPS2 = 1e-12): the
+    // filter must drop them instead of normalizing noise into garbage
+    // directions. The result stays sane and matches the unrotated physics.
+    let bc = v3(0.25f32, 1.25f32, 0.125f32)
+    let bh = v3(0.5f32, 0.5f32, 0.5f32)
+    let r = hull_vs_box_contact(hu, bc, bh, hbx_quat_y90())
+    if r is .Some(k) {
+        // No NaN anywhere (the garbage-axis failure mode).
+        assert k.n.x == k.n.x && k.n.y == k.n.y && k.n.z == k.n.z
+        assert k.depth == k.depth && k.depth >= 0.0f32
+        assert k.point.x == k.point.x && k.point.y == k.point.y && k.point.z == k.point.z
+        // Unit normal (the normalize guard held).
+        let l2 = v3_dot(k.n, k.n)
+        assert hbx_close(l2, 1.0f32, 1.0e-4f32)
+        // The physics matches the unrotated golden within the noise band.
+        assert hbx_close(k.depth, 0.25f32, 1.0e-4f32)
+        assert hbx_close(k.n.y, 1.0f32, 1.0e-4f32)
+    } else {
+        assert false
+    }
+}
+
+test "hull-box: degenerate boxes and empty hull records fail closed" {
+    let hu = hbx_cube_hull()
+    let bc = v3(0.0f32, 1.25f32, 0.0f32)
+    // Zero and negative half-extents refuse (the radius <= 0 precedent).
+    assert hull_vs_box_contact(hu, bc, v3(0.0f32, 0.5f32, 0.5f32), quat_identity()) is .None
+    assert hull_vs_box_contact(hu, bc, v3(0.5f32, 0.0f32, 0.5f32), quat_identity()) is .None
+    assert hull_vs_box_contact(hu, bc, v3(0.5f32, 0.5f32, -0.1f32), quat_identity()) is .None
+    // An empty hull record refuses (face_n == 0).
+    let empty = ConvexHull {
+        pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+        pt_n: 0u64,
+        faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512],
+        face_n: 0u64,
+    }
+    assert hull_vs_box_contact(empty, bc, v3(0.5f32, 0.5f32, 0.5f32), quat_identity()) is .None
+}
+
+test "hull-box: determinism - repeated calls and rebuilt hulls are bit-identical" {
+    let hu = hbx_cube_hull()
+    let bc = v3(0.25f32, 1.25f32, 0.125f32)
+    let bh = v3(0.5f32, 0.5f32, 0.5f32)
+    let q = hbx_quat_y90()
+    let a = hull_vs_box_contact(hu, bc, bh, q)
+    let b = hull_vs_box_contact(hu, bc, bh, q)
+    // Rebuild the hull independently (Phase 1 double-build determinism rides
+    // through the kernel unchanged).
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let hu2 = hull_of_mesh(m)
+    assert hu2.is_some()
+    if hu2 is .Some(h2) {
+        let c = hull_vs_box_contact(h2, bc, bh, q)
+        if (a is .Some(ka)) && (b is .Some(kb)) && (c is .Some(kc)) {
+            assert ka.n.x == kb.n.x && ka.n.y == kb.n.y && ka.n.z == kb.n.z
+            assert ka.depth == kb.depth && ka.feat == kb.feat
+            assert ka.point.x == kb.point.x && ka.point.y == kb.point.y && ka.point.z == kb.point.z
+            assert ka.n.x == kc.n.x && ka.n.y == kc.n.y && ka.n.z == kc.n.z
+            assert ka.depth == kc.depth && ka.feat == kc.feat
+            assert ka.point.x == kc.point.x && ka.point.y == kc.point.y && ka.point.z == kc.point.z
+        } else {
+            assert false
+        }
+    }
+}
+
+test "hull-box: feature-tag pack layout round-trips over the class range" {
+    // Pack/decode contract (the banner's provisional identity): feat =
+    // (class << 20) | sub, injective over distinct (class, sub) pairs.
+    let f0 = ((HULL_BOX_FEAT_FACE << HULL_BOX_FEAT_SHIFT) | 511u64).to_u32()
+    let f1 = ((HULL_BOX_FEAT_AXIS << HULL_BOX_FEAT_SHIFT) | 2u64).to_u32()
+    let f2 = ((HULL_BOX_FEAT_CROSS << HULL_BOX_FEAT_SHIFT) | 4607u64).to_u32()
+    assert (f0.to_u64() >> HULL_BOX_FEAT_SHIFT) == HULL_BOX_FEAT_FACE
+    assert (f0.to_u64() & HULL_BOX_FEAT_MASK) == 511u64
+    assert (f1.to_u64() >> HULL_BOX_FEAT_SHIFT) == HULL_BOX_FEAT_AXIS
+    assert (f1.to_u64() & HULL_BOX_FEAT_MASK) == 2u64
+    assert (f2.to_u64() >> HULL_BOX_FEAT_SHIFT) == HULL_BOX_FEAT_CROSS
+    assert (f2.to_u64() & HULL_BOX_FEAT_MASK) == 4607u64
+    // Distinct pairs stay distinct (injectivity spot-check).
+    assert f0 != f1 && f1 != f2 && f0 != f2
+}
+
+test "hull-box: property sweep - separation rejects, containment accepts, Some is sane" {
+    // Pseudo-random cloud hull (the R190 sweep recipe) x pseudo-random boxes.
+    let pts = hbx_cloud(48u64, 777u64)
+    let hb = hull_build(pts)
+    assert hb.is_some()
+    if hb is .Some(hu) {
+        let hab = hull_aabb(hu)
+        // Centroid (fixed-order mean) for the band anchors.
+        let cx = 0.0f32
+        let cy = 0.0f32
+        let cz = 0.0f32
+        let i = 0u64
+        while i < hu.pt_n {
+            cx = cx + hu.pts[i].x
+            cy = cy + hu.pts[i].y
+            cz = cz + hu.pts[i].z
+            i = i + 1u64
+        }
+        let inv = 1.0f32 / hu.pt_n.to_f32()
+        let centroid = v3(cx * inv, cy * inv, cz * inv)
+        // ---- band A: clear separation (box far outside the hull AABB with
+        // a wide margin) MUST reject - sound-reject sanity.
+        let sep_bc = v3(centroid.x + hab.max.x + 3.0f32, centroid.y, centroid.z)
+        assert hull_vs_box_contact(hu, sep_bc, v3(0.25f32, 0.25f32, 0.25f32), quat_identity()) is .None
+        // ---- band B: deep containment (a center with >= 0.3 clearance to
+        // every face plane, box half-extent 0.1) MUST accept - sound-accept
+        // sanity (the full axis set is complete).
+        let found_deep = false
+        let deep_ok = false
+        let gx = 0u64
+        while (gx < 9u64) && !found_deep {
+            let gy = 0u64
+            while (gy < 9u64) && !found_deep {
+                let gz = 0u64
+                while (gz < 9u64) && !found_deep {
+                    let cand = v3(
+                        centroid.x + (gx.to_f32() - 4.0f32) * 0.15f32,
+                        centroid.y + (gy.to_f32() - 4.0f32) * 0.15f32,
+                        centroid.z + (gz.to_f32() - 4.0f32) * 0.15f32
+                    )
+                    if hull_contains(hu, cand) {
+                        // Clearance to every face plane >= 0.3?
+                        let margin = 1.0e30f32
+                        let fi = 0u64
+                        while fi < hu.face_n {
+                            let fc = hu.faces[fi]
+                            let pd = fc.d - v3_dot(fc.n, cand)
+                            if pd < margin { margin = pd }
+                            fi = fi + 1u64
+                        }
+                        if margin >= 0.3f32 {
+                            found_deep = true
+                            let r = hull_vs_box_contact(hu, cand, v3(0.1f32, 0.1f32, 0.1f32), quat_identity())
+                            if r is .Some(k) { deep_ok = k.depth >= 0.0f32 }
+                        }
+                    }
+                    gz = gz + 1u64
+                }
+                gy = gy + 1u64
+            }
+            gx = gx + 1u64
+        }
+        assert !found_deep || deep_ok
+        // ---- the mixed sweep: pseudo-random boxes over/around the hull.
+        // Every Some must be sane (depth >= 0, unit normal, surface anchor,
+        // broadphase implication); class codes stay in range.
+        let s = 424242u64
+        let some_count = 0u64
+        let cfg = 0u64
+        while cfg < 96u64 {
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let px = (s % 99991u64).to_f32() / 99991.0f32
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let py = (s % 99991u64).to_f32() / 99991.0f32
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let pz = (s % 99991u64).to_f32() / 99991.0f32
+            let span_x = hab.max.x - hab.min.x + 1.0f32
+            let span_y = hab.max.y - hab.min.y + 1.0f32
+            let span_z = hab.max.z - hab.min.z + 1.0f32
+            let bc = v3(
+                hab.min.x - 0.5f32 + px * span_x,
+                hab.min.y - 0.5f32 + py * span_y,
+                hab.min.z - 0.5f32 + pz * span_z
+            )
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let hx = 0.1f32 + (s % 99991u64).to_f32() / 99991.0f32 * 0.4f32
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let hy = 0.1f32 + (s % 99991u64).to_f32() / 99991.0f32 * 0.4f32
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let hz = 0.1f32 + (s % 99991u64).to_f32() / 99991.0f32 * 0.4f32
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let ax = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let ay = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let az = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+            s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+            let ang = (s % 99991u64).to_f32() / 99991.0f32 * 6.2831853f32
+            let bq = quat_from_axis_angle(v3(ax, ay, az), ang)
+            let bh = v3(hx, hy, hz)
+            let r = hull_vs_box_contact(hu, bc, bh, bq)
+            if r is .Some(k) {
+                some_count = some_count + 1u64
+                assert k.depth >= 0.0f32
+                let l2 = v3_dot(k.n, k.n)
+                assert hbx_close(l2, 1.0f32, 1.0e-3f32)
+                // The anchor lies ON the hull surface (within the build band).
+                assert hull_max_outside(hu, k.point) <= HULL_VIOL_EPS + 1.0e-4f32
+                // Broadphase implication (the SOUND direction): a genuine
+                // overlap implies the epsilon-widened box AABB (circumscribed
+                // radius) overlaps the hull AABB.
+                let rad = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+                let box_aabb = AABB3 { min: v3_sub(bc, v3(rad, rad, rad)), max: v3_add(bc, v3(rad, rad, rad)) }
+                assert aabb3_overlap(box_aabb, hab)
+                // The class code stays in range.
+                let cls = k.feat.to_u64() >> HULL_BOX_FEAT_SHIFT
+                assert cls <= 2u64
+            }
+            cfg = cfg + 1u64
+        }
+        assert some_count > 0u64
+    }
+}
