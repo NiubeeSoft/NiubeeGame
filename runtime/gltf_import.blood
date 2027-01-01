@@ -176,10 +176,14 @@ namespace niubee.runtime
 //   serving PNG/JPEG/WebP/VP8 alike, the decode lanes themselves stay
 //   single-level by contract) and gltf_sampler_mip_pair derives the
 //   WebGPU-style (minFilter, mipmapFilter) pair from the raw minFilter.
-//   CONSUMPTION remains follow-up: the sw3d CPU lane samples level 0 only
-//   (sw_mip_degrade unchanged - byte-identical renders) and the host upload
-//   lane samples level 0 with its fixed sampler until a host-side mipmap
-//   parameter lands. See the MIPMAP GENERATION banner at the file bottom.
+//   CONSUMPTION: the sw3d CPU lane STILL samples level 0 only (sw_mip_degrade
+//   unchanged - byte-identical renders; the lane has no LOD selection). The
+//   HOST lane consumed the chain end-to-end AFTER part 31: nh_upload_atlas_mips
+//   (R156) uploads level 0 + the generated levels as ONE multi-level texture
+//   (witnessed by the demo's mip/slotmip GPU-leg suites), and the standard
+//   asset bridges route their imported chains through it (Arc A part 52);
+//   the sampler setters' (minFilter, mipmapFilter) pair then selects between
+//   the levels. See the MIPMAP GENERATION banner at the file bottom.
 // ---------------------------------------------------------------------------
 // KHR EXTENSIONS (curated set - Arc A deepening part 4)
 // ---------------------------------------------------------------------------
@@ -1141,7 +1145,9 @@ pub struct GltfMip {
 /// fixed default. Part 31: the record ALSO carries the
 /// generated mipmap chain (`mips`, levels 1..N) - see the MIPMAP GENERATION
 /// banner; the CPU sw3d lane ignores it (single-level sampling unchanged) and
-/// the host upload lane consumes it once a host-side mipmap parameter lands.
+/// the host upload lane consumes it via nh_upload_atlas_mips (landed R156 +
+/// witnessed; the demo's standard asset bridges route their chains through
+/// it - Arc A part 52).
 pub struct GltfTex {
     pub w: u64
     pub h: u64
@@ -13683,12 +13689,16 @@ pub fn vp8_alpha_decode_option(bytes: [u8]) -> Option<Vp8Image> {
 // themselves stay single-level by contract). The chain rides the GltfTex
 // record (`mips`); level 0 (`rgba`) is never touched - generation is
 // ADDITIVE, every pre-part-31 consumer sees byte-identical pixels.
-// CONSUMPTION status (documented follow-ups, NOT this arc): the sw3d CPU
-// lane samples level 0 only and its sw_mip_degrade path is UNCHANGED
-// (byte-identical renders - the lane has no LOD selection); the host upload
-// lane samples level 0 with its fixed sampler until a host-side mipmap
-// parameter lands. What THIS arc lands is the import-side artifact: the
-// level data + the (minFilter, mipmapFilter) pair derivation below.
+// CONSUMPTION status: the sw3d CPU lane STILL samples level 0 only and its
+// sw_mip_degrade path is UNCHANGED (byte-identical renders - the lane has no
+// LOD selection). The HOST lane landed the chain consumption AFTER this arc:
+// nh_upload_atlas_mips (R156) + the slot-lane chain setter (R157) upload
+// level 0 + the generated levels as ONE multi-level texture (witnessed
+// end-to-end by the demo's mip/slotmip GPU-leg suites), and the demo's
+// STANDARD asset bridges route their imported chains through them (Arc A
+// part 52 - production routing). What THIS arc lands is the import-side
+// artifact: the level data + the (minFilter, mipmapFilter) pair derivation
+// below.
 //
 // ALGORITHM (the pinned spec - the oracle constants in
 // runtime/gltf_tex_test_data.blood PART 31 are generated from an exact
@@ -15665,7 +15675,8 @@ pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
 /// here; part 31: the GltfTex records these quads come from now ALSO carry
 /// generated mipmap chains (`mips`), but this CPU lane stays single-level -
 /// it samples level 0 and degrades MIPMAP minFilters as before, byte-
-/// identically; chain consumption is a host/GPU-lane follow-up). Wired INSIDE each slot's pixel gate: an unwired slot (absent/OOR/
+/// identically; chain consumption landed on the HOST lane afterwards -
+/// R156/R157 + the part-52 bridge routing - leaving this lane unchanged). Wired INSIDE each slot's pixel gate: an unwired slot (absent/OOR/
 /// degenerate tex) never samples, so its quad keeps the fixed CLAMP+NEAREST
 /// defaults (byte-identity for hand-built records - the R136/R138 gate
 /// discipline extended to per-slot samplers). BASE AND SLOT SAMPLERS ARE

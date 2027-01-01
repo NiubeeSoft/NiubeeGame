@@ -1083,3 +1083,145 @@ jobs:
           if (-not (Test-Path "se-probe.exe")) { throw "build reported success but se-probe.exe is missing" }
           $size = (Get-Item "se-probe.exe").Length
           Write-Host "pkg/ui win-FFI compile probe OK: se-probe.exe ($size bytes) built; binary intentionally NOT run"
+
+  ui-win-headless-run-probe:
+    name: pkg/ui win headless-run probe (windows runner)
+    runs-on: windows-latest
+    # Post-R180 editwin resolution-path step 2: the R180 compile probe gave
+    # pkg/ui's Windows FFI its first CI BUILD; this job gives it its first CI
+    # RUN. It executes exactly ONE scripted scene-editor scenario (harness
+    # scenario A, the happy path) by invoking the app DIRECTLY with
+    # Windows-native paths under pwsh - the POSIX-sh harness never enters the
+    # picture, so the scripts/scene-editor-check.sh MSYS2 path coupling that
+    # blocked the full Windows suite port (R179-deferred) is sidestepped. What
+    # it empirically validates on a GPU-less VM: (1) import resolution of a
+    # windows-built scene-editor.exe (editwin R179: OS-shipped DLL imports
+    # only, NO wgpu_native.dll - so no wgpu fetch step here), and (2) the
+    # headless path itself: NIUBEE_SCENE_EDITOR_SCRIPT -> Window.headless() ->
+    # windowless ShellCore handle 0 (never calls WindowHost), CPU framebuffer,
+    # HostText fallback metrics. SINGLE scenario only: the ~93-scenario fleet
+    # stays deferred behind the harness blocker (this probe must not grow into
+    # it - the full-suite port is the next arc, not this one).
+    # Diagnostic-first posture (same call as the R180 compile probe): this is
+    # FIRST-CONTACT execution on windows-latest, so continue-on-error keeps
+    # unknowns (load-time DLL deltas, CRT/locale surprises, stdout encoding
+    # quirks) out of unrelated merges while the data lands in the job log.
+    # Promotion path: once a green run exists, delete the continue-on-error
+    # line below to make the probe a hard gate.
+    continue-on-error: true
+    # The BUILD dominates (Blood install + pkg fetch + the full scene.editor
+    # compile); the scenario itself is a handful of rendered frames (the
+    # ubuntu lane runs ~93 scenarios x 2 lanes in minutes locally). Same
+    # ceiling as the sibling compile probe; it only bounds a wedged run.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Placeholder dirs (workspace manifest path validation)
+        shell: pwsh
+        run: |
+          # Same convention as the R180 compile probe / build-win /
+          # win-demo-smoke jobs: niubee.host's macOS FFI section vendor paths
+          # validate on Windows runners even though this probe never links
+          # niubee.host (scene.editor's dep chain is dll-free: ui +
+          # niubee.runtime + ui.tokens). Kept so an unrelated manifest-path
+          # failure can never muddy the pkg/ui signal.
+          New-Item -ItemType Directory -Force -Path "packages\niubee.host\vendor\include", "packages\niubee.host\vendor\lib" | Out-Null
+
+      - name: Install Blood (Windows)
+        shell: pwsh
+        run: |
+          # Same logic as the build-win job: locate blood.exe in the archive and
+          # put its directory on PATH (no copying into ~/.blood - that collided).
+          $v = $env:BLOOD_VERSION
+          if (-not $v) { throw "BLOOD_VERSION env not set" }
+          # Retry on transient GitHub errors (same class that reddened CI twice).
+          $ok = $false
+          for ($i = 1; $i -le 5; $i++) {
+            try { Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$v/blood-$v-windows-x86_64.zip" -OutFile "$env:RUNNER_TEMP\blood.zip"; $ok = $true; break }
+            catch { Write-Host "blood download attempt $i failed: $_"; Start-Sleep -Seconds 10 }
+          }
+          if (-not $ok) { throw "blood download failed after 5 attempts" }
+          Expand-Archive -Path "$env:RUNNER_TEMP\blood.zip" -DestinationPath "$env:RUNNER_TEMP\blood"
+          $exe = Get-ChildItem -Recurse -Filter "blood.exe" "$env:RUNNER_TEMP\blood" | Select-Object -First 1
+          if (-not $exe) { throw "blood.exe not found in archive" }
+          Add-Content -Path $env:GITHUB_PATH -Value $exe.DirectoryName
+          & $exe.FullName --version
+
+      - name: Build scene.editor.main (no wgpu fetch - dep chain is dll-free)
+        shell: pwsh
+        run: |
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed with exit $LASTEXITCODE" }
+          # Identical invocation to the R180 compile probe (proven GREEN on
+          # windows-latest); this job additionally RUNS the binary.
+          blood build scene.editor.main --dev -o se-probe.exe
+          if ($LASTEXITCODE -ne 0) { throw "scene.editor.main build failed with exit $LASTEXITCODE" }
+          if (-not (Test-Path "se-probe.exe")) { throw "build reported success but se-probe.exe is missing" }
+
+      - name: Run ONE scripted scenario headless (Windows-native paths, pwsh-driven)
+        shell: pwsh
+        run: |
+          # Replicates harness scenario A (scripts/scene-editor-check.sh: the
+          # happy path - new/add/select/setprop/setfield/rename/reparent/
+          # remove/save) with the script file written by pwsh itself carrying
+          # Windows-native backslash paths. Path-safety notes: se_tokenize
+          # splits ONLY on spaces (runtime/scene_editor.blood - no escape
+          # handling), so a backslash path rides through as one token; the
+          # save arm hands the literal token to Fs.write (Win32 CRT); CRLF
+          # line endings are safe because the headless loop trims every line.
+          $work = Join-Path $env:RUNNER_TEMP "se-headless-probe"
+          # Fail-closed guard: the grammar tokenizes on spaces, so ANY space in
+          # a path would silently split the save command. Hosted-runner
+          # RUNNER_TEMP is space-free; assert rather than assume.
+          if ($work -match ' ') { throw "work path contains a space: $work" }
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $savePath = Join-Path $work "a.json"
+          $outDir = Join-Path $work "runA"
+          # The app does NOT create NIUBEE_SCENE_EDITOR_OUT (the harness
+          # mkdir -p's it before every launch); replicate that.
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $scriptPath = Join-Path $work "a.script"
+          $lines = @(
+            "new",
+            "add Root _ 0 0 0",
+            "add A Root 1 0 0",
+            "add B Root -1 2 0",
+            "select 1",
+            "setprop speed 4.5",
+            "setprop speed 9",
+            "setfield 1 px 2.25",
+            "rename 1 Alpha",
+            "add C Root 0 0 0.5",
+            "reparent 3 Alpha",
+            "remove 3",
+            "save $savePath"
+          )
+          Set-Content -Path $scriptPath -Value $lines -Encoding ascii
+          $env:NIUBEE_SCENE_EDITOR_SCRIPT = $scriptPath
+          $env:NIUBEE_SCENE_EDITOR_OUT = $outDir
+          # Same capture idiom as win-demo-smoke: merge stderr into the string;
+          # $LASTEXITCODE carries the app's exit code (run_headless returns 0
+          # ONLY on the checks-green tail).
+          $out = & .\se-probe.exe 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "scenario run exited $LASTEXITCODE (expected 0 = checks green)" }
+          # Scenario A's success contract, mirrored from the harness assertions:
+          # 13 ok lines, the checks-green marker, the save marker echoing the
+          # Windows-native path VERBATIM (proves the backslash path survived
+          # tokenize -> parse -> save round-trip), the saved doc present with
+          # two content pins, and the BMP frame witness under OUT.
+          $okn = ([regex]::Matches($out, '(?m)^\[se\] ok line=')).Count
+          if ($okn -ne 13) { throw "scenario A expected 13 ok lines, got $okn" }
+          if (-not $out.Contains("[se] checks green")) { throw "checks-green marker missing" }
+          if (-not $out.Contains("[se] saved path=$savePath")) { throw "save marker missing or path mismatch" }
+          if (-not (Test-Path $savePath)) { throw "saved JSON missing at $savePath" }
+          $json = Get-Content $savePath -Raw
+          if (-not $json.Contains('"version":3')) { throw "schema version pin missing from saved doc" }
+          if (-not $json.Contains('"name":"Alpha","parent":"Root"')) { throw "rename persistence pin missing from saved doc" }
+          $bmp = Join-Path $outDir "scene_editor.bmp"
+          if (-not (Test-Path $bmp)) { throw "BMP witness missing at $bmp" }
+          $bsize = (Get-Item $bmp).Length
+          if ($bsize -eq 0) { throw "BMP witness is empty" }
+          if (-not $out.Contains("[se] bmp=written")) { throw "bmp-written marker missing" }
+          Write-Host "pkg/ui win headless-run probe OK: scenario A green on windows-latest (13 ops, saved doc pinned, BMP witness $bsize bytes)"

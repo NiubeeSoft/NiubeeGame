@@ -6879,4 +6879,137 @@ int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int s
 // identity under the PIN carrier (carried from part-45). Single-threaded-main
 // assumption matches the module.
 
+// ---- ARC C DEEPENING PART 52: THE GPU-MESH-LANE FIDELITY SEAM - UNLIT BYPASS
+// LANDED ON THE FOUR SHADOW STAGES + THE MULTI-UV BASE-ROUTING ASSESSMENT -----
+// THE LANDING (unlit bypass): the four mesh-lane shadow stages - fs_mesh_pcf /
+// fs_mesh_cascade (stride-32) + the fs_mesh_pcf_uv1 / fs_mesh_casc_uv1 siblings
+// - were the LAST material-consumers IGNORING the KHR_materials_unlit flag
+// (their stage records read "metallic/roughness/cam*/unlit stay IGNORED here"
+// until this part; every OTHER material-consuming stage honors unlit: fs_mesh
+// round-134, fs_mesh_alpha round-135, fs_mesh_pbr round-134, the tan-NRM +
+// TBN-uv1 variants, all part-14..22 uv1 variants, fs_mrt R178, and all twelve
+// skinning variants). The gap was a real render-parity defect: the CPU lane
+// honors unlit (gltf_mat_to_sw3d, part 9 - out = albedo-term + emission, no
+// lighting, no shadow term) and the GPU main lane mirrors it (fs_mesh's
+// round-134 early return skips BOTH the lighting term AND the shadow factor),
+// so an unlit glTF material rendered through a shadow-modulated stage would
+// wrongly receive lighting + shadow modulation. THE LANDING MIRRORS THE
+// fs_mesh BRANCH VERBATIM onto all four stages: `if (matu.unlit > 0.5) {
+// return vec4f(alb + emv, 1.0); }` placed AFTER the EMI multiply (emv rides
+// the unlit path - emission is not a light, the fs_mesh convention) and
+// BEFORE the OCC sample (the unlit path keeps NO ambient term to occlude -
+// the fs_mesh "early return sits before the ao computation" parity).
+//
+// WHY IT WAS A WGSL-ONLY SLICE (the R178 hostmrtfull pattern, zero binding
+// growth): MatU ALREADY rode every one of the four stages' bindings (pcf
+// binding 7, cascade binding 8, pcf_uv1 binding 8, casc_uv1 binding 9 - the
+// part-36..38 landings) AND the shared g_3d_matub buffer is uploaded
+// UNCONDITIONALLY per draw on ALL FOUR draw paths with mu[15] = unlit
+// (nh3d_draw_mesh_slot's round-134 upload for the stride-32 pair + the
+// pcf_uv1/casc_uv1 dedicated helpers' part-38 upload sites). The data was
+// THERE - only the consumption was missing. NO binding/layout/upload change;
+// NO new public symbol; the four stage-header records + the EMI/OCC comment
+// blocks updated to match (the "NO early return" claims corrected - the house
+// doc-honesty discipline, the R179 precedent).
+//
+// NEUTRALITY (measured, not argued): the DEFAULT module state (unlit off -
+// g_3d_mat_unlit = 0 -> mu[15] = 0.0) NEVER reaches the branch, so every
+// default-state render is byte-identical by construction - AND no standing
+// witness arms unlit on these four stages (verified site-by-site across the
+// 26 unlit-on call sites in host-depth-check.sh: the MA/MB/ST/SA carriers draw
+// the main/alpha lanes; the SC/SKQ/SKR/SKS/BE carriers draw the skinning lane;
+// the SU/BU/BV/BW/BUC/BD carriers draw the uv1 variants; the BPX/BCA/MPU/MCOV/
+// MCOU/MCAF/MCP/MCE/MRNP sections all run unlit OFF explicitly or never arm
+// it). The full-suite pre/post diff MEASURES the neutrality (baseline captured
+// via the stash protocol: HEAD vs the landing, output byte-identical apart
+// from the additive UBP lines). The codegen-drift risk class (a new branch
+// perturbing the lit path's compiled output) is the round-134 precedent's
+// exact shape - there the standalone probe measured the two fragment stages
+// BYTE-IDENTICAL on real Metal; here the suite's determinism/identity frames
+// (framediff==0 pins throughout MCP/MCE/MCU/MPU/MRNP/BPX/BCA) carry the same
+// measurement duty.
+//
+// THE MULTI-UV BASE-ROUTING ASSESSMENT (the seam's second item - DEFERRED as
+// ALREADY-CLOSED + a stale-doc finding): the survey's premise ("the GPU mesh
+// lane ignores base_tex_coord - always uses texCoord 0 for base") is NO LONGER
+// ACCURATE for the mesh-lane family. The routing mechanism LANDED progressively
+// and is COMPLETE: R140/R142 (the stride-60 PBR variants' base_uv1 field +
+// gated var-btex sample), part 17/R143 (the lazy stride-60 BINARY variant for
+// the default fs_mesh stage - kMesh3dBinUv1Wgsl, the split-when-inert
+// discipline), part 18 (alpha + MRT uv1 compositions), part 19 (PCF-uv1),
+// part 20 (cascade-uv1), part 21 (USER+uv1 prelude), part 22/W3 (the
+// base_tex0 third state - texCoord-0 base sampling on the uv1 variants), and
+// part 24 (the SKINNING-lane base-uv1, SECTION BE). The setter family
+// (nh3d_set_material_base_tex_uv1 / nh3d_set_material_base_tex0) + the UvcU
+// uniform's two base fields + the nh3d_draw_mesh_uv1 routing rule are all
+// live, and the demo bridges them explicitly (glb_bu/buc/bv/bw witnesses).
+// WHAT REMAINS is NOT a host-layer consumption gap: (i) PER-DRAW ROUTING
+// GRANULARITY - the mesh gate runs at MESH granularity (the documented
+// R138/R140 design decision, not a defect); (ii) the CALLER-SIDE BRIDGE - the
+// import-side file cannot call host setters (by design; the demo/gpu_main
+// bridge is the consumer's job); (iii) THE STALE DOC - runtime/gltf_import.blood's
+// GltfMat.base_tex_coord field note ("the GPU mesh lane ignores it ... KNOWN
+// follow-up") predates nothing but was written/refreshed at R179 while the
+// mechanism had been live since R142-R148+; the note is OUT OF DATE for the
+// mesh-lane family (it remains accurate ONLY for the per-draw-granularity +
+// caller-bridge residuals above). gltf_import.blood is OUTSIDE this arc's
+// permitted domain - the correction is REPORTED to the lead, not landed here.
+// The MR/NRM sibling sub-item stays CLOSED-BY-PIN per the R180 part-51 record
+// (SECTION MRNP) - untouched by this part.
+//
+// WITNESS: scripts/host-depth-check.sh SECTION UBP (the terminal section,
+// after MRNP). Carrier: the MCAF/MRNP stride-32 quad (zc=-6, half 2.5, GRAY
+// tile 2) + the MRNP4 stride-60 valid-tangent twin + the BPX/BCA caster quad
+// (center (0,0,-3), half 0.35 - the straight-down light (0,0,1) casts the
+// footprint onto the receiver plane; the BPX volume convention half 8 / near 8
+// / far 40 / eye 24). Oracle arithmetic: white albedo + zero emission +
+// white-default OCC (ao=1) + lam=1.0 EXACT + ambient 0.5 -> k=1.0 EXACT on the
+// LIT path -> c = alb x sh: the deep-shadow probe (32,32) reads sh=0 ->
+// (0,0,0) EXACTLY; the deep-lit probe (50,32) reads sh=1 -> (128,128,128)
+// EXACTLY; under UNLIT ON both probes read FLAT (128,128,128) (the bypass).
+// Legs per stride-32 stage (seven): the lit reference (both probes), the unlit
+// bypass (both probes flat), FLAG CONSUMED (lit-vs-unlit framediff > 0),
+// LIGHT-DIRECTION INVARIANCE (two unit lights, lam 1.0 vs 0.0, framediff == 0),
+// MAP-CONTENT IRRELEVANCE (caster-map vs cleared-map unlit frames framediff ==
+// 0 - the shadow bypass is total), DETERMINISM (framediff == 0), EMI SURVIVAL
+// (emission 0.2 -> 128/255 + 1/5 = 895/1275 -> (179,179,179) EXACTLY - a
+// branch misplaced above the EMI multiply reads 128 and fires). The uv1 legs
+// run the REDUCED battery (oracle + consumption + map-irrelevance +
+// determinism - the reduction rationale: the branch text is verbatim identical
+// on all four stages; the uv1-specific risk is the gated btex block feeding
+// alb before the branch + the select() slot coordinates). The MRNP "Runs LAST"
+// wording updated (UBP supersedes it as the terminal section) + the MRNP1
+// factor-pin comment's stale stage-record quote corrected (comment-only).
+//
+// TEETH (mutation checks, fired + reverted during the arc - three distinct
+// cruxes): (A) the part-52 branch DELETED from fs_mesh_pcf ONLY -> UBP1's
+// unlit legs fire (the deep-shadow probe reads the lit 0; the consumption
+// framediff collapses to 0) WHILE UBP2/UBP3 stay GREEN (per-stage gating);
+// revert -> green. (B) the branch deleted from fs_mesh_cascade ONLY -> UBP2
+// fires, UBP1/UBP3 stay GREEN; revert -> green. (C) the branch CONDITION
+// inverted on fs_mesh_casc_uv1 (> 0.5 -> > 1.5, never fires) -> UBP3a's legs
+// fire while the stride-32 batteries stay GREEN (the condition-mutation crux);
+// revert -> green. All mutations reverted; the tree returns byte-identical
+// after each (count-asserted slice-scoped edits throughout; the ubp* prefix
+// collision-scanned zero repo-wide before the first run).
+//
+// PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature changes
+// (internal-only: the four WGSL strings + the harness witness; the new helper
+// ubp_diff is harness-static). host.m/host_linux.c/host_win.c/host.blood/
+// package.blood carry NO change (the part-17..51 finding generalized).
+// WIN/Linux status: NONE - internal-only (zero replication risk).
+//
+// CORRECTED RE-RANKED GAP LIST (post-part-52) - what remains of the
+// GPU-mesh-lane fidelity seam: (1) the STALE GltfMat.base_tex_coord doc note
+// in runtime/gltf_import.blood (REPORTED - outside this arc's domain; the
+// mesh-lane routing has been complete since part 24/R142-R148); (2) per-draw
+// routing granularity for the uv1/base lanes (the MESH-level gate - the
+// documented R138/R140 design decision; a per-primitive gate would be a
+// draw-entry redesign, not a consumption fix); (3) the multi-material per-draw
+// binding (the R107 decision stands - carried from part-50); (4) the casc_uv1-
+// vs-pcf_uv1 byte-identity under the PIN carrier (carried from part-45). The
+// unlit + base-routing consumption items are now CLOSED (unlit landed here;
+// base-routing closed by parts 14-24 + this assessment). Single-threaded-main
+// assumption matches the module.
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

@@ -141,8 +141,9 @@ namespace niubee.runtime
 //   B3 contact manifolds + multi-point accumulated-impulse
 //      resolution (kinds 3/4/5/6, sphere paths frozen)  - LANDED (B3 block)
 //   B4 stacking + sleeping integration for boxes        - LANDED (wake-pass
-//      extension + settling witnesses; the sleeper-leak fix lives in
-//      rb_solve_box_contact's doc)
+//      extension + settling witnesses; the sleeper-leak fix's measured record
+//      lives in the legacy-lane TOMBSTONE above the position-projection lane
+//      - the fix's semantics live on in the block sweep + friction lane)
 //   B5 warm starting / contact cache (box kinds)         - LANDED (this arc:
 //      fid-matched accumulator seeding, dt scaling, bounded increment store,
 //      sleeper-invariant drop; MEASURED tighter settled penetration + shifted
@@ -235,12 +236,16 @@ namespace niubee.runtime
 //     joints/motors lane yet - joints ATTACH to kinematic bodies but cannot
 //     DRIVE them). Joints LANDED in B7 and EXPANDED in B13
 //     (distance + hinge; springs/limits/motors) plus the R159 BALL type
-//     (three coincidence rows, sequential lanes only); their remaining
-//     limits: no fixed/prismatic types, no direct-solve ball integration,
-//     world-fixed hinge axes only, single-
+//     (three coincidence rows; its direct-solve integration LANDED at R160).
+//     The former limits "no fixed/prismatic types" and "no direct-solve ball
+//     integration" are CLOSED (FIXED/PRISMATIC landed R161/R162; the weld/
+//     prismatic direct-solve velocity lanes followed at R164-R167). Their
+//     remaining limits: world-fixed hinge axes only, single-
 //     revolution limit angles (theta wraps
 //     at +/-pi), body-body motors use the anchor-comoving gauge (O(delta*r)
-//     momentum leak for free-floating pairs), and no motor-disable API. The
+//     momentum leak for free-floating pairs). The motor-disable API LANDED
+//     (rigid_disable_hinge_motor - the hygiene arc; zeroes both motor fields,
+//     every downstream gate keys on motor_force > 0). The
 //     frozen-anchor sleep semantics were superseded by the B12 island-aware
 //     joint wake for the moving-partner case; motors wake their islands as
 //     drives (the B13 block records every pinned decision).
@@ -8354,177 +8359,35 @@ fn rb_friction_lane(mut w: RigidWorld, mut contacts: Vec<RbContact>, ci: u64) ->
     return applied
 }
 
-/// True when body index `i` participates in ANY joint (the B15 routing
-/// predicate - see the legacy lane's doc for the measured instability that
-/// motivates the jointed/contacted exclusion). Insertion-order scan, no
-/// allocation: deterministic and cheap at realistic joint counts.
-fn rb_body_jointed(w: RigidWorld, i: u64) -> bool {
-    let ji = 0u64
-    while ji < w.joints.len() {
-        let j = w.joints[ji]
-        if (j.a == i) || (j.b == i) { return true }
-        ji = ji + 1u64
-    }
-    return false
-}
-
-/// True when a box-lane contact shares a body with a joint (the B15 routing
-/// key: such contacts take the legacy sequential lane, phase 2b; joint-free
-/// contacts take the block-normal sweep + friction pass). c.a is ALWAYS a
-/// body (every kind indexes it); the b-side partner check applies to the
-/// dynamic kinds only (statics' b field is a dummy index).
-fn rb_contact_jointed(w: RigidWorld, c: RbContact) -> bool {
-    if rb_body_jointed(w, c.a) { return true }
-    if rb_block_dyn_partner(c.kind) && rb_body_jointed(w, c.b) { return true }
-    return false
-}
-
-/// B15 LEGACY LANE - the pre-B15 per-contact sequential solver, restored
-/// VERBATIM and routed to the JOINTED-ENDPOINT contacts only (the loop's
-/// phase 2b). MEASURED scoping evidence (Probe 2 / the mixed-world witness):
-/// full-strength block-normal convergence alternating with the post-hoc joint
-/// correction is EXPONENTIALLY UNSTABLE on jointed-and-contacted bodies (the
-/// joint accumulator doubles every pass; velocities reach 1e26 within one
-/// step) - the block solver lands the contact fully each pass, the joint then
-/// corrects its own row, and the next pass's block fully undoes the joint's
-/// work at growing amplitude. The pre-B15 sequential solver converged contacts
-/// weakly per pass, which damped the same alternation - hence the legacy lane
-/// keeps the old economics EXACTLY for every contact that shares a body with
-/// a joint. Joint rows joining the block system (one coupled assembly per
-/// body) is the principled fix and is deferred as scoped follow-up work.
-/// Box-path velocity solver (kinds 3/4/5/6): multi-point accumulated-impulse
-/// Gauss-Seidel over ONE contact's manifold. Per point per call:
-///   normal   : lambda = (bias - vn)/k_n; pn = max(pn + lambda, 0); the delta
-///              is applied (Box2D accumulated-clamp scheme - see the B3 header
-///              for why accumulation replaces the frozen path's fresh-recompute
-///              restitution gate once impulses persist across iterations).
-///   friction : per tangent t1/t2, lambda_t = -vt/k_t accumulated and clamped
-///              to [-mu*pn, mu*pn] independently (2D cone approximation),
-///              RIGID_TANG_EPS direction-noise gate as the frozen path.
-/// Body state is re-read PER POINT so earlier points' impulses feed later
-/// points' relative velocities (sequential within the manifold). SLEEPING
-/// BODIES ON EITHER SIDE ACT AS FULL FROZEN OBSTACLES (zero linear AND angular
-/// inverse-mass share, zero impulse received): the position path already gives
-/// sleepers zero share, and the wake pass is the designated wake mechanism -
-/// this closes the sub-threshold sleeper-impulse leak a MEASURED three-box
-/// tower exposed (a sleeper carrying +-1e-6 rad/s forever after a slow awake
-/// neighbor touched it; the frozen sphere path keeps its v1 structure for the
-/// byte-identity guarantee and its stacking tests never trip the leak).
-/// Statics (kinds 4/5) always contribute zero partner state. Returns true iff
-/// any accumulator moved (the early-exit contract).
-fn rb_solve_box_contact(mut w: RigidWorld, mut contacts: Vec<RbContact>, ci: u64) -> bool {
-    let c = contacts[ci]
-    // Body/partner state constants (sleep state cannot change mid-solve; the
-    // wake pass ran before the iteration loop).
-    let awake_a = !w.bodies[c.a].sleeping
-    let ima_a = if awake_a { w.bodies[c.a].inv_mass } else { 0.0f32 }
-    let awake_b = false
-    let mu = 0.0f32
-    let imb = 0.0f32
-    if (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) {
-        let bb0 = w.bodies[c.b]
-        awake_b = !bb0.sleeping
-        if awake_b { imb = bb0.inv_mass }
-        mu = std.f32.sqrt(w.bodies[c.a].friction * bb0.friction)
-    } else {
-        mu = w.static_friction
-    }
-    let applied = false
-    let pi = 0u64
-    while pi < c.n_pts {
-        let ba = w.bodies[c.a]
-        let p = c.pts[pi]
-        let r_a = v3_sub(p, ba.pos)
-        let vb = v3(0.0f32, 0.0f32, 0.0f32)
-        let wb = v3(0.0f32, 0.0f32, 0.0f32)
-        let orient_b = quat_identity()
-        let inv_ib = v3(0.0f32, 0.0f32, 0.0f32)
-        let r_b = v3(0.0f32, 0.0f32, 0.0f32)
-        if awake_b {
-            let bb = w.bodies[c.b]
-            vb = bb.lin_vel
-            wb = bb.ang_vel
-            orient_b = bb.orient
-            inv_ib = bb.inv_inertia
-            r_b = v3_sub(p, bb.pos)
-        }
-        let v_rel = v3_sub(v3_add(ba.lin_vel, v3_cross(ba.ang_vel, r_a)), v3_add(vb, v3_cross(wb, r_b)))
-        let vn = v3_dot(v_rel, c.n)
-        let ang_a_n = if awake_a { rb_ang_term(ba.orient, ba.inv_inertia, r_a, c.n) } else { 0.0f32 }
-        let k_n = ima_a + imb + ang_a_n + rb_ang_term(orient_b, inv_ib, r_b, c.n)
-        if k_n > 0.0f32 {
-            let lambda = (c.bias[pi] - vn) / k_n
-            let pn_old = c.pn[pi]
-            let pn_new = std.f32.max(pn_old + lambda, 0.0f32)
-            let delta = pn_new - pn_old
-            if delta != 0.0f32 {
-                let jv = v3_scale(c.n, delta)
-                if awake_a {
-                    ba.lin_vel = v3_add(ba.lin_vel, v3_scale(jv, ba.inv_mass))
-                    ba.ang_vel = v3_add(ba.ang_vel, rb_inv_inertia_apply(ba.orient, ba.inv_inertia, v3_cross(r_a, jv)))
-                    w.bodies[c.a] = ba
-                }
-                contacts[ci].pn[pi] = pn_new
-                if awake_b {
-                    let bb = w.bodies[c.b]
-                    bb.lin_vel = v3_sub(bb.lin_vel, v3_scale(jv, bb.inv_mass))
-                    bb.ang_vel = v3_sub(bb.ang_vel, rb_inv_inertia_apply(bb.orient, bb.inv_inertia, v3_cross(r_b, jv)))
-                    w.bodies[c.b] = bb
-                }
-                applied = true
-            }
-            // Friction: both tangents, sequential (velocity re-read after each
-            // impulse), accumulated + cone-clamped against the CURRENT pn.
-            let ti = 0u64
-            while ti < 2u64 {
-                let vt_dir = if ti == 0u64 { c.t1 } else { c.t2 }
-                // Re-read BOTH bodies: the normal impulse (and any earlier
-                // tangent impulse) moved their velocities.
-                let ba_t = w.bodies[c.a]
-                let vb_t = v3(0.0f32, 0.0f32, 0.0f32)
-                let wb_t = v3(0.0f32, 0.0f32, 0.0f32)
-                if awake_b {
-                    let bb_t = w.bodies[c.b]
-                    vb_t = bb_t.lin_vel
-                    wb_t = bb_t.ang_vel
-                }
-                let v_rel2 = v3_sub(v3_add(ba_t.lin_vel, v3_cross(ba_t.ang_vel, r_a)), v3_add(vb_t, v3_cross(wb_t, r_b)))
-                let vt = v3_dot(v_rel2, vt_dir)
-                if std.f32.abs(vt) > RIGID_TANG_EPS {
-                    let ang_a_t = if awake_a { rb_ang_term(ba_t.orient, ba_t.inv_inertia, r_a, vt_dir) } else { 0.0f32 }
-                    let k_t = ima_a + imb + ang_a_t + rb_ang_term(orient_b, inv_ib, r_b, vt_dir)
-                    if k_t > 0.0f32 {
-                        let lt = -vt / k_t
-                        let lim = mu * contacts[ci].pn[pi]
-                        let pt_old = if ti == 0u64 { c.pt1[pi] } else { c.pt2[pi] }
-                        let raw = pt_old + lt
-                        let pt_new = if raw < -lim { -lim } else { if raw > lim { lim } else { raw } }
-                        let dt = pt_new - pt_old
-                        if dt != 0.0f32 {
-                            let jv = v3_scale(vt_dir, dt)
-                            if awake_a {
-                                ba_t.lin_vel = v3_add(ba_t.lin_vel, v3_scale(jv, ba_t.inv_mass))
-                                ba_t.ang_vel = v3_add(ba_t.ang_vel, rb_inv_inertia_apply(ba_t.orient, ba_t.inv_inertia, v3_cross(r_a, jv)))
-                                w.bodies[c.a] = ba_t
-                            }
-                            if ti == 0u64 { contacts[ci].pt1[pi] = pt_new } else { contacts[ci].pt2[pi] = pt_new }
-                            if awake_b {
-                                let bb = w.bodies[c.b]
-                                bb.lin_vel = v3_sub(bb.lin_vel, v3_scale(jv, bb.inv_mass))
-                                bb.ang_vel = v3_sub(bb.ang_vel, rb_inv_inertia_apply(bb.orient, bb.inv_inertia, v3_cross(r_b, jv)))
-                                w.bodies[c.b] = bb
-                            }
-                            applied = true
-                        }
-                    }
-                }
-                ti = ti + 1u64
-            }
-        }
-        pi = pi + 1u64
-    }
-    return applied
-}
+// ============================================================================
+// TOMBSTONE - LEGACY-LANE DEAD CODE REMOVED (physics hygiene micro-arc,
+// gap-resurvey-11 Tier-1 #4). Three private functions lived here and were
+// REMOVED after a repo-wide caller verification found ZERO call sites (all
+// *.blood files incl. the fixed/prop suites, the demo, and the host packages;
+// private visibility - unreachable outside this module):
+//   - rb_solve_box_contact: the pre-B15 per-contact sequential normal +
+//     friction solver (box kinds 3/4/5/6). Its phase-2b caller (the
+//     jointed-endpoint routing lane) was removed at R133 when the joint rows
+//     joined the block system, leaving this function dead; the R133 banner
+//     kept it as "the documented historical lane, a follow-up cleanup
+//     candidate" until this arc executed the cleanup.
+//   - rb_body_jointed / rb_contact_jointed: the B15 routing predicates that
+//     fed the phase-2b gate; orphaned by the same caller removal.
+// The behavioral records that lived in their docs survive HERE and in the
+// stage blocks: (a) the measured instability that scoped the legacy lane -
+// full-strength block-normal convergence alternating with the post-hoc joint
+// correction was EXPONENTIALLY UNSTABLE on jointed-and-contacted bodies (the
+// joint accumulator doubled every pass; velocities reached 1e26 within one
+// step); the principled fix (joint rows in ONE coupled block assembly) LANDED
+// at R133-R135, which is why the legacy lane died. (b) the sub-threshold
+// sleeper-impulse leak fix - a MEASURED three-box tower exposed a sleeper
+// carrying +-1e-6 rad/s forever after a slow awake neighbor touched it; the
+// sleeper-as-frozen-obstacle semantics live on in the block sweep +
+// rb_friction_lane (which inherited the tangent lanes VERBATIM - see its
+// doc), and the B12/B15 stage blocks carry the wake/settling record. Removing
+// dead private code cannot change behavior: the rigid suites stay green
+// uncached and the demo stdout is byte-identical vs clean HEAD (verified).
+// ============================================================================
 
 /// One position-projection iteration over one contact: recompute live
 /// geometry, push the pair apart beyond the slop by beta of the excess,
@@ -10998,10 +10861,22 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //   - It does NOT remove the legacy rb_solve_box_contact function (now DEAD code
 //     - the phase-2b caller is gone; kept as the documented historical lane, a
 //     follow-up cleanup candidate; rb_body_jointed/rb_contact_jointed likewise
-//     now dead).
+//     now dead). [SUPERSEDED POST-BANNER: the hygiene arc verified ZERO callers
+//     repo-wide and REMOVED all three; see the tombstone at the former
+//     definition site.]
 //   - Load-aware distribution, joint warm-start carry, Euler gyroscopic terms,
 //     CCD sweep re-estimation, convex hulls, capsule pairings, motor disable API,
 //     sphere-chain floor: all still open (the gap list's remaining items).
+//     [STALE AT THE CURRENT STATE - closed since this banner was written:
+//     load-aware distribution CLOSED (R138 block: convergence-rate diagnosis +
+//     partially-undamped landing; full magnitude 1.0 shipped the R20 block),
+//     joint warm-start carry CLOSED (R17 falsification + R28 re-assessment +
+//     POST-R172 cache-aware deferral + POST-R179 DEFINITIVE trilemma closure),
+//     sphere-chain floor CLOSED (R25 block: sphere-joint-gated depth-adaptive
+//     velocity budget). Motor disable API LANDED by the hygiene arc
+//     (rigid_disable_hinge_motor). STILL OPEN: Euler gyroscopic terms, CCD
+//     sweep re-estimation, convex hulls, capsule pairings. Authoritative
+//     current state: the KNOWN LIMITATIONS header.]
 //
 // PART 6 - PIN ACCOUNTING (the documented-flip procedure):
 //   ZERO existing pins flipped; the test-file edits are PURE ADDITIONS (fixed
@@ -11224,11 +11099,26 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //     sphere-bodied joints keep their routing - structural exclusion).
 //   - It does NOT remove the legacy rb_solve_box_contact dead code (R133's
 //     cleanup candidate, still open) or the dead rb_body_jointed/rb_contact_
-//     jointed helpers.
+//     jointed helpers. [SUPERSEDED POST-BANNER: the hygiene arc verified ZERO
+//     callers repo-wide and REMOVED all three; see the tombstone at the
+//     former definition site.]
 //   - Load-aware distribution, joint warm-start carry, sleep/wake-cycle
 //     warmth, Euler gyroscopic terms, CCD sweep re-estimation, convex hulls,
 //     capsule pairings, motor disable API, purely-jointed-body sleep, the
 //     sphere-chain floor: all still open (the gap list's remaining items).
+//     [STALE AT THE CURRENT STATE - four closures landed since this banner
+//     was written (the stage labels are the in-file record names): load-aware
+//     distribution CLOSED (R138 block: convergence-rate diagnosis + partially-
+//     undamped landing; full magnitude 1.0 shipped the R20 block), joint
+//     warm-start carry CLOSED BY FALSIFICATION (R17 block + R28 re-assessment
+//     + POST-R172 cache-aware deferral + POST-R179 DEFINITIVE trilemma
+//     closure), purely-jointed-body sleep CLOSED (R22 joint-lane stage:
+//     joint-lane sleep qualification), sphere-chain floor CLOSED (R25 stage:
+//     sphere-joint-gated depth-adaptive velocity budget). Motor disable API
+//     LANDED by the hygiene arc (rigid_disable_hinge_motor). STILL OPEN:
+//     sleep/wake-cycle warmth, Euler gyroscopic terms, CCD sweep re-
+//     estimation, convex hulls, capsule pairings. Authoritative current
+//     state: the KNOWN LIMITATIONS header.]
 // ============================================================================
 // ============================================================================
 // ARC B DEEPENING - STAGE R135: THE HINGE ANGULAR ROWS JOIN THE BLOCK (the
@@ -11447,6 +11337,9 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //     warmth, Euler gyroscopic terms, CCD sweep re-estimation, convex hulls,
 //     capsule pairings, motor disable API, purely-jointed-body sleep, the
 //     sphere-chain floor: all still open (the gap list's remaining items).
+//     [STALE AT THE CURRENT STATE - see the R134 banner's closure annotations
+//     above (four closures landed + the motor-disable API + the dead-code
+//     removal); authoritative current state: the KNOWN LIMITATIONS header.]
 // ============================================================================
 // ============================================================================
 // ARC B DEEPENING - STAGE R16: THE BUDGET-ECONOMICS ROUND (the physics gap-list
@@ -11621,6 +11514,9 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //     Euler gyroscopic terms, CCD sweep re-estimation, convex hulls, capsule
 //     pairings, motor disable API, purely-jointed-body sleep, the sphere-chain
 //     floor, and the new per-lane budget-split candidate: all still open.
+//     [STALE AT THE CURRENT STATE - see the R134 banner's closure annotations
+//     above (four closures landed + the motor-disable API + the dead-code
+//     removal); authoritative current state: the KNOWN LIMITATIONS header.]
 // ============================================================================
 // ============================================================================
 // ARC B DEEPENING - STAGE R17: JOINT WARM-START CARRY - THE NEGATIVE RESULT
@@ -14545,8 +14441,9 @@ pub const RB_VELS_BUDGET_MAX: u64 = 1024u64
     /// B13 hinge motor max torque (N*m): the motor impulse accumulator is
     /// clamped to +/-motor_force*dt per substep (bounded acceleration).
     /// > 0 enables the motor AND wakes both sides' islands every step (a
-    /// motor is a DRIVE - the kinematic-velocity wake precedent); there is
-    /// no disable API in this stage (follow-up candidate).
+    /// motor is a DRIVE - the kinematic-velocity wake precedent). Disable:
+    /// rigid_disable_hinge_motor zeroes BOTH motor fields (the hygiene arc
+    /// landed it; the former "no disable API" limit is CLOSED).
     pub motor_force: f32 = 0.0f32
 }
 
@@ -15333,9 +15230,11 @@ pub fn rigid_set_prismatic_slide_limits(mut w: RigidWorld, ji: u64, lo: f32, hi:
 /// motor impulse accumulator clamps to +/-max_force*dt per substep, giving
 /// bounded acceleration. A motor is a DRIVE: while active it wakes both
 /// sides' islands every step (the kinematic-velocity wake precedent - a
-/// motorized jointed body cannot stay asleep). There is no disable API in
-/// this stage (follow-up candidate). Fail-closed refusals: out-of-range
-/// index, non-hinge joint, NaN speed, non-positive force.
+/// motorized jointed body cannot stay asleep). Disable at runtime:
+/// rigid_disable_hinge_motor (the hygiene arc landed it; it zeroes BOTH
+/// motor fields, returning the joint bit-identically to never-motored).
+/// Fail-closed refusals: out-of-range index, non-hinge joint, NaN speed,
+/// non-positive force.
 pub fn rigid_set_hinge_motor(mut w: RigidWorld, ji: u64, target_speed: f32, max_force: f32) -> bool {
     if ji >= w.joints.len() { return false }
     if !(target_speed == target_speed) { return false }
@@ -15343,6 +15242,31 @@ pub fn rigid_set_hinge_motor(mut w: RigidWorld, ji: u64, target_speed: f32, max_
     if w.joints[ji].kind != RB_JOINT_HINGE { return false }
     w.joints[ji].motor_speed = target_speed
     w.joints[ji].motor_force = max_force
+    return true
+}
+
+/// HYGIENE-ARC MOTOR DISABLE: turn OFF a HINGE joint's motor at runtime -
+/// the follow-up candidate the B13 MOTORS doc named ("no disable API").
+/// Mechanism: zero BOTH motor fields, returning the joint BIT-IDENTICALLY
+/// to a never-motored hinge (pinned by the fixed suite's bit-identity
+/// witness). Every downstream gate keys on motor_force > 0, so the disabled
+/// state rides existing machinery with ZERO new paths: the solver's motor
+/// row is skipped (the kind + motor_force > 0 gate in the joint velocity
+/// lane), the B13 motor wake goes quiet (a
+/// disabled motor is no longer a DRIVE), the R22 joint-lane sleep exclusion
+/// lifts (a contact-less body regains sleep qualification once its joints
+/// carry no active motor), and the state vector drops the motor lanes.
+/// Idempotent: disabling a never-motored hinge succeeds as a no-op.
+/// Re-enable via rigid_set_hinge_motor (it rewrites both fields). NOTE:
+/// disable stops the DRIVE, not the state - it does NOT rewind angular
+/// momentum (a spinning body coasts; a released hold falls under gravity).
+/// Fail-closed refusals: out-of-range index, non-hinge joint (only hinges
+/// carry motors - rigid_set_hinge_motor refuses every other kind).
+pub fn rigid_disable_hinge_motor(mut w: RigidWorld, ji: u64) -> bool {
+    if ji >= w.joints.len() { return false }
+    if w.joints[ji].kind != RB_JOINT_HINGE { return false }
+    w.joints[ji].motor_speed = 0.0f32
+    w.joints[ji].motor_force = 0.0f32
     return true
 }
 
@@ -16464,7 +16388,8 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64, skip_translation: bool)
 //     range never engage and multi-turn joints must not use limits.
 //   rigid_set_hinge_motor(w, ji, target_speed, max_force) - force > 0 (the
 //     accumulator clamp IS the feature's torque budget; no disable API this
-//     stage - follow-up candidate).
+//     stage - follow-up candidate). [POST-BANNER: the follow-up LANDED -
+//     rigid_disable_hinge_motor zeroes both motor fields.]
 //   All three refuse out-of-range indices and wrong-kind joints fail-closed.
 //
 // SPRING FORMULATION (pinned: bias-carries-everything soft row):

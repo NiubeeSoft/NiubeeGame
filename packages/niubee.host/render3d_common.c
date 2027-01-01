@@ -4212,7 +4212,9 @@ static const char kMesh3dPcfWgsl[] =
     // via the full-suite pre/post byte-diff). NON-WHITE factors now TINT the
     // base color - output-changing BY DESIGN (the SECTION MCAF witness +
     // the re-pinned MCE3/MCP2 pins: the casc/pcf-vs-binary factor
-    // asymmetry CLOSES). metallic/roughness/cam*/unlit stay IGNORED here.
+    // asymmetry CLOSES). metallic/roughness/cam* stay IGNORED here; unlit
+    // JOINED the stage in Arc C deepening part 52 (the unlit-bypass branch in
+    // the fragment body below - the fs_mesh mirror).
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
@@ -4288,20 +4290,42 @@ static const char kMesh3dPcfWgsl[] =
     "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * albedo.rgb;\n"
     // Arc C deepening part 37 (EMI slot consumption): the emission factor
     // triplet x the EMI slot texel (the fs_mesh op order verbatim - ONE sample
-    // feeds all three channels; the sample sits BEFORE the shadow block so the
-    // multiplied emv rides EVERY path - the stage has NO early return). The
+    // feeds all three channels; the sample sits BEFORE the part-52 unlit branch
+    // AND the shadow block so the multiplied emv rides EVERY path INCLUDING
+    // the unlit one - emission is not a light, the fs_mesh convention). The
     // WHITE-default EMI texel reduces the multiply to emv IEEE-exactly; the
     // zero-default emission factors reduce emv to 0.0 (the neutrality
     // mechanism above).
     "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
     "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
+    // Arc C deepening part 52 (UNLIT BYPASS - the fs_mesh round-134 unlit branch
+    // mirrored onto the mesh-lane shadow stages): the KHR_materials_unlit flag
+    // returns albedo-term + emission DIRECTLY, bypassing the lighting term AND
+    // the shadow modulation entirely (the sw3d lane's unlit contract + the
+    // fs_mesh semantics mirrored - these shadow stages were the LAST
+    // material-consumers ignoring the flag; the CPU lane honors unlit via
+    // gltf_mat_to_sw3d and every other GPU material stage honors it). The
+    // branch sits AFTER the EMI multiply (emv rides the unlit path - emission
+    // is not a light) and BEFORE the OCC sample (the unlit path keeps NO
+    // ambient term to occlude - the fs_mesh "early return sits before the ao
+    // computation" parity). NEUTRALITY: the DEFAULT module state (unlit off -
+    // g_3d_mat_unlit = 0 -> mu[15] = 0.0) NEVER reaches this branch, so the
+    // default-state render is byte-identical by construction; MatU rides the
+    // shared g_3d_matub buffer uploaded UNCONDITIONALLY per draw (mu[15] =
+    // unlit) - ZERO binding/layout/upload growth (the R178 hostmrtfull
+    // WGSL-only pattern). WITNESS: scripts/host-depth-check.sh SECTION UBP.
+    "    if (matu.unlit > 0.5) {\n"
+    "        return vec4f(alb + emv, 1.0);\n"
+    "    }\n"
     // Arc C deepening part 40 (OCC slot consumption): the occlusion texel
     // scales the AMBIENT floor only (ao = 1 + (oct.r - 1) * occ_strength - the
     // fs_mesh op order verbatim; the direct-Lambert term stays UNOCCLUDED, the
     // glTF occlusion-affects-global-illumination convention). The sample sits
-    // BEFORE the shadow block so the multiplied ao rides EVERY path (the stage
-    // has NO early return). The WHITE-default texel reduces ao to 1.0 IEEE-
-    // exactly (the neutrality mechanism documented at the binding table above).
+    // AFTER the part-52 unlit branch (the unlit path never reaches it - the
+    // fs_mesh parity above); on every LIT path it still sits BEFORE the shadow
+    // block so the multiplied ao rides EVERY path. The WHITE-default texel
+    // reduces ao to 1.0 IEEE-exactly (the neutrality mechanism documented at
+    // the binding table above).
     "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"
     "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let n = normalize(i.nrm);\n"
@@ -9292,7 +9316,9 @@ static const char kMesh3dPcfUv1Wgsl[] =
     // via the full-suite pre/post byte-diff). NON-WHITE factors now TINT the
     // base color - output-changing BY DESIGN (the SECTION MCAF witness +
     // the re-pinned MPU3/MCOU6 pins: the casc/pcf-vs-binuv1 factor
-    // asymmetry CLOSES). metallic/roughness/cam*/unlit stay IGNORED here.
+    // asymmetry CLOSES). metallic/roughness/cam* stay IGNORED here; unlit
+    // JOINED the stage in Arc C deepening part 52 (the unlit-bypass branch in
+    // the fragment body below - the fs_mesh mirror).
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
@@ -9389,9 +9415,10 @@ static const char kMesh3dPcfUv1Wgsl[] =
     "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb;\n"
     // Arc C deepening part 38 (EMI slot consumption): the emission factor
     // triplet x the EMI slot texel (the part-37 stride-32 PCF op order verbatim
-    // - ONE sample feeds all three channels; the sample sits BEFORE the tap
-    // loop so the multiplied emv rides EVERY path - the stage has NO early
-    // return). ARC C DEEPENING PART 44 (the gated uv1 EMI sampling - the SU3
+    // - ONE sample feeds all three channels; the sample sits BEFORE the
+    // part-52 unlit branch AND the tap loop so the multiplied emv rides EVERY
+    // path INCLUDING the unlit one - emission is not a light, the fs_mesh
+    // convention). ARC C DEEPENING PART 44 (the gated uv1 EMI sampling - the SU3
     // contract question answered EXTEND): the sample coordinate rides the
     // UvcU emi_uv1 flag - select(i.uv, i.uv1, uvc.emi_uv1 > 0.5) (the main
     // lane's fs_mesh_pbr_uv1 vocabulary verbatim): flag 0 (the DEFAULT - every
@@ -9403,12 +9430,33 @@ static const char kMesh3dPcfUv1Wgsl[] =
     // factors reduce emv to 0.0 (the neutrality mechanism above).
     "    let emt = textureSample(emi_tex, emi_samp, select(i.uv, i.uv1, uvc.emi_uv1 > 0.5));\n"
     "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
+    // Arc C deepening part 52 (UNLIT BYPASS - the fs_mesh round-134 unlit branch
+    // mirrored onto the mesh-lane shadow stages): the KHR_materials_unlit flag
+    // returns albedo-term + emission DIRECTLY, bypassing the lighting term AND
+    // the shadow modulation entirely (the sw3d lane's unlit contract + the
+    // fs_mesh semantics mirrored - these shadow stages were the LAST
+    // material-consumers ignoring the flag; the CPU lane honors unlit via
+    // gltf_mat_to_sw3d and every other GPU material stage honors it). The
+    // branch sits AFTER the EMI multiply (emv rides the unlit path - emission
+    // is not a light) and BEFORE the OCC sample (the unlit path keeps NO
+    // ambient term to occlude - the fs_mesh "early return sits before the ao
+    // computation" parity). NEUTRALITY: the DEFAULT module state (unlit off -
+    // g_3d_mat_unlit = 0 -> mu[15] = 0.0) NEVER reaches this branch, so the
+    // default-state render is byte-identical by construction; MatU rides the
+    // shared g_3d_matub buffer uploaded UNCONDITIONALLY per draw (mu[15] =
+    // unlit) - ZERO binding/layout/upload growth (the R178 hostmrtfull
+    // WGSL-only pattern). WITNESS: scripts/host-depth-check.sh SECTION UBP.
+    "    if (matu.unlit > 0.5) {\n"
+    "        return vec4f(alb + emv, 1.0);\n"
+    "    }\n"
     // Arc C deepening part 41 (OCC slot consumption): the occlusion texel
     // scales the AMBIENT floor only (ao = 1 + (oct.r - 1) * occ_strength - the
     // part-40 stride-32 PCF op order verbatim; the direct-Lambert term stays
     // UNOCCLUDED, the glTF occlusion-affects-global-illumination convention).
-    // The sample sits BEFORE the tap loop so the multiplied ao rides EVERY path
-    // (the stage has NO early return). ARC C DEEPENING PART 42 (the gated uv1
+    // The sample sits AFTER the part-52 unlit branch (the unlit path never
+    // reaches it - the fs_mesh parity above); on every LIT path it still sits
+    // BEFORE the tap loop so the multiplied ao rides EVERY path. ARC C
+    // DEEPENING PART 42 (the gated uv1
     // OCC sampling minimal slice): the sample coordinate rides the UvcU
     // occ_uv1 flag - select(i.uv, i.uv1, uvc.occ_uv1 > 0.5) (the main lane's
     // fs_mesh_pbr_uv1 vocabulary verbatim): flag 0 (the DEFAULT - every
@@ -9902,8 +9950,9 @@ static const char kMesh3dCascUv1Wgsl[] =
     // NEUTRALITY MEASURED via the full-suite pre/post byte-diff). NON-WHITE
     // factors now TINT the base color - output-changing BY DESIGN (the
     // SECTION MCAF witness + the re-pinned MCU3/MCOS2/MCOE6 pins: the
-    // casc-vs-binuv1 factor asymmetry CLOSES). metallic/roughness/cam*/unlit
-    // stay IGNORED here.
+    // casc-vs-binuv1 factor asymmetry CLOSES). metallic/roughness/cam* stay
+    // IGNORED here; unlit JOINED the stage in Arc C deepening part 52 (the
+    // unlit-bypass branch in the fragment body below - the fs_mesh mirror).
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
@@ -10003,8 +10052,9 @@ static const char kMesh3dCascUv1Wgsl[] =
     // Arc C deepening part 38 (EMI slot consumption): the emission factor
     // triplet x the EMI slot texel (the part-36 stride-32 cascade op order
     // verbatim - ONE sample feeds all three channels; the sample sits BEFORE
-    // the shadow block so the multiplied emv rides EVERY path - the stage has
-    // NO early return). ARC C DEEPENING PART 44 (the gated uv1 EMI sampling -
+    // the part-52 unlit branch AND the shadow block so the multiplied emv
+    // rides EVERY path INCLUDING the unlit one - emission is not a light, the
+    // fs_mesh convention). ARC C DEEPENING PART 44 (the gated uv1 EMI sampling -
     // the SU3 contract question answered EXTEND): the sample coordinate rides
     // the UvcU emi_uv1 flag - select(i.uv, i.uv1, uvc.emi_uv1 > 0.5) (the
     // R171 pcf_uv1 vocabulary verbatim): flag 0 (the DEFAULT - every
@@ -10016,12 +10066,33 @@ static const char kMesh3dCascUv1Wgsl[] =
     // factors reduce emv to 0.0 (the neutrality mechanism above).
     "    let emt = textureSample(emi_tex, emi_samp, select(i.uv, i.uv1, uvc.emi_uv1 > 0.5));\n"
     "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
+    // Arc C deepening part 52 (UNLIT BYPASS - the fs_mesh round-134 unlit branch
+    // mirrored onto the mesh-lane shadow stages): the KHR_materials_unlit flag
+    // returns albedo-term + emission DIRECTLY, bypassing the lighting term AND
+    // the shadow modulation entirely (the sw3d lane's unlit contract + the
+    // fs_mesh semantics mirrored - these shadow stages were the LAST
+    // material-consumers ignoring the flag; the CPU lane honors unlit via
+    // gltf_mat_to_sw3d and every other GPU material stage honors it). The
+    // branch sits AFTER the EMI multiply (emv rides the unlit path - emission
+    // is not a light) and BEFORE the OCC sample (the unlit path keeps NO
+    // ambient term to occlude - the fs_mesh "early return sits before the ao
+    // computation" parity). NEUTRALITY: the DEFAULT module state (unlit off -
+    // g_3d_mat_unlit = 0 -> mu[15] = 0.0) NEVER reaches this branch, so the
+    // default-state render is byte-identical by construction; MatU rides the
+    // shared g_3d_matub buffer uploaded UNCONDITIONALLY per draw (mu[15] =
+    // unlit) - ZERO binding/layout/upload growth (the R178 hostmrtfull
+    // WGSL-only pattern). WITNESS: scripts/host-depth-check.sh SECTION UBP.
+    "    if (matu.unlit > 0.5) {\n"
+    "        return vec4f(alb + emv, 1.0);\n"
+    "    }\n"
     // Arc C deepening part 41 (OCC slot consumption): the occlusion texel
     // scales the AMBIENT floor only (ao = 1 + (oct.r - 1) * occ_strength - the
     // part-39 stride-32 cascade op order verbatim; the direct-Lambert term
     // stays UNOCCLUDED, the glTF occlusion-affects-global-illumination
-    // convention). The sample sits BEFORE the shadow block so the multiplied
-    // ao rides EVERY path (the stage has NO early return). ARC C DEEPENING
+    // convention). The sample sits AFTER the part-52 unlit branch (the unlit
+    // path never reaches it - the fs_mesh parity above); on every LIT path it
+    // still sits BEFORE the shadow block so the multiplied ao rides EVERY
+    // path. ARC C DEEPENING
     // PART 43 (the gated uv1 OCC sampling siblings): the sample coordinate
     // rides the UvcU occ_uv1 flag - select(i.uv, i.uv1, uvc.occ_uv1 > 0.5)
     // (the R171 pcf_uv1 vocabulary verbatim): flag 0 (the DEFAULT - every
@@ -11579,7 +11650,9 @@ static const char kMesh3dCascadeWgsl[] =
     // via the full-suite pre/post byte-diff). NON-WHITE factors now TINT the
     // base color - output-changing BY DESIGN (the SECTION MCAF witness +
     // the re-pinned MCE3/MCOE6-style pins: the casc/pcf-vs-binary factor
-    // asymmetry CLOSES). metallic/roughness/cam*/unlit stay IGNORED here.
+    // asymmetry CLOSES). metallic/roughness/cam* stay IGNORED here; unlit
+    // JOINED the stage in Arc C deepening part 52 (the unlit-bypass branch in
+    // the fragment body below - the fs_mesh mirror).
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
     "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
@@ -11658,20 +11731,42 @@ static const char kMesh3dCascadeWgsl[] =
     "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * albedo.rgb;\n"
     // Arc C deepening part 36 (EMI slot consumption): the emission factor
     // triplet x the EMI slot texel (the fs_mesh op order verbatim - ONE sample
-    // feeds all three channels; the sample sits BEFORE the shadow block so the
-    // multiplied emv rides EVERY path - the stage has NO early return). The
+    // feeds all three channels; the sample sits BEFORE the part-52 unlit branch
+    // AND the shadow block so the multiplied emv rides EVERY path INCLUDING
+    // the unlit one - emission is not a light, the fs_mesh convention). The
     // WHITE-default EMI texel reduces the multiply to emv IEEE-exactly; the
     // zero-default emission factors reduce emv to 0.0 (the neutrality
     // mechanism above).
     "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
     "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
+    // Arc C deepening part 52 (UNLIT BYPASS - the fs_mesh round-134 unlit branch
+    // mirrored onto the mesh-lane shadow stages): the KHR_materials_unlit flag
+    // returns albedo-term + emission DIRECTLY, bypassing the lighting term AND
+    // the shadow modulation entirely (the sw3d lane's unlit contract + the
+    // fs_mesh semantics mirrored - these shadow stages were the LAST
+    // material-consumers ignoring the flag; the CPU lane honors unlit via
+    // gltf_mat_to_sw3d and every other GPU material stage honors it). The
+    // branch sits AFTER the EMI multiply (emv rides the unlit path - emission
+    // is not a light) and BEFORE the OCC sample (the unlit path keeps NO
+    // ambient term to occlude - the fs_mesh "early return sits before the ao
+    // computation" parity). NEUTRALITY: the DEFAULT module state (unlit off -
+    // g_3d_mat_unlit = 0 -> mu[15] = 0.0) NEVER reaches this branch, so the
+    // default-state render is byte-identical by construction; MatU rides the
+    // shared g_3d_matub buffer uploaded UNCONDITIONALLY per draw (mu[15] =
+    // unlit) - ZERO binding/layout/upload growth (the R178 hostmrtfull
+    // WGSL-only pattern). WITNESS: scripts/host-depth-check.sh SECTION UBP.
+    "    if (matu.unlit > 0.5) {\n"
+    "        return vec4f(alb + emv, 1.0);\n"
+    "    }\n"
     // Arc C deepening part 39 (OCC slot consumption): the occlusion texel
     // scales the AMBIENT floor only (ao = 1 + (oct.r - 1) * occ_strength - the
     // fs_mesh op order verbatim; the direct-Lambert term stays UNOCCLUDED, the
     // glTF occlusion-affects-global-illumination convention). The sample sits
-    // BEFORE the shadow block so the multiplied ao rides EVERY path (the stage
-    // has NO early return). The WHITE-default texel reduces ao to 1.0 IEEE-
-    // exactly (the neutrality mechanism documented at the binding table above).
+    // AFTER the part-52 unlit branch (the unlit path never reaches it - the
+    // fs_mesh parity above); on every LIT path it still sits BEFORE the shadow
+    // block so the multiplied ao rides EVERY path. The WHITE-default texel
+    // reduces ao to 1.0 IEEE-exactly (the neutrality mechanism documented at
+    // the binding table above).
     "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"
     "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
     "    let n = normalize(i.nrm);\n"

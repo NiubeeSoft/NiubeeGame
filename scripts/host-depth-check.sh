@@ -3696,6 +3696,15 @@ static void make_slot_mr_split(uint8_t *px) {
     }
 }
 
+/// Arc C deepening part 52 (SECTION UBP): the whole-frame byte-difference
+/// counter (the inline-loop shape every section uses, factored once for the
+/// four-battery unlit-bypass witness).
+static int ubp_diff(const uint8_t *a, const uint8_t *b) {
+    int d = 0;
+    for (size_t k = 0; k < (size_t)W * H * 4; k++) { if (a[k] != b[k]) d++; }
+    return d;
+}
+
 int main(int argc, char **argv) {
     // PRE-CREATION mode (post-round-104 resolution knob): verifies the
     // init-time configuration route - nh3d_shadow_set_resolution_3d BEFORE
@@ -21659,7 +21668,8 @@ int main(int argc, char **argv) {
     // ========================================================================
     // SECTION MRNP (Arc C deepening part 51): MR (kind 0) + NRM (kind 1) SLOT
     // INVISIBILITY ON THE MESH-LANE CASCADE/PCF STAGES + THEIR UV1 SIBLINGS -
-    // THE DEFERRAL WITNESS. Runs LAST (after SKAF). THIS SECTION LANDS NO
+    // THE DEFERRAL WITNESS. Runs after SKAF (part 52's UBP superseded it as
+    // the terminal section). THIS SECTION LANDS NO
     // COMPOSITION - it pins the CURRENT contract that the part-51 assessment
     // assessed and deliberately DEFERRED changing: the mesh-lane cascade/PCF
     // stages (fs_mesh_cascade / fs_mesh_pcf + the fs_mesh_casc_uv1 /
@@ -21872,7 +21882,9 @@ int main(int argc, char **argv) {
     // THE FACTOR PIN: the MIRROR factors (m=1, r=0) - the frames must be
     // BYTE-IDENTICAL (framediff==0): MatU's metallic/roughness fields are
     // INVISIBLE to fs_mesh_cascade (uploaded per draw but read by NO term -
-    // the stage's "metallic/roughness/cam*/unlit stay IGNORED here" record).
+    // the stage's "metallic/roughness/cam* stay IGNORED here" record; part 52
+    // JOINED unlit to this stage via its bypass branch, but every MRNP leg
+    // runs unlit OFF so this pin is unaffected).
     // A factor-composing stage (e.g. a (1-m) diffuse scaling reading 0) shifts
     // the frame -> THIS LEG FIRES.
     CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 1.0f, 0.0f) == 0, "MRNP1 MIRROR factors rc");
@@ -22007,6 +22019,372 @@ int main(int argc, char **argv) {
     CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "MRNP5 cascade off restore rc");
     CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "MRNP5 PCF off restore rc");
     CHECK(nh3d_error_gen() == mrnpgen0, "MRNP error counter unchanged across the whole section");
+
+    // ========================================================================
+    // SECTION UBP (Arc C deepening part 52): UNLIT BYPASS ON THE MESH-LANE
+    // SHADOW STAGES - fs_mesh_pcf / fs_mesh_cascade + the fs_mesh_pcf_uv1 /
+    // fs_mesh_casc_uv1 siblings. Runs LAST (after MRNP). THIS SECTION WITNESSES
+    // THE PART-52 LANDING: the four shadow stages were the LAST material-
+    // consumers ignoring the KHR_materials_unlit flag (the stage records read
+    // "metallic/roughness/cam*/unlit stay IGNORED here" until part 52); the
+    // landing mirrors the fs_mesh round-134 unlit branch onto all four
+    // (WGSL-ONLY - MatU rides the shared g_3d_matub buffer uploaded
+    // UNCONDITIONALLY per draw with mu[15] = unlit on EVERY one of the four
+    // draw paths: nh3d_draw_mesh_slot + the pcf_uv1/casc_uv1 dedicated
+    // helpers - ZERO binding/layout/upload growth, the R178 hostmrtfull
+    // pattern). The branch returns albedo-term + emission DIRECTLY, bypassing
+    // the lighting term AND the shadow modulation entirely (the sw3d lane's
+    // unlit contract + the fs_mesh semantics mirrored; the branch sits AFTER
+    // the EMI multiply - emv rides the unlit path, emission is not a light -
+    // and BEFORE the OCC sample - the unlit path keeps NO ambient term to
+    // occlude, the fs_mesh parity). NEUTRALITY: the DEFAULT module state
+    // (unlit off -> mu[15] = 0.0) NEVER reaches the branch - every standing
+    // witness runs unlit OFF on these stages (verified site-by-site: the MA/
+    // MB/ST/SA unlit carriers draw the main/alpha lanes; the SC/SKQ/SKR/SKS/
+    // BE carriers draw the skinning lane; NO cascade/PCF section arms unlit),
+    // so the whole standing fleet stays byte-identical by construction (the
+    // full-suite pre/post diff MEASURES it).
+    // THE CARRIER (the MCAF/MRNP carrier + the BPX/BCA caster discipline):
+    // the stride-32 add_quad camera-facing quad (normal +Z, zc=-6, half 2.5,
+    // GRAY atlas tile 2 -> btex = 128/255) + the stride-60 uv1 twin WITH
+    // VALID TANGENTS (tan=(1,0,0,w=+1); uv1 -> the GRAY atlas region; the
+    // MRNP4 carrier verbatim) + the CASTER quad (center (0,0,-3), half 0.35 -
+    // BETWEEN the eye (z=24, the documented convention) and the receiver plane
+    // z=-6; light (0,0,1) casts STRAIGHT DOWN, the footprint spans world x/y
+    // in [-0.35,0.35] on the receiver plane). THE ORACLE ARITHMETIC: white
+    // albedo + zero emission + white-default OCC (ao=1) + light (0,0,1) ->
+    // lam = 1.0 EXACT + ambient 0.5 -> k = ao*ambient + (1-ambient)*lam = 1.0
+    // EXACT on the LIT path, so the lit frame reads c = alb * sh: the DEEP-
+    // SHADOW probe (32,32 - world x ~ 0.05, the footprint edge 0.35 away vs
+    // the PCF r=2 kernel half-window 0.0625 -> ALL taps inside; the cascade
+    // single-tap reads the same footprint) lands sh = 0 -> (0,0,0) EXACTLY;
+    // the DEEP-LIT probe (50,32 - world x ~ 2.0, on the quad, far outside the
+    // footprint) lands sh = 1 -> (128,128,128) EXACTLY. Under UNLIT ON the
+    // output is alb + emv = (128,128,128) EXACTLY at BOTH probes - FLAT across
+    // the shadow boundary (the bypass pin). THE DISCRIMINATORS: the lit-vs-
+    // unlit framediff > 0 (the flag is CONSUMED + the caster map IS live on
+    // the lit path); the light-invariance framediff == 0 (two unit lights,
+    // lam 1.0 vs 0.0 - byte-identical under unlit: the lighting term is
+    // bypassed); the map-irrelevance framediff == 0 (the caster-map frame vs
+    // the cleared-map frame under unlit - byte-identical: the shadow-map
+    // content never reaches the unlit output); the determinism framediff == 0;
+    // the EMI-survival leg (emission 0.2 -> emv = 0.2 rides the unlit path ->
+    // 128/255 + 1/5 = 895/1275 -> (179,179,179) EXACTLY - the exact-rational
+    // sum, f32 margin ~1e-5 bytes: a branch misplaced ABOVE the EMI multiply
+    // would read 128 and fire this leg). THE UV1 LEGS' REDUCTION (the MRNP4
+    // rationale mirrored): the branch text is VERBATIM identical on all four
+    // stages and the factor/slot fields ride the SAME MatU struct, so the uv1
+    // legs pin the stage-SPECIFIC risk - the gated btex block feeding alb
+    // BEFORE the branch + the select() slot coordinates - via the oracle +
+    // consumption + map-irrelevance + determinism legs (the light-invariance
+    // + EMI legs are stage-independent and stay on the stride-32 batteries).
+    // Schedule: UBP0 hygiene (counter baseline + gi passthrough + the light/
+    // bias/volume/eye reset to the BPX convention + the FULL default material/
+    // routing state + ALL FOUR slot kinds cleared + the knobs defensively OFF +
+    // the standing atlas re-upload + the neutral-sampler rebuild trigger);
+    // UBP1 stride-32 PCF (the seven-leg battery); UBP2 stride-32 CASCADE (the
+    // same battery over the cascade_render caster pass); UBP3 the uv1 siblings
+    // (the reduced batteries over the valid-tangent carrier - cascade-ON
+    // admission lands fs_mesh_casc_uv1, PCF-ON lands fs_mesh_pcf_uv1, the
+    // MRNP4 routings); UBP4 terminal hygiene. TEETH (mutation checks, fired +
+    // reverted during the arc - recorded here per the house discipline):
+    // (A) the part-52 branch DELETED from fs_mesh_pcf ONLY -> UBP1's unlit
+    // legs fire (the deep-shadow probe reads the lit 0, the consumption
+    // framediff collapses to 0) WHILE UBP2/UBP3 stay GREEN (the per-stage
+    // gating); revert -> green. (B) the branch deleted from fs_mesh_cascade
+    // ONLY -> UBP2 fires, UBP1/UBP3 stay GREEN; revert -> green. (C) the
+    // branch CONDITION inverted on fs_mesh_casc_uv1 (> 0.5 -> > 1.5, never
+    // fires) -> UBP3's casc-uv1 legs fire while the stride-32 batteries stay
+    // GREEN (the condition-mutation crux); revert -> green. All mutations
+    // reverted; the tree returns byte-identical after each (count-asserted
+    // slice-scoped edits throughout). WIN/LINUX STATUS: NONE - internal-only
+    // (no public symbol/signature changes; host.m/host_linux.c/host_win.c/
+    // host.blood/package.blood carry NO change - the part-17..51 finding
+    // generalized).
+    // ========================================================================
+
+    // UBP0. hygiene (the MRNP0 shape + the BPX0 atlas restore): counter
+    // baseline + gi passthrough + the light/bias/volume/eye reset (the BPX
+    // documented convention: half 8 / near 8 / far 40 / eye 24) + the FULL
+    // default material/routing state + ALL FOUR slot kinds cleared to the
+    // white default + the cascade/PCF/MRT/USER knobs defensively OFF +
+    // base_tex_uv1 explicitly OFF + the slot uv1 routes clear + the STANDING
+    // atlas re-uploaded (the BE0 restore precedent - whatever atlas state the
+    // preceding sections left, tile 2/18 must read GRAY for the carrier) +
+    // the neutral CLAMP+LINEAR sampler rebuild trigger.
+    int ubpgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float ubplA[3] = { 0.0f, 0.0f, 1.0f };   // lam = 1.0 EXACT (+Z normals)
+    static float ubplB[3] = { 0.6f, 0.8f, 0.0f };   // unit; lam = 0 EXACT (z = 0)
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "UBP0 volume reset rc");
+    CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "UBP0 eye distance reset rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "UBP0 bias default restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "UBP0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "UBP0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "UBP0 unlit OFF rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "UBP0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "UBP0 alpha default rc");
+    CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "UBP0 occ strength default rc");
+    CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "UBP0 nrm scale default rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "UBP0 MR slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "UBP0 NRM slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "UBP0 OCC slot clear rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "UBP0 EMI slot clear rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "UBP0 PCF off defensive rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "UBP0 cascade off defensive rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "UBP0 MRT off defensive rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "UBP0 USER off defensive rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "UBP0 base_tex_uv1 OFF rc");
+    CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "UBP0 MR route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "UBP0 NRM route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "UBP0 OCC route clear rc");
+    CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "UBP0 EMI route clear rc");
+    static uint8_t ubpatl[256 * 256 * 4];
+    make_atlas(ubpatl);
+    CHECK(nh_upload_atlas(ubpatl, 256, 256) == 1, "UBP0 atlas restore upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "UBP0 atlas-sampler rebuild trigger rc");
+    // The shadow light set LAST among the shadow setters (it clears the maps -
+    // the BPX0 ordering discipline; no caster renders until UBP1).
+    CHECK(nh3d_shadow_set_light_3d(ubplA) == 0, "UBP0 shadow all-lit reset rc");
+
+    // The carrier geometry: the stride-32 receiver (the MCAF/MRNP carrier
+    // verbatim) + the stride-60 uv1 twin (the MRNP4 carrier verbatim) + the
+    // caster quad (the BPX/BCA discipline at the deeper receiver plane).
+    // Fresh ubp* names: collision-scanned zero over the ubp prefix repo-wide
+    // before the first run.
+    static float ubpverts[4 * 8];
+    static uint16_t ubpidxz[6];
+    add_quad(ubpverts, ubpidxz, 0, 0, -6.0f, 2.5f, 2);
+    const uint64_t ubpoff[1] = { 0 }, ubpn[1] = { 4 };
+    const uint64_t ubpio[1] = { 0 }, ubpin[1] = { 6 };
+    static float ubpvp[16];
+    perspective(ubpvp, 1.0471976f, 1.0f, 0.1f, 100.0f);   // the standing 60-degree VP
+    static float ubpuv1verts[4 * 15];
+    static uint16_t ubpuidx[6] = { 0, 1, 2, 0, 2, 3 };
+    {
+        static const float xs[4] = { -2.5f, 2.5f, 2.5f, -2.5f };
+        static const float ys[4] = { -2.5f, -2.5f, 2.5f, 2.5f };
+        static const float u0s[4] = { 0.0625f, 0.1875f, 0.1875f, 0.0625f };
+        static const float v0s[4] = { 0.0625f, 0.0625f, 0.1875f, 0.1875f };
+        static const float u1s[4] = { 0.25f, 0.375f, 0.375f, 0.25f };
+        static const float v1s[4] = { 0.25f, 0.25f, 0.375f, 0.375f };
+        for (int k = 0; k < 4; k++) {
+            float *p = ubpuv1verts + k * 15;
+            p[0] = xs[k]; p[1] = ys[k]; p[2] = -6.0f;
+            p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;               // nrm +Z
+            p[6] = u0s[k]; p[7] = v0s[k];                         // uv0 (unused: base route ON -> uv1)
+            p[8] = 1.0f; p[9] = 0.0f; p[10] = 0.0f;               // tan (1,0,0) - VALID (+X, perp to +Z)
+            p[11] = 1.0f;                                         // tan_w = +1 (handedness)
+            p[12] = u1s[k]; p[13] = v1s[k];                       // uv1 -> GRAY atlas region
+            p[14] = 1.0f;                                         // presence flag
+        }
+    }
+    // The caster: center (0,0,-3), half 0.35, z=-3 (BETWEEN the eye z=24 and
+    // the receiver plane z=-6); stride-32 (pos3 nrm3 uv2 - the shadow pass is
+    // depth-only, the UVs inert).
+    static float ubpcst[4 * 8];
+    static uint16_t ubpcidx[6];
+    add_quad_at(ubpcst, ubpcidx, 0, 0, 0.0f, 0.0f, -3.0f, 0.35f, 0);
+    const uint64_t ubpvo[1] = { 0 }, ubpvN[1] = { 4 };
+    const uint64_t ubpcio[1] = { 0 }, ubpcin[1] = { 6 };
+
+    // The render+composite+copy cycle macros (the MRNP_FRAME32/60 discipline
+    // over the two draw entries; the light is a PARAMETER - the light-
+    // invariance leg swaps it per draw; ambient 0.5 fixed).
+    #define UBP_F32(label, frame, lt) \
+        do { \
+            CHECK(nh3d_draw_mesh_list_3d(ubpverts, 4, ubpidxz, 6, ubpoff, ubpn, ubpio, ubpin, 1, ubpvp, (lt), 0.5f, 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+    #define UBP_F60(label, frame, lt) \
+        do { \
+            CHECK(nh_draw_mesh_uv1_3d(ubpuv1verts, 4, ubpuidx, 6, ubpvp, (lt), 0.5f, 1) == 0, label " draw rc"); \
+            CHECK(nh_composite() == 0, label " composite"); \
+            CHECK(nh_copy_pixels((frame), (size_t)(W * H * 4)) == 0, label " copy"); \
+        } while (0)
+
+    // ---- UBP1. STRIDE-32 PCF: the seven-leg battery. ----
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "UBP1 PCF ON r=2 rc");
+    CHECK(nh3d_shadow_render_3d(ubpcst, 4, ubpcidx, 6, ubpvo, ubpvN, ubpcio, ubpcin, 1, 1) == 0,
+          "UBP1 caster shadow render rc");
+    static uint8_t ubpa1[W * H * 4], ubpa2[W * H * 4], ubpa3[W * H * 4], ubpa4[W * H * 4];
+    // L1: the LIT reference (unlit OFF) - the deep-shadow probe reads the
+    // caster's sh=0 and the deep-lit probe reads sh=1 (the map IS live + the
+    // stage consumes it).
+    UBP_F32("UBP1-lit", ubpa1, ubplA);
+    CHECK(UPXC(ubpa1, 32, 32, 2) == 0 && UPXC(ubpa1, 32, 32, 1) == 0 && UPXC(ubpa1, 32, 32, 0) == 0,
+          "UBP1 lit deep-shadow oracle: (0,0,0) EXACTLY (sh=0 kills the lit term - the caster map IS live)");
+    CHECK(UPXC(ubpa1, 50, 32, 2) == 128 && UPXC(ubpa1, 50, 32, 1) == 128 && UPXC(ubpa1, 50, 32, 0) == 128,
+          "UBP1 lit deep-lit oracle: (128,128,128) EXACTLY (alb x k x sh - k=1.0 EXACT)");
+    // L2: the UNLIT BYPASS - flat alb at BOTH probes (the shadow boundary
+    // invisible: the lighting term AND the shadow modulation bypassed).
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "UBP1 unlit on rc");
+    UBP_F32("UBP1-unlit", ubpa2, ubplA);
+    CHECK(UPXC(ubpa2, 32, 32, 2) == 128 && UPXC(ubpa2, 32, 32, 1) == 128 && UPXC(ubpa2, 32, 32, 0) == 128,
+          "UBP1 unlit deep-shadow pixel FLAT (128,128,128) EXACTLY (alb + emv - the shadow modulation BYPASSED)");
+    CHECK(UPXC(ubpa2, 50, 32, 2) == 128 && UPXC(ubpa2, 50, 32, 1) == 128 && UPXC(ubpa2, 50, 32, 0) == 128,
+          "UBP1 unlit deep-lit pixel (128,128,128) EXACTLY (flat across the boundary)");
+    // L3: FLAG CONSUMED - the lit frame DIFFERS from the unlit frame.
+    int ubpd1 = ubp_diff(ubpa1, ubpa2);
+    printf("[hdcheck] UBP1 lit-vs-unlit framediff=%d\n", ubpd1);
+    CHECK(ubpd1 > 0, "UBP1 FLAG CONSUMED: the unlit frame differs from the lit frame (the bypass is real, not a dead-render artifact)");
+    // L4: LIGHT-DIRECTION INVARIANCE - a second unit light (lam=0) under
+    // unlit ON: byte-identical (the lighting term bypassed).
+    UBP_F32("UBP1-unlitLB", ubpa3, ubplB);
+    int ubpd2 = ubp_diff(ubpa2, ubpa3);
+    printf("[hdcheck] UBP1 light-invariance framediff=%d\n", ubpd2);
+    CHECK(ubpd2 == 0, "UBP1 unlit LIGHT-DIRECTION INVARIANCE (byte-identical across lights lam=1.0 vs lam=0)");
+    // L5: MAP-CONTENT IRRELEVANCE - the caster map cleared (all-lit), unlit
+    // ON redrawn: byte-identical to the caster-map unlit frame (the shadow-map
+    // content never reaches the unlit output).
+    CHECK(nh3d_shadow_set_light_3d(ubplA) == 0, "UBP1 map clear rc (light setter invalidates)");
+    UBP_F32("UBP1-unlitclr", ubpa4, ubplA);
+    int ubpd3 = ubp_diff(ubpa2, ubpa4);
+    printf("[hdcheck] UBP1 map-irrelevance framediff=%d\n", ubpd3);
+    CHECK(ubpd3 == 0, "UBP1 unlit MAP-CONTENT IRRELEVANCE (caster-map vs cleared-map frames BYTE-IDENTICAL - the shadow bypass is total)");
+    // L6: DETERMINISM - the cleared-state unlit frame re-rendered: byte-identical.
+    UBP_F32("UBP1-det", ubpa3, ubplA);
+    int ubpd4 = ubp_diff(ubpa4, ubpa3);
+    printf("[hdcheck] UBP1 determinism framediff=%d\n", ubpd4);
+    CHECK(ubpd4 == 0, "UBP1 determinism: re-render byte-identical");
+    // L7: EMI SURVIVAL - emission 0.2 rides the unlit path (the branch sits
+    // BELOW the EMI multiply): 128/255 + 1/5 = 895/1275 -> (179,179,179)
+    // EXACTLY (a branch misplaced above the EMI multiply reads 128).
+    CHECK(nh3d_set_material_emission_3d(0.2f, 0.2f, 0.2f) == 0, "UBP1 emission 0.2 rc");
+    UBP_F32("UBP1-emi", ubpa1, ubplA);
+    CHECK(UPXC(ubpa1, 32, 32, 2) == 179 && UPXC(ubpa1, 32, 32, 1) == 179 && UPXC(ubpa1, 32, 32, 0) == 179,
+          "UBP1 unlit+EMI (179,179,179) EXACTLY (emv = 0.2 rides the unlit path - emission is not a light)");
+    // UBP1 restore.
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "UBP1 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "UBP1 unlit off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "UBP1 PCF off restore rc");
+
+    // ---- UBP2. STRIDE-32 CASCADE: the same seven-leg battery over the
+    // cascade_render caster pass (the caster lands in BOTH range maps - the
+    // BCA discipline; the receiver at view distance 30 hard-selects RANGE 1).
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "UBP2 cascade ON rc");
+    CHECK(nh3d_shadow_cascade_render_3d(ubpcst, 4, ubpcidx, 6, ubpvo, ubpvN, ubpcio, ubpcin, 1, 1) == 0,
+          "UBP2 caster cascade render rc");
+    static uint8_t ubpb1[W * H * 4], ubpb2[W * H * 4], ubpb3[W * H * 4], ubpb4[W * H * 4];
+    UBP_F32("UBP2-lit", ubpb1, ubplA);
+    CHECK(UPXC(ubpb1, 32, 32, 2) == 0 && UPXC(ubpb1, 32, 32, 1) == 0 && UPXC(ubpb1, 32, 32, 0) == 0,
+          "UBP2 lit deep-shadow oracle: (0,0,0) EXACTLY (the cascade single-tap reads sh=0 in the footprint)");
+    CHECK(UPXC(ubpb1, 50, 32, 2) == 128 && UPXC(ubpb1, 50, 32, 1) == 128 && UPXC(ubpb1, 50, 32, 0) == 128,
+          "UBP2 lit deep-lit oracle: (128,128,128) EXACTLY (alb x k x sh - k=1.0 EXACT)");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "UBP2 unlit on rc");
+    UBP_F32("UBP2-unlit", ubpb2, ubplA);
+    CHECK(UPXC(ubpb2, 32, 32, 2) == 128 && UPXC(ubpb2, 32, 32, 1) == 128 && UPXC(ubpb2, 32, 32, 0) == 128,
+          "UBP2 unlit deep-shadow pixel FLAT (128,128,128) EXACTLY (alb + emv - the cascade shadow modulation BYPASSED)");
+    CHECK(UPXC(ubpb2, 50, 32, 2) == 128 && UPXC(ubpb2, 50, 32, 1) == 128 && UPXC(ubpb2, 50, 32, 0) == 128,
+          "UBP2 unlit deep-lit pixel (128,128,128) EXACTLY (flat across the boundary)");
+    int ubpd5 = ubp_diff(ubpb1, ubpb2);
+    printf("[hdcheck] UBP2 lit-vs-unlit framediff=%d\n", ubpd5);
+    CHECK(ubpd5 > 0, "UBP2 FLAG CONSUMED: the unlit frame differs from the lit frame");
+    UBP_F32("UBP2-unlitLB", ubpb3, ubplB);
+    int ubpd6 = ubp_diff(ubpb2, ubpb3);
+    printf("[hdcheck] UBP2 light-invariance framediff=%d\n", ubpd6);
+    CHECK(ubpd6 == 0, "UBP2 unlit LIGHT-DIRECTION INVARIANCE (byte-identical across lights)");
+    CHECK(nh3d_shadow_set_light_3d(ubplA) == 0, "UBP2 map clear rc (light setter invalidates)");
+    UBP_F32("UBP2-unlitclr", ubpb4, ubplA);
+    int ubpd7 = ubp_diff(ubpb2, ubpb4);
+    printf("[hdcheck] UBP2 map-irrelevance framediff=%d\n", ubpd7);
+    CHECK(ubpd7 == 0, "UBP2 unlit MAP-CONTENT IRRELEVANCE (caster-map vs cleared-map frames BYTE-IDENTICAL - the invalidation policy extends to the live cascade textures)");
+    UBP_F32("UBP2-det", ubpb3, ubplA);
+    int ubpd8 = ubp_diff(ubpb4, ubpb3);
+    printf("[hdcheck] UBP2 determinism framediff=%d\n", ubpd8);
+    CHECK(ubpd8 == 0, "UBP2 determinism: re-render byte-identical");
+    CHECK(nh3d_set_material_emission_3d(0.2f, 0.2f, 0.2f) == 0, "UBP2 emission 0.2 rc");
+    UBP_F32("UBP2-emi", ubpb1, ubplA);
+    CHECK(UPXC(ubpb1, 32, 32, 2) == 179 && UPXC(ubpb1, 32, 32, 1) == 179 && UPXC(ubpb1, 32, 32, 0) == 179,
+          "UBP2 unlit+EMI (179,179,179) EXACTLY (emv rides the unlit path)");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "UBP2 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "UBP2 unlit off restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "UBP2 cascade off restore rc");
+
+    // ---- UBP3. THE UV1 SIBLINGS: the reduced batteries over the valid-tangent
+    // carrier (base route ON -> btex samples uv1 = the GRAY atlas region; the
+    // cascade-ON admission lands fs_mesh_casc_uv1, the PCF-ON admission lands
+    // fs_mesh_pcf_uv1 - the MRNP4 routings). The stage-specific risk pinned
+    // here: the gated btex block feeds alb BEFORE the branch + the select()
+    // slot coordinates ride uv1 - the oracle/consumption/map-irrelevance/
+    // determinism legs cover them (the reduction rationale: the header record).
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "UBP3 base route ON rc");
+    // UBP3a. CASCADE-uv1 (the cascade admission FIRST - the MRNP4 order).
+    CHECK(nh3d_shadow_set_cascade_3d(1, 0.5f) == 0, "UBP3a cascade ON rc");
+    CHECK(nh3d_shadow_cascade_render_3d(ubpcst, 4, ubpcidx, 6, ubpvo, ubpvN, ubpcio, ubpcin, 1, 1) == 0,
+          "UBP3a caster cascade render rc");
+    static uint8_t ubpc1[W * H * 4], ubpc2[W * H * 4], ubpc3[W * H * 4];
+    UBP_F60("UBP3a-lit", ubpc1, ubplA);
+    CHECK(UPXC(ubpc1, 32, 32, 2) == 0 && UPXC(ubpc1, 32, 32, 1) == 0 && UPXC(ubpc1, 32, 32, 0) == 0,
+          "UBP3a lit deep-shadow oracle: (0,0,0) EXACTLY (the casc-uv1 composition consumes the cascade map)");
+    CHECK(UPXC(ubpc1, 50, 32, 2) == 128 && UPXC(ubpc1, 50, 32, 1) == 128 && UPXC(ubpc1, 50, 32, 0) == 128,
+          "UBP3a lit deep-lit oracle: (128,128,128) EXACTLY (btex via uv1 = GRAY; k=1.0 EXACT)");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "UBP3a unlit on rc");
+    UBP_F60("UBP3a-unlit", ubpc2, ubplA);
+    CHECK(UPXC(ubpc2, 32, 32, 2) == 128 && UPXC(ubpc2, 32, 32, 1) == 128 && UPXC(ubpc2, 32, 32, 0) == 128,
+          "UBP3a unlit deep-shadow pixel FLAT (128,128,128) EXACTLY (the gated btex feeds alb; the cascade shadow BYPASSED)");
+    int ubpd9 = ubp_diff(ubpc1, ubpc2);
+    printf("[hdcheck] UBP3a lit-vs-unlit framediff=%d\n", ubpd9);
+    CHECK(ubpd9 > 0, "UBP3a FLAG CONSUMED on fs_mesh_casc_uv1");
+    CHECK(nh3d_shadow_set_light_3d(ubplA) == 0, "UBP3a map clear rc");
+    UBP_F60("UBP3a-unlitclr", ubpc3, ubplA);
+    int ubpd10 = ubp_diff(ubpc2, ubpc3);
+    printf("[hdcheck] UBP3a map-irrelevance framediff=%d\n", ubpd10);
+    CHECK(ubpd10 == 0, "UBP3a unlit MAP-CONTENT IRRELEVANCE (byte-identical)");
+    UBP_F60("UBP3a-det", ubpc1, ubplA);
+    int ubpd11 = ubp_diff(ubpc3, ubpc1);
+    printf("[hdcheck] UBP3a determinism framediff=%d\n", ubpd11);
+    CHECK(ubpd11 == 0, "UBP3a determinism: re-render byte-identical");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "UBP3a unlit off restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "UBP3a cascade off restore rc");
+    // UBP3b. PCF-uv1 (the PCF admission; the BINARY map re-rendered fresh -
+    // UBP1's L5 cleared it and UBP2/UBP3a's passes touched only the cascade
+    // range maps, so the caster must land again for the lit oracle).
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.0f) == 0, "UBP3b PCF ON rc");
+    CHECK(nh3d_shadow_render_3d(ubpcst, 4, ubpcidx, 6, ubpvo, ubpvN, ubpcio, ubpcin, 1, 1) == 0,
+          "UBP3b caster shadow render rc");
+    static uint8_t ubpf1[W * H * 4], ubpf2[W * H * 4], ubpf3[W * H * 4];
+    UBP_F60("UBP3b-lit", ubpf1, ubplA);
+    CHECK(UPXC(ubpf1, 32, 32, 2) == 0 && UPXC(ubpf1, 32, 32, 1) == 0 && UPXC(ubpf1, 32, 32, 0) == 0,
+          "UBP3b lit deep-shadow oracle: (0,0,0) EXACTLY (the pcf-uv1 composition consumes the binary map; the r=2 kernel straddles nothing at the probes)");
+    CHECK(UPXC(ubpf1, 50, 32, 2) == 128 && UPXC(ubpf1, 50, 32, 1) == 128 && UPXC(ubpf1, 50, 32, 0) == 128,
+          "UBP3b lit deep-lit oracle: (128,128,128) EXACTLY (btex via uv1 = GRAY; k=1.0 EXACT)");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "UBP3b unlit on rc");
+    UBP_F60("UBP3b-unlit", ubpf2, ubplA);
+    CHECK(UPXC(ubpf2, 32, 32, 2) == 128 && UPXC(ubpf2, 32, 32, 1) == 128 && UPXC(ubpf2, 32, 32, 0) == 128,
+          "UBP3b unlit deep-shadow pixel FLAT (128,128,128) EXACTLY (the PCF tap loop BYPASSED)");
+    int ubpd12 = ubp_diff(ubpf1, ubpf2);
+    printf("[hdcheck] UBP3b lit-vs-unlit framediff=%d\n", ubpd12);
+    CHECK(ubpd12 > 0, "UBP3b FLAG CONSUMED on fs_mesh_pcf_uv1");
+    CHECK(nh3d_shadow_set_light_3d(ubplA) == 0, "UBP3b map clear rc");
+    UBP_F60("UBP3b-unlitclr", ubpf3, ubplA);
+    int ubpd13 = ubp_diff(ubpf2, ubpf3);
+    printf("[hdcheck] UBP3b map-irrelevance framediff=%d\n", ubpd13);
+    CHECK(ubpd13 == 0, "UBP3b unlit MAP-CONTENT IRRELEVANCE (byte-identical)");
+    UBP_F60("UBP3b-det", ubpf1, ubplA);
+    int ubpd14 = ubp_diff(ubpf3, ubpf1);
+    printf("[hdcheck] UBP3b determinism framediff=%d\n", ubpd14);
+    CHECK(ubpd14 == 0, "UBP3b determinism: re-render byte-identical");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "UBP3b unlit off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "UBP3b PCF off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "UBP3b base route OFF restore rc");
+
+    // ---- UBP4. TERMINAL HYGIENE: the material/knob/base-route defaults back
+    // + ALL FOUR slot kinds cleared + the maps all-lit + the counter STILL at
+    // the UBP0 baseline.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "UBP4 material defaults restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "UBP4 emission zero restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "UBP4 unlit off restore rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "UBP4 base_tex_uv1 OFF restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(3) == 0, "UBP4 EMI clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(2) == 0, "UBP4 OCC clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(0) == 0, "UBP4 MR clear restore rc");
+    CHECK(nh3d_clear_slot_texture_3d(1) == 0, "UBP4 NRM clear restore rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "UBP4 cascade off restore rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 2.0f) == 0, "UBP4 PCF off restore rc");
+    CHECK(nh3d_shadow_set_light_3d(ubplA) == 0, "UBP4 shadow all-lit restore rc");
+    CHECK(nh3d_error_gen() == ubpgen0, "UBP error counter unchanged across the whole section");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

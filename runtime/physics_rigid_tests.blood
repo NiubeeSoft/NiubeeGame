@@ -7367,8 +7367,9 @@ fn rbt_motor_hold_world() -> RigidWorld {
 }
 
 /// Motor-wake world builder (grounded box + world hinge through its center;
-/// the motor is enabled by the witness AFTER settling - no disable API exists,
-/// so the pre-motor state is built motor-less).
+/// the motor is enabled by the witness AFTER settling - this witness predates
+/// rigid_disable_hinge_motor (the hygiene arc landed it since), so the
+/// pre-motor state is built motor-less).
 fn rbt_motor_wake_world() -> RigidWorld {
     let w = rigid_world_new()
     rigid_set_ground(mut w, 0.0f32)
@@ -7405,6 +7406,189 @@ test "rigid: motor wakes its island - a settled jointed body rouses when its mot
     // The control (no motor) stays asleep through the same step.
     rigid_step(mut wc, dt, g)
     assert wc.bodies[0].sleeping
+}
+
+// ------------------------------------------------- hygiene-arc motor disable ---
+
+/// Motor-disable release world builder (the R134 hold scene: horizontal arm,
+/// world pivot at the origin, target-0 force-100 hold motor; called once per
+/// twin).
+fn rbt_disable_release_world() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert rigid_set_hinge_motor(mut w, 0u64, 0.0f32, 100.0f32)
+    return w
+}
+
+test "rigid: motor disable releases a hold - the airborne hinge falls under gravity once the brake is cut (disable stops the DRIVE, not the state)" {
+    // Horizontal arm (2 m, g=-20) held frozen by a target-0 force-100 hold
+    // motor (the R134 hold scene). The hold phase pins the frozen state; then
+    // rigid_disable_hinge_motor cuts the brake and the body FALLS - the drive
+    // stops but the state does NOT rewind (no momentum erasure: the hinge
+    // coincidence rows carry the radial load, gravity's tangential torque
+    // accelerates the arm down; measured alpha ~ m*g*d/I_pivot ~ 9.9 rad/s^2
+    // at release).
+    let w = rbt_disable_release_world()
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let th0 = std.f32.atan2(w.bodies[0].pos.x, -w.bodies[0].pos.y)
+    // Hold phase: 120 ticks frozen (the R134 hold contract).
+    let t = 0u64
+    let max_drift = 0.0f32
+    while t < 120u64 {
+        rigid_step(mut w, dt, g)
+        let b = w.bodies[0]
+        let th = std.f32.atan2(b.pos.x, -b.pos.y)
+        let drift = std.f32.abs(th - th0)
+        if drift > max_drift { max_drift = drift }
+        t = t + 1u64
+    }
+    assert max_drift < 0.002f32
+    // Cut the brake: both motor fields zero (the never-motored bit-identity
+    // is pinned separately in the gates test below).
+    assert rigid_disable_hinge_motor(mut w, 0u64)
+    assert w.joints[0].motor_force == 0.0f32
+    assert w.joints[0].motor_speed == 0.0f32
+    // Fall phase: 30 ticks of free swing - the angle must move well past any
+    // hold residual and the angular rate must build negative (the fall
+    // direction under this scene's convention; measured ~ -3 to -5 rad/s).
+    let t2 = 0u64
+    while t2 < 30u64 {
+        rigid_step(mut w, dt, g)
+        t2 = t2 + 1u64
+    }
+    let b = w.bodies[0]
+    let th = std.f32.atan2(b.pos.x, -b.pos.y)
+    assert th < th0 - 0.5f32
+    assert b.ang_vel.z < -1.0f32
+    // Determinism twin: the identical hold -> disable -> fall sequence stays
+    // bit-identical EVERY step across two fresh worlds (the disable lands at
+    // the same tick in both).
+    let ta = rbt_disable_release_world()
+    let tb = rbt_disable_release_world()
+    let t3 = 0u64
+    while t3 < 150u64 {
+        rigid_step(mut ta, dt, g)
+        rigid_step(mut tb, dt, g)
+        if t3 == 119u64 {
+            assert rigid_disable_hinge_motor(mut ta, 0u64)
+            assert rigid_disable_hinge_motor(mut tb, 0u64)
+        }
+        assert rigid_states_equal(ta, tb)
+        t3 = t3 + 1u64
+    }
+}
+
+/// Motor-disable equilibrium world builder (STABLE-equilibrium hang: the box
+/// sits DIRECTLY below its world pivot - center of mass straight down along
+/// the rod, zero gravity torque; the hinge coincidence rows carry the radial
+/// load. Called once per twin; the witness enables/disables the motor).
+fn rbt_disable_equilibrium_world() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, -2.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    return w
+}
+
+test "rigid: motor disable restores sleep eligibility - a driven-frozen body never sleeps while motored and sleeps again once the motor is cut (R22 exclusion lifts)" {
+    // Face 1 (driven): the hold motor makes the joint an ACTIVE DRIVE - the
+    // B13 wake keeps the island awake every step AND the R22 joint-lane
+    // exclusion (mmask: motor_force > 0) blocks sleep qualification, so the
+    // contact-less body NEVER sleeps (150 ticks). The control world (motor
+    // never enabled) rides the ordinary joint lane and sleeps on schedule.
+    // Face 2 (disabled): cutting the motor clears mmask - the drive wake goes
+    // quiet, the joint-lane qualification returns, and the frozen body matures
+    // its timer and SLEEPS within the hysteresis window (RIGID_SLEEP_TICKS=8
+    // substeps; measured single-digit ticks).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let w = rbt_disable_equilibrium_world()
+    let wc = rbt_disable_equilibrium_world()
+    assert rigid_set_hinge_motor(mut w, 0u64, 0.0f32, 100.0f32)
+    let t = 0u64
+    while t < 150u64 {
+        rigid_step(mut w, dt, g)
+        rigid_step(mut wc, dt, g)
+        assert !w.bodies[0].sleeping
+        t = t + 1u64
+    }
+    assert wc.bodies[0].sleeping
+    // Face 2: cut the motor - the body must sleep within 300 more ticks.
+    assert rigid_disable_hinge_motor(mut w, 0u64)
+    let t2 = 0u64
+    let slept_after_disable = false
+    while t2 < 300u64 {
+        rigid_step(mut w, dt, g)
+        if w.bodies[0].sleeping { slept_after_disable = true }
+        t2 = t2 + 1u64
+    }
+    assert slept_after_disable
+    // Determinism twin: the identical enable -> disable sequence stays
+    // bit-identical EVERY step across two fresh worlds (both disable at the
+    // same tick and both reach the sleeping transition identically).
+    let ta = rbt_disable_equilibrium_world()
+    let tb = rbt_disable_equilibrium_world()
+    assert rigid_set_hinge_motor(mut ta, 0u64, 0.0f32, 100.0f32)
+    assert rigid_set_hinge_motor(mut tb, 0u64, 0.0f32, 100.0f32)
+    let t3 = 0u64
+    while t3 < 450u64 {
+        rigid_step(mut ta, dt, g)
+        rigid_step(mut tb, dt, g)
+        if t3 == 149u64 {
+            assert rigid_disable_hinge_motor(mut ta, 0u64)
+            assert rigid_disable_hinge_motor(mut tb, 0u64)
+        }
+        assert rigid_states_equal(ta, tb)
+        t3 = t3 + 1u64
+    }
+    assert ta.bodies[0].sleeping && tb.bodies[0].sleeping
+}
+
+test "rigid: motor disable fail-closed gates, idempotence, and never-motored bit-identity" {
+    // Kind gates: only HINGES carry motors (rigid_set_hinge_motor refuses
+    // every other kind), so the disable refuses every non-hinge joint too.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(2.0f32, 3.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 3u64, v3(4.0f32, 3.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 4u64, v3(6.0f32, 3.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 5u64, v3(8.0f32, 3.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 6u64, v3(10.0f32, 3.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Joint insertion order: 0=hinge, 1=distance, 2=ball, 3=fixed, 4=prismatic.
+    assert rigid_add_hinge_joint(mut w, 1u64, 2u64, v3(1.0f32, 3.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert rigid_add_distance_joint(mut w, 2u64, 3u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), 2.0f32)
+    assert rigid_add_ball_joint(mut w, 3u64, 4u64, v3(0.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_fixed_joint(mut w, 4u64, 5u64, v3(0.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_prismatic_joint(mut w, 5u64, 6u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    // Out-of-range index refused.
+    assert !rigid_disable_hinge_motor(mut w, 9u64)
+    // Non-hinge kinds refused (all four).
+    assert !rigid_disable_hinge_motor(mut w, 1u64)
+    assert !rigid_disable_hinge_motor(mut w, 2u64)
+    assert !rigid_disable_hinge_motor(mut w, 3u64)
+    assert !rigid_disable_hinge_motor(mut w, 4u64)
+    // Never-motored hinge: a valid NO-OP success; idempotent on repeat.
+    assert rigid_disable_hinge_motor(mut w, 0u64)
+    assert rigid_disable_hinge_motor(mut w, 0u64)
+    // Bit-identity: enable -> disable returns the world BIT-IDENTICALLY to a
+    // never-motored twin (rigid_states_equal covers the motor lanes AND the
+    // full 6-slot lam accumulator - element-wise, never folded).
+    let wa = rbt_disable_bitid_world()
+    assert rigid_set_hinge_motor(mut wa, 0u64, 3.0f32, 50.0f32)
+    assert rigid_disable_hinge_motor(mut wa, 0u64)
+    let wb = rbt_disable_bitid_world()
+    assert rigid_states_equal(wa, wb)
+}
+
+/// Motor-disable bit-identity world builder (a bare motored-capable hinge;
+/// called once for the enable/disable arm and once for the never-motored
+/// control arm).
+fn rbt_disable_bitid_world() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    return w
 }
 
 // ------------------------------------------------- R134 hinge-with-contact ---

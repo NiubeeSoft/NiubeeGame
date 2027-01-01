@@ -2624,6 +2624,18 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
     }
     // Neutralize the composite ambient floor (see the header note).
     niubee.host.NiubeeRenderLight.nh_set_gi(1.0f32)
+    // Arc A part 52 (MIPMAP PRODUCTION ROUTING - ASSESSED, DELIBERATELY
+    // SINGLE-LEVEL HERE): this main-scene upload STAYS on the single-level
+    // nh_upload_atlas entry. Measured this arc: routing it through
+    // gdm_upload_tex (the routed entry the standard asset bridges ride) makes
+    // the GD2 scene MINIFY - the base-sam-neutral witness fires
+    // (clear-framediff 0 -> 972) because the scene's LOD > 0 lets the two
+    // sampler states select different levels. The standard asset bridges'
+    // quads sit at ~0.94 texels/px (LOD ~= 0.09 -> level 0 stays selected ->
+    // byte-identical, measured); THIS scene does not. Routing it would need a
+    // conscious witness re-pin (the base-sam family's neutrality pin is the
+    // scene's sampler-invariance claim) - a future arc's decision, not a
+    // silent render change. See the gdm_upload_tex doc.
     let up = niubee.host.NiubeeRenderTex.nh_upload_atlas(t.rgba.view_of(), t.w.to_i32(), t.h.to_i32())
     gdg_say("[gdg] upload=${up}\n")?
     if up <= 0 {
@@ -4257,6 +4269,57 @@ fn gdm_set_mat(ar: f32, ag: f32, ab: f32, met: f32, rgh: f32, er: f32, eg: f32, 
     }
     let r4 = niubee.host.NiubeeDepth3d.nh3d_set_material_alpha_3d(alpha)
     return r4
+}
+
+/// Arc A deepening part 52 (MIPMAP PRODUCTION ROUTING): concatenate one
+/// imported texture's level 0 + its GENERATED chain (GltfTex.mips, levels
+/// 1..N) into the nh_upload_atlas_mips payload - descending-dimension order
+/// (the GltfTex.mips convention the R156/R157 witnesses pin; the exact-size
+/// validation the core enforces). EXTRACT-FIRST: the concatenation lives here
+/// ONCE so every routed bridge rides ONE call statement (the resolver-budget
+/// discipline - the gdm_deg_oracle/gdm_tv_nrm_sam precedent).
+fn gdm_tex_chain(t: niubee.runtime.GltfTex) -> Vec<u8> {
+    let pay = Vec.new<u8>()
+    let i = 0u64
+    while i < t.rgba.len() {
+        pay.push(t.rgba[i])
+        i = i + 1u64
+    }
+    let mi = 0u64
+    while mi < t.mips.len() {
+        let m = t.mips[mi]
+        let k = 0u64
+        while k < m.rgba.len() {
+            pay.push(m.rgba[k])
+            k = k + 1u64
+        }
+        mi = mi + 1u64
+    }
+    return pay
+}
+
+/// Arc A deepening part 52 (MIPMAP PRODUCTION ROUTING): the STANDARD
+/// asset-bridge upload entry. Routes an imported texture's generated chain
+/// into the host lane via nh_upload_atlas_mips (level 0 + levels 1..N in ONE
+/// multi-level texture - the R155 import-side artifact finally crossing the
+/// FFI boundary on the PRODUCTION path), falling back to the UNCHANGED
+/// single-level nh_upload_atlas when the chain is EMPTY (dimension-1 sources
+/// / hand-built records). ORDERING: like both entries, this replaces the
+/// atlas view WITHOUT a bind-group rebuild - each bridge follows with its
+/// rebuild-forcing sampler set (the documented discipline). SAMPLER
+/// NEUTRALITY: whether the new levels are SAMPLED is the sampler pair's
+/// business - mipmapFilter is inert on single-level textures, and
+/// across-level selection only moves off level 0 under genuine minification
+/// (the demo bridges' quads sit at ~0.94 texels/px -> LOD ~= 0.09 -> level 0
+/// stays selected; the routed renders stay byte-identical, measured by
+/// scripts/gltf-demo-check.sh).
+fn gdm_upload_tex(t: niubee.runtime.GltfTex) -> i32 needs { niubee.host.NiubeeRenderTex } {
+    if t.mips.len() == 0u64 {
+        return niubee.host.NiubeeRenderTex.nh_upload_atlas(t.rgba.view_of(), t.w.to_i32(), t.h.to_i32())
+    }
+    let pay = gdm_tex_chain(t)
+    let nl = t.mips.len() + 1u64
+    return niubee.host.NiubeeRenderTex.nh_upload_atlas_mips(pay.view_of(), t.w.to_i32(), t.h.to_i32(), nl.to_i32())
 }
 
 /// Arc C part 12: UNORM byte encode (clamp [0,1] + round-to-nearest - the
