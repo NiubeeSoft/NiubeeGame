@@ -13,6 +13,12 @@
 // The null backend deliberately has NO consumer thread: frames_played stays 0
 // and underruns only moves via direct ring unit tests (spec section 5 Layer 1).
 //
+// W2 UPDATE: the first REAL device (macOS CoreAudio AUHAL, audio_coreaudio.m)
+// now registers into the registry below and drives nh_audio_device_consume from
+// its render callback - the engine's first C-side device thread (O-7). This TU
+// gained the dedicated ring lock + atomic consumption counters for that path;
+// the null backend is unchanged (still silent, still no consumer thread).
+//
 // Error-code doctrine (D3, fail-closed, never traps): every failure path
 // returns a non-zero code diagnosable via the monotonic counters; nothing
 // here ever crashes or aborts.
@@ -25,11 +31,20 @@
 // BEFORE these bindings froze; the reference pattern in host.blood is the
 // existing nh_gamepad_axes / nh3d_compute_skin_uv1_3d (uint64_t nv) pair.
 //
-// Locking: one global mutex/SRWLOCK guards ALL state below (device state,
-// ring, capture tap, counters, registry). W1 is effectively single-threaded
-// (no device thread exists yet); the lock is the v1 synchronization carried
-// forward from D2/D9 so W2's device thread plugs in without rework. Condvar
-// wakeup is deferred to W2 (it is only meaningful with a consumer thread).
+// Locking (W2-updated): TWO locks. The global mutex/SRWLOCK g_lock guards the
+// device state machine, capture tap, push-side counters and registry. A
+// SECOND dedicated ring lock guards ONLY the SPSC ring's head/tail/count
+// mutations, and is the ONLY lock the W2+ device-thread consumption path
+// (nh_audio_device_consume) may take - never g_lock. That separation is the
+// deadlock-class fix: the control thread holds g_lock across a backend close
+// (AudioOutputUnitStop waits for an in-flight render callback), so a callback
+// that ever waited on g_lock would deadlock; the ring lock is held only for
+// the bounded memcpy inside ring pop/push, so Stop always completes. Lock
+// order is always g_lock -> ring lock, never the reverse. The consumption
+// counters (frames_played, underruns) gain a concurrent writer in W2 and are
+// accessed atomically everywhere (device-side increments AND diagnostic
+// loads). Condvar wakeup remains unnecessary: the device thread is pull-driven
+// by the platform's own real-time callback (CoreAudio AUHAL render proc).
 
 #ifndef NH_AUDIO_COMMON_H
 #define NH_AUDIO_COMMON_H
@@ -104,6 +119,23 @@ uint64_t nh_audio_captured(float *dst, uint64_t max);
 // 0; W2's device thread owns the real accounting). Refused (UINT64_MAX) when
 // closed. This is how Layer 1 simulates a consumer without any thread.
 uint64_t nh_audio_test_drain(float *dst, uint64_t max);
+
+// ---- Production consumption entry (W2+ device threads) --------------------
+
+// Drain up to max frames from the LIVE ring into dst for a real device
+// callback thread (W2+: the CoreAudio AUHAL render callback IS the C-owned
+// consumer thread, D1/D9/O-7). Semantics identical to nh_audio_ring_pop
+// (short reads zero-fill the remainder with EXACT silence, D2), but this is
+// the PRODUCTION path: it moves frames_played (+take) and underruns (+one
+// event per short pop) ATOMICALLY, because the caller runs on the device
+// thread CONCURRENTLY with the control thread.
+//
+// Locking contract (the W2 deadlock-class fix): takes ONLY the dedicated
+// ring lock - NEVER g_lock. Never blocks on anything the control thread can
+// hold across a backend stop, never allocates. Safe to call from a
+// real-time audio callback.
+// Refused (UINT64_MAX) when the device is closed or dst/max are invalid.
+uint64_t nh_audio_device_consume(float *dst, uint64_t max);
 
 // ---- Backend registry (D7 explicit selection; Q-8 reserved names) --------
 

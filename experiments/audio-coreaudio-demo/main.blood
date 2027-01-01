@@ -1,0 +1,222 @@
+namespace audio.coreaudio.demo
+
+// HOST-COMPLETION arc 1 wave W2 (r212 design spec section 5 Layer 3 + section
+// 6 W2): the AUDIBLE-TONE consumer proof - the engine's FIRST REAL DEVICE.
+// Chains the demonstrated kernel contract (aud_render_frame, the SOLE advancer
+// per D6) through the new "coreaudio" backend (AUHAL, registered into the W1
+// registry by audio_coreaudio.m's load-time constructor) and pins the Layer-3
+// acceptance programmatically:
+//   - null-parity: the SAME sub-capacity push schedule through "null" and
+//     "coreaudio" yields IDENTICAL push-side counters (frames_pushed,
+//     overruns) - the backend swap changes only the consumption side;
+//   - the real-device run: open coreaudio @48 kHz, pre-fill the ring, then
+//     push a kernel-rendered 440 Hz looping tone paced at EXACT real time
+//     (std.perf.now_ns(), the OQ-1-proven native monotonic clock) for a
+//     10-second window: frames_played ADVANCES, underruns DELTA == 0 over the
+//     window (the spec's own wording), overruns == 0, device_sr == 48000.
+//
+// AUDIBILITY IS MANUAL: this program proves DELIVERY (the device consumed the
+// frames); whether a human HEARS the tone is checked by ears, never claimed
+// here. Run scripts/audio-coreaudio-check.sh on a macOS box with an output
+// device and listen. LOCAL-ONLY by construction: CI has no macOS runner.
+//
+// Deviation from the W1 demo's R52 double-run twins, recorded honestly: a
+// hardware run is timing-nondeterministic by nature (device clock vs wall
+// clock), so twin runs would compare two different physical moments, not two
+// executions of one schedule. The deterministic parity phase below carries
+// the identity duty instead (identical kernel schedules, identical push-side
+// counters across backends).
+
+const AC_SR: u64 = 48000u64
+const AC_DT: f32 = 0.0625f32          // dyadic: dt*sr = 3000 exactly in f32
+const AC_FRAME_N: u64 = 3000u64       // AC_DT * AC_SR
+const AC_TICKS: u64 = 160u64          // 160 x 62.5 ms = 10 s window
+const AC_TOTAL: u64 = 480000u64       // AC_TICKS * AC_FRAME_N
+const AC_PRE_TICKS: u64 = 4u64        // pre-fill burst: 4 ticks = 12000 frames (< 16384 ring)
+const AC_BUF_FRAMES: u64 = 16384u64   // open-time ring size (pow2, ~341 ms @ 48 kHz)
+const AC_PAR_TICKS: u64 = 4u64        // parity phase: 4 ticks = 12000 frames (< ring cap)
+const AC_PAR_TOTAL: u64 = 12000u64    // AC_PAR_TICKS * AC_FRAME_N
+const AC_TICK_NS: u64 = 62_500_000u64 // 62.5 ms in ns (dyadic-exact)
+const AC_BUFFER_NS: u64 = 125_000_000u64 // standing-buffer lead: 6000 frames = 125 ms
+const AC_MIN_PLAYED: u64 = 400000u64  // substantial-consumption floor over the window
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Busy-wait until the monotonic clock reaches deadline_ns. The loop condition
+/// reads the OQ-1-proven native intrinsic every iteration, so it cannot be
+/// hoisted; spin accumulates the iterations (kept as the return value so the
+/// workload is observably non-eliminable).
+fn ac_wait_until(deadline_ns: u64) -> u64 {
+    let spin = 0u64
+    while std.perf.now_ns() < deadline_ns {
+        spin = spin + 1u64
+    }
+    return spin
+}
+
+/// Build the audible world: one LOOPING player with a steady 440 Hz synth
+/// voice (freq0 == freq1 -> constant pitch; the round-61 phase-accumulation
+/// fix makes this a true sine). Shared shape between the parity legs.
+fn ac_build_world(seconds: f32) -> niubee.runtime.AudioWorld {
+    let w = niubee.runtime.aud_world_new(niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), AC_SR)
+    let tone = niubee.runtime.synth_voice(440.0f32, 440.0f32, seconds, AC_SR.to_u32(), false)
+    assert niubee.runtime.aud_add_player(mut w, 1u64, niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, true)
+    assert niubee.runtime.aud_set_stream(mut w, 1u64, tone.view_of())
+    assert niubee.runtime.aud_play(mut w, 1u64)
+    return w
+}
+
+/// Parity phase: render the SAME deterministic kernel schedule twice (two
+/// independent worlds) and push it through "null" then "coreaudio"; the
+/// push-side counters must be IDENTICAL. Sub-capacity by construction (12000
+/// < 16384), so both backends accept everything regardless of drain timing -
+/// a long-schedule parity is impossible because null has no consumer (its
+/// ring fills and drops while the real backend drains; that divergence IS the
+/// consumption-side difference this witness isolates). Returns (parity,
+/// pushed_null, pushed_ca, ov_null, ov_ca).
+fn ac_parity() -> (u64, u64, u64, u64, u64) needs { niubee.host.NiubeeAudio } {
+    let parity = 1u64
+
+    // Leg 1: null.
+    if niubee.host.NiubeeAudio.nh_audio_open(AC_SR.to_u32(), 1u32, AC_BUF_FRAMES.to_u32(), .Some(c"null")) != 0i32 {
+        return (0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let w_null = ac_build_world(0.25f32)
+    let t = 0u64
+    while t < AC_PAR_TICKS {
+        let fr = niubee.runtime.aud_render_frame(mut w_null, AC_DT)
+        if fr.len() != AC_FRAME_N { parity = 0u64 }
+        let rc = niubee.host.NiubeeAudio.nh_audio_push(fr.view_of(), fr.len())
+        if rc != AC_FRAME_N.to_i64().to_i32() { parity = 0u64 }
+        t = t + 1u64
+    }
+    let pushed_null = niubee.host.NiubeeAudio.nh_audio_frames_pushed()
+    let ov_null = niubee.host.NiubeeAudio.nh_audio_overruns()
+    niubee.host.NiubeeAudio.nh_audio_close()
+
+    // Leg 2: coreaudio (the real device drains concurrently; the sub-capacity
+    // schedule accepts fully either way).
+    if niubee.host.NiubeeAudio.nh_audio_open(AC_SR.to_u32(), 1u32, AC_BUF_FRAMES.to_u32(), .Some(c"coreaudio")) != 0i32 {
+        return (0u64, pushed_null, 0u64, ov_null, 0u64)
+    }
+    let w_ca = ac_build_world(0.25f32)
+    let t2 = 0u64
+    while t2 < AC_PAR_TICKS {
+        let fr = niubee.runtime.aud_render_frame(mut w_ca, AC_DT)
+        if fr.len() != AC_FRAME_N { parity = 0u64 }
+        let rc = niubee.host.NiubeeAudio.nh_audio_push(fr.view_of(), fr.len())
+        if rc != AC_FRAME_N.to_i64().to_i32() { parity = 0u64 }
+        t2 = t2 + 1u64
+    }
+    let pushed_ca = niubee.host.NiubeeAudio.nh_audio_frames_pushed()
+    let ov_ca = niubee.host.NiubeeAudio.nh_audio_overruns()
+    niubee.host.NiubeeAudio.nh_audio_close()
+
+    // The parity witnesses themselves.
+    if pushed_null != AC_PAR_TOTAL { parity = 0u64 }
+    if pushed_ca != pushed_null { parity = 0u64 }
+    if ov_null != ov_ca { parity = 0u64 }
+    if ov_null != 0u64 { parity = 0u64 }
+    return (parity, pushed_null, pushed_ca, ov_null, ov_ca)
+}
+
+/// The audible real-device run: open coreaudio, pre-fill, then push a
+/// kernel-rendered 440 Hz loop paced at exact real time for the 10 s window.
+/// Returns (dev, sr_flag, adv, win, played_mid, played_end, und0, und_window).
+fn ac_run_device() -> (u64, u64, u64, u64, u64, u64, u64, u64) needs { niubee.host.NiubeeAudio } {
+    let dev = 1u64
+    let sr_flag = 1u64
+    let adv = 1u64
+    let win = 1u64
+
+    let rc = niubee.host.NiubeeAudio.nh_audio_open(AC_SR.to_u32(), 1u32, AC_BUF_FRAMES.to_u32(), .Some(c"coreaudio"))
+    if rc != 0i32 {
+        // No usable device on THIS box (or CoreAudio refused): honest red.
+        // The game-side doctrine is "continue silent" (D3), but a verification
+        // demo must report the failure, not hide it.
+        return (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    if niubee.host.NiubeeAudio.nh_audio_device_sr() != AC_SR.to_u32() { sr_flag = 0u64 }
+
+    let w = ac_build_world(2.0f32) // 2 s stream, looping player -> seamless 10 s tone
+    let t0 = std.perf.now_ns()
+    let played_mid = 0u64
+    let und0 = 0u64
+    let tick = 0u64
+    while tick < AC_TICKS {
+        let fr = niubee.runtime.aud_render_frame(mut w, AC_DT)
+        if fr.len() != AC_FRAME_N { dev = 0u64 }
+        let rc2 = niubee.host.NiubeeAudio.nh_audio_push(fr.view_of(), fr.len())
+        if rc2 != AC_FRAME_N.to_i64().to_i32() { dev = 0u64 }
+        if tick == AC_PRE_TICKS {
+            // Underrun baseline AFTER the pre-fill burst, BEFORE the window
+            // proper: the spec's Layer-3 wording is "underruns == 0 OVER a
+            // 10-second window", so the window delta is the pinned quantity;
+            // startup events (device started inside open) are observed and
+            // reported, never hidden.
+            und0 = niubee.host.NiubeeAudio.nh_audio_underruns()
+        }
+        // Pre-fill burst: the first AC_PRE_TICKS frames land immediately
+        // (12000 < 16384 ring capacity). Paced ticks then keep a STANDING
+        // BUFFER of AC_BUFFER_NS (6000 frames = 125 ms) between push and
+        // consumption: tick k's chunk belongs at t0+(k+1)*62.5ms - 125ms, so
+        // the ring level holds ~6000 frames throughout the window and any
+        // single-tick jitter below 125 ms cannot drain it (the W2 lesson:
+        // deadlines measured from t0 WITHOUT the buffer lead eat the pre-fill
+        // as margin and leave the ring at level ~0 - observed as underruns).
+        if tick >= AC_PRE_TICKS {
+            let _spin = ac_wait_until(t0 + (tick + 1u64) * AC_TICK_NS - AC_BUFFER_NS)
+        }
+        if tick == 80u64 {
+            // Mid-window consumption sample (device clock vs wall clock).
+            played_mid = niubee.host.NiubeeAudio.nh_audio_frames_played()
+        }
+        tick = tick + 1u64
+    }
+
+    let played_end = niubee.host.NiubeeAudio.nh_audio_frames_played()
+    let pushed_end = niubee.host.NiubeeAudio.nh_audio_frames_pushed()
+    let und_end = niubee.host.NiubeeAudio.nh_audio_underruns()
+    let und_window = und_end - und0
+
+    // Advancing witness: mid-window sample positive, end beyond it, and a
+    // substantial floor (the window is 10 s at 48 kHz = 480000 frames; the
+    // pre-fill buffer means consumption trails pushing by <= ring capacity).
+    if played_mid == 0u64 { adv = 0u64 }
+    if played_end <= played_mid { adv = 0u64 }
+    if played_end < AC_MIN_PLAYED { adv = 0u64 }
+    // Window witness: zero underrun delta, zero overruns, every push accepted.
+    if und_window != 0u64 { win = 0u64 }
+    if niubee.host.NiubeeAudio.nh_audio_overruns() != 0u64 { win = 0u64 }
+    if pushed_end != AC_TOTAL { win = 0u64 }
+
+    niubee.host.NiubeeAudio.nh_audio_close()
+    return (dev, sr_flag, adv, win, played_mid, played_end, und0, und_window)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Entry points cannot list extern host services in needs; provide them
+    // here (the compute-demo/mrt-demo precedent).
+    provide { niubee.host.NiubeeAudio } {
+        run()?
+    }
+}
+
+fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeAudio } fails { std.sys.IoError } {
+    let (parity, pn, pc, on, oc) = ac_parity()
+    say("[audca] parity=$parity pushed_null=$pn pushed_ca=$pc ov_null=$on ov_ca=$oc\n")?
+
+    let (dev, sr_flag, adv, win, pmid, pend, und0, undw) = ac_run_device()
+    say("[audca] dev=$dev sr=$sr_flag adv=$adv win=$win\n")?
+    say("[audca] detail played_mid=$pmid played_end=$pend startup_underruns=$und0 underruns_window=$undw\n")?
+    say("[audca] AUDIBILITY=MANUAL (human ears; the pins above prove DELIVERY only)\n")?
+    let ok = parity == 1u64 && dev == 1u64 && sr_flag == 1u64 &&
+             adv == 1u64 && win == 1u64
+    if ok { say("[audca] checks green\n")? }
+    if !ok { say("[audca] checks FAILED\n")? }
+    0u8
+}
