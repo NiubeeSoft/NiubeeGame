@@ -1,0 +1,302 @@
+namespace niubee.net
+
+// Peer state machine Layer-1 tests (host-completion arc 2, wave W1; design-spec-net-transport-
+// b1.md §5). Pure, deterministic, zero sockets: the machine is a function of its inputs, so
+// every witness here is an element-wise pin of the seq-reorder convergence, the refuse-not-
+// silent matrix (duplicate / cap / stale / out-of-order-tick), the wasm-web-proven gating
+// (warmup window, stall-until-all-peers, OR-merge), the D5 timeout idle-fill + resync flag,
+// and the post-heal reset re-anchor. The clock enters only as explicit now_ns arguments.
+
+test "net-peer: join matrix - fresh, duplicate, full, sentinel" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let c: NtlPeerConn = ntl_peer_new(0u64, 2u64, 1000u64)
+        assert c.slots.len() == NTLC_MAX_PEERS
+        assert c.warmup_until == 2u64
+        assert c.exec_tick == 0u64
+        assert !c.resync_pending
+        // Eight distinct joins claim the fixed table.
+        let i: u64 = 1u64
+        while i <= NTLC_MAX_PEERS {
+            assert ntl_peer_join(mut c, i * 10u64, 0u64)
+            i = i + 1u64
+        }
+        // The ninth refuses (cap), a duplicate refuses, the sentinel refuses.
+        assert !ntl_peer_join(mut c, 999u64, 0u64)
+        assert !ntl_peer_join(mut c, 10u64, 0u64)
+        assert !ntl_peer_join(mut c, NTLC_NO_PEER, 0u64)
+        // Zero mutation on refusals: the table still holds exactly the eight joins.
+        let joined_count: u64 = 0u64
+        let j: u64 = 0u64
+        while j < c.slots.len() {
+            if c.slots[j].peer_id != NTLC_NO_PEER { joined_count = joined_count + 1u64 }
+            j = j + 1u64
+        }
+        assert joined_count == NTLC_MAX_PEERS
+    }
+}
+
+test "net-peer: seq watermark anchors at the MATCH_START base" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // The W1 stream-anchor fix: joining with base 7 means the sender's NEXT frame
+        // carries seq 7; anything below refuses as a duplicate.
+        let c: NtlPeerConn = ntl_peer_new(0u64, 2u64, 1000u64)
+        assert ntl_peer_join(mut c, 1u64, 7u64)
+        assert c.slots[0].next_seq == 7u64
+        // A pre-anchor frame (seq 6) refuses without mutating.
+        assert !ntl_peer_offer(mut c, 1u64, 6u64, 2u64, 11u64)
+        assert c.slots[0].word_ticks.len() == 0u64
+        // The anchored frame delivers.
+        assert ntl_peer_offer(mut c, 1u64, 7u64, 2u64, 11u64)
+        assert c.slots[0].word_ticks.len() == 1u64
+        assert c.slots[0].word_ticks[0] == 2u64
+        assert c.slots[0].word_vals[0] == 11u64
+        assert c.slots[0].next_seq == 8u64
+    }
+}
+
+test "net-peer: out-of-order arrival converges under seq reorder" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // The T2 witness shape: frames arrive seq 2,3 BEFORE seq 0,1; the reorder buffer
+        // holds them and the drain delivers the full ascending run once the gap fills.
+        let c: NtlPeerConn = ntl_peer_new(0u64, 2u64, 1000u64)
+        assert ntl_peer_join(mut c, 1u64, 0u64)
+        // Seq 2 (tick 4) and seq 3 (tick 5) arrive first: buffered, nothing delivered.
+        assert ntl_peer_offer(mut c, 1u64, 2u64, 4u64, 22u64)
+        assert ntl_peer_offer(mut c, 1u64, 3u64, 5u64, 33u64)
+        assert c.slots[0].word_ticks.len() == 0u64
+        assert c.slots[0].buf.len() == 2u64
+        // Seq 0 (tick 2) arrives: delivers; the drain stops at the seq-1 gap.
+        assert ntl_peer_offer(mut c, 1u64, 0u64, 2u64, 0u64)
+        assert c.slots[0].word_ticks.len() == 1u64
+        assert c.slots[0].word_ticks[0] == 2u64
+        assert c.slots[0].buf.len() == 2u64
+        // Seq 1 (tick 3) fills the gap: delivers AND drains seq 2,3 - full convergence.
+        assert ntl_peer_offer(mut c, 1u64, 1u64, 3u64, 11u64)
+        assert c.slots[0].buf.len() == 0u64
+        assert c.slots[0].word_ticks.len() == 4u64
+        assert c.slots[0].word_ticks[0] == 2u64
+        assert c.slots[0].word_ticks[1] == 3u64
+        assert c.slots[0].word_ticks[2] == 4u64
+        assert c.slots[0].word_ticks[3] == 5u64
+        assert c.slots[0].word_vals[0] == 0u64
+        assert c.slots[0].word_vals[1] == 11u64
+        assert c.slots[0].word_vals[2] == 22u64
+        assert c.slots[0].word_vals[3] == 33u64
+        assert c.slots[0].next_seq == 4u64
+    }
+}
+
+test "net-peer: duplicate seq refuses with zero mutation" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let c: NtlPeerConn = ntl_peer_new(0u64, 2u64, 1000u64)
+        assert ntl_peer_join(mut c, 1u64, 0u64)
+        assert ntl_peer_offer(mut c, 1u64, 0u64, 2u64, 77u64)
+        // The same seq again (a UDP duplicate) refuses; the map keeps exactly one entry.
+        assert !ntl_peer_offer(mut c, 1u64, 0u64, 3u64, 88u64)
+        assert c.slots[0].word_ticks.len() == 1u64
+        assert c.slots[0].word_vals[0] == 77u64
+        assert c.slots[0].next_seq == 1u64
+        // An older seq also refuses (refuse-not-silent, never overwrite).
+        assert !ntl_peer_offer(mut c, 1u64, 0u64, 4u64, 99u64)
+        assert c.slots[0].word_ticks.len() == 1u64
+    }
+}
+
+test "net-peer: reorder buffer cap refuses the overflow" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let c: NtlPeerConn = ntl_peer_new(0u64, 2u64, 1000u64)
+        assert ntl_peer_join(mut c, 1u64, 0u64)
+        // Fill the buffer to NTLC_REORDER_MAX with out-of-order frames (seq 1..64).
+        let i: u64 = 1u64
+        while i <= NTLC_REORDER_MAX {
+            assert ntl_peer_offer(mut c, 1u64, i, i + 100u64, i)
+            i = i + 1u64
+        }
+        assert c.slots[0].buf.len() == NTLC_REORDER_MAX
+        // The 65th refuses (cap), zero mutation.
+        assert !ntl_peer_offer(mut c, 1u64, NTLC_REORDER_MAX + 1u64, NTLC_REORDER_MAX + 100u64, 0u64)
+        assert c.slots[0].buf.len() == NTLC_REORDER_MAX
+    }
+}
+
+test "net-peer: stale and out-of-order ticks refuse with zero mutation" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let c: NtlPeerConn = ntl_peer_new(0u64, 2u64, 1000u64)
+        assert ntl_peer_join(mut c, 1u64, 0u64)
+        // Strict per-peer tick order: tick 5 delivers, tick 4 (older) refuses.
+        assert ntl_peer_offer(mut c, 1u64, 0u64, 5u64, 55u64)
+        assert !ntl_peer_offer(mut c, 1u64, 1u64, 4u64, 44u64)
+        assert c.slots[0].word_ticks.len() == 1u64
+        assert c.slots[0].word_vals[0] == 55u64
+        // Advance the execution tick past 2 via the warmup window, then a frame for
+        // consumed history (tick 1) refuses as stale.
+        if ntl_peer_take_ready(mut c, 0u64).is_some() && ntl_peer_take_ready(mut c, 1u64).is_some() {
+            assert c.exec_tick == 2u64
+            assert !ntl_peer_offer(mut c, 1u64, 2u64, 1u64, 11u64)
+            assert c.slots[0].word_ticks.len() == 1u64
+        } else {
+            assert false
+        }
+    }
+}
+
+test "net-peer: warmup window is ungated and merges own plus arrived peers" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let c: NtlPeerConn = ntl_peer_new(0u64, 2u64, 1000u64)
+        assert ntl_peer_join(mut c, 1u64, 0u64)
+        // Warmup ticks 0 and 1 (< delay) pass with NO peer words at all.
+        if ntl_peer_take_ready(mut c, 0u64) is Option.Some(lanes0) {
+            assert lanes0.len() == 1u64
+            assert lanes0[0] == NTLC_IDLE_WORD
+        } else {
+            assert false
+        }
+        if ntl_peer_take_ready(mut c, 1u64) is Option.Some(lanes1) {
+            assert lanes1[0] == NTLC_IDLE_WORD
+        } else {
+            assert false
+        }
+        // A peer word that arrived early folds into the warmup merge too.
+        assert ntl_peer_offer(mut c, 1u64, 0u64, 2u64, 5u64)
+        // Steady tick 2 with the peer word present: merged = own(idle) | peer = 5.
+        if ntl_peer_take_ready(mut c, 2u64) is Option.Some(lanes2) {
+            assert lanes2[0] == 5u64
+        } else {
+            assert false
+        }
+    }
+}
+
+test "net-peer: steady gating stalls until every peer word arrives, then OR-merges" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // D=1: tick 0 is warmup, tick 1 onward is steady two-peer gating.
+        let c: NtlPeerConn = ntl_peer_new(0u64, 1u64, 1000u64)
+        assert ntl_peer_join(mut c, 1u64, 0u64)
+        assert ntl_peer_join(mut c, 2u64, 0u64)
+        // Own word for tick 1 and peer words for tick 1.
+        assert ntl_peer_schedule_own(mut c, 1u64, 4u64)
+        assert ntl_peer_offer(mut c, 1u64, 0u64, 1u64, 2u64)
+        // Warmup tick 0 passes ungated (D=1), advancing the execution tick to 1.
+        if ntl_peer_take_ready(mut c, 0u64).is_none() { assert false }
+        // Peer 2 has NOT sent yet: the gate stalls at tick 1 (the T3 witness shape).
+        assert ntl_peer_take_ready(mut c, 1u64).is_none()
+        assert c.exec_tick == 1u64
+        // Peer 2's word arrives: the gate opens and the merge is the bitwise OR.
+        assert ntl_peer_offer(mut c, 2u64, 0u64, 1u64, 1u64)
+        if ntl_peer_take_ready(mut c, 1u64) is Option.Some(lanes) {
+            assert lanes.len() == 1u64
+            assert lanes[0] == 7u64  // 4 | 2 | 1
+        } else {
+            assert false
+        }
+        assert c.exec_tick == 2u64
+    }
+}
+
+test "net-peer: zero joined peers stall steady ticks (peerSeen gate)" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // No peers joined: warmup passes, steady ticks stall (the net-demo peerSeen rule).
+        let c: NtlPeerConn = ntl_peer_new(0u64, 1u64, 1000u64)
+        if ntl_peer_take_ready(mut c, 0u64).is_none() { assert false }
+        assert ntl_peer_take_ready(mut c, 1u64).is_none()
+    }
+}
+
+test "net-peer: timeout idle-fills the stalled tick and raises resync-pending" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let c: NtlPeerConn = ntl_peer_new(0u64, 2u64, 1000u64)
+        assert ntl_peer_join(mut c, 1u64, 0u64)
+        // Reach the steady gate at tick 2 with the peer word missing: stall.
+        if ntl_peer_take_ready(mut c, 0u64).is_none() { assert false }
+        if ntl_peer_take_ready(mut c, 1u64).is_none() { assert false }
+        assert ntl_peer_take_ready(mut c, 2u64).is_none()
+        // Anchor the stall at t=500; the horizon is 500 + 1000 = 1500.
+        assert ntl_peer_note_stall(mut c, 2u64, 500u64)
+        assert !ntl_peer_note_stall(mut c, 2u64, 700u64)  // idempotent on the same tick
+        assert c.stall_since_ns == 500u64
+        // Before the horizon: no fire, zero mutation.
+        assert ntl_peer_timeout(mut c, 1499u64).is_none()
+        assert !c.resync_pending
+        // At the horizon: fire - idle-fill the missing tick, raise the flag.
+        if ntl_peer_timeout(mut c, 1500u64) is Option.Some(t) {
+            assert t == 2u64
+        } else {
+            assert false
+        }
+        assert c.resync_pending
+        assert !c.stall_active
+        // The slot now holds the idle word for tick 2 and the gate opens on it.
+        assert c.slots[0].word_ticks.len() == 1u64
+        assert c.slots[0].word_ticks[0] == 2u64
+        assert c.slots[0].word_vals[0] == NTLC_IDLE_WORD
+        if ntl_peer_take_ready(mut c, 2u64) is Option.Some(lanes) {
+            assert lanes[0] == NTLC_IDLE_WORD
+        } else {
+            assert false
+        }
+        // A late REAL word for the consumed tick refuses (duplicate check beats the hole).
+        assert !ntl_peer_offer(mut c, 1u64, 0u64, 2u64, 99u64)
+        assert c.slots[0].word_vals[0] == NTLC_IDLE_WORD
+    }
+}
+
+test "net-peer: reset re-anchors maps, watermarks and the warmup window" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let c: NtlPeerConn = ntl_peer_new(0u64, 2u64, 1000u64)
+        assert ntl_peer_join(mut c, 1u64, 0u64)
+        // Build history: own words 2..6, peer words 2..6, execution tick 7.
+        let i: u64 = 2u64
+        while i < 7u64 {
+            assert ntl_peer_schedule_own(mut c, i, i)
+            assert ntl_peer_offer(mut c, 1u64, i - 2u64, i, i * 10u64)
+            if ntl_peer_take_ready(mut c, i - 2u64).is_none() { assert false }
+            i = i + 1u64
+        }
+        assert c.exec_tick == 5u64
+        assert c.slots[0].word_ticks.len() == 5u64
+        // Heal at anchor 4: everything at or above 4 truncates away.
+        assert ntl_peer_reset(mut c, 4u64)
+        assert c.exec_tick == 4u64
+        assert c.warmup_until == 6u64
+        assert !c.resync_pending
+        assert c.own_ticks.len() == 2u64
+        assert c.own_ticks[0] == 2u64
+        assert c.own_ticks[1] == 3u64
+        assert c.slots[0].word_ticks.len() == 2u64
+        assert c.slots[0].word_ticks[0] == 2u64
+        assert c.slots[0].word_ticks[1] == 3u64
+        // The seq watermark re-bases past the highest seen seq (4): stale frames refuse.
+        assert c.slots[0].next_seq == 5u64
+        assert !ntl_peer_offer(mut c, 1u64, 4u64, 9u64, 1u64)
+        // Warmup re-arms: tick 4 passes ungated; steady tick 6 stalls (words truncated).
+        if ntl_peer_take_ready(mut c, 4u64).is_none() { assert false }
+        if ntl_peer_take_ready(mut c, 5u64).is_none() { assert false }
+        assert ntl_peer_take_ready(mut c, 6u64).is_none()
+    }
+}
+
+test "net-peer: own-word scheduling refuses stale, duplicate and descending ticks" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let c: NtlPeerConn = ntl_peer_new(0u64, 2u64, 1000u64)
+        // Tick 0 is at/below the execution tick: stale refusal.
+        assert !ntl_peer_schedule_own(mut c, 0u64, 1u64)
+        // Ascending schedule works.
+        assert ntl_peer_schedule_own(mut c, 2u64, 22u64)
+        assert ntl_peer_schedule_own(mut c, 3u64, 33u64)
+        // Duplicate and descending ticks refuse (zero mutation).
+        assert !ntl_peer_schedule_own(mut c, 3u64, 99u64)
+        assert !ntl_peer_schedule_own(mut c, 2u64, 99u64)
+        assert c.own_ticks.len() == 2u64
+        assert c.own_vals[0] == 22u64
+        assert c.own_vals[1] == 33u64
+    }
+}
+
+test "net-peer: unknown peer offers refuse without mutation" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let c: NtlPeerConn = ntl_peer_new(0u64, 2u64, 1000u64)
+        assert !ntl_peer_offer(mut c, 42u64, 0u64, 2u64, 1u64)
+        assert c.slots[0].word_ticks.len() == 0u64
+        assert c.exec_tick == 0u64
+    }
+}

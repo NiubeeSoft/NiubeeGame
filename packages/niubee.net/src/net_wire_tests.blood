@@ -1,0 +1,316 @@
+namespace niubee.net
+
+// Wire codec Layer-1 tests (host-completion arc 2, wave W1; design-spec-net-transport-b1.md
+// §5). Pure, deterministic, zero sockets: every test runs under the std.sim provide set per
+// the spec's uniform wiring rule, and every assertion is element-wise (no folded hashes).
+// The codec is total and fail-closed by construction; these pins prove the round-trip for
+// every frame type, the little-endian byte order, and the full refusal matrix (truncated /
+// oversized / unknown-type / misaligned) with zero-mutation checks.
+
+test "net-wire: frame pack-parse round-trips every type element-wise" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // One representative lane set per locked type (D3), packed then parsed back.
+        let kinds: Vec<u64> = Vec.new<u64>()
+        kinds.push(NTL_TYPE_MATCH_START)
+        kinds.push(NTL_TYPE_INPUT)
+        kinds.push(NTL_TYPE_BEAT)
+        kinds.push(NTL_TYPE_STATE_REQ)
+        kinds.push(NTL_TYPE_STATE_RES)
+        kinds.push(NTL_TYPE_DESYNC_REPORT)
+        kinds.push(NTL_TYPE_RESYNC)
+        kinds.push(NTL_TYPE_PING)
+        let k: u64 = 0u64
+        while k < kinds.len() {
+            let kind: u64 = kinds[k]
+            let lanes: Vec<u64> = Vec.new<u64>()
+            lanes.push(kind * 1000u64 + 11u64)
+            lanes.push(kind * 1000u64 + 22u64)
+            lanes.push(kind * 1000u64 + 33u64)
+            let seq: u64 = 9000u64 + k
+            let tick: u64 = 7000u64 + k * 3u64
+            let frame: Vec<u8> = ntl_frame_pack(kind, seq, tick, lanes)
+            let parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(frame.view_of())
+            if parsed is Option.Some(tuple) {
+                assert tuple.0 == kind
+                assert tuple.1 == seq
+                assert tuple.2 == tick
+                assert tuple.3.len() == lanes.len()
+                let i: u64 = 0u64
+                while i < lanes.len() {
+                    assert tuple.3[i] == lanes[i]
+                    i = i + 1u64
+                }
+            } else {
+                assert false
+            }
+            k = k + 1u64
+        }
+    }
+}
+
+test "net-wire: little-endian header bytes pinned element-wise" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // [type:u8][seq:u64 LE][tick:u64 LE] with distinguishable patterns.
+        let frame: Vec<u8> = ntl_frame_pack(NTL_TYPE_INPUT, 0x0102030405060708u64, 0x1112131415161718u64, Vec.new<u64>())
+        assert frame.len() == NTL_FRAME_HEADER
+        assert frame[0] == 1u8
+        // seq LE: low byte first.
+        assert frame[1] == 8u8
+        assert frame[2] == 7u8
+        assert frame[3] == 6u8
+        assert frame[4] == 5u8
+        assert frame[5] == 4u8
+        assert frame[6] == 3u8
+        assert frame[7] == 2u8
+        assert frame[8] == 1u8
+        // tick LE: low byte first.
+        assert frame[9] == 0x18u8
+        assert frame[10] == 0x17u8
+        assert frame[11] == 0x16u8
+        assert frame[12] == 0x15u8
+        assert frame[13] == 0x14u8
+        assert frame[14] == 0x13u8
+        assert frame[15] == 0x12u8
+        assert frame[16] == 0x11u8
+    }
+}
+
+test "net-wire: truncated frames refuse with zero mutation" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let full: Vec<u8> = ntl_frame_pack(NTL_TYPE_INPUT, 5u64, 6u64, ntl_payload_input(7u64))
+        let len: u64 = 0u64
+        while len < NTL_FRAME_HEADER {
+            let cut: Vec<u8> = full[0..len].to_vec()
+            let before: Vec<u8> = cut.clone()
+            let parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(cut.view_of())
+            assert parsed.is_none()
+            // Zero mutation: the input bytes are untouched by the refusal (element-wise).
+            assert before.len() == cut.len()
+            let bi: u64 = 0u64
+            while bi < before.len() {
+                assert before[bi] == cut[bi]
+                bi = bi + 1u64
+            }
+            len = len + 1u64
+        }
+    }
+}
+
+test "net-wire: oversized frames refuse at the parse ceiling" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // One lane past the ceiling: 17 + (NTL_FRAME_MAX - 17 rounded down to lanes) + 8 > max.
+        let max_lanes: u64 = (NTL_FRAME_MAX - NTL_FRAME_HEADER) / NTL_LANE_BYTES
+        let lanes: Vec<u64> = Vec.new<u64>()
+        let i: u64 = 0u64
+        while i < max_lanes + 1u64 {
+            lanes.push(i)
+            i = i + 1u64
+        }
+        // Pack refuses the oversized payload (empty frame - the visible refusal).
+        let over: Vec<u8> = ntl_frame_pack(NTL_TYPE_STATE_RES, 0u64, 0u64, lanes)
+        assert over.len() == 0u64
+        // A hand-built oversized buffer refuses at parse too (defense in depth).
+        let padded: Vec<u8> = Vec.new<u8>()
+        let j: u64 = 0u64
+        while j < NTL_FRAME_MAX + 8u64 {
+            padded.push(0u8)
+            j = j + 1u64
+        }
+        let parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(padded.view_of())
+        assert parsed.is_none()
+    }
+}
+
+test "net-wire: unknown-type frames refuse" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Every type byte above NTL_TYPE_PING refuses, sampled across the byte range.
+        let t: u64 = NTL_TYPE_PING + 1u64
+        while t < 256u64 {
+            let frame: Vec<u8> = Vec.new<u8>()
+            frame.push_byte(t.to_u8())
+            frame.push_u64_le(0u64)
+            frame.push_u64_le(0u64)
+            let parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(frame.view_of())
+            assert parsed.is_none()
+            t = t + 7u64
+        }
+        // The boundary type itself parses (off-by-one guard).
+        let ok_frame: Vec<u8> = ntl_frame_pack(NTL_TYPE_PING, 0u64, 0u64, ntl_payload_ping(123u64))
+        let ok_parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(ok_frame.view_of())
+        if ok_parsed is Option.Some(tuple) {
+            assert tuple.0 == NTL_TYPE_PING
+        } else {
+            assert false
+        }
+    }
+}
+
+test "net-wire: misaligned payloads refuse" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Header + 1..7 stray bytes: never a whole number of lanes.
+        let extra: u64 = 1u64
+        while extra < NTL_LANE_BYTES {
+            let frame: Vec<u8> = ntl_frame_pack(NTL_TYPE_INPUT, 1u64, 2u64, Vec.new<u64>())
+            let stray: Vec<u8> = Vec.new<u8>()
+            let e: u64 = 0u64
+            while e < extra {
+                stray.push(0xABu8)
+                e = e + 1u64
+            }
+            frame.append_cloned(stray)
+            let parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(frame.view_of())
+            assert parsed.is_none()
+            extra = extra + 1u64
+        }
+    }
+}
+
+test "net-wire: pack refusals yield the empty frame" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Kind above the locked range: the empty frame (parse always refuses it).
+        let bad_kind: Vec<u8> = ntl_frame_pack(NTL_TYPE_PING + 1u64, 0u64, 0u64, Vec.new<u64>())
+        assert bad_kind.len() == 0u64
+        let reparse: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(bad_kind.view_of())
+        assert reparse.is_none()
+        // Payload beyond the ceiling: same visible refusal.
+        let max_lanes: u64 = (NTL_FRAME_MAX - NTL_FRAME_HEADER) / NTL_LANE_BYTES
+        let lanes: Vec<u64> = Vec.new<u64>()
+        let i: u64 = 0u64
+        while i < max_lanes + 1u64 {
+            lanes.push(1u64)
+            i = i + 1u64
+        }
+        let big: Vec<u8> = ntl_frame_pack(NTL_TYPE_BEAT, 0u64, 0u64, lanes)
+        assert big.len() == 0u64
+        // Exactly at the ceiling packs fine (boundary guard).
+        let fit: Vec<u64> = Vec.new<u64>()
+        let j: u64 = 0u64
+        while j < max_lanes {
+            j = j + 1u64
+            fit.push(2u64)
+        }
+        let edge: Vec<u8> = ntl_frame_pack(NTL_TYPE_BEAT, 0u64, 0u64, fit)
+        assert edge.len() == NTL_FRAME_HEADER + max_lanes * NTL_LANE_BYTES
+        let edge_parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(edge.view_of())
+        if edge_parsed is Option.Some(tuple) {
+            assert tuple.3.len() == max_lanes
+        } else {
+            assert false
+        }
+    }
+}
+
+test "net-wire: payload accessors round-trip and refuse wrong lane counts" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // MATCH_START: nine-lane round-trip through the frame codec.
+        let ms: Vec<u64> = ntl_payload_match_start(NTL_PROTO_VER, 42u64, 3214735720u64, 10u64, 2u64, 0u64, 7u64, 0x7f000001u64, 8080u64)
+        let ms_frame: Vec<u8> = ntl_frame_pack(NTL_TYPE_MATCH_START, 3u64, 0u64, ms)
+        let ms_parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(ms_frame.view_of())
+        if ms_parsed is Option.Some(tuple) {
+            let unpacked: Option<NtlMatchStart> = ntl_match_start_unpack(tuple.3)
+            if unpacked is Option.Some(m) {
+                assert m.proto_ver == NTL_PROTO_VER
+                assert m.seed == 42u64
+                assert m.room_hash == 3214735720u64
+                assert m.beat_interval == 10u64
+                assert m.input_delay == 2u64
+                assert m.start_tick == 0u64
+                assert m.peer_id == 7u64
+                assert m.self_ip_bits == 0x7f000001u64
+                assert m.self_port == 8080u64
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        // Wrong lane counts refuse for every structured payload.
+        assert ntl_match_start_unpack(Vec.new<u64>()).is_none()
+        let short_ms: Vec<u64> = Vec.new<u64>()
+        let smi: u64 = 0u64
+        while smi < 8u64 {
+            short_ms.push(smi)
+            smi = smi + 1u64
+        }
+        assert ntl_match_start_unpack(short_ms).is_none()
+        assert ntl_desync_report_unpack(Vec.new<u64>()).is_none()
+        let dr: Vec<u64> = ntl_payload_desync_report(0u64, 1u64, 2u64, 3u64, 4u64, 5u64)
+        if ntl_desync_report_unpack(dr) is Option.Some(r) {
+            assert r.kind == 0u64
+            assert r.beat_idx == 1u64
+            assert r.input_idx == 2u64
+            assert r.field_idx == 3u64
+            assert r.local_fp == 4u64
+            assert r.peer_fp == 5u64
+        } else {
+            assert false
+        }
+        let rs: Vec<u64> = ntl_payload_resync(10u64, 20u64, 30u64)
+        if ntl_resync_unpack(rs) is Option.Some(w) {
+            assert w.from_tick == 10u64
+            assert w.upto == 20u64
+            assert w.fp == 30u64
+        } else {
+            assert false
+        }
+        let short_rs: Vec<u64> = Vec.new<u64>()
+        short_rs.push(1u64)
+        short_rs.push(2u64)
+        assert ntl_resync_unpack(short_rs).is_none()
+        // PING/PONG direction flags round-trip; foreign flag values refuse.
+        if ntl_ping_pong_unpack(ntl_payload_ping(999u64)) is Option.Some(pp) {
+            assert pp.stamp_ns == 999u64
+            assert !pp.is_pong
+        } else {
+            assert false
+        }
+        if ntl_ping_pong_unpack(ntl_payload_pong(999u64)) is Option.Some(pp2) {
+            assert pp2.stamp_ns == 999u64
+            assert pp2.is_pong
+        } else {
+            assert false
+        }
+        let bad_flag: Vec<u64> = Vec.new<u64>()
+        bad_flag.push(1u64)
+        bad_flag.push(2u64)
+        assert ntl_ping_pong_unpack(bad_flag).is_none()
+        // INPUT: single-word contract both ways.
+        let iw: Vec<u64> = ntl_payload_input(net_input_word_fixture())
+        if ntl_input_word(iw) is Option.Some(w) {
+            assert w == net_input_word_fixture()
+        } else {
+            assert false
+        }
+        assert ntl_input_word(Vec.new<u64>()).is_none()
+        assert ntl_input_word(ntl_payload_beats(Vec.new<u64>())).is_none()
+    }
+}
+
+test "net-wire: idle word and protocol constants pinned against the kernel codec" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // The D5 timeout fill value IS the kernel's all-false input word (element-wise pin).
+        assert NTLC_IDLE_WORD == niubee.runtime.net_input_pack(false, false, false, false)
+        // Frame geometry and protocol version pins.
+        assert NTL_FRAME_HEADER == 17u64
+        assert NTL_LANE_BYTES == 8u64
+        assert NTL_PROTO_VER == 1u64
+        assert NTL_TYPE_MATCH_START == 0u64
+        assert NTL_TYPE_INPUT == 1u64
+        assert NTL_TYPE_BEAT == 2u64
+        assert NTL_TYPE_STATE_REQ == 3u64
+        assert NTL_TYPE_STATE_RES == 4u64
+        assert NTL_TYPE_DESYNC_REPORT == 5u64
+        assert NTL_TYPE_RESYNC == 6u64
+        assert NTL_TYPE_PING == 7u64
+        assert NTL_MATCH_START_LANES == 9u64
+        assert NTL_INPUT_LANES == 1u64
+        assert NTL_DESYNC_LANES == 6u64
+        assert NTL_RESYNC_LANES == 3u64
+        assert NTL_PINGPONG_LANES == 2u64
+    }
+}
+
+// Fixture: a non-trivial input word for the accessor round-trip (right+jump-held pattern).
+priv fn net_input_word_fixture() -> u64 {
+    return niubee.runtime.net_input_pack(false, true, false, true)
+}

@@ -1,0 +1,64 @@
+namespace niubee.net
+
+// Match formation (host-completion arc 2, wave W1; design-spec-net-transport-b1.md D3 type 0
+// and Q-1 default 6). Thin by design: the room hash is the pinned str_hash_fnv primitive
+// (runtime/ui_text.blood, pinned element-wise in ui_text_tests.blood), the MATCH_START payload
+// rides the W1-frozen 9-lane wire layout, and validation is field-by-field equality - any
+// mismatch refuses loudly (D3: "peer 任一不符即拒"), fail-closed with zero mutation. The
+// address lane codec keeps v1 IPv4-only (D4 / ②: connectionless UDP LAN); IPv6 refuses.
+
+/// Room hash (D3): the pinned str_hash_fnv primitive over the room name - identical inputs
+/// hash identically on every platform (FNV-1a 32-bit, returned as u64). Pure delegation,
+/// zero new hashing surface.
+pub fn ntl_room_hash(room: str) -> u64 {
+    return niubee.runtime.str_hash_fnv(room)
+}
+
+/// Address-to-lanes codec (W1 frozen): an IPv4 socket address becomes the (ip_bits, port)
+/// lane pair MATCH_START carries. IPv6 refuses .None (v1 is IPv4-only per D4/②); the port
+/// must fit u16. Composes the public Ipv4Addr bits accessor only.
+pub fn ntl_addr_to_lanes(addr: std.sys.SocketAddr) -> Option<(u64, u64)> {
+    match addr {
+        std.sys.SocketAddr.V4 { ip, port } => {
+            return Option.Some((ip.bits().to_u64(), port.to_u64()))
+        },
+        std.sys.SocketAddr.V6 { .. } => {
+            return Option.None
+        },
+    }
+}
+
+/// Lanes-to-address codec (W1 frozen): the inverse of ntl_addr_to_lanes. Refuses .None when
+/// the port does not fit u16 (fail-closed); rebuilds the IPv4 loopback-style V4 address from
+/// the host-order bits. Composes Ipv4Addr.from_bits and SocketAddr.from_ip only.
+pub fn ntl_lanes_to_addr(ip_bits: u64, port: u64) -> Option<std.sys.SocketAddr> {
+    if port > 65535u64 { return Option.None }
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(ip_bits.to_u32())
+    return Option.Some(std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(ip), port.to_u16()))
+}
+
+/// MATCH_START payload build (D3 type 0 over the W1-frozen lane order): wraps
+/// ntl_payload_match_start with NTL_PROTO_VER so callers cannot drift from the protocol
+/// version silently. The room arrives pre-hashed (ntl_room_hash) so this layer stays pure
+/// data assembly.
+pub fn ntl_match_start_payload(seed: u64, room_hash: u64, beat_interval: u64, input_delay: u64, start_tick: u64, peer_id: u64, self_ip_bits: u64, self_port: u64) -> Vec<u64> {
+    return ntl_payload_match_start(NTL_PROTO_VER, seed, room_hash, beat_interval, input_delay, start_tick, peer_id, self_ip_bits, self_port)
+}
+
+/// MATCH_START validation (D3 refuse-loudly): field-by-field equality across the six match
+/// parameters (proto_ver, seed, room_hash, beat_interval, input_delay, start_tick) - any
+/// mismatch refuses false with zero mutation ("peer 任一不符即拒"). Two identity guards ride
+/// along: the remote peer_id must DIFFER from the local one (an echo means the peer confused
+/// identities - fail-closed refusal), while the self-address lanes are routing information,
+/// not match parameters: peers legitimately advertise different addresses on a real LAN, so
+/// they are never compared here (the receiver routes by them, it does not validate them).
+pub fn ntl_match_validate(local: NtlMatchStart, remote: NtlMatchStart) -> bool {
+    if local.proto_ver != remote.proto_ver { return false }
+    if local.seed != remote.seed { return false }
+    if local.room_hash != remote.room_hash { return false }
+    if local.beat_interval != remote.beat_interval { return false }
+    if local.input_delay != remote.input_delay { return false }
+    if local.start_tick != remote.start_tick { return false }
+    if local.peer_id == remote.peer_id { return false }
+    return true
+}

@@ -1,0 +1,291 @@
+namespace niubee.net
+
+// Net wire codec (host-completion arc 2, wave W1; design-spec-net-transport-b1.md D3/D7).
+// The locked integer frame format [type:u8][seq:u64 LE][tick:u64 LE][payload u64 LE lanes...]
+// with types 0-7, encoded and decoded as PURE functions: deterministic, zero IO, element-wise
+// testable. Every refusal is fail-closed (.None / empty-frame) with zero mutation; nothing in
+// this file traps. Payload encoding is pure u64-lane concatenation - no floats on the wire
+// anywhere (the milli-quantization in world_state_vec already removed them).
+
+/// Wire protocol version carried by MATCH_START (D3): peers refuse any mismatch loudly.
+pub const NTL_PROTO_VER: u64 = 1u64
+
+/// Frame type 0 - MATCH_START: proto_ver / seed / room_hash / beat_interval / input_delay /
+/// start_tick / peer_id / self-address lanes; any peer field mismatch refuses (D3).
+pub const NTL_TYPE_MATCH_START: u64 = 0u64
+
+/// Frame type 1 - INPUT: one net_input_pack word per tick, strict tick order, seq guards UDP
+/// reordering (D3).
+pub const NTL_TYPE_INPUT: u64 = 1u64
+
+/// Frame type 2 - BEAT: beats-slice exchange, only after a whole-word fingerprint check fails
+/// (D3; Q-1 default 5 - beat-exchange-on-mismatch-only).
+pub const NTL_TYPE_BEAT: u64 = 2u64
+
+/// Frame type 3 - STATE_REQ: empty payload; the frame tick names the requested state tick (D3).
+pub const NTL_TYPE_STATE_REQ: u64 = 3u64
+
+/// Frame type 4 - STATE_RES: world_state_vec ordered slice; field-level diagnosis via
+/// vec_first_diff (D3).
+pub const NTL_TYPE_STATE_RES: u64 = 4u64
+
+/// Frame type 5 - DESYNC_REPORT: kind 0=input divergence / 1=simulation divergence plus
+/// beat_idx/input_idx/field_idx/local_fp/peer_fp (D3).
+pub const NTL_TYPE_DESYNC_REPORT: u64 = 5u64
+
+/// Frame type 6 - RESYNC: from_tick/upto re-sim window plus the sender's fingerprint at upto;
+/// the peer runs ls_reresim and reports FP_OK/BAD (D3).
+pub const NTL_TYPE_RESYNC: u64 = 6u64
+
+/// Frame type 7 - PING/PONG: std clock stamp for an RTT estimate feeding D (D3). The lane pair
+/// carries the stamp and the direction flag (0 = ping, 1 = pong).
+pub const NTL_TYPE_PING: u64 = 7u64
+
+/// Frame header size in bytes: [type:u8][seq:u64 LE][tick:u64 LE] = 1 + 8 + 8.
+pub const NTL_FRAME_HEADER: u64 = 17u64
+
+/// One payload lane is eight little-endian bytes.
+pub const NTL_LANE_BYTES: u64 = 8u64
+
+/// Parse ceiling in bytes: a UDP datagram never exceeds 65535 bytes, so anything at or above
+/// this length is refused before any decode work (fail-closed, D7).
+pub const NTL_FRAME_MAX: u64 = 65500u64
+
+/// MATCH_START payload lane count (W1 frozen layout): proto_ver, seed, room_hash,
+/// beat_interval, input_delay, start_tick, peer_id, self_ip_bits, self_port.
+pub const NTL_MATCH_START_LANES: u64 = 9u64
+
+/// INPUT payload lane count: exactly one net_input_pack word.
+pub const NTL_INPUT_LANES: u64 = 1u64
+
+/// DESYNC_REPORT payload lane count: kind, beat_idx, input_idx, field_idx, local_fp, peer_fp.
+pub const NTL_DESYNC_LANES: u64 = 6u64
+
+/// RESYNC payload lane count: from_tick, upto, fp.
+pub const NTL_RESYNC_LANES: u64 = 3u64
+
+/// PING/PONG payload lane count: stamp_ns, is_pong.
+pub const NTL_PINGPONG_LANES: u64 = 2u64
+
+/// Match-start payload (W1 frozen struct form of the D3 type-0 lane layout). The two address
+/// lanes carry the sender's self-address so peers learn each other in-band (symmetric P2P,
+/// Q-1 default 6): ip bits are the host-order Ipv4Addr integer, port is the u16 as u64.
+pub struct NtlMatchStart {
+    pub proto_ver: u64
+    pub seed: u64
+    pub room_hash: u64
+    pub beat_interval: u64
+    pub input_delay: u64
+    pub start_tick: u64
+    pub peer_id: u64
+    pub self_ip_bits: u64
+    pub self_port: u64
+}
+
+/// Desync-report payload (W1 frozen struct form of the D3 type-5 lane layout). Kind 0 marks
+/// transport (input) divergence, kind 1 simulation divergence; the indices localize the first
+/// difference under the vec_first_diff sentinel contract.
+pub struct NtlDesyncReport {
+    pub kind: u64
+    pub beat_idx: u64
+    pub input_idx: u64
+    pub field_idx: u64
+    pub local_fp: u64
+    pub peer_fp: u64
+}
+
+/// Resync-window payload (W1 frozen struct form of the D3 type-6 lane layout). The receiver
+/// runs ls_reresim over [from_tick, upto) and compares its fingerprint against fp.
+pub struct NtlResyncWindow {
+    pub from_tick: u64
+    pub upto: u64
+    pub fp: u64
+}
+
+/// Ping/pong payload (W1 frozen struct form of the D3 type-7 lane layout). stamp_ns is the
+/// sender's clock reading; is_pong false marks a ping, true a pong echoing the original stamp.
+pub struct NtlPingPong {
+    pub stamp_ns: u64
+    pub is_pong: bool
+}
+
+/// Frame pack (D3 assembly): emits [type:u8][seq:u64 LE][tick:u64 LE][lanes u64 LE...].
+/// Fail-closed by data: an out-of-contract call (kind above NTL_TYPE_PING, or a payload that
+/// would push the frame past NTL_FRAME_MAX) yields the EMPTY frame, which parse always refuses
+/// - a visible refusal with zero trap risk. Composes the u8/u64-LE lane family only.
+pub fn ntl_frame_pack(kind: u64, seq: u64, tick: u64, lanes: Vec<u64>) -> Vec<u8> {
+    if kind > NTL_TYPE_PING { return Vec.new<u8>() }
+    let body: u64 = lanes.len() * NTL_LANE_BYTES
+    if body + NTL_FRAME_HEADER > NTL_FRAME_MAX { return Vec.new<u8>() }
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_byte(kind.to_u8())
+    out.push_u64_le(seq)
+    out.push_u64_le(tick)
+    let i: u64 = 0u64
+    while i < lanes.len() {
+        out.push_u64_le(lanes[i])
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Frame parse (D3 strict decode): truncated (< NTL_FRAME_HEADER), oversized (> NTL_FRAME_MAX),
+/// unknown-type (kind > NTL_TYPE_PING) and misaligned-payload (lane remainder) frames all
+/// refuse .None with zero mutation of the input. Reads are length-guarded, so no read can
+/// trap; the defensive Option defaults are unreachable by construction. Composes the same
+/// u8/u64-LE lane family as pack, completing the codec pair.
+pub fn ntl_frame_parse(frame: [u8]) -> Option<(u64, u64, u64, Vec<u64>)> {
+    if frame.len() < NTL_FRAME_HEADER { return Option.None }
+    if frame.len() > NTL_FRAME_MAX { return Option.None }
+    let body: u64 = frame.len() - NTL_FRAME_HEADER
+    if body % NTL_LANE_BYTES != 0u64 { return Option.None }
+    let kind: u64 = frame[0].to_u64()
+    if kind > NTL_TYPE_PING { return Option.None }
+    let rd: std.bytes.Reader = std.bytes.Reader.new(frame)
+    let skip_r: Option<()> = rd.skip(1u64)
+    if skip_r.is_none() { return Option.None }
+    let seq_r: Option<u64> = rd.u64_le()
+    let tick_r: Option<u64> = rd.u64_le()
+    if seq_r.is_none() || tick_r.is_none() { return Option.None }
+    let seq: u64 = seq_r ?? 0u64
+    let tick: u64 = tick_r ?? 0u64
+    let n_lanes: u64 = body / NTL_LANE_BYTES
+    let lanes: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < n_lanes {
+        let lr: Option<u64> = rd.u64_le()
+        if lr.is_none() { return Option.None }
+        lanes.push(lr ?? 0u64)
+        i = i + 1u64
+    }
+    return Option.Some((kind, seq, tick, lanes))
+}
+
+/// MATCH_START payload build (D3 type-0 lane layout, W1 frozen 9-lane order). Takes the
+/// protocol version explicitly so callers cannot drift from NTL_PROTO_VER silently.
+pub fn ntl_payload_match_start(proto_ver: u64, seed: u64, room_hash: u64, beat_interval: u64, input_delay: u64, start_tick: u64, peer_id: u64, self_ip_bits: u64, self_port: u64) -> Vec<u64> {
+    let l: Vec<u64> = Vec.new<u64>()
+    l.push(proto_ver)
+    l.push(seed)
+    l.push(room_hash)
+    l.push(beat_interval)
+    l.push(input_delay)
+    l.push(start_tick)
+    l.push(peer_id)
+    l.push(self_ip_bits)
+    l.push(self_port)
+    return l
+}
+
+/// MATCH_START payload unpack: refuses .None unless the lane count is exactly
+/// NTL_MATCH_START_LANES (fail-closed, zero mutation).
+pub fn ntl_match_start_unpack(lanes: Vec<u64>) -> Option<NtlMatchStart> {
+    if lanes.len() != NTL_MATCH_START_LANES { return Option.None }
+    return Option.Some(NtlMatchStart {
+        proto_ver: lanes[0],
+        seed: lanes[1],
+        room_hash: lanes[2],
+        beat_interval: lanes[3],
+        input_delay: lanes[4],
+        start_tick: lanes[5],
+        peer_id: lanes[6],
+        self_ip_bits: lanes[7],
+        self_port: lanes[8],
+    })
+}
+
+/// INPUT payload build (D3 type-1): the single net_input_pack word as one lane.
+pub fn ntl_payload_input(word: u64) -> Vec<u64> {
+    let l: Vec<u64> = Vec.new<u64>()
+    l.push(word)
+    return l
+}
+
+/// INPUT payload unpack: refuses .None unless exactly one lane is present.
+pub fn ntl_input_word(lanes: Vec<u64>) -> Option<u64> {
+    if lanes.len() != NTL_INPUT_LANES { return Option.None }
+    return Option.Some(lanes[0])
+}
+
+/// BEAT payload (D3 type-2): the beats slice IS the payload - one u64 fingerprint per beat,
+/// in cadence order, capped by NET_BEAT_MAX upstream. No extra layout to validate; the frame
+/// tick names the snapshot tick. Identity accessor kept for symmetry with the structured types.
+pub fn ntl_payload_beats(move beats: Vec<u64>) -> Vec<u64> {
+    return beats
+}
+
+/// STATE_REQ payload (D3 type-3): empty by contract; the frame tick names the requested tick.
+pub fn ntl_payload_state_req() -> Vec<u64> {
+    return Vec.new<u64>()
+}
+
+/// STATE_RES payload (D3 type-4): the world_state_vec ordered slice IS the payload; field-level
+/// diagnosis runs vec_first_diff over it against the requester's own vec. Identity accessor.
+pub fn ntl_payload_state_res(move vec: Vec<u64>) -> Vec<u64> {
+    return vec
+}
+
+/// DESYNC_REPORT payload build (D3 type-5 lane layout, W1 frozen 6-lane order).
+pub fn ntl_payload_desync_report(kind: u64, beat_idx: u64, input_idx: u64, field_idx: u64, local_fp: u64, peer_fp: u64) -> Vec<u64> {
+    let l: Vec<u64> = Vec.new<u64>()
+    l.push(kind)
+    l.push(beat_idx)
+    l.push(input_idx)
+    l.push(field_idx)
+    l.push(local_fp)
+    l.push(peer_fp)
+    return l
+}
+
+/// DESYNC_REPORT payload unpack: refuses .None unless the lane count is exactly
+/// NTL_DESYNC_LANES.
+pub fn ntl_desync_report_unpack(lanes: Vec<u64>) -> Option<NtlDesyncReport> {
+    if lanes.len() != NTL_DESYNC_LANES { return Option.None }
+    return Option.Some(NtlDesyncReport {
+        kind: lanes[0],
+        beat_idx: lanes[1],
+        input_idx: lanes[2],
+        field_idx: lanes[3],
+        local_fp: lanes[4],
+        peer_fp: lanes[5],
+    })
+}
+
+/// RESYNC payload build (D3 type-6 lane layout, W1 frozen 3-lane order).
+pub fn ntl_payload_resync(from_tick: u64, upto: u64, fp: u64) -> Vec<u64> {
+    let l: Vec<u64> = Vec.new<u64>()
+    l.push(from_tick)
+    l.push(upto)
+    l.push(fp)
+    return l
+}
+
+/// RESYNC payload unpack: refuses .None unless the lane count is exactly NTL_RESYNC_LANES.
+pub fn ntl_resync_unpack(lanes: Vec<u64>) -> Option<NtlResyncWindow> {
+    if lanes.len() != NTL_RESYNC_LANES { return Option.None }
+    return Option.Some(NtlResyncWindow { from_tick: lanes[0], upto: lanes[1], fp: lanes[2] })
+}
+
+/// PING payload build (D3 type-7): stamp with the ping direction flag (0).
+pub fn ntl_payload_ping(stamp_ns: u64) -> Vec<u64> {
+    let l: Vec<u64> = Vec.new<u64>()
+    l.push(stamp_ns)
+    l.push(0u64)
+    return l
+}
+
+/// PONG payload build (D3 type-7): the echoed stamp with the pong direction flag (1).
+pub fn ntl_payload_pong(stamp_ns: u64) -> Vec<u64> {
+    let l: Vec<u64> = Vec.new<u64>()
+    l.push(stamp_ns)
+    l.push(1u64)
+    return l
+}
+
+/// PING/PONG payload unpack: refuses .None unless the lane count is exactly
+/// NTL_PINGPONG_LANES; the direction flag must be 0 or 1 (any other value refuses too).
+pub fn ntl_ping_pong_unpack(lanes: Vec<u64>) -> Option<NtlPingPong> {
+    if lanes.len() != NTL_PINGPONG_LANES { return Option.None }
+    let is_pong: bool = if lanes[1] == 0u64 { false } else if lanes[1] == 1u64 { true } else { return Option.None }
+    return Option.Some(NtlPingPong { stamp_ns: lanes[0], is_pong: is_pong })
+}

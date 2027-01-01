@@ -1,0 +1,433 @@
+namespace niubee.net
+
+// Peer session state machine (host-completion arc 2, wave W1; design-spec-net-transport-b1.md
+// D4/D5/D7, Q-1 defaults 5 and 6). A PURE, deterministic, zero-IO receive-side state machine:
+// bounded peer table, per-peer seq reorder (refuse-not-silent), INPUT{tick} word maps, the
+// wasm-web-proven tick gating (delay D, stall-until-all-peers, warmup window), the timeout
+// idle-fill + resync-pending loss path, and the post-heal reset re-anchor. Capacity constants
+// follow the house band (NSL-style); the exact values are W1 design calls frozen here. Every
+// refusal is a documented false/.None with ZERO mutation; nothing in this file traps. The wall
+// clock enters ONLY as an opaque now_ns argument supplied by the driver (D5: the clock paces
+// the driver, never the kernel) - the machine itself is a pure function of its inputs.
+//
+// Q-1 default 6 (symmetric P2P + lower-peer-id-authority): peer ids are plain u64 values the
+// session compares wholesale; the authority rule lives in the recovery layer (W3), which this
+// machine feeds through the resync-pending flag and the reset re-anchor.
+// Q-1 default 5 (beat-exchange-on-mismatch-only): beats are NOT this machine's concern; the
+// resync-pending flag is the hook the W3 recovery loop hangs beat publication on.
+
+/// Maximum tracked peers (W1 design call, spec band NSL-style): the table is fixed-size and
+/// the ninth join refuses (fail-closed, refuse-not-silent).
+pub const NTLC_MAX_PEERS: u64 = 8u64
+
+/// Per-peer reorder-buffer capacity (W1 design call, spec band): out-of-order frames beyond
+/// the cap refuse rather than dropping or overwriting (IEV_MAX_QUEUE convention).
+pub const NTLC_REORDER_MAX: u64 = 64u64
+
+/// Per-word-map capacity (W1 design call): own and per-peer word maps are bounded generously
+/// above the 640-tick match horizon (NET_BEAT_MAX * LS_BEAT_INTERVAL); saturation refuses.
+pub const NTLC_WORD_MAX: u64 = 1024u64
+
+/// Empty-slot sentinel: a peer id of this value is unrepresentable in the table, so joining
+/// with it refuses (fail-closed). Real peer ids must avoid it.
+pub const NTLC_NO_PEER: u64 = 18446744073709551615u64
+
+/// Largest u64, spelled for the saturation guards below.
+pub const NTLC_U64_MAX: u64 = 18446744073709551615u64
+
+/// Idle input word (W1 pinned): net_input_pack(false, false, false, false) - the D5 timeout
+/// fill value. Pinned element-wise against the codec in the test suite, never folded.
+pub const NTLC_IDLE_WORD: u64 = 0u64
+
+/// One buffered inbound frame awaiting reorder delivery (W1 frozen shape). All fields are
+/// plain u64 lanes, so the struct derives Copy and index reads never need a clone.
+@derive(Copy)
+pub struct NtlBufFrame {
+    pub seq: u64
+    pub tick: u64
+    pub word: u64
+}
+
+/// Per-peer receive slot (W1 frozen shape): the in-order seq watermark, the highest seq seen,
+/// the bounded reorder buffer, and the sparse strictly-ascending word maps (tick-keyed, so a
+/// lost datagram leaves a hole the timeout path idle-fills instead of fabricating history).
+pub struct NtlPeerSlot {
+    pub peer_id: u64
+    pub next_seq: u64
+    pub last_seq: u64
+    pub seen_any: bool
+    pub buf: Vec<NtlBufFrame>
+    pub word_ticks: Vec<u64>
+    pub word_vals: Vec<u64>
+    pub next_tick_min: u64
+}
+
+/// The peer session state machine (W1 frozen shape): a bounded peer table plus the gating
+/// state - delay D, warmup horizon, execution tick, stall tracking and the resync-pending
+/// flag. Own scheduled words live here too (the merge needs them), keyed by the same sparse
+/// strictly-ascending discipline as the peer maps.
+pub struct NtlPeerConn {
+    pub local_id: u64
+    pub delay: u64
+    pub timeout_ns: u64
+    pub slots: Vec<NtlPeerSlot>
+    pub own_ticks: Vec<u64>
+    pub own_vals: Vec<u64>
+    pub warmup_until: u64
+    pub exec_tick: u64
+    pub stall_tick: u64
+    pub stall_since_ns: u64
+    pub stall_active: bool
+    pub resync_pending: bool
+}
+
+/// Saturating successor: the seq/tick watermarks never wrap (fail-closed; a wrapped
+/// watermark would resurrect rejected frames).
+priv fn ntl_sat_inc(x: u64) -> u64 {
+    if x >= NTLC_U64_MAX { return NTLC_U64_MAX }
+    return x + 1u64
+}
+
+/// Fresh empty machine: NTLC_MAX_PEERS empty slots, warmup horizon = delay, no stall, no
+/// resync pending. Delay zero is stored as-is (the driver config refuses it); the warmup
+/// window simply vanishes. Composes empty-vector initialization only.
+pub fn ntl_peer_new(local_id: u64, delay: u64, timeout_ns: u64) -> NtlPeerConn {
+    let slots: Vec<NtlPeerSlot> = Vec.new<NtlPeerSlot>()
+    let i: u64 = 0u64
+    while i < NTLC_MAX_PEERS {
+        slots.push(NtlPeerSlot {
+            peer_id: NTLC_NO_PEER,
+            next_seq: 0u64,
+            last_seq: 0u64,
+            seen_any: false,
+            buf: Vec.new<NtlBufFrame>(),
+            word_ticks: Vec.new<u64>(),
+            word_vals: Vec.new<u64>(),
+            next_tick_min: 0u64,
+        })
+        i = i + 1u64
+    }
+    return NtlPeerConn {
+        local_id: local_id,
+        delay: delay,
+        timeout_ns: timeout_ns,
+        slots: slots,
+        own_ticks: Vec.new<u64>(),
+        own_vals: Vec.new<u64>(),
+        warmup_until: delay,
+        exec_tick: 0u64,
+        stall_tick: 0u64,
+        stall_since_ns: 0u64,
+        stall_active: false,
+        resync_pending: false,
+    }
+}
+
+/// Slot index for a peer id, or NTLC_MAX_PEERS when the peer is unknown (callers compare
+/// against the bound - a pure probe, zero mutation).
+priv fn ntl_slot_index(conn: NtlPeerConn, peer_id: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < conn.slots.len() {
+        if conn.slots[i].peer_id == peer_id { return i }
+        i = i + 1u64
+    }
+    return NTLC_MAX_PEERS
+}
+
+/// Word lookup in a sparse ascending tick map: the exact tick or .None (linear scan; the maps
+/// are bounded by NTLC_WORD_MAX and queries advance near-monotonically, so the cost stays
+/// kernel-scale). Pure probe, zero mutation.
+priv fn ntl_word_at(ticks: Vec<u64>, vals: Vec<u64>, tick: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ticks.len() {
+        if ticks[i] == tick { return Option.Some(vals[i]) }
+        i = i + 1u64
+    }
+    return Option.None
+}
+
+/// Record one real peer word into a slot: refuses (false, zero mutation) on a tick below the
+/// slot's strict-order floor, on a duplicate tick (already present, real or idle-filled) and
+/// on NTLC_WORD_MAX saturation; otherwise appends at the ascending tail and raises the floor.
+/// Composes modular comparisons and push only.
+priv fn ntl_slot_record(mut s: NtlPeerSlot, tick: u64, word: u64) -> bool {
+    if tick < s.next_tick_min { return false }
+    if s.word_ticks.len() >= NTLC_WORD_MAX { return false }
+    if ntl_word_at(s.word_ticks, s.word_vals, tick).is_some() { return false }
+    s.word_ticks.push(tick)
+    s.word_vals.push(word)
+    s.next_tick_min = ntl_sat_inc(tick)
+    return true
+}
+
+/// Idle-fill one missing tick for a slot (the D5 timeout path): refuses (false, zero
+/// mutation) when the tick is already present or the map is saturated; otherwise inserts at
+/// the sorted position WITHOUT raising the strict-order floor (a session-level fill, not a
+/// peer send - a late real word for the tick then refuses on the duplicate check).
+priv fn ntl_slot_fill_idle(mut s: NtlPeerSlot, tick: u64) -> bool {
+    if s.word_ticks.len() >= NTLC_WORD_MAX { return false }
+    if ntl_word_at(s.word_ticks, s.word_vals, tick).is_some() { return false }
+    // Fail-free sorted rebuild (Vec.insert carries a NotFound row this pure path would
+    // have to swallow; the rebuild cannot fail by construction).
+    let nt: Vec<u64> = Vec.new<u64>()
+    let nv: Vec<u64> = Vec.new<u64>()
+    let placed: bool = false
+    let i: u64 = 0u64
+    while i < s.word_ticks.len() {
+        if s.word_ticks[i] > tick && !placed {
+            nt.push(tick)
+            nv.push(NTLC_IDLE_WORD)
+            placed = true
+        }
+        nt.push(s.word_ticks[i])
+        nv.push(s.word_vals[i])
+        i = i + 1u64
+    }
+    if !placed {
+        nt.push(tick)
+        nv.push(NTLC_IDLE_WORD)
+    }
+    s.word_ticks = nt
+    s.word_vals = nv
+    return true
+}
+
+/// Join a peer into the table: refuses (false, zero mutation) on the NTLC_NO_PEER sentinel,
+/// on a duplicate id and on a full table (NTLC_MAX_PEERS); otherwise claims the first empty
+/// slot with its seq watermark anchored at `base_seq` - the receiver's knowledge of the
+/// sender's stream position, supplied by the MATCH_START frame's own seq field (the sender's
+/// counter value at handshake time, plus one). Without the anchor the first INPUT frame
+/// (whose seq follows the handshake's) would sit above a zero watermark forever. Composes
+/// linear slot scan and struct construction.
+pub fn ntl_peer_join(mut conn: NtlPeerConn, peer_id: u64, base_seq: u64) -> bool {
+    if peer_id == NTLC_NO_PEER { return false }
+    if ntl_slot_index(conn, peer_id) != NTLC_MAX_PEERS { return false }
+    let i: u64 = 0u64
+    while i < conn.slots.len() {
+        if conn.slots[i].peer_id == NTLC_NO_PEER {
+            conn.slots[i].peer_id = peer_id
+            conn.slots[i].next_seq = base_seq
+            conn.slots[i].last_seq = 0u64
+            conn.slots[i].seen_any = false
+            conn.slots[i].buf = Vec.new<NtlBufFrame>()
+            conn.slots[i].word_ticks = Vec.new<u64>()
+            conn.slots[i].word_vals = Vec.new<u64>()
+            conn.slots[i].next_tick_min = 0u64
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Offer one inbound INPUT frame from a peer (W1 signature freeze: the multi-peer gating
+/// contract requires the peer key, and the machine is INPUT-focused by design - the driver
+/// filters frame types before offering, so the payload is the single codec word, not raw
+/// lanes). Seq-ordered insert: seq == next_seq delivers (and drains consecutive buffered
+/// frames), seq > next_seq buffers up to NTLC_REORDER_MAX, seq < next_seq refuses as a
+/// duplicate (refuse-not-silent). Every external refusal is zero-mutation; the ONE documented
+/// exception is the drain head: a buffered frame failing validation at drain time halts the
+/// drain (also zero-mutation) - the slot then freezes into the timeout/resync path rather
+/// than corrupting history. Stale ticks (< exec_tick) and out-of-order ticks (< the slot's
+/// strict-order floor) refuse; NTLC_WORD_MAX saturation refuses.
+pub fn ntl_peer_offer(mut conn: NtlPeerConn, peer_id: u64, seq: u64, tick: u64, word: u64) -> bool {
+    let idx: u64 = ntl_slot_index(conn, peer_id)
+    if idx == NTLC_MAX_PEERS { return false }
+    if tick < conn.exec_tick { return false }
+    if seq < conn.slots[idx].next_seq { return false }
+    if tick < conn.slots[idx].next_tick_min { return false }
+    if seq == conn.slots[idx].next_seq {
+        // Deliverable now: pre-validate the record so the whole offer stays zero-mutation
+        // on refusal (duplicate tick / saturation), then mutate.
+        if conn.slots[idx].word_ticks.len() >= NTLC_WORD_MAX { return false }
+        if ntl_word_at(conn.slots[idx].word_ticks, conn.slots[idx].word_vals, tick).is_some() { return false }
+        let _rec: bool = ntl_slot_record(mut conn.slots[idx], tick, word)
+        conn.slots[idx].next_seq = ntl_sat_inc(seq)
+        conn.slots[idx].seen_any = true
+        if seq > conn.slots[idx].last_seq { conn.slots[idx].last_seq = seq }
+        // Drain consecutive buffered frames while the head matches the watermark. A head
+        // failing validation halts the drain (zero-mutation; freeze-into-timeout path).
+        let head: u64 = conn.slots[idx].next_seq
+        let drained: u64 = 0u64
+        while drained < conn.slots[idx].buf.len() && conn.slots[idx].buf[drained].seq == head {
+            let f: NtlBufFrame = conn.slots[idx].buf[drained]
+            let ok: bool = if f.tick >= conn.slots[idx].next_tick_min
+                && conn.slots[idx].word_ticks.len() < NTLC_WORD_MAX
+                && ntl_word_at(conn.slots[idx].word_ticks, conn.slots[idx].word_vals, f.tick).is_none()
+            {
+                let r: bool = ntl_slot_record(mut conn.slots[idx], f.tick, f.word)
+                r
+            } else {
+                false
+            }
+            if !ok { break }
+            head = ntl_sat_inc(head)
+            drained = drained + 1u64
+        }
+        if drained > 0u64 {
+            let kept: Vec<NtlBufFrame> = Vec.new<NtlBufFrame>()
+            let j: u64 = drained
+            while j < conn.slots[idx].buf.len() {
+                kept.push(conn.slots[idx].buf[j])
+                j = j + 1u64
+            }
+            conn.slots[idx].buf = kept
+            conn.slots[idx].next_seq = head
+        }
+        return true
+    }
+    // Out-of-order: buffer it (cap refuses, zero mutation).
+    if conn.slots[idx].buf.len() >= NTLC_REORDER_MAX { return false }
+    conn.slots[idx].buf.push(NtlBufFrame { seq: seq, tick: tick, word: word })
+    conn.slots[idx].seen_any = true
+    if seq > conn.slots[idx].last_seq { conn.slots[idx].last_seq = seq }
+    return true
+}
+
+/// Schedule the local player's own word for a tick (the driver samples at the execution of
+/// tick - delay, mirroring the net-demo schedule). Refuses (false, zero mutation) on a tick
+/// at or below the execution tick (consumed history), on a non-ascending tick (the own map
+/// is strictly ascending) and on NTLC_WORD_MAX saturation.
+pub fn ntl_peer_schedule_own(mut conn: NtlPeerConn, tick: u64, word: u64) -> bool {
+    if tick <= conn.exec_tick { return false }
+    if conn.own_ticks.len() >= NTLC_WORD_MAX { return false }
+    if conn.own_ticks.len() > 0u64 && tick <= conn.own_ticks[conn.own_ticks.len() - 1u64] { return false }
+    conn.own_ticks.push(tick)
+    conn.own_vals.push(word)
+    return true
+}
+
+/// Take-ready gating (D5, the wasm-web-proven model): Some([merged]) iff `tick` may execute,
+/// advancing the execution tick past it. Warmup ticks (< warmup_until) are ungated - the
+/// merged word is the own word (idle when unscheduled) OR-ed with whichever peer words have
+/// already arrived. Steady-state ticks require at least one joined peer AND every joined
+/// peer's word for the tick present (real or idle-filled); the merged word is the bitwise OR
+/// of the own word and all peer words (the net-demo joint-schedule convention). Not-ready
+/// yields .None with zero mutation. The tick must equal the execution tick exactly (a skip
+/// would punch a hole in the applied history - fail-closed refusal).
+pub fn ntl_peer_take_ready(mut conn: NtlPeerConn, tick: u64) -> Option<Vec<u64>> {
+    if tick != conn.exec_tick { return Option.None }
+    let merged: u64 = ntl_word_at(conn.own_ticks, conn.own_vals, tick) ?? NTLC_IDLE_WORD
+    if tick < conn.warmup_until {
+        // Ungated warmup: fold in any peer words that already arrived.
+        let i: u64 = 0u64
+        while i < conn.slots.len() {
+            if conn.slots[i].peer_id != NTLC_NO_PEER {
+                let w: u64 = ntl_word_at(conn.slots[i].word_ticks, conn.slots[i].word_vals, tick) ?? NTLC_IDLE_WORD
+                merged = merged | w
+            }
+            i = i + 1u64
+        }
+        conn.exec_tick = ntl_sat_inc(tick)
+        let out: Vec<u64> = Vec.new<u64>()
+        out.push(merged)
+        return Option.Some(out)
+    }
+    // Steady state: require peers, and require every peer's word for the tick.
+    let joined: u64 = 0u64
+    let i: u64 = 0u64
+    while i < conn.slots.len() {
+        if conn.slots[i].peer_id != NTLC_NO_PEER { joined = joined + 1u64 }
+        i = i + 1u64
+    }
+    if joined == 0u64 { return Option.None }
+    let j: u64 = 0u64
+    while j < conn.slots.len() {
+        if conn.slots[j].peer_id != NTLC_NO_PEER {
+            if ntl_word_at(conn.slots[j].word_ticks, conn.slots[j].word_vals, tick).is_none() {
+                return Option.None
+            }
+            let w: u64 = ntl_word_at(conn.slots[j].word_ticks, conn.slots[j].word_vals, tick) ?? NTLC_IDLE_WORD
+            merged = merged | w
+        }
+        j = j + 1u64
+    }
+    conn.exec_tick = ntl_sat_inc(tick)
+    let out: Vec<u64> = Vec.new<u64>()
+    out.push(merged)
+    return Option.Some(out)
+}
+
+/// Note a gate stall (the driver calls this when take_ready returned .None): anchors the
+/// stall clock on first sight of the tick and stays put while the same tick remains stuck
+/// (idempotent). Returns true when the stall was newly anchored. A different stuck tick
+/// re-anchors the clock (progress happened, then stalled again).
+pub fn ntl_peer_note_stall(mut conn: NtlPeerConn, tick: u64, now_ns: u64) -> bool {
+    if conn.stall_active && conn.stall_tick == tick { return false }
+    conn.stall_tick = tick
+    conn.stall_since_ns = now_ns
+    conn.stall_active = true
+    return true
+}
+
+/// Timeout evaluation (D5 loss tolerance): when the anchored stall has lasted at least
+/// timeout_ns, idle-fill every joined peer missing the stalled tick, raise the resync-pending
+/// flag, clear the stall and answer Some(stalled_tick) - the driver then re-queries
+/// take_ready, which passes on the idle words. Returns .None with zero mutation while the
+/// horizon has not passed (a backwards clock reading also refuses to fire - fail-closed).
+/// Fills that refuse (saturation) leave the slot frozen: the stall re-anchors and the cycle
+/// repeats until the W3 recovery re-anchor heals it - liveness preserved, divergence visible.
+pub fn ntl_peer_timeout(mut conn: NtlPeerConn, now_ns: u64) -> Option<u64> {
+    if !conn.stall_active { return Option.None }
+    let horizon: u64 = if conn.stall_since_ns > NTLC_U64_MAX - conn.timeout_ns {
+        conn.stall_since_ns
+    } else {
+        conn.stall_since_ns + conn.timeout_ns
+    }
+    if now_ns < horizon { return Option.None }
+    let stalled: u64 = conn.stall_tick
+    let i: u64 = 0u64
+    while i < conn.slots.len() {
+        if conn.slots[i].peer_id != NTLC_NO_PEER {
+            if ntl_word_at(conn.slots[i].word_ticks, conn.slots[i].word_vals, stalled).is_none() {
+                let _f: bool = ntl_slot_fill_idle(mut conn.slots[i], stalled)
+            }
+        }
+        i = i + 1u64
+    }
+    conn.resync_pending = true
+    conn.stall_active = false
+    conn.stall_since_ns = 0u64
+    return Option.Some(stalled)
+}
+
+/// Post-heal re-anchor (the net-demo verifyResync snap, in Blood): truncate the own and per-
+/// peer word maps to entries strictly below the anchor tick, clear every reorder buffer,
+/// re-base each slot's seq watermark past the highest seq ever seen (stale frames then refuse
+/// as duplicates), set the execution tick to the anchor, re-arm the warmup window to
+/// anchor + delay, and clear the stall/resync state. Refuses (false, zero mutation) only when
+/// anchor + delay would wrap (the warmup re-arm must stay exact). Total otherwise - the W3
+/// recovery loop drives it at the disputed beat.
+pub fn ntl_peer_reset(mut conn: NtlPeerConn, anchor_tick: u64) -> bool {
+    if anchor_tick > NTLC_U64_MAX - conn.delay { return false }
+    // Truncate own maps below the anchor.
+    let keep_own: u64 = 0u64
+    while keep_own < conn.own_ticks.len() && conn.own_ticks[keep_own] < anchor_tick {
+        keep_own = keep_own + 1u64
+    }
+    conn.own_ticks.truncate(keep_own)
+    conn.own_vals.truncate(keep_own)
+    // Re-anchor every occupied slot.
+    let i: u64 = 0u64
+    while i < conn.slots.len() {
+        if conn.slots[i].peer_id != NTLC_NO_PEER {
+            let keep: u64 = 0u64
+            while keep < conn.slots[i].word_ticks.len() && conn.slots[i].word_ticks[keep] < anchor_tick {
+                keep = keep + 1u64
+            }
+            conn.slots[i].word_ticks.truncate(keep)
+            conn.slots[i].word_vals.truncate(keep)
+            conn.slots[i].buf = Vec.new<NtlBufFrame>()
+            conn.slots[i].next_tick_min = ntl_sat_inc(anchor_tick)
+            conn.slots[i].next_seq = if conn.slots[i].seen_any { ntl_sat_inc(conn.slots[i].last_seq) } else { 0u64 }
+        }
+        i = i + 1u64
+    }
+    conn.exec_tick = anchor_tick
+    conn.warmup_until = anchor_tick + conn.delay
+    conn.stall_active = false
+    conn.stall_since_ns = 0u64
+    conn.stall_tick = 0u64
+    conn.resync_pending = false
+    return true
+}

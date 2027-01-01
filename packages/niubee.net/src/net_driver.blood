@@ -1,0 +1,420 @@
+namespace niubee.net
+
+// Net transport driver (host-completion arc 2, wave W1; design-spec-net-transport-b1.md D4/D5/
+// D6/D7). THE ONLY module in the package that touches std.sys.Net - the IO edge between the
+// pure wire codec / peer state machine and the network. Single-threaded by construction (D6):
+// one bound UDP socket per process, connectionless send_to toward every known peer, inbound
+// drained non-blocking into per-peer reorder buffers, then the wasm-web-proven gating loop
+// (delay D, stall-until-all-peers, warmup window, timeout idle-fill + resync flag). The wall
+// clock enters ONLY here, ONLY through the std.sys.Clock service seam (std.perf.now_ns is an
+// intrinsic that bypasses std.sim - pinned empirically in W1), and ONLY for pacing/timeout;
+// the netcode kernels stay tick-driven and clock-free (D5). Every failure path is fail-closed:
+// refusals are counters and .None values, socket errors never trap, a dead peer is a timeout
+// event, not a crash. Linear-fd discipline (O-7): the socket is acquired through the staged
+// error-capture shape and consumed by ntl_close on every path.
+//
+// W1 scope notes (frozen design calls):
+// - std.sys.Poll integration is DEFERRED to W2: Token has no public constructor outside std
+//   (pinned empirically), and wait-based pacing only matters once a real-time loop lands.
+//   The W1 skeleton proves the full IO edge through std.sys.Net alone; the drain-until-
+//   failure loop on a non-blocking socket is the W1 readiness mechanism.
+// - Recovery frame types (BEAT/STATE_REQ/STATE_RES/DESYNC_REPORT/RESYNC) parse and count but
+//   do not dispatch yet - the W3 recovery loop owns them. PING/PONG likewise count only.
+// - Peers are discovered in-band: both sides send MATCH_START (each carrying its self-address
+//   lanes); routing uses the kernel-observed source address (DatagramInfo.addr, proven
+//   readable in W1), never the advertised lanes - advertised lanes are W2+ discovery fuel.
+// - start_tick is fixed at NTL_DEFAULT_START_TICK (the net-demo convention); late-join
+//   catch-up is W4 session-lifecycle territory.
+
+/// Poll-step ceiling per ntl_poll_once (fail-closed bound): a well-behaved poll steps far
+/// fewer ticks than this; the bound converts any logic runaway into a bounded return.
+pub const NTLC_POLL_MAX_STEPS: u64 = 256u64
+
+/// Own-word queue ceiling (fail-closed bound, generous above the 640-tick horizon).
+pub const NTLC_OWNQ_MAX: u64 = 1024u64
+
+/// Default match start tick (net-demo convention): MATCH_START validation pins it.
+pub const NTL_DEFAULT_START_TICK: u64 = 0u64
+
+/// Driver configuration (W1 frozen): the bind address (localhost:0 for an ephemeral port),
+/// the match parameters (seed, pre-hashed room, delay D, beat interval), the stall horizon
+/// in clock nanoseconds, and the local peer id (Q-1 default 6 authority comparison).
+pub struct NtlConfig {
+    pub addr: std.sys.SocketAddr
+    pub seed: u64
+    pub room_hash: u64
+    pub delay: u64
+    pub beat_interval: u64
+    pub timeout_ns: u64
+    pub local_id: u64
+}
+
+/// Driver statistics (W1 frozen): element-wise comparable counters for the test suite -
+/// no folded hashes anywhere. frames_in counts every inbound datagram; frames_parsed counts
+/// those that parsed AND dispatched; frames_refused counts parse failures and dispatch
+/// refusals (fail-closed visibility); steps counts session ticks stepped; sends_out counts
+/// outbound frames emitted; timeouts counts timeout fills fired; handshakes counts
+/// successful MATCH_START joins.
+pub struct NtlStats {
+    pub frames_in: u64
+    pub frames_parsed: u64
+    pub frames_refused: u64
+    pub steps: u64
+    pub sends_out: u64
+    pub timeouts: u64
+    pub handshakes: u64
+}
+
+/// One scripted own-word sample (W1 frozen): the headless input source - the test/script
+/// queues the word the player "would have sampled" at `tick`; the driver dequeues it at the
+/// execution of `tick`, schedules it for tick + delay and emits it (the net-demo schedule).
+@derive(Copy)
+pub struct NtlQueuedWord {
+    pub tick: u64
+    pub word: u64
+}
+
+/// One peer route (W1 frozen): the peer id paired with the kernel-observed source address
+/// its datagrams actually arrived from. Routing keys on the address; the id feeds the peer
+/// machine and the Q-1 default 6 authority comparison.
+pub struct NtlPeerRoute {
+    pub peer_id: u64
+    pub addr: std.sys.SocketAddr
+}
+
+/// The driver holder (W1 frozen): the linear bound socket, its ephemeral port, the config,
+/// the pure peer state machine, the lockstep session, the outbound seq counter, the stats,
+/// the peer routes and the scripted own-word queue. Constructed only through ntl_open,
+/// consumed only through ntl_close (linear-fd discipline, O-7).
+pub struct NtlDriver {
+    pub fd: std.os.Fd
+    pub port: u16
+    pub cfg: NtlConfig
+    pub peers: NtlPeerConn
+    pub session: niubee.runtime.LockSession
+    pub seq_out: u64
+    pub stats: NtlStats
+    pub routes: Vec<NtlPeerRoute>
+    pub own_queue: Vec<NtlQueuedWord>
+}
+
+/// Deque the scripted own word for a tick (exact-tick lookup, position-preserving rebuild on
+/// removal). Pure of IO; .None when the tick has no queued sample (the merge falls back to
+/// idle for that tick).
+priv fn ntl_dequeue_queued(mut drv: NtlDriver, tick: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < drv.own_queue.len() {
+        if drv.own_queue[i].tick == tick {
+            let w: u64 = drv.own_queue[i].word
+            let kept: Vec<NtlQueuedWord> = Vec.new<NtlQueuedWord>()
+            let j: u64 = 0u64
+            while j < drv.own_queue.len() {
+                if j != i { kept.push(drv.own_queue[j]) }
+                j = j + 1u64
+            }
+            drv.own_queue = kept
+            return Option.Some(w)
+        }
+        i = i + 1u64
+    }
+    return Option.None
+}
+
+/// Emit one INPUT frame to every known route (the broadcast schedule step). Each send is
+/// individually fail-closed: an IoError counts as a refusal and never traps (D7). Returns
+/// the number of routes the frame reached.
+priv fn ntl_emit_input(mut drv: NtlDriver, tick: u64, word: u64) -> u64 needs { std.sys.Net } {
+    let frame: Vec<u8> = ntl_frame_pack(NTL_TYPE_INPUT, drv.seq_out, tick, ntl_payload_input(word))
+    drv.seq_out = drv.seq_out + 1u64
+    let reached: u64 = 0u64
+    let i: u64 = 0u64
+    while i < drv.routes.len() {
+        let sent_r: Option<u64> = try {
+            let n: u64 = std.sys.Net.send_to(drv.fd, drv.routes[i].addr, frame.view_of())?
+            Option.Some(n)
+        } catch { _ => Option.None }
+        if sent_r.is_some() { reached = reached + 1u64 } else { drv.stats.frames_refused = drv.stats.frames_refused + 1u64 }
+        i = i + 1u64
+    }
+    return reached
+}
+
+/// Dispatch one parsed frame (W1 frozen): MATCH_START validates the six match parameters
+/// against the local config, joins the peer table and records the route on success; INPUT
+/// routes by the kernel-observed source address into the peer machine's reorder buffers;
+/// the recovery types (BEAT/STATE_REQ/STATE_RES/DESYNC_REPORT/RESYNC) and PING/PONG parse,
+/// count and stop (W3 owns them). Returns true when the frame counted as dispatched.
+priv fn ntl_dispatch_frame(mut drv: NtlDriver, kind: u64, seq: u64, tick: u64, lanes: Vec<u64>, src: std.sys.SocketAddr) -> bool {
+    if kind == NTL_TYPE_MATCH_START {
+        let ms_r: Option<NtlMatchStart> = ntl_match_start_unpack(lanes)
+        if ms_r.is_none() { return false }
+        if ms_r is Option.Some(ms) {
+            // Local match anchor built from the config: the six parameters plus the local
+            // identity. The self-address lanes are routing fuel, not compared (validate).
+            let local: NtlMatchStart = NtlMatchStart {
+                proto_ver: NTL_PROTO_VER,
+                seed: drv.cfg.seed,
+                room_hash: drv.cfg.room_hash,
+                beat_interval: drv.cfg.beat_interval,
+                input_delay: drv.cfg.delay,
+                start_tick: NTL_DEFAULT_START_TICK,
+                peer_id: drv.cfg.local_id,
+                self_ip_bits: 0u64,
+                self_port: drv.port.to_u64(),
+            }
+            // D3 refuse-loudly: any mismatch of the six match parameters refuses (validate
+            // also guards the peer-id echo).
+            if !ntl_match_validate(local, ms) { return false }
+            if ms.start_tick != NTL_DEFAULT_START_TICK { return false }
+            // Route by the kernel-observed source; a duplicate route for the same address
+            // is a re-handshake W1 refuses (late-join semantics are W4 lifecycle). Checked
+            // BEFORE the join so every refusal stays zero-mutation.
+            let j: u64 = 0u64
+            while j < drv.routes.len() {
+                if drv.routes[j].addr == src { return false }
+                j = j + 1u64
+            }
+            // Stream anchor: the MATCH_START frame's own seq is the sender's counter value
+            // at handshake time, so the sender's next frame carries seq + 1.
+            let base: u64 = if seq >= NTLC_U64_MAX { NTLC_U64_MAX } else { seq + 1u64 }
+            if !ntl_peer_join(mut drv.peers, ms.peer_id, base) { return false }
+            drv.routes.push(NtlPeerRoute { peer_id: ms.peer_id, addr: src })
+            drv.stats.handshakes = drv.stats.handshakes + 1u64
+            return true
+        }
+        return false
+    }
+    if kind == NTL_TYPE_INPUT {
+        let w_r: Option<u64> = ntl_input_word(lanes)
+        if w_r.is_none() { return false }
+        let word: u64 = w_r ?? 0u64
+        // Route by source address: unknown sources refuse (fail-closed drop).
+        let i: u64 = 0u64
+        while i < drv.routes.len() {
+            if drv.routes[i].addr == src {
+                let ok: bool = ntl_peer_offer(mut drv.peers, drv.routes[i].peer_id, seq, tick, word)
+                return ok
+            }
+            i = i + 1u64
+        }
+        return false
+    }
+    // BEAT / STATE_REQ / STATE_RES / DESYNC_REPORT / RESYNC / PING-PONG: parse-and-count
+    // only in W1 (the W3 recovery loop owns dispatch).
+    return true
+}
+
+/// Open the driver (W1 frozen signature): validate the config FIRST (delay >= 1, beat
+/// interval >= 1, local id representable, IPv4 bind address - v1 is IPv4-only per D4), then
+/// bind the UDP socket through the staged error-capture shape (O-7: every acquisition path
+/// consumes the fd on failure), read the ephemeral port and set non-blocking mode. Refusal
+/// is .None with zero leaked descriptors; nothing traps. Composes bind_udp/local_port/
+/// set_nonblocking and the pure constructors (ntl_peer_new, ls_new).
+pub fn ntl_open(move cfg: NtlConfig) -> Option<NtlDriver> needs { std.sys.Net } {
+    // Config validation before any IO (fail-closed, zero side effects on refusal).
+    if cfg.delay < 1u64 { return Option.None }
+    if cfg.beat_interval < 1u64 { return Option.None }
+    if cfg.local_id == NTLC_NO_PEER { return Option.None }
+    if !cfg.addr.is_v4() { return Option.None }
+    // Stage 1: acquire-and-wrap (single ? at acquisition; no leak path).
+    let s1: Option<std.os.Fd> = try {
+        let fd: std.os.Fd = std.sys.bind_udp(cfg.addr)?
+        Option.Some(fd)
+    } catch { _ => Option.None }
+    // Stage 2: port + non-blocking, with explicit close on any failure path.
+    match move s1 {
+        Option.Some(fd) => {
+            let port_out: u64 = 0u64
+            let prep_err: Option<std.sys.IoError> = try {
+                port_out = std.sys.Net.local_port(fd)?.to_u64()
+                std.sys.Net.set_nonblocking(fd, true)?
+                Option.None
+            } catch { err => Option.Some(err) }
+            if prep_err.is_some() {
+                std.sys.Net.close_quiet(move fd)
+                return Option.None
+            }
+            let peers: NtlPeerConn = ntl_peer_new(cfg.local_id, cfg.delay, cfg.timeout_ns)
+            let session: niubee.runtime.LockSession = niubee.runtime.ls_new(cfg.seed)
+            let drv: NtlDriver = NtlDriver {
+                fd: fd,
+                port: port_out.to_u16(),
+                cfg: cfg,
+                peers: peers,
+                session: session,
+                seq_out: 0u64,
+                stats: NtlStats {
+                    frames_in: 0u64,
+                    frames_parsed: 0u64,
+                    frames_refused: 0u64,
+                    steps: 0u64,
+                    sends_out: 0u64,
+                    timeouts: 0u64,
+                    handshakes: 0u64,
+                },
+                routes: Vec.new<NtlPeerRoute>(),
+                own_queue: Vec.new<NtlQueuedWord>(),
+            }
+            return Option.Some(drv)
+        },
+        Option.None => {
+            return Option.None
+        },
+    }
+}
+
+/// Queue a scripted own-word sample for a tick (the headless input source). Refuses (false,
+/// zero mutation) on a stale tick (below the execution tick), a duplicate tick and queue
+/// saturation (NTLC_OWNQ_MAX). The driver dequeues at the execution of the tick, schedules
+/// the word for tick + delay and emits it to every route.
+pub fn ntl_queue_own_word(mut drv: NtlDriver, tick: u64, word: u64) -> bool {
+    if tick < drv.peers.exec_tick { return false }
+    if drv.own_queue.len() >= NTLC_OWNQ_MAX { return false }
+    let i: u64 = 0u64
+    while i < drv.own_queue.len() {
+        if drv.own_queue[i].tick == tick { return false }
+        i = i + 1u64
+    }
+    drv.own_queue.push(NtlQueuedWord { tick: tick, word: word })
+    return true
+}
+
+/// Send MATCH_START to a target address (the handshake initiator side). Builds the payload
+/// from the config plus the local identity/self-address lanes and emits it through the same
+/// fail-closed send path as INPUT frames. Returns false when the send fails; the caller
+/// retries or refuses - W1 has no retry policy (late-join semantics are W4).
+pub fn ntl_send_match_start(mut drv: NtlDriver, target: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    let addr_lanes: Option<(u64, u64)> = ntl_addr_to_lanes(drv.cfg.addr)
+    if addr_lanes.is_none() { return false }
+    let ip_bits: u64 = 0u64
+    if addr_lanes is Option.Some(pair) {
+        ip_bits = pair.0
+    }
+    let payload: Vec<u64> = ntl_match_start_payload(
+        drv.cfg.seed,
+        drv.cfg.room_hash,
+        drv.cfg.beat_interval,
+        drv.cfg.delay,
+        NTL_DEFAULT_START_TICK,
+        drv.cfg.local_id,
+        ip_bits,
+        drv.port.to_u64(),
+    )
+    let frame: Vec<u8> = ntl_frame_pack(NTL_TYPE_MATCH_START, drv.seq_out, NTL_DEFAULT_START_TICK, payload)
+    drv.seq_out = drv.seq_out + 1u64
+    let sent_r: Option<u64> = try {
+        let n: u64 = std.sys.Net.send_to(drv.fd, target, frame.view_of())?
+        Option.Some(n)
+    } catch { _ => Option.None }
+    if sent_r.is_some() {
+        drv.stats.sends_out = drv.stats.sends_out + 1u64
+        return true
+    }
+    return false
+}
+
+/// One poll cycle (W1 frozen signature): drain every inbound datagram (non-blocking
+/// recv_from until the socket reports empty - the O-5 append semantics handled by clear-
+/// before-receive), dispatch each parsed frame, then run the bounded gating loop: at each
+/// execution tick, dequeue the scripted own sample (schedule + emit tick + delay), query
+/// take-ready, step the session on readiness, and on a stall note it and evaluate the
+/// timeout horizon (idle-fill + resync flag per D5). The clock is read ONLY here, ONLY for
+/// the timeout decision (D5: it paces the driver, never the kernel). Returns the number of
+/// inbound datagrams that parsed successfully (dispatch outcomes stay visible in the stats).
+pub fn ntl_poll_once(mut drv: NtlDriver) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    // Drain phase: clear-before-receive keeps the O-5 payload offset at zero every pass.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    let processed: u64 = 0u64
+    loop {
+        buf.clear()
+        let info_r: Option<std.sys.DatagramInfo> = try {
+            let info: std.sys.DatagramInfo = std.sys.Net.recv_from(drv.fd, mut buf, NTL_FRAME_MAX)?
+            Option.Some(info)
+        } catch { _ => Option.None }
+        if info_r.is_none() { break }
+        if info_r is Option.Some(info) {
+            drv.stats.frames_in = drv.stats.frames_in + 1u64
+            let frame: [u8] = buf.view_range(0u64, buf.len())
+            let parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(frame)
+            if parsed.is_none() {
+                drv.stats.frames_refused = drv.stats.frames_refused + 1u64
+            } else {
+                processed = processed + 1u64
+                if parsed is Option.Some(tuple) {
+                    let kind: u64 = tuple.0
+                    let seq: u64 = tuple.1
+                    let tick: u64 = tuple.2
+                    let lanes: Vec<u64> = tuple.3
+                    let ok: bool = ntl_dispatch_frame(mut drv, kind, seq, tick, lanes, info.addr)
+                    if ok {
+                        drv.stats.frames_parsed = drv.stats.frames_parsed + 1u64
+                    } else {
+                        drv.stats.frames_refused = drv.stats.frames_refused + 1u64
+                    }
+                }
+            }
+        }
+    }
+    // Gating phase: bounded step loop (NTLC_POLL_MAX_STEPS converts any runaway into a
+    // bounded return; the stall path breaks on an unexpired timeout horizon).
+    let guard: u64 = 0u64
+    while guard < NTLC_POLL_MAX_STEPS {
+        guard = guard + 1u64
+        let t: u64 = drv.peers.exec_tick
+        // Schedule phase: the word sampled for t goes out as INPUT{t + delay}.
+        let qw: Option<u64> = ntl_dequeue_queued(mut drv, t)
+        if qw.is_some() {
+            let w: u64 = qw ?? 0u64
+            let sched_t: u64 = if t > NTLC_U64_MAX - drv.cfg.delay { NTLC_U64_MAX } else { t + drv.cfg.delay }
+            let ok: bool = ntl_peer_schedule_own(mut drv.peers, sched_t, w)
+            if ok {
+                let _reached: u64 = ntl_emit_input(mut drv, sched_t, w)
+            }
+        }
+        // Gate phase: ready -> step; stalled -> note + timeout evaluation.
+        let ready: Option<Vec<u64>> = ntl_peer_take_ready(mut drv.peers, t)
+        if ready.is_none() {
+            let now: u64 = std.sys.Clock.now()
+            let _noted: bool = ntl_peer_note_stall(mut drv.peers, t, now)
+            let to: Option<u64> = ntl_peer_timeout(mut drv.peers, now)
+            if to.is_some() {
+                drv.stats.timeouts = drv.stats.timeouts + 1u64
+            } else {
+                break
+            }
+        }
+        if ready is Option.Some(lanes) {
+            if lanes.len() != 1u64 { break }
+            let (l, r, j, jh) = niubee.runtime.net_input_unpack(lanes[0])
+            niubee.runtime.ls_step(mut drv.session, niubee.runtime.Input { left: l, right: r, jump: j, jump_held: jh })
+            drv.stats.steps = drv.stats.steps + 1u64
+        }
+    }
+    return processed
+}
+
+/// Convenience run loop (demo/W2 shaping): poll until `ticks` session ticks have been
+/// executed or a full poll cycle makes no progress at all (no frames, no steps - the
+/// deadlock signal). The iteration bound (ticks * 4 + 64) keeps the loop finite under any
+/// input. Returns the steps achieved.
+pub fn ntl_run(mut drv: NtlDriver, ticks: u64) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let bound: u64 = ticks * 4u64 + 64u64
+    let iter: u64 = 0u64
+    while iter < bound && drv.stats.steps < ticks {
+        let before_frames: u64 = drv.stats.frames_in
+        let before_steps: u64 = drv.stats.steps
+        let _done: u64 = ntl_poll_once(mut drv)
+        let progressed: bool = drv.stats.frames_in > before_frames || drv.stats.steps > before_steps
+        if !progressed { break }
+        iter = iter + 1u64
+    }
+    return drv.stats.steps
+}
+
+/// Close the driver (linear-fd consumption, O-7): the bound socket is closed quietly on
+/// the single consuming path; the peer machine, session and stats die with the holder.
+/// Idempotent by construction - a second close would need the holder again, which the
+/// linear type forbids.
+pub fn ntl_close(move drv: NtlDriver) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move drv.fd)
+}

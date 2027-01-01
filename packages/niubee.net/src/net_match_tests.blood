@@ -1,0 +1,129 @@
+namespace niubee.net
+
+// Match formation Layer-1 tests (host-completion arc 2, wave W1; design-spec-net-transport-
+// b1.md §5, D3 type 0). Pure, deterministic, zero sockets. The room hash pins reuse the
+// EXACT values pinned in runtime/ui_text_tests.blood for str_hash_fnv (element-wise, never
+// re-folded), and the validation matrix flips every match parameter one at a time - any
+// mismatch must refuse (D3: "peer 任一不符即拒").
+
+test "net-match: room hash pins the str_hash_fnv primitive exactly" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // The same pins runtime/ui_text_tests.blood:520-523 carries for str_hash_fnv.
+        assert ntl_room_hash("") == 2166136261u64
+        assert ntl_room_hash("a") == 3826002220u64
+        assert ntl_room_hash("foobar") == 3214735720u64
+        // Determinism: identical inputs hash identically.
+        assert ntl_room_hash("Niubee") == ntl_room_hash("Niubee")
+        // Distinct rooms hash distinctly on the sampled set (element-wise, not folded).
+        assert ntl_room_hash("room-a") != ntl_room_hash("room-b")
+    }
+}
+
+test "net-match: MATCH_START payload rides the frozen nine-lane layout" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let payload: Vec<u64> = ntl_match_start_payload(42u64, ntl_room_hash("w1"), 10u64, 2u64, 0u64, 7u64, 0x7f000001u64, 9000u64)
+        assert payload.len() == NTL_MATCH_START_LANES
+        // The builder wraps ntl_payload_match_start with NTL_PROTO_VER (no drift possible).
+        let direct: Vec<u64> = ntl_payload_match_start(NTL_PROTO_VER, 42u64, ntl_room_hash("w1"), 10u64, 2u64, 0u64, 7u64, 0x7f000001u64, 9000u64)
+        assert vec_eq_u64(payload, direct)
+        // Round-trip through the frame codec preserves every lane.
+        let frame: Vec<u8> = ntl_frame_pack(NTL_TYPE_MATCH_START, 0u64, NTL_DEFAULT_START_TICK, payload)
+        let parsed: Option<(u64, u64, u64, Vec<u64>)> = ntl_frame_parse(frame.view_of())
+        if parsed is Option.Some(tuple) {
+            if ntl_match_start_unpack(tuple.3) is Option.Some(ms) {
+                assert ms.proto_ver == NTL_PROTO_VER
+                assert ms.seed == 42u64
+                assert ms.room_hash == ntl_room_hash("w1")
+                assert ms.beat_interval == 10u64
+                assert ms.input_delay == 2u64
+                assert ms.start_tick == NTL_DEFAULT_START_TICK
+                assert ms.peer_id == 7u64
+                assert ms.self_ip_bits == 0x7f000001u64
+                assert ms.self_port == 9000u64
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "net-match: validation refuses every single-field mismatch" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let base: NtlMatchStart = NtlMatchStart {
+            proto_ver: NTL_PROTO_VER, seed: 42u64, room_hash: 3214735720u64, beat_interval: 10u64,
+            input_delay: 2u64, start_tick: 0u64, peer_id: 1u64, self_ip_bits: 0x7f000001u64, self_port: 9000u64,
+        }
+        // Identical matches validate (different self-addresses are fine - routing fuel).
+        let peer_same_params: NtlMatchStart = NtlMatchStart {
+            proto_ver: NTL_PROTO_VER, seed: 42u64, room_hash: 3214735720u64, beat_interval: 10u64,
+            input_delay: 2u64, start_tick: 0u64, peer_id: 2u64, self_ip_bits: 0x7f000001u64, self_port: 9001u64,
+        }
+        assert ntl_match_validate(base, peer_same_params)
+        // Every match parameter flipped one at a time refuses.
+        let flips: Vec<NtlMatchStart> = Vec.new<NtlMatchStart>()
+        flips.push(NtlMatchStart { proto_ver: NTL_PROTO_VER + 1u64, ..base })
+        flips.push(NtlMatchStart { seed: 43u64, ..base })
+        flips.push(NtlMatchStart { room_hash: 3214735721u64, ..base })
+        flips.push(NtlMatchStart { beat_interval: 11u64, ..base })
+        flips.push(NtlMatchStart { input_delay: 3u64, ..base })
+        flips.push(NtlMatchStart { start_tick: 1u64, ..base })
+        let i: u64 = 0u64
+        while i < flips.len() {
+            assert !ntl_match_validate(base, flips[i])
+            i = i + 1u64
+        }
+        // The peer-id echo guard refuses (identity confusion).
+        let echo: NtlMatchStart = NtlMatchStart { peer_id: 1u64, ..base }
+        assert !ntl_match_validate(base, echo)
+    }
+}
+
+test "net-match: address lane codec round-trips IPv4 and refuses IPv6/overflow" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Loopback V4 round-trip through the lane pair.
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(8080u16)
+        if ntl_addr_to_lanes(addr) is Option.Some(pair) {
+            assert pair.0 == 0x7f000001u64
+            assert pair.1 == 8080u64
+            if ntl_lanes_to_addr(pair.0, pair.1) is Option.Some(back) {
+                assert back == addr
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        // A non-loopback V4 round-trips too (LAN-shaped fixture).
+        let lan: std.sys.SocketAddr = std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 10u8])), 5000u16)
+        if ntl_addr_to_lanes(lan) is Option.Some(lp) {
+            assert lp.0 == 0xC0A8010Au64
+            if ntl_lanes_to_addr(lp.0, lp.1) is Option.Some(lback) {
+                assert lback == lan
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        // IPv6 refuses (v1 is IPv4-only per D4/②).
+        let v6: std.sys.SocketAddr = std.sys.SocketAddr.localhost_v6(80u16)
+        assert ntl_addr_to_lanes(v6).is_none()
+        // Port overflow refuses (fail-closed).
+        assert ntl_lanes_to_addr(0x7f000001u64, 65536u64).is_none()
+        assert ntl_lanes_to_addr(0x7f000001u64, 65535u64).is_some()
+    }
+}
+
+// Fixture: element-wise Vec<u64> comparison (the runtime vec_eq takes borrowed params;
+// this local helper keeps the test assertions explicit without borrowing surprises).
+priv fn vec_eq_u64(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}

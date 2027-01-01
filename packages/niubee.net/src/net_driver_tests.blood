@@ -1,0 +1,319 @@
+namespace niubee.net
+
+// Driver Layer-1 tests (host-completion arc 2, wave W1; design-spec-net-transport-b1.md §5).
+// THE load-bearing headless proof: two simulated peers over std.sim.SimNet (ZERO real
+// sockets, CI-free, fully deterministic) complete the MATCH_START handshake, exchange INPUT
+// frames under the wasm-web-proven gating, and converge element-wise - the run-net-demo.js
+// phase shape, now in Blood. Every test runs under the spec's uniform provide set; every
+// assertion is element-wise (no folded hashes); the wall clock is the virtual SimClock.
+
+// Fixture: assert an open result refused (consume-safe: a Some would trap AND close).
+priv fn ntl_test_expect_refusal(move r: Option<NtlDriver>) needs { std.sys.Net } {
+    match move r {
+        Option.Some(d) => {
+            ntl_close(move d)
+            assert false
+        },
+        Option.None => (),
+    }
+}
+
+// Fixture: a valid W1 config for the given local peer id (the shared match parameters).
+priv fn ntl_test_cfg(local_id: u64) -> NtlConfig {
+    return NtlConfig {
+        addr: std.sys.SocketAddr.localhost(0u16),
+        seed: 42u64,
+        room_hash: ntl_room_hash("w1-room"),
+        delay: 2u64,
+        beat_interval: 10u64,
+        timeout_ns: 1000000000000u64,
+        local_id: local_id,
+    }
+}
+
+test "net-driver: open binds an ephemeral socket and close consumes it" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let cfg: NtlConfig = ntl_test_cfg(1u64)
+        let d_r: Option<NtlDriver> = ntl_open(move cfg)
+        if d_r.is_none() { assert false }
+        match move d_r {
+            Option.Some(d) => {
+                // The ephemeral port was assigned and the machine starts fresh.
+                assert d.port > 0u16
+                assert d.peers.exec_tick == 0u64
+                assert d.peers.warmup_until == 2u64
+                assert d.stats.frames_in == 0u64
+                assert d.routes.len() == 0u64
+                assert d.seq_out == 0u64
+                ntl_close(move d)
+            },
+            Option.None => { assert false },
+        }
+    }
+}
+
+test "net-driver: config refusals are fail-closed with zero IO" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Delay zero refuses (the reset/warmup semantics require D >= 1).
+        let cfg0: NtlConfig = ntl_test_cfg(1u64)
+        let bad_delay: NtlConfig = NtlConfig { delay: 0u64, ..cfg0 }
+        ntl_test_expect_refusal(ntl_open(move bad_delay))
+        // Beat interval zero refuses.
+        let cfg1: NtlConfig = ntl_test_cfg(1u64)
+        let bad_beat: NtlConfig = NtlConfig { beat_interval: 0u64, ..cfg1 }
+        ntl_test_expect_refusal(ntl_open(move bad_beat))
+        // The sentinel peer id refuses.
+        let cfg2: NtlConfig = ntl_test_cfg(1u64)
+        let bad_id: NtlConfig = NtlConfig { local_id: NTLC_NO_PEER, ..cfg2 }
+        ntl_test_expect_refusal(ntl_open(move bad_id))
+        // IPv6 refuses (v1 is IPv4-only per D4).
+        let cfg3: NtlConfig = ntl_test_cfg(1u64)
+        let bad_v6: NtlConfig = NtlConfig { addr: std.sys.SocketAddr.localhost_v6(0u16), ..cfg3 }
+        ntl_test_expect_refusal(ntl_open(move bad_v6))
+    }
+}
+
+test "net-driver: MATCH_START handshake joins peers and refuses mismatches" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let cfg_a: NtlConfig = ntl_test_cfg(1u64)
+        let cfg_b: NtlConfig = ntl_test_cfg(2u64)
+        // C shares the room but NOT the seed: the D3 mismatch refusal.
+        let cfg_c: NtlConfig = NtlConfig { seed: 43u64, ..ntl_test_cfg(3u64) }
+        let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+        let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+        let dc_r: Option<NtlDriver> = ntl_open(move cfg_c)
+        if da_r.is_none() || db_r.is_none() || dc_r.is_none() { assert false }
+        match move da_r {
+            Option.Some(da) => match move db_r {
+                Option.Some(db) => match move dc_r {
+                    Option.Some(dc) => {
+                        let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(da.port)
+                        let addr_b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(db.port)
+                        let addr_c: std.sys.SocketAddr = std.sys.SocketAddr.localhost(dc.port)
+                        // C's mismatched MATCH_START reaches A first: refused loudly.
+                        let _sc: bool = ntl_send_match_start(mut dc, addr_a)
+                        let _pa: u64 = ntl_poll_once(mut da)
+                        assert da.stats.handshakes == 0u64
+                        assert da.stats.frames_refused == 1u64
+                        // A and B handshake symmetrically.
+                        let _sa: bool = ntl_send_match_start(mut da, addr_b)
+                        let _sb: bool = ntl_send_match_start(mut db, addr_a)
+                        let _pb: u64 = ntl_poll_once(mut db)
+                        assert db.stats.handshakes == 1u64
+                        assert db.routes.len() == 1u64
+                        assert db.routes[0].peer_id == 1u64
+                        let _pa2: u64 = ntl_poll_once(mut da)
+                        assert da.stats.handshakes == 1u64
+                        assert da.routes.len() == 1u64
+                        assert da.routes[0].peer_id == 2u64
+                        // C never joined anyone; its own table stays empty.
+                        let _pc: u64 = ntl_poll_once(mut dc)
+                        assert dc.stats.handshakes == 0u64
+                        assert dc.routes.len() == 0u64
+                        ntl_close(move da)
+                        ntl_close(move db)
+                        ntl_close(move dc)
+                    },
+                    Option.None => { assert false },
+                },
+                Option.None => { assert false },
+            },
+            Option.None => { assert false },
+        }
+    }
+}
+
+test "net-driver: gating holds solo, then two peers converge element-wise (T3 witness)" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let cfg_a: NtlConfig = ntl_test_cfg(1u64)
+        let cfg_b: NtlConfig = ntl_test_cfg(2u64)
+        let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+        let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+        if da_r.is_none() || db_r.is_none() { assert false }
+        match move da_r {
+            Option.Some(da) => match move db_r {
+                Option.Some(db) => {
+                    let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(da.port)
+                    let addr_b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(db.port)
+                    // Scripted own words: A holds right (codec word 2), B holds left (word 1).
+                    let t: u64 = 0u64
+                    while t < 40u64 {
+                        assert ntl_queue_own_word(mut da, t, 2u64)
+                        assert ntl_queue_own_word(mut db, t, 1u64)
+                        t = t + 1u64
+                    }
+                    // Handshake both ways.
+                    let _sa: bool = ntl_send_match_start(mut da, addr_b)
+                    let _sb: bool = ntl_send_match_start(mut db, addr_a)
+                    // T3 witness core: A polls ALONE first. The warmup window (D=2) passes
+                    // ungated, then the gate MUST hold at tick 2 (B's word missing) - a
+                    // mutated gate that skipped the all-peers check would step past here.
+                    let _p1: u64 = ntl_poll_once(mut da)
+                    assert da.stats.steps == 2u64
+                    assert da.stats.handshakes == 1u64
+                    // Ping-pong to convergence past the scripted horizon.
+                    let iter: u64 = 0u64
+                    while iter < 200u64 && (da.stats.steps < 40u64 || db.stats.steps < 40u64) {
+                        let _pa: u64 = ntl_poll_once(mut da)
+                        let _pb: u64 = ntl_poll_once(mut db)
+                        iter = iter + 1u64
+                    }
+                    // Both converged past the horizon with IDENTICAL worlds and histories.
+                    assert da.stats.steps >= 40u64
+                    assert db.stats.steps >= 40u64
+                    assert da.stats.steps == db.stats.steps
+                    let fpa: u64 = niubee.runtime.world_fingerprint(da.session.s.world)
+                    let fpb: u64 = niubee.runtime.world_fingerprint(db.session.s.world)
+                    assert fpa == fpb
+                    assert niubee.runtime.vec_eq(da.session.inputs, db.session.inputs)
+                    // The joint-schedule convention pins element-wise: warmup ticks idle,
+                    // steady ticks OR-merge the two scripted words (2 | 1 = 3).
+                    assert da.session.inputs[0] == NTLC_IDLE_WORD
+                    assert da.session.inputs[1] == NTLC_IDLE_WORD
+                    let k: u64 = 2u64
+                    while k < 40u64 {
+                        assert da.session.inputs[k] == 3u64
+                        k = k + 1u64
+                    }
+                    // Neither side needed a timeout: the healthy path never fires one.
+                    assert da.stats.timeouts == 0u64
+                    assert db.stats.timeouts == 0u64
+                    assert !da.peers.resync_pending
+                    assert !db.peers.resync_pending
+                    ntl_close(move da)
+                    ntl_close(move db)
+                },
+                Option.None => { assert false },
+            },
+            Option.None => { assert false },
+        }
+    }
+}
+
+test "net-driver: loss stalls the gate, the timeout idle-fills and flags resync" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Short horizon so the virtual-clock advance fires the timeout deterministically.
+        let cfg_a: NtlConfig = NtlConfig { timeout_ns: 1000u64, ..ntl_test_cfg(1u64) }
+        let cfg_b: NtlConfig = NtlConfig { timeout_ns: 1000u64, ..ntl_test_cfg(2u64) }
+        let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+        let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+        if da_r.is_none() || db_r.is_none() { assert false }
+        match move da_r {
+            Option.Some(da) => match move db_r {
+                Option.Some(db) => {
+                    let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(da.port)
+                    let addr_b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(db.port)
+                    let t: u64 = 0u64
+                    while t < 20u64 {
+                        assert ntl_queue_own_word(mut da, t, 2u64)
+                        assert ntl_queue_own_word(mut db, t, 1u64)
+                        t = t + 1u64
+                    }
+                    // Handshake over the healthy path.
+                    let _sa: bool = ntl_send_match_start(mut da, addr_b)
+                    let _sb: bool = ntl_send_match_start(mut db, addr_a)
+                    let _p1: u64 = ntl_poll_once(mut da)
+                    let _p2: u64 = ntl_poll_once(mut db)
+                    let _p3: u64 = ntl_poll_once(mut da)
+                    let _p4: u64 = ntl_poll_once(mut db)
+                    // Partition A -> B: from here on, A's INPUT frames never reach B.
+                    let ep_a: std.sim.Endpoint = std.sim.Endpoint.loopback(da.port)
+                    let ep_b: std.sim.Endpoint = std.sim.Endpoint.loopback(db.port)
+                    std.sim.Env.partition(ep_a, ep_b)
+                    // A keeps stepping on B's buffered words, then stalls; its emissions
+                    // are dropped by the partition.
+                    let _p5: u64 = ntl_poll_once(mut da)
+                    let _p6: u64 = ntl_poll_once(mut da)
+                    // B is now missing A's words: advance the virtual clock past the
+                    // horizon and poll - the timeout must idle-fill and flag resync.
+                    std.sim.Env.advance_ns(2000u64)
+                    let _p7: u64 = ntl_poll_once(mut db)
+                    // The D5 loss path fired: B progressed past its stall on idle words
+                    // and the session is flagged for the W3 recovery layer.
+                    assert db.stats.timeouts >= 1u64
+                    assert db.peers.resync_pending
+                    assert db.stats.steps > 2u64
+                    // Heal: the wire is whole again (full re-convergence is W3 territory;
+                    // W1 proves the loss was visible, not silent).
+                    std.sim.Env.heal_both(ep_a, ep_b)
+                    let _p8: u64 = ntl_poll_once(mut da)
+                    let _p9: u64 = ntl_poll_once(mut db)
+                    ntl_close(move da)
+                    ntl_close(move db)
+                },
+                Option.None => { assert false },
+            },
+            Option.None => { assert false },
+        }
+    }
+}
+
+test "net-driver: identical schedules produce identical session state (determinism)" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Two fresh runs of the SAME scripted two-peer schedule.
+        let run1: (u64, Vec<u64>, u64) = ntl_test_run_pair(false)
+        let run2: (u64, Vec<u64>, u64) = ntl_test_run_pair(false)
+        // Element-wise identity: fingerprint, full input history, step count.
+        assert run1.0 == run2.0
+        assert niubee.runtime.vec_eq(run1.1, run2.1)
+        assert run1.2 == run2.2
+    }
+}
+
+test "net-driver: arrival-order permutation yields the identical gated schedule (D5)" {
+    provide { std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Same script, opposite poll order: seq reassembly must normalize arrival order
+        // so the gated schedule - and therefore the worlds - stay bit-identical.
+        let run_a: (u64, Vec<u64>, u64) = ntl_test_run_pair(false)
+        let run_b: (u64, Vec<u64>, u64) = ntl_test_run_pair(true)
+        assert run_a.0 == run_b.0
+        assert niubee.runtime.vec_eq(run_a.1, run_b.1)
+    }
+}
+
+// Fixture: run the canonical two-peer scripted schedule once and return A's observable
+// end state (fingerprint, input history, steps). `b_first` flips the poll order at the
+// exchange phase (the arrival-order permutation axis). Linear fds are consumed here.
+priv fn ntl_test_run_pair(b_first: bool) -> (u64, Vec<u64>, u64) needs { std.sys.Net, std.sys.Clock } {
+    let cfg_a: NtlConfig = ntl_test_cfg(1u64)
+    let cfg_b: NtlConfig = ntl_test_cfg(2u64)
+    let da_r: Option<NtlDriver> = ntl_open(move cfg_a)
+    let db_r: Option<NtlDriver> = ntl_open(move cfg_b)
+    if da_r.is_none() || db_r.is_none() { assert false }
+    match move da_r {
+        Option.Some(da) => match move db_r {
+            Option.Some(db) => {
+                let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(da.port)
+                let addr_b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(db.port)
+                let t: u64 = 0u64
+                while t < 40u64 {
+                    let _qa: bool = ntl_queue_own_word(mut da, t, 2u64)
+                    let _qb: bool = ntl_queue_own_word(mut db, t, 1u64)
+                    t = t + 1u64
+                }
+                let _sa: bool = ntl_send_match_start(mut da, addr_b)
+                let _sb: bool = ntl_send_match_start(mut db, addr_a)
+                let iter: u64 = 0u64
+                while iter < 200u64 && (da.stats.steps < 40u64 || db.stats.steps < 40u64) {
+                    if b_first {
+                        let _pb: u64 = ntl_poll_once(mut db)
+                        let _pa: u64 = ntl_poll_once(mut da)
+                    } else {
+                        let _pa: u64 = ntl_poll_once(mut da)
+                        let _pb: u64 = ntl_poll_once(mut db)
+                    }
+                    iter = iter + 1u64
+                }
+                let fp: u64 = niubee.runtime.world_fingerprint(da.session.s.world)
+                let hist: Vec<u64> = da.session.inputs.clone()
+                let steps: u64 = da.stats.steps
+                ntl_close(move da)
+                ntl_close(move db)
+                return (fp, hist, steps)
+            },
+            Option.None => { assert false },
+        },
+        Option.None => { assert false },
+    }
+    return (0u64, Vec.new<u64>(), 0u64)
+}
