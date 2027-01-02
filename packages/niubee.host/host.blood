@@ -1027,6 +1027,56 @@ extern service NiubeeDepth3d {
     /// success, 1 on refusal. Single-threaded-main assumption matches the
     /// lane.
     fn nh3d_set_material_slot_alpha_3d(slot: i32, alpha: f32) -> i32 = "nh3d_set_material_slot_alpha_3d"
+    /// R269 (per-draw textures, wave 1): upload the module-owned base-color
+    /// TEXTURE ARRAY - nlayers TIGHTLY-PACKED same-dimension RGBA8 layers (px
+    /// layout: layer L's rows at px + L*w*hgt*4; ALL layers MUST share w/hgt -
+    /// the WebGPU array-texture constraint). REPLACEMENT semantics (the
+    /// nh3d_set_slot_texture_3d lifecycle verbatim: build -> swap -> gated
+    /// rebuild of the live arr group -> install -> release the replaced
+    /// texture/view; on ANY failure the OLD state survives byte-identically).
+    /// Replacing with FEWER layers than the active selector names leaves the
+    /// selector out-of-domain; the draw gate then refuses CLOSED until the
+    /// selector resets. CONSUMPTION: consecutive default-lane draws can carry
+    /// DIFFERENT base-color textures (the per-draw base-texture capability -
+    /// the index rides the shared MatU buffer's pad3 slot as uniform CONTENTS,
+    /// ZERO bind-group churn per draw). WAVE-1 SCOPE: the DEFAULT Lambert lane
+    /// only; PBR/tan/uv1/cascade/skinning compositions, per-draw SLOT textures,
+    /// and arr+transparent composition are documented later-wave deferrals.
+    /// FAIL-CLOSED: unready host, NULL/unset px, zero dimensions, nlayers
+    /// outside [1, NH3D_TEX_ARRAY_MAX_LAYERS], the raw-payload u32-domain
+    /// overflow guard, or the staged-total bound -> rc 1 with NO mutation.
+    /// NEUTRALITY: consumers that never call this keep the pre-R269 module-
+    /// global atlas path byte-identically. REQUIRES cap bit0 (the draw path);
+    /// prefer the hd_upload_texture_array wrapper (local gates first). Returns
+    /// 0 on success, 1 on refusal/failure. Single-threaded-main assumption
+    /// matches the lane.
+    fn nh3d_upload_texture_array_3d(@ptr px: [u8], w: i32, h: i32, nlayers: i32) -> i32 = "nh3d_upload_texture_array_3d"
+    /// R269 (per-draw textures, wave 1): set the PER-DRAW texture-array LAYER
+    /// SELECTOR (module state; DEFAULT -1 = OFF - the pre-R269 module-global
+    /// atlas path BYTE-IDENTICALLY, the neutrality mechanism structural). idx
+    /// == -1 clears (always accepted - the idempotent reset). idx >= 0 selects
+    /// that layer for the next-and-every subsequent default-lane draw AND
+    /// requires an uploaded array carrying a layer at that index (no array /
+    /// out-of-range -> rc 1 with NO mutation; the draw gate re-validates as
+    /// defense-in-depth). STICKY until replaced or cleared (the knob-
+    /// persistence precedent). CONSUMPTION: ONLY while NO higher-priority knob
+    /// runs (the MRT/USER/PBR/cascade/PCF exclusion - documented) AND the
+    /// shadow slot is 0 (wave-1 scope; slot==1 draws refuse closed). FAIL-
+    /// CLOSED: unready host, idx < -1, or an out-of-domain idx -> rc 1.
+    /// REQUIRES cap bit0 (the draw path); prefer the hd_use_texture_array_slot
+    /// wrapper (local gates first). Returns 0 on success, 1 on refusal. Single-
+    /// threaded-main assumption matches the lane.
+    fn nh3d_use_texture_array_slot_3d(idx: i32) -> i32 = "nh3d_use_texture_array_slot_3d"
+    /// R269 (per-draw textures, wave 1): clear the texture-array family - the
+    /// FULL teardown (dedicated group -> view -> texture -> layout -> pipeline;
+    /// a later re-upload re-ensures from scratch with NO leak) + the selector/
+    /// count reset to defaults (OFF). IDEMPOTENT: nothing live -> rc 0 with NO
+    /// work. A draw whose selector was active falls back to the module-global
+    /// atlas path byte-identically (the selector resets HERE). FAIL-CLOSED:
+    /// unready host -> rc 1. REQUIRES cap bit0 (the draw path); prefer the
+    /// hd_clear_texture_array wrapper (local gates first). Returns 0 on
+    /// success, 1 on refusal. Single-threaded-main assumption matches the lane.
+    fn nh3d_clear_texture_array_3d() -> i32 = "nh3d_clear_texture_array_3d"
     /// R254 (per-draw materials, wave 1): set the PER-DRAW material-slot
     /// SELECTOR (module state; DEFAULT -1 = GLOBAL MODE - the per-draw upload
     /// reads the module-global material state byte-identically to the pre-R254

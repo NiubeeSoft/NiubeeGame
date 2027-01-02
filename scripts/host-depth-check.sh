@@ -3036,6 +3036,16 @@ extern int nh3d_set_material_slot_nrm_scale_3d(int slot, float scale);
 // other host extern here (the R253 sixth-site trap: the symbol MUST be listed
 // here or the FIRST compile fails with implicit-declaration errors).
 extern int nh3d_set_material_slot_alpha_3d(int slot, float alpha);
+// R269 per-draw textures (wave 1): the texture-array family - the module-owned
+// base-color ARRAY upload + the per-draw LAYER selector + the full-teardown
+// clear. The PTX section drives them end-to-end through the per-host wrapper
+// chain (delivery + neutrality resurface + knob exclusion + refusals +
+// lifecycle + determinism). Hand-declared like every other host extern here
+// (the R253 sixth-site trap: the symbol MUST be listed here or the FIRST
+// compile fails with implicit-declaration errors).
+extern int nh3d_upload_texture_array_3d(const uint8_t *px, int w, int h, int nlayers);
+extern int nh3d_use_texture_array_slot_3d(int idx);
+extern int nh3d_clear_texture_array_3d(void);
 // Arc C MRT deepening: the two-target knob + the auxiliary-target readback
 // (COUNT form: bytes written >0, or 0 = refusal/failure). Hand-declared like
 // every other host extern in this harness (no header include).
@@ -11025,6 +11035,223 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MSA9 emission zero rc");
     CHECK(nh3d_set_material_unlit_3d(0) == 0, "MSA9 unlit off rc");
     CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MSA9 alpha default rc");
+
+    // ========================================================================
+    // SECTION PTX (R269 / per-draw textures wave 1): PER-DRAW TEXTURE ARRAYS -
+    // the Godot-class per-material BASE-TEXTURE capability's foundation: ONE
+    // module-owned 2D-array texture object carries N same-dimension RGBA8
+    // layers; the per-draw LAYER SELECTOR names the layer a default-lane draw
+    // samples (the index rides the shared MatU buffer's pad3 slot as uniform
+    // CONTENTS - the R254 per-draw upload pattern; ZERO bind-group churn per
+    // draw). Consecutive draws carry DIFFERENT base-color textures. SCENE: the
+    // standing MB scene (maquad full-screen canvas over the 256x256 tile
+    // atlas: tile probes (4,4) RED / (12,4) BLUE / (20,4) GRAY - the MB1
+    // vocabulary). EXACT-ORACLE DESIGN: the material state is WHITE albedo +
+    // zero emission + UNLIT ON - the fs_mesh_arr unlit early return sits
+    // BEFORE the shadow sample and emits alb + emv = (1,1,1) x layer_texel +
+    // 0, so every probe reads the layer's RAW texel EXACTLY (the MB1 raw-
+    // texel degeneration proven for the atlas path; the layer texels ride the
+    // SAME sample->multiply->store chain). The two array layers are solid
+    // RED (255,0,0,255) and solid BLUE (0,0,255,255) - both MB1-proven-exact
+    // palette values - so the idx0/idx1 frames differ at EVERY probe (the
+    // index-channel teeth). Sub-witnesses:
+    //   PTX0 hygiene (error-counter baseline + explicit state resets incl. the
+    //       array family's own clear + selector clear).
+    //   PTX1 REFUSAL battery BEFORE any upload: selector 0 / -2 refuse; upload
+    //       NULL px / zero dims / nlayers 0 / nlayers 257 refuse; the counter
+    //       does NOT move (codes refuse before any GPU work).
+    //   PTX2 CORE DELIVERY (the headline): upload the 2-layer array; idx0 draw
+    //       -> RED EXACTLY at all three probes; idx1 draw -> BLUE EXACTLY (the
+    //       pair DIFFERS - an ignore-the-index mutant reproduces one frame
+    //       twice; a stuck-at-0 mutant fails idx1).
+    //   PTX3 NEUTRALITY RESURFACE: selector -1 -> the atlas tiles resurface
+    //       EXACTLY (the MB1 (4,4)/(12,4)/(20,4) values - byte-identical to
+    //       the pre-R269 module-global path; THE TEETH: an arr-lane leak into
+    //       the default path fails here).
+    //   PTX4 KNOB EXCLUSION (USER - the MSA5 pattern): the user shader ON +
+    //       the arr selector active -> the USER pipeline wins STRUCTURALLY
+    //       (the gate's pipe == g_3d_pipe precondition) -> the frame is the
+    //       user constant (255,102,51,255) EXACTLY, NOT the layer color (the
+    //       arr state stays INERT under the knob - the documented deferral
+    //       class; the PBR knob's exclusion is structural identically but its
+    //       camera extraction rejects the identity mavid BY DESIGN - the R268
+    //       finding - so the USER knob carries the end-to-end witness).
+    //   PTX5 SHRINK FAIL-CLOSED: replace the array with ONE layer while idx=1
+    //       was active -> the draw REFUSES CLOSED (rc nonzero; the draw gate
+    //       validates the selector against the NEW count); the setter then
+    //       refuses idx=1 too; reset idx=0 -> the shrunk layer0 GRAY EXACTLY.
+    //   PTX6 LIFECYCLE: the full clear (teardown + idempotent second call) ->
+    //       the atlas resurfaces (the selector resets WITH the clear) -> the
+    //       re-upload + idx1 draw works again (the re-ensure path after the
+    //       teardown released layout/pipeline/group).
+    //   PTX7 DETERMINISM: twin renders of the PTX2 core sequence rebuilt from
+    //       the dirtier PTX5/PTX6 state byte-identical AND equal to the PTX2
+    //       reference frames (cross-section oracle consistency - the MSA8
+    //       pattern).
+    //   PTX8 terminal hygiene: the counter STILL at the PTX0 baseline + the
+    //       defaults restored (material/unlit/selector/array family cleared).
+    int ptxgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "PTX0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "PTX0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "PTX0 unlit off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "PTX0 alpha default rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "PTX0 PBR off rc");
+    CHECK(nh3d_use_material_slot_3d(-1) == 0, "PTX0 material selector clear rc");
+    CHECK(nh3d_clear_texture_array_3d() == 0, "PTX0 array family clear rc");
+    CHECK(nh3d_use_texture_array_slot_3d(-1) == 0, "PTX0 arr selector clear rc");
+    // PTX1. REFUSAL battery BEFORE any upload (the domain knowledge the
+    // selector/upload need lives in the uploaded layer count - absent here).
+    static uint8_t ptxpx[8 * 8 * 4];
+    memset(ptxpx, 0, sizeof(ptxpx));
+    CHECK(nh3d_use_texture_array_slot_3d(0) == 1, "PTX1 selector 0 before upload refuses");
+    CHECK(nh3d_use_texture_array_slot_3d(-2) == 1, "PTX1 selector -2 refuses");
+    CHECK(nh3d_upload_texture_array_3d(NULL, 8, 8, 2) == 1, "PTX1 upload NULL px refuses");
+    CHECK(nh3d_upload_texture_array_3d(ptxpx, 0, 8, 2) == 1, "PTX1 upload w=0 refuses");
+    CHECK(nh3d_upload_texture_array_3d(ptxpx, 8, 0, 2) == 1, "PTX1 upload h=0 refuses");
+    CHECK(nh3d_upload_texture_array_3d(ptxpx, 8, 8, 0) == 1, "PTX1 upload nlayers=0 refuses");
+    CHECK(nh3d_upload_texture_array_3d(ptxpx, 8, 8, 257) == 1, "PTX1 upload nlayers=257 refuses");
+    CHECK(nh3d_error_gen() == ptxgen0, "PTX1 error counter unmoved by refusals");
+    // PTX2. CORE DELIVERY (the headline witness). The 2-layer array: layer0
+    // solid RED (255,0,0,255), layer1 solid BLUE (0,0,255,255), 8x8 (the
+    // structural bpr alignment path: 8*4=32 -> 256). TIGHTLY-PACKED payload
+    // (layer L's rows at px + L*w*hgt*4).
+    static uint8_t ptxarr[2 * 8 * 8 * 4];
+    memset(ptxarr, 0, sizeof(ptxarr));
+    for (int t = 0; t < 64; t++) {
+        ptxarr[t * 4 + 0] = 255; ptxarr[t * 4 + 3] = 255;                    // layer0 RED
+        ptxarr[256 + t * 4 + 2] = 255; ptxarr[256 + t * 4 + 3] = 255;        // layer1 BLUE
+    }
+    CHECK(nh3d_upload_texture_array_3d(ptxarr, 8, 8, 2) == 0, "PTX2 array upload rc");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "PTX2 unlit on rc");
+    CHECK(nh3d_use_texture_array_slot_3d(0) == 0, "PTX2 selector 0 rc");
+    CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "PTX2 idx0 draw rc");
+    CHECK(nh_composite() == 0, "PTX2 composite");
+    static uint8_t ptxfr0[W * H * 4], ptxfr1[W * H * 4], ptxfrN[W * H * 4];
+    CHECK(nh_copy_pixels(ptxfr0, (size_t)(W * H * 4)) == 0, "PTX2 copy0");
+    CHECK(UPXC(ptxfr0, 4, 4, 2) == 255 && UPXC(ptxfr0, 4, 4, 1) == 0 && UPXC(ptxfr0, 4, 4, 0) == 0 &&
+          UPXC(ptxfr0, 32, 32, 2) == 255 && UPXC(ptxfr0, 32, 32, 1) == 0 && UPXC(ptxfr0, 32, 32, 0) == 0 &&
+          UPXC(ptxfr0, 60, 60, 2) == 255 && UPXC(ptxfr0, 60, 60, 1) == 0 && UPXC(ptxfr0, 60, 60, 0) == 0,
+          "PTX2 idx0 draws layer0 RED EXACTLY at all probes (unlit white-albedo raw-texel degeneration)");
+    CHECK(nh3d_use_texture_array_slot_3d(1) == 0, "PTX2 selector 1 rc");
+    CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "PTX2 idx1 draw rc");
+    CHECK(nh_composite() == 0, "PTX2 composite2");
+    CHECK(nh_copy_pixels(ptxfr1, (size_t)(W * H * 4)) == 0, "PTX2 copy1");
+    CHECK(UPXC(ptxfr1, 4, 4, 2) == 0 && UPXC(ptxfr1, 4, 4, 1) == 0 && UPXC(ptxfr1, 4, 4, 0) == 255 &&
+          UPXC(ptxfr1, 32, 32, 2) == 0 && UPXC(ptxfr1, 32, 32, 1) == 0 && UPXC(ptxfr1, 32, 32, 0) == 255 &&
+          UPXC(ptxfr1, 60, 60, 2) == 0 && UPXC(ptxfr1, 60, 60, 1) == 0 && UPXC(ptxfr1, 60, 60, 0) == 255,
+          "PTX2 idx1 draws layer1 BLUE EXACTLY at all probes (THE TEETH: the index channel discriminates)");
+    {
+        int ptd01 = 0;
+        for (size_t k = 0; k < sizeof(ptxfr0); k++) { if (ptxfr0[k] != ptxfr1[k]) ptd01++; }
+        printf("[hdcheck] PTX2 idx0-vs-idx1 framediff=%d\n", ptd01);
+        CHECK(ptd01 > 0, "PTX2 the two layer frames DIFFER (non-vacuous)");
+    }
+    // PTX3. NEUTRALITY RESURFACE: selector -1 -> the module-global atlas path
+    // byte-identically resurfaces (the MB1 tile vocabulary at the same probes).
+    CHECK(nh3d_use_texture_array_slot_3d(-1) == 0, "PTX3 selector clear rc");
+    CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "PTX3 atlas draw rc");
+    CHECK(nh_composite() == 0, "PTX3 composite3");
+    CHECK(nh_copy_pixels(ptxfrN, (size_t)(W * H * 4)) == 0, "PTX3 copyN");
+    CHECK(UPXC(ptxfrN, 4, 4, 2) == 255 && UPXC(ptxfrN, 4, 4, 1) == 0 && UPXC(ptxfrN, 4, 4, 0) == 0 &&
+          UPXC(ptxfrN, 12, 4, 2) == 0 && UPXC(ptxfrN, 12, 4, 1) == 0 && UPXC(ptxfrN, 12, 4, 0) == 255 &&
+          UPXC(ptxfrN, 20, 4, 2) == 128 && UPXC(ptxfrN, 20, 4, 1) == 128 && UPXC(ptxfrN, 20, 4, 0) == 128,
+          "PTX3 selector-clear resurfaces atlas tiles EXACTLY (MB1 vocabulary - byte-identical to the pre-R269 path)");
+    // PTX4. KNOB EXCLUSION (USER - the MSA5 pattern): the user pipeline wins
+    // STRUCTURALLY while the arr selector is active (the gate's pipe ==
+    // g_3d_pipe precondition); the frame is the user constant, NOT the layer.
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "PTX4 user shader re-register rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "PTX4 user knob on rc");
+    CHECK(nh3d_use_texture_array_slot_3d(0) == 0, "PTX4 selector 0 rc");
+    CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "PTX4 user-knob draw rc");
+    CHECK(nh_composite() == 0, "PTX4 composite4");
+    static uint8_t ptxfrU[W * H * 4];
+    CHECK(nh_copy_pixels(ptxfrU, (size_t)(W * H * 4)) == 0, "PTX4 copyU");
+    CHECK(UPXC(ptxfrU, 32, 32, 0) == 255 && UPXC(ptxfrU, 32, 32, 1) == 102 &&
+          UPXC(ptxfrU, 32, 32, 2) == 51 && UPXC(ptxfrU, 32, 32, 3) == 255,
+          "PTX4 user stage wins (arr INERT under the knob) - constant (255,102,51,255) EXACTLY");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "PTX4 user knob off rc");
+    // PTX5. SHRINK FAIL-CLOSED: name idx=1 WHILE the array still carries 2
+    // layers, then replace with ONE layer (GRAY 128) -> the draw gate refuses
+    // CLOSED against the NEW count (the selector out-lives the shrink).
+    CHECK(nh3d_use_texture_array_slot_3d(1) == 0, "PTX5 selector 1 rc (pre-shrink)");
+    static uint8_t ptxarr1[1 * 8 * 8 * 4];
+    memset(ptxarr1, 0, sizeof(ptxarr1));
+    for (int t = 0; t < 64; t++) {
+        ptxarr1[t * 4 + 0] = 128; ptxarr1[t * 4 + 1] = 128;
+        ptxarr1[t * 4 + 2] = 128; ptxarr1[t * 4 + 3] = 255;
+    }
+    CHECK(nh3d_upload_texture_array_3d(ptxarr1, 8, 8, 1) == 0, "PTX5 shrink upload rc");
+    {
+        // The selector still names idx=1 (out-of-domain vs the NEW count):
+        // the draw REFUSES CLOSED (rc nonzero; no partial state).
+        int ptxrc = nh3d_draw_mesh_list_3d(maquad, 4, maiidx, 6, mavo, mavn, maioff, macnt, 1,
+                                           mavid, malA, 0.5f, 1);
+        CHECK(ptxrc != 0, "PTX5 out-of-domain selector draw refuses closed");
+    }
+    CHECK(nh3d_use_texture_array_slot_3d(1) == 1, "PTX5 selector 1 refuses post-shrink");
+    CHECK(nh3d_use_texture_array_slot_3d(0) == 0, "PTX5 selector 0 rc");
+    CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "PTX5 idx0 draw rc");
+    CHECK(nh_composite() == 0, "PTX5 composite5");
+    static uint8_t ptxfrS[W * H * 4];
+    CHECK(nh_copy_pixels(ptxfrS, (size_t)(W * H * 4)) == 0, "PTX5 copyS");
+    CHECK(UPXC(ptxfrS, 32, 32, 2) == 128 && UPXC(ptxfrS, 32, 32, 1) == 128 &&
+          UPXC(ptxfrS, 32, 32, 0) == 128 && UPXC(ptxfrS, 4, 4, 2) == 128 &&
+          UPXC(ptxfrS, 60, 60, 2) == 128,
+          "PTX5 idx0 draws the shrunk layer0 GRAY EXACTLY at all probes");
+    // PTX6. LIFECYCLE: the full clear (teardown + idempotent) -> the atlas
+    // resurfaces (the selector resets WITH the clear) -> re-upload + idx1
+    // works again (the re-ensure path after layout/pipeline/group release).
+    CHECK(nh3d_clear_texture_array_3d() == 0, "PTX6 clear rc");
+    CHECK(nh3d_clear_texture_array_3d() == 0, "PTX6 clear idempotent rc");
+    CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "PTX6 post-clear draw rc");
+    CHECK(nh_composite() == 0, "PTX6 composite6");
+    static uint8_t ptxfrC[W * H * 4];
+    CHECK(nh_copy_pixels(ptxfrC, (size_t)(W * H * 4)) == 0, "PTX6 copyC");
+    CHECK(UPXC(ptxfrC, 4, 4, 2) == 255 && UPXC(ptxfrC, 4, 4, 1) == 0 && UPXC(ptxfrC, 4, 4, 0) == 0 &&
+          UPXC(ptxfrC, 12, 4, 2) == 0 && UPXC(ptxfrC, 12, 4, 1) == 0 && UPXC(ptxfrC, 12, 4, 0) == 255 &&
+          UPXC(ptxfrC, 20, 4, 2) == 128 && UPXC(ptxfrC, 20, 4, 1) == 128 && UPXC(ptxfrC, 20, 4, 0) == 128,
+          "PTX6 post-clear atlas tiles EXACTLY (the selector resets WITH the clear)");
+    CHECK(nh3d_upload_texture_array_3d(ptxarr, 8, 8, 2) == 0, "PTX6 re-upload rc");
+    CHECK(nh3d_use_texture_array_slot_3d(1) == 0, "PTX6 selector 1 rc");
+    CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "PTX6 re-upload draw rc");
+    CHECK(nh_composite() == 0, "PTX6 composite7");
+    static uint8_t ptxfrR[W * H * 4];
+    CHECK(nh_copy_pixels(ptxfrR, (size_t)(W * H * 4)) == 0, "PTX6 copyR");
+    CHECK(UPXC(ptxfrR, 32, 32, 2) == 0 && UPXC(ptxfrR, 32, 32, 1) == 0 && UPXC(ptxfrR, 32, 32, 0) == 255,
+          "PTX6 re-upload idx1 draws BLUE EXACTLY (the re-ensure path after teardown)");
+    // PTX7. DETERMINISM: twin renders of the SAME idx0 sequence rebuilt from
+    // the dirtier PTX5/PTX6 state byte-identical AND equal to the PTX2 idx0
+    // reference frame (the MSA8 pattern - the twins carry the IDENTICAL
+    // selector; a nondeterministic index channel or a latching selector fires).
+    {
+        static uint8_t ptxdt1[W * H * 4], ptxdt2[W * H * 4];
+        CHECK(nh3d_use_texture_array_slot_3d(0) == 0, "PTX7 selector 0 rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "PTX7 twin1 draw rc");
+        CHECK(nh_composite() == 0, "PTX7 composite8");
+        CHECK(nh_copy_pixels(ptxdt1, (size_t)(W * H * 4)) == 0, "PTX7 copyT1");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "PTX7 twin2 draw rc");
+        CHECK(nh_composite() == 0, "PTX7 composite9");
+        CHECK(nh_copy_pixels(ptxdt2, (size_t)(W * H * 4)) == 0, "PTX7 copyT2");
+        int ptdt1 = 0, ptdt2 = 0, ptdx = 0;
+        for (size_t k = 0; k < sizeof(ptxfr0); k++) {
+            if (ptxdt1[k] != ptxfr0[k]) ptdt1++;
+            if (ptxdt2[k] != ptxfr0[k]) ptdt2++;
+            if (ptxdt1[k] != ptxdt2[k]) ptdx++;
+        }
+        printf("[hdcheck] PTX7 twin1-vs-PTX2framediff=%d\n", ptdt1);
+        printf("[hdcheck] PTX7 twin2-vs-PTX2framediff=%d\n", ptdt2);
+        printf("[hdcheck] PTX7 twin1-vs-twin2 framediff=%d\n", ptdx);
+        CHECK(ptdt1 == 0 && ptdt2 == 0 && ptdx == 0, "PTX7 determinism: twins byte-identical AND equal to the reference");
+    }
+    // PTX8. terminal hygiene: the counter STILL at the PTX0 baseline (the
+    // whole section fired ZERO Path-A errors) + the defaults restored.
+    CHECK(nh3d_error_gen() == ptxgen0, "PTX8 error counter STILL at the PTX0 baseline");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "PTX8 unlit off rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "PTX8 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "PTX8 emission zero rc");
+    CHECK(nh3d_use_texture_array_slot_3d(-1) == 0, "PTX8 arr selector clear rc");
+    CHECK(nh3d_clear_texture_array_3d() == 0, "PTX8 array family clear rc");
 
     // ========================================================================
     // SECTION SC (Arc C deepening part 10 / ROUND-136): SKINNING-LANE
@@ -27066,6 +27293,28 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
         return 1u8
     }
     dbg("[hdcheck-blood] arcC user-shader chain green (gates + normal-debug oracle + non-vacuity + neutrality)")
+    // R269 (per-draw textures wave 1): the texture-array family through the
+    // hd_ wrappers - Blood-level symbol resolution + rc contract (the C leg
+    // carries the rendering oracles; this leg pins the FFI chain itself:
+    // upload -> selector -> refusal -> clear).
+    let ptxa = Vec.filled<u8>(8 * 8 * 4 * 2, 128u8)
+    if !niubee.host.hd_upload_texture_array(ptxa.view_of(), 8, 8, 2) {
+        dbg("hdcheck: ptx array upload refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_texture_array_slot(1) {
+        dbg("hdcheck: ptx selector refused")
+        return 1u8
+    }
+    if niubee.host.hd_use_texture_array_slot(-2) {
+        dbg("hdcheck: ptx refusal open (-2 accepted)")
+        return 1u8
+    }
+    if !niubee.host.hd_clear_texture_array() {
+        dbg("hdcheck: ptx clear refused")
+        return 1u8
+    }
+    dbg("[hdcheck-blood] r269 texture-array family green (upload + selector + refusal + clear)")
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")
     return 0u8
 }

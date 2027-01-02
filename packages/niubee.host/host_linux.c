@@ -2077,6 +2077,82 @@ int nh3d_set_material_slot_alpha_3d(int slot, float alpha) {
     return nh3d_set_material_slot_alpha(&h, slot, alpha);
 }
 
+/// R269 (per-draw textures, wave 1): upload the module-owned base-color
+/// TEXTURE ARRAY - nlayers TIGHTLY-PACKED same-dimension RGBA8 layers (px layout:
+/// layer L's rows at px + L*w*hgt*4; ALL layers MUST share w/hgt). REPLACEMENT
+/// semantics (the nh3d_set_slot_texture_3d lifecycle verbatim: build -> swap ->
+/// gated rebuild of the live arr group -> install -> release the replaced
+/// texture/view; on ANY failure the OLD state survives byte-identically).
+/// Dimension guards BEFORE the u32 cast (negative/zero refuse closed here; the
+/// core re-validates independently - defense in depth). Same g_ctx fill shape as
+/// the R96 wrappers (the per-host field audit - R102). FAIL-CLOSED: unready host,
+/// NULL px, zero dimensions, nlayers outside [1, NH3D_TEX_ARRAY_MAX_LAYERS], the
+/// raw-payload u32-domain overflow guard, or the staged-total bound -> rc 1 with
+/// NO mutation. Returns 0 on success, 1 on refusal/failure. REQUIRES cap bit0
+/// (the draw path); prefer the hd_upload_texture_array wrapper.
+int nh3d_upload_texture_array_3d(const uint8_t *px, int w, int h, int nlayers) {
+    if (!g_ctx.ready) return 1;
+    if (w <= 0 || h <= 0 || nlayers <= 0) return 1;
+    nh_gi_ensure();
+    Nh3dHost hh;
+    hh.device = g_ctx.device;
+    hh.queue = g_ctx.queue;
+    hh.scene_view = g_ctx.stview;
+    hh.light_view = g_ctx.ltview;
+    hh.atlas_view = g_ctx.aview;
+    hh.sampler = g_ctx.asamp;
+    hh.width = (uint32_t)g_ctx.ow;
+    hh.height = (uint32_t)g_ctx.oh;
+    return nh3d_upload_texture_array(&hh, px, (uint32_t)w, (uint32_t)h, (uint32_t)nlayers);
+}
+
+/// R269 (per-draw textures, wave 1): set the PER-DRAW texture-array LAYER
+/// SELECTOR (module state; DEFAULT -1 = OFF - the pre-R269 module-global atlas
+/// path BYTE-IDENTICALLY). idx == -1 clears (always accepted). idx >= 0 selects
+/// that layer AND requires an uploaded array carrying a layer at that index
+/// (no array / out-of-range -> rc 1 with NO mutation; the draw gate re-validates
+/// as defense-in-depth). CONSUMPTION: ONLY while NO higher-priority knob runs
+/// (the MRT/USER/PBR/cascade/PCF exclusion) AND the shadow slot is 0 (wave-1
+/// scope). FAIL-CLOSED: unready host, idx < -1, or an out-of-domain idx -> rc 1.
+/// Returns 0 on success, 1 on refusal. Prefer the hd_use_texture_array_slot
+/// wrapper.
+int nh3d_use_texture_array_slot_3d(int idx) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost hh;
+    hh.device = g_ctx.device;
+    hh.queue = g_ctx.queue;
+    hh.scene_view = g_ctx.stview;
+    hh.light_view = g_ctx.ltview;
+    hh.atlas_view = g_ctx.aview;
+    hh.sampler = g_ctx.asamp;
+    hh.width = (uint32_t)g_ctx.ow;
+    hh.height = (uint32_t)g_ctx.oh;
+    return nh3d_use_texture_array_slot(&hh, idx);
+}
+
+/// R269 (per-draw textures, wave 1): clear the texture-array family - the FULL
+/// teardown (dedicated group -> view -> texture -> layout -> pipeline; a later
+/// re-upload re-ensures from scratch with NO leak) + the selector/count reset to
+/// defaults (OFF). IDEMPOTENT: nothing live -> rc 0 with NO work. A draw whose
+/// selector was active falls back to the module-global atlas path byte-
+/// identically. FAIL-CLOSED: unready host -> rc 1. Returns 0 on success, 1 on
+/// refusal. Prefer the hd_clear_texture_array wrapper.
+int nh3d_clear_texture_array_3d(void) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost hh;
+    hh.device = g_ctx.device;
+    hh.queue = g_ctx.queue;
+    hh.scene_view = g_ctx.stview;
+    hh.light_view = g_ctx.ltview;
+    hh.atlas_view = g_ctx.aview;
+    hh.sampler = g_ctx.asamp;
+    hh.width = (uint32_t)g_ctx.ow;
+    hh.height = (uint32_t)g_ctx.oh;
+    return nh3d_clear_texture_array(&hh);
+}
+
 /// R254: set the PER-DRAW material-slot SELECTOR (module state; DEFAULT -1 =
 /// GLOBAL MODE - the per-draw upload reads the module-global material state
 /// byte-identically). slot >= 0 selects the named table record (STICKY until

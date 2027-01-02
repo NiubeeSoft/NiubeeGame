@@ -1439,6 +1439,47 @@ pub fn hd_set_material_slot_alpha(slot: i32, alpha: f32) -> bool needs { niubee.
     hd_rc_ok(rc)
 }
 
+/// R269 (per-draw textures, wave 1): upload the module-owned base-color
+/// TEXTURE ARRAY (nlayers TIGHTLY-PACKED same-dimension RGBA8 layers; px layout:
+/// layer L's rows at px + L*w*hgt*4). Local gates mirror the core's domain
+/// checks BEFORE crossing FFI (dimensions/layers positive; the overflow guards
+/// stay core-side - the hd_set_slot_texture split shape). REPLACEMENT lifecycle
+/// (rollback-safe; the old state survives any failure byte-identically).
+/// Refuses closed BEFORE crossing FFI unless the depth-testing capability bit
+/// is set (bit0). PRECONDITION: call AFTER host init. Returns true only for the
+/// documented success rc.
+pub fn hd_upload_texture_array(px: [u8], w: i32, h: i32, nlayers: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if w <= 0 || h <= 0 || nlayers <= 0 { return false }
+    let rc = NiubeeDepth3d.nh3d_upload_texture_array_3d(px, w, h, nlayers)
+    hd_rc_ok(rc)
+}
+
+/// R269 (per-draw textures, wave 1): set the PER-DRAW texture-array LAYER
+/// SELECTOR (idx == -1 clears; idx >= 0 requires an uploaded array carrying
+/// that layer - the core validates the domain; local gates only the negative
+/// window below -1). CONSUMPTION: ONLY while NO higher-priority knob runs AND
+/// the shadow slot is 0 (wave-1 scope). Refuses closed BEFORE crossing FFI
+/// unless the depth-testing capability bit is set (bit0). Returns true only
+/// for the documented success rc.
+pub fn hd_use_texture_array_slot(idx: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if idx < -1 { return false }
+    let rc = NiubeeDepth3d.nh3d_use_texture_array_slot_3d(idx)
+    hd_rc_ok(rc)
+}
+
+/// R269 (per-draw textures, wave 1): clear the texture-array family (FULL
+/// teardown + selector/count reset; idempotent). A draw whose selector was
+/// active falls back to the module-global atlas path byte-identically. Refuses
+/// closed BEFORE crossing FFI unless the depth-testing capability bit is set
+/// (bit0). Returns true only for the documented success rc.
+pub fn hd_clear_texture_array() -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    let rc = NiubeeDepth3d.nh3d_clear_texture_array_3d()
+    hd_rc_ok(rc)
+}
+
 /// R254 (per-draw materials, wave 1): set the PER-DRAW material-slot SELECTOR
 /// (module state; DEFAULT -1 = GLOBAL MODE - the per-draw upload reads the
 /// module-global material state byte-identically to the pre-R254 behavior).

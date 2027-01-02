@@ -366,7 +366,12 @@ static WGPUBuffer g_3d_cascuv1_cb;
 // pattern above; the ready/failed flags merge with their zero-initializers).
 static int nh3d_user_uv1_ensure(const Nh3dHost *h);
 static WGPUBindGroup nh3d_rebind_useruv1(const Nh3dHost *h, WGPUTextureView nview);
-static int nh3d_draw_mesh_user_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
+// R269 (per-draw textures, wave 1): TENTATIVE defs of the arr-lane helpers the
+// draw path (:1733 region) and the resize rebuild list (site 21) reference
+// before their real definitions (the skinning-lane tentative-def pattern
+// above; the ready flags merge with their zero-initializers exactly).
+static WGPUBindGroup nh3d_rebind_arr(const Nh3dHost *h, WGPUTextureView nview);
+static int nh3d_arr_ensure(const Nh3dHost *h);static int nh3d_draw_mesh_user_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
                                    const uint16_t *idx, uint64_t ni, const float *view_proj,
                                    const float *light, float ambient, int clear_first, int base_on);
 static int g_3d_user_uv1_ready;
@@ -533,6 +538,101 @@ static const char kMesh3dWgsl[] =
     "    return vec4f(c, 1.0);\n"
 "}\n";
 
+// R269 (per-draw textures, wave 1): the TEXTURE-ARRAY variant WGSL - the
+// production kMesh3dWgsl body with TWO changes (everything else VERBATIM -
+// the vs_mesh vertex stage, the EMI/OCC slot consumption, the unlit bypass,
+// the shadow comparison, the alpha factor ignore):
+//   (1) binding 1 declares texture_2d_array<f32> instead of texture_2d<f32>
+//       (the base-color lane samples the MODULE-OWNED texture array uploaded
+//       through nh3d_upload_texture_array - one texture object carrying N
+//       same-dimension layers, so consecutive draws can sample DIFFERENT
+//       base textures with ZERO bind-group churn);
+//   (2) the fs_mesh_arr fragment entry samples it through the FOUR-ARGUMENT
+//       form textureSample(tex, samp, uv, i32(matu.tex_idx)) - the vendored
+//       wgpu-native v29.0.1.1 naga's texture_2d_array signature (the P0 probe
+//       battery: the vec3f-coordinate form REJECTS with "wrong number of
+//       arguments"; the separate INTEGER array-index argument is the accepted
+//       shape - a non-integer index rejects with "Image array index type ...
+//       is not an integer scalar"). The layer index rides the SHARED MatU
+//       buffer's former pad3 slot (@44 - renamed tex_idx HERE only; every
+//       other stage keeps declaring pad3 and never reads it, the binding-
+//       symmetry precedent), uploaded PER-DRAW by the draw path's MatU write
+//       while the arr lane runs (the R254 per-draw upload pattern - uniform
+//       CONTENTS, never a captured handle).
+// ISOLATION: a separate source string for the same reason as kMesh3dPcfWgsl -
+// the default module is never recompiled by the opt-in. NEUTRALITY: the lane
+// is OPT-IN (nh3d_use_texture_array_slot_3d >= 0 AND no higher-priority knob);
+// consumers that never upload an array never reach this module.
+static const char kMesh3dArrWgsl[] =
+    "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f };\n"
+    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f };\n"
+    "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
+    "struct BiasU { bias: f32 };\n"
+    // R269: the MatU struct is kMesh3dWgsl's VERBATIM except the former pad3
+    // slot (@44) is renamed tex_idx (the R134/R135 pad-rename precedent - NO
+    // size change; the C-side upload order matches exactly). fs_mesh_arr
+    // consumes it as the texture-array LAYER INDEX (i32-truncated); the other
+    // fifteen fields carry the SAME semantics as the production stage.
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, tex_idx: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "@group(0) @binding(0) var<uniform> vp: VP;\n"
+    // R269 change (1): the base-color lane is a 2D ARRAY (the layout's binding-1
+    // entry carries viewDimension 2DArray to match; the explicit D2Array view
+    // created at upload time guarantees the dimension agreement).
+    "@group(0) @binding(1) var tex: texture_2d_array<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(4) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(5) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+    // Bindings 7/8/9 + 11/12/13: the MR/OCC/EMI slot textures/samplers - the
+    // kMesh3dWgsl declarations VERBATIM (the arr variant keeps the FULL slot
+    // vocabulary; the slot views stay MODULE-GLOBAL 2D in wave 1 - per-draw
+    // SLOT textures are the documented later-wave deferral).
+    "@group(0) @binding(7) var mr_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(8) var occ_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(11) var mr_samp: sampler;\n"
+    "@group(0) @binding(12) var occ_samp: sampler;\n"
+    "@group(0) @binding(13) var emi_samp: sampler;\n"
+    "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
+    "    o.nrm = i.nrm;\n"
+    "    o.uv = i.uv;\n"
+    "    o.lsp = vp.lvp * vec4f(i.pos, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    "@fragment fn fs_mesh_arr(i: VsOut) -> @location(0) vec4f {\n"
+    // R269 change (2): the four-argument sample - the vec2f UV + the SEPARATE
+    // i32 array index (the vendored naga's texture_2d_array signature; the P0
+    // probe battery pinned the accepted form). The index truncates the MatU
+    // tex_idx field (the draw path validates it in-domain BEFORE the draw -
+    // the fail-closed gate; a negative/out-of-range value can never reach the
+    // sample from a witnessed state). Everything below is kMesh3dWgsl's
+    // fs_mesh body VERBATIM (the albedo x texel composition, the emission
+    // multiply surviving unlit, the OCC ambient-floor occlusion, the shadow
+    // comparison, the unlit early return).
+    "    let texc = textureSample(tex, samp, i.uv, i32(matu.tex_idx));\n"
+    "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * texc.rgb;\n"
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
+    "    if (matu.unlit > 0.5) {\n"
+    "        return vec4f(alb + emv, 1.0);\n"
+    "    }\n"
+    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"
+    "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vp.light), 0.0);\n"
+    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
+    "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, 1.0);\n"
+    "}\n";
 // Round-135: the TRANSPARENT-variant WGSL - the production kMesh3dWgsl body
 // with ONE addition: the fs_mesh_alpha fragment entry composes the EFFECTIVE
 // COVERAGE (the sw3d lane's ea: clamp(albedo_a x texel_alpha, 0, 1) - glTF's
@@ -992,7 +1092,28 @@ static WGPUTextureView g_3d_slot_emi_view = NULL;
 // capture only - site 14).
 static WGPUTexture g_3d_slot_nrm_tex = NULL;
 static WGPUTextureView g_3d_slot_nrm_view = NULL;
-// Arc C part 13: the GPU SAMPLER APPLICATION handles (the import arc's top
+// R269 (per-draw textures, wave 1): the TEXTURE-ARRAY family state - the
+// module-owned base-color ARRAY (one 2D-array texture object carrying N
+// same-dimension RGBA8 layers, uploaded through nh3d_upload_texture_array) +
+// the PER-DRAW layer selector. The array view is RESOLUTION-STABLE like the
+// slot views (never touched by the shadow-resolution path; the resize rebuild
+// list gains ONE new capture site - the variant's own dedicated group, site
+// 21 - mirroring the part-19/20/21 variant additions). The selector DEFAULT
+// -1 = OFF (the pre-R269 module-global atlas path BYTE-IDENTICALLY - the
+// neutrality mechanism is structural: the draw-path branch condition is false
+// by default). >= 0 selects the layer index (validated against the uploaded
+// layer count at BOTH the setter and the draw gate - fail-closed). Single-
+// threaded-main assumption matches the lane.
+static WGPUTexture g_3d_arr_tex = NULL;      // the module-owned base-color array (NULL until uploaded)
+static WGPUTextureView g_3d_arr_view = NULL; // explicit D2Array view (NULL until uploaded)
+static int g_3d_arr_nlayers = 0;             // the uploaded array's layer count (0 = none)
+static int g_3d_arr_idx_use = -1;            // per-draw layer selector (-1 = OFF = global atlas mode)
+// R269: the lazy variant resources (the round-103 variant-isolation precedent -
+// the arr shader module is never compiled unless the selector is first set).
+static int g_3d_arr_ready;
+static WGPURenderPipeline g_3d_pipe_arr;
+static WGPUBindGroupLayout g_3d_arr_blay;
+static WGPUBindGroup g_3d_bg_arr;// Arc C part 13: the GPU SAMPLER APPLICATION handles (the import arc's top
 // remaining item - "GPU sampler application (host follow-up)": the R136 CPU
 // arm landed the sampler ENUM consumption vocabulary in sw3d and this arc
 // mirrors it GPU-side). One ATLAS override (NULL = the host's shared sampler
@@ -1887,6 +2008,37 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
         bg = g_3d_bg1;
         if (bg == NULL) return 1;
     }
+    // R269 (per-draw textures, wave 1): the TEXTURE-ARRAY opt-in - the BOTTOM
+    // of the precedence chain, ABOVE the transparency gate. When NO higher-
+    // priority knob selected a variant (pipe is still the binary default) AND
+    // the per-draw layer selector names a layer, the draw routes through the
+    // lazily created TEXTURE-ARRAY pipeline variant (fs_mesh_arr samples the
+    // module-owned base-color ARRAY at binding 1 with the MatU tex_idx layer
+    // index - the per-draw base-texture capability). The bind group becomes the
+    // variant's DEDICATED group (g_3d_bg_arr - joins the resize rebuild list as
+    // site 21 + the slot-rebuild helper's eighteenth out-pointer; the arr view
+    // is resolution-STABLE like the slot views). KNOB EXCLUSION: while MRT/
+    // USER/PBR/cascade/PCF runs, pipe != g_3d_pipe and the arr state stays
+    // INERT (the documented deferral class). SHADOW-SLOT SCOPE: wave 1 is the
+    // slot-0 shadow view only - a slot==1 draw with the selector active REFUSES
+    // CLOSED (the dedicated group captures the slot-0 view; the slot-1 mirror
+    // is the documented later-wave deferral). ALPHA COMPOSITION DEFERRAL: the
+    // gate sits ABOVE the transparency gate, so an arr draw emits opaque alpha
+    // 1.0 (composed arr+transparent variants are additive future work).
+    // NEUTRALITY: the DEFAULT selector (-1) keeps the branch FALSE by
+    // construction - every pre-R269 consumer is byte-identical. FAIL-CLOSED: an
+    // unuploaded array (nlayers 0), an out-of-domain selector, or a device
+    // rejecting the variant fails THIS draw (rc 1 - the lazy pipeline never
+    // touches the default path; the layer-count check precedes the ensure so a
+    // doomed draw creates NO resources).
+    if (pipe == g_3d_pipe && g_3d_arr_idx_use >= 0) {
+        if (slot == 1) return 1;
+        if (g_3d_arr_idx_use >= g_3d_arr_nlayers) return 1;
+        if (!nh3d_arr_ensure(h)) return 1;
+        pipe = g_3d_pipe_arr;
+        bg = g_3d_bg_arr;
+        if (bg == NULL) return 1;
+    }
     // Round-135: TRANSPARENCY opt-in - the BOTTOM of the precedence chain.
     // When NO higher-priority knob selected a variant (pipe is still the
     // binary default - the MRT/USER/PBR/cascade/PCF branches above all
@@ -1989,6 +2141,19 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = g_3d_mat_nrm_scale;
     mu[8] = mcam[0];          mu[9] = mcam[1];          mu[10] = mcam[2];         mu[11] = 0.0f;
     mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    }
+    // R269 (per-draw textures wave 1): the per-draw texture-array LAYER INDEX
+    // rides the MatU pad3 slot (@44 - the arr stage renames it tex_idx; every
+    // other stage declares pad3 and never reads it). The overwrite fires ONLY
+    // while the arr lane actually runs (pipe == the arr pipeline - the draw
+    // gate validated the selector in-domain BEFORE the upload); every other
+    // state leaves mu[11] at its 0.0f table/global value BYTE-IDENTICALLY (the
+    // neutrality mechanism - no existing consumer selects a layer, so the
+    // uploaded bytes never change for them). The slot-mode memcpy above already
+    // delivered s[11] (table-default 0.0f - no setter writes pad3); the arr
+    // overwrite shadows it exactly like the camera fields shadow in slot mode.
+    if (pipe == g_3d_pipe_arr) {
+        mu[11] = (float)g_3d_arr_idx_use;
     }
     wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     if (clear_first) {
@@ -3307,6 +3472,44 @@ static WGPUBindGroup nh3d_rebind_main(const Nh3dHost *h, WGPUTextureView nview) 
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
+/// R269 (per-draw textures, wave 1): rebuild the TEXTURE-ARRAY variant's bind
+/// group (g_3d_bg_arr) capturing `nview` (explicit - see nh3d_rebind_main's
+/// note). Mirrors nh3d_rebind_main's entries EXCEPT binding 1: the module-
+/// owned ARRAY view (g_3d_arr_view - resolution-STABLE like the slot views,
+/// read LIVE so an upload swap between rebuilds lands the NEW handle; the
+/// stale-view discipline). The resize path (site 21) + the slot-rebuild helper
+/// (the eighteenth out-pointer) + the upload setter's gated window all route
+/// through this helper. Fail-closed preconditions mirror rebind_main's exactly
+/// (plus the arr view - a NULL here means the lane was cleared under a live
+/// ready flag, which the clear setter's full teardown prevents by construction).
+static WGPUBindGroup nh3d_rebind_arr(const Nh3dHost *h, WGPUTextureView nview) {
+    if (!g_3d_arr_ready || g_3d_arr_blay == NULL) return NULL;
+    if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
+    if (nview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL || g_3d_matub == NULL) return NULL;
+    if (g_3d_arr_view == NULL) return NULL;
+    // Defense-in-depth (the rebind_main shape): the slot views are NEVER NULL
+    // after nh3d_ensure's white ensure.
+    if (g_3d_slot_mr_view == NULL || g_3d_slot_occ_view == NULL || g_3d_slot_emi_view == NULL) return NULL;
+    WGPUBindGroupEntry ge[13];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
+    // R269: binding 1 carries the ARRAY view (NOT h->atlas_view - the atlas
+    // stays bound for layout symmetry but fs_mesh_arr samples the array).
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = g_3d_arr_view };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = nview };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
+    ge[10] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 0) };
+    ge[11] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
+    ge[12] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_arr_blay; bgd.entries = ge; bgd.entryCount = 13;
+    return wgpuDeviceCreateBindGroup(h->device, &bgd);
+}
 /// Post-round-104: rebuild the binary VIZ bind group (g_3d_svbg) capturing
 /// `nview` (explicit - see nh3d_rebind_main's note). Mirrors nh3d_sviz_ensure's
 /// ge[3] exactly.
@@ -3743,7 +3946,7 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // - the site-13 binary-skin rebind shape, the view passed EXPLICITLY from
     // the freshly recreated set; rebuilt only when that lane is live -
     // g_3d_skinr_pcf_ready - else skipped like any non-live lane).
-    WGPUBindGroup nb[21] = { NULL };
+    WGPUBindGroup nb[22] = { NULL };
     int ok = 1;
     if (g_3d_ready)          { nb[0] = nh3d_rebind_main(h, nview);   ok = ok && (nb[0] != NULL); }
     if (ok && g_3d_sv_ready) { nb[1] = nh3d_rebind_sviz(h, nview);   ok = ok && (nb[1] != NULL); }
@@ -3795,11 +3998,17 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // (slot-0 BINARY view from the freshly recreated set - the site-13 rebind
     // shape; rebuilt only when that lane is live).
     if (ok && g_3d_skinr_pcf_ready) { nb[20] = nh3d_rebind_skin_pcf(h, nview); ok = ok && (nb[20] != NULL); }
+    // R269 (per-draw textures wave 1): the TEXTURE-ARRAY variant's DEDICATED bind
+    // group joins as site 21 (it captures g_3d_shview at binding 3 - the arr view
+    // at binding 1 is resolution-STABLE like the slot views, read LIVE by
+    // nh3d_rebind_arr; rebuilt only when that variant is live - g_3d_arr_ready -
+    // else skipped like any non-live lane).
+    if (ok && g_3d_arr_ready) { nb[21] = nh3d_rebind_arr(h, nview); ok = ok && (nb[21] != NULL); }
     if (!ok) {
         // Rollback: release everything built during this call; the old
         // texture / view / bind groups were never touched; restore the
         // recorded resolution (fail closed: NO mutation on failure).
-        for (int k = 0; k < 21; k++) {
+        for (int k = 0; k < 22; k++) {
             if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
         }
         nh3d_resize_cascade_undo(nctex[0], ncview[0], NH3D_CASCADE_RANGES);
@@ -3814,11 +4023,13 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     }
     // Step 3: swap the globals (textures, views, resolution) and install the
     // rebuilt bind groups. From here on every consumer reads the new state.
-    WGPUBindGroup olds[21] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb,
+    WGPUBindGroup olds[22] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb,
                                g_3d_bg1, g_3d_svbg1, g_3d_pcfbg1, g_3d_svpbg1, g_3d_pbgb1,
                                g_3d_cbgb, g_3d_cbgb1, g_3d_skinr_bg, g_3d_tnbgb, g_3d_uvbg,
                                g_3d_tbn_uvbg, g_3d_pcfuv1_bg, g_3d_cascuv1_bg, g_3d_useruv1_bg,
-                               g_3d_skinr_bg_casc, g_3d_skinr_bg_pcf };
+                               g_3d_skinr_bg_casc, g_3d_skinr_bg_pcf,
+                               // R269: the arr variant's dedicated group (site 21).
+                               g_3d_bg_arr };
     WGPUTexture otex = g_3d_shtex;
     WGPUTextureView oview = g_3d_shview;
     WGPUTexture otex1 = g_3d_shtex1;
@@ -3888,6 +4099,10 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // swaps in ONLY where it was live (the ready-flag check mirrors step 2's
     // site-20 skip condition exactly; a non-live lane keeps its NULL group).
     if (g_3d_skinr_pcf_ready) g_3d_skinr_bg_pcf = nb[20];
+    // R269: the arr variant's dedicated group swaps in ONLY where it was live
+    // (the ready-flag check mirrors step 2's site-21 skip condition exactly; a
+    // non-live lane keeps its NULL group).
+    if (g_3d_arr_ready) g_3d_bg_arr = nb[21];
     for (int s = 0; s < 2; s++) {
         if (!g_3d_casc_ready[s]) continue;
         for (int r = 0; r < NH3D_CASCADE_RANGES; r++) {
@@ -3900,7 +4115,7 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // textures. wgpu refcounts keep any in-flight submitted work safe (command
     // buffers hold their own references until execution completes);
     // single-threaded-main guarantees no encoder is mid-build here.
-    for (int k = 0; k < 21; k++) {
+    for (int k = 0; k < 22; k++) {
         if (olds[k] != NULL) wgpuBindGroupRelease(olds[k]);
     }
     // Round 109: the old cascade views/textures (same dependency order;
@@ -5457,6 +5672,144 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
     return 1;
 }
 
+/// R269 (per-draw textures, wave 1): lazy one-time setup of the TEXTURE-ARRAY
+/// pipeline variant - the bind-group layout (the main layout's thirteen entries
+/// VERBATIM except binding 1's viewDimension = 2DArray), pipeline layout,
+/// shader module from kMesh3dArrWgsl, render pipeline with the fs_mesh_arr
+/// fragment entry, and the DEDICATED bind group (g_3d_bg_arr - the entries
+/// mirror nh3d_rebind_arr's exactly; binding 1 captures the module-owned array
+/// view). Mirrors nh3d_pbr_ensure's shape; idempotent; g_3d_arr_ready is set
+/// LAST so a partial failure can never expose a half-built state. PRECONDITION:
+/// nh3d_ensure(h) succeeded AND an array is uploaded (g_3d_arr_view != NULL -
+/// the lane has NO white-default fallback; a draw without an upload refuses
+/// closed at the draw gate BEFORE reaching here in the witnessed flow, and the
+/// NULL check below is defense-in-depth). Called ONLY from nh3d_draw_mesh when
+/// the layer selector names a layer - the default path never reaches it.
+static int nh3d_arr_ensure(const Nh3dHost *h) {
+    if (g_3d_arr_ready) return 1;
+    if (!nh3d_ensure(h)) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_ubuf == NULL || g_3d_shview == NULL || g_3d_svsamp == NULL) return 0;
+    // R269: the array texture must exist before the bind group references it
+    // (fail closed - the lane-specific precondition above).
+    if (g_3d_arr_view == NULL) return 0;
+    if (!nh3d_biasub_ensure(h)) return 0;
+    if (!nh3d_matub_ensure(h)) return 0;
+    // Bind group layout: the main layout's entries VERBATIM (nh3d_ensure's
+    // be[13] shape) except binding 1's viewDimension = 2DArray (the array
+    // view's dimension; the explicit D2Array view created at upload time
+    // guarantees the agreement).
+    WGPUBindGroupLayoutEntry be[13];
+    be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2DArray } };
+    be[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
+    be[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[8] = (WGPUBindGroupLayoutEntry){ .binding = 8, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[9] = (WGPUBindGroupLayoutEntry){ .binding = 9, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[10] = (WGPUBindGroupLayoutEntry){ .binding = 11, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[11] = (WGPUBindGroupLayoutEntry){ .binding = 12, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[12] = (WGPUBindGroupLayoutEntry){ .binding = 13, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bld.entries = be; bld.entryCount = 13;
+    WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    // Store the layout for the resize path's bind-group rebuild (g_3d_bg_arr
+    // captures g_3d_shview at binding 3 - the round-104 discipline).
+    g_3d_arr_blay = blay;
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kMesh3dArrWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL) return 0;
+    // Vertex state: IDENTICAL to the main pipeline (stride 32, three attributes
+    // - vs_mesh is verbatim from kMesh3dArrWgsl).
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    // BGRA8Unorm matches the scene target on all current hosts (same convention
+    // as the main pipeline's color target state).
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_mesh_arr");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-arr");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    // Depth-stencil state: IDENTICAL to the main pipeline (the arr variant draws
+    // through the SAME pass shape with the SAME depth attachment).
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    g_3d_pipe_arr = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_pipe_arr == NULL) return 0;
+    // Bind group: the entries mirror nh3d_rebind_arr's ge[] EXACTLY (binding 1
+    // the module-owned array view; bindings 2/11/12/13 the EFFECTIVE samplers;
+    // bindings 7/8/9 the CURRENT slot views - white defaults until a setter
+    // replaces them).
+    WGPUBindGroupEntry ge[13];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = g_3d_arr_view };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
+    ge[10] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 0) };
+    ge[11] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
+    ge[12] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 13;
+    g_3d_bg_arr = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (g_3d_bg_arr == NULL) return 0;
+    g_3d_arr_ready = 1;
+    return 1;
+}
 int nh3d_set_material(const Nh3dHost *h, float ar, float ag, float ab,
                       float metallic, float roughness) {
     // Fail-closed validation BEFORE any state mutation or GPU work (a refusal
@@ -6211,9 +6564,10 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
                              WGPUBindGroup *ncu0, WGPUBindGroup *nuu0, WGPUBindGroup *nsc0,
                              WGPUBindGroup *nsp0, WGPUBindGroup *nsb0,
                              WGPUBindGroup *ncb0, WGPUBindGroup *ncb1,
-                             WGPUBindGroup *npf0, WGPUBindGroup *npf1) {
+                             WGPUBindGroup *npf0, WGPUBindGroup *npf1,
+                             WGPUBindGroup *narr) {
     *nb0 = NULL; *nb1 = NULL; *np0 = NULL; *np1 = NULL; *nt0 = NULL; *nu0 = NULL; *ntu0 = NULL; *npc0 = NULL; *ncu0 = NULL; *nuu0 = NULL; *nsc0 = NULL; *nsp0 = NULL; *nsb0 = NULL;
-    *ncb0 = NULL; *ncb1 = NULL; *npf0 = NULL; *npf1 = NULL;
+    *ncb0 = NULL; *ncb1 = NULL; *npf0 = NULL; *npf1 = NULL; *narr = NULL;
     int gen0 = nh3d_error_gen();
     int ok = 1;
     if (g_3d_ready) { *nb0 = nh3d_rebind_main(h, g_3d_shview); ok = ok && (*nb0 != NULL); }
@@ -6280,7 +6634,15 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
     // atlas-sampler rebuild's sites 2/3 shape; the rebind helper recaptures
     // the EMI view/sampler LIVE).
     if (ok && g_3d_pcfbg != NULL)  { *npf0 = nh3d_rebind_pcf(h, g_3d_shview); ok = ok && (*npf0 != NULL); }
-    if (ok && g_3d_pcfbg1 != NULL) { *npf1 = nh3d_rebind_pcf(h, g_3d_shview1); ok = ok && (*npf1 != NULL); }
+    if (ok && g_3d_pcfbg1 != NULL)  { *npf1 = nh3d_rebind_pcf(h, g_3d_shview1); ok = ok && (*npf1 != NULL); }
+    // R269 (per-draw textures wave 1): the TEXTURE-ARRAY variant's DEDICATED group
+    // joins as the EIGHTEENTH out-pointer (skip condition g_3d_arr_ready - a
+    // non-live lane keeps its NULL group). REAL slot-view participation: the arr
+    // layout captures the MR/OCC/EMI slot views at bindings 7/8/9 + the effective
+    // samplers at 2/11/12/13, so a kind swap OR a sampler-override change MUST
+    // recapture them live through nh3d_rebind_arr (the part-37 PCF precedent; the
+    // arr view at binding 1 is resolution-STABLE and rides the same live read).
+    if (ok && g_3d_arr_ready) { *narr = nh3d_rebind_arr(h, g_3d_shview); ok = ok && (*narr != NULL); }
     return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
 }
 
@@ -6307,11 +6669,11 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
 // stride-32 PCF groups - REAL slot-view participation now that the PCF layout
 // captures the EMI slot view at binding 8) join (the name tracks the count -
 // the part-36 precedent).
-static void nh3d_slot_release17(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
+static void nh3d_slot_release18(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
                                 WGPUBindGroup e, WGPUBindGroup f, WGPUBindGroup g, WGPUBindGroup hh,
                                 WGPUBindGroup ii, WGPUBindGroup jj, WGPUBindGroup kk, WGPUBindGroup ll,
                                 WGPUBindGroup mm, WGPUBindGroup nn, WGPUBindGroup oo,
-                                WGPUBindGroup pp, WGPUBindGroup qq) {
+                                WGPUBindGroup pp, WGPUBindGroup qq, WGPUBindGroup rr) {
     if (a != NULL) wgpuBindGroupRelease(a);
     if (b != NULL) wgpuBindGroupRelease(b);
     if (c != NULL) wgpuBindGroupRelease(c);
@@ -6329,6 +6691,8 @@ static void nh3d_slot_release17(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup 
     if (oo != NULL) wgpuBindGroupRelease(oo);
     if (pp != NULL) wgpuBindGroupRelease(pp);
     if (qq != NULL) wgpuBindGroupRelease(qq);
+    // R269: the eighteenth pointer (the arr variant's dedicated group).
+    if (rr != NULL) wgpuBindGroupRelease(rr);
 }
 
 /// Arc C part 11: the SLOT-TEXTURE setter (module state; the per-kind user
@@ -6379,14 +6743,15 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
     WGPUBindGroup ncb0 = NULL, ncb1 = NULL;   // Arc C deepening part 36: the mesh-lane stride-32 cascade groups (EMI slot view)
     WGPUBindGroup npf0 = NULL, npf1 = NULL;   // Arc C deepening part 37: the mesh-lane stride-32 PCF groups (EMI slot view)
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
+    WGPUBindGroup narr = NULL;   // R269: the arr variant's dedicated group (eighteenth pointer)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1, &narr)) {
         // Rollback: restore the globals, release the rebuilt groups + the new
         // texture/view; the OLD state was never touched.
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
+        nh3d_slot_release18(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1, narr);
         wgpuTextureViewRelease(nview);
         wgpuTextureDestroy(ntex);
         wgpuTextureRelease(ntex);
@@ -6431,6 +6796,12 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     // it (the stale-view discipline; the part-36 cascade precedent).
     if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
     if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
+    // R269 (per-draw textures wave 1): the TEXTURE-ARRAY variant's DEDICATED group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild). REAL
+    // slot-view participation - the arr layout captures the MR/OCC/EMI slot views at
+    // bindings 7/8/9 + the effective samplers, so a swap MUST recapture them (the
+    // stale-view discipline; the part-37 PCF precedent).
+    if (narr != NULL) { if (g_3d_bg_arr != NULL) wgpuBindGroupRelease(g_3d_bg_arr); g_3d_bg_arr = narr; }
     // Step 5: release the replaced USER texture/view (the white default is
     // module-owned and NEVER released; the groups no longer reference the old
     // view - step 4 released every capturing group that did).
@@ -6511,14 +6882,15 @@ int nh3d_set_slot_texture_chain(const Nh3dHost *h, int kind, const uint8_t *px, 
     WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
     WGPUBindGroup ncb0 = NULL, ncb1 = NULL;   // Arc C deepening part 36: the mesh-lane stride-32 cascade groups (EMI slot view)
     WGPUBindGroup npf0 = NULL, npf1 = NULL;   // Arc C deepening part 37: the mesh-lane stride-32 PCF groups (EMI slot view)
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
+    WGPUBindGroup narr = NULL;   // R269: the arr variant's dedicated group (eighteenth pointer)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1, &narr)) {
         // Rollback: restore the globals, release the rebuilt groups + the new
         // texture/view; the OLD state was never touched.
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
+        nh3d_slot_release18(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1, narr);
         wgpuTextureViewRelease(nview);
         wgpuTextureDestroy(ntex);
         wgpuTextureRelease(ntex);
@@ -6557,6 +6929,12 @@ int nh3d_set_slot_texture_chain(const Nh3dHost *h, int kind, const uint8_t *px, 
     // it (the stale-view discipline; the part-36 cascade precedent).
     if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
     if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
+    // R269 (per-draw textures wave 1): the TEXTURE-ARRAY variant's DEDICATED group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild). REAL
+    // slot-view participation - the arr layout captures the MR/OCC/EMI slot views at
+    // bindings 7/8/9 + the effective samplers, so a swap MUST recapture them (the
+    // stale-view discipline; the part-37 PCF precedent).
+    if (narr != NULL) { if (g_3d_bg_arr != NULL) wgpuBindGroupRelease(g_3d_bg_arr); g_3d_bg_arr = narr; }
     // Step 5: release the replaced USER texture/view (the white default is
     // module-owned and NEVER released; the groups no longer reference the old
     // view - step 4 released every capturing group that did).
@@ -6598,12 +6976,13 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     WGPUBindGroup nsb0 = NULL;   // Arc C deepening part 33: the skinning BASE group (EMI slot view)
     WGPUBindGroup ncb0 = NULL, ncb1 = NULL;   // Arc C deepening part 36: the mesh-lane stride-32 cascade groups (EMI slot view)
     WGPUBindGroup npf0 = NULL, npf1 = NULL;   // Arc C deepening part 37: the mesh-lane stride-32 PCF groups (EMI slot view)
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
+    WGPUBindGroup narr = NULL;   // R269: the arr variant's dedicated group (eighteenth pointer)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1, &narr)) {
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
+        nh3d_slot_release18(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1, narr);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -6643,6 +7022,12 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     // it (the stale-view discipline; the part-36 cascade precedent).
     if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
     if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
+    // R269 (per-draw textures wave 1): the TEXTURE-ARRAY variant's DEDICATED group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild). REAL
+    // slot-view participation - the arr layout captures the MR/OCC/EMI slot views at
+    // bindings 7/8/9 + the effective samplers, so a swap MUST recapture them (the
+    // stale-view discipline; the part-37 PCF precedent).
+    if (narr != NULL) { if (g_3d_bg_arr != NULL) wgpuBindGroupRelease(g_3d_bg_arr); g_3d_bg_arr = narr; }
     // Release the replaced user texture (the white default persists).
     if (oview != NULL) {
         wgpuTextureViewRelease(oview);
@@ -6651,6 +7036,254 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     return 0;
 }
 
+// ---- R269 (per-draw textures, wave 1): the TEXTURE-ARRAY family -------------
+// See render3d_common.h's R269 section for the FULL contract record. The
+// family gives consecutive draws DIFFERENT base-color textures: ONE module-
+// owned 2D-array texture object carries N same-dimension RGBA8 layers; the
+// per-draw layer selector names the layer a draw samples (the index rides the
+// shared MatU buffer's pad3 slot as uniform CONTENTS - the R254 per-draw
+// upload pattern; ZERO bind-group churn per draw). WAVE-1 SCOPE (documented
+// deferrals): the DEFAULT Lambert lane only (the lane that consumes the atlas
+// as base color with the glTF baseColorFactor x baseColorTexture semantics);
+// same-dimension single-level layers; one effective atlas sampler for the whole
+// array; the slot-0 shadow view; PBR/tan/uv1/cascade/skinning compositions,
+// per-draw SLOT textures, and arr+transparent composition are additive later
+// waves. NEUTRALITY: every entry is OPT-IN (the selector defaults -1 = OFF;
+// the array globals default NULL/0) - consumers that never call this family
+// keep the pre-R269 module-global atlas path BYTE-IDENTICALLY. Single-threaded-
+// main assumption matches the lane.
+
+/// R269: the ARRAY-UPLOAD CORE - build ONE 2D-array texture (dimension 2D,
+/// depthOrArrayLayers = nlayers, RGBA8Unorm, single-level, CopyDst|TextureBinding)
+/// from nlayers TIGHTLY-PACKED same-dimension RGBA8 layers (px layout: layer L's
+/// rows at px + L*w*hgt*4). STAGING SHAPE (the nh3d_slot_upload errrow discipline
+/// verbatim): bytesPerRow rounded up to NH3D_COPY_BYTES_PER_ROW_ALIGN (256) - an
+/// unaligned bytesPerRow is the FATAL Path-B abort class; per-layer staging
+/// offsets are therefore themselves 256-aligned. ONE encoder + ONE submit + poll
+/// carries all layer copies (a single atomic upload - the queue-ordering trap
+/// does not apply; the nh3d_upload_atlas_chain precedent). The view is an
+/// EXPLICIT D2Array view (baseArrayLayer 0, full range - the dimension agreement
+/// the binding-1 layout entry requires is guaranteed by construction). Plain
+/// creation-error class (NULL fails closed; NO counter-gate - the nh3d_slot_upload
+/// / round-104 BiasU precedent). Returns 1 on success (the out entries hold the
+/// new texture/view; the CALLER owns releasing them on a later failure); 0 on ANY
+/// refusal/failure (both out entries untouched). Validation here is DEFENSE-IN-
+/// DEPTH (the public setter validates first - the wrapper/core split precedent).
+static int nh3d_arr_upload(const Nh3dHost *h, const uint8_t *px, uint32_t w, uint32_t hgt,
+                           uint32_t nlayers, WGPUTexture *out_tex, WGPUTextureView *out_view) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 0;
+    if (px == NULL || out_tex == NULL || out_view == NULL) return 0;
+    if (w == 0 || hgt == 0) return 0;
+    if (nlayers == 0 || nlayers > NH3D_TEX_ARRAY_MAX_LAYERS) return 0;
+    // Size-overflow guards (the nh3d_set_slot_texture shape): the RAW layer
+    // payload w*hgt*4 stays inside the u32 byte-count domain, and the STAGED
+    // total (nlayers * bpr * hgt) stays inside NH3D_TEX_ARRAY_MAX_STAGE_BYTES.
+    if ((uint64_t)w * (uint64_t)hgt > (0xFFFFFFFFull - 3ull) / 4ull) return 0;
+    uint32_t bpr = ((w * 4u + NH3D_COPY_BYTES_PER_ROW_ALIGN - 1u) / NH3D_COPY_BYTES_PER_ROW_ALIGN) * NH3D_COPY_BYTES_PER_ROW_ALIGN;
+    uint64_t stage_total = (uint64_t)nlayers * (uint64_t)bpr * (uint64_t)hgt;
+    if (stage_total > (uint64_t)NH3D_TEX_ARRAY_MAX_STAGE_BYTES) return 0;
+    // Step 1: the array texture (dimension 2D explicit; depthOrArrayLayers =
+    // nlayers - the vendored header expresses array layers through the extent's
+    // depthOrArrayLayers field; the P0 probe verified creation on real Metal/v29).
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = (WGPUExtent3D){ .width = w, .height = hgt, .depthOrArrayLayers = nlayers };
+    td.format = WGPUTextureFormat_RGBA8Unorm;
+    td.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    WGPUTexture tex = wgpuDeviceCreateTexture(h->device, &td);
+    if (tex == NULL) return 0;
+    // Step 2: the staging buffer (one per-layer block, bpr-aligned rows).
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = stage_total;
+    bd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer buf = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (buf == NULL) { wgpuTextureRelease(tex); return 0; }
+    uint8_t *stage = (uint8_t *)malloc((size_t)stage_total);
+    if (stage == NULL) { wgpuBufferRelease(buf); wgpuTextureRelease(tex); return 0; }
+    for (uint32_t L = 0; L < nlayers; L++) {
+        const uint8_t *src_layer = px + (uint64_t)L * (uint64_t)w * (uint64_t)hgt * 4u;
+        uint8_t *dst_layer = stage + (uint64_t)L * (uint64_t)bpr * (uint64_t)hgt;
+        for (uint32_t y = 0; y < hgt; y++) {
+            memcpy(dst_layer + (size_t)y * (size_t)bpr,
+                   src_layer + (size_t)y * (size_t)w * 4u, (size_t)w * 4u);
+        }
+    }
+    wgpuQueueWriteBuffer(h->queue, buf, 0, stage, (size_t)stage_total);
+    free(stage);
+    // Step 3: ONE encoder, nlayers layer copies (destination origin.z = the
+    // layer index - the array-layer addressing the P0 probe verified).
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    for (uint32_t L = 0; L < nlayers; L++) {
+        WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        src.buffer = buf;
+        src.layout.offset = (uint64_t)L * (uint64_t)bpr * (uint64_t)hgt;
+        src.layout.bytesPerRow = bpr;
+        src.layout.rowsPerImage = hgt;
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = tex;
+        dst.origin = (WGPUOrigin3D){ .x = 0, .y = 0, .z = L };
+        dst.mipLevel = 0;
+        dst.aspect = WGPUTextureAspect_All;
+        WGPUExtent3D extent = { .width = w, .height = hgt, .depthOrArrayLayers = 1 };
+        wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &extent);
+    }
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    wgpuBufferRelease(buf);
+    // Step 4: the EXPLICIT D2Array view (the dimension agreement the layout's
+    // binding-1 entry requires; the default view would also work - the P0 probe
+    // verified both - but the explicit form is self-documenting).
+    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    vd.dimension = WGPUTextureViewDimension_2DArray;
+    vd.baseMipLevel = 0;
+    vd.mipLevelCount = WGPU_MIP_LEVEL_COUNT_UNDEFINED;
+    vd.baseArrayLayer = 0;
+    vd.arrayLayerCount = WGPU_ARRAY_LAYER_COUNT_UNDEFINED;
+    WGPUTextureView view = wgpuTextureCreateView(tex, &vd);
+    if (view == NULL) { wgpuTextureRelease(tex); return 0; }
+    *out_tex = tex;
+    *out_view = view;
+    return 1;
+}
+
+/// R269 (per-draw textures, wave 1): upload the module-owned base-color
+/// TEXTURE ARRAY - nlayers TIGHTLY-PACKED same-dimension RGBA8 layers (the px
+/// layout: layer L's rows at px + L*w*hgt*4; ALL layers MUST share w/hgt - the
+/// WebGPU array-texture constraint, documented). REPLACEMENT semantics (the
+/// nh3d_set_slot_texture lifecycle verbatim): build FIRST -> swap the array
+/// globals -> rebuild the live arr group through the GATED window (the
+/// error-counter gate; on failure the globals restore, the rebuilt group + the
+/// new texture/view release, and the OLD state survives byte-identically - a
+/// stale view can never survive into a draw) -> install -> release the replaced
+/// texture/view (the array family has NO white default - every replaced view is
+/// user-owned and released). LAYER-COUNT NOTE: replacing the array with FEWER
+/// layers than the active selector names leaves the selector out-of-domain; the
+/// draw gate then refuses CLOSED (rc 1) until the selector is reset - witnessed,
+/// never a crash. FAIL-CLOSED: NULL host/device/queue, NULL px, zero dimensions,
+/// nlayers outside [1, NH3D_TEX_ARRAY_MAX_LAYERS], the raw-payload u32-domain
+/// overflow guard, or the staged-total bound -> rc 1 with NO mutation. Returns
+/// 0 on success, 1 on refusal/failure. REQUIRES cap bit0 (the draw path); prefer
+/// the hd_upload_texture_array wrapper. NO invalidation clear (consumption, not
+/// contents - the R103/R104 rationale). Single-threaded-main assumption matches
+/// the lane.
+int nh3d_upload_texture_array(const Nh3dHost *h, const uint8_t *px, uint32_t w, uint32_t hgt,
+                              uint32_t nlayers) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (px == NULL || w == 0 || hgt == 0) return 1;
+    if (nlayers == 0 || nlayers > NH3D_TEX_ARRAY_MAX_LAYERS) return 1;
+    // Size-overflow guards (the defense-in-depth pair with the core's own).
+    if ((uint64_t)w * (uint64_t)hgt > (0xFFFFFFFFull - 3ull) / 4ull) return 1;
+    {
+        uint32_t bpr = ((w * 4u + NH3D_COPY_BYTES_PER_ROW_ALIGN - 1u) / NH3D_COPY_BYTES_PER_ROW_ALIGN) * NH3D_COPY_BYTES_PER_ROW_ALIGN;
+        uint64_t stage_total = (uint64_t)nlayers * (uint64_t)bpr * (uint64_t)hgt;
+        if (stage_total > (uint64_t)NH3D_TEX_ARRAY_MAX_STAGE_BYTES) return 1;
+    }
+    if (!nh3d_ensure(h)) return 1;
+    // Step 1: build the replacement array (plain creation-error class).
+    WGPUTexture ntex = NULL;
+    WGPUTextureView nview = NULL;
+    if (!nh3d_arr_upload(h, px, w, hgt, nlayers, &ntex, &nview)) return 1;
+    // Step 2: swap the array globals (the rebind helper reads the view live).
+    WGPUTexture otext = g_3d_arr_tex;
+    WGPUTextureView oview = g_3d_arr_view;
+    g_3d_arr_tex = ntex;
+    g_3d_arr_view = nview;
+    // Step 3: rebuild the live arr group (GATED window - the error-counter gate
+    // the slot-rebuild helper uses; a non-live lane skips with NULL).
+    WGPUBindGroup narr = NULL;
+    if (g_3d_arr_ready) {
+        int gen0 = nh3d_error_gen();
+        narr = nh3d_rebind_arr(h, g_3d_shview);
+        if (narr == NULL || nh3d_error_gen() != gen0) {
+            // Rollback: restore the globals, release the rebuilt group + the new
+            // texture/view; the OLD state was never touched.
+            g_3d_arr_tex = otext;
+            g_3d_arr_view = oview;
+            if (narr != NULL) wgpuBindGroupRelease(narr);
+            wgpuTextureViewRelease(nview);
+            wgpuTextureDestroy(ntex);
+            wgpuTextureRelease(ntex);
+            return 1;
+        }
+    }
+    // Step 4: install (release the old group FIRST - it references the old view;
+    // the dependency order the resize path's step 4 established).
+    if (narr != NULL) {
+        if (g_3d_bg_arr != NULL) wgpuBindGroupRelease(g_3d_bg_arr);
+        g_3d_bg_arr = narr;
+    }
+    // Step 5: release the replaced texture/view (every replaced view is
+    // user-owned - the array family has NO white default).
+    if (oview != NULL) {
+        wgpuTextureViewRelease(oview);
+        if (otext != NULL) { wgpuTextureDestroy(otext); wgpuTextureRelease(otext); }
+    }
+    g_3d_arr_nlayers = (int)nlayers;
+    return 0;
+}
+
+/// R269 (per-draw textures, wave 1): set the PER-DRAW texture-array LAYER
+/// SELECTOR (module state; DEFAULT -1 = OFF - the pre-R269 module-global atlas
+/// path BYTE-IDENTICALLY, the neutrality mechanism structural: the draw-path
+/// branch condition is false by default). idx == -1 clears (always accepted -
+/// the idempotent reset). idx >= 0 selects that layer for the next-and-every
+/// subsequent default-lane draw AND requires an uploaded array carrying a layer
+/// at that index (no array uploaded, or idx beyond the uploaded count -> rc 1
+/// with NO mutation - fail-closed at the earliest point the domain is known;
+/// the draw gate re-validates as defense-in-depth). PERSISTENT (sticky until
+/// replaced or cleared - the knob-persistence precedent). CONSUMPTION: ONLY
+/// while NO higher-priority knob runs (the MRT/USER/PBR/cascade/PCF exclusion
+/// - the documented deferral class) AND the shadow slot is 0 (wave-1 scope).
+/// FAIL-CLOSED: NULL host/device/queue, idx < -1, or an out-of-domain idx ->
+/// rc 1. Returns 0 on success, 1 on refusal. REQUIRES cap bit0 (the draw path);
+/// prefer the hd_use_texture_array_slot wrapper. Single-threaded-main
+/// assumption matches the lane.
+int nh3d_use_texture_array_slot(const Nh3dHost *h, int idx) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (idx < -1) return 1;
+    if (idx == -1) { g_3d_arr_idx_use = -1; return 0; }
+    // idx >= 0: the domain knowledge lives HERE (the uploaded layer count).
+    if (g_3d_arr_nlayers <= 0 || idx >= g_3d_arr_nlayers) return 1;
+    g_3d_arr_idx_use = idx;
+    return 0;
+}
+
+/// R269 (per-draw textures, wave 1): clear the texture-array family - the FULL
+/// teardown (the dedicated group FIRST - it references the view; then the view;
+/// then destroy+release the texture; then the layout + pipeline, so a later
+/// re-upload re-ensures from scratch with NO leak). Resets the layer count +
+/// the selector to their defaults (OFF). IDEMPOTENT: nothing live -> rc 0 with
+/// NO work (the view-equality short-circuit shape of nh3d_clear_slot_texture,
+/// extended: a cleared-while-OFF state is indistinguishable from never-used).
+/// A draw with the selector active while the array is cleared REFUSES CLOSED at
+/// the draw gate (the selector resets to -1 HERE, so the witnessed flow falls
+/// back to the module-global atlas path byte-identically instead). FAIL-CLOSED:
+/// NULL host/device/queue -> rc 1. Returns 0 on success, 1 on refusal. Prefer
+/// the hd_clear_texture_array wrapper. Single-threaded-main assumption matches
+/// the lane.
+int nh3d_clear_texture_array(const Nh3dHost *h) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (g_3d_arr_tex == NULL && g_3d_arr_view == NULL && !g_3d_arr_ready) {
+        // Nothing live: the idempotent no-op (state already at defaults).
+        g_3d_arr_idx_use = -1;
+        g_3d_arr_nlayers = 0;
+        return 0;
+    }
+    // Full teardown (the dependency order: groups reference views, views
+    // reference textures; single-threaded-main guarantees no encoder is
+    // mid-build - the resize path's step-4 rationale).
+    if (g_3d_bg_arr != NULL) { wgpuBindGroupRelease(g_3d_bg_arr); g_3d_bg_arr = NULL; }
+    if (g_3d_arr_view != NULL) { wgpuTextureViewRelease(g_3d_arr_view); g_3d_arr_view = NULL; }
+    if (g_3d_arr_tex != NULL) { wgpuTextureDestroy(g_3d_arr_tex); wgpuTextureRelease(g_3d_arr_tex); g_3d_arr_tex = NULL; }
+    if (g_3d_arr_blay != NULL) { wgpuBindGroupLayoutRelease(g_3d_arr_blay); g_3d_arr_blay = NULL; }
+    if (g_3d_pipe_arr != NULL) { wgpuRenderPipelineRelease(g_3d_pipe_arr); g_3d_pipe_arr = NULL; }
+    g_3d_arr_ready = 0;
+    g_3d_arr_nlayers = 0;
+    g_3d_arr_idx_use = -1;
+    return 0;
+}
 // ---- GPU texture compression arc 3 wave W2: the COMPRESSED-TEXTURE seam ---
 // (r223 design spec docs/design-spec-gpu-texture-compression-r223.md section
 // 6.3). Three additive surfaces, all fail-closed (D8) with the TC_* code
@@ -6886,14 +7519,15 @@ int nh3d_set_slot_texture_compressed(const Nh3dHost *h, int kind, uint32_t vk_fo
     WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
     WGPUBindGroup ncb0 = NULL, ncb1 = NULL;
     WGPUBindGroup npf0 = NULL, npf1 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
+    WGPUBindGroup narr = NULL;   // R269: the arr variant's dedicated group (eighteenth pointer)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1, &narr)) {
         // Rollback: restore the globals, release the rebuilt groups + the new
         // texture/view; the OLD state was never touched.
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
+        nh3d_slot_release18(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1, narr);
         wgpuTextureViewRelease(nview);
         wgpuTextureDestroy(ntex);
         wgpuTextureRelease(ntex);
@@ -6918,6 +7552,12 @@ int nh3d_set_slot_texture_compressed(const Nh3dHost *h, int kind, uint32_t vk_fo
     if (ncb1 != NULL) { if (g_3d_cbgb1 != NULL) wgpuBindGroupRelease(g_3d_cbgb1); g_3d_cbgb1 = ncb1; }
     if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
     if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
+    // R269 (per-draw textures wave 1): the TEXTURE-ARRAY variant's DEDICATED group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild). REAL
+    // slot-view participation - the arr layout captures the MR/OCC/EMI slot views at
+    // bindings 7/8/9 + the effective samplers, so a swap MUST recapture them (the
+    // stale-view discipline; the part-37 PCF precedent).
+    if (narr != NULL) { if (g_3d_bg_arr != NULL) wgpuBindGroupRelease(g_3d_bg_arr); g_3d_bg_arr = narr; }
     // Step 5: release the replaced USER texture/view (the white default is
     // module-owned and NEVER released; the groups no longer reference the old
     // view - step 4 released every capturing group that did).
@@ -7197,12 +7837,13 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
     WGPUBindGroup ncb0 = NULL, ncb1 = NULL;   // Arc C deepening part 36: the mesh-lane stride-32 cascade groups (EMI slot view)
     WGPUBindGroup npf0 = NULL, npf1 = NULL;   // Arc C deepening part 37: the mesh-lane stride-32 PCF groups (EMI slot view)
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
+    WGPUBindGroup narr = NULL;   // R269: the arr variant's dedicated group (eighteenth pointer)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1, &narr)) {
         if (kind == 0)      { g_3d_slot_mr_samp = osamp; }
         else if (kind == 1) { g_3d_slot_nrm_samp = osamp; }
         else if (kind == 2) { g_3d_slot_occ_samp = osamp; }
         else                { g_3d_slot_emi_samp = osamp; }
-        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
+        nh3d_slot_release18(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1, narr);
         wgpuSamplerRelease(nsamp);
         return 1;
     }
@@ -7244,6 +7885,12 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     // it (the stale-view discipline; the part-36 cascade precedent).
     if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
     if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
+    // R269 (per-draw textures wave 1): the TEXTURE-ARRAY variant's DEDICATED group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild). REAL
+    // slot-view participation - the arr layout captures the MR/OCC/EMI slot views at
+    // bindings 7/8/9 + the effective samplers, so a swap MUST recapture them (the
+    // stale-view discipline; the part-37 PCF precedent).
+    if (narr != NULL) { if (g_3d_bg_arr != NULL) wgpuBindGroupRelease(g_3d_bg_arr); g_3d_bg_arr = narr; }
     // Step 5: release the replaced OVERRIDE sampler (NULL = host-owned default).
     if (osamp != NULL) wgpuSamplerRelease(osamp);
     return 0;
@@ -7269,12 +7916,13 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
     WGPUBindGroup ncb0 = NULL, ncb1 = NULL;   // Arc C deepening part 36: the mesh-lane stride-32 cascade groups (EMI slot view)
     WGPUBindGroup npf0 = NULL, npf1 = NULL;   // Arc C deepening part 37: the mesh-lane stride-32 PCF groups (EMI slot view)
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
+    WGPUBindGroup narr = NULL;   // R269: the arr variant's dedicated group (eighteenth pointer)
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1, &narr)) {
         if (kind == 0)      { g_3d_slot_mr_samp = cur; }
         else if (kind == 1) { g_3d_slot_nrm_samp = cur; }
         else if (kind == 2) { g_3d_slot_occ_samp = cur; }
         else                { g_3d_slot_emi_samp = cur; }
-        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
+        nh3d_slot_release18(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1, narr);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -7314,6 +7962,12 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     // it (the stale-view discipline; the part-36 cascade precedent).
     if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
     if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
+    // R269 (per-draw textures wave 1): the TEXTURE-ARRAY variant's DEDICATED group installs
+    // alongside its siblings (NULL = the lane was not live during this rebuild). REAL
+    // slot-view participation - the arr layout captures the MR/OCC/EMI slot views at
+    // bindings 7/8/9 + the effective samplers, so a swap MUST recapture them (the
+    // stale-view discipline; the part-37 PCF precedent).
+    if (narr != NULL) { if (g_3d_bg_arr != NULL) wgpuBindGroupRelease(g_3d_bg_arr); g_3d_bg_arr = narr; }
     wgpuSamplerRelease(cur);
     return 0;
 }

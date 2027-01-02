@@ -1425,6 +1425,16 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
 // MODE (the default - byte-identical to the pre-R254 behavior).
 #define NH3D_MAT_SLOTS 8
 
+// R269 (per-draw textures, wave 1): the TEXTURE-ARRAY family capacity bounds.
+// MAX_LAYERS: the array's layer capacity (a generous material-variety bound;
+// devices with lower maxTextureArrayLayers fail closed at creation - the
+// creation-error class). MAX_STAGE_BYTES: the staging-buffer ceiling (the
+// upload stages ALL layers in ONE malloc'd buffer - the nh3d_slot_upload
+// shape; 1 GiB covers any realistic material set while keeping the allocation
+// sane). Both refuse CLOSED before any GPU work (fail-closed domain checks).
+#define NH3D_TEX_ARRAY_MAX_LAYERS 256u
+#define NH3D_TEX_ARRAY_MAX_STAGE_BYTES (1024ull * 1024ull * 1024ull)
+
 /// Round 107: configure the GPU-lane MATERIAL parameters (module state;
 /// DEFAULTS above - byte-identical for consumers that never call this).
 /// Consumed by the PBR pipeline variant ONLY (knob OFF = invisible). ARGB
@@ -1850,6 +1860,67 @@ int nh3d_set_material_alpha(const Nh3dHost *h, float alpha);
 int nh3d_set_material_occ_strength(const Nh3dHost *h, float strength);
 int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32_t w, uint32_t hgt);
 int nh3d_clear_slot_texture(const Nh3dHost *h, int kind);
+
+// ---- R269 (per-draw textures, wave 1): the TEXTURE-ARRAY family -------------
+// The per-draw-texture capability's foundation: ONE module-owned 2D-array
+// texture object carries N same-dimension RGBA8 layers; the per-draw LAYER
+// SELECTOR names the layer a default-lane draw samples (the index rides the
+// shared MatU buffer's pad3 slot as uniform CONTENTS - the R254 per-draw
+// upload pattern; ZERO bind-group churn per draw). Consecutive draws can carry
+// DIFFERENT base-color textures (the Godot-class per-material base-texture
+// capability for the lane that consumes the atlas as base color). WAVE-1 SCOPE
+// (documented deferrals): the DEFAULT Lambert lane only; same-dimension
+// single-level layers; one effective atlas sampler; the slot-0 shadow view;
+// PBR/tan/uv1/cascade/skinning compositions, per-draw SLOT textures, and
+// arr+transparent composition are additive later waves. NEUTRALITY: every
+// entry is OPT-IN (the selector defaults -1 = OFF; the array globals default
+// NULL/0) - consumers that never call this family keep the pre-R269
+// module-global atlas path BYTE-IDENTICALLY. The family joins the resize
+// rebuild list (site 21) + the slot-rebuild helper (the eighteenth out-pointer)
+// through the variant's DEDICATED bind group (the stale-view discipline).
+
+/// R269 (per-draw textures, wave 1): upload the module-owned base-color
+/// TEXTURE ARRAY - nlayers TIGHTLY-PACKED same-dimension RGBA8 layers (px
+/// layout: layer L's rows at px + L*w*hgt*4; ALL layers MUST share w/hgt - the
+/// WebGPU array-texture constraint). REPLACEMENT semantics (the
+/// nh3d_set_slot_texture lifecycle verbatim: build -> swap -> gated rebuild of
+/// the live arr group -> install -> release the replaced texture/view; on ANY
+/// failure the OLD state survives byte-identically). Replacing with FEWER
+/// layers than the active selector names leaves the selector out-of-domain;
+/// the draw gate then refuses CLOSED until the selector resets. FAIL-CLOSED:
+/// NULL host/device/queue, NULL px, zero dimensions, nlayers outside [1,
+/// NH3D_TEX_ARRAY_MAX_LAYERS], the raw-payload u32-domain overflow guard, or
+/// the staged-total bound (NH3D_TEX_ARRAY_MAX_STAGE_BYTES) -> rc 1 with NO
+/// mutation. Returns 0 on success, 1 on refusal/failure. REQUIRES cap bit0
+/// (the draw path); prefer the hd_upload_texture_array wrapper. Single-threaded-
+/// main assumption matches the lane.
+int nh3d_upload_texture_array(const Nh3dHost *h, const uint8_t *px, uint32_t w, uint32_t hgt,
+                              uint32_t nlayers);
+
+/// R269 (per-draw textures, wave 1): set the PER-DRAW texture-array LAYER
+/// SELECTOR (module state; DEFAULT -1 = OFF - the pre-R269 module-global atlas
+/// path BYTE-IDENTICALLY). idx == -1 clears (always accepted). idx >= 0 selects
+/// that layer AND requires an uploaded array carrying a layer at that index
+/// (no array / out-of-range -> rc 1 with NO mutation; the draw gate re-validates
+/// as defense-in-depth). CONSUMPTION: ONLY while NO higher-priority knob runs
+/// (the MRT/USER/PBR/cascade/PCF exclusion - documented) AND the shadow slot is
+/// 0 (wave-1 scope; slot==1 draws refuse closed). FAIL-CLOSED: NULL
+/// host/device/queue, idx < -1, or an out-of-domain idx -> rc 1. Returns 0 on
+/// success, 1 on refusal. REQUIRES cap bit0 (the draw path); prefer the
+/// hd_use_texture_array_slot wrapper. Single-threaded-main assumption matches
+/// the lane.
+int nh3d_use_texture_array_slot(const Nh3dHost *h, int idx);
+
+/// R269 (per-draw textures, wave 1): clear the texture-array family - the FULL
+/// teardown (dedicated group -> view -> texture -> layout -> pipeline; a later
+/// re-upload re-ensures from scratch with NO leak) + the selector/count reset
+/// to defaults (OFF). IDEMPOTENT: nothing live -> rc 0 with NO work. A draw
+/// whose selector was active falls back to the module-global atlas path
+/// byte-identically (the selector resets HERE). FAIL-CLOSED: NULL
+/// host/device/queue -> rc 1. Returns 0 on success, 1 on refusal. Prefer the
+/// hd_clear_texture_array wrapper. Single-threaded-main assumption matches the
+/// lane.
+int nh3d_clear_texture_array(const Nh3dHost *h);
 
 // ---- Arc C seam (post-R155 mipgen consumption): FULL MIPMAP-CHAIN UPLOAD ---
 // The import arc's R155 mipgen landed the chain as an IMPORT-SIDE artifact
