@@ -113,6 +113,16 @@ const DIM_B: u8 = 150u8
 const ACC_R: u8 = 60u8
 const ACC_G: u8 = 90u8
 const ACC_B: u8 = 160u8
+// Multi-select foothold (R245 gizmos arc W3): the EXTRA-selection accent -
+// a warm orange distinct from every color painted in the tree pane (the
+// selection accent ACC blue, the hover tint, the marker yellow-green, the
+// scrollbar slates, the label ink/dim greys) and from every other pane's
+// classes (the timeline WARN orange sits at 220/120/60 - a different triple).
+// Gated on sel_extra being non-empty: an empty vec paints NOTHING (the
+// structural neutrality contract - every pre-W3 frame stays byte-identical).
+const SELX_R: u8 = 255u8
+const SELX_G: u8 = 140u8
+const SELX_B: u8 = 30u8
 const WARN_R: u8 = 220u8
 const WARN_G: u8 = 120u8
 const WARN_B: u8 = 60u8
@@ -640,7 +650,7 @@ fn se_r_tree_label(mut fb: niubee.runtime.Framebuffer, text: str, x: u64, y: u64
 /// gesture's deferred visual affordance. Every other frame (no drag / another
 /// pane's drag / any other gesture kind) keeps the resting thumb
 /// byte-identically (the neutrality contract).
-fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, search: str, lay: niubee.runtime.SeLayout, scroll: u64, hov: SeHover, dprev: SeDragPreview) {
+fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, search: str, lay: niubee.runtime.SeLayout, scroll: u64, hov: SeHover, dprev: SeDragPreview, selx: Vec<u64>) {
     // Panel spans from below the menu bar to above the status line.
     niubee.runtime.fb_fill_rect(mut fb, lay.tree_x, MENUBAR_H + 4u64, lay.tree_w, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
     // Filter-active indicator (editor-interactivity increment 2): a committed
@@ -697,6 +707,29 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
                 break
             }
             i = i + 1u64
+        }
+    }
+    // Extra-selection accent (R245 gizmos arc W3): the sel_extra members' rows
+    // tint SELX-orange BEHIND the row glyphs - the multi-select foothold's
+    // visible surface. GATED on a non-empty vec (empty = zero pixels = every
+    // pre-W3 frame byte-identical - the structural neutrality contract); the
+    // primary's row is skipped (the setters keep the sets disjoint, the skip
+    // is the fail-safe layer); window-bounded EXACTLY like the primary accent
+    // (an off-window member paints nothing - the row is not on screen). Painted
+    // AFTER the primary accent (disjoint rows make the order moot; the primary
+    // keeps its read either way). The membership query rides the core's
+    // se_selx_has (ONE source with the oracle suite).
+    if selx.len() > 0u64 {
+        let xi = 0u64
+        while xi < vrows.len() {
+            let rn = vrows[xi].node
+            if rn != selected && niubee.runtime.se_selx_has(selx, rn) {
+                if xi >= soff && xi < soff + TREE_ROWS_CAP {
+                    let ry = TREE_ROWS_Y0 + (xi - soff) * ROW_H
+                    niubee.runtime.fb_fill_rect(mut fb, lay.tree_x + 2u64, ry, lay.tree_w - 4u64, ROW_H, SELX_R, SELX_G, SELX_B)
+                }
+            }
+            xi = xi + 1u64
         }
     }
     // Row window paint: absolute rows [soff, min(soff + CAP, len)) at display
@@ -2518,10 +2551,10 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// inline buffer edits it; the string/numeric overlay branches gate on its
 /// active flag for mutual exclusion); inactive views paint NOTHING and every
 /// pre-part-40 frame stays byte-identical (the additive-witness contract).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, tex: niubee.runtime.SeImportTex, collapsed: Vec<u64>, search: str, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, kval: SeKvalView, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan, giz: bool) -> niubee.runtime.Framebuffer {
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, tex: niubee.runtime.SeImportTex, collapsed: Vec<u64>, search: str, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, kval: SeKvalView, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan, giz: bool, selx: Vec<u64>) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
-    se_r_tree(mut fb, d, selected, collapsed, search, lay, tree_scroll, hov, dprev)
+    se_r_tree(mut fb, d, selected, collapsed, search, lay, tree_scroll, hov, dprev, selx)
     // Overlay mutual exclusion (Arc D deepening part 40): the timeline-key
     // VALUE-edit overlay (painted by se_r_timeline below) owns the frame while
     // its mode is active - the string/numeric branches gate on !kval.active so

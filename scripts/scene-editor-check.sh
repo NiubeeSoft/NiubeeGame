@@ -314,6 +314,31 @@
 #       node 1 (Side - a ROOT node, identity pose, at (0,0,3)): world axes ==
 #       local axes, so the X-drag witness is bit-exact (the D8 local-delta
 #       caveat is inert here - rotated parents are the documented MVP limit).
+# Scenario CZ (R245 gizmos arc W3): the MULTI-SELECT FOOTHOLD - an ADDITIVE
+#       sel_extra: Vec<u64> session field ALONGSIDE the untouched single-u64
+#       `selected` primary (the design spec's D4 decision: NEW opcodes
+#       SE_OP_SELECT_ADD/TOGGLE/CLEAR = 55/56/57 + the seladd/seltoggle/
+#       selclear grammar twins; the existing SE_OP_SELECT stays untouched and
+#       every one of the ~105 existing consumers keeps reading `selected`
+#       unchanged - zero ripple). The tree-highlight pass paints the SELX
+#       orange band behind the extras' rows GATED on a non-empty vec (empty =
+#       zero pixels - the structural neutrality: every pre-W3 scenario stays
+#       byte-identical by construction). The index-repair paths extend to
+#       sel_extra (se_remove drop/decrement, se_remove_subtree gone-drop +
+#       old2new remap, se_duplicate_subtree splice remap, undo/redo prune).
+#       The Ctrl-delivery SPIKE resolved POSITIVE: shell_mac's translate_mods
+#       packs ctrl (bit 8) into EV_DOWN/EV_KEY's mods slot, pkg/ui decodes it
+#       (mac_mods, bits 0..3 - independent of the button bits 16..17) into
+#       InputEvent.mods, and se_ptr_reply reads ev.mods.ctrl - so the
+#       Ctrl-click selection-toggle (the Godot convention: an absent node
+#       joins sel_extra, a present member leaves; the pure-add form stays as
+#       the `seladd` grammar twin per D4) rides the REAL routing with NO
+#       pkg/ui change (the headless pointer hook gained the key hook's part-46 mod-
+#       word precedent: `pointer <x> <y> [btn] [mod]`). Witnesses: CZa the
+#       scripted add (SELX + ACC bands + doc-neutral save); CZb/CZc the
+#       toggle-off/clear forms (zero SELX); CZd the refusal forms (primary +
+#       out-of-range - doc-untouched); CZf the remove-repair band-follow; CZg
+#       the ctrl-click add/toggle-off/refusal/plain-control; CZh determinism.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -17611,3 +17636,285 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cyar.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/ru
 grep -q "^\[se\] checks green" "$WORK/cxd.out" || { echo "FAIL: scenario CXd JSON rerun not green"; tail -5 "$WORK/cxd.out"; exit 1; }
 for f in pre post undo redo; do cmp "$WORK/cya_$f.json" "$WORK/cyar_$f.json" || { echo "FAIL: CYa saved JSON not deterministic across reruns ($f)"; exit 1; }; done
 echo "scenario CY green (R245 gizmos W2: translate drag - mode ON + select + handle hit arms SE_DRAG_KIND_GIZMO=7 through the Pass gate (the route-time GizGrabMirror classifier); START captures the node index + axis + the camera-parallel-plane grab point; MOVE parks the provisional delta (no doc churn per frame); END commits through se_translate_node (ONE snapshot per gesture - the undo byte-exactly restores the pre-drag doc, the redo reproduces the post-drag doc); the X-drag witness is axis-constrained bit-exact (py/pz invariant, only the grabbed node changes); the zero-move tap falls back to the CLICK router (doc-neutral); the mode-OFF control shows ZERO gizmo markers (the press takes the byte-identical click-router path - the gesture-level structural neutrality); the no-selection + missed-handle refusal forms stay doc-untouched; determinism reruns byte-identical (BMP + saved JSON))"
+# ============================================================================
+# Scenario CZ (R245 gizmos arc W3): MULTI-SELECT FOOTHOLD - the additive
+# sel_extra surface alongside the untouched single-u64 `selected` primary.
+# Structural neutrality: sel_extra is EMPTY by default (every pre-W3 scenario
+# runs on that shape) and the tree-highlight pass gates on a non-empty vec -
+# an empty vec paints NOTHING, so the full baseline fleet stays byte-identical
+# BY CONSTRUCTION (the §8 W3 argument, witnessed here at the pixel level).
+# Witnesses: CZa the scripted seladd (SELX-orange band on the added node's row
+# + the primary's ACC band intact + doc-neutral save); CZb/CZc the toggle-off
+# and selclear forms (zero SELX pixels); CZd the refusal forms (primary +
+# out-of-range - refused markers, doc-untouched); CZf the se_remove index
+# repair (the extras entry tracks the node BY POSITION after the hole shifts
+# it - the SELX band follows the node to its new row); CZg the SPIKE-VERIFIED
+# Ctrl-click path through the REAL pkg/ui routing (ev.mods.ctrl -> ClickAddAt
+# -> the tree-row SELECT_TOGGLE recursion (the Godot convention: absent joins,
+# present leaves): add, toggle-off, primary refusal, and the plain-click
+# control staying byte-identical); CZh determinism (BMP +
+# saved JSON across reruns). The SELX class is the exact RGB triple
+# X(255,140,30) counted inside the tree-pane row bands.
+cz_build() {
+    echo "new"
+    echo "add Root _ 0 0 0"
+    echo "add A Root 1 0 0"
+    echo "add B Root -1 2 0"
+}
+# CZa: the scripted selection-add - seladd 1 puts A in sel_extra (the primary
+# stays on B, the last add): the SELX band paints A's row (row 1), the ACC
+# band stays on B's row (row 2), and the saved document is doc-neutral (the
+# selection ops NEVER touch the doc - session memory only).
+{ cz_build; echo "save SCENE_CZA_PRE"; echo "seladd 1"; echo "save SCENE_CZA_POST"; } > "$WORK/cza.script"
+sed -i '' "s|SCENE_CZA_PRE|$WORK/cza_pre.json|" "$WORK/cza.script" 2>/dev/null || sed -i "s|SCENE_CZA_PRE|$WORK/cza_pre.json|" "$WORK/cza.script"
+sed -i '' "s|SCENE_CZA_POST|$WORK/cza_post.json|" "$WORK/cza.script" 2>/dev/null || sed -i "s|SCENE_CZA_POST|$WORK/cza_post.json|" "$WORK/cza.script"
+mkdir -p "$WORK/runCZa"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cza.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZa" "$APP" > "$WORK/cza.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cza.out" || { echo "FAIL: scenario CZa not green"; tail -5 "$WORK/cza.out"; exit 1; }
+grep -q "op=seladd" "$WORK/cza.out" || { echo "FAIL: CZa seladd marker missing"; tail -5 "$WORK/cza.out"; exit 1; }
+cmp "$WORK/cza_post.json" "$WORK/cza_pre.json" || { echo "FAIL: the CZa seladd mutated the document"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+data = open(work + "/runCZa/scene_editor.bmp", 'rb').read()
+off = struct.unpack('<I', data[10:14])[0]
+w = struct.unpack('<i', data[18:22])[0]
+h = struct.unpack('<i', data[22:26])[0]
+row = (w * 3 + 3) // 4 * 4
+def count(y0, y1, x0, x1, b, g, r):
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+# SELX RGB(255,140,30) -> BGR bytes (30,140,255); ACC RGB(60,90,160) -> (160,90,60).
+# Row i band: y [44+12i, 44+12(i+1)); tree accent x 6..278.
+selx_r1 = count(56, 68, 6, 278, 30, 140, 255)
+selx_r2 = count(68, 80, 6, 278, 30, 140, 255)
+acc_r1 = count(56, 68, 6, 278, 160, 90, 60)
+acc_r2 = count(68, 80, 6, 278, 160, 90, 60)
+print("CZa pixels: SELX row1=%d row2=%d | ACC row1=%d row2=%d" % (selx_r1, selx_r2, acc_r1, acc_r2))
+assert selx_r1 >= 50, "CZa: no SELX band on the added node's row (row 1)"
+assert selx_r2 == 0, "CZa: SELX leaked onto the primary's row (row 2)"
+assert acc_r2 >= 50, "CZa: the primary's ACC band vanished (row 2)"
+assert acc_r1 == 0, "CZa: ACC leaked onto the extras' row (row 1)"
+PYEOF
+# CZb: the seltoggle-OFF form - add then toggle the same node: the vec empties
+# and the SELX band vanishes (zero pixels in the whole tree pane).
+{ cz_build; echo "seladd 1"; echo "seltoggle 1"; echo "save SCENE_CZB_POST"; } > "$WORK/czb.script"
+sed -i '' "s|SCENE_CZB_POST|$WORK/czb_post.json|" "$WORK/czb.script" 2>/dev/null || sed -i "s|SCENE_CZB_POST|$WORK/czb_post.json|" "$WORK/czb.script"
+mkdir -p "$WORK/runCZb"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZb" "$APP" > "$WORK/czb.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/czb.out" || { echo "FAIL: scenario CZb not green"; tail -5 "$WORK/czb.out"; exit 1; }
+grep -q "op=seltoggle" "$WORK/czb.out" || { echo "FAIL: CZb seltoggle marker missing"; tail -5 "$WORK/czb.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+data = open(work + "/runCZb/scene_editor.bmp", 'rb').read()
+off = struct.unpack('<I', data[10:14])[0]
+w = struct.unpack('<i', data[18:22])[0]
+h = struct.unpack('<i', data[22:26])[0]
+row = (w * 3 + 3) // 4 * 4
+n = 0
+for y in range(44, 584):
+    base = off + (h - 1 - y) * row
+    for x in range(6, 278):
+        i = base + x * 3
+        if data[i] == 30 and data[i + 1] == 140 and data[i + 2] == 255:
+            n += 1
+print("CZb SELX total:", n)
+assert n == 0, "CZb: toggle-off left SELX pixels (the highlight did not clear)"
+PYEOF
+# CZc: the selclear form - add then clear: zero SELX pixels (the refusal-free
+# clear empties the vec from a NON-empty state).
+{ cz_build; echo "seladd 1"; echo "selclear"; echo "save SCENE_CZC_POST"; } > "$WORK/czc.script"
+sed -i '' "s|SCENE_CZC_POST|$WORK/czc_post.json|" "$WORK/czc.script" 2>/dev/null || sed -i "s|SCENE_CZC_POST|$WORK/czc_post.json|" "$WORK/czc.script"
+mkdir -p "$WORK/runCZc"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZc" "$APP" > "$WORK/czc.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/czc.out" || { echo "FAIL: scenario CZc not green"; tail -5 "$WORK/czc.out"; exit 1; }
+grep -q "op=selclear" "$WORK/czc.out" || { echo "FAIL: CZc selclear marker missing"; tail -5 "$WORK/czc.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+data = open(work + "/runCZc/scene_editor.bmp", 'rb').read()
+off = struct.unpack('<I', data[10:14])[0]
+w = struct.unpack('<i', data[18:22])[0]
+h = struct.unpack('<i', data[22:26])[0]
+row = (w * 3 + 3) // 4 * 4
+n = 0
+for y in range(44, 584):
+    base = off + (h - 1 - y) * row
+    for x in range(6, 278):
+        i = base + x * 3
+        if data[i] == 30 and data[i + 1] == 140 and data[i + 2] == 255:
+            n += 1
+print("CZc SELX total:", n)
+assert n == 0, "CZc: selclear left SELX pixels"
+PYEOF
+# CZd: the refusal forms - seladd on the PRIMARY (disjointness gate), an
+# OUT-OF-RANGE index, and seltoggle on the primary: all three refuse rc=1 and
+# the document stays untouched vs a control run (the refusals mutate nothing).
+{ cz_build; echo "seladd 2"; echo "seladd 9"; echo "seltoggle 2"; echo "save SCENE_CZD_POST"; } > "$WORK/czd.script"
+sed -i '' "s|SCENE_CZD_POST|$WORK/czd_post.json|" "$WORK/czd.script" 2>/dev/null || sed -i "s|SCENE_CZD_POST|$WORK/czd_post.json|" "$WORK/czd.script"
+{ cz_build; echo "save SCENE_CZD_CTRL"; } > "$WORK/czd_ctrl.script"
+sed -i '' "s|SCENE_CZD_CTRL|$WORK/czd_ctrl.json|" "$WORK/czd_ctrl.script" 2>/dev/null || sed -i "s|SCENE_CZD_CTRL|$WORK/czd_ctrl.json|" "$WORK/czd_ctrl.script"
+mkdir -p "$WORK/runCZd" "$WORK/runCZdCtrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZd" "$APP" > "$WORK/czd.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/czd.out" || { echo "FAIL: scenario CZd not green"; tail -5 "$WORK/czd.out"; exit 1; }
+grep -q "refused line=4 op=seladd rc=1" "$WORK/czd.out" || { echo "FAIL: CZd primary-refusal marker missing"; tail -5 "$WORK/czd.out"; exit 1; }
+grep -q "refused line=5 op=seladd rc=1" "$WORK/czd.out" || { echo "FAIL: CZd out-of-range refusal marker missing"; tail -5 "$WORK/czd.out"; exit 1; }
+grep -q "refused line=6 op=seltoggle rc=1" "$WORK/czd.out" || { echo "FAIL: CZd toggle-primary refusal marker missing"; tail -5 "$WORK/czd.out"; exit 1; }
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czd_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZdCtrl" "$APP" > "$WORK/czd_ctrl.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/czd_ctrl.out" || { echo "FAIL: CZd control run not green"; tail -5 "$WORK/czd_ctrl.out"; exit 1; }
+cmp "$WORK/czd_post.json" "$WORK/czd_ctrl.json" || { echo "FAIL: the CZd refusals mutated the document"; exit 1; }
+# CZf: the se_remove INDEX REPAIR - select Root(0), seladd B(2), then remove
+# A(1): the hole shifts B from index 2 to 1, the extras entry decrements
+# alongside (the index-repair pattern extends to sel_extra), and the SELX band
+# FOLLOWS B to its new row (row 1); the primary (Root, row 0) keeps its ACC.
+{ cz_build; echo "select 0"; echo "seladd 2"; echo "remove 1"; echo "save SCENE_CZF_POST"; } > "$WORK/czf.script"
+sed -i '' "s|SCENE_CZF_POST|$WORK/czf_post.json|" "$WORK/czf.script" 2>/dev/null || sed -i "s|SCENE_CZF_POST|$WORK/czf_post.json|" "$WORK/czf.script"
+mkdir -p "$WORK/runCZf"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czf.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZf" "$APP" > "$WORK/czf.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/czf.out" || { echo "FAIL: scenario CZf not green"; tail -5 "$WORK/czf.out"; exit 1; }
+grep -q "op=remove" "$WORK/czf.out" || { echo "FAIL: CZf remove marker missing"; tail -5 "$WORK/czf.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+data = open(work + "/runCZf/scene_editor.bmp", 'rb').read()
+off = struct.unpack('<I', data[10:14])[0]
+w = struct.unpack('<i', data[18:22])[0]
+h = struct.unpack('<i', data[22:26])[0]
+row = (w * 3 + 3) // 4 * 4
+def count(y0, y1, x0, x1, b, g, r):
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+# After the removal: Root(0) row 0, B(1) row 1. The extras entry tracked B
+# (2 -> 1), so SELX paints row 1 and NOT row 0 (the primary's row).
+selx_r0 = count(44, 56, 6, 278, 30, 140, 255)
+selx_r1 = count(56, 68, 6, 278, 30, 140, 255)
+acc_r0 = count(44, 56, 6, 278, 160, 90, 60)
+print("CZf pixels: SELX row0=%d row1=%d | ACC row0=%d" % (selx_r0, selx_r1, acc_r0))
+assert selx_r1 >= 50, "CZf: the repaired extras entry did not follow B to row 1"
+assert selx_r0 == 0, "CZf: SELX painted the primary's row (repair leaked)"
+assert acc_r0 >= 50, "CZf: the primary's ACC band vanished after the removal"
+PYEOF
+# CZg: the SPIKE-VERIFIED Ctrl-click path - the CTRL-modified LEFT press rides
+# the REAL pkg/ui routing (shell_mac's translate_mods convention: ctrl bit 8 in
+# EV_DOWN's mods slot -> mac_mods decodes InputEvent.mods -> se_ptr_reply's
+# ev.mods.ctrl branch queues ClickAddAt -> SE_APP_CLICK_ADD -> the tree-row
+# SELECT_TOGGLE recursion). CZg1 the add (marker + SELX + the primary's ACC
+# intact + doc-neutral); CZg2 the toggle-off (two ctrl clicks on one row: add
+# then remove - zero SELX); CZg3 the primary-row refusal (reason=refused
+# marker + doc-neutral); CZg4 the PLAIN-CLICK control (no ctrl: the byte-
+# identical click-router path - "click tree" marker, NO clickadd marker, zero
+# SELX - the gesture-level structural neutrality).
+{ cz_build; echo "pointer 100 62 ctrl"; echo "save SCENE_CZG1_POST"; } > "$WORK/czg1.script"
+sed -i '' "s|SCENE_CZG1_POST|$WORK/czg1_post.json|" "$WORK/czg1.script" 2>/dev/null || sed -i "s|SCENE_CZG1_POST|$WORK/czg1_post.json|" "$WORK/czg1.script"
+{ cz_build; echo "save SCENE_CZG1_CTRL"; } > "$WORK/czg1_ctrl.script"
+sed -i '' "s|SCENE_CZG1_CTRL|$WORK/czg1_ctrl.json|" "$WORK/czg1_ctrl.script" 2>/dev/null || sed -i "s|SCENE_CZG1_CTRL|$WORK/czg1_ctrl.json|" "$WORK/czg1_ctrl.script"
+mkdir -p "$WORK/runCZg1" "$WORK/runCZg1Ctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czg1.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZg1" "$APP" > "$WORK/czg1.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/czg1.out" || { echo "FAIL: scenario CZg1 not green"; tail -5 "$WORK/czg1.out"; exit 1; }
+grep -q "\[se\] clickadd tree node=1 row=1" "$WORK/czg1.out" || { echo "FAIL: CZg1 clickadd marker missing (the ctrl branch did not deliver?)"; tail -5 "$WORK/czg1.out"; exit 1; }
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czg1_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZg1Ctrl" "$APP" > "$WORK/czg1_ctrl.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/czg1_ctrl.out" || { echo "FAIL: CZg1 control run not green"; tail -5 "$WORK/czg1_ctrl.out"; exit 1; }
+cmp "$WORK/czg1_post.json" "$WORK/czg1_ctrl.json" || { echo "FAIL: the CZg1 ctrl-click mutated the document"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+data = open(work + "/runCZg1/scene_editor.bmp", 'rb').read()
+off = struct.unpack('<I', data[10:14])[0]
+w = struct.unpack('<i', data[18:22])[0]
+h = struct.unpack('<i', data[22:26])[0]
+row = (w * 3 + 3) // 4 * 4
+def count(y0, y1, x0, x1, b, g, r):
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+selx_r1 = count(56, 68, 6, 278, 30, 140, 255)
+acc_r2 = count(68, 80, 6, 278, 160, 90, 60)
+print("CZg1 pixels: SELX row1=%d | ACC row2=%d" % (selx_r1, acc_r2))
+assert selx_r1 >= 50, "CZg1: the ctrl-click add painted no SELX band"
+assert acc_r2 >= 50, "CZg1: the ctrl-click moved the primary (ACC gone from row 2)"
+PYEOF
+{ cz_build; echo "pointer 100 62 ctrl"; echo "pointer 100 62 ctrl"; } > "$WORK/czg2.script"
+mkdir -p "$WORK/runCZg2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czg2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZg2" "$APP" > "$WORK/czg2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/czg2.out" || { echo "FAIL: scenario CZg2 not green"; tail -5 "$WORK/czg2.out"; exit 1; }
+n_clickadd=$(grep -c "\[se\] clickadd tree node=1 row=1" "$WORK/czg2.out" || true)
+if [ "$n_clickadd" != "2" ]; then echo "FAIL: CZg2 expected TWO clickadd markers (add + toggle-off), got $n_clickadd"; tail -5 "$WORK/czg2.out"; exit 1; fi
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+data = open(work + "/runCZg2/scene_editor.bmp", 'rb').read()
+off = struct.unpack('<I', data[10:14])[0]
+w = struct.unpack('<i', data[18:22])[0]
+h = struct.unpack('<i', data[22:26])[0]
+row = (w * 3 + 3) // 4 * 4
+n = 0
+for y in range(44, 584):
+    base = off + (h - 1 - y) * row
+    for x in range(6, 278):
+        i = base + x * 3
+        if data[i] == 30 and data[i + 1] == 140 and data[i + 2] == 255:
+            n += 1
+print("CZg2 SELX total:", n)
+assert n == 0, "CZg2: the ctrl-click toggle-off left SELX pixels"
+PYEOF
+{ cz_build; echo "pointer 100 74 ctrl"; echo "save SCENE_CZG3_POST"; } > "$WORK/czg3.script"
+sed -i '' "s|SCENE_CZG3_POST|$WORK/czg3_post.json|" "$WORK/czg3.script" 2>/dev/null || sed -i "s|SCENE_CZG3_POST|$WORK/czg3_post.json|" "$WORK/czg3.script"
+mkdir -p "$WORK/runCZg3"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czg3.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZg3" "$APP" > "$WORK/czg3.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/czg3.out" || { echo "FAIL: scenario CZg3 not green"; tail -5 "$WORK/czg3.out"; exit 1; }
+grep -q "\[se\] refused op=clickadd x=100 y=74 reason=refused" "$WORK/czg3.out" || { echo "FAIL: CZg3 primary-row refusal marker missing"; tail -5 "$WORK/czg3.out"; exit 1; }
+cmp "$WORK/czg3_post.json" "$WORK/czd_ctrl.json" || { echo "FAIL: the CZg3 refused ctrl-click mutated the document"; exit 1; }
+{ cz_build; echo "pointer 100 62"; echo "save SCENE_CZG4_POST"; } > "$WORK/czg4.script"
+sed -i '' "s|SCENE_CZG4_POST|$WORK/czg4_post.json|" "$WORK/czg4.script" 2>/dev/null || sed -i "s|SCENE_CZG4_POST|$WORK/czg4_post.json|" "$WORK/czg4.script"
+mkdir -p "$WORK/runCZg4"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czg4.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZg4" "$APP" > "$WORK/czg4.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/czg4.out" || { echo "FAIL: scenario CZg4 not green"; tail -5 "$WORK/czg4.out"; exit 1; }
+grep -q "\[se\] click tree sel=1 row=1" "$WORK/czg4.out" || { echo "FAIL: CZg4 plain-click marker missing"; tail -5 "$WORK/czg4.out"; exit 1; }
+if grep -q "clickadd" "$WORK/czg4.out"; then echo "FAIL: CZg4 plain click produced a clickadd act (the ctrl branch leaked?)"; exit 1; fi
+cmp "$WORK/czg4_post.json" "$WORK/czd_ctrl.json" || { echo "FAIL: the CZg4 plain click changed the doc beyond the fixture (expected)"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+data = open(work + "/runCZg4/scene_editor.bmp", 'rb').read()
+off = struct.unpack('<I', data[10:14])[0]
+w = struct.unpack('<i', data[18:22])[0]
+h = struct.unpack('<i', data[22:26])[0]
+row = (w * 3 + 3) // 4 * 4
+n = 0
+for y in range(44, 584):
+    base = off + (h - 1 - y) * row
+    for x in range(6, 278):
+        i = base + x * 3
+        if data[i] == 30 and data[i + 1] == 140 and data[i + 2] == 255:
+            n += 1
+print("CZg4 SELX total:", n)
+assert n == 0, "CZg4: the plain click painted SELX (the ctrl branch leaked)"
+PYEOF
+# CZh: determinism - the CZa script reruns BYTE-IDENTICALLY (BMP + saved JSON,
+# the renamed-token twin idiom).
+sed "s|$WORK/cza_|$WORK/czar_|g" "$WORK/cza.script" > "$WORK/czar.script"
+mkdir -p "$WORK/runCZh"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czar.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZh" "$APP" > "$WORK/czh.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/czh.out" || { echo "FAIL: scenario CZh rerun not green"; tail -5 "$WORK/czh.out"; exit 1; }
+cmp "$WORK/runCZa/scene_editor.bmp" "$WORK/runCZh/scene_editor.bmp" || { echo "FAIL: CZ BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/cza_pre.json" "$WORK/czar_pre.json" || { echo "FAIL: CZa saved JSON not deterministic (pre)"; exit 1; }
+cmp "$WORK/cza_post.json" "$WORK/czar_post.json" || { echo "FAIL: CZa saved JSON not deterministic (post)"; exit 1; }
+echo "scenario CZ green (R245 gizmos W3: multi-select foothold - the ADDITIVE sel_extra Vec alongside the untouched single-u64 selected primary (D4: new opcodes SE_OP_SELECT_ADD/TOGGLE/CLEAR = 55/56/57 + the seladd/seltoggle/selclear grammar twins, never widening SE_OP_SELECT); the gated tree-highlight pass paints the SELX-orange band behind the extras' rows ONLY when sel_extra is non-empty (empty = zero pixels = the structural neutrality - every pre-W3 scenario byte-identical by construction); the index-repair paths extend to sel_extra (se_remove drop/decrement, se_remove_subtree gone-drop/old2new remap, se_duplicate_subtree splice remap, undo/redo prune - proven element-wise BY NAME in the oracle suite); the SPIKE-VERIFIED Ctrl-click path delivers through the REAL pkg/ui routing (shell_mac translate_mods ctrl bit -> mac_mods -> InputEvent.mods -> se_ptr_reply ev.mods.ctrl -> ClickAddAt -> SE_APP_CLICK_ADD -> the tree-row SELECT_TOGGLE recursion (the Godot convention: absent joins, present leaves); headless via the pointer hook's mod-word extension); witnesses: CZa scripted add (SELX + ACC bands + doc-neutral), CZb/CZc toggle-off/clear (zero SELX), CZd refusals (primary + out-of-range, doc-untouched), CZf the remove-repair band-follow, CZg the ctrl-click add/toggle-off/refusal/plain-control, CZh determinism (BMP + JSON))"

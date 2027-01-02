@@ -12253,3 +12253,297 @@ test "scene-editor: snaptogrid play-lock membership + scope boundary - rotation,
     assert se_valid(s.doc)
 }
 
+
+// ------------------------------------------------- Multi-select foothold (W3) ---
+// Oracle suite for the additive sel_extra surface (R245 gizmos arc W3, design
+// spec D4): the setters' exact semantics + refusal forms, the grammar twins
+// through the FULL pipeline (se_parse_command -> se_apply), the index-repair
+// paths (remove / removesub / duplicate / undo-prune) proven element-wise BY
+// NAME (the semantic invariant: an entry keeps pointing at the SAME node
+// across doc mutations), the neutrality core (empty default; save text
+// unaffected by selection state), and determinism. The shadow model stays
+// doc-only by construction - sel_extra is session UI state, so these tests
+// pin the session-state contracts directly (element-wise, never folded).
+
+fn se_t_ms_fixture() -> EditorSession {
+    // Root(0) with children A(1) and B(2); the primary sits on B (se_add
+    // selects each new node).
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), -1.0f32, 2.0f32, 0.0f32)
+    assert s.selected == 2u64
+    return s
+}
+
+test "scene-editor: sel_extra foothold - fresh session empty, primary untouched by extras ops, play-lock exemption" {
+    let s = se_new()
+    // The structural-neutrality core: a fresh session's sel_extra is EMPTY
+    // (every pre-W3 scenario runs on this shape - the gated highlight paints
+    // nothing over it).
+    assert s.sel_extra.len() == 0u64
+    assert s.selected == SE_NO_SEL
+    let s = se_t_ms_fixture()
+    // Add A (index 1) to the extras: the PRIMARY never moves (the additive
+    // contract - extras never touch `selected`).
+    assert se_sel_add(mut s, 1u64)
+    assert s.selected == 2u64
+    assert s.sel_extra.len() == 1u64
+    assert s.sel_extra[0] == 1u64
+    // The doc is untouched by selection state (session memory only).
+    assert se_valid(s.doc)
+    // View-only family: the new ops stay OUT of the play lock (the select/nav
+    // sibling contract - sel_extra is session UI state, never the doc).
+    assert !se_op_play_locked(SE_OP_SELECT_ADD)
+    assert !se_op_play_locked(SE_OP_SELECT_TOGGLE)
+    assert !se_op_play_locked(SE_OP_SELECT_CLEAR)
+    assert !se_op_play_locked(SE_OP_SELECT)
+}
+
+test "scene-editor: seladd/toggle/clear semantics - idempotent add, toggle in/out, clear empties, refusals fail closed" {
+    let s = se_t_ms_fixture()
+    // Out-of-range refusals (the se_select gate); the vec stays untouched.
+    assert !se_sel_add(mut s, 9u64)
+    assert s.sel_extra.len() == 0u64
+    assert !se_sel_toggle(mut s, 9u64)
+    assert s.sel_extra.len() == 0u64
+    // Primary refusals (the disjointness gate - the primary owns its node).
+    assert !se_sel_add(mut s, 2u64)
+    assert !se_sel_toggle(mut s, 2u64)
+    assert s.sel_extra.len() == 0u64
+    // Add A; the re-add is IDEMPOTENT true (set semantics - no duplicates).
+    assert se_sel_add(mut s, 1u64)
+    assert se_sel_add(mut s, 1u64)
+    assert s.sel_extra.len() == 1u64
+    assert s.sel_extra[0] == 1u64
+    // Toggle removes, then re-adds.
+    assert se_sel_toggle(mut s, 1u64)
+    assert s.sel_extra.len() == 0u64
+    assert se_sel_toggle(mut s, 1u64)
+    assert s.sel_extra.len() == 1u64
+    // Multiple members accumulate in insertion order.
+    assert se_sel_add(mut s, 0u64)
+    assert s.sel_extra.len() == 2u64
+    assert s.sel_extra[0] == 1u64
+    assert s.sel_extra[1] == 0u64
+    // Clear empties (refusal-free, even from empty - the se_deselect form).
+    se_sel_clear(mut s)
+    assert s.sel_extra.len() == 0u64
+    se_sel_clear(mut s)
+    assert s.sel_extra.len() == 0u64
+    // The primary NEVER moved through any of it.
+    assert s.selected == 2u64
+}
+
+test "scene-editor: seladd/seltoggle/selclear full pipeline - grammar parse + se_apply agree with the setters, badline forms fail closed" {
+    let s = se_t_ms_fixture()
+    // seladd through se_parse_command -> se_apply.
+    let c = se_parse_command("seladd 1")
+    assert c.is_some()
+    if c is .Some(v) {
+        assert v.op == SE_OP_SELECT_ADD
+        assert v.num.to_u64() == 1u64
+        let rc = se_apply(mut s, v)
+        assert rc == SE_OK
+    }
+    assert s.sel_extra.len() == 1u64
+    assert s.sel_extra[0] == 1u64
+    // seltoggle off through the pipeline.
+    let c = se_parse_command("seltoggle 1")
+    assert c.is_some()
+    if c is .Some(v) {
+        assert v.op == SE_OP_SELECT_TOGGLE
+        let rc = se_apply(mut s, v)
+        assert rc == SE_OK
+    }
+    assert s.sel_extra.len() == 0u64
+    // Re-add + selclear (1-token arity).
+    let c = se_parse_command("seladd 1")
+    if c is .Some(v) {
+        let rc = se_apply(mut s, v)
+        assert rc == SE_OK
+    }
+    let c = se_parse_command("selclear")
+    assert c.is_some()
+    if c is .Some(v) {
+        assert v.op == SE_OP_SELECT_CLEAR
+        let rc = se_apply(mut s, v)
+        assert rc == SE_OK
+    }
+    assert s.sel_extra.len() == 0u64
+    // An out-of-range index PARSES but refuses at apply (rc=1), vec untouched.
+    let c = se_parse_command("seladd 9")
+    assert c.is_some()
+    if c is .Some(v) {
+        let rc = se_apply(mut s, v)
+        assert rc == SE_REFUSED
+    }
+    assert s.sel_extra.len() == 0u64
+    // Badline forms: wrong arity / unparseable index yield None (the
+    // dispatcher reports SE_BADLINE untouched - the select form's shape).
+    assert se_parse_command("seladd").is_none()
+    assert se_parse_command("seladd x").is_none()
+    assert se_parse_command("seladd 1 2").is_none()
+    assert se_parse_command("seltoggle").is_none()
+    assert se_parse_command("selclear 1").is_none()
+    // The primary never moved.
+    assert s.selected == 2u64
+}
+
+test "scene-editor: sel_extra repair - se_remove drops the removed entry and decrements above the hole (mirrors the primary)" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), -1.0f32, 2.0f32, 0.0f32)
+    assert se_add(mut s, "C".clone(), "Root".clone(), 0.5f32, 0.5f32, 0.0f32)
+    // Primary = C (3, the last add). Select Root(0) so BOTH A(1) and B(2)
+    // can join the extras (the primary stays out - the disjointness gate).
+    assert se_select(mut s, 0u64)
+    assert se_sel_add(mut s, 1u64)
+    assert se_sel_add(mut s, 2u64)
+    assert s.sel_extra.len() == 2u64
+    assert s.selected == 0u64
+    // Remove A (index 1, a leaf): the entry == idx DROPS, the entry > idx
+    // DECREMENTS (B: 2 -> 1) - both repair branches fire in one witness; the
+    // primary (Root, below the hole) stays 0.
+    assert se_remove(mut s, 1u64)
+    assert s.sel_extra.len() == 1u64
+    assert s.sel_extra[0] == 1u64
+    assert s.selected == 0u64
+    // THE SEMANTIC INVARIANT: the entry still points at B BY NAME, and the
+    // primary still points at Root BY NAME.
+    assert s.doc.nodes[s.sel_extra[0]].name == "B"
+    assert s.doc.nodes[s.selected].name == "Root"
+    assert s.doc.nodes.len() == 3u64
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: sel_extra repair - se_remove_subtree drops gone members and remaps survivors through old2new" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A1".clone(), "A".clone(), 0.0f32, 1.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), -1.0f32, 2.0f32, 0.0f32)
+    // Nodes: Root(0) A(1) A1(2) B(3); primary = B(3). Select Root so the
+    // extras can carry BOTH a gone member (A1=2) and a survivor (B=3).
+    assert se_select(mut s, 0u64)
+    assert se_sel_add(mut s, 2u64)
+    assert se_sel_add(mut s, 3u64)
+    assert s.sel_extra.len() == 2u64
+    // Remove A's subtree {A(1), A1(2)}: the gone member drops, the survivor
+    // remaps through old2new (B: 3 -> 1).
+    assert se_remove_subtree(mut s, 1u64)
+    assert s.doc.nodes.len() == 2u64
+    assert s.sel_extra.len() == 1u64
+    assert s.sel_extra[0] == 1u64
+    // THE SEMANTIC INVARIANT: the entry still points at B BY NAME; the
+    // primary (Root, below the hole) stays 0.
+    assert s.doc.nodes[s.sel_extra[0]].name == "B"
+    assert s.selected == 0u64
+    assert s.doc.nodes[s.selected].name == "Root"
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: sel_extra repair - se_duplicate_subtree splice shifts extras above the source through old2new" {
+    let s = se_t_ms_fixture()
+    // Nodes: Root(0) A(1) B(2); primary = B(2). Select Root, add B to extras.
+    assert se_select(mut s, 0u64)
+    assert se_sel_add(mut s, 2u64)
+    assert s.sel_extra.len() == 1u64
+    // Duplicate the ROOT subtree (all 3 nodes splice at idx+1 = 1, k = 3):
+    // every index above the source shifts by 3 (B: 2 -> 5); the selection
+    // follows the copy root (1) exactly as before.
+    assert se_duplicate_subtree(mut s, 0u64)
+    assert s.doc.nodes.len() == 6u64
+    assert s.selected == 1u64
+    assert s.sel_extra.len() == 1u64
+    assert s.sel_extra[0] == 5u64
+    // THE SEMANTIC INVARIANT: the entry still points at the ORIGINAL B BY
+    // NAME (the splice put the copies at 1..3 and the originals at 4..5).
+    assert s.doc.nodes[5].name == "B"
+    assert s.doc.nodes[s.sel_extra[0]].name == "B"
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: sel_extra undo prune - a stale entry after an UC_ADD_NODE undo is pruned fail-safe (redo asymmetry documented)" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), -1.0f32, 2.0f32, 0.0f32)
+    // Add D (index 3), select Root, add D to the extras.
+    assert se_add(mut s, "D".clone(), "Root".clone(), 0.0f32, -1.0f32, 0.0f32)
+    assert se_select(mut s, 0u64)
+    assert se_sel_add(mut s, 3u64)
+    assert s.sel_extra.len() == 1u64
+    // Undo the ADD: the UC_ADD_NODE undo removes D by name (doc shrinks back
+    // to 3 nodes) - the extras entry 3 goes STALE; the prune drops it
+    // fail-safe (the selection clamp's sibling).
+    assert se_undo(mut s)
+    assert s.doc.nodes.len() == 3u64
+    assert s.sel_extra.len() == 0u64
+    assert s.selected == 0u64
+    // Redo restores D (index 3 again); the extras stay EMPTY (the prune is
+    // one-way - the documented asymmetry: selection state is NOT undoable,
+    // so a pruned entry never resurrects).
+    assert se_redo(mut s)
+    assert s.doc.nodes.len() == 4u64
+    assert s.sel_extra.len() == 0u64
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: sel_extra neutrality - empty default, save text unaffected by extras, reset/replace_doc clear" {
+    let s = se_t_ms_fixture()
+    // The saved document text is UNAFFECTED by selection state (extras are
+    // session memory - the clipboard discipline; si_save serializes the doc
+    // only), so adding/clearing extras leaves the save byte-identical.
+    let t0 = se_save_text(s)
+    assert se_sel_add(mut s, 1u64)
+    assert se_save_text(s) == t0
+    se_sel_clear(mut s)
+    assert se_save_text(s) == t0
+    // se_reset clears BOTH selection surfaces.
+    assert se_sel_add(mut s, 1u64)
+    se_reset(mut s)
+    assert s.sel_extra.len() == 0u64
+    assert s.selected == SE_NO_SEL
+    // se_replace_doc clears the extras too (the selection-clears-on-replace
+    // policy extends).
+    let s2 = se_t_ms_fixture()
+    assert se_sel_add(mut s2, 1u64)
+    let d2 = si_doc_new()
+    assert se_replace_doc(mut s2, d2)
+    assert s2.sel_extra.len() == 0u64
+    assert s2.selected == SE_NO_SEL
+}
+
+test "scene-editor: sel_extra determinism - repeated seeded sequences element-wise identical (vec + primary + save text)" {
+    // Two identical seeded runs (no local closures - the house discipline);
+    // element-wise agreement is the determinism claim.
+    let s1 = se_t_ms_fixture()
+    assert se_select(mut s1, 0u64)
+    assert se_sel_add(mut s1, 2u64)
+    assert se_sel_add(mut s1, 1u64)
+    assert se_sel_toggle(mut s1, 1u64)
+    assert se_sel_add(mut s1, 1u64)
+    assert se_remove_subtree(mut s1, 0u64)
+    let s2 = se_t_ms_fixture()
+    assert se_select(mut s2, 0u64)
+    assert se_sel_add(mut s2, 2u64)
+    assert se_sel_add(mut s2, 1u64)
+    assert se_sel_toggle(mut s2, 1u64)
+    assert se_sel_add(mut s2, 1u64)
+    assert se_remove_subtree(mut s2, 0u64)
+    // Element-wise agreement (never a folded hash).
+    assert s1.sel_extra.len() == s2.sel_extra.len()
+    let i = 0u64
+    while i < s1.sel_extra.len() {
+        assert s1.sel_extra[i] == s2.sel_extra[i]
+        i = i + 1u64
+    }
+    assert s1.selected == s2.selected
+    assert se_save_text(s1) == se_save_text(s2)
+    // The removesub-of-root witness: the whole tree went, so the extras
+    // emptied (every entry was a gone member) and the primary cleared.
+    assert s1.sel_extra.len() == 0u64
+    assert s1.selected == SE_NO_SEL
+}

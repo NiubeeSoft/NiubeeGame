@@ -538,6 +538,19 @@ pub const SE_OP_DISTRIBUTE_CHILDREN: u64 = 53u64
 ///     of range, history capacity. Nothing else (no words to validate - the
 ///     grammar takes no args).
 pub const SE_OP_SNAP_TO_GRID: u64 = 54u64
+/// Multi-select foothold (R245 gizmos arc W3): the ADDITIVE selection ops -
+/// they manage EditorSession.sel_extra ALONGSIDE the untouched single-u64
+/// `selected` primary (the design spec's D4 decision: NEW opcodes/vocabulary,
+/// never widening SE_OP_SELECT; every existing consumer keeps reading
+/// `selected` unchanged - zero ripple). VIEW-ONLY family like SELECT:
+/// sel_extra is session UI state (clipboard discipline - NOT undoable, NOT
+/// persisted), so these ops stay OUT of se_op_play_locked and remain live
+/// mid-play exactly like select/nav. The grammar twins are seladd/seltoggle/
+/// selclear (the grammar-first discipline: scripted selection-add lands
+/// before any interactive form).
+pub const SE_OP_SELECT_ADD: u64 = 55u64
+pub const SE_OP_SELECT_TOGGLE: u64 = 56u64
+pub const SE_OP_SELECT_CLEAR: u64 = 57u64
 /// Curve-view DISPLAY sentinel (Arc D deepening part 11): the owning key
 /// carries handles, so its segment samples through the cubic-Bezier lane and
 /// paints in the handle hue. DISPLAY-ONLY - never stored in documents:
@@ -675,6 +688,25 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         let idx = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
         c.op = if op == "remove" { SE_OP_REMOVE } else { SE_OP_SELECT }
         c.num = idx.to_f32()
+        return .Some(c)
+    }
+    if op == "seladd" || op == "seltoggle" {
+        // Multi-select foothold (W3): the scripted selection-add twins - the
+        // grammar-first discipline (D4: scripted selection-add lands before
+        // any interactive form). Exact 2-token arity, the select form's
+        // fail-closed shape (unknown word / bad index yields None -> the
+        // dispatcher reports SE_BADLINE untouched).
+        if toks.len() != 2u64 { return .None }
+        let idx = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
+        c.op = if op == "seladd" { SE_OP_SELECT_ADD } else { SE_OP_SELECT_TOGGLE }
+        c.num = idx.to_f32()
+        return .Some(c)
+    }
+    if op == "selclear" {
+        // Multi-select foothold (W3): empties sel_extra (no payload; the
+        // 1-token arity gate, the "new" form's precedent).
+        if toks.len() != 1u64 { return .None }
+        c.op = SE_OP_SELECT_CLEAR
         return .Some(c)
     }
     if op == "removesub" {
@@ -1381,6 +1413,19 @@ pub struct EditorSession {
     pub doc: SceneDoc
     pub hist: SeHistory
     pub selected: u64
+    /// Multi-select foothold (R245 gizmos arc W3): the ADDITIVE extra-
+    /// selection set alongside the untouched `selected` primary. Session
+    /// memory with the clipboard discipline (NOT undoable history, NOT
+    /// persisted, reset by a fresh session / document replace); EMPTY by
+    /// default - which is what keeps every pre-W3 frame byte-identical (the
+    /// gated tree-highlight pass paints nothing over an empty vec; the
+    /// structural neutrality contract). Entries are node indices kept in
+    /// range by the repair paths (se_remove / se_remove_subtree /
+    /// se_duplicate_subtree drop/remap alongside `selected`; undo/redo prune
+    /// stale entries through se_selx_prune). The PRIMARY node is never a
+    /// member (the setters refuse it - the sets stay disjoint for the W4
+    /// group ops' selection-set reading).
+    pub sel_extra: Vec<u64>
     /// Clipboard buffer (editor-interactivity increment 3): the copy/paste
     /// carrier. Session memory - see SeClipboard's contract above.
     pub clip: SeClipboard
@@ -1396,7 +1441,7 @@ pub struct EditorSession {
 }
 
 pub fn se_new() -> EditorSession {
-    EditorSession { doc: si_doc_new(), hist: se_hist_new(), selected: SE_NO_SEL, clip: se_clip_empty(), tex: se_tex_empty(), path: "", dirty: false }
+    EditorSession { doc: si_doc_new(), hist: se_hist_new(), selected: SE_NO_SEL, sel_extra: Vec.new<u64>(), clip: se_clip_empty(), tex: se_tex_empty(), path: "", dirty: false }
 }
 
 /// Open a document from JSON text of ANY known schema version (migration
@@ -1406,7 +1451,7 @@ pub fn se_open_text(text: str) -> Option<EditorSession> {
     if d_opt is .None { return .None }
     let d = si_doc_new()
     if d_opt is .Some(v) { d = v }
-    return .Some(EditorSession { doc: d, hist: se_hist_new(), selected: SE_NO_SEL, clip: se_clip_empty(), tex: se_tex_empty(), path: "", dirty: false })
+    return .Some(EditorSession { doc: d, hist: se_hist_new(), selected: SE_NO_SEL, sel_extra: Vec.new<u64>(), clip: se_clip_empty(), tex: se_tex_empty(), path: "", dirty: false })
 }
 
 /// Serialize the session document (si_save form).
@@ -1900,6 +1945,24 @@ fn se_sel_clamp(mut s: EditorSession) {
     }
 }
 
+/// Multi-select foothold (W3): the sel_extra sibling of se_sel_clamp - prune
+/// out-of-range entries (a stale index after a doc shrink can never read past
+/// the node table; the removal paths drop/remap explicitly, this is the
+/// fail-safe layer for undo/redo and any future mutation path). Element-wise
+/// rebuild (the house Vec discipline); an empty vec short-circuits (the
+/// neutrality fast path). Uniqueness needs NO pass here: the setters refuse
+/// re-adds and every repair map is injective, so duplicates cannot form.
+fn se_selx_prune(mut s: EditorSession) {
+    if s.sel_extra.len() == 0u64 { return }
+    let kept = Vec.new<u64>()
+    let i = 0u64
+    while i < s.sel_extra.len() {
+        if s.sel_extra[i] < s.doc.nodes.len() { kept.push(s.sel_extra[i]) }
+        i = i + 1u64
+    }
+    s.sel_extra = kept
+}
+
 /// Record a snapshot entry around a mutation already applied to `s.doc`:
 /// captures the pre-state (caller must have cloned before mutating) and the
 /// post-state. Refuses at history capacity - callers check first.
@@ -1913,12 +1976,14 @@ fn se_record_cmd(mut s: EditorSession, move cmd: UndoCmd) -> bool {
     return se_hist_record(mut s.hist, op)
 }
 
-/// New empty document: resets history, selection and dirty flag. NOT
+/// New empty document: resets history, selection (primary AND the sel_extra
+/// extras - the multi-select foothold joins the reset) and dirty flag. NOT
 /// undoable (mainstream editors treat "new scene" as a fresh start).
 pub fn se_reset(mut s: EditorSession) {
     s.doc = si_doc_new()
     s.hist = se_hist_new()
     s.selected = SE_NO_SEL
+    s.sel_extra = Vec.new<u64>()
     s.dirty = false
 }
 
@@ -1931,6 +1996,9 @@ pub fn se_replace_doc(mut s: EditorSession, move d: SceneDoc) -> bool {
     let pre = s.doc.clone()
     s.doc = d
     s.selected = SE_NO_SEL
+    // Multi-select foothold (W3): the extras clear with the document (the
+    // selection-clears-on-replace policy extends to sel_extra).
+    s.sel_extra = Vec.new<u64>()
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
@@ -2051,7 +2119,21 @@ pub fn se_remove(mut s: EditorSession, idx: u64) -> bool {
     }
     if s.selected == idx { s.selected = SE_NO_SEL }
     else if s.selected > idx { s.selected = s.selected - 1u64 }
+    // Multi-select foothold (W3): the extras repair MIRRORS the primary's -
+    // a removed entry drops, entries above the hole shift down by one (the
+    // index-repair pattern extends to sel_extra; the disjointness invariant
+    // survives because the shift is injective).
+    let keptx = Vec.new<u64>()
+    let kxi = 0u64
+    while kxi < s.sel_extra.len() {
+        let e = s.sel_extra[kxi]
+        if e < idx { keptx.push(e) }
+        else if e > idx { keptx.push(e - 1u64) }
+        kxi = kxi + 1u64
+    }
+    s.sel_extra = keptx
     se_sel_clamp(mut s)
+    se_selx_prune(mut s)
     s.dirty = true
     return true
 }
@@ -2235,7 +2317,19 @@ pub fn se_remove_subtree(mut s: EditorSession, idx: u64) -> bool {
     } else if s.selected != SE_NO_SEL {
         s.selected = old2new[s.selected]
     }
+    // Multi-select foothold (W3): the extras repair mirrors the primary's -
+    // gone-subtree members drop, survivors remap through the SAME old2new
+    // positional map (the index-repair pattern extends to sel_extra).
+    let keptx = Vec.new<u64>()
+    let kxi = 0u64
+    while kxi < s.sel_extra.len() {
+        let e = s.sel_extra[kxi]
+        if !se_idx_in(gone, e) { keptx.push(old2new[e]) }
+        kxi = kxi + 1u64
+    }
+    s.sel_extra = keptx
     se_sel_clamp(mut s)
+    se_selx_prune(mut s)
     s.dirty = true
     return true
 }
@@ -2391,6 +2485,20 @@ pub fn se_duplicate_subtree(mut s: EditorSession, idx: u64) -> bool {
     // Selection follows the COPY ROOT (members[0] == idx spliced at idx+1 -
     // the se_add select-the-new-node convention).
     s.selected = idx + 1u64
+    // Multi-select foothold (W3): the splice shifts every index above the
+    // source root by k - remap the extras through the SAME old2new positional
+    // map the prop repair rides (entries at/below the source keep their
+    // place; the fresh copy root can never be a member - it did not exist
+    // pre-splice, and the source root itself stays valid in place).
+    let keptx = Vec.new<u64>()
+    let kxi = 0u64
+    while kxi < s.sel_extra.len() {
+        let e = s.sel_extra[kxi]
+        keptx.push(old2new[e])
+        kxi = kxi + 1u64
+    }
+    s.sel_extra = keptx
+    se_selx_prune(mut s)
     s.dirty = true
     return true
 }
@@ -3102,6 +3210,68 @@ pub fn se_select(mut s: EditorSession, idx: u64) -> bool {
 
 pub fn se_deselect(mut s: EditorSession) {
     s.selected = SE_NO_SEL
+}
+
+// ------------------------------------------------- Multi-select foothold (W3) ---
+// The additive selection surface (R245 gizmos arc W3, design spec D4): these
+// ops manage EditorSession.sel_extra ALONGSIDE the untouched `selected`
+// primary. They NEVER touch `selected` (the additive contract - extras never
+// move the primary), they record NO history (session UI state, the clipboard
+// discipline), and they are view-only (outside se_op_play_locked - live
+// mid-play exactly like select/nav). The PRIMARY node is never a member: the
+// setters refuse it, keeping the two sets disjoint for the W4 group ops'
+// selection-set reading.
+
+/// Membership query over a sel_extra list (the renderer's gated highlight
+/// pass and the oracle suite ride it - ONE source). Pure.
+pub fn se_selx_has(list: Vec<u64>, idx: u64) -> bool {
+    let i = 0u64
+    while i < list.len() {
+        if list[i] == idx { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Multi-select foothold (W3): ADD a node index to sel_extra. Refused:
+/// out-of-range indices (the se_select gate) and the PRIMARY selection (the
+/// sets stay disjoint - the primary owns its node). A re-add of an existing
+/// member is IDEMPOTENT true (set semantics - no duplicate entries ever
+/// form). Does NOT touch `selected`.
+pub fn se_sel_add(mut s: EditorSession, idx: u64) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    if idx == s.selected { return false }
+    if se_selx_has(s.sel_extra, idx) { return true }
+    s.sel_extra.push(idx)
+    return true
+}
+
+/// Multi-select foothold (W3): TOGGLE a node index in/out of sel_extra. Same
+/// refusal gates as se_sel_add (out-of-range, the primary); an absent member
+/// joins, a present member leaves (the rebuild-and-replace removal - the
+/// house Vec discipline). Does NOT touch `selected`.
+pub fn se_sel_toggle(mut s: EditorSession, idx: u64) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    if idx == s.selected { return false }
+    if se_selx_has(s.sel_extra, idx) {
+        let kept = Vec.new<u64>()
+        let i = 0u64
+        while i < s.sel_extra.len() {
+            if s.sel_extra[i] != idx { kept.push(s.sel_extra[i]) }
+            i = i + 1u64
+        }
+        s.sel_extra = kept
+        return true
+    }
+    s.sel_extra.push(idx)
+    return true
+}
+
+/// Multi-select foothold (W3): CLEAR sel_extra (empties the vec). Always
+/// succeeds - an empty vec clears to itself (the refusal-free form, the
+/// se_deselect precedent at the session-state level).
+pub fn se_sel_clear(mut s: EditorSession) {
+    s.sel_extra = Vec.new<u64>()
 }
 
 // ------------------------------------------------- Animation authoring ---
@@ -5916,6 +6086,10 @@ pub fn se_undo(mut s: EditorSession) -> bool {
         s.doc = op.pre.clone()
     }
     se_sel_clamp(mut s)
+    // Multi-select foothold (W3): the extras fail-safe prune rides the
+    // selection clamp (a restored smaller doc can never leave a stale entry
+    // readable past the node table).
+    se_selx_prune(mut s)
     s.dirty = true
     return true
 }
@@ -5938,6 +6112,9 @@ pub fn se_redo(mut s: EditorSession) -> bool {
     }
     s.hist.pos = s.hist.pos + 1u64
     se_sel_clamp(mut s)
+    // Multi-select foothold (W3): the extras fail-safe prune rides the
+    // selection clamp (the undo arm's sibling).
+    se_selx_prune(mut s)
     s.dirty = true
     return true
 }
@@ -6078,6 +6255,23 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
     if cmd.op == SE_OP_SELECT {
         let ok = se_select(mut s, cmd.num.to_u64())
         return if ok { SE_OK } else { SE_REFUSED }
+    }
+    // Multi-select foothold (W3): the additive selection ops manage sel_extra
+    // alongside the untouched primary (the D4 new-vocabulary decision - the
+    // existing SE_OP_SELECT arm above stays EXACTLY as it was). Same generic
+    // rc=1 refusal forms as the core family (the oracle suite pins the exact
+    // bool semantics; selclear is refusal-free like se_deselect).
+    if cmd.op == SE_OP_SELECT_ADD {
+        let ok = se_sel_add(mut s, cmd.num.to_u64())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_SELECT_TOGGLE {
+        let ok = se_sel_toggle(mut s, cmd.num.to_u64())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_SELECT_CLEAR {
+        se_sel_clear(mut s)
+        return SE_OK
     }
     // Animation-authoring ops (Arc D deepening part 4): pure document ops,
     // dispatched here like add/rename/setfield. Refusal forms are the generic
