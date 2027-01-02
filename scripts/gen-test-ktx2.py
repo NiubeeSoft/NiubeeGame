@@ -23,10 +23,39 @@ Ground truth for every positive fixture is computed INDEPENDENTLY here by
 the container writer itself (offsets/lengths/dims are known at build time -
 never read back from the decoder's output).
 
+ZSTD SUPERCOMPRESSION FIXTURES (arc 3 host-completion extension):
+  The KTX 2.0 spec (ktxspec.adoc, supercompressionSchemes table) and
+  KTX-Software main (ktx.h ktxSupercmpScheme, texture2.c, writer2.c) pin
+  supercompressionScheme: 0 = none, 1 = BasisLZ, 2 = ZSTD, 3 = ZLIB.
+  NOTE: the arc brief said "scheme == 1 (ZSTD)" - that is WRONG per the
+  authoritative sources; ZSTD is scheme 2 (scheme 1 is BasisLZ). The
+  parser accepts {0, 2}; 1/3/others refuse KTX2_E_FORMAT.
+  Structure (verified, see runtime/ktx2_decode.blood's SUPERCOMPRESSION
+  section): NO supercompression header/URI exists in the format; each mip
+  level's image data is an INDEPENDENT ZSTD frame stored at the level
+  index's byteOffset (byteLength = compressed size in file,
+  uncompressedByteLength = inflated size); DFD/KVD stay uncompressed; SGD
+  is forbidden for scheme 2; KTX-Software's writer packs frames densely
+  with NO inter-frame alignment (writer2.c DeflateZstd).
+  Frames here are produced by the SYSTEM zstd CLI (libzstd reference
+  implementation, v1.6.0 on this machine) and SELF-VERIFIED by CLI
+  decompression back to the ground-truth payload. The Blood tests then
+  assert the parser's std.compress.zstd inflation matches the ground
+  truth - a three-leg oracle (libzstd produces, Blood std inflates,
+  Python knows the answer). Frame bytes are deterministic for a fixed
+  libzstd version + default compression level; tests assert INFLATED
+  content (never frame bytes), so regeneration under another libzstd
+  version stays test-correct.
+
 Regenerate (repo root):  python3 scripts/gen-test-ktx2.py
+  (ZSTD fixtures additionally require the zstd CLI on PATH or at
+   /opt/homebrew/bin/zstd.)
 """
+import hashlib
 import os
+import shutil
 import struct
+import subprocess
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "runtime", "ktx2_test_data.blood")
@@ -40,6 +69,11 @@ E_FORMAT = 3
 E_TOOLARGE = 4
 E_INDEX = 5
 E_DFD = 6
+E_ZSTD = 7
+
+# System zstd CLI (libzstd reference implementation) for ZSTD fixture frames.
+ZSTD_BIN = shutil.which("zstd") or ("/opt/homebrew/bin/zstd"
+                                    if os.path.exists("/opt/homebrew/bin/zstd") else None)
 
 # Pinned format table (vulkan_core.h v287 values): fmt -> (blk_w, blk_h, bpb)
 FMT_BC7 = 145
@@ -185,6 +219,147 @@ def _chain_len(w, h):
     return n
 
 
+def zstd_frame(data):
+    """Compress one level payload with the system zstd CLI (libzstd reference
+    implementation) and SELF-VERIFY by decompressing it back element-wise
+    (catches CLI misuse). Deterministic for fixed input + libzstd version +
+    default compression level."""
+    if ZSTD_BIN is None:
+        raise RuntimeError("zstd CLI not found - required for ZSTD-supercompressed fixtures")
+    r = subprocess.run([ZSTD_BIN, "-q", "-c"], input=data, capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError("zstd compress failed: " + r.stderr.decode(errors="replace"))
+    frame = r.stdout
+    r2 = subprocess.run([ZSTD_BIN, "-q", "-d", "-c"], input=frame, capture_output=True)
+    if r2.returncode != 0 or r2.stdout != data:
+        raise RuntimeError("zstd self-verify failed (CLI round-trip mismatch)")
+    return frame
+
+
+def high_entropy(n):
+    """Deterministic high-entropy payload (sha256 chain): incompressible, so
+    the ZSTD frame comes out LARGER than the payload - exercises that the
+    parser does NOT require byteLength <= uncompressedByteLength (legitimate
+    for small/incompressible levels; KTX-Software's writer notes the same)."""
+    out = b""
+    h = hashlib.sha256(b"ktx2-zstd-fixture-seed")
+    while len(out) < n:
+        out += h.digest()
+        h = hashlib.sha256(h.digest())
+    return out[:n]
+
+
+def build_ktx2_zstd(fmt, w, h, *, payloads=None, kvd=b"", gap_between=0,
+                    level_count=None, tail=b"", scheme=2):
+    """Hand-assemble a ZSTD-SUPERCOMPRESSED KTX2 container (scheme 2).
+
+    Structure (verified against the KTX 2.0 spec + KTX-Software main - see
+    this module's docstring and runtime/ktx2_decode.blood):
+      - header / level index / DFD / KVD layout identical to scheme 0;
+      - each level's image data is an INDEPENDENT ZSTD frame at the level
+        index's byteOffset; byteLength = compressed size in file,
+        uncompressedByteLength = inflated size (they DIFFER here - the
+        equality rule is scheme-0-only);
+      - frames are packed densely in FILE order (highest level first),
+        mirroring KTX-Software's writer (no inter-frame alignment);
+        `gap_between` inserts optional filler between frames (legal:
+        readers seek to exact offsets);
+      - DFD/KVD are NOT compressed; SGD forbidden for scheme 2.
+    Returns (bytes, truth) where truth additionally carries:
+      scheme, levels: [(lw, lh, inf_off, inf_len), ...] in level order with
+      inf_off indexing the concatenated INFLATED region (file order, highest
+      level first, contiguous, no padding), and inflated: the region bytes
+      themselves (the independent ground truth the tests compare against)."""
+    if level_count is None:
+        level_count = _chain_len(w, h)
+    blk = {
+        FMT_BC7: (4, 4, 16),
+        FMT_ETC2_RGB8A1: (4, 4, 8),
+        FMT_ASTC_4x4: (4, 4, 16),
+        FMT_ASTC_8x8: (8, 8, 16),
+    }.get(fmt, (4, 4, 16))
+    type_size = blk[2]
+    if payloads is None:
+        payloads = [dummy_blocks(lv, block_bytes(fmt, *mip_dims(w, h, lv)))
+                    for lv in range(level_count)]
+    else:
+        assert len(payloads) == level_count, "payloads must cover every level"
+    # DFD blob: minimal 16 bytes (same as scheme 0; contents uninterpreted).
+    dfd = struct.pack("<I", 16) + b"\x00" * 12
+    idx_at = 80
+    dfd_at = idx_at + 24 * level_count
+    kvd_at = align4(dfd_at + len(dfd))
+    data_at = align4(kvd_at + len(kvd))
+    # Frames in FILE order (highest level first), dense or gapped.
+    frame_list = []  # (file_offset, frame_bytes) per file position
+    cur = data_at
+    for pos in range(level_count):
+        lv = level_count - 1 - pos
+        fr = zstd_frame(payloads[lv])
+        frame_list.append((cur, fr))
+        cur += len(fr)
+        if pos < level_count - 1 and gap_between:
+            cur = align4(cur + gap_between)
+    # Index entries in LEVEL order (entry i describes level i).
+    index = b""
+    for lv in range(level_count):
+        pos = level_count - 1 - lv
+        off, fr = frame_list[pos]
+        index += struct.pack("<QQQ", off, len(fr), len(payloads[lv]))
+    header = IDENT
+    header += struct.pack("<IIIIIIIII", fmt, type_size, w, h, 0, 0, 1,
+                          level_count, scheme)
+    header += struct.pack("<II", dfd_at, len(dfd))
+    kv_off = kvd_at if len(kvd) else 0
+    header += struct.pack("<II", kv_off, len(kvd))
+    header += struct.pack("<QQ", 0, 0)
+    assert len(header) == 80
+    body = header + index + dfd
+    if kvd:
+        body += kvd
+    # Alignment padding between the KVD end and the first frame (real files
+    # carry filler here; readers seek frames by exact offset).
+    if len(body) < data_at:
+        body += b"\x00" * (data_at - len(body))
+    assert len(body) == data_at, "pre-frame layout must end exactly at data_at"
+    for pos in range(level_count):
+        if pos > 0 and gap_between:
+            gap = frame_list[pos][0] - len(body)
+            if gap > 0:
+                body += b"\xAA" * gap
+        body += frame_list[pos][1]
+    body += tail
+    # Truth: the inflated region = payloads in FILE order (highest level
+    # first), contiguous. Per-level offsets follow the SAME file-order walk
+    # the parser's inflation loop uses (file position pos holds level
+    # level_count-1-pos).
+    inf_region = b"".join(payloads[level_count - 1 - pos]
+                          for pos in range(level_count))
+    inf_off_fileorder = []
+    cur = 0
+    for pos in range(level_count):
+        inf_off_fileorder.append(cur)
+        cur += len(payloads[level_count - 1 - pos])
+    truth_levels = []
+    for lv in range(level_count):
+        pos = level_count - 1 - lv
+        lw, lh = mip_dims(w, h, lv)
+        truth_levels.append((lw, lh, inf_off_fileorder[pos], len(payloads[lv])))
+    truth = {
+        "vk_format": fmt,
+        "w": w,
+        "h": h,
+        "level_count": level_count,
+        "block_w": blk[0],
+        "block_h": blk[1],
+        "bytes_per_block": blk[2],
+        "scheme": scheme,
+        "levels": truth_levels,
+        "inflated": inf_region,
+    }
+    return body, truth
+
+
 def mutate(data, at, fmt, value):
     """Overwrite a little-endian field at byte offset `at`."""
     return data[:at] + struct.pack(fmt, value) + data[at + struct.calcsize(fmt):]
@@ -264,6 +439,16 @@ def main():
             ap(f"pub const {prefix}_L{i}_LEN: u64 = {ln}u64")
         ap("")
 
+    def emit_truth_zstd(prefix, truth):
+        # Scheme-2 additions: the scheme value, per-level uncompressedByteLength
+        # (the parser records byte_len = ulen for supercompressed levels), and
+        # the full expected INFLATED region (file order, highest level first,
+        # contiguous) - the independent ground truth for data comparisons.
+        ap(f"pub const {prefix}_SCHEME: u64 = {truth['scheme']}u64")
+        for i, (_lw, _lh, _off, ln) in enumerate(truth["levels"]):
+            ap(f"pub const {prefix}_L{i}_ULEN: u64 = {ln}u64")
+        emit_const(f"{prefix}_INFLATED", truth["inflated"])
+
     # ---- Positive fixtures --------------------------------------------
     # 1. BC7 8x8, full 4-level chain (8x8, 4x4, 2x2, 1x1).
     bc7, t = build_ktx2(FMT_BC7, 8, 8)
@@ -291,6 +476,35 @@ def main():
     emit_const("KTX2T_ASTC4_PADDED_FILE", astc4p)
     emit_truth("KTX2T_ASTC4_PADDED", t)
 
+    # ---- ZSTD-supercompressed positives (scheme 2; arc 3 extension) ----
+    # Z1: BC7 8x8 full 4-level chain, frames DENSE - the realistic toktx
+    # layout (KTX-Software writer2.c DeflateZstd packs frames with NO
+    # inter-frame alignment, so frame starts are generally NOT 4-aligned;
+    # exercises that the alignment strengthening is scheme-0-only).
+    z1, t = build_ktx2_zstd(FMT_BC7, 8, 8)
+    emit_const("KTX2T_ZSTD_BC7_8X8_4LVL_FILE", z1)
+    emit_truth("KTX2T_ZSTD_BC7_8X8_4LVL", t)
+    emit_truth_zstd("KTX2T_ZSTD_BC7_8X8_4LVL", t)
+
+    # Z2: ASTC 4x4 4x4 2-level WITH a KVD blob and 4-byte gaps between frames
+    # (exercises KVD skip-by-offset under supercompression + that frames may
+    # sit at arbitrary offsets with filler between them).
+    z2, t = build_ktx2_zstd(FMT_ASTC_4x4, 4, 4, level_count=2,
+                            kvd=b"KTX2ZSTDKV", gap_between=4)
+    emit_const("KTX2T_ZSTD_ASTC_KVD_GAP_FILE", z2)
+    emit_truth("KTX2T_ZSTD_ASTC_KVD_GAP", t)
+    emit_truth_zstd("KTX2T_ZSTD_ASTC_KVD_GAP", t)
+
+    # Z3: ETC2 RGB8A1 16x8 single level, high-entropy payload: the ZSTD frame
+    # comes out LARGER than the payload (exercises that byteLength <=
+    # uncompressedByteLength is NOT required - legitimate for small or
+    # incompressible levels).
+    z3, t = build_ktx2_zstd(FMT_ETC2_RGB8A1, 16, 8, level_count=1,
+                            payloads=[high_entropy(64)])
+    emit_const("KTX2T_ZSTD_ETC2_HIENTROPY_FILE", z3)
+    emit_truth("KTX2T_ZSTD_ETC2_HIENTROPY", t)
+    emit_truth_zstd("KTX2T_ZSTD_ETC2_HIENTROPY", t)
+
     # ---- Refusal battery ------------------------------------------------
     # Each case mutates a valid base container in exactly ONE way; the
     # expected code reflects the parser's documented priority chain.
@@ -309,15 +523,25 @@ def main():
     rj_case("TRUNC_INDEX", bc7[:IDX_AT + 24], E_TRUNC,
             "header ok, level index cut mid-entry")
 
-    # FORMAT family: format table + typeSize + supercompression.
+    # FORMAT family: format table + typeSize + supercompression dispatch.
+    # CONTRACT SHIFT (ZSTD arc): scheme 2 (ZSTD per the KTX 2.0 spec /
+    # KTX-Software ktx.h - NOT 1, which is BasisLZ) is now ACCEPTED. The
+    # SCHEME_ZSTD fixture below declares scheme 2 on an UNCOMPRESSED payload,
+    # so it now exercises "scheme 2 with a non-ZSTD frame" -> E_ZSTD (the
+    # inflation leg refuses). Scheme 1 (BasisLZ), 3 (ZLIB), vendor ranges and
+    # reserved values still refuse E_FORMAT at the dispatch gate.
     rj_case("UNKNOWN_FORMAT", patch_u32(bc7, OFF_VKFORMAT, 999), E_FORMAT,
             "vkFormat outside the pinned table")
     rj_case("TYPESIZE_MISMATCH", patch_u32(bc7, OFF_TYPESIZE, 8), E_FORMAT,
             "BC7 (needs typeSize 16) declares typeSize 8")
     rj_case("SCHEME_BASISLZ", patch_u32(bc7, OFF_SCHEME, 1), E_FORMAT,
-            "supercompressionScheme=1 (D2 refuses)")
-    rj_case("SCHEME_ZSTD", patch_u32(bc7, OFF_SCHEME, 2), E_FORMAT,
-            "supercompressionScheme=2 (D2 refuses)")
+            "supercompressionScheme=1 (BasisLZ - not supported, refuses)")
+    rj_case("SCHEME_ZSTD", patch_u32(bc7, OFF_SCHEME, 2), E_ZSTD,
+            "scheme=2 (ZSTD) declared but level payloads are NOT ZSTD frames")
+    rj_case("SCHEME_ZLIB", patch_u32(bc7, OFF_SCHEME, 3), E_FORMAT,
+            "supercompressionScheme=3 (ZLIB - not supported, refuses)")
+    rj_case("SCHEME_VENDOR_RANGE", patch_u32(bc7, OFF_SCHEME, 0x10000), E_FORMAT,
+            "supercompressionScheme=0x10000 (vendor range - refuses)")
 
     # FORMAT family: dimension sanity.
     rj_case("ZERO_WIDTH", patch_u32(bc7, OFF_PW, 0), E_FORMAT, "pixelWidth=0")
@@ -420,6 +644,49 @@ def main():
     rj_case("SGD_NONZERO_OFF_ZERO_LEN", patch_u64(bc7, OFF_SGD_OFF, 8), E_INDEX,
             "SGD offset nonzero with zero length")
 
+    # ---- ZSTD refusals (scheme 2; arc 3 extension) ----
+    # Base: the dense BC7 4-level ZSTD fixture (z1 above). Each case mutates
+    # it in exactly ONE way; expected codes reflect the documented priority
+    # chain (structural checks BEFORE the inflation leg).
+    # Bad magic: corrupt level-0 frame's first 4 bytes. Level 0 is the LAST
+    # frame in file order, so every earlier frame inflates fine first - the
+    # refusal proves the per-level inflation leg end-to-end.
+    o_z0 = struct.unpack("<Q", z1[IDX_AT:IDX_AT + 8])[0]
+    bm = z1[:o_z0] + bytes([0xDE, 0xAD, 0xBE, 0xEF]) + z1[o_z0 + 4:]
+    rj_case("ZSTD_BAD_MAGIC", bm, E_ZSTD,
+            "scheme 2, level-0 frame magic corrupted -> inflation refuses")
+    # Truncated frame: level-0 byteLength halved (frame cut mid-stream; the
+    # structural checks all pass on the shortened range, inflation refuses).
+    l_z0 = struct.unpack("<Q", z1[IDX_AT + 8:IDX_AT + 16])[0]
+    tr = patch_u64(z1, IDX_AT + 8, max(1, l_z0 // 2))
+    rj_case("ZSTD_TRUNCATED_FRAME", tr, E_ZSTD,
+            "scheme 2, level-0 frame truncated (byteLength halved)")
+    # Zero-length frame: highest level's byteLength = 0 (empty input refuses;
+    # zero-length ranges never trip the overlap check - verified by trace).
+    zl = patch_u64(z1, IDX_AT + 3 * 24 + 8, 0)
+    rj_case("ZSTD_ZERO_LEN_FRAME", zl, E_ZSTD,
+            "scheme 2, highest-level byteLength=0 (empty frame refuses)")
+    # ulen lie: level-0 payload compressed is only 32B but the index declares
+    # ulen=64 (a valid block-multiple for 8x8 BC7) -> the exact-size check
+    # passes, then the inflated length (32) disagrees with ulen (64).
+    zlie, _ = build_ktx2_zstd(FMT_BC7, 8, 8,
+                              payloads=[dummy_blocks(0, 32), dummy_blocks(1, 16),
+                                        dummy_blocks(2, 16), dummy_blocks(3, 16)])
+    ulie = patch_u64(zlie, idx_entry(zlie, 0)[2], 64)
+    rj_case("ZSTD_ULEN_LIE", ulie, E_ZSTD,
+            "scheme 2, frame inflates to 32B but ulen declares 64B")
+    # SGD present with scheme 2 (forbidden - same rule as scheme 0; KTX-
+    # Software texture2.c: SGD not allowed for NONE/ZSTD/ZLIB).
+    rj_case("ZSTD_SGD_PRESENT", patch_u64(z1, OFF_SGD_LEN, 16), E_INDEX,
+            "scheme 2 with SGD payload (forbidden)")
+    # Overlapping frames: shift level-1's offset 8 bytes back into level-2's
+    # frame tail (dense packing means level-2 ends exactly where level-1
+    # begins). Structural overlap fires BEFORE the inflation leg.
+    o_l1 = struct.unpack("<Q", z1[IDX_AT + 1 * 24:IDX_AT + 1 * 24 + 8])[0]
+    ovz = patch_u64(z1, IDX_AT + 1 * 24, o_l1 - 8)
+    rj_case("ZSTD_FRAMES_OVERLAP", ovz, E_INDEX,
+            "scheme 2, level-1 frame shifted into level-2's range (overlap)")
+
     for name, data, code, note in rj:
         emit_const(f"KTX2T_RJ_{name}", data)
         ap(f"// {note}")
@@ -428,7 +695,7 @@ def main():
 
     with open(OUT, "w") as f:
         f.write("\n".join(lines) + "\n")
-    print(f"wrote {OUT} ({len(lines)} lines, {len(rj)} refusal cases, 5 positive fixtures)")
+    print(f"wrote {OUT} ({len(lines)} lines, {len(rj)} refusal cases, 8 positive fixtures)")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 namespace niubee.runtime
 
-// KTX2 container decode (GPU texture compression arc, wave W1):
+// KTX2 container decode (GPU texture compression arc, wave W1; extended by
+// the arc-3 host-completion shelf item with ZSTD supercompression support):
 // a PURE function set parsing KTX 2.0 container files into metadata + a
 // per-level byte-range index. No filesystem, no host services, no clock,
 // no RNG - wasip1-friendly like the rest of the core; determinism extends
@@ -12,20 +13,26 @@ namespace niubee.runtime
 // ---------------------------------------------------------------------------
 // This module parses the KTX2 CONTAINER (identifier, header, level index,
 // DFD/KVD/SGDS skip-by-offset) and RECORDS the format codes; it never
-// interprets, decompresses, or validates the COMPRESSED BLOCK PAYLOADS.
-// Block interpretation belongs to the GPU upload lane (the C seam, wave W2)
-// and to whatever produced the file. Consequence (r223 spec, testability
-// section): test fixtures need NO encoder - dummy block bytes of the right
-// SIZE are sufficient ground truth for every container-level contract.
+// interprets, decodes, or validates the COMPRESSED BLOCK PAYLOADS (BC7/
+// ASTC/ETC2 blocks stay opaque byte strings). The scheme-2 ZSTD inflation
+// (SUPERCOMPRESSION section below) unwraps the CONTAINER-level compression
+// only - the inflated bytes are still opaque block payloads, never
+// interpreted. Block interpretation belongs to the GPU upload lane (the C
+// seam, wave W2) and to whatever produced the file. Consequence (r223 spec,
+// testability section): test fixtures need NO encoder - dummy block bytes of
+// the right SIZE are sufficient ground truth for every container-level
+// contract.
 //
 // IN:  a complete KTX2 file (12-byte identifier + 80-byte header + level
 //      index + DFD/KVD/SGDS blobs + level image data). Caller supplies
 //      bytes (Fs read is the caller's job - same boundary as png_decode).
 // OUT: Ktx2Image { ok, err, vk_format, w, h, level_count, block dims,
-//      bytes_per_block, levels: Vec<Ktx2LevelInfo>, data }. On success
-//      `data` holds the WHOLE file body (caller slices levels via
-//      levels[i].byte_off/byte_len, which are REBASED to the start of the
-//      level-data region - the first level image in the file).
+//      bytes_per_block, supercompression_scheme, levels: Vec<Ktx2LevelInfo>,
+//      data }. On success `data` holds the level-image bytes the caller
+//      slices via levels[i].byte_off/byte_len (REBASED to the start of the
+//      level-data region - the first level image in the file): for scheme 0
+//      that region IS the whole file body (W1 behavior unchanged); for
+//      scheme 2 it is the INFLATED level region (see SUPERCOMPRESSION).
 // FAIL-CLOSED (refusals): see the KTX2_E_* code table below.
 //
 // ---------------------------------------------------------------------------
@@ -42,7 +49,8 @@ namespace niubee.runtime
 //   [32..36)  layerCount            u32  (v1: must be <= 1)
 //   [36..40)  faceCount             u32  (v1: must be 1)
 //   [40..44)  levelCount            u32  (v1: 1..32, explicit chain)
-//   [44..48)  supercompressionScheme u32 (v1/D2: must be 0)
+//   [44..48)  supercompressionScheme u32 (0 = none, 2 = ZSTD accepted;
+//             1 = BasisLZ / 3 = ZLIB / others refuse KTX2_E_FORMAT)
 //   [48..52)  dfdByteOffset         u32
 //   [52..56)  dfdByteLength         u32
 //   [56..60)  kvdByteOffset         u32
@@ -77,8 +85,10 @@ namespace niubee.runtime
 // ---------------------------------------------------------------------------
 // DEFERRALS (v1, documented - follow-up candidates)
 // ---------------------------------------------------------------------------
-// - Supercompression (D2): supercompressionScheme != 0 refuses
-//   KTX2_E_FORMAT. ZSTD-in-KTX2 rides std.compress.zstd as a SHELF add.
+// - Supercompression: scheme 2 (ZSTD) LANDED via the arc-3 shelf extension
+//   (see the SUPERCOMPRESSION section below). Still deferred: BasisLZ
+//   (scheme 1 - needs the BasisU transcoder) and ZLIB (scheme 3) refuse
+//   KTX2_E_FORMAT at the dispatch gate.
 // - Array/cube/3D textures: layerCount > 1 / faceCount != 1 / pixelDepth != 0
 //   refuse KTX2_E_FORMAT (v1 is 2D single-layer; additive later).
 // - DFD INTERPRETATION: the DFD blob is bounds-checked and its totalSize is
@@ -90,9 +100,61 @@ namespace niubee.runtime
 //   optional checksum-entry scan is a follow-up (KTX2 has NO mandatory
 //   integrity checksum - this parser's bounds discipline IS the integrity
 //   story, r223 D8; a corrupt-but-in-bounds KTX2 decodes to garbage blocks,
-//   documented contract, not a bug).
-// - SGDS: forbidden when scheme == 0 (refusal); BasisLZ/UASTC support is
+//   documented contract, not a bug). For scheme 2 the per-frame ZSTD
+//   integrity check ADDS a second integrity leg on top of that story.
+// - SGDS: forbidden when scheme == 0 AND scheme == 2 (refusal; KTX-Software
+//   allows SGD only for BasisLZ/UASTC-HDR6x6); BasisLZ/UASTC support is
 //   shelf territory.
+//
+// ---------------------------------------------------------------------------
+// SUPERCOMPRESSION (scheme 2 = ZSTD; arc-3 shelf extension of W1)
+// ---------------------------------------------------------------------------
+// Structure VERIFIED against the KTX 2.0 spec (ktxspec.adoc,
+// supercompressionSchemes + File Structure sections) and KTX-Software main
+// (ktx.h ktxSupercmpScheme, texture2.c constructFromStream /
+// IterateLoadLevelFaces / inflateZstdInt, writer2.c DeflateZstd; fetched
+// via api.github.com mirrors because registry.khronos.org is
+// Cloudflare-blocked on this network):
+//
+// - Scheme numbers (ktx.h ktxSupercmpScheme): 0 = NONE, 1 = BASIS_LZ,
+//   2 = ZSTD, 3 = ZLIB. NOTE: the arc brief said "scheme 1 = ZSTD" - that
+//   is WRONG per these authoritative sources; scheme 1 is BasisLZ. This
+//   parser accepts {0, 2}; everything else refuses KTX2_E_FORMAT.
+// - There is NO supercompression header / schema-URI anywhere in the format
+//   (the brief's premise corrected): the container layout is IDENTICAL to
+//   scheme 0 - header, level index, DFD, KVD, (SGD forbidden), mip array.
+// - ZSTD is applied PER LEVEL: each level's image data is an INDEPENDENT
+//   ZSTD frame (RFC 8478/8878) stored at that level's index byteOffset
+//   (spec: "The supercompression scheme is applied independently to each
+//   mip level to permit streaming and random access"; KTX-Software reads
+//   each frame separately). byteLength = the COMPRESSED size in file,
+//   uncompressedByteLength = the INFLATED size; they legitimately differ
+//   (the equality rule is scheme-0-only, mirroring KTX-Software's rebase
+//   check). A frame may even exceed its payload for small/incompressible
+//   levels - no byteLength <= uncompressedByteLength requirement exists.
+// - DFD/KVD are NOT compressed (read directly from the file); SGD is
+//   forbidden for scheme 2 (KTX-Software: SGD "not allowed" for
+//   NONE/ZSTD/ZLIB) - the existing unconditional SGD refusal covers it.
+// - KTX-Software's writer packs frames DENSELY with no inter-frame
+//   alignment (writer2.c DeflateZstd: levelOffset += levelByteLengthCmp),
+//   so the W1 4-alignment strengthening is SCHEME-0 ONLY here; requiring
+//   it would reject legitimate toktx output. Bounds/containment/overlap
+//   checks still apply to frame ranges for both schemes.
+// - Inflation contract: for scheme 2 this parser decompresses every level
+//   frame via std.compress.zstd.decompress(frame, max_out = the level's
+//   EXACT block-multiple size) - max_out is a hard fail-closed cap
+//   (probe-verified: OutputTooLarge failure, never truncation), so
+//   allocation stays within the pixel-cap bound regardless of what a frame
+//   claims. Any codec failure OR an inflated length disagreeing with
+//   uncompressedByteLength refuses KTX2_E_ZSTD. Block CONTENTS are still
+//   NEVER interpreted: inflated bytes remain opaque block payloads.
+// - Output semantics: for scheme 2, Ktx2Image.data holds the INFLATED
+//   level region (levels concatenated in FILE order - highest level first,
+//   contiguous, no padding) and levels[i].byte_off/byte_len address THAT
+//   region (byte_len = uncompressedByteLength); the raw file body stays
+//   with the caller (their input buffer). supercompression_scheme reports
+//   which mode produced data. For scheme 0 everything is byte-for-byte the
+//   W1 behavior (data = whole file body).
 //
 // ---------------------------------------------------------------------------
 // FAILURE MODEL (mirrors png_decode exactly - r223 D8)
@@ -104,8 +166,8 @@ namespace niubee.runtime
 //   1  KTX2_E_SIG       identifier missing/wrong (also: file shorter than 12B)
 //   2  KTX2_E_TRUNC     truncated header (< 80B) or truncated level index
 //   3  KTX2_E_FORMAT    vkFormat not in the pinned table; typeSize inconsistent
-//                       with the table; supercompressionScheme != 0; zero
-//                       dimensions; pixelDepth != 0; layerCount > 1;
+//                       with the table; supercompressionScheme not in {0, 2};
+//                       zero dimensions; pixelDepth != 0; layerCount > 1;
 //                       faceCount != 1; levelCount == 0 or > 32 or inconsistent
 //                       with the base dimensions (1 << (levelCount-1) > max_dim)
 //   4  KTX2_E_TOOLARGE  w*h beyond KTX2_MAX_PIXELS (checked BEFORE any
@@ -114,17 +176,23 @@ namespace niubee.runtime
 //                       entry offsets+lengths out of file range (checked by
 //                       SUBTRACTION - tamper-resistant idiom); rebase
 //                       underflow (an entry offset below the first-file
-//                       level); byteLength != uncompressedByteLength; level
-//                       ranges escaping the level-0 end; overlapping level
-//                       ranges; non-4-aligned level starts; level byteLength
-//                       not the exact block-multiple size for its dimensions;
+//                       level); byteLength != uncompressedByteLength (scheme 0
+//                       only); level ranges escaping the level-0 end;
+//                       overlapping level ranges; non-4-aligned level starts
+//                       (scheme 0 only); level size not the exact
+//                       block-multiple size for its dimensions (byteLength for
+//                       scheme 0, uncompressedByteLength for scheme 2);
 //                       KVD adjacency/zero-length rules; SGD zero-length rule
 //   6  KTX2_E_DFD       DFD absent (byteOffset == 0), shorter than 16 bytes,
 //                       or its embedded totalSize disagrees with dfdByteLength
+//   7  KTX2_E_ZSTD      scheme-2 level frame failed ZSTD inflation (bad magic
+//                       / corrupt / truncated / empty frame) OR the inflated
+//                       length disagrees with uncompressedByteLength
 // Code-priority notes (deterministic classification for ambiguous inputs):
 // magic before header; header validity before the pixel cap; the cap before
 // the level-index read; file-range bounds before DFD presence; DFD structure
-// before the remaining index-consistency battery.
+// before the remaining index-consistency battery; structural checks before
+// the scheme-2 inflation leg.
 
 pub const KTX2_OK: u64 = 0u64
 pub const KTX2_E_SIG: u64 = 1u64
@@ -133,6 +201,15 @@ pub const KTX2_E_FORMAT: u64 = 3u64
 pub const KTX2_E_TOOLARGE: u64 = 4u64
 pub const KTX2_E_INDEX: u64 = 5u64
 pub const KTX2_E_DFD: u64 = 6u64
+pub const KTX2_E_ZSTD: u64 = 7u64
+
+/// Supercompression schemes this parser accepts (KTX 2.0 spec
+/// supercompressionSchemes table; KTX-Software ktx.h ktxSupercmpScheme).
+/// The format also defines 1 = BasisLZ and 3 = ZLIB, but those refuse
+/// KTX2_E_FORMAT here (BasisLZ needs the BasisU transcoder; ZLIB is a
+/// separate codec family - both additive later).
+pub const KTX2_SCHEME_NONE: u64 = 0u64
+pub const KTX2_SCHEME_ZSTD: u64 = 2u64
 
 /// Pixel-count cap for one image (4096x4096 = 16,777,216 px), the same class
 /// as PNG_MAX_PIXELS. Generous for game textures; bounds worst-case
@@ -152,8 +229,11 @@ pub const KTX2_MAX_PIXELS: u64 = 16777216u64
 
 /// One parsed KTX2 container. ok=false carries err (KTX2_E_*) with EMPTY
 /// levels/data vectors (fail-closed, zero partial-state leakage). On success
-/// data holds the whole file body and levels[i] addresses level i's image
-/// bytes inside it (rebased offsets).
+/// data holds the level-image bytes and levels[i] addresses level i's image
+/// bytes inside it (rebased offsets). For scheme 0 data is the whole raw
+/// file body (W1 behavior); for scheme 2 data is the INFLATED level region
+/// (see the SUPERCOMPRESSION section) - supercompression_scheme reports
+/// which mode produced data.
 pub struct Ktx2Image {
     pub ok: bool
     pub err: u64
@@ -167,9 +247,15 @@ pub struct Ktx2Image {
     pub block_w: u64
     pub block_h: u64
     pub bytes_per_block: u64
+    /// Supercompression scheme the file declared (KTX2_SCHEME_NONE or
+    /// KTX2_SCHEME_ZSTD): tells the caller what `data` holds (raw file body
+    /// vs inflated level region).
+    pub supercompression_scheme: u64
     /// Per-level index entries, level order (levels.len() == level_count).
     pub levels: Vec<Ktx2LevelInfo>
-    /// The whole KTX2 file body (caller slices levels).
+    /// The level-image bytes (caller slices levels). Scheme 0: the whole
+    /// KTX2 file body. Scheme 2: the inflated level region (file order,
+    /// highest level first, contiguous, no padding).
     pub data: Vec<u8>
 }
 
@@ -319,8 +405,12 @@ fn ktx2_decode_inner(bytes: [u8], mut err: u64) -> Option<Ktx2Image> {
         err = KTX2_E_FORMAT
         return .None
     }
-    // ---- supercompression (D2: v1 requires none) ----
-    if scheme != 0u64 {
+    // ---- supercompression dispatch (spec-pinned scheme numbers) ----
+    // KTX 2.0 spec supercompressionSchemes table + KTX-Software ktx.h
+    // ktxSupercmpScheme: 0 = none, 1 = BasisLZ, 2 = ZSTD, 3 = ZLIB. This
+    // parser accepts {0, 2}; BasisLZ (needs the BasisU transcoder), ZLIB,
+    // vendor ranges, and reserved values refuse KTX2_E_FORMAT.
+    if scheme != 0u64 && scheme != KTX2_SCHEME_ZSTD {
         err = KTX2_E_FORMAT
         return .None
     }
@@ -444,8 +534,11 @@ fn ktx2_decode_inner(bytes: [u8], mut err: u64) -> Option<Ktx2Image> {
             err = KTX2_E_INDEX
             return .None
         }
-        // Non-supercompressed files must carry matching byte lengths.
-        if idx_len[ri] != idx_ulen[ri] {
+        // Non-supercompressed files must carry matching byte lengths (scheme
+        // 2 legitimately differs: byteLength = compressed size in file,
+        // uncompressedByteLength = inflated size - KTX-Software's rebase
+        // check is scheme-0-only the same way).
+        if scheme == 0u64 && idx_len[ri] != idx_ulen[ri] {
             err = KTX2_E_INDEX
             return .None
         }
@@ -485,13 +578,18 @@ fn ktx2_decode_inner(bytes: [u8], mut err: u64) -> Option<Ktx2Image> {
         ai = ai + 1u64
     }
     // ---- per-level alignment + exact block-multiple size ----
-    // Level images start 4-byte aligned (absolute file offset) and their
-    // byteLength is EXACTLY ceil(w/blk_w)*ceil(h/blk_h)*bytes_per_block for
-    // the level's mip dimensions (stricter than the reference reader's
-    // trust-the-index load; documented v1 strengthening).
+    // Scheme 0 (W1 strengthening): level images start 4-byte aligned
+    // (absolute file offset) and their byteLength is EXACTLY
+    // ceil(w/blk_w)*ceil(h/blk_h)*bytes_per_block for the level's mip
+    // dimensions. Scheme 2: the alignment rule is DROPPED (KTX-Software's
+    // writer packs ZSTD frames densely with no inter-frame alignment -
+    // writer2.c DeflateZstd - so requiring it would reject legitimate
+    // toktx output), and the exact-size rule applies to the INFLATED size
+    // (uncompressedByteLength); the compressed byteLength is whatever the
+    // codec produced (may even exceed it for small/incompressible levels).
     let si = 0u64
     while si < level_count {
-        if idx_off[si] % 4u64 != 0u64 {
+        if scheme == 0u64 && idx_off[si] % 4u64 != 0u64 {
             err = KTX2_E_INDEX
             return .None
         }
@@ -501,7 +599,9 @@ fn ktx2_decode_inner(bytes: [u8], mut err: u64) -> Option<Ktx2Image> {
         let nby = (lh + blk_h - 1u64) / blk_h
         // Dimensions are pixel-capped, so nbx*nby*bpb is far below u64 range.
         let expect = nbx * nby * bpb
-        if idx_len[si] != expect {
+        let sized = 0u64
+        if scheme == 0u64 { sized = idx_len[si] } else { sized = idx_ulen[si] }
+        if sized != expect {
             err = KTX2_E_INDEX
             return .None
         }
@@ -532,18 +632,65 @@ fn ktx2_decode_inner(bytes: [u8], mut err: u64) -> Option<Ktx2Image> {
     }
     // ---- build the result (all validation done; allocation is now safe) ----
     let data = Vec.new<u8>()
-    let di = 0u64
-    while di < bytes.len() {
-        data.push(bytes[di])
-        di = di + 1u64
-    }
     let levels = Vec.new<Ktx2LevelInfo>()
-    let lo = 0u64
-    while lo < level_count {
-        let lw = ktx2_mip_dim(pw, lo)
-        let lh = ktx2_mip_dim(ph, lo)
-        levels.push(Ktx2LevelInfo { w: lw, h: lh, byte_off: idx_off[lo] - first, byte_len: idx_len[lo] })
-        lo = lo + 1u64
+    if scheme == 0u64 {
+        // Scheme 0 (W1 path, UNCHANGED): data = the whole file body; levels
+        // address it via rebased offsets.
+        let di = 0u64
+        while di < bytes.len() {
+            data.push(bytes[di])
+            di = di + 1u64
+        }
+        let lo = 0u64
+        while lo < level_count {
+            let lw = ktx2_mip_dim(pw, lo)
+            let lh = ktx2_mip_dim(ph, lo)
+            levels.push(Ktx2LevelInfo { w: lw, h: lh, byte_off: idx_off[lo] - first, byte_len: idx_len[lo] })
+            lo = lo + 1u64
+        }
+    } else {
+        // Scheme 2 (ZSTD): inflate every level frame in FILE order (highest
+        // level first, mirroring the file layout); data = the concatenated
+        // inflated region; levels address IT (byte_len = ulen). Each frame
+        // is decompressed with max_out = the level's EXACT block-multiple
+        // size (validated above), a hard cap: the codec can never produce
+        // more than that, so allocation stays within the pixel-cap bound
+        // regardless of what a frame claims. Codec failure OR an inflated
+        // length disagreeing with ulen refuses KTX2_E_ZSTD. The inflated
+        // bytes are opaque block payloads - NEVER interpreted here.
+        let inf_off = Vec.new<u64>()
+        let fi = 0u64
+        while fi < level_count {
+            let lv = level_count - 1u64 - fi
+            let at = idx_off[lv]
+            let fl = idx_len[lv]
+            let lw = ktx2_mip_dim(pw, lv)
+            let lh = ktx2_mip_dim(ph, lv)
+            let nbx = (lw + blk_w - 1u64) / blk_w
+            let nby = (lh + blk_h - 1u64) / blk_h
+            let expect = nbx * nby * bpb
+            let frame = bytes[at..at + fl]
+            let inf = try { std.compress.zstd.decompress(frame, expect)? } catch { _ => Vec.new<u8>() }
+            if inf.len() != expect {
+                err = KTX2_E_ZSTD
+                return .None
+            }
+            inf_off.push(data.len())
+            let pi = 0u64
+            while pi < inf.len() {
+                data.push(inf[pi])
+                pi = pi + 1u64
+            }
+            fi = fi + 1u64
+        }
+        let lo = 0u64
+        while lo < level_count {
+            let lw = ktx2_mip_dim(pw, lo)
+            let lh = ktx2_mip_dim(ph, lo)
+            let pos = level_count - 1u64 - lo
+            levels.push(Ktx2LevelInfo { w: lw, h: lh, byte_off: inf_off[pos], byte_len: idx_ulen[lo] })
+            lo = lo + 1u64
+        }
     }
     return .Some(Ktx2Image {
         ok: true,
@@ -555,6 +702,7 @@ fn ktx2_decode_inner(bytes: [u8], mut err: u64) -> Option<Ktx2Image> {
         block_w: blk_w,
         block_h: blk_h,
         bytes_per_block: bpb,
+        supercompression_scheme: scheme,
         levels: levels,
         data: data,
     })
@@ -566,7 +714,10 @@ fn ktx2_decode_inner(bytes: [u8], mut err: u64) -> Option<Ktx2Image> {
 
 /// Decode a KTX2 file's bytes into container metadata + a level index.
 /// Fail-closed: ok=false + err code + empty payloads on any refusal (see
-/// the module code table). Block contents are NEVER interpreted.
+/// the module code table). Block contents are NEVER interpreted. Scheme 0
+/// files yield data = the raw file body (W1 behavior); scheme-2 (ZSTD)
+/// files are inflated per level and yield data = the inflated level region
+/// (supercompression_scheme reports which).
 pub fn ktx2_decode(bytes: [u8]) -> Ktx2Image {
     let err = KTX2_OK
     let d = ktx2_decode_inner(bytes, mut err)
@@ -581,6 +732,7 @@ pub fn ktx2_decode(bytes: [u8]) -> Ktx2Image {
             block_w: 0u64,
             block_h: 0u64,
             bytes_per_block: 0u64,
+            supercompression_scheme: 0u64,
             levels: Vec.new<Ktx2LevelInfo>(),
             data: Vec.new<u8>(),
         }
@@ -598,6 +750,7 @@ pub fn ktx2_decode(bytes: [u8]) -> Ktx2Image {
         block_w: 0u64,
         block_h: 0u64,
         bytes_per_block: 0u64,
+        supercompression_scheme: 0u64,
         levels: Vec.new<Ktx2LevelInfo>(),
         data: Vec.new<u8>(),
     }
