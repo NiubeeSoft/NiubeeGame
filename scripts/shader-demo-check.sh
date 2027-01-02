@@ -9,9 +9,17 @@
 #     (invalid source registers CPU-side, the enabled draw FAILS CLOSED, and
 #     re-registering a valid source resets the compile latch - recovery
 #     framediff=0);
-#   - the BMP witness (/tmp/shader-demo-normal.bmp) exists and is
-#     BYTE-IDENTICAL across two independent process runs (artifact-level
-#     determinism).
+#   - R251 user-vertex stage: the scaled-palette probes (displaced centers
+#     read the axis colors EXACTLY; the original outer centers read the CLEAR
+#     color - the geometry provably moved), the vertex framediff teeth, the
+#     vertex determinism identity, the invalid-VERTEX fail-closed contract
+#     (register CPU-side / draw fails closed / scene no-mutation / recovery
+#     byte-identical), and the FALLBACK NEUTRALITY (re-registering the
+#     fragment-only source restores vs_mesh BYTE-IDENTICALLY to the palette
+#     frame - framediff=0);
+#   - the BMP witnesses (/tmp/shader-demo-normal.bmp + the R251
+#     /tmp/shader-demo-vsdisp.bmp) exist and are each BYTE-IDENTICAL across
+#     two independent process runs (artifact-level determinism).
 # LEG STATUS (standing gaps, documented honestly): mac (Darwin) + linux are
 # the GPU legs; Windows has no offscreen readback path here (the win host is
 # windowed-only in this repo's check infrastructure) and wasip1 has no GPU -
@@ -66,25 +74,42 @@ for w in \
   "probe R (81,48) rgb=(0,0,255) expect (0,0,255)" \
   "determinism framediff=0" \
   "invalid contract held (draw failed closed)" \
-  "recovery framediff=0"; do
+  "recovery framediff=0" \
+  "probe V-L (55,48) rgb=(255,0,0) expect (255,0,0)" \
+  "probe V-M (64,48) rgb=(0,255,0) expect (0,255,0)" \
+  "probe V-R (72,48) rgb=(0,0,255) expect (0,0,255)" \
+  "probe V-oldL (46,48) rgb=(3,3,6) expect (3,3,6)" \
+  "probe V-oldR (81,48) rgb=(3,3,6) expect (3,3,6)" \
+  "vertex framediff=2016" \
+  "vertex determinism framediff=0" \
+  "invalid vertex contract held (draw failed closed)" \
+  "invalid vertex no-mutation framediff=0" \
+  "vertex recovery framediff=0" \
+  "fallback framediff=0"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
     exit 1
   fi
 done
-# The captured-diagnostic path fired exactly once (the invalid registration's
-# gated compile - the Phase-0 contract's logging half; flood-bounding keeps it
-# at one line for the whole run).
+# The captured-diagnostic path fired exactly TWICE (one per bad registration -
+# the invalid FRAGMENT source + the R251 invalid VERTEX source; the Phase-0
+# contract's logging half; flood-bounding keeps it at ONE line per bad
+# registration for the whole run - the latch prevents retry churn).
 NCB=$(grep -c "nh3d: uncaptured device error" "$WORK/run1.log" || true)
-if [ "$NCB" != "1" ]; then
-  echo "FAIL: expected exactly 1 captured diagnostic, got $NCB"
+if [ "$NCB" != "2" ]; then
+  echo "FAIL: expected exactly 2 captured diagnostics, got $NCB"
   exit 1
 fi
 if [ ! -f /tmp/shader-demo-normal.bmp ]; then
   echo "FAIL: BMP witness missing"
   exit 1
 fi
+if [ ! -f /tmp/shader-demo-vsdisp.bmp ]; then
+  echo "FAIL: R251 vertex BMP witness missing"
+  exit 1
+fi
 cp /tmp/shader-demo-normal.bmp "$WORK/demo1.bmp"
+cp /tmp/shader-demo-vsdisp.bmp "$WORK/vsdisp1.bmp"
 
 echo "== shader-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/shader-demo" > "$WORK/run2.log" 2>&1
@@ -96,6 +121,11 @@ fi
 cp /tmp/shader-demo-normal.bmp "$WORK/demo2.bmp"
 if ! cmp -s "$WORK/demo1.bmp" "$WORK/demo2.bmp"; then
   echo "FAIL: BMP witness differs across runs (non-deterministic artifact)"
+  exit 1
+fi
+cp /tmp/shader-demo-vsdisp.bmp "$WORK/vsdisp2.bmp"
+if ! cmp -s "$WORK/vsdisp1.bmp" "$WORK/vsdisp2.bmp"; then
+  echo "FAIL: R251 vertex BMP differs across runs (non-deterministic artifact)"
   exit 1
 fi
 

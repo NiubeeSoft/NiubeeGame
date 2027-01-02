@@ -12786,6 +12786,18 @@ static int nh3d_user_ensure(const Nh3dHost *h) {
     combined[plen] = '\n';
     memcpy(combined + plen + 1, g_3d_user_src, (size_t)g_3d_user_src_len);
     combined[clen] = '\0';
+    // R251 (user-vertex stage): detect the OPTIONAL user vertex entry by the
+    // documented MENTION gate (the fs_user gate's logic applied vertex-side:
+    // any valid source defining vs_user contains the string; a mention
+    // WITHOUT a definition fails the gated pipeline creation closed with a
+    // naga diagnostic - never silently). The search runs over the USER-SOURCE
+    // region only (kUserShaderPrelude can never contain the marker), and the
+    // region is NUL-terminated at combined[clen], so strstr stops at the
+    // source end; an embedded NUL inside the source would truncate the
+    // search, but such a source fails naga's parse closed anyway - the
+    // outcome stays fail-closed either way.
+    const char *usearch = combined + plen + 1;
+    int use_vs = (strstr(usearch, NH3D_USER_VS_ENTRY) != NULL);
     // GATED module creation (the Phase-0 contract: v29 may return NON-NULL
     // even on failure - the counter delta is the fail-closed signal; a dirty
     // window releases the handle - probe-verified safe - and fails closed).
@@ -12834,7 +12846,11 @@ static int nh3d_user_ensure(const Nh3dHost *h) {
     vbl.arrayStride = 32; vbl.stepMode = WGPUVertexStepMode_Vertex;
     vbl.attributeCount = 3; vbl.attributes = va;
     WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
-    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh");
+    // R251: the vertex entry is the user's vs_user WHEN the registered source
+    // mentions it (the detection above), else the fixed prelude's vs_mesh (the
+    // standing contract - sources without the mention select BYTE-IDENTICALLY).
+    vstate.module = mod;
+    vstate.entryPoint = use_vs ? sv3(NH3D_USER_VS_ENTRY) : sv3("vs_mesh");
     vstate.bufferCount = 1; vstate.buffers = &vbl;
     WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
     cts.format = WGPUTextureFormat_BGRA8Unorm;

@@ -50,6 +50,24 @@ const SD_SRC_OK: str = "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f { r
 /// fail-closed contract).
 const SD_SRC_BAD: str = "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0) /* missing semicolon */ }"
 
+// R251 user-vertex-stage source: the SAME normal-debug fragment stage PLUS an
+// OPTIONAL vertex stage - vs_user scales every position by 0.5 about the world
+// origin. Because the source MENTIONS "vs_user" (the documented mention gate
+// mirrors the fs_user gate), the C side selects vs_user as the pipeline's
+// VERTEX entry instead of the fixed prelude's vs_mesh. Geometry witnesses
+// (closed-form under the on-axis camera): the three quad centers move from
+// -1.5 / 0 / +1.5 to -0.75 / 0 / +0.75; the displaced-center probes read the
+// SAME axis colors (normals ride through unchanged), the ORIGINAL outer centers
+// (-1.5 / +1.5) now read the CLEAR color (the quads moved away with >= 4px
+// margin - deterministic), and the origin still reads green (the middle quad
+// covers it). Deterministic: no clock, no RNG.
+const SD_SRC_VS: str = "@vertex fn vs_user(i: VsIn) -> VsOut { var o: VsOut; var p = i.pos * 0.5; o.clip = vp.m * vec4f(p, 1.0); o.nrm = i.nrm; o.uv = i.uv; o.lsp = vp.lvp * vec4f(p, 1.0); return o; } @fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(i.nrm, 1.0); }"
+
+// An INVALID VERTEX source (missing semicolon after the scaled position):
+// registers fine CPU-side but fails the gated compile at draw time (the
+// Phase-0 fail-closed contract on the vertex side).
+const SD_SRC_BADVS: str = "@vertex fn vs_user(i: VsIn) -> VsOut { var o: VsOut; var p = i.pos * 0.5 o.clip = vp.m * vec4f(p, 1.0); o.nrm = i.nrm; o.uv = i.uv; o.lsp = vp.lvp * vec4f(p, 1.0); return o; } @fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(i.nrm, 1.0); }"
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     // Entry points cannot list extern host services in needs; provide them
     // here (the demo3d precedent).
@@ -245,6 +263,178 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
     dbg("shader-demo: recovery framediff=${rfd}")
     if rfd != 0u64 {
         dbg("shader-demo: recovery broken (latch reset or no-mutation failed)")
+        return 1u8
+    }
+
+    // ---- R251 user-vertex stage: vs_user scales the scene by 0.5 ----------
+    // The source MENTIONS vs_user -> the C side selects it as the pipeline's
+    // vertex entry (the mention gate; the authoritative validation stays the
+    // gated compile). Witnesses: displaced-center axis colors EXACT + original
+    // outer centers CLEAR EXACT + framediff teeth + determinism + a second BMP
+    // artifact + the invalid-vertex fail-closed contract + recovery + FALLBACK
+    // NEUTRALITY (re-registering the fragment-only source restores vs_mesh
+    // BYTE-IDENTICALLY to frame1).
+    if !niubee.host.hd_set_user_shader(SD_SRC_VS) {
+        dbg("shader-demo: vertex set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: vertex draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: vertex composite failed")
+        return 1u8
+    }
+    let fvs = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut fvs)
+    // Displaced centers (scale 0.5): -0.75 / 0 / +0.75 -> red / green / blue.
+    let q0 = probe_px(vp, SD_CX0 * 0.5f32, SD_W, SD_H)
+    let q1 = probe_px(vp, 0.0f32, SD_W, SD_H)
+    let q2 = probe_px(vp, SD_CX2 * 0.5f32, SD_W, SD_H)
+    // Original OUTER centers: -1.5 / +1.5 now read the CLEAR color (the quads
+    // moved away; >= 4px margin - deterministic).
+    let o0 = probe_px(vp, SD_CX0, SD_W, SD_H)
+    let o2 = probe_px(vp, SD_CX2, SD_W, SD_H)
+    let v0 = check_probe(fvs, npx, q0, 0u8, 0u8, 255u8, "V-L")
+    let v1 = check_probe(fvs, npx, q1, 0u8, 255u8, 0u8, "V-M")
+    let v2 = check_probe(fvs, npx, q2, 255u8, 0u8, 0u8, "V-R")
+    let v3 = check_probe(fvs, npx, o0, 6u8, 3u8, 3u8, "V-oldL")
+    let v4 = check_probe(fvs, npx, o2, 6u8, 3u8, 3u8, "V-oldR")
+    if !v0 || !v1 || !v2 || !v3 || !v4 {
+        return 1u8
+    }
+    // Teeth: the vertex frame DIFFERS from the fragment-only palette frame (a
+    // broken entry selection would render vs_mesh and match frame1 exactly).
+    let vdfd = 0u64
+    let vdi = 0u64
+    while vdi < npx {
+        if frame1[vdi] != fvs[vdi] { vdfd = vdfd + 1u64 }
+        vdi = vdi + 1u64
+    }
+    dbg("shader-demo: vertex framediff=${vdfd}")
+    if vdfd == 0u64 {
+        dbg("shader-demo: vertex stage inert (entry selection dead?)")
+        return 1u8
+    }
+    // Determinism of the vertex frame (double-run identity).
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: vertex determinism redraw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: vertex determinism composite failed")
+        return 1u8
+    }
+    let fvs2 = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut fvs2)
+    let vvdfd = 0u64
+    let vjdi = 0u64
+    while vjdi < npx {
+        if fvs[vjdi] != fvs2[vjdi] { vvdfd = vvdfd + 1u64 }
+        vjdi = vjdi + 1u64
+    }
+    dbg("shader-demo: vertex determinism framediff=${vvdfd}")
+    if vvdfd != 0u64 {
+        dbg("shader-demo: vertex determinism broken")
+        return 1u8
+    }
+    // BMP witness (the vertex-displaced frame - artifact-level determinism).
+    let fbv = niubee.runtime.fb_new(SD_W, SD_H)
+    let bvi = 0u64
+    while bvi < fbv.px.len() {
+        fbv.px[bvi] = fvs2[bvi + 2u64]
+        fbv.px[bvi + 1u64] = fvs2[bvi + 1u64]
+        fbv.px[bvi + 2u64] = fvs2[bvi]
+        fbv.px[bvi + 3u64] = 255u8
+        bvi = bvi + 4u64
+    }
+    let vs_path = "/tmp/shader-demo-vsdisp.bmp"
+    std.sys.Fs.write(vs_path, niubee.runtime.fb_to_bmp(fbv))?
+    dbg("shader-demo: wrote ${vs_path}")
+    // Invalid VERTEX source: registers CPU-side, the enabled draw FAILS
+    // CLOSED, and the scene target stays untouched (the last successful frame
+    // survives element-wise - the U2 no-mutation contract on the vertex side).
+    if !niubee.host.hd_set_user_shader(SD_SRC_BADVS) {
+        dbg("shader-demo: invalid vertex set unexpectedly refused (contract: CPU-side accept)")
+        return 1u8
+    }
+    if draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: invalid vertex LEAKED (draw succeeded - contract broken)")
+        return 1u8
+    }
+    dbg("shader-demo: invalid vertex contract held (draw failed closed)")
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: invalid vertex post composite failed")
+        return 1u8
+    }
+    let fvsa = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut fvsa)
+    let avdfd = 0u64
+    let vkdi = 0u64
+    while vkdi < npx {
+        if fvs2[vkdi] != fvsa[vkdi] { avdfd = avdfd + 1u64 }
+        vkdi = vkdi + 1u64
+    }
+    dbg("shader-demo: invalid vertex no-mutation framediff=${avdfd}")
+    if avdfd != 0u64 {
+        dbg("shader-demo: invalid vertex mutated the scene (no-mutation broken)")
+        return 1u8
+    }
+    // Recovery: re-register the valid vertex source -> the latch resets -> the
+    // redraw reproduces the vertex frame BYTE-IDENTICALLY.
+    if !niubee.host.hd_set_user_shader(SD_SRC_VS) {
+        dbg("shader-demo: vertex recovery set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: vertex recovery draw refused (latch not reset?)")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: vertex recovery composite failed")
+        return 1u8
+    }
+    let fvsb = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut fvsb)
+    let rvdfd = 0u64
+    let vlei = 0u64
+    while vlei < npx {
+        if fvs2[vlei] != fvsb[vlei] { rvdfd = rvdfd + 1u64 }
+        vlei = vlei + 1u64
+    }
+    dbg("shader-demo: vertex recovery framediff=${rvdfd}")
+    if rvdfd != 0u64 {
+        dbg("shader-demo: vertex recovery broken (latch reset failed)")
+        return 1u8
+    }
+    // FALLBACK NEUTRALITY: re-register the FRAGMENT-ONLY source (no vs_user
+    // mention) -> the pipeline returns to vs_mesh -> BYTE-IDENTICAL to the
+    // original palette frame1 (the default vertex stage restored exactly; the
+    // R251 extension is inert without the marker).
+    if !niubee.host.hd_set_user_shader(SD_SRC_OK) {
+        dbg("shader-demo: fallback set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: fallback draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: fallback composite failed")
+        return 1u8
+    }
+    let fvsc = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut fvsc)
+    let fdfd = 0u64
+    let vmui = 0u64
+    while vmui < npx {
+        if frame1[vmui] != fvsc[vmui] { fdfd = fdfd + 1u64 }
+        vmui = vmui + 1u64
+    }
+    dbg("shader-demo: fallback framediff=${fdfd}")
+    if fdfd != 0u64 {
+        dbg("shader-demo: fallback broken (vs_mesh not restored byte-identically)")
         return 1u8
     }
 

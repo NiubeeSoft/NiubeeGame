@@ -3049,6 +3049,18 @@ int nh3d_set_material_base_tex0(const Nh3dHost *h, int on);
 //     Float32x3 nrm @location(1) offset 12, Float32x2 uv @location(2) offset
 //     24 (identical to every existing variant - user shaders receive the same
 //     inputs as fs_mesh).
+//     R251 EXTENSION (user-vertex stage): a registered source MAY ALSO define
+//     @vertex fn vs_user(i: VsIn) -> VsOut (the prelude's structs; the same
+//     stride-32 inputs). When the source MENTIONS NH3D_USER_VS_ENTRY ("vs_user"
+//     - the fs_user gate's mention logic applied vertex-side), nh3d_user_ensure
+//     selects it as the pipeline's VERTEX entry instead of vs_mesh (the prelude
+//     stays compiled but unselected); a source without the mention keeps
+//     vs_mesh BYTE-IDENTICALLY (the standing default). The user vertex stage
+//     owns EVERY VsOut interpolant (clip via vp.m, lsp via vp.lvp, nrm/uv
+//     forwarded). LIMITATION (documented decision): the USER+uv1 lane (part 21)
+//     ALWAYS keeps its fixed vs_mesh_user_uv1 - the extended lane's VsIn/VsOut
+//     shapes are lane-specific, so one user vertex source cannot serve both
+//     lanes; a registered vs_user definition is inert there (never selected).
 //   - FRAGMENT ENTRY POINT: the conventional name "fs_user"
 //     (NH3D_USER_FS_ENTRY), signature
 //         @fragment fn fs_user(i: VsOut) -> @location(0) vec4f
@@ -3159,6 +3171,18 @@ int nh3d_set_material_base_tex0(const Nh3dHost *h, int on);
 /// The conventional fragment entry point name users must define (documented
 /// above; the C side references the pipeline at this entry).
 #define NH3D_USER_FS_ENTRY "fs_user"
+
+/// R251 (user-vertex stage): the OPTIONAL conventional vertex entry point name
+/// (documented in the Arc C section's VERTEX STAGE item). A registered source
+/// that MENTIONS this name makes nh3d_user_ensure select @vertex fn
+/// vs_user(i: VsIn) -> VsOut as the pipeline's vertex entry INSTEAD of the
+/// fixed prelude's vs_mesh; a source that does not mention it keeps vs_mesh
+/// (the standing contract, byte-identical). The mention gate mirrors the
+/// fs_user gate's logic (any valid source defining the entry contains the
+/// string); a mention WITHOUT a definition fails the gated pipeline creation
+/// closed (a naga diagnostic, never silent). The USER+uv1 lane always keeps
+/// its fixed vs_mesh_user_uv1 (documented limitation - see above).
+#define NH3D_USER_VS_ENTRY "vs_user"
 
 /// Arc C: register/replace the user FRAGMENT WGSL source (module state; the
 /// source is APPENDED to the fixed prelude - see the conventions table - and

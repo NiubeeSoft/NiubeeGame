@@ -1346,6 +1346,31 @@
 #          experiments/compute-demo + scripts/compute-demo-check.sh (shaded-
 #          skinning section: two-quad shading oracles, depth occlusion, pixel
 #          probes, artifacts byte-identical across runs).
+#          R251 USER-VERTEX-STAGE EXTENSION (section U7, runs between U6 and
+#          V): the registered user source MAY carry an OPTIONAL vertex stage
+#          (@vertex fn vs_user(i: VsIn) -> VsOut); when the source MENTIONS
+#          NH3D_USER_VS_ENTRY ("vs_user" - the fs_user gate's mention logic
+#          applied vertex-side), nh3d_user_ensure selects it as the pipeline's
+#          vertex entry INSTEAD of the fixed prelude's vs_mesh; sources without
+#          the mention keep vs_mesh BYTE-IDENTICALLY (the standing contract).
+#          NO new FFI symbol (the existing nh3d_set_user_shader_3d surface
+#          carries the vertex stage in the SAME registered source) - NO
+#          per-host wrapper replication, NO package.blood allowlist change, NO
+#          build-path ripple (host-depth-check / build-android-* interfaces
+#          untouched). LIMITATION (documented): the USER+uv1 lane always keeps
+#          its fixed vs_mesh_user_uv1 (the extended lane's VsIn/VsOut shapes
+#          are lane-specific - one user vertex source cannot serve both lanes;
+#          a registered vs_user definition is inert there). U7 WITNESSES: U7a
+#          scaling-vertex coverage + interpolant reach (center blue EXACTLY
+#          under vs_user) + TEETH (frame differs from U1b - a broken entry
+#          selection matches U1b byte-for-byte) + clean-creation counter
+#          sanity; U7b determinism (double-run framediff=0); U7c invalid-vertex
+#          fail-closed (rc 1 + counter advance + no-mutation + latch freeze -
+#          the U2 contract on the vertex side); U7d recovery (latch reset,
+#          BYTE-IDENTICAL redraw); U7e FALLBACK NEUTRALITY (fragment-only re-
+#          registration restores vs_mesh BYTE-IDENTICALLY to U1b). Consumer-
+#          level witnesses live in experiments/shader-demo + scripts/shader-
+#          demo-check.sh (the scaled-palette probes + the second BMP artifact).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -7023,6 +7048,134 @@ int main(int argc, char **argv) {
     // Terminal hygiene: knob off + no registered source dependency (the
     // registration itself is harmless CPU state; the knob goes OFF).
     CHECK(nh3d_use_user_shader_3d(0) == 0, "U6 disable rc");
+
+    // U7. R251 USER-VERTEX STAGE: the registered source MAY carry an OPTIONAL
+    // vertex stage (@vertex fn vs_user(i: VsIn) -> VsOut); when the source
+    // MENTIONS the marker (NH3D_USER_VS_ENTRY - the fs_user gate's mention
+    // logic applied vertex-side), nh3d_user_ensure selects it as the pipeline's
+    // VERTEX entry INSTEAD of the fixed prelude's vs_mesh. NO new FFI symbol
+    // (the SAME registered source carries both stages). The standing fronto-
+    // parallel quad (uvw, normal +Z EXACTLY everywhere) under the Q witness
+    // camera witnesses the selection with a SCALING vertex stage (pos * 0.25):
+    // the quad shrinks toward the origin, so the CENTER pixel (32,32) stays
+    // covered (normal-debug blue EXACTLY - the interpolants ride the user
+    // vertex stage) while the frame DIFFERS from U1b's full-size frame
+    // (framediff>0 - TEETH: a broken entry selection renders vs_mesh and
+    // matches U1b byte-for-byte). Then the fail-closed contract on the vertex
+    // side (invalid vs_user -> rc 1 + counter advance + no-mutation + latch
+    // freeze + recovery) and the FALLBACK NEUTRALITY (re-registering a
+    // fragment-only source restores vs_mesh BYTE-IDENTICALLY to U1b's frame).
+    // Terminal hygiene restores the U6 end state EXACTLY (V sees no drift).
+    //
+    // U7a. SCALING vertex stage: coverage + interpolant reach + teeth.
+    static const char uWgslVs[] =
+        "@vertex fn vs_user(i: VsIn) -> VsOut {\n"
+        "    var o: VsOut;\n"
+        "    var p = i.pos * 0.25;\n"
+        "    o.clip = vp.m * vec4f(p, 1.0);\n"
+        "    o.nrm = i.nrm;\n"
+        "    o.uv = i.uv;\n"
+        "    o.lsp = vp.lvp * vec4f(p, 1.0);\n"
+        "    return o;\n"
+        "}\n"
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(i.nrm, 1.0);\n"
+        "}\n";
+    int ugen7a = nh3d_error_gen();
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslVs, strlen(uWgslVs)) == 0, "U7a set rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "U7a enable rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U7a draw rc");
+    CHECK(nh_composite() == 0, "U7a composite");
+    static uint8_t uvs1[W * H * 4];
+    CHECK(nh_copy_pixels(uvs1, (size_t)(W * H * 4)) == 0, "U7a copy");
+    CHECK(nh3d_error_gen() == ugen7a, "U7a error counter UNCHANGED (clean creation+draw - gate sanity)");
+    // Coverage + interpolant reach: the scaled quad still covers the CENTER
+    // pixel; the normal (0,0,1) rides the USER vertex stage -> blue EXACTLY.
+    CHECK(UPXC(uvs1, 32, 32, 0) == 255 && UPXC(uvs1, 32, 32, 1) == 0 &&
+          UPXC(uvs1, 32, 32, 2) == 0 && UPXC(uvs1, 32, 32, 3) == 255,
+          "U7a center normal-debug oracle EXACT (255,0,0,255) under vs_user");
+    // TEETH: the geometry MOVED - the frame must DIFFER from U1b's full-size
+    // frame (a broken entry selection renders vs_mesh and matches U1b exactly).
+    int udiff7 = 0;
+    for (size_t k = 0; k < sizeof(unrm); k++) { if (unrm[k] != uvs1[k]) udiff7++; }
+    printf("[hdcheck] U7a vertex-vs-U1b framediff=%d\n", udiff7);
+    CHECK(udiff7 > 0, "U7a scaled-vertex frame differs from U1b (entry selection LIVE - teeth)");
+    // U7b. DETERMINISM: double-run identity under the user vertex stage.
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U7b run1 rc");
+    CHECK(nh_composite() == 0, "U7b run1 composite");
+    static uint8_t uvs2[W * H * 4];
+    CHECK(nh_copy_pixels(uvs2, (size_t)(W * H * 4)) == 0, "U7b run1 copy");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U7b run2 rc");
+    CHECK(nh_composite() == 0, "U7b run2 composite");
+    static uint8_t uvs3[W * H * 4];
+    CHECK(nh_copy_pixels(uvs3, (size_t)(W * H * 4)) == 0, "U7b run2 copy");
+    int udiff7b = 0;
+    for (size_t k = 0; k < sizeof(uvs2); k++) { if (uvs2[k] != uvs3[k]) udiff7b++; }
+    printf("[hdcheck] U7b determinism framediff=%d\n", udiff7b);
+    CHECK(udiff7b == 0, "U7b double-run BYTE-IDENTICAL under vs_user (determinism)");
+    // U7c. INVALID vertex stage: registers CPU-side (rc 0), the enabled draw
+    // FAILS CLOSED (rc 1), the counter advances (diagnostic captured, process
+    // survived), the scene target stays BYTE-IDENTICAL (no mutation), and the
+    // LATCH freezes the counter on the second draw (one diagnostic per bad
+    // registration - the U2 contract on the vertex side).
+    static const char uWgslVsBad[] =
+        "@vertex fn vs_user(i: VsIn) -> VsOut {\n"
+        "    var o: VsOut;\n"
+        "    var p = i.pos * 0.25  // missing semicolon\n"
+        "    o.clip = vp.m * vec4f(p, 1.0);\n"
+        "    o.nrm = i.nrm;\n"
+        "    o.uv = i.uv;\n"
+        "    o.lsp = vp.lvp * vec4f(p, 1.0);\n"
+        "    return o;\n"
+        "}\n"
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(i.nrm, 1.0);\n"
+        "}\n";
+    static uint8_t ubef7[W * H * 4];
+    CHECK(nh_composite() == 0, "U7c pre-snapshot composite");
+    CHECK(nh_copy_pixels(ubef7, (size_t)(W * H * 4)) == 0, "U7c pre-snapshot copy");
+    int ugen7c = nh3d_error_gen();
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslVsBad, strlen(uWgslVsBad)) == 0, "U7c invalid set rc (CPU-side accept)");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 1, "U7c invalid vertex draw FAILS CLOSED (rc 1)");
+    CHECK(nh3d_error_gen() > ugen7c, "U7c error counter advanced (diagnostic captured, process survived)");
+    static uint8_t uaft7[W * H * 4];
+    CHECK(nh_composite() == 0, "U7c post composite");
+    CHECK(nh_copy_pixels(uaft7, (size_t)(W * H * 4)) == 0, "U7c post copy");
+    int udiff7c = 0;
+    for (size_t k = 0; k < sizeof(ubef7); k++) { if (ubef7[k] != uaft7[k]) udiff7c++; }
+    printf("[hdcheck] U7c refusal no-mutation framediff=%d\n", udiff7c);
+    CHECK(udiff7c == 0, "U7c refused draw left the scene byte-identical (no mutation)");
+    int ugen7d = nh3d_error_gen();
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 1, "U7c latched draw fails closed");
+    CHECK(nh3d_error_gen() == ugen7d, "U7c latch: no retry churn (counter frozen)");
+    // U7d. RECOVERY: re-registering the valid vertex source resets the latch;
+    // the redraw reproduces the U7b frame BYTE-IDENTICALLY.
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslVs, strlen(uWgslVs)) == 0, "U7d recovery set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U7d recovery draw rc");
+    CHECK(nh_composite() == 0, "U7d recovery composite");
+    static uint8_t urec7[W * H * 4];
+    CHECK(nh_copy_pixels(urec7, (size_t)(W * H * 4)) == 0, "U7d recovery copy");
+    int udiff7d = 0;
+    for (size_t k = 0; k < sizeof(uvs3); k++) { if (uvs3[k] != urec7[k]) udiff7d++; }
+    printf("[hdcheck] U7d recovery framediff=%d\n", udiff7d);
+    CHECK(udiff7d == 0, "U7d recovery BYTE-IDENTICAL (latch reset + no-mutation held)");
+    // U7e. FALLBACK NEUTRALITY: re-registering a FRAGMENT-ONLY source (no
+    // vs_user mention) returns the pipeline to the fixed vs_mesh - the frame
+    // must be BYTE-IDENTICAL to U1b's frame (the default vertex stage restored
+    // exactly; the R251 extension is inert without the marker).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslNrm, strlen(uWgslNrm)) == 0, "U7e fallback set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U7e fallback draw rc");
+    CHECK(nh_composite() == 0, "U7e fallback composite");
+    static uint8_t ufb7[W * H * 4];
+    CHECK(nh_copy_pixels(ufb7, (size_t)(W * H * 4)) == 0, "U7e fallback copy");
+    int udiff7e = 0;
+    for (size_t k = 0; k < sizeof(unrm); k++) { if (unrm[k] != ufb7[k]) udiff7e++; }
+    printf("[hdcheck] U7e fallback-vs-U1b framediff=%d\n", udiff7e);
+    CHECK(udiff7e == 0, "U7e fragment-only re-registration restores vs_mesh BYTE-IDENTICALLY to U1b");
+    // Terminal hygiene (the U6 end state EXACTLY - V sees no drift): re-register
+    // the constant shader + knob OFF.
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U7 terminal re-set rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "U7 disable rc");
 
     // V. Arc C MRT deepening: multiple render targets. Runs LAST (R101-R117
     // neutrality convention). The shader arc's documented gap item 3 closed:
