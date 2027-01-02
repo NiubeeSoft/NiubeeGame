@@ -667,3 +667,177 @@ pub fn trimesh_vs_capsule_contact(t: TrimeshMesh, e0: Vec3, e1: Vec3, radius: f3
     }
     return .Some(TrimeshCapsuleManifold { n_pts: n_pts, pts: out_pts, pens: out_pens, n: out_ns[best_i], feats: out_feats })
 }
+
+// ============================================================================
+// MESH-COLLISION ARC W3 ADDITIONS (R239): trimesh-vs-hull PENETRATING-VERTEX
+// ENUMERATION manifold - the hull rung of the mesh-collision pillar (kind 22),
+// COMPLETING the collision coverage for ALL dynamic shapes (sphere kind 19 /
+// box kind 20 / capsule kind 21 / hull kind 22) against static trimeshes.
+//
+// ALGORITHM (the W2 template generalized from fixed feature counts to N):
+// enumerate the hull's WORLD-frame VERTICES (pts[0..pt_n], fixed index order)
+// against the trimesh surface; a vertex penetrates when it sits BEHIND the
+// plane of its closest triangle (the winning triangle of the point-triangle
+// argmin), by the plane-signed depth. Per vertex: tm_w2_scan (the W2 private
+// scan verbatim - the sphere kernel's argmin + the winning triangle's outward
+// normal), sd = dot(v - q, n_t) gated STRICT < 0, the REFERENCE ORACLE (below)
+// gated STRICT > 0, anchor = q (ON the mesh surface), pen = -sd. Cap 4 points
+// in fixed vertex order (TRIMESH_MP_MAX_PTS - the kind-14/20 cap parity).
+// Dominant normal = the deepest point's winning normal (max pen; strict >
+// keeps the FIRST/lowest vertex index on ties - the W2 rule verbatim).
+//
+// N-FLIP AUDIT (the kind-15 trap class, spec §7 W3 - RESOLVED: NO FLIP):
+// kinds 19/20/21/22 ALL keep the trimesh as the STATIC PARTNER and the
+// dynamic shape as body a - the SAME role assignment throughout the
+// trimesh family. The kind-15 flip (cn = -kernel n in the RB_KIND_HULL_AABB build lane)
+// applied ONLY because kind 15 REUSED a hull-first kernel (hull_vs_box_
+// contact's n runs hull->other = body-a->partner under kind 15's roles, the
+// OPPOSITE of RbContact's every-kind convention "n points FROM the partner
+// TOWARD body a" (the RbContact struct doc)). This kernel is TRIMESH-FIRST
+// (the W2 signature shape): its n runs FROM the mesh TOWARD the hull =
+// partner->body-a = RbContact's convention DIRECTLY - NO flip. No hull-first
+// kernel exists for trimesh collision (hull_vs_box_contact collides hull-vs-
+// OBB; hull_vs_hull_contact collides hull-vs-hull - neither takes a trimesh),
+// so the kind-15 trap class is dissolved BY CONSTRUCTION. The build-lane
+// inspection witness pins the no-flip contract end to end (n.y > 0.99 on a
+// +y floor); a flipped normal inverts the position pass (downward eject).
+//
+// REFERENCE ORACLE (the W2 soundness contract inherited verbatim, spec §7 W2
+// headline product): the plane-signed penetration test needs an ORIENTED
+// surface - the winning triangle's normal decides which side is "behind" -
+// and correct operation REQUIRES the normals to point TOWARD the playable/
+// body region (the terrain convention; the glTF import seam MANDATES CCW
+// front faces, so the importer path is sound BY CONSTRUCTION). The oracle is
+// the soundness BACKSTOP: a vertex emits ONLY when the hull's reference point
+// sits IN FRONT of the vertex's winning plane - a vertex whose reference is
+// on the SAME side has not crossed the surface from outside. THE REFERENCE =
+// the hull CENTROID, which rigid_add_hull's centroid shift makes EXACTLY
+// body.pos (rigid_add_hull stores the mass-properties-centroid-shifted
+// hull) - strictly interior for any non-degenerate hull, and needing
+// NO computation anywhere (the caller passes b.pos). Consequences (all pinned
+// by the witnesses): (a) a hull riding a concave valley has vertices behind
+// the WALLS' infinite planes too - the oracle silences those (without it the
+// position pass ejects the hull explosively through the wall - the measured
+// R238 W3 finding, the kind-15 trap's sibling); (b) a deep-spawn / inside-a-
+// solid placement silences EVERYWHERE (the reference is inside too) - the
+// documented caller-responsibility caveat, the same honesty class as the
+// shipped kinds' spawn-overlap contract; (c) inconsistent winding degrades to
+// SILENT missing contacts instead of explosive inverted ones.
+//
+// DETERMINISM CONTRACT (the W1/W2 banner verbatim): fixed iteration orders
+// (hull vertex array order, triangle array order), strict-< argmin ties to
+// the LOWEST triangle index, strict-> dominant-pen ties to the FIRST feature
+// index, pure f32 with fixed expression association, guarded divisions
+// (degenerate winners skip deterministically) - identical input bits produce
+// identical output bits.
+//
+// LIMITS (documented; later arcs own these):
+//   - O(V*T) point-triangle evaluations per call (V = pt_n <= 256 hull
+//     vertices, T <= 85 behind the AABB gate). The W0(a) pricing covered the
+//     sphere kernel's O(T); the hull kernel's O(V*T) is the new cost class -
+//     bounded by the pinned ceilings (worst case 256*85 = 21,760 evals per
+//     pair per step ~ 1ms at the W0 50ns rate), demo-scale v1 shape, BVH a
+//     measured follow-up wave (spec §11.4).
+//   - The first-N-in-order cap-4: a hull with MORE than 4 penetrating
+//     vertices supports on the FIRST 4 in index order (the kind-14/20 cap
+//     parity; the box twin never binds at 8 vertices, but a hull can carry
+//     many) - the under-generation honesty class of the shipped kinds
+//     (spec §11.1); a deepest-4 selection is a quality-rung candidate (W5+).
+//   - The per-feature winning-triangle approximation: a vertex penetrating a
+//     triangle whose plane it is IN FRONT of (an edge-straddle class) is
+//     measured against its closest triangle's plane only - the same
+//     under-generation honesty the shipped kinds 4/14/17/18/20/21 carry.
+//   - empty records fail CLOSED (.None); non-finite inputs are garbage-in-
+//     garbage-out (the engine-wide convention).
+//   - broadphase is the CALLER's job (physics_rigid gates on the hoisted
+//     transformed hull world AABB vs the collider's cached AABB before
+//     calling - the kind-15/18 gate for the same body).
+// ============================================================================
+
+/// One trimesh-vs-hull MULTI-POINT contact manifold (penetrating-vertex
+/// enumeration - see the W3 banner). Conventions mirror TrimeshBoxManifold
+/// verbatim minus the cardinality source: n_pts is 1..4 (hull vertices in
+/// fixed index order, capped), feats carry the HULL VERTEX INDICES (the B11
+/// strongest feature class - body-local, stable under rotation/translation,
+/// the kind-14/20 parity). Slots >= n_pts: zero anchors/depths + the sentinel
+/// feature.
+@derive(Copy) pub struct TrimeshHullManifold {
+    /// Retained point count (1..4; see the struct banner).
+    pub n_pts: u64
+    /// World anchors on the mesh surface (slots >= n_pts are zero).
+    pub pts: [Vec3; 4]
+    /// Per-point plane-signed penetration depths (slots >= n_pts are zero).
+    pub pens: [f32; 4]
+    /// Unit contact normal: the deepest point's winning-triangle normal
+    /// (FROM the mesh TOWARD the hull - NO flip, the W3 n-FLIP audit).
+    pub n: Vec3
+    /// Per-point hull vertex indices (slots >= n_pts are the sentinel).
+    pub feats: [u32; 4]
+}
+
+/// Trimesh-vs-hull contact query (pure, fail-closed Option) - the kind-22
+/// kernel. (wh) = the hull's WORLD-frame record (ONLY pts[0..pt_n] are read -
+/// the caller transforms once per step, the kind-15 hoist precedent);
+/// (ref_pt) = the hull's world centroid (the reference-oracle point;
+/// rigid_add_hull stores the centroid-shifted hull, so body.pos IS the
+/// centroid - no computation needed). Returns .None when the record is empty,
+/// the hull is empty, or NO hull vertex penetrates (every vertex either
+/// front-side, tangent, oracle-silenced, or on a degenerate winning triangle);
+/// otherwise the 1..4-point manifold described in the W3 banner. Exact f32
+/// geometry with the documented tie-breaks. NOT wired into any solver dispatch
+/// by this module - the kind-22 wiring rides physics_rigid.blood additively.
+pub fn trimesh_vs_hull_contact(t: TrimeshMesh, wh: ConvexHull, ref_pt: Vec3) -> Option<TrimeshHullManifold> {
+    if t.tri_n == 0u64 { return .None }
+    if wh.pt_n == 0u64 { return .None }
+    let out_pts: [Vec3; 4] = [TMESH_V_ZERO; 4]
+    let out_pens: [f32; 4] = [0.0f32; 4]
+    let out_ns: [Vec3; 4] = [TMESH_V_ZERO; 4]
+    let out_feats: [u32; 4] = [TRIMESH_MP_FEAT_NONE; 4]
+    let n_pts = 0u64
+    let vi = 0u64
+    while (vi < wh.pt_n) && (n_pts < TRIMESH_MP_MAX_PTS) {
+        // World vertex vi (fixed index order - the enumeration order behind
+        // every deterministic hull manifold; the caller already transformed).
+        let v = wh.pts[vi]
+        let sc = tm_w2_scan(t, v)
+        if sc.ok {
+            // Plane-signed penetration: sd >= 0 = front side (no contact,
+            // the strict gate parity); sd < 0 = behind the winning plane.
+            let sd = v3_dot(v3_sub(v, sc.q), sc.n)
+            if sd < 0.0f32 {
+                // REFERENCE ORACLE (the W2 gate verbatim, with the hull
+                // CENTROID as the reference - rigid_add_hull's centroid shift
+                // makes it exactly body.pos): the centroid must sit IN FRONT
+                // of the winning plane - a vertex whose reference is on the
+                // SAME side has not crossed the surface from outside (the
+                // legitimate concave-interior placement class: a hull riding
+                // the valley floor has vertices behind the WALLS' planes too
+                // - the oracle silences those; the deep-spawn class silences
+                // as well - documented, the caller-responsibility caveat).
+                let ref_sd = v3_dot(v3_sub(ref_pt, sc.q), sc.n)
+                if ref_sd > 0.0f32 {
+                    out_pts[n_pts] = sc.q
+                    out_pens[n_pts] = -sd
+                    out_ns[n_pts] = sc.n
+                    out_feats[n_pts] = vi.to_u32()
+                    n_pts = n_pts + 1u64
+                }
+            }
+        }
+        vi = vi + 1u64
+    }
+    if n_pts == 0u64 { return .None }
+    // Dominant normal: the deepest point's winning normal (strict > keeps
+    // the FIRST/lowest vertex index on ties - deterministic).
+    let best_i = 0u64
+    let best_pen = out_pens[0u64]
+    let pi = 1u64
+    while pi < n_pts {
+        if out_pens[pi] > best_pen {
+            best_pen = out_pens[pi]
+            best_i = pi
+        }
+        pi = pi + 1u64
+    }
+    return .Some(TrimeshHullManifold { n_pts: n_pts, pts: out_pts, pens: out_pens, n: out_ns[best_i], feats: out_feats })
+}

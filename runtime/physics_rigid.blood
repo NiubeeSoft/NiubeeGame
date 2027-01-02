@@ -1358,6 +1358,45 @@ pub const RB_KIND_TRIMESH_BOX: u64 = 20u64
 /// - a quality-rung candidate (W5+), NOT a wiring defect.
 pub const RB_KIND_TRIMESH_CAPSULE: u64 = 21u64
 
+/// Contact-kind 22 (mesh-collision arc W3, R239): trimesh-static vs dynamic
+/// HULL - the mesh-collision pillar's fourth wired rung, COMPLETING the
+/// collision coverage for ALL dynamic shapes (sphere kind 19 + box kind 20 +
+/// capsule kind 21 + hull kind 22) against static trimeshes. Rides the
+/// kinds->2 BOX lane downstream EXACTLY like kinds 20/21 (the multi-point
+/// manifold shape): velocity phase-1 EXCLUDES it (the frozen single-point lane
+/// is sphere-only - and STRUCTURALLY unavailable for hull bodies anyway: its
+/// r_a = -n*radius lever is sphere-specific and a hull body's radius is 0),
+/// the block-normal sweep + friction pass GATHER it (kinds > 2 minus kind 11 -
+/// the generic predicate admits 22 with ZERO edits at the six routing sites,
+/// the W2 claim extended to the hull shape), rb_position_pass_box takes it as
+/// a STATIC partner (its dyn_partner list excludes 22 -> single-body push),
+/// and the warm cache ADMITS it like every other box kind (WARM admission -
+/// the spec §5.5 kind-12/13 shape, NOT kind 19's cold frozen lane). The kernel
+/// is the W3 penetrating-vertex enumeration (trimesh_vs_hull_contact: the
+/// hull's WORLD vertices against the trimesh surface, plane-signed depth, cap
+/// 4, strict pen > 0 - the W2 template generalized from fixed feature counts
+/// to N; the hull CENTROID (= body.pos under rigid_add_hull's centroid shift)
+/// is the reference oracle). N-FLIP AUDIT (the kind-15 trap class, spec §7 W3
+/// - RESOLVED: NO FLIP): kind 22 keeps the trimesh as the STATIC PARTNER and
+/// the hull as body a - the SAME role assignment as kinds 19/20/21 - and the
+/// kernel is TRIMESH-FIRST, so its n runs FROM the mesh TOWARD the hull =
+/// partner->body-a DIRECTLY (the kind-15 flip applied ONLY to the hull-first
+/// kernel reuse; see the kernel's banner for the full audit). Single normal
+/// per manifold (the deepest point's winning-triangle normal - the kinds-4/5/
+/// 14/17/20/21 contract). fid band 512 + t_idx - the SAME band as kinds 19/
+/// 20/21 (a body is sphere XOR box XOR capsule XOR hull, so the kinds never
+/// share a contact; the cache matches on (fid, kind) anyway - the B5 ground/
+/// static-126 precedent). Static material pair (the kinds 4/5/7/8/12/13
+/// convention): zero partner velocity/omega, w.static_restitution; pa0 = pb0 =
+/// b.pos (the kinds 12/13 dead-partner convention). Deterministic order:
+/// trimesh statics in insertion order, after the body's ground/statics
+/// contacts. Add-only v1: NO purge/remap-gate edit (the non-removable side
+/// table, the kind-17/19/20/21 precedent). ZERO solver arithmetic changes.
+/// DOCUMENTED kernel-contract limitations carried over from kinds 20/21: the
+/// per-feature winning-triangle approximation + the first-N-in-order cap-4 (a
+/// hull with more than 4 penetrating vertices supports on the first 4 in
+/// index order - the quality-rung candidate class, W5+).
+pub const RB_KIND_TRIMESH_HULL: u64 = 22u64
 /// One static convex-hull collider (the import<->physics mesh seam's
 /// game-visible record): an immutable hull plus its PRECOMPUTED world AABB
 /// (the broadphase gate and the CCD min-feature scan read the AABB; hull
@@ -3916,6 +3955,74 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>, gravity: Vec3 =
                         }
                     }
                     hs = hs + 1u64
+                }
+                // Mesh-collision arc W3 (R239): kind 22 (trimesh-static vs
+                // dynamic HULL - the mesh-collision pillar's fourth wired
+                // rung, COMPLETING the all-shapes story: sphere kind 19 + box
+                // kind 20 + capsule kind 21 + hull kind 22). Mirrors the
+                // kind-20 loop's SHAPE (the multi-point box-lane fill:
+                // rb_max_pen4 diagnostic pen, rb_fill_bias static-pair bias,
+                // rb_tangent_basis tangents, feats ride the kernel's per-point
+                // packs) against the kind-19/20/21 side table, but reuses the
+                // HOISTED world-frame hull copy (wh) + world AABB (hwa) above
+                // - the kind-15 transform runs ONCE per hull body per step and
+                // serves BOTH static families (the kind-15/18 lane's structure
+                // extended one rung). N-FLIP AUDIT (the kind-15 trap class,
+                // spec §7 W3 - RESOLVED: NO FLIP): kind 22 keeps the trimesh
+                // as the STATIC PARTNER and the hull as body a - the SAME role
+                // assignment as kinds 19/20/21 - and the kernel is TRIMESH-
+                // FIRST (the W2 signature shape), so its n runs FROM the mesh
+                // TOWARD the hull = partner->body-a = RbContact's every-kind
+                // convention DIRECTLY. The kind-15 flip applied ONLY because
+                // kind 15 REUSED a hull-first kernel; no hull-first kernel
+                // exists for trimesh collision, so the trap class is dissolved
+                // by construction (the kernel's banner carries the full audit;
+                // the build-lane inspection witness pins the no-flip contract
+                // end to end). Broadphase: the hoisted transformed world AABB
+                // vs the collider's cached AABB (strict aabb3_overlap - the
+                // kind-15/18 gate for the same body; separation on any axis is
+                // a sound reject, the kernel remains the exact authority behind
+                // the gate). Deterministic order: trimesh statics in insertion
+                // order, after the body's ground/statics contacts. Static
+                // material pair + dead-partner conventions: identical to the
+                // kind-20 lane (pa0 = pb0 = b.pos; the position pass reads pb0
+                // only for dyn-partner kinds, which exclude 22). The fid pins
+                // the SAME 512 + t_idx band as kinds 19/20/21 (disambiguated
+                // by kind - a body is sphere XOR box XOR capsule XOR hull).
+                // Add-only v1: NO purge/remap-gate edit (the non-removable
+                // side table, the kind-17/19/20/21 precedent). ZERO solver
+                // arithmetic changes (the six routing sites' generic predicates
+                // admit 22 with no edits - the W2 claim extended to the hull
+                // shape; the frozen sphere lane is UNREACHABLE for this kind:
+                // its r_a = -n*radius lever is sphere-specific and a hull
+                // body's radius is 0).
+                let tsi = 0u64
+                while tsi < w.trimesh_statics.len() {
+                    let tsr = w.trimesh_statics[tsi]
+                    if aabb3_overlap(hwa, tsr.aabb) {
+                        let mm = trimesh_vs_hull_contact(tsr, wh, b.pos)
+                        if mm is .Some(m) {
+                            let mp_pen = rb_max_pen4(m.pens, m.n_pts)
+                            if mp_pen > 0.0f32 {
+                                w.bodies[i].had_contact = true
+                                // Static material pair (the kinds 4/5/7/8/12/
+                                // 13/20 convention): zero partner velocity/
+                                // omega; pb0 is dead for a static kind (the
+                                // position pass reads it only for dyn-partner
+                                // kinds, which exclude 22). pa0 = pb0 = b.pos
+                                // (the kinds 12/13 dead-partner convention).
+                                // Tangents ride rb_tangent_basis (the kind-20/
+                                // 21 precedent - solver-invisible orientation).
+                                // Feats ride the kernel's per-point hull vertex
+                                // indices (TRIMESH_MP_FEAT_NONE in unused
+                                // slots).
+                                let tb = rb_tangent_basis(m.n)
+                                let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), b.pos, m.n, m.pts, m.n_pts, w.static_restitution)
+                                out.push(RbContact { a: i, b: 0u64, s: tsi, kind: RB_KIND_TRIMESH_HULL, n: m.n, pen: mp_pen, n_pts: m.n_pts, pts: m.pts, pens: m.pens, bias: bias, t1: tb.0, t2: tb.1, pa0: b.pos, pb0: b.pos, fid: i * 1024u64 + 512u64 + tsi, feat: m.feats })
+                            }
+                        }
+                    }
+                    tsi = tsi + 1u64
                 }
             }
         }
