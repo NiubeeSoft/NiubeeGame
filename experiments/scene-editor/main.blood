@@ -804,7 +804,7 @@ namespace scene.editor
 // highlights (start/mid/end lifecycle, cross-pane isolation, mid-play
 // exemption, determinism).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, Duplicate, SearchOpen, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimBlendEaseCycle, AnimBlendNudgeStart, AnimBlendNudgeDur, AnimBlendNudgeStartNeg, AnimBlendNudgeDurNeg, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, Duplicate, Copy, Paste, SearchOpen, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimBlendEaseCycle, AnimBlendNudgeStart, AnimBlendNudgeDur, AnimBlendNudgeStartNeg, AnimBlendNudgeDurNeg, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -1734,6 +1734,8 @@ fn se_op_name(op: u64) -> str {
     if op == niubee.runtime.SE_OP_DUPLICATE { return "duplicate" }
     if op == niubee.runtime.SE_OP_SEARCH { return "search" }
     if op == niubee.runtime.SE_OP_SEARCH_CLEAR { return "searchclear" }
+    if op == niubee.runtime.SE_OP_COPY { return "copy" }
+    if op == niubee.runtime.SE_OP_PASTE { return "paste" }
     if op == SE_APP_EDIT_OPEN_SEARCH { return "editopen-search" }
     if op == niubee.runtime.SE_OP_RENAME { return "rename" }
     if op == niubee.runtime.SE_OP_REPARENT { return "reparent" }
@@ -5354,6 +5356,19 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         // the inline search field. UNBOUND in the editing/hedit/lmode branches
         // (those modes own every key - the bo_edit witness shape).
         v.key(ui.KeyIn.Char { ch: 102 }, ui.Mods { ctrl: true }, .SearchOpen)
+        // Copy/paste clipboard (editor-interactivity increment 3): Ctrl+C (99 +
+        // the ctrl mod bit) copies the selected subtree, Ctrl+V (118 + the ctrl
+        // mod bit) pastes it under the selection's parent. Bare 'c'/'v' KEEP
+        // their anim-timeline bindings (AnimClipCycle / AnimKeyValOpen) -
+        // pkg/ui's matcher requires EXACT mods equality (step.blood's
+        // bound_owned_key_slot), and View.key derives the binding id from
+        // key.hash() + mods.hash(), so each ctrl arm registers as a DISTINCT
+        // binding beside the empty-mods arm (the Ctrl+D two-arm precedent, the
+        // '+'(43) shape - no double-fire: each event carries ONE (key, mods)
+        // pair). UNBOUND in the editing/hedit/lmode branches (those modes own
+        // every key - the bo_edit witness shape).
+        v.key(ui.KeyIn.Char { ch: 99 }, ui.Mods { ctrl: true }, .Copy)
+        v.key(ui.KeyIn.Char { ch: 118 }, ui.Mods { ctrl: true }, .Paste)
         v.key(ui.KeyIn.Enter, ui.Mods {}, .MenuEnter)
         v.key(ui.KeyIn.F { n: 2 }, ui.Mods {}, .EditOpenRename) // F2: rename field
         v.key(ui.KeyIn.F { n: 5 }, ui.Mods {}, .PlayToggle)    // F5: play/stop toggle
@@ -5858,6 +5873,22 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // witnessed end-to-end headlessly; the Duplicate act-queue precedent).
         .SearchOpen => {
             st_push_act(mut s, SE_APP_EDIT_OPEN_SEARCH, 0u64)
+        }
+        // Copy/paste clipboard (editor-interactivity increment 3): Ctrl+C /
+        // Ctrl+V queue through the packed FIFO into the same se_run_cmd
+        // dispatch the script hook uses (NOT the s.req slot - the headless
+        // `key 99 ctrl` / `key 118 ctrl` injection drains acts, so the
+        // bindings are witnessed end-to-end headlessly; the SearchOpen
+        // act-queue precedent). NO selection gate at the key (unlike
+        // Duplicate's payload gate): BOTH ops resolve the target at DISPATCH
+        // (copy refuses rc=1 without a selection; paste WITHOUT a selection is
+        // VALID - it lands at root level), so one handler set serves every
+        // path and the refusal marker stays witnessable for both.
+        .Copy => {
+            st_push_act(mut s, niubee.runtime.SE_OP_COPY, 0u64)
+        }
+        .Paste => {
+            st_push_act(mut s, niubee.runtime.SE_OP_PASTE, 0u64)
         }
         // 'a' opens the inline add-field instead of auto-naming (stage 2):
         // the committed ADD goes through se_run_cmd's edit-commit handler.

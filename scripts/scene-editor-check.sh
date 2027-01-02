@@ -16053,3 +16053,215 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cq_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK
 cmp "$WORK/CQ_CORE.first" "$WORK/runCqCore/CQ_CORE" || { echo "FAIL: scenario CQ re-run saved a divergent document"; exit 1; }
 cmp "$WORK/runCqCore/scene_editor.bmp" "$WORK/runCqCore2/scene_editor.bmp" || { echo "FAIL: scenario CQ BMP not deterministic across runs"; exit 1; }
 echo "scenario CQ green (hierarchy search/filter: the Godot Scene-dock filter convention on TWO converging surfaces - grammar 'search <word>'/'searchclear' and the Ctrl+F inline field (EditState SEARCH mode reusing the TYPE_CH machinery: live per-character filter mirroring, Enter commits-and-keeps, Escape cancels-and-clears, editclear refilters to show-all) - case-insensitive substring matching over the collapse-filtered displayed rows (se_filter_rows; collapse-first intersection, the empty query byte-neutral), navigation/click/scroll/reveal riding the ONE filtered row list, selection never corrupted (snap-recovery into the filtered set), persistent filter-active header tag, doc-untouched neutrality, parse-gate + mid-play reason=playing refusals, header-ink/row-ink pixel witnesses, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario CR (editor-interactivity increment 3): COPY/PASTE CLIPBOARD - the
+# Godot Ctrl+C/Ctrl+V convention on TWO converging surfaces: the script grammar
+# (`copy` / `paste`, no args - the target resolves from the session selection at
+# dispatch) and the keyboard bindings (Ctrl+C = Char{99}+ctrl, Ctrl+V =
+# Char{118}+ctrl - DISTINCT arms beside the bare-'c'/'v' anim-timeline bindings
+# via pkg/ui's exact-mods matcher, the Ctrl+D two-arm precedent). THE OPERATION:
+# copy captures the selected node's WHOLE subtree into the session clipboard
+# (READ-ONLY on the doc, selection never moves); paste lands the clipboard's
+# subtree under the CURRENT selection's parent as an APPENDED block (no
+# survivor index shifts), base+first-free-suffix names ("A" -> "A2"), internal
+# parents remapped, owned props duplicated onto the pasted owners, ONE undoable
+# snapshot step, selection following the PASTED ROOT. The clipboard PERSISTS
+# across paste cycles (each allocates the next free suffix) and survives undo
+# (history snapshots carry the doc, never the clipboard). SCOPE BOUNDARY
+# (deliberate, the duplicate boundary): animation clips / blends / additive
+# layers stay with the SOURCE - the paste starts clip-less.
+# WITNESSES:
+#   - CORE (cr_core, strict): seed Root/A/AChild/B + prop speed on A; copy A's
+#     subtree, select B, paste -> nodes=6 props=2; the saved doc carries "A2"
+#     under "Root" and "AChild2" under "A2" (the INTERNAL parent remapped)
+#     element-wise; UNDO restores the pre-document BYTE-FOR-BYTE and REDO
+#     reproduces the post-document byte-for-byte (the SNAP history shape; the
+#     final marker pins sel=-1 - undo's clamp cleared the stale selection and
+#     redo does not restore it, the se_sel_clamp contract);
+#   - CONVERGENCE (cr_key, strict): the Ctrl+C/Ctrl+V injection (`key 99 ctrl`
+#     + `key 118 ctrl` through the REAL EV_KEY routing -> v.key binding -> act
+#     queue -> dispatch) saves a document BYTE-IDENTICAL to the grammar run's -
+#     the two surfaces are ONE operation by construction; its final marker pins
+#     sel=4 (the pasted root - the key path ends ON the paste, no undo cycle);
+#   - MULTI-CYCLE (cr_multi, strict): copy once, paste TWICE -> "A2" then "A3"
+#     (the clipboard persists; each cycle allocates the next free suffix) and
+#     the second paste's child remaps to "AChild3" under "A3";
+#   - REFUSALS (cr_refuse, non-strict): `copy` on a FRESH session refuses rc=1
+#     (no selection - SE_NO_SEL rides the unknown-index gate); `paste` with an
+#     EMPTY clipboard refuses rc=1 (the gate precedes placement); the parse
+#     gates fail closed (extra arity on either word -> badline x3); the doc and
+#     the clipboard stay untouched (byte-identical vs cr_refbase);
+#   - PLAY LOCK (cr_playlock, non-strict): mid-play BOTH ops refuse
+#     reason=playing (the uniformity precedent - the duplicate/search clauses);
+#     the whole cycle leaves the doc byte-identical (the pre-play copy filled
+#     the clipboard without touching the doc);
+#   - PIXELS (cr_px): the selection accent (ACC blue) MOVES from row 1's band
+#     (A selected, control) to row 4's band (A2 selected, pasted - rows
+#     Root/A/AChild/B/A2/AChild2 put the pasted root at row index 4) - the tree
+#     really grew the paste and really selected it (countable per-band fills,
+#     the CP idiom's >50-present / ==0-absent thresholds);
+#   - TEETH (mutation targets, verified red-then-reverted): (1) the suffix
+#     policy - `let tries = 2u64` -> `1u64` in se_paste_subtree's PASS 1 gives
+#     the paste base+1 names ("A1"): the oracle suite's "A2" pins AND cr_core's
+#     fragments fail red; (2) drop SE_OP_PASTE from se_op_play_locked ->
+#     cr_playlock's refusal witness fails (the paste succeeds mid-play); (3)
+#     the paste-prop owner `n_old + pr.node` -> `n_old` lands every pasted prop
+#     on the FIRST pasted node: the oracle suite's multi-prop pins (the subtree
+#     test's props[3].node == 5 / hp-on-AChild2 witness) fail red;
+#     (4) the paste-root selection `s.selected = n_old` -> `SE_NO_SEL`: the
+#     cr_key final marker (sel=4) and the oracle sel pins fail red;
+#   - NEUTRALITY: additive by construction - the new opcodes fire ONLY on an
+#     explicit copy/paste/Ctrl+C/Ctrl+V trigger (no existing scenario carries
+#     one); the Ctrl+C/Ctrl+V arms are distinct (key, mods) binding pairs so
+#     the bare-'c'/'v' anim bindings keep their exact behavior; every other
+#     scenario's frames/docs stay byte-identical;
+#   - DETERMINISM: the cr_core rerun re-saves the document byte-identically
+#     AND the BMP byte-identically (the R166 same-script-rerun discipline;
+#     the save path is baked into the script, so the status-bar label stays
+#     identical at any WORK length).
+# ---------------------------------------------------------------
+cr_build() {
+    cat <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+add AChild A 0.5 1 0
+add B Root -1 2 0
+select 1
+setprop speed 4.5
+EOF
+}
+{ cr_build; echo "save CR_BASE"; } > "$WORK/cr_base.script"
+{ cr_build; echo "copy"; echo "select 3"; echo "paste"; echo "save CR_CORE"; echo "undo"; echo "save CR_UNDO"; echo "redo"; echo "save CR_REDO"; } > "$WORK/cr_core.script"
+{ cr_build; echo "key 99 ctrl"; echo "select 3"; echo "key 118 ctrl"; echo "save CR_KEY"; } > "$WORK/cr_key.script"
+{ cr_build; echo "copy"; echo "select 3"; echo "paste"; echo "paste"; echo "save CR_MULTI"; } > "$WORK/cr_multi.script"
+{ echo "new"; echo "copy"; echo "add Root _ 0 0 0"; echo "paste"; echo "copy x"; echo "copy 1"; echo "paste 0"; echo "save CR_REF"; } > "$WORK/cr_refuse.script"
+{ echo "new"; echo "add Root _ 0 0 0"; echo "save CR_REFBASE"; } > "$WORK/cr_refbase.script"
+{ cr_build; echo "copy"; echo "play"; echo "paste"; echo "copy"; echo "stop"; echo "save CR_PL"; } > "$WORK/cr_playlock.script"
+{ cr_build; echo "save CR_PX_BASE"; } > "$WORK/cr_px_base.script"
+{ cr_build; echo "copy"; echo "select 3"; echo "paste"; echo "save CR_PX"; } > "$WORK/cr_px.script"
+# Placeholder -> absolute path substitution (the scenario A idiom). ORDER
+# MATTERS: CR_PX_BASE BEFORE CR_PX (the prefix containment).
+sed -i '' "s|CR_PX_BASE|$WORK/runCrPxBase/CR_PX_BASE|" "$WORK/cr_px_base.script" 2>/dev/null || sed -i "s|CR_PX_BASE|$WORK/runCrPxBase/CR_PX_BASE|" "$WORK/cr_px_base.script"
+sed -i '' "s|CR_PX|$WORK/runCrPx/CR_PX|" "$WORK/cr_px.script" 2>/dev/null || sed -i "s|CR_PX|$WORK/runCrPx/CR_PX|" "$WORK/cr_px.script"
+sed -i '' "s|CR_BASE|$WORK/runCrBase/CR_BASE|" "$WORK/cr_base.script" 2>/dev/null || sed -i "s|CR_BASE|$WORK/runCrBase/CR_BASE|" "$WORK/cr_base.script"
+sed -i '' "s|CR_CORE|$WORK/runCrCore/CR_CORE|" "$WORK/cr_core.script" 2>/dev/null || sed -i "s|CR_CORE|$WORK/runCrCore/CR_CORE|" "$WORK/cr_core.script"
+sed -i '' "s|CR_UNDO|$WORK/runCrCore/CR_UNDO|" "$WORK/cr_core.script" 2>/dev/null || sed -i "s|CR_UNDO|$WORK/runCrCore/CR_UNDO|" "$WORK/cr_core.script"
+sed -i '' "s|CR_REDO|$WORK/runCrCore/CR_REDO|" "$WORK/cr_core.script" 2>/dev/null || sed -i "s|CR_REDO|$WORK/runCrCore/CR_REDO|" "$WORK/cr_core.script"
+sed -i '' "s|CR_KEY|$WORK/runCrKey/CR_KEY|" "$WORK/cr_key.script" 2>/dev/null || sed -i "s|CR_KEY|$WORK/runCrKey/CR_KEY|" "$WORK/cr_key.script"
+sed -i '' "s|CR_MULTI|$WORK/runCrMulti/CR_MULTI|" "$WORK/cr_multi.script" 2>/dev/null || sed -i "s|CR_MULTI|$WORK/runCrMulti/CR_MULTI|" "$WORK/cr_multi.script"
+sed -i '' "s|CR_REF|$WORK/runCrRefuse/CR_REF|" "$WORK/cr_refuse.script" 2>/dev/null || sed -i "s|CR_REF|$WORK/runCrRefuse/CR_REF|" "$WORK/cr_refuse.script"
+sed -i '' "s|CR_REFBASE|$WORK/runCrRefBase/CR_REFBASE|" "$WORK/cr_refbase.script" 2>/dev/null || sed -i "s|CR_REFBASE|$WORK/runCrRefBase/CR_REFBASE|" "$WORK/cr_refbase.script"
+sed -i '' "s|CR_PL|$WORK/runCrPlaylock/CR_PL|" "$WORK/cr_playlock.script" 2>/dev/null || sed -i "s|CR_PL|$WORK/runCrPlaylock/CR_PL|" "$WORK/cr_playlock.script"
+# All run dirs pre-created (the CK idiom): a missing OUT dir makes the app's
+# BMP dump fail with IoError under set -e (silent abort).
+mkdir -p "$WORK/runCrBase" "$WORK/runCrCore" "$WORK/runCrCore2" "$WORK/runCrKey" "$WORK/runCrMulti" "$WORK/runCrRefuse" "$WORK/runCrRefBase" "$WORK/runCrPlaylock" "$WORK/runCrPxBase" "$WORK/runCrPx"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cr_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCrBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/crb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cr_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCrCore" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/crc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cr_key.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCrKey" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/crk.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cr_multi.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCrMulti" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/crm.out" 2>&1
+# The refusal + play-lock runs are NON-STRICT (the J/BC idiom): the refusals
+# are the witnesses; strict mode would fail them by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cr_refuse.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCrRefuse" "$APP" > "$WORK/crr.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cr_refbase.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCrRefBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/crrb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cr_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCrPlaylock" "$APP" > "$WORK/crl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cr_px_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCrPxBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/crpb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cr_px.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCrPx" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/crp.out" 2>&1
+for f in crb crc crk crm crrb crpb crp; do
+    grep -q "^\[se\] checks green" "$WORK/$f.out" || { echo "FAIL: scenario CR $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se\] checks green" "$WORK/crr.out" || { echo "FAIL: scenario CR crr not green"; tail -5 "$WORK/crr.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/crl.out" || { echo "FAIL: scenario CR crl not green"; tail -5 "$WORK/crl.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# CORE: 15 ok lines (new + 4 adds + select + setprop + copy + select + paste +
+# save + undo + save + redo + save); the final marker pins sel=-1 (undo's clamp
+# cleared the stale selection; redo does not restore it).
+OKN=$(grep -c "^\[se\] ok line=" "$WORK/crc.out")
+[ "$OKN" = "15" ] || { echo "FAIL: scenario CR cr_core expected 15 ok lines, got $OKN"; exit 1; }
+grep -q "nodes=6 props=2 valid=true sel=-1" "$WORK/crc.out" || { echo "FAIL: scenario CR final marker missing (post-redo sel=-1?)"; exit 1; }
+grep -q '"name":"A2","parent":"Root"' "$WORK/runCrCore/CR_CORE" || { echo "FAIL: scenario CR paste root not persisted"; exit 1; }
+grep -q '"name":"AChild2","parent":"A2"' "$WORK/runCrCore/CR_CORE" || { echo "FAIL: scenario CR internal parent remap not persisted"; exit 1; }
+# The pasted prop landed on the PASTED owner (append-after-originals).
+SPD=$(grep -o '"key":"speed"' "$WORK/runCrCore/CR_CORE" | wc -l | tr -d ' ')
+[ "$SPD" = "2" ] || { echo "FAIL: scenario CR expected 2 speed props (source + paste), got $SPD"; exit 1; }
+cmp "$WORK/runCrCore/CR_UNDO" "$WORK/runCrBase/CR_BASE" || { echo "FAIL: scenario CR undo did not restore byte-exactly"; exit 1; }
+cmp "$WORK/runCrCore/CR_REDO" "$WORK/runCrCore/CR_CORE" || { echo "FAIL: scenario CR redo did not reproduce byte-exactly"; exit 1; }
+# CONVERGENCE: the Ctrl+C/Ctrl+V injection saves a document byte-identical to
+# the grammar run; its final marker pins sel=4 (the pasted root - the key path
+# ends ON the paste).
+cmp "$WORK/runCrKey/CR_KEY" "$WORK/runCrCore/CR_CORE" || { echo "FAIL: scenario CR key-binding doc diverged from grammar"; exit 1; }
+grep -q "nodes=6 props=2 valid=true sel=4" "$WORK/crk.out" || { echo "FAIL: scenario CR key-run final marker missing (pasted-root selection?)"; exit 1; }
+# MULTI-CYCLE: the clipboard persists - the second paste allocates the next
+# free suffix ("A3") and remaps its child ("AChild3" under "A3").
+grep -q '"name":"A2","parent":"Root"' "$WORK/runCrMulti/CR_MULTI" || { echo "FAIL: scenario CR multi first-paste fragment missing"; exit 1; }
+grep -q '"name":"A3","parent":"Root"' "$WORK/runCrMulti/CR_MULTI" || { echo "FAIL: scenario CR multi second-paste fragment missing"; exit 1; }
+grep -q '"name":"AChild3","parent":"A3"' "$WORK/runCrMulti/CR_MULTI" || { echo "FAIL: scenario CR multi child remap missing"; exit 1; }
+grep -q "nodes=8 props=3 valid=true sel=6" "$WORK/crm.out" || { echo "FAIL: scenario CR multi final marker missing"; exit 1; }
+# REFUSALS: the fresh-session copy (no selection) and the empty-clipboard paste
+# refuse rc=1; the three parse-gate forms fail closed as badline; the doc stays
+# byte-identical vs the refusal base.
+grep -q "refused line=1 op=copy rc=1" "$WORK/crr.out" || { echo "FAIL: scenario CR no-selection copy refusal missing"; exit 1; }
+grep -q "refused line=3 op=paste rc=1" "$WORK/crr.out" || { echo "FAIL: scenario CR empty-clipboard paste refusal missing"; exit 1; }
+BLN=$(grep -c "badline line=" "$WORK/crr.out")
+[ "$BLN" = "3" ] || { echo "FAIL: scenario CR expected 3 badline forms, got $BLN"; exit 1; }
+cmp "$WORK/runCrRefuse/CR_REF" "$WORK/runCrRefBase/CR_REFBASE" || { echo "FAIL: scenario CR refusal mutated the doc"; exit 1; }
+# PLAY LOCK: mid-play BOTH ops refuse reason=playing; the cycle leaves the doc
+# byte-identical (the pre-play copy touched nothing).
+grep -q "refused op=paste reason=playing" "$WORK/crl.out" || { echo "FAIL: scenario CR paste play-lock refusal missing"; exit 1; }
+grep -q "refused op=copy reason=playing" "$WORK/crl.out" || { echo "FAIL: scenario CR copy play-lock refusal missing"; exit 1; }
+cmp "$WORK/runCrPlaylock/CR_PL" "$WORK/runCrBase/CR_BASE" || { echo "FAIL: scenario CR play cycle mutated the doc"; exit 1; }
+# --- PIXEL WITNESSES (cr_px) ---
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-J capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+ACCENT = (60, 90, 160)     # tree selection accent (se_r_tree's ACC band)
+base = work + "/runCrPxBase/scene_editor.bmp"
+past = work + "/runCrPx/scene_editor.bmp"
+# TREE ACCENT MOVE: control selects A (row 1, band y 56..68); the paste run
+# selects A2 (row 4, band y 92..104 - rows Root/A/AChild/B/A2/AChild2 put the
+# pasted root at row index 4). The counts SWAP (the accent MOVES - the tree
+# really grew the paste and really selected it; the CP idiom's thresholds:
+# >50 present, ==0 absent). Geometry (the shipped constants): row r spans
+# y = 44+12r .. 56+12r (SE_TREE_ROWS_Y0=44, SE_TREE_ROW_H=12); x inside the
+# panel (6..278).
+b_row1 = count_color(base, *ACCENT, y0=56, y1=68, x0=6, x1=278)
+b_row4 = count_color(base, *ACCENT, y0=92, y1=104, x0=6, x1=278)
+p_row1 = count_color(past, *ACCENT, y0=56, y1=68, x0=6, x1=278)
+p_row4 = count_color(past, *ACCENT, y0=92, y1=104, x0=6, x1=278)
+print("cr tree accent px: ctrl(row1=%d,row4=%d) paste(row1=%d,row4=%d)" % (b_row1, b_row4, p_row1, p_row4))
+assert b_row1 > 50, "ctrl painted no accent on row 1 (control witness dead?)"
+assert b_row4 == 0, "ctrl painted accent on row 4 (%d px)" % b_row4
+assert p_row4 > 50, "paste run painted no accent on row 4 (paste-selection witness dead?)"
+assert p_row1 == 0, "paste run kept accent on row 1 (%d px - accent did not move?)" % p_row1
+PYEOF
+CRP_RC=$?
+set -e
+[ "$CRP_RC" = "0" ] || { echo "FAIL: scenario CR pixel probe"; exit 1; }
+# DETERMINISM: the cr_core rerun re-saves the document byte-identically AND
+# the BMP byte-identically (the R166 same-script-rerun discipline).
+cp "$WORK/runCrCore/CR_CORE" "$WORK/CR_CORE.first"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cr_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCrCore2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/crc2.out" 2>&1
+cmp "$WORK/CR_CORE.first" "$WORK/runCrCore/CR_CORE" || { echo "FAIL: scenario CR re-run saved a divergent document"; exit 1; }
+cmp "$WORK/runCrCore/scene_editor.bmp" "$WORK/runCrCore2/scene_editor.bmp" || { echo "FAIL: scenario CR BMP not deterministic across runs"; exit 1; }
+echo "scenario CR green (copy/paste clipboard: the Godot Ctrl+C/Ctrl+V convention on TWO converging surfaces - grammar 'copy'/'paste' and the Ctrl+C/Ctrl+V keyboard bindings (distinct ctrl-mod arms beside the bare-c/v anim bindings via the exact-mods matcher) - whole-subtree capture into the session clipboard (read-only, selection frozen), paste under the current selection's parent as an appended block (no survivor shifts), base+first-free-suffix names, internal parents remapped, props duplicated onto the pasted owners, clipboard persisting across cycles + surviving undo, ONE undoable snapshot step (undo byte-exact / redo byte-exact), pasted-root selection, no-selection + empty-clipboard + parse-gate refusals doc-untouched, mid-play reason=playing lock on BOTH ops, accent-move pixel witness (row 1 -> row 4), convergence byte-identical across surfaces, deterministic)"

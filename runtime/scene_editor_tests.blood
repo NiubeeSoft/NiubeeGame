@@ -50,10 +50,17 @@ struct ShProp {
 struct Shadow {
     nodes: Vec<ShNode>
     props: Vec<ShProp>
+    /// Clipboard buffer (editor-interactivity increment 3): the captured
+    /// subtree in ASCENDING array order (positions included) + the props
+    /// owned by captured members (owner = captured NAME). Name-keyed like the
+    /// rest of the shadow - the structural difference from the core's
+    /// capture-local-index carrier is the point.
+    clip_nodes: Vec<ShNode>
+    clip_props: Vec<ShProp>
 }
 
 fn se_t_sh_new() -> Shadow {
-    return Shadow { nodes: Vec.new<ShNode>(), props: Vec.new<ShProp>() }
+    return Shadow { nodes: Vec.new<ShNode>(), props: Vec.new<ShProp>(), clip_nodes: Vec.new<ShNode>(), clip_props: Vec.new<ShProp>() }
 }
 
 fn sh_find(sh: Shadow, name: str) -> i64 {
@@ -297,6 +304,104 @@ fn sh_apply(mut sh: Shadow, op: str, a: str, b: str, num: f32, py: f32, pz: f32,
         while di < dup.len() { sh.props.push(dup[di].clone()); di = di + 1u64 }
         return true
     }
+    if op == "copy" {
+        // Clipboard capture (editor-interactivity increment 3): the shadow's
+        // independent restatement of se_copy_subtree - name-keyed subtree
+        // closure over the SELECTION (the core resolves the session's own
+        // selection; the shadow receives it as an argument), members kept in
+        // ASCENDING array order, owned props keyed by owner NAME (the
+        // structural difference from the core's capture-local indices is the
+        // point). READ-ONLY: the node/prop tables never move.
+        if sel < 0i64 { return false }
+        let idx = sel.to_u64()
+        if idx >= sh.nodes.len() { return false }
+        let gone = se_t_subtree_names(sh, idx)
+        let cn = Vec.new<ShNode>()
+        let i = 0u64
+        while i < sh.nodes.len() {
+            if se_t_str_in(gone, sh.nodes[i].name.clone()) { cn.push(sh.nodes[i].clone()) }
+            i = i + 1u64
+        }
+        let kp = Vec.new<ShProp>()
+        let p = 0u64
+        while p < sh.props.len() {
+            if se_t_str_in(gone, sh.props[p].owner.clone()) { kp.push(sh.props[p].clone()) }
+            p = p + 1u64
+        }
+        sh.clip_nodes = cn
+        sh.clip_props = kp
+        return true
+    }
+    if op == "paste" {
+        // Clipboard paste (editor-interactivity increment 3): the shadow's
+        // independent restatement of se_paste_subtree - the captured subtree
+        // APPENDS at the END of the table under the SELECTION's parent
+        // (name-keyed; no selection: root level), base+first-free-suffix
+        // allocation over ALL names PLUS the allocations so far, internal
+        // parents remapped through the clip's own member names, owned props
+        // re-keyed onto the allocated owners (appended after the originals -
+        // the core's append order by construction). Built BEFORE any table
+        // mutation (the fail-closed shape stays atomic).
+        if sh.clip_nodes.len() == 0u64 { return false }
+        let k = sh.clip_nodes.len()
+        let par = ""
+        if sel >= 0i64 && sel.to_u64() < sh.nodes.len() { par = sh.nodes[sel.to_u64()].parent.clone() }
+        if par.len() > 0u64 && sh_find(sh, par.clone()) < 0i64 { return false }
+        let used = Vec.new<str>()
+        let ui = 0u64
+        while ui < sh.nodes.len() { used.push(sh.nodes[ui].name.clone()); ui = ui + 1u64 }
+        let alloc = Vec.new<str>()
+        let ai = 0u64
+        while ai < k {
+            let base = sh.clip_nodes[ai].name.clone()
+            let tries = 2u64
+            let cand = base.clone()
+            std.text.push_u64(mut cand, tries)
+            while se_t_str_in(used, cand.clone()) {
+                tries = tries + 1u64
+                cand = base.clone()
+                std.text.push_u64(mut cand, tries)
+            }
+            used.push(cand.clone())
+            alloc.push(cand)
+            ai = ai + 1u64
+        }
+        let newn = Vec.new<ShNode>()
+        let ci = 0u64
+        while ci < k {
+            let src = sh.clip_nodes[ci].clone()
+            let np = par.clone()
+            if ci != 0u64 {
+                let found = false
+                let pi = 0u64
+                while pi < k {
+                    if sh.clip_nodes[pi].name == src.parent { np = alloc[pi].clone(); found = true }
+                    pi = pi + 1u64
+                }
+                if !found { return false }
+            }
+            newn.push(ShNode { name: alloc[ci].clone(), parent: np, px: src.px, py: src.py, pz: src.pz })
+            ci = ci + 1u64
+        }
+        let newp = Vec.new<ShProp>()
+        let pi = 0u64
+        while pi < sh.clip_props.len() {
+            let pr = sh.clip_props[pi].clone()
+            let won = ""
+            let j = 0u64
+            while j < k {
+                if sh.clip_nodes[j].name == pr.owner { won = alloc[j].clone() }
+                j = j + 1u64
+            }
+            newp.push(ShProp { owner: won, key: pr.key.clone(), value: pr.value })
+            pi = pi + 1u64
+        }
+        let ni = 0u64
+        while ni < newn.len() { sh.nodes.push(newn[ni].clone()); ni = ni + 1u64 }
+        let nj = 0u64
+        while nj < newp.len() { sh.props.push(newp[nj].clone()); nj = nj + 1u64 }
+        return true
+    }
     if op == "rename" {
         let idx = num.to_u64()
         if idx >= sh.nodes.len() { return false }
@@ -420,6 +525,9 @@ fn se_t_step(move s: EditorSession, move sh: Shadow, sel: i64, line: str, op: st
             sel_name_pre = ssh.nodes[sel.to_u64()].name.clone()
         }
     }
+    // Pre-mutation length (the paste selection mirror reads it: append
+    // placement puts the pasted root at exactly this index).
+    let pre_len = ssh.nodes.len()
     let rc = se_apply(mut ss, cmd)
     let ok = sh_apply(mut ssh, op, a, b, num, py, pz, sel)
     assert ok == expect_ok
@@ -445,6 +553,12 @@ fn se_t_step(move s: EditorSession, move sh: Shadow, sel: i64, line: str, op: st
             // Part 56: the copy root lands at idx+1 (the splice adjacency);
             // selection follows it (the se_add select-the-new-node convention).
             nsel = num.to_i64() + 1i64
+        } else if op == "paste" {
+            // Increment 3: append placement - the pasted root is the block's
+            // FIRST node at the END of the table (index = pre-mutation length);
+            // selection follows it (the duplicate/se_add convention). Copy
+            // leaves the selection untouched (the default nsel = sel stands).
+            nsel = pre_len.to_i64()
         }
     }
     // The core clamps selection after structural changes; keep both honest.
@@ -11100,5 +11214,296 @@ test "scene-editor: duplicate leaves animation clips with the SOURCE (scope boun
     assert s.doc.blends.len() == 0u64
     assert s.doc.addlayers.len() == 0u64
     // The document stays instantiable (si_validate clean).
+    assert se_valid(s.doc)
+}
+
+// ------------------------------------------------- Copy/paste clipboard (increment 3) ---
+// The editor-interactivity pillar's THIRD increment: se_copy_subtree +
+// se_paste_subtree through the FULL pipeline (se_parse_command -> se_apply),
+// compared against the shadow model's independent restatement (sh_apply's
+// "copy"/"paste" branches), with the undo/redo byte-exact round trip, the
+// refusal battery, the cross-cycle name-allocation policy, the full-field
+// clone, the stale-clipboard self-containment and the animation scope
+// boundary all pinned element-wise (never folded).
+
+test "scene-editor: copy/paste leaf - shadow agreement, field clone, prop duplication, paste-root selection" {
+    let s = se_new()
+    let sh = se_t_sh_new()
+    let (s, sh, sel) = se_t_step(s, sh, -1i64, "add Root _ 0 0 0", "add", "Root", "_", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add A Root 1 0 0", "add", "A", "Root", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add B Root -1 2 0", "add", "B", "Root", -1.0f32, 2.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "select 1", "select", "", "", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "setprop speed 4.5", "setprop", "speed", "", 4.5f32, 0.0f32, 0.0f32, true)
+    // COPY captures A's subtree - READ-ONLY on the document (byte-identical
+    // save text) and the selection NEVER moves (the duplicate contrast:
+    // duplicate moved it because it CREATED a node).
+    let pre_copy = se_save_text(s)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "copy", "copy", "", "", 0.0f32, 0.0f32, 0.0f32, true)
+    assert se_save_text(s) == pre_copy
+    assert sel == 1i64
+    assert s.clip.src == "A"
+    assert s.clip.nodes.len() == 1u64
+    assert s.clip.props.len() == 1u64
+    // PASTE lands under B's parent (Root) as a sibling: append placement,
+    // base+first-free-suffix name, selection follows the pasted root.
+    let (s, sh, sel) = se_t_step(s, sh, sel, "select 2", "select", "", "", 2.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "paste", "paste", "", "", 0.0f32, 0.0f32, 0.0f32, true)
+    assert s.doc.nodes.len() == 4u64
+    assert s.doc.nodes[3].name == "A2"
+    assert s.doc.nodes[3].parent == "Root"
+    assert s.doc.nodes[3].px == 1.0f32
+    assert s.doc.nodes[3].py == 0.0f32
+    assert s.doc.nodes[3].pz == 0.0f32
+    assert sel == 3i64
+    assert s.selected == 3u64
+    // The prop duplicated onto the PASTED owner (append-after-originals).
+    assert s.doc.props.len() == 2u64
+    assert s.doc.props[0].node == 1u64
+    assert s.doc.props[0].key == "speed"
+    assert s.doc.props[0].value == 4.5f32
+    assert s.doc.props[1].node == 3u64
+    assert s.doc.props[1].key == "speed"
+    assert s.doc.props[1].value == 4.5f32
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: copy/paste subtree - internal parents remapped, append placement, no survivor shift" {
+    let s = se_new()
+    let sh = se_t_sh_new()
+    let (s, sh, sel) = se_t_step(s, sh, -1i64, "add Root _ 0 0 0", "add", "Root", "_", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add A Root 1 0 0", "add", "A", "Root", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add AChild A 0.5 1 0", "add", "AChild", "A", 0.5f32, 1.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add B Root -1 2 0", "add", "B", "Root", -1.0f32, 2.0f32, 0.0f32, true)
+    // TWO member props (speed on A, hp on AChild): the multi-prop capture/
+    // paste witness - each owned prop must land on ITS member's pasted owner
+    // (the capture-local index -> n_old + local remap; a flat n_old would pile
+    // them all on the first pasted node).
+    let (s, sh, sel) = se_t_step(s, sh, sel, "select 1", "select", "", "", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "setprop speed 4.5", "setprop", "speed", "", 4.5f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "select 2", "select", "", "", 2.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "setprop hp 7", "setprop", "hp", "", 7.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "select 1", "select", "", "", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "copy", "copy", "", "", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "select 3", "select", "", "", 3.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "paste", "paste", "", "", 0.0f32, 0.0f32, 0.0f32, true)
+    // Array order: [Root, A, AChild, B, A2, AChild2] - the block APPENDS at
+    // the end; NO survivor index shifts (the duplicate splice's old2new map is
+    // NOT needed here); the originals keep their indices AND fields.
+    assert s.doc.nodes.len() == 6u64
+    assert s.doc.nodes[0].name == "Root"
+    assert s.doc.nodes[1].name == "A"
+    assert s.doc.nodes[2].name == "AChild"
+    assert s.doc.nodes[2].parent == "A"
+    assert s.doc.nodes[3].name == "B"
+    assert s.doc.nodes[4].name == "A2"
+    assert s.doc.nodes[4].parent == "Root"
+    assert s.doc.nodes[5].name == "AChild2"
+    assert s.doc.nodes[5].parent == "A2" // the INTERNAL parent remapped
+    assert s.doc.nodes[5].px == 0.5f32
+    assert s.doc.nodes[5].py == 1.0f32
+    assert sel == 4i64
+    // Tree order (pre-order walk): Root / A / AChild / B / A2 / AChild2 -
+    // the pasted subtree sits as the LAST child of the target parent.
+    let rows = se_tree_rows(s.doc)
+    assert rows.len() == 6u64
+    assert rows[0].node == 0u64
+    assert rows[1].node == 1u64
+    assert rows[2].node == 2u64
+    assert rows[3].node == 3u64
+    assert rows[4].node == 4u64
+    assert rows[5].node == 5u64
+    // Props: [speed@A, hp@AChild] originals + [speed@A2, hp@AChild2] pasted
+    // (append-after-originals; EACH prop on its own member's pasted owner).
+    assert s.doc.props.len() == 4u64
+    assert s.doc.props[2].node == 4u64
+    assert s.doc.props[2].key == "speed"
+    assert s.doc.props[2].value == 4.5f32
+    assert s.doc.props[3].node == 5u64
+    assert s.doc.props[3].key == "hp"
+    assert s.doc.props[3].value == 7.0f32
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: paste name allocation skips taken names and persists across cycles" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A2".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s, 1u64)
+    assert se_copy_subtree(mut s, 1u64)
+    // "A2" is TAKEN by an existing node: the first paste must skip to "A3".
+    assert se_paste_subtree(mut s)
+    assert s.doc.nodes[3].name == "A3"
+    assert s.doc.nodes[3].parent == "Root"
+    // The clipboard PERSISTS: a second paste allocates the next free suffix.
+    assert se_paste_subtree(mut s)
+    assert s.doc.nodes[4].name == "A4"
+    assert s.doc.nodes[4].parent == "Root"
+    assert s.doc.nodes.len() == 5u64
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: copy/paste refusal forms - empty clipboard and no-selection refuse doc-untouched; parse gates fail closed" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let base = se_save_text(s)
+    // Empty clipboard: paste refuses, document byte-identical.
+    assert !se_paste_subtree(mut s)
+    assert se_save_text(s) == base
+    // No selection: copy refuses (SE_NO_SEL rides the unknown-index gate).
+    assert !se_copy_subtree(mut s, SE_NO_SEL)
+    assert !se_copy_subtree(mut s, 999u64)
+    assert se_save_text(s) == base
+    // Grammar path: `copy` without a selection refuses through se_apply. The
+    // no-selection state needs a FRESH session - `add` SELECTS the new node
+    // (the R231 wire fact), so the seeded session above always carries a
+    // selection; se_new's selection is SE_NO_SEL.
+    let s0 = se_new()
+    let cmd = se_parse_command("copy") ?? se_cmd_new()
+    assert se_apply(mut s0, cmd) == SE_REFUSED
+    assert s0.clip.nodes.len() == 0u64 // the refusal left the clipboard empty
+    assert se_save_text(s) == base
+    // Parse gates fail closed (None -> the dispatcher reports SE_BADLINE):
+    // any extra token on either word.
+    assert se_parse_command("copy x").is_none()
+    assert se_parse_command("copy 1").is_none()
+    assert se_parse_command("paste 0").is_none()
+    assert se_parse_command("paste x y").is_none()
+    // The well-formed forms parse (no args - the target resolves at dispatch).
+    let okc = se_parse_command("copy")
+    assert okc.is_some()
+    let okp = se_parse_command("paste")
+    assert okp.is_some()
+    assert se_save_text(s) == base
+}
+
+test "scene-editor: copy/paste undo/redo byte-exact round trip + clipboard survives undo + determinism" {
+    // Seed: Root(0) / A(1) / AChild(2) / prop speed=2.5 on A.
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "AChild".clone(), "A".clone(), 0.5f32, 1.0f32, 0.0f32)
+    assert se_select(mut s, 1u64)
+    assert se_set_prop(mut s, "speed".clone(), 2.5f32)
+    assert se_copy_subtree(mut s, 1u64)
+    let pre = se_save_text(s)
+    assert se_paste_subtree(mut s)
+    let post = se_save_text(s)
+    assert post != pre
+    // Undo restores the pre-document BYTE-FOR-BYTE (one SNAP entry); redo
+    // reproduces the post-document byte-for-byte.
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    assert se_redo(mut s)
+    assert se_save_text(s) == post
+    // The clipboard is NOT part of the snapshot: it survives undo, so a fresh
+    // paste re-lands the SAME subtree. Undo restores the doc then clamps the
+    // selection (the pasted root no longer exists -> SE_NO_SEL), so re-select
+    // the source first: the paste resolves the SIBLING placement again and is
+    // byte-identical to `post` via a NEW snapshot entry.
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    assert s.selected == SE_NO_SEL // the clamp cleared the stale selection
+    assert se_select(mut s, 1u64)
+    assert se_paste_subtree(mut s)
+    assert s.doc.nodes[3].name == "A2"
+    assert s.doc.nodes[3].parent == "Root"
+    assert se_save_text(s) == post
+    // Determinism: the same sequence from scratch yields identical text.
+    let s2 = se_new()
+    assert se_add(mut s2, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "AChild".clone(), "A".clone(), 0.5f32, 1.0f32, 0.0f32)
+    assert se_select(mut s2, 1u64)
+    assert se_set_prop(mut s2, "speed".clone(), 2.5f32)
+    assert se_copy_subtree(mut s2, 1u64)
+    assert se_paste_subtree(mut s2)
+    assert se_save_text(s2) == post
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: copy/paste clones EVERY SiNode field verbatim (body, quaternion, lifecycle, mesh)" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "N".clone(), "Root".clone(), 1.5f32, -2.25f32, 3.0f32)
+    // Distinctive values on EVERY field the clipboard must carry over (direct
+    // table writes - the editor's field surface does not expose every SiNode
+    // field, and the clone must be verbatim regardless).
+    let src = SiNode { name: "N".clone(), parent: "Root".clone(), px: 1.5f32, py: -2.25f32, pz: 3.0f32, qx: 0.0f32, qy: 0.70710678f32, qz: 0.0f32, qw: 0.70710678f32, has_body: true, body_half: 0.25f32, body_grav: 0.5f32, body_trigger: true, lc_flags: 3u64, mesh: 0i64 }
+    s.doc.nodes[1] = src
+    assert se_select(mut s, 1u64)
+    assert se_copy_subtree(mut s, 1u64)
+    assert se_paste_subtree(mut s)
+    let cp = s.doc.nodes[2].clone()
+    assert cp.name == "N2"
+    assert cp.parent == "Root"
+    assert cp.px == 1.5f32
+    assert cp.py == -2.25f32
+    assert cp.pz == 3.0f32
+    assert cp.qx == 0.0f32
+    assert cp.qy == 0.70710678f32
+    assert cp.qz == 0.0f32
+    assert cp.qw == 0.70710678f32
+    assert cp.has_body == true
+    assert cp.body_half == 0.25f32
+    assert cp.body_grav == 0.5f32
+    assert cp.body_trigger == true
+    assert cp.lc_flags == 3u64
+    assert cp.mesh == 0i64
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: paste leaves animation clips with the SOURCE (scope boundary) - doc stays valid" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "N".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "spin".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "N".clone(), "spin".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "N".clone(), "spin".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_select(mut s, 1u64)
+    assert se_copy_subtree(mut s, 1u64)
+    assert se_paste_subtree(mut s)
+    // The clip list is UNCHANGED: one clip, still owned by "N" (the pasted
+    // "N2" starts clip-less - the documented scope boundary; name-keyed
+    // targeting means no repair pass is needed).
+    assert s.doc.anims.len() == 1u64
+    assert s.doc.anims[0].node == "N"
+    assert s.doc.nodes[2].name == "N2"
+    assert s.doc.blends.len() == 0u64
+    assert s.doc.addlayers.len() == 0u64
+    // The document stays instantiable (si_validate clean).
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: stale clipboard survives source removal and se_reset (self-contained session memory)" {
+    // Seed: Root(0) / A(1) / AChild(2). Copy A's subtree, then REMOVE the
+    // source subtree - the clipboard is self-contained, so the paste still
+    // lands (the selection cleared with the removed subtree, so the paste
+    // resolves to ROOT level).
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "AChild".clone(), "A".clone(), 0.5f32, 1.0f32, 0.0f32)
+    assert se_select(mut s, 1u64)
+    assert se_copy_subtree(mut s, 1u64)
+    assert se_remove_subtree(mut s, 1u64)
+    assert s.selected == SE_NO_SEL // the selection lay inside the removed subtree
+    assert se_paste_subtree(mut s)
+    assert s.doc.nodes.len() == 3u64
+    assert s.doc.nodes[1].name == "A2"
+    assert s.doc.nodes[1].parent == "" // root level (no selection at paste)
+    assert s.doc.nodes[2].name == "AChild2"
+    assert s.doc.nodes[2].parent == "A2"
+    assert se_valid(s.doc)
+    // se_reset survival: `new` clears the document but NOT the clipboard (the
+    // OS-clipboard mental model - session memory outlives document switches).
+    se_reset(mut s)
+    assert s.doc.nodes.len() == 0u64
+    assert s.clip.nodes.len() == 2u64
+    assert se_add(mut s, "R2".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_paste_subtree(mut s)
+    assert s.doc.nodes.len() == 3u64
+    assert s.doc.nodes[1].name == "A2"
+    assert s.doc.nodes[1].parent == ""
     assert se_valid(s.doc)
 }

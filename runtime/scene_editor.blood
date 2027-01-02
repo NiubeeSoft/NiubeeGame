@@ -434,6 +434,41 @@ pub const SE_OP_DUPLICATE: u64 = 47u64
 /// candidate).
 pub const SE_OP_SEARCH: u64 = 48u64
 pub const SE_OP_SEARCH_CLEAR: u64 = 49u64
+/// Copy/paste clipboard opcodes (editor-interactivity increment 3): the Godot
+/// Ctrl+C/Ctrl+V convention. `copy` CAPTURES the selected node's WHOLE subtree
+/// into the session clipboard (READ-ONLY on the document: no mutation, no
+/// history entry, no dirty flag; selection never moves); `paste` lands the
+/// clipboard's subtree under the CURRENT selection's parent - the paste becomes
+/// the selection's SIBLING (no selection: root level). Both are PURE session
+/// ops dispatched by se_apply like duplicate (the clipboard lives IN the
+/// loop-owned EditorSession, so scripted grammar and keyboard converge on ONE
+/// core surface). Design decisions (the opcode header carries the full spec):
+///   - COPY captures subtree + owned props (consistent with duplicate's whole-
+///     subtree domain; there is no multi-select, so selection == the copy set);
+///   - the clipboard is an IN-MEMORY self-contained structure (SeClipboard:
+///     verbatim SiNode copies + capture-local-indexed props), NOT a serialized
+///     fragment - paste needs the STRUCTURE, and self-containment makes a stale
+///     clipboard (source deleted/renamed after copy) still paste safely;
+///   - PASTE appends the block at the END of the node table: the forward-
+///     reference constraint (parents precede children) holds by construction
+///     and NO survivor index shifts (the prop table needs no repair);
+///   - NAME ALLOCATION reuses duplicate's PASS-1 policy: base + first-free
+///     numeric suffix over every existing name PLUS the allocations made so far
+///     ("A" -> "A2"); the clipboard PERSISTS across pastes (each cycle allocates
+///     the next free suffix) and survives undo (history snapshots carry the doc,
+///     never the clipboard) and se_reset (new/open - the OS-clipboard mental
+///     model); session-scoped (the search/filter scope boundary), cleared only
+///     by process exit;
+///   - SCOPE BOUNDARY (deliberate, the duplicate boundary): animation clips /
+///     blends / additive layers are NAME-keyed and stay with the SOURCE - the
+///     paste starts clip-less;
+///   - ONE snapshot history entry per paste (undo restores the pre-document
+///     byte-for-byte); selection follows the PASTED ROOT (the duplicate/se_add
+///     convention); refusal forms: empty clipboard (paste), unknown index
+///     including SE_NO_SEL (copy), history capacity, unresolvable member parent
+///     or target parent (fail-closed on a corrupt document). Nothing else.
+pub const SE_OP_COPY: u64 = 50u64
+pub const SE_OP_PASTE: u64 = 51u64
 /// Curve-view DISPLAY sentinel (Arc D deepening part 11): the owning key
 /// carries handles, so its segment samples through the cubic-Bezier lane and
 /// paints in the handle hue. DISPLAY-ONLY - never stored in documents:
@@ -641,6 +676,17 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
     if op == "searchclear" {
         if toks.len() != 1u64 { return .None }
         c.op = SE_OP_SEARCH_CLEAR
+        return .Some(c)
+    }
+    // Copy/paste clipboard grammar (editor-interactivity increment 3): both
+    // take NO args - the target resolves from the session selection at
+    // DISPATCH (copy: the selected node; paste: the selection's parent, root
+    // level when nothing is selected). Exact 1-token arity, fail-closed (any
+    // extra token yields None -> the dispatcher reports SE_BADLINE untouched -
+    // the duplicate/search form's shape).
+    if op == "copy" || op == "paste" {
+        if toks.len() != 1u64 { return .None }
+        c.op = if op == "copy" { SE_OP_COPY } else { SE_OP_PASTE }
         return .Some(c)
     }
     // Play-mode grammar (Arc D play-in-editor): play/stop take no args;
@@ -1191,20 +1237,52 @@ pub fn se_journal(h: SeHistory) -> str {
 
 // ------------------------------------------------- Session ---
 
+/// Clipboard buffer (editor-interactivity increment 3): the captured-subtree
+/// carrier for copy/paste. IN-MEMORY by design (the alternative - a serialized
+/// fragment through si_save - would need a synthetic SceneDoc plus a schema
+/// round trip, and the paste applier needs the STRUCTURE, not the text).
+/// Members sit in ASCENDING source-array order (the document's parent-precedes-
+/// child invariant puts the root at nodes[0]); props carry CAPTURE-LOCAL owner
+/// indices (position in `nodes`). SELF-CONTAINED: every copied field is verbatim,
+/// so a stale clipboard (source deleted/renamed after copy) still pastes - name
+/// allocation resolves against the CURRENT document at paste time. Session-
+/// scoped (the search/filter scope boundary): lives in the loop-owned
+/// EditorSession, never persisted, survives undo and se_reset (new/open),
+/// cleared only by process exit. Transient - NOT part of any snapshot/history.
+pub struct SeClipboard {
+    /// Captured subtree members, ascending source-array order (root first).
+    pub nodes: Vec<SiNode>
+    /// Props owned by captured members; `node` is the CAPTURE-LOCAL index
+    /// (position in `nodes`), remapped onto the pasted indices at paste time.
+    pub props: Vec<SiProp>
+    /// The captured ROOT's original name (status/witness metadata only; paste
+    /// re-resolves placement from the CURRENT selection, never from this).
+    pub src: str
+}
+
+pub fn se_clip_empty() -> SeClipboard {
+    return SeClipboard { nodes: Vec.new<SiNode>(), props: Vec.new<SiProp>(), src: "".clone() }
+}
+
 /// The editor session: document + linear history + selection + file path +
-/// dirty flag. Selection is UI state and deliberately NOT undoable (like
-/// mainstream editors); everything that mutates the document is.
+/// dirty flag + clipboard. Selection is UI state and deliberately NOT undoable
+/// (like mainstream editors); everything that mutates the document is. The
+/// clipboard (increment 3) joins as session memory: NOT undoable (history
+/// snapshots carry the doc only), NOT persisted, reset only by a fresh session.
 pub struct EditorSession {
     pub doc: SceneDoc
     pub hist: SeHistory
     pub selected: u64
+    /// Clipboard buffer (editor-interactivity increment 3): the copy/paste
+    /// carrier. Session memory - see SeClipboard's contract above.
+    pub clip: SeClipboard
     /// Current file path ("" = never saved); owned by the app glue.
     pub path: str
     pub dirty: bool
 }
 
 pub fn se_new() -> EditorSession {
-    EditorSession { doc: si_doc_new(), hist: se_hist_new(), selected: SE_NO_SEL, path: "", dirty: false }
+    EditorSession { doc: si_doc_new(), hist: se_hist_new(), selected: SE_NO_SEL, clip: se_clip_empty(), path: "", dirty: false }
 }
 
 /// Open a document from JSON text of ANY known schema version (migration
@@ -1214,7 +1292,7 @@ pub fn se_open_text(text: str) -> Option<EditorSession> {
     if d_opt is .None { return .None }
     let d = si_doc_new()
     if d_opt is .Some(v) { d = v }
-    return .Some(EditorSession { doc: d, hist: se_hist_new(), selected: SE_NO_SEL, path: "", dirty: false })
+    return .Some(EditorSession { doc: d, hist: se_hist_new(), selected: SE_NO_SEL, clip: se_clip_empty(), path: "", dirty: false })
 }
 
 /// Serialize the session document (si_save form).
@@ -2180,6 +2258,178 @@ pub fn se_duplicate_subtree(mut s: EditorSession, idx: u64) -> bool {
     // Selection follows the COPY ROOT (members[0] == idx spliced at idx+1 -
     // the se_add select-the-new-node convention).
     s.selected = idx + 1u64
+    s.dirty = true
+    return true
+}
+
+/// Capture the node AT idx together with its whole subtree into the session
+/// clipboard (editor-interactivity increment 3, the Godot copy convention -
+/// the se_duplicate_subtree domain minus the splice). READ-ONLY on the
+/// document: no mutation, no history entry, no dirty flag (the se_select
+/// family contract); selection NEVER moves (duplicate moved it because it
+/// CREATED a node; copy creates nothing). Refusal forms: unknown index
+/// (SE_NO_SEL rides the same gate - it is out of range). The capture mirrors
+/// duplicate's PASS-1 domain exactly: members in ascending array order (the
+/// parent-precedes-child invariant puts the root first), every SiNode field
+/// verbatim, owned props keyed by CAPTURE-LOCAL index. Animation clips /
+/// blends / additive layers are NAME-keyed and stay with the SOURCE (the
+/// duplicate scope boundary - the clipboard carries the same clip-less copy).
+pub fn se_copy_subtree(mut s: EditorSession, idx: u64) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    let sub = se_subtree_indices(s.doc, idx)
+    // Members in ASCENDING array order (the clipboard keeps the source's
+    // relative order; the root lands at position 0 by the ordering invariant).
+    let n_old = s.doc.nodes.len()
+    let members = Vec.new<u64>()
+    let mi = 0u64
+    while mi < n_old {
+        if se_idx_in(sub, mi) { members.push(mi) }
+        mi = mi + 1u64
+    }
+    let k = members.len()
+    let clip_nodes = Vec.new<SiNode>()
+    let ci = 0u64
+    while ci < k {
+        clip_nodes.push(s.doc.nodes[members[ci]].clone())
+        ci = ci + 1u64
+    }
+    // Owned props: capture-local owner indices (position in clip_nodes).
+    let clip_props = Vec.new<SiProp>()
+    let p = 0u64
+    while p < s.doc.props.len() {
+        let pr = s.doc.props[p].clone()
+        let li = 0u64
+        while li < k {
+            if members[li] == pr.node {
+                clip_props.push(SiProp { node: li, key: pr.key.clone(), value: pr.value })
+            }
+            li = li + 1u64
+        }
+        p = p + 1u64
+    }
+    s.clip = SeClipboard { nodes: clip_nodes, props: clip_props, src: s.doc.nodes[idx].name.clone() }
+    return true
+}
+
+/// Paste the session clipboard under the CURRENT selection's parent (the
+/// Godot paste convention, adapted to the single-u64 selection: the pasted
+/// subtree becomes the selection's SIBLING; no selection lands at ROOT level).
+/// The block APPENDS at the end of the node table - the forward-reference
+/// constraint (parents precede children in record order) holds by construction
+/// (every existing node precedes the block; the block keeps the source's
+/// internal order) and NO survivor index shifts, so the prop table needs no
+/// repair pass (the duplicate splice machinery inverted is NOT needed here).
+/// Load-bearing invariants:
+///   - NAME ALLOCATION: duplicate's PASS-1 policy over the CLIP's captured
+///     names - base + first-free suffix against every existing name PLUS the
+///     allocations made so far ("A" -> "A2"); the clipboard PERSISTS, so a
+///     second paste allocates the next free suffix ("A3");
+///   - PLACEMENT: the target parent resolves from the CURRENT selection (a
+///     stale clipboard never steers placement); member 0 (the root) takes the
+///     target parent, every other member's parent must be a clip member
+///     (subtree closure - unresolvable fails closed on a corrupt clip);
+///   - ONE snapshot history entry (undo restores the pre-document byte-for-
+///     byte; the clipboard itself is NOT part of the snapshot - it survives
+///     undo like an OS clipboard); selection follows the PASTED ROOT (the
+///     duplicate/se_add convention);
+///   - refusal forms: empty clipboard, history capacity, unresolvable target
+///     or member parent. Nothing else.
+pub fn se_paste_subtree(mut s: EditorSession) -> bool {
+    if s.clip.nodes.len() == 0u64 { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    // Placement: the selection's parent ("" = root level when nothing valid
+    // is selected). A well-formed selection always resolves; a corrupt doc
+    // fails closed (the duplicate unresolvable-member precedent).
+    let par_name = ""
+    if s.selected != SE_NO_SEL && s.selected < s.doc.nodes.len() {
+        par_name = s.doc.nodes[s.selected].parent.clone()
+    }
+    if par_name.len() > 0u64 {
+        if se_find(s.doc, par_name.clone()).is_none() { return false }
+    }
+    let k = s.clip.nodes.len()
+    let n_old = s.doc.nodes.len()
+    let pre = s.doc.clone()
+    // PASS 1 - name allocation (duplicate's PASS-1 machinery over the clip's
+    // captured names: `used` mirrors the document's names PLUS the allocations
+    // made so far - the self-collision guard).
+    let used = Vec.new<str>()
+    let ui = 0u64
+    while ui < n_old {
+        used.push(pre.nodes[ui].name.clone())
+        ui = ui + 1u64
+    }
+    let alloc = Vec.new<str>()
+    let ai = 0u64
+    while ai < k {
+        let base = s.clip.nodes[ai].name.clone()
+        let tries = 2u64
+        let cand = base.clone()
+        std.text.push_u64(mut cand, tries)
+        while se_name_in(used, cand.clone()) {
+            tries = tries + 1u64
+            cand = base.clone()
+            std.text.push_u64(mut cand, tries)
+        }
+        used.push(cand.clone())
+        alloc.push(cand)
+        ai = ai + 1u64
+    }
+    // PASS 2 - copies with parent remap: member 0 (the root) takes the TARGET
+    // parent; every other member's parent must be a clip member (membership is
+    // parent-chain closure - an unresolvable parent fails closed on a corrupt
+    // clip).
+    let copies = Vec.new<SiNode>()
+    let ci = 0u64
+    while ci < k {
+        let src = s.clip.nodes[ci].clone()
+        let par = src.parent.clone()
+        if ci == 0u64 {
+            par = par_name.clone()
+        } else {
+            let found = false
+            let pi = 0u64
+            while pi < k {
+                if s.clip.nodes[pi].name == par { par = alloc[pi].clone(); found = true }
+                pi = pi + 1u64
+            }
+            if !found { return false }
+        }
+        copies.push(SiNode { name: alloc[ci].clone(), parent: par, px: src.px, py: src.py, pz: src.pz, qx: src.qx, qy: src.qy, qz: src.qz, qw: src.qw, has_body: src.has_body, body_half: src.body_half, body_grav: src.body_grav, body_trigger: src.body_trigger, lc_flags: src.lc_flags, mesh: src.mesh })
+        ci = ci + 1u64
+    }
+    // Node table: [0..n_old) + copies (append - no survivor shifts).
+    let kept = Vec.new<SiNode>()
+    let si = 0u64
+    while si < n_old {
+        kept.push(s.doc.nodes[si].clone())
+        si = si + 1u64
+    }
+    let cpi = 0u64
+    while cpi < k {
+        kept.push(copies[cpi].clone())
+        cpi = cpi + 1u64
+    }
+    s.doc.nodes = kept
+    // Prop table: originals UNTOUCHED (no index shift to repair); append the
+    // clipboard's props onto the NEW owner indices (n_old + capture-local
+    // position - the block-order identity).
+    let dp = 0u64
+    while dp < s.clip.props.len() {
+        let pr = s.clip.props[dp].clone()
+        s.doc.props.push(SiProp { node: n_old + pr.node, key: pr.key.clone(), value: pr.value })
+        dp = dp + 1u64
+    }
+    // Animation clips / blends / additive layers stay with the SOURCE (they
+    // are name-keyed and the pasted nodes carry fresh names - the documented
+    // scope boundary; no repair pass needed because nothing was removed).
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    // Selection follows the PASTED ROOT (the block's first appended node -
+    // the duplicate/se_add select-the-new-node convention).
+    s.selected = n_old
     s.dirty = true
     return true
 }
@@ -5255,6 +5505,23 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         let ok = se_duplicate_subtree(mut s, cmd.num.to_u64())
         return if ok { SE_OK } else { SE_REFUSED }
     }
+    // Copy/paste clipboard (editor-interactivity increment 3): pure session
+    // ops dispatched here like the structural family above - the clipboard
+    // lives IN the session, so no app-side buffer is involved (the clipboard
+    // state is loop-owned via the session; the keyboard twins ride the act
+    // queue into this SAME dispatch). Copy resolves the target from the
+    // session selection (SE_NO_SEL refuses through the unknown-index gate);
+    // paste resolves placement from the selection internally. Generic rc=1
+    // refusal forms (the oracle suite pins the exact bool semantics; the app's
+    // play lock adds the reason=playing form on top during play).
+    if cmd.op == SE_OP_COPY {
+        let ok = se_copy_subtree(mut s, s.selected)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_PASTE {
+        let ok = se_paste_subtree(mut s)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
     if cmd.op == SE_OP_RENAME {
         let ok = se_rename(mut s, cmd.num.to_u64(), cmd.a.clone())
         return if ok { SE_OK } else { SE_REFUSED }
@@ -6874,6 +7141,13 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // grammar agree mid-play.
         || op == SE_OP_SEARCH
         || op == SE_OP_SEARCH_CLEAR
+        // Copy/paste clipboard joins the lock (editor-interactivity increment
+        // 3): the uniformity decision - pasting mid-play would mutate the
+        // frozen document (the duplicate clause one level up), and copy joins
+        // for surface uniformity (the search/filter precedent locked a
+        // view-only op too). Keyboard and grammar agree mid-play.
+        || op == SE_OP_COPY
+        || op == SE_OP_PASTE
         || op == SE_OP_EDIT_OPEN
         || op == SE_OP_EDIT_TYPE
         || op == SE_OP_EDIT_CLEAR
