@@ -3447,6 +3447,43 @@ int nh3d_set_material_slot_occ_strength(const Nh3dHost *h, int slot, float stren
 /// 0 on success, 1 on refusal. Single-threaded-main assumption matches the lane.
 int nh3d_set_material_slot_nrm_scale(const Nh3dHost *h, int slot, float scale);
 
+/// R268 (per-draw materials, wave 5): write ONE slot's ALBEDO-ALPHA factor
+/// (the LAST missing field of the per-draw glTF material vocabulary - the
+/// R135 transparent-pipeline capability made PER-DRAW writable; SIBLING
+/// ENTRY, additive-only discipline: every existing signature is UNCHANGED).
+/// The DOMAIN contract mirrors nh3d_set_material_alpha EXACTLY (the same
+/// field must not carry two contracts): ANY finite PASS-THROUGH with NO
+/// clamp - out-of-domain values fail-safe downstream identically (negative
+/// -> the shader's coverage clamp reduces to 0 = fully transparent; >1 ->
+/// the selection rule keeps the OPAQUE path); non-finite refuses closed.
+/// Stores at the slot record's s[3] (the MatU layout's alpha field @12 -
+/// the R135 field; NO size change anywhere). WHOLE-CALL validation: a
+/// non-finite factor or an out-of-range slot refuses the WHOLE call with NO
+/// partial mutation (the nh3d_set_material_slot convention). The OTHER MatU
+/// fields of the slot keep their table values (the R254 shadowing semantics).
+/// CONSUMPTION (the R268 selection-rule change): while the SELECTOR names
+/// this slot, the main lane's TRANSPARENCY selection reads THIS record's s[3]
+/// as the draw's EFFECTIVE alpha (mirroring the per-draw upload's own source)
+/// - alpha < 1.0 routes the binary-default-stage draws through the transparent
+/// variant (blend SrcAlpha/OneMinusSrcAlpha/Add + depth WRITE off); alpha >=
+/// 1.0 keeps the opaque path byte-identically (the sw3d "a >= 1 takes the
+/// opaque path" parity). An UNWRITTEN slot holds its table-default alpha 1.0
+/// (the R254 unwritten-slot contract), so selecting an untouched slot keeps
+/// the opaque path. KNOB EXCLUSION: while a higher-priority knob runs (MRT/
+/// USER/PBR/cascade/PCF), the alpha state stays INERT (the documented
+/// deferral: composed PBR+alpha variants are additive future work). SCOPE
+/// (documented honestly): the tan entries inherit the DELIVERY (their slot
+/// branch copies s[3]) but carry NO transparent variant; the alpha-uv1
+/// dedicated entry keeps the GLOBAL alpha (no slot branch). FAIL-CLOSED:
+/// NULL host/device/queue, slot outside [0, NH3D_MAT_SLOTS), or non-finite
+/// factor -> rc 1. NEUTRALITY: consumers that never call this keep the table
+/// default (1.0) byte-identically; the DEFAULT state (selector -1 + global
+/// alpha 1.0) keeps every draw on the opaque pipeline byte-identically.
+/// REQUIRES cap bit0 (the draw path); prefer the hd_set_material_slot_alpha
+/// wrapper. Returns 0 on success, 1 on refusal. Single-threaded-main
+/// assumption matches the lane.
+int nh3d_set_material_slot_alpha(const Nh3dHost *h, int slot, float alpha);
+
 
 /// R254 (per-draw materials, wave 1): set the PER-DRAW material-slot SELECTOR
 /// (module state; DEFAULT -1 = GLOBAL MODE - the per-draw upload reads the

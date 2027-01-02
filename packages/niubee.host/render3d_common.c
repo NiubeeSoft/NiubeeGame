@@ -1905,7 +1905,25 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     // chain). A device rejecting the variant fails THIS draw closed (rc 1;
     // the lazy pipeline never touches the default path - the round-103
     // variant-isolation precedent).
-    if (pipe == g_3d_pipe && g_3d_mat_alpha < 1.0f) {
+    // R268 (per-draw materials, wave 5 - slot ALPHA): the EFFECTIVE-alpha
+    // source mirrors the per-draw upload branch BELOW exactly: while the
+    // selector names a slot record, the draw's alpha IS that record's s[3]
+    // (the same field the 64-byte memcpy delivers to MatU.alpha); otherwise
+    // the module-global g_3d_mat_alpha (the pre-R268 source - byte-identical
+    // for every consumer that never selects a slot). The selection runs
+    // BEFORE the upload, so it reads the CPU-side source DIRECTLY - both
+    // reads see the SAME state within this single-threaded-main call (no
+    // timing hazard; the table is CPU-side only). KNOB EXCLUSION PRESERVED
+    // STRUCTURALLY: the pipe == g_3d_pipe precondition is UNCHANGED - while
+    // any higher-priority knob runs, its stage emits alpha 1.0 and the alpha
+    // state stays inert (the documented deferral: composed PBR+alpha variants
+    // are additive future work). NEUTRALITY: the DEFAULT state (selector -1 +
+    // global alpha 1.0) yields eff_alpha 1.0 -> the gate stays FALSE -> the
+    // opaque path is byte-identical; an UNWRITTEN slot holds its table-
+    // default alpha 1.0 (the R254 unwritten-slot contract), so selecting an
+    // untouched slot also keeps the opaque path.
+    float eff_alpha = (g_3d_mat_slot_use >= 0) ? g_3d_mattab[g_3d_mat_slot_use][3] : g_3d_mat_alpha;
+    if (pipe == g_3d_pipe && eff_alpha < 1.0f) {
         if (!nh3d_alpha_ensure(h)) return 1;
         pipe = g_3d_pipe_alpha;
     }
@@ -5597,6 +5615,53 @@ int nh3d_set_material_slot_nrm_scale(const Nh3dHost *h, int slot, float scale) {
     if (slot < 0 || slot >= NH3D_MAT_SLOTS) return 1;
     if (!isfinite(scale)) return 1;
     g_3d_mattab[slot][7] = scale;
+    return 0;
+}
+
+// ---- R268 (per-draw materials, wave 5): the slot ALPHA sibling (the LAST
+// missing field of the per-draw glTF material vocabulary - the R135 transparent-
+// pipeline capability made PER-DRAW writable). See render3d_common.h's R268
+// declaration for the FULL contract record. SIBLING ENTRY (additive-only
+// discipline - the R259/R260 precedent: NEW symbols rather than growing any
+// existing signature; no existing call site or ABI changes; every existing
+// witness stays byte-identical). STORAGE: the alpha factor rides the MatU
+// SLOT RECORD at s[3] (the WGSL struct's alpha field @12 - the R135 field,
+// NO size change) - the per-draw upload's slot branch (the 64-byte memcpy)
+// delivers it verbatim to MatU.alpha, NO separate plumbing. DOMAIN contract
+// mirrors the GLOBAL nh3d_set_material_alpha EXACTLY (consistency is the
+// governing argument - the same field must not carry two contracts): ANY
+// FINITE value accepted - PASS-THROUGH with NO clamp; out-of-domain values
+// fail-safe DOWNSTREAM identically on both sources (negative -> the shader's
+// coverage clamp reduces to 0 = fully transparent; >1 -> the selection rule
+// keeps the OPAQUE path - the sw3d "a >= 1 takes the opaque path" parity).
+// NON-FINITE refuses closed (isfinite catches NaN/inf - the house setter
+// convention). WHOLE-CALL validation: a non-finite factor or an out-of-range
+// slot refuses the whole call with NO partial mutation (the nh3d_set_material_
+// slot convention). The OTHER MatU fields of a slot keep their table values
+// (the R254 shadowing semantics - a slot write NEVER partially mutates).
+// CONSUMPTION (the R268 selection-rule change at the main lane's transparency
+// gate): while the SELECTOR names this slot, the selection reads THIS record's
+// s[3] as the draw's EFFECTIVE alpha (the upload branch's own source mirror) -
+// alpha < 1.0 routes the binary-default-stage draws through the transparent
+// variant (blend + depth-write OFF); alpha >= 1.0 keeps the opaque path byte-
+// identically. KNOB EXCLUSION: while a higher-priority knob runs, the alpha
+// state stays INERT (the documented deferral class - unchanged). DEDICATED-
+// ENTRY SCOPE (documented honestly): the tan entries inherit the DELIVERY
+// (their slot branch copies s[3] into mu[3]) but carry NO transparent variant
+// (their stages emit opaque alpha 1.0), and the alpha-uv1 dedicated entry
+// keeps the GLOBAL alpha (no slot branch - the R254 wave-1 deferral class);
+// composed tan/PBR+alpha variants are additive future work.
+
+int nh3d_set_material_slot_alpha(const Nh3dHost *h, int slot, float alpha) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (the
+    // nh3d_set_material_slot convention: a refusal leaves the table
+    // byte-identical and touches no resource). Slot range: 0-BASED within
+    // [0, NH3D_MAT_SLOTS); -1 is NOT a valid WRITE target (the selector's
+    // GLOBAL-MODE value only). Returns 0 on success, 1 on refusal.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (slot < 0 || slot >= NH3D_MAT_SLOTS) return 1;
+    if (!isfinite(alpha)) return 1;
+    g_3d_mattab[slot][3] = alpha;
     return 0;
 }
 

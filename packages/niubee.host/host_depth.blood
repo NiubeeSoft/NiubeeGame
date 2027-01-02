@@ -1407,6 +1407,38 @@ pub fn hd_set_material_slot_nrm_scale(slot: i32, scale: f32) -> bool needs { niu
     hd_rc_ok(rc)
 }
 
+/// R268 (per-draw materials, wave 5): write ONE material slot's ALBEDO-ALPHA
+/// factor (the LAST missing field of the per-draw material vocabulary - the
+/// R135 transparent-pipeline capability made PER-DRAW writable; SIBLING ENTRY
+/// - hd_set_material_slot's signature is UNCHANGED). The DOMAIN contract
+/// mirrors hd_set_material_alpha EXACTLY (ANY finite pass-through, NO clamp -
+/// out-of-domain values fail-safe downstream: negative -> the shader's
+/// coverage clamp reduces to 0 = fully transparent; >1 -> the selection rule
+/// keeps the OPAQUE path). Refuses closed BEFORE crossing FFI unless the
+/// depth-testing capability bit is set (bit0 - the draw path; NO new cap
+/// bit), the local slot-range gate passes (0-BASED within [0, NH3D_MAT_SLOTS)
+/// = 8 - the C header's constant mirrored here; -1 is NOT a valid WRITE
+/// target), AND the local finiteness gate passes (the negated form rejects
+/// NaN AND +-inf closed; the AUTHORITATIVE numeric validation stays C-side as
+/// the single source of truth). WHOLE-CALL refusal: a bad factor or slot
+/// leaves the table BYTE-IDENTICAL (no partial writes). CONSUMPTION (the R268
+/// selection-rule change): while the selector names this slot, the main lane's
+/// TRANSPARENCY selection reads the record's s[3] as the draw's EFFECTIVE
+/// alpha - alpha < 1.0 routes the binary-default-stage draws through the
+/// transparent variant (blend + depth-write OFF); alpha >= 1.0 keeps the
+/// opaque path byte-identically. KNOB EXCLUSION: while a higher-priority knob
+/// runs, the alpha state stays INERT (the documented deferral). FAIL-CLOSED:
+/// unready host or invalid input -> rc 1 maps to false with NO state mutation.
+/// PRECONDITION: call AFTER host init + atlas upload. Returns true only for
+/// the documented success rc.
+pub fn hd_set_material_slot_alpha(slot: i32, alpha: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if slot < 0 || slot > 7 { return false }
+    if !(alpha >= -HD_MAT_FIN_MAX) || !(alpha <= HD_MAT_FIN_MAX) { return false }
+    let rc = NiubeeDepth3d.nh3d_set_material_slot_alpha_3d(slot, alpha)
+    hd_rc_ok(rc)
+}
+
 /// R254 (per-draw materials, wave 1): set the PER-DRAW material-slot SELECTOR
 /// (module state; DEFAULT -1 = GLOBAL MODE - the per-draw upload reads the
 /// module-global material state byte-identically to the pre-R254 behavior).

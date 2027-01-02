@@ -2282,6 +2282,47 @@
 #          ALREADY u32 - NO cast) and the R104 package.blood ffi.symbols
 #          allowlist carries the new symbol; they are NOT compiled on this
 #          macOS arm64 machine (the standing cross-platform gap).
+#          ROUND-268 EXTENSION (per-draw materials wave 5 - PER-DRAW SLOT
+#          ALPHA, the LAST missing field of the per-draw glTF material
+#          vocabulary): nh3d_set_material_slot_alpha_3d writes the slot
+#          record's s[3] (the MatU alpha field @12 - the R135 field; ANY
+#          finite pass-through mirroring nh3d_set_material_alpha_3d EXACTLY),
+#          and the main lane's transparency SELECTION GATE now reads the
+#          EFFECTIVE alpha from the SAME source the per-draw upload uses: the
+#          selected slot record's s[3] while the selector is active, else the
+#          module-global g_3d_mat_alpha (the pre-R268 source - byte-identical
+#          for every consumer that never selects a slot). KNOB EXCLUSION is
+#          preserved STRUCTURALLY (the pipe == g_3d_pipe precondition is
+#          unchanged - composed PBR+alpha variants remain the documented
+#          deferral). SECTION MSA witnesses the landing on the standing MB
+#          scene with RGB-only src-over oracles (fs_comp forces the composited
+#          alpha to 1.0 - the alpha channel is NEVER an oracle): MSA1 slot5
+#          delivery + transparent routing ((150,75,125) EXACT - kills the
+#          global-only-selection / disabled-routing / non-writing-setter
+#          mutant classes in ONE oracle); MSA3a the opaque-path parity
+#          (slot alpha 1.0 -> raw overwrite (200,50,150) EXACT + the blend-vs-
+#          opaque teeth pair); MSA3b the DEPTH discrimination (opaque fg
+#          WRITES depth strictly closer; transparent fg leaves the canvas
+#          value EXACTLY - kills the always-transparent mutant class the
+#          saturated color oracle cannot see); MSA4 live-read (no latching);
+#          MSA5 knob exclusion (the USER knob wins structurally; the source
+#          reads matu.alpha so the witness pins delivery-under-knob AND routing
+#          exclusion - the PBR knob's camera extraction requires a perspective
+#          vp this identity-VP scene fails closed by design); MSA6
+#          global-source regression + shadowing + resurface (parity-safe
+#          (200,100,0)/255 emission: 0.5 -> (150,100,50); 0.25 ->
+#          (125,100,75) - all integers); MSA7 refusals + behavioral no-
+#          mutation; MSA7b the DOMAIN fail-safe (out-of-domain accepted
+#          pass-through: -0.5 -> coverage 0 -> canvas EXACT; 1.5 -> opaque raw
+#          EXACT - a setter clamp would be pixel-unobservable, the witness
+#          pins the contract); MSA8 determinism twin vs the MSA1 reference;
+#          MSA9 hygiene (counter at baseline + slot5/global defaults restored).
+#          WIN/LINUX STATUS: the new wrapper (nh3d_set_material_slot_alpha_3d)
+#          is PATTERN-VERIFIED against each file's own
+#          nh3d_set_material_slot_nrm_scale_3d sibling incl. the round-102
+#          field audit (mac/linux ow/oh CAST to u32; win client_w/client_h
+#          ALREADY u32 - NO cast) and the R104 package.blood ffi.symbols
+#          allowlist carries the new symbol.
 #          ROUND-136 EXTENSION (Arc C deepening part 10 - SKINNING-LANE
 #          MATERIALS, the post-R135 gap-list item #3): fs_skin now mirrors the
 #          mesh lane's R134 material vocabulary - albedo-factor x atlas texel
@@ -2986,6 +3027,15 @@ extern int nh3d_set_material_slot_unlit_3d(int slot, int enabled);
 // or the FIRST compile fails with implicit-declaration errors).
 extern int nh3d_set_material_slot_occ_strength_3d(int slot, float strength);
 extern int nh3d_set_material_slot_nrm_scale_3d(int slot, float scale);
+// R268 per-draw material slots (wave 5): the slot ALBEDO-ALPHA factor setter
+// (the LAST missing field of the per-draw material vocabulary - the R135
+// transparent-pipeline capability made PER-DRAW writable; SIBLING ENTRY -
+// every existing signature is UNCHANGED). The MSA section drives it
+// end-to-end through the per-host wrapper chain (delivery + transparent
+// routing + knob exclusion + refusals + neutrality). Hand-declared like every
+// other host extern here (the R253 sixth-site trap: the symbol MUST be listed
+// here or the FIRST compile fails with implicit-declaration errors).
+extern int nh3d_set_material_slot_alpha_3d(int slot, float alpha);
 // Arc C MRT deepening: the two-target knob + the auxiliary-target readback
 // (COUNT form: bytes written >0, or 0 = refusal/failure). Hand-declared like
 // every other host extern in this harness (no header include).
@@ -10516,6 +10566,465 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MB7 restore emission rc");
     CHECK(nh3d_set_material_unlit_3d(0) == 0, "MB7 restore unlit rc");
     CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MB7 restore alpha rc");
+
+    // ========================================================================
+    // SECTION MSA (R268 / per-draw materials wave 5): PER-DRAW SLOT ALPHA -
+    // the LAST missing field of the per-draw glTF material vocabulary made
+    // writable, and the R135 TRANSPARENCY capability made PER-DRAW. The new
+    // nh3d_set_material_slot_alpha_3d writes the slot record's s[3] (the MatU
+    // alpha field @12 - the R135 field); the R268 selection-rule change makes
+    // the main lane's transparency gate read the EFFECTIVE alpha from the SAME
+    // source the per-draw upload uses (the selected slot record's s[3] while
+    // the selector is active; the module-global g_3d_mat_alpha otherwise).
+    // SCENE: the standing MB scene (maquad canvas + mbq4 full-screen fg
+    // overlay, clip-z variants; the engine's strict-Less depth comparison lets
+    // the fg pass against the canvas's stored depth). EXACT-ORACLE DESIGN:
+    // every asserted byte is an INTEGER result of dyadic src-over composites
+    // (coverage 0.5 or 0.25; source channels chosen parity-safe against the
+    // dst - no .5 quantization boundary anywhere). The flat emission sources
+    // are texel-independent (unlit black albedo x texel + emission), so the
+    // atlas tiles never enter the color oracles; the tile ALPHAs (all 255)
+    // make ea = alpha x 1.0 exact. NOTE: fs_comp FORCES the composited alpha
+    // to 1.0 - every oracle rides RGB ONLY (the alpha channel is NEVER an
+    // oracle; the R259 witness constraint). Sub-witnesses:
+    //   MSA0 hygiene (error-counter baseline + explicit state resets).
+    //   MSA1 SLOT-DELIVERY + TRANSPARENT ROUTING (the core): slot5 carries
+    //       the FULL fg material (black albedo + emission (200,50,150)/255 +
+    //       unlit 1 + alpha 0.5 via the NEW sibling) over the (100,100,100)
+    //       global canvas -> the blend (150,75,125) EXACTLY at all three
+    //       probes. This ONE oracle kills three mutant classes: the selection
+    //       reading only the module-global (alpha 1.0 -> opaque -> (200,50,
+    //       150) raw), disabled transparent routing (same), and a setter that
+    //       fails to write s[3] (table-default alpha 1.0 -> same).
+    //   MSA2 TEETH: the canvas-only frame DIFFERS from the blend frame (the
+    //       fg draw is not vacuous).
+    //   MSA3 OPAQUE-PATH NEUTRALITY (slot alpha 1.0): (a) the color oracle -
+    //       rewriting slot5 alpha to 1.0 keeps the draw on the OPAQUE pipeline
+    //       -> raw overwrite (200,50,150) EXACTLY (the sw3d "a >= 1 takes the
+    //       opaque path" parity through the slot path) AND the pair with MSA1
+    //       DIFFERS (an ignore-the-slot-record mutant reproduces one frame
+    //       twice); (b) the DEPTH discrimination - the opaque fg WRITES depth
+    //       (strictly closer than the canvas baseline) while the transparent
+    //       fg leaves the canvas depth value EXACTLY (no write) - this kills
+    //       the always-transparent mutant class that the saturated color
+    //       oracle cannot see (coverage 1.0 src-over is pixel-identical to a
+    //       raw overwrite) and pins the MB3 depth convention PER-DRAW.
+    //   MSA4 LIVE-READ: rewriting slot5 alpha back to 0.5 restores the MSA1
+    //       blend frame BYTE-IDENTICALLY (the selection re-evaluates the
+    //       CURRENT record per draw - no latching in the opaque direction;
+    //       the setter overwrites cleanly).
+    //   MSA5 KNOB EXCLUSION (USER): the user shader ON + slot5 (alpha 0.5)
+    //       selected -> the USER pipeline wins STRUCTURALLY (the gate's
+    //       pipe == g_3d_pipe precondition unchanged) -> the frame is the
+    //       user stage's output, NOT the blend; the source reads matu.alpha
+    //       directly, pinning BOTH halves (the slot alpha DELIVERED under the
+    //       knob - 128 gray EXACTLY - and routing EXCLUDED). The PBR knob's
+    //       exclusion is structural identically, but its camera extraction
+    //       requires a perspective vp (this scene's identity mavid fails it
+    //       closed BY DESIGN), so the USER knob carries the end-to-end
+    //       witness; composed PBR+alpha variants remain the documented
+    //       deferral.
+    //   MSA6 GLOBAL-SOURCE REGRESSION + SHADOWING + RESURFACE (parity-safe
+    //       emission (200,100,0)/255 over the (100,100,100) canvas): (a) the
+    //       GLOBAL alpha path still routes + blends (0.5 -> (150,100,50)
+    //       EXACTLY - the R135 path unchanged); (b) global alpha moved to 0.25
+    //       while slot5 (alpha 0.5) is selected -> the frame stays BYTE-
+    //       IDENTICAL to (a) (the slot SHADOWS the global alpha); (c) clearing
+    //       the selector resurfaces the global 0.25 -> (125,100,75) EXACTLY
+    //       (teeth vs (b)).
+    //   MSA7 REFUSAL battery + behavioral no-mutation: slot -1 / slot 8 / NaN
+    //       / +-inf alpha writes refuse closed; the post-refusal rebuild under
+    //       slot5 reproduces the MSA6(b) frame BYTE-IDENTICALLY (a partial
+    //       NaN/inf write to s[3] would flip the selection - NaN < 1.0 is
+    //       false -> opaque - and fire here).
+    //   MSA7b DOMAIN fail-safe (the MB5 pattern for the global path):
+    //       out-of-domain values ACCEPTED pass-through and fail-safe downstream
+    //       identically (alpha=-0.5 -> coverage 0 -> the canvas shows through
+    //       EXACTLY; alpha=1.5 -> the selection keeps the OPAQUE path -> the
+    //       raw overwrite EXACTLY). A setter-side clamp would be pixel-
+    //       unobservable here (both saturations agree) - the witness pins the
+    //       CONTRACT, not a clamp mutant's discrimination.
+    //   MSA8 DETERMINISM: twin renders of the core MSA1 sequence (rebuilt
+    //       from the dirtier MSA6/MSA7 state) byte-identical AND equal to the
+    //       MSA1 reference frame (cross-section oracle consistency).
+    //   MSA9 terminal hygiene: the counter STILL at the MSA0 baseline + the
+    //       defaults restored (slot5 fully reset to its table-default-
+    //       equivalent contents; selector -1; global material defaults).
+    int msagen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    CHECK(nh3d_shadow_set_light_3d(madeflight) == 0, "MSA0 shadow all-lit reset rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MSA0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MSA0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MSA0 unlit off rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MSA0 PBR off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MSA0 alpha default rc");
+    CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA0 selector clear rc");
+    // MSA1. SLOT-DELIVERY + TRANSPARENT ROUTING (the core witness). Canvas:
+    // the GLOBAL material state (unlit black albedo + emission (100,100,100)/
+    // 255 + global alpha 1.0 - the selector is -1 here). Fg: the SLOT record
+    // (slot5) carries the FULL fg material - the NEW alpha sibling completes
+    // the record's vocabulary alongside the R254/R259 siblings.
+    static uint8_t msactl[W * H * 4];
+    static uint8_t msablend[W * H * 4];
+    {
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MSA1 canvas albedo rc");
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "MSA1 canvas emission rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "MSA1 canvas unlit rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA1 canvas draw rc");
+        CHECK(nh_composite() == 0, "MSA1 canvas composite");
+        CHECK(nh_copy_pixels(msactl, (size_t)(W * H * 4)) == 0, "MSA1 canvas copy");
+        CHECK(UPXC(msactl, 4, 4, 2) == 100 && UPXC(msactl, 4, 4, 1) == 100 && UPXC(msactl, 4, 4, 0) == 100 &&
+              UPXC(msactl, 32, 32, 2) == 100 && UPXC(msactl, 32, 32, 1) == 100 && UPXC(msactl, 32, 32, 0) == 100 &&
+              UPXC(msactl, 60, 60, 2) == 100 && UPXC(msactl, 60, 60, 1) == 100 && UPXC(msactl, 60, 60, 0) == 100,
+              "MSA1 canvas oracle EXACT ((100,100,100) - the global opaque path unchanged)");
+        // The slot5 record: black albedo + metallic 0 + roughness 1 (the R254
+        // base sibling), emission (200,50,150)/255 (R259), unlit 1 (R259),
+        // alpha 0.5 (the NEW R268 sibling - the field under test).
+        int msugen1 = nh3d_error_gen();
+        CHECK(nh3d_set_material_slot_3d(5, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MSA1 slot5 base set rc");
+        CHECK(nh3d_set_material_slot_emission_3d(5, 200.0f / 255.0f, 50.0f / 255.0f, 150.0f / 255.0f) == 0, "MSA1 slot5 emission set rc");
+        CHECK(nh3d_set_material_slot_unlit_3d(5, 1) == 0, "MSA1 slot5 unlit set rc");
+        CHECK(nh3d_set_material_slot_alpha_3d(5, 0.5f) == 0, "MSA1 slot5 alpha set rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "MSA1 use slot5 rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA1 fg draw rc");
+        CHECK(nh_composite() == 0, "MSA1 composite");
+        CHECK(nh_copy_pixels(msablend, (size_t)(W * H * 4)) == 0, "MSA1 copy");
+        CHECK(UPXC(msablend, 4, 4, 2) == 150 && UPXC(msablend, 4, 4, 1) == 75 && UPXC(msablend, 4, 4, 0) == 125 &&
+              UPXC(msablend, 32, 32, 2) == 150 && UPXC(msablend, 32, 32, 1) == 75 && UPXC(msablend, 32, 32, 0) == 125 &&
+              UPXC(msablend, 60, 60, 2) == 150 && UPXC(msablend, 60, 60, 1) == 75 && UPXC(msablend, 60, 60, 0) == 125,
+              "MSA1 slot-alpha blend oracle EXACT (150,75,125 - the slot record routed the transparent pipeline; the selection read s[3], NOT the global)");
+        CHECK(nh3d_error_gen() == msugen1, "MSA1 error counter UNCHANGED (clean delivery window - gate sanity)");
+    }
+    // MSA2. TEETH: the canvas-only frame DIFFERS from the blend frame (an fg
+    // draw that did nothing would reproduce the canvas twice).
+    {
+        int msd2 = 0;
+        for (int k = 0; k < sizeof(msactl); k++) { if (msactl[k] != msablend[k]) msd2++; }
+        printf("[hdcheck] MSA2 canvas-vs-blend framediff=%d\n", msd2);
+        CHECK(msd2 > 0, "MSA2 frames DIFFER (teeth - the slot-alpha fg drew)");
+    }
+    // MSA3. OPAQUE-PATH NEUTRALITY (slot alpha 1.0 -> the selection keeps the
+    // OPAQUE pipeline - the sw3d a>=1 parity through the slot path).
+    {
+        // (a) COLOR: rewrite slot5 alpha to 1.0 + redraw the fg over a fresh
+        // canvas -> raw overwrite (200,50,150) EXACTLY (NOT the blend). The
+        // canvas draws under the GLOBAL state (selector cleared first - the
+        // selector would otherwise shadow the canvas too); slot5 is re-
+        // selected for the fg draw.
+        CHECK(nh3d_set_material_slot_alpha_3d(5, 1.0f) == 0, "MSA3a slot5 alpha 1.0 rc");
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA3a selector clear rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA3a canvas redraw rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "MSA3a use slot5 rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA3a fg draw rc");
+        CHECK(nh_composite() == 0, "MSA3a composite");
+        static uint8_t msaopq[W * H * 4];
+        CHECK(nh_copy_pixels(msaopq, (size_t)(W * H * 4)) == 0, "MSA3a copy");
+        CHECK(UPXC(msaopq, 4, 4, 2) == 200 && UPXC(msaopq, 4, 4, 1) == 50 && UPXC(msaopq, 4, 4, 0) == 150 &&
+              UPXC(msaopq, 32, 32, 2) == 200 && UPXC(msaopq, 32, 32, 1) == 50 && UPXC(msaopq, 32, 32, 0) == 150 &&
+              UPXC(msaopq, 60, 60, 2) == 200 && UPXC(msaopq, 60, 60, 1) == 50 && UPXC(msaopq, 60, 60, 0) == 150,
+              "MSA3a slot-alpha-1.0 opaque oracle EXACT (200,50,150 raw - the selection kept the opaque path)");
+        {
+            int msd3a = 0;
+            for (int k = 0; k < sizeof(msablend); k++) { if (msablend[k] != msaopq[k]) msd3a++; }
+            printf("[hdcheck] MSA3a blend-vs-opaque framediff=%d\n", msd3a);
+            CHECK(msd3a > 0, "MSA3a blend-vs-opaque frames DIFFER (teeth - an ignore-the-slot-record mutant reproduces one frame twice)");
+        }
+        // (b) DEPTH discrimination (kills the always-transparent mutant class
+        // the saturated color oracle cannot see): the opaque fg WRITES depth
+        // (strictly closer than the canvas baseline); the transparent fg
+        // leaves the canvas depth value EXACTLY (no write - the MB3
+        // convention per-draw).
+        static float msadbc[W * H];
+        static float msadbo[W * H];
+        static float msadbtr[W * H];
+        // Baseline: a fresh opaque canvas draw (global state, selector -1).
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA3b selector clear rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA3b canvas draw rc");
+        int ndrbc = nh3d_depth_readback_3d(msadbc, (uint64_t)(W * H));
+        CHECK(ndrbc == W * H, "MSA3b baseline depth readback count");
+        // Opaque fg (slot5 alpha 1.0): depth WRITTEN (strictly closer).
+        CHECK(nh3d_set_material_slot_alpha_3d(5, 1.0f) == 0, "MSA3b slot5 alpha 1.0 rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "MSA3b use slot5 rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA3b opaque fg draw rc");
+        int ndbo = nh3d_depth_readback_3d(msadbo, (uint64_t)(W * H));
+        CHECK(ndbo == W * H, "MSA3b opaque depth readback count");
+        int msdok = 1;
+        for (int i = 0; i < W * H; i++) { if (!(msadbo[i] < msadbc[i])) { msdok = 0; break; } }
+        CHECK(msdok, "MSA3b opaque fg WRITES depth (strictly closer than the canvas - the opaque path taken)");
+        // Transparent fg (slot5 alpha 0.5): depth NOT written (the canvas
+        // value survives EXACTLY - bit-identical readback). The canvas
+        // redraws under the GLOBAL state (selector cleared - the selector
+        // would shadow the canvas AND its alpha 0.5 would route IT through
+        // the transparent variant); slot5 is re-selected for the fg draw.
+        CHECK(nh3d_set_material_slot_alpha_3d(5, 0.5f) == 0, "MSA3b slot5 alpha 0.5 rc");
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA3b selector clear rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA3b canvas redraw rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "MSA3b use slot5 rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA3b transparent fg draw rc");
+        int ndbtr = nh3d_depth_readback_3d(msadbtr, (uint64_t)(W * H));
+        CHECK(ndbtr == W * H, "MSA3b transparent depth readback count");
+        int msdtr = 1;
+        for (int i = 0; i < W * H; i++) { if (msadbtr[i] != msadbc[i]) { msdtr = 0; break; } }
+        CHECK(msdtr, "MSA3b transparent fg leaves depth EXACTLY the canvas value (no write - the MB3 convention per-draw)");
+    }
+    // MSA4. LIVE-READ: rewriting slot5 alpha back to 0.5 restores the MSA1
+    // blend frame BYTE-IDENTICALLY (the selection re-evaluates the CURRENT
+    // record per draw - no opaque-direction latching; the setter overwrites
+    // cleanly). MSA3b's final fg draw blended onto that canvas, so BOTH
+    // layers rebuild for an apples-to-apples twin of MSA1 (canvas under the
+    // GLOBAL state, fg under slot5).
+    {
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA4 selector clear rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA4 canvas redraw rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "MSA4 use slot5 rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA4 fg draw rc");
+        CHECK(nh_composite() == 0, "MSA4 composite");
+        static uint8_t msalv[W * H * 4];
+        CHECK(nh_copy_pixels(msalv, (size_t)(W * H * 4)) == 0, "MSA4 copy");
+        int msd4 = 0;
+        for (int k = 0; k < sizeof(msablend); k++) { if (msablend[k] != msalv[k]) msd4++; }
+        printf("[hdcheck] MSA4 live-read-vs-MSA1 framediff=%d\n", msd4);
+        CHECK(msd4 == 0, "MSA4 live-read frame equals the MSA1 blend BYTE-IDENTICALLY (per-draw re-evaluation, no latching)");
+    }
+    // MSA5. KNOB EXCLUSION (USER): the user shader ON + slot5 (alpha 0.5)
+    // selected -> the USER pipeline wins STRUCTURALLY (the gate's
+    // pipe == g_3d_pipe precondition is unchanged) -> the frame is the user
+    // stage's output, NOT the transparent blend. The source reads matu.alpha
+    // DIRECTLY (the U10 self-declared binding-6 pattern), so the witness pins
+    // BOTH halves: the slot record's alpha IS delivered to MatU under the knob
+    // (the unconditional upload - 0.5 -> 128 gray EXACTLY, 127.5 -> 128
+    // round-to-nearest at the BGRA8Unorm store) AND the alpha state stays
+    // INERT for routing (no transparent variant ran). KNOB CHOICE NOTE: the
+    // PBR knob's exclusion is structural identically (its branch replaces
+    // pipe before the gate), but the PBR variant's camera extraction
+    // (nh3d_vp_cam) REQUIRES a perspective vp - this scene's identity mavid
+    // fails it closed BY DESIGN (the documented PBR precondition), so the
+    // USER knob carries the end-to-end witness here; the PBR-specific
+    // composed variant remains the documented deferral (composed PBR+alpha
+    // variants are additive future work - the W4 deferral class).
+    {
+        static const char uWgslMatALPHA[] =
+            "struct MatU {\n"
+            "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+            "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+            "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+            "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+            "};\n"
+            "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+            "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+            "    return vec4f(matu.alpha, matu.alpha, matu.alpha, 1.0);\n"
+            "}\n";
+        CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMatALPHA, strlen(uWgslMatALPHA)) == 0, "MSA5 set rc");
+        CHECK(nh3d_use_user_shader_3d(1) == 0, "MSA5 enable rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 1) == 0, "MSA5 user fg draw rc");
+        CHECK(nh_composite() == 0, "MSA5 composite");
+        static uint8_t msau[W * H * 4];
+        CHECK(nh_copy_pixels(msau, (size_t)(W * H * 4)) == 0, "MSA5 copy");
+        CHECK(UPXC(msau, 4, 4, 2) == 128 && UPXC(msau, 4, 4, 1) == 128 && UPXC(msau, 4, 4, 0) == 128 &&
+              UPXC(msau, 32, 32, 2) == 128 && UPXC(msau, 32, 32, 1) == 128 && UPXC(msau, 32, 32, 0) == 128 &&
+              UPXC(msau, 60, 60, 2) == 128 && UPXC(msau, 60, 60, 1) == 128 && UPXC(msau, 60, 60, 0) == 128,
+              "MSA5 user-knob oracle EXACT (128,128,128 - the slot alpha DELIVERED under the knob; the USER pipeline won, NO transparent routing)");
+        {
+            int msd5 = 0;
+            for (int k = 0; k < sizeof(msablend); k++) { if (msablend[k] != msau[k]) msd5++; }
+            printf("[hdcheck] MSA5 blend-vs-user framediff=%d\n", msd5);
+            CHECK(msd5 > 0, "MSA5 frames DIFFER (teeth - the alpha state did not leak into routing under the knob)");
+        }
+        // Terminal restore (the U12-terminal pattern): the user shader OFF +
+        // the standing constant source re-registered (downstream sections see
+        // the U12-terminal state EXACTLY).
+        CHECK(nh3d_use_user_shader_3d(0) == 0, "MSA5 disable rc");
+        CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "MSA5 terminal re-set rc");
+    }
+    // MSA6. GLOBAL-SOURCE REGRESSION + SHADOWING + RESURFACE (parity-safe
+    // emission (200,100,0)/255 over the (100,100,100) canvas: 0.5 ->
+    // (150,100,50); 0.25 -> (125,100,75) - ALL integers, no .5 boundary).
+    static uint8_t msa6a[W * H * 4];
+    static uint8_t msa6b[W * H * 4];
+    static uint8_t msa6c[W * H * 4];
+    {
+        // (a) GLOBAL regression: selector -1; the global alpha path routes +
+        // blends exactly as R135 pinned (the pre-R268 behavior unchanged).
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA6a selector clear rc");
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MSA6a canvas albedo rc");
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "MSA6a canvas emission rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "MSA6a canvas unlit rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MSA6a canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA6a canvas draw rc");
+        CHECK(nh3d_set_material_emission_3d(200.0f / 255.0f, 100.0f / 255.0f, 0.0f) == 0, "MSA6a fg emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.5f) == 0, "MSA6a fg alpha rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA6a fg draw rc");
+        CHECK(nh_composite() == 0, "MSA6a composite");
+        CHECK(nh_copy_pixels(msa6a, (size_t)(W * H * 4)) == 0, "MSA6a copy");
+        CHECK(UPXC(msa6a, 4, 4, 2) == 150 && UPXC(msa6a, 4, 4, 1) == 100 && UPXC(msa6a, 4, 4, 0) == 50 &&
+              UPXC(msa6a, 32, 32, 2) == 150 && UPXC(msa6a, 32, 32, 1) == 100 && UPXC(msa6a, 32, 32, 0) == 50 &&
+              UPXC(msa6a, 60, 60, 2) == 150 && UPXC(msa6a, 60, 60, 1) == 100 && UPXC(msa6a, 60, 60, 0) == 50,
+              "MSA6a global-alpha regression oracle EXACT (150,100,50 - the R135 path unchanged)");
+        // (b) SHADOWING: global alpha moved to 0.25 (dirty) while slot5
+        // (alpha 0.5, emission overwritten to (200,100,0)/255) is selected ->
+        // the frame stays BYTE-IDENTICAL to (a) (the slot shadows the global).
+        // ORDER MATTERS: the canvas draws FIRST under the global state (alpha
+        // still 1.0 from (a)'s canvas setup - a 0.25 canvas would route IT
+        // through the transparent variant), THEN the dirty alpha + the slot
+        // setup land, THEN the fg draws under slot5.
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "MSA6b canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MSA6b canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA6b canvas draw rc");
+        CHECK(nh3d_set_material_alpha_3d(0.25f) == 0, "MSA6b dirty global alpha rc");
+        CHECK(nh3d_set_material_slot_emission_3d(5, 200.0f / 255.0f, 100.0f / 255.0f, 0.0f) == 0, "MSA6b slot5 emission overwrite rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "MSA6b use slot5 rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA6b fg draw rc");
+        CHECK(nh_composite() == 0, "MSA6b composite");
+        CHECK(nh_copy_pixels(msa6b, (size_t)(W * H * 4)) == 0, "MSA6b copy");
+        {
+            int msd6b = 0;
+            for (int k = 0; k < sizeof(msa6a); k++) { if (msa6a[k] != msa6b[k]) msd6b++; }
+            printf("[hdcheck] MSA6b shadowed-vs-global framediff=%d\n", msd6b);
+            CHECK(msd6b == 0, "MSA6b slot5 SHADOWS the dirty global alpha (frame byte-identical to MSA6a)");
+        }
+        // (c) RESURFACE: clearing the selector resurfaces the global 0.25 ->
+        // (125,100,75) EXACTLY (teeth vs (b)).
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA6c clear rc");
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "MSA6c canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MSA6c canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA6c canvas draw rc");
+        CHECK(nh3d_set_material_emission_3d(200.0f / 255.0f, 100.0f / 255.0f, 0.0f) == 0, "MSA6c fg emission rc");
+        CHECK(nh3d_set_material_alpha_3d(0.25f) == 0, "MSA6c fg alpha rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA6c fg draw rc");
+        CHECK(nh_composite() == 0, "MSA6c composite");
+        CHECK(nh_copy_pixels(msa6c, (size_t)(W * H * 4)) == 0, "MSA6c copy");
+        CHECK(UPXC(msa6c, 4, 4, 2) == 125 && UPXC(msa6c, 4, 4, 1) == 100 && UPXC(msa6c, 4, 4, 0) == 75 &&
+              UPXC(msa6c, 32, 32, 2) == 125 && UPXC(msa6c, 32, 32, 1) == 100 && UPXC(msa6c, 32, 32, 0) == 75 &&
+              UPXC(msa6c, 60, 60, 2) == 125 && UPXC(msa6c, 60, 60, 1) == 100 && UPXC(msa6c, 60, 60, 0) == 75,
+              "MSA6c resurface oracle EXACT (125,100,75 - the global 0.25 resurfaced)");
+        {
+            int msd6c = 0;
+            for (int k = 0; k < sizeof(msa6b); k++) { if (msa6b[k] != msa6c[k]) msd6c++; }
+            printf("[hdcheck] MSA6c shadowed-vs-resurface framediff=%d\n", msd6c);
+            CHECK(msd6c > 0, "MSA6c frames DIFFER (teeth - the resurfaced global alpha steers the blend)");
+        }
+    }
+    // MSA7. REFUSAL battery (fail-closed + behavioral no-mutation). State at
+    // entry: selector -1, global alpha 0.25, global emission (200,100,0)/255,
+    // slot5 = {black albedo, emission (200,100,0)/255, unlit 1, alpha 0.5}.
+    CHECK(nh3d_set_material_slot_alpha_3d(-1, 0.5f) == 1, "MSA7 slot -1 alpha write refused");
+    CHECK(nh3d_set_material_slot_alpha_3d(8, 0.5f) == 1, "MSA7 slot 8 alpha refused");
+    CHECK(nh3d_set_material_slot_alpha_3d(5, NAN) == 1, "MSA7 NaN alpha refused");
+    CHECK(nh3d_set_material_slot_alpha_3d(5, INFINITY) == 1, "MSA7 inf alpha refused");
+    CHECK(nh3d_set_material_slot_alpha_3d(5, -INFINITY) == 1, "MSA7 -inf alpha refused");
+    // Behavioral no-mutation: the refusals touched NOTHING -> the rebuild
+    // under slot5 (alpha must STILL be 0.5 - a partial NaN/inf write would
+    // flip the selection: NaN < 1.0 is false -> opaque) reproduces the MSA6b
+    // frame BYTE-IDENTICALLY.
+    {
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "MSA7 canvas emission rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MSA7 canvas alpha rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA7 canvas draw rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "MSA7 use slot5 rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA7 fg draw rc");
+        CHECK(nh_composite() == 0, "MSA7 composite");
+        static uint8_t msanm[W * H * 4];
+        CHECK(nh_copy_pixels(msanm, (size_t)(W * H * 4)) == 0, "MSA7 copy");
+        int msd7 = 0;
+        for (int k = 0; k < sizeof(msa6b); k++) { if (msa6b[k] != msanm[k]) msd7++; }
+        printf("[hdcheck] MSA7 post-refusal-vs-MSA6b framediff=%d\n", msd7);
+        CHECK(msd7 == 0, "MSA7 refused calls left the state BYTE-IDENTICAL to MSA6b (no-mutation proof)");
+    }
+    // MSA7b. DOMAIN fail-safe (the nh3d_set_material_alpha DOMAIN contract
+    // mirrored through the SLOT path - the MB5 pattern for the global path):
+    // out-of-domain values are ACCEPTED (pass-through, NO setter clamp) and
+    // fail-safe DOWNSTREAM identically. Parity-safe emission (200,100,0)/255
+    // over the (100,100,100) canvas. (a) alpha=-0.5: the selection routes
+    // TRANSPARENT (-0.5 < 1.0) but the shader's coverage clamp reduces to 0 ->
+    // the fg is INVISIBLE -> the frame stays the canvas (100,100,100) EXACTLY.
+    // (b) alpha=1.5: the selection keeps the OPAQUE path (1.5 >= 1.0) -> the
+    // raw overwrite (200,100,0) EXACTLY (the sw3d a>=1 parity). NOTE (honest
+    // scope): a setter-side CLAMP to [0,1] would be PIXEL-UNOBSERVABLE here -
+    // the selection threshold (< 1.0) and the coverage clamp (0..1) BOTH
+    // saturate out-of-domain values identically, and the UNORM store clamps
+    // the delivered factor too - this witness pins the CONTRACT (accept +
+    // downstream fail-safe), not a clamp mutant's discrimination.
+    {
+        // (a) negative alpha -> coverage 0 -> canvas shows through.
+        CHECK(nh3d_set_material_slot_alpha_3d(5, -0.5f) == 0, "MSA7b slot5 alpha -0.5 accepted rc");
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA7b selector clear rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA7b canvas draw rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "MSA7b use slot5 rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA7b neg-alpha fg draw rc");
+        CHECK(nh_composite() == 0, "MSA7b composite");
+        static uint8_t msadn[W * H * 4];
+        CHECK(nh_copy_pixels(msadn, (size_t)(W * H * 4)) == 0, "MSA7b copy");
+        CHECK(UPXC(msadn, 4, 4, 2) == 100 && UPXC(msadn, 4, 4, 1) == 100 && UPXC(msadn, 4, 4, 0) == 100 &&
+              UPXC(msadn, 32, 32, 2) == 100 && UPXC(msadn, 32, 32, 1) == 100 && UPXC(msadn, 32, 32, 0) == 100 &&
+              UPXC(msadn, 60, 60, 2) == 100 && UPXC(msadn, 60, 60, 1) == 100 && UPXC(msadn, 60, 60, 0) == 100,
+              "MSA7b alpha=-0.5 clamps fail-safe to coverage 0 (frame stays the canvas EXACTLY)");
+        // (b) >1 alpha -> the selection keeps the OPAQUE path -> raw overwrite.
+        CHECK(nh3d_set_material_slot_alpha_3d(5, 1.5f) == 0, "MSA7b slot5 alpha 1.5 accepted rc");
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA7b selector clear rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA7b canvas redraw rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "MSA7b use slot5 rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA7b >1-alpha fg draw rc");
+        CHECK(nh_composite() == 0, "MSA7b composite2");
+        static uint8_t msahi[W * H * 4];
+        CHECK(nh_copy_pixels(msahi, (size_t)(W * H * 4)) == 0, "MSA7b copy2");
+        CHECK(UPXC(msahi, 4, 4, 2) == 200 && UPXC(msahi, 4, 4, 1) == 100 && UPXC(msahi, 4, 4, 0) == 0 &&
+              UPXC(msahi, 32, 32, 2) == 200 && UPXC(msahi, 32, 32, 1) == 100 && UPXC(msahi, 32, 32, 0) == 0 &&
+              UPXC(msahi, 60, 60, 2) == 200 && UPXC(msahi, 60, 60, 1) == 100 && UPXC(msahi, 60, 60, 0) == 0,
+              "MSA7b alpha=1.5 takes the OPAQUE path (raw overwrite (200,100,0) EXACTLY)");
+        // Restore the in-domain value (MSA8's twin rebuilds from here).
+        CHECK(nh3d_set_material_slot_alpha_3d(5, 0.5f) == 0, "MSA7b slot5 alpha restore rc");
+    }
+    // MSA8. DETERMINISM: twin renders of the core MSA1 sequence (slot5's
+    // emission restored to (200,50,150)/255 + alpha 0.5; the global canvas
+    // state rebuilt from the dirtier MSA6/MSA7 starting point) rendered twice
+    // byte-identical AND equal to the MSA1 reference frame (cross-section
+    // oracle consistency - the MB6 pattern).
+    {
+        static uint8_t msat1[W * H * 4], msat2[W * H * 4];
+        CHECK(nh3d_set_material_slot_emission_3d(5, 200.0f / 255.0f, 50.0f / 255.0f, 150.0f / 255.0f) == 0, "MSA8 slot5 emission restore rc");
+        CHECK(nh3d_set_material_slot_alpha_3d(5, 0.5f) == 0, "MSA8 slot5 alpha restore rc");
+        CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "MSA8 canvas albedo rc");
+        CHECK(nh3d_set_material_emission_3d(100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f) == 0, "MSA8 canvas emission rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "MSA8 canvas unlit rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MSA8 canvas alpha rc");
+        // Twin pass 1.
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA8 t1 selector clear rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA8 twin 1 canvas rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "MSA8 t1 use slot5 rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA8 twin 1 fg rc");
+        CHECK(nh_composite() == 0, "MSA8 twin 1 composite");
+        CHECK(nh_copy_pixels(msat1, (size_t)(W * H * 4)) == 0, "MSA8 twin 1 copy");
+        // Twin pass 2 (identical setup).
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA8 t2 selector clear rc");
+        CHECK(MB_DRAW(maquad, malA, 0.5f, 1) == 0, "MSA8 twin 2 canvas rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "MSA8 t2 use slot5 rc");
+        CHECK(MB_DRAW(mbq4, malA, 0.5f, 0) == 0, "MSA8 twin 2 fg rc");
+        CHECK(nh_composite() == 0, "MSA8 twin 2 composite");
+        CHECK(nh_copy_pixels(msat2, (size_t)(W * H * 4)) == 0, "MSA8 twin 2 copy");
+        int msd8a = 0;
+        for (int k = 0; k < sizeof(msat1); k++) { if (msat1[k] != msat2[k]) msd8a++; }
+        printf("[hdcheck] MSA8 determinism framediff=%d\n", msd8a);
+        CHECK(msd8a == 0, "MSA8 twin sequences byte-identical (determinism)");
+        int msd8b = 0;
+        for (int k = 0; k < sizeof(msablend); k++) { if (msablend[k] != msat1[k]) msd8b++; }
+        printf("[hdcheck] MSA8 vs MSA1 framediff=%d\n", msd8b);
+        CHECK(msd8b == 0, "MSA8 frame equals the MSA1 reference (cross-section oracle consistency)");
+    }
+    // MSA9. terminal hygiene: the counter STILL at the MSA0 baseline (the
+    // whole section fired ZERO Path-A errors) + the defaults restored (slot5
+    // fully reset to its table-default-equivalent contents - the R254
+    // unwritten-slot contract honored for the fields THIS section wrote;
+    // selector -1; global material defaults).
+    CHECK(nh3d_error_gen() == msagen0, "MSA9 error counter STILL at the MSA0 baseline");
+    CHECK(nh3d_set_material_slot_3d(5, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MSA9 slot5 base restore rc");
+    CHECK(nh3d_set_material_slot_emission_3d(5, 0.0f, 0.0f, 0.0f) == 0, "MSA9 slot5 emission restore rc");
+    CHECK(nh3d_set_material_slot_unlit_3d(5, 0) == 0, "MSA9 slot5 unlit restore rc");
+    CHECK(nh3d_set_material_slot_alpha_3d(5, 1.0f) == 0, "MSA9 slot5 alpha restore rc");
+    CHECK(nh3d_use_material_slot_3d(-1) == 0, "MSA9 selector clear rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MSA9 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MSA9 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MSA9 unlit off rc");
+    CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "MSA9 alpha default rc");
 
     // ========================================================================
     // SECTION SC (Arc C deepening part 10 / ROUND-136): SKINNING-LANE

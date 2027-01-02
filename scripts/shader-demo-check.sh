@@ -79,11 +79,32 @@
 #     dedicated tan entries whose uploads keep the global state (the R254
 #     header's documented wave-1 deferral) - the demo pins DELIVERY of the slot
 #     record's fields;
+#   - R268 per-draw material slots (wave 5): hd_set_material_slot_alpha closes
+#     the LAST missing field of the per-draw glTF material vocabulary - and the
+#     R135 TRANSPARENCY capability becomes PER-DRAW (SIBLING ENTRY - every
+#     existing signature unchanged; the selection gate reads the EFFECTIVE
+#     alpha from the selected slot record's s[3], else the module-global). This
+#     section runs on the REAL material lane (the user shader disabled - the
+#     USER knob would structurally exclude the transparency selection): the MU
+#     canvas frame reads (100,100,100) EXACTLY at all three probes (the global
+#     opaque path); the MV SLOT-ALPHA BLEND draws a small fg quad (closer z,
+#     clear_first=0) under slot3 (emission (200,50,150)/255 + unlit + alpha
+#     0.5) -> the center probe reads the src-over blend (150,75,125) EXACTLY
+#     while the L/R probes (outside the fg footprint) stay (100,100,100) - the
+#     per-draw granularity made visible (the framediff=192 teeth); the MW
+#     OPAQUE CONTRAST (slot3 alpha 1.0) keeps the selection on the OPAQUE
+#     pipeline -> the raw overwrite (200,50,150) EXACTLY (the framediff=192
+#     teeth vs MV); the MX CROSS-MODE NEUTRALITY (selector cleared + the global
+#     fg state matched to slot3's record) reproduces the MW frame BYTE-
+#     IDENTICALLY (framediff=0). NOTE: fs_comp forces the composited alpha to
+#     1.0, so the oracles ride RGB only (the R259 constraint); the atlas tile
+#     at uv (0,0) is tile 0 (alpha 255) so ea = 0.5 x 1.0 exact, NO pre-scaling;
 #   - the BMP witnesses (/tmp/shader-demo-normal.bmp + the R251
 #     /tmp/shader-demo-vsdisp.bmp + the R252 /tmp/shader-demo-uniform.bmp +
 #     the R254 /tmp/shader-demo-matslot.bmp + the R259
-#     /tmp/shader-demo-emislot.bmp) exist and are each BYTE-IDENTICAL
-#     across two independent process runs (artifact-level determinism).
+#     /tmp/shader-demo-emislot.bmp + the R268 /tmp/shader-demo-slotalpha.bmp)
+#     exist and are each BYTE-IDENTICAL across two independent process runs
+#     (artifact-level determinism).
 # LEG STATUS (standing gaps, documented honestly): mac (Darwin) + linux are
 # the GPU legs; Windows has no offscreen readback path here (the win host is
 # windowed-only in this repo's check infrastructure) and wasip1 has no GPU -
@@ -203,6 +224,18 @@ for w in \
   "probe MS-R (81,48) rgb=(191,191,191) expect (191,191,191)" \
   "nrm framediff=2352" \
   "occ nrm field neutrality framediff=0" \
+  "probe MU-L (46,48) rgb=(100,100,100) expect (100,100,100)" \
+  "probe MU-M (64,48) rgb=(100,100,100) expect (100,100,100)" \
+  "probe MU-R (81,48) rgb=(100,100,100) expect (100,100,100)" \
+  "probe MV-L (46,48) rgb=(100,100,100) expect (100,100,100)" \
+  "probe MV-M (64,48) rgb=(150,75,125) expect (150,75,125)" \
+  "probe MV-R (81,48) rgb=(100,100,100) expect (100,100,100)" \
+  "slot-alpha blend framediff=192" \
+  "probe MW-L (46,48) rgb=(100,100,100) expect (100,100,100)" \
+  "probe MW-M (64,48) rgb=(200,50,150) expect (200,50,150)" \
+  "probe MW-R (81,48) rgb=(100,100,100) expect (100,100,100)" \
+  "slot-alpha opaque framediff=192" \
+  "slot-alpha neutrality framediff=0" \
   "fallback framediff=0"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
@@ -248,6 +281,11 @@ if [ ! -f /tmp/shader-demo-occnrm.bmp ]; then
   exit 1
 fi
 cp /tmp/shader-demo-occnrm.bmp "$WORK/occnrm1.bmp"
+if [ ! -f /tmp/shader-demo-slotalpha.bmp ]; then
+  echo "FAIL: R268 slot-alpha BMP witness missing"
+  exit 1
+fi
+cp /tmp/shader-demo-slotalpha.bmp "$WORK/slotalpha1.bmp"
 
 echo "== shader-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/shader-demo" > "$WORK/run2.log" 2>&1
@@ -284,6 +322,11 @@ fi
 cp /tmp/shader-demo-occnrm.bmp "$WORK/occnrm2.bmp"
 if ! cmp -s "$WORK/occnrm1.bmp" "$WORK/occnrm2.bmp"; then
   echo "FAIL: R260 occ/nrm-slot BMP differs across runs (non-deterministic artifact)"
+  exit 1
+fi
+cp /tmp/shader-demo-slotalpha.bmp "$WORK/slotalpha2.bmp"
+if ! cmp -s "$WORK/slotalpha1.bmp" "$WORK/slotalpha2.bmp"; then
+  echo "FAIL: R268 slot-alpha BMP differs across runs (non-deterministic artifact)"
   exit 1
 fi
 

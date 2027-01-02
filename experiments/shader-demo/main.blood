@@ -1330,6 +1330,310 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
         return 1u8
     }
 
+    // ---- R268 per-draw material slots (wave 5): PER-DRAW SLOT ALPHA --------
+    // hd_set_material_slot_alpha closes the LAST missing field of the per-draw
+    // glTF material vocabulary - and with it the R135 TRANSPARENCY capability
+    // becomes PER-DRAW: while the selector names a slot, the main lane's
+    // transparency selection reads the record's s[3] as the draw's EFFECTIVE
+    // alpha (the same source the per-draw upload delivers to MatU.alpha), so
+    // alpha < 1.0 routes THAT draw through the transparent variant (src-over
+    // blend + depth-write off) while every other draw keeps the opaque path.
+    // This section runs on the REAL material lane (the user shader is disabled
+    // - the USER knob would structurally exclude the transparency selection)
+    // and witnesses the capability END-TO-END at the consumer level:
+    // (MU) CANVAS - the global material state (unlit black albedo + emission
+    //     (100,100,100)/255 + alpha 1.0) paints the palette flat; all three
+    //     probes read (100,100,100) EXACTLY (the opaque path, byte-neutral).
+    // (MV) SLOT-ALPHA BLEND - slot3 carries the FULL fg material (black albedo
+    //     + emission (200,50,150)/255 + unlit 1 + alpha 0.5 via the NEW
+    //     sibling); a SMALL fg quad (half-size 0.3 at z=+0.5 - CLOSER to the
+    //     eye at z=7 than the palette's z=0, so the strict-Less depth test
+    //     passes against the canvas) draws over the canvas with clear_first=0
+    //     -> the center probe reads the src-over blend 0.5*(200,50,150) +
+    //     0.5*(100,100,100) = (150,75,125) EXACTLY while the L/R probes (OUTSIDE
+    //     the fg quad's screen footprint) stay (100,100,100) - the per-draw
+    //     granularity made visible. The atlas tile at uv (0,0) is tile 0
+    //     (alpha 255) so ea = 0.5 x 1.0 exact; the flat emission sources are
+    //     texel-independent (black albedo). BMP witness: the MV frame
+    //     (/tmp/shader-demo-slotalpha.bmp), byte-identical across runs.
+    // (MW) OPAQUE CONTRAST - slot3 alpha 1.0 keeps the selection on the OPAQUE
+    //     pipeline (the sw3d "a >= 1 takes the opaque path" parity through the
+    //     slot path) -> the center probe reads the raw overwrite (200,50,150)
+    //     EXACTLY; the MV-vs-MW framediff is the teeth (an ignore-the-slot-
+    //     alpha mutant reproduces one frame twice).
+    // (MX) CROSS-MODE NEUTRALITY - clearing the selector + matching the global
+    //     fg state to slot3's record reproduces the MW frame BYTE-IDENTICALLY
+    //     (framediff=0 - the slot round-trip left nothing behind AND the slot
+    //     path is equivalent to the global path at alpha 1.0). NOTE: fs_comp
+    //     FORCES the composited alpha to 1.0 (host.m:347) - every oracle rides
+    //     RGB ONLY (the alpha channel is NEVER an oracle; the R259 constraint).
+    // Terminal restore: slot3 back to its table-default-equivalent contents +
+    // the global material defaults (nothing downstream draws, but the hygiene
+    // keeps the unwritten-slot contract honest).
+    if !niubee.host.hd_use_user_shader(0) {
+        dbg("shader-demo: r268 user-shader disable refused")
+        return 1u8
+    }
+    // The fg quad geometry: ONE centered quad, half-size 0.3, at z=+0.5 (the
+    // add_quad winding/UV contract verbatim - CCW front face, uv (0,0) ->
+    // atlas tile 0, alpha 255; the vertex stride stays 8 floats pos3/nrm3/uv2).
+    let fgv = Vec.new<f32>()
+    let fgi = Vec.new<u16>()
+    let fxq: [f32; 4] = [-0.3f32, 0.3f32, 0.3f32, -0.3f32]
+    let fyq: [f32; 4] = [-0.3f32, -0.3f32, 0.3f32, 0.3f32]
+    let fq = 0u64
+    while fq < 4u64 {
+        fgv.push(fxq[fq])
+        fgv.push(fyq[fq])
+        fgv.push(0.5f32)
+        fgv.push(0.0f32)
+        fgv.push(0.0f32)
+        fgv.push(1.0f32)
+        fgv.push(0.0f32)
+        fgv.push(0.0f32)
+        fq = fq + 1u64
+    }
+    fgi.push(0u16)
+    fgi.push(1u16)
+    fgi.push(2u16)
+    fgi.push(0u16)
+    fgi.push(2u16)
+    fgi.push(3u16)
+    let fvo = Vec.new<u64>()
+    fvo.push(0u64)
+    let fvn = Vec.new<u64>()
+    fvn.push(4u64)
+    let fio = Vec.new<u64>()
+    fio.push(0u64)
+    let fin = Vec.new<u64>()
+    fin.push(6u64)
+    // MU. CANVAS (the global opaque path - the selector is -1; the global
+    // material state is set explicitly below).
+    if !niubee.host.hd_set_material(0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32) {
+        dbg("shader-demo: r268 canvas albedo refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_emission(100.0f32 / 255.0f32, 100.0f32 / 255.0f32, 100.0f32 / 255.0f32) {
+        dbg("shader-demo: r268 canvas emission refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_unlit(1) {
+        dbg("shader-demo: r268 canvas unlit refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_alpha(1.0f32) {
+        dbg("shader-demo: r268 canvas alpha refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: r268 canvas draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: r268 canvas composite failed")
+        return 1u8
+    }
+    let frmu = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut frmu)
+    let wmu0 = check_probe(frmu, npx, p0, 100u8, 100u8, 100u8, "MU-L")
+    let wmu1 = check_probe(frmu, npx, p1, 100u8, 100u8, 100u8, "MU-M")
+    let wmu2 = check_probe(frmu, npx, p2, 100u8, 100u8, 100u8, "MU-R")
+    if !wmu0 || !wmu1 || !wmu2 {
+        return 1u8
+    }
+    // MV. SLOT-ALPHA BLEND (the capability headline: the SAME geometry/camera/
+    // light as MU - the ONLY variables are the slot record + selector + the fg
+    // quad's closer z).
+    if !niubee.host.hd_set_material_slot(3, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32) {
+        dbg("shader-demo: r268 slot3 base refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_slot_emission(3, 200.0f32 / 255.0f32, 50.0f32 / 255.0f32, 150.0f32 / 255.0f32) {
+        dbg("shader-demo: r268 slot3 emission refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_slot_unlit(3, 1) {
+        dbg("shader-demo: r268 slot3 unlit refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_slot_alpha(3, 0.5f32) {
+        dbg("shader-demo: r268 slot3 alpha refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_material_slot(3) {
+        dbg("shader-demo: r268 use slot3 refused")
+        return 1u8
+    }
+    if !niubee.host.hd_draw_mesh_list(fgv.view_of(), fgv.len(), fgi.view_of(), fgi.len(), fvo.view_of(), fvn.view_of(), fio.view_of(), fin.view_of(), 1u64, vpv.view_of(), lv.view_of(), 0.25f32, 0) {
+        dbg("shader-demo: r268 fg draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: r268 fg composite failed")
+        return 1u8
+    }
+    let frmvmv = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut frmvmv)
+    // The L/R probes sit OUTSIDE the fg quad's screen footprint -> they stay
+    // the canvas color (the per-draw granularity: the fg touches ONLY its own
+    // pixels); the M probe reads the src-over blend.
+    let wmv0 = check_probe(frmvmv, npx, p0, 100u8, 100u8, 100u8, "MV-L")
+    let wmv1 = check_probe(frmvmv, npx, p1, 125u8, 75u8, 150u8, "MV-M")
+    let wmv2 = check_probe(frmvmv, npx, p2, 100u8, 100u8, 100u8, "MV-R")
+    if !wmv0 || !wmv1 || !wmv2 {
+        return 1u8
+    }
+    // Teeth: the canvas frame DIFFERS from the blend frame (an inert slot-
+    // alpha write would reproduce the canvas twice).
+    let wrvdf = 0u64
+    let wrvdi = 0u64
+    while wrvdi < npx {
+        if frmu[wrvdi] != frmvmv[wrvdi] { wrvdf = wrvdf + 1u64 }
+        wrvdi = wrvdi + 1u64
+    }
+    dbg("shader-demo: slot-alpha blend framediff=${wrvdf}")
+    if wrvdf == 0u64 {
+        dbg("shader-demo: slot-alpha blend inert (fg not drawn?)")
+        return 1u8
+    }
+    // BMP witness (the blend frame - the per-draw-transparency proof).
+    let fbma = niubee.runtime.fb_new(SD_W, SD_H)
+    let bmia = 0u64
+    while bmia < fbma.px.len() {
+        fbma.px[bmia] = frmvmv[bmia + 2u64]
+        fbma.px[bmia + 1u64] = frmvmv[bmia + 1u64]
+        fbma.px[bmia + 2u64] = frmvmv[bmia]
+        fbma.px[bmia + 3u64] = 255u8
+        bmia = bmia + 4u64
+    }
+    let slp_path = "/tmp/shader-demo-slotalpha.bmp"
+    std.sys.Fs.write(slp_path, niubee.runtime.fb_to_bmp(fbma))?
+    dbg("shader-demo: wrote ${slp_path}")
+    // MW. OPAQUE CONTRAST (slot3 alpha 1.0 -> the selection keeps the OPAQUE
+    // pipeline -> the raw overwrite; the sw3d a>=1 parity through the slot).
+    // ORDER MATTERS: the canvas draws FIRST under the GLOBAL state (the
+    // selector would otherwise shadow the canvas too); slot3 is re-selected
+    // for the fg draw.
+    if !niubee.host.hd_set_material_slot_alpha(3, 1.0f32) {
+        dbg("shader-demo: r268 slot3 alpha-1.0 refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_material_slot(-1) {
+        dbg("shader-demo: r268 mw clear refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: r268 opaque canvas draw refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_material_slot(3) {
+        dbg("shader-demo: r268 mw use slot3 refused")
+        return 1u8
+    }
+    if !niubee.host.hd_draw_mesh_list(fgv.view_of(), fgv.len(), fgi.view_of(), fgi.len(), fvo.view_of(), fvn.view_of(), fio.view_of(), fin.view_of(), 1u64, vpv.view_of(), lv.view_of(), 0.25f32, 0) {
+        dbg("shader-demo: r268 opaque fg draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: r268 opaque composite failed")
+        return 1u8
+    }
+    let frmw = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut frmw)
+    let wmw0 = check_probe(frmw, npx, p0, 100u8, 100u8, 100u8, "MW-L")
+    let wmw1 = check_probe(frmw, npx, p1, 150u8, 50u8, 200u8, "MW-M")
+    let wmw2 = check_probe(frmw, npx, p2, 100u8, 100u8, 100u8, "MW-R")
+    if !wmw0 || !wmw1 || !wmw2 {
+        return 1u8
+    }
+    // Teeth: the blend frame DIFFERS from the opaque frame (an ignore-the-slot-
+    // alpha mutant - selection reading only the global 1.0 - reproduces the
+    // opaque frame twice).
+    let wrodf = 0u64
+    let wroidi = 0u64
+    while wroidi < npx {
+        if frmvmv[wroidi] != frmw[wroidi] { wrodf = wrodf + 1u64 }
+        wroidi = wroidi + 1u64
+    }
+    dbg("shader-demo: slot-alpha opaque framediff=${wrodf}")
+    if wrodf == 0u64 {
+        dbg("shader-demo: slot-alpha opaque contrast inert (selection ignored the slot?)")
+        return 1u8
+    }
+    // MX. CROSS-MODE NEUTRALITY: clear the selector + match the global fg state
+    // to slot3's record -> the redraw reproduces the MW frame BYTE-IDENTICALLY
+    // (the slot round-trip left nothing behind; the slot path is equivalent to
+    // the global path at alpha 1.0). ORDER MATTERS: the canvas draws FIRST
+    // under the global canvas state (emission (100,100,100)/255 - untouched
+    // since MU); the global fg state lands AFTER the canvas draw.
+    if !niubee.host.hd_use_material_slot(-1) {
+        dbg("shader-demo: r268 clear refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: r268 cross-mode canvas draw refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_emission(200.0f32 / 255.0f32, 50.0f32 / 255.0f32, 150.0f32 / 255.0f32) {
+        dbg("shader-demo: r268 global fg emission refused")
+        return 1u8
+    }
+    if !niubee.host.hd_draw_mesh_list(fgv.view_of(), fgv.len(), fgi.view_of(), fgi.len(), fvo.view_of(), fvn.view_of(), fio.view_of(), fin.view_of(), 1u64, vpv.view_of(), lv.view_of(), 0.25f32, 0) {
+        dbg("shader-demo: r268 cross-mode fg draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: r268 cross-mode composite failed")
+        return 1u8
+    }
+    let frmz = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut frmz)
+    let wrxdf = 0u64
+    let wrxdi = 0u64
+    while wrxdi < npx {
+        if frmw[wrxdi] != frmz[wrxdi] { wrxdf = wrxdf + 1u64 }
+        wrxdi = wrxdi + 1u64
+    }
+    dbg("shader-demo: slot-alpha neutrality framediff=${wrxdf}")
+    if wrxdf != 0u64 {
+        dbg("shader-demo: slot-alpha neutrality broken (round-trip left drift)")
+        return 1u8
+    }
+    // Terminal restore: slot3 back to its table-default-equivalent contents +
+    // the global material defaults (the unwritten-slot contract kept honest).
+    if !niubee.host.hd_set_material_slot(3, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32) {
+        dbg("shader-demo: r268 slot3 base restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_slot_emission(3, 0.0f32, 0.0f32, 0.0f32) {
+        dbg("shader-demo: r268 slot3 emission restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_slot_unlit(3, 0) {
+        dbg("shader-demo: r268 slot3 unlit restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_slot_alpha(3, 1.0f32) {
+        dbg("shader-demo: r268 slot3 alpha restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32) {
+        dbg("shader-demo: r268 material restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_emission(0.0f32, 0.0f32, 0.0f32) {
+        dbg("shader-demo: r268 emission restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_unlit(0) {
+        dbg("shader-demo: r268 unlit restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_alpha(1.0f32) {
+        dbg("shader-demo: r268 alpha restore refused")
+        return 1u8
+    }
+
     // Terminal hygiene: knob OFF (the registered source is harmless CPU state).
     if !niubee.host.hd_use_user_shader(0) {
         dbg("shader-demo: disable refused")
