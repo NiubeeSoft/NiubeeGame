@@ -2323,6 +2323,51 @@ int nh3d_set_material_slot_3d(int slot, float ar, float ag, float ab,
     return nh3d_set_material_slot(&h, slot, ar, ag, ab, metallic, roughness);
 }
 
+/// R259: write ONE material slot's EMISSION triplet (the R254 wave-1 scope
+/// exclusion closed; SIBLING ENTRY - nh3d_set_material_slot_3d's signature is
+/// UNCHANGED). The DOMAIN contract mirrors nh3d_set_material_emission_3d
+/// EXACTLY (ANY finite pass-through, NO clamp). WHOLE-CALL validation: ANY
+/// non-finite component or an out-of-range slot refuses the whole call with NO
+/// partial mutation. Consumed ONLY while the selector names this slot. FAIL-
+/// CLOSED: unready host, slot outside [0, NH3D_MAT_SLOTS), or non-finite field
+/// -> rc 1 with NO state mutation. Returns 0 on success, 1 on refusal.
+int nh3d_set_material_slot_emission_3d(int slot, float er, float eg, float eb) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_material_slot_emission(&h, slot, er, eg, eb);
+}
+
+/// R259: write ONE material slot's KHR_materials_unlit flag (the R254 wave-1
+/// scope exclusion closed; SIBLING ENTRY - nh3d_set_material_slot_3d's
+/// signature is UNCHANGED). The DOMAIN contract mirrors nh3d_set_material_
+/// unlit_3d EXACTLY (enabled outside {0,1} refused; stores as 0.0/1.0).
+/// Consumed ONLY while the selector names this slot. FAIL-CLOSED: unready
+/// host, slot outside [0, NH3D_MAT_SLOTS), or enabled outside {0,1} -> rc 1
+/// with NO state mutation. Returns 0 on success, 1 on refusal.
+int nh3d_set_material_slot_unlit_3d(int slot, int enabled) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_material_slot_unlit(&h, slot, enabled);
+}
+
 /// R254: set the PER-DRAW material-slot SELECTOR (module state; DEFAULT -1 =
 /// GLOBAL MODE - the per-draw upload reads the module-global material state
 /// byte-identically). slot >= 0 selects the named table record (STICKY until

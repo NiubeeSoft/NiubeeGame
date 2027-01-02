@@ -3365,6 +3365,42 @@ int nh3d_set_user_uniform_tint(const Nh3dHost *h, float tr, float tg, float tb, 
 int nh3d_set_material_slot(const Nh3dHost *h, int slot, float ar, float ag, float ab,
                            float metallic, float roughness);
 
+/// R259 (per-draw materials, wave 2): write ONE slot's EMISSION triplet (er/
+/// eg/eb - the R254 wave-1 scope exclusion closed; SIBLING ENTRY, additive-only
+/// discipline: nh3d_set_material_slot's signature is UNCHANGED). The DOMAIN
+/// contract mirrors nh3d_set_material_emission EXACTLY: ANY finite PASS-THROUGH
+/// with NO clamp (material.blood:199 adds the raw f32 fields verbatim; negative/
+/// >1 components shade verbatim and the UNORM store clamps downstream). WHOLE-
+/// CALL validation: ANY non-finite component or an out-of-range slot refuses the
+/// WHOLE call with NO partial mutation (the nh3d_set_material_slot convention).
+/// The OTHER MatU fields of the slot keep their table values (the R254 shadowing
+/// semantics). CONSUMPTION: the main-lane fragment stages add the emission
+/// triplet LAST (the mat_shade_pbr:199 convention) - observed while the
+/// SELECTOR names this slot (nh3d_use_material_slot). FAIL-CLOSED: NULL host/
+/// device/queue, slot outside [0, NH3D_MAT_SLOTS), or non-finite field -> rc 1.
+/// NEUTRALITY: consumers that never call this keep the table defaults (zero
+/// emission) byte-identically. REQUIRES cap bit0 (the draw path); prefer the
+/// hd_set_material_slot_emission wrapper. Returns 0 on success, 1 on refusal.
+/// Single-threaded-main assumption matches the lane.
+int nh3d_set_material_slot_emission(const Nh3dHost *h, int slot, float er, float eg, float eb);
+
+/// R259 (per-draw materials, wave 2): write ONE slot's KHR_materials_unlit flag
+/// (the R254 wave-1 scope exclusion closed; SIBLING ENTRY, additive-only
+/// discipline: nh3d_set_material_slot's signature is UNCHANGED). The DOMAIN
+/// contract mirrors nh3d_set_material_unlit EXACTLY: enabled outside {0,1}
+/// refused; the flag stores as 0.0/1.0 in the MatU layout's former pad4 slot
+/// (NO size change anywhere - the R134 convention). CONSUMPTION: ON bypasses
+/// the lighting term AND the shadow modulation (fs_mesh's early return; the
+/// sw3d lane's unlit semantics) - observed while the SELECTOR names this slot.
+/// WHOLE-CALL validation: an invalid flag or an out-of-range slot refuses the
+/// whole call with NO mutation. FAIL-CLOSED: NULL host/device/queue, slot
+/// outside [0, NH3D_MAT_SLOTS), or enabled outside {0,1} -> rc 1. NEUTRALITY:
+/// consumers that never call this keep the table default (unlit off)
+/// byte-identically. REQUIRES cap bit0 (the draw path); prefer the
+/// hd_set_material_slot_unlit wrapper. Returns 0 on success, 1 on refusal.
+/// Single-threaded-main assumption matches the lane.
+int nh3d_set_material_slot_unlit(const Nh3dHost *h, int slot, int enabled);
+
 /// R254 (per-draw materials, wave 1): set the PER-DRAW material-slot SELECTOR
 /// (module state; DEFAULT -1 = GLOBAL MODE - the per-draw upload reads the
 /// module-global material state BYTE-IDENTICALLY to the pre-R254 behavior).

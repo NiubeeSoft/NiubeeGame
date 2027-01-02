@@ -49,9 +49,21 @@
 #     redraw at equal depth fails the LESS depth test), and clearing the
 #     selector reproduces the control frame BYTE-IDENTICALLY (framediff=0 -
 #     the slot round-trip left nothing behind);
+#   - R259 per-draw material slots (wave 2): hd_set_material_slot_emission /
+#     hd_set_material_slot_unlit close the R254 wave-1 scope exclusion (SIBLING
+#     ENTRIES - the wave-1 signatures unchanged) - the SD_SRC_EMIS source reads
+#     the EMISSION triplet directly (slot2 (1.0,0.75,0.25) -> (255,191,64)
+#     EXACTLY at all three quad probes - the BGRA8Unorm store normalizes at
+#     write, NO pre-scaling; the global-mode control reads (0,0,0)), the
+#     SD_SRC_UNLS source reads the UNLIT flag (OFF black -> ON white; the
+#     within-source framediff=2352 is the teeth), and restoring the flag +
+#     clearing the selector reproduces the OFF-baseline frame BYTE-IDENTICALLY
+#     (framediff=0 - the field round-trip left nothing behind). NOTE: fs_comp
+#     forces the composited alpha to 1.0, so the oracles ride RGB only;
 #   - the BMP witnesses (/tmp/shader-demo-normal.bmp + the R251
 #     /tmp/shader-demo-vsdisp.bmp + the R252 /tmp/shader-demo-uniform.bmp +
-#     the R254 /tmp/shader-demo-matslot.bmp) exist and are each BYTE-IDENTICAL
+#     the R254 /tmp/shader-demo-matslot.bmp + the R259
+#     /tmp/shader-demo-emislot.bmp) exist and are each BYTE-IDENTICAL
 #     across two independent process runs (artifact-level determinism).
 # LEG STATUS (standing gaps, documented honestly): mac (Darwin) + linux are
 # the GPU legs; Windows has no offscreen readback path here (the win host is
@@ -143,6 +155,20 @@ for w in \
   "probe MD-M (64,48) rgb=(0,0,255) expect (0,0,255)" \
   "probe MD-R (81,48) rgb=(0,0,255) expect (0,0,255)" \
   "material neutrality framediff=0" \
+  "probe MF-L (46,48) rgb=(0,0,0) expect (0,0,0)" \
+  "probe MF-M (64,48) rgb=(0,0,0) expect (0,0,0)" \
+  "probe MF-R (81,48) rgb=(0,0,0) expect (0,0,0)" \
+  "probe MG-L (46,48) rgb=(255,191,64) expect (255,191,64)" \
+  "probe MG-M (64,48) rgb=(255,191,64) expect (255,191,64)" \
+  "probe MG-R (81,48) rgb=(255,191,64) expect (255,191,64)" \
+  "probe MN-L (46,48) rgb=(0,0,0) expect (0,0,0)" \
+  "probe MN-M (64,48) rgb=(0,0,0) expect (0,0,0)" \
+  "probe MN-R (81,48) rgb=(0,0,0) expect (0,0,0)" \
+  "probe MO-L (46,48) rgb=(255,255,255) expect (255,255,255)" \
+  "probe MO-M (64,48) rgb=(255,255,255) expect (255,255,255)" \
+  "probe MO-R (81,48) rgb=(255,255,255) expect (255,255,255)" \
+  "emission unlit framediff=2352" \
+  "emission field neutrality framediff=0" \
   "fallback framediff=0"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
@@ -178,6 +204,11 @@ if [ ! -f /tmp/shader-demo-matslot.bmp ]; then
   exit 1
 fi
 cp /tmp/shader-demo-matslot.bmp "$WORK/matslot1.bmp"
+if [ ! -f /tmp/shader-demo-emislot.bmp ]; then
+  echo "FAIL: R259 emission/unlit-slot BMP witness missing"
+  exit 1
+fi
+cp /tmp/shader-demo-emislot.bmp "$WORK/emislot1.bmp"
 
 echo "== shader-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/shader-demo" > "$WORK/run2.log" 2>&1
@@ -204,6 +235,11 @@ fi
 cp /tmp/shader-demo-matslot.bmp "$WORK/matslot2.bmp"
 if ! cmp -s "$WORK/matslot1.bmp" "$WORK/matslot2.bmp"; then
   echo "FAIL: R254 material-slot BMP differs across runs (non-deterministic artifact)"
+  exit 1
+fi
+cp /tmp/shader-demo-emislot.bmp "$WORK/emislot2.bmp"
+if ! cmp -s "$WORK/emislot1.bmp" "$WORK/emislot2.bmp"; then
+  echo "FAIL: R259 emission/unlit-slot BMP differs across runs (non-deterministic artifact)"
   exit 1
 fi
 

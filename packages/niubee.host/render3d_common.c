@@ -5498,6 +5498,51 @@ int nh3d_set_material_slot(const Nh3dHost *h, int slot, float ar, float ag, floa
     return 0;
 }
 
+// ---- R259 (per-draw materials, wave 2): the slot EMISSION triplet + UNLIT flag
+// (the R254 wave-1 scope exclusion closed). See render3d_common.h's R259 section
+// for the FULL contract record. SIBLING ENTRIES (additive-only discipline - the
+// R112/R134 precedent: NEW symbols rather than growing nh3d_set_material_slot's
+// signature; no existing call site or ABI changes; every existing witness stays
+// byte-identical). The written fields complete the per-draw material vocabulary:
+// emission mirrors nh3d_set_material_emission's DOMAIN contract EXACTLY (ANY
+// finite PASS-THROUGH, NO clamp - material.blood:199 adds the raw f32 fields
+// verbatim; the UNORM store clamps downstream), unlit mirrors
+// nh3d_set_material_unlit's {0,1} refusal window. WHOLE-CALL validation: ANY
+// non-finite field (or an out-of-range slot / out-of-window flag) refuses the
+// whole call with NO partial mutation (the nh3d_set_material_slot convention).
+// The OTHER MatU fields of a slot keep their table values (the R254 shadowing
+// semantics - a slot write NEVER partially mutates).
+
+int nh3d_set_material_slot_emission(const Nh3dHost *h, int slot, float er, float eg, float eb) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (the
+    // nh3d_set_material_slot convention: a refusal leaves the table
+    // byte-identical and touches no resource). Slot range: 0-BASED within
+    // [0, NH3D_MAT_SLOTS); -1 is NOT a valid WRITE target (the selector's
+    // GLOBAL-MODE value only). Returns 0 on success, 1 on refusal.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (slot < 0 || slot >= NH3D_MAT_SLOTS) return 1;
+    if (!isfinite(er) || !isfinite(eg) || !isfinite(eb)) return 1;
+    float *s = g_3d_mattab[slot];
+    s[12] = er;
+    s[13] = eg;
+    s[14] = eb;
+    return 0;
+}
+
+int nh3d_set_material_slot_unlit(const Nh3dHost *h, int slot, int enabled) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (the
+    // nh3d_set_material_unlit convention: enabled outside {0,1} refused; the
+    // nh3d_set_material_slot convention: a refusal leaves the table
+    // byte-identical). The flag stores as 0.0/1.0 in the MatU layout's former
+    // pad4 slot (NO size change anywhere - the R134 convention). Returns 0 on
+    // success, 1 on refusal.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (slot < 0 || slot >= NH3D_MAT_SLOTS) return 1;
+    if (enabled != 0 && enabled != 1) return 1;
+    g_3d_mattab[slot][15] = (float)enabled;
+    return 0;
+}
+
 int nh3d_use_material_slot(const Nh3dHost *h, int slot) {
     // Fail-closed validation BEFORE any state mutation or GPU work (the
     // nh3d_set_material_pbr knob convention). The selector takes the slot

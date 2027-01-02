@@ -2970,6 +2970,14 @@ extern int nh3d_set_user_uniform_tint_3d(float tr, float tg, float tb, float ta)
 extern int nh3d_set_material_slot_3d(int slot, float ar, float ag, float ab,
                                      float metallic, float roughness);
 extern int nh3d_use_material_slot_3d(int slot);
+// R259 per-draw material slots (wave 2): the slot EMISSION triplet + UNLIT flag
+// setters (the R254 wave-1 scope exclusion closed; SIBLING ENTRIES - the wave-1
+// signatures are UNCHANGED). The U11 section drives them end-to-end through the
+// per-host wrapper chain. Hand-declared like every other host extern here (the
+// R253 sixth-site trap: BOTH symbols MUST be listed here or the FIRST compile
+// fails with implicit-declaration errors).
+extern int nh3d_set_material_slot_emission_3d(int slot, float er, float eg, float eb);
+extern int nh3d_set_material_slot_unlit_3d(int slot, int enabled);
 // Arc C MRT deepening: the two-target knob + the auxiliary-target readback
 // (COUNT form: bytes written >0, or 0 = refusal/failure). Hand-declared like
 // every other host extern in this harness (no header include).
@@ -7678,6 +7686,155 @@ int main(int argc, char **argv) {
     CHECK(UPXC(uumr, 32, 32, 0) == 0 && UPXC(uumr, 32, 32, 1) == 64 &&
           UPXC(uumr, 32, 32, 2) == 191 && UPXC(uumr, 32, 32, 3) == 255,
           "U10f MR delivery oracle EXACT (R=191 metallic 0.75, G=64 roughness 0.25 - the full five-field write surface)");
+    // U11. R259 (per-draw materials, wave 2): the slot EMISSION triplet + the
+    // UNLIT flag (the R254 wave-1 scope exclusion closed). The sibling setters
+    // write the MatU layout's er@12/eg@13/eb@14 + unlit@15 fields of the named
+    // slot record; the per-draw upload carries them into the shared matub
+    // EXACTLY like the wave-1 five fields (the single branch point is UNCHANGED
+    // - the neutrality mechanism is structural). WITNESS SOURCE NOTES:
+    // uWgslMatEMI reads vec4f(matu.er, matu.eg, matu.eb, 1.0) - the emission
+    // triplet directly (the BGRA8Unorm store normalizes at write, NO pre-
+    // scaling - the UNORM finding; the rounding pins avoid the .5 boundary like
+    // U10f: 1.0->255, 0.75->191.25->191, 0.25->63.75->64). uWgslMatUNL reads
+    // vec4f(unlit, unlit, unlit, 1.0) - OFF reads BLACK, ON reads WHITE (the
+    // within-source contrast is the teeth). NEITHER source may ride the ALPHA
+    // channel: fs_comp FORCES the composited alpha to 1.0 (host.m:347), so the
+    // readback alpha is 255 in EVERY frame (the U10a/U10f precedent). Sub-
+    // witnesses:
+    //   U11a EMISSION delivery: slot3 emission (1.0, 0.75, 0.25) + selector 3
+    //       -> B=64 / G=191 / R=255 EXACTLY (A=255 composite-forced).
+    //   U11b UNLIT delivery: uWgslMatUNL under the SAME slot3/selector - OFF
+    //       baseline BLACK exactly; unlit=1 -> WHITE exactly; the framediff
+    //       between the two frames is the teeth (an inert unlit write
+    //       reproduces one frame twice).
+    //   U11c REFUSAL battery + behavioral no-mutation: slot -1 / slot 8 /
+    //       NaN-er / inf-eb emission writes refuse closed; unlit enabled=2 /
+    //       enabled=-1 refuse closed; the post-refusal redraw reproduces the
+    //       U11b unlit-ON frame BYTE-IDENTICALLY (whole-call validation).
+    //   U11d DEFAULT PRESERVATION (the unwritten-slot contract): slot4 was
+    //       NEVER written -> BOTH new-field families hold their TABLE DEFAULTS
+    //       (zero emission / unlit off) -> both sources read BLACK EXACTLY.
+    //   U11e RESTORE neutrality: rewriting slot3 unlit=0 reproduces the U11b
+    //       OFF-baseline frame BYTE-IDENTICALLY (framediff=0 - the setter
+    //       overwrites cleanly AND the restore path works).
+    static const char uWgslMatEMI[] =
+        "struct MatU {\n"
+        "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+        "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+        "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+        "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+        "};\n"
+        "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(matu.er, matu.eg, matu.eb, 1.0);\n"
+        "}\n";
+    static const char uWgslMatUNL[] =
+        "struct MatU {\n"
+        "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+        "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+        "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+        "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+        "};\n"
+        "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(matu.unlit, matu.unlit, matu.unlit, 1.0);\n"
+        "}\n";
+    // U11a. EMISSION delivery (slot3's albedo stays the white table default -
+    // the source reads ONLY the emission fields, so the oracle isolates them
+    // from the wave-1 vocabulary).
+    CHECK(nh3d_set_material_slot_emission_3d(3, 1.0f, 0.75f, 0.25f) == 0, "U11a slot3 emission set rc");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMatEMI, strlen(uWgslMatEMI)) == 0, "U11a set rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "U11a enable rc");
+    int ugen11 = nh3d_error_gen();
+    CHECK(nh3d_use_material_slot_3d(3) == 0, "U11a use slot3 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U11a draw rc");
+    CHECK(nh_composite() == 0, "U11a composite");
+    static uint8_t uuemi[W * H * 4];
+    CHECK(nh_copy_pixels(uuemi, (size_t)(W * H * 4)) == 0, "U11a copy");
+    CHECK(UPXC(uuemi, 32, 32, 0) == 64 && UPXC(uuemi, 32, 32, 1) == 191 &&
+          UPXC(uuemi, 32, 32, 2) == 255 && UPXC(uuemi, 32, 32, 3) == 255,
+          "U11a emission delivery oracle EXACT (B=64/G=191/R=255 - the emission triplet; A=255 composite-forced)");
+    CHECK(nh3d_error_gen() == ugen11, "U11a error counter UNCHANGED (clean creation+draw - gate sanity)");
+    // U11b. UNLIT delivery (the within-source contrast: OFF black -> ON white).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMatUNL, strlen(uWgslMatUNL)) == 0, "U11b set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U11b off draw rc");
+    CHECK(nh_composite() == 0, "U11b off composite");
+    static uint8_t uunl0[W * H * 4];
+    CHECK(nh_copy_pixels(uunl0, (size_t)(W * H * 4)) == 0, "U11b off copy");
+    CHECK(UPXC(uunl0, 32, 32, 0) == 0 && UPXC(uunl0, 32, 32, 1) == 0 &&
+          UPXC(uunl0, 32, 32, 2) == 0 && UPXC(uunl0, 32, 32, 3) == 255,
+          "U11b unlit-OFF baseline oracle EXACT (0,0,0 - the flag's table default held)");
+    CHECK(nh3d_set_material_slot_unlit_3d(3, 1) == 0, "U11b slot3 unlit on rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U11b on draw rc");
+    CHECK(nh_composite() == 0, "U11b on composite");
+    static uint8_t uunli[W * H * 4];
+    CHECK(nh_copy_pixels(uunli, (size_t)(W * H * 4)) == 0, "U11b on copy");
+    CHECK(UPXC(uunli, 32, 32, 0) == 255 && UPXC(uunli, 32, 32, 1) == 255 &&
+          UPXC(uunli, 32, 32, 2) == 255 && UPXC(uunli, 32, 32, 3) == 255,
+          "U11b unlit-ON oracle EXACT (255,255,255 - the flag delivered)");
+    {
+        int ud11b = 0;
+        for (int k = 0; k < sizeof(uunl0); k++) { if (uunl0[k] != uunli[k]) ud11b++; }
+        printf("[hdcheck] U11b unlit-off-vs-on framediff=%d\n", ud11b);
+        CHECK(ud11b > 0, "U11b unlit frames DIFFER (teeth - the flag steers the upload)");
+    }
+    // U11c. REFUSAL battery (fail-closed + behavioral no-mutation). State at
+    // entry: selector 3, slot3 emission (1.0, 0.75, 0.25), slot3 unlit ON.
+    CHECK(nh3d_set_material_slot_emission_3d(-1, 0.0f, 0.0f, 0.0f) == 1, "U11c slot -1 emission write refused");
+    CHECK(nh3d_set_material_slot_emission_3d(8, 0.0f, 0.0f, 0.0f) == 1, "U11c slot 8 emission refused");
+    CHECK(nh3d_set_material_slot_emission_3d(3, NAN, 0.0f, 0.0f) == 1, "U11c NaN er emission refused");
+    CHECK(nh3d_set_material_slot_emission_3d(3, 0.0f, 0.0f, INFINITY) == 1, "U11c inf eb emission refused");
+    CHECK(nh3d_set_material_slot_unlit_3d(3, 2) == 1, "U11c unlit enabled=2 refused");
+    CHECK(nh3d_set_material_slot_unlit_3d(3, -1) == 1, "U11c unlit enabled=-1 refused");
+    // Behavioral no-mutation: the refusals touched NOTHING -> the redraw
+    // reproduces the U11b unlit-ON frame BYTE-IDENTICALLY (whole-call
+    // validation left slot3's emission AND unlit untouched).
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U11c post-refusal draw rc");
+    CHECK(nh_composite() == 0, "U11c post-refusal composite");
+    static uint8_t uunm11[W * H * 4];
+    CHECK(nh_copy_pixels(uunm11, (size_t)(W * H * 4)) == 0, "U11c post-refusal copy");
+    {
+        int ud11c = 0;
+        for (int k = 0; k < sizeof(uunli); k++) { if (uunli[k] != uunm11[k]) ud11c++; }
+        printf("[hdcheck] U11c post-refusal-vs-U11b-on framediff=%d\n", ud11c);
+        CHECK(ud11c == 0, "U11c refused calls left the state BYTE-IDENTICAL to U11b-on (no-mutation)");
+    }
+    // U11d. DEFAULT PRESERVATION: slot4 was NEVER written by ANY setter ->
+    // BOTH new-field families hold their TABLE DEFAULTS (zero emission / unlit
+    // off - the R254 unwritten-slot contract made visible through the NEW
+    // fields; both sources read BLACK exactly).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMatEMI, strlen(uWgslMatEMI)) == 0, "U11d set rc");
+    CHECK(nh3d_use_material_slot_3d(4) == 0, "U11d use slot4 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U11d emission draw rc");
+    CHECK(nh_composite() == 0, "U11d emission composite");
+    static uint8_t uudfe[W * H * 4];
+    CHECK(nh_copy_pixels(uudfe, (size_t)(W * H * 4)) == 0, "U11d emission copy");
+    CHECK(UPXC(uudfe, 32, 32, 0) == 0 && UPXC(uudfe, 32, 32, 1) == 0 &&
+          UPXC(uudfe, 32, 32, 2) == 0 && UPXC(uudfe, 32, 32, 3) == 255,
+          "U11d unwritten-slot emission default oracle EXACT (0,0,0 - zero emission held)");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMatUNL, strlen(uWgslMatUNL)) == 0, "U11d set2 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U11d unlit draw rc");
+    CHECK(nh_composite() == 0, "U11d unlit composite");
+    static uint8_t uudfu[W * H * 4];
+    CHECK(nh_copy_pixels(uudfu, (size_t)(W * H * 4)) == 0, "U11d unlit copy");
+    CHECK(UPXC(uudfu, 32, 32, 0) == 0 && UPXC(uudfu, 32, 32, 1) == 0 &&
+          UPXC(uudfu, 32, 32, 2) == 0 && UPXC(uudfu, 32, 32, 3) == 255,
+          "U11d unwritten-slot unlit default oracle EXACT (0,0,0 - unlit off held)");
+    // U11e. RESTORE neutrality: rewriting slot3 unlit=0 reproduces the U11b
+    // OFF-baseline frame BYTE-IDENTICALLY (the setter overwrites cleanly AND
+    // the restore path works - the flag returns to its table default value).
+    CHECK(nh3d_set_material_slot_unlit_3d(3, 0) == 0, "U11e slot3 unlit restore rc");
+    CHECK(nh3d_use_material_slot_3d(3) == 0, "U11e re-use slot3 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U11e draw rc");
+    CHECK(nh_composite() == 0, "U11e composite");
+    static uint8_t uurst[W * H * 4];
+    CHECK(nh_copy_pixels(uurst, (size_t)(W * H * 4)) == 0, "U11e copy");
+    {
+        int ud11e = 0;
+        for (int k = 0; k < sizeof(uunl0); k++) { if (uunl0[k] != uurst[k]) ud11e++; }
+        printf("[hdcheck] U11e restore-vs-U11b-off framediff=%d\n", ud11e);
+        CHECK(ud11e == 0, "U11e unlit restore reproduces U11b-off BYTE-IDENTICALLY (clean overwrite + restore)");
+    }
     // Terminal hygiene (the U6-U9 end state EXACTLY + the selector's -1
     // default + T4's terminal material values - V sees no drift). The
     // selector CLEAR is load-bearing: U10f selected slot2 and an uncleared

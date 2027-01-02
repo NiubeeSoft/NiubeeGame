@@ -116,6 +116,29 @@ const SD_SRC_UNI: str = "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f { 
 // single-group path stays byte-identical. Deterministic: no clock, no RNG.
 const SD_SRC_MAT: str = "struct MatU { ar: f32, ag: f32, ab: f32, alpha: f32, metallic: f32, roughness: f32, occ_strength: f32, pad2: f32, camx: f32, camy: f32, camz: f32, pad3: f32, er: f32, eg: f32, eb: f32, unlit: f32, }; @group(0) @binding(6) var<uniform> matu: MatU; @fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(matu.ar, matu.ag, matu.ab, 1.0); }"
 
+// R259 per-draw material slot source (wave 2): reads the EMISSION triplet
+// delivered through the selected slot record (the R254 wave-1 scope exclusion
+// closed - hd_set_material_slot_emission writes the MatU layout's er/eg/eb
+// fields). Same self-declared binding-6 pattern as SD_SRC_MAT (the prelude
+// covers bindings 0..5 ONLY; the user pipeline's group 0 wraps the shared main
+// layout whose binding 6 IS the per-draw-uploaded matub). Output: vec4f(er, eg,
+// eb, 1.0) - the emission triplet directly (closed-form EXACT under the on-axis
+// camera; the BGRA8Unorm store normalizes at write, NO pre-scaling - the UNORM
+// finding; the rounding pins avoid the .5 boundary: 1.0->255, 0.75->191.25->
+// 191, 0.25->63.75->64). NOTE: the unlit flag does NOT ride this source's
+// alpha - fs_comp FORCES the composited alpha to 1.0 (host.m:347), so the
+// flag gets its OWN source below (SD_SRC_UNLS). Deterministic: no clock, no RNG.
+const SD_SRC_EMIS: str = "struct MatU { ar: f32, ag: f32, ab: f32, alpha: f32, metallic: f32, roughness: f32, occ_strength: f32, pad2: f32, camx: f32, camy: f32, camz: f32, pad3: f32, er: f32, eg: f32, eb: f32, unlit: f32, }; @group(0) @binding(6) var<uniform> matu: MatU; @fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(matu.er, matu.eg, matu.eb, 1.0); }"
+
+// R259 per-draw material slot source (wave 2, the UNLIT half): reads the
+// KHR_materials_unlit flag delivered through the selected slot record
+// (hd_set_material_slot_unlit writes the MatU layout's unlit field). Output:
+// vec4f(unlit, unlit, unlit, 1.0) - OFF reads BLACK (0,0,0), ON reads WHITE
+// (255,255,255) EXACTLY (the flag rides the uniform as 0.0/1.0; the within-
+// source off-vs-on contrast is the teeth). Same self-declared binding-6
+// pattern as SD_SRC_EMIS. Deterministic: no clock, no RNG.
+const SD_SRC_UNLS: str = "struct MatU { ar: f32, ag: f32, ab: f32, alpha: f32, metallic: f32, roughness: f32, occ_strength: f32, pad2: f32, camx: f32, camy: f32, camz: f32, pad3: f32, er: f32, eg: f32, eb: f32, unlit: f32, }; @group(0) @binding(6) var<uniform> matu: MatU; @fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(matu.unlit, matu.unlit, matu.unlit, 1.0); }"
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     // Entry points cannot list extern host services in needs; provide them
     // here (the demo3d precedent).
@@ -916,6 +939,179 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
     dbg("shader-demo: material neutrality framediff=${wmdf}")
     if wmdf != 0u64 {
         dbg("shader-demo: material neutrality broken (slot round-trip left drift)")
+        return 1u8
+    }
+
+    // ---- R259 per-draw material slots (wave 2): the emission/unlit fields ----
+    // hd_set_material_slot_emission / hd_set_material_slot_unlit close the
+    // R254 wave-1 scope exclusion: the slot setter family now writes the
+    // EMISSION triplet (er/eg/eb) + the UNLIT flag ON TOP of wave 1's five
+    // fields (SIBLING ENTRIES - the wave-1 signatures are unchanged). Witnesses
+    // (all exact-byte, all deterministic; NOTE: fs_comp FORCES the composited
+    // alpha to 1.0 - host.m:347 - so the oracles ride RGB only):
+    // (MF) GLOBAL-MODE emission control - selector -1 (cleared by ME) + the
+    // global default state (zero emission) under SD_SRC_EMIS -> all three
+    // probes read (0,0,0) EXACTLY.
+    // (MG) EMISSION delivery - slot2 emission (1.0, 0.75, 0.25) + use_slot(2)
+    // -> probes (R,G,B) = (255,191,64) EXACTLY.
+    // (MN) UNLIT-OFF baseline - SD_SRC_UNLS under the SAME slot2/selector
+    // (unlit still off) -> (0,0,0) EXACTLY (the within-source contrast base).
+    // (MO) UNLIT delivery - slot2 unlit=1 -> (255,255,255) EXACTLY; the
+    // framediff vs MN is the teeth (an inert unlit write reproduces one frame
+    // twice). BMP witness: the MO unlit-on frame
+    // (/tmp/shader-demo-emislot.bmp), byte-identical across runs (the check
+    // script pins it).
+    // (MI) NEUTRALITY - unlit restored to 0 + selector cleared -> the redraw
+    // reproduces the MN baseline frame BYTE-IDENTICALLY (framediff=0 - the
+    // field round-trip left nothing behind; the global path is untouched).
+    if !niubee.host.hd_set_user_shader(SD_SRC_EMIS) {
+        dbg("shader-demo: emis source set refused")
+        return 1u8
+    }
+    // MF. GLOBAL-MODE emission control (the selector was cleared by ME; the
+    // global material state is the demo's untouched default).
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: emis control draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: emis control composite failed")
+        return 1u8
+    }
+    let wectl = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut wectl)
+    let wea0 = check_probe(wectl, npx, p0, 0u8, 0u8, 0u8, "MF-L")
+    let wea1 = check_probe(wectl, npx, p1, 0u8, 0u8, 0u8, "MF-M")
+    let wea2 = check_probe(wectl, npx, p2, 0u8, 0u8, 0u8, "MF-R")
+    if !wea0 || !wea1 || !wea2 {
+        return 1u8
+    }
+    // MG. EMISSION delivery (the per-draw granularity made visible: the SAME
+    // geometry/camera/light, the ONLY variables are the slot record + selector).
+    if !niubee.host.hd_set_material_slot_emission(2, 1.0f32, 0.75f32, 0.25f32) {
+        dbg("shader-demo: emis slot2 set refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_material_slot(2) {
+        dbg("shader-demo: emis use slot2 refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: emis delivery draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: emis delivery composite failed")
+        return 1u8
+    }
+    let weemi = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut weemi)
+    let weg0 = check_probe(weemi, npx, p0, 64u8, 191u8, 255u8, "MG-L")
+    let weg1 = check_probe(weemi, npx, p1, 64u8, 191u8, 255u8, "MG-M")
+    let weg2 = check_probe(weemi, npx, p2, 64u8, 191u8, 255u8, "MG-R")
+    if !weg0 || !weg1 || !weg2 {
+        return 1u8
+    }
+    // MN. UNLIT-OFF baseline (the unlit source under the SAME slot2 record +
+    // selector - the flag is still OFF; the frame reads BLACK exactly).
+    if !niubee.host.hd_set_user_shader(SD_SRC_UNLS) {
+        dbg("shader-demo: unls source set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: unls off draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: unls off composite failed")
+        return 1u8
+    }
+    let weun0 = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut weun0)
+    let wnu0 = check_probe(weun0, npx, p0, 0u8, 0u8, 0u8, "MN-L")
+    let wnu1 = check_probe(weun0, npx, p1, 0u8, 0u8, 0u8, "MN-M")
+    let wnu2 = check_probe(weun0, npx, p2, 0u8, 0u8, 0u8, "MN-R")
+    if !wnu0 || !wnu1 || !wnu2 {
+        return 1u8
+    }
+    // MO. UNLIT delivery (the flag flips the frame BLACK -> WHITE; the RGB of
+    // every probe channel rides the SAME uniform field).
+    if !niubee.host.hd_set_material_slot_unlit(2, 1) {
+        dbg("shader-demo: emis unlit set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: emis unlit draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: emis unlit composite failed")
+        return 1u8
+    }
+    let weunl = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut weunl)
+    let whu0 = check_probe(weunl, npx, p0, 255u8, 255u8, 255u8, "MO-L")
+    let whu1 = check_probe(weunl, npx, p1, 255u8, 255u8, 255u8, "MO-M")
+    let whu2 = check_probe(weunl, npx, p2, 255u8, 255u8, 255u8, "MO-R")
+    if !whu0 || !whu1 || !whu2 {
+        return 1u8
+    }
+    // Teeth: the unlit-OFF frame DIFFERS from the unlit-ON frame (an inert
+    // unlit write would reproduce one frame twice).
+    let wedf = 0u64
+    let wedi = 0u64
+    while wedi < npx {
+        if weun0[wedi] != weunl[wedi] { wedf = wedf + 1u64 }
+        wedi = wedi + 1u64
+    }
+    dbg("shader-demo: emission unlit framediff=${wedf}")
+    if wedf == 0u64 {
+        dbg("shader-demo: emission unlit inert (flag not delivered?)")
+        return 1u8
+    }
+    // BMP witness (the unlit-on frame - the field-completion proof).
+    let fbm2 = niubee.runtime.fb_new(SD_W, SD_H)
+    let bmi2 = 0u64
+    while bmi2 < fbm2.px.len() {
+        fbm2.px[bmi2] = weunl[bmi2 + 2u64]
+        fbm2.px[bmi2 + 1u64] = weunl[bmi2 + 1u64]
+        fbm2.px[bmi2 + 2u64] = weunl[bmi2]
+        fbm2.px[bmi2 + 3u64] = 255u8
+        bmi2 = bmi2 + 4u64
+    }
+    let emi_path = "/tmp/shader-demo-emislot.bmp"
+    std.sys.Fs.write(emi_path, niubee.runtime.fb_to_bmp(fbm2))?
+    dbg("shader-demo: wrote ${emi_path}")
+    // MI. NEUTRALITY: restore the unlit flag to its table default + clear the
+    // selector -> the redraw reproduces the MN baseline frame BYTE-IDENTICALLY
+    // (the field round-trip left nothing behind; the global path is untouched).
+    if !niubee.host.hd_set_material_slot_unlit(2, 0) {
+        dbg("shader-demo: emis unlit restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_material_slot(-1) {
+        dbg("shader-demo: emis clear refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: emis restore draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: emis restore composite failed")
+        return 1u8
+    }
+    let weneu = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut weneu)
+    let wedf2 = 0u64
+    let wedi2 = 0u64
+    while wedi2 < npx {
+        if weun0[wedi2] != weneu[wedi2] { wedf2 = wedf2 + 1u64 }
+        wedi2 = wedi2 + 1u64
+    }
+    dbg("shader-demo: emission field neutrality framediff=${wedf2}")
+    if wedf2 != 0u64 {
+        dbg("shader-demo: emission field neutrality broken (field round-trip left drift)")
         return 1u8
     }
 
