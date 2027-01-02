@@ -17649,6 +17649,254 @@ grep -q "^\[se\] checks green" "$WORK/cxd.out" || { echo "FAIL: scenario CXd JSO
 for f in pre post undo redo; do cmp "$WORK/cya_$f.json" "$WORK/cyar_$f.json" || { echo "FAIL: CYa saved JSON not deterministic across reruns ($f)"; exit 1; }; done
 echo "scenario CY green (R245 gizmos W2: translate drag - mode ON + select + handle hit arms SE_DRAG_KIND_GIZMO=7 through the Pass gate (the route-time GizGrabMirror classifier); START captures the node index + axis + the camera-parallel-plane grab point; MOVE parks the provisional delta (no doc churn per frame); END commits through se_translate_node (ONE snapshot per gesture - the undo byte-exactly restores the pre-drag doc, the redo reproduces the post-drag doc); the X-drag witness is axis-constrained bit-exact (py/pz invariant, only the grabbed node changes); the zero-move tap falls back to the CLICK router (doc-neutral); the mode-OFF control shows ZERO gizmo markers (the press takes the byte-identical click-router path - the gesture-level structural neutrality); the no-selection + missed-handle refusal forms stay doc-untouched; determinism reruns byte-identical (BMP + saved JSON))"
 # ============================================================================
+# Scenario DC (R245 gizmos arc W5 FIRST WAVE): ROTATE DRAG - the quaternion
+# delta composition that completes the gizmo family's interaction layer (the
+# design spec §6 W5 decomposition's first bounded increment). With the gizmo
+# mode ON ('i') + a node SELECTED + the cursor on a painted ROTATE handle
+# (the magenta GZ_ROT class at the 45-degree ring point of each axis), DRAG
+# rotates the selected node about the grabbed world axis; release COMMITS
+# through se_rotate_node (ONE snapshot per gesture - D5 END-commits/ONE-
+# snapshot; the applier composes the parked delta quaternion onto the node's
+# current quaternion in the WORLD frame + normalizes). The rotate family rides
+# the SAME SE_DRAG_KIND_GIZMO=7 kind + the SAME GizGrabMirror classifier (the
+# six-handle hit-test: translate codes 0..2 unchanged, rotate codes
+# SE_GIZ_ROT_BASE+axis = 3..5); START captures the SAME camera-parallel-plane
+# grab point; MOVE parks the delta quaternion (se_gizmo_rot_angle ->
+# quat_from_axis_angle); END commits. THE FIXED-CAMERA CAVEAT (documented,
+# se_gizmo.blood's W5 header): under the fixed preview camera the X/Y rings
+# are edge-on - their handles paint and grab but their drag is geometrically
+# inert (the camera-parallel plane cannot represent the tangential motion);
+# the Z-ring rotation is the FUNCTIONAL first wave, witnessed here. NEUTRALITY
+# IS STRUCTURAL (§8 W2 restated): mode OFF (the default) never arms the kind
+# and paints NOTHING (the rotate handles ride the same se_r_gizmo pass behind
+# the same giz gate); DCc (the mode-OFF control) shows the press taking the
+# byte-identical click-router path with ZERO gizmo markers. The fixture is the
+# CX hierarchy import with node 1 (Side - a ROOT node, identity pose, at
+# (0,0,3)): world axes == local axes, so the Z-drag witness has qx/qy EXACTLY
+# zero (the unit-Z axis delta) and the pre-multiply is exact (the D8-class
+# local caveat is inert here). Handle pixel coordinates are the W5 paint's own
+# output (measured: X-ring (798,90), Y-ring (884,172), Z-ring (864,109)).
+# PIN DISCIPLINE (the transcendental-band idiom, quaternion_tests.blood):
+# the ALGEBRAIC pins are exact (the plane-intersection grab, the undo/redo
+# byte fidelity, the BMP/JSON determinism - no libm in their paths); the
+# angle/quaternion NUMERIC content rides GENEROUS BANDS in the doc probe +
+# marker-prefix greps (atan2/sin/cos are libm-shaped; the 1e-5-class bands
+# absorb any platform ulp noise while still catching sign/magnitude errors).
+# ============================================================================
+GLB_HIER_DC="$PWD/experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_HIER_DC" || { echo "FAIL: $GLB_HIER_DC missing"; exit 1; }
+# DCa: the main rotate drag (mode ON + select + Z-ring handle grab + 39px
+# tangential drag - the CCW sweep about +Z pins the right-hand sign
+# convention: qz = sin(theta/2) > 0).
+cat > "$WORK/dca.script" <<EOF
+new
+importglb $GLB_HIER_DC
+select 1
+key 105
+save SCENE_DCA_PRE
+drag 864 109 836 82
+save SCENE_DCA_POST
+EOF
+sed -i '' "s|SCENE_DCA_PRE|$WORK/dca_pre.json|" "$WORK/dca.script" 2>/dev/null || sed -i "s|SCENE_DCA_PRE|$WORK/dca_pre.json|" "$WORK/dca.script"
+sed -i '' "s|SCENE_DCA_POST|$WORK/dca_post.json|" "$WORK/dca.script" 2>/dev/null || sed -i "s|SCENE_DCA_POST|$WORK/dca_post.json|" "$WORK/dca.script"
+mkdir -p "$WORK/runDCA"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dca.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDCA" "$APP" > "$WORK/dca.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dca.out" || { echo "FAIL: scenario DCa not green"; tail -5 "$WORK/dca.out"; exit 1; }
+grep -q "^\[se\] drag start kind=gizmo node=1 rot=z grab=(0.707709,0.711331,3)" "$WORK/dca.out" || { echo "FAIL: DCa rotate-start capture marker missing"; tail -5 "$WORK/dca.out"; exit 1; }
+grep -q "^\[se\] drag move kind=gizmo node=1 rot=z angle=" "$WORK/dca.out" || { echo "FAIL: DCa rotate-move park marker missing"; tail -5 "$WORK/dca.out"; exit 1; }
+grep -q "^\[se\] drag end kind=gizmo node=1 rot=z q=(" "$WORK/dca.out" || { echo "FAIL: DCa rotate-end commit marker missing"; tail -5 "$WORK/dca.out"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def load(p):
+    return json.load(open(p))
+pre = load(work + "/dca_pre.json")
+post = load(work + "/dca_post.json")
+def by_name(d, name):
+    for n in d["nodes"]:
+        if n.get("name") == name:
+            return n
+    raise AssertionError("node %s missing" % name)
+a = by_name(pre, "Side")
+b = by_name(post, "Side")
+# Pure Z rotation from the identity base: the unit-Z axis delta keeps qx/qy
+# EXACTLY zero (the delta's x/y components are zero by construction; the
+# normalize division preserves the zeros).
+assert b["qx"] == 0.0 and b["qy"] == 0.0, "DCa: off-axis quaternion drift (%r,%r)" % (b["qx"], b["qy"])
+# The CCW sweep about +Z (~+0.40 rad): qz = sin(theta/2) ~ 0.199, qw =
+# cos(theta/2) ~ 0.980 - bands generous against pixel quantization AND any
+# platform libm ulp noise (the sign + magnitude are what the band pins).
+assert 0.1 < b["qz"] < 0.35, "DCa: qz out of band (%r)" % b["qz"]
+assert 0.9 < b["qw"] < 1.0, "DCa: qw out of band (%r)" % b["qw"]
+# The POSITION channels stand (the quaternion-lane scope).
+assert b["px"] == a["px"] and b["py"] == a["py"] and b["pz"] == a["pz"], "DCa: position drifted"
+# Every OTHER node stays element-wise equal (the drag touches ONLY the
+# grabbed node - the single-selection contract's rotate shape).
+for na, nb in zip(pre["nodes"], post["nodes"]):
+    if na.get("name") == "Side":
+        continue
+    assert na == nb, "DCa: a non-grabbed node changed (%r)" % na
+print("dc doc: Side q=(%r,%r,%r,%r) qx/qy exact-zero, position invariant, others untouched" % (b["qx"], b["qy"], b["qz"], b["qw"]))
+PYEOF
+DCA_RC=$?
+set -e
+[ "$DCA_RC" = "0" ] || { echo "FAIL: scenario DCa doc probe"; exit 1; }
+# DCa2: the ONE-snapshot undo/redo fidelity (the saved documents restore
+# BYTE-exactly - the snapshot mechanism restores stored bits, no recomputation,
+# so the pin is exact despite the libm-shaped commit values).
+cat > "$WORK/dca2.script" <<EOF
+new
+importglb $GLB_HIER_DC
+select 1
+key 105
+save SCENE_DCA2_PRE
+drag 864 109 836 82
+save SCENE_DCA2_POST
+undo
+save SCENE_DCA2_UNDO
+redo
+save SCENE_DCA2_REDO
+EOF
+sed -i '' "s|SCENE_DCA2_PRE|$WORK/dca2_pre.json|" "$WORK/dca2.script" 2>/dev/null || sed -i "s|SCENE_DCA2_PRE|$WORK/dca2_pre.json|" "$WORK/dca2.script"
+sed -i '' "s|SCENE_DCA2_POST|$WORK/dca2_post.json|" "$WORK/dca2.script" 2>/dev/null || sed -i "s|SCENE_DCA2_POST|$WORK/dca2_post.json|" "$WORK/dca2.script"
+sed -i '' "s|SCENE_DCA2_UNDO|$WORK/dca2_undo.json|" "$WORK/dca2.script" 2>/dev/null || sed -i "s|SCENE_DCA2_UNDO|$WORK/dca2_undo.json|" "$WORK/dca2.script"
+sed -i '' "s|SCENE_DCA2_REDO|$WORK/dca2_redo.json|" "$WORK/dca2.script" 2>/dev/null || sed -i "s|SCENE_DCA2_REDO|$WORK/dca2_redo.json|" "$WORK/dca2.script"
+mkdir -p "$WORK/runDCA2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dca2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDCA2" "$APP" > "$WORK/dca2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dca2.out" || { echo "FAIL: scenario DCa2 not green"; tail -5 "$WORK/dca2.out"; exit 1; }
+cmp "$WORK/dca2_undo.json" "$WORK/dca2_pre.json" || { echo "FAIL: DCa2 ONE-snapshot undo did NOT restore the pre-drag document byte-exactly"; exit 1; }
+cmp "$WORK/dca2_redo.json" "$WORK/dca2_post.json" || { echo "FAIL: DCa2 redo did NOT reproduce the post-drag document byte-exactly"; exit 1; }
+# DCb: the zero-move tap fallback (press + release ON the rotate handle, NO
+# movement: the gesture arms, the tap routes to the CLICK router, NOTHING
+# commits - the shared tap-fallback shape both families ride).
+cat > "$WORK/dcb.script" <<EOF
+new
+importglb $GLB_HIER_DC
+select 1
+key 105
+save SCENE_DCB_PRE
+dragdown 864 109
+dragup 864 109
+save SCENE_DCB_POST
+EOF
+sed -i '' "s|SCENE_DCB_PRE|$WORK/dcb_pre.json|" "$WORK/dcb.script" 2>/dev/null || sed -i "s|SCENE_DCB_PRE|$WORK/dcb_pre.json|" "$WORK/dcb.script"
+sed -i '' "s|SCENE_DCB_POST|$WORK/dcb_post.json|" "$WORK/dcb.script" 2>/dev/null || sed -i "s|SCENE_DCB_POST|$WORK/dcb_post.json|" "$WORK/dcb.script"
+mkdir -p "$WORK/runDCB"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dcb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDCB" "$APP" > "$WORK/dcb.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dcb.out" || { echo "FAIL: scenario DCb not green"; tail -5 "$WORK/dcb.out"; exit 1; }
+grep -q "^\[se\] drag start kind=gizmo node=1 rot=z" "$WORK/dcb.out" || { echo "FAIL: DCb tap-armed rotate-start marker missing"; tail -5 "$WORK/dcb.out"; exit 1; }
+grep -q "^\[se\] drag end kind=gizmo tap node=1" "$WORK/dcb.out" || { echo "FAIL: DCb tap-fallback marker missing"; tail -5 "$WORK/dcb.out"; exit 1; }
+grep -q "^\[se\] refused op=click x=864 y=109 reason=noview" "$WORK/dcb.out" || { echo "FAIL: DCb click-router marker at the release point missing (tap-fallback regressed?)"; tail -5 "$WORK/dcb.out"; exit 1; }
+cmp "$WORK/dcb_post.json" "$WORK/dcb_pre.json" || { echo "FAIL: the DCb tap committed something (doc neutrality regressed?)"; exit 1; }
+# DCc: the MODE-OFF control - the gesture-level neutrality proof. The same
+# press+drag at the SAME rotate-handle coordinates WITHOUT the 'i' toggle:
+# the Pass gate never arms (mode OFF short-circuits before any geometry), the
+# press takes the byte-identical MenuClickAt -> click-router path, and ZERO
+# gizmo markers appear (the pre-W5 behavior preserved exactly).
+cat > "$WORK/dcc.script" <<EOF
+new
+importglb $GLB_HIER_DC
+select 1
+save SCENE_DCC_PRE
+drag 864 109 836 82
+save SCENE_DCC_POST
+EOF
+sed -i '' "s|SCENE_DCC_PRE|$WORK/dcc_pre.json|" "$WORK/dcc.script" 2>/dev/null || sed -i "s|SCENE_DCC_PRE|$WORK/dcc_pre.json|" "$WORK/dcc.script"
+sed -i '' "s|SCENE_DCC_POST|$WORK/dcc_post.json|" "$WORK/dcc.script" 2>/dev/null || sed -i "s|SCENE_DCC_POST|$WORK/dcc_post.json|" "$WORK/dcc.script"
+mkdir -p "$WORK/runDCC"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dcc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDCC" "$APP" > "$WORK/dcc.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dcc.out" || { echo "FAIL: scenario DCc not green"; tail -5 "$WORK/dcc.out"; exit 1; }
+if grep -q "kind=gizmo" "$WORK/dcc.out"; then echo "FAIL: DCc mode-OFF control printed a gizmo marker (neutrality regressed?)"; exit 1; fi
+grep -q "^\[se\] refused op=click x=864 y=109 reason=noview" "$WORK/dcc.out" || { echo "FAIL: DCc click-router marker missing (the press should take the click-router path)"; tail -5 "$WORK/dcc.out"; exit 1; }
+cmp "$WORK/dcc_post.json" "$WORK/dcc_pre.json" || { echo "FAIL: the DCc mode-OFF drag committed something (doc neutrality regressed?)"; exit 1; }
+# DCd: the refusal forms - no selection (the mirror refuses EVERYTHING) +
+# missed handle (the press lands in the preview pane away from all six
+# handles). Both stay doc-untouched with ZERO gizmo markers.
+cat > "$WORK/dcd.script" <<EOF
+new
+importglb $GLB_HIER_DC
+key 105
+save SCENE_DCD_PRE
+drag 864 109 836 82
+drag 700 300 720 300
+save SCENE_DCD_POST
+EOF
+sed -i '' "s|SCENE_DCD_PRE|$WORK/dcd_pre.json|" "$WORK/dcd.script" 2>/dev/null || sed -i "s|SCENE_DCD_PRE|$WORK/dcd_pre.json|" "$WORK/dcd.script"
+sed -i '' "s|SCENE_DCD_POST|$WORK/dcd_post.json|" "$WORK/dcd.script" 2>/dev/null || sed -i "s|SCENE_DCD_POST|$WORK/dcd_post.json|" "$WORK/dcd.script"
+mkdir -p "$WORK/runDCD"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dcd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDCD" "$APP" > "$WORK/dcd.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dcd.out" || { echo "FAIL: scenario DCd not green"; tail -5 "$WORK/dcd.out"; exit 1; }
+if grep -q "kind=gizmo" "$WORK/dcd.out"; then echo "FAIL: DCd refusal form armed a gizmo gesture"; exit 1; fi
+cmp "$WORK/dcd_post.json" "$WORK/dcd_pre.json" || { echo "FAIL: the DCd refusals committed something (doc neutrality regressed?)"; exit 1; }
+# DCe: the PAINT probe - the GZ_ROT class (255,60,255) counts ZERO in the
+# mode-OFF frame and carries the three measured 5x5 handle squares in the
+# mode-ON frame (X-ring (798,90) / Z-ring (864,109) / Y-ring (884,172) - the
+# W1 measurement idiom restated for the rotate family; the +/-3 window
+# absorbs any sub-pixel projection drift).
+cat > "$WORK/dce_on.script" <<EOF
+new
+importglb $GLB_HIER_DC
+select 1
+key 105
+EOF
+cat > "$WORK/dce_off.script" <<EOF
+new
+importglb $GLB_HIER_DC
+select 1
+EOF
+mkdir -p "$WORK/runDCEon" "$WORK/runDCEoff"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dce_on.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDCEon" "$APP" > "$WORK/dceon.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dceon.out" || { echo "FAIL: scenario DCe mode-ON run not green"; tail -5 "$WORK/dceon.out"; exit 1; }
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dce_off.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDCEoff" "$APP" > "$WORK/dceoff.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dceoff.out" || { echo "FAIL: scenario DCe mode-OFF run not green"; tail -5 "$WORK/dceoff.out"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def rot_pts(path):
+    """Collect the GZ_ROT class (255,60,255) pixels inside the preview-pane
+    region of a 24-bit bottom-up BGR BMP with 4-byte row padding (the CX
+    probe idiom restated for the rotate family)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    pts = []
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            b, g, r = data[i], data[i + 1], data[i + 2]
+            if r == 255 and g == 60 and b == 255:
+                pts.append((x, y))
+    return pts
+on = rot_pts(work + "/runDCEon/scene_editor.bmp")
+off = rot_pts(work + "/runDCEoff/scene_editor.bmp")
+assert len(off) == 0, "DCe: ROT-class pixels in the mode-OFF frame (%d - paint gate leaked?)" % len(off)
+assert len(on) >= 60, "DCe: ROT-class pixels missing in the mode-ON frame (%d)" % len(on)
+def near(pts, cx, cy):
+    return sum(1 for p in pts if abs(p[0] - cx) <= 3 and abs(p[1] - cy) <= 3)
+assert near(on, 798, 90) >= 20, "DCe: X-ring handle missing at (798,90) (%d)" % near(on, 798, 90)
+assert near(on, 864, 109) >= 20, "DCe: Z-ring handle missing at (864,109) (%d)" % near(on, 864, 109)
+assert near(on, 884, 172) >= 20, "DCe: Y-ring handle missing at (884,172) (%d)" % near(on, 884, 172)
+print("dc px: ROT ON=%d OFF=%d clusters pinned (798,90)/(864,109)/(884,172)" % (len(on), len(off)))
+PYEOF
+DCE_RC=$?
+set -e
+[ "$DCE_RC" = "0" ] || { echo "FAIL: scenario DCe pixel probe"; exit 1; }
+# DCf: determinism - the DCa script reruns byte-identically (BMP + saved doc;
+# the save paths swap to fresh variants so the comparison is across
+# INDEPENDENT writes, not a same-file overwrite).
+sed "s|dca_pre.json|dcf_pre.json|; s|dca_post.json|dcf_post.json|" "$WORK/dca.script" > "$WORK/dcf.script"
+mkdir -p "$WORK/runDCF"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dcf.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDCF" "$APP" > "$WORK/dcf.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dcf.out" || { echo "FAIL: scenario DCf rerun not green"; tail -5 "$WORK/dcf.out"; exit 1; }
+cmp "$WORK/runDCF/scene_editor.bmp" "$WORK/runDCA/scene_editor.bmp" || { echo "FAIL: scenario DC BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/dcf_post.json" "$WORK/dca_post.json" || { echo "FAIL: DCf saved-doc not deterministic across runs"; exit 1; }
+echo "scenario DC green (R245 gizmos W5 first wave: rotate drag - the quaternion delta composition on the SAME SE_DRAG_KIND_GIZMO kind + GizGrabMirror classifier (six-handle hit-test: translate codes 0..2 unchanged, rotate codes SE_GIZ_ROT_BASE+axis = 3..5); START captures the camera-parallel-plane grab point (exact algebraic pin); MOVE parks the delta quaternion (se_gizmo_rot_angle -> quat_from_axis_angle - the right-hand sign convention); END commits through se_rotate_node (WORLD-frame pre-multiply + normalize + ONE snapshot per gesture - undo byte-exact, redo faithful); the Z-ring witness pins qx/qy EXACTLY zero + the CCW-positive qz band + qw band + position-channel scope + non-grabbed nodes untouched (the transcendental-band idiom); the zero-move tap falls back to the CLICK router (doc-neutral); the mode-OFF control shows ZERO gizmo markers (the press takes the byte-identical click-router path - the gesture-level structural neutrality); the no-selection + missed-handle refusal forms stay doc-untouched; the GZ_ROT paint class counts zero mode-OFF + the three measured 5x5 ring-point squares mode-ON; determinism reruns byte-identical (BMP + saved JSON))"
+# ============================================================================
 # Scenario CZ (R245 gizmos arc W3): MULTI-SELECT FOOTHOLD - the additive
 # sel_extra surface alongside the untouched single-u64 `selected` primary.
 # Structural neutrality: sel_extra is EMPTY by default (every pre-W3 scenario

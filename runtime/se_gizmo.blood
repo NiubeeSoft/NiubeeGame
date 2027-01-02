@@ -32,6 +32,16 @@ namespace niubee.runtime
 //   - se_gizmo_axis_delta: the axis-constrained world delta - the pointer's
 //     world motion projected onto the grabbed axis (the Godot translate-
 //     gizmo convention: grab an axis arrow, motion constrains to that axis).
+//   W5 FIRST WAVE ADDITIONS (the ROTATE family):
+//   - se_rotate_node: the combined quaternion-write applier - q_new =
+//     normalize(quat_mul(dq, q_cur)) (the WORLD-frame pre-multiply) with ONE
+//     snapshot per call (the se_translate_node skeleton verbatim); a
+//     degenerate (zero) delta is a BIT-EXACT no-op that still records ONE
+//     snapshot (the gesture-shape uniformity).
+//   - se_gizmo_rot_angle: the signed rotation angle of the pointer's world
+//     motion around the grabbed axis (the ring-plane reading - the new math
+//     shape the rotate drag rides; atan2 of the axis-projection of
+//     cross(v1, v2) over dot(v1, v2)).
 //
 // THE LOCAL-DELTA CAVEAT (the spec §10 caveat 2, documented here too): the
 // applier writes LOCAL px/py/pz. Under a rotated parent an axis-constrained
@@ -39,6 +49,21 @@ namespace niubee.runtime
 // local axis). Root-only scenes - every current scenario - are unaffected
 // bit-exactly; the world-delta refinement is a banked wave-2+ UX decision
 // (D8), not silently solved here.
+//
+// THE FIXED-CAMERA CAVEAT (the rotate family's D8-class limit, W5): the drag
+// maps pointer pixels onto the CAMERA-PARALLEL plane through the node origin
+// (the W2 capture algebra - ONE plane algebra for both families). Under the
+// fixed preview camera (no orbit/zoom - spec §1.2/§10 caveat 6) that plane
+// cannot represent motion along the view axis, so rotation around X/Y (whose
+// tangential directions are orthogonal to the plane) is GEOMETRICALLY INERT
+// for ANY node position: the perpendicular components stay collinear and the
+// angle stays ~0 (a harmless no-op; an antipodal crossing yields +/-pi, the
+// SAME rotation - q and -q are one orientation). Z-ring rotation is the
+// FUNCTIONAL first wave (its ring lies IN the plane); the X/Y handles paint
+// and grab but light up only when an orbit camera lands. The quaternion
+// applier's pre-multiply carries the SAME D8 caveat on the rotation lane:
+// under a rotated parent the world-frame delta needs the parent-basis
+// conjugation - banked, not silently solved here.
 //
 // PURE Blood: zero deps beyond the core 3D math (math3d/transform) + the
 // editor session primitives (scene_editor.blood - same package, the private
@@ -169,4 +194,124 @@ pub fn se_gizmo_handle_hit(hx: Vec<u64>, hy: Vec<u64>, x: u64, y: u64, r: u64) -
 pub fn se_gizmo_axis_delta(grab: Vec3, cur: Vec3, axis: Vec3) -> Vec3 {
     let k = v3_dot(v3_sub(cur, grab), axis)
     return v3_scale(axis, k)
+}
+
+// ============================================================================
+// W5 FIRST WAVE - THE ROTATE FAMILY (the quaternion delta composition; the
+// design spec §6 W5 decomposition's first bounded increment). The rotate
+// gizmo rides the SAME machinery as the translate family (the W2 template):
+// mode-gated paint, the GizGrabMirror classifier, START captures the grab
+// point on the camera-parallel plane through the node origin, MOVE parks,
+// END commits through ONE-snapshot appliers. The NEW math shape is the
+// quaternion delta: the pointer's world motion around the grabbed axis
+// becomes a signed angle (se_gizmo_rot_angle below), the angle becomes a
+// delta quaternion (quat_from_axis_angle - the existing quaternion module),
+// and the applier composes it onto the node's CURRENT quaternion in the
+// WORLD frame (pre-multiply) with ONE snapshot (se_rotate_node).
+// ============================================================================
+
+/// Squared-norm epsilon shared by the rotate applier's degenerate-delta gate
+/// and the rot-angle fail-safes (a norm squared below this reads as ZERO -
+/// the no-op / undefined form; never a NaN propagation). Pure.
+const SE_GIZMO_QUAT_EPS_SQ: f32 = 1.0e-12f32
+
+/// The combined quaternion-rotation applier (the ROTATE-family END-commit
+/// primitive, mirroring se_translate_node's skeleton verbatim): reads the
+/// node's CURRENT qx/qy/qz/qw, composes q_new = normalize(quat_mul(dq,
+/// q_cur)) - the WORLD-frame PRE-multiply (apply the current orientation
+/// first, then the drag delta - the Godot rotate-gizmo convention; exact for
+/// root/unrotated-parent scenes, the parent-conjugation refinement banked) -
+/// and writes all four channels through se_write_field with ONE snapshot
+/// (the D5 gesture granularity, the se_snap_to_grid skeleton). Refusals (the
+/// family's exact bool semantics): out-of-range idx; history at capacity; a
+/// non-finite DELTA (the (v-v)==0 gate covers NaN AND either infinity - the
+/// refusal leaves the doc untouched because the guard runs BEFORE any write).
+/// A DEGENERATE delta (zero quaternion - norm squared below
+/// SE_GIZMO_QUAT_EPS_SQ, the shape a never-landed valid MOVE parks) is a
+/// VALID NO-OP that keeps the node's CURRENT quaternion BIT-EXACT and still
+/// records ONE snapshot (the translate zero-delta contract restated;
+/// composing through quat_normalize would divide by the current norm and
+/// perturb bits, so the no-op short-circuits instead). Pure over data.
+pub fn se_rotate_node(mut s: EditorSession, idx: u64, dx: f32, dy: f32, dz: f32, dw: f32) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    // Non-finite delta fail-closed gate (BEFORE any composition - the refusal
+    // leaves the doc byte-identical, witnessed by the oracle suite).
+    if !(dx - dx == 0.0f32) || !(dy - dy == 0.0f32) || !(dz - dz == 0.0f32) || !(dw - dw == 0.0f32) { return false }
+    // qx/qy/qz/qw are always whitelisted, so se_get_field is always .Some;
+    // the ?? fallback is unreachable but keeps the Option total (the
+    // translate applier's shape; qw's fallback mirrors the declared default).
+    let qx = se_get_field(s.doc, idx, "qx".clone()) ?? 0.0f32
+    let qy = se_get_field(s.doc, idx, "qy".clone()) ?? 0.0f32
+    let qz = se_get_field(s.doc, idx, "qz".clone()) ?? 0.0f32
+    let qw = se_get_field(s.doc, idx, "qw".clone()) ?? 1.0f32
+    let dn = dx * dx + dy * dy + dz * dz + dw * dw
+    let nx = 0.0f32
+    let ny = 0.0f32
+    let nz = 0.0f32
+    let nw = 0.0f32
+    if dn < SE_GIZMO_QUAT_EPS_SQ {
+        // Degenerate delta: the BIT-EXACT no-op (the current quaternion
+        // stands verbatim; ONE snapshot still records - the gesture-shape
+        // uniformity the translate zero-delta pins).
+        nx = qx
+        ny = qy
+        nz = qz
+        nw = qw
+    } else {
+        let dq = Quat { x: dx, y: dy, z: dz, w: dw }
+        let qc = Quat { x: qx, y: qy, z: qz, w: qw }
+        let qn = quat_normalize(quat_mul(dq, qc))
+        nx = qn.x
+        ny = qn.y
+        nz = qn.z
+        nw = qn.w
+    }
+    // Non-finite RESULT gate (defense-in-depth: quat_normalize fails safe to
+    // the identity on a near-zero norm, so a finite delta always yields a
+    // finite result - the gate mirrors the translate shape and catches any
+    // future composition change).
+    if !(nx - nx == 0.0f32) || !(ny - ny == 0.0f32) || !(nz - nz == 0.0f32) || !(nw - nw == 0.0f32) { return false }
+    let pre = s.doc.clone()
+    se_write_field(mut s.doc.nodes[idx], "qx".clone(), nx)
+    se_write_field(mut s.doc.nodes[idx], "qy".clone(), ny)
+    se_write_field(mut s.doc.nodes[idx], "qz".clone(), nz)
+    se_write_field(mut s.doc.nodes[idx], "qw".clone(), nw)
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// The signed rotation angle (radians) of the pointer's world motion around
+/// the grabbed axis (the ROTATE-family drag mapping - the new math shape the
+/// W5 wave adds): both points lie ON the camera-parallel plane through the
+/// node origin (the W2 capture algebra); the angle between their PERPENDICULAR
+/// components (the parts orthogonal to the axis - the ring-plane readings)
+/// measured about the axis with the right-hand sign convention (atan2 of the
+/// axis-projection of cross(v1, v2) over dot(v1, v2); +pi and -pi are the
+/// SAME rotation - q and -q are one orientation). AXIS MUST BE UNIT (the
+/// se_gizmo_axis output). Fail-safes (ZERO, never a NaN): a degenerate axis
+/// (the zero vector - the no-usable-axis contract), a zero-length
+/// perpendicular at the GRAB (the grab sits ON the axis - undefined) or at
+/// the CUR (the pointer crossed the axis - ambiguous; the caller parks no
+/// rotation). Pure.
+pub fn se_gizmo_rot_angle(grab: Vec3, cur: Vec3, origin: Vec3, axis: Vec3) -> f32 {
+    if axis.x == 0.0f32 && axis.y == 0.0f32 && axis.z == 0.0f32 { return 0.0f32 }
+    let w1 = v3_sub(grab, origin)
+    let w2 = v3_sub(cur, origin)
+    let p1 = v3_sub(w1, v3_scale(axis, v3_dot(w1, axis)))
+    let p2 = v3_sub(w2, v3_scale(axis, v3_dot(w2, axis)))
+    let s1 = p1.x * p1.x + p1.y * p1.y + p1.z * p1.z
+    let s2 = p2.x * p2.x + p2.y * p2.y + p2.z * p2.z
+    if s1 < SE_GIZMO_QUAT_EPS_SQ || s2 < SE_GIZMO_QUAT_EPS_SQ { return 0.0f32 }
+    let inv1 = 1.0f32 / std.f32.sqrt(s1)
+    let inv2 = 1.0f32 / std.f32.sqrt(s2)
+    let v1 = v3_scale(p1, inv1)
+    let v2 = v3_scale(p2, inv2)
+    let sn = v3_dot(axis, v3_cross(v1, v2))
+    let cs = v3_dot(v1, v2)
+    return std.f32.atan2(sn, cs)
 }

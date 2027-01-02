@@ -1122,6 +1122,14 @@ const SE_DRAG_KIND_SBTHUMB: u64 = 6u64
 // every pre-W2 scenario stays byte-identical by construction (spec §8 W2
 // structural neutrality).
 const SE_DRAG_KIND_GIZMO: u64 = 7u64
+// R245 gizmos arc W5 FIRST WAVE: the ROTATE-family grab base code. The
+// se_giz_grab_at classifier returns the TRANSLATE axis codes 0..2 UNCHANGED
+// (the W2 contract) and the ROTATE family as SE_GIZ_ROT_BASE + axis (3..5) -
+// the decode is `>= SE_GIZ_ROT_BASE` -> rotate with axis = code - base. The
+// SAME SE_DRAG_KIND_GIZMO kind arms both families (ONE drag kind, TWO handle
+// families - the Pass gate / play-lock / tap-fallback shapes ride unchanged);
+// only the END commit's applier differs (se_translate_node vs se_rotate_node).
+const SE_GIZ_ROT_BASE: i64 = 3i64
 /// DragEvent kind words (the on_drag handler's mapping input; mirrors
 /// pkg/ui's DragKind Start/Move/End/Cancel order).
 const SE_DRAG_EV_START: u64 = 0u64
@@ -1208,10 +1216,22 @@ const SE_SLOT: u32 = 1u32
     h1y: i64
     h2x: i64
     h2y: i64
+    /// Rotate-handle projections (R245 W5 first wave): the three 45-degree
+    /// ring-point projections (the SAME composition se_r_gizmo paints them
+    /// with - se_preview_cam_pan + se_preview_proj over the node's world
+    /// transform), window-space pixels; negative = REFUSED (degenerate
+    /// direction / off-frustum - that handle is ungrabbable there, the
+    /// translate-tip skip precedent). All POD - State stays Copy.
+    r0x: i64
+    r0y: i64
+    r1x: i64
+    r1y: i64
+    r2x: i64
+    r2y: i64
 }
 
 fn gizgrab_new() -> GizGrabMirror {
-    return GizGrabMirror { valid: false, node: 0u64, h0x: -1i64, h0y: -1i64, h1x: -1i64, h1y: -1i64, h2x: -1i64, h2y: -1i64 }
+    return GizGrabMirror { valid: false, node: 0u64, h0x: -1i64, h0y: -1i64, h1x: -1i64, h1y: -1i64, h2x: -1i64, h2y: -1i64, r0x: -1i64, r0y: -1i64, r1x: -1i64, r1y: -1i64, r2x: -1i64, r2y: -1i64 }
 }
 
 /// Compact Copy mirror of session state for pkg/ui (m2's lesson: the UI-side
@@ -1605,6 +1625,19 @@ struct DragState {
     g_dx: f32
     g_dy: f32
     g_dz: f32
+    /// Rotate family (R245 W5 first wave): the FAMILY flag (true = the grab
+    /// took a ROTATE handle - the END commit rides se_rotate_node; false =
+    /// TRANSLATE, the W2 shape) + the PARKED delta quaternion the last MOVE
+    /// computed (quat_from_axis_angle over the grabbed world axis at the
+    /// signed angle se_gizmo_rot_angle reads - D5 MOVE-parks / END-commits;
+    /// the zeros are the DEGENERATE delta the applier's no-op gate catches,
+    /// so a never-landed valid MOVE commits nothing bit-exact). Unused by
+    /// the other kinds.
+    g_rot: bool
+    g_qx: f32
+    g_qy: f32
+    g_qz: f32
+    g_qw: f32
     /// The press point (window space) - the zero-move tap test compares the
     /// End point against it.
     start_x: u64
@@ -1612,7 +1645,7 @@ struct DragState {
 }
 
 fn drg_new() -> DragState {
-    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, h_side: SE_HEDIT_SIDE_OUT, h_base_v: 0.0f32, h_in_dx: 0.0f32, h_in_dy: 0.0f32, h_out_dx: 0.0f32, h_out_dy: 0.0f32, b_clip_a: "".clone(), b_clip_b: "".clone(), b_edge: niubee.runtime.SE_BLEND_EDGE_NONE, b_base_start: 0.0f32, b_base_dur: 0.0f32, b_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, p_dx: 0.0f32, p_dy: 0.0f32, p_key_t: 0.0f32, p_clip_i: 0u64, p_trk_i: 0u64, g_node: 0u64, g_axis: 0u64, g_gx: 0.0f32, g_gy: 0.0f32, g_gz: 0.0f32, g_dx: 0.0f32, g_dy: 0.0f32, g_dz: 0.0f32, start_x: 0u64, start_y: 0u64 }
+    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, h_side: SE_HEDIT_SIDE_OUT, h_base_v: 0.0f32, h_in_dx: 0.0f32, h_in_dy: 0.0f32, h_out_dx: 0.0f32, h_out_dy: 0.0f32, b_clip_a: "".clone(), b_clip_b: "".clone(), b_edge: niubee.runtime.SE_BLEND_EDGE_NONE, b_base_start: 0.0f32, b_base_dur: 0.0f32, b_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, p_dx: 0.0f32, p_dy: 0.0f32, p_key_t: 0.0f32, p_clip_i: 0u64, p_trk_i: 0u64, g_node: 0u64, g_axis: 0u64, g_gx: 0.0f32, g_gy: 0.0f32, g_gz: 0.0f32, g_dx: 0.0f32, g_dy: 0.0f32, g_dz: 0.0f32, g_rot: false, g_qx: 0.0f32, g_qy: 0.0f32, g_qz: 0.0f32, g_qw: 0.0f32, start_x: 0u64, start_y: 0u64 }
 }
 
 /// Clear a gesture back to its idle shape (End/Cancel commit paths).
@@ -1654,6 +1687,11 @@ fn drg_reset(mut d: DragState) {
     d.g_dx = 0.0f32
     d.g_dy = 0.0f32
     d.g_dz = 0.0f32
+    d.g_rot = false
+    d.g_qx = 0.0f32
+    d.g_qy = 0.0f32
+    d.g_qz = 0.0f32
+    d.g_qw = 0.0f32
     d.start_x = 0u64
     d.start_y = 0u64
 }
@@ -1884,25 +1922,61 @@ fn se_giz_mirror_of(sess: niubee.runtime.EditorSession, eui: EditorUi, pan_x: i6
             m.h2y = pt.1
         }
     }
+    // Rotate handles (R245 W5 first wave): the three 45-degree ring points -
+    // direction normalize(col_j + col_k) of the OTHER TWO basis columns (the
+    // se_r_gizmo paint composition restated; ONE builder, two read points).
+    // A degenerate direction (both columns zero - the no-usable-axis
+    // contract) leaves its handle REFUSED (-1): the grab refuses (the
+    // translate-tip skip precedent).
+    let rdx = niubee.runtime.v3_norm(niubee.runtime.v3_add(a1, a2))
+    if !(rdx.x == 0.0f32 && rdx.y == 0.0f32 && rdx.z == 0.0f32) {
+        let pt = niubee.runtime.se_preview_proj(vp, eui.layout, cam, niubee.runtime.v3_add(o, niubee.runtime.v3_scale(rdx, GIZ_LEN)))
+        if pt.0 >= 0i64 && pt.1 >= 0i64 {
+            m.r0x = pt.0
+            m.r0y = pt.1
+        }
+    }
+    let rdy = niubee.runtime.v3_norm(niubee.runtime.v3_add(a2, a0))
+    if !(rdy.x == 0.0f32 && rdy.y == 0.0f32 && rdy.z == 0.0f32) {
+        let pt = niubee.runtime.se_preview_proj(vp, eui.layout, cam, niubee.runtime.v3_add(o, niubee.runtime.v3_scale(rdy, GIZ_LEN)))
+        if pt.0 >= 0i64 && pt.1 >= 0i64 {
+            m.r1x = pt.0
+            m.r1y = pt.1
+        }
+    }
+    let rdz = niubee.runtime.v3_norm(niubee.runtime.v3_add(a0, a1))
+    if !(rdz.x == 0.0f32 && rdz.y == 0.0f32 && rdz.z == 0.0f32) {
+        let pt = niubee.runtime.se_preview_proj(vp, eui.layout, cam, niubee.runtime.v3_add(o, niubee.runtime.v3_scale(rdz, GIZ_LEN)))
+        if pt.0 >= 0i64 && pt.1 >= 0i64 {
+            m.r2x = pt.0
+            m.r2y = pt.1
+        }
+    }
     m.valid = true
     m.node = sess.selected
     return m
 }
 
-/// Gizmo grab classification (R245 W2): the route-time handle hit-test over
-/// the grab mirror - the ONE classifier the se_ptr_reply Pass gate and the
-/// se_drag_reply Start predicate ride (the se_sb_thumb_pane ONE-predicate
-/// discipline: a Passed press always finds its Start acceptable). Returns
-/// the grabbed AXIS code (SE_GIZMO_AXIS_X/Y/Z) or -1 on a miss. Fail-closed
-/// gates, in order: an unsynced mirror (valid=false) refuses EVERYTHING; a
-/// non-PREVIEW-pane point refuses (the pane gate the picker carries - the
-/// handles only paint in the preview pane); a refused tip projection is
-/// absent from the hit-test vecs (the degenerate-axis / off-frustum handle
-/// is ungrabbable); the hit-test itself is se_gizmo_handle_hit (nearest
-/// center within the radius, lowest-index tie, inclusive bound - the W0
-/// oracle-pinned primitive) at a radius CONSISTENT with render.blood's
-/// GIZ_HANDLE_R (the spec §13 note: the grab footprint IS the painted 5x5
-/// square - ONE constant, no divergence possible). Pure.
+/// Gizmo grab classification (R245 W2, extended W5): the route-time handle
+/// hit-test over the grab mirror - the ONE classifier the se_ptr_reply Pass
+/// gate and the se_drag_reply Start predicate ride (the se_sb_thumb_pane
+/// ONE-predicate discipline: a Passed press always finds its Start
+/// acceptable). Returns the grabbed handle's code: the TRANSLATE axis codes
+/// 0..2 (SE_GIZMO_AXIS_X/Y/Z - the W2 contract UNCHANGED) or the ROTATE
+/// family's SE_GIZ_ROT_BASE + axis (3..5 - R245 W5 first wave), or -1 on a
+/// miss. BOTH families ride ONE hit-test call over the six painted handles
+/// (nearest wins regardless of family; EXACT ties resolve to the LOWEST
+/// index - the translate handles 0..2 precede the rotate handles 3..5, the
+/// deterministic tie convention). Fail-closed gates, in order: an unsynced
+/// mirror (valid=false) refuses EVERYTHING; a non-PREVIEW-pane point refuses
+/// (the pane gate the picker carries - the handles only paint in the preview
+/// pane); a refused tip/handle projection is absent from the hit-test vecs
+/// (the degenerate-axis / off-frustum handle is ungrabbable); the hit-test
+/// itself is se_gizmo_handle_hit (nearest center within the radius,
+/// lowest-index tie, inclusive bound - the W0 oracle-pinned primitive) at a
+/// radius CONSISTENT with render.blood's GIZ_HANDLE_R (the spec §13 note:
+/// the grab footprint IS the painted 5x5 square - ONE constant, no divergence
+/// possible). Pure.
 fn se_giz_grab_at(m: GizGrabMirror, lay: niubee.runtime.SeLayout, x: u64, y: u64) -> i64 {
     if !m.valid { return -1i64 }
     if niubee.runtime.se_layout_hit_test(lay, x, y) != niubee.runtime.SE_PANE_PREVIEW { return -1i64 }
@@ -1923,6 +1997,24 @@ fn se_giz_grab_at(m: GizGrabMirror, lay: niubee.runtime.SeLayout, x: u64, y: u64
         hx.push(m.h2x.to_u64())
         hy.push(m.h2y.to_u64())
         hax.push(niubee.runtime.SE_GIZMO_AXIS_Z)
+    }
+    // The rotate handles join the SAME hit-test vecs (W5): codes
+    // SE_GIZ_ROT_BASE + axis (3..5) - the family rides the code, the nearest
+    // wins across all six (the tie convention above).
+    if m.r0x >= 0i64 && m.r0y >= 0i64 {
+        hx.push(m.r0x.to_u64())
+        hy.push(m.r0y.to_u64())
+        hax.push((SE_GIZ_ROT_BASE + niubee.runtime.SE_GIZMO_AXIS_X.to_i64()).to_u64())
+    }
+    if m.r1x >= 0i64 && m.r1y >= 0i64 {
+        hx.push(m.r1x.to_u64())
+        hy.push(m.r1y.to_u64())
+        hax.push((SE_GIZ_ROT_BASE + niubee.runtime.SE_GIZMO_AXIS_Y.to_i64()).to_u64())
+    }
+    if m.r2x >= 0i64 && m.r2y >= 0i64 {
+        hx.push(m.r2x.to_u64())
+        hy.push(m.r2y.to_u64())
+        hax.push((SE_GIZ_ROT_BASE + niubee.runtime.SE_GIZMO_AXIS_Z.to_i64()).to_u64())
     }
     let hi = niubee.runtime.se_gizmo_handle_hit(hx, hy, x, y, GIZ_HANDLE_R.to_u64())
     if hi < 0i64 { return -1i64 }
@@ -4624,8 +4716,16 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             // family's (TIMELINE), so the priority never contends.
             if eui.giz_active {
                 let gm = se_giz_mirror_of(sess, eui, eui.pan_x, eui.pan_y)
-                let axis = se_giz_grab_at(gm, eui.layout, x, y)
-                if axis >= 0i64 {
+                let grab_code = se_giz_grab_at(gm, eui.layout, x, y)
+                if grab_code >= 0i64 {
+                    // Family decode (R245 W5 first wave): the classifier
+                    // returns the TRANSLATE axis codes 0..2 unchanged and the
+                    // ROTATE family as SE_GIZ_ROT_BASE + axis (3..5). The SAME
+                    // plane-capture algebra serves both families (the grab
+                    // point is the camera-parallel-plane intersection either
+                    // way); only the END commit's applier differs.
+                    let is_rot = grab_code >= SE_GIZ_ROT_BASE
+                    let axis = if is_rot { grab_code - SE_GIZ_ROT_BASE } else { grab_code }
                     let idx = gm.node
                     let tr = niubee.runtime.se_node_world_transform(sess.doc.clone(), idx)
                     let cam = niubee.runtime.se_preview_cam_pan(eui.layout, eui.pan_x, eui.pan_y)
@@ -4642,13 +4742,18 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                         eui.drg.active = true
                         eui.drg.kind = SE_DRAG_KIND_GIZMO
                         eui.drg.g_node = idx
+                        eui.drg.g_rot = is_rot
                         eui.drg.g_axis = axis.to_u64()
                         eui.drg.g_gx = gp.x
                         eui.drg.g_gy = gp.y
                         eui.drg.g_gz = gp.z
                         eui.drg.start_x = x
                         eui.drg.start_y = y
-                        say("[se] drag start kind=gizmo node=${idx} axis=${se_gizmo_axis_label(axis.to_u64())} grab=(${niubee.runtime.se_fmt_num(gp.x)},${niubee.runtime.se_fmt_num(gp.y)},${niubee.runtime.se_fmt_num(gp.z)})\n")?
+                        if is_rot {
+                            say("[se] drag start kind=gizmo node=${idx} rot=${se_gizmo_axis_label(axis.to_u64())} grab=(${niubee.runtime.se_fmt_num(gp.x)},${niubee.runtime.se_fmt_num(gp.y)},${niubee.runtime.se_fmt_num(gp.z)})\n")?
+                        } else {
+                            say("[se] drag start kind=gizmo node=${idx} axis=${se_gizmo_axis_label(axis.to_u64())} grab=(${niubee.runtime.se_fmt_num(gp.x)},${niubee.runtime.se_fmt_num(gp.y)},${niubee.runtime.se_fmt_num(gp.z)})\n")?
+                        }
                         return niubee.runtime.SE_OK
                     }
                     // Unresolvable plane (fail-closed - the mandate's
@@ -4657,7 +4762,11 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                     // leaves the doc untouched (the family's honest failure
                     // shape - unreachable through validated layouts, defense
                     // for pathological camera/plane geometry).
-                    say("[se] refused op=dragstart kind=gizmo node=${idx} axis=${se_gizmo_axis_label(axis.to_u64())} reason=noplane\n")?
+                    if is_rot {
+                        say("[se] refused op=dragstart kind=gizmo node=${idx} rot=${se_gizmo_axis_label(axis.to_u64())} reason=noplane\n")?
+                    } else {
+                        say("[se] refused op=dragstart kind=gizmo node=${idx} axis=${se_gizmo_axis_label(axis.to_u64())} reason=noplane\n")?
+                    }
                     return niubee.runtime.SE_REFUSED
                 }
             }
@@ -5194,6 +5303,56 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                 // WORLD axes (what the gizmo PAINTS) into LOCAL px/py/pz -
                 // root-only / unrotated-parent scenes are bit-exact; rotated
                 // parents are the MVP limit (spec §10 caveat 2).
+                if eui.drg.g_rot {
+                    // ROTATE branch (R245 W5 first wave): MOVE PARKS the delta
+                    // quaternion (D5 - no doc churn per frame, the translate
+                    // MOVE's shape). The pointer maps onto the SAME
+                    // camera-parallel grab plane START captured; the signed
+                    // angle around the grabbed world axis comes from
+                    // se_gizmo_rot_angle (the ring-plane reading) and becomes
+                    // the delta quaternion quat_from_axis_angle(axis, angle);
+                    // the applier composes it onto the node's current
+                    // quaternion in the WORLD frame at END (se_rotate_node).
+                    // Geometry recomputes from the LIVE session each MOVE
+                    // (the doc is untouched through the gesture - stable by
+                    // construction). THE FIXED-CAMERA CAVEAT
+                    // (se_gizmo.blood's W5 header): under the fixed preview
+                    // camera the X/Y rings are edge-on - their angles stay ~0
+                    // (a harmless no-op park); the Z-ring is the functional
+                    // sweep. The D8-class local caveat stands: the pre-multiply
+                    // is exact for root/unrotated-parent scenes.
+                    let r_idx = eui.drg.g_node
+                    let parked = false
+                    let ang = 0.0f32
+                    if r_idx < sess.doc.nodes.len() {
+                        let tr = niubee.runtime.se_node_world_transform(sess.doc.clone(), r_idx)
+                        let axu = niubee.runtime.se_gizmo_axis(tr, eui.drg.g_axis)
+                        let cam = niubee.runtime.se_preview_cam_pan(eui.layout, eui.pan_x, eui.pan_y)
+                        let fw = if eui.layout.prev_w > 8u64 { eui.layout.prev_w - 8u64 } else { 1u64 }
+                        let fh = if eui.layout.prev_h > 8u64 { eui.layout.prev_h - 8u64 } else { 1u64 }
+                        let rx = x.to_i64() - (eui.layout.prev_x + 4u64).to_i64()
+                        let ry = y.to_i64() - (eui.layout.prev_y + 4u64).to_i64()
+                        let ray = niubee.runtime.se_preview_ray(cam, rx.to_f32(), ry.to_f32(), fw, fh)
+                        let n = niubee.runtime.v3_norm(niubee.runtime.v3_sub(cam.target, cam.eye))
+                        let dpl = niubee.runtime.v3_dot(tr.origin, n)
+                        let gp_opt = niubee.runtime.se_gizmo_plane_point(ray.0, ray.1, n, dpl)
+                        if gp_opt is .Some(gp) {
+                            ang = niubee.runtime.se_gizmo_rot_angle(niubee.runtime.v3(eui.drg.g_gx, eui.drg.g_gy, eui.drg.g_gz), gp, tr.origin, axu)
+                            let dq = niubee.runtime.quat_from_axis_angle(axu, ang)
+                            eui.drg.g_qx = dq.x
+                            eui.drg.g_qy = dq.y
+                            eui.drg.g_qz = dq.z
+                            eui.drg.g_qw = dq.w
+                            parked = true
+                        }
+                    }
+                    if parked {
+                        say("[se] drag move kind=gizmo node=${r_idx} rot=${se_gizmo_axis_label(eui.drg.g_axis)} angle=${niubee.runtime.se_fmt_num(ang)}\n")?
+                    } else {
+                        say("[se] drag move kind=gizmo node=${r_idx} rot=${se_gizmo_axis_label(eui.drg.g_axis)} x=${x} y=${y} pending none\n")?
+                    }
+                    return niubee.runtime.SE_OK
+                }
                 let idx = eui.drg.g_node
                 let parked = false
                 if idx < sess.doc.nodes.len() {
@@ -5395,9 +5554,14 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         if kind == SE_DRAG_KIND_GIZMO {
             let g_idx = eui.drg.g_node
             let g_axis = eui.drg.g_axis
+            let g_rot = eui.drg.g_rot
             let c_dx = eui.drg.g_dx
             let c_dy = eui.drg.g_dy
             let c_dz = eui.drg.g_dz
+            let c_qx = eui.drg.g_qx
+            let c_qy = eui.drg.g_qy
+            let c_qz = eui.drg.g_qz
+            let c_qw = eui.drg.g_qw
             let s_x = eui.drg.start_x
             let s_y = eui.drg.start_y
             let moved = x != s_x || y != s_y
@@ -5406,6 +5570,22 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                 say("[se] drag end kind=gizmo tap node=${g_idx}\n")?
                 let cc = niubee.runtime.SeCommand { op: SE_APP_CLICK, a: "".clone(), b: "".clone(), num: x.to_f32(), py: y.to_f32(), pz: 0.0f32 }
                 return se_run_cmd(mut sess, cc, mut meshes, mut eui)?
+            }
+            if g_rot {
+                // ROTATE commit (R245 W5 first wave): the parked delta
+                // quaternion through se_rotate_node (ONE snapshot per gesture
+                // - D5; the applier composes it onto the node's current
+                // quaternion in the WORLD frame + normalizes). A never-landed
+                // valid MOVE parks the DEGENERATE zero delta - the applier's
+                // no-op gate keeps the node's orientation bit-exact (ONE
+                // snapshot still records - the gesture-shape uniformity).
+                let ok = niubee.runtime.se_rotate_node(mut sess, g_idx, c_qx, c_qy, c_qz, c_qw)
+                if ok {
+                    say("[se] drag end kind=gizmo node=${g_idx} rot=${se_gizmo_axis_label(g_axis)} q=(${niubee.runtime.se_fmt_num(c_qx)},${niubee.runtime.se_fmt_num(c_qy)},${niubee.runtime.se_fmt_num(c_qz)},${niubee.runtime.se_fmt_num(c_qw)})\n")?
+                    return niubee.runtime.SE_OK
+                }
+                say("[se] refused op=dragend kind=gizmo node=${g_idx} reason=refused\n")?
+                return niubee.runtime.SE_REFUSED
             }
             let ok = niubee.runtime.se_translate_node(mut sess, g_idx, c_dx, c_dy, c_dz)
             if ok {

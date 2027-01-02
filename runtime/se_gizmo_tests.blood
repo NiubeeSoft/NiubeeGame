@@ -32,12 +32,40 @@ namespace niubee.runtime
 //   - INTEGRATION CHAIN: axis extraction + delta projection + translate
 //     compose EXACTLY on a rotated transform (the Ry180 node's X axis is
 //     (-1,0,0); a (-2,5,0) pointer motion yields a (-2,0,0) local delta).
+//   W5 FIRST WAVE (the ROTATE family) additions:
+//   - ROTATE APPLIER GOLDENS: the identity delta is a BIT-EXACT no-op with
+//     ONE snapshot; the 90-deg-Y delta lands the band golden on an identity
+//     node with ONE snapshot + undo/redo byte fidelity + the position-channel
+//     scope (px/py/pz untouched).
+//   - WORLD-FRAME PRE-MULTIPLY ORDER PINNED: on a seeded Ry90 base, a Rz90
+//     delta composes to quat_mul(dq, q_cur) = (-0.5, 0.5, 0.5, 0.5) - NOT the
+//     swapped-order (0.5, 0.5, 0.5, 0.5) (the non-commutativity discriminator;
+//     the composition-order tooth target).
+//   - REFUSAL FORMS: out-of-range idx, non-finite deltas (all four channels),
+//     history-at-capacity ALL refuse with the document BYTE-IDENTICAL.
+//   - DEGENERATE-DELTA NO-OP: the zero delta keeps a NON-identity quaternion
+//     BIT-EXACT and still records ONE snapshot (the gesture-shape uniformity).
+//   - ANGLE GOLDENS: the right-hand sign convention (+/-90, 180, 45 about Z)
+//     + the three fail-safes (zero axis / grab-on-axis / cur-on-axis -> 0.0)
+//     + the off-axis ring reading (the perpendicular projection).
+//   - UNIT PRESERVATION: three composed 90-degree deltas keep the quaternion
+//     unit within band (the normalize hygiene).
+//   - DETERMINISM: repeated rotates from identical state export element-wise
+//     identical documents.
 // Pure-document: no host symbols (the GPU-less-CI separation contract).
 // ============================================================================
 
 /// Element-wise Vec3 equality (the house no-folded-hashes discipline).
 fn sg_v3_eq(a: Vec3, b: Vec3) -> bool {
     return a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+/// Component-wise f32 closeness (the quaternion_tests.blood qclose shape
+/// restated locally so this file stays self-contained; the band idiom for
+/// the trig-derived goldens - the dyadic-exact cases assert == directly).
+fn sg_qclose(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    return (d < e) && (-d < e)
 }
 
 /// Minimal root-node witness constructor (the sht_node shape restated
@@ -307,4 +335,205 @@ test "scene-editor gizmo: the axis+delta+translate chain composes exactly on a r
     // is untouched - position-only semantics).
     let tr2 = se_node_transform(s.doc.nodes[0])
     assert sg_v3_eq(se_gizmo_axis(tr2, SE_GIZMO_AXIS_Y), v3(0.0f32, 1.0f32, 0.0f32))
+}
+
+// ------------------------------------------------- W5 first wave: ROTATE ---
+
+test "scene-editor gizmo W5: rotate identity delta is a bit-exact no-op with ONE snapshot and marks dirty" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    let ops0 = s.hist.ops.len()
+    // The identity delta rides the GENERAL path (norm 1, not degenerate):
+    // quat_mul(identity, q) is exact and quat_normalize of the declared-default
+    // identity divides by exactly 1.0 - the quaternion stands BIT-EXACTLY.
+    assert se_rotate_node(mut s, 0u64, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert s.doc.nodes[0].qx == 0.0f32
+    assert s.doc.nodes[0].qy == 0.0f32
+    assert s.doc.nodes[0].qz == 0.0f32
+    assert s.doc.nodes[0].qw == 1.0f32
+    // THE D5 CONTRACT: ONE snapshot for the whole (four-field) write.
+    assert s.hist.ops.len() == ops0 + 1u64
+    assert s.dirty
+    // The POSITION channels are untouched (the quaternion-lane scope).
+    assert s.doc.nodes[0].px == 1.0f32
+    assert s.doc.nodes[0].py == 2.0f32
+    assert s.doc.nodes[0].pz == 3.0f32
+}
+
+test "scene-editor gizmo W5: rotate 90-deg-Y delta lands the band golden with ONE snapshot, undo fidelity, and position scope" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let pre = se_save_text(s)
+    let ops0 = s.hist.ops.len()
+    // sin(pi/4) == cos(pi/4) (the dyadic-adjacent half constant).
+    let h = 0.70710678118654752440f32
+    assert se_rotate_node(mut s, 0u64, 0.0f32, h, 0.0f32, h)
+    let n = s.doc.nodes[0]
+    // On an identity base the world-frame pre-multiply reduces to the delta
+    // itself (normalize of a near-unit product: the band idiom).
+    assert sg_qclose(n.qx, 0.0f32, 1.0e-5)
+    assert sg_qclose(n.qy, h, 1.0e-5)
+    assert sg_qclose(n.qz, 0.0f32, 1.0e-5)
+    assert sg_qclose(n.qw, h, 1.0e-5)
+    assert s.hist.ops.len() == ops0 + 1u64
+    // The POSITION channels stand (quaternion-lane scope).
+    assert n.px == 0.0f32 && n.py == 0.0f32 && n.pz == 0.0f32
+    // UNDO restores the pre-rotate save byte-for-byte; REDO reproduces.
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    assert se_redo(mut s)
+    let n2 = s.doc.nodes[0]
+    assert sg_qclose(n2.qy, h, 1.0e-5) && sg_qclose(n2.qw, h, 1.0e-5)
+}
+
+test "scene-editor gizmo W5: rotate composes the delta in the WORLD frame (pre-multiply order pinned by non-commutativity)" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let h = 0.70710678118654752440f32
+    // Seed a NON-identity base orientation: Ry90 (q = (0, h, 0, h)) - the
+    // direct-field-write seeding idiom the integration witness uses.
+    s.doc.nodes[0].qy = h
+    s.doc.nodes[0].qw = h
+    // Apply a Rz90 delta (dq = (0, 0, h, h)) in the world frame.
+    assert se_rotate_node(mut s, 0u64, 0.0f32, 0.0f32, h, h)
+    let n = s.doc.nodes[0]
+    // CORRECT (pre-multiply quat_mul(dq, q_cur)): (-h^2, h^2, h^2, h^2) =
+    // (-0.5, 0.5, 0.5, 0.5) - the x channel NEGATIVE.
+    assert sg_qclose(n.qx, -0.5f32, 1.0e-5)
+    assert sg_qclose(n.qy, 0.5f32, 1.0e-5)
+    assert sg_qclose(n.qz, 0.5f32, 1.0e-5)
+    assert sg_qclose(n.qw, 0.5f32, 1.0e-5)
+    // THE DISCRIMINATOR: the SWAPPED order quat_mul(q_cur, dq) yields
+    // (+0.5, 0.5, 0.5, 0.5) - the x channel POSITIVE. The two differ by a
+    // full unit in x, so the assertion above FIRES on any order swap (the
+    // composition-order tooth target).
+    assert std.f32.abs(n.qx - 0.5f32) > 0.5f32
+}
+
+test "scene-editor gizmo W5: rotate refusals leave the document byte-identical" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    let base = se_save_text(s)
+    // Out-of-range idx refuses.
+    assert se_rotate_node(mut s, 99u64, 0.0f32, 0.0f32, 0.0f32, 1.0f32) == false
+    assert se_save_text(s) == base
+    // Non-finite delta refuses (the (v-v)==0 gate covers BOTH infinities and
+    // NaN; 1e30 * 1e30 overflows f32 to +inf, inf - inf is NaN). Each of the
+    // FOUR channels gates independently.
+    let huge = 1.0e30f32 * 1.0e30f32
+    let nan_d = huge - huge
+    assert se_rotate_node(mut s, 0u64, huge, 0.0f32, 0.0f32, 1.0f32) == false
+    assert se_rotate_node(mut s, 0u64, 0.0f32, nan_d, 0.0f32, 1.0f32) == false
+    assert se_rotate_node(mut s, 0u64, 0.0f32, 0.0f32, -huge, 1.0f32) == false
+    assert se_rotate_node(mut s, 0u64, 0.0f32, 0.0f32, 0.0f32, nan_d) == false
+    // The refusals wrote NOTHING: the doc AND the history are untouched.
+    assert se_save_text(s) == base
+    assert s.doc.nodes[0].qw == 1.0f32
+    assert s.hist.ops.len() == 1u64
+    // Capacity refusal: fill the history to SE_MAX_OPS with adds (each records
+    // exactly one op; se_add's own guard stops the fill), then rotate refuses
+    // BEFORE any mutation.
+    let s2 = se_new()
+    assert se_add(mut s2, "T".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let guard = 0u64
+    while s2.hist.ops.len() < SE_MAX_OPS && guard < 1000u64 {
+        let nm = "N${guard}".clone()
+        if !se_add(mut s2, nm, "_".clone(), 0.0f32, 0.0f32, 0.0f32) { break }
+        guard = guard + 1u64
+    }
+    assert s2.hist.ops.len() == SE_MAX_OPS
+    let base2 = se_save_text(s2)
+    assert se_rotate_node(mut s2, 0u64, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32) == false
+    assert se_save_text(s2) == base2
+}
+
+test "scene-editor gizmo W5: rotate degenerate delta is a bit-exact no-op that still records ONE snapshot" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let h = 0.70710678118654752440f32
+    // Seed a NON-identity orientation (Ry90) so the no-op has something to
+    // preserve (a zero delta composed through quat_normalize would divide by
+    // the current norm and PERTURB bits - the short-circuit keeps them exact).
+    assert se_rotate_node(mut s, 0u64, 0.0f32, h, 0.0f32, h)
+    // The BIT-EXACTNESS contract is "preserve the CURRENT state" - captured
+    // post-seed (the seed itself rides the normalize path, so its bits are
+    // whatever it wrote, not the h literal).
+    let qy_seed = s.doc.nodes[0].qy
+    let qw_seed = s.doc.nodes[0].qw
+    let before = se_save_text(s)
+    let ops0 = s.hist.ops.len()
+    // The zero delta (the shape a never-landed valid MOVE parks): VALID no-op.
+    assert se_rotate_node(mut s, 0u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // BIT-EXACT preservation (the save text is the strongest form).
+    assert se_save_text(s) == before
+    assert s.doc.nodes[0].qy == qy_seed
+    assert s.doc.nodes[0].qw == qw_seed
+    // The gesture-shape uniformity: ONE snapshot still records.
+    assert s.hist.ops.len() == ops0 + 1u64
+}
+
+test "scene-editor gizmo W5: rot-angle goldens (right-hand sign convention + the three fail-safes + the ring reading)" {
+    let z = v3(0.0f32, 0.0f32, 1.0f32)
+    let o = v3(0.0f32, 0.0f32, 0.0f32)
+    let pi2 = 1.5707963f32
+    let h = 0.70710678118654752440f32
+    // +90 deg CCW about +Z (right-hand): (1,0,0) -> (0,1,0).
+    let a1 = se_gizmo_rot_angle(v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), o, z)
+    assert sg_qclose(a1, pi2, 1.0e-5)
+    // -90 deg reversed: the sign follows the sweep direction.
+    let a2 = se_gizmo_rot_angle(v3(0.0f32, 1.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), o, z)
+    assert sg_qclose(a2, -pi2, 1.0e-5)
+    // 180 deg: (1,0,0) -> (-1,0,0) - the magnitude pins (the sign at the
+    // exact antipode is the approach side; +/-pi are the SAME rotation).
+    let a3 = se_gizmo_rot_angle(v3(1.0f32, 0.0f32, 0.0f32), v3(-1.0f32, 0.0f32, 0.0f32), o, z)
+    assert sg_qclose(std.f32.abs(a3), 3.1415926f32, 1.0e-4)
+    // 45 deg: (1,0,0) -> (cos45, sin45, 0).
+    let a4 = se_gizmo_rot_angle(v3(1.0f32, 0.0f32, 0.0f32), v3(h, h, 0.0f32), o, z)
+    assert sg_qclose(a4, 0.78539816f32, 1.0e-5)
+    // FAIL-SAFE 1: the zero axis (the no-usable-axis contract) -> 0.0.
+    let a5 = se_gizmo_rot_angle(v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), o, v3(0.0f32, 0.0f32, 0.0f32))
+    assert a5 == 0.0f32
+    // FAIL-SAFE 2: the grab ON the axis (zero perpendicular) -> 0.0.
+    let a6 = se_gizmo_rot_angle(o, v3(0.0f32, 1.0f32, 0.0f32), o, z)
+    assert a6 == 0.0f32
+    // FAIL-SAFE 3: the cur ON the axis (the pointer crossed the axis) -> 0.0.
+    let a7 = se_gizmo_rot_angle(v3(1.0f32, 0.0f32, 0.0f32), o, o, z)
+    assert a7 == 0.0f32
+    // THE RING READING: points OFF the plane through the origin still measure
+    // the in-plane sweep (the perpendicular projection strips the axis-parallel
+    // part - here the z offset 5 cancels, leaving the exact +90 sweep).
+    let a8 = se_gizmo_rot_angle(v3(2.0f32, 0.0f32, 5.0f32), v3(0.0f32, 2.0f32, 5.0f32), o, z)
+    assert sg_qclose(a8, pi2, 1.0e-5)
+}
+
+test "scene-editor gizmo W5: rotate keeps the quaternion unit across composed gestures (the normalize hygiene)" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let h = 0.70710678118654752440f32
+    // Three composed 90-degree deltas about different axes (world frame).
+    assert se_rotate_node(mut s, 0u64, 0.0f32, h, 0.0f32, h)
+    assert se_rotate_node(mut s, 0u64, 0.0f32, 0.0f32, h, h)
+    assert se_rotate_node(mut s, 0u64, h, 0.0f32, 0.0f32, h)
+    let n = s.doc.nodes[0]
+    let l = std.f32.sqrt(n.qx * n.qx + n.qy * n.qy + n.qz * n.qz + n.qw * n.qw)
+    assert sg_qclose(l, 1.0f32, 1.0e-5)
+}
+
+test "scene-editor gizmo W5: repeated rotates from identical state export element-wise identical documents (determinism)" {
+    let h = 0.70710678118654752440f32
+    let s1 = se_new()
+    assert se_add(mut s1, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_rotate_node(mut s1, 0u64, 0.0f32, h, 0.0f32, h)
+    assert se_rotate_node(mut s1, 0u64, 0.0f32, 0.0f32, h, h)
+    let s2 = se_new()
+    assert se_add(mut s2, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_rotate_node(mut s2, 0u64, 0.0f32, h, 0.0f32, h)
+    assert se_rotate_node(mut s2, 0u64, 0.0f32, 0.0f32, h, h)
+    assert se_save_text(s1) == se_save_text(s2)
+    // Repeated application on ONE session reads the first pass's written bits
+    // (no drift): the third 90-deg-Z delta stacks deterministically.
+    assert se_rotate_node(mut s1, 0u64, 0.0f32, 0.0f32, h, h)
+    let n = s1.doc.nodes[0]
+    let l = std.f32.sqrt(n.qx * n.qx + n.qy * n.qy + n.qz * n.qz + n.qw * n.qw)
+    assert sg_qclose(l, 1.0f32, 1.0e-5)
 }
