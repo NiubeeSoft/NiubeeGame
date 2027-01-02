@@ -52,6 +52,26 @@ namespace niubee.runtime
 //     unit within band (the normalize hygiene).
 //   - DETERMINISM: repeated rotates from identical state export element-wise
 //     identical documents.
+//   WAVE 2 (the SCALE family) additions:
+//   - SCALE APPLIER GOLDEN: the grabbed axis channel *= factor with EXACT
+//     dyadic f32 arithmetic, ONE snapshot per call (the D5 gesture
+//     granularity), the dirty flag, and the single-channel scope (position,
+//     quaternion AND the other two scale axes byte-untouched).
+//   - REFUSAL FORMS: out-of-range idx, unknown axis codes (3/99), non-finite
+//     factors, overflow results, history-at-capacity ALL refuse with the
+//     document BYTE-IDENTICAL.
+//   - ZERO/NEGATIVE LEGALITY: the R266 degenerate-scale policy pinned at the
+//     applier (factor 0 lands EXACTLY zero; a negative factor flips the
+//     sign - legal deterministic data even though the drag clamps them away).
+//   - UNDO FIDELITY: undo restores the pre-scale save byte-for-byte; redo
+//     re-applies.
+//   - FACTOR GOLDENS: the dyadic readings (one reference length outward = x2,
+//     half = x1.5, inward = x0.75, zero motion = EXACTLY 1.0, off-axis motion
+//     projects OUT), the clamp bracket (saturation at 64.0 / 0.0625 - both
+//     dyadic), and the fail-safes (degenerate axis -> 1.0; non-finite input
+//     -> 1.0).
+//   - DETERMINISM: repeated scales from identical state export element-wise
+//     identical documents (no drift on re-application).
 // Pure-document: no host symbols (the GPU-less-CI separation contract).
 // ============================================================================
 
@@ -536,4 +556,152 @@ test "scene-editor gizmo W5: repeated rotates from identical state export elemen
     let n = s1.doc.nodes[0]
     let l = std.f32.sqrt(n.qx * n.qx + n.qy * n.qy + n.qz * n.qz + n.qw * n.qw)
     assert sg_qclose(l, 1.0f32, 1.0e-5)
+}
+
+// ------------------------------------------------- WAVE 2: SCALE ---
+
+test "scene-editor gizmo wave 2: scale writes the grabbed axis channel multiplicatively with ONE snapshot and marks dirty" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    let ops0 = s.hist.ops.len()
+    // Dyadic factor: the product is EXACT IEEE arithmetic (1.0 * 2.0 = 2.0).
+    assert se_scale_node(mut s, 0u64, SE_GIZMO_AXIS_X, 2.0f32)
+    assert s.doc.nodes[0].sx == 2.0f32
+    // THE D5 CONTRACT: ONE snapshot for the whole gesture (the
+    // se_snap_to_grid multi-field precedent restated for the single-channel
+    // scale lane - NOT a per-field snapshot).
+    assert s.hist.ops.len() == ops0 + 1u64
+    assert s.dirty
+    // The OTHER channels stand (the scale-lane scope): position, quaternion
+    // AND the other two scale axes are byte-untouched.
+    assert s.doc.nodes[0].px == 1.0f32
+    assert s.doc.nodes[0].py == 2.0f32
+    assert s.doc.nodes[0].pz == 3.0f32
+    assert s.doc.nodes[0].qw == 1.0f32
+    assert s.doc.nodes[0].sy == 1.0f32
+    assert s.doc.nodes[0].sz == 1.0f32
+    // A second scale stacks its OWN single snapshot (dyadic again: 1.0*0.5).
+    assert se_scale_node(mut s, 0u64, SE_GIZMO_AXIS_Y, 0.5f32)
+    assert s.doc.nodes[0].sx == 2.0f32
+    assert s.doc.nodes[0].sy == 0.5f32
+    assert s.hist.ops.len() == ops0 + 2u64
+}
+
+test "scene-editor gizmo wave 2: scale refusals leave the document byte-identical" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    let base = se_save_text(s)
+    // Out-of-range idx refuses.
+    assert se_scale_node(mut s, 99u64, SE_GIZMO_AXIS_X, 2.0f32) == false
+    assert se_save_text(s) == base
+    // Unknown axis codes refuse (the se_scale_field_key empty-key fail-closed).
+    assert se_scale_node(mut s, 0u64, 3u64, 2.0f32) == false
+    assert se_scale_node(mut s, 0u64, 99u64, 2.0f32) == false
+    assert se_save_text(s) == base
+    // Non-finite factor refuses (the (v-v)==0 gate covers BOTH infinities and
+    // NaN; 1e30 * 1e30 overflows f32 to +inf, inf - inf is NaN).
+    let huge = 1.0e30f32 * 1.0e30f32
+    let nan_f = huge - huge
+    assert se_scale_node(mut s, 0u64, SE_GIZMO_AXIS_X, huge) == false
+    assert se_scale_node(mut s, 0u64, SE_GIZMO_AXIS_X, nan_f) == false
+    // The refusals wrote NOTHING: the doc AND the history are untouched.
+    assert se_save_text(s) == base
+    assert s.doc.nodes[0].sx == 1.0f32
+    assert s.hist.ops.len() == 1u64
+    // Overflow-RESULT refusal: a near-max current scale times a large factor
+    // overflows f32 to infinity - the RESULT gate catches it (the doc stands;
+    // the seed rides the direct-field-write idiom, history untouched).
+    s.doc.nodes[0].sx = 3.0e38f32
+    let base3 = se_save_text(s)
+    assert se_scale_node(mut s, 0u64, SE_GIZMO_AXIS_X, 64.0f32) == false
+    assert se_save_text(s) == base3
+    // Capacity refusal: fill the history to SE_MAX_OPS with adds (each records
+    // exactly one op; se_add's own guard stops the fill), then scale refuses
+    // BEFORE any mutation.
+    let s2 = se_new()
+    assert se_add(mut s2, "T".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let guard = 0u64
+    while s2.hist.ops.len() < SE_MAX_OPS && guard < 1000u64 {
+        let nm = "N${guard}".clone()
+        if !se_add(mut s2, nm, "_".clone(), 0.0f32, 0.0f32, 0.0f32) { break }
+        guard = guard + 1u64
+    }
+    assert s2.hist.ops.len() == SE_MAX_OPS
+    let base2 = se_save_text(s2)
+    assert se_scale_node(mut s2, 0u64, SE_GIZMO_AXIS_X, 2.0f32) == false
+    assert se_save_text(s2) == base2
+}
+
+test "scene-editor gizmo wave 2: scale zero and negative factors are LEGAL deterministic data (the R266 degenerate-scale policy)" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    // Factor 0: the channel lands EXACTLY zero (legal data - the gizmo's own
+    // drag clamps it away at 2^-4, but the applier stays permissive so the
+    // grammar/tests can author the degenerate form).
+    assert se_scale_node(mut s, 0u64, SE_GIZMO_AXIS_X, 0.0f32)
+    assert s.doc.nodes[0].sx == 0.0f32
+    // Negative factor: the sign flips (legal deterministic data - the R266
+    // policy keeps zero/negative scale as authored state; 1.0 * -2.0 = -2.0
+    // exact dyadic).
+    assert se_scale_node(mut s, 0u64, SE_GIZMO_AXIS_Z, -2.0f32)
+    assert s.doc.nodes[0].sz == -2.0f32
+    // The untouched channels still stand (the single-channel scope).
+    assert s.doc.nodes[0].sy == 1.0f32
+    assert s.doc.nodes[0].px == 0.0f32
+}
+
+test "scene-editor gizmo wave 2: undo restores the pre-scale document byte-for-byte; redo re-applies" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    let pre = se_save_text(s)
+    assert se_scale_node(mut s, 0u64, SE_GIZMO_AXIS_Y, 1.5f32)
+    let post = se_save_text(s)
+    assert post != pre
+    assert s.doc.nodes[0].sy == 1.5f32
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    assert se_redo(mut s)
+    assert se_save_text(s) == post
+}
+
+test "scene-editor gizmo wave 2: scale-factor goldens (dyadic readings + the clamp bracket + the fail-safes)" {
+    let x = v3(1.0f32, 0.0f32, 0.0f32)
+    let o = v3(0.0f32, 0.0f32, 0.0f32)
+    // One reference length OUTWARD along +X doubles (1 + 1/1 = 2.0 exact).
+    assert se_gizmo_scale_factor(o, v3(1.0f32, 0.0f32, 0.0f32), x) == 2.0f32
+    // Half a length outward: 1.5 exact.
+    assert se_gizmo_scale_factor(o, v3(0.5f32, 0.0f32, 0.0f32), x) == 1.5f32
+    // Inward from a grabbed point one length out: 1 - 0.25 = 0.75 exact.
+    assert se_gizmo_scale_factor(v3(1.0f32, 0.0f32, 0.0f32), v3(0.75f32, 0.0f32, 0.0f32), x) == 0.75f32
+    // Zero motion: EXACTLY 1.0 (the no-op factor - the never-landed MOVE shape).
+    assert se_gizmo_scale_factor(v3(1.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), x) == 1.0f32
+    // Off-axis motion projects OUT (only the x component reads).
+    assert se_gizmo_scale_factor(o, v3(1.0f32, 5.0f32, -2.0f32), x) == 2.0f32
+    // CLAMP MAX: a drag far beyond the bracket saturates at 64.0 (dyadic).
+    assert se_gizmo_scale_factor(o, v3(1000.0f32, 0.0f32, 0.0f32), x) == 64.0f32
+    // CLAMP MIN: a deep inward drag saturates at 0.0625 (2^-4 - the
+    // self-recoverable floor; never an exactly-zero scale).
+    assert se_gizmo_scale_factor(v3(100.0f32, 0.0f32, 0.0f32), o, x) == 0.0625f32
+    // FAIL-SAFE 1: the degenerate axis (zero vector) -> EXACTLY 1.0 (the
+    // no-op factor, the rot-angle 0.0 fail-safe restated).
+    assert se_gizmo_scale_factor(o, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)) == 1.0f32
+    // FAIL-SAFE 2: a non-finite plane point (overflowed input) -> EXACTLY 1.0
+    // (the (v-v)==0 defense - a huge pointer can never poison the commit).
+    let inf_v = 1.0e30f32 * 1.0e30f32
+    assert se_gizmo_scale_factor(o, v3(inf_v, 0.0f32, 0.0f32), x) == 1.0f32
+}
+
+test "scene-editor gizmo wave 2: repeated scales from identical state export element-wise identical documents (determinism)" {
+    let s1 = se_new()
+    assert se_add(mut s1, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    assert se_scale_node(mut s1, 0u64, SE_GIZMO_AXIS_X, 1.5f32)
+    assert se_scale_node(mut s1, 0u64, SE_GIZMO_AXIS_X, 2.0f32)
+    let s2 = se_new()
+    assert se_add(mut s2, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    assert se_scale_node(mut s2, 0u64, SE_GIZMO_AXIS_X, 1.5f32)
+    assert se_scale_node(mut s2, 0u64, SE_GIZMO_AXIS_X, 2.0f32)
+    assert se_save_text(s1) == se_save_text(s2)
+    // Repeated application on ONE session reads the first pass's written bits
+    // (no drift): 1.0 * 1.5 * 2.0 = 3.0 exact dyadic.
+    assert s1.doc.nodes[0].sx == 3.0f32
 }

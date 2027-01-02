@@ -19243,3 +19243,362 @@ print("DF determ status band: %d px differing (plabel path-dependence; clipped-i
 PYEOF
 cmp "$WORK/runDfDeterm/DF_ZOOMIN2" "$WORK/runDfZoomin/DF_ZOOMIN" || { echo "FAIL: DF saved-doc not deterministic across runs"; exit 1; }
 echo "scenario DF green (R264 zoom / wheel dolly - the orbit follow-up completing Godot-class viewport navigation: the wheel over the PREVIEW pane under orbit mode DOLLIES the camera through se_preview_cam_view's new dist parameter (the accumulator lives in eui.orb_dist, initialized to SE_ORBIT_BASE_DIST - the default state rebuilds the pre-zoom camera bit-for-bit, zero re-pin budget); the WHEEL/SCROLL CONFLICT resolves pane-targetedly (the Godot viewport convention - the wheel zooms the 3D view, scrolls the docks): orbit-off leaves the preview wheel the byte-identical no-op it always was AND the row-window panes keep scrolling EVEN mid-orbit (df_coexist: the tree wheel books the scroll marker with zero zoom markers - a bare mode gate would have broken dock scrolling while orbiting); liveness (two notches up -> dist=5 + the preview band in its measured window), sibling isolation (tree/timeline/props byte-identical), clamp+persistence (12 notches up -> dist=1 x3, 6 large events down -> dist=30 exactly - the identity-clamp teeth fire THIS marker + the oracle), play-lock exemption (mid-play zoom, zero refusals), doc neutrality on every run + determinism rerun content-band-identical + plabel-confined status diff + saved JSON)"
+
+# ============================================================================
+# Scenario DG (R267 WAVE 2): SCALE DRAG - the multiplicative factor commit
+# that COMPLETES the Godot-parity core gesture set (move + rotate + scale).
+# With the gizmo mode ON ('i') + the SCALE sub-mode ON ('u', 117) + a node
+# SELECTED + the cursor on a painted SCALE handle (the cyan GZ_SCALE class at
+# each axis tip - the SAME tip positions the move mode reads as translate
+# handles; the sub-mode switch keeps the R262 move mode byte-identical),
+# DRAG scales the selected node's grabbed axis channel by the parked factor;
+# release COMMITS through se_scale_node (ONE snapshot per gesture - D5
+# END-commits/ONE-snapshot; the applier multiplies sx/sy/sz by the factor,
+# zero/negative legal per the R266 degenerate-scale policy). The scale family
+# rides the SAME SE_DRAG_KIND_GIZMO=7 kind + the SAME GizGrabMirror classifier
+# (the tip projections serve BOTH families - the classifier decodes them as
+# codes SE_GIZ_SCALE_BASE+axis = 6..8 while the sub-mode is ON); START captures
+# the SAME camera-parallel-plane grab point; MOVE parks the factor
+# (se_gizmo_scale_factor - one reference length outward = x2, clamped to the
+# dyadic bracket [2^-4, 2^6]); END commits. THE FIXED-CAMERA CAVEAT (the
+# rotate family's D8-class limit restated): under the fixed preview camera the
+# Z axis lies along the view direction - the camera-parallel plane cannot
+# represent view-axis motion, so the Z-scale drag reads a residual-noise
+# factor ~1.0 (INERT within band - witnessed here as the DGa2 control; the
+# multiplicative applier has NO exact no-op short-circuit, unlike the rotate
+# family's degenerate-delta gate); the X/Y handles are the FUNCTIONAL sweep
+# (their axes lie IN the plane) and the orbit camera ('l' mode - the DE unlock
+# mechanism) extends the Z reading. NEUTRALITY IS STRUCTURAL (§8 W2 restated):
+# mode OFF (the default) never arms the kind and paints NOTHING; sub-mode OFF
+# (the move-mode default) classifies AND paints byte-identically to R262 (the
+# CYa translate witness pins the move side of the family gate post-change, and
+# the cross-build comparison pins every pre-wave-2 frame byte-identically -
+# ZERO re-pin budget). The fixture is the CX hierarchy import with node 1
+# (Side - a ROOT node, identity pose, unit scale, at (0,0,3)): world axes ==
+# local axes, so the X-drag witness has sy/sz/px/py/pz/q EXACTLY invariant and
+# the factor reads ~1.479 for the CYa-shaped 45px outward drag (measured: X
+# tip (891,172), Y tip (798,84), origin/Z-tip (798,172) - the CY measurement
+# idiom restated; the Z tip collapses onto the origin pixel because the node
+# sits ON the camera's view axis). PIN DISCIPLINE (the DC idiom): the
+# ALGEBRAIC pins are exact (the plane-intersection grab - the SAME capture as
+# CYa, the undo/redo byte fidelity, the BMP/JSON determinism); the FACTOR
+# numeric content rides a GENEROUS BAND in the doc probe + marker-prefix
+# greps (pixel quantization + platform float noise).
+# ============================================================================
+GLB_DG="$PWD/experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_DG" || { echo "FAIL: $GLB_DG missing"; exit 1; }
+# DGa: the main scale drag (mode ON + sub-mode ON + select + X-tip grab +
+# 45px outward drag - the CYa drag shape; the factor reads ~1.479).
+cat > "$WORK/dga.script" <<EOF
+new
+importglb $GLB_DG
+select 1
+key 105
+key 117
+save SCENE_DGA_PRE
+drag 891 172 936 172
+save SCENE_DGA_POST
+undo
+save SCENE_DGA_UNDO
+redo
+save SCENE_DGA_REDO
+EOF
+sed -i '' "s|SCENE_DGA_PRE|$WORK/dga_pre.json|" "$WORK/dga.script" 2>/dev/null || sed -i "s|SCENE_DGA_PRE|$WORK/dga_pre.json|" "$WORK/dga.script"
+sed -i '' "s|SCENE_DGA_POST|$WORK/dga_post.json|" "$WORK/dga.script" 2>/dev/null || sed -i "s|SCENE_DGA_POST|$WORK/dga_post.json|" "$WORK/dga.script"
+sed -i '' "s|SCENE_DGA_UNDO|$WORK/dga_undo.json|" "$WORK/dga.script" 2>/dev/null || sed -i "s|SCENE_DGA_UNDO|$WORK/dga_undo.json|" "$WORK/dga.script"
+sed -i '' "s|SCENE_DGA_REDO|$WORK/dga_redo.json|" "$WORK/dga.script" 2>/dev/null || sed -i "s|SCENE_DGA_REDO|$WORK/dga_redo.json|" "$WORK/dga.script"
+mkdir -p "$WORK/runDGA"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dga.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDGA" "$APP" > "$WORK/dga.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dga.out" || { echo "FAIL: scenario DGa not green"; tail -5 "$WORK/dga.out"; exit 1; }
+grep -q "^\[se\] gizmo scale mode on" "$WORK/dga.out" || { echo "FAIL: DGa scale-submode-on marker missing"; tail -5 "$WORK/dga.out"; exit 1; }
+grep -q "^\[se\] drag start kind=gizmo node=1 scale=x grab=(0.99505,-0.00569,3)" "$WORK/dga.out" || { echo "FAIL: DGa scale-start capture marker missing (the grab must equal the CYa translate capture - the SAME tip pixel + camera)"; tail -5 "$WORK/dga.out"; exit 1; }
+grep -q "^\[se\] drag move kind=gizmo node=1 scale=x factor=" "$WORK/dga.out" || { echo "FAIL: DGa scale-move park marker missing"; tail -5 "$WORK/dga.out"; exit 1; }
+grep -q "^\[se\] drag end kind=gizmo node=1 scale=x factor=" "$WORK/dga.out" || { echo "FAIL: DGa scale-end commit marker missing"; tail -5 "$WORK/dga.out"; exit 1; }
+cmp "$WORK/dga_undo.json" "$WORK/dga_pre.json" || { echo "FAIL: DGa ONE-snapshot undo did NOT restore the pre-drag document byte-exactly"; exit 1; }
+cmp "$WORK/dga_redo.json" "$WORK/dga_post.json" || { echo "FAIL: DGa redo did NOT reproduce the post-drag document byte-exactly"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def load(p):
+    return json.load(open(p))
+pre = load(work + "/dga_pre.json")
+post = load(work + "/dga_post.json")
+def by_name(d, name):
+    for n in d["nodes"]:
+        if n.get("name") == name:
+            return n
+    raise AssertionError("node %s missing" % name)
+a = by_name(pre, "Side")
+b = by_name(post, "Side")
+# The unit-scale legacy fixture seeds sx=sy=sz=1.0; the 45px outward drag
+# reads factor ~1.479 (the CYa dx 0.478901 + 1). Bands generous against
+# pixel quantization AND any platform float noise (the DC band idiom).
+assert 1.3 < b["sx"] < 1.7, "DGa: sx out of band (%r)" % b["sx"]
+# The OTHER channels stand EXACTLY (the single-channel scale-lane scope):
+# the other two scale axes, position, quaternion.
+assert b["sy"] == a["sy"] and b["sz"] == a["sz"], "DGa: off-axis scale drift"
+assert b["px"] == a["px"] and b["py"] == a["py"] and b["pz"] == a["pz"], "DGa: position drifted"
+for k in ("qx", "qy", "qz", "qw"):
+    assert b.get(k) == a.get(k), "DGa: quaternion drifted (%s)" % k
+# Every OTHER node stays element-wise equal (the drag touches ONLY the
+# grabbed node - the single-selection contract's scale shape).
+for na, nb in zip(pre["nodes"], post["nodes"]):
+    if na.get("name") == "Side":
+        continue
+    assert na == nb, "DGa: a non-grabbed node changed (%r)" % na
+print("dg doc: Side sx %r -> %r, sy/sz/pos/quat invariant, others untouched" % (a["sx"], b["sx"]))
+PYEOF
+DGA_RC=$?
+set -e
+[ "$DGA_RC" = "0" ] || { echo "FAIL: scenario DGa doc probe"; exit 1; }
+# DGa2: the Z-inert control under the FIXED camera - the Z tip collapses onto
+# the view axis (the node sits ON it), so the camera-parallel drag plane
+# cannot represent view-axis motion: the factor reads a residual-noise ~1.0
+# and sz stays within band (the documented fixed-camera limitation; the orbit
+# unlock is the DE mechanism - the SAME plane algebra).
+cat > "$WORK/dga2.script" <<EOF
+new
+importglb $GLB_DG
+select 1
+key 105
+key 117
+save SCENE_DGA2_PRE
+drag 798 172 830 172
+save SCENE_DGA2_POST
+EOF
+sed -i '' "s|SCENE_DGA2_PRE|$WORK/dga2_pre.json|" "$WORK/dga2.script" 2>/dev/null || sed -i "s|SCENE_DGA2_PRE|$WORK/dga2_pre.json|" "$WORK/dga2.script"
+sed -i '' "s|SCENE_DGA2_POST|$WORK/dga2_post.json|" "$WORK/dga2.script" 2>/dev/null || sed -i "s|SCENE_DGA2_POST|$WORK/dga2_post.json|" "$WORK/dga2.script"
+mkdir -p "$WORK/runDGA2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dga2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDGA2" "$APP" > "$WORK/dga2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dga2.out" || { echo "FAIL: scenario DGa2 not green"; tail -5 "$WORK/dga2.out"; exit 1; }
+grep -q "^\[se\] drag start kind=gizmo node=1 scale=z" "$WORK/dga2.out" || { echo "FAIL: DGa2 Z-handle start marker missing (the collapsed Z tip at the origin pixel must still grab)"; tail -5 "$WORK/dga2.out"; exit 1; }
+grep -q "^\[se\] drag end kind=gizmo node=1 scale=z factor=" "$WORK/dga2.out" || { echo "FAIL: DGa2 Z-commit marker missing"; tail -5 "$WORK/dga2.out"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+pre = json.load(open(work + "/dga2_pre.json"))
+post = json.load(open(work + "/dga2_post.json"))
+def by_name(d, name):
+    for n in d["nodes"]:
+        if n.get("name") == name:
+            return n
+    raise AssertionError("node %s missing" % name)
+a = by_name(pre, "Side")
+b = by_name(post, "Side")
+# INERT WITHIN BAND: the residual plane-intersection noise (~1e-7) keeps sz
+# at the unit scale within 1e-5 (the multiplicative applier has no exact
+# no-op short-circuit - the band is the honest form, the DE inertness
+# control's shape).
+assert abs(b["sz"] - a["sz"]) < 1.0e-5, "DGa2: sz drifted beyond band (%r -> %r)" % (a["sz"], b["sz"])
+assert b["sx"] == a["sx"] and b["sy"] == a["sy"], "DGa2: off-axis scale drift"
+assert b["px"] == a["px"] and b["py"] == a["py"] and b["pz"] == a["pz"], "DGa2: position drifted"
+print("dg z-ctrl: sz %r -> %r (inert within 1e-5), sx/sy/pos invariant" % (a["sz"], b["sz"]))
+PYEOF
+DG2_RC=$?
+set -e
+[ "$DG2_RC" = "0" ] || { echo "FAIL: scenario DGa2 doc probe"; exit 1; }
+# DGb: the zero-move tap fallback (press + release ON the X scale handle, NO
+# movement: the gesture arms, the tap routes to the CLICK router, NOTHING
+# commits - the shared tap-fallback shape all three families ride).
+cat > "$WORK/dgb.script" <<EOF
+new
+importglb $GLB_DG
+select 1
+key 105
+key 117
+save SCENE_DGB_PRE
+dragdown 891 172
+dragup 891 172
+save SCENE_DGB_POST
+EOF
+sed -i '' "s|SCENE_DGB_PRE|$WORK/dgb_pre.json|" "$WORK/dgb.script" 2>/dev/null || sed -i "s|SCENE_DGB_PRE|$WORK/dgb_pre.json|" "$WORK/dgb.script"
+sed -i '' "s|SCENE_DGB_POST|$WORK/dgb_post.json|" "$WORK/dgb.script" 2>/dev/null || sed -i "s|SCENE_DGB_POST|$WORK/dgb_post.json|" "$WORK/dgb.script"
+mkdir -p "$WORK/runDGB"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dgb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDGB" "$APP" > "$WORK/dgb.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dgb.out" || { echo "FAIL: scenario DGb not green"; tail -5 "$WORK/dgb.out"; exit 1; }
+grep -q "^\[se\] drag start kind=gizmo node=1 scale=x" "$WORK/dgb.out" || { echo "FAIL: DGb tap-armed scale-start marker missing"; tail -5 "$WORK/dgb.out"; exit 1; }
+grep -q "^\[se\] drag end kind=gizmo tap node=1" "$WORK/dgb.out" || { echo "FAIL: DGb tap-fallback marker missing"; tail -5 "$WORK/dgb.out"; exit 1; }
+grep -q "^\[se\] refused op=click x=891 y=172 reason=noview" "$WORK/dgb.out" || { echo "FAIL: DGb click-router marker at the release point missing (tap-fallback regressed?)"; tail -5 "$WORK/dgb.out"; exit 1; }
+cmp "$WORK/dgb_post.json" "$WORK/dgb_pre.json" || { echo "FAIL: the DGb tap committed something (doc neutrality regressed?)"; exit 1; }
+# DGc: the MODE-OFF control - the gesture-level neutrality proof. The same
+# press+drag at the SAME scale-handle coordinates WITHOUT the 'i'/'u' toggles:
+# the Pass gate never arms (mode OFF short-circuits before any geometry), the
+# press takes the byte-identical MenuClickAt -> click-router path, and ZERO
+# gizmo markers appear (the pre-wave-2 behavior preserved exactly).
+cat > "$WORK/dgc.script" <<EOF
+new
+importglb $GLB_DG
+select 1
+save SCENE_DGC_PRE
+drag 891 172 936 172
+save SCENE_DGC_POST
+EOF
+sed -i '' "s|SCENE_DGC_PRE|$WORK/dgc_pre.json|" "$WORK/dgc.script" 2>/dev/null || sed -i "s|SCENE_DGC_PRE|$WORK/dgc_pre.json|" "$WORK/dgc.script"
+sed -i '' "s|SCENE_DGC_POST|$WORK/dgc_post.json|" "$WORK/dgc.script" 2>/dev/null || sed -i "s|SCENE_DGC_POST|$WORK/dgc_post.json|" "$WORK/dgc.script"
+mkdir -p "$WORK/runDGC"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dgc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDGC" "$APP" > "$WORK/dgc.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dgc.out" || { echo "FAIL: scenario DGc not green"; tail -5 "$WORK/dgc.out"; exit 1; }
+if grep -q "kind=gizmo" "$WORK/dgc.out"; then echo "FAIL: DGc mode-OFF control printed a gizmo marker (neutrality regressed?)"; exit 1; fi
+grep -q "^\[se\] refused op=click x=891 y=172 reason=noview" "$WORK/dgc.out" || { echo "FAIL: DGc click-router marker missing (the press should take the click-router path)"; tail -5 "$WORK/dgc.out"; exit 1; }
+cmp "$WORK/dgc_post.json" "$WORK/dgc_pre.json" || { echo "FAIL: the DGc mode-OFF drag committed something (doc neutrality regressed?)"; exit 1; }
+# DGd: the refusal forms - no selection (the mirror refuses EVERYTHING) +
+# missed handle (the press lands in the preview pane away from all handles).
+# Both stay doc-untouched with ZERO gizmo markers.
+cat > "$WORK/dgd.script" <<EOF
+new
+importglb $GLB_DG
+key 105
+key 117
+save SCENE_DGD_PRE
+drag 891 172 936 172
+drag 700 300 720 300
+save SCENE_DGD_POST
+EOF
+sed -i '' "s|SCENE_DGD_PRE|$WORK/dgd_pre.json|" "$WORK/dgd.script" 2>/dev/null || sed -i "s|SCENE_DGD_PRE|$WORK/dgd_pre.json|" "$WORK/dgd.script"
+sed -i '' "s|SCENE_DGD_POST|$WORK/dgd_post.json|" "$WORK/dgd.script" 2>/dev/null || sed -i "s|SCENE_DGD_POST|$WORK/dgd_post.json|" "$WORK/dgd.script"
+mkdir -p "$WORK/runDGD"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dgd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDGD" "$APP" > "$WORK/dgd.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dgd.out" || { echo "FAIL: scenario DGd not green"; tail -5 "$WORK/dgd.out"; exit 1; }
+if grep -q "kind=gizmo" "$WORK/dgd.out"; then echo "FAIL: DGd refusal form armed a gizmo gesture"; exit 1; fi
+cmp "$WORK/dgd_post.json" "$WORK/dgd_pre.json" || { echo "FAIL: the DGd refusals committed something (doc neutrality regressed?)"; exit 1; }
+# DGe: the PAINT probe - the GZ_SCALE class (60,220,220) counts ZERO in the
+# mode-OFF frame AND ZERO in the gizmo-ON-submode-OFF (move-mode) frame (the
+# sub-mode gate: the move mode paints no scale class - the R262 surface
+# intact); the scale-mode frame carries the three measured 5x5 tip squares
+# (X (891,172) / Y (798,84) full 25px + Z (798,172) collapsed over the origin
+# marker - 16px visible around the 3x3 amber center) AND hides the rotate
+# rings (the ROT class counts ZERO - the paint/classifier parity invariant).
+cat > "$WORK/dge_off.script" <<EOF
+new
+importglb $GLB_DG
+select 1
+EOF
+cat > "$WORK/dge_move.script" <<EOF
+new
+importglb $GLB_DG
+select 1
+key 105
+EOF
+cat > "$WORK/dge_scale.script" <<EOF
+new
+importglb $GLB_DG
+select 1
+key 105
+key 117
+EOF
+mkdir -p "$WORK/runDGEoff" "$WORK/runDGEmove" "$WORK/runDGEscale"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dge_off.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDGEoff" "$APP" > "$WORK/dgeoff.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dgeoff.out" || { echo "FAIL: scenario DGe mode-OFF run not green"; tail -5 "$WORK/dgeoff.out"; exit 1; }
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dge_move.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDGEmove" "$APP" > "$WORK/dgemove.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dgemove.out" || { echo "FAIL: scenario DGe move-mode run not green"; tail -5 "$WORK/dgemove.out"; exit 1; }
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dge_scale.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDGEscale" "$APP" > "$WORK/dgescale.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dgescale.out" || { echo "FAIL: scenario DGe scale-mode run not green"; tail -5 "$WORK/dgescale.out"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def cls_counts(path):
+    """Count the gizmo color classes inside the preview-pane region of a
+    24-bit bottom-up BGR BMP with 4-byte row padding (the DCe probe idiom
+    restated for the scale family)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    CLS = {"SCALE": (60, 220, 220), "ROT": (255, 60, 255), "O": (250, 200, 60)}
+    out = dict((k, 0) for k in CLS)
+    pts = []
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            b, g, r = data[i], data[i + 1], data[i + 2]
+            for k, (cr, cg, cb) in CLS.items():
+                if r == cr and g == cg and b == cb:
+                    out[k] += 1
+                    if k == "SCALE":
+                        pts.append((x, y))
+    return out, pts
+off_c, _ = cls_counts(work + "/runDGEoff/scene_editor.bmp")
+move_c, _ = cls_counts(work + "/runDGEmove/scene_editor.bmp")
+scale_c, scale_pts = cls_counts(work + "/runDGEscale/scene_editor.bmp")
+assert off_c["SCALE"] == 0 and off_c["ROT"] == 0, "DGe: gizmo classes in the mode-OFF frame (%r - paint gate leaked?)" % off_c
+assert move_c["SCALE"] == 0, "DGe: SCALE-class pixels in the MOVE-mode frame (%d - sub-mode gate leaked?)" % move_c["SCALE"]
+assert move_c["ROT"] >= 60, "DGe: ROT-class pixels missing in the move-mode frame (%d - the R262 surface regressed?)" % move_c["ROT"]
+assert scale_c["ROT"] == 0, "DGe: ROT-class pixels in the scale-mode frame (%d - the ring-hide gate leaked?)" % scale_c["ROT"]
+assert scale_c["O"] >= 5, "DGe: origin-marker pixels missing in the scale-mode frame (%d)" % scale_c["O"]
+def near(pts, cx, cy):
+    return sum(1 for p in pts if abs(p[0] - cx) <= 3 and abs(p[1] - cy) <= 3)
+# The X/Y tips paint full 5x5 squares (25px each); the Z tip collapses onto
+# the origin pixel - its 5x5 square minus the 3x3 amber center leaves 16px
+# (the floor 12 keeps margin; the DCe cluster idiom restated).
+assert near(scale_pts, 891, 172) >= 20, "DGe: X-tip scale square missing at (891,172) (%d)" % near(scale_pts, 891, 172)
+assert near(scale_pts, 798, 84) >= 20, "DGe: Y-tip scale square missing at (798,84) (%d)" % near(scale_pts, 798, 84)
+assert near(scale_pts, 798, 172) >= 12, "DGe: Z-tip scale square missing at (798,172) (%d)" % near(scale_pts, 798, 172)
+assert scale_c["SCALE"] >= 55, "DGe: total SCALE-class pixels below floor (%d)" % scale_c["SCALE"]
+print("dg px: OFF=%r MOVE=%r SCALE=%r clusters pinned (891,172)/(798,84)/(798,172)" % (off_c, move_c, scale_c))
+PYEOF
+DGE_RC=$?
+set -e
+[ "$DGE_RC" = "0" ] || { echo "FAIL: scenario DGe pixel probe"; exit 1; }
+# DGf: determinism - the DGa script reruns IDENTICALLY except for the save
+# paths (the renamed-token twin idiom: dga_* -> dgf_*), so the frame
+# comparison accounts for the DOCUMENTED plabel path-dependence (the DCf
+# shape): the CONTENT band (y < 588) is the load-bearing byte-identity pin,
+# and the status band's diff must be CONFINED to the plabel region
+# (x >= 560 + 17*6 = 662 - the BB part-48 tier-2 measured geometry).
+sed "s|dga_pre.json|dgf_pre.json|; s|dga_post.json|dgf_post.json|; s|dga_undo.json|dgf_undo.json|; s|dga_redo.json|dgf_redo.json|" "$WORK/dga.script" > "$WORK/dgf.script"
+mkdir -p "$WORK/runDGF"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dgf.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDGF" "$APP" > "$WORK/dgf.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dgf.out" || { echo "FAIL: scenario DGf rerun not green"; tail -5 "$WORK/dgf.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+a = read_bmp(work + "/runDGA/scene_editor.bmp")
+z = read_bmp(work + "/runDGF/scene_editor.bmp")
+assert a[1:5] == z[1:5], "DGf: BMP geometry differs across runs"
+w = a[2]
+# LOAD-BEARING PIN: the content band (y < 588 - the tree pane, the preview,
+# the timeline: every wave-2 surface) is byte-identical across the rerun (the
+# CZh/DCf equality-pin shape).
+assert band(a, 0, 588, 0, w) == band(z, 0, 588, 0, w), \
+    "DGf: content band (tree/preview rendering) NOT deterministic across runs"
+# STATUS BAND: the documented plabel path-dependence (the dga/dgf save-token
+# divergence). Every differing pixel must fall RIGHT of the fixed prefix
+# "[] UNDO:U REDO:- " (17 chars at 6px/char from x=560 -> x >= 662). A diff
+# LEFT of the prefix is REAL non-determinism and fails here.
+PLABEL_X = 560 + 17 * 6
+da = a[0]
+dz = z[0]
+nd = 0
+for y in range(588, a[3]):
+    ba = a[1] + (a[3] - 1 - y) * a[4]
+    bz = z[1] + (z[3] - 1 - y) * z[4]
+    for x in range(w):
+        ia = ba + x * 3
+        iz = bz + x * 3
+        if da[ia] != dz[iz] or da[ia + 1] != dz[iz + 1] or da[ia + 2] != dz[iz + 2]:
+            assert x >= PLABEL_X, \
+                "DGf: status-band diff at (%d,%d) OUTSIDE the plabel region (x >= %d) - real non-determinism?" % (x, y, PLABEL_X)
+            nd += 1
+print("DGf status band: %d px differing (plabel path-dependence; clipped-identical under long mktemp paths, visible-confined under short paths)" % nd)
+PYEOF
+cmp "$WORK/dgf_post.json" "$WORK/dga_post.json" || { echo "FAIL: DGf saved-doc not deterministic across runs"; exit 1; }
+echo "scenario DG green (R267 wave 2: scale drag - the multiplicative factor commit completing the Godot-parity core gesture set (move + rotate + scale): the gizmo SCALE sub-mode ('u', 117) switches the tip-handle family (the classifier decodes the SAME tip projections as codes SE_GIZ_SCALE_BASE+axis = 6..8; the paint swaps the tip squares to the cyan GZ_SCALE class and hides the rotate rings) while the R262 move mode stays byte-identical (the cross-build comparison pins every pre-wave-2 frame - zero re-pin budget); START captures the camera-parallel-plane grab point (exact algebraic pin - the SAME capture as the CYa translate witness); MOVE parks the factor (se_gizmo_scale_factor - one reference length outward = x2, clamped to the dyadic bracket [2^-4, 2^6]); END commits through se_scale_node (ONE snapshot per gesture - undo byte-exact, redo faithful); the X-drag witness pins the sx band + sy/sz/pos/quat EXACT invariance + non-grabbed nodes untouched (the DC band idiom); the Z-inert control pins the fixed-camera limitation honestly (the residual plane-intersection noise keeps sz within 1e-5 - the multiplicative applier has no exact no-op short-circuit; the orbit unlock is the DE mechanism); the zero-move tap falls back to the CLICK router (doc-neutral); the mode-OFF control shows ZERO gizmo markers (the press takes the byte-identical click-router path - the gesture-level structural neutrality); the no-selection + missed-handle refusal forms stay doc-untouched; the GZ_SCALE paint class counts zero mode-OFF AND zero move-mode + the three measured tip squares (the Z tip collapsed over the origin) + zero ROT class in the scale frame (the paint/classifier parity); determinism reruns content-band-identical + plabel-confined status diff + saved JSON)"

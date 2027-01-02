@@ -1285,6 +1285,17 @@ const GZ_O_B: u8 = 60u8
 const GZ_ROT_R: u8 = 255u8
 const GZ_ROT_G: u8 = 60u8
 const GZ_ROT_B: u8 = 255u8
+/// Scale-handle color (R267 wave 2): saturated cyan - DISTINCT from every
+/// axis color, the rotate class, the origin marker, and the full editor
+/// palette (the CX exact-RGB class idiom extends: the DG witness counts this
+/// class independently; empirically verified absent from the fixture's scene
+/// raster in both mode frames). The scale handles ride the SAME tip positions
+/// as the translate handles (the gizmo sub-mode switch - the additive
+/// alternative would stack them over the collapsed tip squares for
+/// on-view-axis nodes), so the class swap IS the mode's visual identity.
+const GZ_SCALE_R: u8 = 60u8
+const GZ_SCALE_G: u8 = 220u8
+const GZ_SCALE_B: u8 = 220u8
 /// Gizmo axis length in WORLD units (the projection turns it into pixels -
 /// ~45px at the origin plane under the fixed preview camera; the pan clamp
 /// bounds the worst case and the per-point projection fails closed beyond it
@@ -1318,7 +1329,13 @@ const GIZ_HANDLE_R: i64 = 2i64
 ///     collapses onto the origin marker (the se_gizmo_axis fail-safe).
 ///   - Mid-play: the overlay follows the DOCUMENT's authored pose (the hover
 ///     overlay's documented semantics).
-fn se_r_gizmo(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, lay: niubee.runtime.SeLayout, cp: SeCamPan) {
+///   - SCALE sub-mode (R267 wave 2): gscale=true swaps the tip handle squares
+///     to the GZ_SCALE class and HIDES the rotate rings (the classifier
+///     branches on the same flag - the paint/classifier parity invariant);
+///     gscale=false (the move-mode default) paints byte-identically to R262
+///     (the structural neutrality: every pre-wave-2 frame stays unchanged and
+///     the re-pin budget stays at zero).
+fn se_r_gizmo(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, lay: niubee.runtime.SeLayout, cp: SeCamPan, gscale: bool) {
     if selected >= d.nodes.len() { return }
     let tr = niubee.runtime.se_node_world_transform(d, selected)
     let cam = niubee.runtime.se_preview_cam_view(lay, cp.x, cp.y, cp.orb_on, cp.yaw, cp.pitch, cp.dist)
@@ -1341,9 +1358,16 @@ fn se_r_gizmo(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
             se_r_line(mut fb, po.0, po.1, pt.0, pt.1, cr, cg, cb)
         }
         // Handle square at the tip (5x5; the edge guard keeps the rect start
-        // from underflowing the buffer).
+        // from underflowing the buffer). The SCALE sub-mode (R267 wave 2)
+        // swaps the square to the GZ_SCALE class (the handles ride the SAME
+        // tip positions - the sub-mode switch's whole point); the move mode
+        // keeps the axis-colored square byte-identically.
         if pt.0 >= GIZ_HANDLE_R && pt.1 >= GIZ_HANDLE_R {
-            niubee.runtime.fb_fill_rect(mut fb, (pt.0 - GIZ_HANDLE_R).to_u64(), (pt.1 - GIZ_HANDLE_R).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), cr, cg, cb)
+            let sr = cr
+            let sg = cg
+            let sb = cb
+            if gscale { sr = GZ_SCALE_R; sg = GZ_SCALE_G; sb = GZ_SCALE_B }
+            niubee.runtime.fb_fill_rect(mut fb, (pt.0 - GIZ_HANDLE_R).to_u64(), (pt.1 - GIZ_HANDLE_R).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), sr, sg, sb)
         }
         i = i + 1u64
     }
@@ -1366,25 +1390,30 @@ fn se_r_gizmo(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
     // is the FUNCTIONAL first wave (its ring lies IN the camera-parallel
     // drag plane). Painted BEFORE the origin marker (the painter's-order
     // invariant above stays: the origin dot on top).
-    let rdx = niubee.runtime.v3_norm(niubee.runtime.v3_add(niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_Y), niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_Z)))
-    if !(rdx.x == 0.0f32 && rdx.y == 0.0f32 && rdx.z == 0.0f32) {
-        let pt = niubee.runtime.se_preview_proj(vp, lay, cam, niubee.runtime.v3_add(o, niubee.runtime.v3_scale(rdx, GIZ_LEN)))
-        if pt.0 >= GIZ_HANDLE_R && pt.1 >= GIZ_HANDLE_R {
-            niubee.runtime.fb_fill_rect(mut fb, (pt.0 - GIZ_HANDLE_R).to_u64(), (pt.1 - GIZ_HANDLE_R).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), GZ_ROT_R, GZ_ROT_G, GZ_ROT_B)
+    // The SCALE sub-mode (R267 wave 2) HIDES the rotate rings (the classifier
+    // branches on the same flag - the paint/classifier parity invariant); the
+    // move mode (gscale=false) paints them byte-identically to R262.
+    if !gscale {
+        let rdx = niubee.runtime.v3_norm(niubee.runtime.v3_add(niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_Y), niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_Z)))
+        if !(rdx.x == 0.0f32 && rdx.y == 0.0f32 && rdx.z == 0.0f32) {
+            let pt = niubee.runtime.se_preview_proj(vp, lay, cam, niubee.runtime.v3_add(o, niubee.runtime.v3_scale(rdx, GIZ_LEN)))
+            if pt.0 >= GIZ_HANDLE_R && pt.1 >= GIZ_HANDLE_R {
+                niubee.runtime.fb_fill_rect(mut fb, (pt.0 - GIZ_HANDLE_R).to_u64(), (pt.1 - GIZ_HANDLE_R).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), GZ_ROT_R, GZ_ROT_G, GZ_ROT_B)
+            }
         }
-    }
-    let rdy = niubee.runtime.v3_norm(niubee.runtime.v3_add(niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_Z), niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_X)))
-    if !(rdy.x == 0.0f32 && rdy.y == 0.0f32 && rdy.z == 0.0f32) {
-        let pt = niubee.runtime.se_preview_proj(vp, lay, cam, niubee.runtime.v3_add(o, niubee.runtime.v3_scale(rdy, GIZ_LEN)))
-        if pt.0 >= GIZ_HANDLE_R && pt.1 >= GIZ_HANDLE_R {
-            niubee.runtime.fb_fill_rect(mut fb, (pt.0 - GIZ_HANDLE_R).to_u64(), (pt.1 - GIZ_HANDLE_R).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), GZ_ROT_R, GZ_ROT_G, GZ_ROT_B)
+        let rdy = niubee.runtime.v3_norm(niubee.runtime.v3_add(niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_Z), niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_X)))
+        if !(rdy.x == 0.0f32 && rdy.y == 0.0f32 && rdy.z == 0.0f32) {
+            let pt = niubee.runtime.se_preview_proj(vp, lay, cam, niubee.runtime.v3_add(o, niubee.runtime.v3_scale(rdy, GIZ_LEN)))
+            if pt.0 >= GIZ_HANDLE_R && pt.1 >= GIZ_HANDLE_R {
+                niubee.runtime.fb_fill_rect(mut fb, (pt.0 - GIZ_HANDLE_R).to_u64(), (pt.1 - GIZ_HANDLE_R).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), GZ_ROT_R, GZ_ROT_G, GZ_ROT_B)
+            }
         }
-    }
-    let rdz = niubee.runtime.v3_norm(niubee.runtime.v3_add(niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_X), niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_Y)))
-    if !(rdz.x == 0.0f32 && rdz.y == 0.0f32 && rdz.z == 0.0f32) {
-        let pt = niubee.runtime.se_preview_proj(vp, lay, cam, niubee.runtime.v3_add(o, niubee.runtime.v3_scale(rdz, GIZ_LEN)))
-        if pt.0 >= GIZ_HANDLE_R && pt.1 >= GIZ_HANDLE_R {
-            niubee.runtime.fb_fill_rect(mut fb, (pt.0 - GIZ_HANDLE_R).to_u64(), (pt.1 - GIZ_HANDLE_R).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), GZ_ROT_R, GZ_ROT_G, GZ_ROT_B)
+        let rdz = niubee.runtime.v3_norm(niubee.runtime.v3_add(niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_X), niubee.runtime.se_gizmo_axis(tr, niubee.runtime.SE_GIZMO_AXIS_Y)))
+        if !(rdz.x == 0.0f32 && rdz.y == 0.0f32 && rdz.z == 0.0f32) {
+            let pt = niubee.runtime.se_preview_proj(vp, lay, cam, niubee.runtime.v3_add(o, niubee.runtime.v3_scale(rdz, GIZ_LEN)))
+            if pt.0 >= GIZ_HANDLE_R && pt.1 >= GIZ_HANDLE_R {
+                niubee.runtime.fb_fill_rect(mut fb, (pt.0 - GIZ_HANDLE_R).to_u64(), (pt.1 - GIZ_HANDLE_R).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), GZ_ROT_R, GZ_ROT_G, GZ_ROT_B)
+            }
         }
     }
     // Origin marker LAST (painter's order on top): a node sitting ON the
@@ -2608,7 +2637,7 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// inline buffer edits it; the string/numeric overlay branches gate on its
 /// active flag for mutual exclusion); inactive views paint NOTHING and every
 /// pre-part-40 frame stays byte-identical (the additive-witness contract).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, tex: niubee.runtime.SeImportTex, collapsed: Vec<u64>, search: str, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, kval: SeKvalView, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan, giz: bool, selx: Vec<u64>) -> niubee.runtime.Framebuffer {
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, tex: niubee.runtime.SeImportTex, collapsed: Vec<u64>, search: str, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, kval: SeKvalView, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan, giz: bool, gscale: bool, selx: Vec<u64>) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed, search, lay, tree_scroll, hov, dprev, selx)
@@ -2655,7 +2684,7 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     // selection gate fails closed inside se_r_gizmo (SE_NO_SEL / out-of-range
     // paint nothing).
     if giz && selected != niubee.runtime.SE_NO_SEL {
-        se_r_gizmo(mut fb, d, selected, lay, cp)
+        se_r_gizmo(mut fb, d, selected, lay, cp, gscale)
     }
     // Timeline panel (Arc D deepening part 5): painted after the preview -
     // the regions do not overlap (timeline y 340..576 vs preview y 24..320),

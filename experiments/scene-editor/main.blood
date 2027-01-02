@@ -804,7 +804,7 @@ namespace scene.editor
 // highlights (start/mid/end lifecycle, cross-pane isolation, mid-play
 // exemption, determinism).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, Duplicate, Copy, Paste, SearchOpen, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimBlendEaseCycle, AnimBlendNudgeStart, AnimBlendNudgeDur, AnimBlendNudgeStartNeg, AnimBlendNudgeDurNeg, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, GizmoToggle, OrbitToggle, ClickAt { x: u64, y: u64 }, ClickAddAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, Duplicate, Copy, Paste, SearchOpen, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimBlendEaseCycle, AnimBlendNudgeStart, AnimBlendNudgeDur, AnimBlendNudgeStartNeg, AnimBlendNudgeDurNeg, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, GizmoToggle, GizmoScaleToggle, OrbitToggle, ClickAt { x: u64, y: u64 }, ClickAddAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -1094,6 +1094,20 @@ const SE_APP_ORBIT_END: u64 = 144u64
 // path (se_orbit_dist_clamp). JOINS the play-lock exemption with the SCROLL_*
 // twins (pure view state - the scroll family contract).
 const SE_APP_ZOOM: u64 = 145u64
+// Gizmo SCALE sub-mode toggle (R267 wave 2): 'u' (117 - COLLISION
+// INVESTIGATION: the standing bindings occupy every letter-key family member
+// except u - the i/l comments record u as investigated-FREE) enters/leaves
+// the SCALE sub-mode WHILE the gizmo mode is active: the classifier decodes
+// the tip handles as SCALE codes and the paint swaps the tip squares to the
+// GZ_SCALE class (the R262 move mode stays byte-identical while the sub-mode
+// is OFF - the structural neutrality; the additive nine-handle alternative
+// would stack the scale squares over the collapsed tip squares for
+// on-view-axis nodes and lose the nearest-wins tie to translate). Sits in
+// the pseudo-op range; the play lock covers it uniformly with the gizmo
+// toggle (a mid-play toggle refuses reason=playing - the gizmotoggle
+// precedent). The sub-mode PERSISTS across 'i' cycles (an independent chrome
+// flag - the orbit-persistence precedent).
+const SE_APP_GIZMO_SCALE_TOGGLE: u64 = 146u64
 // Blend-shape nudge step (Arc D deepening part 44): 0.25s - the
 // SE_ANIM_SEEK_STEP granularity (dyadic-exact accumulation, the
 // SE_HANDLE_STEP discipline). App-local by decision: the step is an
@@ -1153,6 +1167,19 @@ const SE_DRAG_KIND_GIZMO: u64 = 7u64
 // families - the Pass gate / play-lock / tap-fallback shapes ride unchanged);
 // only the END commit's applier differs (se_translate_node vs se_rotate_node).
 const SE_GIZ_ROT_BASE: i64 = 3i64
+// R267 WAVE 2: the SCALE-family grab base code + the gizmo SCALE SUB-MODE.
+// While the sub-mode is OFF the se_giz_grab_at classifier returns the
+// TRANSLATE axis codes 0..2 and the ROTATE family SE_GIZ_ROT_BASE + axis
+// (3..5) UNCHANGED (byte-identical to R262's move mode); while it is ON it
+// returns ONLY the SCALE family as SE_GIZ_SCALE_BASE + axis (6..8) - the
+// scale handles ride the SAME tip projections as the translate handles (the
+// mirror gains NO new fields), so the family rides the MODE, not stacked
+// positions. The decode is `>= SE_GIZ_SCALE_BASE` -> scale FIRST, then
+// `>= SE_GIZ_ROT_BASE` -> rotate, else translate. The SAME SE_DRAG_KIND_GIZMO
+// kind arms all three families (ONE drag kind - the Pass gate / play-lock /
+// tap-fallback shapes ride unchanged); only the END commit's applier differs
+// (se_translate_node vs se_rotate_node vs se_scale_node).
+const SE_GIZ_SCALE_BASE: i64 = 6i64
 /// DragEvent kind words (the on_drag handler's mapping input; mirrors
 /// pkg/ui's DragKind Start/Move/End/Cancel order).
 const SE_DRAG_EV_START: u64 = 0u64
@@ -1302,6 +1329,14 @@ fn gizgrab_new() -> GizGrabMirror {
     /// state (no doc mutation, no undo - the layout policy); session-only.
     /// All POD - State stays Copy (the m2 lesson).
     gmode: bool
+    /// Gizmo SCALE sub-mode flag (R267 wave 2): mirror of the loop-owned
+    /// EditorUi.giz_scale ('u' toggles through SE_APP_GIZMO_SCALE_TOGGLE).
+    /// The route-time consumers (the se_ptr_reply Pass gate + the
+    /// se_drag_reply Start predicate, both via se_giz_grab_at) read it beside
+    /// gmode; false = the R262 move-mode classification (byte-identical).
+    /// View-only chrome state (no doc mutation, no undo - the gmode policy);
+    /// session-only. All POD - State stays Copy (the m2 lesson).
+    gscale: bool
     /// Mirror of the loop-owned layout state (Arc D deepening part 14): the
     /// se_ptr_reply handler reads it to decide splitter-zone presses (the
     /// drag surface's Pass gate). SeLayout is Copy (96 bytes) - the mirror
@@ -1423,7 +1458,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn st_new() -> State {
-    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, selx_n: 0u64, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, gmode: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, ctx_pane: 0u64, ctx_x: 0u64, ctx_y: 0u64, pan_active: false, pan_x: 0i64, pan_y: 0i64, pan_lx: 0u64, pan_ly: 0u64, orb_active: false, orb_armed: false, orb_lx: 0u64, orb_ly: 0u64, orb_yaw: 0.0f32, orb_pitch: 0.0f32, dbl_pair: false, kbd_pane: niubee.runtime.SE_PANE_TREE, sbm: niubee.runtime.se_sb_mirror_new(), gzm: gizgrab_new(), act_q: [0u64; 16], act_qn: 0u64 }
+    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, selx_n: 0u64, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, gmode: false, gscale: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, ctx_pane: 0u64, ctx_x: 0u64, ctx_y: 0u64, pan_active: false, pan_x: 0i64, pan_y: 0i64, pan_lx: 0u64, pan_ly: 0u64, orb_active: false, orb_armed: false, orb_lx: 0u64, orb_ly: 0u64, orb_yaw: 0.0f32, orb_pitch: 0.0f32, dbl_pair: false, kbd_pane: niubee.runtime.SE_PANE_TREE, sbm: niubee.runtime.se_sb_mirror_new(), gzm: gizgrab_new(), act_q: [0u64; 16], act_qn: 0u64 }
 }
 
 /// Push one packed action onto the State queue (drop on overflow).
@@ -1680,6 +1715,16 @@ struct DragState {
     g_qy: f32
     g_qz: f32
     g_qw: f32
+    /// Scale family (R267 wave 2): the FAMILY flag (true = the grab took a
+    /// SCALE handle - the END commit rides se_scale_node) + the PARKED
+    /// multiplicative factor the last MOVE computed (se_gizmo_scale_factor
+    /// over the grabbed world axis - D5 MOVE-parks / END-commits; the
+    /// DEFAULT 1.0 is the multiplicative IDENTITY, so a never-landed valid
+    /// MOVE commits a BIT-EXACT no-op - x * 1.0 is exact for every finite x,
+    /// unlike the rotate family's zero-delta degeneracy). Unused by the
+    /// other kinds.
+    g_scale: bool
+    g_sfac: f32
     /// The press point (window space) - the zero-move tap test compares the
     /// End point against it.
     start_x: u64
@@ -1687,7 +1732,7 @@ struct DragState {
 }
 
 fn drg_new() -> DragState {
-    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, h_side: SE_HEDIT_SIDE_OUT, h_base_v: 0.0f32, h_in_dx: 0.0f32, h_in_dy: 0.0f32, h_out_dx: 0.0f32, h_out_dy: 0.0f32, b_clip_a: "".clone(), b_clip_b: "".clone(), b_edge: niubee.runtime.SE_BLEND_EDGE_NONE, b_base_start: 0.0f32, b_base_dur: 0.0f32, b_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, p_dx: 0.0f32, p_dy: 0.0f32, p_key_t: 0.0f32, p_clip_i: 0u64, p_trk_i: 0u64, g_node: 0u64, g_axis: 0u64, g_gx: 0.0f32, g_gy: 0.0f32, g_gz: 0.0f32, g_dx: 0.0f32, g_dy: 0.0f32, g_dz: 0.0f32, g_rot: false, g_qx: 0.0f32, g_qy: 0.0f32, g_qz: 0.0f32, g_qw: 0.0f32, start_x: 0u64, start_y: 0u64 }
+    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, h_side: SE_HEDIT_SIDE_OUT, h_base_v: 0.0f32, h_in_dx: 0.0f32, h_in_dy: 0.0f32, h_out_dx: 0.0f32, h_out_dy: 0.0f32, b_clip_a: "".clone(), b_clip_b: "".clone(), b_edge: niubee.runtime.SE_BLEND_EDGE_NONE, b_base_start: 0.0f32, b_base_dur: 0.0f32, b_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, p_dx: 0.0f32, p_dy: 0.0f32, p_key_t: 0.0f32, p_clip_i: 0u64, p_trk_i: 0u64, g_node: 0u64, g_axis: 0u64, g_gx: 0.0f32, g_gy: 0.0f32, g_gz: 0.0f32, g_dx: 0.0f32, g_dy: 0.0f32, g_dz: 0.0f32, g_rot: false, g_qx: 0.0f32, g_qy: 0.0f32, g_qz: 0.0f32, g_qw: 0.0f32, g_scale: false, g_sfac: 1.0f32, start_x: 0u64, start_y: 0u64 }
 }
 
 /// Clear a gesture back to its idle shape (End/Cancel commit paths).
@@ -1734,6 +1779,8 @@ fn drg_reset(mut d: DragState) {
     d.g_qy = 0.0f32
     d.g_qz = 0.0f32
     d.g_qw = 0.0f32
+    d.g_scale = false
+    d.g_sfac = 1.0f32
     d.start_x = 0u64
     d.start_y = 0u64
 }
@@ -1781,6 +1828,16 @@ struct EditorUi {
     /// policy); session-only. Default false = the mode-OFF neutrality
     /// baseline (every pre-W1 frame threads it and paints nothing).
     giz_active: bool
+    /// Gizmo SCALE sub-mode flag (R267 wave 2): 'u' toggles through
+    /// SE_APP_GIZMO_SCALE_TOGGLE - while active WITH giz_active, the
+    /// classifier decodes the tip handles as SCALE codes and the paint swaps
+    /// the tip squares to the GZ_SCALE class (the R262 move mode stays
+    /// byte-identical while the sub-mode is OFF). Loop-owned like giz_active;
+    /// the Copy State mirror carries it for the route-time consumers (the
+    /// gmode freshness shape). PERSISTS across 'i' cycles (an independent
+    /// chrome flag - the orbit-persistence precedent). View-only chrome state
+    /// (no doc mutation, no undo - the layout policy); session-only.
+    giz_scale: bool
     /// Drag-gesture state (Arc D deepening part 14): the app-side resolution
     /// of the engine's on_drag lifecycle (which splitter zone or timeline key
     /// the gesture grabbed + its baseline). Loop-owned; the Copy mirror
@@ -1845,7 +1902,7 @@ struct EditorUi {
 }
 
 fn ui_new() -> EditorUi {
-    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), search: "".clone(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new(), kval: kval_new(), layout: niubee.runtime.se_layout_default(), rsz: rsz_new(), giz_active: false, drg: drg_new(), tl_scroll: 0u64, prop_scroll: 0u64, tl_acc: 0.0f32, prop_acc: 0.0f32, tree_scroll: 0u64, tree_acc: 0.0f32, pan_x: 0i64, pan_y: 0i64, orb_active: false, orb_yaw: 0.0f32, orb_pitch: 0.0f32, orb_dist: niubee.runtime.SE_ORBIT_BASE_DIST }
+    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), search: "".clone(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new(), kval: kval_new(), layout: niubee.runtime.se_layout_default(), rsz: rsz_new(), giz_active: false, giz_scale: false, drg: drg_new(), tl_scroll: 0u64, prop_scroll: 0u64, tl_acc: 0.0f32, prop_acc: 0.0f32, tree_scroll: 0u64, tree_acc: 0.0f32, pan_x: 0i64, pan_y: 0i64, orb_active: false, orb_yaw: 0.0f32, orb_pitch: 0.0f32, orb_dist: niubee.runtime.SE_ORBIT_BASE_DIST }
 }
 
 /// Buffer contents as display text; fail-closed to "" on invalid UTF-8 (the
@@ -1954,7 +2011,9 @@ fn se_sb_thumb_pane_live(sess: niubee.runtime.EditorSession, eui: EditorUi, x: u
 /// (the documented "drag refuses the grab" contract, se_gizmo.blood's
 /// header). Out-of-range selection (SE_NO_SEL included - the sentinel IS
 /// max-u64) yields the invalid default (the mirror classifies NOTHING).
-/// Pure.
+/// Pure. R267 WAVE 2: the SCALE handles ride the SAME tip projections (no
+/// new mirror fields) - the classifier's gscale flag decides which family
+/// the tips decode as (the sub-mode switch).
 fn se_giz_mirror_of(sess: niubee.runtime.EditorSession, eui: EditorUi, pan_x: i64, pan_y: i64, orb_on: bool, yaw: f32, pitch: f32, dist: f32) -> GizGrabMirror {
     let m = gizgrab_new()
     if sess.selected >= sess.doc.nodes.len() { return m }
@@ -2031,60 +2090,87 @@ fn se_giz_mirror_of(sess: niubee.runtime.EditorSession, eui: EditorUi, pan_x: i6
 /// hit-test over the grab mirror - the ONE classifier the se_ptr_reply Pass
 /// gate and the se_drag_reply Start predicate ride (the se_sb_thumb_pane
 /// ONE-predicate discipline: a Passed press always finds its Start
-/// acceptable). Returns the grabbed handle's code: the TRANSLATE axis codes
-/// 0..2 (SE_GIZMO_AXIS_X/Y/Z - the W2 contract UNCHANGED) or the ROTATE
-/// family's SE_GIZ_ROT_BASE + axis (3..5 - R245 W5 first wave), or -1 on a
-/// miss. BOTH families ride ONE hit-test call over the six painted handles
-/// (nearest wins regardless of family; EXACT ties resolve to the LOWEST
-/// index - the translate handles 0..2 precede the rotate handles 3..5, the
-/// deterministic tie convention). Fail-closed gates, in order: an unsynced
-/// mirror (valid=false) refuses EVERYTHING; a non-PREVIEW-pane point refuses
-/// (the pane gate the picker carries - the handles only paint in the preview
-/// pane); a refused tip/handle projection is absent from the hit-test vecs
-/// (the degenerate-axis / off-frustum handle is ungrabbable); the hit-test
-/// itself is se_gizmo_handle_hit (nearest center within the radius,
-/// lowest-index tie, inclusive bound - the W0 oracle-pinned primitive) at a
-/// radius CONSISTENT with render.blood's GIZ_HANDLE_R (the spec §13 note:
-/// the grab footprint IS the painted 5x5 square - ONE constant, no divergence
-/// possible). Pure.
-fn se_giz_grab_at(m: GizGrabMirror, lay: niubee.runtime.SeLayout, x: u64, y: u64) -> i64 {
+/// acceptable). Returns the grabbed handle's code: while the SCALE sub-mode
+/// is OFF (gscale=false - the R262 shape UNCHANGED) the TRANSLATE axis codes
+/// 0..2 (SE_GIZMO_AXIS_X/Y/Z - the W2 contract) or the ROTATE family's
+/// SE_GIZ_ROT_BASE + axis (3..5 - R245 W5 first wave); while it is ON
+/// (gscale=true - R267 wave 2) ONLY the SCALE family's SE_GIZ_SCALE_BASE +
+/// axis (6..8) - the scale handles ride the SAME tip projections as the
+/// translate handles (the family rides the MODE, the sub-mode switch's whole
+/// point), or -1 on a miss. EACH mode rides ONE hit-test call over its own
+/// painted handles (nearest wins regardless of family within the mode;
+/// EXACT ties resolve to the LOWEST index - the translate handles 0..2
+/// precede the rotate handles 3..5, the deterministic tie convention).
+/// Fail-closed gates, in order: an unsynced mirror (valid=false) refuses
+/// EVERYTHING; a non-PREVIEW-pane point refuses (the pane gate the picker
+/// carries - the handles only paint in the preview pane); a refused
+/// tip/handle projection is absent from the hit-test vecs (the degenerate-
+/// axis / off-frustum handle is ungrabbable); the hit-test itself is
+/// se_gizmo_handle_hit (nearest center within the radius, lowest-index tie,
+/// inclusive bound - the W0 oracle-pinned primitive) at a radius CONSISTENT
+/// with render.blood's GIZ_HANDLE_R (the spec §13 note: the grab footprint
+/// IS the painted 5x5 square - ONE constant, no divergence possible). Pure.
+fn se_giz_grab_at(m: GizGrabMirror, lay: niubee.runtime.SeLayout, x: u64, y: u64, gscale: bool) -> i64 {
     if !m.valid { return -1i64 }
     if niubee.runtime.se_layout_hit_test(lay, x, y) != niubee.runtime.SE_PANE_PREVIEW { return -1i64 }
     let hx = Vec.new<u64>()
     let hy = Vec.new<u64>()
     let hax = Vec.new<u64>()
-    if m.h0x >= 0i64 && m.h0y >= 0i64 {
-        hx.push(m.h0x.to_u64())
-        hy.push(m.h0y.to_u64())
-        hax.push(niubee.runtime.SE_GIZMO_AXIS_X)
-    }
-    if m.h1x >= 0i64 && m.h1y >= 0i64 {
-        hx.push(m.h1x.to_u64())
-        hy.push(m.h1y.to_u64())
-        hax.push(niubee.runtime.SE_GIZMO_AXIS_Y)
-    }
-    if m.h2x >= 0i64 && m.h2y >= 0i64 {
-        hx.push(m.h2x.to_u64())
-        hy.push(m.h2y.to_u64())
-        hax.push(niubee.runtime.SE_GIZMO_AXIS_Z)
-    }
-    // The rotate handles join the SAME hit-test vecs (W5): codes
-    // SE_GIZ_ROT_BASE + axis (3..5) - the family rides the code, the nearest
-    // wins across all six (the tie convention above).
-    if m.r0x >= 0i64 && m.r0y >= 0i64 {
-        hx.push(m.r0x.to_u64())
-        hy.push(m.r0y.to_u64())
-        hax.push((SE_GIZ_ROT_BASE + niubee.runtime.SE_GIZMO_AXIS_X.to_i64()).to_u64())
-    }
-    if m.r1x >= 0i64 && m.r1y >= 0i64 {
-        hx.push(m.r1x.to_u64())
-        hy.push(m.r1y.to_u64())
-        hax.push((SE_GIZ_ROT_BASE + niubee.runtime.SE_GIZMO_AXIS_Y.to_i64()).to_u64())
-    }
-    if m.r2x >= 0i64 && m.r2y >= 0i64 {
-        hx.push(m.r2x.to_u64())
-        hy.push(m.r2y.to_u64())
-        hax.push((SE_GIZ_ROT_BASE + niubee.runtime.SE_GIZMO_AXIS_Z.to_i64()).to_u64())
+    if gscale {
+        // SCALE sub-mode (R267 wave 2): the three TIP projections classify as
+        // the SCALE family (codes SE_GIZ_SCALE_BASE + axis = 6..8) - the SAME
+        // pixels the move mode reads as translate codes 0..2 (the family rides
+        // the mode). The rotate rings do NOT paint in scale mode, so they do
+        // not classify here either (the paint/classifier parity invariant).
+        if m.h0x >= 0i64 && m.h0y >= 0i64 {
+            hx.push(m.h0x.to_u64())
+            hy.push(m.h0y.to_u64())
+            hax.push((SE_GIZ_SCALE_BASE + niubee.runtime.SE_GIZMO_AXIS_X.to_i64()).to_u64())
+        }
+        if m.h1x >= 0i64 && m.h1y >= 0i64 {
+            hx.push(m.h1x.to_u64())
+            hy.push(m.h1y.to_u64())
+            hax.push((SE_GIZ_SCALE_BASE + niubee.runtime.SE_GIZMO_AXIS_Y.to_i64()).to_u64())
+        }
+        if m.h2x >= 0i64 && m.h2y >= 0i64 {
+            hx.push(m.h2x.to_u64())
+            hy.push(m.h2y.to_u64())
+            hax.push((SE_GIZ_SCALE_BASE + niubee.runtime.SE_GIZMO_AXIS_Z.to_i64()).to_u64())
+        }
+    } else {
+        if m.h0x >= 0i64 && m.h0y >= 0i64 {
+            hx.push(m.h0x.to_u64())
+            hy.push(m.h0y.to_u64())
+            hax.push(niubee.runtime.SE_GIZMO_AXIS_X)
+        }
+        if m.h1x >= 0i64 && m.h1y >= 0i64 {
+            hx.push(m.h1x.to_u64())
+            hy.push(m.h1y.to_u64())
+            hax.push(niubee.runtime.SE_GIZMO_AXIS_Y)
+        }
+        if m.h2x >= 0i64 && m.h2y >= 0i64 {
+            hx.push(m.h2x.to_u64())
+            hy.push(m.h2y.to_u64())
+            hax.push(niubee.runtime.SE_GIZMO_AXIS_Z)
+        }
+        // The rotate handles join the SAME hit-test vecs (W5): codes
+        // SE_GIZ_ROT_BASE + axis (3..5) - the family rides the code, the nearest
+        // wins across all six (the tie convention above).
+        if m.r0x >= 0i64 && m.r0y >= 0i64 {
+            hx.push(m.r0x.to_u64())
+            hy.push(m.r0y.to_u64())
+            hax.push((SE_GIZ_ROT_BASE + niubee.runtime.SE_GIZMO_AXIS_X.to_i64()).to_u64())
+        }
+        if m.r1x >= 0i64 && m.r1y >= 0i64 {
+            hx.push(m.r1x.to_u64())
+            hy.push(m.r1y.to_u64())
+            hax.push((SE_GIZ_ROT_BASE + niubee.runtime.SE_GIZMO_AXIS_Y.to_i64()).to_u64())
+        }
+        if m.r2x >= 0i64 && m.r2y >= 0i64 {
+            hx.push(m.r2x.to_u64())
+            hy.push(m.r2y.to_u64())
+            hax.push((SE_GIZ_ROT_BASE + niubee.runtime.SE_GIZMO_AXIS_Z.to_i64()).to_u64())
+        }
     }
     let hi = niubee.runtime.se_gizmo_handle_hit(hx, hy, x, y, GIZ_HANDLE_R.to_u64())
     if hi < 0i64 { return -1i64 }
@@ -2203,6 +2289,7 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_LAYOUT_PANE_CYCLE { return "layoutpanecycle" }
     if op == SE_APP_LAYOUT_RESIZE { return "layoutresize" }
     if op == SE_APP_GIZMO_TOGGLE { return "gizmotoggle" }
+    if op == SE_APP_GIZMO_SCALE_TOGGLE { return "gizmoscaletoggle" }
     if op == SE_APP_ORBIT_TOGGLE { return "orbittoggle" }
     if op == SE_APP_ORBIT_END { return "orbitend" }
     if op == SE_APP_ZOOM { return "zoom" }
@@ -3998,6 +4085,30 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         say("[se] gizmo mode on\n")?
         return niubee.runtime.SE_OK
     }
+    // Gizmo SCALE sub-mode toggle (R267 wave 2): 'u' enters/leaves the scale
+    // sub-mode - while active WITH the gizmo mode, the classifier decodes the
+    // tip handles as SCALE codes and the paint swaps the tip squares to the
+    // GZ_SCALE class (the R262 move mode stays byte-identical while the
+    // sub-mode is OFF - the structural neutrality; the additive nine-handle
+    // alternative would stack the scale squares over the collapsed tip
+    // squares for on-view-axis nodes and lose the nearest-wins tie to
+    // translate). NO selection requirement (a display gate - the gizmo
+    // toggle's shape; the PAINT gates on the selection inside se_r_gizmo).
+    // View-only chrome state (no doc mutation, no undo - the layout policy);
+    // the pseudo-range play lock covers it uniformly (the gizmotoggle
+    // precedent - a mid-play toggle refuses reason=playing). The sub-mode
+    // PERSISTS across 'i' cycles (an independent chrome flag - the
+    // orbit-persistence precedent).
+    if op == SE_APP_GIZMO_SCALE_TOGGLE {
+        if eui.giz_scale {
+            eui.giz_scale = false
+            say("[se] gizmo scale mode off\n")?
+            return niubee.runtime.SE_OK
+        }
+        eui.giz_scale = true
+        say("[se] gizmo scale mode on\n")?
+        return niubee.runtime.SE_OK
+    }
     // Orbit-mode toggle (W5 follow-up orbit wave): 'l' enters/leaves the orbit
     // mode - while active, the EXISTING middle-button camera gesture ORBITS the
     // preview camera instead of panning it (the on() BtnAt arm branch reads the
@@ -4859,16 +4970,25 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             // family's (TIMELINE), so the priority never contends.
             if eui.giz_active {
                 let gm = se_giz_mirror_of(sess, eui, eui.pan_x, eui.pan_y, eui.orb_active, eui.orb_yaw, eui.orb_pitch, eui.orb_dist)
-                let grab_code = se_giz_grab_at(gm, eui.layout, x, y)
+                let grab_code = se_giz_grab_at(gm, eui.layout, x, y, eui.giz_scale)
                 if grab_code >= 0i64 {
-                    // Family decode (R245 W5 first wave): the classifier
+                    // Family decode (R245 W5 first wave, extended R267 wave
+                    // 2): while the SCALE sub-mode is OFF the classifier
                     // returns the TRANSLATE axis codes 0..2 unchanged and the
-                    // ROTATE family as SE_GIZ_ROT_BASE + axis (3..5). The SAME
-                    // plane-capture algebra serves both families (the grab
-                    // point is the camera-parallel-plane intersection either
-                    // way); only the END commit's applier differs.
-                    let is_rot = grab_code >= SE_GIZ_ROT_BASE
-                    let axis = if is_rot { grab_code - SE_GIZ_ROT_BASE } else { grab_code }
+                    // ROTATE family as SE_GIZ_ROT_BASE + axis (3..5); while it
+                    // is ON it returns ONLY the SCALE family as
+                    // SE_GIZ_SCALE_BASE + axis (6..8). The decode checks the
+                    // SCALE base FIRST (the highest), then the ROTATE base,
+                    // else translate. The SAME plane-capture algebra serves
+                    // all three families (the grab point is the
+                    // camera-parallel-plane intersection either way); only the
+                    // END commit's applier differs.
+                    let is_scale = grab_code >= SE_GIZ_SCALE_BASE
+                    let is_rot = !is_scale && grab_code >= SE_GIZ_ROT_BASE
+                    let axis = if is_scale { grab_code - SE_GIZ_SCALE_BASE } else { if is_rot { grab_code - SE_GIZ_ROT_BASE } else { grab_code } }
+                    // The family word the markers print (scale=/rot=/axis= -
+                    // the marker witnesses print WORDS, never bare numbers).
+                    let fam_word = if is_scale { "scale" } else { if is_rot { "rot" } else { "axis" } }
                     let idx = gm.node
                     let tr = niubee.runtime.se_node_world_transform(sess.doc.clone(), idx)
                     let cam = niubee.runtime.se_preview_cam_view(eui.layout, eui.pan_x, eui.pan_y, eui.orb_active, eui.orb_yaw, eui.orb_pitch, eui.orb_dist)
@@ -4886,17 +5006,14 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                         eui.drg.kind = SE_DRAG_KIND_GIZMO
                         eui.drg.g_node = idx
                         eui.drg.g_rot = is_rot
+                        eui.drg.g_scale = is_scale
                         eui.drg.g_axis = axis.to_u64()
                         eui.drg.g_gx = gp.x
                         eui.drg.g_gy = gp.y
                         eui.drg.g_gz = gp.z
                         eui.drg.start_x = x
                         eui.drg.start_y = y
-                        if is_rot {
-                            say("[se] drag start kind=gizmo node=${idx} rot=${se_gizmo_axis_label(axis.to_u64())} grab=(${niubee.runtime.se_fmt_num(gp.x)},${niubee.runtime.se_fmt_num(gp.y)},${niubee.runtime.se_fmt_num(gp.z)})\n")?
-                        } else {
-                            say("[se] drag start kind=gizmo node=${idx} axis=${se_gizmo_axis_label(axis.to_u64())} grab=(${niubee.runtime.se_fmt_num(gp.x)},${niubee.runtime.se_fmt_num(gp.y)},${niubee.runtime.se_fmt_num(gp.z)})\n")?
-                        }
+                        say("[se] drag start kind=gizmo node=${idx} ${fam_word}=${se_gizmo_axis_label(axis.to_u64())} grab=(${niubee.runtime.se_fmt_num(gp.x)},${niubee.runtime.se_fmt_num(gp.y)},${niubee.runtime.se_fmt_num(gp.z)})\n")?
                         return niubee.runtime.SE_OK
                     }
                     // Unresolvable plane (fail-closed - the mandate's
@@ -4905,11 +5022,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                     // leaves the doc untouched (the family's honest failure
                     // shape - unreachable through validated layouts, defense
                     // for pathological camera/plane geometry).
-                    if is_rot {
-                        say("[se] refused op=dragstart kind=gizmo node=${idx} rot=${se_gizmo_axis_label(axis.to_u64())} reason=noplane\n")?
-                    } else {
-                        say("[se] refused op=dragstart kind=gizmo node=${idx} axis=${se_gizmo_axis_label(axis.to_u64())} reason=noplane\n")?
-                    }
+                    say("[se] refused op=dragstart kind=gizmo node=${idx} ${fam_word}=${se_gizmo_axis_label(axis.to_u64())} reason=noplane\n")?
                     return niubee.runtime.SE_REFUSED
                 }
             }
@@ -5500,6 +5613,55 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                     }
                     return niubee.runtime.SE_OK
                 }
+                if eui.drg.g_scale {
+                    // SCALE branch (R267 wave 2): MOVE PARKS the multiplicative
+                    // factor (D5 - no doc churn per frame, the rotate MOVE's
+                    // shape). The pointer maps onto the SAME camera-parallel
+                    // grab plane START captured; the factor comes from
+                    // se_gizmo_scale_factor (one reference length outward = x2,
+                    // clamped to the dyadic bracket [2^-4, 2^6]) and parks in
+                    // g_sfac; END commits it through se_scale_node. THE
+                    // FIXED-CAMERA CAVEAT (the rotate family's D8-class limit
+                    // restated): under the fixed preview camera the Z axis lies
+                    // along the view direction - the camera-parallel plane
+                    // cannot represent view-axis motion, so the Z-scale drag
+                    // reads a residual-noise factor ~1.0 (INERT within band;
+                    // the multiplicative applier has NO exact no-op
+                    // short-circuit, unlike the rotate family's
+                    // degenerate-delta gate); the W5-follow-up orbit camera
+                    // ('l' mode - the DE unlock mechanism) extends the Z
+                    // reading. The X/Y handles are the FUNCTIONAL sweep (their
+                    // axes lie IN the plane). Geometry recomputes from the LIVE
+                    // session each MOVE (the doc is untouched through the
+                    // gesture - stable by construction).
+                    let s_idx = eui.drg.g_node
+                    let parked = false
+                    let fac = 1.0f32
+                    if s_idx < sess.doc.nodes.len() {
+                        let tr = niubee.runtime.se_node_world_transform(sess.doc.clone(), s_idx)
+                        let axu = niubee.runtime.se_gizmo_axis(tr, eui.drg.g_axis)
+                        let cam = niubee.runtime.se_preview_cam_view(eui.layout, eui.pan_x, eui.pan_y, eui.orb_active, eui.orb_yaw, eui.orb_pitch, eui.orb_dist)
+                        let fw = if eui.layout.prev_w > 8u64 { eui.layout.prev_w - 8u64 } else { 1u64 }
+                        let fh = if eui.layout.prev_h > 8u64 { eui.layout.prev_h - 8u64 } else { 1u64 }
+                        let rx = x.to_i64() - (eui.layout.prev_x + 4u64).to_i64()
+                        let ry = y.to_i64() - (eui.layout.prev_y + 4u64).to_i64()
+                        let ray = niubee.runtime.se_preview_ray(cam, rx.to_f32(), ry.to_f32(), fw, fh)
+                        let n = niubee.runtime.v3_norm(niubee.runtime.v3_sub(cam.target, cam.eye))
+                        let dpl = niubee.runtime.v3_dot(tr.origin, n)
+                        let gp_opt = niubee.runtime.se_gizmo_plane_point(ray.0, ray.1, n, dpl)
+                        if gp_opt is .Some(gp) {
+                            fac = niubee.runtime.se_gizmo_scale_factor(niubee.runtime.v3(eui.drg.g_gx, eui.drg.g_gy, eui.drg.g_gz), gp, axu)
+                            eui.drg.g_sfac = fac
+                            parked = true
+                        }
+                    }
+                    if parked {
+                        say("[se] drag move kind=gizmo node=${s_idx} scale=${se_gizmo_axis_label(eui.drg.g_axis)} factor=${niubee.runtime.se_fmt_num(fac)}\n")?
+                    } else {
+                        say("[se] drag move kind=gizmo node=${s_idx} scale=${se_gizmo_axis_label(eui.drg.g_axis)} x=${x} y=${y} pending none\n")?
+                    }
+                    return niubee.runtime.SE_OK
+                }
                 let idx = eui.drg.g_node
                 let parked = false
                 if idx < sess.doc.nodes.len() {
@@ -5702,6 +5864,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             let g_idx = eui.drg.g_node
             let g_axis = eui.drg.g_axis
             let g_rot = eui.drg.g_rot
+            let g_scale = eui.drg.g_scale
             let c_dx = eui.drg.g_dx
             let c_dy = eui.drg.g_dy
             let c_dz = eui.drg.g_dz
@@ -5709,6 +5872,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             let c_qy = eui.drg.g_qy
             let c_qz = eui.drg.g_qz
             let c_qw = eui.drg.g_qw
+            let c_sfac = eui.drg.g_sfac
             let s_x = eui.drg.start_x
             let s_y = eui.drg.start_y
             let moved = x != s_x || y != s_y
@@ -5729,6 +5893,21 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                 let ok = niubee.runtime.se_rotate_node(mut sess, g_idx, c_qx, c_qy, c_qz, c_qw)
                 if ok {
                     say("[se] drag end kind=gizmo node=${g_idx} rot=${se_gizmo_axis_label(g_axis)} q=(${niubee.runtime.se_fmt_num(c_qx)},${niubee.runtime.se_fmt_num(c_qy)},${niubee.runtime.se_fmt_num(c_qz)},${niubee.runtime.se_fmt_num(c_qw)})\n")?
+                    return niubee.runtime.SE_OK
+                }
+                say("[se] refused op=dragend kind=gizmo node=${g_idx} reason=refused\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            if g_scale {
+                // SCALE commit (R267 wave 2): the parked multiplicative factor
+                // through se_scale_node (ONE snapshot per gesture - D5; the
+                // applier multiplies the grabbed axis channel by the factor).
+                // A never-landed valid MOVE parks the IDENTITY factor 1.0 -
+                // the commit is a BIT-EXACT no-op that still records ONE
+                // snapshot (the gesture-shape uniformity; x * 1.0 is exact).
+                let ok = niubee.runtime.se_scale_node(mut sess, g_idx, g_axis, c_sfac)
+                if ok {
+                    say("[se] drag end kind=gizmo node=${g_idx} scale=${se_gizmo_axis_label(g_axis)} factor=${niubee.runtime.se_fmt_num(c_sfac)}\n")?
                     return niubee.runtime.SE_OK
                 }
                 say("[se] refused op=dragend kind=gizmo node=${g_idx} reason=refused\n")?
@@ -5921,7 +6100,7 @@ fn se_clamp_coord(v: f32, hi: u64) -> u64 {
 /// shape). A non-left press never reaches the cl consumer (the BtnAt branch
 /// sits ahead), and pkg/ui's own button keying resets the counter across
 /// buttons anyway - the two layers agree by construction.
-fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool, gmode: bool, sb: niubee.runtime.SeSbMirror, gzm: GizGrabMirror) -> ui.Reply<Msg> {
+fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool, gmode: bool, gscale: bool, sb: niubee.runtime.SeSbMirror, gzm: GizGrabMirror) -> ui.Reply<Msg> {
     match ev.kind {
         .Down { button, clicks } => {
             if ev.x >= 0.0f32 && ev.x < SE_WIN_W.to_f32() && ev.y >= 0.0f32 && ev.y < SE_WIN_H.to_f32() {
@@ -5969,7 +6148,7 @@ fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, he
                 // classifications win - chrome beats content, the dispatch's
                 // documented priority) and a non-handle press keeps the R133
                 // route EXACTLY (the pick-select fall-through preserved - D2).
-                if gmode && se_giz_grab_at(gzm, lay, xi, yi) >= 0i64 {
+                if gmode && se_giz_grab_at(gzm, lay, xi, yi, gscale) >= 0i64 {
                     return ui.Reply.Pass
                 }
                 // Ctrl-click additive selection (R245 gizmos arc W3): the
@@ -6085,7 +6264,7 @@ fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, he
 /// read the same mirrors within one draw), so a Passed thumb press always
 /// finds its Start acceptable; the SBTHUMB kind then resolves at dispatch
 /// (the pane + baseline + grab point ride the existing DragState fields).
-fn se_drag_reply(ev: ui.DragEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool, gmode: bool, sb: niubee.runtime.SeSbMirror, gzm: GizGrabMirror) -> Option<Msg> {
+fn se_drag_reply(ev: ui.DragEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool, gmode: bool, gscale: bool, sb: niubee.runtime.SeSbMirror, gzm: GizGrabMirror) -> Option<Msg> {
     match ev.kind {
         .Start => {
             if !(ev.x >= 0.0f32 && ev.x < SE_WIN_W.to_f32() && ev.y >= 0.0f32 && ev.y < SE_WIN_H.to_f32()) {
@@ -6100,7 +6279,7 @@ fn se_drag_reply(ev: ui.DragEvent, lay: niubee.runtime.SeLayout, lmode: bool, he
             let grab = (lmode && niubee.runtime.se_splitter_at(lay, xi, yi) != niubee.runtime.SE_SPLIT_NONE)
                 || (hedit && niubee.runtime.se_layout_hit_test(lay, xi, yi) == niubee.runtime.SE_PANE_TIMELINE)
                 || (niubee.runtime.se_sb_thumb_pane(lay, sb, xi, yi) != niubee.runtime.SE_PANE_COUNT)
-                || (gmode && se_giz_grab_at(gzm, lay, xi, yi) >= 0i64)
+                || (gmode && se_giz_grab_at(gzm, lay, xi, yi, gscale) >= 0i64)
             if !grab { return Option<Msg>.None }
             return Option<Msg>.Some(.DragEv { kind: SE_DRAG_EV_START, x: xi, y: yi })
         }
@@ -6352,6 +6531,18 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         // mode, and the middle-button camera gesture branches on it at route
         // time - no other binding steals the mode's surface).
         v.key(ui.KeyIn.Char { ch: 108 }, ui.Mods {}, .OrbitToggle) // l: orbit mode
+        // Gizmo SCALE sub-mode entry (R267 wave 2): 'u' (117 - COLLISION
+        // INVESTIGATION: the standing bindings occupy every letter-key family
+        // member except u - the i/l comments above record u as
+        // investigated-FREE; the digit/punctuation bindings do not touch it)
+        // enters/leaves the scale sub-mode WHILE the gizmo mode is active
+        // (the letter-key family matches the h/g/i/l mode-toggle precedent).
+        // UNBOUND in the editing/hedit/lmode branches (those modes own every
+        // key - the KbdPageUp binding-switch precedent); while active the
+        // standing bindings stay live (the sub-mode owns NO keys of its own -
+        // 'u' itself leaves it, and the classifier/paint branch on the flag
+        // at their read points - no other binding steals the surface).
+        v.key(ui.KeyIn.Char { ch: 117 }, ui.Mods {}, .GizmoScaleToggle) // u: gizmo scale sub-mode
         // Scrollbar keyboard page-step (Arc D deepening part 34): PageUp/
         // PageDown page-scroll the FOCUSED pane by one viewport (the track-
         // band click's KEYBOARD twin - the R153 gap list item). COLLISION
@@ -6410,9 +6601,10 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         // poll batch; the sbm precedent). invalid fails closed (an unsynced
         // mirror classifies NOTHING - the pre-W2 path).
         let gmode0 = s.gmode
+        let gscale0 = s.gscale
         let gzm0 = s.gzm
-        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down).with(ui.InputMask.Flag.Move).with(ui.InputMask.Flag.Wheel).with(ui.InputMask.Flag.Up), |move e| se_ptr_reply(e, lay0, lmode0, hedit0, gmode0, sbm0, gzm0))
-        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { se_drag_reply(ev, lay0, lmode0, hedit0, gmode0, sbm0, gzm0) })
+        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down).with(ui.InputMask.Flag.Move).with(ui.InputMask.Flag.Wheel).with(ui.InputMask.Flag.Up), |move e| se_ptr_reply(e, lay0, lmode0, hedit0, gmode0, gscale0, sbm0, gzm0))
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { se_drag_reply(ev, lay0, lmode0, hedit0, gmode0, gscale0, sbm0, gzm0) })
     }
 }
 
@@ -6954,6 +7146,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // se_run_cmd dispatch (R245 gizmos arc W1): TOGGLE enters/leaves the
         // mode-gated gizmo paint (the LayoutToggle shape).
         .GizmoToggle => { st_push_act(mut s, SE_APP_GIZMO_TOGGLE, 0u64) }
+        .GizmoScaleToggle => { st_push_act(mut s, SE_APP_GIZMO_SCALE_TOGGLE, 0u64) }
         .OrbitToggle => { st_push_act(mut s, SE_APP_ORBIT_TOGGLE, 0u64) }
         // Pointer click (Arc D deepening part 13): the image node's on_input
         // Down handler delivers the window-space point; the packed action
@@ -7586,6 +7779,7 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         // while the mode is active.
         st.lmode = eui.rsz.active
         st.gmode = eui.giz_active
+        st.gscale = eui.giz_scale
         // Orbit-mode mirror (W5 follow-up orbit wave): the route-time arm branch reads it with
         // the SAME freshness as the gizmo Pass gate's gmode mirror (the R134 discipline).
         st.orb_active = eui.orb_active
@@ -7598,7 +7792,7 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         st_sync_gzm(mut st, sess, eui)
         // Render the editor frame and upload it through the external slot.
         let pv = se_play_view(eui.play)
-        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, sess.sel_extra.clone())
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, eui.giz_scale, sess.sel_extra.clone())
         let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
         let kind = scene.step_with(st, mut sh, text, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -7787,6 +7981,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.hedit = eui.hnd.active
             st.lmode = eui.rsz.active
             st.gmode = eui.giz_active
+            st.gscale = eui.giz_scale
             // Orbit-mode mirror (W5 follow-up orbit wave): the route-time arm branch reads it with
             // the SAME freshness as the gizmo Pass gate's gmode mirror (the R134 discipline).
             st.orb_active = eui.orb_active
@@ -7810,7 +8005,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, sess.sel_extra.clone())
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, eui.giz_scale, sess.sel_extra.clone())
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -7856,6 +8051,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.hedit = eui.hnd.active
             st.lmode = eui.rsz.active
             st.gmode = eui.giz_active
+            st.gscale = eui.giz_scale
             // Orbit-mode mirror (W5 follow-up orbit wave): the route-time arm branch reads it with
             // the SAME freshness as the gizmo Pass gate's gmode mirror (the R134 discipline).
             st.orb_active = eui.orb_active
@@ -7871,7 +8067,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=hover\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, sess.sel_extra.clone())
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, eui.giz_scale, sess.sel_extra.clone())
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -7932,6 +8128,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.hedit = eui.hnd.active
             st.lmode = eui.rsz.active
             st.gmode = eui.giz_active
+            st.gscale = eui.giz_scale
             // Orbit-mode mirror (W5 follow-up orbit wave): the route-time arm branch reads it with
             // the SAME freshness as the gizmo Pass gate's gmode mirror (the R134 discipline).
             st.orb_active = eui.orb_active
@@ -7947,7 +8144,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=scroll\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT scroll".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, sess.sel_extra.clone())
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT scroll".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, eui.giz_scale, sess.sel_extra.clone())
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -7994,6 +8191,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.hedit = eui.hnd.active
             st.lmode = eui.rsz.active
             st.gmode = eui.giz_active
+            st.gscale = eui.giz_scale
             // Orbit-mode mirror (W5 follow-up orbit wave): the route-time arm branch reads it with
             // the SAME freshness as the gizmo Pass gate's gmode mirror (the R134 discipline).
             st.orb_active = eui.orb_active
@@ -8010,7 +8208,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=key\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, sess.sel_extra.clone())
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, eui.giz_scale, sess.sel_extra.clone())
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -8123,6 +8321,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 st.hedit = eui.hnd.active
                 st.lmode = eui.rsz.active
                 st.gmode = eui.giz_active
+                st.gscale = eui.giz_scale
                 // Orbit-mode mirror (W5 follow-up orbit wave): the route-time arm branch reads it with
                 // the SAME freshness as the gizmo Pass gate's gmode mirror (the R134 discipline).
                 st.orb_active = eui.orb_active
@@ -8138,7 +8337,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                     say("[se] ok line=${i} op=drag\n")?
                 }
                 let pv = se_play_view(eui.play)
-                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, sess.sel_extra.clone())
+                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, eui.giz_scale, sess.sel_extra.clone())
                 let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
                 let kind = scene.step_with(st, mut sh, text, draw)
                 let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -8161,6 +8360,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.hedit = eui.hnd.active
             st.lmode = eui.rsz.active
             st.gmode = eui.giz_active
+            st.gscale = eui.giz_scale
             // Orbit-mode mirror (W5 follow-up orbit wave): the route-time arm branch reads it with
             // the SAME freshness as the gizmo Pass gate's gmode mirror (the R134 discipline).
             st.orb_active = eui.orb_active
@@ -8176,7 +8376,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=drag\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, sess.sel_extra.clone())
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, eui.giz_scale, sess.sel_extra.clone())
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -8240,7 +8440,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=dragcancel\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT dragcancel".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, sess.sel_extra.clone())
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT dragcancel".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, eui.giz_scale, sess.sel_extra.clone())
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -8272,7 +8472,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st_sync_gzm(mut st, sess, eui)
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, sess.sel_extra.clone())
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, eui.giz_scale, sess.sel_extra.clone())
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -8285,7 +8485,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
     }
     // BMP witness of the final frame.
     let pv = se_play_view(eui.play)
-    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, sess.sel_extra.clone())
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), sess.tex.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y, orb_on: eui.orb_active, yaw: eui.orb_yaw, pitch: eui.orb_pitch, dist: eui.orb_dist }, eui.giz_active, eui.giz_scale, sess.sel_extra.clone())
     let bmp = niubee.runtime.fb_to_bmp(fb)
     let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
     std.sys.Fs.write(bmp_path, bmp)?
