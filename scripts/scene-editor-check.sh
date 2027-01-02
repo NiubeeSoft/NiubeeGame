@@ -17886,16 +17886,79 @@ PYEOF
 DCE_RC=$?
 set -e
 [ "$DCE_RC" = "0" ] || { echo "FAIL: scenario DCe pixel probe"; exit 1; }
-# DCf: determinism - the DCa script reruns byte-identically (BMP + saved doc;
-# the save paths swap to fresh variants so the comparison is across
-# INDEPENDENT writes, not a same-file overwrite).
+# DCf: determinism - the DCa script reruns IDENTICALLY except for the two save
+# paths (the renamed-token twin idiom: dca_* -> dcf_*), so the frame comparison
+# accounts for the DOCUMENTED plabel path-dependence (render.blood se_r_status
+# paints the save path at x=560 y=588; the BB/CZh scenarios pin the same shape
+# at their status bands): the CONTENT band (y < 588 - the tree pane, the
+# preview, the timeline, every W5 surface) is the load-bearing byte-identity
+# pin, and the status band's diff must be CONFINED to the plabel region
+# (x >= 560 + 17*6 = 662 - the BB part-48 tier-2 measured geometry: the
+# 17-char fixed prefix "[] UNDO:U REDO:- " at 6px/char). The whole-frame cmp
+# this replaces was ENVIRONMENT-FRAGILE (the CZh-class flaw, R248 czfix 88a22df):
+# whether the plabel diff clips past the window edge depends on the WORK path
+# length (macOS /var/folders/... long -> clipped-identical, passes locally;
+# Linux /tmp/tmp.XXXXXXXXXX ~19 chars -> visible, failed CI at byte 16849 =
+# the (798,594) plabel cell - the dca/dcf token divergence, the same cell
+# class as CZ's 16858 = (801,594)). The saved JSON carries NO path
+# (se_save_text = si_save = std.json.encode of the SceneDoc, which has no
+# path field - verified: dcf_post.json == dca_post.json byte-identical under
+# BOTH lanes), so the JSON cmp below stays whole-file.
 sed "s|dca_pre.json|dcf_pre.json|; s|dca_post.json|dcf_post.json|" "$WORK/dca.script" > "$WORK/dcf.script"
 mkdir -p "$WORK/runDCF"
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dcf.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDCF" "$APP" > "$WORK/dcf.out" 2>&1
 grep -q "^\[se\] checks green" "$WORK/dcf.out" || { echo "FAIL: scenario DCf rerun not green"; tail -5 "$WORK/dcf.out"; exit 1; }
-cmp "$WORK/runDCF/scene_editor.bmp" "$WORK/runDCA/scene_editor.bmp" || { echo "FAIL: scenario DC BMP not deterministic across runs"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+a = read_bmp(work + "/runDCA/scene_editor.bmp")
+z = read_bmp(work + "/runDCF/scene_editor.bmp")
+assert a[1:5] == z[1:5], "DCf: BMP geometry differs across runs"
+w = a[2]
+# LOAD-BEARING PIN: the content band (y < 588 - the tree pane, the preview,
+# the timeline: every W5 surface) is byte-identical across the rerun (the
+# CZh/BB equality-pin shape).
+assert band(a, 0, 588, 0, w) == band(z, 0, 588, 0, w), \
+    "DCf: content band (tree/preview rendering) NOT deterministic across runs"
+# STATUS BAND: the documented plabel path-dependence (the dca/dcf save-token
+# divergence). Every differing pixel must fall RIGHT of the fixed prefix
+# "[] UNDO:U REDO:- " (17 chars at 6px/char from x=560 -> x >= 662). A diff
+# LEFT of the prefix (the VALID line, the flag/undo/redo cells) is REAL
+# non-determinism and fails here. Both shapes pass: clipped-identical (diff
+# == 0, the long-mktemp shape) and visible-confined (short paths / the Linux
+# CI mktemp shape).
+PLABEL_X = 560 + 17 * 6
+da = a[0]
+dz = z[0]
+nd = 0
+for y in range(588, a[3]):
+    ba = a[1] + (a[3] - 1 - y) * a[4]
+    bz = z[1] + (z[3] - 1 - y) * z[4]
+    for x in range(w):
+        ia = ba + x * 3
+        iz = bz + x * 3
+        if da[ia] != dz[iz] or da[ia + 1] != dz[iz + 1] or da[ia + 2] != dz[iz + 2]:
+            assert x >= PLABEL_X, \
+                "DCf: status-band diff at (%d,%d) OUTSIDE the plabel region (x >= %d) - real non-determinism?" % (x, y, PLABEL_X)
+            nd += 1
+print("DCf status band: %d px differing (plabel path-dependence; clipped-identical under long mktemp paths, visible-confined under short paths)" % nd)
+PYEOF
 cmp "$WORK/dcf_post.json" "$WORK/dca_post.json" || { echo "FAIL: DCf saved-doc not deterministic across runs"; exit 1; }
-echo "scenario DC green (R245 gizmos W5 first wave: rotate drag - the quaternion delta composition on the SAME SE_DRAG_KIND_GIZMO kind + GizGrabMirror classifier (six-handle hit-test: translate codes 0..2 unchanged, rotate codes SE_GIZ_ROT_BASE+axis = 3..5); START captures the camera-parallel-plane grab point (exact algebraic pin); MOVE parks the delta quaternion (se_gizmo_rot_angle -> quat_from_axis_angle - the right-hand sign convention); END commits through se_rotate_node (WORLD-frame pre-multiply + normalize + ONE snapshot per gesture - undo byte-exact, redo faithful); the Z-ring witness pins qx/qy EXACTLY zero + the CCW-positive qz band + qw band + position-channel scope + non-grabbed nodes untouched (the transcendental-band idiom); the zero-move tap falls back to the CLICK router (doc-neutral); the mode-OFF control shows ZERO gizmo markers (the press takes the byte-identical click-router path - the gesture-level structural neutrality); the no-selection + missed-handle refusal forms stay doc-untouched; the GZ_ROT paint class counts zero mode-OFF + the three measured 5x5 ring-point squares mode-ON; determinism reruns byte-identical (BMP + saved JSON))"
+echo "scenario DC green (R245 gizmos W5 first wave: rotate drag - the quaternion delta composition on the SAME SE_DRAG_KIND_GIZMO kind + GizGrabMirror classifier (six-handle hit-test: translate codes 0..2 unchanged, rotate codes SE_GIZ_ROT_BASE+axis = 3..5); START captures the camera-parallel-plane grab point (exact algebraic pin); MOVE parks the delta quaternion (se_gizmo_rot_angle -> quat_from_axis_angle - the right-hand sign convention); END commits through se_rotate_node (WORLD-frame pre-multiply + normalize + ONE snapshot per gesture - undo byte-exact, redo faithful); the Z-ring witness pins qx/qy EXACTLY zero + the CCW-positive qz band + qw band + position-channel scope + non-grabbed nodes untouched (the transcendental-band idiom); the zero-move tap falls back to the CLICK router (doc-neutral); the mode-OFF control shows ZERO gizmo markers (the press takes the byte-identical click-router path - the gesture-level structural neutrality); the no-selection + missed-handle refusal forms stay doc-untouched; the GZ_ROT paint class counts zero mode-OFF + the three measured 5x5 ring-point squares mode-ON; determinism reruns content-band-identical + plabel-confined status diff + saved JSON))"
 # ============================================================================
 # Scenario CZ (R245 gizmos arc W3): MULTI-SELECT FOOTHOLD - the additive
 # sel_extra surface alongside the untouched single-u64 `selected` primary.
