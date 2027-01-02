@@ -7725,12 +7725,30 @@ static int nh3d_draw_mesh_tan_nrm(const Nh3dHost *h, const float *verts, uint64_
     bu[1] = 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
     // MatU (the shared 64B upload - the SAME order as every other variant;
-    // field 7 (@28, the former pad2) now carries the NRM scale).
+    // field 7 (@28, the former pad2) now carries the NRM scale). R261 wave 4
+    // (per-draw materials): the MATERIAL SLOT branch - the :1957 template's
+    // shape extended to this entry: when the selector names a table record,
+    // the per-draw upload takes the RECORD's contents instead of the module-
+    // global state (the slot's s[7] = pad2/NRM scale rides the whole-record
+    // memcpy and fs_mesh_pbr_tbn's TBN block CONSUMES it - the R260 sibling's
+    // end-to-end loop closes here). The DEFAULT selector (-1) takes the ELSE
+    // path BELOW - the pre-wave-4 module-global assignments BYTE-IDENTICALLY
+    // (the neutrality mechanism: the branch condition is false by construction
+    // for every existing source). Camera stays per-draw in slot mode too (the
+    // same values the global path would carry).
     float mu[16];
+    if (g_3d_mat_slot_use >= 0) {
+        memcpy(mu, g_3d_mattab[g_3d_mat_slot_use], 64u);
+        mu[8] = mcam[0];
+        mu[9] = mcam[1];
+        mu[10] = mcam[2];
+        mu[11] = 0.0f;
+    } else {
     mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
     mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = g_3d_mat_nrm_scale;
     mu[8] = mcam[0];          mu[9] = mcam[1];          mu[10] = mcam[2];         mu[11] = 0.0f;
     mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    }
     wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     if (clear_first) {
         // The light-target black clear (the nh3d_draw_mesh_slot shape verbatim).
@@ -12091,12 +12109,29 @@ static int nh3d_draw_mesh_tbn_uv1(const Nh3dHost *h, const float *verts, uint64_
     wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
     // MatU (the shared 64B upload - the SAME order as every other variant;
     // field 7 (@28, the former pad2) carries the NRM scale - CONSUMED by the
-    // composed stage's TBN block).
+    // composed stage's TBN block). R261 wave 4: the MATERIAL SLOT branch -
+    // the :1957 template's shape (the nh3d_draw_mesh_tan_nrm site carries the
+    // full record): when the selector names a table record, the per-draw
+    // upload takes the RECORD's contents instead of the module-global state
+    // (the slot's s[7] = pad2/NRM scale rides the whole-record memcpy and the
+    // composed stage's TBN block CONSUMES it - the tan variant's contract
+    // carried verbatim). The DEFAULT selector (-1) takes the ELSE path BELOW -
+    // the pre-wave-4 module-global assignments BYTE-IDENTICALLY (the
+    // neutrality mechanism: the branch condition is false by construction for
+    // every existing source). Camera stays per-draw in slot mode too.
     float mu[16];
+    if (g_3d_mat_slot_use >= 0) {
+        memcpy(mu, g_3d_mattab[g_3d_mat_slot_use], 64u);
+        mu[8] = mcam[0];
+        mu[9] = mcam[1];
+        mu[10] = mcam[2];
+        mu[11] = 0.0f;
+    } else {
     mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
     mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = g_3d_mat_nrm_scale;
     mu[8] = mcam[0];          mu[9] = mcam[1];          mu[10] = mcam[2];         mu[11] = 0.0f;
     mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    }
     wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     // UvcU (the routing flags - module state, uploaded PER DRAW; the 0.0/1.0
     // encoding matches the WGSL's > 0.5 test exactly; the pad slot @12 carries

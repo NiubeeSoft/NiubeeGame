@@ -3335,8 +3335,11 @@ int nh3d_set_user_uniform_tint(const Nh3dHost *h, float tr, float tg, float tb, 
 // composing it with slots needs a selection-rule decision). The slot applies
 // to EVERY mesh of one draw-list call (the selector is per-CALL granularity;
 // callers needing per-MESH granularity issue nmesh=1 calls - the demo3d /
-// shader-demo pattern). The tan-NRM and uv1-PBR dedicated entries keep their
-// own uploads (wave-1 scope: the main lane only - documented deferral).
+// shader-demo pattern). R261 wave 4 extended the branch to the tan-family
+// dedicated entries (nh3d_draw_mesh_tan_nrm + the composed nh3d_draw_mesh_
+// tbn_uv1 - the TWO pad2 consumers; the witness: host-depth-check section
+// TN); the uv1-PBR / base-only compositions and the skinning lane keep their
+// own uploads (documented deferral).
 // CONSUMPTION: every main-lane variant that reads the shared g_3d_matub
 // buffer (default Lambert fs_mesh, alpha, PBR, MRT, cascade, user) observes
 // the slot contents - the upload is shared, the branch is upstream of all of
@@ -3430,13 +3433,13 @@ int nh3d_set_material_slot_occ_strength(const Nh3dHost *h, int slot, float stren
 /// Arc C part-12 renamed semantics; NO size change anywhere). WHOLE-CALL
 /// validation: a non-finite factor or an out-of-range slot refuses the WHOLE
 /// call with NO partial mutation. The OTHER MatU fields of the slot keep their
-/// table values. CONSUMPTION ASYMMETRY (documented honestly): pad2 is consumed
-/// ONLY by fs_mesh_pbr_tbn (+ the composed tan+uv1 variant), which run through
-/// the DEDICATED tan entries whose uploads keep the module-global state (the
-/// R254 header's documented wave-1 deferral) - this sibling COMPLETES the
-/// writable vocabulary and delivers through the main lane's slot upload, but
-/// its end-to-end consumption witness waits for the tan entries' slot-branch
-/// extension (a follow-up wave). FAIL-CLOSED: NULL host/device/queue, slot
+/// table values. CONSUMPTION (R261 wave 4 - the R260 asymmetry CLOSED): pad2
+/// is consumed ONLY by fs_mesh_pbr_tbn (+ the composed tan+uv1 variant); the
+/// DEDICATED tan entries' uploads now carry the :1957 slot branch (wave 4), so
+/// a tan-NRM draw under slot mode consumes THIS sibling's slot-set factor END
+/// TO END (the witness: scripts/host-depth-check.sh section TN - oracle-exact
+/// frames on both tan lanes + the global twin contrast + the cross-mode
+/// byte-identity neutrality). FAIL-CLOSED: NULL host/device/queue, slot
 /// outside [0, NH3D_MAT_SLOTS), or non-finite scale -> rc 1. NEUTRALITY:
 /// consumers that never call this keep the table default (1.0) byte-identically
 /// (every main-lane stage declares pad2 and never reads it). REQUIRES cap bit0

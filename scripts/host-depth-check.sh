@@ -11616,6 +11616,228 @@ int main(int argc, char **argv) {
         CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "TG10 occ strength restore rc");
     }
 
+    // TN. R261 wave 4 (per-draw materials): the TAN-ENTRY SLOT BRANCH - the
+    // R260 nrm sibling's end-to-end consumption loop CLOSES here. The tan
+    // entries' MatU uploads now carry the :1957 slot branch (selector >= 0 ->
+    // the named record shadows the module-global state; camera stays per-draw
+    // in BOTH modes), so a tan-NRM draw under slot mode consumes the slot-set
+    // pad2/nrm_scale through fs_mesh_pbr_tbn's TBN block (and the composed
+    // variant's VERBATIM TBN block). SCENE: the TG on-axis quad shape (stride-
+    // 48 + the stride-60 twin), light malA, ambient 0 (bare kernel), PBR ON,
+    // red-dominant NRM texel (255,128,255 - the TG4 discriminator). The slot
+    // table defaults EQUAL the global defaults (the :943 init) AND TN0 writes
+    // the FULL default vocabulary into slot 6 explicitly (contamination-proof),
+    // so the ONLY variable across the witness frames is the slot record's pad2.
+    // KERNEL ORACLE: tg_tbn + pbr_oracle (the TG3/TG4 shape - the composed
+    // stage is the tan body VERBATIM with routing substitutions, and at flag 0
+    // + white-default MR/EMI + zero emission the reductions coincide). SHADOW
+    // PREMISE: the map stays ALL-LIT (the TG premise carries - NO shadow render
+    // runs between the sections). NEUTRALITY: selector -1 takes the pre-wave-4
+    // global path byte-identically (the branch-false-by-construction mechanism;
+    // TN3 pins the cross-mode identity empirically). RGB-only framediffs (the
+    // fs_comp alpha-forcing convention); element-wise pixel counts, never
+    // folded hashes.
+    {
+        int tngen0 = nh3d_error_gen();
+        // ---- clean chain (the TG0 shape) + the routing-state clears ----
+        const float tndefL[3] = { 0.25f, 0.25f, 1.0f };
+        CHECK(nh3d_shadow_set_light_3d(tndefL) == 0, "TN0 light rc");
+        CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "TN0 pcf off rc");
+        CHECK(nh3d_shadow_set_cascade_3d(0, 0.75f) == 0, "TN0 cascade off rc");
+        CHECK(nh3d_use_user_shader_3d(0) == 0, "TN0 user off rc");
+        CHECK(nh3d_use_mrt_3d(0) == 0, "TN0 mrt off rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "TN0 material rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "TN0 emission rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "TN0 unlit rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "TN0 alpha rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "TN0 occ strength rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "TN0 nrm scale rc");
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "TN0 pbr on rc");
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "TN0 selector clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "TN0 MR route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "TN0 NRM route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "TN0 OCC route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "TN0 EMI route clear rc");
+        CHECK(nh3d_set_material_base_tex0_3d(0) == 0, "TN0 base_tex0 clear rc");
+        // ---- slot 6: the FULL default vocabulary written explicitly (the
+        // contamination-proof baseline - the table defaults already equal these)
+        CHECK(nh3d_set_material_slot_3d(6, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "TN0 slot6 albedo rc");
+        CHECK(nh3d_set_material_slot_emission_3d(6, 0.0f, 0.0f, 0.0f) == 0, "TN0 slot6 emission rc");
+        CHECK(nh3d_set_material_slot_unlit_3d(6, 0) == 0, "TN0 slot6 unlit rc");
+        CHECK(nh3d_set_material_slot_occ_strength_3d(6, 1.0f) == 0, "TN0 slot6 occ rc");
+        CHECK(nh3d_set_material_slot_nrm_scale_3d(6, 1.0f) == 0, "TN0 slot6 nrm rc");
+        // ---- scene streams (the TG quad shape: stride-48 + stride-60 twin) ----
+        static float tnv[4 * 12];
+        static float tnv60[4 * 15];
+        static uint16_t tni[6];
+        {
+            static const float xs[4] = { -1.5f, 1.5f, 1.5f, -1.5f };
+            static const float ys[4] = { -1.5f, -1.5f, 1.5f, 1.5f };
+            for (int k = 0; k < 4; k++) {
+                float *p = tnv + k * 12;
+                p[0] = xs[k]; p[1] = ys[k]; p[2] = 0.0f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+                p[6] = 0.5f; p[7] = 0.5f;
+                p[8] = 1.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 1.0f;
+            }
+            tni[0] = 0; tni[1] = 1; tni[2] = 2; tni[3] = 0; tni[4] = 2; tni[5] = 3;
+        }
+        for (int k = 0; k < 4; k++) {
+            memcpy(tnv60 + k * 15, tnv + k * 12, 48u);
+            tnv60[k * 15 + 12] = 0.5f;   // uv1 -> the SAME texel (uniform texture)
+            tnv60[k * 15 + 13] = 0.5f;
+            tnv60[k * 15 + 14] = 1.0f;   // presence flag
+        }
+        // ---- vp (the TG on-axis shape) ----
+        static float tnP[16], tnV[16], tnvp[16];
+        perspective(tnP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+        q_look_at(tnV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(tnvp, tnP, tnV);
+        // ---- NRM bind (red-dominant - the TG4 discriminator texel) ----
+        static uint8_t tnpx_red[64];
+        for (int k = 0; k < 16; k++) { tnpx_red[k*4] = 255; tnpx_red[k*4+1] = 128; tnpx_red[k*4+2] = 255; tnpx_red[k*4+3] = 255; }
+        CHECK(nh3d_set_slot_texture_3d(1, tnpx_red, 4, 4) == 0, "TN0 NRM bind rc");
+        #define TN_TAN_DRAW() \
+            nh_draw_mesh_tan_3d(tnv, 4, tni, 6, tnvp, malA, 0.0f, 1)
+        #define TN_UV1_DRAW() \
+            nh_draw_mesh_uv1_3d(tnv60, 4, tni, 6, tnvp, malA, 0.0f, 1)
+        // The center-pixel probe (32,32) - inside the quad (the TG convention).
+        const int tnp_i = (32 * W + 32) * 4;
+        // The oracle closure (the TG3/TG4 argument shape at an arbitrary scale:
+        // white albedo, V=(0,0,1), L=malA, light color (0,0,1), m=0, r=1).
+        float tgnx, tgny, tgnz, tgo3[3];
+        #define TN_ORACLE(sc, outr, outg, outb) do { \
+            tg_tbn(1.0f, 128.0f / 255.0f, 1.0f, 1.0f, (sc), &tgnx, &tgny, &tgnz); \
+            pbr_oracle(1.0f, 1.0f, 1.0f, tgnx, tgny, tgnz, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, tgo3); \
+            (outr) = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[0] * 255.0f + 0.5f)); \
+            (outg) = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[1] * 255.0f + 0.5f)); \
+            (outb) = (uint8_t)fminf(255.0f, fmaxf(0.0f, tgo3[2] * 255.0f + 0.5f)); \
+        } while (0)
+        // TN1. SLOT-MODE CONSUMPTION (the tan lane): slot6 nrm 0.5 + selector 6
+        // -> the tan entry's upload takes the RECORD -> fs_mesh_pbr_tbn's TBN
+        // block decodes with sc=0.5 -> the frame matches the oracle AT sc=0.5
+        // (+-1 UNORM). THE TEETH: without the wave-4 branch this draw reads the
+        // GLOBAL nrm_scale (1.0) -> the oracle-at-0.5 check fails AND TN2's
+        // contrast check fails (both frames identical).
+        CHECK(nh3d_set_material_slot_nrm_scale_3d(6, 0.5f) == 0, "TN1 slot6 nrm 0.5 rc");
+        CHECK(nh3d_use_material_slot_3d(6) == 0, "TN1 use slot6 rc");
+        static uint8_t tnfr1[W * H * 4];
+        CHECK(TN_TAN_DRAW() == 0, "TN1 slot draw rc");
+        CHECK(nh_composite() == 0, "TN1 composite");
+        CHECK(nh_copy_pixels(tnfr1, (size_t)(W * H * 4)) == 0, "TN1 copy");
+        uint8_t tn_r1 = tnfr1[tnp_i + 2], tn_g1 = tnfr1[tnp_i + 1], tn_b1 = tnfr1[tnp_i];
+        uint8_t tner1, tgeg1, tgeb1;
+        TN_ORACLE(0.5f, tner1, tgeg1, tgeb1);
+        int tn1o = abs((int)tn_r1 - (int)tner1) <= 1 && abs((int)tn_g1 - (int)tgeg1) <= 1 && abs((int)tn_b1 - (int)tgeb1) <= 1;
+        printf("[hdcheck] TN1 slot-consumption oracle=%d px=(%d,%d,%d) orc=(%d,%d,%d)\n", tn1o, tn_r1, tn_g1, tn_b1, tner1, tgeg1, tgeb1);
+        CHECK(tn1o, "TN1 tan entry CONSUMES the slot-set nrm_scale (oracle-exact at sc=0.5, +-1)");
+        // TN2. GLOBAL TWIN + CONTRAST (the teeth's other half): selector cleared
+        // -> the pre-wave-4 global path (nrm_scale 1.0) -> the oracle AT sc=1.0
+        // matches (+-1) AND the frame DIFFERS from TN1's (the slot's 0.5 reached
+        // the pixels - an inert delivery reproduces one frame twice).
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "TN2 selector clear rc");
+        static uint8_t tnfr2[W * H * 4];
+        CHECK(TN_TAN_DRAW() == 0, "TN2 global draw rc");
+        CHECK(nh_composite() == 0, "TN2 composite");
+        CHECK(nh_copy_pixels(tnfr2, (size_t)(W * H * 4)) == 0, "TN2 copy");
+        uint8_t tn_r2 = tnfr2[tnp_i + 2], tn_g2 = tnfr2[tnp_i + 1], tn_b2 = tnfr2[tnp_i];
+        uint8_t tner2, tgeg2, tgeb2;
+        TN_ORACLE(1.0f, tner2, tgeg2, tgeb2);
+        int tn2o = abs((int)tn_r2 - (int)tner2) <= 1 && abs((int)tn_g2 - (int)tgeg2) <= 1 && abs((int)tn_b2 - (int)tgeb2) <= 1;
+        int tn2d = 0;
+        for (size_t k = 0; k < sizeof(tnfr1); k += 4) {
+            if (tnfr1[k] != tnfr2[k] || tnfr1[k+1] != tnfr2[k+1] || tnfr1[k+2] != tnfr2[k+2]) tn2d++;
+        }
+        printf("[hdcheck] TN2 global-twin oracle=%d contrast framediff=%d px=(%d,%d,%d) orc=(%d,%d,%d)\n", tn2o, tn2d, tn_r2, tn_g2, tn_b2, tner2, tgeg2, tgeb2);
+        CHECK(tn2o, "TN2 global twin matches its oracle (+-1)");
+        CHECK(tn2d > 0, "TN2 slot-set scale CONSUMED (frame differs from the global twin)");
+        // TN3. CROSS-MODE NEUTRALITY (the :935 claim pinned empirically on the
+        // tan lane): restore slot6 nrm to its table default 1.0 + re-select ->
+        // the slot record now equals the global default state field-for-field ->
+        // the frame is BYTE-IDENTICAL to TN2's global frame (framediff 0 - the
+        // whole-record memcpy delivers nothing extra; the restore is exact).
+        CHECK(nh3d_set_material_slot_nrm_scale_3d(6, 1.0f) == 0, "TN3 slot6 nrm restore rc");
+        CHECK(nh3d_use_material_slot_3d(6) == 0, "TN3 re-select slot6 rc");
+        static uint8_t tnfr3[W * H * 4];
+        CHECK(TN_TAN_DRAW() == 0, "TN3 restored draw rc");
+        CHECK(nh_composite() == 0, "TN3 composite");
+        CHECK(nh_copy_pixels(tnfr3, (size_t)(W * H * 4)) == 0, "TN3 copy");
+        int tn3d = 0;
+        for (size_t k = 0; k < sizeof(tnfr2); k += 4) {
+            if (tnfr3[k] != tnfr2[k] || tnfr3[k+1] != tnfr2[k+1] || tnfr3[k+2] != tnfr2[k+2]) tn3d++;
+        }
+        printf("[hdcheck] TN3 cross-mode neutrality framediff=%d\n", tn3d);
+        CHECK(tn3d == 0, "TN3 default-valued slot record == global mode BYTE-IDENTICALLY");
+        // TN4. COMPOSED-LANE CONSUMPTION (the second pad2 consumer): the
+        // stride-60 twin reaches the composed variant ONLY through a uv1 ROUTE
+        // REQUEST - the composed/multi-UV routing lives INSIDE the entry's
+        // any_route block, and a no-request stride-60 stream SPLITS to stride-
+        // 48 and delegates to the TAN entry (the tooth-A run measured exactly
+        // this delegation). Kind-1 (NRM) route ON -> the kind-1 arm returns
+        // the composed variant (all tangents + NRM bound hold; the presence
+        // gate passes - every vertex carries the flag). The composed stage's
+        // TBN block is the tan body VERBATIM (its NRM sample rides uv1 - the
+        // SAME uniform texel at (0.5,0.5)). Slot6 nrm 0.5 + selector 6 ->
+        // oracle-at-0.5 matches; then the global twin (selector cleared, the
+        // route STILL on - the contrast stays composed-vs-composed) ->
+        // oracle-at-1.0 matches AND the pair DIFFERS. THE TEETH mirror TN1/TN2
+        // at the composed upload site (disabling the composed branch fails
+        // THIS section only - the tan-lane checks stay green).
+        CHECK(nh3d_set_slot_uv1_3d(1, 1) == 0, "TN4 kind-1 route ON rc");
+        CHECK(nh3d_set_material_slot_nrm_scale_3d(6, 0.5f) == 0, "TN4 slot6 nrm 0.5 rc");
+        CHECK(nh3d_use_material_slot_3d(6) == 0, "TN4 use slot6 rc");
+        static uint8_t tnfr4[W * H * 4], tnfr5[W * H * 4];
+        CHECK(TN_UV1_DRAW() == 0, "TN4 composed slot draw rc");
+        CHECK(nh_composite() == 0, "TN4 composite");
+        CHECK(nh_copy_pixels(tnfr4, (size_t)(W * H * 4)) == 0, "TN4 copy");
+        uint8_t tn_r4 = tnfr4[tnp_i + 2], tn_g4 = tnfr4[tnp_i + 1], tn_b4 = tnfr4[tnp_i];
+        uint8_t tner4, tgeg4, tgeb4;
+        TN_ORACLE(0.5f, tner4, tgeg4, tgeb4);
+        int tn4o = abs((int)tn_r4 - (int)tner4) <= 1 && abs((int)tn_g4 - (int)tgeg4) <= 1 && abs((int)tn_b4 - (int)tgeb4) <= 1;
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "TN4 selector clear rc");
+        CHECK(TN_UV1_DRAW() == 0, "TN4 composed global draw rc");
+        CHECK(nh_composite() == 0, "TN4 global composite");
+        CHECK(nh_copy_pixels(tnfr5, (size_t)(W * H * 4)) == 0, "TN4 global copy");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "TN4 kind-1 route clear rc");
+        uint8_t tn_r5 = tnfr5[tnp_i + 2], tn_g5 = tnfr5[tnp_i + 1], tn_b5 = tnfr5[tnp_i];
+        uint8_t tner5, tgeg5, tgeb5;
+        TN_ORACLE(1.0f, tner5, tgeg5, tgeb5);
+        int tn5o = abs((int)tn_r5 - (int)tner5) <= 1 && abs((int)tn_g5 - (int)tgeg5) <= 1 && abs((int)tn_b5 - (int)tgeb5) <= 1;
+        int tn4d = 0;
+        for (size_t k = 0; k < sizeof(tnfr4); k += 4) {
+            if (tnfr4[k] != tnfr5[k] || tnfr4[k+1] != tnfr5[k+1] || tnfr4[k+2] != tnfr5[k+2]) tn4d++;
+        }
+        printf("[hdcheck] TN4 composed oracle=%d/%d contrast framediff=%d px=(%d,%d,%d) orc=(%d,%d,%d)\n", tn4o, tn5o, tn4d, tn_r4, tn_g4, tn_b4, tner4, tgeg4, tgeb4);
+        CHECK(tn4o, "TN4 composed stage CONSUMES the slot-set nrm_scale (oracle-exact at sc=0.5, +-1)");
+        CHECK(tn5o, "TN4 composed global twin matches its oracle (+-1)");
+        CHECK(tn4d > 0, "TN4 composed slot-set scale CONSUMED (pair differs)");
+        // TN5. DETERMINISM + terminal hygiene: the TN1 slot frame re-rendered
+        // byte-identical; the error counter STILL at the section baseline; every
+        // state restored (the TG10 shape + slot 6's nrm back to its default).
+        CHECK(nh3d_set_material_slot_nrm_scale_3d(6, 0.5f) == 0, "TN5 slot6 nrm 0.5 rc");
+        CHECK(nh3d_use_material_slot_3d(6) == 0, "TN5 use slot6 rc");
+        static uint8_t tnfr6[W * H * 4];
+        CHECK(TN_TAN_DRAW() == 0, "TN5 twin draw rc");
+        CHECK(nh_composite() == 0, "TN5 composite");
+        CHECK(nh_copy_pixels(tnfr6, (size_t)(W * H * 4)) == 0, "TN5 copy");
+        int tn6d = 0;
+        for (size_t k = 0; k < sizeof(tnfr1); k += 4) {
+            if (tnfr6[k] != tnfr1[k] || tnfr6[k+1] != tnfr1[k+1] || tnfr6[k+2] != tnfr1[k+2]) tn6d++;
+        }
+        printf("[hdcheck] TN5 determinism framediff=%d\n", tn6d);
+        CHECK(tn6d == 0, "TN5 twin renders byte-identical (determinism)");
+        CHECK(nh3d_error_gen() == tngen0, "TN5 error counter unchanged across the whole section");
+        CHECK(nh3d_clear_slot_texture_3d(1) == 0, "TN5 NRM clear rc");
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "TN5 selector clear rc");
+        CHECK(nh3d_set_material_slot_nrm_scale_3d(6, 1.0f) == 0, "TN5 slot6 nrm restore rc");
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "TN5 PBR off rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "TN5 material restore rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "TN5 emission restore rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "TN5 unlit restore rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "TN5 alpha restore rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "TN5 occ strength restore rc");
+    }
+
     // SECTION SA (Arc C part 13): GPU-lane SAMPLER APPLICATION - the import
     // arc's top remaining item ("GPU sampler application (host follow-up)":
     // the R136 CPU arm landed the sampler ENUM consumption vocabulary in sw3d
