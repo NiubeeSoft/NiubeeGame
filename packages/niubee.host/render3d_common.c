@@ -8,6 +8,10 @@
 #include <stdio.h>  // fprintf - the Arc C uncaptured-error callback's logging
 #include <stdlib.h> // malloc/free - the Arc C user-shader source store
 #include <math.h>   // sqrtf - round-100 light-convention normalization
+#include "texcomp_common.h" // GPU texture compression arc 3 wave W2: the PURE
+// validation + planning core (TC_* codes, format table, upload plan); the
+// compressed-texture seam section below consumes it. ZERO webgpu dependency
+// (the audio_common D8 precedent) keeps it headless-CI-testable.
 
 // Local string-view helper (same shape as the hosts' internal sv()).
 static WGPUStringView sv3(const char *s) {
@@ -6336,6 +6340,271 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
         if (otext != NULL) { wgpuTextureDestroy(otext); wgpuTextureRelease(otext); }
     }
     return 0;
+}
+
+// ---- GPU texture compression arc 3 wave W2: the COMPRESSED-TEXTURE seam ---
+// (r223 design spec docs/design-spec-gpu-texture-compression-r223.md section
+// 6.3). Three additive surfaces, all fail-closed (D8) with the TC_* code
+// table from texcomp_common.h:
+//
+//   nh3d_compressed_feature_request(adapter, out) - called by each native
+//     host AT DEVICE CREATION (right after adapter acquisition): stores the
+//     adapter handle, queries wgpuAdapterHasFeature for the three D1 family
+//     bits (O-10a: a v29 device created WITHOUT requested features reports
+//     ZERO device features even when the adapter supports them - probe-
+//     pinned both directions), caches the bitmask for the query symbol, and
+//     fills out[] with the family enum values the adapter supports so the
+//     host can request EXACTLY those in the device descriptor's
+//     requiredFeatures (this vendored v29 header types that field as
+//     WGPUFeatureName const * - an ENUM ARRAY, not the standard string-view
+//     name array; header+dylib ship from the same release so they agree).
+//     Requesting a family the adapter LACKS would fail device creation, so
+//     the request set is adapter-derived, never unconditional: on an adapter
+//     without ETC2/ASTC (the typical Windows/Linux D3D12/Vulkan shape) the
+//     device simply does not request them and today's behavior is preserved.
+//
+//   nh3d_query_compressed_features() - the FFI-visible feature query: the
+//     cached family bitmask (bit0 BC, bit1 ETC2, bit2 ASTC; 0 = none known /
+//     no adapter yet - fail-closed). Defined HERE (not per-host) because it
+//     needs no host state; render3d_common.c compiles into all three platform
+//     links, so the one definition serves all of them.
+//
+//   nh3d_upload_compressed(...) - the upload core: validates via
+//     texcomp_validate (the PURE plan in texcomp_common.c - ONE format table,
+//     ONE geometry rule), then runs the GATED encode window. THE GATE IS
+//     LOAD-BEARING (probe-pinned): v29 returns NON-NULL but INVALID handles
+//     on failed compressed creations, and submitting a dirty window panics
+//     wgpuQueueSubmit (Path-B SIGABRT class). The window snapshots
+//     nh3d_error_gen() before texture creation and checks it after
+//     command-buffer finish - BEFORE submit; any delta releases the window
+//     (the dirty-window release is probe-verified safe - the user-shader
+//     lanes' precedent) and refuses closed with TC_E_GPU.
+//
+//   bytesPerRow rule (probe-pinned, CORRECTS the r223 spec section 6.3
+//   prose): compressed buffer->texture copies require 256-alignment TOO -
+//   block-width-only alignment (64 B BC7 rows, 32 B ETC2 rows) is rejected
+//   at encode time. texcomp_common.c derives bpr = ceil(row_bytes/256)*256,
+//   which satisfies the 256 rule AND block-width alignment simultaneously
+//   (256 is a multiple of every D1 block byte width). rowsPerImage = the
+//   level's PIXEL height (positive-probed on all three families; matches the
+//   RGBA8 lane's convention). Extents must be block-multiples (probe-pinned);
+//   sub-block tail levels are truncated (the documented prefix rule - see
+//   texcomp_common.h). The staging discipline mirrors nh3d_upload_atlas_chain
+//   (ONE buffer, cumulative 256-aligned per-level offsets, row expansion
+//   into the aligned stride, ONE encoder + ONE submit + poll) - but the
+//   ALIGNMENT RULE is the plan's, never the RGBA8 256-byte-row rule applied
+//   blindly to pixel rows.
+//
+//   nh3d_set_slot_texture_compressed(...) - the SLOT-LANE sibling of
+//   nh3d_set_slot_texture_chain: same KIND encoding, same lifecycle VERBATIM
+//   (build FIRST -> swap the kind's view global -> rebuild every live
+//   capturing group through the GATED helper -> install -> release the
+//   replaced USER texture/view; on ANY failure the globals restore, the
+//   rebuilt groups release, the new texture/view release, and the OLD state
+//   survives byte-identically). The upload core is reused (no second chain
+//   implementation - the R156 one-implementation-for-all-three-hosts
+//   discipline extends). NEUTRALITY: purely additive - the uncompressed slot
+//   setters are untouched; consumers that never call this entry are
+//   byte-identical by construction.
+
+static WGPUAdapter g_3d_adapter = NULL;      // stored at device creation (W2)
+static uint32_t g_3d_comp_feats = 0u;        // cached family bitmask (TC_FEAT_*)
+static int g_3d_comp_feats_valid = 0;        // 0 = never queried (fail-closed 0)
+
+uint32_t nh3d_compressed_feature_request(WGPUAdapter adapter, WGPUFeatureName *out) {
+    g_3d_adapter = adapter;
+    g_3d_comp_feats = 0u;
+    g_3d_comp_feats_valid = 0;
+    if (adapter == NULL) return 0u;
+    static const WGPUFeatureName k_fams[3] = {
+        WGPUFeatureName_TextureCompressionBC,
+        WGPUFeatureName_TextureCompressionETC2,
+        WGPUFeatureName_TextureCompressionASTC,
+    };
+    static const uint32_t k_bits[3] = { TC_FEAT_BC, TC_FEAT_ETC2, TC_FEAT_ASTC };
+    uint32_t n = 0u;
+    for (int i = 0; i < 3; i++) {
+        if (wgpuAdapterHasFeature(adapter, k_fams[i])) {
+            g_3d_comp_feats |= k_bits[i];
+            if (out != NULL && n < 3u) out[n] = k_fams[i];
+            n++;
+        }
+    }
+    g_3d_comp_feats_valid = 1;
+    return n;
+}
+
+int nh3d_query_compressed_features(void) {
+    if (!g_3d_comp_feats_valid) return 0;
+    return (int)g_3d_comp_feats;
+}
+
+int nh3d_upload_compressed(const Nh3dHost *h, uint32_t vk_format,
+                           const uint8_t *px, uint64_t px_len,
+                           uint32_t w, uint32_t hgt, uint32_t nlevels,
+                           const uint64_t *lvl_off, const uint64_t *lvl_len,
+                           WGPUTexture *out_tex, WGPUTextureView *out_view) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return TC_E_ARGS;
+    if (px == NULL || out_tex == NULL || out_view == NULL) return TC_E_ARGS;
+    if (lvl_off == NULL || lvl_len == NULL) return TC_E_ARGS;
+    // PURE validation + plan (texcomp_common.c): table, feature gate,
+    // geometry, prefix, exact sizes, ranges - ALL before any GPU work.
+    TexCompPlan plan;
+    int rc = texcomp_validate(vk_format, (uint32_t)nh3d_query_compressed_features(),
+                              w, hgt, nlevels, lvl_off, lvl_len, px_len, &plan);
+    if (rc != TC_OK) return rc;
+    // GATED window (the load-bearing gate - see the section note).
+    int gen0 = nh3d_error_gen();
+    // Step 1: the multi-level compressed texture (mipLevelCount = the
+    // uploadable PREFIX; td.size = level-0 dimensions).
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = (WGPUExtent3D){ .width = w, .height = hgt, .depthOrArrayLayers = 1 };
+    td.mipLevelCount = plan.nlevels;
+    td.format = (WGPUTextureFormat)plan.fmt.webgpu_fmt;
+    td.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    WGPUTexture tex = wgpuDeviceCreateTexture(h->device, &td);
+    if (tex == NULL || nh3d_error_gen() != gen0) {
+        // NULL fails closed; a DIRTY counter means a Path-A validation error
+        // fired even though v29 may have returned a non-NULL invalid handle
+        // (probe-pinned) - release it (probe-verified safe) and refuse.
+        if (tex != NULL) { wgpuTextureDestroy(tex); wgpuTextureRelease(tex); }
+        return TC_E_GPU;
+    }
+    // Step 2: the single aligned staging buffer (CopySrc|CopyDst - the house
+    // queue-write-target rule; size = the plan's exact stage total).
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = plan.stage_total;
+    bd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer buf = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (buf == NULL) { wgpuTextureDestroy(tex); wgpuTextureRelease(tex); return TC_E_GPU; }
+    uint8_t *stage = (uint8_t *)malloc((size_t)plan.stage_total);
+    if (stage == NULL) { wgpuBufferRelease(buf); wgpuTextureDestroy(tex); wgpuTextureRelease(tex); return TC_E_NOMEM; }
+    // Row expansion into the aligned stride (the nh3d_upload_atlas_chain
+    // loop shape): each level's contiguous block rows land at the level's
+    // 256-aligned staging slice with the plan's bpr stride.
+    for (uint32_t k = 0; k < plan.nlevels; k++) {
+        for (uint32_t y = 0; y < plan.levels[k].lh; y++) {
+            memcpy(stage + (size_t)plan.levels[k].stage_off + (size_t)y * (size_t)plan.levels[k].bpr,
+                   px + (size_t)plan.levels[k].src_off + (size_t)y * (size_t)plan.levels[k].row_bytes,
+                   (size_t)plan.levels[k].row_bytes);
+        }
+    }
+    wgpuQueueWriteBuffer(h->queue, buf, 0, stage, (size_t)plan.stage_total);
+    free(stage);
+    // Step 3: ONE encoder carrying every level's subresource copy (dst.mipLevel
+    // = k; extent = the level's own block-multiple dimensions; src
+    // offset/bpr/rpr = the level's aligned staging slice; rpr = PIXEL height
+    // - probe rule 4).
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) { wgpuBufferRelease(buf); wgpuTextureDestroy(tex); wgpuTextureRelease(tex); return TC_E_GPU; }
+    for (uint32_t k = 0; k < plan.nlevels; k++) {
+        WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        src.buffer = buf;
+        src.layout.offset = plan.levels[k].stage_off;
+        src.layout.bytesPerRow = plan.levels[k].bpr;
+        src.layout.rowsPerImage = plan.levels[k].lh;
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = tex;
+        dst.mipLevel = k;
+        WGPUExtent3D extent = { .width = plan.levels[k].lw, .height = plan.levels[k].lh, .depthOrArrayLayers = 1 };
+        wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &extent);
+    }
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    // THE GATE (before submit - probe rule 6): any Path-A error in the window
+    // (copy validation fires at Finish per the probe) => do NOT submit
+    // (wgpuQueueSubmit on a dirty window PANICS - Path-B abort class);
+    // release the window and fail closed.
+    if (cmd == NULL || nh3d_error_gen() != gen0) {
+        if (cmd != NULL) wgpuCommandBufferRelease(cmd);
+        wgpuBufferRelease(buf);
+        wgpuTextureDestroy(tex);
+        wgpuTextureRelease(tex);
+        return TC_E_GPU;
+    }
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    wgpuBufferRelease(buf);
+    // Step 4: the WHOLE-texture view (all uploaded levels - a NULL descriptor
+    // covers the full resource, mip levels included).
+    WGPUTextureView view = wgpuTextureCreateView(tex, NULL);
+    if (view == NULL) { wgpuTextureDestroy(tex); wgpuTextureRelease(tex); return TC_E_GPU; }
+    *out_tex = tex;
+    *out_view = view;
+    return TC_OK;
+}
+
+int nh3d_set_slot_texture_compressed(const Nh3dHost *h, int kind, uint32_t vk_format,
+                                     const uint8_t *px, uint64_t px_len,
+                                     uint32_t w, uint32_t hgt, uint32_t nlevels,
+                                     const uint64_t *lvl_off, const uint64_t *lvl_len) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return TC_E_ARGS;
+    if (kind < 0 || kind > 3) return TC_E_ARGS;   // same KIND encoding as nh3d_set_slot_texture
+    if (!nh3d_ensure(h)) return TC_E_GPU;
+    if (g_3d_slot_white_view == NULL) return TC_E_GPU;   // defensive (ensure creates it)
+    // Step 1: build the replacement COMPRESSED texture via the shared core
+    // (the R156 one-implementation discipline: the slot lane adds NO second
+    // upload path). The out entries hold the new texture/view; the CALLER
+    // owns releasing them on a later failure (the nh3d_set_slot_texture_chain
+    // ownership contract verbatim).
+    WGPUTexture ntex = NULL;
+    WGPUTextureView nview = NULL;
+    int rc = nh3d_upload_compressed(h, vk_format, px, px_len, w, hgt, nlevels,
+                                    lvl_off, lvl_len, &ntex, &nview);
+    if (rc != TC_OK) return rc;
+    // Step 2: swap the kind's view global (the rebind helpers read it live).
+    WGPUTexture otext = NULL;
+    WGPUTextureView oview = NULL;
+    if (kind == 0)      { otext = g_3d_slot_mr_tex;  oview = g_3d_slot_mr_view;  g_3d_slot_mr_tex = ntex;  g_3d_slot_mr_view = nview; }
+    else if (kind == 1) { otext = g_3d_slot_nrm_tex; oview = g_3d_slot_nrm_view; g_3d_slot_nrm_tex = ntex; g_3d_slot_nrm_view = nview; }
+    else if (kind == 2) { otext = g_3d_slot_occ_tex; oview = g_3d_slot_occ_view; g_3d_slot_occ_tex = ntex; g_3d_slot_occ_view = nview; }
+    else                { otext = g_3d_slot_emi_tex; oview = g_3d_slot_emi_view; g_3d_slot_emi_tex = ntex; g_3d_slot_emi_view = nview; }
+    // Step 3: rebuild every live capturing group (GATED window - the
+    // nh3d_set_slot_texture_chain shape verbatim).
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL, nsc0 = NULL, nsp0 = NULL, nsb0 = NULL;
+    WGPUBindGroup ncb0 = NULL, ncb1 = NULL;
+    WGPUBindGroup npf0 = NULL, npf1 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0, &nsc0, &nsp0, &nsb0, &ncb0, &ncb1, &npf0, &npf1)) {
+        // Rollback: restore the globals, release the rebuilt groups + the new
+        // texture/view; the OLD state was never touched.
+        if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
+        else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
+        else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
+        else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
+        nh3d_slot_release17(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0, nsc0, nsp0, nsb0, ncb0, ncb1, npf0, npf1);
+        wgpuTextureViewRelease(nview);
+        wgpuTextureDestroy(ntex);
+        wgpuTextureRelease(ntex);
+        return TC_E_GPU;
+    }
+    // Step 4: install (release the old groups FIRST - they reference the old
+    // view; the dependency order the resize path's step 4 established).
+    if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
+    if (nb1 != NULL) { if (g_3d_bg1 != NULL) wgpuBindGroupRelease(g_3d_bg1); g_3d_bg1 = nb1; }
+    if (np0 != NULL) { if (g_3d_pbgb != NULL) wgpuBindGroupRelease(g_3d_pbgb); g_3d_pbgb = np0; }
+    if (np1 != NULL) { if (g_3d_pbgb1 != NULL) wgpuBindGroupRelease(g_3d_pbgb1); g_3d_pbgb1 = np1; }
+    if (nt0 != NULL) { if (g_3d_tnbgb != NULL) wgpuBindGroupRelease(g_3d_tnbgb); g_3d_tnbgb = nt0; }
+    if (nu0 != NULL) { if (g_3d_uvbg != NULL) wgpuBindGroupRelease(g_3d_uvbg); g_3d_uvbg = nu0; }
+    if (ntu0 != NULL) { if (g_3d_tbn_uvbg != NULL) wgpuBindGroupRelease(g_3d_tbn_uvbg); g_3d_tbn_uvbg = ntu0; }
+    if (npc0 != NULL) { if (g_3d_pcfuv1_bg != NULL) wgpuBindGroupRelease(g_3d_pcfuv1_bg); g_3d_pcfuv1_bg = npc0; }
+    if (ncu0 != NULL) { if (g_3d_cascuv1_bg != NULL) wgpuBindGroupRelease(g_3d_cascuv1_bg); g_3d_cascuv1_bg = ncu0; }
+    if (nuu0 != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nuu0; }
+    if (nsc0 != NULL) { if (g_3d_skinr_bg_casc != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_casc); g_3d_skinr_bg_casc = nsc0; }
+    if (nsp0 != NULL) { if (g_3d_skinr_bg_pcf != NULL) wgpuBindGroupRelease(g_3d_skinr_bg_pcf); g_3d_skinr_bg_pcf = nsp0; }
+    if (nsb0 != NULL) { if (g_3d_skinr_bg != NULL) wgpuBindGroupRelease(g_3d_skinr_bg); g_3d_skinr_bg = nsb0; }
+    if (ncb0 != NULL) { if (g_3d_cbgb != NULL) wgpuBindGroupRelease(g_3d_cbgb); g_3d_cbgb = ncb0; }
+    if (ncb1 != NULL) { if (g_3d_cbgb1 != NULL) wgpuBindGroupRelease(g_3d_cbgb1); g_3d_cbgb1 = ncb1; }
+    if (npf0 != NULL) { if (g_3d_pcfbg != NULL) wgpuBindGroupRelease(g_3d_pcfbg); g_3d_pcfbg = npf0; }
+    if (npf1 != NULL) { if (g_3d_pcfbg1 != NULL) wgpuBindGroupRelease(g_3d_pcfbg1); g_3d_pcfbg1 = npf1; }
+    // Step 5: release the replaced USER texture/view (the white default is
+    // module-owned and NEVER released; the groups no longer reference the old
+    // view - step 4 released every capturing group that did).
+    if (oview != NULL && oview != g_3d_slot_white_view) {
+        wgpuTextureViewRelease(oview);
+        if (otext != NULL) { wgpuTextureDestroy(otext); wgpuTextureRelease(otext); }
+    }
+    return TC_OK;
 }
 
 // ---- Arc C part 13: GPU SAMPLER APPLICATION (the import arc's top remaining

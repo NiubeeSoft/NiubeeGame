@@ -46,9 +46,13 @@ blood build demo.three.main --dev --target aarch64-linux-android --emit ir -o "$
 # MA4 smoke beep used it before the engine backend existed).
 "$CC" -std=c11 -Wall -Wextra -Werror -c "$DIR/packages/niubee.host/audio_common.c" -I "$DIR/packages/niubee.host" -o "$TMP/ac.o"
 "$CC" -std=c11 -Wall -Wextra -Werror -c "$DIR/packages/niubee.host/audio_aaudio.c" -I "$DIR/packages/niubee.host" -o "$TMP/aa.o"
+# arc 3 wave W2: the compressed-texture validation TU (wgpu-free, audio-D8 precedent)
+# — render3d_common.c's nh3d_upload_compressed calls texcomp_validate, so the shared
+# TU must compile+link here too (the manual android build does not use package.blood c_sources).
+"$CC" -std=c11 -Wall -Wextra -Werror -c "$DIR/packages/niubee.host/texcomp_common.c" -I "$DIR/packages/niubee.host" -o "$TMP/tc.o"
 mkdir -p "$TMP/lib/arm64-v8a"
 # Bionic has no separate pthread library; vulkan/dl/m come from the sysroot.
-"$CC" -shared -o "$TMP/lib/arm64-v8a/libniubee.so" "$TMP"/ir/*.ll "$TMP/app.o" "$TMP/hl.o" "$TMP/rc.o" "$TMP/ac.o" "$TMP/aa.o" \
+"$CC" -shared -o "$TMP/lib/arm64-v8a/libniubee.so" "$TMP"/ir/*.ll "$TMP/app.o" "$TMP/hl.o" "$TMP/rc.o" "$TMP/ac.o" "$TMP/aa.o" "$TMP/tc.o" \
     -L "$V/lib" -lwgpu_native -ldl -lvulkan -lm -laaudio
 cp "$V/lib/libwgpu_native.so" "$TMP/lib/arm64-v8a/"
 

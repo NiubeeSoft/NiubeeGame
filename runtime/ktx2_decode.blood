@@ -762,3 +762,48 @@ pub fn ktx2_decode_option(bytes: [u8]) -> Option<Ktx2Image> {
     if img.ok { return .Some(img) }
     return .None
 }
+
+// ---------------------------------------------------------------------------
+// D5 CPU-LANE POLICY (r223 spec section 5 decision D5; landed arc 3 wave W2)
+// ---------------------------------------------------------------------------
+// Compressed textures are HOST-LANE ONLY in v1: the CPU render lane (sw3d)
+// samples RGBA8 byte arrays in software, and v1 ships NO software BC7/ASTC/
+// ETC2 decoder (D5 - a BC7 decode would be ~200 lines but buys nothing while
+// the CPU lane never sees these assets). A KTX2 source reaching a CPU-lane
+// consumer MUST be refused with a RECORDED SKIP CODE - the
+// GLTF_R_TEXTURE_SKIPPED precedent (gltf_import.blood) - never silently
+// degraded to RGBA8, never trapping.
+//
+// This guard is the contract primitive the future asset-seam integration
+// (W3) calls: it sniffs the container magic and reports the skip code when
+// the bytes ARE a KTX2 container. The value 100 sits CLEARLY outside the
+// KTX2_E_* parse-error table (0..7): this is a REPORT code (a policy
+// verdict), not a parse error - the container itself may be perfectly valid;
+// the CPU LANE is what refuses it.
+
+/// The recorded skip code for a CPU-lane refusal of a KTX2 source (report
+/// namespace; the GLTF_R_TEXTURE_SKIPPED precedent). Never collides with the
+/// KTX2_E_* parse-error table (0..7).
+pub const KTX2_CPU_LANE_SKIPPED: u64 = 100u64
+
+/// CPU-lane verdict: returns KTX2_CPU_LANE_SKIPPED when `bytes` carries the
+/// KTX2 container identifier (the CPU lane must refuse with the recorded
+/// code), 0 otherwise (NOT a KTX2 container - the caller's business; a
+/// PNG/JPEG payload rides the existing decode stack). Pure: same input ->
+/// same verdict, always (no state, no IO). Fail-closed: input shorter than
+/// the 12-byte identifier can never carry it and returns 0 (such input
+/// fails closed downstream as non-KTX2 regardless).
+pub fn ktx2_cpu_lane_verdict(bytes: [u8]) -> u64 {
+    if bytes.len() < 12u64 {
+        return 0u64
+    }
+    let ident: [u8; 12] = [0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8, 0x30u8, 0xBBu8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let i = 0u64
+    while i < 12u64 {
+        if bytes[i] != ident[i] {
+            return 0u64
+        }
+        i = i + 1u64
+    }
+    return KTX2_CPU_LANE_SKIPPED
+}

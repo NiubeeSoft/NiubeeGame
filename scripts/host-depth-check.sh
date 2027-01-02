@@ -23401,7 +23401,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 CEOF
-cc -O1 -o "$WORK/hd_check" "$WORK/hd_check.c" "$HOST_SRC" packages/niubee.host/render3d_common.c \
+cc -O1 -o "$WORK/hd_check" "$WORK/hd_check.c" "$HOST_SRC" packages/niubee.host/render3d_common.c packages/niubee.host/texcomp_common.c \
    -I"$VENDOR_DIR/include" -L"$VENDOR_DIR/lib" $HOST_LIBS
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/hd_check"
 # Post-round-104: the PRE-CREATION resolution witness needs a FRESH process

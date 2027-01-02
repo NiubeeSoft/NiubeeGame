@@ -434,6 +434,20 @@ int nh_init(int w, int h, const char *title) {
         // previously aborted the process now log loudly + keep the counter;
         // fail-closed lanes gate on nh3d_error_gen().
         ddesc.uncapturedErrorCallbackInfo.callback = nh3d_device_error_cb;
+        // GPU texture compression arc 3 wave W2: request the compression
+        // families the ADAPTER supports (O-10a: v29 gates compressed creation
+        // on the DEVICE feature bits - a device created without them rejects
+        // compressed textures even when the adapter supports them, probe-
+        // pinned). Adapter-derived, never unconditional: an adapter lacking
+        // ETC2/ASTC requests nothing and keeps today's device creation
+        // identical. Also stores the adapter + caches the family bitmask for
+        // nh3d_query_compressed_features. See render3d_common.c's W2 section.
+        WGPUFeatureName comp_req[3];
+        uint32_t comp_n = nh3d_compressed_feature_request(g_ctx.adapter, comp_req);
+        if (comp_n > 0u) {
+            ddesc.requiredFeatureCount = comp_n;
+            ddesc.requiredFeatures = comp_req;
+        }
         WGPURequestDeviceCallbackInfo di = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
         di.mode = WGPUCallbackMode_AllowSpontaneous;
         di.callback = on_device;
@@ -810,6 +824,15 @@ int nh_init_offscreen(int w, int h) {
     // Arc C: engine-wide uncaptured-error callback (see the windowed init's
     // copy of this note; render3d_common.h documents the mechanism).
     ddesc.uncapturedErrorCallbackInfo.callback = nh3d_device_error_cb;
+    // GPU texture compression arc 3 wave W2: adapter-derived compression
+    // family requests (the windowed init's copy of this note; O-10a probe-
+    // pinned). See render3d_common.c's W2 section.
+    WGPUFeatureName comp_req[3];
+    uint32_t comp_n = nh3d_compressed_feature_request(g_ctx.adapter, comp_req);
+    if (comp_n > 0u) {
+        ddesc.requiredFeatureCount = comp_n;
+        ddesc.requiredFeatures = comp_req;
+    }
     WGPURequestDeviceCallbackInfo di = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     di.mode = WGPUCallbackMode_AllowSpontaneous;
     di.callback = on_device;
@@ -1990,6 +2013,78 @@ int nh3d_clear_slot_texture_3d(int kind) {
     h.width = (uint32_t)g_ctx.ow;
     h.height = (uint32_t)g_ctx.oh;
     return nh3d_clear_slot_texture(&h, kind);
+}
+
+// GPU texture compression arc 3 wave W2: standalone compressed-upload PROBE
+// (r223 spec section 6.3). fmt = the Vulkan format enum from the KTX2 parser
+// (runtime/ktx2_decode.blood's pinned table; the D1 subset is 145/146/149/
+// 150/157/158/171/172). px carries the level-image bytes (the parser's data
+// region - scheme 0 raw body or scheme 2 inflated region); lvl_off/lvl_len
+// are the per-level byte ranges into it (off_n/len_len their array lengths -
+// the C side refuses arrays shorter than nlevels BEFORE any indexing).
+// SEMANTICS: self-contained PROBE - the texture is created, uploaded, polled
+// and RELEASED here (proving the GPU path for this format on this machine);
+// consumption goes through nh3d_set_slot_texture_compressed_3d (which keeps
+// and binds the texture). Returns a TC_* code (0 = success; texcomp_common.h).
+int nh3d_upload_compressed_3d(int fmt, const uint8_t *px, uint64_t px_len, int w, int h, int nlevels,
+                              const uint64_t *lvl_off, uint64_t off_n,
+                              const uint64_t *lvl_len, uint64_t len_len) {
+    if (!g_ctx.ready) return TC_E_ARGS;
+    if (fmt < 0 || w <= 0 || h <= 0 || nlevels <= 0) return TC_E_ARGS;
+    if (off_n < (uint64_t)nlevels || len_len < (uint64_t)nlevels) return TC_E_ARGS;
+    nh_gi_ensure();
+    Nh3dHost hh;
+    hh.device = g_ctx.device;
+    hh.queue = g_ctx.queue;
+    hh.scene_view = g_ctx.stview;
+    hh.light_view = g_ctx.ltview;
+    hh.atlas_view = g_ctx.aview;
+    hh.sampler = g_ctx.asamp;
+    hh.width = (uint32_t)g_ctx.ow;
+    hh.height = (uint32_t)g_ctx.oh;
+    WGPUTexture tex = NULL;
+    WGPUTextureView view = NULL;
+    int rc = nh3d_upload_compressed(&hh, (uint32_t)fmt, px, px_len,
+                                    (uint32_t)w, (uint32_t)h, (uint32_t)nlevels,
+                                    lvl_off, lvl_len, &tex, &view);
+    if (rc == TC_OK) {
+        // Probe semantics: the upload proved the path; release (the slot
+        // sibling is the consumption entry).
+        wgpuTextureDestroy(tex);
+        wgpuTextureRelease(tex);
+        wgpuTextureViewRelease(view);
+    }
+    return rc;
+}
+
+// GPU texture compression arc 3 wave W2: the SLOT-LANE compressed setter
+// (per-kind sibling of nh3d_set_slot_texture_mips_3d whose texture carries
+// COMPRESSED blocks instead of RGBA8). Same KIND encoding + lifecycle
+// (rollback-safe; the old state survives any failure byte-identically). The
+// upload core + lifecycle live ONCE in render3d_common.c (the R156 one-
+// implementation-for-all-three-hosts discipline); this wrapper is the
+// mechanical g_ctx plumbing only. Returns a TC_* code (0 = success).
+int nh3d_set_slot_texture_compressed_3d(int kind, int fmt, const uint8_t *px, uint64_t px_len,
+                                        int w, int h, int nlevels,
+                                        const uint64_t *lvl_off, uint64_t off_n,
+                                        const uint64_t *lvl_len, uint64_t len_len) {
+    if (!g_ctx.ready) return TC_E_ARGS;
+    if (kind < 0 || kind > 3) return TC_E_ARGS;
+    if (fmt < 0 || w <= 0 || h <= 0 || nlevels <= 0) return TC_E_ARGS;
+    if (off_n < (uint64_t)nlevels || len_len < (uint64_t)nlevels) return TC_E_ARGS;
+    nh_gi_ensure();
+    Nh3dHost hh;
+    hh.device = g_ctx.device;
+    hh.queue = g_ctx.queue;
+    hh.scene_view = g_ctx.stview;
+    hh.light_view = g_ctx.ltview;
+    hh.atlas_view = g_ctx.aview;
+    hh.sampler = g_ctx.asamp;
+    hh.width = (uint32_t)g_ctx.ow;
+    hh.height = (uint32_t)g_ctx.oh;
+    return nh3d_set_slot_texture_compressed(&hh, kind, (uint32_t)fmt, px, px_len,
+                                            (uint32_t)w, (uint32_t)h, (uint32_t)nlevels,
+                                            lvl_off, lvl_len);
 }
 
 // Arc C part 13: the GPU-lane ATLAS-SAMPLER setter (module state; the user

@@ -1197,3 +1197,64 @@ extern service NiubeeAudio {
     /// (`@ptr mut`, the nh_gamepad_axes precedent): callers pass a mut view.
     fn nh_audio_captured(@ptr mut dst: [f32], max: u64) -> i64 = "nh_audio_captured"
 }
+
+// GPU texture compression arc 3 wave W2 (r223 design spec section 6.3): the
+// compressed-texture C seam. These bindings sit over render3d_common.c's W2
+// section + the wgpu-free PURE validation core texcomp_common.c (the
+// audio_common D8 precedent keeps the validation matrix headless-CI-
+// verifiable via test_texcomp.c). Additive-only: the uncompressed upload /
+// slot paths are untouched (neutrality by construction).
+//
+// FORMAT CODES: `fmt` is the Vulkan format enum from runtime/ktx2_decode.blood's
+// pinned table (the D1 subset: 145/146 BC7, 149/150 ETC2 RGB8A1, 157/158
+// ASTC 4x4, 171/172 ASTC 8x8 - UNORM/sRGB twins). The C side maps vk -> WebGPU
+// format + block geometry from ONE table (texcomp_common.c); an out-of-table
+// code refuses TC_E_FORMAT (2) before any GPU work.
+//
+// LEVEL ARRAYS: `lvl_off`/`lvl_len` carry the per-level byte ranges into `px`
+// (the KTX2 parser's Ktx2Image.levels[i].byte_off/byte_len, REBASED to the
+// data region; off_n/len_len their lengths - arrays shorter than nlevels
+// refuse TC_E_ARGS (1) before any indexing). px carries the level-image bytes
+// (scheme 0: the raw file body; scheme 2: the inflated level region - the
+// parser's supercompression_scheme reports which). Inter-level padding is
+// allowed (per-level ranges address the data verbatim).
+//
+// RETURN CODES (TC_* table, texcomp_common.h): 0 = success; 1 = bad args;
+// 2 = format outside the pinned table; 3 = the format's family feature bit
+// absent from the adapter/device mask; 4 = geometry (level-0 not block-
+// multiple / no uploadable level); 5 = size/range (length mismatch, OOR,
+// overflow); 6 = GPU resource failure (the gated encode window was dirty -
+// released, never submitted); 7 = staging allocation failure. Fail-closed
+// (D8): every refusal returns a code; nothing traps.
+extern service NiubeeTexComp {
+    /// Compressed-format family feature bitmask: bit0 (1) = BC, bit1 (2) =
+    /// ETC2, bit2 (4) = ASTC. Cached at device creation from the ADAPTER's
+    /// reported families (O-10a: a v29 device created without requested
+    /// features reports zero - the query reads the adapter, and the hosts
+    /// request exactly the supported families at device creation so the
+    /// device can CREATE compressed textures). 0 = none known / no adapter
+    /// yet (fail-closed).
+    fn nh3d_query_compressed_features() -> i32 = "nh3d_query_compressed_features"
+    /// Standalone compressed-upload PROBE: creates the texture (mipLevelCount
+    /// = the uploadable block-multiple PREFIX of the chain), stages + copies
+    /// every level through the GATED encode window (a dirty window is
+    /// released and refused closed - never submitted), polls, then RELEASES
+    /// the texture (proves the GPU path for this format on this machine;
+    /// consumption goes through the slot sibling below). Returns a TC_* code.
+    fn nh3d_upload_compressed_3d(fmt: i32, @ptr px: [u8], px_len: u64,
+                                 w: i32, h: i32, nlevels: i32,
+                                 @ptr lvl_off: [u64], off_n: u64,
+                                 @ptr lvl_len: [u64], len_n: u64) -> i32 = "nh3d_upload_compressed_3d"
+    /// The SLOT-LANE compressed setter (per-kind sibling of
+    /// nh3d_set_slot_texture_mips_3d whose texture carries COMPRESSED blocks
+    /// instead of RGBA8). KIND mirrors the runtime GLTF_SLOT_* numbering
+    /// EXACTLY (0 = MR, 1 = NRM, 2 = OCC, 3 = EMI). LIFECYCLE: rollback-safe
+    /// (the old state survives any failure byte-identically; a stale view can
+    /// never survive into a draw). The part-13 slot sampler pair applies as
+    /// usual (compressed textures sample through the same texture_2d
+    /// machinery). Returns a TC_* code (0 = success).
+    fn nh3d_set_slot_texture_compressed_3d(kind: i32, fmt: i32, @ptr px: [u8], px_len: u64,
+                                           w: i32, h: i32, nlevels: i32,
+                                           @ptr lvl_off: [u64], off_n: u64,
+                                           @ptr lvl_len: [u64], len_n: u64) -> i32 = "nh3d_set_slot_texture_compressed_3d"
+}

@@ -560,3 +560,40 @@ test "ktx2zstd: ZSTD refusals (bad magic / truncated / zero-len / ulen lie / SGD
 test "ktx2zstd: option view Some on zstd fixtures, None on zstd refusals" {
     assert ktx2tz_case_option()
 }
+
+// ---- D5 CPU-lane verdict declarations - arc 3 wave W2 ----
+// The verdict is MAGIC-based (lane policy), not validity-based: a truncated
+// container with an intact identifier still gets the skip code (the parser
+// independently refuses it with its own error code - the two legs agree on
+// WHAT the bytes are, and disagree by design on whether they are usable).
+
+fn ktx2t_case_cpu_lane() -> bool {
+    // A valid generated fixture: skip verdict AND parser acceptance agree.
+    if ktx2_cpu_lane_verdict(KTX2T_BC7_8X8_4LVL_FILE) != KTX2_CPU_LANE_SKIPPED { return false }
+    let img = ktx2_decode(KTX2T_BC7_8X8_4LVL_FILE)
+    if !img.ok { return false }
+    // Bare 12-byte identifier: skip verdict (magic sniffing only).
+    let ident_only: [u8; 12] = [0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8, 0x30u8, 0xBBu8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    if ktx2_cpu_lane_verdict(ident_only) != KTX2_CPU_LANE_SKIPPED { return false }
+    // Truncated container with intact magic: STILL a skip verdict (the
+    // parser refuses it separately - KTX2T_RJ_SHORT_HEADER_CODE).
+    if ktx2_cpu_lane_verdict(KTX2T_RJ_SHORT_HEADER) != KTX2_CPU_LANE_SKIPPED { return false }
+    // Non-KTX2 payloads: 0 (they ride the existing decode stack).
+    if ktx2_cpu_lane_verdict(KTX2T_RJ_BAD_MAGIC) != 0u64 { return false }
+    let png_magic: [u8; 12] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x0Du8]
+    if ktx2_cpu_lane_verdict(png_magic) != 0u64 { return false }
+    // One corrupted magic byte: 0.
+    let bad_last: [u8; 12] = [0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8, 0x30u8, 0xBBu8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Bu8]
+    if ktx2_cpu_lane_verdict(bad_last) != 0u64 { return false }
+    // Short inputs can never carry the identifier: 0 (fail-closed).
+    if ktx2_cpu_lane_verdict(KTX2T_RJ_EMPTY) != 0u64 { return false }
+    // Determinism: same input -> same verdict (pure, no state).
+    if ktx2_cpu_lane_verdict(KTX2T_BC7_8X8_4LVL_FILE) != ktx2_cpu_lane_verdict(KTX2T_BC7_8X8_4LVL_FILE) { return false }
+    // The skip code sits outside the parse-error table (no collision).
+    if KTX2_CPU_LANE_SKIPPED <= KTX2_E_ZSTD { return false }
+    return true
+}
+
+test "ktx2: D5 CPU-lane verdict - KTX2 sources refuse with the recorded skip code" {
+    assert ktx2t_case_cpu_lane()
+}

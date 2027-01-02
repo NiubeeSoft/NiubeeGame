@@ -2,6 +2,9 @@
 #define NIUBEE_RENDER3D_COMMON_H
 
 #include <webgpu/webgpu.h>
+#include "texcomp_common.h" // GPU texture compression arc 3 wave W2: the TC_*
+// code table + PURE validation core shared with the compressed-texture seam
+// below (wgpu-free header; the audio_common D8 precedent keeps it CI-safe).
 
 // ---- Arc C (user-editable shaders): engine-wide uncaptured-error surface ----
 // wgpu-native v29 routes uncaptured errors through TWO paths (Phase-0 probe,
@@ -1915,6 +1918,64 @@ int nh3d_upload_atlas_chain(const Nh3dHost *h, const uint8_t *px, uint64_t px_le
 // 0 on success, 1 on refusal/failure. Single-threaded-main assumption.
 int nh3d_set_slot_texture_chain(const Nh3dHost *h, int kind, const uint8_t *px, uint64_t px_len,
                                 uint32_t w, uint32_t hgt, uint32_t nlevels);
+
+// ---- GPU texture compression arc 3 wave W2: the COMPRESSED-TEXTURE seam ---
+// (r223 design spec section 6.3). Additive surface; the uncompressed upload
+// paths above are NOT modified (neutrality by construction). The PURE
+// validation + planning core lives in texcomp_common.c (wgpu-free, headless-
+// CI-testable - the audio_common D8 precedent); these entries are the GPU
+// orchestration that consumes its plan. Full rationale + the probe-pinned
+// platform rules (device feature requests, the 256-byte bytesPerRow rule for
+// compressed copies, block-multiple extents, the dirty-window gate) are
+// documented at the implementation section in render3d_common.c and in
+// texcomp_common.h's header note.
+
+/// Called by each native host AT DEVICE CREATION (right after adapter
+/// acquisition, BEFORE wgpuAdapterRequestDevice): stores the adapter handle,
+/// queries the three D1 family bits via wgpuAdapterHasFeature (O-10a: a v29
+/// device created WITHOUT requested features reports ZERO device features
+/// even when the adapter supports them), caches the bitmask for
+/// nh3d_query_compressed_features, and fills out[] (capacity 3) with the
+/// family enum values the adapter SUPPORTS so the host requests exactly
+/// those in the device descriptor's requiredFeatures (this vendored v29
+/// header types that field as WGPUFeatureName const * - an ENUM ARRAY).
+/// Returns the count of supported families (0 = request nothing = today's
+/// behavior; an adapter lacking ETC2/ASTC keeps device creation identical).
+uint32_t nh3d_compressed_feature_request(WGPUAdapter adapter, WGPUFeatureName *out);
+
+/// The FFI-visible feature query: the cached family bitmask (bit0 TC_FEAT_BC,
+/// bit1 TC_FEAT_ETC2, bit2 TC_FEAT_ASTC). 0 = none known / no adapter yet
+/// (fail-closed). Defined in render3d_common.c (no host state needed) - one
+/// definition serves all three platform links.
+int nh3d_query_compressed_features(void);
+
+/// The upload core: validates via texcomp_validate (table + feature gate +
+/// geometry + prefix + exact sizes + ranges - ALL before any GPU work), then
+/// runs the GATED encode window (error-gen snapshot before texture creation,
+/// check after command-buffer finish BEFORE submit - a dirty window is
+/// released and refused closed with TC_E_GPU, never submitted: submitting it
+/// is the Path-B abort class, probe-pinned). On success *out_tex/*out_view
+/// hold the new texture/view (the CALLER owns releasing them on a later
+/// failure - the nh3d_upload_atlas_chain ownership contract verbatim); on
+/// ANY refusal both are untouched. Returns a TC_* code (0 = success).
+int nh3d_upload_compressed(const Nh3dHost *h, uint32_t vk_format,
+                           const uint8_t *px, uint64_t px_len,
+                           uint32_t w, uint32_t hgt, uint32_t nlevels,
+                           const uint64_t *lvl_off, const uint64_t *lvl_len,
+                           WGPUTexture *out_tex, WGPUTextureView *out_view);
+
+/// The SLOT-LANE sibling of nh3d_set_slot_texture_chain for compressed
+/// sources: same KIND encoding (0 = MR, 1 = NRM, 2 = OCC, 3 = EMI), same
+/// lifecycle VERBATIM (build FIRST -> swap the kind's view global -> rebuild
+/// every live capturing group through the GATED helper -> install -> release
+/// the replaced USER texture/view; on ANY failure the globals restore and the
+/// OLD state survives byte-identically). Upload core reuse (no second chain
+/// implementation - the R156 discipline extends). Returns a TC_* code
+/// (0 = success, 1 = refusal/failure). Single-threaded-main assumption.
+int nh3d_set_slot_texture_compressed(const Nh3dHost *h, int kind, uint32_t vk_format,
+                                     const uint8_t *px, uint64_t px_len,
+                                     uint32_t w, uint32_t hgt, uint32_t nlevels,
+                                     const uint64_t *lvl_off, const uint64_t *lvl_len);
 
 // ---- Arc C part 12: GPU TANGENT CONSUMPTION (NRM normal mapping) -----------
 // The import arc's top follow-up closed: "GPU tangent consumption - host

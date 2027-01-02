@@ -34,8 +34,11 @@ blood build demo.three.main --dev --target aarch64-linux-android --emit ir -o "$
 # compile+link-validates them too (same pinned NDK as the apk pipeline).
 "$CLANG" -std=c11 -Wall -Wextra -Werror -c "$DIR/packages/niubee.host/audio_common.c" -I "$DIR/packages/niubee.host" -o "$TMP/ac.o"
 "$CLANG" -std=c11 -Wall -Wextra -Werror -c "$DIR/packages/niubee.host/audio_aaudio.c" -I "$DIR/packages/niubee.host" -o "$TMP/aa.o"
+# arc 3 wave W2: the compressed-texture validation TU (wgpu-free) — render3d_common.c's
+# nh3d_upload_compressed calls texcomp_validate, so compile+link it here too.
+"$CLANG" -std=c11 -Wall -Wextra -Werror -c "$DIR/packages/niubee.host/texcomp_common.c" -I "$DIR/packages/niubee.host" -o "$TMP/tc.o"
 # Bionic has no separate pthread library; vulkan/dl/m/aaudio come from the sysroot.
-"$CLANG" -shared -o "$TMP/spike-android.so" "$TMP"/ir/*.ll "$TMP/hl.o" "$TMP/rc.o" "$TMP/ac.o" "$TMP/aa.o" \
+"$CLANG" -shared -o "$TMP/spike-android.so" "$TMP"/ir/*.ll "$TMP/hl.o" "$TMP/rc.o" "$TMP/ac.o" "$TMP/aa.o" "$TMP/tc.o" \
     -L "$V/lib" -lwgpu_native -ldl -lvulkan -lm -laaudio
 file "$TMP/spike-android.so"
 cp "$TMP/spike-android.so" "${ANDROID_SPIKE_OUT:-/tmp/spike-android.so}"
