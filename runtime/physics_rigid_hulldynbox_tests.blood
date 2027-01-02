@@ -1,0 +1,558 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Wired-lane witnesses for contact-kind 24 (dynamic HULL vs dynamic BOX -
+// the 3D-physics pivot W4 SECOND wave): the SECOND DYNAMIC-DYNAMIC hull lane
+// (BOTH bodies dynamic => full solver coupling), wiring the full-SAT kernel
+// hull_vs_box_contact (convex_hull_contact.blood - the R190-era single-point
+// MTV; its first STATIC-side consumer was kind 12) as its first DYNAMIC-
+// DYNAMIC solver consumer. The kernel's own oracles live in
+// convex_hull_box_contact_tests.blood; this file pins the DISPATCH wiring end
+// to end (the kind-23 wired-witness pattern) PLUS the shared-predicate
+// admissions this lane extended (island union, island-granular wake, two-
+// sided position push, cache sleeper decodes, B9 purge/remap body-partner
+// disjuncts, rb_pair_touches adjacency mirror). Coverage:
+//   - MOMENTUM EXCHANGE (W1): a zero-g head-on hull-vs-box collision
+//     conserves total momentum element-wise and splits toward the analytic
+//     equal-mass e=0.8 1D solution within band - the two-sided solver
+//     coupling's signature (impossible under one-side-static routing); zero
+//     torque on the axial normal; the pair separates and the contact ends.
+//   - GRAVITY STACK (W2): a box dropped onto a hull body resting on the
+//     ground rests ON IT (the game-visible dynamic-dynamic slice); the hull
+//     stays put; both sleep.
+//   - BUILD-LANE INSPECTION (W3): the direct rb_build_contacts contract in
+//     BOTH argument orders - the ROLE-DEPENDENT n-FLIP (hull = body a =>
+//     flipped; hull = body b => UNFLIPPED kernel n, the kind-9/6/23 pattern;
+//     a wrong flip gives inverted normals -> wrong bounce/rest, the house
+//     trap class), pen > 0, the fid band j*1024+k, the feat pack, and the
+//     anchor ON THE HULL'S surface (the argument-order discriminator).
+//   - NEUTRALITY / SCOPE RETENTION (W4): coincident hull+hull pairs STILL
+//     pass through bit-identically to their single-body control (the W2 skip
+//     gate's retained face - the hull-hull dynamic rung is later); a distant
+//     hull+box pair builds NO kind-24 contact and both trajectories stay
+//     bit-identical to their controls (the CCD min-feature budget derivation
+//     pinned).
+//   - DETERMINISM (W5): double-run element-wise identity + mid-contact
+//     snapshot round-trip continuing identically.
+//   - WAKE THROUGH THE EDGE (W6): a sleeping hull on the ground is woken by
+//     a fired box through the kind-24 edge (the wake pass's source set admits
+//     24; island-granular wake extended to the second dynamic-dynamic hull
+//     lane).
+//   - WARM CACHE + PURGE (W7): kind-24 records enter the cache mid-settle,
+//     decode to the dynamic-pair fid band, and DROP on removal of EITHER
+//     partner body (the B9 purge's body-partner disjuncts).
+//   - CCD NO-TUNNEL (W8): a fast box fired at a heavy floating hull does not
+//     tunnel (the per-body sweep/min-feature lanes carry the hull shape from
+//     part 68 W2; substeps re-run the build lane, so kind-24 contacts ride
+//     CCD substepping for free - NO kind-24-wave CCD edit).
+//   - CONTAINMENT EJECTION (W9): a box spawned INSIDE the hull takes the
+//     SAT kernel's minimum-penetration-axis escape (the MTV pushes the box
+//     out along the shallowest axis) and the position pass ejects the pair to
+//     separation.
+// DOCUMENTED limits carried over (not wiring defects): the single-point
+// friction anchor torque class (R199 observation 1, the kinds 12/13/15/16/23
+// family) and the O(F_hull) per-candidate-pair transform cost gated by the
+// broadphase. Hull-vs-dynamic CAPSULE is the remaining follow-up kernel-swap
+// wave (its kernel READS the face-plane distances d, so it must replicate the
+// kind-23 d-translation contract); hull-vs-hull DYNAMIC pairs are a later
+// rung (W6+).
+// ============================================================================
+
+const Rhb_DT: f32 = 1.0f32 / 60.0f32
+
+fn rhb_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn rhb_grav() -> Vec3 {
+    return v3(0.0f32, -9.8f32, 0.0f32)
+}
+
+fn rhb_zero_g() -> Vec3 {
+    return v3(0.0f32, 0.0f32, 0.0f32)
+}
+
+const Rhb_FACE_ZERO: HullFace = HullFace {
+    n: v3(0.0f32, 0.0f32, 0.0f32),
+    d: 0.0f32,
+    ia: 0u64,
+    ib: 0u64,
+    ic: 0u64,
+}
+
+const Rhb_HULL_ZERO: ConvexHull = ConvexHull {
+    pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+    pt_n: 0u64,
+    faces: [Rhb_FACE_ZERO; 512],
+    face_n: 0u64,
+}
+
+/// Unit-cube hull via the IMPORT seam (the production record shape; the
+/// hulldyn suite's rhd_cube_hull parity - bottom vertex at pos.y - 1).
+fn rhb_cube_hull() -> ConvexHull {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let ho = hull_of_mesh(m)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return Rhb_HULL_ZERO
+}
+
+test "rigid hulldynbox W1: zero-g head-on momentum exchange - total momentum conserved, analytic equal-mass split band, zero torque, separation (the two-sided coupling's signature)" {
+    // Hull cube (half 1, mass 1) at z = -2.5 moving +z at 3; box (half 0.5,
+    // mass 1) at the origin at rest. The hull's +z face sits at z = -1.5,
+    // the box's -z face at z = -0.5 -> a 1.0 gap closes at 3 m/s (~20 steps).
+    // Equal masses, e_pair = 0.8: the analytic 1D split is hull +0.3 / box
+    // +2.7 (momentum 3 conserved).
+    let w = rigid_world_new()
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 0.0f32, -2.5f32), rhb_cube_hull(), 1.0f32, 0.8f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.8f32, 0.0f32, 1.0f32)
+    let b0 = w.bodies[0]
+    b0.lin_vel = v3(0.0f32, 0.0f32, 3.0f32)
+    w.bodies[0] = b0
+    let t = 0u64
+    while t < 60u64 {
+        rigid_step(mut w, Rhb_DT, rhb_zero_g())
+        t = t + 1u64
+    }
+    let bh = w.bodies[0]
+    let bb = w.bodies[1]
+    // Total z-momentum conserved (the equal-and-opposite impulse + position
+    // corrections; the tight band carries the f32 residual class).
+    let p_after = bb.lin_vel.z * bb.mass + bh.lin_vel.z * bh.mass
+    assert rhb_close(p_after, 3.0f32, 1.0e-4f32)
+    // Analytic equal-mass e = 0.8 split bands (the block solver converges to
+    // the constraint; the bands carry the iteration residual).
+    assert bh.lin_vel.z > 0.2f32 && bh.lin_vel.z < 0.45f32
+    assert bb.lin_vel.z > 2.4f32 && bb.lin_vel.z < 3.0f32
+    // Head-on axial normal + centered anchor -> zero torque (the r parallel
+    // to n class).
+    assert rhb_close(bh.ang_vel.x, 0.0f32, 1.0e-5f32) && rhb_close(bh.ang_vel.y, 0.0f32, 1.0e-5f32) && rhb_close(bh.ang_vel.z, 0.0f32, 1.0e-5f32)
+    assert rhb_close(bb.ang_vel.x, 0.0f32, 1.0e-5f32) && rhb_close(bb.ang_vel.y, 0.0f32, 1.0e-5f32) && rhb_close(bb.ang_vel.z, 0.0f32, 1.0e-5f32)
+    // Separation: the box outruns the hull and the contact ENDS (zero-g
+    // drift never re-closes).
+    assert bb.pos.z > bh.pos.z
+    assert w.last_contacts == 0u64
+}
+
+test "rigid hulldynbox W2: gravity stack - a box dropped onto a hull body resting on the ground rests ON IT, the hull stays put, both sleep (game-visible dynamic-dynamic coupling)" {
+    // The hull rests flat on the ground (the kind-14 stable face); the box
+    // drops CENTERED onto its top face and RESTS ON IT - the dynamic-dynamic
+    // STACK (the hull supports a dynamic body through the solver). The heavy
+    // hull (mass 4 vs 1) absorbs the reaction without displacing; the
+    // centered drop keeps the stack torque-free (flat face-on-face landing).
+    // MEASURED bands below.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_friction = 0.5f32
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhb_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, Rhb_DT, rhb_grav())
+        t = t + 1u64
+    }
+    let bh = w.bodies[0]
+    let bb = w.bodies[1]
+    // The hull STAYED on the ground (the rest band; the heavy hull supports
+    // the box through the kind-24 contact without displacing).
+    assert bh.pos.y > 0.9f32 && bh.pos.y < 1.1f32
+    // The box RESTS ON THE HULL'S TOP FACE (the dynamic-dynamic stack: hull
+    // top ~1.99 + box half-extent 0.5 - slop band; the centered drop column
+    // holds - the flat face-on-face landing sits torque-free).
+    assert bb.pos.y > 2.4f32 && bb.pos.y < 2.55f32
+    let dx = bb.pos.x
+    assert (dx > -0.15f32) && (dx < 0.15f32)
+    // Both asleep (the settle-to-frozen-sleep story extends to the lane; the
+    // island couples hull+box into ONE sleep unit).
+    assert bh.sleeping && bb.sleeping
+}
+
+test "rigid hulldynbox W3: build-lane inspection - kind 24 fills the single-point shape in BOTH argument orders with the ROLE-DEPENDENT n-FLIP, the j*1024+k fid band, the feat pack, and the hull-surface anchor" {
+    // Geometry (the OUTSIDE path): hull cube (half 1) at (0, 2, 0); box
+    // (half 0.5) at (0, 0.8, 0) - the box center is 0.2 BELOW the hull's
+    // bottom face (y = 1.0); the box's top (y = 1.3) overlaps the hull's
+    // bottom by 0.3 -> pen 0.3, winning axis the hull's -y face normal,
+    // closest point (0, 1, 0) ON THE HULL'S SURFACE.
+    // CASE A: hull = body a (added first). The kernel's n runs hull->box
+    // = -y; the FLIP (the kind-15 convention) makes cn = +y = FROM the
+    // partner TOWARD body a. The UNFLIPPED kernel n would read -y and invert
+    // the position pass - the kind-15 trap class.
+    let wa = rigid_world_new()
+    assert rigid_add_hull(mut wa, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhb_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut wa, 2u64, v3(0.0f32, 0.8f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let cs_a = Vec.new<RbContact>()
+    rb_build_contacts(mut wa, mut cs_a, rhb_zero_g())
+    let found_a = false
+    let ci = 0u64
+    while ci < cs_a.len() {
+        let c = cs_a[ci]
+        if c.kind == RB_KIND_HULL_DYN_BOX {
+            found_a = true
+            assert c.a == 0u64 && c.b == 1u64
+            assert c.s == 0u64
+            // The dynamic-pair fid band (j*1024+k; disjoint by kind from the
+            // other dynamic kinds - the cache matches (fid, kind)).
+            assert c.fid == 1u64
+            // Single-point manifold (the kernel's v1 contract).
+            assert c.n_pts == 1u64
+            // FLIPPED normal: FROM the box (partner) TOWARD the hull (body
+            // a) = +y.
+            assert c.n.y > 0.99f32
+            assert std.f32.abs(c.n.x) < 1.0e-5f32
+            assert std.f32.abs(c.n.z) < 1.0e-5f32
+            // Strict penetration + the depth lane agrees.
+            assert c.pen > 0.0f32
+            assert rhb_close(c.pen, c.pens[0], 1.0e-6f32)
+            // The anchor sits ON THE HULL'S surface (the closest point
+            // (0, 1, 0)): the argument-order discriminator - a box-first call
+            // without the role map would anchor elsewhere.
+            let ra = v3_sub(c.pts[0], wa.bodies[0].pos)
+            assert rhb_close(v3_len(ra), 1.0f32, 1.0e-4f32)
+            assert rhb_close(c.pts[0].y, 1.0f32, 1.0e-4f32)
+            // Feat slot 0 rides the kernel's packed winning-axis identity
+            // ((class << 20) | sub: class 0 hull face / 1 box axis / 2 edge-
+            // cross); slots 1-3 carry the sentinel.
+            assert c.feat[0] != RB_FEAT_NONE
+            assert c.feat[1] == RB_FEAT_NONE && c.feat[2] == RB_FEAT_NONE && c.feat[3] == RB_FEAT_NONE
+            let cls = c.feat[0] >> 20u32
+            assert cls < 3u32
+            // pa0/pb0 carry BOTH body positions (the position pass reads them
+            // for dyn-partner kinds).
+            assert c.pa0.x == wa.bodies[0].pos.x && c.pa0.y == wa.bodies[0].pos.y && c.pa0.z == wa.bodies[0].pos.z
+            assert c.pb0.x == wa.bodies[1].pos.x && c.pb0.y == wa.bodies[1].pos.y && c.pb0.z == wa.bodies[1].pos.z
+        }
+        ci = ci + 1u64
+    }
+    assert found_a
+    // CASE B: box = body a (added first), hull = body b. The kernel's n
+    // (hull->box = -y) ALREADY runs partner->body-a: NO flip (the kind-9/6/23
+    // pattern - a blanket flip here would invert the normal, the mirror image
+    // of the case-A trap).
+    let wb = rigid_world_new()
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 0.8f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_hull(mut wb, 2u64, v3(0.0f32, 2.0f32, 0.0f32), rhb_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let cs_b = Vec.new<RbContact>()
+    rb_build_contacts(mut wb, mut cs_b, rhb_zero_g())
+    let found_b = false
+    let cj = 0u64
+    while cj < cs_b.len() {
+        let c = cs_b[cj]
+        if c.kind == RB_KIND_HULL_DYN_BOX {
+            found_b = true
+            assert c.a == 0u64 && c.b == 1u64
+            assert c.fid == 1u64
+            // UNFLIPPED kernel n: FROM the hull (partner) TOWARD the box
+            // (body a) = -y.
+            assert c.n.y < -0.99f32
+            assert std.f32.abs(c.n.x) < 1.0e-5f32
+            assert std.f32.abs(c.n.z) < 1.0e-5f32
+            assert c.pen > 0.0f32
+            // The anchor STILL sits on the HULL's surface (the kernel's
+            // hull-side anchor is role-independent).
+            let rb = v3_sub(c.pts[0], wb.bodies[1].pos)
+            assert rhb_close(v3_len(rb), 1.0f32, 1.0e-4f32)
+        }
+        cj = cj + 1u64
+    }
+    assert found_b
+}
+
+test "rigid hulldynbox W4: neutrality / scope retention - coincident hull+hull pairs STILL pass through bit-identically (the W2 skip gate's retained face); a distant hull+box pair builds no kind-24 contact and both trajectories stay bit-identical to their controls" {
+    // (a) COINCIDENT hull+hull: the hull-hull dynamic face stays pass-through
+    // (the later W6+ rung) - each hull follows its own trajectory BIT-
+    // identically to the single-hull control. The CCD derivation holds: both
+    // hulls' min feature is 2.0 (cube hull min_extent), so the scene budget
+    // is IDENTICAL across the pair world and the control -> identical substep
+    // counts -> bit identity.
+    let wahh = rigid_world_new()
+    rigid_set_ground(mut wahh, 0.0f32)
+    assert rigid_add_hull(mut wahh, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhb_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hull(mut wahh, 2u64, v3(0.0f32, 2.0f32, 0.0f32), rhb_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let wac_h = rigid_world_new()
+    rigid_set_ground(mut wac_h, 0.0f32)
+    assert rigid_add_hull(mut wac_h, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhb_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // (b) DISTANT hull+box: no kind-24 contact; both trajectories bit-
+    // identical to their controls (the box control's min feature is 1.0 =
+    // the pair world's scene min [hull 2.0, box 1.0]; the hull's sweep stays
+    // under the pair world's 0.5 budget - max sweep (19.6 + 9.8/60)/60 ~ 0.33
+    // over 120 steps - so the substep counts match too).
+    let wds = rigid_world_new()
+    rigid_set_ground(mut wds, 0.0f32)
+    assert rigid_add_hull(mut wds, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhb_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut wds, 2u64, v3(8.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let wds_b = rigid_world_new()
+    rigid_set_ground(mut wds_b, 0.0f32)
+    assert rigid_add_box(mut wds_b, 2u64, v3(8.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let wds_h = rigid_world_new()
+    rigid_set_ground(mut wds_h, 0.0f32)
+    assert rigid_add_hull(mut wds_h, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhb_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut wahh, Rhb_DT, rhb_grav())
+        rigid_step(mut wac_h, Rhb_DT, rhb_grav())
+        rigid_step(mut wds, Rhb_DT, rhb_grav())
+        rigid_step(mut wds_b, Rhb_DT, rhb_grav())
+        rigid_step(mut wds_h, Rhb_DT, rhb_grav())
+        t = t + 1u64
+    }
+    // (a) bit identity vs the single-hull control (BOTH hulls).
+    let h0 = wahh.bodies[0]
+    let h0c = wac_h.bodies[0]
+    assert h0.pos.x == h0c.pos.x && h0.pos.y == h0c.pos.y && h0.pos.z == h0c.pos.z
+    assert h0.lin_vel.x == h0c.lin_vel.x && h0.lin_vel.y == h0c.lin_vel.y && h0.lin_vel.z == h0c.lin_vel.z
+    let h1 = wahh.bodies[1]
+    assert h1.pos.x == h0c.pos.x && h1.pos.y == h0c.pos.y && h1.pos.z == h0c.pos.z
+    assert h1.lin_vel.x == h0c.lin_vel.x && h1.lin_vel.y == h0c.lin_vel.y && h1.lin_vel.z == h0c.lin_vel.z
+    // (b) bit identity vs the controls + NO kind-24 contact in the pair world.
+    let ds = wds.bodies[1]
+    let dsc = wds_b.bodies[0]
+    assert ds.pos.x == dsc.pos.x && ds.pos.y == dsc.pos.y && ds.pos.z == dsc.pos.z
+    assert ds.lin_vel.x == dsc.lin_vel.x && ds.lin_vel.y == dsc.lin_vel.y && ds.lin_vel.z == dsc.lin_vel.z
+    let dh = wds.bodies[0]
+    let dhc = wds_h.bodies[0]
+    assert dh.pos.x == dhc.pos.x && dh.pos.y == dhc.pos.y && dh.pos.z == dhc.pos.z
+    assert dh.lin_vel.x == dhc.lin_vel.x && dh.lin_vel.y == dhc.lin_vel.y && dh.lin_vel.z == dhc.lin_vel.z
+    let cs_d = Vec.new<RbContact>()
+    rb_build_contacts(mut wds, mut cs_d, rhb_zero_g())
+    let ci = 0u64
+    while ci < cs_d.len() {
+        assert cs_d[ci].kind != RB_KIND_HULL_DYN_BOX
+        ci = ci + 1u64
+    }
+}
+
+test "rigid hulldynbox W5: determinism - double-run element-wise identity + mid-contact snapshot round-trip" {
+    // Double-run: two identical stack worlds stepped 300 steps stay equal
+    // (the kind-24 build + the cache lanes ride deterministically).
+    let wa = rigid_world_new()
+    rigid_set_ground(mut wa, 0.0f32)
+    wa.static_friction = 0.5f32
+    assert rigid_add_hull(mut wa, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhb_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut wa, 2u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let wb = rigid_world_new()
+    rigid_set_ground(mut wb, 0.0f32)
+    wb.static_friction = 0.5f32
+    assert rigid_add_hull(mut wb, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhb_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut wb, 2u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, Rhb_DT, rhb_grav())
+        rigid_step(mut wb, Rhb_DT, rhb_grav())
+        t = t + 1u64
+    }
+    assert rigid_states_equal(wa, wb)
+    // Snapshot round-trip: snapshot at step 22 (mid-contact regime - the box
+    // strikes the hull's top face after falling), restore into a FRESH world,
+    // continue both to 300 - they must stay equal (the hull_dyn + cache lanes
+    // carry element-wise through the snapshot).
+    let wc = rigid_world_new()
+    rigid_set_ground(mut wc, 0.0f32)
+    wc.static_friction = 0.5f32
+    assert rigid_add_hull(mut wc, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhb_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut wc, 2u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 22u64 {
+        rigid_step(mut wc, Rhb_DT, rhb_grav())
+        t2 = t2 + 1u64
+    }
+    let snap = rigid_snapshot(wc)
+    let wd = rigid_world_new()
+    rigid_restore(mut wd, snap)
+    assert rigid_states_equal(wd, wc)
+    let t3 = 22u64
+    while t3 < 300u64 {
+        rigid_step(mut wc, Rhb_DT, rhb_grav())
+        rigid_step(mut wd, Rhb_DT, rhb_grav())
+        t3 = t3 + 1u64
+    }
+    assert rigid_states_equal(wc, wd)
+}
+
+test "rigid hulldynbox W6: wake through the edge - a fired box wakes a sleeping hull through the kind-24 contact (the wake pass's source set admits 24)" {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_friction = 0.5f32
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhb_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(-3.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    // Settle: the hull falls, rests on the ground, and sleeps (the box waits
+    // far away, inert).
+    let t = 0u64
+    let hull_asleep = false
+    while t < 300u64 {
+        rigid_step(mut w, Rhb_DT, rhb_grav())
+        if w.bodies[0].sleeping { hull_asleep = true }
+        t = t + 1u64
+    }
+    assert hull_asleep
+    assert w.bodies[0].sleeping
+    // Fire the box at the sleeping hull (+x, 5 m/s -> impulse 5 on the mass-1
+    // box). The IMPULSE API is load-bearing here: the box fell ASLEEP during
+    // the settle loop, and a sleeping body SKIPS INTEGRATION - a direct
+    // lin_vel write would never move it (the impulse is wake source 1 and
+    // restores the drive). Contact range: the hull's -x face sits at x = -1;
+    // the box touches at center x = -1.5 -> ~18 steps of travel from x = -3.
+    assert rigid_apply_impulse(mut w, 2u64, v3(5.0f32, 0.0f32, 0.0f32))
+    let t2 = 0u64
+    let woke = false
+    while t2 < 60u64 {
+        rigid_step(mut w, Rhb_DT, rhb_grav())
+        if !w.bodies[0].sleeping { woke = true }
+        t2 = t2 + 1u64
+    }
+    // The kind-24 edge fired the wake pass (the box was an active source:
+    // awake at step start + persistent speed above the thresholds).
+    assert woke
+    // Momentum transferred: the struck hull MOVED (+x) - the two-sided
+    // coupling's observable (a one-side-static routing would leave the hull
+    // bit-frozen against the frozen-obstacle box).
+    assert w.bodies[0].pos.x > 0.0f32
+}
+
+test "rigid hulldynbox W7: warm cache + purge - kind-24 records enter the cache mid-settle, decode to the dynamic-pair fid band, and DROP on removal of EITHER partner body (the B9 purge's body-partner disjuncts)" {
+    // The stack scenario: the box strikes the hull's top face; the cache
+    // ADMITS kind-24 records like every other kinds>2 lane (the generic
+    // admission - no kind-24-wave seed/store edit).
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_friction = 0.5f32
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhb_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    // INSPECT IN THE AWAKE WINDOW: the box strikes the hull's top face after
+    // falling; the heavy hull (mass 4) then settles toward sleep, and the B14
+    // sleeper invariant DROPS every record touching a sleeper. Step 22 pins
+    // the record inside the awake window (the step-26 empty-cache observation
+    // is the sleeper invariant working THROUGH the kind-24 lane's generic
+    // a-side check, not a kind-24 defect).
+    let t = 0u64
+    while t < 22u64 {
+        rigid_step(mut w, Rhb_DT, rhb_grav())
+        t = t + 1u64
+    }
+    // Kind-24 records exist and decode to the dynamic-pair band (ai < 2
+    // bodies, pc < 64 partner codes).
+    let saw24 = false
+    let ci = 0u64
+    while ci < w.cache.len() {
+        let rec = w.cache[ci]
+        if rec.kind == RB_KIND_HULL_DYN_BOX {
+            saw24 = true
+            let ai = rec.fid / 1024u64
+            let pc = rec.fid % 1024u64
+            assert ai < 2u64 && pc < 64u64
+        }
+        ci = ci + 1u64
+    }
+    assert saw24
+    // Removing the BOX (index 1) drops the kind-24 records on the PARTNER side
+    // (pc == ri; the purge's body-partner disjunct - without it a stale
+    // kind-24 record would survive). The hull's kind-14 ground record
+    // (pc = 254) survives untouched.
+    assert rigid_remove_body(mut w, 2u64)
+    let ci2 = 0u64
+    let ground_seen = false
+    while ci2 < w.cache.len() {
+        let rec = w.cache[ci2]
+        assert rec.kind != RB_KIND_HULL_DYN_BOX
+        if rec.kind == RB_KIND_HULL_GROUND { ground_seen = true }
+        ci2 = ci2 + 1u64
+    }
+    assert ground_seen
+    // Fresh world: removing the HULL (index 0) drops the kind-24 records on
+    // the A side (ai == ri - the generic body-side drop).
+    let w2 = rigid_world_new()
+    rigid_set_ground(mut w2, 0.0f32)
+    w2.static_friction = 0.5f32
+    assert rigid_add_hull(mut w2, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhb_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w2, 2u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 22u64 {
+        rigid_step(mut w2, Rhb_DT, rhb_grav())
+        t2 = t2 + 1u64
+    }
+    assert rigid_remove_body(mut w2, 1u64)
+    let ci3 = 0u64
+    while ci3 < w2.cache.len() {
+        assert w2.cache[ci3].kind != RB_KIND_HULL_DYN_BOX
+        ci3 = ci3 + 1u64
+    }
+}
+
+test "rigid hulldynbox W8: CCD no-tunnel - a fast box fired at a heavy floating hull does not tunnel (the per-body sweep/min-feature lanes carry the hull shape; substeps re-run the build lane - NO kind-24-wave CCD edit)" {
+    // Zero-g: the heavy hull (mass 100) floats at x = 5; the box is fired
+    // from the origin at +x 120 m/s. Derivation: per-step sweep 120/60 = 2.0;
+    // scene min feature = the box's min extent 1.0 (the hull's min_extent 2.0
+    // loses) -> budget 0.5 -> nsub = floor(2.0/0.5) + 1 = 5 > 1 (the CCD gate
+    // engages). Without substepping the box would jump the hull in one step;
+    // WITH it, each substep moves 0.4 < 0.5 and the build lane catches the
+    // overlap. The box must NOT pass through.
+    let w = rigid_world_new()
+    assert rigid_add_hull(mut w, 1u64, v3(5.0f32, 0.0f32, 0.0f32), rhb_cube_hull(), 100.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let b1 = w.bodies[1]
+    b1.lin_vel = v3(120.0f32, 0.0f32, 0.0f32)
+    w.bodies[1] = b1
+    let t = 0u64
+    while t < 30u64 {
+        rigid_step(mut w, Rhb_DT, rhb_zero_g())
+        t = t + 1u64
+    }
+    // The box did NOT tunnel: it stays TRAPPED against the hull (the e=0 pair
+    // couples and travels together; a tunneled box would jump PAST the hull's
+    // far face at hull.x + 1 + box.half = hull.x + 1.5). MEASURED: the coupled
+    // pair drifts to x ~5.56 (momentum 120 / mass 101 ~ 1.19 m/s over the
+    // post-collision ~28 steps).
+    let bb = w.bodies[1]
+    let bh = w.bodies[0]
+    assert bb.pos.x < bh.pos.x + 1.5f32
+    // The heavy hull absorbed the impact and drifted only modestly (mass 100
+    // vs 1; MEASURED ~5.56 - the inelastic coupling's shared velocity).
+    assert bh.pos.x > 4.5f32 && bh.pos.x < 5.8f32
+}
+
+test "rigid hulldynbox W9: containment ejection - a box spawned INSIDE the hull takes the SAT kernel's minimum-penetration-axis escape and the position pass ejects it to a resting contact ON TOP of the hull" {
+    // Zero-g: the hull cube (half 1) floats at the origin; a small box (half
+    // 0.25) spawns at (0, 0.5, 0) INSIDE it. The SAT kernel finds the minimum
+    // penetration axis (the +y face direction - the box's top sits 0.25 below
+    // the hull's top face, the shallowest escape) and the contact pushes the
+    // box OUT along that axis (the MTV ejection, the rb_sphere_aabb_pen
+    // degenerate precedent adapted to the box lane). The POSITION pass drives
+    // the ejection (vn0 = 0 -> zero restitution bias -> zero normal impulse);
+    // the box climbs out of the top face and SETTLES RESTING ON IT (the
+    // documented resting-contact equilibrium - the slop-band contact PERSISTS,
+    // NOT a defect, the sphere W9's pinned contract).
+    let w = rigid_world_new()
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), rhb_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, Rhb_DT, rhb_zero_g())
+        t = t + 1u64
+    }
+    let bh = w.bodies[0]
+    let bb = w.bodies[1]
+    // The box was ejected from its INSIDE spawn (y separation 0.5) to RESTING
+    // ON THE HULL'S TOP FACE: hull half-extent 1.0 + box half-extent 0.25 =
+    // 1.25 equilibrium minus the slop band (MEASURED ~1.24).
+    let dy = bb.pos.y - bh.pos.y
+    assert dy > 1.1f32 && dy < 1.4f32
+    // The escape preserved the axial alignment (the +y MTV + centered anchor
+    // -> zero torque -> the box stays over the hull's centroid).
+    assert std.f32.abs(bb.pos.x - bh.pos.x) < 0.1f32
+    assert std.f32.abs(bb.pos.z - bh.pos.z) < 0.1f32
+    // The ejection is POSITION-driven (vn0 = 0 -> zero restitution bias ->
+    // zero normal impulse): both bodies stay at EXACTLY zero velocity.
+    assert bh.lin_vel.x == 0.0f32 && bh.lin_vel.y == 0.0f32 && bh.lin_vel.z == 0.0f32
+    assert bb.lin_vel.x == 0.0f32 && bb.lin_vel.y == 0.0f32 && bb.lin_vel.z == 0.0f32
+    // The settled state's STABILITY: the y separation at step 180 (after 60
+    // more steps) is element-wise identical to step 120's (the resting-contact
+    // equilibrium, the sphere W9's pinned contract - the slop-band contact
+    // persists by design).
+    let t_mid = 0u64
+    while t_mid < 60u64 {
+        rigid_step(mut w, Rhb_DT, rhb_zero_g())
+        t_mid = t_mid + 1u64
+    }
+    let dy2 = w.bodies[1].pos.y - w.bodies[0].pos.y
+    assert dy2 == dy
+}

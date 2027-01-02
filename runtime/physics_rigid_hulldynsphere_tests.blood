@@ -258,15 +258,15 @@ test "rigid hulldynsphere W3: build-lane inspection - kind 23 fills the single-p
     assert found_b
 }
 
-test "rigid hulldynsphere W4: neutrality / scope retention - coincident hull+box and hull+hull pairs STILL pass through bit-identically (the W2 skip gate's retained faces); a distant hull+sphere pair builds no kind-23 contact and both trajectories stay bit-identical to their controls" {
-    // (a) COINCIDENT hull+box: the pair loop's hull disjunct retains the
-    // pass-through for the box face - each body follows its own trajectory
-    // BIT-identically to its single-body control. The CCD derivation holds:
-    // every body's min feature is 2.0 (cube hull min_extent = box full
-    // extent), so the scene budget is IDENTICAL across the three worlds ->
-    // identical substep counts -> bit identity (the sphere's 1.0 diameter is
-    // exactly why the W1-era coincident hull+sphere witness inverted: its
-    // scene min feature dropped 2.0 -> 1.0).
+test "rigid hulldynsphere W4: neutrality / scope retention - the coincident hull+box face INVERTED with the W4 second wave (kind 24) while the hull+hull face stays pass-through; a distant hull+sphere pair builds no kind-23 contact and both trajectories stay bit-identical to their controls" {
+    // (a) COINCIDENT hull+box (INVERTED by W4 wave 2, attribution not hiding):
+    // the pair loop's hull disjunct now builds kind 24 RB_KIND_HULL_DYN_BOX
+    // for the box face - the build lane fills a contact and BOTH bodies
+    // DIVERGE from their single-body controls (the contact acts; under the old
+    // gate they were bit-identical). This witness previously pinned the box
+    // face as RETAINED; the W4 second wave inverted it, and the negated
+    // identity is the inversion's observable. (The kind-24 end-to-end story
+    // lives in physics_rigid_hulldynbox_tests.blood.)
     let wab = rigid_world_new()
     rigid_set_ground(mut wab, 0.0f32)
     assert rigid_add_hull(mut wab, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhs_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
@@ -277,6 +277,20 @@ test "rigid hulldynsphere W4: neutrality / scope retention - coincident hull+box
     let wac_b = rigid_world_new()
     rigid_set_ground(mut wac_b, 0.0f32)
     assert rigid_add_box(mut wac_b, 2u64, v3(0.0f32, 2.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Build-lane: the coincident hull+box pair now fills a kind-24 contact
+    // (the full-SAT kernel's full-overlap MTV carries a positive depth).
+    let cs_ab = Vec.new<RbContact>()
+    rb_build_contacts(mut wab, mut cs_ab, rhs_grav())
+    let found24 = false
+    let cab = 0u64
+    while cab < cs_ab.len() {
+        if cs_ab[cab].kind == RB_KIND_HULL_DYN_BOX {
+            found24 = true
+            assert cs_ab[cab].pen > 0.0f32
+        }
+        cab = cab + 1u64
+    }
+    assert found24
     // (b) COINCIDENT hull+hull: the hull-hull dynamic face stays pass-through
     // (the later W6+ rung) - same CCD derivation (both min features 2.0).
     let wahh = rigid_world_new()
@@ -309,16 +323,17 @@ test "rigid hulldynsphere W4: neutrality / scope retention - coincident hull+box
         rigid_step(mut wds_h, RHS_DT, rhs_grav())
         t = t + 1u64
     }
-    // (a) bit identity vs the single-body controls.
+    // (a) DIVERGENCE vs the single-body controls (the kind-24 contact acted -
+    // under the old gate these were bit-identical; the negated identity is the
+    // W4-second-wave inversion's observable).
     let bh = wab.bodies[0]
     let bhc = wac_h.bodies[0]
-    assert bh.pos.x == bhc.pos.x && bh.pos.y == bhc.pos.y && bh.pos.z == bhc.pos.z
-    assert bh.lin_vel.x == bhc.lin_vel.x && bh.lin_vel.y == bhc.lin_vel.y && bh.lin_vel.z == bhc.lin_vel.z
-    assert bh.orient.x == bhc.orient.x && bh.orient.y == bhc.orient.y && bh.orient.z == bhc.orient.z && bh.orient.w == bhc.orient.w
+    let a_diverged = (bh.pos.x != bhc.pos.x) || (bh.pos.y != bhc.pos.y) || (bh.pos.z != bhc.pos.z)
+    assert a_diverged
     let bb = wab.bodies[1]
     let bbc = wac_b.bodies[0]
-    assert bb.pos.x == bbc.pos.x && bb.pos.y == bbc.pos.y && bb.pos.z == bbc.pos.z
-    assert bb.lin_vel.x == bbc.lin_vel.x && bb.lin_vel.y == bbc.lin_vel.y && bb.lin_vel.z == bbc.lin_vel.z
+    let b2_diverged = (bb.pos.x != bbc.pos.x) || (bb.pos.y != bbc.pos.y) || (bb.pos.z != bbc.pos.z)
+    assert b2_diverged
     // (b) bit identity vs the hull-only control (BOTH hulls).
     let h0 = wahh.bodies[0]
     let h0c = wac_h.bodies[0]

@@ -52,12 +52,19 @@ namespace hull.demo
 //                          full solver coupling: the hull supports the
 //                          sphere through the solver while staying put on
 //                          the ground; the heavy hull absorbs the reaction).
+//   12. hull_dyn_box      - kind 24 (the 3D-physics pivot W4 SECOND WAVE):
+//                          a dynamic BOX dropped onto a dynamic HULL body
+//                          resting on the ground RESTS ON IT - the SECOND
+//                          DYNAMIC-DYNAMIC hull lane (the hull supports the
+//                          box through the full-SAT kernel's single-point MTV
+//                          while staying put; the heavy hull absorbs the
+//                          reaction).
 // The demo CONSUMES existing runtime capability only - it adds NO physics
 // code (the separation lint's experiments->runtime direction). Hull bodies
-// here pair with statics, the ground plane, AND - since the W4 first wave -
-// dynamic SPHERE bodies (kind 23: section 11 stacks a sphere on a hull
-// body); hull-vs-box/capsule/hull DYNAMIC pairs still build no contacts (the
-// W2 skip gate's retained faces - the later kernel-swap waves).
+// here pair with statics, the ground plane, AND - since the W4 waves -
+// dynamic SPHERE bodies (kind 23: section 11) and dynamic BOX bodies (kind
+// 24: section 12); hull-vs-capsule/hull DYNAMIC pairs still build no contacts
+// (the W2 skip gate's retained faces - the later kernel-swap waves).
 // ============================================================================
 
 const HMD_DT: f32 = 1.0f32 / 60.0f32
@@ -357,6 +364,42 @@ fn hmd_run_hds(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3
     return HmdHdsWit { hull_y: bh.pos.y, sphere_y: bs.pos.y, sphere_x: bs.pos.x, hull_sleeping: bh.sleeping, sphere_sleeping: bs.sleeping }
 }
 
+/// 12. Kind-24 world: a dynamic HULL body resting on the ground + a dynamic
+/// BOX dropped CENTERED onto its top face. The W4 second wave's game-visible
+/// slice: the hull SUPPORTS the box through the kind-24 contact (the
+/// dynamic-dynamic stack) while staying put on the ground. MEASURED (the
+/// hulldynbox suite's W2 parity): hull rest ~0.99 (the kind-14 ground-rest
+/// parity), box rest ~2.49 (hull top ~1.99 + box half-extent 0.5 - slop band),
+/// both asleep.
+fn hmd_hulldynbox_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_friction = 0.5f32
+    assert niubee.runtime.rigid_add_hull(mut w, 1u64, v3d(0.0f32, 1.05f32, 0.0f32), hmd_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_box(mut w, 2u64, v3d(0.0f32, 3.0f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    return w
+}
+
+@derive(Copy) struct HmdHdbWit {
+    hull_y: f32
+    box_y: f32
+    box_x: f32
+    hull_sleeping: bool
+    box_sleeping: bool
+}
+
+/// Kind-24 runner: steps the stack scene and returns both bodies' witness.
+fn hmd_run_hdb(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> HmdHdbWit {
+    let t = 0u64
+    while t < HMD_SHAPE_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    let bh = w.bodies[0]
+    let bb = w.bodies[1]
+    return HmdHdbWit { hull_y: bh.pos.y, box_y: bb.pos.y, box_x: bb.pos.x, hull_sleeping: bh.sleeping, box_sleeping: bb.sleeping }
+}
+
 /// Shared shape runner: steps the drop and returns the rest/sleep witness.
 fn hmd_run_shape(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> HmdShapeWit {
     let t = 0u64
@@ -470,6 +513,20 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_hds = hmd_close(hds_hy, 0.99f32, 0.06f32) && hmd_close(hds_sy, 2.49f32, 0.06f32) && (hds_dx < 0.15f32) && (-hds_dx < 0.15f32) && hds_sleep
     say("[hull] hull_dyn_sphere rest_hy=${hmd_milli(hds_hy)} rest_sy=${hmd_milli(hds_sy)} sx=${hmd_milli(hds_sx)} sleep=${hds_sleep} ok=${ok_hds}\n")?
 
+    // 12. Kind-24 hull-vs-dynamic-box stack: the box RESTS on the hull body
+    //     (the dynamic-dynamic stack), the hull stays on the ground, both
+    //     sleep. MEASURED: hull ~0.99, box ~2.49, x drift < 0.15 (centered
+    //     drop - the flat face-on-face landing sits torque-free).
+    let hdb_w = hmd_hulldynbox_world()
+    let hdb_wit = hmd_run_hdb(mut hdb_w, dt, g)
+    let hdb_hy = hdb_wit.hull_y
+    let hdb_by = hdb_wit.box_y
+    let hdb_bx = hdb_wit.box_x
+    let hdb_sleep = hdb_wit.hull_sleeping && hdb_wit.box_sleeping
+    let hdb_dx = hdb_bx
+    let ok_hdb = hmd_close(hdb_hy, 0.99f32, 0.06f32) && hmd_close(hdb_by, 2.49f32, 0.06f32) && (hdb_dx < 0.15f32) && (-hdb_dx < 0.15f32) && hdb_sleep
+    say("[hull] hull_dyn_box rest_hy=${hmd_milli(hdb_hy)} rest_by=${hmd_milli(hdb_by)} bx=${hmd_milli(hdb_bx)} sleep=${hdb_sleep} ok=${ok_hdb}\n")?
+
     // 9. Dual battery: every scene re-run on a FRESH world with the identical
     //    schedule; element-wise state identity required (never folded hashes).
     let gw2 = hmd_ground_world()
@@ -490,6 +547,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let _hh2wit = hmd_run_shape(mut hh_w2, dt, g)
     let hds_w2 = hmd_hulldynsphere_world()
     let _hds2wit = hmd_run_hds(mut hds_w2, dt, g)
+    let hdb_w2 = hmd_hulldynbox_world()
+    let _hdb2wit = hmd_run_hdb(mut hdb_w2, dt, g)
     let dual = true
     if !niubee.runtime.rigid_states_equal(gw, gw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(ew, ew2) { dual = false }
@@ -500,6 +559,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(cpw, cpw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(hh_w, hh_w2) { dual = false }
     if !niubee.runtime.rigid_states_equal(hds_w, hds_w2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(hdb_w, hdb_w2) { dual = false }
     say("[hull] dual=${dual}\n")?
 
     // 10. Snapshot round-trip on the ground drop (mid-flight ballistic state
@@ -507,7 +567,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = hmd_run_ground_snapshot(dt, g)
     say("[hull] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_g && ok_e && ok_s && ok_c && ok_o && ok_sp && ok_cp && ok_hh && ok_hds && dual && ok_snap
+    let ok = ok_g && ok_e && ok_s && ok_c && ok_o && ok_sp && ok_cp && ok_hh && ok_hds && ok_hdb && dual && ok_snap
     if ok { say("[hull] checks green\n")? }
     if !ok { say("[hull] checks FAILED\n")? }
     0u8
