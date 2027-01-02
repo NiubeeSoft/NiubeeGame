@@ -1222,6 +1222,15 @@ fn gizgrab_new() -> GizGrabMirror {
     menu_open: u64
     menu_sel: u64
     sel: u64
+    /// Mirror of the loop-owned session's sel_extra LENGTH (W4 follow-up):
+    /// the ctx-menu group-op items gate on the UNION selection (selected
+    /// joined with sel_extra - the group ops' target set), so the gate reads
+    /// this count beside s.sel (st_sync mirrors BOTH from the authoritative
+    /// session - the same freshness contract; a stale mirror fails toward
+    /// inertness only in the extras-only-no-primary edge state). View-only
+    /// chrome state (no doc mutation, no undo - the sel family contract).
+    /// All POD - State stays Copy (the m2 lesson).
+    selx_n: u64
     n_nodes: u64
     dirty: bool
     frames: u64
@@ -1352,7 +1361,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn st_new() -> State {
-    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, gmode: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, ctx_pane: 0u64, ctx_x: 0u64, ctx_y: 0u64, pan_active: false, pan_x: 0i64, pan_y: 0i64, pan_lx: 0u64, pan_ly: 0u64, dbl_pair: false, kbd_pane: niubee.runtime.SE_PANE_TREE, sbm: niubee.runtime.se_sb_mirror_new(), gzm: gizgrab_new(), act_q: [0u64; 16], act_qn: 0u64 }
+    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, selx_n: 0u64, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, gmode: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, ctx_pane: 0u64, ctx_x: 0u64, ctx_y: 0u64, pan_active: false, pan_x: 0i64, pan_y: 0i64, pan_lx: 0u64, pan_ly: 0u64, dbl_pair: false, kbd_pane: niubee.runtime.SE_PANE_TREE, sbm: niubee.runtime.se_sb_mirror_new(), gzm: gizgrab_new(), act_q: [0u64; 16], act_qn: 0u64 }
 }
 
 /// Push one packed action onto the State queue (drop on overflow).
@@ -1770,6 +1779,9 @@ fn kval_view(eui: EditorUi) -> SeKvalView {
 /// Sync the Copy mirror from the authoritative session.
 fn st_sync(mut s: State, sess: niubee.runtime.EditorSession) {
     s.sel = sess.selected
+    // W4 follow-up: the extras COUNT mirror rides the primary (the ctx-menu
+    // group-op gate reads the union - s.sel OR this count).
+    s.selx_n = sess.sel_extra.len()
     s.n_nodes = sess.doc.nodes.len()
     s.dirty = sess.dirty
 }
@@ -6384,6 +6396,36 @@ fn se_menu_apply(mut s: State, menu: u64, item: u64) {
             else if item == 17u64 {
                 if s.sel != niubee.runtime.SE_NO_SEL { st_push_act(mut s, niubee.runtime.SE_OP_SNAP_TO_GRID, 0u64) }
             }
+            // W4 follow-up append (items 18..22 - NEVER an insert: rows 0..17
+            // keep their routing indices): the five group-op opcodes route
+            // through the SAME packed act queue into the SAME se_run_cmd
+            // dispatch the grammar uses (convergence by construction). "Align
+            // Sel" packs the X-axis CENTER pair and "Distribute Sel" the
+            // X-axis FIRST pair (the se_align_pack payload; the drain decodes
+            // them back to words - the children items' decode branch EXTENDED
+            // to the sel ops); the clipboard/delete trio carry NO payload
+            // (their targets resolve from the selection set at dispatch - the
+            // snap-to-grid item's shape). Selection-gated on the UNION
+            // (selected joined with sel_extra - the s.sel mirror OR the
+            // selx_n count mirror; no valid selection -> nothing pushes, the
+            // menu closes silently, the Delete/Duplicate family shape); the
+            // appliers keep their own refusal gates (<2 members / empty set /
+            // empty clipboard) as the second layer for the grammar/act paths.
+            else if item >= 18u64 && item <= 22u64 {
+                if s.sel != niubee.runtime.SE_NO_SEL || s.selx_n > 0u64 {
+                    if item == 18u64 {
+                        st_push_act(mut s, niubee.runtime.SE_OP_ALIGN_SEL, niubee.runtime.se_align_pack(niubee.runtime.SE_ALIGN_AXIS_X, niubee.runtime.SE_ALIGN_POL_CENTER))
+                    } else if item == 19u64 {
+                        st_push_act(mut s, niubee.runtime.SE_OP_DISTRIBUTE_SEL, niubee.runtime.se_align_pack(niubee.runtime.SE_ALIGN_AXIS_X, niubee.runtime.SE_ALIGN_POL_FIRST))
+                    } else if item == 20u64 {
+                        st_push_act(mut s, niubee.runtime.SE_OP_COPY_MULTI, 0u64)
+                    } else if item == 21u64 {
+                        st_push_act(mut s, niubee.runtime.SE_OP_PASTE_MULTI, 0u64)
+                    } else {
+                        st_push_act(mut s, niubee.runtime.SE_OP_DELETE_MULTI, 0u64)
+                    }
+                }
+            }
         } else if pane == niubee.runtime.SE_PANE_PROPS {
             if item == 0u64 { st_push_act(mut s, SE_APP_EDIT_OPEN_NUM, 0u64) }
         } else if pane == niubee.runtime.SE_PANE_TIMELINE {
@@ -6945,19 +6987,25 @@ fn drain_acts(mut sess: niubee.runtime.EditorSession, mut meshes: Vec<niubee.run
             let sgn = if apay % 2u64 == 1u64 { 0.0f32 - 1.0f32 } else { 1.0f32 }
             anum = sgn * (apay / 2u64).to_f32() / 16.0f32
         }
-        // Align/distribute act decode (editor-interactivity increment 5): the
-        // ctx-menu items ride the packed FIFO with the (axis, policy) pair
-        // ENCODED into the scalar payload slot (axis * 8 + policy - max pack
-        // 20 << SE_ACT_MUL; the PAN_END/wheel decode precedent); decode back
-        // to the axis/policy WORDS here so se_run_cmd's a/b slots carry the
-        // SAME shape the grammar parse produces. An out-of-range code decodes
-        // to "" and the applier refuses fail-closed (its own second-layer
-        // gate - the se_align_axis_key / se_align_policy_ok contract).
+        // Align/distribute act decode (editor-interactivity increment 5, W4
+        // follow-up extension): the ctx-menu items ride the packed FIFO with
+        // the (axis, policy) pair ENCODED into the scalar payload slot (axis
+        // * 8 + policy - max pack 20 << SE_ACT_MUL; the PAN_END/wheel decode
+        // precedent); decode back to the axis/policy WORDS here so se_run_cmd's
+        // a/b slots carry the SAME shape the grammar parse produces. The W4
+        // follow-up EXTENDS the condition to the group-op twins (SE_OP_ALIGN_SEL
+        // decodes BOTH words - its applier reads a=axis b=policy; SE_OP_
+        // DISTRIBUTE_SEL decodes the axis word only - its applier reads a
+        // alone); every pre-follow-up opcode decodes EXACTLY as before (the
+        // condition is additive - an op outside the list keeps awa/awb ""). An
+        // out-of-range code decodes to "" and the applier refuses fail-closed
+        // (its own second-layer gate - the se_align_axis_key /
+        // se_align_policy_ok contract).
         let awa = "".clone()
         let awb = "".clone()
-        if aop == niubee.runtime.SE_OP_ALIGN_CHILDREN || aop == niubee.runtime.SE_OP_DISTRIBUTE_CHILDREN {
+        if aop == niubee.runtime.SE_OP_ALIGN_CHILDREN || aop == niubee.runtime.SE_OP_DISTRIBUTE_CHILDREN || aop == niubee.runtime.SE_OP_ALIGN_SEL || aop == niubee.runtime.SE_OP_DISTRIBUTE_SEL {
             awa = niubee.runtime.se_align_axis_word(niubee.runtime.se_align_pack_axis(apay))
-            if aop == niubee.runtime.SE_OP_ALIGN_CHILDREN {
+            if aop == niubee.runtime.SE_OP_ALIGN_CHILDREN || aop == niubee.runtime.SE_OP_ALIGN_SEL {
                 awb = niubee.runtime.se_align_policy_word(niubee.runtime.se_align_pack_policy(apay))
             }
         }

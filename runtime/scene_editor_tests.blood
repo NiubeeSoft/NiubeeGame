@@ -10069,9 +10069,10 @@ test "scene-editor: se_ctx_item_count pins the per-pane item shapes" {
     // vocabulary (its pointer action is raycast picking - the open refuses
     // fail-closed upstream), and the no-pane sentinel + unknown panes fail
     // closed to 0 (an empty context menu never shows). Increment 5 grew the
-    // tree to 17 (align/distribute items 5..16); increment 6 grows it to 18
-    // (the snap-to-grid item 17 append - rows 0..16 stay byte-stable).
-    assert se_ctx_item_count(SE_PANE_TREE) == 18u64
+    // tree to 17 (align/distribute items 5..16); increment 6 grew it to 18
+    // (the snap-to-grid item 17 append); the W4 follow-up grows it to 23
+    // (the group-op items 18..22 append - rows 0..17 stay byte-stable).
+    assert se_ctx_item_count(SE_PANE_TREE) == 23u64
     assert se_ctx_item_count(SE_PANE_PROPS) == 1u64
     assert se_ctx_item_count(SE_PANE_TIMELINE) == 2u64
     assert se_ctx_item_count(SE_PANE_PREVIEW) == 0u64
@@ -10105,7 +10106,16 @@ test "scene-editor: se_ctx_item labels are element-wise pinned and fail closed" 
     assert se_ctx_item(SE_PANE_TREE, 16u64) == "Distribute Z"
     // Increment-6 append pin (item 17 - rows 0..16 stay byte-stable).
     assert se_ctx_item(SE_PANE_TREE, 17u64) == "Snap to Grid"
-    assert se_ctx_item(SE_PANE_TREE, 18u64) == ""
+    // W4 follow-up append pins (items 18..22 - the five group-op opcodes;
+    // rows 0..17 stay byte-stable). "Distribute Sel" (14 chars) ties the
+    // widest-label metric, so the box WIDTH stays pinned (the dedicated
+    // width-invariance test below).
+    assert se_ctx_item(SE_PANE_TREE, 18u64) == "Align Sel"
+    assert se_ctx_item(SE_PANE_TREE, 19u64) == "Distribute Sel"
+    assert se_ctx_item(SE_PANE_TREE, 20u64) == "Copy Multi"
+    assert se_ctx_item(SE_PANE_TREE, 21u64) == "Paste Multi"
+    assert se_ctx_item(SE_PANE_TREE, 22u64) == "Delete Multi"
+    assert se_ctx_item(SE_PANE_TREE, 23u64) == ""
     assert se_ctx_item(SE_PANE_PROPS, 0u64) == "Edit Field"
     assert se_ctx_item(SE_PANE_PROPS, 1u64) == ""
     assert se_ctx_item(SE_PANE_TIMELINE, 0u64) == "Insert Key"
@@ -10145,7 +10155,7 @@ test "scene-editor: se_ctx_w/se_ctx_h restate the popmenu sizing formulas" {
     // count*SE_MENU_ITEM_H tall; the getters restate BOTH formulas (the
     // hit-test-matches-the-paint discipline), checked element-wise over every
     // item - never a folded aggregate.
-    assert se_ctx_h(SE_PANE_TREE) == 18u64 * SE_MENU_ITEM_H // increment 6: 18 * 14 = 252 (increment 5: 17 * 14 = 238)
+    assert se_ctx_h(SE_PANE_TREE) == 23u64 * SE_MENU_ITEM_H // W4 follow-up: 23 * 14 = 322 (increment 6: 18 * 14 = 252; increment 5: 17 * 14 = 238)
     assert se_ctx_h(SE_PANE_PROPS) == 1u64 * SE_MENU_ITEM_H
     assert se_ctx_h(SE_PANE_TIMELINE) == 2u64 * SE_MENU_ITEM_H
     assert se_ctx_h(SE_PANE_PREVIEW) == 0u64
@@ -10245,12 +10255,42 @@ test "scene-editor: se_ctx_clamp_x/y keep the menu box inside the bounds" {
     assert cx + w <= 960u64
     assert cy + h <= 584u64
     // And the item geometry at the clamped anchor resolves the edge rows
-    // (the LAST row is the increment-6 Snap to Grid append - item 17; items
-    // 5..16 grew the box twelve rows past the part-56 Duplicate, and the
-    // increment-6 append grew it one row further).
+    // (the LAST row is the W4 follow-up Delete Multi append - item 22; items
+    // 5..16 grew the box twelve rows past the part-56 Duplicate, the
+    // increment-6 append one row further, and the W4 follow-up five more).
     assert se_ctx_item_at(SE_PANE_TREE, cx, cy, cx, cy) == 0i64
-    assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h - 1u64, cx, cy) == 17i64
+    assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h - 1u64, cx, cy) == 22i64
     assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h, cx, cy) == -1i64
+}
+
+test "scene-editor: W4 follow-up ctx append keeps the width pinned and the clamped anchor exact" {
+    // The five appended group-op items (18..22) tie the 14-char widest-label
+    // metric ("Distribute Sel" == "Align X Center" == "Delete Subtree";
+    // uitext_width is length-linear: 14 * 4 - 1 = 55 + 12 pad = 67), so the
+    // box WIDTH stays the measured 67px and only the HEIGHT grows (23 * 14 =
+    // 322). The taller box lifts the open-time y-clamp: a press at y=300
+    // (the BC/BD/CP/CT/CU probe anchor) clamps to 584 - 322 = 262 - the box
+    // ends EXACTLY at the status bound. The appended band resolves
+    // boundary-exactly at the row pitch (the half-open convention).
+    assert se_ctx_w(SE_PANE_TREE) == 67u64
+    assert se_ctx_h(SE_PANE_TREE) == 322u64
+    // The clamp lift at the probe anchor (the re-pin attribution's core).
+    assert se_ctx_clamp_y(SE_PANE_TREE, 300u64, 584u64) == 262u64
+    assert se_ctx_clamp_x(SE_PANE_TREE, 100u64, 960u64) == 100u64 // width unchanged: x untouched
+    // The appended band at the clamped anchor: row 18 top edge IN, row 22
+    // last px IN, past the bottom OUT (h = 322, half-open).
+    let ax = 100u64
+    let ay = 262u64
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 17u64 * SE_MENU_ITEM_H, ax, ay) == 17i64 // row 17 (Snap to Grid) still resolves
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 18u64 * SE_MENU_ITEM_H, ax, ay) == 18i64 // Align Sel starts
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 18u64 * SE_MENU_ITEM_H + 13u64, ax, ay) == 18i64
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 22u64 * SE_MENU_ITEM_H + 13u64, ax, ay) == 22i64 // Delete Multi last px
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 23u64 * SE_MENU_ITEM_H, ax, ay) == -1i64 // past the bottom: OUT
+    // Rows 0..17 keep their labels byte-stably (the append discipline - the
+    // element-wise label test above pins every string; this pins the two
+    // boundary rows of the STABLE region against the APPENDED region).
+    assert se_ctx_item(SE_PANE_TREE, 17u64) == "Snap to Grid"
+    assert se_ctx_item(SE_PANE_TREE, 18u64) == "Align Sel"
 }
 
 // ------------------------------------------------- Middle-button pan (part 28) ---
