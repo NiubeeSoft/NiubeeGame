@@ -293,6 +293,27 @@
 #       proof); say() markers bookend the toggle; determinism rerun; doc
 #       neutrality (saved JSON identical with/without the cycle); the
 #       selection gate (mode ON + no selection paints nothing).
+#   30. scenario CY (R245 gizmos arc W2): TRANSLATE DRAG - the interaction
+#       layer that makes the W1 gizmo FUNCTIONAL. With the gizmo mode ON ('i')
+#       + a node SELECTED + the cursor on a painted handle, DRAG translates the
+#       node along the grabbed axis; release COMMITS through se_translate_node
+#       (ONE snapshot per gesture - D5 END-commits/ONE-snapshot). SE_DRAG_KIND_-
+#       GIZMO=7 rides the six-kind drag pattern: the Pass gate admits the grab
+#       ONLY when mode ON + preview pane + handle hit (the route-time
+#       GizGrabMirror classifier); START captures the node index + axis + the
+#       grab point on the camera-parallel plane (se_preview_ray +
+#       se_gizmo_plane_point); MOVE PARKS the provisional delta (no doc churn
+#       per frame); a zero-move tap falls back to the CLICK router. Witnesses:
+#       CYa the translate (exact start/move/end markers + saved-doc px delta +
+#       axis-constraint py/pz invariance + ONE-snapshot undo byte-exact + redo
+#       fidelity); CYb the tap-fallback (doc-neutral); CYc the mode-OFF control
+#       (ZERO gizmo markers - the press takes the byte-identical click-router
+#       path - the gesture-level neutrality proof); CYd/CYe the refusal forms
+#       (no selection / missed handle - doc-untouched); CXd determinism (BMP +
+#       saved JSON across reruns). The fixture is the CX hierarchy import with
+#       node 1 (Side - a ROOT node, identity pose, at (0,0,3)): world axes ==
+#       local axes, so the X-drag witness is bit-exact (the D8 local-delta
+#       caveat is inert here - rotated parents are the documented MVP limit).
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -17407,3 +17428,186 @@ CXC_RC=$?
 set -e
 [ "$CXC_RC" = "0" ] || { echo "FAIL: scenario CX pixel probe"; exit 1; }
 echo "scenario CX green (R245 gizmos W1: mode-gated gizmo paint - 'i' toggles the mode (say markers on/off), mode ON + selection paints the X/Y/Z axes (exact-RGB class counts over their floors) + handle squares + origin marker through the ONE-source panned camera projection, mode-OFF control counts ZERO gizmo pixels, the ON/OFF round-trip reverts BYTE-IDENTICALLY to the control frame (structural neutrality), determinism rerun byte-identical, doc-neutral (saved JSON identical with/without the cycle), selection-gated (mode ON + no selection paints nothing))"
+
+# ---------------------------------------------------------------
+# Scenario CY (R245 gizmos arc W2): TRANSLATE DRAG - the interaction layer
+# that makes the W1 gizmo FUNCTIONAL (the design spec §6 W2): with the gizmo
+# mode ON ('i') + a node SELECTED + the cursor on a painted handle, DRAG
+# translates the node along the grabbed axis; release COMMITS through
+# se_translate_node (ONE snapshot per gesture - D5 END-commits/ONE-snapshot).
+# SE_DRAG_KIND_GIZMO=7 rides the six-kind drag pattern: the Pass gate admits
+# the grab ONLY when mode ON + preview pane + handle hit (the route-time
+# GizGrabMirror classifier - synced beside every st_sync_sb site); START
+# captures the node index + axis + the grab point on the camera-parallel plane
+# through the node origin (se_preview_ray + se_gizmo_plane_point); MOVE PARKS
+# the provisional delta (no doc churn per frame - D5 MOVE-parks); END commits;
+# a zero-move tap falls back to the CLICK router (the SBTHUMB/KEY tap-fallback
+# precedent). NEUTRALITY IS STRUCTURAL (§8 W2): mode OFF (the default) never
+# arms the kind - CYc (the mode-OFF control) shows the press taking the
+# byte-identical click-router path with ZERO gizmo markers, and the full
+# pre-W2 scenario fleet stays green byte-identically. The fixture is the CX
+# hierarchy import with node 1 (Side - a ROOT node, identity pose, at (0,0,3)):
+# world axes == local axes, so the X-drag witness is bit-exact (the D8
+# local-delta caveat is inert here - rotated parents are the documented MVP
+# limit, spec §10 caveat 2). Handle pixel coordinates are the W1 paint's own
+# output (measured: X tip (891,172), Y tip (798,84), origin (798,172)).
+# ---------------------------------------------------------------
+GLB_HIER_CY="$PWD/experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_HIER_CY" || { echo "FAIL: $GLB_HIER_CY missing"; exit 1; }
+# CYa: the main translate drag (mode ON + select + X-handle grab + 45px drag).
+cat > "$WORK/cya.script" <<EOF
+new
+importglb $GLB_HIER_CY
+select 1
+key 105
+save SCENE_CYA_PRE
+drag 891 172 936 172
+save SCENE_CYA_POST
+undo
+save SCENE_CYA_UNDO
+redo
+save SCENE_CYA_REDO
+EOF
+sed -i '' "s|SCENE_CYA_PRE|$WORK/cya_pre.json|" "$WORK/cya.script" 2>/dev/null || sed -i "s|SCENE_CYA_PRE|$WORK/cya_pre.json|" "$WORK/cya.script"
+sed -i '' "s|SCENE_CYA_POST|$WORK/cya_post.json|" "$WORK/cya.script" 2>/dev/null || sed -i "s|SCENE_CYA_POST|$WORK/cya_post.json|" "$WORK/cya.script"
+sed -i '' "s|SCENE_CYA_UNDO|$WORK/cya_undo.json|" "$WORK/cya.script" 2>/dev/null || sed -i "s|SCENE_CYA_UNDO|$WORK/cya_undo.json|" "$WORK/cya.script"
+sed -i '' "s|SCENE_CYA_REDO|$WORK/cya_redo.json|" "$WORK/cya.script" 2>/dev/null || sed -i "s|SCENE_CYA_REDO|$WORK/cya_redo.json|" "$WORK/cya.script"
+mkdir -p "$WORK/runCYa"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cya.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCYa" "$APP" > "$WORK/cya.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cya.out" || { echo "FAIL: scenario CYa not green"; tail -5 "$WORK/cya.out"; exit 1; }
+grep -q "^\[se\] drag start kind=gizmo node=1 axis=x grab=(0.99505,-0.00569,3)" "$WORK/cya.out" || { echo "FAIL: CYa gizmo-start capture marker missing"; tail -5 "$WORK/cya.out"; exit 1; }
+grep -q "^\[se\] drag move kind=gizmo node=1 axis=x dx=0.478901 dy=0 dz=0" "$WORK/cya.out" || { echo "FAIL: CYa gizmo-move park marker missing"; tail -5 "$WORK/cya.out"; exit 1; }
+grep -q "^\[se\] drag end kind=gizmo node=1 axis=x dx=0.478901 dy=0 dz=0" "$WORK/cya.out" || { echo "FAIL: CYa gizmo-end commit marker missing"; tail -5 "$WORK/cya.out"; exit 1; }
+cmp "$WORK/cya_undo.json" "$WORK/cya_pre.json" || { echo "FAIL: CYa ONE-snapshot undo did NOT restore the pre-drag document byte-exactly"; exit 1; }
+cmp "$WORK/cya_redo.json" "$WORK/cya_post.json" || { echo "FAIL: CYa redo did NOT reproduce the post-drag document byte-exactly"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def load(p):
+    return json.load(open(p))
+pre = load(work + "/cya_pre.json")
+post = load(work + "/cya_post.json")
+def by_name(d, name):
+    for n in d["nodes"]:
+        if n.get("name") == name:
+            return n
+    raise AssertionError("node %s missing" % name)
+a = by_name(pre, "Side")
+b = by_name(post, "Side")
+dpx = b["px"] - a["px"]
+assert 0.4 < dpx < 0.6, "CYa: px delta out of band (%r)" % dpx
+assert b["py"] == a["py"] and b["pz"] == a["pz"], "CYa: off-axis drift (py/pz not bit-identical)"
+# Every OTHER node stays element-wise equal (the drag touches ONLY the
+# grabbed node - the single-selection contract's translate shape).
+for na, nb in zip(pre["nodes"], post["nodes"]):
+    if na.get("name") == "Side":
+        continue
+    assert na == nb, "CYa: a non-grabbed node changed (%r)" % na
+print("cy doc: Side px %r -> %r (d=%r), py/pz invariant, others untouched" % (a["px"], b["px"], dpx))
+PYEOF
+CYA_RC=$?
+set -e
+[ "$CYA_RC" = "0" ] || { echo "FAIL: scenario CYa doc probe"; exit 1; }
+# CYb: the zero-move tap fallback (press + release ON the handle, NO movement:
+# the gesture arms, the tap routes to the CLICK router, NOTHING commits).
+cat > "$WORK/cyb.script" <<EOF
+new
+importglb $GLB_HIER_CY
+select 1
+key 105
+save SCENE_CYB_PRE
+dragdown 891 172
+dragup 891 172
+save SCENE_CYB_POST
+EOF
+sed -i '' "s|SCENE_CYB_PRE|$WORK/cyb_pre.json|" "$WORK/cyb.script" 2>/dev/null || sed -i "s|SCENE_CYB_PRE|$WORK/cyb_pre.json|" "$WORK/cyb.script"
+sed -i '' "s|SCENE_CYB_POST|$WORK/cyb_post.json|" "$WORK/cyb.script" 2>/dev/null || sed -i "s|SCENE_CYB_POST|$WORK/cyb_post.json|" "$WORK/cyb.script"
+mkdir -p "$WORK/runCYb"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cyb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCYb" "$APP" > "$WORK/cyb.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cyb.out" || { echo "FAIL: scenario CYb not green"; tail -5 "$WORK/cyb.out"; exit 1; }
+grep -q "^\[se\] drag start kind=gizmo node=1 axis=x" "$WORK/cyb.out" || { echo "FAIL: CYb tap-armed gizmo-start marker missing"; tail -5 "$WORK/cyb.out"; exit 1; }
+grep -q "^\[se\] drag end kind=gizmo tap node=1" "$WORK/cyb.out" || { echo "FAIL: CYb tap-fallback marker missing"; tail -5 "$WORK/cyb.out"; exit 1; }
+grep -q "^\[se\] refused op=click x=891 y=172 reason=noview" "$WORK/cyb.out" || { echo "FAIL: CYb click-router marker at the release point missing (tap-fallback regressed?)"; tail -5 "$WORK/cyb.out"; exit 1; }
+cmp "$WORK/cyb_post.json" "$WORK/cyb_pre.json" || { echo "FAIL: the CYb tap committed something (doc neutrality regressed?)"; exit 1; }
+# CYc: the MODE-OFF control - the gesture-level neutrality proof. The same
+# press+drag at the SAME handle coordinates WITHOUT the 'i' toggle: the Pass
+# gate never arms (mode OFF short-circuits before any geometry), the press
+# takes the byte-identical MenuClickAt -> click-router path, and ZERO gizmo
+# markers appear (the pre-W2 behavior preserved exactly).
+cat > "$WORK/cyc.script" <<EOF
+new
+importglb $GLB_HIER_CY
+select 1
+save SCENE_CYC_PRE
+drag 891 172 936 172
+save SCENE_CYC_POST
+EOF
+sed -i '' "s|SCENE_CYC_PRE|$WORK/cyc_pre.json|" "$WORK/cyc.script" 2>/dev/null || sed -i "s|SCENE_CYC_PRE|$WORK/cyc_pre.json|" "$WORK/cyc.script"
+sed -i '' "s|SCENE_CYC_POST|$WORK/cyc_post.json|" "$WORK/cyc.script" 2>/dev/null || sed -i "s|SCENE_CYC_POST|$WORK/cyc_post.json|" "$WORK/cyc.script"
+mkdir -p "$WORK/runCYc"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cyc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCYc" "$APP" > "$WORK/cyc.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cyc.out" || { echo "FAIL: scenario CYc not green"; tail -5 "$WORK/cyc.out"; exit 1; }
+if grep -q "kind=gizmo" "$WORK/cyc.out"; then echo "FAIL: CYc mode-OFF control armed a gizmo drag (structural neutrality regressed?)"; exit 1; fi
+grep -q "^\[se\] refused op=click x=891 y=172 reason=noview" "$WORK/cyc.out" || { echo "FAIL: CYc click-router marker missing (the press did NOT take the pre-W2 path?)"; tail -5 "$WORK/cyc.out"; exit 1; }
+cmp "$WORK/cyc_post.json" "$WORK/cyc_pre.json" || { echo "FAIL: the CYc mode-OFF drag mutated the document (neutrality regressed?)"; exit 1; }
+# CYd: the NO-SELECTION refusal form - mode ON but nothing selected: the grab
+# mirror is invalid (valid=false classifies NOTHING), the press takes the
+# click-router path, the doc stays untouched.
+cat > "$WORK/cyd.script" <<EOF
+new
+importglb $GLB_HIER_CY
+key 105
+save SCENE_CYD_PRE
+drag 891 172 936 172
+save SCENE_CYD_POST
+EOF
+sed -i '' "s|SCENE_CYD_PRE|$WORK/cyd_pre.json|" "$WORK/cyd.script" 2>/dev/null || sed -i "s|SCENE_CYD_PRE|$WORK/cyd_pre.json|" "$WORK/cyd.script"
+sed -i '' "s|SCENE_CYD_POST|$WORK/cyd_post.json|" "$WORK/cyd.script" 2>/dev/null || sed -i "s|SCENE_CYD_POST|$WORK/cyd_post.json|" "$WORK/cyd.script"
+mkdir -p "$WORK/runCYd"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cyd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCYd" "$APP" > "$WORK/cyd.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cyd.out" || { echo "FAIL: scenario CYd not green"; tail -5 "$WORK/cyd.out"; exit 1; }
+if grep -q "kind=gizmo" "$WORK/cyd.out"; then echo "FAIL: CYd no-selection scenario armed a gizmo drag (the selection gate leaked?)"; exit 1; fi
+grep -q "^\[se\] refused op=click x=891 y=172 reason=noview" "$WORK/cyd.out" || { echo "FAIL: CYd click-router marker missing"; tail -5 "$WORK/cyd.out"; exit 1; }
+cmp "$WORK/cyd_post.json" "$WORK/cyd_pre.json" || { echo "FAIL: the CYd no-selection drag mutated the document"; exit 1; }
+# CYe: the MISSED-HANDLE refusal form - mode ON + selected, but the press sits
+# far from every handle (>150px): no grab, the click router resolves the point,
+# the doc stays untouched.
+cat > "$WORK/cye.script" <<EOF
+new
+importglb $GLB_HIER_CY
+select 1
+key 105
+save SCENE_CYE_PRE
+drag 680 280 725 280
+save SCENE_CYE_POST
+EOF
+sed -i '' "s|SCENE_CYE_PRE|$WORK/cye_pre.json|" "$WORK/cye.script" 2>/dev/null || sed -i "s|SCENE_CYE_PRE|$WORK/cye_pre.json|" "$WORK/cye.script"
+sed -i '' "s|SCENE_CYE_POST|$WORK/cye_post.json|" "$WORK/cye.script" 2>/dev/null || sed -i "s|SCENE_CYE_POST|$WORK/cye_post.json|" "$WORK/cye.script"
+mkdir -p "$WORK/runCYe"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cye.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCYe" "$APP" > "$WORK/cye.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cye.out" || { echo "FAIL: scenario CYe not green"; tail -5 "$WORK/cye.out"; exit 1; }
+if grep -q "kind=gizmo" "$WORK/cye.out"; then echo "FAIL: CYe missed-handle scenario armed a gizmo drag (the hit-test radius leaked?)"; exit 1; fi
+grep -q "^\[se\] refused op=click x=680 y=280 reason=noview" "$WORK/cye.out" || { echo "FAIL: CYe click-router marker missing"; tail -5 "$WORK/cye.out"; exit 1; }
+cmp "$WORK/cye_post.json" "$WORK/cye_pre.json" || { echo "FAIL: the CYe missed-handle drag mutated the document"; exit 1; }
+# CXd: determinism - the save-free gesture script reruns BYTE-IDENTICALLY (BMP
+# + the saved-JSON fleet via a renamed-token twin of the CYa script).
+cat > "$WORK/cxd.script" <<EOF
+new
+importglb $GLB_HIER_CY
+select 1
+key 105
+drag 891 172 936 172
+EOF
+mkdir -p "$WORK/runCXd1" "$WORK/runCXd2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cxd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCXd1" "$APP" > "$WORK/cxd1.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cxd1.out" || { echo "FAIL: scenario CXd run1 not green"; tail -5 "$WORK/cxd1.out"; exit 1; }
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cxd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCXd2" "$APP" > "$WORK/cxd2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cxd2.out" || { echo "FAIL: scenario CXd run2 not green"; tail -5 "$WORK/cxd2.out"; exit 1; }
+cmp "$WORK/runCXd1/scene_editor.bmp" "$WORK/runCXd2/scene_editor.bmp" || { echo "FAIL: scenario CY BMP not deterministic across runs"; exit 1; }
+sed "s|$WORK/cya_|$WORK/cyar_|g" "$WORK/cya.script" > "$WORK/cyar.script"
+mkdir -p "$WORK/runCXd"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cyar.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCXd" "$APP" > "$WORK/cxd.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cxd.out" || { echo "FAIL: scenario CXd JSON rerun not green"; tail -5 "$WORK/cxd.out"; exit 1; }
+for f in pre post undo redo; do cmp "$WORK/cya_$f.json" "$WORK/cyar_$f.json" || { echo "FAIL: CYa saved JSON not deterministic across reruns ($f)"; exit 1; }; done
+echo "scenario CY green (R245 gizmos W2: translate drag - mode ON + select + handle hit arms SE_DRAG_KIND_GIZMO=7 through the Pass gate (the route-time GizGrabMirror classifier); START captures the node index + axis + the camera-parallel-plane grab point; MOVE parks the provisional delta (no doc churn per frame); END commits through se_translate_node (ONE snapshot per gesture - the undo byte-exactly restores the pre-drag doc, the redo reproduces the post-drag doc); the X-drag witness is axis-constrained bit-exact (py/pz invariant, only the grabbed node changes); the zero-move tap falls back to the CLICK router (doc-neutral); the mode-OFF control shows ZERO gizmo markers (the press takes the byte-identical click-router path - the gesture-level structural neutrality); the no-selection + missed-handle refusal forms stay doc-untouched; determinism reruns byte-identical (BMP + saved JSON))"
