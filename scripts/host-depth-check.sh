@@ -1388,10 +1388,8 @@
 #          allowlist change, NO build-path ripple (internal to render3d_common
 #          only). LIMITATION (documented): the USER+uv1 lane does not carry
 #          the uniform declarations - a userv-mentioning source there fails
-#          the gated compile CLOSED. WAVE 2 DEFERRED (documented): the Blood-
-#          side setter for seed/tint (new FFI symbols -> per-host replication +
-#          allowlist); wave 1 pins the defaults C-side (module state ready for
-#          the setter). CONTRACT NOTE: the BGRA8Unorm target NORMALIZES at
+#          the gated compile CLOSED. WAVE 2 LANDED (R253 - see the next item).
+#          CONTRACT NOTE: the BGRA8Unorm target NORMALIZES at
 #          store - witness shaders must NOT pre-scale by 255 (a pre-scaled
 #          63.75 clamps to 1.0 -> 255; probe-measured during wave-1
 #          development). U8 WITNESSES: U8a byte delivery (R=time/G=seed/B=
@@ -1405,6 +1403,34 @@
 #          level witnesses live in experiments/shader-demo + scripts/shader-
 #          demo-check.sh (the three-quad time-discrimination probes + the
 #          third BMP artifact).
+#          R253 USER-UNIFORM SETTERS WAVE 2 (section U9, runs between U8 and
+#          V): the per-field setter family closing the R252 wave-1 deferral -
+#          nh3d_set_user_uniform_seed_3d / nh3d_set_user_uniform_tint_3d (NEW
+#          FFI symbols -> per-host wrapper replication in host.m/host_linux.c/
+#          host_win.c + package.blood allowlist + host.blood externs +
+#          host_depth.blood HD_ wrappers; PER-FIELD shape: seed scalar / tint
+#          vec4, time stays clock-driven and is deliberately NOT settable).
+#          The setters write MODULE STATE order-independently (inert until a
+#          userv lane draws) and PERSIST across re-registration (only the clock
+#          restarts); finite pass-through, non-finite refuses closed (isfinite),
+#          no invalidation clear (the per-draw upload reads module state
+#          fresh). U9 WITNESSES: U9a pre-registration delivery (seed 0.75 ->
+#          G=191 + tint.r 0.0 -> B=0 EXACT at the center; clean-creation
+#          counter sanity; teeth vs U8a's pinned-default frame); U9b mid-lane
+#          mutation WITHOUT re-registration (tint.r 1.0 -> B=255 on the next
+#          draw - the no-invalidation-clear contract made visible; clock rode
+#          to 1/64 -> R=4); U9c persistence across re-registration (clock
+#          RESETS to R=0 but seed/tint SURVIVE - G=191/B=255); U9d refusal
+#          battery (NaN/inf seed + one-NaN-component tint -> rc 1) with a
+#          whole-frame behavioral no-mutation proof (post-refusal frame BYTE-
+#          IDENTICAL to U9b); U9e DEFAULT-RESTORE neutrality (restoring seed
+#          0.25 + tint (0.2,0.4,0.6,1.0) through the setters reproduces U8a's
+#          frame BYTE-IDENTICALLY - the decisive neutrality witness: the setter
+#          path reproduces wave-1's pinned-default output exactly). Consumer-
+#          level witnesses live in experiments/shader-demo + scripts/shader-
+#          demo-check.sh (the W2-L/W2-M/W2-R setter-delivery probes + the NaN
+#          gate refusals + the no-mutation + default-restore framediff=0
+#          anchors).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -2931,6 +2957,11 @@ extern int nh3d_shadow_cascade_render_skin(const void *h, int clear_first);
 // latch froze it).
 extern int nh3d_set_user_shader_3d(const uint8_t *src, uint64_t len);
 extern int nh3d_use_user_shader_3d(int enabled);
+// R253 user-uniform setters (wave 2): the per-field seed/tint setters closing
+// the R252 wave-1 deferral (the U9 section drives them end-to-end through the
+// per-host wrapper chain). Hand-declared like every other host extern here.
+extern int nh3d_set_user_uniform_seed_3d(float seed);
+extern int nh3d_set_user_uniform_tint_3d(float tr, float tg, float tb, float ta);
 // Arc C MRT deepening: the two-target knob + the auxiliary-target readback
 // (COUNT form: bytes written >0, or 0 = refusal/failure). Hand-declared like
 // every other host extern in this harness (no header include).
@@ -7316,6 +7347,113 @@ int main(int argc, char **argv) {
     // Terminal hygiene (the U6/U7 end state EXACTLY - V sees no drift).
     CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U8 terminal re-set rc");
     CHECK(nh3d_use_user_shader_3d(0) == 0, "U8 disable rc");
+
+    // U9. R253 USER UNIFORM SETTERS (wave 2): the per-field setter family.
+    // The harness calls the PER-HOST WRAPPER symbols directly (the full chain:
+    // wrapper -> nh3d_set_user_uniform_seed / _tint in render3d_common.c ->
+    // module state -> the per-draw upload site). Witnesses:
+    // U9a PRE-REGISTRATION delivery: the setters run BEFORE any userv source
+    // is registered (module state; order-independent) with seed 0.75 -> G=191
+    // (0.75*255=191.25 -> 191 under nearest rounding, no .5 boundary) and
+    // tint (0,1,0,1) -> tint.r 0.0 -> B=0 EXACTLY; then uWgslUni registers +
+    // the draw delivers (B,G,R,A) = (0,191,0,255) at the center (time=0 - the
+    // fresh registration restarted the clock) with the error counter UNCHANGED
+    // across the whole window (clean-lane gate sanity) + framediff teeth vs
+    // U8a's pinned-default frame (uuu).
+    // U9b MID-LANE mutation WITHOUT re-registration: the tint setter alone
+    // changes tint.r to 1.0 -> B=255 on the NEXT draw (the per-draw upload
+    // reads module state fresh - the no-invalidation-clear contract made
+    // visible); the clock rode to 1/64 -> R=4.
+    // U9c PERSISTENCE across re-registration: re-registering uWgslUni restarts
+    // the CLOCK (R back to 0) but PRESERVES seed/tint (G=191, B=255 survive -
+    // the documented semantics the demo witnesses rely on).
+    // U9d REFUSAL battery: NaN seed / inf seed / one-NaN-component tint all
+    // refuse closed (rc 1, the house isfinite convention) with BEHAVIORAL no-
+    // mutation (the post-refusal redraw reproduces U9b's frame BYTE-IDENTICALLY
+    // - the refusals touched nothing).
+    // U9e DEFAULT-RESTORE neutrality: restoring the pinned defaults through the
+    // setters (seed 0.25, tint (0.2,0.4,0.6,1.0)) + re-registration reproduces
+    // U8a's frame (uuu) BYTE-IDENTICALLY - the decisive neutrality witness: the
+    // setter path reproduces wave-1's pinned-default output exactly.
+    // Terminal hygiene: the U6/U7/U8 end state EXACTLY (V sees no drift).
+    // U9a. PRE-REGISTRATION delivery (the setters run while the registered
+    // source is still uWgslConst - no userv mention - and the knob is OFF).
+    CHECK(nh3d_set_user_uniform_seed_3d(0.75f) == 0, "U9a seed set rc (pre-registration)");
+    CHECK(nh3d_set_user_uniform_tint_3d(0.0f, 1.0f, 0.0f, 1.0f) == 0, "U9a tint set rc (pre-registration)");
+    int ugen9a = nh3d_error_gen();
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslUni, strlen(uWgslUni)) == 0, "U9a uniform set rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "U9a enable rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U9a draw rc");
+    CHECK(nh_composite() == 0, "U9a composite");
+    static uint8_t uu9a[W * H * 4];
+    CHECK(nh_copy_pixels(uu9a, (size_t)(W * H * 4)) == 0, "U9a copy");
+    CHECK(UPXC(uu9a, 32, 32, 0) == 0 && UPXC(uu9a, 32, 32, 1) == 191 &&
+          UPXC(uu9a, 32, 32, 2) == 0 && UPXC(uu9a, 32, 32, 3) == 255,
+          "U9a setter-delivery oracle EXACT (0,191,0,255 - seed 0.75 + tint.r 0.0)");
+    CHECK(nh3d_error_gen() == ugen9a, "U9a error counter UNCHANGED (clean creation+draw - gate sanity)");
+    int udiff9a = 0;
+    for (size_t k = 0; k < sizeof(uuu); k++) { if (uuu[k] != uu9a[k]) udiff9a++; }
+    printf("[hdcheck] U9a setter-vs-U8a framediff=%d\n", udiff9a);
+    CHECK(udiff9a > 0, "U9a setter frame differs from U8a pinned-default frame (teeth)");
+    // U9b. MID-LANE mutation WITHOUT re-registration (the per-draw upload reads
+    // module state fresh - the no-invalidation-clear contract made visible).
+    // The clock rode to 1/64 during U9a's draw -> this draw reads time = 1/64.
+    CHECK(nh3d_set_user_uniform_tint_3d(1.0f, 0.0f, 0.0f, 1.0f) == 0, "U9b tint set rc (mid-lane)");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U9b draw rc");
+    CHECK(nh_composite() == 0, "U9b composite");
+    static uint8_t uu9b[W * H * 4];
+    CHECK(nh_copy_pixels(uu9b, (size_t)(W * H * 4)) == 0, "U9b copy");
+    CHECK(UPXC(uu9b, 32, 32, 0) == 255 && UPXC(uu9b, 32, 32, 1) == 191 &&
+          UPXC(uu9b, 32, 32, 2) == 4 && UPXC(uu9b, 32, 32, 3) == 255,
+          "U9b mid-lane mutation oracle EXACT (255,191,4,255 - tint.r 1.0; clock rode to 1/64)");
+    // U9c. PERSISTENCE across re-registration: the clock RESTARTS (R back to 0)
+    // but seed/tint SURVIVE (G=191, B=255 - the reset path does not touch them).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslUni, strlen(uWgslUni)) == 0, "U9c re-set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U9c draw rc");
+    CHECK(nh_composite() == 0, "U9c composite");
+    static uint8_t uu9c[W * H * 4];
+    CHECK(nh_copy_pixels(uu9c, (size_t)(W * H * 4)) == 0, "U9c copy");
+    CHECK(UPXC(uu9c, 32, 32, 0) == 255 && UPXC(uu9c, 32, 32, 1) == 191 &&
+          UPXC(uu9c, 32, 32, 2) == 0 && UPXC(uu9c, 32, 32, 3) == 255,
+          "U9c persistence oracle EXACT (255,191,0,255 - clock reset; seed/tint survived)");
+    // U9d. REFUSAL battery (fail-closed + behavioral no-mutation).
+    CHECK(nh3d_set_user_uniform_seed_3d(NAN) == 1, "U9d NaN seed refused");
+    CHECK(nh3d_set_user_uniform_seed_3d(INFINITY) == 1, "U9d inf seed refused");
+    CHECK(nh3d_set_user_uniform_tint_3d(1.0f, NAN, 0.0f, 1.0f) == 1, "U9d one-NaN-component tint refused (whole call)");
+    CHECK(nh3d_set_user_uniform_tint_3d(NAN, 0.0f, 0.0f, 0.0f) == 1, "U9d NaN-tint.r refused");
+    // Behavioral no-mutation: U9c's re-registration RESTARTED the clock (read
+    // 0) and U9c's draw rode it to 1/64 -> this post-refusal draw reads time =
+    // 1/64 -> R=4, so the frame must be BYTE-IDENTICAL to U9b's (same clock
+    // value, same seed 0.75 / tint.r 1.0 state): the refusals touched NOTHING
+    // (the whole-frame compare is the stronger no-mutation proof - the G/B
+    // setter-driven bytes AND the R clock byte all match U9b exactly).
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U9d post-refusal draw rc");
+    CHECK(nh_composite() == 0, "U9d post-refusal composite");
+    static uint8_t uu9d[W * H * 4];
+    CHECK(nh_copy_pixels(uu9d, (size_t)(W * H * 4)) == 0, "U9d post-refusal copy");
+    CHECK(UPXC(uu9d, 32, 32, 0) == 255 && UPXC(uu9d, 32, 32, 1) == 191 &&
+          UPXC(uu9d, 32, 32, 2) == 4 && UPXC(uu9d, 32, 32, 3) == 255,
+          "U9d refusal no-mutation oracle EXACT (255,191,4,255 - state untouched; clock at 1/64)");
+    int udiff9d = 0;
+    for (size_t k = 0; k < sizeof(uu9b); k++) { if (uu9b[k] != uu9d[k]) udiff9d++; }
+    printf("[hdcheck] U9d post-refusal-vs-U9b framediff=%d\n", udiff9d);
+    CHECK(udiff9d == 0, "U9d refused setters left the state BYTE-IDENTICAL to U9b (no-mutation)");
+    // U9e. DEFAULT-RESTORE neutrality: restoring the pinned defaults through the
+    // setters + re-registration reproduces U8a's frame (uuu) BYTE-IDENTICALLY.
+    CHECK(nh3d_set_user_uniform_seed_3d(0.25f) == 0, "U9e seed restore rc");
+    CHECK(nh3d_set_user_uniform_tint_3d(0.2f, 0.4f, 0.6f, 1.0f) == 0, "U9e tint restore rc");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslUni, strlen(uWgslUni)) == 0, "U9e re-set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U9e draw rc");
+    CHECK(nh_composite() == 0, "U9e composite");
+    static uint8_t uu9e[W * H * 4];
+    CHECK(nh_copy_pixels(uu9e, (size_t)(W * H * 4)) == 0, "U9e copy");
+    int udiff9e = 0;
+    for (size_t k = 0; k < sizeof(uuu); k++) { if (uuu[k] != uu9e[k]) udiff9e++; }
+    printf("[hdcheck] U9e restore-vs-U8a framediff=%d\n", udiff9e);
+    CHECK(udiff9e == 0, "U9e default restore reproduces U8a BYTE-IDENTICALLY (setter path == wave-1 defaults)");
+    // Terminal hygiene (the U6/U7/U8 end state EXACTLY - V sees no drift).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U9 terminal re-set rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "U9 disable rc");
 
     // V. Arc C MRT deepening: multiple render targets. Runs LAST (R101-R117
     // neutrality convention). The shader arc's documented gap item 3 closed:

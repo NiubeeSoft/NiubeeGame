@@ -1164,14 +1164,16 @@ static WGPURenderPipeline g_3d_pipe_user = NULL;// the user pipeline variant
 // resolution-STABLE capture shape), so it does NOT join the resize rebuild
 // list; the layout object is source-INDEPENDENT (stays across re-registrations,
 // NULL-guarded against retry churn). The clock + pinned defaults are module
-// state ready for the wave-2 setter to mutate (this wave pins them C-side).
+// state; R253 (wave 2) landed the per-field SETTERS (nh3d_set_user_uniform_
+// seed / nh3d_set_user_uniform_tint) that mutate seed/tint - the clock stays
+// engine-driven (time@0 is deliberately NOT settable).
 static WGPUBuffer g_3d_userub = NULL;               // UserU uniform (32B: time@0 seed@4 pad tint@16)
 static WGPUBindGroupLayout g_3d_userub_blay = NULL; // one entry (binding 0, Vertex|Fragment, uniform)
 static WGPUBindGroup g_3d_userub_bg = NULL;         // captures g_3d_userub only
 static int g_3d_user_uniform = 0;                   // current registration mentions the marker AND the lane built
 static float g_3d_user_time = 0.0f;                 // fixed-step clock (restarts on re-registration)
-static float g_3d_user_seed = 0.25f;                // pinned default (wave-2 setter target)
-static float g_3d_user_tint[4] = { 0.2f, 0.4f, 0.6f, 1.0f }; // pinned default (wave-2 setter target)
+static float g_3d_user_seed = 0.25f;                // pinned default (R253 setter mutates; order-independent)
+static float g_3d_user_tint[4] = { 0.2f, 0.4f, 0.6f, 1.0f }; // pinned default (R253 setter mutates; persistent)
 // ---- Arc C MRT deepening: module state (all DEFAULT to the byte-neutral
 // values: knob OFF, nothing compiled, no aux texture - consumers that never
 // call the MRT entries are byte-identical by construction; the MRT module is
@@ -13091,6 +13093,61 @@ int nh3d_use_user_shader(const Nh3dHost *h, int enabled) {
     if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
     if (enabled != 0 && enabled != 1) return 1;
     g_3d_user_on = enabled;
+    return 0;
+}
+
+// ---- R253 (user uniforms, wave 2): the USER UNIFORM SETTERS ------------------
+// The per-field setter family closing the R252 wave-1 deferral (the conventions
+// table's USER UNIFORMS item records the landing). PER-FIELD SHAPE (the API-
+// shape decision, documented in render3d_common.h): seed is a SCALAR concept
+// and tint a VEC4 concept, so each gets its OWN symbol (the dominant house
+// precedent - nh3d_set_material_occ_strength scalar vs nh3d_set_material_
+// emission triplet); time stays CLOCK-DRIVEN and is deliberately NOT settable
+// (a struct setter taking the full 32B UserU would force the caller to own or
+// guess the engine-owned time@0 slot - the ambiguity per-field setters avoid).
+// SEMANTICS (documented contract):
+//   - ORDER-INDEPENDENT: the setters write MODULE STATE and work BEFORE any
+//     user shader is registered (or before the knob is ever enabled) - the
+//     values are INERT until a userv-mentioning source's lane draws (the
+//     per-draw upload site reads them fresh every draw).
+//   - PERSISTENT across re-registration: nh3d_set_user_shader restarts the
+//     uniform CLOCK but does NOT reset seed/tint (verified against the reset
+//     path) - the witnesses rely on this.
+//   - DOMAIN: ANY FINITE value accepted - PASS-THROUGH with NO clamp (the
+//     nh3d_set_material_occ_strength / nh3d_set_material_emission convention;
+//     out-of-domain values shade verbatim and the BGRA8Unorm store clamps at
+//     write - the Q5 documented class). NON-FINITE values refuse closed
+//     (isfinite catches NaN/inf - the house setter convention).
+//   - FAIL-CLOSED: NULL host/device/queue or non-finite value(s) -> rc 1 with
+//     NO state mutation and NO GPU work. NO invalidation clear (consumption,
+//     not contents - the R103/R104 rationale; the uniform buffer is uploaded
+//     per draw from module state, so there is nothing to invalidate).
+//   - NEUTRALITY: consumers that never call these keep the pinned defaults
+//     (seed 0.25, tint (0.2, 0.4, 0.6, 1.0)) BYTE-IDENTICALLY; the values are
+//     consumed ONLY by the userv lane's per-draw upload, so non-userv sources
+//     never observe them. Single-threaded-main assumption matches the lane.
+
+int nh3d_set_user_uniform_seed(const Nh3dHost *h, float seed) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (the
+    // nh3d_set_material_occ_strength convention). Returns 0 on success, 1 on
+    // refusal.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (!isfinite(seed)) return 1;
+    g_3d_user_seed = seed;
+    return 0;
+}
+
+int nh3d_set_user_uniform_tint(const Nh3dHost *h, float tr, float tg, float tb, float ta) {
+    // Same contract as nh3d_set_user_uniform_seed (the four components share
+    // ONE validation window: ANY non-finite component refuses the WHOLE call
+    // with NO partial mutation - the nh3d_set_material_emission triplet form).
+    // Returns 0 on success, 1 on refusal.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (!isfinite(tr) || !isfinite(tg) || !isfinite(tb) || !isfinite(ta)) return 1;
+    g_3d_user_tint[0] = tr;
+    g_3d_user_tint[1] = tg;
+    g_3d_user_tint[2] = tb;
+    g_3d_user_tint[3] = ta;
     return 0;
 }
 

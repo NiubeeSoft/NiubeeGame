@@ -25,6 +25,16 @@
 #     B=51 - the BGRA8Unorm target normalizes at store, NO pre-scaling), the
 #     uniform framediff teeth, the determinism via the documented re-
 #     registration clock reset (framediff=0);
+#   - R253 user uniform setters (wave 2): hd_set_user_uniform_seed /
+#     hd_set_user_uniform_tint deliver NEW values through the module state the
+#     userv lane uploads per draw - seed 0.75 -> G=191 + tint.r 1.0 -> B=255
+#     EXACTLY at the three quad probes (the re-registration before the draw
+#     witnesses the PERSISTENCE semantic AND resets the clock so R = 0 / 4 / 8
+#     again), the setter framediff teeth vs the pinned-default frame, the NaN
+#     gate refusals (local finiteness gates refuse BEFORE FFI) with a
+#     behavioral no-mutation anchor (framediff=0 redraw), and the DEFAULT-
+#     RESTORE neutrality anchor (restoring 0.25 / (0.2,0.4,0.6,1.0) reproduces
+#     the R252 uniform frame BYTE-IDENTICALLY - framediff=0);
 #   - the BMP witnesses (/tmp/shader-demo-normal.bmp + the R251
 #     /tmp/shader-demo-vsdisp.bmp + the R252 /tmp/shader-demo-uniform.bmp)
 #     exist and are each BYTE-IDENTICAL across two independent process runs
@@ -99,6 +109,12 @@ for w in \
   "probe U-R (81,48) rgb=(8,64,51) expect (8,64,51)" \
   "uniform framediff=2352" \
   "uniform determinism framediff=0" \
+  "probe W2-L (46,48) rgb=(0,191,255) expect (0,191,255)" \
+  "probe W2-M (64,48) rgb=(4,191,255) expect (4,191,255)" \
+  "probe W2-R (81,48) rgb=(8,191,255) expect (8,191,255)" \
+  "uniform setter framediff=1568" \
+  "uniform setter no-mutation framediff=0" \
+  "uniform setter restore framediff=0" \
   "fallback framediff=0"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"

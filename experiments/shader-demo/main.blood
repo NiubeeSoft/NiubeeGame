@@ -513,6 +513,143 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
     let uni_path = "/tmp/shader-demo-uniform.bmp"
     std.sys.Fs.write(uni_path, niubee.runtime.fb_to_bmp(fbw))?
     dbg("shader-demo: wrote ${uni_path}")
+    // ---- R253 user uniform setters (wave 2): the per-field setter family ----
+    // hd_set_user_uniform_seed / hd_set_user_uniform_tint mutate the module
+    // state the userv lane's per-draw upload reads. Witnesses (all exact-byte,
+    // all deterministic): (W2a) the setters deliver NEW values - seed 0.75 ->
+    // G=191 (0.75*255=191.25 -> 191 under nearest rounding, no .5 boundary)
+    // and tint.r 1.0 -> B=255 EXACTLY, replacing the pinned defaults (G=64,
+    // B=51); the re-registration BEFORE the draw witnesses the PERSISTENCE
+    // semantic (set_user_shader restarts the CLOCK but does NOT reset seed/
+    // tint) AND resets the clock so the three submesh draws read time 0 / 1/64
+    // / 2/64 -> R = 0 / 4 / 8 again. Teeth: the frame DIFFERS from the pinned-
+    // default uniform frame (an inert setter would reproduce it). (W2b) the
+    // local finiteness gates refuse NaN BEFORE FFI (hd_set_user_uniform_seed
+    // with NaN -> false; hd_set_user_uniform_tint with ONE non-finite
+    // component -> false, the whole-call refusal) and the refusals leave the
+    // state UNTOUCHED (the redraw after them reproduces the W2a frame BYTE-
+    // IDENTICALLY). (W2c) the setters RESTORE the pinned defaults exactly
+    // (seed 0.25 -> G=64; tint.r 0.2 -> B=51) and the restored frame is BYTE-
+    // IDENTICAL to the R252 uniform frame funi2 (the neutrality anchor: the
+    // setter path reproduces wave-1's pinned-default output exactly).
+    if !niubee.host.hd_set_user_uniform_seed(0.75f32) {
+        dbg("shader-demo: uniform seed set refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_user_uniform_tint(1.0f32, 0.0f32, 0.0f32, 1.0f32) {
+        dbg("shader-demo: uniform tint set refused")
+        return 1u8
+    }
+    // The re-registration resets the clock (documented semantics) but must
+    // PRESERVE the just-set seed/tint - the persistence witness.
+    if !niubee.host.hd_set_user_shader(SD_SRC_UNI) {
+        dbg("shader-demo: uniform setter re-set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: uniform setter draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: uniform setter composite failed")
+        return 1u8
+    }
+    let funw = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut funw)
+    let w20 = check_probe(funw, npx, p0, 255u8, 191u8, 0u8, "W2-L")
+    let w21 = check_probe(funw, npx, p1, 255u8, 191u8, 4u8, "W2-M")
+    let w22 = check_probe(funw, npx, p2, 255u8, 191u8, 8u8, "W2-R")
+    if !w20 || !w21 || !w22 {
+        return 1u8
+    }
+    // Teeth: the setter frame DIFFERS from the pinned-default uniform frame
+    // (an inert setter would reproduce funi2's bytes).
+    let w2dfd = 0u64
+    let w2di = 0u64
+    while w2di < npx {
+        if funi2[w2di] != funw[w2di] { w2dfd = w2dfd + 1u64 }
+        w2di = w2di + 1u64
+    }
+    dbg("shader-demo: uniform setter framediff=${w2dfd}")
+    if w2dfd == 0u64 {
+        dbg("shader-demo: uniform setter inert (state not consumed?)")
+        return 1u8
+    }
+    // W2b: the local finiteness gates refuse NaN BEFORE crossing FFI (the
+    // hd_set_material_emission gate pattern: NaN fails every comparison).
+    if niubee.host.hd_set_user_uniform_seed(0.0f32 / 0.0f32) {
+        dbg("shader-demo: NaN seed accepted (gate broken)")
+        return 1u8
+    }
+    if niubee.host.hd_set_user_uniform_tint(1.0f32, 0.0f32 / 0.0f32, 0.0f32, 1.0f32) {
+        dbg("shader-demo: NaN tint component accepted (gate broken)")
+        return 1u8
+    }
+    // Behavioral NO-MUTATION: the refusals left the state untouched -> the
+    // redraw after them (clock reset by re-registration) reproduces the W2a
+    // frame BYTE-IDENTICALLY.
+    if !niubee.host.hd_set_user_shader(SD_SRC_UNI) {
+        dbg("shader-demo: uniform no-mutation re-set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: uniform no-mutation draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: uniform no-mutation composite failed")
+        return 1u8
+    }
+    let funw2 = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut funw2)
+    let w2nm = 0u64
+    let w2ni = 0u64
+    while w2ni < npx {
+        if funw[w2ni] != funw2[w2ni] { w2nm = w2nm + 1u64 }
+        w2ni = w2ni + 1u64
+    }
+    dbg("shader-demo: uniform setter no-mutation framediff=${w2nm}")
+    if w2nm != 0u64 {
+        dbg("shader-demo: refused setter mutated state (no-mutation broken)")
+        return 1u8
+    }
+    // W2c: RESTORE the pinned defaults through the setters -> the frame must be
+    // BYTE-IDENTICAL to the R252 uniform frame funi2 (the neutrality anchor:
+    // the setter path reproduces wave-1's pinned-default output exactly; the
+    // restored values also prove persistence across this re-registration).
+    if !niubee.host.hd_set_user_uniform_seed(0.25f32) {
+        dbg("shader-demo: uniform seed restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_user_uniform_tint(0.2f32, 0.4f32, 0.6f32, 1.0f32) {
+        dbg("shader-demo: uniform tint restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_user_shader(SD_SRC_UNI) {
+        dbg("shader-demo: uniform restore re-set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: uniform restore draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: uniform restore composite failed")
+        return 1u8
+    }
+    let funr = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut funr)
+    let w2rd = 0u64
+    let w2ri = 0u64
+    while w2ri < npx {
+        if funi2[w2ri] != funr[w2ri] { w2rd = w2rd + 1u64 }
+        w2ri = w2ri + 1u64
+    }
+    dbg("shader-demo: uniform setter restore framediff=${w2rd}")
+    if w2rd != 0u64 {
+        dbg("shader-demo: default restore broken (setter path != wave-1 defaults)")
+        return 1u8
+    }
     // FALLBACK NEUTRALITY: re-register the FRAGMENT-ONLY source (no vs_user
     // mention) -> the pipeline returns to vs_mesh -> BYTE-IDENTICAL to the
     // original palette frame1 (the default vertex stage restored exactly; the

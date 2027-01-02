@@ -3112,9 +3112,13 @@ int nh3d_set_material_base_tex0(const Nh3dHost *h, int on);
 //     LIMITATION (documented): the USER+uv1 lane does NOT carry the uniform
 //     declarations (its prelude is separate) - a userv-mentioning source there
 //     fails the gated compile CLOSED (naga unknown-identifier, never silent).
-//     WAVE 2 DEFERRED (documented): the Blood-side SETTER for seed/tint (new
-//     FFI symbols -> per-host wrapper replication + allowlist change); wave 1
-//     pins the defaults C-side (module state ready for the setter to mutate).
+//     WAVE 2 LANDED (R253): the Blood-side SETTER for seed/tint - the PER-FIELD
+//     family nh3d_set_user_uniform_seed / nh3d_set_user_uniform_tint (new FFI
+//     symbols -> per-host wrapper replication + allowlist change; time stays
+//     clock-driven and is deliberately NOT settable). The setters write module
+//     state ORDER-INDEPENDENTLY (inert until the userv lane draws) and PERSIST
+//     across re-registration (only the clock restarts); full contract at the
+//     two declarations below the conventions table.
 //   - COLOR TARGET: BGRA8Unorm (house convention; unchanged). DEPTH: the
 //     standing Depth32Float depth-stencil attachment (Less, write enabled,
 //     stencil disabled) - unchanged; depth-tested draws compose exactly as
@@ -3269,6 +3273,41 @@ int nh3d_set_user_shader(const Nh3dHost *h, const char *src, uint64_t len);
 /// hd_use_user_shader wrapper. Returns 0 on success, 1 on refusal.
 /// Single-threaded-main assumption matches the lane.
 int nh3d_use_user_shader(const Nh3dHost *h, int enabled);
+
+/// R253 (user uniforms, wave 2): set the UserU SEED field (module state;
+/// DEFAULT 0.25 = the pinned default, byte-identical until called). PER-FIELD
+/// setter family closing the R252 wave-1 deferral - seed is a SCALAR concept
+/// so it gets its OWN symbol (the nh3d_set_material_occ_strength precedent);
+/// time stays CLOCK-DRIVEN and is deliberately NOT settable (a struct setter
+/// over the full 32B UserU would force the caller to own the engine-owned
+/// time@0 slot - the ambiguity per-field setters avoid). SEMANTICS (documented
+/// contract): ORDER-INDEPENDENT (writes module state, works BEFORE any user
+/// shader is registered - inert until a userv-mentioning source's lane draws);
+/// PERSISTENT across re-registration (nh3d_set_user_shader restarts the uniform
+/// CLOCK but does NOT reset seed/tint); DOMAIN any FINITE value PASS-THROUGH
+/// with NO clamp (the BGRA8Unorm store clamps at write - the Q5 class);
+/// NON-FINITE refuses closed (isfinite catches NaN/inf). FAIL-CLOSED: NULL
+/// host/device/queue or non-finite seed -> rc 1 with NO state mutation and NO
+/// GPU work. NO invalidation clear (consumption, not contents - the uniform
+/// buffer uploads per draw from module state). NEUTRALITY: consumers that never
+/// call this keep the pinned defaults BYTE-IDENTICALLY; the value is consumed
+/// ONLY by the userv lane's per-draw upload. REQUIRES cap bit0 (the draw path);
+/// prefer the hd_set_user_uniform_seed wrapper. Returns 0 on success, 1 on
+/// refusal. Single-threaded-main assumption matches the lane.
+int nh3d_set_user_uniform_seed(const Nh3dHost *h, float seed);
+
+/// R253 (user uniforms, wave 2): set the UserU TINT vec4 (module state; DEFAULT
+/// (0.2, 0.4, 0.6, 1.0) = the pinned default, byte-identical until called).
+/// Tint is a VEC4 concept so it gets its OWN symbol (the nh3d_set_material_
+/// emission triplet precedent). The four components share ONE validation window:
+/// ANY non-finite component refuses the WHOLE call with NO partial mutation
+/// (the nh3d_set_material_emission triplet form). All other semantics are
+/// IDENTICAL to nh3d_set_user_uniform_seed (order-independent, persistent
+/// across re-registration, finite pass-through, fail-closed, no invalidation
+/// clear, userv-lane-only consumption). REQUIRES cap bit0 (the draw path);
+/// prefer the hd_set_user_uniform_tint wrapper. Returns 0 on success, 1 on
+/// refusal. Single-threaded-main assumption matches the lane.
+int nh3d_set_user_uniform_tint(const Nh3dHost *h, float tr, float tg, float tb, float ta);
 
 // ---- Arc C deepening: multiple render targets (MRT) --------------------------
 // The shader arc's documented gap item 3 closed ("MRT: single BGRA8Unorm target

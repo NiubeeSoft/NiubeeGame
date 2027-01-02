@@ -1230,6 +1230,53 @@ pub fn hd_use_user_shader(enabled: i32) -> bool needs { niubee.host.NiubeeDepth3
     hd_rc_ok(rc)
 }
 
+/// R253 (user uniforms, wave 2): set the UserU SEED field (module state;
+/// DEFAULT 0.25 = the pinned default, byte-identical until called). PER-FIELD
+/// setter family closing the R252 wave-1 deferral - seed is a SCALAR concept so
+/// it gets its OWN symbol (the nh3d_set_material_occ_strength precedent); time
+/// stays CLOCK-DRIVEN and is deliberately NOT settable. SEMANTICS: ORDER-
+/// INDEPENDENT (writes module state, works BEFORE any user shader is registered
+/// - inert until a userv-mentioning source's lane draws); PERSISTENT across
+/// re-registration (nh3d_set_user_shader restarts the uniform CLOCK but does
+/// NOT reset seed/tint); DOMAIN any FINITE value PASS-THROUGH with NO clamp
+/// (the BGRA8Unorm store clamps at write - the Q5 class). Refuses closed
+/// BEFORE crossing FFI unless the depth-testing capability bit is set (bit0 -
+/// the draw path; NO new cap bit) AND the local finiteness gate passes (the
+/// HD_MAT_FIN_MAX comparison form - NaN fails every comparison, so the negated
+/// form rejects NaN AND +-inf closed; the hd_set_material_emission pattern -
+/// the AUTHORITATIVE numeric validation stays C-side as the single source of
+/// truth). FAIL-CLOSED: unready host or non-finite seed -> rc 1 maps to false
+/// with NO state mutation. NO invalidation clear (consumption, not contents).
+/// PRECONDITION: call AFTER host init + atlas upload (the capability gate
+/// probes). Returns true only for the documented success rc.
+pub fn hd_set_user_uniform_seed(seed: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if !(seed >= -HD_MAT_FIN_MAX) || !(seed <= HD_MAT_FIN_MAX) { return false }
+    let rc = NiubeeDepth3d.nh3d_set_user_uniform_seed_3d(seed)
+    hd_rc_ok(rc)
+}
+
+/// R253 (user uniforms, wave 2): set the UserU TINT vec4 (module state; DEFAULT
+/// (0.2, 0.4, 0.6, 1.0) = the pinned default, byte-identical until called).
+/// Tint is a VEC4 concept so it gets its OWN symbol (the nh3d_set_material_
+/// emission triplet precedent). The four components share ONE validation
+/// window: ANY non-finite component refuses the WHOLE call with NO partial
+/// mutation (local finiteness gates on all four + the C-side authoritative
+/// re-validation - the hd_set_material_emission pattern). All other semantics
+/// are IDENTICAL to hd_set_user_uniform_seed (order-independent, persistent
+/// across re-registration, finite pass-through, fail-closed, no invalidation
+/// clear, userv-lane-only consumption). PRECONDITION: call AFTER host init +
+/// atlas upload. Returns true only for the documented success rc.
+pub fn hd_set_user_uniform_tint(tr: f32, tg: f32, tb: f32, ta: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if !(tr >= -HD_MAT_FIN_MAX) || !(tr <= HD_MAT_FIN_MAX) { return false }
+    if !(tg >= -HD_MAT_FIN_MAX) || !(tg <= HD_MAT_FIN_MAX) { return false }
+    if !(tb >= -HD_MAT_FIN_MAX) || !(tb <= HD_MAT_FIN_MAX) { return false }
+    if !(ta >= -HD_MAT_FIN_MAX) || !(ta <= HD_MAT_FIN_MAX) { return false }
+    let rc = NiubeeDepth3d.nh3d_set_user_uniform_tint_3d(tr, tg, tb, ta)
+    hd_rc_ok(rc)
+}
+
 // ---- Arc C MRT deepening: multiple render targets ---------------------------
 // The shader arc's documented gap item 3 closed on the GPU lane: ONE draw
 // writes the scene color into target 0 AND an auxiliary debug view into target

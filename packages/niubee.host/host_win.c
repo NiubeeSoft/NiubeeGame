@@ -2233,6 +2233,61 @@ int nh3d_use_user_shader_3d(int enabled) {
     return nh3d_use_user_shader(&h, enabled);
 }
 
+// ---- R253 (user uniforms, wave 2): the USER UNIFORM SETTERS ------------------
+// Same g_ctx fill shape as the R96-R112 wrappers above (FIELD-NAME NOTE, the
+// round-102 lesson - THE Windows build failure of that round was a fog wrapper
+// copying the Linux context's ow/oh field names): this host's context carries
+// the client-area size as client_w/client_h (uint32_t, NO cast - verified
+// against THIS file's NHCtx struct); the mac/linux contexts use ow/oh instead
+// and their copies reflect that. ADDITIVE ONLY - no existing symbol changes.
+// The sign-off contracts live in render3d_common.h's Arc C section (the two
+// R253 declarations + the conventions table's USER UNIFORMS item). Pattern-
+// verified against this file's own wrappers (no windows toolchain on the
+// verification machine - standing gap).
+
+/// R253: set the UserU SEED field (module state; DEFAULT 0.25 = the pinned
+/// default, byte-identical until called). PER-FIELD setter family (the R252
+/// wave-2 landing): ORDER-INDEPENDENT (works BEFORE any user shader is
+/// registered - inert until a userv-mentioning source's lane draws); PERSISTENT
+/// across re-registration (only the uniform clock restarts); DOMAIN any FINITE
+/// value PASS-THROUGH with NO clamp (the BGRA8Unorm store clamps at write);
+/// NON-FINITE refuses closed. FAIL-CLOSED: unready host or non-finite seed ->
+/// rc 1 with NO state mutation. Returns 0 on success, 1 on refusal.
+int nh3d_set_user_uniform_seed_3d(float seed) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_user_uniform_seed(&h, seed);
+}
+
+/// R253: set the UserU TINT vec4 (module state; DEFAULT (0.2, 0.4, 0.6, 1.0) =
+/// the pinned default, byte-identical until called). The four components share
+/// ONE validation window: ANY non-finite component refuses the WHOLE call with
+/// NO partial mutation. All other semantics are IDENTICAL to
+/// nh3d_set_user_uniform_seed_3d. Returns 0 on success, 1 on refusal.
+int nh3d_set_user_uniform_tint_3d(float tr, float tg, float tb, float ta) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_user_uniform_tint(&h, tr, tg, tb, ta);
+}
+
 // ---- Arc C MRT deepening: multiple render targets ---------------------------
 // Same g_ctx fill shape as the R96-R112 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson - THE Windows build failure of that round was a fog wrapper
