@@ -1217,6 +1217,96 @@ fn se_r_hover_edge(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDo
     }
 }
 
+// Gizmo paint palette + geometry (R245 gizmos arc W1): the axis colors are
+// DISTINCTIVE exact RGB triples (the BMP pixel-class probes count them
+// element-wise - no scene raster or chrome color may ever match them; the
+// mode-OFF zero-count witness pins that empirically). GZ_O marks the gizmo
+// origin; the three axes ride the Godot convention (X red-ish / Y green-ish /
+// Z blue-ish).
+const GZ_X_R: u8 = 240u8
+const GZ_X_G: u8 = 40u8
+const GZ_X_B: u8 = 40u8
+const GZ_Y_R: u8 = 40u8
+const GZ_Y_G: u8 = 220u8
+const GZ_Y_B: u8 = 60u8
+const GZ_Z_R: u8 = 60u8
+const GZ_Z_G: u8 = 120u8
+const GZ_Z_B: u8 = 255u8
+const GZ_O_R: u8 = 250u8
+const GZ_O_G: u8 = 200u8
+const GZ_O_B: u8 = 60u8
+/// Gizmo axis length in WORLD units (the projection turns it into pixels -
+/// ~45px at the origin plane under the fixed preview camera; the pan clamp
+/// bounds the worst case and the per-point projection fails closed beyond it
+/// - the spec §10 caveat 6).
+const GIZ_LEN: f32 = 1.0f32
+/// Handle square half-size at each axis tip (pixels - the 5x5 glyph; the W2
+/// grab hit-test will ride a matching radius over se_gizmo_handle_hit).
+const GIZ_HANDLE_R: i64 = 2i64
+
+/// Mode-gated gizmo paint (R245 gizmos arc W1): project the SELECTED node's
+/// world-transform origin + the three axis tips through the PANNED preview
+/// camera (se_preview_cam_pan/se_preview_proj - the ONE-source cameras the
+/// raster, the hover overlay and the picker all ride) and stroke the X/Y/Z
+/// axes in their colors + a handle square at each tip + an origin marker.
+/// Conventions (documented):
+///   - Placement: the node's WORLD transform (se_node_world_transform - the
+///     hierarchy-composed form se_r_preview/se_pick_node_pan share), so the
+///     gizmo tracks its node under pan and hierarchy. The axis directions are
+///     the normalized WORLD basis columns (se_gizmo_axis - the D8 local-delta
+///     caveat is a W2 WRITE-side concern; the PAINT reads world axes).
+///   - Depth: UI overlay - no depth test, painter's order (over the hover
+///     wireframe; the gizmo is chrome, not scene content); WITHIN the pass
+///     the origin marker paints LAST (on top - an on-axis node's collapsed Z
+///     handle square would otherwise hide it).
+///   - Fail-closed: out-of-range selection paints NOTHING (the SE_NO_SEL
+///     sentinel lands here as >= nodes.len()); a refused projection (behind
+///     camera / outside the NDC cube - se_preview_proj returns (-1,-1)) skips
+///     that point's segment/marker (the se_r_edge_seg skip-out-of-frustum
+///     precedent - graceful under extreme pan, the spec §10 caveat 6). A
+///     degenerate (zero-scale) basis column projects tip==origin: the axis
+///     collapses onto the origin marker (the se_gizmo_axis fail-safe).
+///   - Mid-play: the overlay follows the DOCUMENT's authored pose (the hover
+///     overlay's documented semantics).
+fn se_r_gizmo(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, lay: niubee.runtime.SeLayout, cp: SeCamPan) {
+    if selected >= d.nodes.len() { return }
+    let tr = niubee.runtime.se_node_world_transform(d, selected)
+    let cam = niubee.runtime.se_preview_cam_pan(lay, cp.x, cp.y)
+    let vp = niubee.runtime.rcam_view_proj(cam)
+    let o = tr.origin
+    let po = niubee.runtime.se_preview_proj(vp, lay, cam, o)
+    let i = 0u64
+    while i < 3u64 {
+        let ax = niubee.runtime.se_gizmo_axis(tr, i)
+        let tip = niubee.runtime.v3_add(o, niubee.runtime.v3_scale(ax, GIZ_LEN))
+        let pt = niubee.runtime.se_preview_proj(vp, lay, cam, tip)
+        let cr = 0u8
+        let cg = 0u8
+        let cb = 0u8
+        if i == 0u64 { cr = GZ_X_R; cg = GZ_X_G; cb = GZ_X_B }
+        else if i == 1u64 { cr = GZ_Y_R; cg = GZ_Y_G; cb = GZ_Y_B }
+        else { cr = GZ_Z_R; cg = GZ_Z_G; cb = GZ_Z_B }
+        // Axis line (both endpoints valid - the se_r_edge_seg contract).
+        if po.0 >= 0i64 && po.1 >= 0i64 && pt.0 >= 0i64 && pt.1 >= 0i64 {
+            se_r_line(mut fb, po.0, po.1, pt.0, pt.1, cr, cg, cb)
+        }
+        // Handle square at the tip (5x5; the edge guard keeps the rect start
+        // from underflowing the buffer).
+        if pt.0 >= GIZ_HANDLE_R && pt.1 >= GIZ_HANDLE_R {
+            niubee.runtime.fb_fill_rect(mut fb, (pt.0 - GIZ_HANDLE_R).to_u64(), (pt.1 - GIZ_HANDLE_R).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), (GIZ_HANDLE_R * 2i64 + 1i64).to_u64(), cr, cg, cb)
+        }
+        i = i + 1u64
+    }
+    // Origin marker LAST (painter's order on top): a node sitting ON the
+    // preview camera's view axis projects its Z axis to a POINT (the axis
+    // faces the camera), and the Z tip's handle square would otherwise cover
+    // the whole 3x3 marker - drawing it last keeps the origin witnessable in
+    // every placement (the Godot origin-dot-on-top convention).
+    if po.0 >= 1i64 && po.1 >= 1i64 {
+        niubee.runtime.fb_fill_rect(mut fb, (po.0 - 1i64).to_u64(), (po.1 - 1i64).to_u64(), 3u64, 3u64, GZ_O_R, GZ_O_G, GZ_O_B)
+    }
+}
+
 /// Status line: validation diagnostics (first line), last message, and the
 /// dirty / undo / redo indicators.
 fn se_r_status(mut fb: niubee.runtime.Framebuffer, msg: str, d: niubee.runtime.SceneDoc, dirty: bool, can_undo: bool, can_redo: bool, path: str) {
@@ -2428,7 +2518,7 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// inline buffer edits it; the string/numeric overlay branches gate on its
 /// active flag for mutual exclusion); inactive views paint NOTHING and every
 /// pre-part-40 frame stays byte-identical (the additive-witness contract).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, tex: niubee.runtime.SeImportTex, collapsed: Vec<u64>, search: str, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, kval: SeKvalView, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan) -> niubee.runtime.Framebuffer {
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, tex: niubee.runtime.SeImportTex, collapsed: Vec<u64>, search: str, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, kval: SeKvalView, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan, giz: bool) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed, search, lay, tree_scroll, hov, dprev)
@@ -2467,6 +2557,16 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     // indicator's 2px pane border and every other pane never overlap it.
     let hn = niubee.runtime.se_hover_node_pan(d, meshes, lay, hov.on, hov.x, hov.y, cp.x, cp.y)
     se_r_hover_edge(mut fb, d, meshes, lay, hn, cp)
+    // Gizmo paint (R245 gizmos arc W1): painted right after the hover
+    // overlay - over BOTH the static raster and the mid-play instance plan
+    // (the overlay follows the DOCUMENT's authored pose, the hover/pick
+    // semantics). The mode gate is STRUCTURAL neutrality: giz false (the
+    // default - every pre-W1 scenario threads it false) paints NOTHING; the
+    // selection gate fails closed inside se_r_gizmo (SE_NO_SEL / out-of-range
+    // paint nothing).
+    if giz && selected != niubee.runtime.SE_NO_SEL {
+        se_r_gizmo(mut fb, d, selected, lay, cp)
+    }
     // Timeline panel (Arc D deepening part 5): painted after the preview -
     // the regions do not overlap (timeline y 340..576 vs preview y 24..320),
     // but the paint order keeps the read-out layers independent. The hedit

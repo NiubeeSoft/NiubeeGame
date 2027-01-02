@@ -280,6 +280,19 @@
 #       (pixel-set-identical to the static frame's wireframe) while the
 #       instance rendering diverges - the highlight follows the DOCUMENT
 #       (consistent with picking), not the instance.
+#   29. scenario CX (R245 gizmos arc W1): MODE-GATED GIZMO PAINT - the
+#       gizmos/multi-select arc's first user-visible step. 'i' toggles the
+#       gizmo mode (the D3 neutrality-first decision); while ON + a node is
+#       SELECTED, se_r_gizmo projects the selected node's world-transform
+#       origin + axis tips through the ONE-source panned preview camera and
+#       strokes X/Y/Z axes (distinctive exact-RGB triples) + tip handle
+#       squares + an origin marker painted last. Witnesses: the mode-OFF
+#       control counts ZERO gizmo-class pixels; the mode-ON frame carries all
+#       four classes over their floors; the ON/OFF round-trip reverts
+#       BYTE-IDENTICALLY to the control frame (the structural-neutrality
+#       proof); say() markers bookend the toggle; determinism rerun; doc
+#       neutrality (saved JSON identical with/without the cycle); the
+#       selection gate (mode ON + no selection paints nothing).
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -17253,3 +17266,144 @@ grep -q "^\[se\] imported glb" "$WORK/cw3.out" || { echo "FAIL: CW3 hierarchy im
 grep -q "^\[se\] frames=.* props=0 valid=true" "$WORK/cw3.out" || { echo "FAIL: CW3 material-less import carried props (slice C leaked?)"; tail -5 "$WORK/cw3.out"; exit 1; }
 grep -q "^\[se\] checks green" "$WORK/cw3.out" || { echo "FAIL: scenario CW3 not green"; tail -5 "$WORK/cw3.out"; exit 1; }
 echo "scenario CW green (editor x import slices E+C: owning-node record binding fixes the latent misbind - NodeB renders its OWN green record with the blue misbind-target unbound (pixel inversion witness + saved-doc mesh=2 pin), first-record merge policy documented; material factors ride into the doc as 16 node-attributed mat_* props (exact JSON triples + count marker + undo drop) through the zero-UI-change props pane; fixture regeneration deterministic, BMP deterministic, selection smoke live, material-less imports prop-neutral)"
+# ---------------------------------------------------------------
+# Scenario CX (R245 gizmos arc W1): MODE-GATED GIZMO PAINT - the arc's
+# first user-visible step (the design spec §6 W1): 'i' (105, the collision-
+# investigated free key) toggles the gizmo mode; while ON + a node SELECTED,
+# se_r_gizmo projects the node's world-transform origin + the three axis tips
+# through the PANNED preview camera (se_preview_cam_pan/se_preview_proj - the
+# ONE-source cameras) and strokes X/Y/Z axes (distinctive exact-RGB triples:
+# X (240,40,40) / Y (40,220,60) / Z (60,120,255) + amber origin marker
+# (250,200,60), painted LAST so an on-view-axis node's collapsed Z handle
+# square cannot hide it) + 5x5 handle squares at the tips. NEUTRALITY IS
+# STRUCTURAL (D3): the pass gates on the mode flag threaded as false at every
+# pre-W1 call site - CXa (mode-OFF control) counts ZERO gizmo-class pixels in
+# the preview pane, and CXc (toggle ON then OFF again) reverts BYTE-IDENTICALLY
+# to the CXa frame (the round-trip neutrality proof); the say() markers
+# ("[se] gizmo mode on/off") bookend the toggle. CXb proves the paint (all
+# four classes present, measured ~113/108/16/9 - the Z axis collapses toward
+# a point because the selected fixture node sits ON the camera's view axis,
+# the documented foreshortening); CXd pins determinism; CXe/Cxf pin DOC
+# neutrality (the toggle mutates NO document - saved JSON byte-identical with
+# and without the mode cycle); CXg pins the SELECTION gate (mode ON + no
+# selection paints NOTHING - the fail-closed se_r_gizmo guard).
+# ---------------------------------------------------------------
+GLB_HIER_CX="experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_HIER_CX" || { echo "FAIL: $GLB_HIER_CX missing"; exit 1; }
+# CXa: the mode-OFF control (import + select, NO toggle).
+cat > "$WORK/cxa.script" <<EOF
+new
+importglb $PWD/$GLB_HIER_CX
+select 1
+EOF
+mkdir -p "$WORK/runCXa"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cxa.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCXa" "$APP" > "$WORK/cxa.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cxa.out" || { echo "FAIL: scenario CXa not green"; tail -5 "$WORK/cxa.out"; exit 1; }
+if grep -q "gizmo mode" "$WORK/cxa.out"; then echo "FAIL: CXa control printed a gizmo-mode marker"; exit 1; fi
+# CXb: mode ON - the axes paint.
+cat > "$WORK/cxb.script" <<EOF
+new
+importglb $PWD/$GLB_HIER_CX
+select 1
+key 105
+EOF
+mkdir -p "$WORK/runCXb"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cxb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCXb" "$APP" > "$WORK/cxb.out" 2>&1
+grep -q "^\[se\] gizmo mode on" "$WORK/cxb.out" || { echo "FAIL: CXb gizmo-mode-on marker missing"; tail -5 "$WORK/cxb.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cxb.out" || { echo "FAIL: scenario CXb not green"; tail -5 "$WORK/cxb.out"; exit 1; }
+# CXc: the round-trip (ON then OFF) - byte-identical revert to the CXa frame.
+cat > "$WORK/cxc.script" <<EOF
+new
+importglb $PWD/$GLB_HIER_CX
+select 1
+key 105
+key 105
+EOF
+mkdir -p "$WORK/runCXc"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cxc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCXc" "$APP" > "$WORK/cxc.out" 2>&1
+grep -q "^\[se\] gizmo mode on" "$WORK/cxc.out" || { echo "FAIL: CXc gizmo-mode-on marker missing"; tail -5 "$WORK/cxc.out"; exit 1; }
+grep -q "^\[se\] gizmo mode off" "$WORK/cxc.out" || { echo "FAIL: CXc gizmo-mode-off marker missing"; tail -5 "$WORK/cxc.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cxc.out" || { echo "FAIL: scenario CXc not green"; tail -5 "$WORK/cxc.out"; exit 1; }
+cmp "$WORK/runCXc/scene_editor.bmp" "$WORK/runCXa/scene_editor.bmp" || { echo "FAIL: CX round-trip did NOT revert byte-identically to the mode-OFF control (neutrality regressed?)"; exit 1; }
+# CXd: determinism - the mode-ON script reruns byte-identically.
+mkdir -p "$WORK/runCXd"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cxb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCXd" "$APP" > "$WORK/cxd.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cxd.out" || { echo "FAIL: scenario CXd rerun not green"; tail -5 "$WORK/cxd.out"; exit 1; }
+cmp "$WORK/runCXd/scene_editor.bmp" "$WORK/runCXb/scene_editor.bmp" || { echo "FAIL: scenario CX BMP not deterministic across runs"; exit 1; }
+# CXe/Cxf: DOC neutrality - the toggle mutates NO document (saved JSON
+# byte-identical with and without the mode cycle).
+cat > "$WORK/cxe.script" <<EOF
+new
+importglb $PWD/$GLB_HIER_CX
+select 1
+save SCENE_CXE
+EOF
+sed -i '' "s|SCENE_CXE|$WORK/cxe.json|" "$WORK/cxe.script" 2>/dev/null || sed -i "s|SCENE_CXE|$WORK/cxe.json|" "$WORK/cxe.script"
+cat > "$WORK/cxf.script" <<EOF
+new
+importglb $PWD/$GLB_HIER_CX
+select 1
+key 105
+save SCENE_CXF
+EOF
+sed -i '' "s|SCENE_CXF|$WORK/cxf.json|" "$WORK/cxf.script" 2>/dev/null || sed -i "s|SCENE_CXF|$WORK/cxf.json|" "$WORK/cxf.script"
+mkdir -p "$WORK/runCXe" "$WORK/runCXf"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cxe.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCXe" "$APP" > "$WORK/cxe.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cxe.out" || { echo "FAIL: scenario CXe not green"; tail -5 "$WORK/cxe.out"; exit 1; }
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cxf.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCXf" "$APP" > "$WORK/cxf.out" 2>&1
+grep -q "^\[se\] gizmo mode on" "$WORK/cxf.out" || { echo "FAIL: CXf gizmo-mode-on marker missing"; tail -5 "$WORK/cxf.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cxf.out" || { echo "FAIL: scenario CXf not green"; tail -5 "$WORK/cxf.out"; exit 1; }
+cmp "$WORK/cxe.json" "$WORK/cxf.json" || { echo "FAIL: the gizmo-mode cycle mutated the document (doc neutrality regressed?)"; exit 1; }
+# CXg: the SELECTION gate - mode ON + NO selection paints NOTHING.
+cat > "$WORK/cxg.script" <<EOF
+new
+key 105
+EOF
+mkdir -p "$WORK/runCXg"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cxg.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCXg" "$APP" > "$WORK/cxg.out" 2>&1
+grep -q "^\[se\] gizmo mode on" "$WORK/cxg.out" || { echo "FAIL: CXg gizmo-mode-on marker missing"; tail -5 "$WORK/cxg.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cxg.out" || { echo "FAIL: scenario CXg not green"; tail -5 "$WORK/cxg.out"; exit 1; }
+# The pixel-class oracle: mode-OFF frames (CXa/CXc/CXg) count ZERO gizmo-class
+# pixels in the preview pane; the mode-ON frame (CXb) carries all four classes
+# above their floors (measured ~113/108/16/9; the floors keep margin below
+# while the mode-OFF zero-classes stay exact by construction).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+CLS = {"X": (240, 40, 40), "Y": (40, 220, 60), "Z": (60, 120, 255), "O": (250, 200, 60)}
+def counts(path):
+    """Count the gizmo color classes inside the preview-pane region (the CW
+    probe's region) of a 24-bit bottom-up BGR BMP with 4-byte row padding."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    out = dict((k, 0) for k in CLS)
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            b, g, r = data[i], data[i + 1], data[i + 2]
+            for k, (cr, cg, cb) in CLS.items():
+                if r == cr and g == cg and b == cb:
+                    out[k] += 1
+    return out
+ca = counts(work + "/runCXa/scene_editor.bmp")
+cb = counts(work + "/runCXb/scene_editor.bmp")
+cc = counts(work + "/runCXc/scene_editor.bmp")
+cg = counts(work + "/runCXg/scene_editor.bmp")
+print("cx px: OFF=%s ON=%s RT=%s GATE=%s" % (ca, cb, cc, cg))
+for name, c in (("CXa", ca), ("CXc", cc), ("CXg", cg)):
+    for k in ("X", "Y", "Z", "O"):
+        assert c[k] == 0, "CX %s: %s-class pixels present (%d - mode gate leaked?)" % (name, k, c[k])
+assert cb["X"] >= 60, "CX: X-axis pixels missing (%d)" % cb["X"]
+assert cb["Y"] >= 60, "CX: Y-axis pixels missing (%d)" % cb["Y"]
+assert cb["Z"] >= 10, "CX: Z-axis pixels missing (%d)" % cb["Z"]
+assert cb["O"] >= 5, "CX: origin-marker pixels missing (%d)" % cb["O"]
+PYEOF
+CXC_RC=$?
+set -e
+[ "$CXC_RC" = "0" ] || { echo "FAIL: scenario CX pixel probe"; exit 1; }
+echo "scenario CX green (R245 gizmos W1: mode-gated gizmo paint - 'i' toggles the mode (say markers on/off), mode ON + selection paints the X/Y/Z axes (exact-RGB class counts over their floors) + handle squares + origin marker through the ONE-source panned camera projection, mode-OFF control counts ZERO gizmo pixels, the ON/OFF round-trip reverts BYTE-IDENTICALLY to the control frame (structural neutrality), determinism rerun byte-identical, doc-neutral (saved JSON identical with/without the cycle), selection-gated (mode ON + no selection paints nothing))"
