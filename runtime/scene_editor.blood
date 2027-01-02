@@ -1699,6 +1699,9 @@ pub fn se_get_field(d: SceneDoc, idx: u64, key: str) -> Option<f32> {
     if key == "qy" { return .Some(n.qy) }
     if key == "qz" { return .Some(n.qz) }
     if key == "qw" { return .Some(n.qw) }
+    if key == "sx" { return .Some(n.sx) }
+    if key == "sy" { return .Some(n.sy) }
+    if key == "sz" { return .Some(n.sz) }
     if key == "body_half" { return .Some(n.body_half) }
     if key == "body_grav" { return .Some(n.body_grav) }
     if key == "mesh" { return .Some(n.mesh.to_f32()) }
@@ -1710,6 +1713,13 @@ pub fn se_get_field(d: SceneDoc, idx: u64, key: str) -> Option<f32> {
 fn se_field_whitelisted(key: str) -> bool {
     return key == "px" || key == "py" || key == "pz"
         || key == "qx" || key == "qy" || key == "qz" || key == "qw"
+        // Scale joins the grammar-editable set (slice B): `setfield <node>
+        // sx <v>` and `editnum sx` write it through se_set_field's snapshot
+        // history like any other field. The canonical UI sequence
+        // (se_field_list) does NOT yet carry the scale trio - its insertion
+        // shifts every props-pane band/scroll/thumb marker, so it rides a
+        // dedicated props-pane layout increment (documented staging).
+        || key == "sx" || key == "sy" || key == "sz"
         || key == "body_half" || key == "body_grav" || key == "mesh"
         || key == "has_body" || key == "body_trigger"
 }
@@ -1722,6 +1732,9 @@ fn se_write_field(mut n: SiNode, key: str, value: f32) {
     else if key == "qy" { n.qy = value }
     else if key == "qz" { n.qz = value }
     else if key == "qw" { n.qw = value }
+    else if key == "sx" { n.sx = value }
+    else if key == "sy" { n.sy = value }
+    else if key == "sz" { n.sz = value }
     else if key == "body_half" { n.body_half = value }
     else if key == "body_grav" { n.body_grav = value }
     else if key == "mesh" { n.mesh = value.to_i64() }
@@ -1749,9 +1762,15 @@ fn se_write_field(mut n: SiNode, key: str, value: f32) {
 /// Canonical whitelisted-field order (Arc D deepening part 3): the numeric
 /// inline editor's field sequence - the interactive twins index into it, the
 /// property panel paints it top-to-bottom, and `editnum <field>` validates
-/// against the same membership. Identical membership to se_field_whitelisted /
-/// se_get_field / se_write_field; px/py/pz lead because the transform family
-/// is the natural first editable set.
+/// against the same membership. px/py/pz lead because the transform family
+/// is the natural first editable set. STAGING NOTE (slice B): the whitelist
+/// (se_field_whitelisted / se_get_field / se_write_field) carries the scale
+/// trio sx/sy/sz as GRAMMAR-editable fields, but this UI sequence does NOT
+/// yet list them - inserting three rows here shifts every props-pane band,
+/// scroll-max, page and thumb marker (the scenario BN/AK/BK geometry), so
+/// the UI insertion rides a dedicated props-pane layout increment. Until
+/// then `editnum sx` targets the field by WORD (grammar form), never by Tab-
+/// cycle index.
 pub fn se_field_list() -> Vec<str> {
     let out = Vec.new<str>()
     out.push("px".clone()); out.push("py".clone()); out.push("pz".clone())
@@ -2299,7 +2318,7 @@ pub fn se_duplicate_subtree(mut s: EditorSession, idx: u64) -> bool {
             }
             if !found { return false }
         }
-        copies.push(SiNode { name: alloc[ci].clone(), parent: par, px: src.px, py: src.py, pz: src.pz, qx: src.qx, qy: src.qy, qz: src.qz, qw: src.qw, has_body: src.has_body, body_half: src.body_half, body_grav: src.body_grav, body_trigger: src.body_trigger, lc_flags: src.lc_flags, mesh: src.mesh })
+        copies.push(SiNode { name: alloc[ci].clone(), parent: par, px: src.px, py: src.py, pz: src.pz, qx: src.qx, qy: src.qy, qz: src.qz, qw: src.qw, sx: src.sx, sy: src.sy, sz: src.sz, has_body: src.has_body, body_half: src.body_half, body_grav: src.body_grav, body_trigger: src.body_trigger, lc_flags: src.lc_flags, mesh: src.mesh })
         ci = ci + 1u64
     }
     // Old-to-new index map (POSITIONAL): the originals are NOT removed - a
@@ -2509,7 +2528,7 @@ pub fn se_paste_subtree(mut s: EditorSession) -> bool {
             }
             if !found { return false }
         }
-        copies.push(SiNode { name: alloc[ci].clone(), parent: par, px: src.px, py: src.py, pz: src.pz, qx: src.qx, qy: src.qy, qz: src.qz, qw: src.qw, has_body: src.has_body, body_half: src.body_half, body_grav: src.body_grav, body_trigger: src.body_trigger, lc_flags: src.lc_flags, mesh: src.mesh })
+        copies.push(SiNode { name: alloc[ci].clone(), parent: par, px: src.px, py: src.py, pz: src.pz, qx: src.qx, qy: src.qy, qz: src.qz, qw: src.qw, sx: src.sx, sy: src.sy, sz: src.sz, has_body: src.has_body, body_half: src.body_half, body_grav: src.body_grav, body_trigger: src.body_trigger, lc_flags: src.lc_flags, mesh: src.mesh })
         ci = ci + 1u64
     }
     // Node table: [0..n_old) + copies (append - no survivor shifts).
@@ -7885,6 +7904,28 @@ pub fn se_preview_ray(cam: RCamera, px: f32, py: f32, fw: u64, fh: u64) -> (Vec3
     return (cam.eye, dir)
 }
 
+/// One source of truth: the DOCUMENT node's world transform for the editor
+/// surfaces (slice B, editor x import integration): position + quaternion +
+/// the authored per-axis scale composed as a SCALED BASIS (T*R*S - each
+/// rotation column scaled by its axis factor, the Godot Transform3D shape).
+/// Unit scale (sx=sy=sz=1.0) reproduces the rigid basis_from_quat form
+/// BIT-FOR-BIT (component-wise *1.0f32 is exact IEEE arithmetic), so every
+/// pre-scale document renders identically (the neutrality contract, the
+/// structural-neutrality precedent). The preview paint, the hover overlay
+/// and the picker ALL consume this one builder - they can never disagree on
+/// placement (the ONE-source-of-truth invariant extended from the camera to
+/// the node transform). Pure.
+pub fn se_node_transform(n: SiNode) -> Transform3D {
+    let q = Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
+    let b = basis_from_quat(q)
+    let sb = Basis {
+        x: v3_scale(b.x, n.sx),
+        y: v3_scale(b.y, n.sy),
+        z: v3_scale(b.z, n.sz),
+    }
+    return Transform3D { basis: sb, origin: v3(n.px, n.py, n.pz) }
+}
+
 /// Raycast pick: the mesh-bearing node under the window-space point (x, y),
 /// or -1 when nothing does (the -1 fail-closed form of the row mappers).
 /// The resolver mirrors the PREVIEW PAINT exactly:
@@ -7935,8 +7976,7 @@ pub fn se_pick_node_pan(d: SceneDoc, meshes: Vec<Mesh>, lay: SeLayout, win_x: u6
     while i < d.nodes.len() {
         let n = d.nodes[i]
         if n.mesh >= 0i64 && n.mesh.to_u64() < meshes.len() {
-            let q = Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
-            let tr = Transform3D { basis: basis_from_quat(q), origin: v3(n.px, n.py, n.pz) }
+            let tr = se_node_transform(n)
             let wm = rmesh_world(meshes[n.mesh.to_u64()], tr)
             let hit = ray3_mesh(ro, rd, wm)
             if hit is .Some(pair) {

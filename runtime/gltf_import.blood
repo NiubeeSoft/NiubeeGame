@@ -691,9 +691,14 @@ namespace niubee.runtime
 //   where the spec says TRIANGLES - which refused every spec-conformant
 //   external file; the flip is pinned by the interop witness tests.)
 // - Point/line/wireframe rendering: out of scope (mesh lane is triangles).
-// - Node scale in the SceneDoc export: SceneDoc/SiNode carries translation +
-//   quaternion only, so gltf_to_scene_doc DROPS scale (documented lossy
-//   stretch; the flat render-ready form is lossless).
+// - Node scale in the SceneDoc export: LANDED slice B (editor x import
+//   integration) - SiNode carries sx/sy/sz (declared-default 1.0) and
+//   gltf_to_scene_doc fills them from the parsed node scale (n.ps, the
+//   EXACT authored values), so imported hierarchies keep their authored
+//   scale through save/load and the editor preview/pick/hover surfaces.
+//   Hierarchy-COMPOSED transforms remain the documented MVP limitation
+//   (flat local application only); the flat render-ready form stays the
+//   lossless path either way.
 // - Accessor/bufferView alignment: not enforced (span checks only); out-of-
 //   spec-but-span-valid files import rather than refuse.
 // - i32/u32 normalized decode divides by the f32-rounded max (2^31/2^32);
@@ -748,7 +753,7 @@ namespace niubee.runtime
 // matrix (mesh_transform: affine positions, linear-part normals renormalized)
 // for direct drawing with vp = proj*view (no model matrix).
 // Hierarchical stretch: gltf_to_scene_doc converts to SceneDoc (parents-first
-// by construction; names deduplicated; scale dropped - see deferrals).
+// by construction; names deduplicated; scale rides in sx/sy/sz - slice B).
 //
 // ---------------------------------------------------------------------------
 // FAILURE MODEL
@@ -16022,9 +16027,10 @@ fn gt_basis_to_quat(local: Mat4) -> Quat {
 /// compatible). Nodes keep BFS order (parents precede children by
 /// construction), names are deduplicated with numeric suffixes, and each
 /// node's LOCAL transform is exported as translation + quaternion extracted
-/// from the local matrix - SCALE IS DROPPED (SceneDoc carries no scale; see
-/// the module deferral note). The flat render-ready form (gltf_world_meshes)
-/// remains the lossless path.
+/// from the local matrix, and the node's AUTHORED SCALE rides into sx/sy/sz
+/// (slice B: n.ps carries the exact parsed scale values - the same f32s that
+/// built the local T*R*S matrix, so recomposition is bit-faithful). The flat
+/// render-ready form (gltf_world_meshes) remains the lossless path.
 pub fn gltf_to_scene_doc(imp: GltfImport) -> SceneDoc {
     let d = si_doc_new()
     let used = Vec.new<str>()
@@ -16051,6 +16057,7 @@ pub fn gltf_to_scene_doc(imp: GltfImport) -> SceneDoc {
             parent: pname,
             px: n.local.m[12], py: n.local.m[13], pz: n.local.m[14],
             qx: q.x, qy: q.y, qz: q.z, qw: q.w,
+            sx: n.ps.x, sy: n.ps.y, sz: n.ps.z,
             has_body: false,
             body_half: 0.5f32,
             body_grav: 1.0f32,

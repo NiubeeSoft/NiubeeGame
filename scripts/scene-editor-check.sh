@@ -544,7 +544,11 @@ echo "scenario S green (v2 -> v3 migration on open)"
 # Scenario F: glTF import leg - hierarchy.glb imports as 4 nodes /
 # 3 raw meshes (preview-bound), replaces the doc undoably, and the
 # preview pane's pixels prove mesh nodes really rasterize (imported
-# BMP differs from the empty-scene BMP).
+# BMP differs from the empty-scene BMP). Slice B (scale preservation):
+# the authored Leaf S=[0.5,0.5,0.5] rides into the saved doc as exact
+# element-wise fragments, and resetting it to unit scale through the
+# GRAMMAR surface flips the preview pixels (the scale reaches the
+# rasterizer, not just the doc).
 # ---------------------------------------------------------------
 GLB="experiments/gltf-demo/assets/hierarchy.glb"
 test -s "$GLB" || { echo "FAIL: $GLB missing"; exit 1; }
@@ -566,6 +570,35 @@ grep -q '"name":"Side"' "$WORK/f1.json" || { echo "FAIL: imported node missing f
 if grep -q '"name":"Old"' "$WORK/f1.json"; then echo "FAIL: replace-doc kept the old node"; exit 1; fi
 grep -q '"name":"Old"' "$WORK/f2.json" || { echo "FAIL: import undo did not restore the prior doc"; exit 1; }
 if grep -q '"name":"Side"' "$WORK/f2.json"; then echo "FAIL: import undo kept imported nodes"; exit 1; fi
+# Slice B (scale preservation) - DOC witness: the authored Leaf scale rides
+# into the saved document as EXACT element-wise fragments (house style: no
+# folded hashes). hierarchy.glb: ONLY Leaf carries S=[0.5,0.5,0.5]; Root/
+# Side/Arm have no scale key -> the parser's 1.0 default. The encoder emits
+# every field, so the counts pin: one "sx":0.5 (Leaf) + three "sx":1.0.
+SXC=$(grep -o '"sx":0\.5,' "$WORK/f1.json" | wc -l | tr -d ' ')
+[ "$SXC" = "1" ] || { echo "FAIL: expected exactly one \"sx\":0.5 (Leaf), got $SXC"; exit 1; }
+SXC1=$(grep -o '"sx":1\.0,' "$WORK/f1.json" | wc -l | tr -d ' ')
+[ "$SXC1" = "3" ] || { echo "FAIL: expected three \"sx\":1.0 (unit-scale nodes), got $SXC1"; exit 1; }
+# Slice B - PIXEL witness: reset Leaf's scale to unit through the grammar
+# surface (setfield rides se_set_field's snapshot history like any field)
+# and re-render: the half-scale Leaf vs the full-scale Leaf CANNOT paint
+# identical panes (the scale actually reaches the rasterizer). The Leaf
+# index is resolved from the saved doc itself (element-wise, never assumed).
+LEAF_IDX=$(python3 -c "import json; d=json.load(open('$WORK/f1.json')); print([i for i,n in enumerate(d['nodes']) if n['name']=='Leaf'][0])")
+cat > "$WORK/f_scale.script" <<EOF
+new
+importglb $PWD/$GLB
+setfield $LEAF_IDX sx 1.0
+setfield $LEAF_IDX sy 1.0
+setfield $LEAF_IDX sz 1.0
+EOF
+mkdir -p "$WORK/runFS"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/f_scale.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runFS" "$APP" > "$WORK/fs.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/fs.out" || { echo "FAIL: scenario F-scale not green"; tail -5 "$WORK/fs.out"; exit 1; }
+if cmp -s "$WORK/runF/scene_editor.bmp" "$WORK/runFS/scene_editor.bmp"; then
+    echo "FAIL: unit-scale reset left the preview BMP identical (scale never reached the rasterizer?)"
+    exit 1
+fi
 # Preview pixel witness: imported scene (meshes bound) vs empty scene.
 cat > "$WORK/g.script" <<'EOF'
 new
@@ -9075,9 +9108,19 @@ for (x, y) in PINS:
 # QuadMesh), so the preview's interior mesh-pixel population grew (the old
 # scene drew three pyramids - Side, Arm AND Leaf all on PyrMesh records -
 # the fixed scene draws two pyramids + Leaf's quad): 4123 measured under the
-# pre-R242 naive binding, 10622 measured under the fix. The band still
-# guards against a uniform-shift regression without pinning the fragile
-# exact count (the +/-10% window shape the 4123 band used).
+# pre-R242 naive binding, 10622 measured under the fix. Slice B (scale
+# preservation) moved this band HONESTLY AGAIN, same attribution discipline:
+# Leaf's authored S=[0.5,0.5,0.5] now reaches the rasterizer through
+# se_node_transform, so the quad's interior population shrank to its
+# half-scale footprint. MEASURED HISTORY: 4123 (pre-R242 naive binding) ->
+# 10622 (post-R242 binding fix) -> 4592 (post-slice-B half-scale Leaf).
+# ATTRIBUTION PROOF (mutation): rebuilding with se_node_transform mutated to
+# the rigid form (scale ignored) reproduces 10622 EXACTLY under the current
+# code - the entire drop is the authored scale reaching the rasterizer, and
+# NOTHING else in the scene's rendering changed (the unit-scale bit-identity
+# contract holds at the pixel level too). The band keeps the +/-10% window
+# shape (4592 * 0.9/1.1); it still guards against a uniform-shift regression
+# without pinning the fragile exact count.
 bulk = 0
 for y in range(30, 314):
     for x in range(650, 910):
@@ -9085,7 +9128,7 @@ for y in range(30, 314):
             continue
         if px(pan, x + 40, y) == px(base, x, y):
             bulk += 1
-assert 9500 <= bulk <= 11700, "BE: bulk +40 match count out of band (%d)" % bulk
+assert 4133 <= bulk <= 5051, "BE: bulk +40 match count out of band (%d)" % bulk
 # DIRECTION (parallax-averaged): the mesh centroid moves RIGHT (every depth
 # shifts right under a +x pan; the magnitude exceeds 40 because nearer content
 # parallaxes further - the documented 3D behavior, not a defect).
@@ -17118,8 +17161,12 @@ grep -q "^\[se\] checks green" "$WORK/cw1.out" || { echo "FAIL: scenario CW1 not
 grep -q '"name":"NodeA"' "$WORK/cw1.json" || { echo "FAIL: CW imported node missing from save"; exit 1; }
 grep -q '"name":"NodeB","parent":"","px":1.6' "$WORK/cw1.json" || { echo "FAIL: CW NodeB missing from save"; exit 1; }
 # THE E SAVE-SIDE WITNESS: NodeB's mesh index is record 2 (its own green
-# primitive), never 1 (the naive misbind target).
-grep -q '"name":"NodeB","parent":"","px":1.6,"py":-0.8,"pz":0.0,"qx":0.0,"qy":0.0,"qz":0.0,"qw":1.0,"has_body":false,"body_half":0.5,"body_grav":1.0,"body_trigger":false,"lc_flags":0,"mesh":2}' "$WORK/cw1.json" || { echo "FAIL: CW NodeB mesh binding is not record 2 (the E fix did not persist)"; exit 1; }
+# primitive), never 1 (the naive misbind target). Slice B format note: the
+# exact-node fragment carries the scale trio (sx/sy/sz at their declared
+# 1.0 defaults - cw_fixture's nodes carry no scale key) between qw and
+# has_body, the encoder's field order; the BINDING witness itself is
+# unchanged (mesh=2, the E fix).
+grep -q '"name":"NodeB","parent":"","px":1.6,"py":-0.8,"pz":0.0,"qx":0.0,"qy":0.0,"qz":0.0,"qw":1.0,"sx":1.0,"sy":1.0,"sz":1.0,"has_body":false,"body_half":0.5,"body_grav":1.0,"body_trigger":false,"lc_flags":0,"mesh":2}' "$WORK/cw1.json" || { echo "FAIL: CW NodeB mesh binding is not record 2 (the E fix did not persist)"; exit 1; }
 # THE C ORACLE: node-attributed exact factor triples (attribution witness:
 # NodeB's roughness is MatGreen's 0.75, NOT the misbind-target MatBlue's
 # 0.625; NodeA's emission_r is MatRed's 0.25).

@@ -704,11 +704,18 @@ test "gltf: world meshes apply node transforms exactly" {
     assert found
 }
 
-test "gltf: SceneDoc export validates + instantiates (scale dropped)" {
+test "gltf: SceneDoc export validates + instantiates (scale preserved - slice B)" {
     let imp = gltf_import(GT_HIERARCHY_GLB)
     assert imp.ok
     let doc = gltf_to_scene_doc(imp)
     assert doc.nodes.len() == imp.nodes.len()
+    // Slice B: the authored node scale rides into sx/sy/sz (the EXACT parsed
+    // values). hierarchy.glb: only Leaf carries S=[0.5,0.5,0.5]; Root/Side/
+    // Arm have no scale key -> the parser's 1.0 default.
+    assert doc.nodes[0].sx == 1.0f32 && doc.nodes[0].sy == 1.0f32 && doc.nodes[0].sz == 1.0f32
+    assert doc.nodes[1].sx == 1.0f32 && doc.nodes[1].sy == 1.0f32 && doc.nodes[1].sz == 1.0f32
+    assert doc.nodes[2].sx == 1.0f32 && doc.nodes[2].sy == 1.0f32 && doc.nodes[2].sz == 1.0f32
+    assert doc.nodes[3].sx == 0.5f32 && doc.nodes[3].sy == 0.5f32 && doc.nodes[3].sz == 0.5f32
     // Parents precede children by construction -> zero diagnostics.
     let diags = si_validate(doc)
     assert diags.len() == 0u64
@@ -721,12 +728,15 @@ test "gltf: SceneDoc export validates + instantiates (scale dropped)" {
     assert doc.nodes[1].parent == ""
     assert doc.nodes[2].parent == "Root"
     assert doc.nodes[3].parent == "Arm"
-    // Round-trip through the scene JSON lane.
+    // Round-trip through the scene JSON lane: the scale trio survives save
+    // AND load (declared-default decode; the format now emits the keys).
     let text = si_save(doc)
     let back = si_load_migrated(text)
     assert back.is_some()
     if back is .Some(bd) {
         assert bd.nodes.len() == 4u64
+        assert bd.nodes[3].sx == 0.5f32 && bd.nodes[3].sy == 0.5f32 && bd.nodes[3].sz == 0.5f32
+        assert bd.nodes[0].sx == 1.0f32
     }
     // Instantiation with an empty mesh table succeeds (mesh bindings -1).
     let eng = si_instantiate(doc, Vec.new<Mesh>(), 0.016666f32)

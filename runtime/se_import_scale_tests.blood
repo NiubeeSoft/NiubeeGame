@@ -1,0 +1,215 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the editor x import SCALE-PRESERVATION slice
+// (slice B: SiNode.sx/sy/sz + gltf_to_scene_doc fidelity + se_node_transform
+// consumption). Coverage:
+//   - BACKWARD COMPAT: pre-slice-B documents (node objects WITHOUT the scale
+//     keys, down to a single-name minimal node) decode leniently at unit
+//     scale - the R124/R126/R127 additive-field precedent pinned directly;
+//     legacy v1/v2 seeds migrate with unit scale; the re-save emits the trio
+//     at its declared defaults (the encoder writes every field).
+//   - TRANSFORM NEUTRALITY: se_node_transform reproduces the rigid
+//     basis_from_quat form BIT-FOR-BIT at unit scale (component-wise *1.0f32
+//     is exact IEEE), and scales exactly one basis column per axis factor
+//     when the factors differ (T*R*S, the Godot Transform3D shape).
+//   - THE LEAF WITNESS (hierarchy.glb): the imported Leaf node's authored
+//     S=[0.5,0.5,0.5] lands its quad corner at HALF-scale world position
+//     (0.5,2.5,0) through the editor transform - and the FULL-scale corner
+//     (1,3,0) that the scale-drop defect produced is ABSENT (the two-sided
+//     mutation witness at the data level).
+//   - COPY CARRY: duplicate AND paste copy the authored scale onto the new
+//     nodes (the field-by-field copy paths carry sx/sy/sz).
+//   - GRAMMAR EDITABILITY: `setfield <node> sx <v>` / `editnum sx` parse and
+//     write through the whitelisted field surface; unknown keys still refuse.
+//   - DETERMINISM: repeated imports export element-wise identical scale.
+// Pure-document: no host symbols (the GPU-less-CI separation contract).
+// ============================================================================
+
+/// Local vertex witness (element-wise exact-f32 search; the gt_has_vert
+/// idiom restated locally so this file stays self-contained).
+fn sbs_has_vert(m: Mesh, x: f32, y: f32, z: f32) -> bool {
+    let i = 0u64
+    while i < m.vert_n {
+        let vt = m.verts[i]
+        if vt.pos.x == x && vt.pos.y == y && vt.pos.z == z { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+test "scene-editor import-scale: pre-slice-B documents decode leniently at unit scale (backward compat)" {
+    // OLD v3 document in the PRE-slice-B format (node objects WITHOUT the
+    // sx/sy/sz keys): the declared defaults make decode lenient - the node
+    // loads at unit scale with every other field intact (the anims/blends
+    // additive-field precedent, pinned for the scale trio).
+    let old_v3 = "{\"version\":3,\"nodes\":[{\"name\":\"Old\",\"parent\":\"\",\"px\":0.0,\"py\":0.0,\"pz\":0.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0,\"has_body\":false,\"body_half\":0.5,\"body_grav\":1.0,\"body_trigger\":false,\"lc_flags\":0,\"mesh\":-1}],\"statics\":[],\"boxes\":[],\"name\":\"\",\"notes\":\"\",\"props\":[]}"
+    let loaded = si_load_migrated(old_v3)
+    assert loaded.is_some()
+    let ld = loaded ?? si_doc_new()
+    assert ld.version == 3u64
+    assert ld.nodes.len() == 1u64
+    assert ld.nodes[0].sx == 1.0f32 && ld.nodes[0].sy == 1.0f32 && ld.nodes[0].sz == 1.0f32
+    assert ld.nodes[0].px == 0.0f32 && ld.nodes[0].qw == 1.0f32
+    // The re-save emits the trio at its declared defaults (the encoder
+    // writes EVERY field, defaults included - the fixture.json shape).
+    let back = si_save(ld)
+    assert back.contains("\"sx\":1.0")
+    assert back.contains("\"sy\":1.0")
+    assert back.contains("\"sz\":1.0")
+    // The STRONGEST minimal shape: a node object carrying ONLY its name -
+    // every other field (including the whole scale trio) takes its default.
+    let min3 = "{\"version\":3,\"nodes\":[{\"name\":\"M\"}],\"statics\":[]}"
+    let ml = si_load_migrated(min3)
+    assert ml.is_some()
+    let md = ml ?? si_doc_new()
+    assert md.nodes.len() == 1u64
+    assert md.nodes[0].name == "M"
+    assert md.nodes[0].sx == 1.0f32 && md.nodes[0].sy == 1.0f32 && md.nodes[0].sz == 1.0f32
+    assert md.nodes[0].px == 0.0f32 && md.nodes[0].py == 0.0f32 && md.nodes[0].pz == 0.0f32
+    assert md.nodes[0].qw == 1.0f32 && md.nodes[0].mesh == -1i64
+    // Legacy v1/v2 seeds STILL migrate, nodes at unit scale (the shadow-
+    // struct upgrade paths ride the same lenient SiNode decode).
+    let v2n = "{\"version\":2,\"nodes\":[{\"name\":\"K\",\"parent\":\"\",\"px\":1.0,\"py\":0.0,\"pz\":0.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0,\"has_body\":false,\"body_half\":0.5,\"body_grav\":1.0,\"body_trigger\":false,\"lc_flags\":0,\"mesh\":-1}],\"statics\":[],\"boxes\":[]}"
+    let m2 = si_load_migrated(v2n)
+    assert m2.is_some()
+    let m2d = m2 ?? si_doc_new()
+    assert m2d.version == SI_VER_CURRENT
+    assert m2d.nodes.len() == 1u64
+    assert m2d.nodes[0].sx == 1.0f32 && m2d.nodes[0].sy == 1.0f32 && m2d.nodes[0].sz == 1.0f32
+    let v1n = "{\"version\":1,\"nodes\":[{\"name\":\"J\",\"parent\":\"\",\"px\":0.0,\"py\":0.0,\"pz\":0.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0,\"has_body\":false,\"body_half\":0.5,\"body_grav\":1.0,\"body_trigger\":false,\"lc_flags\":0,\"mesh\":-1}],\"statics\":[]}"
+    let m1 = si_load_migrated(v1n)
+    assert m1.is_some()
+    let m1d = m1 ?? si_doc_new()
+    assert m1d.version == SI_VER_CURRENT
+    assert m1d.nodes[0].sx == 1.0f32 && m1d.nodes[0].sy == 1.0f32 && m1d.nodes[0].sz == 1.0f32
+}
+
+test "scene-editor import-scale: se_node_transform is bit-identical at unit scale and scales per-axis otherwise" {
+    // A non-trivial rotation (90 deg about Y) so the basis columns are NOT
+    // axis-aligned - the scaled-form witness below cannot pass vacuously.
+    let q = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 1.5707964f32)
+    let n = SiNode { name: "N".clone(), parent: "".clone(), px: 1.0f32, py: 2.0f32, pz: 3.0f32, qx: q.x, qy: q.y, qz: q.z, qw: q.w, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    // UNIT SCALE: bit-for-bit the rigid form (every pre-slice document
+    // renders identically - the neutrality contract, structural not
+    // approximate).
+    let t = se_node_transform(n)
+    let rt = Transform3D { basis: basis_from_quat(q), origin: v3(n.px, n.py, n.pz) }
+    assert t.origin.x == rt.origin.x && t.origin.y == rt.origin.y && t.origin.z == rt.origin.z
+    assert t.basis.x.x == rt.basis.x.x && t.basis.x.y == rt.basis.x.y && t.basis.x.z == rt.basis.x.z
+    assert t.basis.y.x == rt.basis.y.x && t.basis.y.y == rt.basis.y.y && t.basis.y.z == rt.basis.y.z
+    assert t.basis.z.x == rt.basis.z.x && t.basis.z.y == rt.basis.z.y && t.basis.z.z == rt.basis.z.z
+    // SCALED FORM: each basis column scales by ITS OWN axis factor (T*R*S);
+    // the other columns stay bit-identical to the rigid form.
+    let n2 = SiNode { name: "N".clone(), parent: "".clone(), px: 1.0f32, py: 2.0f32, pz: 3.0f32, qx: q.x, qy: q.y, qz: q.z, qw: q.w, sx: 0.5f32, sy: 0.25f32, sz: 2.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    let t2 = se_node_transform(n2)
+    let ex = v3_scale(rt.basis.x, 0.5f32)
+    let ey = v3_scale(rt.basis.y, 0.25f32)
+    let ez = v3_scale(rt.basis.z, 2.0f32)
+    assert t2.basis.x.x == ex.x && t2.basis.x.y == ex.y && t2.basis.x.z == ex.z
+    assert t2.basis.y.x == ey.x && t2.basis.y.y == ey.y && t2.basis.y.z == ey.z
+    assert t2.basis.z.x == ez.x && t2.basis.z.y == ez.y && t2.basis.z.z == ez.z
+    assert t2.origin.x == rt.origin.x && t2.origin.y == rt.origin.y && t2.origin.z == rt.origin.z
+}
+
+test "scene-editor import-scale: hierarchy.glb Leaf renders at half scale through the editor transform (the two-sided witness)" {
+    // The defect golden: hierarchy.glb's Leaf carries S=[0.5,0.5,0.5]; the
+    // pre-slice-B seam dropped it and rendered the quad at FULL size. The
+    // imported doc node now carries the authored scale, and the editor
+    // transform builder (the ONE source shared by preview paint / hover /
+    // picker) lands the quad corner (1,1,0) at HALF-scale world position
+    // T(0,2,0)*S(0.5)*(1,1,0) = (0.5,2.5,0) - while the full-scale corner
+    // (1,3,0) the defect produced is ABSENT (mutation witness: dropping the
+    // scale fields flips BOTH assertions).
+    let imp = gltf_import(GT_HIERARCHY_GLB)
+    assert imp.ok
+    let doc = gltf_to_scene_doc(imp)
+    // Locate Leaf by name (the 1:1 node order is pinned elsewhere; the
+    // lookup keeps this witness independent of ordering assumptions).
+    let li = -1i64
+    let i = 0u64
+    while i < doc.nodes.len() {
+        if doc.nodes[i].name == "Leaf" { li = i.to_i64() }
+        i = i + 1u64
+    }
+    assert li >= 0i64
+    assert doc.nodes[li.to_u64()].sx == 0.5f32
+    assert doc.nodes[li.to_u64()].sy == 0.5f32
+    assert doc.nodes[li.to_u64()].sz == 0.5f32
+    // Leaf owns the quad record (se_first_rec_of: the owning-node derivation).
+    let rec = se_first_rec_of(imp, li.to_u64())
+    assert rec >= 0i64
+    let wm = rmesh_world(imp.meshes[rec.to_u64()].mesh.clone(), se_node_transform(doc.nodes[li.to_u64()]))
+    // All four half-scale corners (exact f32: 0.5 factors, dyadic offsets).
+    assert sbs_has_vert(wm, 0.5f32, 2.5f32, 0.0f32)
+    assert sbs_has_vert(wm, 0.5f32, 1.5f32, 0.0f32)
+    assert sbs_has_vert(wm, -0.5f32, 2.5f32, 0.0f32)
+    assert sbs_has_vert(wm, -0.5f32, 1.5f32, 0.0f32)
+    // The FULL-scale corners the scale-drop defect rendered are ABSENT.
+    assert !sbs_has_vert(wm, 1.0f32, 3.0f32, 0.0f32)
+    assert !sbs_has_vert(wm, 1.0f32, 1.0f32, 0.0f32)
+    assert !sbs_has_vert(wm, -1.0f32, 3.0f32, 0.0f32)
+    assert !sbs_has_vert(wm, -1.0f32, 1.0f32, 0.0f32)
+}
+
+test "scene-editor import-scale: duplicate and paste carry the authored scale" {
+    let s = se_new()
+    assert se_add(mut s, "A".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_set_field(mut s, 0u64, "sx".clone(), 0.5f32)
+    assert se_set_field(mut s, 0u64, "sy".clone(), 0.25f32)
+    // Duplicate: the copy's scale rides the source's (the field-by-field
+    // copy path carries sx/sy/sz - never a silent unit-scale reset).
+    assert se_duplicate_subtree(mut s, 0u64)
+    assert s.doc.nodes.len() == 2u64
+    assert s.doc.nodes[1].sx == 0.5f32 && s.doc.nodes[1].sy == 0.25f32 && s.doc.nodes[1].sz == 1.0f32
+    // Paste: the clipboard capture + paste path carries the scale too.
+    assert se_copy_subtree(mut s, 1u64)
+    s.selected = 0u64
+    assert se_paste_subtree(mut s)
+    assert s.doc.nodes.len() == 3u64
+    assert s.doc.nodes[2].sx == 0.5f32 && s.doc.nodes[2].sy == 0.25f32 && s.doc.nodes[2].sz == 1.0f32
+}
+
+test "scene-editor import-scale: the grammar edits the scale trio (setfield/editnum parse + write + refusal)" {
+    // Parse gates: `setfield <node> sx <v>` and `editnum sx` both parse (the
+    // whitelist admits the trio; the UI sequence insertion is staged - see
+    // se_field_list's doc).
+    let c = se_parse_command("setfield 0 sx 0.5")
+    assert c.is_some()
+    if c is .Some(v) { assert v.op == SE_OP_SETFIELD && v.a == "sx" }
+    let c2 = se_parse_command("editnum sy")
+    assert c2.is_some()
+    if c2 is .Some(v) { assert v.op == SE_OP_EDIT_OPEN_NUM && v.a == "sy" }
+    // Write + read-back through the field surface.
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_set_field(mut s, 0u64, "sx".clone(), 0.5f32)
+    let gv = se_get_field(s.doc, 0u64, "sx".clone())
+    assert gv.is_some()
+    if gv is .Some(v) { assert v == 0.5f32 }
+    // Unknown keys STILL refuse (the whitelist boundary holds).
+    if se_set_field(mut s, 0u64, "bogus".clone(), 1.0f32) { assert false }
+    if se_parse_command("setfield 0 bogus 1.0").is_some() {
+        // The parse gate may admit the word (applier-side refusal is the
+        // contract); EITHER way the applier must refuse it.
+        let s2 = se_new()
+        assert se_add(mut s2, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+        if se_set_field(mut s2, 0u64, "bogus".clone(), 1.0f32) { assert false }
+    }
+    // The saved document carries the edited value (element-wise fragment).
+    let text = se_save_text(s)
+    assert text.contains("\"sx\":0.5")
+}
+
+test "scene-editor import-scale: repeated imports export element-wise identical scale (determinism)" {
+    let a = gltf_to_scene_doc(gltf_import(GT_HIERARCHY_GLB))
+    let b = gltf_to_scene_doc(gltf_import(GT_HIERARCHY_GLB))
+    assert a.nodes.len() == b.nodes.len()
+    let i = 0u64
+    while i < a.nodes.len() {
+        assert a.nodes[i].sx == b.nodes[i].sx
+        assert a.nodes[i].sy == b.nodes[i].sy
+        assert a.nodes[i].sz == b.nodes[i].sz
+        i = i + 1u64
+    }
+}
