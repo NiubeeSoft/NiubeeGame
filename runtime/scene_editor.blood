@@ -502,6 +502,42 @@ pub const SE_OP_PASTE: u64 = 51u64
 /// authoritative surface this increment.
 pub const SE_OP_ALIGN_CHILDREN: u64 = 52u64
 pub const SE_OP_DISTRIBUTE_CHILDREN: u64 = 53u64
+/// Snap-to-grid opcode (editor-interactivity increment 6): the Godot grid-snap
+/// concept as an EXPLICIT operation - the cleanly bounded form in this editor.
+/// A persistent snap MODE (the Godot toggle) would have to redefine the LIVE-
+/// EDIT paths' semantics (a snapped nudge that moves nothing still records a
+/// SNAP history entry; inspector-style setfield edits are NOT snapped in Godot
+/// either), so the mode defers with a spec at the report; nudges keep their
+/// documented free-step contract untouched. The op quantizes the SELECTED
+/// node's three position channels (px/py/pz) onto the nearest point of a FIXED
+/// grid (SE_SNAP_GRID world units). There is no multi-select (single-u64
+/// selection everywhere) and NO node-drag path exists (the drag family moves
+/// splitters/scrollbar thumbs/timeline keys/blend shapes only - investigated),
+/// so selection is the target model (the nudge/copy convention) and an explicit
+/// op is the ONLY surface through which grid quantization can reach the doc.
+/// Design decisions (the applier header carries the full spec):
+///   - QUANTIZATION: q(v) = floor(v/g + 0.5) * g - the nearest grid point,
+///     ties rounding TOWARD +INF (q(0.5) = 1, q(-0.5) = 0); the floor is
+///     negative-safe AND exact-negative-integer-correct (the engine_extras
+///     noise_floor idiom - (x-1).to_i64() for x < 0 - is off-by-one at exact
+///     negative integers like -1.0; se_snap_floor corrects it);
+///   - GRID SIZE: fixed 1.0 world unit this increment (dyadic-exact -
+///     quantization from dyadic positions stays exact). The configurable-grid
+///     follow-up needs a numeric parse gate + a menu payload decision (f32
+///     packing into the scalar act slot) - documented, not forced here;
+///   - AXES: all three position channels at once (the node lands on a grid
+///     POINT - the Godot snap outcome); rotation/body/mesh/props/structure/
+///     animation clips untouched (the align scope boundary);
+///   - ONE snapshot history entry per operation (undo restores the pre-doc
+///     byte-for-byte; the duplicate/paste precedent). An already-on-grid node
+///     is a valid NO-OP that STILL records (post == pre byte-identical - the
+///     distribute n==2 no-op precedent);
+///   - selection NEVER moves (the op edits the selected node's own channels -
+///     the align/distribute contrast, where children are edited);
+///   - refusal forms (fail-closed, doc untouched): no selection, selection out
+///     of range, history capacity. Nothing else (no words to validate - the
+///     grammar takes no args).
+pub const SE_OP_SNAP_TO_GRID: u64 = 54u64
 /// Curve-view DISPLAY sentinel (Arc D deepening part 11): the owning key
 /// carries handles, so its segment samples through the cubic-Bezier lane and
 /// paints in the handle hue. DISPLAY-ONLY - never stored in documents:
@@ -746,6 +782,19 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         if se_align_axis_key(toks[1].clone()).len() == 0u64 { return .None }
         c.op = SE_OP_DISTRIBUTE_CHILDREN
         c.a = toks[1].clone()
+        return .Some(c)
+    }
+    // Snap-to-grid grammar (editor-interactivity increment 6): `snaptogrid`
+    // takes NO args - the target resolves from the session selection at
+    // DISPATCH (the copy/paste no-arg form's shape), and the grid size is the
+    // fixed SE_SNAP_GRID constant, not a command word (the configurable-grid
+    // follow-up would need a numeric token + the se_parse_num gate). Exact
+    // 1-token arity, fail-closed (any extra token yields None -> the
+    // dispatcher reports SE_BADLINE untouched - the duplicate/search form's
+    // shape).
+    if op == "snaptogrid" {
+        if toks.len() != 1u64 { return .None }
+        c.op = SE_OP_SNAP_TO_GRID
         return .Some(c)
     }
     // Play-mode grammar (Arc D play-in-editor): play/stop take no args;
@@ -2868,6 +2917,81 @@ pub fn se_distribute_children(mut s: EditorSession, move axis: str) -> bool {
         se_write_field(mut s.doc.nodes[sorted_kids[wi]], key.clone(), t)
         wi = wi + 1u64
     }
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+// ------------------------------------------------------ Snap-to-grid ---
+
+// Editor-interactivity increment 6: the Godot grid-snap concept as an EXPLICIT
+// operation (the cleanly bounded form - see the SE_OP_SNAP_TO_GRID header for
+// why a persistent snap MODE defers). The op quantizes the SELECTED node's
+// three position channels onto the nearest point of the fixed grid. The shared
+// skeleton (resolve selection -> capacity guard -> clone pre -> mutate -> ONE
+// se_snap -> dirty) is the align/distribute history shape; the per-node target
+// computation is the quantization kernel below.
+
+/// The snap grid size (world units): FIXED this increment (dyadic-exact -
+/// quantization from dyadic positions stays exact; the configurable-grid
+/// follow-up is documented at the opcode header). Pure constant.
+pub const SE_SNAP_GRID: f32 = 1.0f32
+
+/// Floor of x as i64, correct for negatives AND exact negative integers.
+/// .to_i64() truncates toward zero (oracle-probed), so the negative branch
+/// subtracts one BEFORE truncating ONLY when the truncated value overshoots x
+/// (t.to_f32() > x) - the engine_extras noise_floor idiom ((x-1).to_i64() for
+/// every x < 0) is off-by-one at exact negative integers like -1.0 (it returns
+/// -2); this correction compares the truncation back against x and stays put
+/// on exact integers. Declared pub for direct oracle pinning (the se_ease_f
+/// convention). Pure.
+pub fn se_snap_floor(x: f32) -> i64 {
+    let t = x.to_i64()
+    if x < 0.0f32 && t.to_f32() > x { return t - 1i64 }
+    return t
+}
+
+/// Quantize v onto the nearest multiple of g - the snap kernel
+///     q(v) = floor(v/g + 0.5) * g
+/// (ties round TOWARD +INF: q(0.5) = 1, q(-0.5) = 0 with g = 1). The shadow
+/// model restates THIS EXACT expression with its own floor, so core and oracle
+/// agree element-wise bit-for-bit (the distribute equal-spacing formula's
+/// shape). Declared pub for direct oracle pinning. Pure.
+pub fn se_snap_quant(v: f32, g: f32) -> f32 {
+    return se_snap_floor(v / g + 0.5f32).to_f32() * g
+}
+
+/// Snap the SELECTED node's position channels onto the fixed grid (the Godot
+/// grid-snap outcome as an explicit op): px/py/pz each take their nearest
+/// SE_SNAP_GRID multiple via se_snap_quant (ties toward +inf). Writes ONLY the
+/// three position channels (se_write_field); rotation / body / mesh / props /
+/// structure / animation clips are untouched (the align scope boundary). ONE
+/// snapshot history entry for the operation (the duplicate/paste precedent -
+/// undo restores the pre-doc byte-for-byte). An already-on-grid node is a
+/// valid NO-OP that still records (post == pre byte-identical - the distribute
+/// n==2 precedent). Selection NEVER moves (the op edits the selected node's
+/// own channels). Refusal (fail-closed, doc untouched): no selection,
+/// selection out of range, history capacity. Returns true on success.
+pub fn se_snap_to_grid(mut s: EditorSession) -> bool {
+    if s.selected == SE_NO_SEL { return false }
+    if s.selected >= s.doc.nodes.len() { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let idx = s.selected
+    // Gather the current coordinates. px/py/pz are always whitelisted, so
+    // se_get_field is always .Some; the ?? fallback is unreachable but keeps
+    // the Option total (the align gather's shape).
+    let px = se_get_field(s.doc, idx, "px".clone()) ?? 0.0f32
+    let py = se_get_field(s.doc, idx, "py".clone()) ?? 0.0f32
+    let pz = se_get_field(s.doc, idx, "pz".clone()) ?? 0.0f32
+    // Write the quantized coordinates; ONE snapshot for the operation
+    // (rollback restores the pre-doc byte-for-byte).
+    let pre = s.doc.clone()
+    se_write_field(mut s.doc.nodes[idx], "px".clone(), se_snap_quant(px, SE_SNAP_GRID))
+    se_write_field(mut s.doc.nodes[idx], "py".clone(), se_snap_quant(py, SE_SNAP_GRID))
+    se_write_field(mut s.doc.nodes[idx], "pz".clone(), se_snap_quant(pz, SE_SNAP_GRID))
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
@@ -5545,12 +5669,13 @@ pub const SE_MENU_CTX: u64 = 3u64
 /// refuses upstream on a zero count - an empty context menu never shows).
 /// Pure.
 pub fn se_ctx_item_count(pane: u64) -> u64 {
-    // Tree carries SEVENTEEN items since editor-interactivity increment 5 (the
-    // align/distribute append keeps rows 0..4 stable - every pre-increment-5
-    // routing index and pixel probe stays put; the box grows twelve rows
-    // taller). Part 56 appended item 4 ("Duplicate"); increment 5 appends
-    // items 5..16 (Align X/Y/Z x Min/Center/Max + Distribute X/Y/Z).
-    if pane == SE_PANE_TREE { return 17u64 }
+    // Tree carries EIGHTEEN items since editor-interactivity increment 6 (the
+    // snap-to-grid append keeps rows 0..16 stable - every pre-increment-6
+    // routing index and pixel probe stays put; the box grows one row taller).
+    // Part 56 appended item 4 ("Duplicate"); increment 5 appends items 5..16
+    // (Align X/Y/Z x Min/Center/Max + Distribute X/Y/Z); increment 6 appends
+    // item 17 ("Snap to Grid").
+    if pane == SE_PANE_TREE { return 18u64 }
     if pane == SE_PANE_PROPS { return 1u64 }
     if pane == SE_PANE_TIMELINE { return 2u64 }
     return 0u64
@@ -5592,6 +5717,15 @@ pub fn se_ctx_item(pane: u64, k: u64) -> str {
         if k == 14u64 { return "Distribute X".clone() }
         if k == 15u64 { return "Distribute Y".clone() }
         if k == 16u64 { return "Distribute Z".clone() }
+        // Increment-6 append (item 17 - NEVER an insert: rows 0..16 keep their
+        // routing indices, the CP/CS/CT probes stay put): the Godot grid-snap
+        // outcome as a tree right-click item, routing to SE_OP_SNAP_TO_GRID
+        // through the shared se_menu_apply table with NO payload (the applier
+        // resolves the target from the selection; the grid is the fixed
+        // constant). The label (12 chars) stays under the 14-char widest-item
+        // metric ("Align X Center" / "Delete Subtree"), so the menu WIDTH is
+        // unchanged; only the height grows (18 * SE_MENU_ITEM_H).
+        if k == 17u64 { return "Snap to Grid".clone() }
         return "".clone()
     }
     if pane == SE_PANE_PROPS {
@@ -5887,6 +6021,17 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
     }
     if cmd.op == SE_OP_DISTRIBUTE_CHILDREN {
         let ok = se_distribute_children(mut s, cmd.a.clone())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    // Snap-to-grid (editor-interactivity increment 6): pure session op
+    // dispatched here like the family above - the target resolves from the
+    // session selection inside the applier (SE_NO_SEL refuses through the same
+    // gate); NO payload rides the command (the grid is the fixed constant, so
+    // unlike align's axis/policy pair there is nothing to carry). Generic rc=1
+    // refusal forms (the oracle suite pins the exact bool semantics; the app's
+    // play lock adds the reason=playing form on top during play).
+    if cmd.op == SE_OP_SNAP_TO_GRID {
+        let ok = se_snap_to_grid(mut s)
         return if ok { SE_OK } else { SE_REFUSED }
     }
     if cmd.op == SE_OP_RENAME {
@@ -7522,6 +7667,12 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // grammar form and any future keyboard twin agree mid-play.
         || op == SE_OP_ALIGN_CHILDREN
         || op == SE_OP_DISTRIBUTE_CHILDREN
+        // Snap-to-grid joins the lock (editor-interactivity increment 6): the
+        // uniformity decision - quantizing a selection's position mid-play
+        // would mutate the frozen document (the align/distribute clause one
+        // level up). The op is pure document authoring, so the grammar form
+        // and any future keyboard twin agree mid-play.
+        || op == SE_OP_SNAP_TO_GRID
         || op == SE_OP_EDIT_OPEN
         || op == SE_OP_EDIT_TYPE
         || op == SE_OP_EDIT_CLEAR

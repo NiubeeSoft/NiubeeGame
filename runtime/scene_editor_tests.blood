@@ -144,6 +144,19 @@ fn sh_set_pos(mut sh: Shadow, idx: u64, axis: str, v: f32) {
     else { sh.nodes[idx].pz = v }
 }
 
+/// Shadow snap quantization (editor-interactivity increment 6): the shadow's
+/// OWN nearest-grid-point kernel, restated from the spec (floor(v/g + 0.5) * g,
+/// ties toward +inf) with its OWN negative-safe floor inline - deliberately NOT
+/// calling the core's se_snap_floor/se_snap_quant (structural independence;
+/// the formula agreement IS the witness, the distribute spacing formula's
+/// shape). Pure.
+fn sh_snap_q(v: f32, g: f32) -> f32 {
+    let r = v / g + 0.5f32
+    let n = r.to_i64()
+    let nf = if r < 0.0f32 && n.to_f32() > r { n - 1i64 } else { n }
+    return nf.to_f32() * g
+}
+
 /// Apply one op to the shadow; returns false when the shadow predicts a
 /// refusal (the caller asserts the core refused too). `sel` is the selected
 /// node index (-1 = none), used only by setprop.
@@ -594,6 +607,23 @@ fn sh_apply(mut sh: Shadow, op: str, a: str, b: str, num: f32, py: f32, pz: f32,
             sh_set_pos(mut sh, sorted_kids[wi], ax, t)
             wi = wi + 1u64
         }
+        return true
+    }
+    if op == "snaptogrid" {
+        // Editor-interactivity increment 6: the shadow's INDEPENDENT
+        // restatement of se_snap_to_grid. Structural independence: the shadow
+        // resolves the target by selection INDEX and writes the node's fields
+        // DIRECTLY (no accessor/helper sharing with the core), running its OWN
+        // floor+0.5 quantization via sh_snap_q (the formula is shared by
+        // necessity - exact element-wise agreement on f32). The fixed grid
+        // size rides as a local constant (the core's SE_SNAP_GRID contract).
+        if sel < 0i64 { return false }
+        let sidx = sel.to_u64()
+        if sidx >= sh.nodes.len() { return false }
+        let g = 1.0f32
+        sh.nodes[sidx].px = sh_snap_q(sh.nodes[sidx].px, g)
+        sh.nodes[sidx].py = sh_snap_q(sh.nodes[sidx].py, g)
+        sh.nodes[sidx].pz = sh_snap_q(sh.nodes[sidx].pz, g)
         return true
     }
     return false
@@ -10033,8 +10063,10 @@ test "scene-editor: se_ctx_item_count pins the per-pane item shapes" {
     // timeline 2 (insert key / seek home); preview carries NO context
     // vocabulary (its pointer action is raycast picking - the open refuses
     // fail-closed upstream), and the no-pane sentinel + unknown panes fail
-    // closed to 0 (an empty context menu never shows).
-    assert se_ctx_item_count(SE_PANE_TREE) == 17u64
+    // closed to 0 (an empty context menu never shows). Increment 5 grew the
+    // tree to 17 (align/distribute items 5..16); increment 6 grows it to 18
+    // (the snap-to-grid item 17 append - rows 0..16 stay byte-stable).
+    assert se_ctx_item_count(SE_PANE_TREE) == 18u64
     assert se_ctx_item_count(SE_PANE_PROPS) == 1u64
     assert se_ctx_item_count(SE_PANE_TIMELINE) == 2u64
     assert se_ctx_item_count(SE_PANE_PREVIEW) == 0u64
@@ -10066,7 +10098,9 @@ test "scene-editor: se_ctx_item labels are element-wise pinned and fail closed" 
     assert se_ctx_item(SE_PANE_TREE, 14u64) == "Distribute X"
     assert se_ctx_item(SE_PANE_TREE, 15u64) == "Distribute Y"
     assert se_ctx_item(SE_PANE_TREE, 16u64) == "Distribute Z"
-    assert se_ctx_item(SE_PANE_TREE, 17u64) == ""
+    // Increment-6 append pin (item 17 - rows 0..16 stay byte-stable).
+    assert se_ctx_item(SE_PANE_TREE, 17u64) == "Snap to Grid"
+    assert se_ctx_item(SE_PANE_TREE, 18u64) == ""
     assert se_ctx_item(SE_PANE_PROPS, 0u64) == "Edit Field"
     assert se_ctx_item(SE_PANE_PROPS, 1u64) == ""
     assert se_ctx_item(SE_PANE_TIMELINE, 0u64) == "Insert Key"
@@ -10106,7 +10140,7 @@ test "scene-editor: se_ctx_w/se_ctx_h restate the popmenu sizing formulas" {
     // count*SE_MENU_ITEM_H tall; the getters restate BOTH formulas (the
     // hit-test-matches-the-paint discipline), checked element-wise over every
     // item - never a folded aggregate.
-    assert se_ctx_h(SE_PANE_TREE) == 17u64 * SE_MENU_ITEM_H // increment 5: 17 * 14 = 238
+    assert se_ctx_h(SE_PANE_TREE) == 18u64 * SE_MENU_ITEM_H // increment 6: 18 * 14 = 252 (increment 5: 17 * 14 = 238)
     assert se_ctx_h(SE_PANE_PROPS) == 1u64 * SE_MENU_ITEM_H
     assert se_ctx_h(SE_PANE_TIMELINE) == 2u64 * SE_MENU_ITEM_H
     assert se_ctx_h(SE_PANE_PREVIEW) == 0u64
@@ -10206,10 +10240,11 @@ test "scene-editor: se_ctx_clamp_x/y keep the menu box inside the bounds" {
     assert cx + w <= 960u64
     assert cy + h <= 584u64
     // And the item geometry at the clamped anchor resolves the edge rows
-    // (the LAST row is the increment-5 Distribute Z append - items 5..16 grew
-    // the box twelve rows past the part-56 Duplicate).
+    // (the LAST row is the increment-6 Snap to Grid append - item 17; items
+    // 5..16 grew the box twelve rows past the part-56 Duplicate, and the
+    // increment-6 append grew it one row further).
     assert se_ctx_item_at(SE_PANE_TREE, cx, cy, cx, cy) == 0i64
-    assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h - 1u64, cx, cy) == 16i64
+    assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h - 1u64, cx, cy) == 17i64
     assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h, cx, cy) == -1i64
 }
 
@@ -12003,3 +12038,213 @@ test "scene-editor: align/distribute scope boundary - rotation, props, animation
     // The document stays instantiable (si_validate clean).
     assert se_valid(s.doc)
 }
+
+// ------------------------------------------------- Snap-to-grid (increment 6) ---
+// The editor-interactivity pillar's sixth increment: se_snap_to_grid through
+// the FULL pipeline (se_parse_command -> se_apply), compared against the
+// shadow model's INDEPENDENT restatement (sh_apply's "snaptogrid" branch -
+// selection-index target + direct field writes + own floor+0.5 kernel), with
+// the quantization formula (nearest grid point, ties toward +inf, negative-
+// safe exact-integer-correct floor), the refusal battery, the undo/redo
+// byte-exact round trip, the already-on-grid no-op snapshot shape and the
+// position-only scope boundary all pinned element-wise (never folded).
+
+test "scene-editor: snaptogrid quantization kernel - nearest grid point, ties toward +inf, negative-safe floor" {
+    // Hand-computed pins for q(v) = floor(v/1.0 + 0.5) * 1.0 (the fixed
+    // SE_SNAP_GRID): the documented tie rule (ties round TOWARD +INF) and the
+    // negative-safe floor (exact negative integers stay put - the noise_floor
+    // idiom's off-by-one correction). Element-wise, never folded.
+    assert se_snap_quant(0.0f32, 1.0f32) == 0.0f32
+    assert se_snap_quant(1.0f32, 1.0f32) == 1.0f32 // already on grid
+    assert se_snap_quant(-1.0f32, 1.0f32) == -1.0f32 // exact negative integer stays
+    assert se_snap_quant(0.4f32, 1.0f32) == 0.0f32 // nearer 0
+    assert se_snap_quant(0.6f32, 1.0f32) == 1.0f32 // nearer 1
+    assert se_snap_quant(0.5f32, 1.0f32) == 1.0f32 // TIE -> +inf side
+    assert se_snap_quant(-0.5f32, 1.0f32) == 0.0f32 // TIE -> +inf side (0, not -1)
+    assert se_snap_quant(1.5f32, 1.0f32) == 2.0f32 // TIE -> +inf side
+    assert se_snap_quant(-1.5f32, 1.0f32) == -1.0f32 // TIE -> +inf side (-1, not -2)
+    assert se_snap_quant(-0.6f32, 1.0f32) == -1.0f32 // nearer -1
+    assert se_snap_quant(-0.4f32, 1.0f32) == 0.0f32 // nearer 0
+    assert se_snap_quant(2.9f32, 1.0f32) == 3.0f32
+    assert se_snap_quant(-2.9f32, 1.0f32) == -3.0f32
+    // The floor helper itself: negative-safe AND exact-integer-correct (the
+    // noise_floor idiom returns -2 for -1.0; this returns -1).
+    assert se_snap_floor(2.7f32) == 2i64
+    assert se_snap_floor(-1.5f32) == -2i64
+    assert se_snap_floor(-1.0f32) == -1i64
+    assert se_snap_floor(-0.5f32) == -1i64
+    assert se_snap_floor(0.0f32) == 0i64
+    // A non-unit grid exercises the parameterization (g = 0.5: the grid points
+    // are the half-integers; hand-computed: 0.3/0.5+0.5 = 1.1 -> floor 1 ->
+    // 0.5; 0.7/0.5+0.5 = 1.9 -> floor 1 -> 0.5; 0.25/0.5+0.5 = 1.0 (TIE) ->
+    // floor 1 -> 0.5; -0.25/0.5+0.5 = 0.0 -> floor 0 -> 0).
+    assert se_snap_quant(0.3f32, 0.5f32) == 0.5f32
+    assert se_snap_quant(0.7f32, 0.5f32) == 0.5f32
+    assert se_snap_quant(0.25f32, 0.5f32) == 0.5f32
+    assert se_snap_quant(-0.25f32, 0.5f32) == 0.0f32
+    // The applier passes the FIXED constant (pinned here so a future grid
+    // change has to update this witness too).
+    assert SE_SNAP_GRID == 1.0f32
+}
+
+test "scene-editor: snaptogrid applier - selected node's three channels quantized, selection frozen, others untouched" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.3f32, -0.7f32, 2.9f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), 0.4f32, 0.4f32, 0.4f32)
+    assert se_select(mut s, 1u64) // select A
+    assert se_snap_to_grid(mut s)
+    // A's three channels land on the nearest grid points (ties toward +inf:
+    // 1.3 -> 1, -0.7 -> -1, 2.9 -> 3).
+    assert s.doc.nodes[1].px == 1.0f32
+    assert s.doc.nodes[1].py == -1.0f32
+    assert s.doc.nodes[1].pz == 3.0f32
+    // B is UNTOUCHED (the op snaps the SELECTION only - 0.4 stays off-grid).
+    assert s.doc.nodes[2].px == 0.4f32
+    assert s.doc.nodes[2].py == 0.4f32
+    assert s.doc.nodes[2].pz == 0.4f32
+    // Root untouched; selection NEVER moves (stays on A).
+    assert s.doc.nodes[0].px == 0.0f32
+    assert s.selected == 1u64
+    assert s.dirty
+    assert se_valid(s.doc)
+    // An already-on-grid node is a valid NO-OP that still records (post == pre
+    // byte-identical - the distribute n==2 precedent); the second snap leaves
+    // the doc exactly where the first left it.
+    let post = se_save_text(s)
+    assert se_snap_to_grid(mut s)
+    assert se_save_text(s) == post
+}
+
+test "scene-editor: snaptogrid full-pipeline shadow agreement - grammar parse + se_apply vs shadow, doc revalidated" {
+    let s = se_new()
+    let sh = se_t_sh_new()
+    let (s, sh, sel) = se_t_step(s, sh, -1i64, "add Root _ 0 0 0", "add", "Root", "_", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add A Root 1.3 -0.7 2.9", "add", "A", "Root", 1.3f32, -0.7f32, 2.9f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add B Root 0.4 0.4 0.4", "add", "B", "Root", 0.4f32, 0.4f32, 0.4f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "select 1", "select", "", "", 1.0f32, 0.0f32, 0.0f32, true)
+    // snaptogrid through se_parse_command -> se_apply vs the shadow. The
+    // select steps carry the index in num (the shadow consumes num directly;
+    // the core parses the grammar line - the two MUST agree, the se_t_step
+    // contract).
+    let (s, sh, sel) = se_t_step(s, sh, sel, "snaptogrid", "snaptogrid", "", "", 0.0f32, 0.0f32, 0.0f32, true)
+    assert s.doc.nodes[1].px == 1.0f32
+    assert s.doc.nodes[1].py == -1.0f32
+    assert s.doc.nodes[1].pz == 3.0f32
+    assert s.doc.nodes[2].px == 0.4f32 // B untouched (selection-only scope)
+    assert sel == 1i64
+    assert s.selected == 1u64
+    // A SECOND op on the same session (snap B into place): px/py/pz -> 0 each
+    // (0.4 is nearer 0 than 1); the shadow agrees element-wise.
+    let (s, sh, sel) = se_t_step(s, sh, sel, "select 2", "select", "", "", 2.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "snaptogrid", "snaptogrid", "", "", 0.0f32, 0.0f32, 0.0f32, true)
+    assert s.doc.nodes[2].px == 0.0f32
+    assert s.doc.nodes[1].px == 1.0f32 // A's prior snap survives
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: snaptogrid refusal forms - no-selection, out-of-range, history capacity, parse gates fail closed, doc untouched" {
+    // No selection: the op refuses (SE_NO_SEL rides the unknown-index gate).
+    let s0 = se_new()
+    assert !se_snap_to_grid(mut s0)
+    let cmd0 = se_parse_command("snaptogrid") ?? se_cmd_new()
+    assert se_apply(mut s0, cmd0) == SE_REFUSED
+    // Selection present but out of range (a corrupt session state): refuses.
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 1.3f32, 0.0f32, 0.0f32)
+    assert se_select(mut s, 0u64)
+    let base = se_save_text(s)
+    s.selected = 99u64 // out-of-range selection (the applier-door guard)
+    assert !se_snap_to_grid(mut s)
+    assert se_save_text(s) == base // the refusal left the doc untouched
+    s.selected = 0u64
+    // History capacity: fill it, then the op refuses with no trace.
+    let k = 0u64
+    while k < SE_MAX_OPS - 1u64 {
+        let key = "k".clone()
+        std.text.push_u64(mut key, k)
+        assert se_set_prop(mut s, key, k.to_f32())
+        k = k + 1u64
+    }
+    let full = se_save_text(s)
+    assert !se_snap_to_grid(mut s)
+    assert se_save_text(s) == full
+    // Parse gates fail closed (None -> the dispatcher reports SE_BADLINE):
+    // wrong arity (any extra token) on the no-arg form.
+    assert se_parse_command("snaptogrid extra").is_none()
+    assert se_parse_command("snaptogrid 1").is_none()
+    // The well-formed form parses (no args ride the command).
+    let ok = se_parse_command("snaptogrid")
+    assert ok.is_some()
+    let oc = ok ?? se_cmd_new()
+    assert oc.op == SE_OP_SNAP_TO_GRID
+    // Undo drains the capacity fill; the doc is intact throughout.
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: snaptogrid undo/redo byte-exact round trip + determinism" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.3f32, -0.7f32, 2.9f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), 0.4f32, 0.4f32, 0.4f32)
+    assert se_select(mut s, 1u64)
+    let pre = se_save_text(s)
+    assert se_snap_to_grid(mut s)
+    let post = se_save_text(s)
+    assert post != pre
+    // ONE snapshot step: undo restores the pre-doc byte-for-byte, redo
+    // re-applies the post-doc byte-for-byte; the selection survives.
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    assert s.selected == 1u64
+    assert se_redo(mut s)
+    assert se_save_text(s) == post
+    // Determinism: the same sequence from scratch yields identical text.
+    let s2 = se_new()
+    assert se_add(mut s2, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "A".clone(), "Root".clone(), 1.3f32, -0.7f32, 2.9f32)
+    assert se_add(mut s2, "B".clone(), "Root".clone(), 0.4f32, 0.4f32, 0.4f32)
+    assert se_select(mut s2, 1u64)
+    assert se_snap_to_grid(mut s2)
+    assert se_save_text(s2) == post
+    assert se_valid(s.doc)
+    assert se_valid(s2.doc)
+}
+
+test "scene-editor: snaptogrid play-lock membership + scope boundary - rotation, props, animation clips untouched (positions only)" {
+    // Play-lock: the opcode joins the uniform mid-play freeze (the
+    // align/distribute clause one level up in se_op_play_locked).
+    assert se_op_play_locked(SE_OP_SNAP_TO_GRID)
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.3f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), 3.0f32, 0.0f32, 0.0f32)
+    // Non-identity rotation on A (a whitelisted field).
+    assert se_set_field(mut s, 1u64, "qx".clone(), 0.5f32)
+    // A prop on A.
+    assert se_select(mut s, 1u64)
+    assert se_set_prop(mut s, "speed".clone(), 4.5f32)
+    // An animation clip owned by A (a px track).
+    assert se_anim_add(mut s, "A".clone(), "spin".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "A".clone(), "spin".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_select(mut s, 1u64)
+    let anims_pre = s.doc.anims.len()
+    assert se_snap_to_grid(mut s) // A's px 1.3 -> 1
+    // Rotation UNTOUCHED (qx stays 0.5, qw stays the identity 1.0).
+    assert s.doc.nodes[1].qx == 0.5f32
+    assert s.doc.nodes[1].qw == 1.0f32
+    assert s.doc.nodes[1].qy == 0.0f32
+    // Prop UNTOUCHED (still on A, value 4.5).
+    assert s.doc.props.len() == 1u64
+    assert s.doc.props[0].node == 1u64
+    assert s.doc.props[0].key == "speed"
+    assert s.doc.props[0].value == 4.5f32
+    // Animation clips UNTOUCHED (one clip, still owned by "A").
+    assert s.doc.anims.len() == anims_pre
+    assert s.doc.anims[0].node == "A"
+    // Position DID snap (the op's actual effect).
+    assert s.doc.nodes[1].px == 1.0f32
+    // The document stays instantiable (si_validate clean).
+    assert se_valid(s.doc)
+}
+
