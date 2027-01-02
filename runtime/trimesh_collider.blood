@@ -1,0 +1,323 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Triangle-mesh (TRIMESH) static collider + contact kernel (mesh-collision
+// arc W1, R237): the MESH COLLISION pillar's first rung - static concave
+// triangle-mesh collision for imported level geometry (the Godot
+// TrimeshShape3D parity target; convex_hull.blood:61-63 documented this gap
+// verbatim). PURE Blood, zero deps beyond the core 3D math + Mesh record,
+// wasip1-friendly, deterministic (the ktx2_decode/convex_hull precedent).
+//
+// SCOPE (the r236 spec §4 Bullet-parity contract): STATIC trimeshes only -
+// no dynamic trimesh bodies, no trimesh-vs-trimesh (Bullet's own boundary;
+// dynamic objects must be convex, which the engine's shape set guarantees).
+// v1 manifold quality = the SHIPPED ground-kind contract (closest-point +
+// strict-pen), NOT full triangle-primitive SAT; quality rungs are explicit
+// later waves (spec §7 W2+).
+//
+// RECORD SHAPE (W0(c)-pinned deviations from the spec §5.1 draft, recorded
+// in the spec CHANGELOG): FIXED arrays + @derive(Copy) instead of Vec fields
+// - the Copy-derive discipline the snapshot/restore element-wise copy lanes
+// require (RbHullStatic/ConvexHull precedent: a ~23.5KB hull copies by value
+// today). Caps mirror the Mesh record ceilings fail-closed: TRIMESH_MAX_VERTS
+// = MESH_MAX_VERTS = 256; TRIMESH_MAX_TRIS = MESH_MAX_IDX / 3 = 85 (a Mesh
+// record CANNOT express more than floor(256/3) full triangles, so the cap is
+// the record ceiling, not an arbitrary choice). Memory: ~5.2KB/static =>
+// ~333KB at RIGID_MAX_TRIMESH_STATICS = 64 - below the hull precedent's
+// 16 x 23.5KB = 376KB.
+//
+// BUILD (trimesh_from_mesh, the hull_of_mesh seam shape, convex_hull.blood:442):
+// Mesh + its vertex positions ARE world-frame (callers pass world-space
+// meshes - the hull_of_mesh precedent takes Mesh with NO transform parameter).
+// FAIL-CLOSED matrix (refuse .None, NEVER truncate): vert_n == 0; idx_n % 3
+// != 0 (trailing partial indices refuse); tri_n > TRIMESH_MAX_TRIS; any index
+// >= vert_n; tri_n == 0 after the multiple-of-3 check (idx_n == 0). Divergence
+// from hull_build (documented, R237 W0(c)): ZERO-AREA triangles WITHIN an
+// otherwise-valid mesh are TOLERATED - the closest-point kernel's guarded
+// divisions fall back deterministically on degenerate input, and rejecting
+// whole level meshes for one bad triangle would be over-strict for the
+// importer seam; hull_build's degenerate-stitch refusal rejects at BUILD time
+// where rejection is cheap and the hull is the whole record.
+//
+// CONTACT ALGORITHM (trimesh_vs_sphere_contact - single path, NO inside/
+// outside classification): a trimesh surface has no cheap sound inside test
+// (winding-dependent, open meshes legal), so the kernel is the hull-vs-
+// sphere OUTSIDE path applied to the mesh's triangle list verbatim:
+//   q = argmin over triangles t of closest_point_on_triangle(center, T_t)
+//   (ties -> LOWEST triangle index, strict <; the rb_sphere_aabb_pen /
+//   hull_closest_on_tri tie-break precedent). Separated iff dist(q, center)
+// > radius (STRICT gate - tangency yields a zero-depth contact: the
+//   rb_sphere_aabb_pen d2 > r*r precedent verbatim). Contact normal =
+//   normalize(center - q) - FROM the mesh's closest surface point TOWARD the
+//   sphere center (the partner-to-body-a convention with the trimesh as
+//   static partner - NO flip, the kind-11/12/13 convention). depth =
+//   radius - dist. dist == 0 (center exactly ON a triangle) fails CLOSED
+//   (.None - the hull kernel's zero-divisor guard verbatim; a measure-zero
+//   event whose arbitrary-normal contact would build garbage).
+// CONCAVE-POCKET CAVEAT (spec §11.2, the hull inside-case precedent class):
+// a sphere spawned INSIDE a concave pocket gets escape-vector behavior - the
+// closest-point normal points from the nearest wall TOWARD the center, so
+// pushing along +n moves the body away from that wall rather than out of the
+// pocket. Correct for EXTERIOR collision against convex dynamics (the Godot
+// TrimeshShape contract); interior navigation needs decomposition (W5+).
+//
+// FEATURE TAG (the hull tag contract mirrored): feat = (tri_idx << 4) |
+// region with region in 0..7 (the TRIMESH_REG_* constants). tri_idx < 85
+// keeps the pack under 2^11 - injective over distinct (triangle, region)
+// pairs, every component a deterministic function of the build-time geometry
+// and the fixed tie-break order (no hash-order dependence). The cold frozen
+// lane never reads feat today; the tag is cache-shaped for a future
+// warm-start wave (the kind-11 doc's reservation note).
+//
+// DETERMINISM CONTRACT: fixed iteration orders (triangle array order),
+// strict-< argmin ties to the LOWEST index, pure f32 with fixed expression
+// association, guarded divisions (fail-safe fallbacks, never trap) - identical
+// input bits produce identical output bits (pinned element-wise in
+// trimesh_collider_tests.blood).
+//
+// EPSILON POLICY: NONE on the distance gates (exact f32 comparisons; the
+// separation gate is the strict dist > radius test). No inside/outside band
+// exists because no inside/outside classification exists.
+//
+// LIMITS (documented; later arcs own these):
+//   - O(T) point-triangle evaluations per call (T <= 85 behind the AABB gate;
+//     W0(a) priced linear-scan sufficiency at the pinned capacity - BVH is a
+//     measured follow-up wave, not a prerequisite).
+//   - radius <= 0 fails CLOSED (.None); non-finite inputs are garbage-in-
+//     garbage-out (the engine-wide convention - no NaN guards anywhere in the
+//     rigid path either).
+//   - single-point manifold only (the kind-11 shape): multi-point trimesh
+//     manifolds ride the W2 box/capsule kinds (the kind-18 template).
+//   - broadphase is the CALLER's job (physics_rigid gates on the cached
+//     aabb vs the body AABB before calling - the hull-static precedent).
+// ============================================================================
+
+/// Per-mesh vertex ceiling: mirrors MESH_MAX_VERTS (mesh3d.blood:50) - a Mesh
+/// record cannot express more, so trimesh_from_mesh refuses anything above
+/// the record ceiling fail-closed (never truncates).
+pub const TRIMESH_MAX_VERTS: u64 = 256u64
+
+/// Per-mesh triangle ceiling: mirrors MESH_MAX_IDX / 3 (mesh3d.blood:51 -
+/// MESH_MAX_IDX = 256, so floor(256/3) = 85 full triangles is the maximum
+/// expressible from a Mesh record). Pinned at R237 W0(c) from the pricing
+/// measurement; oversized inputs refuse fail-closed.
+pub const TRIMESH_MAX_TRIS: u64 = 85u64
+
+/// Closest-point region codes (the low nibble of a TrimeshSphereContact.feat
+/// tag): vertex slots of the winning triangle's winding (ia, ib, ic), then the
+/// three directed edges, then the face interior. MIRRORS the HULL_SPHERE_REG_*
+/// family (convex_hull_contact.blood:99-110) value-for-value - the region is a
+/// property of the point-triangle routine, not of the container. The hull
+/// family's REG_CONTAINED (7) has NO trimesh counterpart: there is no
+/// inside-path containment escape (single-path kernel, see the banner).
+pub const TRIMESH_REG_A: u64 = 0u64
+pub const TRIMESH_REG_B: u64 = 1u64
+pub const TRIMESH_REG_C: u64 = 2u64
+pub const TRIMESH_REG_AB: u64 = 3u64
+pub const TRIMESH_REG_BC: u64 = 4u64
+pub const TRIMESH_REG_CA: u64 = 5u64
+pub const TRIMESH_REG_FACE: u64 = 6u64
+
+const TMESH_V_ZERO: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
+
+/// One trimesh-vs-sphere contact (single-point manifold). Conventions MIRROR
+/// HullSphereContact (convex_hull_contact.blood:112-135) verbatim minus the
+/// inside-path branch (this kernel has none - single path, see the banner):
+///   - n: unit normal FROM the mesh's closest surface point TOWARD the sphere
+///     center. Pushing the sphere along +n separates an overlap (exterior
+///     case; the concave-pocket escape-vector caveat applies inside pockets).
+///   - depth: penetration proxy = radius - dist >= 0 in every produced
+///     contact (the strict separation gate admits dist <= radius only).
+///   - point: the world-space anchor ON the mesh surface (the closest point
+///     of the referenced triangle to the center).
+///   - feat: (triangle index << 4) | region code - see the module banner.
+@derive(Copy) pub struct TrimeshSphereContact {
+    /// Unit contact normal (convention above).
+    pub n: Vec3
+    /// Penetration proxy (>= 0 in every produced contact).
+    pub depth: f32
+    /// World-space anchor on the mesh surface.
+    pub point: Vec3
+    /// Packed feature id: (winning triangle index << 4) | region code.
+    pub feat: u32
+}
+
+/// One static triangle-mesh collider (world frame): the trimesh analogue of
+/// RbHullStatic's payload. FIXED arrays + @derive(Copy) (the snapshot/restore
+/// element-wise copy discipline - see the module banner). The cached AABB is
+/// computed at BUILD time and never changes (static colliders are immutable
+/// after add - the RbHullStatic cached-AABB reasoning verbatim): the broadphase
+/// gate and the CCD min-feature scan read it.
+@derive(Copy) pub struct TrimeshMesh {
+    /// Vertex positions in WORLD frame (caller passes world-space meshes -
+    /// the hull_of_mesh seam precedent). Live entries: 0..vert_n.
+    pub verts: [Vec3; 256]
+    /// Number of live vertices (>= 1 for any built record).
+    pub vert_n: u64
+    /// Flat triangle vertex indices (3 per triangle: tris[3*t], tris[3*t+1],
+    /// tris[3*t+2] reference verts). Live entries: 0..3*tri_n.
+    pub tris: [u64; 255]
+    /// Number of live triangles (>= 1 for any built record; <= 85).
+    pub tri_n: u64
+    /// World-space AABB of the vertices (computed at build time; the
+    /// broadphase gate + CCD fold read it).
+    pub aabb: AABB3
+}
+
+/// Closest point on triangle (a, b, c) to p, plus its region code (the
+/// TRIMESH_REG_* values). VERBATIM TRANSCRIPTION of the shipped
+/// hull_closest_on_tri classification (convex_hull_contact.blood:146-193) -
+/// the classic Ericson Real-Time Collision Detection point-triangle
+/// classification with FIXED expression association and guarded divisions
+/// (every denominator is proven nonzero for a non-degenerate triangle by the
+/// branch conditions that reach it; the guards exist ONLY for degenerate
+/// input and fall back deterministically to the branch's base vertex - the
+/// tolerated zero-area triangles route through these guards by design).
+/// Winding-independent: the region tests use half-space signs relative to the
+/// edges, not normals. A LOCAL RESTATEMENT (not a call into the hull module):
+/// the shadow-model oracles compare the two independently.
+pub fn trimesh_closest_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, u64) {
+    let ab = v3_sub(b, a)
+    let ac = v3_sub(c, a)
+    let ap = v3_sub(p, a)
+    let d1 = v3_dot(ab, ap)
+    let d2 = v3_dot(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 { return (a, TRIMESH_REG_A) }
+    let bp = v3_sub(p, b)
+    let d3 = v3_dot(ab, bp)
+    let d4 = v3_dot(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 { return (b, TRIMESH_REG_B) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        // Edge AB: den = d1 - d3 = 0 only when d1 == d3 == 0, i.e. |ab| == 0
+        // (degenerate triangle) - guard falls back to t = 0 (vertex a).
+        let den = d1 - d3
+        let t = if den != 0.0f32 { d1 / den } else { 0.0f32 }
+        return (v3_add(a, v3_scale(ab, t)), TRIMESH_REG_AB)
+    }
+    let cp = v3_sub(p, c)
+    let d5 = v3_dot(ab, cp)
+    let d6 = v3_dot(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 { return (c, TRIMESH_REG_C) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        // Edge CA: den = d2 - d6 = 0 only for a degenerate triangle.
+        let den = d2 - d6
+        let t = if den != 0.0f32 { d2 / den } else { 0.0f32 }
+        return (v3_add(a, v3_scale(ac, t)), TRIMESH_REG_CA)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        // Edge BC: den = 0 only when both terms vanish (degenerate triangle).
+        let num = d4 - d3
+        let den = num + (d5 - d6)
+        let t = if den != 0.0f32 { num / den } else { 0.0f32 }
+        return (v3_add(b, v3_scale(v3_sub(c, b), t)), TRIMESH_REG_BC)
+    }
+    // Interior: barycentric solve. denom = 0 only for a degenerate triangle.
+    // Ericson's association: the ab coefficient is vb/denom and the ac
+    // coefficient is vc/denom (the hull module's golden-value witnesses caught
+    // the swapped-pair mutation class during development - same association
+    // here, same witness family in trimesh_collider_tests.blood).
+    let denom = va + vb + vc
+    let t = if denom != 0.0f32 { 1.0f32 / denom } else { 0.0f32 }
+    let q = v3_add(a, v3_add(v3_scale(ab, vb * t), v3_scale(ac, vc * t)))
+    return (q, TRIMESH_REG_FACE)
+}
+
+/// Build a static trimesh collider from a Mesh record (the import<->physics
+/// seam entry point, the hull_of_mesh shape): vertex POSITIONS feed straight
+/// in (world frame - callers pass world-space meshes), triangle indices ride
+/// verbatim. Fail-closed matrix (the module banner): empty mesh, partial
+/// triangle tail (idx_n % 3 != 0), oversized triangle count (> TRIMESH_MAX_
+/// TRIS), out-of-range index, or no triangles at all => .None; NEVER
+/// truncates. Zero-area triangles within a valid mesh are TOLERATED (the
+/// kernel's guards handle them deterministically - the documented divergence
+/// from hull_build's build-time degenerate refusal).
+pub fn trimesh_from_mesh(m: Mesh) -> Option<TrimeshMesh> {
+    if m.vert_n == 0u64 { return .None }
+    if m.vert_n > TRIMESH_MAX_VERTS { return .None }
+    if (m.idx_n % 3u64) != 0u64 { return .None }
+    let tn = m.idx_n / 3u64
+    if tn == 0u64 { return .None }
+    if tn > TRIMESH_MAX_TRIS { return .None }
+    // Index-range validation FIRST (fail-closed before any record is built).
+    let ii = 0u64
+    while ii < m.idx_n {
+        if m.idx[ii].to_u64() >= m.vert_n { return .None }
+        ii = ii + 1u64
+    }
+    let verts = [TMESH_V_ZERO; 256]
+    let vi = 0u64
+    while vi < m.vert_n {
+        verts[vi] = m.verts[vi].pos
+        vi = vi + 1u64
+    }
+    let tris = [0u64; 255]
+    let ti = 0u64
+    while ti < m.idx_n {
+        tris[ti] = m.idx[ti].to_u64()
+        ti = ti + 1u64
+    }
+    // Cached world AABB (the hull_aabb shape, convex_hull.blood:485).
+    let ab = AABB3 { min: verts[0u64], max: verts[0u64] }
+    let gi = 1u64
+    while gi < m.vert_n {
+        let grown = aabb3_grow(ab, verts[gi])
+        ab = AABB3 { min: grown.min, max: grown.max }
+        gi = gi + 1u64
+    }
+    return .Some(TrimeshMesh { verts: verts, vert_n: m.vert_n, tris: tris, tri_n: tn, aabb: ab })
+}
+
+/// Trimesh-vs-sphere contact query (pure, fail-closed Option). Returns .None
+/// when separated (strict dist > radius) or when the sphere is degenerate
+/// (radius <= 0) or the record is empty (tri_n == 0) or the center sits
+/// exactly ON a triangle (dist == 0, the zero-divisor guard); otherwise the
+/// single-point manifold described in the module banner. Exact f32 geometry
+/// with lowest-index tie-breaks. NOT wired into any solver dispatch or
+/// contact kind by this module - the kind-19 wiring rides physics_rigid.blood
+/// additively (the hull-kernel-then-wiring-wave precedent).
+pub fn trimesh_vs_sphere_contact(t: TrimeshMesh, center: Vec3, radius: f32) -> Option<TrimeshSphereContact> {
+    if radius <= 0.0f32 { return .None }
+    if t.tri_n == 0u64 { return .None }
+    // Single path: exact closest surface point = min over triangles of the
+    // point-triangle distance (the surface IS the union of the triangles).
+    // Strict < keeps the LOWEST triangle index on ties (the hull kernel's
+    // outside-path contract verbatim).
+    let (q0, reg0) = trimesh_closest_on_tri(center, t.verts[t.tris[0u64]], t.verts[t.tris[1u64]], t.verts[t.tris[2u64]])
+    let dv0 = v3_sub(q0, center)
+    let best_t = 0u64
+    let best_reg = reg0
+    let best_q = q0
+    let best_d2 = v3_dot(dv0, dv0)
+    let ti = 1u64
+    while ti < t.tri_n {
+        let base = ti * 3u64
+        let (q, reg) = trimesh_closest_on_tri(center, t.verts[t.tris[base]], t.verts[t.tris[base + 1u64]], t.verts[t.tris[base + 2u64]])
+        let dv = v3_sub(q, center)
+        let d2 = v3_dot(dv, dv)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_t = ti
+            best_reg = reg
+            best_q = q
+        }
+        ti = ti + 1u64
+    }
+    // Separation gate: STRICT (tangency dist == radius yields a zero-depth
+    // contact - the rb_sphere_aabb_pen d2 > r*r precedent verbatim).
+    if best_d2 > radius * radius { return .None }
+    let dist = std.f32.sqrt(best_d2)
+    // Fail-closed: dist == 0 (center exactly ON a triangle) - a zero divisor
+    // must never trap, and an arbitrary-normal contact would build garbage
+    // (the hull kernel's guard verbatim; measure-zero event for a trimesh).
+    if dist <= 0.0f32 { return .None }
+    let nrm = v3_scale(v3_sub(center, best_q), 1.0f32 / dist)
+    return .Some(TrimeshSphereContact {
+        n: nrm,
+        depth: radius - dist,
+        point: best_q,
+        feat: ((best_t << 4u64) | best_reg).to_u32(),
+    })
+}

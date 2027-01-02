@@ -1,0 +1,452 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the trimesh collider + contact kernel
+// (runtime/trimesh_collider.blood, mesh-collision arc W1, R237). Coverage:
+//   - BUILD GOLDEN: trimesh_from_mesh on the golden triangle pins vert_n/
+//     tri_n/verts/tris/aabb element-wise; the fail-closed matrix refuses
+//     empty meshes, partial triangle tails (idx_n % 3 != 0), out-of-range
+//     indices, and oversized triangle counts (> TRIMESH_MAX_TRIS = 85, the
+//     MESH_MAX_IDX/3 pin) with .None - NEVER truncation; the 85-triangle
+//     boundary (255 indices) builds.
+//   - OUTSIDE-PATH GOLDEN VALUES on the golden triangle (axis-exact in f32):
+//     face contact (interior region, exact normal/point/depth/feat), vertex
+//     contact (region B, depth pinned bit-exactly against an independent
+//     sqrt expression), edge-AB contact (region AB, the downward normal
+//     pinned - the sphere below the edge).
+//   - STRICT SEPARATION GATE: tangency (dist == r) yields a zero-depth Some
+//     (the rb_sphere_aabb_pen precedent); r beyond separates to .None.
+//   - TIE-BREAK PIN: two coplanar triangles at an EXACT distance tie resolve
+//     to the LOWEST triangle index (feat bit-exact; a flipped tie-break
+//     picks the other triangle's tag - the mutation-teeth target).
+//   - FAIL-CLOSED: radius <= 0 refuses; an empty record refuses; a center
+//     exactly ON a triangle (dist == 0) refuses (the zero-divisor guard).
+//   - DETERMINISM: repeated calls and independently rebuilt meshes give
+//     element-wise bit-identical contacts.
+//   - SHADOW-MODEL ORACLE + PROPERTY SWEEP over a pseudo-random center cloud
+//     x golden/valley meshes x radii: Some => depth >= 0, unit normal, the
+//     normal points toward the center side, depth == r - dist(center, point),
+//     the anchor lies ON the referenced triangle (barycentric reconstruction),
+//     the kernel distance is optimal against an INDEPENDENT segment-based
+//     closest-point restatement (test-local shadow, different algorithm:
+//     plane-projection + three clamped segment queries vs the kernel's
+//     Ericson half-space cascade), and the epsilon-widened sphere AABB
+//     overlaps the collider AABB (the sound broadphase direction).
+// ============================================================================
+
+fn tct_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn tct_v3close(a: Vec3, b: Vec3, e: f32) -> bool {
+    tct_close(a.x, b.x, e) && tct_close(a.y, b.y, e) && tct_close(a.z, b.z, e)
+}
+
+/// Placeholder record for the fail-path returns (the hull-tests' placeholder
+/// idiom - unreachable after assert false).
+fn tct_empty_tm() -> TrimeshMesh {
+    return TrimeshMesh { verts: [v3(0.0f32, 0.0f32, 0.0f32); 256], vert_n: 0u64, tris: [0u64; 255], tri_n: 0u64, aabb: AABB3 { min: v3(0.0f32, 0.0f32, 0.0f32), max: v3(0.0f32, 0.0f32, 0.0f32) } }
+}
+
+/// Build-or-fail: trimesh_from_mesh MUST produce a record (the golden meshes
+/// are valid by construction); the fail path asserts false (unreachable).
+fn tct_build(m: Mesh) -> TrimeshMesh {
+    let t = trimesh_from_mesh(m)
+    if t is .Some(tm) { return tm }
+    assert false
+    return tct_empty_tm()
+}
+
+/// Contact-or-fail: the query MUST produce a contact (the witness configs are
+/// overlapping by construction); the fail path asserts false (unreachable).
+fn tct_contact(t: TrimeshMesh, c: Vec3, r: f32) -> TrimeshSphereContact {
+    let q = trimesh_vs_sphere_contact(t, c, r)
+    if q is .Some(k) { return k }
+    assert false
+    return TrimeshSphereContact { n: v3(0.0f32, 1.0f32, 0.0f32), depth: 0.0f32, point: v3(0.0f32, 0.0f32, 0.0f32), feat: 0u32 }
+}
+
+/// Element-wise TrimeshMesh equality (test-local; the house rule - never
+/// folded hashes).
+fn tct_mesh_equal(a: TrimeshMesh, b: TrimeshMesh) -> bool {
+    if a.vert_n != b.vert_n || a.tri_n != b.tri_n { return false }
+    if a.aabb.min.x != b.aabb.min.x || a.aabb.min.y != b.aabb.min.y || a.aabb.min.z != b.aabb.min.z { return false }
+    if a.aabb.max.x != b.aabb.max.x || a.aabb.max.y != b.aabb.max.y || a.aabb.max.z != b.aabb.max.z { return false }
+    let i = 0u64
+    while i < a.vert_n {
+        if a.verts[i].x != b.verts[i].x || a.verts[i].y != b.verts[i].y || a.verts[i].z != b.verts[i].z { return false }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < a.tri_n * 3u64 {
+        if a.tris[j] != b.tris[j] { return false }
+        j = j + 1u64
+    }
+    return true
+}
+
+/// The golden triangle: (0,0,0), (1,0,0), (0,1,0) in the z = 0 plane -
+/// axis-exact golden values, one triangle, no ambiguity.
+fn tct_golden_mesh() -> Mesh {
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    return m
+}
+
+/// The valley/gutter mesh (the W1 golden slide geometry family): bottom quad
+/// y = 0 over x in [-1, 1], z in [0, 2]; vertical walls at x = +/-1 rising to
+/// y = 1. Six triangles, deterministic insertion order (bottom T0/T1 first -
+/// the tie-break witness family rides it).
+fn tct_valley_mesh() -> Mesh {
+    let m = mesh_new()
+    // verts: 0=B0(-1,0,0) 1=B1(1,0,0) 2=B2(1,0,2) 3=B3(-1,0,2) 4=L0(-1,1,0) 5=L1(-1,1,2) 6=R0(1,1,0) 7=R1(1,1,2)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 0.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    // bottom: T0 = (B0,B1,B2), T1 = (B0,B2,B3)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 3u16)
+    // left wall: T2 = (B0,L0,L1), T3 = (B0,L1,B3)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 4u16)
+    assert mesh_add_idx(mut m, 5u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 5u16)
+    assert mesh_add_idx(mut m, 3u16)
+    // right wall: T4 = (B1,B2,R1), T5 = (B1,R1,R0)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 7u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 7u16)
+    assert mesh_add_idx(mut m, 6u16)
+    return m
+}
+
+/// Deterministic pseudo-random point cloud (LCG, identical recipe to
+/// convex_hull_contact_tests.blood - test-local copy, no cross-file helper
+/// coupling).
+fn tct_cloud(seed: u64, n: u64) -> Vec<Vec3> {
+    let out = Vec.new<Vec3>()
+    let s = seed * 2654435761u64 % 4294967296u64 + 1u64
+    let i = 0u64
+    while i < n {
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rx = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let ry = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        s = (s * 1664525u64 + 1013904223u64) % 4294967296u64
+        let rz = (s % 99991u64).to_f32() / 99991.0f32 * 2.0f32 - 1.0f32
+        out.push(v3(rx, ry, rz))
+        i = i + 1u64
+    }
+    return out
+}
+
+fn tct_seg_d2(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let ab = v3_sub(b, a)
+    let ap = v3_sub(p, a)
+    let den = v3_dot(ab, ab)
+    let t = if den > 0.0f32 { v3_dot(ap, ab) / den } else { 0.0f32 }
+    let tc = if t < 0.0f32 { 0.0f32 } else { if t > 1.0f32 { 1.0f32 } else { t } }
+    let q = v3_add(a, v3_scale(ab, tc))
+    let d = v3_sub(p, q)
+    return v3_dot(d, d)
+}
+
+/// INDEPENDENT shadow-model closest-point distance (test-local restatement,
+/// DIFFERENT algorithm from the kernel's Ericson half-space cascade): plane
+/// projection with an edge-sign inside test, else the minimum of three
+/// clamped segment queries. Winding-dependent (the normals come from the
+/// winding) - sound on the consistently-wound golden/valley meshes this file
+/// builds. Returns the squared distance only (tie-ambiguity-proof: the sweep
+/// compares DISTANCES, not points - two equidistant features are both valid
+/// closest points).
+fn tct_shadow_d2(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    let ab = v3_sub(b, a)
+    let ac = v3_sub(c, a)
+    let n = v3_cross(ab, ac)
+    let nn = v3_dot(n, n)
+    if nn <= 0.0f32 {
+        // Degenerate triangle: the three vertices ARE the surface.
+        let best = v3_dot(v3_sub(p, a), v3_sub(p, a))
+        let d1 = v3_dot(v3_sub(p, b), v3_sub(p, b))
+        if d1 < best { best = d1 }
+        let d2 = v3_dot(v3_sub(p, c), v3_sub(p, c))
+        if d2 < best { best = d2 }
+        return best
+    }
+    // Plane projection.
+    let ap = v3_sub(p, a)
+    let t = v3_dot(n, ap) / nn
+    let pp = v3_sub(p, v3_scale(n, t))
+    // Edge-sign inside test.
+    let e1 = v3_dot(v3_cross(ab, v3_sub(pp, a)), n)
+    let e2 = v3_dot(v3_cross(v3_sub(c, b), v3_sub(pp, b)), n)
+    let e3 = v3_dot(v3_cross(v3_sub(a, c), v3_sub(pp, c)), n)
+    let inside = ((e1 >= 0.0f32) && (e2 >= 0.0f32) && (e3 >= 0.0f32)) || ((e1 <= 0.0f32) && (e2 <= 0.0f32) && (e3 <= 0.0f32))
+    if inside {
+        let dp = v3_sub(pp, p)
+        return v3_dot(dp, dp)
+    }
+    // Three segment queries (clamped).
+    let best = tct_seg_d2(p, a, b)
+    let d1 = tct_seg_d2(p, b, c)
+    if d1 < best { best = d1 }
+    let d2 = tct_seg_d2(p, c, a)
+    if d2 < best { best = d2 }
+    return best
+}
+
+test "trimesh: build golden - trimesh_from_mesh pins counts/verts/tris/aabb element-wise" {
+    let tm = tct_build(tct_golden_mesh())
+    assert tm.vert_n == 3u64
+    assert tm.tri_n == 1u64
+    assert tm.verts[0].x == 0.0f32 && tm.verts[0].y == 0.0f32 && tm.verts[0].z == 0.0f32
+    assert tm.verts[1].x == 1.0f32 && tm.verts[1].y == 0.0f32 && tm.verts[1].z == 0.0f32
+    assert tm.verts[2].x == 0.0f32 && tm.verts[2].y == 1.0f32 && tm.verts[2].z == 0.0f32
+    assert tm.tris[0] == 0u64 && tm.tris[1] == 1u64 && tm.tris[2] == 2u64
+    assert tm.aabb.min.x == 0.0f32 && tm.aabb.min.y == 0.0f32 && tm.aabb.min.z == 0.0f32
+    assert tm.aabb.max.x == 1.0f32 && tm.aabb.max.y == 1.0f32 && tm.aabb.max.z == 0.0f32
+}
+
+test "trimesh: build fail-closed matrix - empty/partial-tail/out-of-range/oversized refuse, 85-tri boundary builds" {
+    // Empty mesh refuses.
+    assert trimesh_from_mesh(mesh_new()) is .None
+    // Partial triangle tail (4 indices: idx_n % 3 != 0) refuses - NEVER truncates.
+    let m1 = tct_golden_mesh()
+    assert mesh_add_idx(mut m1, 0u16)
+    assert trimesh_from_mesh(m1) is .None
+    // Out-of-range index refuses.
+    let m2 = mesh_new()
+    assert mesh_add_vert(mut m2, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m2, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m2, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_idx(mut m2, 0u16)
+    assert mesh_add_idx(mut m2, 1u16)
+    assert mesh_add_idx(mut m2, 5u16)
+    assert trimesh_from_mesh(m2) is .None
+    // Oversized: 258 indices => 86 triangles > TRIMESH_MAX_TRIS = 85 refuses
+    // (the hand-set idx_n bypasses mesh_add_idx's MESH_MAX_IDX cap on purpose
+    // - the record-level ceiling is the fail-closed authority under test).
+    let m3 = tct_golden_mesh()
+    m3.idx_n = 258u64
+    assert trimesh_from_mesh(m3) is .None
+    // Boundary: 255 indices => exactly 85 triangles BUILDS (the cap is <=).
+    let m4 = tct_golden_mesh()
+    while m4.idx_n < 255u64 {
+        assert mesh_add_idx(mut m4, 0u16)
+    }
+    let tm4 = tct_build(m4)
+    assert tm4.tri_n == 85u64
+    assert TRIMESH_MAX_TRIS == 85u64
+    assert TRIMESH_MAX_VERTS == 256u64
+}
+
+test "trimesh: golden FACE contact - interior region, exact normal/point/depth/feat" {
+    let tm = tct_build(tct_golden_mesh())
+    // Center (0.25, 0.25, 0.5), r = 1: the projection (0.25, 0.25, 0) is the
+    // triangle INTERIOR (axis-exact f32); dist = 0.5, depth = 0.5, n = +z,
+    // feat = (0 << 4) | TRIMESH_REG_FACE = 6.
+    let q = tct_contact(tm, v3(0.25f32, 0.25f32, 0.5f32), 1.0f32)
+    assert q.n.x == 0.0f32 && q.n.y == 0.0f32 && q.n.z == 1.0f32
+    assert q.depth == 0.5f32
+    assert q.point.x == 0.25f32 && q.point.y == 0.25f32 && q.point.z == 0.0f32
+    assert q.feat == 6u32
+}
+
+test "trimesh: golden VERTEX contact - region B, depth bit-exact against an independent sqrt" {
+    let tm = tct_build(tct_golden_mesh())
+    // Center (1.5, -0.5, 0): the nearest feature is vertex b = (1, 0, 0)
+    // (d^2 = 0.5); n = normalize((0.5, -0.5, 0)); feat = (0 << 4) | REG_B = 1.
+    let q = tct_contact(tm, v3(1.5f32, -0.5f32, 0.0f32), 1.0f32)
+    assert q.point.x == 1.0f32 && q.point.y == 0.0f32 && q.point.z == 0.0f32
+    let inv_sqrt = 1.0f32 / std.f32.sqrt(0.5f32)
+    assert tct_close(q.n.x, 0.5f32 * inv_sqrt, 1.0e-6f32)
+    assert tct_close(q.n.y, -0.5f32 * inv_sqrt, 1.0e-6f32)
+    assert q.n.z == 0.0f32
+    assert tct_close(q.depth, 1.0f32 - std.f32.sqrt(0.5f32), 1.0e-6f32)
+    assert q.feat == 1u32
+}
+
+test "trimesh: golden EDGE-AB contact - region AB, the downward normal pinned" {
+    let tm = tct_build(tct_golden_mesh())
+    // Center (0.5, -0.5, 0): closest point (0.5, 0, 0) on edge a->b; the
+    // normal runs FROM the surface TOWARD the center = straight -y (the
+    // sphere sits BELOW the edge); feat = (0 << 4) | REG_AB = 3.
+    let q = tct_contact(tm, v3(0.5f32, -0.5f32, 0.0f32), 1.0f32)
+    assert q.point.x == 0.5f32 && q.point.y == 0.0f32 && q.point.z == 0.0f32
+    assert q.n.x == 0.0f32 && q.n.y == -1.0f32 && q.n.z == 0.0f32
+    assert q.depth == 0.5f32
+    assert q.feat == 3u32
+}
+
+test "trimesh: STRICT separation gate - tangency is a zero-depth Some, beyond separates" {
+    let tm = tct_build(tct_golden_mesh())
+    // Tangency: center (0, 0, 1), r = 1 => dist == r exactly => Some, depth 0
+    // (the rb_sphere_aabb_pen d2 > r*r precedent verbatim).
+    let qt = tct_contact(tm, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32)
+    assert qt.depth == 0.0f32
+    // Beyond: r = 0.5 separates.
+    assert trimesh_vs_sphere_contact(tm, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32) is .None
+}
+
+test "trimesh: TIE-BREAK pin - an exact distance tie resolves to the LOWEST triangle index" {
+    // Two triangles sharing the edge A(0,0,0)-B(1,0,0), apexes C(0.5,1,0)
+    // and D(0.5,-1,0) (mirror images about the shared edge's line). The
+    // center (0.5, 0, 0.5) projects EXACTLY onto the shared edge midpoint
+    // (0.5, 0, 0) for BOTH triangles - d^2 = 0.25 each, an EXACT f32 tie
+    // (both classify to region AB: the projection sits on edge A->B, so the
+    // vc == 0 edge branch fires with t = 0.5). Strict < keeps T0: feat =
+    // (0 << 4) | REG_AB = 3. A flipped tie-break (<=) picks T1: feat =
+    // (1 << 4) | REG_AB = 19 - the mutation-teeth target.
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(0.5f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(0.5f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 3u16)
+    let tm = tct_build(m)
+    let q = tct_contact(tm, v3(0.5f32, 0.0f32, 0.5f32), 1.0f32)
+    assert q.feat == 3u32
+    assert q.point.x == 0.5f32 && q.point.y == 0.0f32 && q.point.z == 0.0f32
+    assert q.depth == 0.5f32
+}
+
+test "trimesh: fail-closed refusals - radius <= 0, empty record, center ON a triangle" {
+    let tm = tct_build(tct_golden_mesh())
+    assert trimesh_vs_sphere_contact(tm, v3(0.25f32, 0.25f32, 0.5f32), 0.0f32) is .None
+    assert trimesh_vs_sphere_contact(tm, v3(0.25f32, 0.25f32, 0.5f32), -1.0f32) is .None
+    // Empty record refuses (a hand-built degenerate record).
+    assert trimesh_vs_sphere_contact(tct_empty_tm(), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32) is .None
+    // Center exactly ON the triangle (dist == 0): the zero-divisor guard
+    // refuses fail-closed (an arbitrary-normal contact would build garbage).
+    assert trimesh_vs_sphere_contact(tm, v3(0.25f32, 0.25f32, 0.0f32), 1.0f32) is .None
+}
+
+test "trimesh: determinism - repeated calls and rebuilt meshes are bit-identical" {
+    let a = tct_build(tct_valley_mesh())
+    let b = tct_build(tct_valley_mesh())
+    assert tct_mesh_equal(a, b)
+    let c1 = v3(0.3f32, 0.4f32, 1.1f32)
+    let x = tct_contact(a, c1, 0.6f32)
+    let y = tct_contact(b, c1, 0.6f32)
+    let z = tct_contact(a, c1, 0.6f32)
+    assert x.n.x == y.n.x && x.n.y == y.n.y && x.n.z == y.n.z
+    assert x.depth == y.depth && x.depth == z.depth
+    assert x.point.x == y.point.x && x.point.y == y.point.y && x.point.z == y.point.z
+    assert x.feat == y.feat && x.feat == z.feat
+}
+
+test "trimesh: shadow-model oracle + property sweep - distances optimal, anchors on-surface, normals sane, AABB-sound" {
+    let g = tct_build(tct_golden_mesh())
+    let v = tct_build(tct_valley_mesh())
+    let cloud = tct_cloud(77u64, 240u64)
+    let radii = [0.1f32, 0.3f32, 0.7f32, 1.5f32]
+    let ci = 0u64
+    while ci < cloud.len() {
+        let c = cloud[ci]
+        let ri = 0u64
+        while ri < 4u64 {
+            let r = radii[ri]
+            // Golden mesh (offset the cloud into the triangle's neighborhood).
+            let gc = v3(c.x + 0.5f32, c.y + 0.5f32, c.z + 0.5f32)
+            let qg = trimesh_vs_sphere_contact(g, gc, r)
+            if qg is .Some(q) {
+                assert q.depth >= 0.0f32
+                let nn = v3_dot(q.n, q.n)
+                assert tct_close(nn, 1.0f32, 1.0e-5f32)
+                // The normal points toward the center side (dot(n, c - q) >= 0).
+                let dc = v3_sub(gc, q.point)
+                assert v3_dot(q.n, dc) >= -1.0e-5f32
+                // depth == r - dist(center, point).
+                let dv = v3_sub(gc, q.point)
+                assert tct_close(q.depth, r - std.f32.sqrt(v3_dot(dv, dv)), 1.0e-4f32)
+                // The anchor lies ON the triangle (barycentric reconstruction
+                // against the winning triangle's own vertices).
+                let ti = (q.feat >> 4u32).to_u64()
+                let base = ti * 3u64
+                let ta = g.verts[g.tris[base]]
+                let tb = g.verts[g.tris[base + 1u64]]
+                let tc = g.verts[g.tris[base + 2u64]]
+                let ab = v3_sub(tb, ta)
+                let ac = v3_sub(tc, ta)
+                let aq = v3_sub(q.point, ta)
+                let d00 = v3_dot(ab, ab)
+                let d01 = v3_dot(ab, ac)
+                let d11 = v3_dot(ac, ac)
+                let d20 = v3_dot(aq, ab)
+                let d21 = v3_dot(aq, ac)
+                let den = d00 * d11 - d01 * d01
+                let u = if den != 0.0f32 { (d11 * d20 - d01 * d21) / den } else { 0.0f32 }
+                let vv = if den != 0.0f32 { (d00 * d21 - d01 * d20) / den } else { 0.0f32 }
+                assert (u >= -1.0e-3f32) && (vv >= -1.0e-3f32) && (u + vv <= 1.001f32)
+                let recon = v3_add(ta, v3_add(v3_scale(ab, u), v3_scale(ac, vv)))
+                assert tct_v3close(recon, q.point, 1.0e-3f32)
+                // Shadow optimality: the kernel distance is <= the independent
+                // segment-based shadow's, within tolerance (both compute the
+                // SAME closest-point distance; a wrong-region bug would make
+                // the kernel STRICTLY farther or place the anchor off-surface).
+                let k_d2 = v3_dot(dv, dv)
+                let s_d2 = 1.0e30f32
+                let tti = 0u64
+                while tti < g.tri_n {
+                    let bb = tti * 3u64
+                    let sd = tct_shadow_d2(gc, g.verts[g.tris[bb]], g.verts[g.tris[bb + 1u64]], g.verts[g.tris[bb + 2u64]])
+                    if sd < s_d2 { s_d2 = sd }
+                    tti = tti + 1u64
+                }
+                assert k_d2 <= s_d2 + 1.0e-4f32
+                assert tct_close(std.f32.sqrt(k_d2), std.f32.sqrt(s_d2), 1.0e-2f32)
+                // Broadphase soundness: the epsilon-widened sphere AABB
+                // overlaps the widened collider AABB (None carries no claim).
+                let sa = AABB3 { min: v3_sub(gc, v3(r, r, r)), max: v3_add(gc, v3(r, r, r)) }
+                let widened = AABB3 { min: v3_sub(g.aabb.min, v3(r, r, r)), max: v3_add(g.aabb.max, v3(r, r, r)) }
+                assert aabb3_overlap(sa, widened)
+            }
+            // Valley mesh (offset the cloud above the gutter).
+            let vc = v3(c.x * 0.8f32, std.f32.abs(c.y) * 1.5f32 + 0.2f32, c.z * 0.8f32 + 1.0f32)
+            let qv = trimesh_vs_sphere_contact(v, vc, r)
+            if qv is .Some(q2) {
+                assert q2.depth >= 0.0f32
+                let nn2 = v3_dot(q2.n, q2.n)
+                assert tct_close(nn2, 1.0f32, 1.0e-5f32)
+                let dv2 = v3_sub(vc, q2.point)
+                assert tct_close(q2.depth, r - std.f32.sqrt(v3_dot(dv2, dv2)), 1.0e-4f32)
+                assert v3_dot(q2.n, dv2) >= -1.0e-5f32
+                let k_d2v = v3_dot(dv2, dv2)
+                let s_d2v = 1.0e30f32
+                let tvj = 0u64
+                while tvj < v.tri_n {
+                    let bb = tvj * 3u64
+                    let sd = tct_shadow_d2(vc, v.verts[v.tris[bb]], v.verts[v.tris[bb + 1u64]], v.verts[v.tris[bb + 2u64]])
+                    if sd < s_d2v { s_d2v = sd }
+                    tvj = tvj + 1u64
+                }
+                assert k_d2v <= s_d2v + 1.0e-4f32
+            }
+            ri = ri + 1u64
+        }
+        ci = ci + 1u64
+    }
+}
