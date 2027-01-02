@@ -804,7 +804,7 @@ namespace scene.editor
 // highlights (start/mid/end lifecycle, cross-pane isolation, mid-play
 // exemption, determinism).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, Duplicate, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimBlendEaseCycle, AnimBlendNudgeStart, AnimBlendNudgeDur, AnimBlendNudgeStartNeg, AnimBlendNudgeDurNeg, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, Duplicate, SearchOpen, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimBlendEaseCycle, AnimBlendNudgeStart, AnimBlendNudgeDur, AnimBlendNudgeStartNeg, AnimBlendNudgeDurNeg, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -1048,6 +1048,12 @@ const SE_APP_ANIM_BLENDEASE_CYCLE: u64 = 138u64
 // drags, the grammar and this key family all converge on the same applier BY
 // CONSTRUCTION.
 const SE_APP_ANIM_BLENDSHAPE_NUDGE: u64 = 139u64
+// Hierarchy-search field opener (editor-interactivity increment 2): Ctrl+F
+// opens the inline search field (EditState SEARCH mode) - the interactive
+// twin of the `search <word>` grammar form. Sits in the pseudo-op range, so
+// the blanket play lock covers it uniformly (the search family's documented
+// mid-play freeze).
+const SE_APP_EDIT_OPEN_SEARCH: u64 = 140u64
 // Blend-shape nudge step (Arc D deepening part 44): 0.25s - the
 // SE_ANIM_SEEK_STEP granularity (dyadic-exact accumulation, the
 // SE_HANDLE_STEP discipline). App-local by decision: the step is an
@@ -1119,6 +1125,13 @@ const SE_EDIT_MODE_NUM: u64 = 2u64
 // construction. The rot lane stays OUT (the quaternion-typing deferral -
 // the opener refuses "rot" with reason=quatdeferred).
 const SE_EDIT_MODE_KEYVAL: u64 = 3u64
+// Hierarchy-search mode (editor-interactivity increment 2): the buffer IS
+// the filter query - every typed character mirrors into eui.search LIVE (the
+// tree filters as you type, Godot's filter-box shape); commit closes the
+// field and KEEPS the filter (an empty buffer clears it - show-all); cancel
+// closes the field AND clears the filter. No document target: the mode never
+// routes a SeCommand through se_apply (the query is app-side UI state).
+const SE_EDIT_MODE_SEARCH: u64 = 4u64
 
 /// App-level dispatch result for the quit grammar opcode (Arc D deepening
 /// part 3): beyond the core result codes (SE_OK/SE_REFUSED/SE_BADLINE =
@@ -1544,6 +1557,14 @@ fn drg_reset(mut d: DragState) {
 struct EditorUi {
     ed: EditState
     collapsed: Vec<u64>
+    /// Hierarchy filter query (editor-interactivity increment 2): "" = show
+    /// all (byte-neutral by construction - se_filter_rows delegates to
+    /// se_visible_rows on the empty query). Loop-owned like the collapse set
+    /// (the pkg/ui State stays Copy - m2 lesson; nothing reads it except the
+    /// renderer's per-frame search parameter and the row-list consumers).
+    /// View-only chrome state (no doc mutation, no undo - the scroll family
+    /// contract); session-only (no persistence).
+    search: str
     play: PlayState
     // Animation timeline state (Arc D deepening part 5): the scrub cursor
     // time and the active clip/channel names. Loop-owned like the edit buffer
@@ -1610,7 +1631,7 @@ struct EditorUi {
 }
 
 fn ui_new() -> EditorUi {
-    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new(), kval: kval_new(), layout: niubee.runtime.se_layout_default(), rsz: rsz_new(), drg: drg_new(), tl_scroll: 0u64, prop_scroll: 0u64, tl_acc: 0.0f32, prop_acc: 0.0f32, tree_scroll: 0u64, tree_acc: 0.0f32, pan_x: 0i64, pan_y: 0i64 }
+    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), search: "".clone(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new(), kval: kval_new(), layout: niubee.runtime.se_layout_default(), rsz: rsz_new(), drg: drg_new(), tl_scroll: 0u64, prop_scroll: 0u64, tl_acc: 0.0f32, prop_acc: 0.0f32, tree_scroll: 0u64, tree_acc: 0.0f32, pan_x: 0i64, pan_y: 0i64 }
 }
 
 /// Buffer contents as display text; fail-closed to "" on invalid UTF-8 (the
@@ -1661,7 +1682,7 @@ fn st_sync(mut s: State, sess: niubee.runtime.EditorSession) {
 /// nested resolution the SE_APP_CLICK router runs - element-wise identical
 /// inputs, so the classifier can never disagree with the paint gate).
 fn se_sb_mirror_of(sess: niubee.runtime.EditorSession, eui: EditorUi) -> niubee.runtime.SeSbMirror {
-    let tv = niubee.runtime.se_visible_rows(sess.doc, eui.collapsed.clone()).len()
+    let tv = niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone()).len()
     let np = 0u64
     if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
         np = niubee.runtime.se_props_of(sess.doc, sess.selected).len()
@@ -1711,6 +1732,9 @@ fn se_op_name(op: u64) -> str {
     if op == niubee.runtime.SE_OP_REMOVE { return "remove" }
     if op == niubee.runtime.SE_OP_REMOVE_SUBTREE { return "removesub" }
     if op == niubee.runtime.SE_OP_DUPLICATE { return "duplicate" }
+    if op == niubee.runtime.SE_OP_SEARCH { return "search" }
+    if op == niubee.runtime.SE_OP_SEARCH_CLEAR { return "searchclear" }
+    if op == SE_APP_EDIT_OPEN_SEARCH { return "editopen-search" }
     if op == niubee.runtime.SE_OP_RENAME { return "rename" }
     if op == niubee.runtime.SE_OP_REPARENT { return "reparent" }
     if op == niubee.runtime.SE_OP_SETPROP { return "setprop" }
@@ -2008,7 +2032,7 @@ fn se_active_dur(sess: niubee.runtime.EditorSession, eui: EditorUi) -> f32 {
 /// ops' EXISTING play-lock exemption structurally (select/nav are view-only
 /// families - no separate lock decision needed).
 fn ui_reveal_sel(mut sess: niubee.runtime.EditorSession, mut eui: EditorUi) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let nscroll = niubee.runtime.se_tree_reveal_of(sess.doc.clone(), eui.collapsed.clone(), sess.selected, eui.tree_scroll)
+    let nscroll = niubee.runtime.se_tree_reveal_of_q(sess.doc.clone(), eui.collapsed.clone(), eui.search.clone(), sess.selected, eui.tree_scroll)
     if nscroll != eui.tree_scroll {
         eui.tree_scroll = nscroll
         eui.tree_acc = nscroll.to_f32()
@@ -2292,6 +2316,23 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         say("[se] edit open mode=add parent_sel=${sess.selected}\n")?
         return niubee.runtime.SE_OK
     }
+    // Hierarchy-search field opener (editor-interactivity increment 2): the
+    // Ctrl+F twin of the `search <word>` grammar form. NO selection gate (the
+    // filter is tree-wide, not selection-scoped - the rename opener's
+    // noselection refusal does NOT apply). The buffer prefills with the
+    // CURRENT query (reopen shows what is filtering; the scripted replace-flow
+    // uses editclear first), cursor at the end. The string-mode field hygiene
+    // (clear any stale numeric key) rides this branch like the shared opener.
+    if op == SE_APP_EDIT_OPEN_SEARCH {
+        eui.ed.field = "".clone()
+        eui.ed.active = true
+        eui.ed.mode = SE_EDIT_MODE_SEARCH
+        eui.ed.target = niubee.runtime.SE_NO_SEL
+        eui.ed.buf = std.bytes.of_str(eui.search.clone())
+        eui.ed.cursor = eui.ed.buf.len()
+        say("[se] edit open mode=search q=${eui.search}\n")?
+        return niubee.runtime.SE_OK
+    }
     // Numeric inline-field openers (Arc D deepening part 3): the grammar form
     // `editnum <field>` carries the field KEY in cmd.a; the interactive twin
     // (SE_APP_EDIT_OPEN_NUM, 'p'/Tab) carries the field INDEX as payload and
@@ -2384,6 +2425,15 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             return niubee.runtime.SE_REFUSED
         }
         eui.ed.cursor = niubee.runtime.le_type(mut eui.ed.buf, eui.ed.cursor, ch.to_u8())
+        // Live hierarchy filter (editor-interactivity increment 2): in SEARCH
+        // mode the buffer IS the query - mirror it into eui.search so the tree
+        // filters AS YOU TYPE (the Godot filter-box shape; the marker carries
+        // the match count so scenarios witness the live filter headlessly).
+        if eui.ed.mode == SE_EDIT_MODE_SEARCH {
+            eui.search = ed_text(eui.ed)
+            let nm = niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone()).len()
+            say("[se] search live q=${eui.search} matches=${nm}\n")?
+        }
         return niubee.runtime.SE_OK
     }
     if op == SE_APP_EDIT_BACKSPACE {
@@ -2392,6 +2442,13 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             return niubee.runtime.SE_REFUSED
         }
         eui.ed.cursor = niubee.runtime.le_backspace(mut eui.ed.buf, eui.ed.cursor)
+        // Live filter mirror (the TYPE_CH SEARCH-mode precedent): deleting a
+        // character refilters immediately.
+        if eui.ed.mode == SE_EDIT_MODE_SEARCH {
+            eui.search = ed_text(eui.ed)
+            let nm = niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone()).len()
+            say("[se] search live q=${eui.search} matches=${nm}\n")?
+        }
         return niubee.runtime.SE_OK
     }
     if op == niubee.runtime.SE_OP_EDIT_CLEAR {
@@ -2401,6 +2458,15 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         }
         eui.ed.buf.clear()
         eui.ed.cursor = 0u64
+        // Live filter mirror (editor-interactivity increment 2): clearing an
+        // OPEN SEARCH field refilters to show-all immediately (the buffer IS
+        // the query - the TYPE_CH/BACKSPACE live-mirror precedent; the
+        // scripted replace-flow's editclear-first idiom keeps its meaning).
+        if eui.ed.mode == SE_EDIT_MODE_SEARCH {
+            eui.search = "".clone()
+            let nm = niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone()).len()
+            say("[se] search live q= matches=${nm}\n")?
+        }
         say("[se] edit clear\n")?
         return niubee.runtime.SE_OK
     }
@@ -2408,6 +2474,15 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         if !eui.ed.active {
             say("[se] refused op=editcancel reason=notopen\n")?
             return niubee.runtime.SE_REFUSED
+        }
+        // Escape cancels the hierarchy filter too (editor-interactivity
+        // increment 2): closing the SEARCH field WITHOUT committing restores
+        // the full tree (the commit-keeps / cancel-clears split - the Godot
+        // filter-box Escape shape). A dedicated marker makes the clear
+        // witnessable; other modes keep the bare cancel marker byte-identically.
+        if eui.ed.mode == SE_EDIT_MODE_SEARCH && eui.search.len() > 0u64 {
+            eui.search = "".clone()
+            say("[se] search clear reason=cancel\n")?
         }
         eui.ed.active = false
         say("[se] edit cancel\n")?
@@ -2428,6 +2503,18 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         let target = eui.ed.target
         let field = eui.ed.field.clone()
         eui.ed.active = false
+        // Hierarchy-search commit (editor-interactivity increment 2): the
+        // buffer IS the query - commit KEEPS the filter (an empty buffer
+        // clears it - show-all) and routes NOTHING through se_apply (the
+        // query is app-side UI state; the document is untouched by
+        // construction). The marker carries the match count so scenarios
+        // witness the committed filter headlessly.
+        if mode == SE_EDIT_MODE_SEARCH {
+            eui.search = text.clone()
+            let nm = niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone()).len()
+            say("[se] edit commit mode=search rc=0 q=${text} matches=${nm}\n")?
+            return niubee.runtime.SE_OK
+        }
         if mode == SE_EDIT_MODE_NUM {
             // Numeric commit (Arc D deepening part 3): the STRICT se_parse_num
             // gate runs FIRST - garbage (empty/"abc"/"1.2.3"/out-of-range)
@@ -2508,7 +2595,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     if op == niubee.runtime.SE_OP_NAV_UP || op == niubee.runtime.SE_OP_NAV_DOWN {
         let down = op == niubee.runtime.SE_OP_NAV_DOWN
         let from = sess.selected
-        let nsel = niubee.runtime.se_nav_vertical(sess.doc, eui.collapsed, from, down)
+        let nsel = niubee.runtime.se_nav_rows(niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone()), from, down)
         if nsel != from && nsel != niubee.runtime.SE_NO_SEL {
             let _ok = niubee.runtime.se_select(mut sess, nsel)
         }
@@ -2563,6 +2650,29 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         // collapse acts shift rows but never select; the reveal below covers
         // their selection side effect for free).
         ui_reveal_sel(mut sess, mut eui)?
+        return niubee.runtime.SE_OK
+    }
+    // ------------------------------------------------ Hierarchy search ops ---
+    // Editor-interactivity increment 2: the tree filter query. BOTH forms are
+    // UI ops (the query lives app-side in eui.search), so they fall through
+    // se_apply's catch-all refusal and THIS is the only dispatch (the nav/edit
+    // family precedent). View-only chrome state: no doc mutation, no undo, no
+    // history entry; the play lock refuses both mid-play (the uniformity
+    // decision pinned in se_op_play_locked). The marker carries the match
+    // count over the FILTERED row list (the scenario witness). Selection is
+    // NEVER touched: a selection filtered out paints no accent (the renderer
+    // scans the filtered rows) and snaps back into the filtered set on the
+    // first arrow press (the se_nav_rows recovery form).
+    if op == niubee.runtime.SE_OP_SEARCH {
+        eui.search = cmd.a.clone()
+        let nm = niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone()).len()
+        say("[se] search q=${eui.search} matches=${nm}\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == niubee.runtime.SE_OP_SEARCH_CLEAR {
+        eui.search = "".clone()
+        let nm = niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone()).len()
+        say("[se] search clear matches=${nm}\n")?
         return niubee.runtime.SE_OK
     }
     // ------------------------------------------------ Animation timeline ops ---
@@ -3491,7 +3601,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         let y = cmd.py.to_u64()
         let pane = niubee.runtime.se_layout_hit_test(eui.layout, x, y)
         if pane == niubee.runtime.SE_PANE_TREE {
-            let rows = niubee.runtime.se_visible_rows(sess.doc, eui.collapsed.clone())
+            let rows = niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone())
             // Track-band interception (Arc D deepening part 33): a LEFT press
             // on the tree bar's TRACK band (above/below the thumb) pages the
             // row window by one viewport instead of selecting the row behind
@@ -3748,7 +3858,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         let y = cmd.py.to_u64()
         let pane = niubee.runtime.se_layout_hit_test(eui.layout, x, y)
         if pane == niubee.runtime.SE_PANE_TREE {
-            let rows = niubee.runtime.se_visible_rows(sess.doc, eui.collapsed.clone())
+            let rows = niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone())
             // Track-band interception (Arc D deepening part 33): the SECOND
             // press of a pair on the tree bar's TRACK band pages instead of
             // selecting the row behind it + opening rename (the first press
@@ -3956,7 +4066,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             // (the byte-neutrality contract). The renderer AND the click
             // router's mapper ride this ONE offset (the R136/R148 ONE-source-
             // of-truth invariant).
-            let vrows = niubee.runtime.se_visible_rows(sess.doc, eui.collapsed.clone())
+            let vrows = niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone())
             let tmax = niubee.runtime.se_tree_scroll_max(vrows.len())
             eui.tree_acc = eui.tree_acc + cmd.num / niubee.runtime.SE_TREE_ROW_H.to_f32()
             if !(eui.tree_acc > 0.0f32) { eui.tree_acc = 0.0f32 }
@@ -4015,7 +4125,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             eui.prop_acc = ns.to_f32()
             say("[se] page props=${ns} max=${smax}\n")?
         } else {
-            let vrows = niubee.runtime.se_visible_rows(sess.doc, eui.collapsed.clone())
+            let vrows = niubee.runtime.se_filter_rows(sess.doc, eui.collapsed.clone(), eui.search.clone())
             let smax = niubee.runtime.se_tree_scroll_max(vrows.len())
             let step = niubee.runtime.se_sb_page_rows(niubee.runtime.se_tree_sb_track_h(), niubee.runtime.SE_TREE_ROW_H)
             let ns = niubee.runtime.se_sb_page_offset(eui.tree_scroll, dir, step, smax)
@@ -5238,6 +5348,12 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         // carries ONE (key, mods) pair). UNBOUND in the editing/hedit/lmode
         // branches (those modes own every key - the bo_edit witness shape).
         v.key(ui.KeyIn.Char { ch: 100 }, ui.Mods { ctrl: true }, .Duplicate)
+        // Hierarchy search (editor-interactivity increment 2): Ctrl+F (102 +
+        // the ctrl mod bit - a DISTINCT binding beside the bare-'f' File menu
+        // via pkg/ui's exact-mods matcher, the Ctrl+D two-arm precedent) opens
+        // the inline search field. UNBOUND in the editing/hedit/lmode branches
+        // (those modes own every key - the bo_edit witness shape).
+        v.key(ui.KeyIn.Char { ch: 102 }, ui.Mods { ctrl: true }, .SearchOpen)
         v.key(ui.KeyIn.Enter, ui.Mods {}, .MenuEnter)
         v.key(ui.KeyIn.F { n: 2 }, ui.Mods {}, .EditOpenRename) // F2: rename field
         v.key(ui.KeyIn.F { n: 5 }, ui.Mods {}, .PlayToggle)    // F5: play/stop toggle
@@ -5735,6 +5851,14 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Duplicate => {
             if s.sel != niubee.runtime.SE_NO_SEL { st_push_act(mut s, niubee.runtime.SE_OP_DUPLICATE, s.sel) }
         }
+        // Hierarchy-search field opener (editor-interactivity increment 2):
+        // Ctrl+F queues the opener act through the packed FIFO into the same
+        // se_run_cmd dispatch the script hook uses (NOT the s.req slot - the
+        // headless `key 102 ctrl` injection drains acts, so the binding is
+        // witnessed end-to-end headlessly; the Duplicate act-queue precedent).
+        .SearchOpen => {
+            st_push_act(mut s, SE_APP_EDIT_OPEN_SEARCH, 0u64)
+        }
         // 'a' opens the inline add-field instead of auto-naming (stage 2):
         // the committed ADD goes through se_run_cmd's edit-commit handler.
         .EditOpenAdd => { st_push_act(mut s, SE_APP_EDIT_OPEN_ADD, 0u64) }
@@ -6223,7 +6347,7 @@ fn drain_acts(mut sess: niubee.runtime.EditorSession, mut meshes: Vec<niubee.run
         // Commit messages name the UNDERLYING op (rename/add/setfield),
         // not the edit wrapper - the status line reads like the document.
         let opname = if aop == niubee.runtime.SE_OP_EDIT_COMMIT {
-            if eui.ed.mode == SE_EDIT_MODE_ADD { "add".clone() } else if eui.ed.mode == SE_EDIT_MODE_NUM { "setfield".clone() } else if eui.ed.mode == SE_EDIT_MODE_KEYVAL { "keyval".clone() } else { "rename".clone() }
+            if eui.ed.mode == SE_EDIT_MODE_SEARCH { "search".clone() } else if eui.ed.mode == SE_EDIT_MODE_ADD { "add".clone() } else if eui.ed.mode == SE_EDIT_MODE_NUM { "setfield".clone() } else if eui.ed.mode == SE_EDIT_MODE_KEYVAL { "keyval".clone() } else { "rename".clone() }
         } else { se_op_name(aop) }
         if rc == niubee.runtime.SE_OK { msg = "OK ${opname}".clone() } else { msg = "REFUSED ${opname}".clone(); out.refuses = out.refuses + 1u64 }
         qi = qi + 1u64
@@ -6354,7 +6478,7 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         st_sync_sb(mut st, sess, eui)
         // Render the editor frame and upload it through the external slot.
         let pv = se_play_view(eui.play)
-        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
         let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
         let kind = scene.step_with(st, mut sh, text, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -6524,7 +6648,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6580,7 +6704,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=hover\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6651,7 +6775,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=scroll\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT scroll".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT scroll".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6709,7 +6833,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=key\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6832,7 +6956,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                     say("[se] ok line=${i} op=drag\n")?
                 }
                 let pv = se_play_view(eui.play)
-                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
                 let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
                 let kind = scene.step_with(st, mut sh, text, draw)
                 let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6865,7 +6989,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=drag\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6928,7 +7052,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=dragcancel\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT dragcancel".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT dragcancel".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6959,7 +7083,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st_sync_sb(mut st, sess, eui)
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -6972,7 +7096,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
     }
     // BMP witness of the final frame.
     let pv = se_play_view(eui.play)
-    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.search.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), kval_view(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, eui.tree_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y }, SeCamPan { x: st.pan_x, y: st.pan_y })
     let bmp = niubee.runtime.fb_to_bmp(fb)
     let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
     std.sys.Fs.write(bmp_path, bmp)?

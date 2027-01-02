@@ -15860,3 +15860,196 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cp_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK
 cmp "$WORK/CP_CORE.first" "$WORK/runCpCore/CP_CORE" || { echo "FAIL: scenario CP re-run saved a divergent document"; exit 1; }
 cmp "$WORK/runCpCore/scene_editor.bmp" "$WORK/runCpCore2/scene_editor.bmp" || { echo "FAIL: scenario CP BMP not deterministic across runs"; exit 1; }
 echo "scenario CP green (node duplicate: the Godot duplicate convention on THREE converging surfaces - grammar 'duplicate <idx>', Ctrl+D (distinct binding beside the bare-d nudge), ctx-menu appended item 4 - whole-subtree clone with base+first-free-suffix names spliced adjacent to the source, internal parents remapped, props duplicated onto the copy owner, ONE undoable snapshot step (undo byte-exact / redo byte-exact), copy-root selection, unknown-index + parse-gate refusals doc-untouched, mid-play reason=playing lock, accent-move pixel witness (row 1 -> row 3), convergence byte-identical across surfaces, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario CQ (editor-interactivity increment 2): HIERARCHY SEARCH/FILTER -
+# the second increment of the editor-interactivity pillar (R230 landed the
+# first: node duplicate). THE OPERATION: the Godot Scene-dock filter
+# convention - a case-insensitive SUBSTRING query over node names narrows the
+# DISPLAYED tree rows (se_filter_rows = se_visible_rows intersected with the
+# matches; collapse visibility applies FIRST - a filtered-out row never
+# resurrects a collapse-hidden ancestor). TWO SURFACES converge on the ONE
+# core resolver: the script grammar (`search <word>` / `searchclear`) and the
+# Ctrl+F inline field (EditState SEARCH mode - the TYPE_CH text-input
+# machinery reused: every typed character / backspace mirrors the buffer into
+# the query LIVE, Enter commits and KEEPS the filter, Escape cancels and
+# CLEARS it, editclear refilters to show-all). SELECTION IS NEVER TOUCHED by
+# filtering (the single u64 selection survives; a selection filtered out
+# paints no accent and snaps back into the filtered set on the first arrow
+# press - the se_nav_rows recovery form). The tree pane carries a persistent
+# filter-active header tag (a committed filter outlives its field). SCOPE
+# BOUNDARIES (deliberate, documented): single-word queries (the tokenizer's
+# space-split convention); no ancestor-context display (Godot shows matched
+# nodes WITH their parent chain - intersection-only here); the play lock
+# freezes the filter mid-play (uniformity decision; Godot keeps it live -
+# future deepening); no case-toggle; session-only (no persistence).
+# WITNESSES:
+#   - CORE (cq_core, strict): seed Root/Player/PlayerGun/Enemy; `search
+#     player` -> matches=2; arrows walk the FILTERED rows ONLY (the snap-
+#     recovery fires on the first step - the last `add` selected Enemy, which
+#     the filter drops); `search PLAYER` -> matches=2 (case-insensitive);
+#     `searchclear` -> matches=4; the next arrow walks the FULL tree again;
+#     the saved document is BYTE-IDENTICAL to the control (filtering never
+#     mutates the doc - view-only chrome state).
+#   - CONVERGENCE (cq_key, strict): the Ctrl+F injection (`key 102 ctrl`
+#     through the REAL EV_KEY routing -> v.key binding -> act queue ->
+#     dispatch) types "player" through the line-edit kernels with a LIVE
+#     per-character marker chain (q=p..q=player, matches=2 each), commits
+#     with Enter, reopens (the buffer prefills with the committed query),
+#     deletes SIX characters with Backspace (scalar 127 - the mac_key wire
+#     code; the empty query shows ALL - matches=4), retypes "en" (matches
+#     narrow 3 -> 1), commits; the whole cycle leaves the document
+#     byte-identical to the control.
+#   - CANCEL (cq_cancel, strict): two filtered arrows land on PlayerGun,
+#     Escape on the open field clears the filter (the dedicated "search clear
+#     reason=cancel" marker), and the next arrow reaches ENEMY - a row ONLY
+#     reachable in the unfiltered tree (a stale filter would edge-stay on
+#     PlayerGun instead: the filter-is-gone witness).
+#   - REFUSALS (cq_refuse, non-strict): the parse gates fail closed (bare
+#     word / multi-word / extra arity -> badline x3); mid-play the grammar op
+#     refuses reason=playing (the uniformity lock); the doc stays untouched.
+#   - PIXELS (cq_px): the header band's DIM ink GROWS (the filter-active tag
+#     glyphs) and the row-band ink SHRINKS (two matched rows paint instead of
+#     four) - the tree pane really filters.
+#   - NEUTRALITY: additive by construction - the new opcodes fire ONLY on an
+#     explicit search/Ctrl+F trigger (no existing scenario carries one); the
+#     Ctrl+F arm is a distinct (key, mods) binding pair so the bare-'f' File
+#     menu keeps its exact behavior; the empty query reproduces se_visible_rows
+#     element-wise (the oracle suite pins it), so every pre-increment frame
+#     and walk stays byte-identical.
+#   - DETERMINISM: the cq_core rerun re-saves the document byte-identically
+#     AND the BMP byte-identically (the R166 same-script-rerun discipline).
+# ---------------------------------------------------------------
+cq_build() {
+    cat <<EOF
+new
+add Root _ 0 0 0
+add Player Root 1 0 0
+add PlayerGun Player 0.5 1 0
+add Enemy Root -1 0 0
+EOF
+}
+{ cq_build; echo "save CQ_BASE"; } > "$WORK/cq_base.script"
+{ cq_build; echo "search player"; echo "navdown"; echo "navdown"; echo "navdown"; echo "search PLAYER"; echo "searchclear"; echo "navdown"; echo "save CQ_CORE"; } > "$WORK/cq_core.script"
+{ cq_build; echo "key 102 ctrl"; echo "key 112"; echo "key 108"; echo "key 97"; echo "key 121"; echo "key 101"; echo "key 114"; echo "key 13"; echo "key 102 ctrl"; echo "key 127"; echo "key 127"; echo "key 127"; echo "key 127"; echo "key 127"; echo "key 127"; echo "key 101"; echo "key 110"; echo "key 13"; echo "save CQ_KEY"; } > "$WORK/cq_key.script"
+{ cq_build; echo "search player"; echo "navdown"; echo "navdown"; echo "key 102 ctrl"; echo "key 27"; echo "navdown"; echo "save CQ_CANCEL"; } > "$WORK/cq_cancel.script"
+{ cq_build; echo "search"; echo "search a b"; echo "searchclear x"; echo "play"; echo "search player"; echo "stop"; echo "save CQ_REF"; } > "$WORK/cq_refuse.script"
+{ cq_build; echo "save CQ_PX_BASE"; } > "$WORK/cq_px_base.script"
+{ cq_build; echo "search player"; echo "save CQ_PX"; } > "$WORK/cq_px.script"
+# Placeholder -> absolute path substitution (the scenario A idiom). ORDER
+# MATTERS: CQ_PX_BASE BEFORE CQ_PX (the prefix containment).
+sed -i '' "s|CQ_PX_BASE|$WORK/runCqPxBase/CQ_PX_BASE|" "$WORK/cq_px_base.script" 2>/dev/null || sed -i "s|CQ_PX_BASE|$WORK/runCqPxBase/CQ_PX_BASE|" "$WORK/cq_px_base.script"
+sed -i '' "s|CQ_PX|$WORK/runCqPx/CQ_PX|" "$WORK/cq_px.script" 2>/dev/null || sed -i "s|CQ_PX|$WORK/runCqPx/CQ_PX|" "$WORK/cq_px.script"
+sed -i '' "s|CQ_BASE|$WORK/runCqBase/CQ_BASE|" "$WORK/cq_base.script" 2>/dev/null || sed -i "s|CQ_BASE|$WORK/runCqBase/CQ_BASE|" "$WORK/cq_base.script"
+sed -i '' "s|CQ_CORE|$WORK/runCqCore/CQ_CORE|" "$WORK/cq_core.script" 2>/dev/null || sed -i "s|CQ_CORE|$WORK/runCqCore/CQ_CORE|" "$WORK/cq_core.script"
+sed -i '' "s|CQ_KEY|$WORK/runCqKey/CQ_KEY|" "$WORK/cq_key.script" 2>/dev/null || sed -i "s|CQ_KEY|$WORK/runCqKey/CQ_KEY|" "$WORK/cq_key.script"
+sed -i '' "s|CQ_CANCEL|$WORK/runCqCancel/CQ_CANCEL|" "$WORK/cq_cancel.script" 2>/dev/null || sed -i "s|CQ_CANCEL|$WORK/runCqCancel/CQ_CANCEL|" "$WORK/cq_cancel.script"
+sed -i '' "s|CQ_REF|$WORK/runCqRefuse/CQ_REF|" "$WORK/cq_refuse.script" 2>/dev/null || sed -i "s|CQ_REF|$WORK/runCqRefuse/CQ_REF|" "$WORK/cq_refuse.script"
+# All run dirs pre-created (the CK idiom): a missing OUT dir makes the app's
+# BMP dump fail with IoError under set -e (silent abort).
+mkdir -p "$WORK/runCqBase" "$WORK/runCqCore" "$WORK/runCqCore2" "$WORK/runCqKey" "$WORK/runCqCancel" "$WORK/runCqRefuse" "$WORK/runCqPxBase" "$WORK/runCqPx"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cq_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCqBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cqb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cq_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCqCore" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cqc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cq_key.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCqKey" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cqk.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cq_cancel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCqCancel" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cql.out" 2>&1
+# The refusal run is NON-STRICT (the J/BC idiom): the refusals + badlines are
+# the witnesses; strict mode would fail them by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cq_refuse.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCqRefuse" "$APP" > "$WORK/cqr.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cq_px_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCqPxBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cppb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cq_px.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCqPx" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cpp.out" 2>&1
+for f in cqb cqc cqk cql cppb cpp; do
+    grep -q "^\[se\] checks green" "$WORK/$f.out" || { echo "FAIL: scenario CQ $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se\] checks green" "$WORK/cqr.out" || { echo "FAIL: scenario CQ cqr not green"; tail -5 "$WORK/cqr.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# CORE: 13 ok lines (new + 4 adds + search + 3 navdown + search + searchclear
+# + navdown + save); the filtered walk pins the snap-recovery (from=3: the
+# last add selected Enemy, which the filter drops -> rows[0]) and the edge
+# no-wrap; the final marker pins sel=3 (the full-tree walk resumed).
+OKN=$(grep -c "^\[se\] ok line=" "$WORK/cqc.out")
+[ "$OKN" = "13" ] || { echo "FAIL: scenario CQ cq_core expected 13 ok lines, got $OKN"; exit 1; }
+grep -q "\[se\] search q=player matches=2" "$WORK/cqc.out" || { echo "FAIL: scenario CQ search marker missing"; exit 1; }
+grep -q "\[se\] nav dir=down from=3 to=1" "$WORK/cqc.out" || { echo "FAIL: scenario CQ snap-recovery nav marker missing"; exit 1; }
+grep -q "\[se\] nav dir=down from=2 to=2" "$WORK/cqc.out" || { echo "FAIL: scenario CQ edge-no-wrap nav marker missing"; exit 1; }
+grep -q "\[se\] search q=PLAYER matches=2" "$WORK/cqc.out" || { echo "FAIL: scenario CQ case-insensitive marker missing"; exit 1; }
+grep -q "\[se\] search clear matches=4" "$WORK/cqc.out" || { echo "FAIL: scenario CQ searchclear marker missing"; exit 1; }
+grep -q "\[se\] nav dir=down from=2 to=3" "$WORK/cqc.out" || { echo "FAIL: scenario CQ post-clear nav marker missing"; exit 1; }
+grep -q "nodes=4 props=0 valid=true sel=3" "$WORK/cqc.out" || { echo "FAIL: scenario CQ final marker missing"; exit 1; }
+# DOC NEUTRALITY: filtering never mutates the document (view-only chrome).
+cmp "$WORK/runCqCore/CQ_CORE" "$WORK/runCqBase/CQ_BASE" || { echo "FAIL: scenario CQ core run mutated the doc"; exit 1; }
+# CONVERGENCE: the Ctrl+F field types/commits through the REAL routing with a
+# live per-character marker chain; the doc stays byte-identical.
+OKN=$(grep -c "^\[se\] ok line=" "$WORK/cqk.out")
+[ "$OKN" = "24" ] || { echo "FAIL: scenario CQ cq_key expected 24 ok lines, got $OKN"; exit 1; }
+grep -q "\[se\] edit open mode=search q=$" "$WORK/cqk.out" || { echo "FAIL: scenario CQ search-field open marker missing"; exit 1; }
+grep -q "\[se\] search live q=player matches=2" "$WORK/cqk.out" || { echo "FAIL: scenario CQ live-typing marker missing"; exit 1; }
+grep -q "\[se\] edit commit mode=search rc=0 q=player matches=2" "$WORK/cqk.out" || { echo "FAIL: scenario CQ commit marker missing"; exit 1; }
+grep -q "\[se\] search live q= matches=4" "$WORK/cqk.out" || { echo "FAIL: scenario CQ empty-query-shows-all marker missing"; exit 1; }
+grep -q "\[se\] search live q=e matches=3" "$WORK/cqk.out" || { echo "FAIL: scenario CQ narrowing marker (q=e) missing"; exit 1; }
+grep -q "\[se\] search live q=en matches=1" "$WORK/cqk.out" || { echo "FAIL: scenario CQ narrowing marker (q=en) missing"; exit 1; }
+grep -q "\[se\] edit commit mode=search rc=0 q=en matches=1" "$WORK/cqk.out" || { echo "FAIL: scenario CQ second-commit marker missing"; exit 1; }
+cmp "$WORK/runCqKey/CQ_KEY" "$WORK/runCqBase/CQ_BASE" || { echo "FAIL: scenario CQ key run mutated the doc"; exit 1; }
+# CANCEL: Escape clears the filter (dedicated marker) and the next arrow walks
+# the FULL tree (Root first - the filter-is-gone witness).
+grep -q "\[se\] search clear reason=cancel" "$WORK/cql.out" || { echo "FAIL: scenario CQ cancel-clear marker missing"; exit 1; }
+grep -q "\[se\] edit cancel" "$WORK/cql.out" || { echo "FAIL: scenario CQ edit-cancel marker missing"; exit 1; }
+grep -q "\[se\] nav dir=down from=2 to=3" "$WORK/cql.out" || { echo "FAIL: scenario CQ post-cancel full-tree nav marker missing"; exit 1; }
+cmp "$WORK/runCqCancel/CQ_CANCEL" "$WORK/runCqBase/CQ_BASE" || { echo "FAIL: scenario CQ cancel run mutated the doc"; exit 1; }
+# REFUSALS: the three parse-gate forms fail closed as badline (lines 6-8);
+# mid-play the grammar op refuses reason=playing; the doc stays untouched.
+BLN=$(grep -c "badline line=" "$WORK/cqr.out")
+[ "$BLN" = "3" ] || { echo "FAIL: scenario CQ expected 3 badline forms, got $BLN"; exit 1; }
+grep -q "refused op=search reason=playing" "$WORK/cqr.out" || { echo "FAIL: scenario CQ play-lock refusal missing"; exit 1; }
+cmp "$WORK/runCqRefuse/CQ_REF" "$WORK/runCqBase/CQ_BASE" || { echo "FAIL: scenario CQ refusal mutated the doc"; exit 1; }
+# --- PIXEL WITNESSES (cq_px) ---
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-J capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+DIM = (130, 136, 150)      # tree header DIM ink (se_r_tree's header color)
+LABEL = (235, 235, 235)    # tree row-label ink (se_r_tree_label)
+base = work + "/runCqPxBase/scene_editor.bmp"
+filt = work + "/runCqPx/scene_editor.bmp"
+# HEADER TAG: the filter-active tag adds DIM ink to the header band (y 26..35,
+# the 5px glyph row at y=28) - the persistent "filter is ON" signal.
+# ROW INK: the filtered tree paints TWO matched rows (Player/PlayerGun) where
+# the control paints FOUR (Root/Player/PlayerGun/Enemy) - the row band (y
+# 44..104, the first five row slots) loses label ink. Geometry: the shipped
+# constants (SE_TREE_ROWS_Y0=44, SE_TREE_ROW_H=12; tree_x=4, panel width 276).
+b_hdr = count_color(base, *DIM, y0=26, y1=35, x0=4, x1=280)
+f_hdr = count_color(filt, *DIM, y0=26, y1=35, x0=4, x1=280)
+b_rows = count_color(base, *LABEL, y0=44, y1=104, x0=6, x1=278)
+f_rows = count_color(filt, *LABEL, y0=44, y1=104, x0=6, x1=278)
+print("cq tree px: header(dim base=%d filt=%d) rows(label base=%d filt=%d)" % (b_hdr, f_hdr, b_rows, f_rows))
+assert f_hdr > b_hdr, "filter run painted no header tag (%d vs %d DIM px)" % (f_hdr, b_hdr)
+assert f_rows < b_rows, "filter run kept all row labels (%d vs %d ink px - rows did not shrink?)" % (f_rows, b_rows)
+PYEOF
+CPP_RC=$?
+set -e
+[ "$CPP_RC" = "0" ] || { echo "FAIL: scenario CQ pixel probe"; exit 1; }
+# DETERMINISM: the cq_core rerun re-saves the document byte-identically AND
+# the BMP byte-identically (the R166 same-script-rerun discipline).
+cp "$WORK/runCqCore/CQ_CORE" "$WORK/CQ_CORE.first"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cq_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCqCore2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cqc2.out" 2>&1
+cmp "$WORK/CQ_CORE.first" "$WORK/runCqCore/CQ_CORE" || { echo "FAIL: scenario CQ re-run saved a divergent document"; exit 1; }
+cmp "$WORK/runCqCore/scene_editor.bmp" "$WORK/runCqCore2/scene_editor.bmp" || { echo "FAIL: scenario CQ BMP not deterministic across runs"; exit 1; }
+echo "scenario CQ green (hierarchy search/filter: the Godot Scene-dock filter convention on TWO converging surfaces - grammar 'search <word>'/'searchclear' and the Ctrl+F inline field (EditState SEARCH mode reusing the TYPE_CH machinery: live per-character filter mirroring, Enter commits-and-keeps, Escape cancels-and-clears, editclear refilters to show-all) - case-insensitive substring matching over the collapse-filtered displayed rows (se_filter_rows; collapse-first intersection, the empty query byte-neutral), navigation/click/scroll/reveal riding the ONE filtered row list, selection never corrupted (snap-recovery into the filtered set), persistent filter-active header tag, doc-untouched neutrality, parse-gate + mid-play reason=playing refusals, header-ink/row-ink pixel witnesses, deterministic)"

@@ -422,6 +422,18 @@ pub const SE_OP_ANIM_KEYVAL_OPEN: u64 = 44u64
 //               select-the-new-node convention). Refusal forms: unknown index,
 //               history capacity. Nothing else.
 pub const SE_OP_DUPLICATE: u64 = 47u64
+/// Hierarchy search/filter opcodes (editor-interactivity increment 2): the
+/// tree filter query. `search <word>` SETS the query (SINGLE WORD - the
+/// tokenizer's space-split convention is the documented boundary); 
+/// `searchclear` restores the full tree. UI ops like the nav/edit families:
+/// the query lives app-side (EditorUi.search), so se_apply refuses both
+/// (the nav-opcode precedent) and the editor app dispatches them. View-only
+/// chrome state (no doc mutation, no undo, no history entry) - but the play
+/// lock covers BOTH (uniformity decision: the mid-play freeze extends to the
+/// filter; Godot keeps the filter live mid-play - a future deepening
+/// candidate).
+pub const SE_OP_SEARCH: u64 = 48u64
+pub const SE_OP_SEARCH_CLEAR: u64 = 49u64
 /// Curve-view DISPLAY sentinel (Arc D deepening part 11): the owning key
 /// carries handles, so its segment samples through the cubic-Bezier lane and
 /// paints in the handle hue. DISPLAY-ONLY - never stored in documents:
@@ -612,6 +624,23 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
     if op == "navup" || op == "navdown" || op == "navleft" || op == "navright" {
         if toks.len() != 1u64 { return .None }
         c.op = if op == "navup" { SE_OP_NAV_UP } else { if op == "navdown" { SE_OP_NAV_DOWN } else { if op == "navleft" { SE_OP_NAV_LEFT } else { SE_OP_NAV_RIGHT } } }
+        return .Some(c)
+    }
+    // Hierarchy search/filter grammar (editor-interactivity increment 2):
+    // `search <word>` sets the filter query - SINGLE WORD ONLY (the
+    // tokenizer's space-split convention; a multi-word line fails closed as
+    // badline, the documented boundary); `searchclear` takes no args. Both
+    // are UI ops (the query lives app-side), so they parse here and se_apply
+    // refuses them (the nav-opcode precedent - the oracle suite pins it).
+    if op == "search" {
+        if toks.len() != 2u64 { return .None }
+        c.op = SE_OP_SEARCH
+        c.a = toks[1].clone()
+        return .Some(c)
+    }
+    if op == "searchclear" {
+        if toks.len() != 1u64 { return .None }
+        c.op = SE_OP_SEARCH_CLEAR
         return .Some(c)
     }
     // Play-mode grammar (Arc D play-in-editor): play/stop take no args;
@@ -1356,15 +1385,69 @@ pub fn se_visible_rows(d: SceneDoc, collapsed: Vec<u64>) -> Vec<SeRow> {
     return out
 }
 
-/// Vertical navigation over the VISIBLE rows: from no selection, down takes
-/// the first row and up the last; from a selected row, step +/-1 in the
-/// displayed order (pre-order, collapse-filtered). Edges do NOT wrap (Godot
-/// parity): at the boundary the selection stays. A selection that is not
-/// among the visible rows (e.g. hidden by an ancestor collapse after a
-/// structural change) snaps to the first visible row - the recovery form.
-/// Returns the new selection (unchanged on edges / empty forest).
-pub fn se_nav_vertical(d: SceneDoc, collapsed: Vec<u64>, sel: u64, down: bool) -> u64 {
-    let rows = se_visible_rows(d, collapsed)
+// ------------------------------------------- Hierarchy search/filter (increment 2) ---
+
+/// ASCII-lowercase one byte (a-z fold: 65..90 + 32; every other byte passes
+/// through). The matcher's case-fold kernel - self-contained on purpose (no
+/// std text dependency, the core stays pure-document). Pure.
+fn se_ascii_lower_b(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b + 32u8 }
+    return b
+}
+
+/// Case-insensitive SUBSTRING match (the Godot Scene-dock filter convention:
+/// substring, case-insensitive by default). An EMPTY query matches EVERY
+/// name (show-all - the neutrality contract's anchor); a query LONGER than
+/// the name never matches. ASCII folding only (the editor's charset - node
+/// names with non-ASCII bytes compare byte-exact after the fold, which
+/// leaves them unchanged). Pure.
+pub fn se_name_match(name: str, q: str) -> bool {
+    if q.len() == 0u64 { return true }
+    if q.len() > name.len() { return false }
+    let i = 0u64
+    while i + q.len() <= name.len() {
+        let j = 0u64
+        let hit = true
+        while j < q.len() {
+            if se_ascii_lower_b(name.byte(i + j)) != se_ascii_lower_b(q.byte(j)) { hit = false }
+            j = j + 1u64
+        }
+        if hit { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// The FILTERED displayed rows (editor-interactivity increment 2): the
+/// collapse-visible row list (se_visible_rows) intersected with the
+/// case-insensitive name matches of `q`. An EMPTY query returns se_visible_rows
+/// EXACTLY (element-wise - the neutrality contract: every pre-increment frame
+/// and walk stays byte-identical). Collapse visibility applies FIRST (a row
+/// hidden by an ancestor collapse never surfaces through a match - the
+/// filter narrows the displayed set, it never resurrects hidden rows; the
+/// documented scope boundary vs Godot's ancestor-context display). Bounded by
+/// the visible-row count. Pure.
+pub fn se_filter_rows(d: SceneDoc, collapsed: Vec<u64>, q: str) -> Vec<SeRow> {
+    if q.len() == 0u64 { return se_visible_rows(d, collapsed) }
+    let vis = se_visible_rows(d, collapsed)
+    let out = Vec.new<SeRow>()
+    let i = 0u64
+    while i < vis.len() {
+        if se_name_match(d.nodes[vis[i].node].name.clone(), q.clone()) { out.push(vis[i]) }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Vertical navigation KERNEL over an explicit row list (editor-interactivity
+/// increment 2 extracted the walk from se_nav_vertical so the hierarchy
+/// filter rides ONE walk shape): from no selection, down takes the first row
+/// and up the last; from a selected row, step +/-1 in the given order. Edges
+/// do NOT wrap (Godot parity): at the boundary the selection stays. A
+/// selection that is not among the rows snaps to the first row - the recovery
+/// form (also the filtered-set snap-back). Returns the new selection
+/// (unchanged on edges / empty list).
+pub fn se_nav_rows(rows: Vec<SeRow>, sel: u64, down: bool) -> u64 {
     if rows.len() == 0u64 { return sel }
     if sel == SE_NO_SEL {
         return if down { rows[0].node } else { rows[rows.len() - 1u64].node }
@@ -1382,6 +1465,20 @@ pub fn se_nav_vertical(d: SceneDoc, collapsed: Vec<u64>, sel: u64, down: bool) -
         i = i + 1u64
     }
     return rows[0].node
+}
+
+/// Vertical navigation over the VISIBLE rows: from no selection, down takes
+/// the first row and up the last; from a selected row, step +/-1 in the
+/// displayed order (pre-order, collapse-filtered). Edges do NOT wrap (Godot
+/// parity): at the boundary the selection stays. A selection that is not
+/// among the visible rows (e.g. hidden by an ancestor collapse after a
+/// structural change) snaps to the first visible row - the recovery form.
+/// Returns the new selection (unchanged on edges / empty forest). The
+/// hierarchy filter (increment 2) rides se_nav_rows over se_filter_rows'
+/// output instead - the kernel extraction is behavior-preserving (the oracle
+/// suite pins the equivalence element-wise).
+pub fn se_nav_vertical(d: SceneDoc, collapsed: Vec<u64>, sel: u64, down: bool) -> u64 {
+    return se_nav_rows(se_visible_rows(d, collapsed), sel, down)
 }
 
 /// All property records owned by node `idx`, insertion order.
@@ -6769,6 +6866,14 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // uniformity precedent - cloning a subtree mid-play would mutate the
         // frozen document (the removesub precedent one level up).
         || op == SE_OP_DUPLICATE
+        // Hierarchy search/filter joins the lock (editor-interactivity
+        // increment 2): the uniformity decision - the mid-play freeze extends
+        // to the filter (Godot keeps the filter live mid-play; a future
+        // deepening candidate). The interactive opener rides the blanket
+        // pseudo-range rule (op >= SE_APP_PSEUDO_BASE), so keyboard and
+        // grammar agree mid-play.
+        || op == SE_OP_SEARCH
+        || op == SE_OP_SEARCH_CLEAR
         || op == SE_OP_EDIT_OPEN
         || op == SE_OP_EDIT_TYPE
         || op == SE_OP_EDIT_CLEAR
@@ -7310,8 +7415,22 @@ pub fn se_tree_reveal(vis: u64, sel: i64, scroll: u64) -> u64 {
 /// empty forest - nothing to reveal; the renderer's defensive clamp covers
 /// a stale offset until the next wheel event). Pure.
 pub fn se_tree_reveal_of(d: SceneDoc, collapsed: Vec<u64>, sel: u64, scroll: u64) -> u64 {
+    return se_tree_reveal_of_q(d, collapsed, "".clone(), sel, scroll)
+}
+
+/// Doc-aware auto-scroll-to-reveal, FILTER-AWARE (editor-interactivity
+/// increment 2): resolves the selected node's ABSOLUTE row in the FILTERED
+/// row list (se_filter_rows - the SAME list navigation, hover tint and click
+/// resolve against while a query is active) and rides se_tree_reveal's
+/// minimal math. An empty query reproduces se_tree_reveal_of EXACTLY (the
+/// neutrality contract - the oracle suite pins the agreement). Fail-safe
+/// forms return `scroll` UNCHANGED (no selection / out-of-range node /
+/// filtered-or-collapsed out of the list / empty forest - nothing to reveal;
+/// the renderer's defensive clamp covers a stale offset until the next wheel
+/// event). Pure.
+pub fn se_tree_reveal_of_q(d: SceneDoc, collapsed: Vec<u64>, q: str, sel: u64, scroll: u64) -> u64 {
     if sel == SE_NO_SEL || sel >= d.nodes.len() { return scroll }
-    let rows = se_visible_rows(d, collapsed)
+    let rows = se_filter_rows(d, collapsed, q)
     let ri = -1i64
     let i = 0u64
     while i < rows.len() {

@@ -1227,6 +1227,196 @@ test "scene-editor: nav opcodes parse and se_apply refuses them (app dispatches)
     assert se_save_text(s) == before
 }
 
+// ------------------------------------- Stage: hierarchy search/filter (increment 2) ---
+
+test "scene-editor: se_name_match - case-insensitive substring semantics" {
+    // The Godot Scene-dock filter convention: substring, case-insensitive.
+    assert se_name_match("Player".clone(), "lay".clone())
+    assert se_name_match("Player".clone(), "PLAYER".clone())
+    assert se_name_match("Player".clone(), "pla".clone())
+    assert se_name_match("ABC".clone(), "bc".clone())
+    assert se_name_match("EnemyBoss".clone(), "emy".clone())
+    // A case-folded FULL match is a match (the fold makes them identical).
+    assert se_name_match("Player".clone(), "player".clone())
+    // Negative forms: order matters; an over-long query never matches.
+    assert !se_name_match("ABC".clone(), "cb".clone())
+    assert !se_name_match("Root".clone(), "ootx".clone())
+    assert !se_name_match("Ab".clone(), "abc".clone())
+    // An EMPTY query matches every name (show-all - the neutrality anchor);
+    // a query never matches the empty name.
+    assert se_name_match("Root".clone(), "".clone())
+    assert se_name_match("".clone(), "".clone())
+    assert !se_name_match("".clone(), "x".clone())
+}
+
+test "scene-editor: se_filter_rows intersects visible rows with name matches" {
+    // Forest: Root(0) > Player(1) > PlayerGun(2); Root > Enemy(3).
+    // Pre-order rows: Root, Player, PlayerGun, Enemy.
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "Player".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "PlayerGun".clone(), "Player".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "Enemy".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let col = Vec.new<u64>()
+    // NEUTRALITY: the empty query reproduces se_visible_rows ELEMENT-WISE
+    // (depth + node) - every pre-increment walk stays byte-identical.
+    let fq = se_filter_rows(s.doc, col.clone(), "".clone())
+    let vq = se_visible_rows(s.doc, col.clone())
+    assert fq.len() == vq.len()
+    let i = 0u64
+    while i < fq.len() {
+        assert fq[i].node == vq[i].node && fq[i].depth == vq[i].depth
+        i = i + 1u64
+    }
+    // Substring + case-insensitive: "player" matches Player AND PlayerGun.
+    let f1 = se_filter_rows(s.doc, col.clone(), "player".clone())
+    assert f1.len() == 2u64
+    assert f1[0].node == 1u64 && f1[0].depth == 1u64
+    assert f1[1].node == 2u64 && f1[1].depth == 2u64
+    let f1u = se_filter_rows(s.doc, col.clone(), "PLAYER".clone())
+    assert f1u.len() == 2u64 && f1u[0].node == 1u64 && f1u[1].node == 2u64
+    // A deeper substring keeps the ORIGINAL depth (the walk's, not re-based).
+    let f2 = se_filter_rows(s.doc, col.clone(), "gun".clone())
+    assert f2.len() == 1u64 && f2[0].node == 2u64 && f2[0].depth == 2u64
+    // No match: empty filtered set (the pane paints bare; nav no-ops).
+    let f3 = se_filter_rows(s.doc, col.clone(), "xyz".clone())
+    assert f3.len() == 0u64
+    // COLLAPSE-FIRST intersection: collapsing Player hides PlayerGun; the
+    // filter NEVER resurrects a collapse-hidden row (the documented scope
+    // boundary vs Godot's ancestor-context display).
+    let col2 = Vec.new<u64>()
+    col2.push(1u64)
+    let f4 = se_filter_rows(s.doc, col2.clone(), "player".clone())
+    assert f4.len() == 1u64 && f4[0].node == 1u64
+    // "e" matches Player AND Enemy once PlayerGun is hidden.
+    let f5 = se_filter_rows(s.doc, col2.clone(), "e".clone())
+    assert f5.len() == 2u64 && f5[0].node == 1u64 && f5[1].node == 3u64
+    // Empty forest: the filter is a clean empty (never crashes).
+    let empty = se_new()
+    let f6 = se_filter_rows(empty.doc, col.clone(), "x".clone())
+    assert f6.len() == 0u64
+}
+
+test "scene-editor: se_nav_rows kernel equals se_nav_vertical + walks filtered sets" {
+    // Forest: R(0) > A(1) > C(3); R > B(2). Pre-order rows R,A,C,B.
+    let s = se_new()
+    assert se_add(mut s, "R".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "C".clone(), "A".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let col = Vec.new<u64>()
+    let col2 = Vec.new<u64>()
+    col2.push(1u64)
+    // KERNEL EQUIVALENCE (the neutral refactor witness): over the step
+    // battery - entry, chains, edges, hidden snap - the extracted kernel
+    // over se_visible_rows reproduces se_nav_vertical EXACTLY.
+    assert se_nav_rows(se_visible_rows(s.doc, col.clone()), SE_NO_SEL, true) == se_nav_vertical(s.doc, col.clone(), SE_NO_SEL, true)
+    assert se_nav_rows(se_visible_rows(s.doc, col.clone()), SE_NO_SEL, false) == se_nav_vertical(s.doc, col.clone(), SE_NO_SEL, false)
+    assert se_nav_rows(se_visible_rows(s.doc, col.clone()), 0u64, true) == se_nav_vertical(s.doc, col.clone(), 0u64, true)
+    assert se_nav_rows(se_visible_rows(s.doc, col.clone()), 1u64, true) == se_nav_vertical(s.doc, col.clone(), 1u64, true)
+    assert se_nav_rows(se_visible_rows(s.doc, col.clone()), 3u64, true) == se_nav_vertical(s.doc, col.clone(), 3u64, true)
+    assert se_nav_rows(se_visible_rows(s.doc, col.clone()), 2u64, true) == se_nav_vertical(s.doc, col.clone(), 2u64, true)
+    assert se_nav_rows(se_visible_rows(s.doc, col.clone()), 3u64, false) == se_nav_vertical(s.doc, col.clone(), 3u64, false)
+    assert se_nav_rows(se_visible_rows(s.doc, col2.clone()), 3u64, true) == se_nav_vertical(s.doc, col2.clone(), 3u64, true)
+    assert se_nav_rows(se_visible_rows(s.doc, col2.clone()), SE_NO_SEL, false) == se_nav_vertical(s.doc, col2.clone(), SE_NO_SEL, false)
+    // FILTERED WALK: "player" over Root/Player/PlayerGun/Enemy narrows the
+    // arrows to the matched rows ONLY (the hierarchy-aware filter shape).
+    let f = se_new()
+    assert se_add(mut f, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut f, "Player".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut f, "PlayerGun".clone(), "Player".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut f, "Enemy".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let fr = se_filter_rows(f.doc, col.clone(), "player".clone())
+    assert fr.len() == 2u64
+    assert se_nav_rows(fr, SE_NO_SEL, true) == 1u64
+    let n1 = se_nav_rows(fr, 1u64, true)
+    assert n1 == 2u64
+    let n2 = se_nav_rows(fr, n1, true)
+    assert n2 == 2u64
+    let u1 = se_nav_rows(fr, n1, false)
+    assert u1 == 1u64
+    // RECOVERY FORM: a selection filtered OUT snaps to the first filtered
+    // row on the next step (Enemy is not in the "player" set).
+    assert se_nav_rows(fr, 3u64, true) == 1u64
+    // Empty filtered set: nav is a no-op returning the input selection.
+    let fr0 = se_filter_rows(f.doc, col.clone(), "zzz".clone())
+    assert fr0.len() == 0u64
+    assert se_nav_rows(fr0, SE_NO_SEL, true) == SE_NO_SEL
+    assert se_nav_rows(fr0, 3u64, true) == 3u64
+}
+
+test "scene-editor: search opcodes parse and se_apply refuses them (app dispatches)" {
+    let c1 = se_parse_command("search foo")
+    if c1 is .Some(v) { assert v.op == SE_OP_SEARCH && v.a == "foo" } else { assert false }
+    let c2 = se_parse_command("searchclear")
+    if c2 is .Some(v) { assert v.op == SE_OP_SEARCH_CLEAR } else { assert false }
+    // Malformed arity fails closed (single-word queries only - the
+    // tokenizer's space-split convention is the documented boundary).
+    if se_parse_command("search").is_some() { assert false }
+    if se_parse_command("search a b").is_some() { assert false }
+    if se_parse_command("searchclear x").is_some() { assert false }
+    // UI ops: se_apply refuses both (the app owns the dispatch); the document
+    // stays untouched.
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let before = se_save_text(s)
+    assert se_apply(mut s, c1 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c2 ?? se_cmd_new()) == SE_REFUSED
+    assert se_save_text(s) == before
+    // The search family joins the play lock (the uniformity decision).
+    assert se_op_play_locked(SE_OP_SEARCH)
+    assert se_op_play_locked(SE_OP_SEARCH_CLEAR)
+}
+
+test "scene-editor: se_tree_reveal_of_q - empty-query agreement + filtered resolution" {
+    // Big forest: Root(0) + 50 matching children M0..M49 (idx 1..50) +
+    // 10 non-matching children X0..X9 (idx 51..60). Pre-order: Root first,
+    // then the children in insertion order.
+    let d = si_doc_new()
+    d.nodes.push(se_t_node("Root".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let mi = 0u64
+    while mi < 50u64 {
+        let nm = "M".clone()
+        std.text.push_u64(mut nm, mi)
+        d.nodes.push(se_t_node(nm, "Root".clone(), 0.0f32, 0.0f32, 0.0f32))
+        mi = mi + 1u64
+    }
+    let xi = 0u64
+    while xi < 10u64 {
+        let nm = "X".clone()
+        std.text.push_u64(mut nm, xi)
+        d.nodes.push(se_t_node(nm, "Root".clone(), 0.0f32, 0.0f32, 0.0f32))
+        xi = xi + 1u64
+    }
+    let col = Vec.new<u64>()
+    // AGREEMENT: the empty query reproduces se_tree_reveal_of exactly over a
+    // scroll/sel battery (the neutrality contract).
+    let sc = 0u64
+    while sc <= 8u64 {
+        let sl = 0u64
+        while sl <= 60u64 {
+            assert se_tree_reveal_of_q(d, col.clone(), "".clone(), sl, sc) == se_tree_reveal_of(d, col.clone(), sl, sc)
+            sl = sl + 1u64
+        }
+        sc = sc + 1u64
+    }
+    // FILTERED RESOLUTION: "m" narrows the list to the 50 M-children (Root
+    // and the X children drop out); M49 (idx 50) sits at FILTERED row 49 -
+    // the reveal rides the filtered list, NOT the full one (the two answers
+    // differ near the capacity boundary - the discrimination witness).
+    let m49 = 50u64
+    let filtered = se_tree_reveal_of_q(d, col.clone(), "m".clone(), m49, 0u64)
+    let unfiltered = se_tree_reveal_of(d, col.clone(), m49, 0u64)
+    assert filtered == se_tree_reveal(50u64, 49i64, 0u64)
+    assert unfiltered == se_tree_reveal(61u64, 50i64, 0u64)
+    assert filtered != unfiltered
+    // FAIL-SAFE: a selection filtered OUT (X0, idx 51) leaves the scroll
+    // UNCHANGED (nothing to reveal - the renderer's clamp covers it).
+    assert se_tree_reveal_of_q(d, col.clone(), "m".clone(), 51u64, 7u64) == 7u64
+    assert se_tree_reveal_of_q(d, col.clone(), "m".clone(), SE_NO_SEL, 7u64) == 7u64
+    assert se_tree_reveal_of_q(d, col.clone(), "m".clone(), 99u64, 7u64) == 7u64
+}
+
 // ------------------------------------------------- Stage: play mode ---
 
 test "scene-editor: play grammar parses, malformed forms fail closed, se_apply refuses (app dispatches)" {

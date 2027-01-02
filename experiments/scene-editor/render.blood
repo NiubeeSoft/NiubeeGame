@@ -640,11 +640,24 @@ fn se_r_tree_label(mut fb: niubee.runtime.Framebuffer, text: str, x: u64, y: u64
 /// gesture's deferred visual affordance. Every other frame (no drag / another
 /// pane's drag / any other gesture kind) keeps the resting thumb
 /// byte-identically (the neutrality contract).
-fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, lay: niubee.runtime.SeLayout, scroll: u64, hov: SeHover, dprev: SeDragPreview) {
+fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, search: str, lay: niubee.runtime.SeLayout, scroll: u64, hov: SeHover, dprev: SeDragPreview) {
     // Panel spans from below the menu bar to above the status line.
     niubee.runtime.fb_fill_rect(mut fb, lay.tree_x, MENUBAR_H + 4u64, lay.tree_w, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
-    se_text(mut fb, "SCENE HIERARCHY", (lay.tree_x + 6u64).to_f32(), 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
-    let vrows = niubee.runtime.se_visible_rows(d, collapsed)
+    // Filter-active indicator (editor-interactivity increment 2): a committed
+    // filter outlives its input field, so the header carries the query - the
+    // persistent "filter is ON" signal (Godot keeps the filter text visible in
+    // its Scene dock; the truncated tag keeps the pane band - the font step is
+    // 6px/char, "SCENE HIERARCHY [" + 24 chars + "]" fits the default 276px
+    // tree pane with margin). An empty query paints the bare header
+    // byte-identically (the additive-witness contract).
+    let hdr = "SCENE HIERARCHY".clone()
+    if search.len() > 0u64 {
+        let qshow = search.clone()
+        if qshow.len() > 24u64 { qshow = qshow[0..24].clone() }
+        hdr = "${hdr} [${qshow}]".clone()
+    }
+    se_text(mut fb, hdr, (lay.tree_x + 6u64).to_f32(), 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+    let vrows = niubee.runtime.se_filter_rows(d, collapsed, search)
     // Defensive clamp (the timeline's soff form): a stale offset never reads
     // past the row list.
     let smax = niubee.runtime.se_tree_scroll_max(vrows.len())
@@ -1322,10 +1335,13 @@ fn se_r_rsz_indicator(mut fb: niubee.runtime.Framebuffer, lay: niubee.runtime.Se
 /// NOTHING (the row is not on screen - the field would float over the wrong
 /// band). At scroll = 0 the behavior is byte-identical (the window covers
 /// every visible row).
-fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, scroll: u64, text: str, cursor: u64, lay: niubee.runtime.SeLayout) {
+fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, search: str, scroll: u64, text: str, cursor: u64, lay: niubee.runtime.SeLayout) {
     let ry = TREE_ROWS_Y0
     if selected != niubee.runtime.SE_NO_SEL && selected < d.nodes.len() {
-        let rows = niubee.runtime.se_visible_rows(d, collapsed)
+        // The FILTERED row list (editor-interactivity increment 2): the overlay
+        // positions on the row the tree PAINTS under an active query (an empty
+        // query reproduces se_visible_rows exactly - byte-neutral).
+        let rows = niubee.runtime.se_filter_rows(d, collapsed, search)
         let smax = niubee.runtime.se_tree_scroll_max(rows.len())
         let soff = scroll
         if soff > smax { soff = smax }
@@ -2328,10 +2344,10 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// inline buffer edits it; the string/numeric overlay branches gate on its
 /// active flag for mutual exclusion); inactive views paint NOTHING and every
 /// pre-part-40 frame stays byte-identical (the additive-witness contract).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, kval: SeKvalView, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan) -> niubee.runtime.Framebuffer {
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, search: str, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, kval: SeKvalView, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
-    se_r_tree(mut fb, d, selected, collapsed, lay, tree_scroll, hov, dprev)
+    se_r_tree(mut fb, d, selected, collapsed, search, lay, tree_scroll, hov, dprev)
     // Overlay mutual exclusion (Arc D deepening part 40): the timeline-key
     // VALUE-edit overlay (painted by se_r_timeline below) owns the frame while
     // its mode is active - the string/numeric branches gate on !kval.active so
@@ -2342,7 +2358,7 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     if edit_active && !kval.active && edit_field.len() == 0u64 {
         // String-edit overlay: the tree-row field (stage 2). Painted BEFORE
         // the property panel - no overlap (tree vs property regions).
-        se_r_edit_field(mut fb, d, selected, collapsed, tree_scroll, edit_text, edit_cursor, lay)
+        se_r_edit_field(mut fb, d, selected, collapsed, search, tree_scroll, edit_text, edit_cursor, lay)
     }
     se_r_props(mut fb, d, selected, lay, prop_scroll, hov, dprev)
     if edit_active && !kval.active && edit_field.len() > 0u64 {
