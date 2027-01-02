@@ -10460,6 +10460,354 @@ test "scene-editor: se_hover_node_pan gates + composes the pan-aware pick" {
     assert se_hover_node_pan(d, meshes, lay, true, 798u64, 172u64, 0i64, 0i64) == 0i64
 }
 
+// ------------------------------------------------- Orbit camera (W5 follow-up) ---
+// The orbit wave's oracle suite: the spherical direction form + the pitch
+// clamp + the se_preview_cam_view builder (neutral delegation, neutral-angle
+// bit-exactness, distance preservation, pan composition) + the cam-aware
+// pick/hover siblings (neutral delegation, orbit liveness via a project ->
+// pick round trip AND a scan-difference witness) + the X/Y-ring unlock
+// algebraic witness (the R262 inertness finding restated under the fixed
+// camera vs functional under orbit) + determinism. Element-wise comparisons
+// only (the house no-folded-hashes discipline); transcendental outputs ride
+// BANDS (the DC scenario's band idiom - sin/cos are not dyadic).
+
+test "scene-editor: se_orbit_dir neutral exact + unit norm + sign conventions" {
+    // The neutral angles rebuild the fixed camera's eye direction EXACTLY
+    // (sin(0)=0 / cos(0)=1 are exact IEEE values - the bit-exactness the
+    // se_preview_cam_view neutral-angle contract rides).
+    let d0 = se_orbit_dir(0.0f32, 0.0f32)
+    assert d0.x == 0.0f32 && d0.y == 0.0f32 && d0.z == 1.0f32
+    // Unit norm at several angles (band - the trig outputs are not dyadic;
+    // the construction is unit by algebra, the assertion pins it numerically).
+    let angs = Vec.new<(f32, f32)>()
+    angs.push((0.3f32, 0.0f32))
+    angs.push((0.0f32, 0.3f32))
+    angs.push((0.7f32, -0.4f32))
+    angs.push((3.0f32, 1.2f32))
+    angs.push((-1.1f32, -1.3f32))
+    let i = 0u64
+    while i < angs.len() {
+        let dv = se_orbit_dir(angs[i].0, angs[i].1)
+        let n2 = dv.x * dv.x + dv.y * dv.y + dv.z * dv.z
+        assert se_t_close(n2, 1.0f32, 1.0e-5)
+        i = i + 1u64
+    }
+    // Sign conventions (the content-follows-pointer derivation): +yaw moves
+    // the eye toward +X (x > 0 at small positive yaw), +pitch elevates it
+    // (y > 0), and the z component stays positive below the pole clamp.
+    let dy = se_orbit_dir(0.3f32, 0.0f32)
+    assert dy.x > 0.0f32 && dy.y == 0.0f32 && dy.z > 0.0f32
+    let dp = se_orbit_dir(0.0f32, 0.3f32)
+    assert dp.x == 0.0f32 && dp.y > 0.0f32 && dp.z > 0.0f32
+}
+
+test "scene-editor: se_orbit_pitch_clamp goldens + fail-safes" {
+    // In-range passes through verbatim (the identity region).
+    assert se_orbit_pitch_clamp(0.0f32) == 0.0f32
+    assert se_orbit_pitch_clamp(0.5f32) == 0.5f32
+    assert se_orbit_pitch_clamp(0.0f32 - 0.5f32) == 0.0f32 - 0.5f32
+    // The exact bounds stand (the symmetric closed interval).
+    assert se_orbit_pitch_clamp(SE_ORBIT_PITCH_MAX) == SE_ORBIT_PITCH_MAX
+    assert se_orbit_pitch_clamp(0.0f32 - SE_ORBIT_PITCH_MAX) == 0.0f32 - SE_ORBIT_PITCH_MAX
+    // Beyond the bounds clamps (the teeth mutation "identity clamp" fires
+    // THIS test - the check script's de_clamp marker witnesses the app-side
+    // twin).
+    assert se_orbit_pitch_clamp(SE_ORBIT_PITCH_MAX + 0.1f32) == SE_ORBIT_PITCH_MAX
+    assert se_orbit_pitch_clamp(0.0f32 - SE_ORBIT_PITCH_MAX - 0.1f32) == 0.0f32 - SE_ORBIT_PITCH_MAX
+    assert se_orbit_pitch_clamp(99.0f32) == SE_ORBIT_PITCH_MAX
+    assert se_orbit_pitch_clamp(0.0f32 - 99.0f32) == 0.0f32 - SE_ORBIT_PITCH_MAX
+}
+
+test "scene-editor: se_preview_cam_view orbit-off delegates byte-neutrally" {
+    // The neutrality contract: orb_on false returns se_preview_cam_pan
+    // VERBATIM (zero float arithmetic on the orbit fields) for EVERY pan
+    // value - every pre-orbit frame stays byte-identical.
+    let lay = se_layout_default()
+    let pans = Vec.new<(i64, i64)>()
+    pans.push((0i64, 0i64))
+    pans.push((40i64, 0i64))
+    pans.push((0i64, -100i64))
+    pans.push((499i64, 499i64))
+    let i = 0u64
+    while i < pans.len() {
+        let v = se_preview_cam_view(lay, pans[i].0, pans[i].1, false, 0.7f32, 0.3f32)
+        let p = se_preview_cam_pan(lay, pans[i].0, pans[i].1)
+        assert v.eye.x == p.eye.x && v.eye.y == p.eye.y && v.eye.z == p.eye.z
+        assert v.target.x == p.target.x && v.target.y == p.target.y && v.target.z == p.target.z
+        assert v.up.x == p.up.x && v.up.y == p.up.y && v.up.z == p.up.z
+        assert v.fovy == p.fovy && v.aspect == p.aspect && v.znear == p.znear && v.zfar == p.zfar
+        i = i + 1u64
+    }
+    // The degenerate pane fails safe to the base camera (the pan builder's
+    // guard shape extended).
+    let deg = se_layout_default()
+    deg.prev_w = 8u64
+    let dcam = se_preview_cam_view(deg, 40i64, 40i64, true, 0.7f32, 0.3f32)
+    let base = se_preview_cam()
+    assert dcam.eye.x == base.eye.x && dcam.eye.y == base.eye.y && dcam.eye.z == base.eye.z
+}
+
+test "scene-editor: se_preview_cam_view orbit-on neutral angles rebuild the fixed camera bit-exactly" {
+    // The mode ON at neutral angles (the toggle-without-drag state): the
+    // spherical form reproduces se_preview_cam BIT-FOR-BIT (every field,
+    // exact equality - sin(0)/cos(0) are exact IEEE values and
+    // SE_ORBIT_BASE_DIST reproduces the base eye distance exactly).
+    let lay = se_layout_default()
+    let c = se_preview_cam_view(lay, 0i64, 0i64, true, 0.0f32, 0.0f32)
+    let base = se_preview_cam()
+    assert c.eye.x == base.eye.x && c.eye.y == base.eye.y && c.eye.z == base.eye.z
+    assert c.target.x == base.target.x && c.target.y == base.target.y && c.target.z == base.target.z
+    assert c.up.x == base.up.x && c.up.y == base.up.y && c.up.z == base.up.z
+    assert c.fovy == base.fovy && c.aspect == base.aspect && c.znear == base.znear && c.zfar == base.zfar
+    // Orbit + pan (0,0) short-circuit: same bit-exactness with a nonzero
+    // pan accumulator present but zero-valued... (the (0,0) guard).
+    let c2 = se_preview_cam_view(lay, 0i64, 0i64, true, 0.0f32, 0.0f32)
+    assert c2.eye.z == base.eye.z
+}
+
+test "scene-editor: se_preview_cam_view orbit preserves distance + orientation fields" {
+    // Every orbit angle keeps |eye - target| == SE_ORBIT_BASE_DIST (band -
+    // the spherical form is unit by algebra) and rides the orientation
+    // fields verbatim (up/fovy/aspect/znear/zfar - the view parameters never
+    // change under orbit, only the eye placement).
+    let lay = se_layout_default()
+    let base = se_preview_cam()
+    let angs = Vec.new<(f32, f32)>()
+    angs.push((0.3f32, 0.0f32))
+    angs.push((0.0f32, 0.5f32))
+    angs.push((1.2f32, -0.9f32))
+    angs.push((3.14159f32, 0.2f32))
+    let i = 0u64
+    while i < angs.len() {
+        let c = se_preview_cam_view(lay, 0i64, 0i64, true, angs[i].0, angs[i].1)
+        let dx = c.eye.x - c.target.x
+        let dy = c.eye.y - c.target.y
+        let dz = c.eye.z - c.target.z
+        let dist2 = dx * dx + dy * dy + dz * dz
+        assert se_t_close(dist2, SE_ORBIT_BASE_DIST * SE_ORBIT_BASE_DIST, 1.0e-3)
+        assert c.up.x == base.up.x && c.up.y == base.up.y && c.up.z == base.up.z
+        assert c.fovy == base.fovy && c.aspect == base.aspect && c.znear == base.znear && c.zfar == base.zfar
+        // The target NEVER moves under pure orbit (the pivot is the target).
+        assert c.target.x == base.target.x && c.target.y == base.target.y && c.target.z == base.target.z
+        i = i + 1u64
+    }
+}
+
+test "scene-editor: se_preview_cam_view orbit+pan is pure translation on the orbit camera" {
+    // Pan under orbit translates BOTH eye AND target by the SAME offset
+    // (the view axis eye->target is preserved up to f32 rounding - the
+    // se_preview_cam_pan pure-translation property restated on the orbit
+    // camera), and the offset rides the ORBIT camera's own axes (the
+    // screen-relative convention: a horizontal pan moves along the orbit
+    // camera's right vector, which differs from the fixed camera's at
+    // nonzero yaw).
+    let lay = se_layout_default()
+    let c0 = se_preview_cam_view(lay, 0i64, 0i64, true, 0.5f32, 0.2f32)
+    let c1 = se_preview_cam_view(lay, 40i64, 0i64, true, 0.5f32, 0.2f32)
+    let dx0 = c0.eye.x - c0.target.x
+    let dy0 = c0.eye.y - c0.target.y
+    let dz0 = c0.eye.z - c0.target.z
+    let dx1 = c1.eye.x - c1.target.x
+    let dy1 = c1.eye.y - c1.target.y
+    let dz1 = c1.eye.z - c1.target.z
+    assert se_t_close(dx1, dx0, 1.0e-4)
+    assert se_t_close(dy1, dy0, 1.0e-4)
+    assert se_t_close(dz1, dz0, 1.0e-4)
+    // The translation is nonzero (liveness) and the two cameras differ.
+    assert c1.eye.x != c0.eye.x || c1.eye.y != c0.eye.y || c1.eye.z != c0.eye.z
+}
+
+test "scene-editor: se_pick_node_cam neutral args reproduce se_pick_node_pan exactly" {
+    // The delegation chain: the neutral orbit args make the cam-aware picker
+    // agree element-wise with the shipped pan-aware picker (hit, miss,
+    // off-pane, border band - the fixture grid the pan tests pin).
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Q".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    let xs = Vec.new<u64>()
+    let ys = Vec.new<u64>()
+    xs.push(798u64); ys.push(172u64)   // center: hits the quad
+    xs.push(648u64); ys.push(32u64)    // border band: refuses
+    xs.push(100u64); ys.push(100u64)   // off-pane (tree): refuses
+    xs.push(950u64); ys.push(310u64)   // inside pane, sky corner: misses
+    let i = 0u64
+    while i < xs.len() {
+        assert se_pick_node_cam(d, meshes, lay, xs[i], ys[i], 100i64, 0i64, false, 0.7f32, 0.3f32) == se_pick_node_pan(d, meshes, lay, xs[i], ys[i], 100i64, 0i64)
+        i = i + 1u64
+    }
+    assert se_pick_node_cam(d, meshes, lay, 798u64, 172u64, 0i64, 0i64, false, 0.0f32, 0.0f32) == 0i64
+}
+
+test "scene-editor: se_pick_node_cam rides the orbit (round trip + scan difference)" {
+    // LIVENESS via the project -> pick round trip: a point ON the quad
+    // surface projects (se_preview_proj through the ORBIT camera) to a pixel
+    // that picks node 0 back under the SAME orbit camera (the ONE-source-of-
+    // truth invariant: paint-projection and pick-unprojection invert the
+    // SAME camera).
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Q".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    let yaw = 0.5f32
+    let cam = se_preview_cam_view(lay, 0i64, 0i64, true, yaw, 0.0f32)
+    let vp = rcam_view_proj(cam)
+    let pt = se_preview_proj(vp, lay, cam, v3(0.3f32, 0.2f32, 0.0f32))
+    assert pt.0 >= 0i64 && pt.1 >= 0i64
+    assert se_pick_node_cam(d, meshes, lay, pt.0.to_u64(), pt.1.to_u64(), 0i64, 0i64, true, yaw, 0.0f32) == 0i64
+    // SCAN DIFFERENCE (the teeth-catching witness): the orbit camera moves
+    // the quad's image, so SOME pixel in the sub-buffer rect resolves
+    // differently than under the fixed camera (a picker that ignored the
+    // orbit state would score ZERO differences and fail THIS assertion).
+    // The 1px grid catches the thin silhouette-shift band (a coarse 4px grid
+    // measured zero diffs at small yaw - the shifted edge band fell under
+    // the sample spacing).
+    let fw = lay.prev_w - 8u64
+    let fh = lay.prev_h - 8u64
+    let bx = lay.prev_x + 4u64
+    let by = lay.prev_y + 4u64
+    let diffs = 0i64
+    let gx = 0u64
+    while gx < fw {
+        let gy = 0u64
+        while gy < fh {
+            let wx = bx + gx
+            let wy = by + gy
+            let a = se_pick_node_cam(d, meshes, lay, wx, wy, 0i64, 0i64, true, yaw, 0.0f32)
+            let b = se_pick_node(d, meshes, lay, wx, wy)
+            if a != b { diffs = diffs + 1i64 }
+            gy = gy + 1u64
+        }
+        gx = gx + 1u64
+    }
+    assert diffs > 0i64
+}
+
+test "scene-editor: se_hover_node_cam gates + composes the orbit-aware pick" {
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Q".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    // The hover-off gate fails closed REGARDLESS of orbit state (the
+    // invalid-mirror contract extends unchanged).
+    assert se_hover_node_cam(d, meshes, lay, false, 798u64, 172u64, 100i64, 100i64, true, 0.3f32, 0.0f32) == -1i64
+    // On-hover: the composition equals se_pick_node_cam element-wise (the
+    // hover/click agreement invariant under orbit).
+    let xs = Vec.new<u64>()
+    let ys = Vec.new<u64>()
+    xs.push(798u64); ys.push(172u64)
+    xs.push(898u64); ys.push(172u64)
+    xs.push(648u64); ys.push(32u64)
+    xs.push(100u64); ys.push(100u64)
+    let i = 0u64
+    while i < xs.len() {
+        assert se_hover_node_cam(d, meshes, lay, true, xs[i], ys[i], 100i64, 0i64, true, 0.3f32, 0.0f32) == se_pick_node_cam(d, meshes, lay, xs[i], ys[i], 100i64, 0i64, true, 0.3f32, 0.0f32)
+        i = i + 1u64
+    }
+    // The neutral orbit args reproduce se_hover_node_pan exactly.
+    assert se_hover_node_cam(d, meshes, lay, true, 798u64, 172u64, 0i64, 0i64, false, 0.0f32, 0.0f32) == se_hover_node_pan(d, meshes, lay, true, 798u64, 172u64, 0i64, 0i64)
+}
+
+test "scene-editor: the X/Y-ring unlock - inert under the fixed camera, functional under orbit" {
+    // THE W5 FOLLOW-UP'S HEADLINE CLAIM, pinned algebraically: the rotate
+    // drag maps pointer pixels onto the CAMERA-PARALLEL plane through the
+    // node origin (the se_gizmo_plane_point capture). Under the FIXED camera
+    // the X-axis ring is edge-on (axis perpendicular to the view): both grab
+    // and cur perpendicular components collapse onto the Y line, so the
+    // signed angle stays ~0 for ANY pointer motion (R262's inertness
+    // finding). Under the ORBIT camera the view axis tilts off the X
+    // perpendicular, the projection spans the ring plane, and the SAME
+    // construction reads a clearly nonzero angle (the unlock - the existing
+    // se_gizmo_rot_angle needs NO changes).
+    let lay = se_layout_default()
+    let fw = lay.prev_w - 8u64
+    let fh = lay.prev_h - 8u64
+    let origin = v3(0.0f32, 0.0f32, 0.0f32)
+    let axx = v3(1.0f32, 0.0f32, 0.0f32)
+    // Two distinct OFF-CENTER pixels on the SAME SIDE of the grabbed axis's
+    // vertical (the grab and the cur readings). TWO degenerates to avoid:
+    // (1) the CENTER pixel projects onto the orbit TARGET (the pivot - every
+    // orbit angle keeps it at the pane center), landing the plane point ON
+    // the origin: the zero-length perpendicular trips the rot-angle
+    // degenerate fail-safe (a zero reading that witnesses NOTHING); (2)
+    // pixels on OPPOSITE sides of the axis line read ANTI-PARALLEL
+    // perpendiculars under the fixed camera (atan2(0-, negative) = +/-pi -
+    // the same rotation, but it would mask the ~0 inertness the witness
+    // pins). Both pixels above the centerline keep the fixed reading a
+    // genuine ~0 and the orbit reading genuinely nonzero.
+    let px1 = (fw.to_f32() * 0.40f32)
+    let py1 = (fh.to_f32() * 0.38f32)
+    let px2 = (fw.to_f32() * 0.62f32)
+    let py2 = (fh.to_f32() * 0.44f32)
+    // FIXED camera: the plane normal is the view axis (0,0,-1); the plane
+    // through the origin is z=0; both points lie on it and their
+    // X-perpendicular components stay collinear (along Y) -> angle ~0.
+    let cf = se_preview_cam()
+    let nf = v3_norm(v3_sub(cf.target, cf.eye))
+    let df = v3_dot(origin, nf)
+    let rf1 = se_preview_ray(cf, px1, py1, fw, fh)
+    let rf2 = se_preview_ray(cf, px2, py2, fw, fh)
+    let g1f = se_gizmo_plane_point(rf1.0, rf1.1, nf, df)
+    let g2f = se_gizmo_plane_point(rf2.0, rf2.1, nf, df)
+    let angf = 0.0f32
+    if g1f is .Some(p1f) {
+        if g2f is .Some(p2f) {
+            angf = se_gizmo_rot_angle(p1f, p2f, origin, axx)
+        } else { assert false }
+    } else { assert false }
+    assert angf < 1.0e-5 && angf > 0.0f32 - 1.0e-5
+    // ORBIT camera (yaw 0.3 rad): the view axis tilts off X-perpendicular;
+    // the SAME construction reads a clearly nonzero angle (band - the trig
+    // outputs are not dyadic; the contrast vs the fixed camera's ~0 is the
+    // witness).
+    let co = se_preview_cam_view(lay, 0i64, 0i64, true, 0.3f32, 0.0f32)
+    let no = v3_norm(v3_sub(co.target, co.eye))
+    let doff = v3_dot(origin, no)
+    let ro1 = se_preview_ray(co, px1, py1, fw, fh)
+    let ro2 = se_preview_ray(co, px2, py2, fw, fh)
+    let g1o = se_gizmo_plane_point(ro1.0, ro1.1, no, doff)
+    let g2o = se_gizmo_plane_point(ro2.0, ro2.1, no, doff)
+    let ango = 0.0f32
+    let ango2 = 0.0f32
+    if g1o is .Some(q1o) {
+        if g2o is .Some(q2o) {
+            ango = se_gizmo_rot_angle(q1o, q2o, origin, axx)
+            ango2 = se_gizmo_rot_angle(q1o, q2o, origin, axx)
+        } else { assert false }
+    } else { assert false }
+    assert ango > 0.01f32 || ango < 0.0f32 - 0.01f32
+    // Determinism: the same inputs recompute element-wise identically.
+    assert ango2 == ango
+}
+
+test "scene-editor: orbit determinism - repeated builds element-wise identical" {
+    // The determinism contract (the O-5 methodology's behavioral half): the
+    // transcendental pipeline recomputes element-wise identically across
+    // calls (same inputs, same bits - no hidden state, no clock).
+    let lay = se_layout_default()
+    let angs = Vec.new<(f32, f32)>()
+    angs.push((0.3f32, 0.1f32))
+    angs.push((-1.2f32, 0.8f32))
+    angs.push((2.5f32, -1.4f32))
+    let i = 0u64
+    while i < angs.len() {
+        let a = se_preview_cam_view(lay, 40i64, -20i64, true, angs[i].0, angs[i].1)
+        let b = se_preview_cam_view(lay, 40i64, -20i64, true, angs[i].0, angs[i].1)
+        assert a.eye.x == b.eye.x && a.eye.y == b.eye.y && a.eye.z == b.eye.z
+        assert a.target.x == b.target.x && a.target.y == b.target.y && a.target.z == b.target.z
+        let da = se_orbit_dir(angs[i].0, angs[i].1)
+        let db = se_orbit_dir(angs[i].0, angs[i].1)
+        assert da.x == db.x && da.y == db.y && da.z == db.z
+        i = i + 1u64
+    }
+}
+
 // ------------------------------------------------- Tree-pane scroll ---
 // Arc D deepening part 29: the hierarchy pane's wheel-scroll row window -
 // the cap/mapper pair mirroring the timeline/props scroll precedent

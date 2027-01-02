@@ -340,19 +340,24 @@ const HGH_B: u8 = 0u8
     pub y: u64
 }
 
-/// Preview-pan snapshot (Arc D deepening part 28): the persistent middle-button
-/// pan offset the preview camera rides - sub-buffer PIXELS (the app's clamped
-/// accumulator, i64 signed). The renderer builds the preview camera through the
-/// core's se_preview_cam_pan(lay, x, y) - the SAME builder the picker rides, so
-/// paint and pick translate by ONE offset and can never diverge under pan (the
-/// se_preview_cam ONE-source-of-truth invariant extended). View-only chrome
-/// state (no document mutation); (0,0) reproduces every pre-part-28 frame
-/// byte-identically (the additive-witness contract - se_preview_cam_pan's
-/// (0,0) short-circuit does zero float arithmetic). Copy POD (the SeCtx
-/// precedent - i64 offsets, str never copies).
+/// Preview-camera state snapshot (Arc D deepening part 28 + W5 follow-up
+/// orbit wave): the persistent view state the preview camera rides - sub-buffer
+/// PIXEL pan offsets (the app's clamped accumulator, i64 signed) PLUS the
+/// opt-in orbit state (orb_on false = the mode OFF default: every pre-orbit
+/// frame stays byte-identical - the se_preview_cam_view delegation does ZERO
+/// float arithmetic on the orbit fields). The renderer builds the preview
+/// camera through the core's se_preview_cam_view(lay, x, y, orb_on, yaw,
+/// pitch) - the SAME builder the picker AND the gizmo drag planes ride, so
+/// paint, pick and grab resolve against ONE camera state and can never
+/// diverge under pan or orbit (the se_preview_cam ONE-source-of-truth
+/// invariant extended). View-only chrome state (no document mutation); Copy
+/// POD (the SeCtx precedent - str never copies).
 @derive(Copy) pub struct SeCamPan {
     pub x: i64
     pub y: i64
+    pub orb_on: bool
+    pub yaw: f32
+    pub pitch: f32
 }
 
 /// Drag live-preview snapshot (Arc D deepening part 19): the PROVISIONAL render
@@ -1051,7 +1056,7 @@ fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, 
         // Defensive flat fallback for a malformed canvas (unreachable via
         // the import leg - se_tex_empty seeds the full canvas and stores
         // pack into it): degrade to flat rather than sample out of bounds.
-        let cam = niubee.runtime.se_preview_cam_pan(lay, cp.x, cp.y)
+        let cam = niubee.runtime.se_preview_cam_view(lay, cp.x, cp.y, cp.orb_on, cp.yaw, cp.pitch)
         let s = niubee.runtime.rscene_new(cam, niubee.runtime.RLight { dir: niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 })
         let used = Vec.new<niubee.runtime.Mesh>()
         let insts = Vec.new<niubee.runtime.RMeshInst>()
@@ -1083,7 +1088,7 @@ fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, 
         return
     }
     // ---- Grouped textured path (any_tex AND a full canvas) ----
-    let cam = niubee.runtime.se_preview_cam_pan(lay, cp.x, cp.y)
+    let cam = niubee.runtime.se_preview_cam_view(lay, cp.x, cp.y, cp.orb_on, cp.yaw, cp.pitch)
     let light = niubee.runtime.RLight { dir: niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 }
     let sub = niubee.runtime.fb_new(lay.prev_w - 8u64, lay.prev_h - 8u64)
     niubee.runtime.fb_clear(mut sub, 12u8, 13u8, 18u8)
@@ -1223,7 +1228,7 @@ fn se_r_hover_edge(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDo
     // se_preview_cam_pan builder se_r_preview paints and se_pick_node_pan
     // picks with), so the wireframe tracks its node under pan; cp (0,0) is
     // byte-neutral.
-    let cam = niubee.runtime.se_preview_cam_pan(lay, cp.x, cp.y)
+    let cam = niubee.runtime.se_preview_cam_view(lay, cp.x, cp.y, cp.orb_on, cp.yaw, cp.pitch)
     let vp = niubee.runtime.rcam_view_proj(cam)
     // Project every vertex ONCE (the edge walk indexes the parallel caches;
     // -1 entries mark refused vertices, skipped per-segment below).
@@ -1312,7 +1317,7 @@ const GIZ_HANDLE_R: i64 = 2i64
 fn se_r_gizmo(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, lay: niubee.runtime.SeLayout, cp: SeCamPan) {
     if selected >= d.nodes.len() { return }
     let tr = niubee.runtime.se_node_world_transform(d, selected)
-    let cam = niubee.runtime.se_preview_cam_pan(lay, cp.x, cp.y)
+    let cam = niubee.runtime.se_preview_cam_view(lay, cp.x, cp.y, cp.orb_on, cp.yaw, cp.pitch)
     let vp = niubee.runtime.rcam_view_proj(cam)
     let o = tr.origin
     let po = niubee.runtime.se_preview_proj(vp, lay, cam, o)
@@ -1351,7 +1356,9 @@ fn se_r_gizmo(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
     // (se_preview_proj's (-1,-1)) skips it too. THE FIXED-CAMERA CAVEAT
     // (se_gizmo.blood's W5 header): the X/Y rings are EDGE-ON under the
     // fixed preview camera - their handles paint and grab, but their drag is
-    // geometrically inert until an orbit camera lands; the Z-ring rotation
+    // geometrically inert under the DEFAULT fixed camera - the W5-follow-up
+    // orbit camera ('l' mode) unlocks them (scenario DE witnesses the
+    // contrast); the Z-ring rotation
     // is the FUNCTIONAL first wave (its ring lies IN the camera-parallel
     // drag plane). Painted BEFORE the origin marker (the painter's-order
     // invariant above stays: the origin dot on top).
@@ -2634,7 +2641,7 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     // pre-part-17 frame stays byte-identical). The overlay stays inside the
     // sub-buffer rect (the projection's range check), so the resize-mode
     // indicator's 2px pane border and every other pane never overlap it.
-    let hn = niubee.runtime.se_hover_node_pan(d, meshes, lay, hov.on, hov.x, hov.y, cp.x, cp.y)
+    let hn = niubee.runtime.se_hover_node_cam(d, meshes, lay, hov.on, hov.x, hov.y, cp.x, cp.y, cp.orb_on, cp.yaw, cp.pitch)
     se_r_hover_edge(mut fb, d, meshes, lay, hn, cp)
     // Gizmo paint (R245 gizmos arc W1): painted right after the hover
     // overlay - over BOTH the static raster and the mid-play instance plan

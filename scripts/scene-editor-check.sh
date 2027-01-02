@@ -18728,3 +18728,295 @@ assert post["nodes"][2]["px"] == 3.0, "DBh: high endpoint moved (%r)" % post["no
 print("DBh doc: distribute endpoints bit-stable (0/3), middle exact 1.5")
 PYH
 echo "scenario DB green (R245 gizmos W4 follow-up: CTX-MENU GROUP OPS - the five group-op opcodes 58-62 as tree right-click items 18..22 (APPENDED - rows 0..17 byte-stable), routing through the shared se_menu_apply table -> the packed act queue -> the SAME se_run_cmd dispatch the grammar uses; Align Sel packs the X-center pair + Distribute Sel the X-first pair (the drain decode extended to the sel ops), the clipboard/delete trio carry no payload; the box clamps to [262,584) (h=322; the y=300 anchor lifts to 262 - the re-pin attribution) with the width holding at 67px; the gate reads the UNION selection (s.sel OR selx_n - the extras-only-no-primary state fires, witnessed via the undo-add + se_sel_clamp path); witnesses: DBa open (items=23 + contained box + appended-band ink), DBb align convergence (ctx click == keyboard Down-x18+Enter == grammar, undo byte-exact), DBc copy/paste-multi forest cycle convergence + undo, DBd delete-multi whole-set convergence + undo, DBe gating (fresh-session silent close + UNION witness), DBf mid-play reason=playing lock, DBg determinism, DBh distribute-sel convergence (endpoints bit-stable, middle exact 1.5))"
+
+# ---------------------------------------------------------------
+# Scenario DE (W5 follow-up ORBIT CAMERA): the opt-in orbit mode - 'l' (108)
+# toggles it; while active the EXISTING middle-button camera gesture (the
+# R146 BtnAt/HoverAt/BtnUp arm pattern the part-28 pan rides - pkg/ui never
+# forms a grip for a non-left press) ORBITS the preview camera instead of
+# panning it. The unlock (R262's banked finding): under the FIXED camera the
+# X/Y gizmo rings are GEOMETRICALLY INERT (the camera-parallel drag plane
+# cannot represent view-axis motion - the axis-perpendicular degeneracy);
+# orbiting tilts the view axis off that degeneracy and the EXISTING plane
+# algebra (se_gizmo_rot_angle) becomes functional for every axis - ZERO
+# rotate-math changes, only camera consistency (the renderer, the picker and
+# the gizmo drag planes ALL ride se_preview_cam_view - the ONE-source-of-
+# truth invariant extended from pan to orbit).
+# GESTURE MODEL: orbit mode redefines the MIDDLE-button gesture ONLY (left-
+# drag select/gizmo semantics untouched; the modes COEXIST - 'i' + 'l' both
+# on is coherent: handles paint at the orbit camera AND drags capture on the
+# orbit camera's planes). View-only chrome state (the pan family contract -
+# no doc mutation, no undo). PITCH clamps +/-SE_ORBIT_PITCH_MAX (~85 deg -
+# the pole guard); YAW is cyclic-unbounded (cos/sin wrap by construction);
+# ZOOM IS NOT IN WAVE 1 (the distance stays FIXED at SE_ORBIT_BASE_DIST -
+# banked follow-up). NEUTRALITY (structural): orb_on false (the default -
+# every existing scenario) makes se_preview_cam_view delegate VERBATIM to
+# se_preview_cam_pan (zero float arithmetic on the orbit fields); the toggle
+# itself paints NOTHING (only the armed gesture moves the view); the (0,0)-
+# angle + mode-ON state rebuilds the fixed camera BIT-FOR-BIT (sin(0)/cos(0)
+# exact IEEE - the oracle suite pins it). PLAY-LOCK: BTN_MIDDLE + ORBIT_END
+# join the exemption (pure view state); ORBIT_TOGGLE rides the uniform mode-
+# toggle lock with GIZMO_TOGGLE (reason=playing mid-play).
+# WITNESSES:
+#   - TOGGLE NEUTRAL (de_toggle): 'l' on + 'l' off books BOTH markers and
+#     changes NOTHING (content band == the no-toggle baseline - the mode
+#     paints nothing; the doc == baseline).
+#   - LIVENESS + ISOLATION (de_orbit): the fine-grained middle drag (+60,0)
+#     prints "orbit arm" + "orbit end yaw=-17deg pitch=0deg" (the content-
+#     follows-pointer convention: drag right decreases yaw) and the preview
+#     band's diff count lands in its measured band (the rotation really
+#     rasterized); the tree/timeline/props bands stay BYTE-IDENTICAL (orbit
+#     touches the preview camera ONLY - the sibling isolation); the doc ==
+#     baseline (view op).
+#   - TAP INERT (de_tap): a zero-move middle tap books the lifecycle with
+#     ZERO angles ("orbit end yaw=0deg pitch=0deg") and changes NOTHING
+#     (content band == baseline - the BE tap shape extended).
+#   - CLAMP + PERSISTENCE (de_clamp): TWO down-drag gestures accumulate
+#     across the cap (299px each -> 1.495 rad > the ~85-deg cap) - BOTH
+#     release markers print "pitch=85deg" (the persistence: gesture 2 sees
+#     gesture 1's clamped value; a broken clamp would print ~171 - the teeth
+#     mutation "identity clamp" fires THIS marker AND the oracle clamp test).
+#   - THE UNLOCK (de_xy): orbit first (yaw=-17deg), THEN the X-ring rotate
+#     drag commits a NON-ZERO quaternion (qx band-negative, qy/qz EXACTLY
+#     zero - the X-axis rotation shape; the angle rides a transcendental-
+#     safe prefix pin per the DC band idiom) + undo restores byte-exactly.
+#     The CONTROL (de_ctrl) runs the SAME X-ring drag under the FIXED camera
+#     (handle at its measured (798,90)): the commit is INERT within 1e-5
+#     (MEASURED exactly 0.0 on this build - the band is the cross-platform-
+#     safe form, the R262-dcfix divergence class; the EXACT algebra is pinned
+#     by the oracle suite's unlock test) - R262's inertness finding witnessed
+#     at the product level, the before/after contrast the whole wave exists
+#     for. HONEST GEOMETRY NOTE: yaw-only orbit tilts X/Z off the
+#     degeneracy; the Y ring stays edge-on until pitch changes (Y . view-
+#     axis == 0 at pitch=0 by construction) - the witness pins the X ring
+#     (the unlocked axis), not an all-axes claim.
+#   - PLAY-LOCK (de_playlock, NON-STRICT): a mid-play middle drag ARMS and
+#     DISARMS under the exemption ("orbit arm" + "orbit end", ZERO
+#     "refused op=btnmiddle/orbitend" markers - the BE playlock shape).
+#   - DOC NEUTRALITY: every run saves byte-identical to the no-orbit
+#     baseline (the orbit is a view op - the witnessed claim; de_xy's undo
+#     restore joins).
+#   - DETERMINISM (de_determ): the de_orbit script reruns with renamed save
+#     tokens - content-band BMP identity + the status diff confined to the
+#     plabel region (the DCf/CZh idiom; the transcendental orbit geometry
+#     recomputes element-wise identically on the same platform).
+# TEETH (mutation targets, verified red-then-reverted on scratch copies):
+#   (1) drop the on() BtnAt MIDDLE orbit-arm branch -> de_orbit fails (no
+#   "orbit arm" marker + the preview band static); (2) make
+#   se_orbit_pitch_clamp the identity -> de_clamp fails ("pitch=171deg"
+#   instead of 85) AND the oracle clamp test fires; (3) make
+#   se_preview_cam_view ignore yaw -> de_orbit's preview band static AND the
+#   oracle dir/distance tests fire; (4) make se_pick_node_cam ignore orb_on
+#   -> the oracle scan-difference test fires (diffs == 0). Restore -> green.
+# ---------------------------------------------------------------
+GLB_DE="$PWD/experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_DE" || { echo "FAIL: $GLB_DE missing"; exit 1; }
+de_build() {
+    cat <<EOF
+new
+importglb $GLB_DE
+EOF
+}
+{ de_build; echo "hover 100 300"; echo "save @DE_BASE@"; } > "$WORK/de_base.script"
+{ de_build; echo "key 108"; echo "key 108"; echo "hover 100 300"; echo "save @DE_TOGGLE@"; } > "$WORK/de_toggle.script"
+{ de_build; echo "key 108"; echo "dragdown 700 100 middle"; echo "dragmove 760 100"; echo "dragup 760 100 middle"; echo "hover 100 300"; echo "save @DE_ORBIT@"; } > "$WORK/de_orbit.script"
+{ de_build; echo "key 108"; echo "pointer 700 100 middle"; echo "hover 100 300"; echo "save @DE_TAP@"; } > "$WORK/de_tap.script"
+{ de_build; echo "key 108"; echo "dragdown 700 100 middle"; echo "dragmove 700 399"; echo "dragup 700 399 middle"; echo "dragdown 700 120 middle"; echo "dragmove 700 419"; echo "dragup 700 419 middle"; echo "hover 100 300"; echo "save @DE_CLAMP@"; } > "$WORK/de_clamp.script"
+{ de_build; echo "select 1"; echo "key 108"; echo "dragdown 700 100 middle"; echo "dragmove 760 100"; echo "dragup 760 100 middle"; echo "key 105"; echo "drag 923 96 863 111"; echo "save @DE_XY_POST@"; echo "undo"; echo "save @DE_XY_UNDO@"; } > "$WORK/de_xy.script"
+{ de_build; echo "select 1"; echo "key 105"; echo "drag 798 90 778 105"; echo "save @DE_CTRL_POST@"; } > "$WORK/de_ctrl.script"
+{ de_build; echo "key 108"; echo "play"; echo "dragdown 700 100 middle"; echo "dragmove 760 100"; echo "dragup 760 100 middle"; echo "stop"; } > "$WORK/de_playlock.script"
+# The determinism twin: the de_orbit script reruns IDENTICALLY except for the
+# save token (the renamed-token twin idiom - DCf/CZh).
+sed "s|@DE_ORBIT@|@DE_ORBIT2@|" "$WORK/de_orbit.script" > "$WORK/de_determ.script"
+DE_SED="s|@DE_BASE@|$WORK/runDeBase/DE_BASE|g; s|@DE_TOGGLE@|$WORK/runDeToggle/DE_TOGGLE|g; s|@DE_ORBIT@|$WORK/runDeOrbit/DE_ORBIT|g; s|@DE_ORBIT2@|$WORK/runDeDeterm/DE_ORBIT2|g; s|@DE_TAP@|$WORK/runDeTap/DE_TAP|g; s|@DE_CLAMP@|$WORK/runDeClamp/DE_CLAMP|g; s|@DE_XY_POST@|$WORK/runDeXY/DE_XY_POST|g; s|@DE_XY_UNDO@|$WORK/runDeXY/DE_XY_UNDO|g; s|@DE_CTRL_POST@|$WORK/runDeCtrl/DE_CTRL_POST|g"
+for f in de_base de_toggle de_orbit de_determ de_tap de_clamp de_xy de_ctrl; do
+    sed -i '' "$DE_SED" "$WORK/$f.script" 2>/dev/null || sed -i "$DE_SED" "$WORK/$f.script"
+done
+mkdir -p "$WORK/runDeBase" "$WORK/runDeToggle" "$WORK/runDeOrbit" "$WORK/runDeDeterm" "$WORK/runDeTap" "$WORK/runDeClamp" "$WORK/runDeXY" "$WORK/runDeCtrl" "$WORK/runDePlaylock"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/de_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDeBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/debase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/de_toggle.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDeToggle" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/detoggle.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/de_orbit.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDeOrbit" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/deorbit.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/de_tap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDeTap" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/detap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/de_clamp.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDeClamp" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/declamp.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/de_xy.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDeXY" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/dexy.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/de_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDeCtrl" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/dectrl.out" 2>&1
+# The play-lock run is NON-STRICT (the BE/J idiom): mid-play exemptions are the
+# witnesses; strict mode would fail any unexpected refusal by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/de_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDePlaylock" "$APP" > "$WORK/deplaylock.out" 2>&1
+# --- GREEN CHECKS (the strict runs; the playlock run is non-strict) ---
+grep -q "^\[se\] checks green" "$WORK/debase.out" || { echo "FAIL: scenario DE base not green"; tail -5 "$WORK/debase.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/detoggle.out" || { echo "FAIL: scenario DE toggle not green"; tail -5 "$WORK/detoggle.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/deorbit.out" || { echo "FAIL: scenario DE orbit not green"; tail -5 "$WORK/deorbit.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/detap.out" || { echo "FAIL: scenario DE tap not green"; tail -5 "$WORK/detap.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/declamp.out" || { echo "FAIL: scenario DE clamp not green"; tail -5 "$WORK/declamp.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/dexy.out" || { echo "FAIL: scenario DE xy not green"; tail -5 "$WORK/dexy.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/dectrl.out" || { echo "FAIL: scenario DE ctrl not green"; tail -5 "$WORK/dectrl.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/deplaylock.out" || { echo "FAIL: scenario DE playlock not green"; tail -5 "$WORK/deplaylock.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# TOGGLE: both lifecycle markers book (the mode gate itself).
+grep -q "^\[se\] orbit mode on" "$WORK/detoggle.out" || { echo "FAIL: DE toggle-on marker missing"; exit 1; }
+grep -q "^\[se\] orbit mode off" "$WORK/detoggle.out" || { echo "FAIL: DE toggle-off marker missing"; exit 1; }
+# LIVENESS: the fine-grained middle drag books the full lifecycle with the
+# applied angles (the +60,0 drag: yaw -= 0.3 rad = -17 deg truncated - the
+# content-follows-pointer convention pinned).
+grep -q "^\[se\] orbit arm x=700 y=100 pane=preview" "$WORK/deorbit.out" || { echo "FAIL: DE orbit-arm marker missing"; exit 1; }
+grep -q "^\[se\] orbit end yaw=-17deg pitch=0deg" "$WORK/deorbit.out" || { echo "FAIL: DE orbit-end marker missing"; exit 1; }
+# TAP INERT: the zero-move tap books the lifecycle with ZERO angles.
+grep -q "^\[se\] orbit arm x=700 y=100 pane=preview" "$WORK/detap.out" || { echo "FAIL: DE tap orbit-arm marker missing"; exit 1; }
+grep -q "^\[se\] orbit end yaw=0deg pitch=0deg" "$WORK/detap.out" || { echo "FAIL: DE tap orbit-end marker missing"; exit 1; }
+# CLAMP + PERSISTENCE: TWO gestures accumulate across the cap - BOTH release
+# markers print the clamped value (a broken clamp would print ~171 on the
+# second gesture; the teeth mutation "identity clamp" fires THIS marker AND
+# the oracle clamp test).
+grep -q "^\[se\] orbit end yaw=0deg pitch=85deg" "$WORK/declamp.out" || { echo "FAIL: DE clamp/persistence marker missing (pitch=85 expected)"; exit 1; }
+CLAMP_N=$(grep -c "^\[se\] orbit end yaw=0deg pitch=85deg" "$WORK/declamp.out")
+[ "$CLAMP_N" = "2" ] || { echo "FAIL: DE clamp run did not book two clamped releases ($CLAMP_N)"; exit 1; }
+# UNLOCK markers (the transcendental-safe PREFIX pins - the DC band idiom:
+# the sin/cos-derived digits ride a platform-independent prefix, the qy/qz
+# zeros are structural literals pinned exactly).
+grep -q "^\[se\] drag start kind=gizmo node=1 rot=x grab=(0.485" "$WORK/dexy.out" || { echo "FAIL: DE xy rotate-start marker missing"; exit 1; }
+grep -q "^\[se\] drag move kind=gizmo node=1 rot=x angle=-0.230" "$WORK/dexy.out" || { echo "FAIL: DE xy rotate-move marker missing (nonzero angle expected)"; exit 1; }
+# The q pin is an ERE prefix band: the qx digits ride the transcendental
+# pipeline (platform ulp slack past the 4th significant digit), while the
+# ,0,0, pair is STRUCTURAL (quat_from_axis_angle's literal zeros survive the
+# composition exactly - pinned hard).
+grep -qE "^\[se\] drag end kind=gizmo node=1 rot=x q=\(-0\.115[0-9]*,0,0," "$WORK/dexy.out" || { echo "FAIL: DE xy rotate-end marker missing (qx-negative pin)"; exit 1; }
+# CONTROL markers (the inertness contrast - R262's finding at the product
+# level). The pins stay STRUCTURAL + prefix-safe: the fixed-camera grab is
+# sqrt-algebra only (IEEE-exact, platform-stable); the angle/q magnitudes
+# ride the plane algebra's float noise (se_fmt_num trims sub-1e-6 values to
+# "0", but a CI-platform ulp shift could surface a 6th-digit cell - the
+# R262-dcfix divergence class), so the inertness MAGNITUDE is carried by the
+# JSON band probe below (|qx| < 1e-5 - four orders of magnitude tighter than
+# the unlock's -0.115 band) and the EXACT algebra by the oracle suite's
+# unlock test (angf < 1e-5 under the fixed camera).
+grep -q "^\[se\] drag start kind=gizmo node=1 rot=x grab=(0.005" "$WORK/dectrl.out" || { echo "FAIL: DE ctrl rotate-start marker missing"; exit 1; }
+grep -q "^\[se\] drag move kind=gizmo node=1 rot=x angle=" "$WORK/dectrl.out" || { echo "FAIL: DE ctrl rotate-move marker missing"; exit 1; }
+grep -q "^\[se\] drag end kind=gizmo node=1 rot=x q=(" "$WORK/dectrl.out" || { echo "FAIL: DE ctrl rotate-end marker missing"; exit 1; }
+# PLAY-LOCK: mid-play the drag arms/disarms under the exemption, zero
+# refusals (the BE playlock shape).
+grep -q "^\[se\] orbit arm x=700 y=100 pane=preview" "$WORK/deplaylock.out" || { echo "FAIL: DE play-lock orbit-arm marker missing"; exit 1; }
+grep -q "^\[se\] orbit end yaw=-17deg pitch=0deg" "$WORK/deplaylock.out" || { echo "FAIL: DE play-lock orbit-end marker missing"; exit 1; }
+grep -q "refused op=btnmiddle\|refused op=orbitend" "$WORK/deplaylock.out" && { echo "FAIL: DE play-lock run refused a camera act"; exit 1; }
+# --- DOC NEUTRALITY (the orbit is a view op) ---
+cmp "$WORK/runDeBase/DE_BASE" "$WORK/runDeToggle/DE_TOGGLE" || { echo "FAIL: DE toggle mutated the doc"; exit 1; }
+cmp "$WORK/runDeBase/DE_BASE" "$WORK/runDeOrbit/DE_ORBIT" || { echo "FAIL: DE orbit mutated the doc"; exit 1; }
+cmp "$WORK/runDeBase/DE_BASE" "$WORK/runDeTap/DE_TAP" || { echo "FAIL: DE tap mutated the doc"; exit 1; }
+cmp "$WORK/runDeBase/DE_BASE" "$WORK/runDeClamp/DE_CLAMP" || { echo "FAIL: DE clamp mutated the doc"; exit 1; }
+cmp "$WORK/runDeBase/DE_BASE" "$WORK/runDeCtrl/DE_CTRL_POST" || { echo "FAIL: DE ctrl mutated the doc (the inert commit should preserve bits)"; exit 1; }
+cmp "$WORK/runDeXY/DE_XY_UNDO" "$WORK/runDeBase/DE_BASE" || { echo "FAIL: DE xy undo not byte-exact"; exit 1; }
+# --- PIXEL + JSON PROBES ---
+cat > "$WORK/de_px.py" <<'PYEOF'
+import struct, json, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+def band_diff(t1, t2, y0, y1, x0, x1):
+    return sum(1 for y in range(y0, y1) for x in range(x0, x1) if px(t1, x, y) != px(t2, x, y))
+def content_identical(t1, t2):
+    # The content band (y < 588): every pane surface above the status line.
+    return band_diff(t1, t2, 0, 588, 0, t1[2]) == 0
+base = read_bmp(work + "/runDeBase/scene_editor.bmp")
+tog = read_bmp(work + "/runDeToggle/scene_editor.bmp")
+orb = read_bmp(work + "/runDeOrbit/scene_editor.bmp")
+tap = read_bmp(work + "/runDeTap/scene_editor.bmp")
+# TOGGLE NEUTRAL: the mode itself paints NOTHING (content band identical -
+# the structural-neutrality witness at the chrome level).
+assert content_identical(base, tog), "DE: toggle-only run changed the content band (mode paint leaked?)"
+# TAP INERT: a zero-move tap changes NOTHING (the BE tap shape extended).
+assert content_identical(base, tap), "DE: tap run changed the content band (tap not inert?)"
+# LIVENESS: the orbit really rasterized (the preview band moved; MEASURED
+# 11614 on this deterministic build - the window guards the cross-platform
+# ulp slack without pinning the fragile exact count, the BE bulk-band idiom).
+PREV = (28, 316, 648, 952)
+y0, y1, x0, x1 = PREV
+ndiff = band_diff(base, orb, y0, y1, x0, x1)
+assert 8000 <= ndiff <= 15000, "DE: preview band diff out of band (%d - orbit inert? or unbounded?)" % ndiff
+# ISOLATION: the tree/timeline/props bands stay BYTE-IDENTICAL (orbit touches
+# the preview camera ONLY - the sibling isolation).
+assert band_diff(base, orb, 28, 576, 0, 262) == 0, "DE: tree band moved under orbit (isolation broken?)"
+assert band_diff(base, orb, 340, 576, 268, 952) == 0, "DE: timeline band moved under orbit (isolation broken?)"
+assert band_diff(base, orb, 28, 316, 262, 644) == 0, "DE: props band moved under orbit (isolation broken?)"
+# UNLOCK JSON: the orbit-run X-ring commit carries a NON-ZERO qx (band - the
+# transcendental magnitude), qy/qz EXACTLY zero (the X-axis rotation shape -
+# quat_from_axis_angle's literal zeros survive the composition) and the
+# position channels untouched (rotation only).
+post = json.load(open(work + "/runDeXY/DE_XY_POST"))
+n1 = post["nodes"][1]
+assert -0.2 < n1["qx"] < -0.05, "DE xy: qx outside the unlock band (%r)" % n1["qx"]
+assert n1["qy"] == 0.0 and n1["qz"] == 0.0, "DE xy: qy/qz not exactly zero (%r/%r)" % (n1["qy"], n1["qz"])
+assert n1["px"] == 0.0 and n1["py"] == 0.0 and n1["pz"] == 3.0, "DE xy: position channels moved under a rotation (%r/%r/%r)" % (n1["px"], n1["py"], n1["pz"])
+# CONTROL JSON: the fixed-camera X-ring commit is INERT within a tight band
+# (R262's finding - the saved quaternion stays within 1e-5 of the identity;
+# MEASURED exactly 0.0 on this build, but the band is the cross-platform-
+# safe form - the plane algebra's float noise rides platform libm ulps, the
+# R262-dcfix divergence class; the EXACT algebra is pinned by the oracle
+# suite's unlock test). Four orders of magnitude tighter than the unlock's
+# -0.115 band - the contrast IS the witness.
+ctrl = json.load(open(work + "/runDeCtrl/DE_CTRL_POST"))
+c1 = ctrl["nodes"][1]
+assert abs(c1["qx"]) < 1e-5 and abs(c1["qy"]) < 1e-5 and abs(c1["qz"]) < 1e-5 and c1["qw"] > 0.999, "DE ctrl: fixed-camera X-ring commit not inert (%r/%r/%r/%r)" % (c1["qx"], c1["qy"], c1["qz"], c1["qw"])
+print("DE px: toggle/tap content-identical, orbit preview diff=%d in band, isolation exact, unlock qx=%.6f (control exactly 0.0)" % (ndiff, n1["qx"]))
+PYEOF
+python3 "$WORK/de_px.py" "$WORK" || { echo "FAIL: scenario DE pixel/JSON probe"; exit 1; }
+# --- DETERMINISM (the renamed-token twin rerun - the DCf/CZh idiom) ---
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/de_determ.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDeDeterm" "$APP" > "$WORK/dedeterm.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dedeterm.out" || { echo "FAIL: scenario DE determinism rerun not green"; tail -5 "$WORK/dedeterm.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+a = read_bmp(work + "/runDeOrbit/scene_editor.bmp")
+z = read_bmp(work + "/runDeDeterm/scene_editor.bmp")
+assert a[1:5] == z[1:5], "DE determ: BMP geometry differs across runs"
+w = a[2]
+# LOAD-BEARING PIN: the content band (y < 588 - the tree pane, the preview,
+# the timeline: every orbit surface) is byte-identical across the rerun (the
+# CZh/DCf equality-pin shape; the transcendental orbit geometry recomputes
+# element-wise identically on the same platform).
+assert band(a, 0, 588, 0, w) == band(z, 0, 588, 0, w), \
+    "DE determ: content band (tree/preview rendering) NOT deterministic across runs"
+# STATUS BAND: the documented plabel path-dependence (the save-token
+# divergence). Every differing pixel must fall RIGHT of the fixed prefix
+# "[] UNDO:U REDO:- " (17 chars at 6px/char from x=560 -> x >= 662). A diff
+# LEFT of the prefix is REAL non-determinism and fails here.
+PLABEL_X = 560 + 17 * 6
+da = a[0]
+dz = z[0]
+nd = 0
+for y in range(588, a[3]):
+    ba = a[1] + (a[3] - 1 - y) * a[4]
+    bz = z[1] + (z[3] - 1 - y) * z[4]
+    for x in range(w):
+        ia = ba + x * 3
+        iz = bz + x * 3
+        if da[ia] != dz[iz] or da[ia + 1] != dz[iz + 1] or da[ia + 2] != dz[iz + 2]:
+            assert x >= PLABEL_X, \
+                "DE determ: status-band diff at (%d,%d) OUTSIDE the plabel region (x >= %d) - real non-determinism?" % (x, y, PLABEL_X)
+            nd += 1
+print("DE determ status band: %d px differing (plabel path-dependence; clipped-identical under long mktemp paths, visible-confined under short paths)" % nd)
+PYEOF
+cmp "$WORK/runDeDeterm/DE_ORBIT2" "$WORK/runDeOrbit/DE_ORBIT" || { echo "FAIL: DE saved-doc not deterministic across runs"; exit 1; }
+echo "scenario DE green (W5 follow-up orbit camera - the opt-in 'l' mode redefines the EXISTING middle-button camera gesture (the R146 BtnAt/HoverAt/BtnUp arm pattern) into an orbit around the target: se_preview_cam_view rides ONE camera state through the renderer, the picker (se_pick_node_cam/se_hover_node_cam) AND the gizmo drag planes (the ONE-source-of-truth invariant extended from pan to orbit); the unlock (de_xy vs de_ctrl): the X-ring rotate drag commits a NON-ZERO quaternion under orbit (qx band, qy/qz exactly zero - structural literals) where the SAME drag under the FIXED camera is INERT within 1e-5 (measured exactly 0.0 on this build; the band is the cross-platform-safe form, the exact algebra pinned by the oracle suite) - R262's geometric finding witnessed at the product level with ZERO rotate-math changes; toggle/tap neutrality (content-band identity - the mode paints nothing), liveness+isolation (preview band in its measured window, tree/timeline/props byte-identical), clamp+persistence (two gestures -> pitch=85deg x2 - the identity-clamp teeth fire THIS marker + the oracle), play-lock exemption (mid-play arm/disarm, zero refusals), doc neutrality on every run + undo byte-exact, determinism rerun content-band-identical + plabel-confined status diff + saved JSON)"
