@@ -16855,3 +16855,158 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cu_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK
 cmp "$WORK/CU_CORE.first" "$WORK/runCuCore/CU_CORE" || { echo "FAIL: scenario CU re-run saved a divergent document"; exit 1; }
 cmp "$WORK/runCuCore/scene_editor.bmp" "$WORK/runCuCore2/scene_editor.bmp" || { echo "FAIL: scenario CU BMP not deterministic across runs"; exit 1; }
 echo "scenario CU green (snap-to-grid: the Godot grid-snap concept as an EXPLICIT op - grammar 'snaptogrid' (no args, the copy/paste no-arg form) + the tree ctx-menu item 17 'Snap to Grid' (rows 0..16 byte-stable, NO payload - nothing to pack) both routing to SE_OP_SNAP_TO_GRID which quantizes the SELECTED node's px/py/pz onto the nearest point of the FIXED grid SE_SNAP_GRID=1.0 (q(v)=floor(v/g+0.5)*g, ties toward +inf, the negative-safe exact-integer-correct floor correcting the noise_floor off-by-one), ONE undoable snapshot step (undo byte-exact / redo byte-exact), already-on-grid recorded no-op, selection frozen, selection-only scope (B stays off-grid), positions-only boundary (rotation/props/anim untouched), no-selection + parse-gate refusals doc-untouched, mid-play reason=playing lock on the routed item, taller-box paint witness (appended row y[538,552) ink), deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario CV (editor x import integration slice, R241): TEXTURED
+# PREVIEW - the R236 resurvey's ready bridge landed: the import leg's
+# texture data (gltf_import's already-decoded GltfTex payloads) rides
+# into the session's atlas state (runtime/se_import_tex.blood: nearest
+# resample into the first free 32px cell, assign-once accumulation,
+# mesh-table-index keying for undo-safety) and the preview pane paints
+# mesh-bound nodes through rplan_rasterize_tex with each uv clamped +
+# remapped into its cell (se_mesh_uv_atlas - the exact inverse of the
+# rasterizer's tile-local recovery). Witnesses: fixture regeneration
+# determinism (two generations byte-identical, the R240 precedent);
+# the import shape + pack markers (nodes=3 meshes_appended=3, packed=2
+# skipped=0); the preview-pane pixel probe (the solid-red cube carries
+# red-dominant pixels with EXACT zero green/blue - the texel x shade
+# math; the two-tone cube carries BOTH halves - blue>0 AND green>0,
+# which is the remap-load-bearing witness: a broken remap collapses
+# sampling onto one clamped cell column and loses a half entirely; the
+# factor-only cube carries neutral flat-kernel pixels inside the SAME
+# textured session - the mixed-path witness); the empty-scene control
+# carrying ZERO textured pixels (the probes cannot match chrome); BMP
+# determinism across reruns; the undoable-replace JSON fidelity (the
+# scenario F pattern extended to the textured fixture - the texture
+# state is session memory keyed by the append-only mesh table, so the
+# undone doc restores byte-exactly); and the untextured-import
+# neutrality (hierarchy.glb emits NO tex marker - the gate fires only
+# on real texture payloads, existing scenarios' stdout unchanged).
+# ---------------------------------------------------------------
+GEN="experiments/scene-editor/gen-tex-fixture.py"
+test -s "$GEN" || { echo "FAIL: $GEN missing"; exit 1; }
+python3 "$GEN" "$WORK/cv_fixture.glb" > "$WORK/cv_gen.out" 2>&1 || { echo "FAIL: CV fixture generation"; tail -3 "$WORK/cv_gen.out"; exit 1; }
+python3 "$GEN" "$WORK/cv_fixture2.glb" > "$WORK/cv_gen2.out" 2>&1 || { echo "FAIL: CV fixture regen"; tail -3 "$WORK/cv_gen2.out"; exit 1; }
+cmp "$WORK/cv_fixture.glb" "$WORK/cv_fixture2.glb" || { echo "FAIL: CV fixture not deterministic across generations"; exit 1; }
+# CV0: the textured import - shape + pack markers + pixel probes.
+cat > "$WORK/cv0.script" <<EOF
+new
+importglb $WORK/cv_fixture.glb
+EOF
+mkdir -p "$WORK/runCV0"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cv0.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCV0" "$APP" > "$WORK/cv0.out" 2>&1
+grep -q "^\[se\] imported glb path=.* nodes=3 meshes_appended=3 offset=0" "$WORK/cv0.out" || { echo "FAIL: CV fixture import shape marker"; tail -5 "$WORK/cv0.out"; exit 1; }
+grep -q "^\[se\] import tex packed=2 skipped=0" "$WORK/cv0.out" || { echo "FAIL: CV texture-pack marker"; tail -5 "$WORK/cv0.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cv0.out" || { echo "FAIL: scenario CV0 not green"; tail -5 "$WORK/cv0.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def counts(path):
+    """Count the textured-path color classes inside the preview pane region
+    (framebuffer coords x 644..951, y 28..315 - the J-pixel probe's region)
+    of a 24-bit bottom-up BGR BMP with 4-byte row padding. The strict
+    zero-channel classes are exact by construction: a solid/half texel
+    channel of 0 shades to 0 (texel x shade), so red/green/blue pixels
+    carry EXACT zeros in their other channels - pane chrome and the
+    (12,13,18) background never match."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    red = blue = green = gray = 0
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            b, g, r = data[i], data[i + 1], data[i + 2]
+            if g == 0 and b == 0 and r > 0: red += 1
+            elif r == 0 and b == 0 and g > 0: green += 1
+            elif r == 0 and g == 0 and b > 0: blue += 1
+            elif r >= 40 and abs(r - g) <= 2 and abs(g - b) <= 2: gray += 1
+    return red, blue, green, gray
+red, blue, green, gray = counts(work + "/runCV0/scene_editor.bmp")
+print("cv px: red=%d blue=%d green=%d gray=%d" % (red, blue, green, gray))
+assert red >= 500, "CV: no red-textured pixels (baseColorTexture not sampled?)"
+assert blue >= 150, "CV: no blue-half pixels (resample/remap lost the left half?)"
+assert green >= 150, "CV: no green-half pixels (resample/remap lost the right half?)"
+assert gray >= 500, "CV: no flat-kernel pixels (untextured node dropped in a textured session?)"
+# HALF-BALANCE (the remap load-bearing witness, strengthened): a correct
+# remap spreads the uv across the WHOLE cell, so the two-tone cube's blue
+# and green halves land in near-equal counts (measured ~1.01:1); a broken
+# remap collapses sampling onto one clamped cell column and skews the pair
+# (~4.5:1 green-ward). The 2x band separates the regimes with margin.
+assert blue * 2 >= green and green * 2 >= blue, \
+    "CV: uv-half balance skewed (%d vs %d - remap inert? the T3 mutation shape)" % (blue, green)
+PYEOF
+CVP_RC=$?
+set -e
+[ "$CVP_RC" = "0" ] || { echo "FAIL: scenario CV pixel probe"; exit 1; }
+# CV1 control: the empty scene carries ZERO textured pixels.
+cat > "$WORK/cv1.script" <<'EOF'
+new
+EOF
+mkdir -p "$WORK/runCV1"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cv1.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCV1" "$APP" > "$WORK/cv1.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cv1.out" || { echo "FAIL: scenario CV1 not green"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+data = open(work + "/runCV1/scene_editor.bmp", 'rb').read()
+off = struct.unpack('<I', data[10:14])[0]
+w = struct.unpack('<i', data[18:22])[0]
+h = struct.unpack('<i', data[22:26])[0]
+row = (w * 3 + 3) // 4 * 4
+n = 0
+for y in range(28, 316):
+    base = off + (h - 1 - y) * row
+    for x in range(644, 952):
+        i = base + x * 3
+        b, g, r = data[i], data[i + 1], data[i + 2]
+        if (g == 0 and b == 0 and r > 0) or (r == 0 and b == 0 and g > 0) or (r == 0 and g == 0 and b > 0):
+            n += 1
+assert n == 0, "CV control: empty scene shows textured pixels (%d - probe leaking chrome?)" % n
+print("cv control ok (empty scene: zero textured pixels)")
+PYEOF
+CVC_RC=$?
+set -e
+[ "$CVC_RC" = "0" ] || { echo "FAIL: scenario CV control probe"; exit 1; }
+# Determinism: the CV0 rerun's BMP is byte-identical.
+mkdir -p "$WORK/runCV0b"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cv0.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCV0b" "$APP" > "$WORK/cv0b.out" 2>&1
+cmp "$WORK/runCV0/scene_editor.bmp" "$WORK/runCV0b/scene_editor.bmp" || { echo "FAIL: scenario CV BMP not deterministic across runs"; exit 1; }
+# CV2 undo fidelity: the import replaces the doc undoably; the saved JSON
+# witnesses the replace/restore exactly (the scenario F pattern extended
+# to the textured fixture).
+cat > "$WORK/cv2.script" <<EOF
+new
+add SeedNode _ 0 0 0
+importglb $WORK/cv_fixture.glb
+save SCENE_CV1
+undo
+save SCENE_CV2
+EOF
+sed -i '' "s|SCENE_CV1|$WORK/cv1.json|" "$WORK/cv2.script" 2>/dev/null || sed -i "s|SCENE_CV1|$WORK/cv1.json|" "$WORK/cv2.script"
+sed -i '' "s|SCENE_CV2|$WORK/cv2.json|" "$WORK/cv2.script" 2>/dev/null || sed -i "s|SCENE_CV2|$WORK/cv2.json|" "$WORK/cv2.script"
+mkdir -p "$WORK/runCV2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cv2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCV2" "$APP" > "$WORK/cv2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cv2.out" || { echo "FAIL: scenario CV2 not green"; tail -5 "$WORK/cv2.out"; exit 1; }
+grep -q '"name":"RedBox"' "$WORK/cv1.json" || { echo "FAIL: CV imported node missing from save"; exit 1; }
+if grep -q '"name":"SeedNode"' "$WORK/cv1.json"; then echo "FAIL: CV replace-doc kept the old node"; exit 1; fi
+grep -q '"name":"SeedNode"' "$WORK/cv2.json" || { echo "FAIL: CV import undo did not restore the prior doc"; exit 1; }
+if grep -q '"name":"RedBox"' "$WORK/cv2.json"; then echo "FAIL: CV import undo kept imported nodes"; exit 1; fi
+# CV3 neutrality: an UNTEXTURED import emits NO tex marker (the gate fires
+# only on real texture payloads - the existing scenarios' stdout stays
+# exactly as before).
+GLB_HIER="experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_HIER" || { echo "FAIL: $GLB_HIER missing"; exit 1; }
+cat > "$WORK/cv3.script" <<EOF
+new
+importglb $PWD/$GLB_HIER
+EOF
+mkdir -p "$WORK/runCV3"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cv3.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCV3" "$APP" > "$WORK/cv3.out" 2>&1
+grep -q "^\[se\] imported glb" "$WORK/cv3.out" || { echo "FAIL: CV3 hierarchy import"; tail -5 "$WORK/cv3.out"; exit 1; }
+if grep -q "import tex" "$WORK/cv3.out"; then echo "FAIL: CV3 untextured import emitted a tex marker"; exit 1; fi
+grep -q "^\[se\] checks green" "$WORK/cv3.out" || { echo "FAIL: scenario CV3 not green"; tail -5 "$WORK/cv3.out"; exit 1; }
+echo "scenario CV green (editor x import textured preview: the import leg's decoded textures ride the session atlas state into rplan_rasterize_tex - fixture regeneration deterministic, pack markers pinned, red/blue/green/gray pixel classes proven in the preview pane (the two-tone cube's BOTH halves = the remap load-bearing witness), empty-scene control clean, BMP deterministic, undoable replace JSON-exact, untextured imports marker-neutral)"

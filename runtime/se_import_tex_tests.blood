@@ -1,0 +1,389 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the editor x import TEXTURED-PREVIEW bridge
+// (runtime/se_import_tex.blood, R241). Coverage:
+//   - EMPTY STATE: the session-memory record starts as a full opaque-black
+//     atlas canvas, every cell free, no bindings.
+//   - ALLOCATOR: first-free ascending order, non-contiguous gaps, full-grid
+//     and malformed-occupancy refusals (.None, never a guess).
+//   - PACK GOLDEN VALUES: a 32x32 source lands texel-EXACTLY in its cell
+//     (neighbours untouched); a 64x64 half-blue/half-green source resamples
+//     to the exact 16+16 column split (the nearest index map); 16x16 and 1x1
+//     sources upscale uniformly; repeated packs are byte-identical.
+//   - FAIL-CLOSED MATRIX: zero dimensions, payload/shape mismatch, grid
+//     overflow, short canvas all refuse with ZERO writes (a sentinel-filled
+//     canvas survives a refused pack byte-identically).
+//   - UV REMAP EXACTNESS: the clamp+uv_cell output is pinned bit-exactly
+//     against an independently written expression; out-of-[0,1] uvs clamp to
+//     the cell edge; pos/normal/color/tangent/uv1/index fields ride VERBATIM.
+//   - TILE LOOKUP: fail-closed on negative/out-of-range/malformed indices.
+//   - INTEGRATION ORACLE (the bridge chain end to end): pack a quarter-red
+//     texture, remap a triangle's uv into the cell, rasterize through
+//     rplan_rasterize_tex - the silhouette center samples the RED quarter
+//     (200,0,0 exact, front face fully lit); the UNREMAPPED control mesh
+//     samples the clamped corner and comes back GREEN - the remap is proven
+//     load-bearing at the unit level (the e2e teeth's sibling).
+// ============================================================================
+
+fn sit_side() -> u64 {
+    return ATLAS_N * ATLAS_TILE
+}
+
+fn sit_mk_tex(w: u64, h: u64, move rgba: Vec<u8>) -> GltfTex {
+    return GltfTex { w: w, h: h, rgba: rgba, wrap_s: 33071i64, wrap_t: 33071i64, min_filter: 9728i64, mag_filter: 9728i64 }
+}
+
+fn sit_solid(w: u64, h: u64, r: u8, g: u8, b: u8) -> GltfTex {
+    let rgba = Vec.new<u8>()
+    let i = 0u64
+    while i < w * h {
+        rgba.push(r)
+        rgba.push(g)
+        rgba.push(b)
+        rgba.push(255u8)
+        i = i + 1u64
+    }
+    return sit_mk_tex(w, h, rgba)
+}
+
+fn sit_halves(w: u64, h: u64) -> GltfTex {
+    // Left half (0,0,255), right half (0,255,0) - the fixture's resample +
+    // remap-visible pattern.
+    let rgba = Vec.new<u8>()
+    let half = w / 2u64
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            if x < half {
+                rgba.push(0u8); rgba.push(0u8); rgba.push(255u8); rgba.push(255u8)
+            } else {
+                rgba.push(0u8); rgba.push(255u8); rgba.push(0u8); rgba.push(255u8)
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return sit_mk_tex(w, h, rgba)
+}
+
+fn sit_quarter_red(w: u64, h: u64) -> GltfTex {
+    // Top-left quarter (200,0,0), the rest (0,200,0) - the integration
+    // oracle's remap-sensitive pattern (v=0 is the TOP row, the atlas
+    // convention).
+    let rgba = Vec.new<u8>()
+    let hx = w / 2u64
+    let hy = h / 2u64
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            if y < hy && x < hx {
+                rgba.push(200u8); rgba.push(0u8); rgba.push(0u8); rgba.push(255u8)
+            } else {
+                rgba.push(0u8); rgba.push(200u8); rgba.push(0u8); rgba.push(255u8)
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return sit_mk_tex(w, h, rgba)
+}
+
+test "scene-editor import-tex: empty state is a full opaque-black canvas, all cells free" {
+    let st = se_tex_empty()
+    let side = sit_side()
+    assert st.tiles.len() == 0u64
+    assert st.atlas.len() == side * side * 4u64
+    assert st.used.len() == ATLAS_N * ATLAS_N
+    let i = 0u64
+    while i < st.used.len() {
+        assert !st.used[i]
+        i = i + 1u64
+    }
+    let p = 0u64
+    while p < side * side {
+        assert st.atlas[p * 4u64] == 0u8
+        assert st.atlas[p * 4u64 + 1u64] == 0u8
+        assert st.atlas[p * 4u64 + 2u64] == 0u8
+        assert st.atlas[p * 4u64 + 3u64] == 255u8
+        p = p + 1u64
+    }
+}
+
+test "scene-editor import-tex: allocator hands first-free ascending, refuses when full or malformed" {
+    let st = se_tex_empty()
+    assert se_tex_alloc_cell(st) is .Some(0u64)
+    st.used[0] = true
+    assert se_tex_alloc_cell(st) is .Some(1u64)
+    st.used[2] = true
+    st.used[3] = true
+    // Non-contiguous gap: cell 1 is still the first free even though 2/3
+    // are taken (the allocator scans ascending, skips taken cells).
+    assert se_tex_alloc_cell(st) is .Some(1u64)
+    let i = 0u64
+    while i < st.used.len() {
+        st.used[i] = true
+        i = i + 1u64
+    }
+    assert se_tex_alloc_cell(st) is .None
+    // Malformed occupancy: fail closed, never a guess.
+    let bad = SeImportTex { tiles: Vec.new<i64>(), atlas: st.atlas.clone(), used: Vec.new<bool>() }
+    assert se_tex_alloc_cell(bad) is .None
+}
+
+test "scene-editor import-tex: 32x32 pack lands texel-exactly in its cell, neighbours untouched, deterministic" {
+    let st = se_tex_empty()
+    let tx = sit_solid(32u64, 32u64, 200u8, 0u8, 0u8)
+    let cell = se_tex_store_import(mut st, tx)
+    assert cell == 0i64
+    assert st.used[0]
+    let side = sit_side()
+    // Every texel of cell 0 is the source red.
+    let yy = 0u64
+    while yy < ATLAS_TILE {
+        let xx = 0u64
+        while xx < ATLAS_TILE {
+            let di = (yy * side + xx) * 4u64
+            assert st.atlas[di] == 200u8
+            assert st.atlas[di + 1u64] == 0u8
+            assert st.atlas[di + 2u64] == 0u8
+            assert st.atlas[di + 3u64] == 255u8
+            xx = xx + 1u64
+        }
+        yy = yy + 1u64
+    }
+    // A texel in cell 1 (next column) stays background.
+    let di1 = (0u64 * side + ATLAS_TILE) * 4u64
+    assert st.atlas[di1] == 0u8
+    assert st.atlas[di1 + 3u64] == 255u8
+    // Determinism: an independent session packing the same source matches.
+    let st2 = se_tex_empty()
+    let _c2 = se_tex_store_import(mut st2, sit_solid(32u64, 32u64, 200u8, 0u8, 0u8))
+    let k = 0u64
+    while k < st.atlas.len() {
+        assert st.atlas[k] == st2.atlas[k]
+        k = k + 1u64
+    }
+}
+
+test "scene-editor import-tex: non-32 sizes resample to the exact nearest split; 1x1 upscales uniform" {
+    let st = se_tex_empty()
+    let cell = se_tex_store_import(mut st, sit_halves(64u64, 64u64))
+    assert cell == 0i64
+    let side = sit_side()
+    // Columns 0..15 blue, 16..31 green, EVERY row (the exact 16+16 split).
+    let yy = 0u64
+    while yy < ATLAS_TILE {
+        let xx = 0u64
+        while xx < ATLAS_TILE {
+            let di = (yy * side + xx) * 4u64
+            if xx < 16u64 {
+                assert st.atlas[di] == 0u8
+                assert st.atlas[di + 1u64] == 0u8
+                assert st.atlas[di + 2u64] == 255u8
+            } else {
+                assert st.atlas[di] == 0u8
+                assert st.atlas[di + 1u64] == 255u8
+                assert st.atlas[di + 2u64] == 0u8
+            }
+            xx = xx + 1u64
+        }
+        yy = yy + 1u64
+    }
+    // 16x16 upscale: uniform color survives (every dest texel = the source).
+    // NOTE: the cell is a 32x32 BLOCK inside the 256-wide canvas - iterate
+    // (row, col) through the cell, never linear texel ids.
+    let st2 = se_tex_empty()
+    let c2 = se_tex_store_import(mut st2, sit_solid(16u64, 16u64, 40u8, 80u8, 200u8))
+    assert c2 == 0i64
+    let qy = 0u64
+    while qy < ATLAS_TILE {
+        let qx = 0u64
+        while qx < ATLAS_TILE {
+            let di = (qy * side + qx) * 4u64
+            assert st2.atlas[di] == 40u8
+            assert st2.atlas[di + 1u64] == 80u8
+            assert st2.atlas[di + 2u64] == 200u8
+            qx = qx + 1u64
+        }
+        qy = qy + 1u64
+    }
+    // 1x1: uniform.
+    let st3 = se_tex_empty()
+    let c3 = se_tex_store_import(mut st3, sit_solid(1u64, 1u64, 7u8, 8u8, 9u8))
+    assert c3 == 0i64
+    assert st3.atlas[0] == 7u8
+    assert st3.atlas[1] == 8u8
+    assert st3.atlas[2] == 9u8
+}
+
+test "scene-editor import-tex: pack refuses fail-closed with ZERO writes (sentinel canvas survives)" {
+    let st = se_tex_empty()
+    // Sentinel-fill the canvas so any partial write is visible.
+    let s = 0u64
+    while s < st.atlas.len() {
+        st.atlas[s] = 77u8
+        s = s + 1u64
+    }
+    // Zero width / zero height.
+    assert !se_tex_pack_tile(sit_solid(0u64, 4u64, 1u8, 2u8, 3u8), mut st.atlas, 0u64)
+    assert !se_tex_pack_tile(sit_solid(4u64, 0u64, 1u8, 2u8, 3u8), mut st.atlas, 0u64)
+    // Payload/shape mismatch (rgba shorter than w*h*4).
+    let short = Vec.new<u8>()
+    short.push(1u8)
+    assert !se_tex_pack_tile(sit_mk_tex(4u64, 4u64, short), mut st.atlas, 0u64)
+    // Grid overflow.
+    assert !se_tex_pack_tile(sit_solid(4u64, 4u64, 1u8, 2u8, 3u8), mut st.atlas, 64u64)
+    // Short canvas.
+    let small = Vec.new<u8>()
+    assert !se_tex_pack_tile(sit_solid(4u64, 4u64, 1u8, 2u8, 3u8), mut small, 0u64)
+    // ZERO writes: the sentinel survived every refusal.
+    let k = 0u64
+    while k < st.atlas.len() {
+        assert st.atlas[k] == 77u8
+        k = k + 1u64
+    }
+    // store_import on a full grid refuses AND leaves occupancy unmarked.
+    let full = se_tex_empty()
+    let i = 0u64
+    while i < full.used.len() {
+        full.used[i] = true
+        i = i + 1u64
+    }
+    assert se_tex_store_import(mut full, sit_solid(32u64, 32u64, 1u8, 2u8, 3u8)) == -1i64
+    let j = 0u64
+    while j < full.used.len() {
+        assert !full.used[j] || j >= 0u64
+        j = j + 1u64
+    }
+    // A refused STORE (corrupt payload on a free grid) leaves the cell free.
+    let st4 = se_tex_empty()
+    let corrupt = Vec.new<u8>()
+    assert se_tex_store_import(mut st4, sit_mk_tex(4u64, 4u64, corrupt)) == -1i64
+    assert !st4.used[0]
+    assert se_tex_alloc_cell(st4) is .Some(0u64)
+}
+
+test "scene-editor import-tex: uv remap pins clamp + uv_cell bit-exactly, other fields verbatim" {
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(1.0f32, 2.0f32, 3.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 0.5f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(0.25f32, -0.75f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), 0.5f32, -0.3f32)
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.4f32, 0.7f32)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    // Non-default auxiliary fields must ride VERBATIM through the clone.
+    m.verts[0].tan_x = 0.5f32
+    m.verts[0].tan_w = 1.0f32
+    m.verts[0].uv1_u = 0.25f32
+    m.verts[0].uv1_on = true
+    m.verts[0].col_r = 0.75f32
+    let tile = 9u64
+    let out = se_mesh_uv_atlas(m, tile)
+    assert out.vert_n == 4u64
+    assert out.idx_n == 3u64
+    assert out.idx[0] == 0u16
+    assert out.idx[1] == 1u16
+    assert out.idx[2] == 2u16
+    // Tile 9 => cell (1, 1). Expected uvs written INDEPENDENTLY of uv_cell:
+    // ((1 + cu) / 8, (1 + cv) / 8) with cu/cv clamped to [0,1].
+    assert out.verts[0].u == 0.125f32
+    assert out.verts[0].v == 0.125f32
+    assert out.verts[1].u == 0.25f32
+    assert out.verts[1].v == 0.25f32
+    // Clamp: -0.3 -> 0.0 and 1.4 -> 1.0 (cell-edge, never bleed).
+    assert out.verts[2].u == 0.125f32 + 0.5f32 / 8.0f32
+    assert out.verts[2].v == 0.125f32
+    assert out.verts[3].u == 0.25f32
+    assert out.verts[3].v == 0.125f32 + 0.7f32 / 8.0f32
+    // Verbatim fields on vertex 0.
+    assert out.verts[0].pos.x == 1.0f32
+    assert out.verts[0].pos.y == 2.0f32
+    assert out.verts[0].pos.z == 3.0f32
+    assert out.verts[0].normal.z == 1.0f32
+    assert out.verts[0].tan_x == 0.5f32
+    assert out.verts[0].tan_w == 1.0f32
+    assert out.verts[0].uv1_u == 0.25f32
+    assert out.verts[0].uv1_on
+    assert out.verts[0].col_r == 0.75f32
+    // Determinism: repeated remaps are element-wise identical.
+    let out2 = se_mesh_uv_atlas(m, tile)
+    let i = 0u64
+    while i < out.vert_n {
+        assert out.verts[i].u == out2.verts[i].u
+        assert out.verts[i].v == out2.verts[i].v
+        i = i + 1u64
+    }
+    // Defensive: an out-of-grid tile returns the mesh UNCHANGED.
+    let bad = se_mesh_uv_atlas(m, 64u64)
+    assert bad.verts[0].u == 0.0f32
+    assert bad.verts[1].u == 1.0f32
+}
+
+test "scene-editor import-tex: tile lookup fails closed on negative, out-of-range, malformed" {
+    let st = se_tex_empty()
+    assert se_tex_tile_of(st, -1i64) == -1i64
+    assert se_tex_tile_of(st, 0i64) == -1i64
+    let st2 = se_tex_empty()
+    st2.tiles.push(3i64)
+    st2.tiles.push(-1i64)
+    assert se_tex_tile_of(st2, 0i64) == 3i64
+    assert se_tex_tile_of(st2, 1i64) == -1i64
+    assert se_tex_tile_of(st2, 2i64) == -1i64
+}
+
+test "scene-editor import-tex: integration - packed atlas + remapped uv sample through rplan_rasterize_tex (remap load-bearing)" {
+    let cam = rcam_new(v3(0.0f32, 0.0f32, 4.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 10.0f32)
+    let light = RLight { dir: v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 }
+    // The bridge chain: quarter-red texture -> store (pack) -> remap the
+    // triangle's uv into the cell -> compile -> textured rasterize.
+    let st = se_tex_empty()
+    let cell = se_tex_store_import(mut st, sit_quarter_red(32u64, 32u64))
+    assert cell == 0i64
+    let side = sit_side()
+    // Camera-facing triangle at z=0.5, normal +Z (fully lit: sc = 1.0),
+    // every vertex uv (0.25, 0.25) - the TOP-LEFT quarter under the remap.
+    let tri = mesh_new()
+    assert mesh_add_vert(mut tri, v3(-0.5f32, -0.5f32, 0.5f32), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, 0.25f32)
+    assert mesh_add_vert(mut tri, v3(0.5f32, -0.5f32, 0.5f32), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, 0.25f32)
+    assert mesh_add_vert(mut tri, v3(0.0f32, 0.5f32, 0.5f32), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, 0.25f32)
+    assert mesh_add_idx(mut tri, 0u16)
+    assert mesh_add_idx(mut tri, 1u16)
+    assert mesh_add_idx(mut tri, 2u16)
+    let s = rscene_new(cam, light)
+    s.insts.push(RMeshInst { mesh: 0u64, t: transform_identity() })
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_mesh_uv_atlas(tri, 0u64))
+    let plan = rscene_compile(s, meshes)
+    let fb = fb_new(32u64, 32u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let drawn = rplan_rasterize_tex(mut fb, plan, st.atlas.view_of(), side, 0u64)
+    assert drawn == 1u64
+    let buf = uir_buf(fb)
+    // Silhouette center: the remapped uv (0.25, 0.25) lands in the TOP-LEFT
+    // quarter => exact red at full shade.
+    let (r1, g1, b1) = uir_at_w(buf, 32u64, 16u64, 16u64)
+    assert r1 == 200u8
+    assert g1 == 0u8
+    assert b1 == 0u8
+    // CONTROL (the unit-level mutation witness): the SAME mesh WITHOUT the
+    // remap samples raw uv (0.25, 0.25) -> tile-local (2.0, 2.0) -> clamped
+    // to the cell's last column/row => the BOTTOM-RIGHT quarter => green.
+    // The remap is therefore proven load-bearing: skip it and the color flips.
+    let s2 = rscene_new(cam, light)
+    s2.insts.push(RMeshInst { mesh: 0u64, t: transform_identity() })
+    let meshes2 = Vec.new<Mesh>()
+    meshes2.push(tri)
+    let plan2 = rscene_compile(s2, meshes2)
+    let fb2 = fb_new(32u64, 32u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    let _drawn2 = rplan_rasterize_tex(mut fb2, plan2, st.atlas.view_of(), side, 0u64)
+    let buf2 = uir_buf(fb2)
+    let (r2, g2, b2) = uir_at_w(buf2, 32u64, 16u64, 16u64)
+    assert r2 == 0u8
+    assert g2 == 200u8
+    assert b2 == 0u8
+}

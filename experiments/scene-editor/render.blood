@@ -986,37 +986,118 @@ fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
 /// picker unprojects against (se_pick_node_pan rides the SAME builder), so
 /// pick and paint can never diverge under pan; cp (0,0) reproduces the
 /// pre-part-28 se_preview_cam EXACTLY (byte-neutral short-circuit).
-fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>, lay: niubee.runtime.SeLayout, cp: SeCamPan) {
+fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>, tex: niubee.runtime.SeImportTex, lay: niubee.runtime.SeLayout, cp: SeCamPan) {
     niubee.runtime.fb_fill_rect(mut fb, lay.prev_x, lay.prev_y, lay.prev_w, lay.prev_h, 12u8, 13u8, 18u8)
+    // Editor x import gate (R241, the textured-preview slice): does ANY
+    // mesh-bound node carry a texture-cell binding? With NONE, the legacy
+    // flat path below runs VERBATIM - every pre-slice scene (no imported
+    // texture anywhere) stays byte-identical (the neutrality contract, the
+    // pan/gate short-circuit precedent). With at least one, the grouped
+    // textured path takes over: the untextured group paints first through
+    // the flat kernel, then one pass per occupied atlas cell ascending
+    // through rplan_rasterize_tex (the R236 resurvey's ready bridge) with
+    // each mesh's uv remapped into its cell (se_mesh_uv_atlas). Within a
+    // pass the textured kernel's internal z-buffer resolves overlaps;
+    // BETWEEN passes painter's order wins (the documented MVP limit, the
+    // rplan_rasterize first-slice limitation class).
+    let any_tex = false
+    let gi = 0u64
+    while gi < d.nodes.len() {
+        let gn = d.nodes[gi]
+        if gn.mesh >= 0i64 && gn.mesh.to_u64() < meshes.len() {
+            if niubee.runtime.se_tex_tile_of(tex, gn.mesh) >= 0i64 { any_tex = true }
+        }
+        gi = gi + 1u64
+    }
+    let side = niubee.runtime.ATLAS_N * niubee.runtime.ATLAS_TILE
+    if !any_tex || tex.atlas.len() != side * side * 4u64 {
+        // Defensive flat fallback for a malformed canvas (unreachable via
+        // the import leg - se_tex_empty seeds the full canvas and stores
+        // pack into it): degrade to flat rather than sample out of bounds.
+        let cam = niubee.runtime.se_preview_cam_pan(lay, cp.x, cp.y)
+        let s = niubee.runtime.rscene_new(cam, niubee.runtime.RLight { dir: niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 })
+        let used = Vec.new<niubee.runtime.Mesh>()
+        let insts = Vec.new<niubee.runtime.RMeshInst>()
+        let i = 0u64
+        while i < d.nodes.len() {
+            let n = d.nodes[i]
+            if n.mesh >= 0i64 && n.mesh.to_u64() < meshes.len() {
+                // Place the instance at the node's local transform; the mesh
+                // table entry carries geometry only.
+                let q = niubee.runtime.Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
+                let t = niubee.runtime.Transform3D { basis: niubee.runtime.basis_from_quat(q), origin: niubee.runtime.v3(n.px, n.py, n.pz) }
+                insts.push(niubee.runtime.RMeshInst { mesh: used.len(), t: t })
+                used.push(meshes[n.mesh.to_u64()])
+            }
+            i = i + 1u64
+        }
+        if used.len() == 0u64 {
+            se_text(mut fb, "PREVIEW: NO MESH NODES", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + 8u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
+            se_text(mut fb, "IMPORT A GLB OR SET MESH IDX", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + 22u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
+            return
+        }
+        s.insts = insts
+        let plan = niubee.runtime.rscene_compile(s, used)
+        let sub = niubee.runtime.fb_new(lay.prev_w - 8u64, lay.prev_h - 8u64)
+        niubee.runtime.fb_clear(mut sub, 12u8, 13u8, 18u8)
+        let _px = niubee.runtime.rplan_rasterize(mut sub, plan)
+        let _blit = niubee.runtime.fb_blit_region(mut fb, sub, 0u64, 0u64, lay.prev_w - 8u64, lay.prev_h - 8u64, lay.prev_x + 4u64, lay.prev_y + 4u64)
+        se_text(mut fb, "PREVIEW (MESH NODES: ${used.len()})", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + lay.prev_h).to_f32() + 6.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+        return
+    }
+    // ---- Grouped textured path (any_tex AND a full canvas) ----
     let cam = niubee.runtime.se_preview_cam_pan(lay, cp.x, cp.y)
-    let s = niubee.runtime.rscene_new(cam, niubee.runtime.RLight { dir: niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 })
-    let used = Vec.new<niubee.runtime.Mesh>()
-    let insts = Vec.new<niubee.runtime.RMeshInst>()
+    let light = niubee.runtime.RLight { dir: niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 }
+    let sub = niubee.runtime.fb_new(lay.prev_w - 8u64, lay.prev_h - 8u64)
+    niubee.runtime.fb_clear(mut sub, 12u8, 13u8, 18u8)
+    let total = 0u64
+    // Pass A: the untextured mesh nodes (flat kernel - the legacy rasterizer).
+    let su = niubee.runtime.rscene_new(cam, light)
+    let uu = Vec.new<niubee.runtime.Mesh>()
     let i = 0u64
     while i < d.nodes.len() {
         let n = d.nodes[i]
-        if n.mesh >= 0i64 && n.mesh.to_u64() < meshes.len() {
-            // Place the instance at the node's local transform; the mesh
-            // table entry carries geometry only.
+        if n.mesh >= 0i64 && n.mesh.to_u64() < meshes.len() && niubee.runtime.se_tex_tile_of(tex, n.mesh) < 0i64 {
             let q = niubee.runtime.Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
             let t = niubee.runtime.Transform3D { basis: niubee.runtime.basis_from_quat(q), origin: niubee.runtime.v3(n.px, n.py, n.pz) }
-            insts.push(niubee.runtime.RMeshInst { mesh: used.len(), t: t })
-            used.push(meshes[n.mesh.to_u64()])
+            su.insts.push(niubee.runtime.RMeshInst { mesh: uu.len(), t: t })
+            uu.push(meshes[n.mesh.to_u64()])
+            total = total + 1u64
         }
         i = i + 1u64
     }
-    if used.len() == 0u64 {
-        se_text(mut fb, "PREVIEW: NO MESH NODES", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + 8u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
-        se_text(mut fb, "IMPORT A GLB OR SET MESH IDX", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + 22u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
-        return
+    if uu.len() > 0u64 {
+        let plan = niubee.runtime.rscene_compile(su, uu)
+        let _px = niubee.runtime.rplan_rasterize(mut sub, plan)
     }
-    s.insts = insts
-    let plan = niubee.runtime.rscene_compile(s, used)
-    let sub = niubee.runtime.fb_new(lay.prev_w - 8u64, lay.prev_h - 8u64)
-    niubee.runtime.fb_clear(mut sub, 12u8, 13u8, 18u8)
-    let _px = niubee.runtime.rplan_rasterize(mut sub, plan)
+    // Pass B: one pass per atlas cell, ascending (deterministic order; an
+    // empty cell contributes nothing). Each bound mesh is cloned with its
+    // uv clamped + remapped into the cell (se_mesh_uv_atlas - the source
+    // mesh table stays pristine; the clone is per-frame preview memory).
+    let c = 0u64
+    while c < niubee.runtime.ATLAS_N * niubee.runtime.ATLAS_N {
+        let st = niubee.runtime.rscene_new(cam, light)
+        let ut = Vec.new<niubee.runtime.Mesh>()
+        let j = 0u64
+        while j < d.nodes.len() {
+            let n = d.nodes[j]
+            if n.mesh >= 0i64 && n.mesh.to_u64() < meshes.len() && niubee.runtime.se_tex_tile_of(tex, n.mesh) == c.to_i64() {
+                let q = niubee.runtime.Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
+                let t = niubee.runtime.Transform3D { basis: niubee.runtime.basis_from_quat(q), origin: niubee.runtime.v3(n.px, n.py, n.pz) }
+                st.insts.push(niubee.runtime.RMeshInst { mesh: ut.len(), t: t })
+                ut.push(niubee.runtime.se_mesh_uv_atlas(meshes[n.mesh.to_u64()], c))
+                total = total + 1u64
+            }
+            j = j + 1u64
+        }
+        if ut.len() > 0u64 {
+            let plant = niubee.runtime.rscene_compile(st, ut)
+            let _px = niubee.runtime.rplan_rasterize_tex(mut sub, plant, tex.atlas.view_of(), side, c)
+        }
+        c = c + 1u64
+    }
     let _blit = niubee.runtime.fb_blit_region(mut fb, sub, 0u64, 0u64, lay.prev_w - 8u64, lay.prev_h - 8u64, lay.prev_x + 4u64, lay.prev_y + 4u64)
-    se_text(mut fb, "PREVIEW (MESH NODES: ${used.len()})", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + lay.prev_h).to_f32() + 6.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
+    se_text(mut fb, "PREVIEW (MESH NODES: ${total})", (lay.prev_x + 8u64).to_f32(), (lay.prev_y + lay.prev_h).to_f32() + 6.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
 }
 
 /// Stroke one pixel line (Arc D deepening part 17 - the hover highlight's
@@ -2344,7 +2425,7 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// inline buffer edits it; the string/numeric overlay branches gate on its
 /// active flag for mutual exclusion); inactive views paint NOTHING and every
 /// pre-part-40 frame stays byte-identical (the additive-witness contract).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, search: str, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, kval: SeKvalView, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan) -> niubee.runtime.Framebuffer {
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, tex: niubee.runtime.SeImportTex, collapsed: Vec<u64>, search: str, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, kval: SeKvalView, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, tree_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed, search, lay, tree_scroll, hov, dprev)
@@ -2371,7 +2452,7 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     if pv.active {
         se_r_preview_play(mut fb, pv, play_plan, lay)
     } else {
-        se_r_preview(mut fb, d, meshes, lay, cp)
+        se_r_preview(mut fb, d, meshes, tex, lay, cp)
     }
     // Preview-hover highlight (Arc D deepening part 17): painted right after
     // the preview branch - over BOTH the static raster and the mid-play

@@ -1,0 +1,200 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Editor x import integration - the TEXTURED-PREVIEW bridge (R241, the
+// editor x import arc's first slice): the machinery that carries an import's
+// decoded textures into the scene editor's preview pane through the EXISTING
+// textured rasterizer (rplan_rasterize_tex, render_comp.blood) - the R236
+// resurvey's "ready bridge" (docs/design-spec-mesh-collision-r236.md section
+// 0.1 item 2: the editor's import leg consumed ONLY nodes + raw geometry and
+// the preview rasterizer was untextured; gltf_import already parses/exposes
+// materials + textures, the gap was the EDITOR consuming them).
+//
+// PURE Blood, zero deps beyond the core 3D math + Mesh record + GltfTex +
+// the atlas constants/helpers (uv_cell, ATLAS_N, ATLAS_TILE), wasip1-friendly,
+// deterministic (integer/pixel math only - no clock, no RNG, no host; the
+// trimesh_collider/ktx2_decode precedent).
+//
+// RECORD SHAPE - SeImportTex is EDITOR SESSION MEMORY (the clipboard
+// precedent, scene_editor.blood EditorSession.clip): NOT undoable history
+// (the history snapshots carry the doc only), NOT persisted (se_save_text
+// serializes the doc; the mesh table itself is equally session-only). The
+// undo-safety comes from the KEYING instead:
+//   - `tiles` is PARALLEL TO THE EDITOR MESH TABLE (one i64 per appended
+//     mesh record, -1 = no texture). The mesh table is APPEND-ONLY (the
+//     import leg pushes at an offset and never truncates), so a tile binding
+//     never goes stale under undo/redo: an undone doc's node.mesh indices
+//     resolve to the SAME entries they always did, carrying their ORIGINAL
+//     bindings.
+//   - `atlas` cells are ASSIGN-ONCE (the allocator hands out the first FREE
+//     cell and marks it used ONLY on a successful pack), so a second import
+//     ACCUMULATES into free cells instead of overwriting the first import's
+//     cells - prior bindings keep resolving to their own art.
+//
+// DOCUMENTED MVP LIMITS (each a deliberate bound, not an oversight):
+//   1. TILE RESOLUTION: the engine's shared atlas layout is FIXED (8x8 cells
+//      of 32px = 256x256, atlas.blood); imported textures of any other size
+//      are NEAREST-RESAMPLED into one cell (se_tex_pack_tile). A 32x32 source
+//      copies texel-exactly (the resample index math degenerates to identity);
+//      larger sources lose detail, smaller ones upscale. Per-texture sampler
+//      enums/mipmaps do NOT ride this path (the CPU preview samples level 0
+//      nearest - the sw3d/host lanes own the full sampler story).
+//   2. CAPACITY: ATLAS_N * ATLAS_N = 64 cells per session; a texture past the
+//      cap (or a corrupt payload) stores as -1 (fail-closed, reported by the
+//      caller) and its meshes stay on the flat path.
+//   3. UV DOMAIN: glTF TEXCOORD_0 values outside [0,1] (tiling) CLAMP to the
+//      cell edge (se_mesh_uv_atlas) - tiling is not expressed in the editor
+//      preview; the clamp also keeps every remapped uv inside its cell so the
+//      rasterizer's tile-local recovery can never bleed into a neighbour.
+//   4. GROUP ORDER: the preview paints the untextured group first, then one
+//      pass per occupied cell ascending; WITHIN a pass the textured kernel's
+//      internal z-buffer resolves overlaps, BETWEEN passes painter's order
+//      wins (the rplan_rasterize first-slice limitation class, documented).
+// ============================================================================
+
+/// One editor-session texture state (see the module header for the
+/// session-memory + undo-safety contract). All three fields move together:
+/// the import leg pushes ONE tiles entry per appended mesh record and packs
+/// each import texture into ONE freshly allocated atlas cell.
+pub struct SeImportTex {
+    /// Parallel to the editor mesh table: tiles[mesh_idx] is the atlas cell
+    /// the mesh's material baseColorTexture resolved to, -1 = none (no
+    /// material, no baseColorTexture, or a fail-closed store). Bounds are
+    /// the CALLER's invariant (parallel append); readers go through
+    /// se_tex_tile_of, which fails closed on any mismatch.
+    pub tiles: Vec<i64>
+    /// The shared-layout atlas canvas: ATLAS_N*ATLAS_TILE square, RGBA8,
+    /// row-major top row first (the atlas.blood convention). Untouched cells
+    /// stay opaque black (0,0,0,255 - the atlas_pack_rgba background).
+    pub atlas: Vec<u8>
+    /// Cell occupancy, len ATLAS_N*ATLAS_N, parallel to the cell id grid
+    /// (cell c = row c/ATLAS_N, col c%ATLAS_N). used[c] flips true ONLY when
+    /// se_tex_pack_tile stored into cell c successfully (a refused store
+    /// leaves the cell free - retryable, never half-marked).
+    pub used: Vec<bool>
+}
+
+/// The empty state: a full opaque-black atlas canvas, every cell free, no
+/// tile bindings. Cheap enough to build once per session (the clipboard's
+/// se_clip_empty precedent).
+pub fn se_tex_empty() -> SeImportTex {
+    let side = ATLAS_N * ATLAS_TILE
+    let atlas = Vec.new<u8>()
+    let ai = 0u64
+    while ai < side * side {
+        atlas.push(0u8)
+        atlas.push(0u8)
+        atlas.push(0u8)
+        atlas.push(255u8)
+        ai = ai + 1u64
+    }
+    let used = Vec.new<bool>()
+    let ui = 0u64
+    while ui < ATLAS_N * ATLAS_N {
+        used.push(false)
+        ui = ui + 1u64
+    }
+    return SeImportTex { tiles: Vec.new<i64>(), atlas: atlas, used: used }
+}
+
+/// First FREE cell in ascending id order; .None when every cell is taken
+/// (or the occupancy vector is malformed - fail-closed, never a guess).
+pub fn se_tex_alloc_cell(t: SeImportTex) -> Option<u64> {
+    if t.used.len() != ATLAS_N * ATLAS_N { return .None }
+    let i = 0u64
+    while i < t.used.len() {
+        if !t.used[i] { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Nearest-resample one imported texture into atlas cell `tile` of `out`.
+///
+/// The resample is pure integer math (dst texel (dx,dy) reads src texel
+/// (dx*src_w/ATLAS_TILE, dy*src_h/ATLAS_TILE), floor-divide): a 32x32 source
+/// degenerates to an EXACT texel copy (the identity index map), any other
+/// size maps onto the fixed ATLAS_TILE x ATLAS_TILE cell deterministically
+/// (same input -> same bytes, across runs and platforms).
+///
+/// FAIL-CLOSED (false + ZERO writes on any refusal - the house discipline):
+///   - tile >= ATLAS_N*ATLAS_N (grid overflow);
+///   - src w or h == 0, or rgba.len() != w*h*4 (payload/shape mismatch);
+///   - out.len() != (ATLAS_N*ATLAS_TILE)^2 * 4 (canvas not the full atlas).
+/// Alpha rides verbatim (the CPU preview's fb_set_pixel ignores it; the
+/// record keeps it faithful for future consumers).
+pub fn se_tex_pack_tile(tex: GltfTex, mut out: Vec<u8>, tile: u64) -> bool {
+    let side = ATLAS_N * ATLAS_TILE
+    if tile >= ATLAS_N * ATLAS_N { return false }
+    if tex.w == 0u64 || tex.h == 0u64 { return false }
+    if tex.rgba.len() != tex.w * tex.h * 4u64 { return false }
+    if out.len() != side * side * 4u64 { return false }
+    let tx = (tile % ATLAS_N) * ATLAS_TILE
+    let ty = (tile / ATLAS_N) * ATLAS_TILE
+    let dy = 0u64
+    while dy < ATLAS_TILE {
+        let sy = dy * tex.h / ATLAS_TILE
+        let dx = 0u64
+        while dx < ATLAS_TILE {
+            let sx = dx * tex.w / ATLAS_TILE
+            let si = (sy * tex.w + sx) * 4u64
+            let di = ((ty + dy) * side + tx + dx) * 4u64
+            out[di] = tex.rgba[si]
+            out[di + 1u64] = tex.rgba[si + 1u64]
+            out[di + 2u64] = tex.rgba[si + 2u64]
+            out[di + 3u64] = tex.rgba[si + 3u64]
+            dx = dx + 1u64
+        }
+        dy = dy + 1u64
+    }
+    return true
+}
+
+/// Store one imported texture into the first free cell (alloc + pack + mark,
+/// atomically fail-closed). Returns the cell id, or -1 when no cell is free
+/// or the payload refuses. A refused store leaves `used` UNMARKED (the cell
+/// stays free - a later import may reuse it) and `atlas` untouched.
+pub fn se_tex_store_import(mut t: SeImportTex, tex: GltfTex) -> i64 {
+    if se_tex_alloc_cell(t) is .Some(c) {
+        if se_tex_pack_tile(tex, mut t.atlas, c) {
+            t.used[c] = true
+            return c.to_i64()
+        }
+    }
+    return -1i64
+}
+
+/// Clone one mesh with its UVs remapped into atlas cell `tile`: every vertex
+/// uv clamps to [0,1] (the documented tiling limit) and lands on the cell via
+/// uv_cell - the EXACT inverse of rplan_fill_tri_tex's tile-local recovery
+/// (lu = u' * ATLAS_N - cell_x recovers the clamped uv bit-for-bit), so the
+/// textured rasterizer samples this mesh's own cell and never bleeds into a
+/// neighbour. Every OTHER vertex field (pos/normal/color/tangent/uv1) rides
+/// VERBATIM (Mesh is Copy; the clone touches u/v only), and vert_n/idx_n/idx
+/// carry over unchanged. A tile >= the grid returns the mesh UNCHANGED
+/// (defensive fail-safe; callers bind tiles from the allocator, which cannot
+/// produce one).
+pub fn se_mesh_uv_atlas(m: Mesh, tile: u64) -> Mesh {
+    if tile >= ATLAS_N * ATLAS_N { return m }
+    let out = m
+    let i = 0u64
+    while i < m.vert_n {
+        let cu = if m.verts[i].u < 0.0f32 { 0.0f32 } else { if m.verts[i].u > 1.0f32 { 1.0f32 } else { m.verts[i].u } }
+        let cv = if m.verts[i].v < 0.0f32 { 0.0f32 } else { if m.verts[i].v > 1.0f32 { 1.0f32 } else { m.verts[i].v } }
+        let (ru, rv) = uv_cell(tile, cu, cv)
+        out.verts[i].u = ru
+        out.verts[i].v = rv
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Fail-closed tile lookup for a mesh-table index: negative, out-of-range,
+/// or a malformed tiles vector all yield -1 (flat path) - the preview's
+/// gate and grouping read THROUGH this one function, so a short/absent
+/// binding can never panic or misroute a draw.
+pub fn se_tex_tile_of(t: SeImportTex, mesh_idx: i64) -> i64 {
+    if mesh_idx < 0i64 { return -1i64 }
+    if mesh_idx.to_u64() >= t.tiles.len() { return -1i64 }
+    return t.tiles[mesh_idx.to_u64()]
+}
