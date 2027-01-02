@@ -16265,3 +16265,190 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cr_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK
 cmp "$WORK/CR_CORE.first" "$WORK/runCrCore/CR_CORE" || { echo "FAIL: scenario CR re-run saved a divergent document"; exit 1; }
 cmp "$WORK/runCrCore/scene_editor.bmp" "$WORK/runCrCore2/scene_editor.bmp" || { echo "FAIL: scenario CR BMP not deterministic across runs"; exit 1; }
 echo "scenario CR green (copy/paste clipboard: the Godot Ctrl+C/Ctrl+V convention on TWO converging surfaces - grammar 'copy'/'paste' and the Ctrl+C/Ctrl+V keyboard bindings (distinct ctrl-mod arms beside the bare-c/v anim bindings via the exact-mods matcher) - whole-subtree capture into the session clipboard (read-only, selection frozen), paste under the current selection's parent as an appended block (no survivor shifts), base+first-free-suffix names, internal parents remapped, props duplicated onto the pasted owners, clipboard persisting across cycles + surviving undo, ONE undoable snapshot step (undo byte-exact / redo byte-exact), pasted-root selection, no-selection + empty-clipboard + parse-gate refusals doc-untouched, mid-play reason=playing lock on BOTH ops, accent-move pixel witness (row 1 -> row 4), convergence byte-identical across surfaces, deterministic)"
+# ---------------------------------------------------------------
+# Scenario CS (editor-interactivity increment 4): ALIGN/DISTRIBUTE CHILDREN -
+# the Godot align/distribute convention scoped to the SEQUENTIAL (children)
+# variant. There is no multi-select (single-u64 selection everywhere), so both
+# ops act on the SELECTED node's DIRECT children (se_children) and write
+# POSITION channels only: `alignchildren <axis> <policy>` sets every child to a
+# common coordinate on one axis (five policies: first/min/max/center/average);
+# `distributechildren <axis>` evenly spaces them (stable sort, endpoints keep
+# their EXACT values, middles take ((hi-lo)*i)/(n-1)). ONE undoable snapshot
+# step per operation; selection NEVER moves (existing children edited - the
+# duplicate/paste contrast); position-only scope boundary (rotation/props/anim
+# untouched). KEYBOARD SURFACE is a documented follow-up (the packed act queue
+# carries ONE scalar payload, which cannot express align's axis+policy pair),
+# so the GRAMMAR is the authoritative surface this increment.
+# WITNESSES:
+#   - CORE (cs_core, strict): seed Root/A(1)/B(6)/C(2); select Root;
+#     `alignchildren x center` -> A/B/C all px=3.5 ((1+6)/2); UNDO restores the
+#     pre-doc BYTE-FOR-BYTE and REDO reproduces the aligned doc byte-for-byte
+#     (the SNAP history shape); the final marker pins sel=0 (Root stays selected
+#     - the clamp keeps the valid index across both documents);
+#   - DISTRIBUTE (cs_dist, strict): seed Root/A(0)/B(6)/C(1)/D(5);
+#     `distributechildren x` -> sorted A(0) C(1) D(5) B(6); endpoints A=0/B=6
+#     EXACT, middles C->2 ((6*1)/3) and D->4 ((6*2)/3) - element-wise JSON pins;
+#   - REFUSALS (cs_refuse, non-strict): `alignchildren`/`distributechildren` on
+#     a FRESH session refuse rc=1 (no selection); on a 0-child parent they refuse
+#     rc=1 (<2 children); the parse gates fail closed (bad axis / bad policy /
+#     extra arity -> badline x3); the doc stays byte-identical vs cs_refbase;
+#   - PLAY LOCK (cs_playlock, non-strict): mid-play BOTH ops refuse
+#     reason=playing (the uniformity precedent - the copy/paste clauses); the
+#     whole cycle leaves the doc byte-identical vs cs_base;
+#   - PIXELS (cs_px_*): the reparented hierarchy.glb gives Root TWO mesh
+#     children (Side+Arm); `alignchildren x center` MOVES their meshes, so the
+#     preview BMP DIFFERS from the no-align base (the F idiom's differential),
+#     and the base rerun is BYTE-IDENTICAL (the difference is the align, not
+#     nondeterminism). Plain (meshless) nodes do NOT rasterize (se_r_preview
+#     draws mesh nodes only), which is why the mesh scene is the pixel surface;
+#   - NEUTRALITY: additive by construction - the new opcodes fire ONLY on an
+#     explicit alignchildren/distributechildren trigger (no existing scenario
+#     carries one); every other scenario's frames/docs stay byte-identical;
+#   - DETERMINISM: the cs_core rerun re-saves the document byte-identically AND
+#     the BMP byte-identically (the R166 same-script-rerun discipline).
+# ---------------------------------------------------------------
+GLB_CS="$PWD/experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_CS" || { echo "FAIL: $GLB_CS missing"; exit 1; }
+cs_seed() {
+    cat <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+add B Root 6 0 0
+add C Root 2 0 0
+select 0
+EOF
+}
+{ cs_seed; echo "save @CS_BASE@"; } > "$WORK/cs_base.script"
+{ cs_seed; echo "alignchildren x center"; echo "save @CS_CORE@"; echo "undo"; echo "save @CS_UNDO@"; echo "redo"; echo "save @CS_REDO@"; } > "$WORK/cs_core.script"
+cat > "$WORK/cs_dist.script" <<EOF
+new
+add Root _ 0 0 0
+add A Root 0 0 0
+add B Root 6 0 0
+add C Root 1 0 0
+add D Root 5 0 0
+select 0
+distributechildren x
+save @CS_DIST@
+EOF
+cat > "$WORK/cs_refuse.script" <<EOF
+new
+alignchildren x center
+distributechildren x
+add Root _ 0 0 0
+alignchildren x center
+distributechildren y
+alignchildren q center
+alignchildren x bogus
+distributechildren x extra
+save @CS_REF@
+EOF
+{ echo "new"; echo "add Root _ 0 0 0"; echo "save @CS_REFBASE@"; } > "$WORK/cs_refbase.script"
+{ cs_seed; echo "play"; echo "alignchildren x center"; echo "distributechildren x"; echo "stop"; echo "save @CS_PL@"; } > "$WORK/cs_playlock.script"
+cat > "$WORK/cs_px_base.script" <<EOF
+new
+importglb @GLB@
+select 0
+reparent 1 Root
+save @CS_PXBASE@
+EOF
+cat > "$WORK/cs_px_align.script" <<EOF
+new
+importglb @GLB@
+select 0
+reparent 1 Root
+alignchildren x center
+save @CS_PXALIGN@
+EOF
+# Placeholder substitution (@-delimited tokens are collision-free by
+# construction - no ordering concern). macOS `sed -i ''` with the GNU fallback.
+CS_SED="s|@CS_BASE@|$WORK/runCsBase/CS_BASE|; s|@CS_CORE@|$WORK/runCsCore/CS_CORE|; s|@CS_UNDO@|$WORK/runCsCore/CS_UNDO|; s|@CS_REDO@|$WORK/runCsCore/CS_REDO|; s|@CS_DIST@|$WORK/runCsDist/CS_DIST|; s|@CS_REF@|$WORK/runCsRef/CS_REF|; s|@CS_REFBASE@|$WORK/runCsRefBase/CS_REFBASE|; s|@CS_PL@|$WORK/runCsPlaylock/CS_PL|; s|@CS_PXBASE@|$WORK/runCsPxB1/CS_PXBASE|; s|@CS_PXALIGN@|$WORK/runCsPxA/CS_PXALIGN|; s|@GLB@|$GLB_CS|"
+for f in cs_base cs_core cs_dist cs_refuse cs_refbase cs_playlock cs_px_base cs_px_align; do
+    sed -i '' "$CS_SED" "$WORK/$f.script" 2>/dev/null || sed -i "$CS_SED" "$WORK/$f.script"
+done
+# All run dirs pre-created (the CK idiom): a missing OUT dir makes the app's
+# BMP dump fail with IoError under set -e (silent abort).
+mkdir -p "$WORK/runCsBase" "$WORK/runCsCore" "$WORK/runCsCore2" "$WORK/runCsDist" "$WORK/runCsRef" "$WORK/runCsRefBase" "$WORK/runCsPlaylock" "$WORK/runCsPxB1" "$WORK/runCsPxB2" "$WORK/runCsPxA"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cs_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCsBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/csb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cs_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCsCore" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/csc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cs_dist.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCsDist" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/csd.out" 2>&1
+# The refusal + play-lock runs are NON-STRICT (the J/BC idiom): the refusals and
+# badlines ARE the witnesses; strict mode would fail them by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cs_refuse.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCsRef" "$APP" > "$WORK/csr.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cs_refbase.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCsRefBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/csrcb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cs_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCsPlaylock" "$APP" > "$WORK/cspl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cs_px_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCsPxB1" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cspb1.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cs_px_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCsPxB2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cspb2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cs_px_align.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCsPxA" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cspa.out" 2>&1
+for f in csb csc csd csrcb cspb1 cspb2 cspa csr cspl; do
+    grep -q "^\[se\] checks green" "$WORK/$f.out" || { echo "FAIL: scenario CS $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# --- MARKER WITNESSES ---
+# CORE: 12 ok lines (new + 4 adds + select + align + save + undo + save + redo +
+# save); the final marker pins sel=0 (Root survives the undo/redo clamp).
+OKN=$(grep -c "^\[se\] ok line=" "$WORK/csc.out")
+[ "$OKN" = "12" ] || { echo "FAIL: scenario CS cs_core expected 12 ok lines, got $OKN"; exit 1; }
+grep -q "nodes=4 props=0 valid=true sel=0" "$WORK/csc.out" || { echo "FAIL: scenario CS core final marker missing (sel=0?)"; exit 1; }
+# Align center: A/B/C all px=3.5 ((min+max)/2 of [1,6]); Root stays px=0.
+ALN=$(grep -o '"px":3.5' "$WORK/runCsCore/CS_CORE" | wc -l | tr -d ' ')
+[ "$ALN" = "3" ] || { echo "FAIL: scenario CS align center expected 3 px=3.5, got $ALN"; exit 1; }
+# Undo restores the pre-doc byte-for-byte; redo reproduces the aligned doc.
+cmp "$WORK/runCsCore/CS_UNDO" "$WORK/runCsBase/CS_BASE" || { echo "FAIL: scenario CS undo did not restore byte-exactly"; exit 1; }
+cmp "$WORK/runCsCore/CS_REDO" "$WORK/runCsCore/CS_CORE" || { echo "FAIL: scenario CS redo did not reproduce byte-exactly"; exit 1; }
+# DISTRIBUTE: 9 ok lines; sorted A(0) C(1) D(5) B(6) -> endpoints A=0/B=6 EXACT,
+# middles C->2 ((6*1)/3) and D->4 ((6*2)/3). The moved middles + the kept upper
+# endpoint are the distinctive JSON pins (A=0 collides with Root's px).
+OKND=$(grep -c "^\[se\] ok line=" "$WORK/csd.out")
+[ "$OKND" = "9" ] || { echo "FAIL: scenario CS cs_dist expected 9 ok lines, got $OKND"; exit 1; }
+grep -q "nodes=5 props=0 valid=true sel=0" "$WORK/csd.out" || { echo "FAIL: scenario CS dist marker missing"; exit 1; }
+DPX2=$(grep -o '"px":2.0' "$WORK/runCsDist/CS_DIST" | wc -l | tr -d ' ')
+[ "$DPX2" = "1" ] || { echo "FAIL: scenario CS distribute C px=2.0 expected 1, got $DPX2"; exit 1; }
+DPX4=$(grep -o '"px":4.0' "$WORK/runCsDist/CS_DIST" | wc -l | tr -d ' ')
+[ "$DPX4" = "1" ] || { echo "FAIL: scenario CS distribute D px=4.0 expected 1, got $DPX4"; exit 1; }
+DPX6=$(grep -o '"px":6.0' "$WORK/runCsDist/CS_DIST" | wc -l | tr -d ' ')
+[ "$DPX6" = "1" ] || { echo "FAIL: scenario CS distribute B px=6.0 expected 1, got $DPX6"; exit 1; }
+# REFUSALS: the fresh-session ops (no selection) and the 0-child parent ops
+# (<2 children) refuse rc=1; the three parse-gate forms fail closed as badline;
+# the doc stays byte-identical vs the refusal base.
+grep -q "refused line=1 op=alignchildren rc=1" "$WORK/csr.out" || { echo "FAIL: scenario CS no-selection align refusal missing"; exit 1; }
+grep -q "refused line=2 op=distributechildren rc=1" "$WORK/csr.out" || { echo "FAIL: scenario CS no-selection distribute refusal missing"; exit 1; }
+grep -q "refused line=4 op=alignchildren rc=1" "$WORK/csr.out" || { echo "FAIL: scenario CS <2-children align refusal missing"; exit 1; }
+grep -q "refused line=5 op=distributechildren rc=1" "$WORK/csr.out" || { echo "FAIL: scenario CS <2-children distribute refusal missing"; exit 1; }
+BLN=$(grep -c "badline line=" "$WORK/csr.out")
+[ "$BLN" = "3" ] || { echo "FAIL: scenario CS expected 3 badline forms, got $BLN"; exit 1; }
+cmp "$WORK/runCsRef/CS_REF" "$WORK/runCsRefBase/CS_REFBASE" || { echo "FAIL: scenario CS refusal mutated the doc"; exit 1; }
+# PLAY LOCK: mid-play BOTH ops refuse reason=playing; the cycle leaves the doc
+# byte-identical (play/stop mutate nothing, the refusals mutate nothing).
+grep -q "refused op=alignchildren reason=playing" "$WORK/cspl.out" || { echo "FAIL: scenario CS align play-lock refusal missing"; exit 1; }
+grep -q "refused op=distributechildren reason=playing" "$WORK/cspl.out" || { echo "FAIL: scenario CS distribute play-lock refusal missing"; exit 1; }
+cmp "$WORK/runCsPlaylock/CS_PL" "$WORK/runCsBase/CS_BASE" || { echo "FAIL: scenario CS play cycle mutated the doc"; exit 1; }
+# --- PIXEL WITNESSES (cs_px_*) ---
+# Probe failures must surface the friendly message, not an abrupt set -e abort
+# (the scenario-J capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import sys
+work = sys.argv[1]
+def read(path):
+    return open(path, 'rb').read()
+b1 = read(work + "/runCsPxB1/scene_editor.bmp")
+b2 = read(work + "/runCsPxB2/scene_editor.bmp")
+a  = read(work + "/runCsPxA/scene_editor.bmp")
+print("cs px bmp bytes: base1=%d base2=%d align=%d" % (len(b1), len(b2), len(a)))
+# DETERMINISM: the no-align base reruns byte-identically...
+assert b1 == b2, "px base not deterministic across runs (%d vs %d bytes)" % (len(b1), len(b2))
+# ...so the align run's DIFFERENT BMP is the align moving Side+Arm's meshes
+# (the F idiom's differential: the preview really rasterizes the moved nodes).
+assert b1 != a, "align run BMP identical to base (preview witness dead?)"
+PYEOF
+CSP_RC=$?
+set -e
+[ "$CSP_RC" = "0" ] || { echo "FAIL: scenario CS pixel probe"; exit 1; }
+# DETERMINISM: the cs_core rerun re-saves the document byte-identically AND the
+# BMP byte-identically (the R166 same-script-rerun discipline).
+cp "$WORK/runCsCore/CS_CORE" "$WORK/CS_CORE.first"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cs_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCsCore2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/csc2.out" 2>&1
+cmp "$WORK/CS_CORE.first" "$WORK/runCsCore/CS_CORE" || { echo "FAIL: scenario CS re-run saved a divergent document"; exit 1; }
+cmp "$WORK/runCsCore/scene_editor.bmp" "$WORK/runCsCore2/scene_editor.bmp" || { echo "FAIL: scenario CS BMP not deterministic across runs"; exit 1; }
+echo "scenario CS green (align/distribute children: the Godot align/distribute convention scoped to the sequential children variant - grammar 'alignchildren <axis> <policy>' (five policies first/min/max/center/average) and 'distributechildren <axis>' (stable-sort endpoint-fixed even spacing) operating on the SELECTED node's direct children via se_children + position-channel writes (no multi-select), ONE undoable snapshot step (undo byte-exact / redo byte-exact), selection frozen, position-only scope boundary (rotation/props/anim untouched), no-selection + <2-children + parse-gate refusals doc-untouched, mid-play reason=playing lock on BOTH ops, reparent+align mesh preview pixel witness (BMP base!=align, base deterministic), deterministic)"

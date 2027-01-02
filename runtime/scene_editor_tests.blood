@@ -128,6 +128,22 @@ fn se_t_subtree_names(sh: Shadow, idx: u64) -> Vec<str> {
     return out
 }
 
+/// Shadow position-channel read/write by axis word (editor-interactivity
+/// increment 4): the shadow's px/py/pz accessor for the align/distribute
+/// restatement. Fail-closed to pz on an unknown axis (the parse gate already
+/// refuses it; the applier-door second layer mirrors the core). Pure / mut.
+fn sh_pos(sh: Shadow, idx: u64, axis: str) -> f32 {
+    if axis == "x" { return sh.nodes[idx].px }
+    if axis == "y" { return sh.nodes[idx].py }
+    return sh.nodes[idx].pz
+}
+
+fn sh_set_pos(mut sh: Shadow, idx: u64, axis: str, v: f32) {
+    if axis == "x" { sh.nodes[idx].px = v }
+    else if axis == "y" { sh.nodes[idx].py = v }
+    else { sh.nodes[idx].pz = v }
+}
+
 /// Apply one op to the shadow; returns false when the shadow predicts a
 /// refusal (the caller asserts the core refused too). `sel` is the selected
 /// node index (-1 = none), used only by setprop.
@@ -465,6 +481,120 @@ fn sh_apply(mut sh: Shadow, op: str, a: str, b: str, num: f32, py: f32, pz: f32,
     }
     if op == "select" {
         return num.to_u64() < sh.nodes.len()
+    }
+    if op == "alignchildren" || op == "distributechildren" {
+        // Editor-interactivity increment 4: the shadow's INDEPENDENT
+        // restatement of se_align_children / se_distribute_children. The
+        // structural independence is the point - the shadow resolves the
+        // selected node's children BY NAME (parent == selected name, array
+        // order), reads coordinates through its own px/py/pz accessor, and
+        // runs its OWN stable insertion sort for distribute. The equal-spacing
+        // float formula is shared by necessity (exact element-wise agreement
+        // on f32); everything else is restated from the spec.
+        if sel < 0i64 { return false }
+        let sidx = sel.to_u64()
+        if sidx >= sh.nodes.len() { return false }
+        let pname = sh.nodes[sidx].name.clone()
+        // Direct children in insertion order (the se_children relation).
+        let kids = Vec.new<u64>()
+        let ci = 0u64
+        while ci < sh.nodes.len() {
+            if sh.nodes[ci].parent == pname { kids.push(ci) }
+            ci = ci + 1u64
+        }
+        let n = kids.len()
+        if n < 2u64 { return false }
+        let ax = a
+        let coords = Vec.new<f32>()
+        let gi = 0u64
+        while gi < n {
+            coords.push(sh_pos(sh, kids[gi], ax))
+            gi = gi + 1u64
+        }
+        if op == "alignchildren" {
+            let target = 0.0f32
+            if b == "first" {
+                target = coords[0]
+            } else if b == "min" {
+                target = coords[0]
+                let mi = 1u64
+                while mi < n {
+                    if coords[mi] < target { target = coords[mi] }
+                    mi = mi + 1u64
+                }
+            } else if b == "max" {
+                target = coords[0]
+                let ma = 1u64
+                while ma < n {
+                    if coords[ma] > target { target = coords[ma] }
+                    ma = ma + 1u64
+                }
+            } else if b == "center" {
+                let lo = coords[0]
+                let hi = coords[0]
+                let xi = 1u64
+                while xi < n {
+                    if coords[xi] < lo { lo = coords[xi] }
+                    if coords[xi] > hi { hi = coords[xi] }
+                    xi = xi + 1u64
+                }
+                target = (lo + hi) / 2.0f32
+            } else {
+                let sum = 0.0f32
+                let si = 0u64
+                while si < n {
+                    sum = sum + coords[si]
+                    si = si + 1u64
+                }
+                target = sum / n.to_f32()
+            }
+            let wi = 0u64
+            while wi < n {
+                sh_set_pos(mut sh, kids[wi], ax, target)
+                wi = wi + 1u64
+            }
+            return true
+        }
+        // distributechildren: stable insertion sort by coord (ties keep
+        // insertion order), endpoints keep their EXACT sorted-first/last
+        // values, middles take the shared equal-spacing formula.
+        let sorted_kids = Vec.new<u64>()
+        let ki = 0u64
+        while ki < n {
+            sorted_kids.push(kids[ki])
+            ki = ki + 1u64
+        }
+        let i = 1u64
+        while i < n {
+            let cv = coords[i]
+            let kv = sorted_kids[i]
+            let j = i
+            while j > 0u64 {
+                if coords[j - 1u64] > cv {
+                    coords[j] = coords[j - 1u64]
+                    sorted_kids[j] = sorted_kids[j - 1u64]
+                    j = j - 1u64
+                } else {
+                    break
+                }
+            }
+            coords[j] = cv
+            sorted_kids[j] = kv
+            i = i + 1u64
+        }
+        let lo = coords[0]
+        let hi = coords[n - 1u64]
+        let denom = (n - 1u64).to_f32()
+        let wi = 0u64
+        while wi < n {
+            // The SAME explicit ((hi-lo)*i)/denom grouping the core uses
+            // (multiply before divide) - integer-friendly coordinates stay
+            // exact and the two agree element-wise bit-for-bit.
+            let t = if wi == 0u64 { lo } else { if wi == n - 1u64 { hi } else { lo + ((hi - lo) * wi.to_f32()) / denom } }
+            sh_set_pos(mut sh, sorted_kids[wi], ax, t)
+            wi = wi + 1u64
+        }
+        return true
     }
     return false
 }
@@ -11505,5 +11635,289 @@ test "scene-editor: stale clipboard survives source removal and se_reset (self-c
     assert s.doc.nodes.len() == 3u64
     assert s.doc.nodes[1].name == "A2"
     assert s.doc.nodes[1].parent == ""
+    assert se_valid(s.doc)
+}
+
+// ------------------------------------------------- Align/distribute children (increment 4) ---
+// The editor-interactivity pillar's fourth increment: se_align_children /
+// se_distribute_children through the FULL pipeline (se_parse_command ->
+// se_apply), compared against the shadow model's INDEPENDENT restatement
+// (sh_apply's "alignchildren"/"distributechildren" branches - name-keyed child
+// resolution + own stable sort), with the five align policies, the three axes,
+// the endpoint-fixed even-spacing distribution with stable tie order, the
+// refusal battery, the undo/redo byte-exact round trip and the position-only
+// scope boundary all pinned element-wise (never folded).
+
+test "scene-editor: alignchildren five policies - documented common coordinate, selection frozen, other channels untouched" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 10.0f32, 100.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), 3.0f32, 20.0f32, 200.0f32)
+    assert se_add(mut s, "C".clone(), "Root".clone(), -2.0f32, 30.0f32, 300.0f32)
+    assert se_select(mut s, 0u64)
+    // first: target = coords[0] = A.px = 1.
+    s.doc.nodes[1].px = 1.0f32
+    s.doc.nodes[2].px = 3.0f32
+    s.doc.nodes[3].px = -2.0f32
+    assert se_align_children(mut s, "x".clone(), "first".clone())
+    assert s.doc.nodes[1].px == 1.0f32
+    assert s.doc.nodes[2].px == 1.0f32
+    assert s.doc.nodes[3].px == 1.0f32
+    assert s.selected == 0u64 // selection NEVER moves (existing children edited)
+    // py/pz untouched (channel isolation - positions only).
+    assert s.doc.nodes[1].py == 10.0f32
+    assert s.doc.nodes[2].py == 20.0f32
+    assert s.doc.nodes[3].py == 30.0f32
+    assert s.doc.nodes[1].pz == 100.0f32
+    assert s.doc.nodes[2].pz == 200.0f32
+    assert s.doc.nodes[3].pz == 300.0f32
+    // min: target = -2.
+    s.doc.nodes[1].px = 1.0f32
+    s.doc.nodes[2].px = 3.0f32
+    s.doc.nodes[3].px = -2.0f32
+    assert se_align_children(mut s, "x".clone(), "min".clone())
+    assert s.doc.nodes[1].px == -2.0f32
+    assert s.doc.nodes[2].px == -2.0f32
+    assert s.doc.nodes[3].px == -2.0f32
+    // max: target = 3.
+    s.doc.nodes[1].px = 1.0f32
+    s.doc.nodes[2].px = 3.0f32
+    s.doc.nodes[3].px = -2.0f32
+    assert se_align_children(mut s, "x".clone(), "max".clone())
+    assert s.doc.nodes[1].px == 3.0f32
+    assert s.doc.nodes[2].px == 3.0f32
+    assert s.doc.nodes[3].px == 3.0f32
+    // center: (min+max)/2 = (-2+3)/2 = 0.5.
+    s.doc.nodes[1].px = 1.0f32
+    s.doc.nodes[2].px = 3.0f32
+    s.doc.nodes[3].px = -2.0f32
+    assert se_align_children(mut s, "x".clone(), "center".clone())
+    assert s.doc.nodes[1].px == 0.5f32
+    assert s.doc.nodes[2].px == 0.5f32
+    assert s.doc.nodes[3].px == 0.5f32
+    // average: (1+3-2)/3 = 2/3 (the SAME f32 division the core runs).
+    s.doc.nodes[1].px = 1.0f32
+    s.doc.nodes[2].px = 3.0f32
+    s.doc.nodes[3].px = -2.0f32
+    assert se_align_children(mut s, "x".clone(), "average".clone())
+    assert s.doc.nodes[1].px == 2.0f32 / 3.0f32
+    assert s.doc.nodes[2].px == 2.0f32 / 3.0f32
+    assert s.doc.nodes[3].px == 2.0f32 / 3.0f32
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: alignchildren full-pipeline shadow agreement - x/y axes, center/max, doc revalidated" {
+    let s = se_new()
+    let sh = se_t_sh_new()
+    let (s, sh, sel) = se_t_step(s, sh, -1i64, "add Root _ 0 0 0", "add", "Root", "_", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add A Root 1 5 50", "add", "A", "Root", 1.0f32, 5.0f32, 50.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add B Root 3 6 60", "add", "B", "Root", 3.0f32, 6.0f32, 60.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add C Root -2 7 70", "add", "C", "Root", -2.0f32, 7.0f32, 70.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "select 0", "select", "", "", 0.0f32, 0.0f32, 0.0f32, true)
+    // X-axis center through se_parse_command -> se_apply vs the shadow.
+    let (s, sh, sel) = se_t_step(s, sh, sel, "alignchildren x center", "alignchildren", "x", "center", 0.0f32, 0.0f32, 0.0f32, true)
+    assert s.doc.nodes[1].px == 0.5f32
+    assert s.doc.nodes[2].px == 0.5f32
+    assert s.doc.nodes[3].px == 0.5f32
+    assert s.doc.nodes[1].py == 5.0f32 // py untouched
+    assert s.doc.nodes[3].pz == 70.0f32 // pz untouched
+    assert sel == 0i64
+    assert s.selected == 0u64
+    // Y-axis max (a SECOND op on the same session - px stays aligned).
+    let (s, sh, sel) = se_t_step(s, sh, sel, "alignchildren y max", "alignchildren", "y", "max", 0.0f32, 0.0f32, 0.0f32, true)
+    assert s.doc.nodes[1].py == 7.0f32
+    assert s.doc.nodes[2].py == 7.0f32
+    assert s.doc.nodes[3].py == 7.0f32
+    assert s.doc.nodes[1].px == 0.5f32 // the prior x-align survives
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: distributechildren - endpoint-fixed even spacing, unsorted input, shadow agreement" {
+    let s = se_new()
+    let sh = se_t_sh_new()
+    let (s, sh, sel) = se_t_step(s, sh, -1i64, "add Root _ 0 0 0", "add", "Root", "_", 0.0f32, 0.0f32, 0.0f32, true)
+    // Insertion order A=0, B=6, C=1, D=5 (unsorted). Sorted: A(0) C(1) D(5) B(6).
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add A Root 0 0 0", "add", "A", "Root", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add B Root 6 0 0", "add", "B", "Root", 6.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add C Root 1 0 0", "add", "C", "Root", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add D Root 5 0 0", "add", "D", "Root", 5.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "select 0", "select", "", "", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "distributechildren x", "distributechildren", "x", "", 0.0f32, 0.0f32, 0.0f32, true)
+    // lo=0 (A), hi=6 (B), denom=3. Endpoints EXACT; middles C->2, D->4 (exact).
+    assert s.doc.nodes[1].px == 0.0f32 // A: sorted-first endpoint, exact
+    assert s.doc.nodes[2].px == 6.0f32 // B: sorted-last endpoint, exact
+    assert s.doc.nodes[3].px == 2.0f32 // C: ((6-0)*1)/3 = 2 (moved 1 -> 2)
+    assert s.doc.nodes[4].px == 4.0f32 // D: ((6-0)*2)/3 = 4 (moved 5 -> 4)
+    assert sel == 0i64
+    assert s.selected == 0u64
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: distributechildren edges - n=2 no-op, coincident no-op, stable tie order" {
+    // (a) n=2: the two children ARE the endpoints - a valid NO-OP.
+    let sa = se_new()
+    assert se_add(mut sa, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sa, "A".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sa, "B".clone(), "Root".clone(), 4.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut sa, 0u64)
+    assert se_distribute_children(mut sa, "x".clone())
+    assert sa.doc.nodes[1].px == 0.0f32
+    assert sa.doc.nodes[2].px == 4.0f32
+    // (b) all-coincident children: span 0 - a no-op.
+    let sb = se_new()
+    assert se_add(mut sb, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sb, "A".clone(), "Root".clone(), 5.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sb, "B".clone(), "Root".clone(), 5.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sb, "C".clone(), "Root".clone(), 5.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut sb, 0u64)
+    assert se_distribute_children(mut sb, "x".clone())
+    assert sb.doc.nodes[1].px == 5.0f32
+    assert sb.doc.nodes[2].px == 5.0f32
+    assert sb.doc.nodes[3].px == 5.0f32
+    // (c) STABLE tie order: B and C tie at px=2; the insertion-order-first (B)
+    // keeps the earlier sorted slot. Sorted: A(0) B(2) C(2) D(6); lo=0 hi=6
+    // denom=3 -> B stays 2 (slot 1), C moves to 4 (slot 2). An UNSTABLE sort
+    // would swap them (B->4, C->2), so these pins witness stability.
+    let sc = se_new()
+    assert se_add(mut sc, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sc, "A".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sc, "B".clone(), "Root".clone(), 2.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sc, "C".clone(), "Root".clone(), 2.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sc, "D".clone(), "Root".clone(), 6.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut sc, 0u64)
+    assert se_distribute_children(mut sc, "x".clone())
+    assert sc.doc.nodes[1].px == 0.0f32 // A endpoint
+    assert sc.doc.nodes[2].px == 2.0f32 // B (tie, inserted first) keeps slot 1
+    assert sc.doc.nodes[3].px == 4.0f32 // C (tie, inserted second) takes slot 2
+    assert sc.doc.nodes[4].px == 6.0f32 // D endpoint
+    assert se_valid(sa.doc)
+    assert se_valid(sb.doc)
+    assert se_valid(sc.doc)
+}
+
+test "scene-editor: align/distribute refusal forms - no-selection, <2 children, parse gates fail closed, doc untouched" {
+    // No selection: both ops refuse (SE_NO_SEL rides the unknown-index gate).
+    let s0 = se_new()
+    assert !se_align_children(mut s0, "x".clone(), "center".clone())
+    assert !se_distribute_children(mut s0, "x".clone())
+    let cmd0 = se_parse_command("alignchildren x center") ?? se_cmd_new()
+    assert se_apply(mut s0, cmd0) == SE_REFUSED
+    let cmd0d = se_parse_command("distributechildren x") ?? se_cmd_new()
+    assert se_apply(mut s0, cmd0d) == SE_REFUSED
+    // Fewer than 2 children: a leaf parent (0 children) and a 1-child parent.
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let base0 = se_save_text(s)
+    assert !se_align_children(mut s, "x".clone(), "center".clone()) // 0 children
+    assert !se_distribute_children(mut s, "x".clone())
+    assert se_save_text(s) == base0 // the 0-child refusals left the doc untouched
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s, 0u64)
+    let base = se_save_text(s)
+    assert !se_align_children(mut s, "x".clone(), "center".clone()) // 1 child
+    assert !se_distribute_children(mut s, "x".clone())
+    // Unknown axis/policy words refuse at the applier door too (fail-closed).
+    assert !se_align_children(mut s, "q".clone(), "center".clone())
+    assert !se_align_children(mut s, "x".clone(), "bogus".clone())
+    assert !se_distribute_children(mut s, "q".clone())
+    // Every refusal left the document byte-identical.
+    assert se_save_text(s) == base
+    // Parse gates fail closed (None -> the dispatcher reports SE_BADLINE):
+    // bad axis, bad policy, wrong arity on both words.
+    assert se_parse_command("alignchildren q center").is_none()
+    assert se_parse_command("alignchildren x bogus").is_none()
+    assert se_parse_command("alignchildren x").is_none()
+    assert se_parse_command("alignchildren x center extra").is_none()
+    assert se_parse_command("alignchildren").is_none()
+    assert se_parse_command("distributechildren").is_none()
+    assert se_parse_command("distributechildren q").is_none()
+    assert se_parse_command("distributechildren x extra").is_none()
+    // The well-formed forms parse (axis/policy ride a/b; target at dispatch).
+    let oka = se_parse_command("alignchildren z average")
+    assert oka.is_some()
+    let okd = se_parse_command("distributechildren y")
+    assert okd.is_some()
+    assert se_save_text(s) == base
+}
+
+test "scene-editor: align/distribute undo/redo byte-exact round trip + determinism" {
+    // ALIGN: one snapshot step - undo restores the pre-doc byte-for-byte, redo
+    // re-applies the post-doc byte-for-byte; the selection (Root) survives the
+    // clamp (it stays in range across both documents).
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), 3.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "C".clone(), "Root".clone(), -2.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s, 0u64)
+    let pre = se_save_text(s)
+    assert se_align_children(mut s, "x".clone(), "center".clone())
+    let post = se_save_text(s)
+    assert post != pre
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    assert s.selected == 0u64 // Root stays selected (clamp keeps the valid index)
+    assert se_redo(mut s)
+    assert se_save_text(s) == post
+    // Determinism: the same sequence from scratch yields identical text.
+    let s2 = se_new()
+    assert se_add(mut s2, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "B".clone(), "Root".clone(), 3.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "C".clone(), "Root".clone(), -2.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s2, 0u64)
+    assert se_align_children(mut s2, "x".clone(), "center".clone())
+    assert se_save_text(s2) == post
+    // DISTRIBUTE: the same ONE-snapshot shape on a fresh session.
+    let sd = se_new()
+    assert se_add(mut sd, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sd, "A".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sd, "B".clone(), "Root".clone(), 6.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut sd, "C".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut sd, 0u64)
+    let pred = se_save_text(sd)
+    assert se_distribute_children(mut sd, "x".clone())
+    let postd = se_save_text(sd)
+    assert postd != pred
+    assert se_undo(mut sd)
+    assert se_save_text(sd) == pred
+    assert se_redo(mut sd)
+    assert se_save_text(sd) == postd
+    assert se_valid(s.doc)
+    assert se_valid(sd.doc)
+}
+
+test "scene-editor: align/distribute scope boundary - rotation, props, animation clips untouched (positions only)" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), 3.0f32, 0.0f32, 0.0f32)
+    // Non-identity rotation on A (a whitelisted field).
+    assert se_set_field(mut s, 1u64, "qx".clone(), 0.5f32)
+    // A prop on A.
+    assert se_select(mut s, 1u64)
+    assert se_set_prop(mut s, "speed".clone(), 4.5f32)
+    // An animation clip owned by A (a px track).
+    assert se_anim_add(mut s, "A".clone(), "spin".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "A".clone(), "spin".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_select(mut s, 0u64)
+    let anims_pre = s.doc.anims.len()
+    assert se_align_children(mut s, "x".clone(), "max".clone()) // px -> 3
+    // Rotation UNTOUCHED (qx stays 0.5, qw stays the identity 1.0).
+    assert s.doc.nodes[1].qx == 0.5f32
+    assert s.doc.nodes[1].qw == 1.0f32
+    assert s.doc.nodes[1].qy == 0.0f32
+    // Prop UNTOUCHED (still on A, value 4.5).
+    assert s.doc.props.len() == 1u64
+    assert s.doc.props[0].node == 1u64
+    assert s.doc.props[0].key == "speed"
+    assert s.doc.props[0].value == 4.5f32
+    // Animation clips UNTOUCHED (one clip, still owned by "A").
+    assert s.doc.anims.len() == anims_pre
+    assert s.doc.anims[0].node == "A"
+    // Positions DID align (the op's actual effect).
+    assert s.doc.nodes[1].px == 3.0f32
+    assert s.doc.nodes[2].px == 3.0f32
+    // The document stays instantiable (si_validate clean).
     assert se_valid(s.doc)
 }

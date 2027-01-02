@@ -469,6 +469,39 @@ pub const SE_OP_SEARCH_CLEAR: u64 = 49u64
 ///     or target parent (fail-closed on a corrupt document). Nothing else.
 pub const SE_OP_COPY: u64 = 50u64
 pub const SE_OP_PASTE: u64 = 51u64
+/// Align/distribute-children opcodes (editor-interactivity increment 4): the
+/// Godot align/distribute convention scoped to the SEQUENTIAL (children)
+/// variant - there is no multi-select (single-u64 selection everywhere), so
+/// both ops act on the SELECTED node's DIRECT children (se_children) and write
+/// POSITION channels only. Both are PURE session ops dispatched by se_apply
+/// like duplicate/copy/paste. Design decisions (the applier headers carry the
+/// full spec):
+///   - ALIGN sets every direct child to a COMMON coordinate on ONE axis; the
+///     policy computes that coordinate from the children's current positions:
+///     first / min / max / center ((min+max)/2 extent midpoint) / average
+///     (arithmetic mean sum/count);
+///   - DISTRIBUTE evenly spaces direct children on ONE axis: a STABLE sort by
+///     position (ties keep insertion order), the endpoints (min/max) stay put,
+///     the middles take equal spacing p_i = min + i*(max-min)/(n-1);
+///   - AXES: x/y/z map to px/py/pz (all three; per-axis is the Godot model);
+///   - SCOPE BOUNDARY (deliberate): positions ONLY. Rotation (qx/qy/qz/qw),
+///     body scalars, mesh index, props, structure and animation clips are
+///     untouched. Anim tracks are NAME-keyed and sample into the INSTANCE tree
+///     at play - a child carrying a track on the aligned axis keeps its doc
+///     base position edited here while play sampling overrides it mid-play
+///     (identical to a manual setfield; documented, not a new coupling);
+///   - ONE snapshot history entry per operation (undo restores the pre-doc
+///     byte-for-byte; the duplicate/paste precedent - NOT one entry per child);
+///   - selection NEVER moves (the ops modify EXISTING children - the contrast
+///     with duplicate/paste, where selection follows the NEW node);
+///   - refusal forms (fail-closed, doc untouched): no selection, fewer than 2
+///     children, unknown axis/policy word (parse-time gate), history capacity.
+/// KEYBOARD SURFACE (documented follow-up): the packed act queue carries ONE
+/// scalar payload, which cannot express align's (axis, policy) pair, so a
+/// keyboard binding needs its own payload/UX design decision - grammar is the
+/// authoritative surface this increment.
+pub const SE_OP_ALIGN_CHILDREN: u64 = 52u64
+pub const SE_OP_DISTRIBUTE_CHILDREN: u64 = 53u64
 /// Curve-view DISPLAY sentinel (Arc D deepening part 11): the owning key
 /// carries handles, so its segment samples through the cubic-Bezier lane and
 /// paints in the handle hue. DISPLAY-ONLY - never stored in documents:
@@ -687,6 +720,32 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
     if op == "copy" || op == "paste" {
         if toks.len() != 1u64 { return .None }
         c.op = if op == "copy" { SE_OP_COPY } else { SE_OP_PASTE }
+        return .Some(c)
+    }
+    // Align/distribute-children grammar (editor-interactivity increment 4):
+    // `alignchildren <axis> <policy>` aligns the SELECTED node's direct
+    // children to a common coordinate on one axis; `distributechildren <axis>`
+    // evenly spaces them. Both resolve the target from the session selection
+    // at DISPATCH (no index arg - the single-u64 selection is the target). The
+    // axis word is validated against the x/y/z vocabulary and the policy word
+    // against the five-policy vocabulary AT PARSE TIME (fail-closed: an unknown
+    // word yields None -> the dispatcher reports SE_BADLINE untouched - the
+    // editopen mode-word / se_btn_code precedent). Exact arity: alignchildren
+    // takes 3 tokens, distributechildren 2.
+    if op == "alignchildren" {
+        if toks.len() != 3u64 { return .None }
+        if se_align_axis_key(toks[1].clone()).len() == 0u64 { return .None }
+        if !se_align_policy_ok(toks[2].clone()) { return .None }
+        c.op = SE_OP_ALIGN_CHILDREN
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        return .Some(c)
+    }
+    if op == "distributechildren" {
+        if toks.len() != 2u64 { return .None }
+        if se_align_axis_key(toks[1].clone()).len() == 0u64 { return .None }
+        c.op = SE_OP_DISTRIBUTE_CHILDREN
+        c.a = toks[1].clone()
         return .Some(c)
     }
     // Play-mode grammar (Arc D play-in-editor): play/stop take no args;
@@ -2611,6 +2670,204 @@ pub fn se_set_field(mut s: EditorSession, idx: u64, move key: str, value: f32) -
     if s.hist.ops.len() >= SE_MAX_OPS { return false }
     let pre = s.doc.clone()
     se_write_field(mut s.doc.nodes[idx], key, value)
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+// ------------------------------------------------- Align/distribute ---
+
+// Editor-interactivity increment 4: the Godot align/distribute convention
+// scoped to the SEQUENTIAL (children) variant. There is no multi-select (the
+// single-u64 selection is architectural), so both ops act on the SELECTED
+// node's DIRECT children (se_children) and write POSITION channels only - the
+// "align the children of the selection" reading. The shared skeleton (resolve
+// selection -> gather children -> refuse <2 -> capacity guard -> clone pre ->
+// mutate -> ONE se_snap -> dirty) is the duplicate/paste history shape; the
+// two ops differ ONLY in the per-child target computation below.
+
+/// Align-policy vocabulary (increment 4): fail-closed membership for the five
+/// policy words. The `alignchildren` parse gate refuses unknown words at the
+/// door (None -> badline); this predicate is the applier-side contract (a
+/// direct call with a bad word refuses too) and the oracle pins both. Pure.
+pub fn se_align_policy_ok(policy: str) -> bool {
+    return policy == "first" || policy == "min" || policy == "max"
+        || policy == "center" || policy == "average"
+}
+
+/// Axis vocabulary (increment 4): maps an axis word to its position-channel
+/// field key ("x"->px, "y"->py, "z"->pz). Fail-closed to "" on an unknown word
+/// (the parse gate already refuses it; this is the applier-door second layer).
+/// Pure.
+pub fn se_align_axis_key(axis: str) -> str {
+    if axis == "x" { return "px".clone() }
+    if axis == "y" { return "py".clone() }
+    if axis == "z" { return "pz".clone() }
+    return "".clone()
+}
+
+/// Align every DIRECT child of the selected node to a COMMON coordinate on one
+/// axis (the Godot align convention, children variant). The policy computes
+/// the common coordinate from the children's CURRENT positions on that axis:
+///   first   = the first child's coordinate (insertion order)
+///   min     = the minimum coordinate
+///   max     = the maximum coordinate
+///   center  = the extent midpoint (min+max)/2
+///   average = the arithmetic mean (sum/count)
+/// Writes ONLY the axis channel of each child (se_write_field); rotation /
+/// body / mesh / props / structure / animation clips are untouched (the scope
+/// boundary). ONE snapshot history entry for the WHOLE operation (the
+/// duplicate/paste precedent - NOT one entry per child). Selection NEVER moves
+/// (the op modifies EXISTING children). Refusal (fail-closed, doc untouched):
+/// no selection, fewer than 2 children, unknown axis/policy word, history
+/// capacity. Returns true on success.
+pub fn se_align_children(mut s: EditorSession, move axis: str, move policy: str) -> bool {
+    if s.selected == SE_NO_SEL { return false }
+    if s.selected >= s.doc.nodes.len() { return false }
+    let key = se_align_axis_key(axis.clone())
+    if key.len() == 0u64 { return false }
+    if !se_align_policy_ok(policy.clone()) { return false }
+    let kids = se_children(s.doc, s.selected)
+    let n = kids.len()
+    if n < 2u64 { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    // Gather the current coordinates (insertion order). px/py/pz are always
+    // whitelisted, so se_get_field is always .Some; the ?? fallback is
+    // unreachable but keeps the Option total.
+    let coords = Vec.new<f32>()
+    let ci = 0u64
+    while ci < n {
+        coords.push(se_get_field(s.doc, kids[ci], key.clone()) ?? 0.0f32)
+        ci = ci + 1u64
+    }
+    // Compute the common target per policy.
+    let target = 0.0f32
+    if policy == "first" {
+        target = coords[0]
+    } else if policy == "min" {
+        target = coords[0]
+        let mi = 1u64
+        while mi < n {
+            if coords[mi] < target { target = coords[mi] }
+            mi = mi + 1u64
+        }
+    } else if policy == "max" {
+        target = coords[0]
+        let ma = 1u64
+        while ma < n {
+            if coords[ma] > target { target = coords[ma] }
+            ma = ma + 1u64
+        }
+    } else if policy == "center" {
+        let lo = coords[0]
+        let hi = coords[0]
+        let xi = 1u64
+        while xi < n {
+            if coords[xi] < lo { lo = coords[xi] }
+            if coords[xi] > hi { hi = coords[xi] }
+            xi = xi + 1u64
+        }
+        target = (lo + hi) / 2.0f32
+    } else {
+        // average: the arithmetic mean (sum / count).
+        let sum = 0.0f32
+        let si = 0u64
+        while si < n {
+            sum = sum + coords[si]
+            si = si + 1u64
+        }
+        target = sum / n.to_f32()
+    }
+    // Write the target onto EVERY child's axis channel; ONE snapshot for the
+    // whole operation (rollback restores the pre-doc byte-for-byte).
+    let pre = s.doc.clone()
+    let wi = 0u64
+    while wi < n {
+        se_write_field(mut s.doc.nodes[kids[wi]], key.clone(), target)
+        wi = wi + 1u64
+    }
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Evenly space the DIRECT children of the selected node along one axis (the
+/// Godot distribute convention, children variant). A STABLE insertion sort
+/// orders the children by their current position on the axis (ties keep
+/// insertion order - the swap fires only on a STRICTLY-greater predecessor);
+/// the endpoints (sorted min/max) keep their EXACT original values (bit-stable
+/// - the endpoint children are written back their own coordinate), and the
+/// middles take equal spacing along the documented formula
+///     p_i = lo + ((hi - lo) * i) / (n - 1)
+/// (the SAME f32 expression the shadow model restates, so the two agree
+/// element-wise; the multiply-before-divide grouping keeps integer-friendly
+/// coordinates exact). Writes ONLY the axis channel; everything else is untouched
+/// (the align scope boundary). ONE snapshot history entry. Selection NEVER
+/// moves. n == 2 is a valid NO-OP (the two children ARE the endpoints); all-
+/// coincident children are a no-op too. Refusal (fail-closed, doc untouched):
+/// no selection, fewer than 2 children, unknown axis word, history capacity.
+pub fn se_distribute_children(mut s: EditorSession, move axis: str) -> bool {
+    if s.selected == SE_NO_SEL { return false }
+    if s.selected >= s.doc.nodes.len() { return false }
+    let key = se_align_axis_key(axis.clone())
+    if key.len() == 0u64 { return false }
+    let kids = se_children(s.doc, s.selected)
+    let n = kids.len()
+    if n < 2u64 { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    // Gather (coord, kid) pairs in insertion order into parallel arrays.
+    let coords = Vec.new<f32>()
+    let sorted_kids = Vec.new<u64>()
+    let ci = 0u64
+    while ci < n {
+        coords.push(se_get_field(s.doc, kids[ci], key.clone()) ?? 0.0f32)
+        sorted_kids.push(kids[ci])
+        ci = ci + 1u64
+    }
+    // STABLE insertion sort ascending: shift a larger predecessor right, place
+    // the carried element at the first slot whose value is <= it (ties keep
+    // insertion order). The anim_player key-insert precedent's exact shape.
+    let i = 1u64
+    while i < n {
+        let cv = coords[i]
+        let kv = sorted_kids[i]
+        let j = i
+        while j > 0u64 {
+            if coords[j - 1u64] > cv {
+                coords[j] = coords[j - 1u64]
+                sorted_kids[j] = sorted_kids[j - 1u64]
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        coords[j] = cv
+        sorted_kids[j] = kv
+        i = i + 1u64
+    }
+    // Endpoints keep their EXACT sorted-first/last values (bit-stable); the
+    // middles take the documented equal-spacing formula.
+    let lo = coords[0]
+    let hi = coords[n - 1u64]
+    let denom = (n - 1u64).to_f32()
+    let pre = s.doc.clone()
+    let wi = 0u64
+    while wi < n {
+        // Endpoints keep their EXACT sorted-first/last values (bit-stable);
+        // the middles take the documented equal-spacing formula. The explicit
+        // ((hi-lo)*i)/denom grouping (multiply BEFORE divide) keeps integer-
+        // friendly coordinates exact in f32 (the shadow restates the SAME
+        // expression, so the two agree element-wise bit-for-bit).
+        let t = if wi == 0u64 { lo } else { if wi == n - 1u64 { hi } else { lo + ((hi - lo) * wi.to_f32()) / denom } }
+        se_write_field(mut s.doc.nodes[sorted_kids[wi]], key.clone(), t)
+        wi = wi + 1u64
+    }
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
@@ -5522,6 +5779,22 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         let ok = se_paste_subtree(mut s)
         return if ok { SE_OK } else { SE_REFUSED }
     }
+    // Align/distribute children (editor-interactivity increment 4): pure
+    // session ops dispatched here like the structural family above - the axis
+    // / policy words ride the command's a/b slots (the parse gate validated
+    // them; the applier re-validates fail-closed). The target resolves from
+    // the session selection inside the applier (SE_NO_SEL refuses through the
+    // same gate). Generic rc=1 refusal forms (the oracle suite pins the exact
+    // bool semantics; the app's play lock adds the reason=playing form on top
+    // during play).
+    if cmd.op == SE_OP_ALIGN_CHILDREN {
+        let ok = se_align_children(mut s, cmd.a.clone(), cmd.b.clone())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_DISTRIBUTE_CHILDREN {
+        let ok = se_distribute_children(mut s, cmd.a.clone())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
     if cmd.op == SE_OP_RENAME {
         let ok = se_rename(mut s, cmd.num.to_u64(), cmd.a.clone())
         return if ok { SE_OK } else { SE_REFUSED }
@@ -7148,6 +7421,13 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // view-only op too). Keyboard and grammar agree mid-play.
         || op == SE_OP_COPY
         || op == SE_OP_PASTE
+        // Align/distribute children join the lock (editor-interactivity
+        // increment 4): the uniformity decision - repositioning a selection's
+        // children mid-play would mutate the frozen document (the copy/paste
+        // clause one level up). Both ops are pure document authoring, so the
+        // grammar form and any future keyboard twin agree mid-play.
+        || op == SE_OP_ALIGN_CHILDREN
+        || op == SE_OP_DISTRIBUTE_CHILDREN
         || op == SE_OP_EDIT_OPEN
         || op == SE_OP_EDIT_TYPE
         || op == SE_OP_EDIT_CLEAR
