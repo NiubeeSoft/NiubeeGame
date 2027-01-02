@@ -6386,14 +6386,20 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
 //   at encode time. texcomp_common.c derives bpr = ceil(row_bytes/256)*256,
 //   which satisfies the 256 rule AND block-width alignment simultaneously
 //   (256 is a multiple of every D1 block byte width). rowsPerImage = the
-//   level's PIXEL height (positive-probed on all three families; matches the
-//   RGBA8 lane's convention). Extents must be block-multiples (probe-pinned);
+//   level's BLOCK-row count (W2.1: semantically consistent with the
+//   block-row staging slice; empirically INERT for addressing on
+//   wgpu-native v29/Metal where an explicit bytesPerRow dominates - the
+//   roundtrip block-mapping instrument pins rpr-neutral placement, and an
+//   UNDEFINED bytesPerRow is REJECTED for multi-row copies). Extents stay
+//   PIXEL dimensions and must be block-multiples (probe-pinned);
 //   sub-block tail levels are truncated (the documented prefix rule - see
 //   texcomp_common.h). The staging discipline mirrors nh3d_upload_atlas_chain
 //   (ONE buffer, cumulative 256-aligned per-level offsets, row expansion
-//   into the aligned stride, ONE encoder + ONE submit + poll) - but the
-//   ALIGNMENT RULE is the plan's, never the RGBA8 256-byte-row rule applied
-//   blindly to pixel rows.
+//   into the aligned stride, ONE encoder + ONE submit + poll) - but BOTH the
+//   ALIGNMENT RULE and the ROW COUNT are the plan's: the staging loop
+//   iterates block_rows (block_rows * row_bytes == the validated level size
+//   exactly - the W2.1 OOB-read elimination), never the RGBA8 256-byte-row
+//   / pixel-row shape applied blindly to compressed data.
 //
 //   nh3d_set_slot_texture_compressed(...) - the SLOT-LANE sibling of
 //   nh3d_set_slot_texture_chain: same KIND encoding, same lifecycle VERBATIM
@@ -6480,10 +6486,14 @@ int nh3d_upload_compressed(const Nh3dHost *h, uint32_t vk_format,
     uint8_t *stage = (uint8_t *)malloc((size_t)plan.stage_total);
     if (stage == NULL) { wgpuBufferRelease(buf); wgpuTextureDestroy(tex); wgpuTextureRelease(tex); return TC_E_NOMEM; }
     // Row expansion into the aligned stride (the nh3d_upload_atlas_chain
-    // loop shape): each level's contiguous block rows land at the level's
-    // 256-aligned staging slice with the plan's bpr stride.
+    // loop SHAPE, but the W2.1 BLOCK-row count): each level's contiguous
+    // BLOCK rows land at the level's 256-aligned staging slice with the
+    // plan's bpr stride. The loop bound is block_rows, NEVER lh: the read
+    // extent is block_rows * row_bytes == the validated level size exactly
+    // (the r227 O-W3-a OOB-read elimination - the old lh bound read past
+    // lvl_len for every non-square-block level).
     for (uint32_t k = 0; k < plan.nlevels; k++) {
-        for (uint32_t y = 0; y < plan.levels[k].lh; y++) {
+        for (uint32_t y = 0; y < plan.levels[k].block_rows; y++) {
             memcpy(stage + (size_t)plan.levels[k].stage_off + (size_t)y * (size_t)plan.levels[k].bpr,
                    px + (size_t)plan.levels[k].src_off + (size_t)y * (size_t)plan.levels[k].row_bytes,
                    (size_t)plan.levels[k].row_bytes);
@@ -6493,8 +6503,10 @@ int nh3d_upload_compressed(const Nh3dHost *h, uint32_t vk_format,
     free(stage);
     // Step 3: ONE encoder carrying every level's subresource copy (dst.mipLevel
     // = k; extent = the level's own block-multiple dimensions; src
-    // offset/bpr/rpr = the level's aligned staging slice; rpr = PIXEL height
-    // - probe rule 4).
+    // offset/bpr/rpr = the level's aligned staging slice; rpr = BLOCK-row
+    // count (W2.1: consistent with the staging slice; empirically inert for
+    // addressing on this backend - see the section note + texcomp_common.h
+    // rule 4)).
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
     if (enc == NULL) { wgpuBufferRelease(buf); wgpuTextureDestroy(tex); wgpuTextureRelease(tex); return TC_E_GPU; }
@@ -6503,7 +6515,7 @@ int nh3d_upload_compressed(const Nh3dHost *h, uint32_t vk_format,
         src.buffer = buf;
         src.layout.offset = plan.levels[k].stage_off;
         src.layout.bytesPerRow = plan.levels[k].bpr;
-        src.layout.rowsPerImage = plan.levels[k].lh;
+        src.layout.rowsPerImage = plan.levels[k].block_rows;
         WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
         dst.texture = tex;
         dst.mipLevel = k;

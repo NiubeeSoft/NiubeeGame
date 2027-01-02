@@ -10,6 +10,9 @@
 //   - the refusal matrix (args/format/feature/geometry/size codes, exact);
 //   - the geometry oracle (per-level row_bytes/bpr/stage_off/src ranges and
 //     the exact staging totals for BC7 / ETC2 / ASTC 4x4 / ASTC 8x8 chains);
+//     W2.1 (r227 O-W3-a) corrects the stage totals to the BLOCK-row geometry
+//     (BC7 1792 / ETC2 1024 / ASTC8x8 768) and adds the block_rows derivation
+//     + the read-extent == src_len invariant (the OOB-read elimination);
 //   - the PREFIX TRUNCATION rule (sub-block tail levels drop; requested vs
 //     uploaded counts);
 //   - determinism (two identical validations -> element-wise identical plans).
@@ -157,8 +160,15 @@ static void test_oracle(void) {
     check(plan.levels[0].lw == 16 && plan.levels[0].lh == 16 && plan.levels[0].row_bytes == 64 && plan.levels[0].bpr == 256, "oracle: BC7 L0 dims+bpr");
     check(plan.levels[1].lw == 8 && plan.levels[1].lh == 8 && plan.levels[1].row_bytes == 32 && plan.levels[1].bpr == 256, "oracle: BC7 L1 dims+bpr");
     check(plan.levels[2].lw == 4 && plan.levels[2].lh == 4 && plan.levels[2].row_bytes == 16 && plan.levels[2].bpr == 256, "oracle: BC7 L2 dims+bpr");
-    check(plan.levels[0].stage_off == 0 && plan.levels[1].stage_off == 256u * 16u && plan.levels[2].stage_off == 256u * 16u + 256u * 8u, "oracle: BC7 stage offsets cumulative");
-    check(plan.stage_total == 256u * 16u + 256u * 8u + 256u * 4u, "oracle: BC7 stage total 7168");
+    // W2.1 (r227 O-W3-a): block_rows = lh / block_h; the staging slice spans
+    // BLOCK rows (level_stage = bpr * block_rows), never the pixel height.
+    check(plan.levels[0].block_rows == 4 && plan.levels[1].block_rows == 2 && plan.levels[2].block_rows == 1, "oracle: BC7 block_rows 4/2/1");
+    // W2.1 READ-EXTENT invariant (the OOB-read elimination): every level's
+    // staging read extent (block_rows * row_bytes) == the validated level
+    // size (src_len) exactly - the GPU lane can never read past lvl_len.
+    check(plan.levels[0].block_rows * plan.levels[0].row_bytes == plan.levels[0].src_len && plan.levels[1].block_rows * plan.levels[1].row_bytes == plan.levels[1].src_len && plan.levels[2].block_rows * plan.levels[2].row_bytes == plan.levels[2].src_len, "oracle: BC7 read-extent == src_len all levels");
+    check(plan.levels[0].stage_off == 0 && plan.levels[1].stage_off == 256u * 4u && plan.levels[2].stage_off == 256u * 4u + 256u * 2u, "oracle: BC7 stage offsets cumulative (block-row)");
+    check(plan.stage_total == 256u * 4u + 256u * 2u + 256u * 1u, "oracle: BC7 stage total 1792 (block-row)");
     {
         int aligned = 1;
         for (uint32_t k = 0; k < plan.nlevels; k++) if (plan.levels[k].stage_off % 256u != 0) aligned = 0;
@@ -169,7 +179,8 @@ static void test_oracle(void) {
     off[0] = 0; len[0] = 128;
     check(texcomp_validate(149u, FEATS_ALL, 16, 16, 1, off, len, 128, &plan) == TC_OK, "oracle: ETC2 16x16 validates");
     check(plan.levels[0].row_bytes == 32 && plan.levels[0].bpr == 256 && plan.levels[0].src_len == 128, "oracle: ETC2 dims+bpr+len");
-    check(plan.stage_total == 256u * 16u, "oracle: ETC2 stage total 4096");
+    check(plan.levels[0].block_rows == 4 && plan.levels[0].block_rows * plan.levels[0].row_bytes == plan.levels[0].src_len, "oracle: ETC2 block_rows 4 + read-extent == src_len");
+    check(plan.stage_total == 256u * 4u, "oracle: ETC2 stage total 1024 (block-row)");
 
     // ASTC 8x8 16x16 two levels (16,8 - both block-multiple): prefix 2.
     off[0] = 0;    len[0] = 2 * 2 * 16;   // 64
@@ -177,8 +188,9 @@ static void test_oracle(void) {
     check(texcomp_validate(171u, FEATS_ALL, 16, 16, 2, off, len, 80, &plan) == TC_OK, "oracle: ASTC8x8 16x16 x2 validates");
     check(plan.nlevels == 2u, "oracle: ASTC8x8 prefix 2 (no truncation)");
     check(plan.levels[0].row_bytes == 32 && plan.levels[0].bpr == 256, "oracle: ASTC8x8 L0 bpr");
-    check(plan.levels[1].stage_off == 256u * 16u && plan.levels[1].src_off == 64, "oracle: ASTC8x8 L1 offsets verbatim");
-    check(plan.stage_total == 256u * 16u + 256u * 8u, "oracle: ASTC8x8 stage total 6144");
+    check(plan.levels[0].block_rows == 2 && plan.levels[1].block_rows == 1, "oracle: ASTC8x8 block_rows 2/1");
+    check(plan.levels[1].stage_off == 256u * 2u && plan.levels[1].src_off == 64, "oracle: ASTC8x8 L1 offsets verbatim (block-row)");
+    check(plan.stage_total == 256u * 2u + 256u * 1u, "oracle: ASTC8x8 stage total 768 (block-row)");
 
     // ASTC 8x8 base 8x8 with a 2-level request -> prefix 1 (4x4 sub-block).
     off[0] = 0; len[0] = 16;
@@ -216,6 +228,7 @@ static void test_determinism(void) {
             && (a.fmt.vk_format == b.fmt.vk_format) && (a.fmt.webgpu_fmt == b.fmt.webgpu_fmt);
     for (uint32_t k = 0; k < a.nlevels && same; k++) {
         same = a.levels[k].lw == b.levels[k].lw && a.levels[k].lh == b.levels[k].lh
+            && a.levels[k].block_rows == b.levels[k].block_rows
             && a.levels[k].row_bytes == b.levels[k].row_bytes && a.levels[k].bpr == b.levels[k].bpr
             && a.levels[k].stage_off == b.levels[k].stage_off && a.levels[k].src_off == b.levels[k].src_off
             && a.levels[k].src_len == b.levels[k].src_len;

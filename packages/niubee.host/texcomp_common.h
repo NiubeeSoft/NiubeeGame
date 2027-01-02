@@ -34,9 +34,18 @@
 //    whose derived dimensions fall below one block are therefore not
 //    uploadable; the chain uploads up to the last block-multiple level
 //    (PREFIX TRUNCATION - see texcomp_validate's contract).
-// 4. rowsPerImage = the level's PIXEL height works for all three families
-//    (BC7/ETC2/ASTC4x4/ASTC8x8 positive probes); it matches the RGBA8 lane's
-//    convention (nh3d_slot_upload / nh3d_upload_atlas_chain).
+// 4. (CORRECTED + EXTENDED BY W2.1 / r227 O-W3-a) rowsPerImage: the R226
+//    probe found the level's PIXEL height validates on all three families;
+//    W2.1's roundtrip block-mapping instrument (raw wgpu-native, watermark
+//    payloads, copyTextureToBuffer readback) then proved rowsPerImage is
+//    OBSERVATIONALLY INERT for compressed copies on wgpu-native v29/Metal
+//    when bytesPerRow is EXPLICIT (rpr in {block_rows, pixel_height, UNDEF}
+//    all yield identical position-preserving copies), and an UNDEFINED
+//    bytesPerRow is REJECTED for multi-row copies ("Number of bytes per row
+//    needs to be specified"). The shipped choice is rowsPerImage = block_rows
+//    (= lh / block_h): semantically consistent with the staging slice (which
+//    spans block_rows rows) and portable to backends that might address by
+//    rpr. Extents stay PIXEL dimensions (block-multiples, probe rule 3).
 // 5. The staging buffer must COVER the full copy range (offset + bpr*rows);
 //    a short buffer is refused at encode time (OOB-copy validation).
 // 6. A dirty uncaptured-error window (any Path-A validation error between
@@ -117,7 +126,19 @@ int texcomp_lookup(uint32_t vk_format, TexCompFmt *out);
 // so an import-side Ktx2Image's chain crosses byte-for-byte.
 typedef struct TexCompLevelPlan {
     uint32_t lw;           // level width in pixels (block-multiple, >= block_w)
-    uint32_t lh;           // level height in pixels (also the copy rowsPerImage)
+    uint32_t lh;           // level height in PIXELS (texture extents ONLY -
+                           //   NOT the copy rows; see block_rows, W2.1)
+    uint32_t block_rows;   // W2.1 (r227 O-W3-a fix): the number of BLOCK rows
+                           //   in the source data (= lh / block_h; the
+                           //   geometry rule guarantees exact divisibility).
+                           //   The staging loop iterates THIS (block_rows x
+                           //   row_bytes == src_len exactly - the OOB-read
+                           //   elimination, ASAN-witnessed) and the copy's
+                           //   rowsPerImage is THIS (consistent with the
+                           //   staging slice; empirically inert for addressing
+                           //   on wgpu-native v29/Metal - header rule 4).
+                           //   Compressed level data is BLOCK-row organized;
+                           //   lh stays for the texture EXTENTS.
     uint32_t row_bytes;    // (lw / block_w) * bytes_per_block (exact, no padding)
     uint32_t bpr;          // ceil(row_bytes / 256) * 256 (probe rule 2)
     uint64_t stage_off;    // cumulative staging offset (256-aligned by construction)
@@ -157,6 +178,11 @@ typedef struct TexCompPlan {
 //    checked BY SUBTRACTION (tamper-resistant idiom) else TC_E_SIZE.
 //    Inter-level padding (KTX2 scheme-0 4-alignment) is ALLOWED - px_len may
 //    exceed the summed level lengths (the data region is passed verbatim).
+//  - W2.1 STAGING READ EXTENT: block_rows[k] * row_bytes[k] == lvl_len[k]
+//    EXACTLY for every uploaded level (the OOB-read elimination: the GPU
+//    lane's staging loop copies precisely this many bytes per level, never
+//    past the validated range). level_stage = bpr * block_rows (BLOCK rows,
+//    never the pixel height lh - the r227 O-W3-a defect).
 //  - Overflow: the staging total must stay inside TC_MAX_STAGE (else
 //    TC_E_SIZE); all intermediate math is u64.
 //

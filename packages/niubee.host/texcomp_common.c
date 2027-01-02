@@ -52,6 +52,7 @@ int texcomp_validate(uint32_t vk_format, uint32_t feats,
     // pre-flight every dimension/size guard BEFORE touching the plan.
     uint32_t lw[TC_MAX_LEVELS];
     uint32_t lh[TC_MAX_LEVELS];
+    uint32_t bry[TC_MAX_LEVELS];   // W2.1: BLOCK rows per level (= lh/block_h)
     uint64_t expect[TC_MAX_LEVELS];
 
     if (plan == NULL || lvl_off == NULL || lvl_len == NULL) return TC_E_ARGS;
@@ -73,6 +74,7 @@ int texcomp_validate(uint32_t vk_format, uint32_t feats,
         if (dw % fmt.block_w != 0u || dh % fmt.block_h != 0u) break;  // sub-block: stop the prefix
         lw[k] = (uint32_t)dw;
         lh[k] = (uint32_t)dh;
+        bry[k] = (uint32_t)(dh / fmt.block_h);   // exact: divisibility checked above
         nbx = dw / fmt.block_w;
         nby = dh / fmt.block_h;
         // nbx*nby*bpb: with w*h <= TC_MAX_PIXELS and blocks >= 4x4x8B this
@@ -86,7 +88,11 @@ int texcomp_validate(uint32_t vk_format, uint32_t feats,
     for (k = 0; k < prefix; k++) {
         uint32_t row_bytes = (lw[k] / fmt.block_w) * fmt.bytes_per_block;
         uint32_t bpr = ((row_bytes + 255u) / 256u) * 256u;   // probe rule 2
-        uint64_t level_stage = (uint64_t)bpr * (uint64_t)lh[k];
+        // W2.1 (r227 O-W3-a fix): the staging slice spans BLOCK rows, never
+        // the pixel height - compressed level data is BLOCK-row organized.
+        // bry[k] * row_bytes == expect[k] == lvl_len[k] exactly (validated
+        // below), so the GPU lane's staging read can never pass src_len.
+        uint64_t level_stage = (uint64_t)bpr * (uint64_t)bry[k];
         // Range check BY SUBTRACTION (tamper-resistant idiom).
         if (lvl_off[k] > px_len) return TC_E_SIZE;
         if (lvl_len[k] > px_len - lvl_off[k]) return TC_E_SIZE;
@@ -96,6 +102,7 @@ int texcomp_validate(uint32_t vk_format, uint32_t feats,
         if (stage_total + level_stage > (uint64_t)TC_MAX_STAGE) return TC_E_SIZE;
         plan->levels[k].lw = lw[k];
         plan->levels[k].lh = lh[k];
+        plan->levels[k].block_rows = bry[k];
         plan->levels[k].row_bytes = row_bytes;
         plan->levels[k].bpr = bpr;
         plan->levels[k].stage_off = stage_total;
