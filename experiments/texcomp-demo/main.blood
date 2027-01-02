@@ -1,0 +1,775 @@
+namespace texcomp.demo
+
+// GPU texture compression arc 3 wave W3 - integration + demo (r223 design
+// spec section 6.4 / section 7 W3): the bounded integration wave that
+// completes the compression arc's CONSUME story end-to-end. The demo reads
+// standalone KTX2 files (scripts/gen-texcomp-demo-ktx2.py fixtures), routes
+// them through BOTH asset seams (asset_bundle + resource registry - named byte
+// blobs), parses via runtime/ktx2_decode.blood's W1 parser, gates the format
+// via the W2 feature-query mask, uploads through the NOW-CORRECTED W2/W2.1 C
+// seam (nh3d_set_slot_texture_compressed_3d with level arrays rebased from
+// Ktx2Image.levels' byte_off/byte_len), sets a CLAMP+NEAREST slot sampler,
+// and renders through the EMI-slot consumption path (albedo BLACK + emission
+// WHITE + unlit ON + PBR ON => out = emi_texel EXACTLY - the R227-proven
+// control lane).
+//
+// WITNESS CONTRACT (the [tc] lines scripts/texcomp-demo-check.sh greps; the
+// shell re-derives the size-ratio arithmetic independently):
+//   init/gate      feature mask + per-family gating (ETC2 asserted; ASTC
+//                  GATED on O-W3-b - sampling broken independent of placement;
+//                  BC7 GATED on O-W3-c - placement correct, sampling color
+//                  fidelity unresolved);
+//   file-read      std.sys.Fs.read of each fixture (named byte blobs);
+//   seam-bundle    bundle_add + bundle_get element-wise identical;
+//   seam-res       res_load(RES_TEXTURE) + res_read element-wise identical;
+//   cpu-verdict    ktx2_cpu_lane_verdict on the SEAM-RETRIEVED bytes ==
+//                  KTX2_CPU_LANE_SKIPPED (100) - the D5 CPU-lane refusal
+//                  witness; negative control on non-KTX2 bytes == 0;
+//   parse          ktx2_decode shape (vk/dims/levels/scheme/block geometry);
+//   upload/sampler slot compressed setter rc + CLAMP+NEAREST sampler rc;
+//   identity       THE LOAD-BEARING WITNESS: the same quad/material/sampler
+//                  rendered twice - EMI slot <- RGBA8 control vs EMI slot <-
+//                  KTX2-decoded compressed - element-wise whole-frame
+//                  framediff (gdm_framediff vocabulary, NO folded hash) == 0,
+//                  plus the four quadrant-center pixel probes. Payload-
+//                  verified: the four quadrant block payloads decode UNIFORM
+//                  to (255,0,0)/(0,255,0)/(0,0,255)/(255,255,0) on this
+//                  machine's ETC2 path (W3 decode-discovery probes
+//                  tc_w3etc/tc_w3etc2, throwaway /tmp, run against HEAD
+//                  3409b2f's libnh.dylib), and the RGBA8 control is built
+//                  FROM those measured values - exact identity holds by
+//                  construction + verification, never by assumption;
+//   consumed       differs-from-white-default after slot clear (the slot
+//                  texture is actually consumed, not ignored);
+//   loc-row/col    the W2.1 DIFF-LOCALIZER (decode-agnostic): a payload
+//                  differing from an all-0xFF baseline ONLY in one block
+//                  row/col changes the frame ONLY inside that row's/col's
+//                  screen band (float edges, +-2 px tolerance). ETC2
+//                  asserted (rows 0-3 + cols 0-3 incl. orientation); BC7
+//                  placement-only labels; ASTC gated entirely;
+//   chain-upload   3-level ETC2 chain (16/8/4) uploaded through the slot
+//                  setter with the parser's REBASED level offsets;
+//   *-parse        gated-family + ZSTD-ratio fixture parse witnesses;
+//   size-*         per-format level-data sizes vs the RGBA8-equivalent
+//                  (shell-side arithmetic: ETC2 8:1, BC7 4:1, ASTC4x4 4:1,
+//                  ASTC8x8 16:1) + the ZSTD file-level ratio inputs.
+//
+// WHY NOT the literal "uniform payload -> uniform render" invariant (the
+// W2.1 correction, load-bearing here): an all-0xFF ETC2 block decodes
+// NON-uniformly across texel rows on this machine (row 0 -> (72,72,72),
+// row 3 -> (64,64,64) - reproduced live by the W3 probes), so a naive
+// uniformity check would produce a FALSE FAIL. The diff-localizer replaces
+// it (strictly stronger: it localizes WHERE each block's content lands,
+// orientation included). Additionally the probes pinned that this machine's
+// ETC2 path decodes crafted blocks with R5=byte0[7:3], G5=byte1[7:3],
+// B5=byte2[7:3] (5-bit expansion c8=(c5<<3)|(c5>>2)) - NOT the strict ETC1
+// baseline reading (all-0xFF would predict bright ~(247,...), measured
+// ~(64,...) gray): the family path here behaves emulated/fallback-like (cf.
+// O-W3-c's BC7 note). The witnesses pin PAYLOAD-VERIFIED behavior on this
+// machine, never spec conformance.
+//
+// LOCAL-MACOS ONLY by nature (needs a real GPU device); CI carries the
+// headless W1 parser suite + the wgpu-free texcomp_common harness instead
+// (the W2 honest-gap pattern carries over - reported as such, never claimed
+// as CI). Native-only leg; scripts/texcomp-demo-check.sh builds this entry
+// and runs it through scripts/with-wgpu.sh.
+//
+// Fail-closed discipline: every host rc checked; every parse ok checked;
+// every Option .is_some() checked; any failure prints a [tc] FAIL line and
+// exits non-zero (host verification lives in the check script, never in a
+// Blood test - dyld/GPU-less CI rule).
+
+const TCD_W: u64 = 64u64
+const TCD_H: u64 = 64u64
+
+fn tcd_say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+}
+
+/// Element-wise whole-buffer byte difference count (the gdm_framediff
+/// vocabulary - NO folded hash; house trap avoided).
+fn tcd_framediff(a: [u8], b: [u8], n: u64) -> u64 {
+    let d = 0u64
+    let i = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            d = d + 1u64
+        }
+        i = i + 1u64
+    }
+    return d
+}
+
+/// Element-wise byte-array equality (fail-closed length guard first).
+fn tcd_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Project a world point through the column-major vp to framebuffer pixels
+/// (the cw_project convention: v=0 TOP, proven by the RGBA8 control's
+/// byte-exact quadrants). Returns clamped (sx, sy).
+fn tcd_project(vp: [f32], x: f32, y: f32, z: f32, rw: u64, rh: u64) -> (i64, i64) {
+    let cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15]
+    let cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12]
+    let cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13]
+    let sx = ((cx / cw * 0.5f32 + 0.5f32) * rw.to_f32()).to_i64()
+    let sy = ((0.5f32 - cy / cw * 0.5f32) * rh.to_f32()).to_i64()
+    if sx < 0i64 { sx = 0i64 }
+    if sx >= rw.to_i64() { sx = rw.to_i64() - 1i64 }
+    if sy < 0i64 { sy = 0i64 }
+    if sy >= rh.to_i64() { sy = rh.to_i64() - 1i64 }
+    return (sx, sy)
+}
+
+/// Sample the frame at TEXTURE coords (u,v): u=0 left, v=0 TOP (the lane's UV
+/// mapping puts v=0 at world y=+1 = screen top). Readback is BGRA (the
+/// demo3d precedent) -> returns (r, g, b, a).
+fn tcd_sample_uv(buf: [u8], vp: [f32], u: f32, v: f32, rw: u64, rh: u64) -> (i64, i64, i64, i64) {
+    let (sx, sy) = tcd_project(vp, 2.0f32 * u - 1.0f32, 1.0f32 - 2.0f32 * v, 0.5f32, rw, rh)
+    let i = ((sy * rw.to_i64() + sx) * 4i64).to_u64()
+    let b = buf[i].to_i64()
+    let g = buf[i + 1u64].to_i64()
+    let r = buf[i + 2u64].to_i64()
+    let a = buf[i + 3u64].to_i64()
+    return (r, g, b, a)
+}
+
+/// Is the diff bbox confined to block index `ix`'s screen band? Float band
+/// edges over the quad extent, +-2 px tolerance (NEAREST block-boundary +
+/// rasterization bleed) - the cw_in_band replica. A flipped/misplaced
+/// placement lands outside.
+fn tcd_in_band(is_row: i32, ix: u64, n: u64, xmin: i64, xmax: i64, ymin: i64, ymax: i64,
+               qx0: i64, qx1: i64, qy0: i64, qy1: i64) -> bool {
+    let q0 = if is_row != 0i32 { qy0 } else { qx0 }
+    let q1 = if is_row != 0i32 { qy1 } else { qx1 }
+    let lo = if is_row != 0i32 { ymin } else { xmin }
+    let hi = if is_row != 0i32 { ymax } else { xmax }
+    let e = (q1 - q0 + 1i64).to_f32()
+    let e0 = q0.to_f32() + ix.to_f32() * e / n.to_f32() - 2.0f32
+    let e1 = q0.to_f32() + (ix + 1u64).to_f32() * e / n.to_f32() + 2.0f32
+    return lo.to_f32() >= e0 && hi.to_f32() <= e1
+}
+
+/// Diff two frames WITHIN the quad bbox; returns (changed count, xmin, xmax,
+/// ymin, ymax) of the changed-pixel bbox.
+fn tcd_diff(base: [u8], cur: [u8], qx0: i64, qx1: i64, qy0: i64, qy1: i64, rw: u64) -> (u64, i64, i64, i64, i64) {
+    let n = 0u64
+    let xmin = rw.to_i64()
+    let xmax = -1i64
+    let ymin = rw.to_i64()
+    let ymax = -1i64
+    let y = qy0
+    while y <= qy1 {
+        let x = qx0
+        while x <= qx1 {
+            let i = ((y * rw.to_i64() + x) * 4i64).to_u64()
+            if base[i] != cur[i] || base[i + 1u64] != cur[i + 1u64]
+                || base[i + 2u64] != cur[i + 2u64] || base[i + 3u64] != cur[i + 3u64] {
+                n = n + 1u64
+                if x < xmin { xmin = x }
+                if x > xmax { xmax = x }
+                if y < ymin { ymin = y }
+                if y > ymax { ymax = y }
+            }
+            x = x + 1i64
+        }
+        y = y + 1i64
+    }
+    return (n, xmin, xmax, ymin, ymax)
+}
+
+/// One draw + composite + readback through the mesh lane. None on any rc
+/// failure (fail-closed: the caller's pin folds it into a verdict).
+fn tcd_render_read(verts: [f32], nv: u64, idx: [u16], ni: u64, vpv: [f32],
+                   light: [f32], npb: u64) -> Option<Vec<u8>> needs { niubee.host.NiubeeRender3d, niubee.host.NiubeeRenderLight, niubee.host.NiubeeHost } {
+    let buf = Vec.filled<u8>(npb, 0u8)
+    if niubee.host.NiubeeRender3d.nh_draw_mesh_3d(verts, nv, idx, ni, vpv, light, 0.5f32, 1i32) != 0i32 {
+        return .None
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0i32 {
+        return .None
+    }
+    if niubee.host.NiubeeHost.nh_copy_pixels(mut buf) != 0i32 {
+        return .None
+    }
+    return .Some(buf)
+}
+
+/// Upload one compressed payload to the EMI slot (kind 3) with the caller's
+/// level arrays; returns the TC_* code (0 = success).
+fn tcd_up(vk: i32, px: [u8], w: i32, h: i32, nlevels: i32, lvl_off: [u64], lvl_len: [u64]) -> i32 needs { niubee.host.NiubeeTexComp } {
+    return niubee.host.NiubeeTexComp.nh3d_set_slot_texture_compressed_3d(3i32, vk, px, px.len(), w, h, nlevels, lvl_off, lvl_off.len(), lvl_len, lvl_len.len())
+}
+
+/// One diff-localizer probe: all-0xFF baseline vs a payload differing ONLY in
+/// block row/col `ix` (marker candidates 0x00/0xAA/0x55 in fixed order; the
+/// first producing >= 8 diff pixels wins). Returns (state, xmin, xmax, ymin,
+/// ymax): state 1 = found, 0 = degenerate (no marker moved the frame), -1 =
+/// an rc/draw failure (fail-closed).
+fn tcd_loc_probe(vk: i32, plen: u64, nbx: u64, nby: u64, bpb: u64, is_row: i32, ix: u64,
+                 verts: [f32], idx: [u16], vpv: [f32], light: [f32],
+                 qx0: i64, qx1: i64, qy0: i64, qy1: i64, rw: u64, rh: u64, npb: u64) -> (i64, i64, i64, i64, i64) needs { niubee.host.NiubeeTexComp, niubee.host.NiubeeRender3d, niubee.host.NiubeeRenderLight, niubee.host.NiubeeHost } {
+    let off1 = Vec.new<u64>()
+    off1.push(0u64)
+    let len1 = Vec.new<u64>()
+    len1.push(plen)
+    // Baseline: all-0xFF.
+    let base_px = Vec.filled<u8>(plen, 0xFFu8)
+    if tcd_up(vk, base_px.view_of(), 16i32, 16i32, 1i32, off1.view_of(), len1.view_of()) != 0i32 {
+        return (-1i64, 0i64, 0i64, 0i64, 0i64)
+    }
+    let fb = tcd_render_read(verts, 4u64, idx, 6u64, vpv, light, npb)
+    if fb.is_none() {
+        return (-1i64, 0i64, 0i64, 0i64, 0i64)
+    }
+    let base = fb.unwrap_or(Vec.filled<u8>(npb, 0u8))
+    // Marker battery.
+    let marks = Vec.new<u64>()
+    marks.push(0x00u64)
+    marks.push(0xAAu64)
+    marks.push(0x55u64)
+    let mi = 0u64
+    while mi < 3u64 {
+        let mark = marks[mi].to_u8()
+        let px = Vec.filled<u8>(plen, 0xFFu8)
+        let span = if is_row != 0i32 { nbx } else { nby }
+        let j = 0u64
+        while j < span {
+            let bx = if is_row != 0i32 { j } else { ix }
+            let by = if is_row != 0i32 { ix } else { j }
+            let o = (by * nbx + bx) * bpb
+            let k = 0u64
+            while k < bpb {
+                px[o + k] = mark
+                k = k + 1u64
+            }
+            j = j + 1u64
+        }
+        if tcd_up(vk, px.view_of(), 16i32, 16i32, 1i32, off1.view_of(), len1.view_of()) != 0i32 {
+            return (-1i64, 0i64, 0i64, 0i64, 0i64)
+        }
+        let fm = tcd_render_read(verts, 4u64, idx, 6u64, vpv, light, npb)
+        if fm.is_none() {
+            return (-1i64, 0i64, 0i64, 0i64, 0i64)
+        }
+        let frame = fm.unwrap_or(Vec.filled<u8>(npb, 0u8))
+        let (n, xmin, xmax, ymin, ymax) = tcd_diff(base.view_of(), frame.view_of(), qx0, qx1, qy0, qy1, rw)
+        if n >= 8u64 {
+            return (1i64, xmin, xmax, ymin, ymax)
+        }
+        mi = mi + 1u64
+    }
+    return (0i64, 0i64, 0i64, 0i64, 0i64)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    provide { niubee.host.NiubeeHost } {
+        provide { niubee.host.NiubeeRenderTex } {
+            provide { niubee.host.NiubeeRenderLight } {
+                provide { niubee.host.NiubeeRender3d } {
+                    provide { niubee.host.NiubeeDepth3d } {
+                        provide { niubee.host.NiubeeTexComp } {
+                            run()?
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d, niubee.host.NiubeeTexComp } fails { std.sys.IoError } {
+    // ---- 0. argv + headless GPU init ----
+    let args = std.os.args()
+    let dir = if args.len() > 0u64 { args[0] } else { "experiments/texcomp-demo/assets" }
+    if niubee.host.NiubeeHost.nh_init_offscreen(TCD_W.to_i32(), TCD_H.to_i32()) <= 0i32 {
+        tcd_say("[tc] FAIL init (no GPU/device?)\n")?
+        return 1u8
+    }
+
+    // ---- 1. feature gate (the W2 query; family-bit selection per D1) ----
+    let mask = niubee.host.NiubeeTexComp.nh3d_query_compressed_features()
+    tcd_say("[tc] init=ok mask=${mask}\n")?
+    let bc_bit = mask & 1i32
+    let etc2_bit = mask & 2i32
+    let astc_bit = mask & 4i32
+    if etc2_bit == 0i32 {
+        tcd_say("[tc] FAIL gate-etc2 absent (the asserted witnesses need the ETC2 bit)\n")?
+        return 1u8
+    }
+    tcd_say("[tc] gate-etc2=true\n")?
+    if astc_bit != 0i32 {
+        tcd_say("[tc] gate-astc=gated reason=O-W3-b sampling broken independent of placement; copy placement verified by the roundtrip instrument; render witnesses NOT asserted\n")?
+    } else {
+        tcd_say("[tc] gate-astc=absent\n")?
+    }
+    if bc_bit != 0i32 {
+        tcd_say("[tc] gate-bc7=gated reason=O-W3-c placement correct; sampling color fidelity unresolved; render witnesses placement-only\n")?
+    } else {
+        tcd_say("[tc] gate-bc7=absent\n")?
+    }
+
+    // ---- 2. file reads (standalone KTX2 containers through std.sys.Fs) ----
+    let p_id = std.path.join(dir, "etc2_identity.ktx2")
+    let id_bytes = try { std.sys.Fs.read(p_id)? } catch { _ => Vec.new<u8>() }
+    if id_bytes.is_empty() {
+        tcd_say("[tc] FAIL file-read etc2_identity.ktx2\n")?
+        return 1u8
+    }
+    tcd_say("[tc] file-read name=etc2_identity.ktx2 bytes=${id_bytes.len()} ok=true\n")?
+    let p_ratio = std.path.join(dir, "etc2_zstd_ratio.ktx2")
+    let ratio_bytes = try { std.sys.Fs.read(p_ratio)? } catch { _ => Vec.new<u8>() }
+    if ratio_bytes.is_empty() {
+        tcd_say("[tc] FAIL file-read etc2_zstd_ratio.ktx2\n")?
+        return 1u8
+    }
+    tcd_say("[tc] file-read name=etc2_zstd_ratio.ktx2 bytes=${ratio_bytes.len()} ok=true\n")?
+    let p_chain = std.path.join(dir, "etc2_chain.ktx2")
+    let chain_bytes = try { std.sys.Fs.read(p_chain)? } catch { _ => Vec.new<u8>() }
+    if chain_bytes.is_empty() {
+        tcd_say("[tc] FAIL file-read etc2_chain.ktx2\n")?
+        return 1u8
+    }
+    tcd_say("[tc] file-read name=etc2_chain.ktx2 bytes=${chain_bytes.len()} ok=true\n")?
+    let p_bc7 = std.path.join(dir, "bc7_synth.ktx2")
+    let bc7_bytes = try { std.sys.Fs.read(p_bc7)? } catch { _ => Vec.new<u8>() }
+    if bc7_bytes.is_empty() {
+        tcd_say("[tc] FAIL file-read bc7_synth.ktx2\n")?
+        return 1u8
+    }
+    tcd_say("[tc] file-read name=bc7_synth.ktx2 bytes=${bc7_bytes.len()} ok=true\n")?
+    let p_a4 = std.path.join(dir, "astc4_synth.ktx2")
+    let a4_bytes = try { std.sys.Fs.read(p_a4)? } catch { _ => Vec.new<u8>() }
+    if a4_bytes.is_empty() {
+        tcd_say("[tc] FAIL file-read astc4_synth.ktx2\n")?
+        return 1u8
+    }
+    tcd_say("[tc] file-read name=astc4_synth.ktx2 bytes=${a4_bytes.len()} ok=true\n")?
+    let p_a8 = std.path.join(dir, "astc8_synth.ktx2")
+    let a8_bytes = try { std.sys.Fs.read(p_a8)? } catch { _ => Vec.new<u8>() }
+    if a8_bytes.is_empty() {
+        tcd_say("[tc] FAIL file-read astc8_synth.ktx2\n")?
+        return 1u8
+    }
+    tcd_say("[tc] file-read name=astc8_synth.ktx2 bytes=${a8_bytes.len()} ok=true\n")?
+
+    // ---- 3. BOTH asset seams (named byte blobs; the r223 section 6.4
+    // integration substrate). Every fixture rides the bundle; the identity
+    // file additionally rides the resource registry as RES_TEXTURE. ----
+    let bundle = niubee.runtime.bundle_new()
+    let add1 = niubee.runtime.bundle_add(mut bundle, "etc2_identity.ktx2", id_bytes.view_of())
+    let add2 = niubee.runtime.bundle_add(mut bundle, "etc2_zstd_ratio.ktx2", ratio_bytes.view_of())
+    let add3 = niubee.runtime.bundle_add(mut bundle, "etc2_chain.ktx2", chain_bytes.view_of())
+    let add4 = niubee.runtime.bundle_add(mut bundle, "bc7_synth.ktx2", bc7_bytes.view_of())
+    let add5 = niubee.runtime.bundle_add(mut bundle, "astc4_synth.ktx2", a4_bytes.view_of())
+    let add6 = niubee.runtime.bundle_add(mut bundle, "astc8_synth.ktx2", a8_bytes.view_of())
+    if !add1 || !add2 || !add3 || !add4 || !add5 || !add6 {
+        tcd_say("[tc] FAIL seam-bundle add\n")?
+        return 1u8
+    }
+    let got = niubee.runtime.bundle_get(bundle, "etc2_identity.ktx2")
+    if got.is_none() {
+        tcd_say("[tc] FAIL seam-bundle get\n")?
+        return 1u8
+    }
+    let bundle_bytes = got.unwrap_or(Vec.new<u8>())
+    let seam_bundle = tcd_bytes_eq(bundle_bytes.view_of(), id_bytes.view_of())
+    tcd_say("[tc] seam-bundle=${seam_bundle} entries=6\n")?
+    let reg = niubee.runtime.res_new()
+    let rh = niubee.runtime.res_load(mut reg, "texcomp/etc2_identity.ktx2", niubee.runtime.RES_TEXTURE, id_bytes.view_of())
+    if rh.is_none() {
+        tcd_say("[tc] FAIL seam-res load\n")?
+        return 1u8
+    }
+    let rhv = rh.unwrap_or(0u64)
+    let res_out = Vec.new<u8>()
+    let res_n = niubee.runtime.res_read(reg, rhv, mut res_out)
+    let seam_res = res_n == id_bytes.len() && tcd_bytes_eq(res_out.view_of(), id_bytes.view_of())
+    tcd_say("[tc] seam-res=${seam_res} handle=${rhv} kind=0 bytes=${res_n}\n")?
+    if !seam_bundle || !seam_res {
+        tcd_say("[tc] FAIL seam element-wise identity\n")?
+        return 1u8
+    }
+
+    // ---- 4. D5 CPU-lane refusal on the SEAM-RETRIEVED bytes ----
+    let verdict = niubee.runtime.ktx2_cpu_lane_verdict(bundle_bytes.view_of())
+    tcd_say("[tc] cpu-verdict=${verdict}\n")?
+    let want_v = niubee.runtime.KTX2_CPU_LANE_SKIPPED
+    if verdict != want_v {
+        tcd_say("[tc] FAIL cpu-verdict (want ${want_v})\n")?
+        return 1u8
+    }
+    // Negative control: a PNG-magic prefix is NOT a KTX2 container -> 0.
+    let png_magic = Vec.new<u8>()
+    png_magic.push(0x89u8)
+    png_magic.push(0x50u8)
+    png_magic.push(0x4Eu8)
+    png_magic.push(0x47u8)
+    png_magic.push(0x0Du8)
+    png_magic.push(0x0Au8)
+    png_magic.push(0x1Au8)
+    png_magic.push(0x0Au8)
+    let z = 0u64
+    while z < 8u64 {
+        png_magic.push(0u8)
+        z = z + 1u64
+    }
+    let verdict_neg = niubee.runtime.ktx2_cpu_lane_verdict(png_magic.view_of())
+    tcd_say("[tc] cpu-verdict-negative=${verdict_neg}\n")?
+    if verdict_neg != 0u64 {
+        tcd_say("[tc] FAIL cpu-verdict-negative (want 0)\n")?
+        return 1u8
+    }
+
+    // ---- 5. W1 parse of the seam-retrieved identity bytes (scheme 2:
+    // the parser inflates per level; levels address the inflated region). ----
+    let img = niubee.runtime.ktx2_decode(bundle_bytes.view_of())
+    if !img.ok {
+        tcd_say("[tc] FAIL parse err=${img.err}\n")?
+        return 1u8
+    }
+    let parse_ok = img.vk_format == 149u64 && img.w == 16u64 && img.h == 16u64
+        && img.level_count == 1u64 && img.supercompression_scheme == 2u64
+        && img.block_w == 4u64 && img.block_h == 4u64 && img.bytes_per_block == 8u64
+        && img.levels.len() == 1u64 && img.levels[0].byte_off == 0u64 && img.levels[0].byte_len == 128u64
+    tcd_say("[tc] parse=${parse_ok} vk=${img.vk_format} dims=${img.w}x${img.h} levels=${img.level_count} scheme=${img.supercompression_scheme} bw=${img.block_w} bh=${img.block_h} bpb=${img.bytes_per_block}\n")?
+    if !parse_ok {
+        tcd_say("[tc] FAIL parse shape\n")?
+        return 1u8
+    }
+
+    // ---- 6. scene setup: the cw_setup geometry (the W2.1-proven EMI-slot
+    // consumption lane): white atlas prerequisite, gi=1.0 (composite floor
+    // neutralized), albedo BLACK + emission WHITE + unlit + PBR + alpha 1
+    // (out = emi_texel EXACTLY), CLAMP+NEAREST slot sampler kind 3. ----
+    let white = Vec.filled<u8>(TCD_W * 4u64 * 4u64, 255u8)
+    if niubee.host.NiubeeRenderTex.nh_upload_atlas(white.view_of(), TCD_W.to_i32(), 4i32) != 1i32 {
+        tcd_say("[tc] FAIL atlas upload (lane prerequisites)\n")?
+        return 1u8
+    }
+    niubee.host.NiubeeRenderLight.nh_set_gi(1.0f32)
+    if niubee.host.NiubeeDepth3d.nh3d_set_material_3d(0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32) != 0i32 {
+        tcd_say("[tc] FAIL material albedo\n")?
+        return 1u8
+    }
+    if niubee.host.NiubeeDepth3d.nh3d_set_material_emission_3d(1.0f32, 1.0f32, 1.0f32) != 0i32 {
+        tcd_say("[tc] FAIL material emission\n")?
+        return 1u8
+    }
+    if niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(1i32) != 0i32 {
+        tcd_say("[tc] FAIL material unlit\n")?
+        return 1u8
+    }
+    if niubee.host.NiubeeDepth3d.nh3d_set_material_alpha_3d(1.0f32) != 0i32 {
+        tcd_say("[tc] FAIL material alpha\n")?
+        return 1u8
+    }
+    if niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(1i32) != 0i32 {
+        tcd_say("[tc] FAIL material pbr\n")?
+        return 1u8
+    }
+    // CLAMP_TO_EDGE (33071) + NEAREST (9728) - the enum conventions the
+    // W2/W2.1 harness pins (test_texcomp_gpu.c cw_setup).
+    if niubee.host.NiubeeDepth3d.nh3d_set_slot_sampler_3d(3i32, 33071i32, 33071i32, 9728i32, 9728i32) != 0i32 {
+        tcd_say("[tc] FAIL sampler\n")?
+        return 1u8
+    }
+    tcd_say("[tc] sampler=0\n")?
+    // Camera: eye (0,0,6) -> origin, quad z=0.5 spans [-1,1]^2 (the cw
+    // geometry; mat4_look_at/mat4_perspective reproduce the C harness's
+    // formulas exactly - verified against math3d.blood).
+    let view = niubee.runtime.mat4_look_at(niubee.runtime.v3(0.0f32, 0.0f32, 6.0f32), niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32))
+    let proj = niubee.runtime.mat4_perspective(1.0f32, 1.0f32, 0.1f32, 100.0f32)
+    let vp = niubee.runtime.mat4_mul(proj, view)
+    let vpv = Vec.new<f32>()
+    let kk = 0u64
+    while kk < 16u64 {
+        vpv.push(vp.m[kk])
+        kk = kk + 1u64
+    }
+    // Quad: pos3 nrm3 uv2 per vertex; v=0 at world y=+1 = screen TOP.
+    let verts = Vec.new<f32>()
+    let quad_verts: [f32; 32] = [
+        -1.0f32, 1.0f32, 0.5f32,  0.0f32, 0.0f32, 1.0f32,  0.0f32, 0.0f32,
+         1.0f32, 1.0f32, 0.5f32,  0.0f32, 0.0f32, 1.0f32,  1.0f32, 0.0f32,
+         1.0f32, -1.0f32, 0.5f32,  0.0f32, 0.0f32, 1.0f32,  1.0f32, 1.0f32,
+        -1.0f32, -1.0f32, 0.5f32,  0.0f32, 0.0f32, 1.0f32,  0.0f32, 1.0f32
+    ]
+    let qv = 0u64
+    while qv < 32u64 {
+        verts.push(quad_verts[qv])
+        qv = qv + 1u64
+    }
+    let idx = Vec.new<u16>()
+    idx.push(0u16)
+    idx.push(3u16)
+    idx.push(2u16)
+    idx.push(0u16)
+    idx.push(2u16)
+    idx.push(1u16)
+    let light = Vec.new<f32>()
+    light.push(0.0f32)
+    light.push(0.0f32)
+    light.push(1.0f32)
+    // Quad screen bbox (project the four corners).
+    let corners_x: [f32; 4] = [-1.0f32, 1.0f32, 1.0f32, -1.0f32]
+    let corners_y: [f32; 4] = [1.0f32, 1.0f32, -1.0f32, -1.0f32]
+    let qx0 = TCD_W.to_i64()
+    let qx1 = -1i64
+    let qy0 = TCD_H.to_i64()
+    let qy1 = -1i64
+    let ci = 0u64
+    while ci < 4u64 {
+        let (sx, sy) = tcd_project(vpv.view_of(), corners_x[ci], corners_y[ci], 0.5f32, TCD_W, TCD_H)
+        if sx < qx0 { qx0 = sx }
+        if sx > qx1 { qx1 = sx }
+        if sy < qy0 { qy0 = sy }
+        if sy > qy1 { qy1 = sy }
+        ci = ci + 1u64
+    }
+    let npb = niubee.host.NiubeeHost.nh_pixel_bytes()
+
+    // ---- 7. THE IDENTITY WITNESS (load-bearing): EMI <- RGBA8 control vs
+    // EMI <- KTX2-decoded compressed, element-wise whole-frame framediff. ----
+    // 7a. upload the parsed identity content with the REBASED level arrays.
+    let lvl_off = Vec.new<u64>()
+    let lvl_len = Vec.new<u64>()
+    let li = 0u64
+    while li < img.level_count {
+        lvl_off.push(img.levels[li].byte_off)
+        lvl_len.push(img.levels[li].byte_len)
+        li = li + 1u64
+    }
+    let up_rc = tcd_up(img.vk_format.to_i32(), img.data.view_of(), img.w.to_i32(), img.h.to_i32(), img.level_count.to_i32(), lvl_off.view_of(), lvl_len.view_of())
+    tcd_say("[tc] upload=${up_rc}\n")?
+    if up_rc != 0i32 {
+        tcd_say("[tc] FAIL upload (TC_* code ${up_rc})\n")?
+        return 1u8
+    }
+    // 7b. render the compressed frame.
+    let frame_c = tcd_render_read(verts.view_of(), 4u64, idx.view_of(), 6u64, vpv.view_of(), light.view_of(), npb)
+    if frame_c.is_none() {
+        tcd_say("[tc] FAIL identity compressed render\n")?
+        return 1u8
+    }
+    let frame_cv = frame_c.unwrap_or(Vec.filled<u8>(npb, 0u8))
+    // 7b'. quadrant-center pixel probes on the compressed frame (UV centers
+    // sit >= 5 px inside each quadrant at this geometry - NEAREST-safe).
+    let (tlr, tlg, tlb, tla) = tcd_sample_uv(frame_cv.view_of(), vpv.view_of(), 0.25f32, 0.25f32, TCD_W, TCD_H)
+    let (trr, trg, trb, tra) = tcd_sample_uv(frame_cv.view_of(), vpv.view_of(), 0.75f32, 0.25f32, TCD_W, TCD_H)
+    let (blr, blg, blb, bla) = tcd_sample_uv(frame_cv.view_of(), vpv.view_of(), 0.25f32, 0.75f32, TCD_W, TCD_H)
+    let (brr, brg, brb, bra) = tcd_sample_uv(frame_cv.view_of(), vpv.view_of(), 0.75f32, 0.75f32, TCD_W, TCD_H)
+    tcd_say("[tc] id-px tl=(${tlr},${tlg},${tlb},${tla}) tr=(${trr},${trg},${trb},${tra}) bl=(${blr},${blg},${blb},${bla}) br=(${brr},${brg},${brb},${bra})\n")?
+    // The probe-verified decode values (tc_w3etc2 P1): red/green/blue/yellow
+    // at FULL 8-bit precision, alpha 255.
+    let px_ok = tlr == 255i64 && tlg == 0i64 && tlb == 0i64 && tla == 255i64
+        && trr == 0i64 && trg == 255i64 && trb == 0i64 && tra == 255i64
+        && blr == 0i64 && blg == 0i64 && blb == 255i64 && bla == 255i64
+        && brr == 255i64 && brg == 255i64 && brb == 0i64 && bra == 255i64
+    if !px_ok {
+        tcd_say("[tc] FAIL id-px (quadrant probes disagree with the probe-verified decode values)\n")?
+        return 1u8
+    }
+    // 7c. build the RGBA8 CONTROL from the PROBE-VERIFIED decode values
+    // (RGBA byte order - probe-pinned: nh3d_set_slot_texture_3d consumes
+    // RGBA; nh_copy_pixels READS BACK BGRA) and upload it to the same slot.
+    let rgba = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    let yy = 0u64
+    while yy < 16u64 {
+        let xx = 0u64
+        while xx < 16u64 {
+            // Quadrant: TL red / TR green / BL blue / BR yellow.
+            let q = (if yy < 8u64 { 0u64 } else { 2u64 }) + (if xx < 8u64 { 0u64 } else { 1u64 })
+            let i = (yy * 16u64 + xx) * 4u64
+            if q == 0u64 {
+                rgba[i] = 255u8           // (255,0,0)
+            } else if q == 1u64 {
+                rgba[i + 1u64] = 255u8    // (0,255,0)
+            } else if q == 2u64 {
+                rgba[i + 2u64] = 255u8    // (0,0,255)
+            } else {
+                rgba[i] = 255u8           // (255,255,0)
+                rgba[i + 1u64] = 255u8
+            }
+            rgba[i + 3u64] = 255u8
+            xx = xx + 1u64
+        }
+        yy = yy + 1u64
+    }
+    if niubee.host.NiubeeDepth3d.nh3d_set_slot_texture_3d(3i32, rgba.view_of(), 16i32, 16i32) != 0i32 {
+        tcd_say("[tc] FAIL control upload\n")?
+        return 1u8
+    }
+    // 7d. render the control frame.
+    let frame_k = tcd_render_read(verts.view_of(), 4u64, idx.view_of(), 6u64, vpv.view_of(), light.view_of(), npb)
+    if frame_k.is_none() {
+        tcd_say("[tc] FAIL identity control render\n")?
+        return 1u8
+    }
+    let frame_kv = frame_k.unwrap_or(Vec.filled<u8>(npb, 0u8))
+    // 7e. element-wise whole-frame framediff (NO folded hash).
+    let fd = tcd_framediff(frame_cv.view_of(), frame_kv.view_of(), npb)
+    let identity_ok = fd == 0u64
+    tcd_say("[tc] identity=${identity_ok} framediff=${fd}\n")?
+    if !identity_ok {
+        tcd_say("[tc] FAIL identity (framediff ${fd} != 0)\n")?
+        return 1u8
+    }
+    // 7f. CONSUMPTION PROOF: clear the slot back to the white default; the
+    // frame must DIFFER (the slot texture was consumed, not ignored).
+    if niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32) != 0i32 {
+        tcd_say("[tc] FAIL slot clear\n")?
+        return 1u8
+    }
+    let frame_w = tcd_render_read(verts.view_of(), 4u64, idx.view_of(), 6u64, vpv.view_of(), light.view_of(), npb)
+    if frame_w.is_none() {
+        tcd_say("[tc] FAIL consumption render\n")?
+        return 1u8
+    }
+    let frame_wv = frame_w.unwrap_or(Vec.filled<u8>(npb, 0u8))
+    let fd_cons = tcd_framediff(frame_cv.view_of(), frame_wv.view_of(), npb)
+    let consumed_ok = fd_cons > 0u64
+    tcd_say("[tc] consumed=${consumed_ok} framediff=${fd_cons}\n")?
+    if !consumed_ok {
+        tcd_say("[tc] FAIL consumption (frame identical to white default)\n")?
+        return 1u8
+    }
+
+    // ---- 8. DIFF-LOCALIZER battery (the W2.1 decode-agnostic witness):
+    // ETC2 ASSERTED (rows 0-3 + cols 0-3 incl. orientation). ----
+    let loc_fail = false
+    let r = 0u64
+    while r < 4u64 {
+        let (st, xmin, xmax, ymin, ymax) = tcd_loc_probe(149i32, 128u64, 4u64, 4u64, 8u64, 1i32, r, verts.view_of(), idx.view_of(), vpv.view_of(), light.view_of(), qx0, qx1, qy0, qy1, TCD_W, TCD_H, npb)
+        let inband = st == 1i64 && tcd_in_band(1i32, r, 4u64, xmin, xmax, ymin, ymax, qx0, qx1, qy0, qy1)
+        let st_s = if st == 1i64 { "true" } else { "false" }
+        tcd_say("[tc] loc-row${r}=${st_s} inband=${inband}\n")?
+        if !inband { loc_fail = true }
+        r = r + 1u64
+    }
+    let c = 0u64
+    while c < 4u64 {
+        let (st, xmin, xmax, ymin, ymax) = tcd_loc_probe(149i32, 128u64, 4u64, 4u64, 8u64, 0i32, c, verts.view_of(), idx.view_of(), vpv.view_of(), light.view_of(), qx0, qx1, qy0, qy1, TCD_W, TCD_H, npb)
+        let inband = st == 1i64 && tcd_in_band(0i32, c, 4u64, xmin, xmax, ymin, ymax, qx0, qx1, qy0, qy1)
+        let st_s = if st == 1i64 { "true" } else { "false" }
+        tcd_say("[tc] loc-col${c}=${st_s} inband=${inband} orientation\n")?
+        if !inband { loc_fail = true }
+        c = c + 1u64
+    }
+    if loc_fail {
+        tcd_say("[tc] FAIL diff-localizer battery\n")?
+        return 1u8
+    }
+
+    // ---- 9. BC7 diff-localizer: PLACEMENT-ONLY labels (O-W3-c: placement
+    // + content sensitivity witnessed; sampling COLOR fidelity unresolved -
+    // visual correctness NOT claimed). ----
+    if bc_bit != 0i32 {
+        let bc7_fail = false
+        let r = 0u64
+        while r < 4u64 {
+            let (st, xmin, xmax, ymin, ymax) = tcd_loc_probe(145i32, 256u64, 4u64, 4u64, 16u64, 1i32, r, verts.view_of(), idx.view_of(), vpv.view_of(), light.view_of(), qx0, qx1, qy0, qy1, TCD_W, TCD_H, npb)
+            let inband = st == 1i64 && tcd_in_band(1i32, r, 4u64, xmin, xmax, ymin, ymax, qx0, qx1, qy0, qy1)
+            let st_s = if st == 1i64 { "true" } else { "false" }
+            tcd_say("[tc] bc7-loc-row${r}=${st_s} inband=${inband} placement-only\n")?
+            if !inband { bc7_fail = true }
+            r = r + 1u64
+        }
+        let c = 0u64
+        while c < 4u64 {
+            let (st, xmin, xmax, ymin, ymax) = tcd_loc_probe(145i32, 256u64, 4u64, 4u64, 16u64, 0i32, c, verts.view_of(), idx.view_of(), vpv.view_of(), light.view_of(), qx0, qx1, qy0, qy1, TCD_W, TCD_H, npb)
+            let inband = st == 1i64 && tcd_in_band(0i32, c, 4u64, xmin, xmax, ymin, ymax, qx0, qx1, qy0, qy1)
+            let st_s = if st == 1i64 { "true" } else { "false" }
+            tcd_say("[tc] bc7-loc-col${c}=${st_s} inband=${inband} placement-only orientation\n")?
+            if !inband { bc7_fail = true }
+            c = c + 1u64
+        }
+        if bc7_fail {
+            tcd_say("[tc] FAIL bc7 diff-localizer battery\n")?
+            return 1u8
+        }
+    }
+
+    // ---- 10. MULTI-LEVEL CHAIN upload (the parser's REBASED level offsets
+    // through the slot setter; 16/8/4 all block-multiple - no truncation). ----
+    let img2 = niubee.runtime.ktx2_decode(chain_bytes.view_of())
+    if !img2.ok {
+        tcd_say("[tc] FAIL chain parse err=${img2.err}\n")?
+        return 1u8
+    }
+    let chain_shape_ok = img2.vk_format == 149u64 && img2.level_count == 3u64
+        && img2.supercompression_scheme == 0u64 && img2.levels.len() == 3u64
+        && img2.levels[0].byte_len == 128u64 && img2.levels[1].byte_len == 32u64 && img2.levels[2].byte_len == 8u64
+    if !chain_shape_ok {
+        tcd_say("[tc] FAIL chain parse shape\n")?
+        return 1u8
+    }
+    let cl_off = Vec.new<u64>()
+    let cl_len = Vec.new<u64>()
+    let cli = 0u64
+    while cli < img2.level_count {
+        cl_off.push(img2.levels[cli].byte_off)
+        cl_len.push(img2.levels[cli].byte_len)
+        cli = cli + 1u64
+    }
+    let chain_rc = tcd_up(img2.vk_format.to_i32(), img2.data.view_of(), img2.w.to_i32(), img2.h.to_i32(), img2.level_count.to_i32(), cl_off.view_of(), cl_len.view_of())
+    tcd_say("[tc] chain-upload=${chain_rc} levels=3\n")?
+    if chain_rc != 0i32 {
+        tcd_say("[tc] FAIL chain upload\n")?
+        return 1u8
+    }
+
+    // ---- 11. gated-family + ZSTD-ratio parses (metadata witnesses only;
+    // renders gated per O-W3-b / O-W3-c). ----
+    let img3 = niubee.runtime.ktx2_decode(bc7_bytes.view_of())
+    let bc7_parse_ok = img3.ok && img3.vk_format == 145u64 && img3.w == 16u64 && img3.h == 16u64 && img3.level_count == 1u64 && img3.supercompression_scheme == 0u64 && img3.levels.len() == 1u64 && img3.levels[0].byte_len == 256u64
+    tcd_say("[tc] bc7-parse=${bc7_parse_ok} vk=145 dims=16x16 levels=1 scheme=0\n")?
+    if !bc7_parse_ok {
+        tcd_say("[tc] FAIL bc7 parse\n")?
+        return 1u8
+    }
+    let img4 = niubee.runtime.ktx2_decode(a4_bytes.view_of())
+    let a4_parse_ok = img4.ok && img4.vk_format == 157u64 && img4.w == 16u64 && img4.h == 16u64 && img4.level_count == 1u64 && img4.supercompression_scheme == 0u64 && img4.levels.len() == 1u64 && img4.levels[0].byte_len == 256u64
+    tcd_say("[tc] astc4-parse=${a4_parse_ok} vk=157 dims=16x16 levels=1 scheme=0\n")?
+    if !a4_parse_ok {
+        tcd_say("[tc] FAIL astc4 parse\n")?
+        return 1u8
+    }
+    let img5 = niubee.runtime.ktx2_decode(a8_bytes.view_of())
+    let a8_parse_ok = img5.ok && img5.vk_format == 171u64 && img5.w == 16u64 && img5.h == 16u64 && img5.level_count == 1u64 && img5.supercompression_scheme == 0u64 && img5.levels.len() == 1u64 && img5.levels[0].byte_len == 64u64
+    tcd_say("[tc] astc8-parse=${a8_parse_ok} vk=171 dims=16x16 levels=1 scheme=0\n")?
+    if !a8_parse_ok {
+        tcd_say("[tc] FAIL astc8 parse\n")?
+        return 1u8
+    }
+    let img6 = niubee.runtime.ktx2_decode(ratio_bytes.view_of())
+    let ratio_parse_ok = img6.ok && img6.vk_format == 149u64 && img6.w == 40u64 && img6.h == 40u64 && img6.level_count == 1u64 && img6.supercompression_scheme == 2u64 && img6.levels.len() == 1u64 && img6.levels[0].byte_len == 800u64
+    tcd_say("[tc] zstd-ratio-parse=${ratio_parse_ok} vk=149 dims=40x40 levels=1 scheme=2\n")?
+    if !ratio_parse_ok {
+        tcd_say("[tc] FAIL zstd-ratio parse\n")?
+        return 1u8
+    }
+
+    // ---- 12. size-ratio inputs (the shell re-derives the arithmetic:
+    // ETC2 8:1, BC7 4:1, ASTC4x4 4:1, ASTC8x8 16:1 level data; the ZSTD
+    // file-level ratio from the fixture's on-disk size vs the RGBA8
+    // equivalent). ----
+    tcd_say("[tc] size-etc2 rgba=1024 comp=${img.levels[0].byte_len}\n")?
+    tcd_say("[tc] size-bc7 rgba=1024 comp=${img3.levels[0].byte_len}\n")?
+    tcd_say("[tc] size-astc4 rgba=1024 comp=${img4.levels[0].byte_len}\n")?
+    tcd_say("[tc] size-astc8 rgba=1024 comp=${img5.levels[0].byte_len}\n")?
+    tcd_say("[tc] size-zstd-file rgba=6400 file=${ratio_bytes.len()}\n")?
+
+    tcd_say("[tc] checks green\n")?
+    return 0u8
+}
