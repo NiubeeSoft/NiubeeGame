@@ -1,0 +1,598 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Wired-lane witnesses for contact-kind 23 (dynamic HULL vs dynamic SPHERE -
+// the 3D-physics pivot W4 FIRST WAVE): the first DYNAMIC-DYNAMIC hull lane
+// (BOTH bodies dynamic => full solver coupling), wiring the R190 kernel
+// hull_vs_sphere_contact (convex_hull_contact.blood, part 62 - Ericson
+// closest-point, single-point manifold; unwired library code since then) as
+// its first solver consumer. The kernel's own oracles live in
+// convex_hull_contact_tests.blood; this file pins the DISPATCH wiring end to
+// end (the kind-15/16 wired-witness pattern) PLUS the shared-predicate
+// admissions this lane required (island union, island-granular wake, two-
+// sided position push, cache sleeper decodes, B9 purge/remap body-partner
+// disjuncts, rb_pair_touches adjacency mirror). Coverage:
+//   - MOMENTUM EXCHANGE (W1): a zero-g head-on hull-vs-sphere collision
+//     conserves total momentum element-wise and splits toward the analytic
+//     equal-mass e=0.8 1D solution within band - the two-sided solver
+//     coupling's signature (impossible under one-side-static routing); zero
+//     torque on the axial normal; the pair separates and the contact ends.
+//   - GRAVITY KNOCK-AWAY (W2): a sphere dropped onto a hull body resting on
+//     the ground deflects off it (the game-visible dynamic-dynamic slice);
+//     the hull stays put on the ground; both sleep.
+//   - BUILD-LANE INSPECTION (W3): the direct rb_build_contacts contract in
+//     BOTH argument orders - the ROLE-DEPENDENT n-FLIP (hull = body a =>
+//     flipped +y on the stacked pair; hull = body b => UNFLIPPED kernel n,
+//     the kind-9/6 pattern; a wrong flip gives inverted normals -> wrong
+//     bounce/rest, the house trap class), pen > 0, the fid band j*1024+k,
+//     the feat pack, and the anchor ON THE HULL'S surface (the argument-
+//     order discriminator).
+//   - NEUTRALITY / SCOPE RETENTION (W4): coincident hull+box and hull+hull
+//     pairs STILL pass through bit-identically to their single-body controls
+//     (the W2 skip gate's retained faces - the box/capsule kernel-swap waves
+//     and the hull-hull dynamic rung are later); a distant hull+sphere pair
+//     builds NO kind-23 contact and both trajectories stay bit-identical to
+//     their controls (the CCD min-feature budget derivation pinned).
+//   - DETERMINISM (W5): double-run element-wise identity + mid-contact
+//     snapshot round-trip continuing identically.
+//   - WAKE THROUGH THE EDGE (W6): a sleeping hull on the ground is woken by
+//     a fired sphere through the kind-23 edge (the wake pass's source set
+//     admits 23; island-granular wake extended to the first dynamic-dynamic
+//     hull lane).
+//   - WARM CACHE + PURGE (W7): kind-23 records enter the cache mid-settle
+//     (the generic kinds>2 admission), decode to the dynamic-pair fid band,
+//     and DROP on removal of EITHER partner body (the B9 purge's body-
+//     partner disjuncts - the audit edit this wave required).
+//   - CCD NO-TUNNEL (W8): a fast sphere fired at a heavy floating hull does
+//     not tunnel (the per-body sweep/min-feature lanes carry the hull shape
+//     from part 68 W2; substeps re-run the build lane, so kind-23 contacts
+//     ride CCD substepping for free - NO kind-23-wave CCD edit).
+//   - CONTAINMENT EJECTION (W9): a sphere spawned INSIDE the hull takes the
+//     kernel's shallowest-face escape (the rb_sphere_aabb_pen degenerate
+//     precedent) at the closed-form depth radius + face-distance, and the
+//     position pass ejects the pair to separation.
+// DOCUMENTED limits carried over (not wiring defects): the single-point
+// friction anchor torque class (R199 observation 1, the kinds 12/13/15/16
+// family) and the O(F_hull) per-candidate-pair transform cost gated by the
+// broadphase. Hull-vs-dynamic BOX/CAPSULE are the follow-up kernel-swap
+// waves (the routing admissions LANDED here); hull-vs-hull DYNAMIC pairs are
+// a later rung (W6+).
+// ============================================================================
+
+const RHS_DT: f32 = 1.0f32 / 60.0f32
+
+fn rhs_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn rhs_grav() -> Vec3 {
+    return v3(0.0f32, -9.8f32, 0.0f32)
+}
+
+fn rhs_zero_g() -> Vec3 {
+    return v3(0.0f32, 0.0f32, 0.0f32)
+}
+
+const RHS_FACE_ZERO: HullFace = HullFace {
+    n: v3(0.0f32, 0.0f32, 0.0f32),
+    d: 0.0f32,
+    ia: 0u64,
+    ib: 0u64,
+    ic: 0u64,
+}
+
+const RHS_HULL_ZERO: ConvexHull = ConvexHull {
+    pts: [v3(0.0f32, 0.0f32, 0.0f32); 256],
+    pt_n: 0u64,
+    faces: [RHS_FACE_ZERO; 512],
+    face_n: 0u64,
+}
+
+/// Unit-cube hull via the IMPORT seam (the production record shape; the
+/// hulldyn suite's rhd_cube_hull parity - bottom vertex at pos.y - 1).
+fn rhs_cube_hull() -> ConvexHull {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let ho = hull_of_mesh(m)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return RHS_HULL_ZERO
+}
+
+test "rigid hulldynsphere W1: zero-g head-on momentum exchange - total momentum conserved, analytic equal-mass split band, zero torque, separation (the two-sided coupling's signature)" {
+    // Hull cube (half 1) at z = -1.4 moving +z at 3; sphere r = 0.5 at the
+    // origin at rest. Step-1 geometry: the hull's +z face sits at z = -0.35,
+    // the sphere center is 0.35 away (< 0.5) -> pen 0.15, the OUTSIDE path
+    // (closest point = the +z face center). Equal masses, e_pair = 0.8: the
+    // analytic 1D split is hull +0.3 / sphere +2.7 (momentum 3 conserved).
+    let w = rigid_world_new()
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 0.0f32, -1.4f32), rhs_cube_hull(), 1.0f32, 0.8f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.8f32, 0.0f32, 1.0f32)
+    let b0 = w.bodies[0]
+    b0.lin_vel = v3(0.0f32, 0.0f32, 3.0f32)
+    w.bodies[0] = b0
+    let t = 0u64
+    while t < 60u64 {
+        rigid_step(mut w, RHS_DT, rhs_zero_g())
+        t = t + 1u64
+    }
+    let bh = w.bodies[0]
+    let bs = w.bodies[1]
+    // Total z-momentum conserved (the equal-and-opposite impulse + position
+    // corrections; the tight band carries the f32 residual class).
+    let p_after = bh.lin_vel.z * bh.mass + bs.lin_vel.z * bs.mass
+    assert rhs_close(p_after, 3.0f32, 1.0e-4f32)
+    // Analytic equal-mass e = 0.8 split bands (the block solver converges to
+    // the constraint; the bands carry the iteration residual).
+    assert bh.lin_vel.z > 0.2f32 && bh.lin_vel.z < 0.45f32
+    assert bs.lin_vel.z > 2.4f32 && bs.lin_vel.z < 3.0f32
+    // Head-on axial normal + centered anchor -> zero torque (the r parallel
+    // to n class).
+    assert rhs_close(bh.ang_vel.x, 0.0f32, 1.0e-5f32) && rhs_close(bh.ang_vel.y, 0.0f32, 1.0e-5f32) && rhs_close(bh.ang_vel.z, 0.0f32, 1.0e-5f32)
+    assert rhs_close(bs.ang_vel.x, 0.0f32, 1.0e-5f32) && rhs_close(bs.ang_vel.y, 0.0f32, 1.0e-5f32) && rhs_close(bs.ang_vel.z, 0.0f32, 1.0e-5f32)
+    // Separation: the sphere outruns the hull and the contact ENDS (zero-g
+    // drift never re-closes).
+    assert bs.pos.z > bh.pos.z
+    assert w.last_contacts == 0u64
+}
+
+test "rigid hulldynsphere W2: gravity knock-away - a sphere dropped onto a hull body resting on the ground deflects off it, the hull stays put, both sleep (game-visible dynamic-dynamic coupling)" {
+    // The hull rests flat on the ground (the kind-14 stable face); the
+    // sphere drops onto its top face slightly OFF-CENTER (x = 0.25) and
+    // RESTS ON IT - the dynamic-dynamic STACK (the hull supports a dynamic
+    // body through the solver: the mesh-collision arc's original game-visible
+    // goal). The heavy hull (mass 4 vs 1) absorbs the reaction without
+    // displacing; the centered-ish anchor keeps the stack torque-free.
+    // MEASURED bands below.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_friction = 0.5f32
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhs_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(0.25f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, RHS_DT, rhs_grav())
+        t = t + 1u64
+    }
+    let bh = w.bodies[0]
+    let bs = w.bodies[1]
+    // The hull STAYED on the ground (the rest band; the heavy hull supports
+    // the sphere through the kind-23 contact without displacing).
+    assert bh.pos.y > 0.9f32 && bh.pos.y < 1.1f32
+    // The sphere RESTS ON THE HULL'S TOP FACE (the dynamic-dynamic stack:
+    // hull top ~1.99 + radius 0.5 - slop band; the off-center drop column
+    // holds - the centered anchor sits under the centroid, zero torque).
+    assert bs.pos.y > 2.4f32 && bs.pos.y < 2.55f32
+    let dx = bs.pos.x - 0.25f32
+    assert (dx > -0.15f32) && (dx < 0.15f32)
+    // Both asleep (the settle-to-frozen-sleep story extends to the lane;
+    // the island couples hull+sphere into ONE sleep unit).
+    assert bh.sleeping && bs.sleeping
+}
+
+test "rigid hulldynsphere W3: build-lane inspection - kind 23 fills the single-point shape in BOTH argument orders with the ROLE-DEPENDENT n-FLIP, the j*1024+k fid band, the feat pack, and the hull-surface anchor" {
+    // Geometry (the OUTSIDE path): hull cube (half 1) at (0, 2, 0); sphere
+    // r = 0.5 at (0, 0.8, 0) - the sphere center is 0.2 BELOW the hull's
+    // bottom face (y = 1.0), distance 0.2 < 0.5 -> pen 0.3, closest point
+    // (0, 1, 0) ON THE HULL'S SURFACE.
+    // CASE A: hull = body a (added first). The kernel's n runs hull->sphere
+    // = -y; the FLIP (the kind-15 convention) makes cn = +y = FROM the
+    // partner TOWARD body a. The UNFLIPPED kernel n would read -y and invert
+    // the position pass - the kind-15 trap class.
+    let wa = rigid_world_new()
+    assert rigid_add_hull(mut wa, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhs_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut wa, 2u64, v3(0.0f32, 0.8f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let cs_a = Vec.new<RbContact>()
+    rb_build_contacts(mut wa, mut cs_a, rhs_zero_g())
+    let found_a = false
+    let ci = 0u64
+    while ci < cs_a.len() {
+        let c = cs_a[ci]
+        if c.kind == RB_KIND_HULL_DYN_SPHERE {
+            found_a = true
+            assert c.a == 0u64 && c.b == 1u64
+            assert c.s == 0u64
+            // The dynamic-pair fid band (j*1024+k; disjoint by kind from the
+            // other dynamic kinds - the cache matches (fid, kind)).
+            assert c.fid == 1u64
+            // Single-point manifold (the kernel's v1 contract).
+            assert c.n_pts == 1u64
+            // FLIPPED normal: FROM the sphere (partner) TOWARD the hull (body
+            // a) = +y.
+            assert c.n.y > 0.99f32
+            assert std.f32.abs(c.n.x) < 1.0e-5f32
+            assert std.f32.abs(c.n.z) < 1.0e-5f32
+            // Strict penetration + the depth lane agrees.
+            assert c.pen > 0.0f32
+            assert rhs_close(c.pen, c.pens[0], 1.0e-6f32)
+            // The anchor sits ON THE HULL'S surface (the closest point
+            // (0, 1, 0)): the argument-order discriminator - a sphere-first
+            // call without the role map would anchor elsewhere.
+            let ra = v3_sub(c.pts[0], wa.bodies[0].pos)
+            assert rhs_close(v3_len(ra), 1.0f32, 1.0e-4f32)
+            assert rhs_close(c.pts[0].y, 1.0f32, 1.0e-4f32)
+            // Feat slot 0 rides the kernel's packed (face << 4 | region)
+            // identity; slots 1-3 carry the sentinel.
+            assert c.feat[0] != RB_FEAT_NONE
+            assert c.feat[1] == RB_FEAT_NONE && c.feat[2] == RB_FEAT_NONE && c.feat[3] == RB_FEAT_NONE
+            let face_id = c.feat[0] >> 4u32
+            assert face_id < wa.hull_dyn[0].hull.face_n
+            // pa0/pb0 carry BOTH body positions (the position pass reads
+            // them for dyn-partner kinds).
+            assert c.pa0.x == wa.bodies[0].pos.x && c.pa0.y == wa.bodies[0].pos.y && c.pa0.z == wa.bodies[0].pos.z
+            assert c.pb0.x == wa.bodies[1].pos.x && c.pb0.y == wa.bodies[1].pos.y && c.pb0.z == wa.bodies[1].pos.z
+        }
+        ci = ci + 1u64
+    }
+    assert found_a
+    // CASE B: sphere = body a (added first), hull = body b. The kernel's n
+    // (hull->sphere = -y) ALREADY runs partner->body-a: NO flip (the kind-9/
+    // 6 pattern - a blanket flip here would invert the normal, the mirror
+    // image of the case-A trap).
+    let wb = rigid_world_new()
+    assert rigid_add_sphere(mut wb, 1u64, v3(0.0f32, 0.8f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_hull(mut wb, 2u64, v3(0.0f32, 2.0f32, 0.0f32), rhs_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let cs_b = Vec.new<RbContact>()
+    rb_build_contacts(mut wb, mut cs_b, rhs_zero_g())
+    let found_b = false
+    let cj = 0u64
+    while cj < cs_b.len() {
+        let c = cs_b[cj]
+        if c.kind == RB_KIND_HULL_DYN_SPHERE {
+            found_b = true
+            assert c.a == 0u64 && c.b == 1u64
+            assert c.fid == 1u64
+            // UNFLIPPED kernel n: FROM the hull (partner) TOWARD the sphere
+            // (body a) = -y.
+            assert c.n.y < -0.99f32
+            assert std.f32.abs(c.n.x) < 1.0e-5f32
+            assert std.f32.abs(c.n.z) < 1.0e-5f32
+            assert c.pen > 0.0f32
+            // The anchor STILL sits on the HULL's surface (the kernel's
+            // hull-side anchor is role-independent).
+            let rb = v3_sub(c.pts[0], wb.bodies[1].pos)
+            assert rhs_close(v3_len(rb), 1.0f32, 1.0e-4f32)
+        }
+        cj = cj + 1u64
+    }
+    assert found_b
+}
+
+test "rigid hulldynsphere W4: neutrality / scope retention - coincident hull+box and hull+hull pairs STILL pass through bit-identically (the W2 skip gate's retained faces); a distant hull+sphere pair builds no kind-23 contact and both trajectories stay bit-identical to their controls" {
+    // (a) COINCIDENT hull+box: the pair loop's hull disjunct retains the
+    // pass-through for the box face - each body follows its own trajectory
+    // BIT-identically to its single-body control. The CCD derivation holds:
+    // every body's min feature is 2.0 (cube hull min_extent = box full
+    // extent), so the scene budget is IDENTICAL across the three worlds ->
+    // identical substep counts -> bit identity (the sphere's 1.0 diameter is
+    // exactly why the W1-era coincident hull+sphere witness inverted: its
+    // scene min feature dropped 2.0 -> 1.0).
+    let wab = rigid_world_new()
+    rigid_set_ground(mut wab, 0.0f32)
+    assert rigid_add_hull(mut wab, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhs_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut wab, 2u64, v3(0.0f32, 2.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let wac_h = rigid_world_new()
+    rigid_set_ground(mut wac_h, 0.0f32)
+    assert rigid_add_hull(mut wac_h, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhs_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let wac_b = rigid_world_new()
+    rigid_set_ground(mut wac_b, 0.0f32)
+    assert rigid_add_box(mut wac_b, 2u64, v3(0.0f32, 2.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // (b) COINCIDENT hull+hull: the hull-hull dynamic face stays pass-through
+    // (the later W6+ rung) - same CCD derivation (both min features 2.0).
+    let wahh = rigid_world_new()
+    rigid_set_ground(mut wahh, 0.0f32)
+    assert rigid_add_hull(mut wahh, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhs_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hull(mut wahh, 2u64, v3(0.0f32, 2.0f32, 0.0f32), rhs_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // (c) DISTANT hull+sphere: no kind-23 contact; both trajectories bit-
+    // identical to their controls (the sphere control's min feature is 1.0 =
+    // the pair world's; the hull's sweep stays under the pair world's 0.5
+    // budget - max sweep (19.6 + 9.8/60)/60 ~ 0.33 over 120 steps - so the
+    // substep counts match too).
+    let wds = rigid_world_new()
+    rigid_set_ground(mut wds, 0.0f32)
+    assert rigid_add_hull(mut wds, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhs_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut wds, 2u64, v3(8.0f32, 0.5f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let wds_s = rigid_world_new()
+    rigid_set_ground(mut wds_s, 0.0f32)
+    assert rigid_add_sphere(mut wds_s, 2u64, v3(8.0f32, 0.5f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let wds_h = rigid_world_new()
+    rigid_set_ground(mut wds_h, 0.0f32)
+    assert rigid_add_hull(mut wds_h, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhs_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut wab, RHS_DT, rhs_grav())
+        rigid_step(mut wac_h, RHS_DT, rhs_grav())
+        rigid_step(mut wac_b, RHS_DT, rhs_grav())
+        rigid_step(mut wahh, RHS_DT, rhs_grav())
+        rigid_step(mut wds, RHS_DT, rhs_grav())
+        rigid_step(mut wds_s, RHS_DT, rhs_grav())
+        rigid_step(mut wds_h, RHS_DT, rhs_grav())
+        t = t + 1u64
+    }
+    // (a) bit identity vs the single-body controls.
+    let bh = wab.bodies[0]
+    let bhc = wac_h.bodies[0]
+    assert bh.pos.x == bhc.pos.x && bh.pos.y == bhc.pos.y && bh.pos.z == bhc.pos.z
+    assert bh.lin_vel.x == bhc.lin_vel.x && bh.lin_vel.y == bhc.lin_vel.y && bh.lin_vel.z == bhc.lin_vel.z
+    assert bh.orient.x == bhc.orient.x && bh.orient.y == bhc.orient.y && bh.orient.z == bhc.orient.z && bh.orient.w == bhc.orient.w
+    let bb = wab.bodies[1]
+    let bbc = wac_b.bodies[0]
+    assert bb.pos.x == bbc.pos.x && bb.pos.y == bbc.pos.y && bb.pos.z == bbc.pos.z
+    assert bb.lin_vel.x == bbc.lin_vel.x && bb.lin_vel.y == bbc.lin_vel.y && bb.lin_vel.z == bbc.lin_vel.z
+    // (b) bit identity vs the hull-only control (BOTH hulls).
+    let h0 = wahh.bodies[0]
+    let h0c = wac_h.bodies[0]
+    assert h0.pos.x == h0c.pos.x && h0.pos.y == h0c.pos.y && h0.pos.z == h0c.pos.z
+    assert h0.lin_vel.x == h0c.lin_vel.x && h0.lin_vel.y == h0c.lin_vel.y && h0.lin_vel.z == h0c.lin_vel.z
+    let h1 = wahh.bodies[1]
+    assert h1.pos.x == h0c.pos.x && h1.pos.y == h0c.pos.y && h1.pos.z == h0c.pos.z
+    assert h1.lin_vel.x == h0c.lin_vel.x && h1.lin_vel.y == h0c.lin_vel.y && h1.lin_vel.z == h0c.lin_vel.z
+    // (c) bit identity vs the controls + NO kind-23 contact in the pair world.
+    let ds = wds.bodies[1]
+    let dsc = wds_s.bodies[0]
+    assert ds.pos.x == dsc.pos.x && ds.pos.y == dsc.pos.y && ds.pos.z == dsc.pos.z
+    assert ds.lin_vel.x == dsc.lin_vel.x && ds.lin_vel.y == dsc.lin_vel.y && ds.lin_vel.z == dsc.lin_vel.z
+    let dh = wds.bodies[0]
+    let dhc = wds_h.bodies[0]
+    assert dh.pos.x == dhc.pos.x && dh.pos.y == dhc.pos.y && dh.pos.z == dhc.pos.z
+    assert dh.lin_vel.x == dhc.lin_vel.x && dh.lin_vel.y == dhc.lin_vel.y && dh.lin_vel.z == dhc.lin_vel.z
+    let cs_d = Vec.new<RbContact>()
+    rb_build_contacts(mut wds, mut cs_d, rhs_zero_g())
+    let ci = 0u64
+    while ci < cs_d.len() {
+        assert cs_d[ci].kind != RB_KIND_HULL_DYN_SPHERE
+        ci = ci + 1u64
+    }
+}
+
+test "rigid hulldynsphere W5: determinism - double-run element-wise identity + mid-contact snapshot round-trip" {
+    // Double-run: two identical knock-away worlds stepped 300 steps stay
+    // equal (the kind-23 build + the cache lanes ride deterministically).
+    let wa = rigid_world_new()
+    let wb = rigid_world_new()
+    rigid_set_ground(mut wa, 0.0f32)
+    rigid_set_ground(mut wb, 0.0f32)
+    wa.static_friction = 0.5f32
+    wb.static_friction = 0.5f32
+    assert rigid_add_hull(mut wa, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhs_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut wa, 2u64, v3(0.25f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_hull(mut wb, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhs_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut wb, 2u64, v3(0.25f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, RHS_DT, rhs_grav())
+        rigid_step(mut wb, RHS_DT, rhs_grav())
+        t = t + 1u64
+    }
+    assert rigid_states_equal(wa, wb)
+    // Snapshot round-trip: snapshot at step 22 (mid-contact regime - the
+    // sphere strikes the hull's top face around step ~19), restore into a
+    // fresh world, continue both to 300 - they must stay equal (the hull_dyn
+    // + cache lanes carry element-wise through the snapshot).
+    let wc = rigid_world_new()
+    rigid_set_ground(mut wc, 0.0f32)
+    wc.static_friction = 0.5f32
+    assert rigid_add_hull(mut wc, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhs_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut wc, 2u64, v3(0.25f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 22u64 {
+        rigid_step(mut wc, RHS_DT, rhs_grav())
+        t2 = t2 + 1u64
+    }
+    let snap = rigid_snapshot(wc)
+    let wd = rigid_world_new()
+    rigid_restore(mut wd, snap)
+    assert rigid_states_equal(wd, wc)
+    let t3 = 22u64
+    while t3 < 300u64 {
+        rigid_step(mut wc, RHS_DT, rhs_grav())
+        rigid_step(mut wd, RHS_DT, rhs_grav())
+        t3 = t3 + 1u64
+    }
+    assert rigid_states_equal(wc, wd)
+}
+
+test "rigid hulldynsphere W6: wake through the edge - a fired sphere wakes a sleeping hull through the kind-23 contact (the wake pass's source set admits 23)" {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_friction = 0.5f32
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhs_cube_hull(), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(-3.0f32, 0.5f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    // Settle: the hull falls, rests on the ground, and sleeps (the sphere
+    // waits far away, inert).
+    let t = 0u64
+    let hull_asleep = false
+    while t < 300u64 {
+        rigid_step(mut w, RHS_DT, rhs_grav())
+        if w.bodies[0].sleeping { hull_asleep = true }
+        t = t + 1u64
+    }
+    assert hull_asleep
+    assert w.bodies[0].sleeping
+    // Fire the sphere at the sleeping hull (+x, 5 m/s -> impulse 5 on the
+    // mass-1 sphere). The IMPULSE API is load-bearing here: the sphere fell
+    // ASLEEP during the settle loop, and a sleeping body SKIPS INTEGRATION -
+    // a direct lin_vel write would never move it (the impulse is wake source
+    // 1 and restores the drive). Contact range: the hull's -x face sits at
+    // x = -1; the sphere touches at center x = -1.5 -> ~18 steps of travel
+    // from x = -3.
+    assert rigid_apply_impulse(mut w, 2u64, v3(5.0f32, 0.0f32, 0.0f32))
+    let t2 = 0u64
+    let woke = false
+    while t2 < 60u64 {
+        rigid_step(mut w, RHS_DT, rhs_grav())
+        if !w.bodies[0].sleeping { woke = true }
+        t2 = t2 + 1u64
+    }
+    // The kind-23 edge fired the wake pass (the sphere was an active source:
+    // awake at step start + persistent speed above the thresholds).
+    assert woke
+    // Momentum transferred: the struck hull MOVED (+x) - the two-sided
+    // coupling's observable (a one-side-static routing would leave the hull
+    // bit-frozen against the frozen-obstacle sphere).
+    assert w.bodies[0].pos.x > 0.0f32
+}
+
+test "rigid hulldynsphere W7: warm cache + purge - kind-23 records enter the cache mid-settle, decode to the dynamic-pair fid band, and DROP on removal of EITHER partner body (the B9 purge's body-partner disjuncts)" {
+    // The knock-away scenario: the sphere strikes the hull's top face around
+    // step ~19; the cache ADMITS kind-23 records like every other kinds>2
+    // lane (the generic admission - no kind-23-wave seed/store edit).
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_friction = 0.5f32
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhs_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(0.25f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    // INSPECT IN THE AWAKE WINDOW: the sphere strikes the hull's top face
+    // around step ~19; the heavy hull (mass 4) then falls ASLEEP within a
+    // few ticks (MEASURED: asleep by step 26), and the B14 sleeper invariant
+    // DROPS every record touching a sleeper - so the kind-23 record's life
+    // window is steps ~19-25. Step 22 pins the record inside it (the step-26
+    // empty-cache observation is the sleeper invariant working THROUGH the
+    // kind-23 lane's generic a-side check, not a kind-23 defect).
+    let t = 0u64
+    while t < 22u64 {
+        rigid_step(mut w, RHS_DT, rhs_grav())
+        t = t + 1u64
+    }
+    // Kind-23 records exist and decode to the dynamic-pair band (ai < 2
+    // bodies, pc < 64 partner codes).
+    let saw23 = false
+    let ci = 0u64
+    while ci < w.cache.len() {
+        let rec = w.cache[ci]
+        if rec.kind == RB_KIND_HULL_DYN_SPHERE {
+            saw23 = true
+            let ai = rec.fid / 1024u64
+            let pc = rec.fid % 1024u64
+            assert ai < 2u64 && pc < 64u64
+        }
+        ci = ci + 1u64
+    }
+    assert saw23
+    // Removing the SPHERE (index 1) drops the kind-23 records on the PARTNER
+    // side (pc == ri; the purge's body-partner disjunct - without it a stale
+    // kind-23 record would survive). The hull's kind-14 ground record
+    // (pc = 254) survives untouched.
+    assert rigid_remove_body(mut w, 2u64)
+    let ci2 = 0u64
+    let ground_seen = false
+    while ci2 < w.cache.len() {
+        let rec = w.cache[ci2]
+        assert rec.kind != RB_KIND_HULL_DYN_SPHERE
+        if rec.kind == RB_KIND_HULL_GROUND { ground_seen = true }
+        ci2 = ci2 + 1u64
+    }
+    assert ground_seen
+    // Fresh world: removing the HULL (index 0) drops the kind-23 records on
+    // the A side (ai == ri - the generic body-side drop).
+    let w2 = rigid_world_new()
+    rigid_set_ground(mut w2, 0.0f32)
+    w2.static_friction = 0.5f32
+    assert rigid_add_hull(mut w2, 1u64, v3(0.0f32, 1.05f32, 0.0f32), rhs_cube_hull(), 4.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut w2, 2u64, v3(0.25f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 22u64 {
+        rigid_step(mut w2, RHS_DT, rhs_grav())
+        t2 = t2 + 1u64
+    }
+    assert rigid_remove_body(mut w2, 1u64)
+    let ci3 = 0u64
+    while ci3 < w2.cache.len() {
+        assert w2.cache[ci3].kind != RB_KIND_HULL_DYN_SPHERE
+        ci3 = ci3 + 1u64
+    }
+}
+
+test "rigid hulldynsphere W8: CCD no-tunnel - a fast sphere fired at a heavy floating hull does not tunnel (the per-body sweep/min-feature lanes carry the hull shape; substeps re-run the build lane - NO kind-23-wave CCD edit)" {
+    // Zero-g: the heavy hull (mass 100) floats at x = 5; the sphere is fired
+    // from the origin at +x 120 m/s. Derivation: per-step sweep 120/60 = 2.0;
+    // scene min feature = the sphere's diameter 1.0 (the hull's min_extent
+    // 2.0 loses) -> budget 0.5 -> nsub = floor(2.0/0.5) + 1 = 5 > 1 (the
+    // substep gate engages); per-substep travel 0.4 < 0.5 keeps detection
+    // continuous. The sphere touches the hull's -x face (x = 4.0) at center
+    // x = 3.5; a tunnel would read the sphere PAST x = 4.5 unimpeded.
+    let w = rigid_world_new()
+    assert rigid_add_hull(mut w, 1u64, v3(5.0f32, 0.0f32, 0.0f32), rhs_cube_hull(), 100.0f32, 0.5f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    let bs = w.bodies[1]
+    bs.lin_vel = v3(120.0f32, 0.0f32, 0.0f32)
+    w.bodies[1] = bs
+    let t = 0u64
+    let substep_seen = false
+    let contact_seen = false
+    while t < 120u64 {
+        rigid_step(mut w, RHS_DT, rhs_zero_g())
+        if w.last_substeps > 1u64 { substep_seen = true }
+        if w.last_contacts > 0u64 { contact_seen = true }
+        // Per-step containment: the sphere NEVER emerges past the hull's -x
+        // face + band (a tunnel reads x > 4.5 with no contact history).
+        assert w.bodies[1].pos.x < 4.5f32
+        // The heavy hull absorbs the strike and COASTS (zero-g, no drag):
+        // the mass-100 hull picks up ~1.8 m/s and drifts - the bound carries
+        // the full 120-step coast class (5 + 1.8*2 = 8.6 worst case).
+        assert w.bodies[0].pos.x > 4.5f32 && w.bodies[0].pos.x < 9.5f32
+        t = t + 1u64
+    }
+    assert substep_seen
+    assert contact_seen
+}
+
+test "rigid hulldynsphere W9: containment ejection - a sphere spawned INSIDE the hull takes the kernel's shallowest-face escape at the closed-form depth and the position pass ejects the pair to separation" {
+    // Zero-g concentric spawn: the sphere center (r = 0.5) sits at the hull
+    // COM -> the kernel's INSIDE path: every face plane is 1.0 away (ties
+    // resolve to the lowest face index), radius 0.5 <= 1.0 -> fully contained
+    // -> escape along the shallowest face's outward normal at depth = radius
+    // + face-distance = 1.5 (the rb_sphere_aabb_pen degenerate precedent).
+    let w = rigid_world_new()
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), rhs_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Build-lane: the containment contact's closed-form depth.
+    let cs = Vec.new<RbContact>()
+    rb_build_contacts(mut w, mut cs, rhs_zero_g())
+    let found = false
+    let ci = 0u64
+    while ci < cs.len() {
+        let c = cs[ci]
+        if c.kind == RB_KIND_HULL_DYN_SPHERE {
+            found = true
+            assert rhs_close(c.pen, 1.5f32, 1.0e-4f32)
+            assert c.n_pts == 1u64
+            // The anchor sits ON the hull's surface (the winning face's
+            // closest point to the COM = the face center, |r| = 1.0).
+            let ra = v3_sub(c.pts[0], w.bodies[0].pos)
+            assert rhs_close(v3_len(ra), 1.0f32, 1.0e-4f32)
+        }
+        ci = ci + 1u64
+    }
+    assert found
+    // Step: vn0 = 0 (both at rest) -> no restitution bias; the POSITION pass
+    // drives the ejection (beta fraction of pen - slop per step). The pair
+    // separates to the equilibrium face-distance band and the contact ends
+    // (zero-g drift never re-closes).
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, RHS_DT, rhs_zero_g())
+        t = t + 1u64
+    }
+    let d = v3_sub(w.bodies[0].pos, w.bodies[1].pos)
+    let dist = v3_len(d)
+    // Equilibrium: sphere center just outside the face plane -> center
+    // distance ~ 1.0 (face) + 0.5 (radius) + slop band; the bounds carry the
+    // multi-step ejection's final state.
+    assert dist > 1.4f32 && dist < 2.0f32
+    // The ejection is POSITION-driven (vn0 = 0 -> zero restitution bias ->
+    // zero normal impulse): both bodies stay at EXACTLY zero velocity.
+    assert w.bodies[0].lin_vel.x == 0.0f32 && w.bodies[0].lin_vel.y == 0.0f32 && w.bodies[0].lin_vel.z == 0.0f32
+    assert w.bodies[1].lin_vel.x == 0.0f32 && w.bodies[1].lin_vel.y == 0.0f32 && w.bodies[1].lin_vel.z == 0.0f32
+    // The slop-band contact PERSISTS (the position pass corrects to pen ~
+    // slop > 0, so the kernel keeps reporting overlap - the documented
+    // resting-contact equilibrium, NOT a defect): pin the settled state's
+    // stability - the distance at step 60 vs 120 is element-wise identical.
+    let t_mid = 0u64
+    while t_mid < 60u64 {
+        rigid_step(mut w, RHS_DT, rhs_zero_g())
+        t_mid = t_mid + 1u64
+    }
+    let d2 = v3_sub(w.bodies[0].pos, w.bodies[1].pos)
+    assert d2.x == d.x && d2.y == d.y && d2.z == d.z
+}

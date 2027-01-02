@@ -85,7 +85,11 @@ namespace niubee.runtime
 //                    bodies (the mandatory W2 skip gate; the kind-6 else-branch
 //                    hazard class closed), and the kinematic/joint APIs refuse
 //                    hull bodies fail-closed (spec §4.6 scope markers). See the
-//                    W1 stage banner + the RB_KIND_HULL_GROUND doc.
+//                    W1 stage banner + the RB_KIND_HULL_GROUND doc. (W4 FIRST-
+//                    WAVE UPDATE: the skip gate's hull-vs-SPHERE face now
+//                    builds kind 23 RB_KIND_HULL_DYN_SPHERE - see the HULL-
+//                    VS-DYN SPHERE block below; box/capsule/hull faces stay
+//                    pass-through.)
 //                    W3a landed the first ROLE-REVERSED lane: kind 15
 //                    RB_KIND_HULL_AABB (dynamic hull vs static AABB via the
 //                    R197 kernel + rb_aabb_to_obb + the n-FLIP; the B9 purge
@@ -156,11 +160,50 @@ namespace niubee.runtime
 //                    pre-wiring world does - grep-verified). See the
 //                    RB_KIND_HULL_HULL doc + physics_rigid_hullhull_tests +
 //                    the hull-demo hull_hull witness.
-//   NOT in v1    : hull-vs-dynamic pairs (W4), eigen-aligned asymmetric
+//   HULL-VS-DYN SPHERE (3D-physics pivot W4 first wave): kind 23
+//                    RB_KIND_HULL_DYN_SPHERE (dynamic HULL body vs dynamic
+//                    SPHERE body - BOTH sides dynamic, full solver coupling)
+//                    WIRES the R190 kernel hull_vs_sphere_contact (Ericson
+//                    closest-point, single-point manifold; unwired library
+//                    code since part 62) as its first solver consumer. The
+//                    dynamic-pair loop's MANDATORY W2 skip gate INVERTS for
+//                    the hull-vs-sphere face only: the branch builds kind 23
+//                    through a per-candidate-pair world-frame hull transform
+//                    + strict world-AABB broadphase + the kernel's strict
+//                    depth > 0 gate; hull-vs-box/capsule/hull pairs STAY
+//                    pass-through (the box/capsule kernel-swaps + the
+//                    hull-hull dynamic rung are later waves). This is the
+//                    FIRST dynamic-dynamic hull lane, so the shared-predicate
+//                    admissions LAND here: rb_block_dyn_partner, the position
+//                    pass's dyn_partner list, the island union set, the wake
+//                    pass's source set, the cache sleeper decodes, the B9
+//                    purge/remap body-partner disjuncts, and rb_pair_touches'
+//                    adjacency mirror ALL gain the kind-23 disjunct (the
+//                    kinds 3/6/9/10 discipline extended). Role-dependent
+//                    n-FLIP (the kind-9/6 pattern): the kernel's n runs
+//                    hull->sphere, so the flip applies ONLY when the hull is
+//                    body a (a wrong flip gives inverted normals -> wrong
+//                    bounce/rest, the house trap class). Single-point
+//                    manifold (the kernel's v1 contract); dynamic material
+//                    pair (e_pair = max restitution, mu = sqrt(friction_a *
+//                    friction_b) through the generic lanes). fid rides the
+//                    dynamic-pair band j*1024+k (DISJOINT by kind from the
+//                    other dynamic kinds - the cache matches (fid, kind)).
+//                    Neutrality: the branch fires ONLY on hull+sphere pairs;
+//                    every other pairing's path is untouched (the W2 scope
+//                    marker inverts for the sphere face WITH attribution -
+//                    see the hulldyn suite's updated witness). See the
+//                    RB_KIND_HULL_DYN_SPHERE doc +
+//                    physics_rigid_hulldynsphere_tests + the hull-demo
+//                    hull_dyn_sphere witness.
+//   NOT in v1    : hull-vs-dynamic BOX/CAPSULE pairs (W4 follow-up waves -
+//                    the routing admissions LANDED with kind 23, so those
+//                    are kernel-swap branches), eigen-aligned asymmetric
 //                    hulls (W5), hull-vs-hull DYNAMIC pairs + multi-point
 //                    hull-hull manifolds (later rungs) - the R201 spec's
 //                    wave ladder. (Hull-vs-hull STATICS LANDED as kind 16 -
-//                    see the HULL-HULL STATIC block above.)
+//                    see the HULL-HULL STATIC block above; hull-vs-dynamic
+//                    SPHERE LANDED as kind 23 - see the block above.)
 //                    Kinematic bodies LANDED in B10 (the flag +
 //                    drive API + carried-body semantics; see the B10 block).
 //                    Continuous collision detection LANDED in B6 as adaptive substepping
@@ -1205,8 +1248,10 @@ pub const RB_KIND_HULL_CAPSULE: u64 = 13u64
 /// drives the warm cache's cross-step feature matching under tumbling).
 /// Static material pair (the kinds 4/7 convention): zero partner
 /// velocity/omega, bias via w.static_restitution. HULL-VS-DYNAMIC pairs
-/// stay refused in v1 (the pair-loop skip gate - see RB_SHAPE_HULL);
-/// hull-vs-static-primitives ride W3+.
+/// stayed refused in v1 (the pair-loop skip gate - see RB_SHAPE_HULL);
+/// hull-vs-static-primitives ride W3+, and the hull-vs-dynamic-SPHERE face
+/// LANDED as kind 23 (the 3D-physics pivot W4 first wave - the skip gate's
+/// sphere-face inversion; box/capsule faces stay pass-through).
 pub const RB_KIND_HULL_GROUND: u64 = 14u64
 
 /// Contact-kind 15 (Arc B deepening part 69, the W3a wave): dynamic hull vs
@@ -1247,9 +1292,12 @@ pub const RB_KIND_HULL_GROUND: u64 = 14u64
 /// DOCUMENTED kernel-contract limitation (R199 observation 1, carried over
 /// from kinds 12/13): the single-point friction anchor sits on the hull
 /// surface, so a SLIDING hull picks up torque - a manifold-shape limitation
-/// of the v1 kernel, NOT a wiring defect. HULL-VS-DYNAMIC pairs stay refused
-/// in v1 (the pair-loop skip gate - W4); hull-vs-hull statics LANDED as kind
-/// 16 (the mesh-collision arc's W3b wiring wave - see RB_KIND_HULL_HULL).
+/// of the v1 kernel, NOT a wiring defect. HULL-VS-DYNAMIC pairs stayed
+/// refused in v1 (the pair-loop skip gate - W4); hull-vs-hull statics LANDED
+/// as kind 16 (the mesh-collision arc's W3b wiring wave - see RB_KIND_HULL_
+/// HULL), and the hull-vs-dynamic-SPHERE face LANDED as kind 23 (the 3D-
+/// physics pivot W4 first wave - the skip gate's sphere-face inversion;
+/// box/capsule faces stay pass-through).
 /// (Part 74 W-MP3: the MULTI-POINT counterpart is kind 18
 /// RB_KIND_HULL_AABB_MP, gated on the hull_aabbs_mp world flag - see that
 /// constant's doc.)
@@ -1292,8 +1340,11 @@ pub const RB_KIND_HULL_AABB: u64 = 15u64
 /// limitations (carried over from kinds 12/13/15): the single-point friction
 /// anchor torque class (R199 observation 1) + the O(F_A*F_B) axis cost gated
 /// by the AABB broadphase (the kernel banner's limit class). HULL-VS-DYNAMIC
-/// pairs stay refused in v1 (the pair-loop skip gate - W4); hull-vs-hull
-/// DYNAMIC pairs + multi-point hull-hull manifolds are later rungs (W6+).
+/// pairs stayed refused in v1 (the pair-loop skip gate - W4); the hull-vs-
+/// dynamic-SPHERE face LANDED as kind 23 (the 3D-physics pivot W4 first
+/// wave - the skip gate's sphere-face inversion; box/capsule faces stay
+/// pass-through); hull-vs-hull DYNAMIC pairs + multi-point hull-hull
+/// manifolds are later rungs (W6+).
 pub const RB_KIND_HULL_HULL: u64 = 16u64
 
 /// Contact-kind 17 (Arc B deepening part 72, the W-MP2 wiring wave): the
@@ -1469,6 +1520,59 @@ pub const RB_KIND_TRIMESH_CAPSULE: u64 = 21u64
 /// hull with more than 4 penetrating vertices supports on the first 4 in
 /// index order - the quality-rung candidate class, W5+).
 pub const RB_KIND_TRIMESH_HULL: u64 = 22u64
+
+/// Contact-kind 23 (3D-physics pivot W4 first wave): the dynamic HULL vs
+/// dynamic SPHERE kind - the FIRST DYNAMIC-DYNAMIC hull lane (BOTH bodies
+/// dynamic => full solver coupling: island union, island-granular wake,
+/// two-sided position push, e_pair/mu material pairing), wiring the R190
+/// kernel hull_vs_sphere_contact (convex_hull_contact.blood, part 62 - Ericson
+/// closest-point, single-point manifold; unwired library code since then) as
+/// its first solver consumer. The dynamic-pair loop's MANDATORY W2 skip gate
+/// INVERTS for this face only (hull-vs-box/capsule/hull pairs stay pass-
+/// through - the later waves); the branch recomputes the world-frame hull
+/// copy per CANDIDATE pair (the kind-15 transform pattern, O(V <= 256) +
+/// O(F <= 512), gated behind a strict world-AABB broadphase so separated
+/// pairs never pay it) and applies the kernel's strict depth > 0 gate.
+/// ROLE-DEPENDENT n-FLIP (the kind-9/6 pattern, NOT the unconditional kind-
+/// 15/16 flip): the kernel's n runs FROM the hull TOWARD the sphere. When
+/// the hull is body a, that is a->partner and the contact normal negates it
+/// (the kind-15 convention); when the hull is body b, the kernel's n already
+/// runs b->a = partner->body-a and NO flip applies (a wrong flip gives
+/// inverted normals -> wrong bounce/rest, the house trap class). The kernel's
+/// anchor q.point sits ON THE HULL'S surface (the closest surface point to
+/// the sphere center), so the block gather's generic r_a = pts - pos needs no
+/// adjustment on either role. CONTAINMENT path: a sphere center INSIDE the
+/// hull takes the kernel's shallowest-face escape (the rb_sphere_aabb_pen
+/// degenerate precedent) - the same contact shape, no special routing.
+/// Rides the kinds->2 BOX lane downstream (the kinds 3/6/9/10 discipline):
+/// velocity phase-1 EXCLUDES it (the frozen single-point lane is sphere-
+/// kinds-only), the block-normal sweep + friction pass GATHER it via
+/// rb_block_dyn_partner (THIS wave adds the kind-23 disjunct there and at
+/// the position pass's dyn_partner list, the island union set, the wake
+/// pass's source set, the cache sleeper decodes, and the B9 purge/remap
+/// body-partner disjuncts - the shared-predicate admissions this first
+/// dynamic-dynamic hull lane required), mu = sqrt(friction_a * friction_b),
+/// e_pair = max(restitution_a, restitution_b) via rb_fill_bias. Single-point
+/// manifold (n_pts = 1, the kernel's v1 contract). fid rides the dynamic-pair
+/// band j*1024+k (k < RIGID_MAX_BODIES = 64 - the SAME band as kinds 3/6/9/
+/// 10; DISAMBIGUATED BY KIND - a body pair is one shape pairing, and the
+/// cache matches on (fid, kind) anyway, the B5 ground/static-126 precedent).
+/// feat slot 0 rides the kernel's packed (face << 4 | region) identity (the
+/// kinds 6/9/10/12/13/15 single-point precedent; face indices are hull-local
+/// and stable under rigid transforms - the B11 strongest feature class for
+/// warm-cache matching). Both bodies' had_contact set (the sleep bookkeeping
+/// + the wake pass read them). CCD needs NO edit (the per-body sweep/min-
+/// feature lanes already carry the hull shape from part 68 W2; substeps
+/// re-run the build lane, so kind-23 contacts ride CCD substepping for
+/// free). DOCUMENTED kernel-contract limitations (carried over from the
+/// kinds 12/13/15/16 family): the single-point friction anchor torque class
+/// (R199 observation 1) - a sliding hull picks up torque from the off-axis
+/// anchor; the O(F_hull) per-candidate-pair cost gated by the broadphase.
+/// Hull-vs-dynamic BOX/CAPSULE are the follow-up kernel-swap waves (the
+/// routing admissions LANDED here); hull-vs-hull DYNAMIC pairs are a later
+/// rung (W6+).
+pub const RB_KIND_HULL_DYN_SPHERE: u64 = 23u64
+
 /// One static convex-hull collider (the import<->physics mesh seam's
 /// game-visible record): an immutable hull plus its PRECOMPUTED world AABB
 /// (the broadphase gate and the CCD min-feature scan read the AABB; hull
@@ -4165,15 +4269,146 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>, gravity: Vec3 =
             if (bj.shape == RB_SHAPE_HULL) || (bk.shape == RB_SHAPE_HULL) {
                 // Part 68 W2 SKIP GATE (spec §4.4, MANDATORY - the
                 // :2876/:2960 hazard class): hull bodies build NO dynamic-
-                // dynamic contacts in v1. Without this disjunct a hull body
-                // paired with ANY other body falls into the kind-6 else-
-                // branch below reading garbage sphere/box fields (radius 0 /
-                // zero half-extents - the silent-wrong class: coincident
-                // centers or overlaps emit spurious contacts). The disjunct
-                // is FALSE for every existing shape -> zero behavior change
-                // for kinds 0-10. SCOPE MARKER (invertible when dynamic
-                // pairs land, W4): a hull body beside a box simply does not
-                // interact - the pair-pass-through witness pins it.
+                // dynamic contacts EXCEPT the W4 first-wave face. Without
+                // this disjunct a hull body paired with ANY other body falls
+                // into the kind-6 else-branch below reading garbage sphere/
+                // box fields (radius 0 / zero half-extents - the silent-
+                // wrong class: coincident centers or overlaps emit spurious
+                // contacts). The disjunct is FALSE for every existing shape
+                // -> zero behavior change for kinds 0-10. SCOPE MARKER
+                // (PARTIALLY INVERTED by the 3D-physics pivot W4 first wave,
+                // WITH attribution): the hull-vs-SPHERE face now builds kind
+                // 23 below (the hull+sphere pass-through witness inverted);
+                // hull-vs-BOX/CAPSULE/HULL pairs STILL do not interact (the
+                // box/capsule kernel-swap waves + the hull-hull dynamic rung
+                // are later; their pass-through witnesses stay pinned).
+                if ((bj.shape == RB_SHAPE_HULL) && (bk.shape == RB_SHAPE_SPHERE)) || ((bj.shape == RB_SHAPE_SPHERE) && (bk.shape == RB_SHAPE_HULL)) {
+                    // Kind 23 (W4 first wave): dynamic HULL vs dynamic
+                    // SPHERE - the first DYNAMIC-DYNAMIC hull lane (both
+                    // sides dynamic => full solver coupling). Role map (the
+                    // kind-9/6 pattern): hu_idx/sp_idx name the hull and
+                    // sphere sides independently of the j < k loop order.
+                    let (hu_idx, sp_idx) = if bj.shape == RB_SHAPE_HULL { (j, k) } else { (k, j) }
+                    let hub = w.bodies[hu_idx]
+                    let spb = w.bodies[sp_idx]
+                    // Side-table guard mirrors the kind-14/15 lanes (a
+                    // malformed hand-built hull body builds NOTHING).
+                    if (hub.hull_idx != RB_HULL_NONE) && (hub.hull_idx < w.hull_dyn.len()) {
+                        let hd = w.hull_dyn[hub.hull_idx]
+                        // World-frame hull copy (the kind-15 transform
+                        // pattern, recomputed PER CANDIDATE pair - the cost
+                        // class O(V <= 256) + O(F <= 512), paid ONLY behind
+                        // the broadphase gate below; the per-step hoist in
+                        // the static lane's i-loop is NOT reusable here -
+                        // different loop scope, and a side table would add
+                        // persisted world state this add-only wave avoids).
+                        let wh = hd.hull
+                        let vi = 0u64
+                        while vi < wh.pt_n {
+                            wh.pts[vi] = v3_add(hub.pos, quat_rotate(hub.orient, wh.pts[vi]))
+                            vi = vi + 1u64
+                        }
+                        let fi = 0u64
+                        while fi < wh.face_n {
+                            wh.faces[fi].n = quat_rotate(hub.orient, wh.faces[fi].n)
+                            fi = fi + 1u64
+                        }
+                        // Face-plane DISTANCE translation (the W4 diagnostic's
+                        // root-cause fix): the plane dot(n, x) = d shifts by
+                        // dot(n_rotated, translation) under the world transform
+                        // (x_w = R*x_l + t => dot(R*n_l, x_w) = d_l + dot(R*n_l,
+                        // t)). The kind-15/16/22 lanes translate pts+normals
+                        // ONLY - harmless there because their kernels (SAT /
+                        // clip) consume pts+normals and NEVER read the plane
+                        // distances; hull_vs_sphere_contact's inside/outside
+                        // classification DOES (hull_contains reads fc.d), so a
+                        // stale local d would misclassify a world-frame center
+                        // (the observed failure mode: a sphere below the hull
+                        // reading "inside" against the untranslated planes and
+                        // escaping the WRONG face). Rotate-first-then-shift
+                        // order matters (the rotated normal is the shift axis).
+                        let di = 0u64
+                        while di < wh.face_n {
+                            wh.faces[di].d = wh.faces[di].d + v3_dot(wh.faces[di].n, hub.pos)
+                            di = di + 1u64
+                        }
+                        // Per-candidate transformed world AABB (min/max over
+                        // the rotated vertices; the sentinel bounds fail
+                        // closed for pt_n == 0 - an empty hull overlaps
+                        // nothing, the kind-15 fail-closed precedent).
+                        let hmnx = 1.0e30f32
+                        let hmny = 1.0e30f32
+                        let hmnz = 1.0e30f32
+                        let hxxx = -1.0e30f32
+                        let hxxy = -1.0e30f32
+                        let hxzz = -1.0e30f32
+                        let hi = 0u64
+                        while hi < wh.pt_n {
+                            let v = wh.pts[hi]
+                            if v.x < hmnx { hmnx = v.x }
+                            if v.y < hmny { hmny = v.y }
+                            if v.z < hmnz { hmnz = v.z }
+                            if v.x > hxxx { hxxx = v.x }
+                            if v.y > hxxy { hxxy = v.y }
+                            if v.z > hxzz { hxzz = v.z }
+                            hi = hi + 1u64
+                        }
+                        let hwa = AABB3 { min: v3(hmnx, hmny, hmnz), max: v3(hxxx, hxxy, hxzz) }
+                        // Sphere world AABB (pos +/- radius; the sphere is
+                        // rotation-invariant so no orientation term exists).
+                        let spa = AABB3 { min: v3_sub(spb.pos, v3(spb.radius, spb.radius, spb.radius)), max: v3_add(spb.pos, v3(spb.radius, spb.radius, spb.radius)) }
+                        // Broadphase: strict aabb3_overlap (touching faces do
+                        // not overlap; the kernel remains the exact authority
+                        // behind the gate - the kind-15/18/22 discipline).
+                        if aabb3_overlap(hwa, spa) {
+                            let q = hull_vs_sphere_contact(wh, spb.pos, spb.radius)
+                            if q is .Some(qq) {
+                                // Strict pen gate (tangency builds nothing -
+                                // the kinds 15/16 convention; the kernel's
+                                // own separation gate is strict too).
+                                if qq.depth > 0.0f32 {
+                                    w.bodies[j].had_contact = true
+                                    w.bodies[k].had_contact = true
+                                    // ROLE-DEPENDENT n-FLIP (the kind-9/6
+                                    // pattern, NOT the unconditional kind-
+                                    // 15/16 flip): the kernel's n runs FROM
+                                    // the hull TOWARD the sphere. Hull =
+                                    // body a => that is a->partner, negate
+                                    // (the kind-15 convention); hull = body
+                                    // b => the kernel's n already runs b->a
+                                    // = partner->body-a, NO flip.
+                                    let cn = if j == hu_idx { v3_scale(qq.n, -1.0f32) } else { qq.n }
+                                    let tb = rb_tangent_basis(cn)
+                                    let e_pair = std.f32.max(hub.restitution, spb.restitution)
+                                    let one_pt: [Vec3; 4] = [qq.point, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
+                                    let one_pen: [f32; 4] = [qq.depth, 0.0f32, 0.0f32, 0.0f32]
+                                    // B11: single-point kind - slot 0 rides
+                                    // the kernel's packed (face << 4 | region)
+                                    // identity (the kinds 6/9/10/12/13/15
+                                    // precedent; hull-local face indices are
+                                    // stable under rigid transforms).
+                                    let one_feat: [u32; 4] = [qq.feat, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE]
+                                    // Bias ordering must match the solver's
+                                    // v_rel = (a - partner) convention (a =
+                                    // body j, which may be EITHER shape -
+                                    // the kind-9/6 pattern).
+                                    let a_is_hull = j == hu_idx
+                                    let va0 = if a_is_hull { hub.lin_vel } else { spb.lin_vel }
+                                    let wa0 = if a_is_hull { hub.ang_vel } else { spb.ang_vel }
+                                    let ca0 = if a_is_hull { hub.pos } else { spb.pos }
+                                    let vb0 = if a_is_hull { spb.lin_vel } else { hub.lin_vel }
+                                    let wb0 = if a_is_hull { spb.ang_vel } else { hub.ang_vel }
+                                    let cb0 = if a_is_hull { spb.pos } else { hub.pos }
+                                    let bias = rb_fill_bias(va0, wa0, ca0, vb0, wb0, cb0, cn, one_pt, 1u64, e_pair)
+                                    out.push(RbContact { a: j, b: k, s: 0u64, kind: RB_KIND_HULL_DYN_SPHERE, n: cn, pen: qq.depth, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k, feat: one_feat })
+                                }
+                            }
+                        }
+                    }
+                }
+                // Else-face: hull-vs-box/capsule/hull pairs stay PASS-THROUGH
+                // (the W2 scope retained for those faces - the later waves'
+                // kernel-swap branches land inside this same disjunct).
             } else if (bj.shape == RB_SHAPE_SPHERE) && (bk.shape == RB_SHAPE_SPHERE) {
                 let d = v3_sub(bj.pos, bk.pos)
                 let rsum = bj.radius + bk.radius
@@ -4429,9 +4664,13 @@ const RB_BLOCK_NO_JOINT: u64 = 0xFFFFFFFFFFFFFFFFu64
 
 /// True for the dynamic-dynamic box-lane kinds (a body partner exists):
 /// mirrors rb_build_islands' union-edge set minus sphere-sphere (kind 0 is
-/// the frozen path's, never block-assembled).
+/// the frozen path's, never block-assembled). W4 first wave: kind 23
+/// (dynamic hull vs dynamic sphere - the first DYNAMIC-DYNAMIC hull lane)
+/// joins the set; its partner is a real body like kinds 3/6/9/10's, so the
+/// block gather reads two-sided endpoints and the friction lane takes the
+/// sqrt(friction_a * friction_b) pair-mu path verbatim.
 fn rb_block_dyn_partner(kind: u64) -> bool {
-    return (kind == 3u64) || (kind == 6u64) || (kind == 9u64) || (kind == 10u64)
+    return (kind == 3u64) || (kind == 6u64) || (kind == 9u64) || (kind == 10u64) || (kind == RB_KIND_HULL_DYN_SPHERE)
 }
 
 /// R133 MERGE GATE: true when a joint's rows join the block system (phase 2a
@@ -10072,7 +10311,10 @@ fn rb_position_pass_box(mut w: RigidWorld, c: RbContact) -> bool {
     let ima = if ba.sleeping { 0.0f32 } else { ba.inv_mass }
     let mut_imb = 0.0f32
     let dyn_partner = false
-    if (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) {
+    // W4 first wave: kind 23 (dynamic hull vs dynamic sphere) joins the
+    // dyn-partner set - BOTH sides push (the two-sided position projection
+    // the dynamic-dynamic kinds 3/6/9/10 already ride).
+    if (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) || (c.kind == RB_KIND_HULL_DYN_SPHERE) {
         dyn_partner = true
         let bb = w.bodies[c.b]
         mut_imb = if bb.sleeping { 0.0f32 } else { bb.inv_mass }
@@ -10301,7 +10543,11 @@ fn rb_build_islands(w: RigidWorld, contacts: Vec<RbContact>) -> Vec<u64> {
     let ci = 0u64
     while ci < contacts.len() {
         let c = contacts[ci]
-        if (c.kind == 0u64) || (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) {
+        // W4 first wave: kind 23 (dynamic hull vs dynamic sphere) joins the
+        // union-edge set - a hull body and its sphere partner share ONE
+        // island (the island-granular sleep/wake semantics extend to the
+        // first dynamic-dynamic hull lane).
+        if (c.kind == 0u64) || (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) || (c.kind == RB_KIND_HULL_DYN_SPHERE) {
             rb_island_union(mut parent, c.a, c.b)
         }
         ci = ci + 1u64
@@ -10443,8 +10689,11 @@ fn rb_wake_pass(mut w: RigidWorld, contacts: Vec<RbContact>, gravity: Vec3, dt: 
     while i < contacts.len() {
         let c = contacts[i]
         // Dynamic-dynamic kinds only (sphere-sphere, box-box, mixed): statics
-        // and the ground never sleep and never wake anyone.
-        if (c.kind == 0u64) || (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) {
+        // and the ground never sleep and never wake anyone. W4 first wave:
+        // kind 23 (dynamic hull vs dynamic sphere) joins the source set - an
+        // active sphere rouses a sleeping hull's WHOLE island through the
+        // kind-23 edge (and vice versa), the island-granular wake extended.
+        if (c.kind == 0u64) || (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) || (c.kind == RB_KIND_HULL_DYN_SPHERE) {
             if w.bodies[c.a].sleeping && rb_wake_source_active(w.bodies[c.b], gravity, dt, awake_mask, c.b) {
                 rb_island_wake(mut w, roots, c.a)
             }
@@ -11537,7 +11786,10 @@ fn rb_warm_seed(w: RigidWorld, dt: f32, mut contacts: Vec<RbContact>) {
 fn rb_rec_sleeper(w: RigidWorld, fid: u64, kind: u64) -> bool {
     let ai = fid / 1024u64
     if (ai < w.bodies.len()) && w.bodies[ai].sleeping { return true }
-    if (kind == 3u64) || (kind == 6u64) || (kind == 9u64) || (kind == 10u64) {
+    // W4 first wave: kind 23 (dynamic hull vs dynamic sphere) carries a body
+    // partner code like kinds 3/6/9/10 - the partner-side sleeper decode
+    // extends to it verbatim.
+    if (kind == 3u64) || (kind == 6u64) || (kind == 9u64) || (kind == 10u64) || (kind == RB_KIND_HULL_DYN_SPHERE) {
         let pc = fid % 1024u64
         if (pc < 64u64) && (pc < w.bodies.len()) && w.bodies[pc].sleeping { return true }
     }
@@ -11600,8 +11852,10 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
             // Sleeper invariant: records for contacts with a sleeping body
             // drop here (the frozen-obstacle parity across the step boundary;
             // a later wake seeds cold - no stale impulse resurrection).
+            // W4 first wave: kind 23's partner side joins the check (a body
+            // partner code like kinds 3/6/9/10's).
             let sleeper = w.bodies[c.a].sleeping
-            if (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) {
+            if (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) || (c.kind == RB_KIND_HULL_DYN_SPHERE) {
                 if w.bodies[c.b].sleeping { sleeper = true }
             }
             if !sleeper {
@@ -18821,7 +19075,10 @@ priv fn rb_purge_cache(mut w: RigidWorld, has_body: bool, ri: u64, has_static: b
         let drop = false
         if has_body {
             if ai == ri { drop = true }
-            if (rec.kind == 3u64) || (rec.kind == 6u64) || (rec.kind == 9u64) || (rec.kind == 10u64) {
+            // W4 first wave: kind 23 (dynamic hull vs dynamic sphere) carries
+            // a body partner code like kinds 3/6/9/10 - a removed body drops
+            // its records on EITHER side of the pair.
+            if (rec.kind == 3u64) || (rec.kind == 6u64) || (rec.kind == 9u64) || (rec.kind == 10u64) || (rec.kind == RB_KIND_HULL_DYN_SPHERE) {
                 if pc == ri { drop = true }
             }
         }
@@ -18847,7 +19104,9 @@ priv fn rb_purge_cache(mut w: RigidWorld, has_body: bool, ri: u64, has_static: b
             let pc2 = pc
             if has_body {
                 if ai2 > ri { ai2 = ai2 - 1u64 }
-                if (rec.kind == 3u64) || (rec.kind == 6u64) || (rec.kind == 9u64) || (rec.kind == 10u64) {
+                // W4 first wave: kind 23's body partner code shifts with the
+                // compaction like kinds 3/6/9/10's.
+                if (rec.kind == 3u64) || (rec.kind == 6u64) || (rec.kind == 9u64) || (rec.kind == 10u64) || (rec.kind == RB_KIND_HULL_DYN_SPHERE) {
                     if pc2 > ri { pc2 = pc2 - 1u64 }
                 }
             }
@@ -18886,16 +19145,88 @@ priv fn rb_purge_cache(mut w: RigidWorld, has_body: bool, ri: u64, has_static: b
 /// lane; the capsule branch treats a non-capsule partner as the sphere lane -
 /// the existing kind-9 dispatch's behavior, mirrored for adjacency parity).
 /// Side-effect free (had_contact untouched): safe to call between steps.
-fn rb_pair_touches(bj: RbBody, bk: RbBody) -> bool {
-    // Part 68 W2 (routing-audit finding): hull bodies build NO dynamic-
-    // dynamic edges (the pair loop's skip gate) - adjacency parity mirrors
-    // the skip EXACTLY. Without this disjunct the kind-6 fallback below
+fn rb_pair_touches(w: RigidWorld, bj: RbBody, bk: RbBody) -> bool {
+    // Part 68 W2 (routing-audit finding): hull bodies built NO dynamic-
+    // dynamic edges (the pair loop's skip gate) - adjacency parity mirrored
+    // the skip EXACTLY. Without a disjunct here the kind-6 fallback below
     // reads the hull's degenerate radius/half-extent fields: a coincident-
     // center hull+sphere pair would emit a spurious island edge at removal
     // time (the silent-wrong class, removal face - rb_sphere_box_pen's
-    // inside-escape answers "touching" for the degenerate box). False for
-    // every existing shape -> zero behavior change.
-    if (bj.shape == RB_SHAPE_HULL) || (bk.shape == RB_SHAPE_HULL) { return false }
+    // inside-escape answers "touching" for the degenerate box). W4 FIRST
+    // WAVE UPDATE: the hull-vs-SPHERE face now builds kind-23 contacts (the
+    // pair loop's inverted skip gate), so THIS disjunct mirrors the new
+    // edge's gates EXACTLY (side-table guard + world-frame hull transform +
+    // strict world-AABB broadphase + kernel depth > 0 - the builder's full
+    // gate chain, read-only); hull-vs-box/capsule/hull pairs STAY false (the
+    // pair loop's retained pass-through faces - adjacency parity mirrors
+    // them exactly). The world parameter carries the hull_dyn side table the
+    // mirror's transform reads (the single caller passes its own world).
+    if (bj.shape == RB_SHAPE_HULL) || (bk.shape == RB_SHAPE_HULL) {
+        if ((bj.shape == RB_SHAPE_HULL) && (bk.shape == RB_SHAPE_SPHERE)) || ((bj.shape == RB_SHAPE_SPHERE) && (bk.shape == RB_SHAPE_HULL)) {
+            let hub = if bj.shape == RB_SHAPE_HULL { bj } else { bk }
+            let spb = if bj.shape == RB_SHAPE_HULL { bk } else { bj }
+            if (hub.hull_idx != RB_HULL_NONE) && (hub.hull_idx < w.hull_dyn.len()) {
+                let hd = w.hull_dyn[hub.hull_idx]
+                let wh = hd.hull
+                let vi = 0u64
+                while vi < wh.pt_n {
+                    wh.pts[vi] = v3_add(hub.pos, quat_rotate(hub.orient, wh.pts[vi]))
+                    vi = vi + 1u64
+                }
+                let fi = 0u64
+                while fi < wh.face_n {
+                    wh.faces[fi].n = quat_rotate(hub.orient, wh.faces[fi].n)
+                    fi = fi + 1u64
+                }
+                // Face-plane DISTANCE translation (the W4 diagnostic's
+                // root-cause fix): the plane dot(n, x) = d shifts by
+                // dot(n_rotated, translation) under the world transform
+                // (x_w = R*x_l + t => dot(R*n_l, x_w) = d_l + dot(R*n_l,
+                // t)). The kind-15/16/22 lanes translate pts+normals
+                // ONLY - harmless there because their kernels (SAT /
+                // clip) consume pts+normals and NEVER read the plane
+                // distances; hull_vs_sphere_contact's inside/outside
+                // classification DOES (hull_contains reads fc.d), so a
+                // stale local d would misclassify a world-frame center
+                // (the observed failure mode: a sphere below the hull
+                // reading "inside" against the untranslated planes and
+                // escaping the WRONG face). Rotate-first-then-shift
+                // order matters (the rotated normal is the shift axis).
+                let di = 0u64
+                while di < wh.face_n {
+                    wh.faces[di].d = wh.faces[di].d + v3_dot(wh.faces[di].n, hub.pos)
+                    di = di + 1u64
+                }
+                let hmnx = 1.0e30f32
+                let hmny = 1.0e30f32
+                let hmnz = 1.0e30f32
+                let hxxx = -1.0e30f32
+                let hxxy = -1.0e30f32
+                let hxzz = -1.0e30f32
+                let hi = 0u64
+                while hi < wh.pt_n {
+                    let v = wh.pts[hi]
+                    if v.x < hmnx { hmnx = v.x }
+                    if v.y < hmny { hmny = v.y }
+                    if v.z < hmnz { hmnz = v.z }
+                    if v.x > hxxx { hxxx = v.x }
+                    if v.y > hxxy { hxxy = v.y }
+                    if v.z > hxzz { hxzz = v.z }
+                    hi = hi + 1u64
+                }
+                let hwa = AABB3 { min: v3(hmnx, hmny, hmnz), max: v3(hxxx, hxxy, hxzz) }
+                let spa = AABB3 { min: v3_sub(spb.pos, v3(spb.radius, spb.radius, spb.radius)), max: v3_add(spb.pos, v3(spb.radius, spb.radius, spb.radius)) }
+                if aabb3_overlap(hwa, spa) {
+                    let q = hull_vs_sphere_contact(wh, spb.pos, spb.radius)
+                    if q is .Some(qq) {
+                        return qq.depth > 0.0f32
+                    }
+                }
+            }
+            return false
+        }
+        return false
+    }
     if (bj.shape == RB_SHAPE_SPHERE) && (bk.shape == RB_SHAPE_SPHERE) {
         let d = v3_sub(bj.pos, bk.pos)
         let rsum = bj.radius + bk.radius
@@ -18954,7 +19285,7 @@ fn rb_removal_island_wake(mut w: RigidWorld, ri: u64) {
     while a < n {
         let b = a + 1u64
         while b < n {
-            if rb_pair_touches(w.bodies[a], w.bodies[b]) {
+            if rb_pair_touches(w, w.bodies[a], w.bodies[b]) {
                 rb_island_union(mut parent, a, b)
             }
             b = b + 1u64

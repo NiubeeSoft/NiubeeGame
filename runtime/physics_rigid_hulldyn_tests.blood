@@ -48,8 +48,12 @@ namespace niubee.runtime
 //     wake, the far-static neutrality control, kind isolation on a shared
 //     static, the fid-band decode, the B9 purge/remap's kind-15 face, the
 //     friction slide, the contact-regime determinism, and the mid-contact
-//     snapshot round-trip. The W2 pair-skip scope pin ABOVE stays the
-//     preservation witness for hull-vs-dynamic pairs (still W4).
+//     snapshot round-trip. The W2 pair-skip scope pin BELOW was PARTIALLY
+//     INVERTED by the 3D-physics pivot W4 first wave (see its updated form +
+//     the HAZARD REGISTER (UPDATED by W4) below): the hull-vs-SPHERE face
+//     now builds kind 23 (pinned end to end in physics_rigid_hulldynsphere_
+//     tests.blood); this file's witness retains the BOX/HULL pass-through
+//     faces.
 // HAZARD REGISTER (UPDATED by W2): the pair-loop skip gate LANDED - hull
 // bodies paired with ANY other body build NO dynamic-dynamic contact (the
 // kind-6 else-branch garbage-read class is closed; the pair-pass-through
@@ -58,6 +62,19 @@ namespace niubee.runtime
 // apart) is retained for the storage/removal witnesses (it pins the
 // pass-through face independently of the solver gate), and the one stepped
 // multi-hull witness still asserts last_contacts == 0 as the pin.
+// HAZARD REGISTER (UPDATED by W4 first wave): the skip gate's hull-vs-
+// SPHERE face INVERTED - a hull body beside a dynamic SPHERE now builds kind
+// 23 RB_KIND_HULL_DYN_SPHERE (the first dynamic-dynamic hull lane; both
+// sides dynamic => full solver coupling). The pair-skip scope witness below
+// was REWRITTEN with attribution: it now pins the RETAINED faces (coincident
+// hull+box and hull+hull pairs still pass through bit-identically to their
+// single-body controls) and records the sphere-face inversion (the build
+// lane's kind-23 containment contact at the closed-form depth). The
+// hull-vs-box/capsule/hull pass-through faces stay v1 scope (the box/
+// capsule kernel-swap waves + the hull-hull dynamic rung are later). The
+// rb_pair_touches adjacency mirror gained the matching hull-vs-sphere edge
+// (the removal-wake witness's hull-hull parity face is UNCHANGED - hull-
+// hull pairs still build no adjacency edge).
 // HAZARD REGISTER (UPDATED by W3a): the role-reversal n-FLIP is the key
 // correctness piece - a wrong flip gives inverted contact normals (wrong
 // bounce/rest); the build-lane inspection witness's exact n-pin + the rest
@@ -965,51 +982,85 @@ test "rigid hulldyn: kind-14 build-lane inspection - gates, features, cap, fid (
     assert cs5.len() == 0u64
 }
 
-test "rigid hulldyn: hull bodies build no dynamic-pair contacts (W2 skip gate, scope marker)" {
-    // THE PAIR-LOOP SKIP GATE's observable face (spec §4.4, invertible when
-    // dynamic pairs land in W4). Coincident-center hull+sphere: WITHOUT the
-    // gate the kind-6 else-branch reads the hull's degenerate fields (radius
-    // 0 / zero half-extents) and rb_sphere_box_pen's inside-escape emits a
-    // spurious 0.5-deep contact (the silent-wrong class). WITH the gate the
-    // two bodies are mutually inert: each follows its own trajectory
-    // BIT-identically to its single-body control, and the overlap persists
-    // (they pass through each other - the v1 scope).
+test "rigid hulldyn: hull bodies build no dynamic-pair contacts EXCEPT the W4 sphere face (W2 skip gate, scope marker PARTIALLY INVERTED)" {
+    // THE PAIR-LOOP SKIP GATE's observable face (spec §4.4). W4 FIRST WAVE
+    // PARTIALLY INVERTED this witness (attribution, not hiding): the hull-
+    // vs-SPHERE face now builds kind 23 RB_KIND_HULL_DYN_SPHERE - the first
+    // dynamic-dynamic hull lane. The coincident hull+sphere pair below takes
+    // the kernel's CONTAINMENT path (the sphere center sits at the hull COM:
+    // every face plane is 1.0 away, ties resolve to the lowest face index,
+    // radius 0.5 <= 1.0 -> fully contained -> escape at depth radius + face
+    // distance = 1.5) and the overlap RESOLVES - the pass-through premise is
+    // dead for this face. The RETAINED faces stay pinned below: coincident
+    // hull+box pairs STILL pass through bit-identically to their single-body
+    // controls (the kind-6 else-branch garbage-read class stays closed for
+    // them; the box/capsule kernel-swap waves + the hull-hull dynamic rung
+    // are later). The kind-23 end-to-end story (rest/bounce/wake/cache/
+    // purge/CCD/containment) lives in physics_rigid_hulldynsphere_tests.
+    // blood.
+    // FACE 1 (INVERTED): coincident hull+sphere - the build lane fills a
+    // kind-23 containment contact at the closed-form depth, and the stepped
+    // pair diverges from its single-body control (the contact acts).
     let w = rigid_world_new()
     rigid_set_ground(mut w, 0.0f32)
     assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
     assert rigid_add_sphere(mut w, 2u64, v3(0.0f32, 2.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
-    // Controls: each body alone in an identical world.
-    let wh = rigid_world_new()
-    rigid_set_ground(mut wh, 0.0f32)
-    assert rigid_add_hull(mut wh, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
-    let ws = rigid_world_new()
-    rigid_set_ground(mut ws, 0.0f32)
-    assert rigid_add_sphere(mut ws, 2u64, v3(0.0f32, 2.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let wsc = rigid_world_new()
+    rigid_set_ground(mut wsc, 0.0f32)
+    assert rigid_add_hull(mut wsc, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let cs = Vec.new<RbContact>()
+    rb_build_contacts(mut w, mut cs, rhd_grav())
+    let found23 = false
+    let ci = 0u64
+    while ci < cs.len() {
+        if cs[ci].kind == RB_KIND_HULL_DYN_SPHERE {
+            found23 = true
+            // The containment closed form: radius 0.5 + face distance 1.0.
+            assert rhd_close(cs[ci].pen, 1.5f32, 1.0e-4f32)
+        }
+        ci = ci + 1u64
+    }
+    assert found23
     let t = 0u64
     while t < 120u64 {
         rigid_step(mut w, RHD_DT, rhd_grav())
-        rigid_step(mut wh, RHD_DT, rhd_grav())
-        rigid_step(mut ws, RHD_DT, rhd_grav())
+        rigid_step(mut wsc, RHD_DT, rhd_grav())
         t = t + 1u64
     }
-    // BIT-identity vs the single-body controls (the hull exerts NO influence
-    // on the sphere and vice versa - the skip-gate tooth's firing face).
+    // The hull's trajectory DIVERGES from its single-body control (the
+    // kind-23 contact acted - under the old gate the two were bit-identical;
+    // the negated identity is the inversion's observable).
     let bh = w.bodies[0]
-    let bhc = wh.bodies[0]
-    assert bh.pos.x == bhc.pos.x && bh.pos.y == bhc.pos.y && bh.pos.z == bhc.pos.z
-    assert bh.lin_vel.x == bhc.lin_vel.x && bh.lin_vel.y == bhc.lin_vel.y && bh.lin_vel.z == bhc.lin_vel.z
-    assert bh.ang_vel.x == bhc.ang_vel.x && bh.ang_vel.y == bhc.ang_vel.y && bh.ang_vel.z == bhc.ang_vel.z
-    assert bh.orient.x == bhc.orient.x && bh.orient.y == bhc.orient.y && bh.orient.z == bhc.orient.z && bh.orient.w == bhc.orient.w
-    let bs = w.bodies[1]
-    let bsc = ws.bodies[0]
-    assert bs.pos.x == bsc.pos.x && bs.pos.y == bsc.pos.y && bs.pos.z == bsc.pos.z
-    assert bs.lin_vel.x == bsc.lin_vel.x && bs.lin_vel.y == bsc.lin_vel.y && bs.lin_vel.z == bsc.lin_vel.z
-    assert bs.ang_vel.x == bsc.ang_vel.x && bs.ang_vel.y == bsc.ang_vel.y && bs.ang_vel.z == bsc.ang_vel.z
-    assert bs.orient.x == bsc.orient.x && bs.orient.y == bsc.orient.y && bs.orient.z == bsc.orient.z && bs.orient.w == bsc.orient.w
-    // The overlap persists at rest (MEASURED ~0.49: hull COM ~0.99, sphere
-    // center 0.5) - the v1 pass-through scope, pinned.
-    let d = v3_sub(bh.pos, bs.pos)
-    assert v3_len(d) < 1.0f32
+    let bhc = wsc.bodies[0]
+    let diverged = (bh.pos.x != bhc.pos.x) || (bh.pos.y != bhc.pos.y) || (bh.pos.z != bhc.pos.z)
+    assert diverged
+    // FACE 2 (RETAINED): coincident hull+box still passes through - each
+    // body follows its own trajectory BIT-identically to its single-body
+    // control. The CCD derivation holds: every body's min feature is 2.0
+    // (cube hull min_extent = box full extent), so the scene budgets match
+    // across the three worlds -> identical substep counts -> bit identity.
+    let wb = rigid_world_new()
+    rigid_set_ground(mut wb, 0.0f32)
+    assert rigid_add_hull(mut wb, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut wb, 2u64, v3(0.0f32, 2.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let wbc_b = rigid_world_new()
+    rigid_set_ground(mut wbc_b, 0.0f32)
+    assert rigid_add_box(mut wbc_b, 2u64, v3(0.0f32, 2.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 120u64 {
+        rigid_step(mut wb, RHD_DT, rhd_grav())
+        rigid_step(mut wbc_b, RHD_DT, rhd_grav())
+        t2 = t2 + 1u64
+    }
+    let bbh = wb.bodies[0]
+    let bbhc = wsc.bodies[0]
+    assert bbh.pos.x == bbhc.pos.x && bbh.pos.y == bbhc.pos.y && bbh.pos.z == bbhc.pos.z
+    assert bbh.lin_vel.x == bbhc.lin_vel.x && bbh.lin_vel.y == bbhc.lin_vel.y && bbh.lin_vel.z == bbhc.lin_vel.z
+    assert bbh.orient.x == bbhc.orient.x && bbh.orient.y == bbhc.orient.y && bbh.orient.z == bbhc.orient.z && bbh.orient.w == bbhc.orient.w
+    let bbb = wb.bodies[1]
+    let bbbc = wbc_b.bodies[0]
+    assert bbb.pos.x == bbbc.pos.x && bbb.pos.y == bbbc.pos.y && bbb.pos.z == bbbc.pos.z
+    assert bbb.lin_vel.x == bbbc.lin_vel.x && bbb.lin_vel.y == bbbc.lin_vel.y && bbb.lin_vel.z == bbbc.lin_vel.z
 }
 
 test "rigid hulldyn: a far ground plane leaves a falling hull bit-identical to the ground-less control" {
