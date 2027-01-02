@@ -17652,8 +17652,9 @@ echo "scenario CY green (R245 gizmos W2: translate drag - mode ON + select + han
 # Ctrl-click path through the REAL pkg/ui routing (ev.mods.ctrl -> ClickAddAt
 # -> the tree-row SELECT_TOGGLE recursion (the Godot convention: absent joins,
 # present leaves): add, toggle-off, primary refusal, and the plain-click
-# control staying byte-identical); CZh determinism (BMP +
-# saved JSON across reruns). The SELX class is the exact RGB triple
+# control staying byte-identical); CZh determinism (content-band BMP
+# identity + plabel-confined status diff + saved JSON across reruns). The
+# SELX class is the exact RGB triple
 # X(255,140,30) counted inside the tree-pane row bands.
 cz_build() {
     echo "new"
@@ -17908,13 +17909,73 @@ for y in range(44, 584):
 print("CZg4 SELX total:", n)
 assert n == 0, "CZg4: the plain click painted SELX (the ctrl branch leaked)"
 PYEOF
-# CZh: determinism - the CZa script reruns BYTE-IDENTICALLY (BMP + saved JSON,
-# the renamed-token twin idiom).
+# CZh: determinism - the CZa script reruns IDENTICALLY except for the two save
+# paths (the renamed-token twin idiom), so the frame comparison accounts for
+# the DOCUMENTED plabel path-dependence (render.blood se_r_status paints the
+# save path at x=560 y=588; the BB scenario pins the same shape at its status
+# band): the CONTENT band (y < 588 - the tree pane, the SELX/ACC bands, every
+# W3 surface) is the load-bearing byte-identity pin, and the status band's
+# diff must be CONFINED to the plabel region (x >= 560 + 17*6 = 662 - the BB
+# part-48 tier-2 measured geometry: the 17-char fixed prefix "[] UNDO:U
+# REDO:- " at 6px/char). The whole-frame cmp this replaces was
+# ENVIRONMENT-FRAGILE: whether the plabel diff clips past the window edge
+# depends on the mktemp path length (macOS /var/folders/... long ->
+# clipped-identical, passes locally; Linux /tmp/tmp.XXXXXXXXXX ~19 chars ->
+# visible, failed CI 2/2 at byte 16858 = the (801,594) plabel cell). The
+# saved JSON carries NO path (se_save_text = si_save = std.json.encode of the
+# SceneDoc, which has no path field), so the JSON cmps below stay whole-file.
 sed "s|$WORK/cza_|$WORK/czar_|g" "$WORK/cza.script" > "$WORK/czar.script"
 mkdir -p "$WORK/runCZh"
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/czar.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCZh" "$APP" > "$WORK/czh.out" 2>&1
 grep -q "^\[se\] checks green" "$WORK/czh.out" || { echo "FAIL: scenario CZh rerun not green"; tail -5 "$WORK/czh.out"; exit 1; }
-cmp "$WORK/runCZa/scene_editor.bmp" "$WORK/runCZh/scene_editor.bmp" || { echo "FAIL: CZ BMP not deterministic across runs"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+a = read_bmp(work + "/runCZa/scene_editor.bmp")
+z = read_bmp(work + "/runCZh/scene_editor.bmp")
+assert a[1:5] == z[1:5], "CZh: BMP geometry differs across runs"
+w = a[2]
+# LOAD-BEARING PIN: the content band (y < 588 - the tree pane with the SELX
+# bands, the preview, the timeline: every W3 surface) is byte-identical
+# across the rerun (the BB scenario's equality-pin shape).
+assert band(a, 0, 588, 0, w) == band(z, 0, 588, 0, w), \
+    "CZh: content band (tree/SELX rendering) NOT deterministic across runs"
+# STATUS BAND: the documented plabel path-dependence. Every differing pixel
+# must fall RIGHT of the fixed prefix "[] UNDO:U REDO:- " (17 chars at
+# 6px/char from x=560 -> x >= 662). A diff LEFT of the prefix (the VALID
+# line, the flag/undo/redo cells) is REAL non-determinism and fails here.
+# Both shapes pass: clipped-identical (diff == 0, the long-mktemp shape)
+# and visible-confined (short paths / the Linux CI mktemp shape).
+PLABEL_X = 560 + 17 * 6
+da = a[0]
+dz = z[0]
+nd = 0
+for y in range(588, a[3]):
+    ba = a[1] + (a[3] - 1 - y) * a[4]
+    bz = z[1] + (z[3] - 1 - y) * z[4]
+    for x in range(w):
+        ia = ba + x * 3
+        iz = bz + x * 3
+        if da[ia] != dz[iz] or da[ia + 1] != dz[iz + 1] or da[ia + 2] != dz[iz + 2]:
+            assert x >= PLABEL_X, \
+                "CZh: status-band diff at (%d,%d) OUTSIDE the plabel region (x >= %d) - real non-determinism?" % (x, y, PLABEL_X)
+            nd += 1
+print("CZh status band: %d px differing (plabel path-dependence; clipped-identical under long mktemp paths, visible-confined under short paths)" % nd)
+PYEOF
 cmp "$WORK/cza_pre.json" "$WORK/czar_pre.json" || { echo "FAIL: CZa saved JSON not deterministic (pre)"; exit 1; }
 cmp "$WORK/cza_post.json" "$WORK/czar_post.json" || { echo "FAIL: CZa saved JSON not deterministic (post)"; exit 1; }
-echo "scenario CZ green (R245 gizmos W3: multi-select foothold - the ADDITIVE sel_extra Vec alongside the untouched single-u64 selected primary (D4: new opcodes SE_OP_SELECT_ADD/TOGGLE/CLEAR = 55/56/57 + the seladd/seltoggle/selclear grammar twins, never widening SE_OP_SELECT); the gated tree-highlight pass paints the SELX-orange band behind the extras' rows ONLY when sel_extra is non-empty (empty = zero pixels = the structural neutrality - every pre-W3 scenario byte-identical by construction); the index-repair paths extend to sel_extra (se_remove drop/decrement, se_remove_subtree gone-drop/old2new remap, se_duplicate_subtree splice remap, undo/redo prune - proven element-wise BY NAME in the oracle suite); the SPIKE-VERIFIED Ctrl-click path delivers through the REAL pkg/ui routing (shell_mac translate_mods ctrl bit -> mac_mods -> InputEvent.mods -> se_ptr_reply ev.mods.ctrl -> ClickAddAt -> SE_APP_CLICK_ADD -> the tree-row SELECT_TOGGLE recursion (the Godot convention: absent joins, present leaves); headless via the pointer hook's mod-word extension); witnesses: CZa scripted add (SELX + ACC bands + doc-neutral), CZb/CZc toggle-off/clear (zero SELX), CZd refusals (primary + out-of-range, doc-untouched), CZf the remove-repair band-follow, CZg the ctrl-click add/toggle-off/refusal/plain-control, CZh determinism (BMP + JSON))"
+echo "scenario CZ green (R245 gizmos W3: multi-select foothold - the ADDITIVE sel_extra Vec alongside the untouched single-u64 selected primary (D4: new opcodes SE_OP_SELECT_ADD/TOGGLE/CLEAR = 55/56/57 + the seladd/seltoggle/selclear grammar twins, never widening SE_OP_SELECT); the gated tree-highlight pass paints the SELX-orange band behind the extras' rows ONLY when sel_extra is non-empty (empty = zero pixels = the structural neutrality - every pre-W3 scenario byte-identical by construction); the index-repair paths extend to sel_extra (se_remove drop/decrement, se_remove_subtree gone-drop/old2new remap, se_duplicate_subtree splice remap, undo/redo prune - proven element-wise BY NAME in the oracle suite); the SPIKE-VERIFIED Ctrl-click path delivers through the REAL pkg/ui routing (shell_mac translate_mods ctrl bit -> mac_mods -> InputEvent.mods -> se_ptr_reply ev.mods.ctrl -> ClickAddAt -> SE_APP_CLICK_ADD -> the tree-row SELECT_TOGGLE recursion (the Godot convention: absent joins, present leaves); headless via the pointer hook's mod-word extension); witnesses: CZa scripted add (SELX + ACC bands + doc-neutral), CZb/CZc toggle-off/clear (zero SELX), CZd refusals (primary + out-of-range, doc-untouched), CZf the remove-repair band-follow, CZg the ctrl-click add/toggle-off/refusal/plain-control, CZh determinism (content-band BMP identity + status diff confined to the plabel region + JSON))"
