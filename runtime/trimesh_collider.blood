@@ -86,8 +86,10 @@ namespace niubee.runtime
 //   - radius <= 0 fails CLOSED (.None); non-finite inputs are garbage-in-
 //     garbage-out (the engine-wide convention - no NaN guards anywhere in the
 //     rigid path either).
-//   - single-point manifold only (the kind-11 shape): multi-point trimesh
-//     manifolds ride the W2 box/capsule kinds (the kind-18 template).
+//   - W1 shipped the single-point sphere manifold (the kind-11 shape); the
+//     W2 box/capsule kinds (R238) landed the multi-point penetrating-vertex
+//     manifolds below (trimesh_vs_box_contact / trimesh_vs_capsule_contact -
+//     the kind-4/14 ground-kind template generalized to an oriented surface).
 //   - broadphase is the CALLER's job (physics_rigid gates on the cached
 //     aabb vs the body AABB before calling - the hull-static precedent).
 // ============================================================================
@@ -320,4 +322,348 @@ pub fn trimesh_vs_sphere_contact(t: TrimeshMesh, center: Vec3, radius: f32) -> O
         point: best_q,
         feat: ((best_t << 4u64) | best_reg).to_u32(),
     })
+}
+
+// ============================================================================
+// MESH-COLLISION ARC W2 ADDITIONS (R238): trimesh-vs-box + trimesh-vs-capsule
+// PENETRATING-VERTEX ENUMERATION manifolds - the box/capsule rungs of the
+// mesh-collision pillar (kinds 20/21), extending the W1 sphere rung's module.
+//
+// ALGORITHM (the shipped ground-kind contract, spec §5.4/§7 W2): enumerate the
+// dynamic shape's penetrating features against the trimesh surface; a feature
+// penetrates when it sits BEHIND the plane of its closest triangle (the
+// winning triangle of the point-triangle argmin), by the plane-signed depth.
+// This is the kind-4/kind-14 penetrating-vertex template generalized from a
+// half-space (the ground plane) to an arbitrary oriented surface:
+//   - BOX (kind 20): the 8 box vertices in the rb_box_vertex bit order
+//     (x=bit0, y=bit1, z=bit2 - the fixed enumeration order behind every
+//     deterministic box manifold); per vertex, the closest point q on the
+//     trimesh (the sphere kernel's argmin verbatim: strict <, lowest triangle
+//     index on ties), the winning triangle's OUTWARD normal n_t (winding-
+//     dependent - see the WINDING REQUIREMENT below), and the plane-signed
+//     penetration pen = -dot(v - q, n_t) gated STRICT > 0 (sd >= 0 = front
+//     side = no contact; sd == 0 exactly = tangency = no contact, the strict
+//     gate parity). Cap 4 points in fixed vertex order (the kind-14 cap).
+//   - CAPSULE (kind 21): the 2 segment endpoints in fixed (e0, e1) order (the
+//     kind-7 parity); per endpoint, the same closest-point scan + winning
+//     normal, then the CAP-SPHERE crossing of the winning plane: pen =
+//     radius - dot(ep - q, n_t), gated STRICT > 0 (the cap sphere touches the
+//     plane exactly at pen == 0 - the kind-7 exact-rest zero-depth parity:
+//     gravity penetrates it the next step and the contact fires). Anchor =
+//     ep - radius * n_t (the cap's extreme point along -n_t - the kind-7
+//     "lowest cap surface point" generalized from the ground's up axis to the
+//     winning normal). feat = the endpoint index (kind-7 parity). n_pts <= 2
+//     (two endpoints - the cap-4 limit never binds).
+//
+// ANCHORS: the closest point q ON the mesh surface (the multi-point clipping
+// precedent anchors on the contact surface, HullBoxManifold pts; the ground
+// kinds' penetrating-vertex anchor is the half-space special case where the
+// vertex IS the surface contact). The pen measures the feature's plane-signed
+// depth, so the position pass's live-depth tracking (pens - dot(n, da)) stays
+// self-consistent (moving the body along +n by pen lands the anchor ON the
+// winning plane).
+//
+// SINGLE NORMAL (the kinds-4/5/14/17 single-normal contract): RbContact
+// carries ONE normal per manifold (the block sweep + friction + position lanes
+// all read c.n), so the manifold emits the DEEPEST point's winning-triangle
+// normal (max pen; strict > keeps the FIRST/lowest feature index on ties). A
+// box straddling a ridge (per-point normals differing) is approximated by the
+// dominant normal - a quality-rung candidate (W5+ multi-normal manifolds),
+// NOT a v1 defect; the flat-rest and single-slope witnesses carry uniform
+// normals by construction.
+//
+// WINDING REQUIREMENT + REFERENCE ORACLE (the W2 divergence from the W1
+// sphere kernel's winding-independence - DOCUMENTED, pinned by the golden
+// witnesses AND the R238 W3-valley development finding): the plane-signed
+// penetration test needs an ORIENTED surface - the winning triangle's normal
+// n_t = normalize(cross(b - a, c - a)) from the mesh's winding decides which
+// side is "behind". Correct operation REQUIRES the normals to point TOWARD
+// the playable/body region (the terrain convention: level-geometry faces wind
+// CCW-from-outside with the air side as the front - the glTF import seam
+// MANDATES CCW front faces, so the importer path is sound BY CONSTRUCTION;
+// hand-built meshes must follow it too - the W2 fixtures pin it).
+// THE REFERENCE ORACLE is the soundness BACKSTOP for mixed windings: a
+// feature emits ONLY when the body's reference point (the box CENTER / the
+// capsule segment MIDPOINT) sits IN FRONT of the feature's winning plane -
+// a feature whose reference is on the SAME side has not crossed the surface
+// from outside. Consequences (all pinned): (a) a box riding a concave valley
+// floor has vertices behind the WALLS' planes too - the oracle silences those
+// (WITHOUT it the position pass ejects the box explosively through the wall -
+// the measured R238 W3 failure); (b) a deep-spawn / inside-a-solid placement
+// silences EVERYWHERE (the reference is inside too) - the documented
+// caller-responsibility caveat, the same honesty class as the shipped kinds'
+// spawn-overlap contract; (c) inconsistent winding degrades to SILENT missing
+// contacts instead of explosive inverted ones. The sphere kernel needs no
+// winding (its normal runs center-to-closest-point, side-free); vertex
+// enumeration fundamentally cannot - a "penetration" notion requires
+// orientation. Degenerate (zero-area) winning triangles: the normal is
+// undefined, so that feature contributes NO point (fail-closed per feature;
+// the remaining features still enumerate - a measure-zero sliver class).
+//
+// DETERMINISM CONTRACT (the W1 banner verbatim): fixed iteration orders
+// (vertex/endpoint array order, triangle array order), strict-< argmin ties
+// to the LOWEST triangle index, strict-> dominant-pen ties to the FIRST
+// feature index, pure f32 with fixed expression association, guarded
+// divisions (degenerate winners skip deterministically) - identical input
+// bits produce identical output bits.
+//
+// LIMITS (documented; later arcs own these):
+//   - O(V*T) point-triangle evaluations per call (V = 8 box vertices or 2
+//     capsule endpoints, T <= 85 behind the AABB gate - strictly inside the
+//     W0(a) priced budget; the shipped kind 11 runs O(F <= 512) per hull
+//     static per sphere body).
+//   - radius <= 0 fails CLOSED (.None); non-finite inputs are garbage-in-
+//     garbage-out (the engine-wide convention).
+//   - the per-feature winning-triangle approximation: a feature penetrating
+//     a triangle whose plane it is IN FRONT of (an edge-straddle class) is
+//     measured against its closest triangle's plane only - the same
+//     under-generation honesty the shipped kinds 4/14/17/18 carry (spec
+//     §11.1).
+//   - broadphase is the CALLER's job (physics_rigid gates on the cached
+//     collider AABB vs the body AABB before calling - the hull-static
+//     precedent).
+// ============================================================================
+
+/// Multi-point manifold point cap (the kind-4/kind-14 cap parity; the capsule
+/// kernel's two endpoints never reach it).
+pub const TRIMESH_MP_MAX_PTS: u64 = 4u64
+
+/// Unused-slot feature sentinel (the RB_FEAT_NONE / HMB_FEAT_NONE idiom
+/// parity): slots >= n_pts. Never matches a real feature (the real feats are
+/// vertex/endpoint indices <= 7).
+pub const TRIMESH_MP_FEAT_NONE: u32 = 0xFFFFFFFFu32
+
+/// One trimesh-vs-box MULTI-POINT contact manifold (penetrating-vertex
+/// enumeration - see the W2 banner). Conventions:
+///   - n: the OUTWARD unit normal of the DEEPEST point's winning triangle
+///     (max pen; strict > keeps the first/lowest vertex index on ties) -
+///     FROM the mesh TOWARD the box (the partner-to-body-a convention with
+///     the trimesh as static partner - NO flip, the kind-12/13 convention),
+///     valid under the consistent-outward-winding requirement.
+///   - n_pts: 1..4 for every produced manifold (no penetrating vertex =>
+///     .None - the caller builds nothing; the strict pen > 0 gate per point).
+///   - pts/pens/feats: per-point world anchors ON the mesh surface (the
+///     closest point of the vertex's winning triangle) / per-point plane-
+///     signed penetration (> 0 on every produced point) / per-point VERTEX
+///     INDEX (the B11 strongest feature class - body-local, stable under
+///     rotation/translation, the kind-14 parity). Slots >= n_pts: zero
+///     anchors/depths + the sentinel feature.
+@derive(Copy) pub struct TrimeshBoxManifold {
+    /// Retained point count (1..4; see the struct banner).
+    pub n_pts: u64
+    /// World anchors on the mesh surface (slots >= n_pts are zero).
+    pub pts: [Vec3; 4]
+    /// Per-point plane-signed penetration depths (slots >= n_pts are zero).
+    pub pens: [f32; 4]
+    /// Unit contact normal: the deepest point's winning-triangle normal.
+    pub n: Vec3
+    /// Per-point vertex indices (slots >= n_pts are the sentinel).
+    pub feats: [u32; 4]
+}
+
+/// One trimesh-vs-capsule MULTI-POINT contact manifold (cap-sphere
+/// penetrating-vertex enumeration - see the W2 banner). Same conventions as
+/// TrimeshBoxManifold minus the cardinality: n_pts is 1..2 (the two segment
+/// endpoints in fixed (e0, e1) order - the kind-7 parity), feats carry the
+/// ENDPOINT indices (kind-7 parity), and the anchor is the cap's extreme
+/// point along -n (the kind-7 "lowest cap surface point" generalized).
+@derive(Copy) pub struct TrimeshCapsuleManifold {
+    /// Retained point count (1..2; see the struct banner).
+    pub n_pts: u64
+    /// World anchors on the mesh surface (slots >= n_pts are zero).
+    pub pts: [Vec3; 4]
+    /// Per-point plane-signed penetration depths (slots >= n_pts are zero).
+    pub pens: [f32; 4]
+    /// Unit contact normal: the deepest point's winning-triangle normal.
+    pub n: Vec3
+    /// Per-point endpoint indices (slots >= n_pts are the sentinel).
+    pub feats: [u32; 4]
+}
+
+/// Private scan result for one enumerated feature (a box vertex or a capsule
+/// endpoint): the winning triangle's closest point + its outward normal, or
+/// separated/degenerate flags. The per-feature helper keeps both public
+/// kernels' scan loops identical in structure (the shadow-model oracles
+/// restate BOTH independently).
+@derive(Copy) struct TmW2Scan {
+    /// True when a usable winning triangle exists (closest point found AND
+    /// the winner is non-degenerate).
+    pub ok: bool
+    /// The closest point on the winning triangle (world).
+    pub q: Vec3
+    /// The winning triangle's outward unit normal (winding-dependent).
+    pub n: Vec3
+}
+
+/// Private per-feature scan: the closest point on the trimesh to `p` (the
+/// sphere kernel's argmin verbatim - strict <, lowest triangle index on
+/// ties) plus the winning triangle's outward normal. Fail-closed: an empty
+/// record or a degenerate (zero-area) winner yields ok = false (the caller
+/// skips the feature deterministically).
+fn tm_w2_scan(t: TrimeshMesh, p: Vec3) -> TmW2Scan {
+    if t.tri_n == 0u64 {
+        return TmW2Scan { ok: false, q: TMESH_V_ZERO, n: TMESH_V_ZERO }
+    }
+    let (q0, _) = trimesh_closest_on_tri(p, t.verts[t.tris[0u64]], t.verts[t.tris[1u64]], t.verts[t.tris[2u64]])
+    let dv0 = v3_sub(q0, p)
+    let best_t = 0u64
+    let best_q = q0
+    let best_d2 = v3_dot(dv0, dv0)
+    let ti = 1u64
+    while ti < t.tri_n {
+        let base = ti * 3u64
+        let (q, _) = trimesh_closest_on_tri(p, t.verts[t.tris[base]], t.verts[t.tris[base + 1u64]], t.verts[t.tris[base + 2u64]])
+        let dv = v3_sub(q, p)
+        let d2 = v3_dot(dv, dv)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_t = ti
+            best_q = q
+        }
+        ti = ti + 1u64
+    }
+    // The winning triangle's outward normal (cross product of the winding
+    // edges; the degenerate guard is the module's tolerated-zero-area route -
+    // a zero-area winner has NO defined side, so the feature skips).
+    let base = best_t * 3u64
+    let ta = t.verts[t.tris[base]]
+    let tb = t.verts[t.tris[base + 1u64]]
+    let tc = t.verts[t.tris[base + 2u64]]
+    let cr = v3_cross(v3_sub(tb, ta), v3_sub(tc, ta))
+    let cr2 = v3_dot(cr, cr)
+    if cr2 <= 0.0f32 {
+        return TmW2Scan { ok: false, q: best_q, n: TMESH_V_ZERO }
+    }
+    return TmW2Scan { ok: true, q: best_q, n: v3_scale(cr, 1.0f32 / std.f32.sqrt(cr2)) }
+}
+
+/// Trimesh-vs-box contact query (pure, fail-closed Option) - the kind-20
+/// kernel. Returns .None when the record is empty or NO box vertex penetrates
+/// (every vertex either front-side, tangent, or on a degenerate winning
+/// triangle); otherwise the 1..4-point manifold described in the W2 banner.
+/// (bc, bh, bq) = the box body's world center / half-extents / orientation
+/// (the hull_vs_box_contact signature shape); the world vertices use the
+/// rb_box_vertex bit order verbatim. Exact f32 geometry with the documented
+/// tie-breaks. NOT wired into any solver dispatch by this module - the kind-20
+/// wiring rides physics_rigid.blood additively.
+pub fn trimesh_vs_box_contact(t: TrimeshMesh, bc: Vec3, bh: Vec3, bq: Quat) -> Option<TrimeshBoxManifold> {
+    if t.tri_n == 0u64 { return .None }
+    let out_pts: [Vec3; 4] = [TMESH_V_ZERO; 4]
+    let out_pens: [f32; 4] = [0.0f32; 4]
+    let out_ns: [Vec3; 4] = [TMESH_V_ZERO; 4]
+    let out_feats: [u32; 4] = [TRIMESH_MP_FEAT_NONE; 4]
+    let n_pts = 0u64
+    let vi = 0u64
+    while (vi < 8u64) && (n_pts < TRIMESH_MP_MAX_PTS) {
+        // World vertex vi (the rb_box_vertex bit order verbatim: x=bit0,
+        // y=bit1, z=bit2 - the fixed enumeration order).
+        let sx = if (vi & 1u64) == 0u64 { -bh.x } else { bh.x }
+        let sy = if (vi & 2u64) == 0u64 { -bh.y } else { bh.y }
+        let sz = if (vi & 4u64) == 0u64 { -bh.z } else { bh.z }
+        let v = v3_add(bc, quat_rotate(bq, v3(sx, sy, sz)))
+        let sc = tm_w2_scan(t, v)
+        if sc.ok {
+            // Plane-signed penetration: sd >= 0 = front side (no contact,
+            // the strict gate parity); sd < 0 = behind the winning plane.
+            let sd = v3_dot(v3_sub(v, sc.q), sc.n)
+            if sd < 0.0f32 {
+                // REFERENCE ORACLE (the concave-interior soundness gate):
+                // the body's reference point (the box CENTER) must sit IN
+                // FRONT of the winning plane - a feature whose reference is
+                // on the SAME side has not crossed the surface from outside
+                // (the legitimate concave-interior placement class: a box
+                // riding the valley floor has vertices behind the WALLS'
+                // planes too - the oracle silences those; the deep-spawn
+                // class silences as well - documented, the caller-
+                // responsibility caveat). Without the oracle a mixed-winding
+                // mesh ejects bodies explosively (the R238 W3-valley finding).
+                let ref_sd = v3_dot(v3_sub(bc, sc.q), sc.n)
+                if ref_sd > 0.0f32 {
+                    out_pts[n_pts] = sc.q
+                    out_pens[n_pts] = -sd
+                    out_ns[n_pts] = sc.n
+                    out_feats[n_pts] = vi.to_u32()
+                    n_pts = n_pts + 1u64
+                }
+            }
+        }
+        vi = vi + 1u64
+    }
+    if n_pts == 0u64 { return .None }
+    // Dominant normal: the deepest point's winning normal (strict > keeps
+    // the FIRST/lowest vertex index on ties - deterministic).
+    let best_i = 0u64
+    let best_pen = out_pens[0u64]
+    let pi = 1u64
+    while pi < n_pts {
+        if out_pens[pi] > best_pen {
+            best_pen = out_pens[pi]
+            best_i = pi
+        }
+        pi = pi + 1u64
+    }
+    return .Some(TrimeshBoxManifold { n_pts: n_pts, pts: out_pts, pens: out_pens, n: out_ns[best_i], feats: out_feats })
+}
+
+/// Trimesh-vs-capsule contact query (pure, fail-closed Option) - the kind-21
+/// kernel. (e0, e1) = the segment endpoints in WORLD frame (the
+/// hull_vs_capsule_contact signature shape), radius = the cap radius.
+/// Returns .None when the record is empty, the radius is non-positive, or
+/// NEITHER endpoint's cap sphere crosses its winning triangle's plane;
+/// otherwise the 1..2-point manifold described in the W2 banner. Exact f32
+/// geometry with the documented tie-breaks. NOT wired into any solver
+/// dispatch by this module - the kind-21 wiring rides physics_rigid.blood
+/// additively.
+pub fn trimesh_vs_capsule_contact(t: TrimeshMesh, e0: Vec3, e1: Vec3, radius: f32) -> Option<TrimeshCapsuleManifold> {
+    if radius <= 0.0f32 { return .None }
+    if t.tri_n == 0u64 { return .None }
+    let out_pts: [Vec3; 4] = [TMESH_V_ZERO; 4]
+    let out_pens: [f32; 4] = [0.0f32; 4]
+    let out_ns: [Vec3; 4] = [TMESH_V_ZERO; 4]
+    let out_feats: [u32; 4] = [TRIMESH_MP_FEAT_NONE; 4]
+    let n_pts = 0u64
+    // The reference point for the concave-interior oracle: the segment
+    // MIDPOINT (hoisted - body-alone, like the broadphase AABB).
+    let mid = v3_scale(v3_add(e0, e1), 0.5f32)
+    let ei = 0u64
+    while ei < 2u64 {
+        let ep = if ei == 0u64 { e0 } else { e1 }
+        let sc = tm_w2_scan(t, ep)
+        if sc.ok {
+            // Cap-sphere crossing of the winning plane: the endpoint's signed
+            // distance sd; the cap extends `radius` along -n, so the crossing
+            // depth is radius - sd (STRICT > 0: exact tangency pen == 0 builds
+            // nothing - the kind-7 exact-rest parity).
+            let sd = v3_dot(v3_sub(ep, sc.q), sc.n)
+            let pen = radius - sd
+            if pen > 0.0f32 {
+                // REFERENCE ORACLE (the box kernel's gate verbatim, with the
+                // segment midpoint as the reference): the midpoint must sit IN
+                // FRONT of the winning plane - a crossing whose reference is
+                // on the same side has not come from outside (the concave-
+                // interior/deep-spawn class, silenced + documented).
+                let ref_sd = v3_dot(v3_sub(mid, sc.q), sc.n)
+                if ref_sd > 0.0f32 {
+                    out_pts[n_pts] = v3_sub(ep, v3_scale(sc.n, radius))
+                    out_pens[n_pts] = pen
+                    out_ns[n_pts] = sc.n
+                    out_feats[n_pts] = ei.to_u32()
+                    n_pts = n_pts + 1u64
+                }
+            }
+        }
+        ei = ei + 1u64
+    }
+    if n_pts == 0u64 { return .None }
+    let best_i = 0u64
+    let best_pen = out_pens[0u64]
+    let pi = 1u64
+    while pi < n_pts {
+        if out_pens[pi] > best_pen {
+            best_pen = out_pens[pi]
+            best_i = pi
+        }
+        pi = pi + 1u64
+    }
+    return .Some(TrimeshCapsuleManifold { n_pts: n_pts, pts: out_pts, pens: out_pens, n: out_ns[best_i], feats: out_feats })
 }

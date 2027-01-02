@@ -612,3 +612,610 @@ test "rigid trimesh: W10 CCD - a fast sphere fired at a thick trimesh slab does 
     // It actually HIT something (the impulse carried it there).
     assert b.pos.x > 4.0f32
 }
+
+// ============================================================================
+// MESH-COLLISION ARC W2 WIRED witnesses (R238): contact-kinds 20 (trimesh vs
+// BOX) + 21 (trimesh vs CAPSULE) - the mesh-collision pillar's box/capsule
+// rungs, riding the kinds->2 BOX lane with WARM cache admission exactly like
+// kinds 12/17 (ZERO solver arithmetic changes - the verified-generic contract:
+// the six routing sites' generic predicates admit the new kinds with no edits;
+// this file's witnesses pin that claim end-to-end). Coverage:
+//   - REST (W1): a box dropped on a flat trimesh floor RESTS at the closed-
+//     form height, element-wise quiet, asleep - AND the warm cache is NON-EMPTY
+//     mid-settle (the WARM-admission contrast with kind 19's cold lane; the
+//     sleeper invariant then drains the records once the body sleeps).
+//   - BOUNCE (W2): restitution off a flat trimesh floor decays across apexes
+//     (the W1 W2 pattern extended to the box shape).
+//   - VALLEY (W3): a box dropped into the concave gutter rests on the bottom
+//     quad (exterior collision; containment pinned).
+//   - CAPSULE REST (W4): a capsule dropped on a flat trimesh floor rests at
+//     the closed-form cap height, asleep, warm cache admitted.
+//   - RIDGE SLIDE (W5): a capsule dropped on the triangular ridge's slope
+//     slides down, transitions onto the floor beyond, and rides it out (the
+//     W1-W4b ramp pattern; the edge-balanced wedge class is the documented
+//     edge-straddle caveat, NOT a v1 witness).
+//   - STACK (W6): two boxes stack on the trimesh floor (kind 3 box-box + kind
+//     20 static lanes coexist) and both rest at the closed-form heights.
+//   - MULTI-BODY (W7): sphere + box + capsule on ONE trimesh floor all rest
+//     (kinds 19/20/21 coexist in one world).
+//   - WARM-CACHE (W8): the build-lane cache carries kind-20 records mid-settle
+//     with the 512+t fid band + vertex-index features; the sleeper invariant
+//     drains them once the body sleeps (the B14 record-side decode).
+//   - BUILD-LANE INSPECTION (W9): the direct rb_build_contacts contract - kind
+//     20 fills the MULTI-POINT shape (n_pts 1..4, the 512+t fid band, the
+//     no-flip +y normal, pen > 0, feats = ascending vertex indices); kind 21
+//     the same with n_pts <= 2 (the endpoint parity).
+//   - DETERMINISM (W10): double-run element-wise identity across 300 steps +
+//     a mid-run snapshot round-trip continuing identically (box + capsule).
+//   - CCD (W11): a fast box fired at the thick trimesh slab does not tunnel
+//     (the min-feature fold extends B6 to the box body; the W1 W10 twin).
+//   - NEUTRALITY (W12): a box/capsule world WITHOUT trimesh statics builds NO
+//     kind-20/21 contacts (the empty side table => zero dispatch changes) and
+//     rides the ground lane normally (kind 4/7 records in the cache).
+// FIXTURE WINDING NOTE: every W2 fixture carries the engine's documented
+// CCW-from-outside winding (mesh3d.blood:171; the glTF seam guarantees it) -
+// the W2 plane-signed kernels REQUIRE it (the kernel-test file's winding pin
+// documents the contract). The W1 fixtures stay untouched (their sphere
+// witnesses are winding-free).
+// ============================================================================
+
+/// The W2 flat floor (CORRECT winding): the quad y = 0 over x,z in [-4, 4]
+/// as two triangles with +y normals.
+fn rt2_floor_mesh() -> Mesh {
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(-4.0f32, 0.0f32, -4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(4.0f32, 0.0f32, -4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(4.0f32, 0.0f32, 4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(-4.0f32, 0.0f32, 4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 3u16)
+    assert mesh_add_idx(mut m, 2u16)
+    return m
+}
+
+/// The W2 valley (CORRECT winding): bottom quad y = 0 over x in [-1, 1],
+/// z in [0, 2] (+y), vertical walls at x = +/-1 rising to y = 1 (outward
+/// -x / +x). Six triangles.
+fn rt2_valley_mesh() -> Mesh {
+    let m = mesh_new()
+    // verts: 0=B0(-1,0,0) 1=B1(1,0,0) 2=B2(1,0,2) 3=B3(-1,0,2) 4=L0(-1,1,0) 5=L1(-1,1,2) 6=R0(1,1,0) 7=R1(1,1,2)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 0.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    // Bottom: (B0,B2,B1) + (B0,B3,B2) - +y.
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 3u16)
+    assert mesh_add_idx(mut m, 2u16)
+    // Left wall (x=-1, normal TOWARD the playable region = +x - the terrain
+    // convention the R238 W3-valley finding pinned): (B0,L0,L1) + (B0,L1,B3).
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 4u16)
+    assert mesh_add_idx(mut m, 5u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 5u16)
+    assert mesh_add_idx(mut m, 3u16)
+    // Right wall (x=+1, normal toward the playable region = -x): (B1,R1,R0)
+    // + (B1,B2,R1).
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 7u16)
+    assert mesh_add_idx(mut m, 6u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 7u16)
+    return m
+}
+
+/// The triangular ridge (CORRECT winding): two 45-degree slopes meeting at
+/// the horizontal edge along z at (x=0, y=1). Left slope (-1,0)->(0,1) with
+/// the outward up-left normal; right slope (0,1)->(1,0) with up-right. Four
+/// triangles (two per slope).
+fn rt2_ridge_mesh() -> Mesh {
+    let m = mesh_new()
+    // verts: 0=Lb(-1,0,0) 1=Lb2(-1,0,2) 2=Rt(0,1,0) 3=Rt2(0,1,2) 4=Rb(1,0,0) 5=Rb2(1,0,2)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 0.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(0.0f32, 1.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 1.0f32)
+    // Left slope: (Lb,Rt2,Rt) + (Lb,Lb2,Rt2) - outward up-left.
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 3u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 3u16)
+    // Right slope: (Rt,Rb2,Rb) + (Rt,Rt2,Rb2) - outward up-right.
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 5u16)
+    assert mesh_add_idx(mut m, 4u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 3u16)
+    assert mesh_add_idx(mut m, 5u16)
+    return m
+}
+
+test "rigid trimesh W2: W1 box REST - a box dropped on a flat trimesh floor rests at the closed-form height, warm cache admitted mid-settle, asleep after" {
+    let w = rigid_world_new()
+    let tm = rt_build(rt2_floor_mesh())
+    assert rigid_add_trimesh_static(mut w, tm)
+    // Box half.y = 0.3: the rest height is 0.3 - slop (the W1 sphere pattern).
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 2.0f32, 0.0f32), v3(0.4f32, 0.3f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let contact_seen = false
+    let warm_seen = false
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, RT_DT, rt_grav())
+        if w.last_contacts > 0u64 { contact_seen = true }
+        // The WARM-admission contrast with kind 19's cold lane: mid-settle
+        // (awake) the cache carries kind-20 records.
+        if !warm_seen {
+            let ci = 0u64
+            while ci < w.cache.len() {
+                if w.cache[ci].kind == RB_KIND_TRIMESH_BOX { warm_seen = true }
+                ci = ci + 1u64
+            }
+        }
+        t = t + 1u64
+    }
+    assert contact_seen
+    assert warm_seen
+    let b = w.bodies[0]
+    // Rest: floor (0) + half.y (0.3) - the slop band (the W1 0.03 precedent).
+    assert rt_close(b.pos.y, 0.29f32, 0.03f32)
+    assert std.f32.abs(b.pos.x) < 0.01f32
+    assert std.f32.abs(b.pos.z) < 0.01f32
+    assert std.f32.abs(b.lin_vel.x) < 1.0e-4f32
+    assert std.f32.abs(b.lin_vel.y) < 1.0e-4f32
+    assert std.f32.abs(b.lin_vel.z) < 1.0e-4f32
+    assert b.sleeping
+    // The sleeper invariant drains the records once the body sleeps (the B14
+    // record-side decode: a single-body world ends with an EMPTY cache).
+    assert w.cache.len() == 0u64
+}
+
+test "rigid trimesh W2: W2 box BOUNCE - restitution off a flat trimesh floor decays across apexes and finally rests" {
+    let w = rigid_world_new()
+    let tm = rt_build(rt2_floor_mesh())
+    assert rigid_add_trimesh_static(mut w, tm)
+    // The static-contact restitution is the WORLD convention (the kinds-12/17
+    // lane reads w.static_restitution - the R201 observation-1 parity).
+    w.static_restitution = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 2.5f32, 0.0f32), v3(0.4f32, 0.3f32, 0.4f32), 1.0f32, 0.5f32, 0.5f32, 1.0f32)
+    // Apex tracking: a local maximum of y between contacts (the W1 W2 / hullmp
+    // W5 pattern - the bands pin the DECAY ORDER, not exact apex heights).
+    let prev_y = 2.5f32
+    let rising = false
+    let apex_a1 = 0.0f32
+    let apex_a2 = 0.0f32
+    let apex_cnt = 0u64
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, RT_DT, rt_grav())
+        let y = w.bodies[0].pos.y
+        if y > prev_y {
+            rising = true
+        } else {
+            if rising {
+                if apex_cnt == 0u64 { apex_a1 = prev_y }
+                if apex_cnt == 1u64 { apex_a2 = prev_y }
+                if apex_cnt < 2u64 { apex_cnt = apex_cnt + 1u64 }
+                rising = false
+            }
+        }
+        prev_y = y
+        t = t + 1u64
+    }
+    // The box bounced at least twice with decay (e = 0.5 => theoretical apex
+    // ratio e^2 = 0.25; solver losses widen it - the band pins decay).
+    assert apex_cnt >= 2u64
+    assert apex_a1 < 2.5f32
+    assert apex_a1 > 0.5f32
+    assert apex_a2 < apex_a1
+    let b = w.bodies[0]
+    assert rt_close(b.pos.y, 0.29f32, 0.03f32)
+    assert b.sleeping
+}
+
+test "rigid trimesh W2: W3 VALLEY - a box dropped into the concave gutter rests on the bottom quad (exterior collision, contained)" {
+    let w = rigid_world_new()
+    let tm = rt_build(rt2_valley_mesh())
+    assert rigid_add_trimesh_static(mut w, tm)
+    // Drop at x = 0.2 (off the bottom-quad diagonal seam - the generic
+    // position class): the box rests on the bottom (y = 0) at half.y - slop.
+    assert rigid_add_box(mut w, 1u64, v3(0.2f32, 2.0f32, 1.0f32), v3(0.4f32, 0.3f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let contact_seen = false
+    let min_y = 10.0f32
+    let t = 0u64
+    while t < 500u64 {
+        rigid_step(mut w, RT_DT, rt_grav())
+        if w.last_contacts > 0u64 { contact_seen = true }
+        let y = w.bodies[0].pos.y
+        if y < min_y { min_y = y }
+        t = t + 1u64
+    }
+    assert contact_seen
+    let b = w.bodies[0]
+    assert rt_close(b.pos.y, 0.29f32, 0.05f32)
+    // Inside the gutter: the walls never shoved it out (x stayed in-channel).
+    assert b.pos.x > -1.0f32 && b.pos.x < 1.0f32
+    // Never fell through the bottom quad.
+    assert min_y > 0.0f32
+    assert b.sleeping
+}
+
+test "rigid trimesh W2: W4 capsule REST - a capsule dropped on a flat trimesh floor rests at the closed-form cap height, asleep" {
+    let w = rigid_world_new()
+    let tm = rt_build(rt2_floor_mesh())
+    assert rigid_add_trimesh_static(mut w, tm)
+    // Capsule: spine along z (half.z = 0.5), radius 0.3 - the cap bottom sits
+    // at pos.y - radius; the rest height is radius - slop.
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 2.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let contact_seen = false
+    let warm_seen = false
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, RT_DT, rt_grav())
+        if w.last_contacts > 0u64 { contact_seen = true }
+        if !warm_seen {
+            let ci = 0u64
+            while ci < w.cache.len() {
+                if w.cache[ci].kind == RB_KIND_TRIMESH_CAPSULE { warm_seen = true }
+                ci = ci + 1u64
+            }
+        }
+        t = t + 1u64
+    }
+    assert contact_seen
+    // The WARM-admission contrast holds for the capsule kind too.
+    assert warm_seen
+    let b = w.bodies[0]
+    assert rt_close(b.pos.y, 0.29f32, 0.03f32)
+    assert std.f32.abs(b.pos.x) < 0.01f32
+    assert std.f32.abs(b.pos.z) < 0.01f32
+    assert std.f32.abs(b.lin_vel.x) < 1.0e-4f32
+    assert std.f32.abs(b.lin_vel.y) < 1.0e-4f32
+    assert std.f32.abs(b.lin_vel.z) < 1.0e-4f32
+    assert b.sleeping
+    assert w.cache.len() == 0u64
+}
+
+test "rigid trimesh W2: W5 ridge SLIDE - a capsule dropped on the triangular ridge's slope slides down, transitions onto the floor beyond, and rides it out (the W1-W4b ramp pattern)" {
+    let w = rigid_world_new()
+    // TWO trimesh statics (the W1-W4b multi-static pattern): the ridge + a
+    // LONG catchment floor. HONESTY NOTE (the edge-straddle caveat class):
+    // a capsule balanced EXACTLY on the ridge EDGE reads plane-crossing
+    // contacts from BOTH slopes (the per-feature winning-triangle
+    // approximation - the kernel's documented limit); this witness therefore
+    // uses the SLOPE slide (the generic placement class), not the edge wedge.
+    let rm = rt_build(rt2_ridge_mesh())
+    assert rigid_add_trimesh_static(mut w, rm)
+    let wm = mesh_new()
+    assert mesh_add_vert(mut wm, v3(-4.0f32, 0.0f32, -4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut wm, v3(40.0f32, 0.0f32, -4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut wm, v3(40.0f32, 0.0f32, 4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert mesh_add_vert(mut wm, v3(-4.0f32, 0.0f32, 4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_idx(mut wm, 0u16)
+    assert mesh_add_idx(mut wm, 2u16)
+    assert mesh_add_idx(mut wm, 1u16)
+    assert mesh_add_idx(mut wm, 0u16)
+    assert mesh_add_idx(mut wm, 3u16)
+    assert mesh_add_idx(mut wm, 2u16)
+    let floor = rt_build(wm)
+    assert rigid_add_trimesh_static(mut w, floor)
+    // Drop onto the RIGHT slope at x = 0.5 (surface y = 0.5; the 45-degree
+    // slope, tan = 1 > mu = 0.5 => the capsule SLIDES down +x), leaves the
+    // slope at x = 1, hops onto the floor, and rides it out (the engine
+    // carries NO rolling resistance - the W1-W4b sustained-motion contract).
+    assert rigid_add_capsule(mut w, 1u64, v3(0.5f32, 1.5f32, 1.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let contact_seen = false
+    let min_y = 10.0f32
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, RT_DT, rt_grav())
+        if w.last_contacts > 0u64 { contact_seen = true }
+        let y = w.bodies[0].pos.y
+        if y < min_y { min_y = y }
+        t = t + 1u64
+    }
+    assert contact_seen
+    let b = w.bodies[0]
+    // The SLIDE witness: it travelled past the slope base (x = 1) onto the
+    // floor (the window pins the travel, not a stop - the no-rolling-resistance
+    // engine property extends to the capsule kind).
+    assert b.pos.x > 1.2f32
+    // Riding the FLOOR the whole way out: the center sits at the floor rest
+    // height band (0 + radius - slop) - the kind-21 lane carried it across
+    // the slope-to-floor junction without a fall-through or a launch.
+    assert rt_close(b.pos.y, 0.29f32, 0.05f32)
+    // Never fell through the slope or the floor.
+    assert min_y > 0.1f32
+}
+
+test "rigid trimesh W2: W6 STACK - two boxes stack on the trimesh floor (kind 3 + kind 20 coexist) and both rest" {
+    let w = rigid_world_new()
+    let tm = rt_build(rt2_floor_mesh())
+    assert rigid_add_trimesh_static(mut w, tm)
+    // Box1 spawns just above the floor, box2 above box1: box1 rides kind 20
+    // (floor), box2 rides kind 3 (box-box) ON TOP of box1 while box1 keeps
+    // riding kind 20 - the multi-point lanes coexist.
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.4f32, 0.3f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 1.5f32, 0.0f32), v3(0.4f32, 0.3f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, RT_DT, rt_grav())
+        t = t + 1u64
+    }
+    let b1 = w.bodies[0]
+    let b2 = w.bodies[1]
+    // Closed-form stack: box1 at half.y - slop; box2 at 2*half.y - slop.
+    assert rt_close(b1.pos.y, 0.29f32, 0.04f32)
+    assert rt_close(b2.pos.y, 0.89f32, 0.05f32)
+    // Both centered (the symmetric stack never walks).
+    assert std.f32.abs(b1.pos.x) < 0.05f32
+    assert std.f32.abs(b2.pos.x) < 0.05f32
+    assert b1.sleeping && b2.sleeping
+}
+
+test "rigid trimesh W2: W7 MULTI-BODY - sphere + box + capsule on ONE trimesh floor all rest (kinds 19/20/21 coexist)" {
+    let w = rigid_world_new()
+    let tm = rt_build(rt2_floor_mesh())
+    assert rigid_add_trimesh_static(mut w, tm)
+    // Spaced 2.0 apart (no dynamic-dynamic interaction): each body rides its
+    // OWN trimesh kind against the SAME static.
+    assert rigid_add_sphere(mut w, 1u64, v3(-2.0f32, 2.0f32, 0.0f32), 0.4f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 2.0f32, 0.0f32), v3(0.3f32, 0.3f32, 0.3f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_capsule(mut w, 3u64, v3(2.0f32, 2.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.4f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 500u64 {
+        rigid_step(mut w, RT_DT, rt_grav())
+        t = t + 1u64
+    }
+    let b1 = w.bodies[0]
+    let b2 = w.bodies[1]
+    let b3 = w.bodies[2]
+    // Each at its closed-form rest height (sphere r - slop; box half.y -
+    // slop; capsule radius - slop).
+    assert rt_close(b1.pos.y, 0.39f32, 0.03f32)
+    assert rt_close(b2.pos.y, 0.29f32, 0.03f32)
+    assert rt_close(b3.pos.y, 0.29f32, 0.03f32)
+    // Lateral positions held (no cross-shape shove).
+    assert std.f32.abs(b1.pos.x + 2.0f32) < 0.05f32
+    assert std.f32.abs(b2.pos.x) < 0.05f32
+    assert std.f32.abs(b3.pos.x - 2.0f32) < 0.05f32
+    assert b1.sleeping && b2.sleeping && b3.sleeping
+}
+
+test "rigid trimesh W2: W8 warm-cache carry - kind-20 records carry the 512+t fid band + vertex-index features mid-settle; the sleeper invariant drains them" {
+    let w = rigid_world_new()
+    let tm = rt_build(rt2_floor_mesh())
+    assert rigid_add_trimesh_static(mut w, tm)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(0.4f32, 0.3f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    // Step until the box is in contact but still AWAKE (mid-settle): the cache
+    // must carry kind-20 records with the reserved fid band + real features.
+    let found_rec = false
+    let t = 0u64
+    while t < 200u64 {
+        rigid_step(mut w, RT_DT, rt_grav())
+        if !found_rec {
+            let ci = 0u64
+            while ci < w.cache.len() {
+                let rec = w.cache[ci]
+                if rec.kind == RB_KIND_TRIMESH_BOX {
+                    found_rec = true
+                    // The 512 + t_idx band (t = 0 here).
+                    assert rec.fid % 1024u64 == 512u64
+                    // The feature lane carries at least one real vertex index
+                    // (< 8; the sentinel never matches a real feature).
+                    let fi = 0u64
+                    let real_feat = false
+                    while fi < 4u64 {
+                        if (rec.feat[fi] != TRIMESH_MP_FEAT_NONE) && (rec.feat[fi] < 8u32) { real_feat = true }
+                        fi = fi + 1u64
+                    }
+                    assert real_feat
+                }
+                ci = ci + 1u64
+            }
+        }
+        t = t + 1u64
+    }
+    assert found_rec
+    // Run to sleep: the sleeper invariant (B14 record-side decode) drops the
+    // sleeping body's records - the single-body world ends with an EMPTY cache.
+    let t2 = 0u64
+    while t2 < 400u64 {
+        rigid_step(mut w, RT_DT, rt_grav())
+        t2 = t2 + 1u64
+    }
+    assert w.bodies[0].sleeping
+    assert w.cache.len() == 0u64
+}
+
+test "rigid trimesh W2: W9 build-lane inspection - kind 20 fills the multi-point shape with the 512+t fid band; kind 21 the endpoint parity" {
+    let w = rigid_world_new()
+    let tm = rt_build(rt2_floor_mesh())
+    assert rigid_add_trimesh_static(mut w, tm)
+    // Box PENETRATING the floor (spawn y = 0.2, half.y = 0.3 => bottom at
+    // -0.1): the build lane must fill kind 20 directly.
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.2f32, 0.0f32), v3(0.4f32, 0.3f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    // Capsule PENETRATING the floor (spawn y = 0.2, radius 0.3 => cap bottom
+    // at -0.1): kind 21.
+    assert rigid_add_capsule(mut w, 2u64, v3(2.0f32, 0.2f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let cs = Vec.new<RbContact>()
+    rb_build_contacts(mut w, mut cs, rt_grav())
+    let found_box = false
+    let found_cap = false
+    let ci = 0u64
+    while ci < cs.len() {
+        let c = cs[ci]
+        if c.kind == RB_KIND_TRIMESH_BOX {
+            found_box = true
+            // The static partner index + the reserved fid band.
+            assert c.s == 0u64
+            assert c.fid % 1024u64 == 512u64
+            assert c.a == 0u64 && c.b == 0u64
+            // The MULTI-POINT shape (the kinds-3/5/14/17 lane contract).
+            assert c.n_pts >= 1u64
+            assert c.n_pts <= 4u64
+            // No-flip normal: FROM the floor TOWARD the box = +y.
+            assert c.n.y > 0.99f32
+            assert std.f32.abs(c.n.x) < 1.0e-5f32
+            assert std.f32.abs(c.n.z) < 1.0e-5f32
+            // Strict penetration + the per-point depth lane agrees.
+            assert c.pen > 0.0f32
+            // Feats = ascending vertex indices (< 8).
+            let pi = 0u64
+            while pi < c.n_pts {
+                assert c.feat[pi] < 8u32
+                if pi > 0u64 {
+                    assert c.feat[pi] > c.feat[pi - 1u64]
+                }
+                assert c.pens[pi] > 0.0f32
+                pi = pi + 1u64
+            }
+        }
+        if c.kind == RB_KIND_TRIMESH_CAPSULE {
+            found_cap = true
+            assert c.s == 0u64
+            assert c.fid % 1024u64 == 512u64
+            assert c.a == 1u64 && c.b == 0u64
+            // The endpoint parity: n_pts <= 2, feats = endpoint indices.
+            assert c.n_pts >= 1u64
+            assert c.n_pts <= 2u64
+            assert c.n.y > 0.99f32
+            assert c.pen > 0.0f32
+            let pi = 0u64
+            while pi < c.n_pts {
+                assert c.feat[pi] < 2u32
+                assert c.pens[pi] > 0.0f32
+                pi = pi + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+    assert found_box
+    assert found_cap
+}
+
+test "rigid trimesh W2: W10 determinism - double-run element-wise identity + mid-run snapshot round-trip (box + capsule)" {
+    // Double-run: two identical worlds stepped 300 steps stay equal.
+    let wa = rigid_world_new()
+    let wb = rigid_world_new()
+    let tm = rt_build(rt2_valley_mesh())
+    assert rigid_add_trimesh_static(mut wa, tm)
+    assert rigid_add_trimesh_static(mut wb, tm)
+    assert rigid_add_box(mut wa, 1u64, v3(0.2f32, 1.5f32, 1.0f32), v3(0.3f32, 0.25f32, 0.35f32), 1.0f32, 0.2f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut wb, 1u64, v3(0.2f32, 1.5f32, 1.0f32), v3(0.3f32, 0.25f32, 0.35f32), 1.0f32, 0.2f32, 0.5f32, 1.0f32)
+    assert rigid_add_capsule(mut wa, 2u64, v3(-0.3f32, 1.8f32, 1.0f32), v3(0.0f32, 0.0f32, 0.4f32), 0.25f32, 1.0f32, 0.2f32, 0.5f32, 1.0f32)
+    assert rigid_add_capsule(mut wb, 2u64, v3(-0.3f32, 1.8f32, 1.0f32), v3(0.0f32, 0.0f32, 0.4f32), 0.25f32, 1.0f32, 0.2f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, RT_DT, rt_grav())
+        rigid_step(mut wb, RT_DT, rt_grav())
+        t = t + 1u64
+    }
+    assert rigid_states_equal(wa, wb)
+    // Snapshot round-trip: snapshot at step 100, restore into a fresh world,
+    // continue both to 300 - they must stay equal (the trimesh lane carries
+    // element-wise through the snapshot).
+    let wc = rigid_world_new()
+    let tm2 = rt_build(rt2_valley_mesh())
+    assert rigid_add_trimesh_static(mut wc, tm2)
+    assert rigid_add_box(mut wc, 1u64, v3(0.2f32, 1.5f32, 1.0f32), v3(0.3f32, 0.25f32, 0.35f32), 1.0f32, 0.2f32, 0.5f32, 1.0f32)
+    assert rigid_add_capsule(mut wc, 2u64, v3(-0.3f32, 1.8f32, 1.0f32), v3(0.0f32, 0.0f32, 0.4f32), 0.25f32, 1.0f32, 0.2f32, 0.5f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 100u64 {
+        rigid_step(mut wc, RT_DT, rt_grav())
+        t2 = t2 + 1u64
+    }
+    let snap = rigid_snapshot(wc)
+    let wd = rigid_world_new()
+    rigid_restore(mut wd, snap)
+    assert rigid_states_equal(wd, wc)
+    let t3 = 100u64
+    while t3 < 300u64 {
+        rigid_step(mut wc, RT_DT, rt_grav())
+        rigid_step(mut wd, RT_DT, rt_grav())
+        t3 = t3 + 1u64
+    }
+    assert rigid_states_equal(wc, wd)
+}
+
+test "rigid trimesh W2: W11 CCD - a fast box fired at a thick trimesh slab does not tunnel (the min-feature fold extends B6 to the box body)" {
+    let w = rigid_world_new()
+    let tm = rt_build(rt_slab_mesh())
+    assert rigid_add_trimesh_static(mut w, tm)
+    // Box half (0.2,0.2,0.2) fired at +40 m/s at the slab face x = 5 (per-step
+    // motion 40/60 = 0.67 > the slab's 0.2 thickness - discrete detection
+    // alone misses it; the CCD min-feature fold gates the substep path).
+    assert rigid_add_box(mut w, 1u64, v3(4.0f32, 1.0f32, 0.0f32), v3(0.2f32, 0.2f32, 0.2f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_apply_impulse(mut w, 1u64, v3(40.0f32, 0.0f32, 0.0f32))
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, RT_DT, rt_grav())
+        t = t + 1u64
+    }
+    let b = w.bodies[0]
+    // No tunneling: the box never emerged past the slab's far face (its center
+    // stays below 5.2 + half + band; a tunnel would read x > 5.5+).
+    assert b.pos.x < 5.3f32
+    // It actually HIT something (the impulse carried it there).
+    assert b.pos.x > 4.0f32
+}
+
+test "rigid trimesh W2: W12 neutrality - a box/capsule world WITHOUT trimesh statics builds NO kind-20/21 contacts and rides the ground lane normally" {
+    let w = rigid_world_new()
+    w.has_ground = true
+    // Box + capsule PENETRATING the GROUND plane (spawn y = 0.2: the box
+    // bottom at -0.1, the capsule cap bottom at -0.1) - kinds 4/7 MUST fire
+    // while the EMPTY trimesh side table keeps kinds 20/21 structurally
+    // unreachable (the neutrality-by-construction pin, end to end).
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.2f32, 0.0f32), v3(0.4f32, 0.3f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_capsule(mut w, 2u64, v3(2.0f32, 0.2f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let cs = Vec.new<RbContact>()
+    rb_build_contacts(mut w, mut cs, rt_grav())
+    let found_grounded = false
+    let ci = 0u64
+    while ci < cs.len() {
+        let c = cs[ci]
+        // NO kind-20/21 contact may exist in a trimesh-less world.
+        assert c.kind != RB_KIND_TRIMESH_BOX
+        assert c.kind != RB_KIND_TRIMESH_CAPSULE
+        if (c.kind == 4u64) || (c.kind == 7u64) { found_grounded = true }
+        ci = ci + 1u64
+    }
+    // The ground lane DID fire (the penetrating spawns guarantee it).
+    assert found_grounded
+    // Both bodies settle at their ground rest heights.
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, RT_DT, rt_grav())
+        t = t + 1u64
+    }
+    let b1 = w.bodies[0]
+    let b2 = w.bodies[1]
+    assert rt_close(b1.pos.y, 0.29f32, 0.03f32)
+    assert rt_close(b2.pos.y, 0.29f32, 0.03f32)
+    assert b1.sleeping && b2.sleeping
+    // The cache carries the GROUND kinds (4/7) only - never 20/21 (post-sleep
+    // the sleeper invariant drains them; the kind scan is belt-and-braces).
+    let ci2 = 0u64
+    while ci2 < w.cache.len() {
+        let k = w.cache[ci2].kind
+        assert k != RB_KIND_TRIMESH_BOX
+        assert k != RB_KIND_TRIMESH_CAPSULE
+        ci2 = ci2 + 1u64
+    }
+}

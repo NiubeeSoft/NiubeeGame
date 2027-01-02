@@ -573,7 +573,8 @@ pub struct RigidWorld {
     /// W1, R237): the game-visible path for imported LEVEL geometry - the
     /// concave meshes hull statics lossily convexify (trimesh_from_mesh ->
     /// rigid_add_trimesh_static -> kind-19 contacts against dynamic spheres;
-    /// box/capsule/hull partners ride W2/W3). Empty for every pre-W1 world -
+    /// W2 (R238) landed kind-20/21 contacts against dynamic boxes/capsules;
+    /// the hull partner rides W3). Empty for every pre-W1 world -
     /// the contact build, the CCD min-feature scan, and the serialization
     /// lanes all iterate it, so trimesh-less worlds stay byte-identical BY
     /// CONSTRUCTION (the hull_statics empty-lane precedent). Add-only v1: no
@@ -1312,6 +1313,50 @@ pub const RB_KIND_HULL_AABB_MP: u64 = 18u64
 /// body's ground/statics/hull-static contacts. Add-only v1: NO purge/remap-
 /// gate edit (the non-removable side table, the kind-17 precedent).
 pub const RB_KIND_TRIMESH_SPHERE: u64 = 19u64
+
+/// Contact-kind 20 (mesh-collision arc W2, R238): trimesh-static vs dynamic
+/// BOX - the mesh-collision pillar's second wired rung. Rides the kinds->2
+/// BOX lane downstream EXACTLY like kinds 12/17 (the multi-point manifold
+/// shape): velocity phase-1 EXCLUDES it (the frozen single-point lane is
+/// sphere-only), the block-normal sweep + friction pass GATHER it (kinds > 2
+/// minus kind 11 - the generic predicate admits 20 with ZERO edits at the six
+/// routing sites), rb_position_pass_box takes it as a STATIC partner (its
+/// dyn_partner list excludes 20 -> single-body push), and the warm cache ADMITS
+/// it like every other box kind (WARM admission - the spec §5.5 kind-12/13
+/// shape, NOT kind 19's cold frozen lane). The kernel is the W2 penetrating-
+/// vertex enumeration (trimesh_vs_box_contact: the 8 box vertices against the
+/// trimesh surface, plane-signed depth, cap 4, strict pen > 0 - the kind-4/14
+/// template generalized from the half-space ground to an oriented surface;
+/// the consistent-outward-winding requirement is documented on the kernel).
+/// Single normal per manifold (the deepest point's winning-triangle normal -
+/// the kinds-4/5/14/17 contract; the block sweep + friction + position lanes
+/// all read c.n). fid band 512 + t_idx - the SAME band as kind 19 (a body is
+/// sphere XOR box XOR capsule, so the two kinds never share a contact; the
+/// cache matches on (fid, kind) anyway - the B5 ground/static-126 precedent).
+/// Static material pair (the kinds 4/5/7/8/12/13 convention): zero partner
+/// velocity/omega, w.static_restitution; pa0 = pb0 = b.pos (the kinds 12/13
+/// dead-partner convention). Deterministic order: trimesh statics in insertion
+/// order, after the body's ground/statics/hull-static contacts. Add-only v1:
+/// NO purge/remap-gate edit (the non-removable side table, the kind-17
+/// precedent). ZERO solver arithmetic changes (rb_solve_contact_velocity's
+/// static branch is unreachable for this kind - the box lane never calls it).
+pub const RB_KIND_TRIMESH_BOX: u64 = 20u64
+
+/// Contact-kind 21 (mesh-collision arc W2, R238): trimesh-static vs dynamic
+/// CAPSULE - the mesh-collision pillar's third wired rung, completing the
+/// primitive-shape story alongside kind 19 (sphere). Mirrors kind 20's landing
+/// EXACTLY (same lane, same fid band, same warm-cache admission, same static
+/// material pair); the kernel is the W2 cap-sphere penetrating-vertex
+/// enumeration (trimesh_vs_capsule_contact: the 2 segment endpoints' cap
+/// spheres crossing their winning triangles' planes, the kind-7 endpoint
+/// parity generalized from the half-space ground to an oriented surface;
+/// n_pts <= 2 - the cap-4 limit never binds). DOCUMENTED kernel-contract
+/// limitation carried over from kind 13 (R199 observation 1): the multi-point
+/// manifold decelerates cleanly, but a SLIDING capsule's per-point anchors sit
+/// on the winning triangles' planes (not below the center), so pitch torque
+/// behavior follows the manifold-shape class of the shipped kinds 12/13/17/18
+/// - a quality-rung candidate (W5+), NOT a wiring defect.
+pub const RB_KIND_TRIMESH_CAPSULE: u64 = 21u64
 
 /// One static convex-hull collider (the import<->physics mesh seam's
 /// game-visible record): an immutable hull plus its PRECOMPUTED world AABB
@@ -3462,6 +3507,107 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>, gravity: Vec3 =
                         if q.depth > 0.0f32 {
                             w.bodies[i].had_contact = true
                             out.push(RbContact { a: i, b: 0u64, s: tsi, kind: RB_KIND_TRIMESH_SPHERE, n: q.n, pen: q.depth, fid: i * 1024u64 + 512u64 + tsi })
+                        }
+                    }
+                }
+                tsi = tsi + 1u64
+            }
+        }
+        // Mesh-collision arc W2 (R238): kind 20 (trimesh-static vs dynamic
+        // BOX - the mesh-collision pillar's second wired rung). Mirrors the
+        // kind-12 loop's SHAPE (exact box world AABB broadphase over the 8
+        // rb_box_vertex corners, the kernel as the authority behind the gate,
+        // the kinds->2 box-lane contact shape with n_pts/bias/tangent/anchor
+        // lanes) against the kind-19 loop's SIDE TABLE (trimesh statics in
+        // insertion order) and fills the MULTI-POINT manifold shape the W2
+        // penetrating-vertex kernel produces (the kind-17 fill shape verbatim:
+        // rb_max_pen4 diagnostic pen, rb_fill_bias static-pair bias, feats
+        // ride the kernel's per-point packs). The fid pins the SAME 512 + t_idx
+        // band as kind 19 (disambiguated by kind - a body is sphere XOR box).
+        // Broadphase: separation on any axis is a sound reject (the hull-
+        // static precedent; the kernel remains the exact authority behind the
+        // gate; W0(a) priced the linear triangle scan at this capacity).
+        if b.shape == RB_SHAPE_BOX {
+            let tsi = 0u64
+            while tsi < w.trimesh_statics.len() {
+                let tsr = w.trimesh_statics[tsi]
+                let mnx = 1.0e30f32
+                let mny = 1.0e30f32
+                let mnz = 1.0e30f32
+                let mxx = -1.0e30f32
+                let mxy = -1.0e30f32
+                let mxz = -1.0e30f32
+                let vi = 0u64
+                while vi < 8u64 {
+                    let v = rb_box_vertex(b, vi)
+                    if v.x < mnx { mnx = v.x }
+                    if v.y < mny { mny = v.y }
+                    if v.z < mnz { mnz = v.z }
+                    if v.x > mxx { mxx = v.x }
+                    if v.y > mxy { mxy = v.y }
+                    if v.z > mxz { mxz = v.z }
+                    vi = vi + 1u64
+                }
+                let tbx_aabb = AABB3 { min: v3(mnx, mny, mnz), max: v3(mxx, mxy, mxz) }
+                if aabb3_overlap(tbx_aabb, tsr.aabb) {
+                    let mm = trimesh_vs_box_contact(tsr, b.pos, b.half_extents, b.orient)
+                    if mm is .Some(m) {
+                        let mp_pen = rb_max_pen4(m.pens, m.n_pts)
+                        if mp_pen > 0.0f32 {
+                            w.bodies[i].had_contact = true
+                            // Static material pair (the kinds 4/5/7/8/12/13
+                            // convention): zero partner velocity/omega; pb0 is
+                            // dead for a static kind (the position pass reads
+                            // it only for dyn-partner kinds, which exclude 20).
+                            // pa0 = pb0 = b.pos (the kinds 12/13 dead-partner
+                            // convention). Tangents ride rb_tangent_basis (the
+                            // kind-12/13 precedent - solver-invisible
+                            // orientation). Feats ride the kernel's per-point
+                            // vertex indices (TRIMESH_MP_FEAT_NONE in unused
+                            // slots).
+                            let tb = rb_tangent_basis(m.n)
+                            let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), b.pos, m.n, m.pts, m.n_pts, w.static_restitution)
+                            out.push(RbContact { a: i, b: 0u64, s: tsi, kind: RB_KIND_TRIMESH_BOX, n: m.n, pen: mp_pen, n_pts: m.n_pts, pts: m.pts, pens: m.pens, bias: bias, t1: tb.0, t2: tb.1, pa0: b.pos, pb0: b.pos, fid: i * 1024u64 + 512u64 + tsi, feat: m.feats })
+                        }
+                    }
+                }
+                tsi = tsi + 1u64
+            }
+        }
+        // Mesh-collision arc W2 (R238): kind 21 (trimesh-static vs dynamic
+        // CAPSULE - the mesh-collision pillar's third wired rung). Mirrors the
+        // kind-13 loop's SHAPE (the hoisted Minkowski capsule world AABB -
+        // the segment endpoints' per-axis extent extended by the cap radius on
+        // every side, tight for ANY orientation - hoisted out of the statics
+        // loop because it depends on the body alone) against the kind-19/20
+        // side table, filling the SAME multi-point box-lane shape (the kind-7
+        // endpoint parity generalized to the oriented surface). The shape gate
+        // never fires for a box body, so the kind-20/21 lanes are disjoint.
+        if b.shape == RB_SHAPE_CAPSULE {
+            let cends = rb_capsule_ends(b)
+            let cmnx = if cends.0.x < cends.1.x { cends.0.x - b.radius } else { cends.1.x - b.radius }
+            let cmxx = if cends.0.x > cends.1.x { cends.0.x + b.radius } else { cends.1.x + b.radius }
+            let cmny = if cends.0.y < cends.1.y { cends.0.y - b.radius } else { cends.1.y - b.radius }
+            let cmxy = if cends.0.y > cends.1.y { cends.0.y + b.radius } else { cends.1.y + b.radius }
+            let cmnz = if cends.0.z < cends.1.z { cends.0.z - b.radius } else { cends.1.z - b.radius }
+            let cmxz = if cends.0.z > cends.1.z { cends.0.z + b.radius } else { cends.1.z + b.radius }
+            let tcx_aabb = AABB3 { min: v3(cmnx, cmny, cmnz), max: v3(cmxx, cmxy, cmxz) }
+            let tsi = 0u64
+            while tsi < w.trimesh_statics.len() {
+                let tsr = w.trimesh_statics[tsi]
+                if aabb3_overlap(tcx_aabb, tsr.aabb) {
+                    let mm = trimesh_vs_capsule_contact(tsr, cends.0, cends.1, b.radius)
+                    if mm is .Some(m) {
+                        let mp_pen = rb_max_pen4(m.pens, m.n_pts)
+                        if mp_pen > 0.0f32 {
+                            w.bodies[i].had_contact = true
+                            // Static material pair + dead-partner conventions:
+                            // identical to the kind-20 lane above (the position
+                            // pass reads pb0 only for dyn-partner kinds, which
+                            // exclude 21).
+                            let tb = rb_tangent_basis(m.n)
+                            let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), b.pos, m.n, m.pts, m.n_pts, w.static_restitution)
+                            out.push(RbContact { a: i, b: 0u64, s: tsi, kind: RB_KIND_TRIMESH_CAPSULE, n: m.n, pen: mp_pen, n_pts: m.n_pts, pts: m.pts, pens: m.pens, bias: bias, t1: tb.0, t2: tb.1, pa0: b.pos, pb0: b.pos, fid: i * 1024u64 + 512u64 + tsi, feat: m.feats })
                         }
                     }
                 }

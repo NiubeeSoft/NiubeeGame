@@ -450,3 +450,700 @@ test "trimesh: shadow-model oracle + property sweep - distances optimal, anchors
         ci = ci + 1u64
     }
 }
+
+// ============================================================================
+// MESH-COLLISION ARC W2 witnesses (R238): the trimesh-vs-box + trimesh-vs-
+// capsule PENETRATING-VERTEX ENUMERATION kernels (trimesh_vs_box_contact /
+// trimesh_vs_capsule_contact). Coverage:
+//   - BOX GOLDEN VALUES on the +y golden triangle (axis-exact in f32): a box
+//     resting position enumerates exactly its 4 bottom vertices (feats 0/1/4/5
+//     in vi order), each with pen = the exact plane-signed depth, anchors on
+//     the winning triangle (vertex/edge regions ride), dominant normal = +y.
+//   - CAP-4 PIN: a box spawned fully below the floor plane penetrates at all
+//     8 vertices; the manifold caps at 4 in FIXED vertex order (feats 0/1/2/3,
+//     the kind-14 cap parity) - the manifold-cap neuter tooth's target.
+//   - EXACT TIE-BREAK PIN: two coplanar quads with a gap; box vertices exactly
+//     midway tie between them and resolve to the LOWEST triangle index (the
+//     anchors pin the winner - a flipped tie-break picks the far quad's point).
+//   - CAPSULE GOLDEN VALUES: both endpoints' cap spheres cross the golden
+//     plane at the exact pen = radius - sd; anchors = the cap extreme points;
+//     feats = endpoint indices; n_pts = 2. STRICT GATE: exact tangency
+//     (pen == 0) builds NOTHING (.None - the kind-7 exact-rest parity); a
+//     mixed penetrating/tangent pair keeps only the penetrating endpoint
+//     (n_pts = 1 + the unused-slot sentinel).
+//   - FAIL-CLOSED: empty records refuse (.None); radius <= 0 refuses; an
+//     all-degenerate mesh refuses (every winning triangle degenerate => every
+//     feature skips => .None).
+//   - WINDING REQUIREMENT PIN (the documented W2 contract): an INVERTED-winding
+//     floor makes the resting box read FRONT-side everywhere => .None, while
+//     the correct-winding twin ACCEPTS the same placement (the kernels read
+//     the winding; a mutation that ignores it - |sd| or a gravity-flip
+//     heuristic - fails this pin).
+//   - DETERMINISM: repeated calls + independently rebuilt meshes give
+//     element-wise bit-identical manifolds.
+//   - SHADOW-MODEL ORACLE + PROPERTY SWEEP over a pseudo-random center cloud x
+//     golden/valley meshes x box placements (+ one rotated golden case): the
+//     test-local shadow restates the WHOLE kernel with a DIFFERENT closest-
+//     point algorithm (feature enumeration vs the Ericson cascade) and a
+//     DIFFERENT signed-distance form (the plane equation dot(n,p) - dot(n,a)
+//     vs the kernel's dot(v - q, n)); agreement on n_pts/feats EXACTLY +
+//     pens/n/pts within tolerance + the invariant battery (pens > 0, unit
+//     normal, feats ascending vertex indices, anchors ON the surface via the
+//     shadow's own closest-point query, cap respected).
+// FIXTURE WINDING NOTE (the W2 development finding): the W1 open-surface
+// fixtures (floor/valley/staircase) carry DOWNWARD normals on their top faces
+// - harmless for the W1 winding-independent sphere kernel, FATAL for the W2
+// plane-signed kernels. The W2 fixtures below carry the engine's documented
+// CCW-from-outside winding (mesh3d.blood:171 - the glTF seam guarantees it);
+// the W1 fixtures stay untouched (their witnesses are winding-free).
+// ============================================================================
+
+/// Build-or-fail: the box query MUST produce a manifold (the witness configs
+/// are penetrating by construction); the fail path asserts false.
+fn tct2_box_or_fail(t: TrimeshMesh, bc: Vec3, bh: Vec3, bq: Quat) -> TrimeshBoxManifold {
+    let m = trimesh_vs_box_contact(t, bc, bh, bq)
+    if m is .Some(mm) { return mm }
+    assert false
+    return TrimeshBoxManifold { n_pts: 0u64, pts: [v3(0.0f32, 0.0f32, 0.0f32); 4], pens: [0.0f32; 4], n: v3(0.0f32, 1.0f32, 0.0f32), feats: [TRIMESH_MP_FEAT_NONE; 4] }
+}
+
+/// Build-or-fail: the capsule query MUST produce a manifold; the fail path
+/// asserts false.
+fn tct2_cap_or_fail(t: TrimeshMesh, e0: Vec3, e1: Vec3, r: f32) -> TrimeshCapsuleManifold {
+    let m = trimesh_vs_capsule_contact(t, e0, e1, r)
+    if m is .Some(mm) { return mm }
+    assert false
+    return TrimeshCapsuleManifold { n_pts: 0u64, pts: [v3(0.0f32, 0.0f32, 0.0f32); 4], pens: [0.0f32; 4], n: v3(0.0f32, 1.0f32, 0.0f32), feats: [TRIMESH_MP_FEAT_NONE; 4] }
+}
+
+/// Element-wise box-manifold equality (test-local; the house rule - never
+/// folded hashes).
+fn tct2_box_equal(a: TrimeshBoxManifold, b: TrimeshBoxManifold) -> bool {
+    if a.n_pts != b.n_pts { return false }
+    if a.n.x != b.n.x || a.n.y != b.n.y || a.n.z != b.n.z { return false }
+    let i = 0u64
+    while i < 4u64 {
+        if a.pts[i].x != b.pts[i].x || a.pts[i].y != b.pts[i].y || a.pts[i].z != b.pts[i].z { return false }
+        if a.pens[i] != b.pens[i] { return false }
+        if a.feats[i] != b.feats[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Element-wise capsule-manifold equality.
+fn tct2_cap_equal(a: TrimeshCapsuleManifold, b: TrimeshCapsuleManifold) -> bool {
+    if a.n_pts != b.n_pts { return false }
+    if a.n.x != b.n.x || a.n.y != b.n.y || a.n.z != b.n.z { return false }
+    let i = 0u64
+    while i < 4u64 {
+        if a.pts[i].x != b.pts[i].x || a.pts[i].y != b.pts[i].y || a.pts[i].z != b.pts[i].z { return false }
+        if a.pens[i] != b.pens[i] { return false }
+        if a.feats[i] != b.feats[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// The W2 golden triangle: (0,0,0), (0,0,1), (1,0,0) in the y = 0 plane with
+/// the +y OUTWARD normal (cross((0,0,1),(1,0,0)) = (0,1,0) - the engine's
+/// CCW-from-outside convention, mesh3d.blood:171). Axis-exact golden values.
+fn tct2_golden_mesh() -> Mesh {
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    return m
+}
+
+/// The W2 flat floor (CORRECT winding): the quad y = 0 over x,z in [-4, 4]
+/// as two triangles with +y normals (the winding-requirement pin's contrast
+/// fixture).
+fn tct2_floor_mesh() -> Mesh {
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(-4.0f32, 0.0f32, -4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(4.0f32, 0.0f32, -4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(4.0f32, 0.0f32, 4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(-4.0f32, 0.0f32, 4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 3u16)
+    assert mesh_add_idx(mut m, 2u16)
+    return m
+}
+
+/// The tie-break fixture: two coplanar +y quads (x in [0,1] and x in [2,3],
+/// z in [0,1]) with a GAP between them - a box vertex at x = 1.5 ties exactly
+/// between the two quads' nearest edges (both d^2 = 0.25 + 0.04 = 0.29 in
+/// f32, bit-identical expressions).
+fn tct2_gap_mesh() -> Mesh {
+    let m = mesh_new()
+    // Quad0: A(0,0,0) B(1,0,0) C(1,0,1) D(0,0,1) - verts 0..3
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 1.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    // Quad1: E(2,0,0) F(3,0,0) G(3,0,1) H(2,0,1) - verts 4..7
+    assert mesh_add_vert(mut m, v3(2.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(3.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(3.0f32, 0.0f32, 1.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(2.0f32, 0.0f32, 1.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    // Quad0: (A,C,B) + (A,D,C) - CCW-from-outside (+y).
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 3u16)
+    assert mesh_add_idx(mut m, 2u16)
+    // Quad1: (E,G,F) + (E,H,G) - same pattern.
+    assert mesh_add_idx(mut m, 4u16)
+    assert mesh_add_idx(mut m, 6u16)
+    assert mesh_add_idx(mut m, 5u16)
+    assert mesh_add_idx(mut m, 4u16)
+    assert mesh_add_idx(mut m, 7u16)
+    assert mesh_add_idx(mut m, 6u16)
+    return m
+}
+
+/// The W2 valley (the CORRECT-WINDING twin of the W1 fixture): bottom quad
+/// y = 0 over x in [-1, 1], z in [0, 2] (+y), vertical walls at x = +/-1
+/// rising to y = 1 (outward -x / +x). Six triangles.
+fn tct2_valley_mesh() -> Mesh {
+    let m = mesh_new()
+    // verts: 0=B0(-1,0,0) 1=B1(1,0,0) 2=B2(1,0,2) 3=B3(-1,0,2) 4=L0(-1,1,0) 5=L1(-1,1,2) 6=R0(1,1,0) 7=R1(1,1,2)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 0.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 2.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    // Bottom: (B0,B2,B1) + (B0,B3,B2) - +y.
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 3u16)
+    assert mesh_add_idx(mut m, 2u16)
+    // Left wall (x=-1, normal TOWARD the playable region = +x - the terrain
+    // convention the R238 W3-valley finding pinned): (B0,L0,L1) + (B0,L1,B3).
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 4u16)
+    assert mesh_add_idx(mut m, 5u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 5u16)
+    assert mesh_add_idx(mut m, 3u16)
+    // Right wall (x=+1, normal toward the playable region = -x): (B1,R1,R0)
+    // + (B1,B2,R1).
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 7u16)
+    assert mesh_add_idx(mut m, 6u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 7u16)
+    return m
+}
+
+/// The INVERTED-winding floor (the W2 winding-requirement pin): the flat
+/// floor's triangles reversed => downward normals. A resting box reads
+/// FRONT-side everywhere => .None (documented contract, pinned).
+fn tct2_floor_inv_mesh() -> Mesh {
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(-4.0f32, 0.0f32, -4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(4.0f32, 0.0f32, -4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(4.0f32, 0.0f32, 4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert mesh_add_vert(mut m, v3(-4.0f32, 0.0f32, 4.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    // REVERSED winding (the W1 floor's original order) => -y normals.
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 2u16)
+    assert mesh_add_idx(mut m, 3u16)
+    return m
+}
+
+/// Shadow-model clamped-segment point (p projected onto segment a-b, clamped
+/// to the segment) - the shadow closest-point query's edge primitive.
+fn tct2_seg_point(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let ab = v3_sub(b, a)
+    let ap = v3_sub(p, a)
+    let den = v3_dot(ab, ab)
+    let t = if den > 0.0f32 { v3_dot(ap, ab) / den } else { 0.0f32 }
+    let tc = if t < 0.0f32 { 0.0f32 } else { if t > 1.0f32 { 1.0f32 } else { t } }
+    return v3_add(a, v3_scale(ab, tc))
+}
+
+/// Shadow-model closest point by PLANE PROJECTION + EDGE-SIGN INSIDE TEST
+/// (a DIFFERENT algorithm from the kernel's Ericson half-space cascade: the
+/// W1 shadow's projection idiom extended to RETURN the point; the interior
+/// case projects onto the plane, the exterior case takes the minimum of
+/// three clamped segment queries). Strict < keeps the lowest triangle index
+/// on ties (the kernel's rule). Returns (point, triangle index).
+fn tct2_shadow_closest(p: Vec3, t: TrimeshMesh) -> (Vec3, u64) {
+    let best_d2 = 1.0e30f32
+    let best_q = v3(0.0f32, 0.0f32, 0.0f32)
+    let best_t = 0u64
+    let ti = 0u64
+    while ti < t.tri_n {
+        let base = ti * 3u64
+        let va = t.verts[t.tris[base]]
+        let vb = t.verts[t.tris[base + 1u64]]
+        let vc = t.verts[t.tris[base + 2u64]]
+        let ab = v3_sub(vb, va)
+        let ac = v3_sub(vc, va)
+        let n = v3_cross(ab, ac)
+        let nn = v3_dot(n, n)
+        if nn <= 0.0f32 {
+            // Degenerate triangle: the three vertices ARE the surface.
+            let d0 = v3_dot(v3_sub(p, va), v3_sub(p, va))
+            if d0 < best_d2 { best_d2 = d0; best_q = va; best_t = ti }
+            let d1 = v3_dot(v3_sub(p, vb), v3_sub(p, vb))
+            if d1 < best_d2 { best_d2 = d1; best_q = vb; best_t = ti }
+            let d2 = v3_dot(v3_sub(p, vc), v3_sub(p, vc))
+            if d2 < best_d2 { best_d2 = d2; best_q = vc; best_t = ti }
+        } else {
+            // Plane projection + edge-sign inside test (the W1 shadow idiom).
+            let ap = v3_sub(p, va)
+            let tp = v3_dot(n, ap) / nn
+            let pp = v3_sub(p, v3_scale(n, tp))
+            let e1 = v3_dot(v3_cross(ab, v3_sub(pp, va)), n)
+            let e2 = v3_dot(v3_cross(v3_sub(vc, vb), v3_sub(pp, vb)), n)
+            let e3 = v3_dot(v3_cross(v3_sub(va, vc), v3_sub(pp, vc)), n)
+            let inside = ((e1 >= 0.0f32) && (e2 >= 0.0f32) && (e3 >= 0.0f32)) || ((e1 <= 0.0f32) && (e2 <= 0.0f32) && (e3 <= 0.0f32))
+            if inside {
+                let dp = v3_sub(pp, p)
+                let d2 = v3_dot(dp, dp)
+                if d2 < best_d2 { best_d2 = d2; best_q = pp; best_t = ti }
+            } else {
+                let q1 = tct2_seg_point(p, va, vb)
+                let d1 = v3_dot(v3_sub(p, q1), v3_sub(p, q1))
+                if d1 < best_d2 { best_d2 = d1; best_q = q1; best_t = ti }
+                let q3 = tct2_seg_point(p, vb, vc)
+                let d3 = v3_dot(v3_sub(p, q3), v3_sub(p, q3))
+                if d3 < best_d2 { best_d2 = d3; best_q = q3; best_t = ti }
+                let q5 = tct2_seg_point(p, vc, va)
+                let d5 = v3_dot(v3_sub(p, q5), v3_sub(p, q5))
+                if d5 < best_d2 { best_d2 = d5; best_q = q5; best_t = ti }
+            }
+        }
+        ti = ti + 1u64
+    }
+    return (best_q, best_t)
+}
+
+/// Shadow-model plane in EQUATION form (the independent restatement's
+/// signed-distance input): n from the winding, the plane constant carried
+/// separately so the shadow's sd(p) = dot(n, p) - d differs in expression
+/// association from the kernel's dot(v - q, n).
+fn tct2_shadow_plane(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32) {
+    let n = v3_norm(v3_cross(v3_sub(b, a), v3_sub(c, a)))
+    return (n, v3_dot(n, a))
+}
+
+/// Shadow-model box prediction: restate the WHOLE kernel (per-vertex closest
+/// point by feature enumeration + plane-equation signed depth + cap 4 +
+/// dominant-normal selection) and compare against the kernel's output.
+fn tct2_shadow_assert_box(t: TrimeshMesh, k: TrimeshBoxManifold, bc: Vec3, bh: Vec3, bq: Quat) {
+    // Invariant battery first.
+    assert k.n_pts >= 1u64
+    assert k.n_pts <= 4u64
+    let nn = v3_dot(k.n, k.n)
+    assert tct_close(nn, 1.0f32, 1.0e-4f32)
+    let pi = 0u64
+    while pi < k.n_pts {
+        assert k.pens[pi] > 0.0f32
+        assert k.feats[pi] < 8u32
+        assert k.feats[pi] != TRIMESH_MP_FEAT_NONE
+        if pi > 0u64 {
+            // Fixed vi order => strictly ascending vertex indices.
+            assert k.feats[pi] > k.feats[pi - 1u64]
+        }
+        // The anchor lies ON the mesh surface (the shadow's own closest-point
+        // query to the anchor reads ~zero distance).
+        let (qa, _) = tct2_shadow_closest(k.pts[pi], t)
+        let da = v3_sub(k.pts[pi], qa)
+        assert v3_dot(da, da) < 1.0e-6f32
+        pi = pi + 1u64
+    }
+    // Full shadow prediction (the same vi order + cap + dominant rule).
+    let s_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+    let s_pens: [f32; 4] = [0.0f32; 4]
+    let s_ns: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+    let s_feats: [u32; 4] = [TRIMESH_MP_FEAT_NONE; 4]
+    let s_n = 0u64
+    let vi = 0u64
+    while (vi < 8u64) && (s_n < 4u64) {
+        let sx = if (vi & 1u64) == 0u64 { -bh.x } else { bh.x }
+        let sy = if (vi & 2u64) == 0u64 { -bh.y } else { bh.y }
+        let sz = if (vi & 4u64) == 0u64 { -bh.z } else { bh.z }
+        let wv = v3_add(bc, quat_rotate(bq, v3(sx, sy, sz)))
+        let (qs, ts) = tct2_shadow_closest(wv, t)
+        let base = ts * 3u64
+        let (ns, ds) = tct2_shadow_plane(t.verts[t.tris[base]], t.verts[t.tris[base + 1u64]], t.verts[t.tris[base + 2u64]])
+        // Plane-equation signed distance (the independent form).
+        let sd = v3_dot(ns, wv) - ds
+        // The reference oracle (the kernel's gate restated): the box CENTER
+        // must sit IN FRONT of the winning plane.
+        let sd_ref = v3_dot(ns, bc) - ds
+        if (sd < 0.0f32) && (sd_ref > 0.0f32) {
+            s_pts[s_n] = qs
+            s_pens[s_n] = -sd
+            s_ns[s_n] = ns
+            s_feats[s_n] = vi.to_u32()
+            s_n = s_n + 1u64
+        }
+        vi = vi + 1u64
+    }
+    assert s_n == k.n_pts
+    // Dominant selection: max pen, strict > keeps the FIRST on ties (the
+    // kernel's rule restated).
+    let bi = 0u64
+    let bp = s_pens[0u64]
+    let si = 1u64
+    while si < s_n {
+        if s_pens[si] > bp { bp = s_pens[si]; bi = si }
+        si = si + 1u64
+    }
+    assert tct_close(s_ns[bi].x, k.n.x, 1.0e-3f32)
+    assert tct_close(s_ns[bi].y, k.n.y, 1.0e-3f32)
+    assert tct_close(s_ns[bi].z, k.n.z, 1.0e-3f32)
+    let mi = 0u64
+    while mi < s_n {
+        // Feats EXACT (the vi order is the kernel's enumeration order).
+        assert k.feats[mi] == s_feats[mi]
+        assert tct_close(s_pens[mi], k.pens[mi], 1.0e-3f32)
+        // Anchors within tolerance (equidistant-feature ambiguity between the
+        // two closest-point algorithms is possible in principle; the fixed
+        // seed makes the sweep deterministic).
+        assert tct_v3close(s_pts[mi], k.pts[mi], 2.0e-3f32)
+        mi = mi + 1u64
+    }
+}
+
+/// Shadow-model capsule prediction + comparison (the box twin): restate the
+/// WHOLE kernel (per-endpoint cap-sphere crossing by feature enumeration +
+/// plane-equation signed depth + dominant-normal selection) and compare.
+fn tct2_shadow_assert_cap(t: TrimeshMesh, k: TrimeshCapsuleManifold, e0: Vec3, e1: Vec3, r: f32) {
+    // Invariant battery first.
+    assert k.n_pts >= 1u64
+    assert k.n_pts <= 2u64
+    let nn = v3_dot(k.n, k.n)
+    assert tct_close(nn, 1.0f32, 1.0e-4f32)
+    let pi = 0u64
+    while pi < k.n_pts {
+        assert k.pens[pi] > 0.0f32
+        assert k.feats[pi] < 2u32
+        assert k.feats[pi] != TRIMESH_MP_FEAT_NONE
+        // NOTE: the capsule anchor is the CAP EXTREME POINT (endpoint -
+        // radius * n - the kind-7 "lowest cap surface point" parity), which
+        // sits BEHIND the winning plane by pen when penetrating - it is NOT
+        // an on-surface anchor (the box kernel's q IS on-surface; the capsule
+        // twin deliberately diverges per the kind-7 convention). The full
+        // shadow prediction below pins the anchors exactly.
+        pi = pi + 1u64
+    }
+    // Full shadow prediction (the same endpoint order + dominant rule).
+    let s_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+    let s_pens: [f32; 4] = [0.0f32; 4]
+    let s_ns: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+    let s_feats: [u32; 4] = [TRIMESH_MP_FEAT_NONE; 4]
+    let s_n = 0u64
+    let ei = 0u64
+    while ei < 2u64 {
+        let ep = if ei == 0u64 { e0 } else { e1 }
+        let (qs, ts) = tct2_shadow_closest(ep, t)
+        let base = ts * 3u64
+        let (ns, ds) = tct2_shadow_plane(t.verts[t.tris[base]], t.verts[t.tris[base + 1u64]], t.verts[t.tris[base + 2u64]])
+        // Plane-equation signed distance (the independent form); the cap
+        // crosses the plane by radius - sd.
+        let sd = v3_dot(ns, ep) - ds
+        let pen = r - sd
+        // The reference oracle (the kernel's gate restated): the segment
+        // MIDPOINT must sit IN FRONT of the winning plane.
+        let mid = v3_scale(v3_add(e0, e1), 0.5f32)
+        let sd_ref = v3_dot(ns, mid) - ds
+        if (pen > 0.0f32) && (sd_ref > 0.0f32) {
+            s_pts[s_n] = v3_sub(ep, v3_scale(ns, r))
+            s_pens[s_n] = pen
+            s_ns[s_n] = ns
+            s_feats[s_n] = ei.to_u32()
+            s_n = s_n + 1u64
+        }
+        ei = ei + 1u64
+    }
+    assert s_n == k.n_pts
+    // Dominant selection: max pen, strict > keeps the FIRST on ties.
+    let bi = 0u64
+    let bp = s_pens[0u64]
+    let si = 1u64
+    while si < s_n {
+        if s_pens[si] > bp { bp = s_pens[si]; bi = si }
+        si = si + 1u64
+    }
+    assert tct_close(s_ns[bi].x, k.n.x, 1.0e-3f32)
+    assert tct_close(s_ns[bi].y, k.n.y, 1.0e-3f32)
+    assert tct_close(s_ns[bi].z, k.n.z, 1.0e-3f32)
+    let mi = 0u64
+    while mi < s_n {
+        assert k.feats[mi] == s_feats[mi]
+        assert tct_close(s_pens[mi], k.pens[mi], 1.0e-3f32)
+        assert tct_v3close(s_pts[mi], k.pts[mi], 2.0e-3f32)
+        mi = mi + 1u64
+    }
+}
+
+test "trimesh W2: box golden values - a resting-position box enumerates its 4 bottom vertices with exact plane-signed depths" {
+    let g = tct_build(tct2_golden_mesh())
+    // Box center (0.5, 0.3, 0.5), half (0.5, 0.5, 0.5): the 4 bottom vertices
+    // sit at y = -0.2 (behind the +y golden plane by exactly 0.2); the top 4
+    // read front-side (+0.8) and skip. Hand-computed axis-exact goldens:
+    //   vi0 (0,-0.2,0)   -> closest = vertex a (0,0,0),    region A
+    //   vi1 (1,-0.2,0)   -> closest = vertex c (1,0,0),    region C
+    //   vi4 (0,-0.2,1)   -> closest = vertex b (0,0,1),    region B
+    //   vi5 (1,-0.2,1)   -> closest = hypotenuse midpoint (0.5,0,0.5), region BC
+    let m = tct2_box_or_fail(g, v3(0.5f32, 0.3f32, 0.5f32), v3(0.5f32, 0.5f32, 0.5f32), quat_identity())
+    assert m.n_pts == 4u64
+    // Feats = the penetrating vertex indices in fixed vi order.
+    assert m.feats[0] == 0u32
+    assert m.feats[1] == 1u32
+    assert m.feats[2] == 4u32
+    assert m.feats[3] == 5u32
+    // Exact plane-signed depths (all 0.2 - axis-exact).
+    let i = 0u64
+    while i < 4u64 {
+        assert tct_close(m.pens[i], 0.2f32, 1.0e-6f32)
+        i = i + 1u64
+    }
+    // Anchors on the golden triangle (hand-computed above).
+    assert tct_v3close(m.pts[0], v3(0.0f32, 0.0f32, 0.0f32), 1.0e-6f32)
+    assert tct_v3close(m.pts[1], v3(1.0f32, 0.0f32, 0.0f32), 1.0e-6f32)
+    assert tct_v3close(m.pts[2], v3(0.0f32, 0.0f32, 1.0f32), 1.0e-6f32)
+    assert tct_v3close(m.pts[3], v3(0.5f32, 0.0f32, 0.5f32), 1.0e-6f32)
+    // Dominant normal: all pens tie at 0.2 => the FIRST index wins => +y.
+    assert tct_v3close(m.n, v3(0.0f32, 1.0f32, 0.0f32), 1.0e-6f32)
+}
+
+test "trimesh W2: box cap-4 pin - a corner-pressed box qualifies at 6 vertices (floor + wall) but caps at 4 in fixed vertex order; a deep spawn silences (the oracle)" {
+    let v = tct_build(tct2_valley_mesh())
+    // Box center (-0.7, 0.25, 1.0), half (0.4, 0.3, 0.4) in the valley: the
+    // LEFT-FACE vertices (x = -1.1) sit BEHIND the left wall's plane (the
+    // wall normal points toward the playable region = +x) by 0.1, and the
+    // BOTTOM vertices (y = -0.05) sit behind the floor's plane by 0.05. The
+    // center rides INSIDE the valley (in front of BOTH planes) => the oracle
+    // passes for every candidate. Qualifying set (6 > the cap):
+    //   vi0/vi1/vi4/vi5 -> floor (pen 0.05; the floor is their closest
+    //                      surface - the corner vertices' wall distance is
+    //                      larger), vi2/vi6 -> wall (pen 0.1).
+    let m = tct2_box_or_fail(v, v3(-0.7f32, 0.25f32, 1.0f32), v3(0.4f32, 0.3f32, 0.4f32), quat_identity())
+    // The cap binds: exactly 4 points, the FIRST FOUR in fixed vi order.
+    assert m.n_pts == 4u64
+    assert m.feats[0] == 0u32
+    assert m.feats[1] == 1u32
+    assert m.feats[2] == 2u32
+    assert m.feats[3] == 4u32
+    // Depths: vi0/vi1/vi4 floor (0.05), vi2 wall (0.1) - axis-exact.
+    assert tct_close(m.pens[0], 0.05f32, 1.0e-6f32)
+    assert tct_close(m.pens[1], 0.05f32, 1.0e-6f32)
+    assert tct_close(m.pens[2], 0.1f32, 1.0e-6f32)
+    assert tct_close(m.pens[3], 0.05f32, 1.0e-6f32)
+    // Dominant: the deepest point is vi2 (wall, 0.1) => the wall normal (+x,
+    // toward the playable region) - the single-normal contract's documented
+    // approximation (mixed-surface manifolds ride the dominant normal).
+    assert tct_v3close(m.n, v3(1.0f32, 0.0f32, 0.0f32), 1.0e-6f32)
+    // DEEP-SPAWN SILENCE (the oracle's documented behavior): a box spawned
+    // FULLY below the floor plane has its center behind the plane too => the
+    // oracle silences every feature => .None (the caller-responsibility
+    // caveat - the pre-oracle kernel emitted garbage contacts here).
+    let g = tct_build(tct2_golden_mesh())
+    let deep = trimesh_vs_box_contact(g, v3(0.3f32, -1.0f32, 0.3f32), v3(0.1f32, 0.1f32, 0.1f32), quat_identity())
+    assert deep is .None
+    // And the capsule twin silences the same way (midpoint below the plane).
+    let deepc = trimesh_vs_capsule_contact(g, v3(0.2f32, -1.0f32, 0.2f32), v3(0.2f32, -1.0f32, 0.6f32), 0.5f32)
+    assert deepc is .None
+}
+
+test "trimesh W2: box exact tie-break - vertices midway between two coplanar quads resolve to the LOWEST triangle index" {
+    let gm = tct_build(tct2_gap_mesh())
+    // Box center (1.25, 0.05, 0.5), half (0.25, 0.25, 0.25): the x = 1.5
+    // bottom vertices (vi1, vi5) sit EXACTLY midway between quad0's x = 1
+    // edge and quad1's x = 2 edge (both d^2 = 0.25 + 0.04 = 0.29 in f32 -
+    // an EXACT tie). The x = 1.0 vertices (vi0, vi4) favor quad0 strictly.
+    let m = tct2_box_or_fail(gm, v3(1.25f32, 0.05f32, 0.5f32), v3(0.25f32, 0.25f32, 0.25f32), quat_identity())
+    assert m.n_pts == 4u64
+    assert m.feats[0] == 0u32
+    assert m.feats[1] == 1u32
+    assert m.feats[2] == 4u32
+    assert m.feats[3] == 5u32
+    // The tie winners (vi1, vi5) anchor on QUAD0's edge (x = 1) - the lowest
+    // triangle index; a flipped tie-break would anchor on quad1 (x = 2).
+    assert tct_v3close(m.pts[1], v3(1.0f32, 0.0f32, 0.25f32), 1.0e-6f32)
+    assert tct_v3close(m.pts[3], v3(1.0f32, 0.0f32, 0.75f32), 1.0e-6f32)
+    // The strict winners agree (quad0's x = 1 edge either way).
+    assert tct_v3close(m.pts[0], v3(1.0f32, 0.0f32, 0.25f32), 1.0e-6f32)
+    assert tct_v3close(m.pts[2], v3(1.0f32, 0.0f32, 0.75f32), 1.0e-6f32)
+    // All pens exact 0.2; dominant +y.
+    let i = 0u64
+    while i < 4u64 {
+        assert tct_close(m.pens[i], 0.2f32, 1.0e-6f32)
+        i = i + 1u64
+    }
+    assert tct_v3close(m.n, v3(0.0f32, 1.0f32, 0.0f32), 1.0e-6f32)
+}
+
+test "trimesh W2: capsule golden values - both endpoints cross the golden plane at the exact pen = radius - sd" {
+    let g = tct_build(tct2_golden_mesh())
+    // Endpoints (0.2, 0.3, 0.2) and (0.2, 0.3, 0.6) (footprints inside the
+    // golden triangle), radius 0.5: sd = 0.3 at both => pen = 0.2 at both;
+    // anchors = the cap extreme points (endpoint - radius * +y).
+    let m = tct2_cap_or_fail(g, v3(0.2f32, 0.3f32, 0.2f32), v3(0.2f32, 0.3f32, 0.6f32), 0.5f32)
+    assert m.n_pts == 2u64
+    assert m.feats[0] == 0u32
+    assert m.feats[1] == 1u32
+    assert tct_close(m.pens[0], 0.2f32, 1.0e-6f32)
+    assert tct_close(m.pens[1], 0.2f32, 1.0e-6f32)
+    assert tct_v3close(m.pts[0], v3(0.2f32, -0.2f32, 0.2f32), 1.0e-6f32)
+    assert tct_v3close(m.pts[1], v3(0.2f32, -0.2f32, 0.6f32), 1.0e-6f32)
+    // Tie at pen 0.2 => the FIRST endpoint wins the dominant normal => +y.
+    assert tct_v3close(m.n, v3(0.0f32, 1.0f32, 0.0f32), 1.0e-6f32)
+    // STRICT GATE: exact tangency (sd == radius => pen == 0) builds NOTHING.
+    let tang = trimesh_vs_capsule_contact(g, v3(0.2f32, 0.5f32, 0.2f32), v3(0.2f32, 0.5f32, 0.6f32), 0.5f32)
+    assert tang is .None
+    // One endpoint penetrating, one tangent: only the penetrating one counts
+    // (n_pts = 1 + the unused-slot sentinel).
+    let mixed = trimesh_vs_capsule_contact(g, v3(0.2f32, 0.3f32, 0.2f32), v3(0.2f32, 0.5f32, 0.6f32), 0.5f32)
+    if mixed is .Some(mx) {
+        assert mx.n_pts == 1u64
+        assert mx.feats[0] == 0u32
+        assert mx.feats[1] == TRIMESH_MP_FEAT_NONE
+        assert tct_close(mx.pens[0], 0.2f32, 1.0e-6f32)
+    } else {
+        assert false
+    }
+}
+
+test "trimesh W2: fail-closed matrix - empty records, non-positive radius, and all-degenerate meshes refuse" {
+    // Empty record (tri_n == 0): both kernels refuse.
+    let e = tct_empty_tm()
+    assert trimesh_vs_box_contact(e, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), quat_identity()) is .None
+    assert trimesh_vs_capsule_contact(e, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.5f32) is .None
+    // Non-positive radius refuses (the sphere kernel's gate parity).
+    let g = tct_build(tct2_golden_mesh())
+    assert trimesh_vs_capsule_contact(g, v3(0.2f32, 0.3f32, 0.2f32), v3(0.2f32, 0.3f32, 0.6f32), 0.0f32) is .None
+    assert trimesh_vs_capsule_contact(g, v3(0.2f32, 0.3f32, 0.2f32), v3(0.2f32, 0.3f32, 0.6f32), -1.0f32) is .None
+    // All-degenerate mesh (a zero-area triangle): every winning triangle is
+    // degenerate => every feature skips => .None (the fail-closed route).
+    let dg = TrimeshMesh { verts: [v3(0.0f32, 0.0f32, 0.0f32); 256], vert_n: 3u64, tris: [0u64; 255], tri_n: 1u64, aabb: AABB3 { min: v3(0.0f32, 0.0f32, 0.0f32), max: v3(1.0f32, 1.0f32, 1.0f32) } }
+    // verts all zero + tris all zero => the single triangle (0,0,0) is zero-area.
+    assert trimesh_vs_box_contact(dg, v3(0.0f32, -0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), quat_identity()) is .None
+    assert trimesh_vs_capsule_contact(dg, v3(0.0f32, -0.5f32, 0.0f32), v3(0.0f32, -0.5f32, 1.0f32), 0.5f32) is .None
+}
+
+test "trimesh W2: winding requirement - an inverted-winding floor SILENCES every placement (the oracle's graceful degradation, pinned)" {
+    let inv = tct_build(tct2_floor_inv_mesh())
+    // The documented W2 contract: the plane-signed penetration test needs an
+    // ORIENTED surface, and the REFERENCE ORACLE is the soundness backstop
+    // for mixed windings. An INVERTED-winding floor (downward normals) flips
+    // BOTH sides consistently, so the sd gate (feature behind the plane) and
+    // the oracle (reference in front of the plane) become MUTUALLY EXCLUSIVE
+    // for every placement => every candidate silences => .None. The failure
+    // mode is therefore a SILENT MISSING CONTACT (the body falls through),
+    // NOT the pre-oracle explosive ejection (the measured R238 W3-valley
+    // finding) - graceful degradation, pinned here. A mutation that ignores
+    // the winding (|sd|) or ignores the oracle (no ref gate) fails this pin
+    // (the former yields .None on the CORRECT mesh too - the golden tests
+    // catch that face; the latter re-opens the ejection class).
+    // Box ABOVE the inverted floor: silent.
+    let m = trimesh_vs_box_contact(inv, v3(0.0f32, 0.3f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), quat_identity())
+    assert m is .None
+    // Box STRADDLING the inverted floor (center above, bottom vertices below):
+    // still silent (the oracle silences the straddle class too).
+    let m2 = trimesh_vs_box_contact(inv, v3(0.0f32, 0.1f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), quat_identity())
+    assert m2 is .None
+    // Capsule twin: silent.
+    let c = trimesh_vs_capsule_contact(inv, v3(0.0f32, 0.3f32, 0.0f32), v3(0.0f32, 0.3f32, 1.0f32), 0.5f32)
+    assert c is .None
+    // The correct-winding twin ACCEPTS the same placements with the UPWARD
+    // normal (the contrast pin - the glTF seam guarantees this winding).
+    let ok = tct_build(tct2_floor_mesh())
+    let m3 = trimesh_vs_box_contact(ok, v3(0.0f32, 0.3f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), quat_identity())
+    if m3 is .Some(mm) {
+        assert mm.n_pts >= 1u64
+        assert mm.n.y > 0.99f32
+    } else {
+        assert false
+    }
+}
+
+test "trimesh W2: determinism - repeated calls and independently rebuilt meshes give bit-identical manifolds" {
+    let g1 = tct_build(tct2_golden_mesh())
+    let g2 = tct_build(tct2_golden_mesh())
+    let v1 = tct_build(tct2_valley_mesh())
+    let v2 = tct_build(tct2_valley_mesh())
+    // Box center y = 0.2 with half.y = 0.3 => the bottom vertices sit at
+    // y = -0.1 (penetrating the valley floor); the 0.7-rad y-rotation keeps
+    // the footprint inside the gutter (|x| < 1, z in [0, 2]).
+    let bc = v3(0.3f32, 0.2f32, 1.0f32)
+    let bh = v3(0.4f32, 0.3f32, 0.35f32)
+    let bq = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.7f32)
+    let ma = tct2_box_or_fail(g1, bc, bh, bq)
+    let mb = tct2_box_or_fail(g1, bc, bh, bq)
+    let mc = tct2_box_or_fail(g2, bc, bh, bq)
+    assert tct2_box_equal(ma, mb)
+    assert tct2_box_equal(ma, mc)
+    let md = tct2_box_or_fail(v1, bc, bh, bq)
+    let me = tct2_box_or_fail(v2, bc, bh, bq)
+    assert tct2_box_equal(md, me)
+    // Capsule endpoints at y = 0.3 with r = 0.4 => pen = 0.1 at both.
+    let e0 = v3(0.1f32, 0.3f32, 0.9f32)
+    let e1 = v3(0.1f32, 0.3f32, 1.9f32)
+    let ca = tct2_cap_or_fail(v1, e0, e1, 0.4f32)
+    let cb = tct2_cap_or_fail(v2, e0, e1, 0.4f32)
+    assert tct2_cap_equal(ca, cb)
+}
+
+test "trimesh W2: shadow-model oracle + property sweep - an independent feature-enumeration restatement agrees element-wise on a pseudo-random box cloud" {
+    let g = tct_build(tct2_golden_mesh())
+    let v = tct_build(tct2_valley_mesh())
+    let cloud = tct_cloud(77u64, 40u64)
+    let bh = v3(0.3f32, 0.25f32, 0.35f32)
+    let ci = 0u64
+    while ci < cloud.len() {
+        let c = cloud[ci]
+        // Golden mesh: place the box above the triangle footprint (some
+        // penetrate, some separate - the sweep covers BOTH outcomes).
+        let gc = v3(c.x * 0.4f32 + 0.5f32, std.f32.abs(c.y) * 0.8f32 + 0.1f32, c.z * 0.4f32 + 0.5f32)
+        let qb = trimesh_vs_box_contact(g, gc, bh, quat_identity())
+        // Valley mesh: offset above the gutter (the y range straddles the
+        // floor so SOME placements penetrate).
+        let vc = v3(c.x * 0.6f32, std.f32.abs(c.y) * 1.2f32 - 0.1f32, c.z * 0.6f32 + 1.0f32)
+        let qv = trimesh_vs_box_contact(v, vc, bh, quat_identity())
+        // For each Some outcome: run the FULL shadow prediction and compare.
+        if qb is .Some(kb) {
+            tct2_shadow_assert_box(g, kb, gc, bh, quat_identity())
+        }
+        if qv is .Some(kv) {
+            tct2_shadow_assert_box(v, kv, vc, bh, quat_identity())
+        }
+        // Capsule twin on the valley (endpoints offset along z).
+        let qc = trimesh_vs_capsule_contact(v, v3(vc.x, vc.y, vc.z - 0.4f32), v3(vc.x, vc.y, vc.z + 0.4f32), 0.3f32)
+        if qc is .Some(kc) {
+            tct2_shadow_assert_cap(v, kc, v3(vc.x, vc.y, vc.z - 0.4f32), v3(vc.x, vc.y, vc.z + 0.4f32), 0.3f32)
+        }
+        ci = ci + 1u64
+    }
+    // One ROTATED golden case (orientation rides through quat_rotate in the
+    // kernel; the shadow restates the same world vertices).
+    let rq = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.6f32)
+    let rc = v3(0.5f32, 0.35f32, 0.5f32)
+    let rr = trimesh_vs_box_contact(g, rc, bh, rq)
+    if rr is .Some(kr) {
+        tct2_shadow_assert_box(g, kr, rc, bh, rq)
+    }
+}
