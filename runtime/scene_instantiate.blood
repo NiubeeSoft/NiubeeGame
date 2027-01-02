@@ -33,16 +33,24 @@ namespace niubee.runtime
     /// literal compiles unchanged (partial literals take the default) and
     /// old documents WITHOUT the keys decode leniently at unit scale (the
     /// R124/R126/R127 additive-field precedent - no version bump, no
-    /// migration, si_load_migrated untouched). CONSUMPTION is staged: the
-    /// editor surfaces (preview paint / hover overlay / picker) apply it
-    /// through se_node_transform, composed up the parent chain by slice F's
-    /// se_world_transforms (se_hierarchy.blood); si_instantiate stays RIGID
-    /// for now - the ps/nt live-engine path is orthonormal-basis throughout
-    /// (basis_ transpose inverse, transform_inverse), so play-mode SCALE
-    /// remains deferred (the F part-2 rung: PsNode schema + the ps_add sites
-    /// + epsilon-drift review; play mode ALREADY composes hierarchy
-    /// position/rotation through nt_world_transform - see si_instantiate's
-    /// body spawn).
+    /// migration, si_load_migrated untouched). CONSUMPTION (play-mode-scale
+    /// wave 1): the editor surfaces (preview paint / hover overlay / picker)
+    /// apply it through se_node_transform, composed up the parent chain by
+    /// slice F's se_world_transforms (se_hierarchy.blood); si_instantiate
+    /// NOW ALSO honors it - the trio rides into PsNode.sx/sy/sz (additive,
+    /// default 1.0) through ps_add_scale, and ps_to_tree composes the scaled
+    /// basis (the same T*R*S shape), so play mode renders node scale too.
+    /// The old deferral rationale ("the ps/nt path is orthonormal-basis
+    /// throughout") was verified STALE before the wave landed:
+    /// transform_inverse/basis_transpose have zero production callers.
+    /// LIMITATIONS (documented, not solved): anim ROTATION tracks overwrite
+    /// the local basis mid-play, dropping the baked scale for animated nodes
+    /// (see se_anim_apply_play's scale caveat); physics bodies stay
+    /// scale-invariant (scalar half-extent at the world origin - consistent
+    /// with their existing rotation-agnostic lane). Non-finite scale fails
+    /// si_instantiate closed; zero/negative are legal degenerate data (zero
+    /// collapses, negative mirrors - both deterministic in the winding-blind
+    /// rasterizer).
     pub sx: f32 = 1.0f32
     pub sy: f32 = 1.0f32
     pub sz: f32 = 1.0f32
@@ -471,13 +479,35 @@ pub fn si_instantiate(doc: SceneDoc, meshes: Vec<Mesh>, fixed_dt: f32) -> Option
     while i < doc.nodes.len() {
         let n = doc.nodes[i]
         let q = Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
-        // Scale NOT applied here (slice B staging): the live ps/nt path is
-        // orthonormal-basis throughout (transform_inverse is transpose-
-        // based), so instantiation keeps rigid semantics and node scale
-        // rides with the F hierarchical-transform rung. Unit-scale docs
-        // (every pre-slice document) are UNAFFECTED by construction.
+        // Play-mode-scale wave 1: the authored per-axis scale now rides into
+        // the PackedScene record (PsNode.sx/sy/sz, additive default 1.0) via
+        // ps_add_scale, and ps_to_tree composes it onto the rigid basis
+        // (T*R*S - the se_node_transform shape), so play mode HONORS node
+        // scale in the visual/render lane. The stale slice-B rationale that
+        // used to sit here ("the live ps/nt path is orthonormal-basis
+        // throughout") was verified STALE before this change landed:
+        // transform_inverse / basis_transpose have ZERO production callers
+        // (definitions + tests only), and nt_world_transform folds through
+        // the general basis_mul -
+        // no orthonormality assumption exists anywhere in the play path.
+        // Unit-scale documents are bit-identical by construction: the stored
+        // quaternion re-extraction is unchanged (ps_add_scale delegates to
+        // the same ps_basis_to_quat as ps_add), and ps_to_tree's *1.0f32
+        // compose is exact IEEE.
+        // Degenerate-scale guard (wave-1 decision, documented): NON-FINITE
+        // scale (NaN/inf - reachable only through hand-edited JSON; the
+        // grammar's setfield path refuses those at se_parse_num) fails the
+        // whole document closed, the same fail-closed chain as every other
+        // malformed form (the house finiteness idiom: (v-v)==0 holds for
+        // finite values only). ZERO and NEGATIVE scale stay LEGAL data: zero
+        // collapses the geometry deterministically (v3_norm maps degenerate
+        // normals to zero) and negative mirrors it (the rasterizer is
+        // winding-blind); physics is scale-invariant regardless (bodies spawn
+        // at the world origin with a scalar half-extent - the documented
+        // rotation/scale-agnostic lane).
+        if (n.sx - n.sx) != 0.0f32 || (n.sy - n.sy) != 0.0f32 || (n.sz - n.sz) != 0.0f32 { return .None }
         let t = Transform3D { basis: basis_from_quat(q), origin: v3(n.px, n.py, n.pz) }
-        if !ps_add(mut ps, n.name.clone(), n.parent.clone(), t) { return .None }
+        if !ps_add_scale(mut ps, n.name.clone(), n.parent.clone(), t, n.sx, n.sy, n.sz) { return .None }
         if n.mesh >= 0i64 && n.mesh.to_u64() >= meshes.len() { return .None }
         i = i + 1u64
     }
@@ -512,6 +542,12 @@ pub fn si_instantiate(doc: SceneDoc, meshes: Vec<Mesh>, fixed_dt: f32) -> Option
         let n = doc.nodes[k]
         if n.has_body {
             // Bodies spawn at the node's WORLD position (hierarchy-aware).
+            // Scale-invariant by design (play-mode-scale wave 1 limitation):
+            // PhyBody carries position + a SCALAR half-extent and no
+            // orientation, so it already ignores node rotation; ignoring
+            // scale keeps the lane consistent (placement stays neutral -
+            // t.origin only). Per-axis shape scaling would need a deeper
+            // physics rung (documented deferral, not a regression).
             let wt = nt_world_transform(e.nt, k)
             let have_wt = false
             let wp = v3(0.0f32, 0.0f32, 0.0f32)

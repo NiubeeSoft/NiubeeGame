@@ -24,6 +24,16 @@ pub const PS_MAX_NODES: u64 = 128u64
     pub qy: f32 = 0.0f32
     pub qz: f32 = 0.0f32
     pub qw: f32 = 1.0f32
+    /// Authored per-axis scale (play-mode-scale wave 1): composed onto the
+    /// rigid basis by ps_to_tree as T*R*S (the se_node_transform shape), so
+    /// play mode honors node scale in the visual/render lane. ADDITIVE field,
+    /// declared default 1.0: pre-wave documents (no keys) decode leniently at
+    /// unit scale and rebuild BIT-IDENTICALLY (the R124/R126/R127 additive
+    /// precedent - the exact pattern SiNode used at slice B). ps_add stores
+    /// unit factors; ps_add_scale stores the authored trio.
+    pub sx: f32 = 1.0f32
+    pub sy: f32 = 1.0f32
+    pub sz: f32 = 1.0f32
 }
 
 @derive(std.Json) pub struct PackedScene {
@@ -82,9 +92,13 @@ fn ps_basis_to_quat(b: Basis) -> Quat {
     }
 }
 
-/// Append a node record. Fails on capacity or duplicate name. The parent (when
-/// non-empty) must already exist in the document: parents precede children.
-pub fn ps_add(mut s: PackedScene, move name: str, move parent: str, t: Transform3D) -> bool {
+/// Shared validation + append core for ps_add / ps_add_scale: capacity,
+/// duplicate-name and parents-precede checks (in the historical ps_add order),
+/// then the record push. The two public wrappers differ ONLY in the scale
+/// factors they store (unit vs authored); the quaternion re-extraction from
+/// the rigid basis happens in the wrappers, so unit-scale records are
+/// bit-identical between the two paths.
+fn ps_push_record(mut s: PackedScene, move name: str, move parent: str, px: f32, py: f32, pz: f32, qx: f32, qy: f32, qz: f32, qw: f32, sx: f32, sy: f32, sz: f32) -> bool {
     if s.nodes.len() >= PS_MAX_NODES { return false }
     let dup = false
     let j = 0u64
@@ -102,14 +116,34 @@ pub fn ps_add(mut s: PackedScene, move name: str, move parent: str, t: Transform
         }
         if !has_parent { return false }
     }
-    let q = ps_basis_to_quat(t.basis)
     s.nodes.push(PsNode {
         name: name,
         parent: parent,
-        px: t.origin.x, py: t.origin.y, pz: t.origin.z,
-        qx: q.x, qy: q.y, qz: q.z, qw: q.w,
+        px: px, py: py, pz: pz,
+        qx: qx, qy: qy, qz: qz, qw: qw,
+        sx: sx, sy: sy, sz: sz,
     })
     return true
+}
+
+/// Append a node record. Fails on capacity or duplicate name. The parent (when
+/// non-empty) must already exist in the document: parents precede children.
+/// RIGID form: the record stores unit scale factors (the pre-wave behavior,
+/// bit-identical - the partial-record defaults used to be the same 1.0).
+pub fn ps_add(mut s: PackedScene, move name: str, move parent: str, t: Transform3D) -> bool {
+    let q = ps_basis_to_quat(t.basis)
+    return ps_push_record(mut s, name, parent, t.origin.x, t.origin.y, t.origin.z, q.x, q.y, q.z, q.w, 1.0f32, 1.0f32, 1.0f32)
+}
+
+/// Scale-aware sibling of ps_add (play-mode-scale wave 1): stores the authored
+/// per-axis scale ALONGSIDE the rigid T*R form. `t` MUST be RIGID (unit
+/// basis): the quaternion is re-extracted from the basis exactly like ps_add,
+/// so a SCALED basis would corrupt it - callers compose T*R*S by passing the
+/// rigid part here plus the scale factors (the se_node_transform shape). Unit
+/// factors (1,1,1) produce records bit-identical to ps_add's.
+pub fn ps_add_scale(mut s: PackedScene, move name: str, move parent: str, t: Transform3D, sx: f32, sy: f32, sz: f32) -> bool {
+    let q = ps_basis_to_quat(t.basis)
+    return ps_push_record(mut s, name, parent, t.origin.x, t.origin.y, t.origin.z, q.x, q.y, q.z, q.w, sx, sy, sz)
 }
 
 /// Resolve the document into a live NtWorld (node ids = record indices).
@@ -120,7 +154,21 @@ pub fn ps_to_tree(s: PackedScene) -> Option<NtWorld> {
     while i < s.nodes.len() {
         let n = s.nodes[i]
         let q = Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
-        let t = Transform3D { basis: basis_from_quat(q), origin: v3(n.px, n.py, n.pz) }
+        // Play-mode-scale wave 1: compose the authored per-axis scale onto the
+        // rigid basis (T*R*S - the se_node_transform shape), so play mode
+        // honors node scale in the visual/render lane. Unit scale reproduces
+        // the rigid form BIT-FOR-BIT (component-wise *1.0f32 is exact IEEE),
+        // so every pre-wave document builds an identical tree. The old
+        // orthonormality rationale was verified stale before this change:
+        // transform_inverse/basis_transpose have ZERO production callers and
+        // nt_world_transform folds through the general basis_mul.
+        let b = basis_from_quat(q)
+        let sb = Basis {
+            x: v3_scale(b.x, n.sx),
+            y: v3_scale(b.y, n.sy),
+            z: v3_scale(b.z, n.sz),
+        }
+        let t = Transform3D { basis: sb, origin: v3(n.px, n.py, n.pz) }
         let pid = -1i64
         if n.parent != "" {
             let found = false

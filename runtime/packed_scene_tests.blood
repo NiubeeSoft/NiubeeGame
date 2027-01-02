@@ -76,3 +76,115 @@ test "packed scene: save is deterministic byte-for-byte" {
     assert ps_add(mut s, "c", "r", transform_from_trs(v3(-1.0f32, 0.5f32, 0.0f32), quat_identity()))
     assert ps_save(s) == ps_save(s)
 }
+
+// ------------------------------------------------- Play-mode-scale wave 1 ---
+// The PsNode scale trio (sx/sy/sz): storage, serialization leniency, the
+// T*R*S compose in ps_to_tree, the shared validation core, and the hierarchy
+// fold. Unit-scale neutrality is pinned with element-wise == (the *1.0f32
+// exact-IEEE contract), never a tolerance band.
+
+test "packed scene: ps_add_scale stores the trio and round-trips save/load; legacy records decode at unit scale" {
+    let s = ps_new()
+    assert ps_add_scale(mut s, "root", "", transform_from_trs(v3(1.0f32, 2.0f32, 3.0f32), quat_identity()), 2.0f32, 0.5f32, -1.0f32)
+    assert s.nodes[0].sx == 2.0f32 && s.nodes[0].sy == 0.5f32 && s.nodes[0].sz == -1.0f32
+    // The encoder writes every field: the trio rides the JSON.
+    let text = ps_save(s)
+    let s2: PackedScene = ps_load(text)?
+    assert s2.nodes.len() == 1u64
+    assert s2.nodes[0].sx == 2.0f32 && s2.nodes[0].sy == 0.5f32 && s2.nodes[0].sz == -1.0f32
+    assert s2.nodes[0].px == 1.0f32 && s2.nodes[0].py == 2.0f32 && s2.nodes[0].pz == 3.0f32
+    // LEGACY shape: a node object WITHOUT the scale keys decodes leniently
+    // at unit scale (the R124/R126/R127 additive precedent, pinned for
+    // PsNode - the exact pattern SiNode used at slice B).
+    let legacy = "{\"version\":1,\"nodes\":[{\"name\":\"old\",\"parent\":\"\",\"px\":1.0,\"py\":2.0,\"pz\":3.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0}]}"
+    let s3: PackedScene = ps_load(legacy)?
+    assert s3.nodes.len() == 1u64
+    assert s3.nodes[0].sx == 1.0f32 && s3.nodes[0].sy == 1.0f32 && s3.nodes[0].sz == 1.0f32
+    assert s3.nodes[0].px == 1.0f32 && s3.nodes[0].qw == 1.0f32
+}
+
+test "packed scene: ps_to_tree composes T*R*S; unit scale rebuilds the rigid basis bit-for-bit" {
+    // Scaled node: identity rotation + per-axis factors -> columns scaled.
+    let s = ps_new()
+    assert ps_add_scale(mut s, "sc", "", transform_identity(), 2.0f32, 3.0f32, 4.0f32)
+    let tw = ps_to_tree(s)
+    let ok = false
+    if tw is .Some(w) {
+        let wt = nt_world_transform(w, 0u64)
+        if wt is .Some(t) {
+            ok = t.basis.x.x == 2.0f32 && t.basis.y.y == 3.0f32 && t.basis.z.z == 4.0f32
+                && t.basis.x.y == 0.0f32 && t.basis.y.x == 0.0f32
+                && t.basis.x.z == 0.0f32 && t.basis.z.x == 0.0f32
+                && t.origin.x == 0.0f32 && t.origin.y == 0.0f32 && t.origin.z == 0.0f32
+        }
+    }
+    assert ok
+    // Unit scale: the composed basis equals the OLD rigid form EXACTLY -
+    // element-wise == against basis_from_quat of the STORED quaternion (the
+    // pre-wave ps_to_tree input), not a tolerance band. This is the
+    // neutrality pin: the *1.0f32 compose is exact IEEE.
+    let s2 = ps_new()
+    let q = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.7f32)
+    assert ps_add(mut s2, "u", "", transform_from_trs(v3(1.0f32, 2.0f32, 3.0f32), q))
+    let qs = Quat { x: s2.nodes[0].qx, y: s2.nodes[0].qy, z: s2.nodes[0].qz, w: s2.nodes[0].qw }
+    let rb = basis_from_quat(qs)
+    let tw2 = ps_to_tree(s2)
+    let ok2 = false
+    if tw2 is .Some(w) {
+        let wt = nt_world_transform(w, 0u64)
+        if wt is .Some(t) {
+            ok2 = t.basis.x.x == rb.x.x && t.basis.x.y == rb.x.y && t.basis.x.z == rb.x.z
+                && t.basis.y.x == rb.y.x && t.basis.y.y == rb.y.y && t.basis.y.z == rb.y.z
+                && t.basis.z.x == rb.z.x && t.basis.z.y == rb.z.y && t.basis.z.z == rb.z.z
+                && t.origin.x == 1.0f32 && t.origin.y == 2.0f32 && t.origin.z == 3.0f32
+        }
+    }
+    assert ok2
+}
+
+test "packed scene: ps_add_scale shares ps_add's validation; unit-factor records are identical" {
+    let a = ps_new()
+    let b = ps_new()
+    let t = transform_from_trs(v3(1.0f32, 2.0f32, 3.0f32), quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 0.4f32))
+    assert ps_add(mut a, "r", "", t)
+    assert ps_add_scale(mut b, "r", "", t, 1.0f32, 1.0f32, 1.0f32)
+    // Element-wise record identity (no folded hashes - house style): the two
+    // paths produce the SAME record at unit factors.
+    assert a.nodes[0].name == b.nodes[0].name
+    assert a.nodes[0].parent == b.nodes[0].parent
+    assert a.nodes[0].px == b.nodes[0].px && a.nodes[0].py == b.nodes[0].py && a.nodes[0].pz == b.nodes[0].pz
+    assert a.nodes[0].qx == b.nodes[0].qx && a.nodes[0].qy == b.nodes[0].qy && a.nodes[0].qz == b.nodes[0].qz && a.nodes[0].qw == b.nodes[0].qw
+    assert a.nodes[0].sx == 1.0f32 && a.nodes[0].sy == 1.0f32 && a.nodes[0].sz == 1.0f32
+    assert b.nodes[0].sx == 1.0f32 && b.nodes[0].sy == 1.0f32 && b.nodes[0].sz == 1.0f32
+    // Validation shared: dangling parent + duplicate name refused on the new path.
+    assert !ps_add_scale(mut b, "ghost", "nope", transform_identity(), 1.0f32, 1.0f32, 1.0f32)
+    assert !ps_add_scale(mut b, "r", "", transform_identity(), 1.0f32, 1.0f32, 1.0f32)
+    // Capacity shared: the 129th unique root refuses.
+    let big = ps_new()
+    let i = 0u64
+    while i < PS_MAX_NODES {
+        assert ps_add_scale(mut big, ps_name(i), "", transform_identity(), 1.0f32, 1.0f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert !ps_add_scale(mut big, ps_name(PS_MAX_NODES), "", transform_identity(), 1.0f32, 1.0f32, 1.0f32)
+}
+
+test "packed scene: a scaled parent folds its scale into child world transforms" {
+    // The nt fold witness: world(child) = transform_mul(parent_world, local)
+    // is a general matrix product, so the parent's scale column scales the
+    // child's offset AND basis (exact f32: 2.0*1.0 and 2.0*unit columns).
+    let s = ps_new()
+    assert ps_add_scale(mut s, "p", "", transform_identity(), 2.0f32, 2.0f32, 2.0f32)
+    assert ps_add(mut s, "c", "p", transform_from_trs(v3(1.0f32, 0.0f32, 0.0f32), quat_identity()))
+    let tw = ps_to_tree(s)
+    let ok = false
+    if tw is .Some(w) {
+        let wt = nt_world_transform(w, 1u64)
+        if wt is .Some(t) {
+            ok = t.origin.x == 2.0f32 && t.origin.y == 0.0f32 && t.origin.z == 0.0f32
+                && t.basis.x.x == 2.0f32 && t.basis.y.y == 2.0f32 && t.basis.z.z == 2.0f32
+                && t.basis.x.y == 0.0f32 && t.basis.y.x == 0.0f32
+        }
+    }
+    assert ok
+}

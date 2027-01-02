@@ -323,3 +323,125 @@ test "scene instantiate: hand-edited docs missing props/boxes keep later fields"
     assert d3.statics.len() == doc.statics.len()
     assert d3.props.len() == doc.props.len()
 }
+
+// ------------------------------------------------- Play-mode-scale wave 1 ---
+// si_instantiate now HONORS the authored node scale in the visual/render
+// lane: the trio rides into PsNode.sx/sy/sz via ps_add_scale and ps_to_tree
+// composes the T*R*S basis. These witnesses pin (a) the consumption, (b) the
+// unit-scale bit-identity neutrality contract, (c) the render-lane vertex
+// scaling, (d) the degenerate-scale guard decision, (e) determinism.
+
+fn si_scale_doc(sx: f32, sy: f32, sz: f32) -> SceneDoc {
+    let d = si_doc_new()
+    let n = SiNode { name: "g", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, sx: sx, sy: sy, sz: sz, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(n)
+    return d
+}
+
+test "scene instantiate: si_instantiate carries authored scale into the live tree" {
+    let d = si_doc_new()
+    let n = SiNode { name: "sc", parent: "", px: 1.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, sx: 2.0f32, sy: 0.5f32, sz: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(n)
+    let e_opt = si_instantiate(d, Vec.new<Mesh>(), 1.0f32 / 60.0f32)
+    let ok = false
+    if e_opt is .Some(e) {
+        let eng = e
+        // The record carries the trio...
+        ok = eng.doc.nodes[0].sx == 2.0f32 && eng.doc.nodes[0].sy == 0.5f32 && eng.doc.nodes[0].sz == 1.0f32
+        // ...and the live tree composes it (identity rotation -> columns
+        // scaled exactly; the origin rides untouched).
+        let wt = nt_world_transform(eng.nt, 0u64)
+        if wt is .Some(t) {
+            ok = ok && t.basis.x.x == 2.0f32 && t.basis.y.y == 0.5f32 && t.basis.z.z == 1.0f32
+                && t.basis.x.y == 0.0f32 && t.basis.y.x == 0.0f32
+                && t.origin.x == 1.0f32 && t.origin.y == 0.0f32 && t.origin.z == 0.0f32
+        } else {
+            ok = false
+        }
+    }
+    assert ok
+}
+
+test "scene instantiate: unit-scale documents rebuild the rigid basis bit-for-bit" {
+    // The decisive neutrality witness: for a unit-scale doc the ENTIRE chain
+    // (SiNode -> ps record -> tree) must reproduce the OLD rigid form
+    // EXACTLY - element-wise == against basis_from_quat of the STORED
+    // quaternion (the pre-wave ps_to_tree input), not a tolerance band.
+    let d = si_doc_new()
+    let q = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.7f32)
+    let n = SiNode { name: "u", parent: "", px: 1.0f32, py: 2.0f32, pz: 3.0f32, qx: q.x, qy: q.y, qz: q.z, qw: q.w, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(n)
+    let e_opt = si_instantiate(d, Vec.new<Mesh>(), 1.0f32 / 60.0f32)
+    let ok = false
+    if e_opt is .Some(e) {
+        let eng = e
+        let qs = Quat { x: eng.doc.nodes[0].qx, y: eng.doc.nodes[0].qy, z: eng.doc.nodes[0].qz, w: eng.doc.nodes[0].qw }
+        let rb = basis_from_quat(qs)
+        let wt = nt_world_transform(eng.nt, 0u64)
+        if wt is .Some(t) {
+            ok = t.basis.x.x == rb.x.x && t.basis.x.y == rb.x.y && t.basis.x.z == rb.x.z
+                && t.basis.y.x == rb.y.x && t.basis.y.y == rb.y.y && t.basis.y.z == rb.y.z
+                && t.basis.z.x == rb.z.x && t.basis.z.y == rb.z.y && t.basis.z.z == rb.z.z
+                && t.origin.x == 1.0f32 && t.origin.y == 2.0f32 && t.origin.z == 3.0f32
+        }
+    }
+    assert ok
+}
+
+test "scene instantiate: rmesh_world scales vertices through a scaled world transform" {
+    // The render-lane consumption witness: a scaled basis scales every vertex
+    // AUTOMATICALLY (transform_xform_point + basis_xform - no orthonormality
+    // assumption anywhere), and normals renormalize (exact for uniform scale;
+    // the non-uniform inverse-transpose treatment stays a documented rung).
+    let m = si_tris()
+    let t = Transform3D { basis: Basis { x: v3(2.0f32, 0.0f32, 0.0f32), y: v3(0.0f32, 2.0f32, 0.0f32), z: v3(0.0f32, 0.0f32, 2.0f32) }, origin: v3(1.0f32, 0.0f32, 0.0f32) }
+    let w = rmesh_world(m, t)
+    assert w.vert_n == 3u64
+    // v0 (0,0,0) -> (1,0,0); v1 (1,0,0) -> (3,0,0); v2 (0,1,0) -> (1,2,0).
+    assert w.verts[0].pos.x == 1.0f32 && w.verts[0].pos.y == 0.0f32 && w.verts[0].pos.z == 0.0f32
+    assert w.verts[1].pos.x == 3.0f32 && w.verts[1].pos.y == 0.0f32 && w.verts[1].pos.z == 0.0f32
+    assert w.verts[2].pos.x == 1.0f32 && w.verts[2].pos.y == 2.0f32 && w.verts[2].pos.z == 0.0f32
+    // Normals renormalize: (0,1,0) under uniform scale 2 -> (0,1,0) exactly.
+    assert w.verts[0].normal.x == 0.0f32 && w.verts[0].normal.y == 1.0f32 && w.verts[0].normal.z == 0.0f32
+}
+
+test "scene instantiate: non-finite scale refuses closed; zero and negative stay legal" {
+    // The degenerate-scale guard (wave-1 decision): NaN/inf scale - reachable
+    // only through hand-edited JSON (the grammar's setfield path refuses them
+    // at se_parse_num) - fails the WHOLE document closed, the same
+    // fail-closed chain as every other malformed form. The finiteness idiom
+    // is the house convention: (v-v)==0 holds for finite values only.
+    let nan = std.f32.sqrt(-1.0f32)
+    let inf = 1.0f32 / 0.0f32
+    assert si_instantiate(si_scale_doc(nan, 1.0f32, 1.0f32), Vec.new<Mesh>(), 1.0f32 / 60.0f32) is .None
+    assert si_instantiate(si_scale_doc(1.0f32, inf, 1.0f32), Vec.new<Mesh>(), 1.0f32 / 60.0f32) is .None
+    assert si_instantiate(si_scale_doc(1.0f32, 1.0f32, -inf), Vec.new<Mesh>(), 1.0f32 / 60.0f32) is .None
+    // Zero and negative: LEGAL degenerate data - the document instantiates
+    // (zero collapses geometry, negative mirrors; both deterministic in the
+    // winding-blind rasterizer; physics is scale-invariant anyway).
+    assert si_instantiate(si_scale_doc(0.0f32, 1.0f32, 1.0f32), Vec.new<Mesh>(), 1.0f32 / 60.0f32) is .Some(_)
+    assert si_instantiate(si_scale_doc(-1.0f32, 1.0f32, 1.0f32), Vec.new<Mesh>(), 1.0f32 / 60.0f32) is .Some(_)
+}
+
+test "scene instantiate: scale composition is deterministic across runs" {
+    // House determinism discipline: the same doc instantiates to
+    // element-wise identical records and transforms on every run (no clock,
+    // no randomness in the compose path).
+    let e1 = si_instantiate(si_scale_doc(2.0f32, -0.5f32, 1.5f32), Vec.new<Mesh>(), 1.0f32 / 60.0f32)
+    let e2 = si_instantiate(si_scale_doc(2.0f32, -0.5f32, 1.5f32), Vec.new<Mesh>(), 1.0f32 / 60.0f32)
+    let ok = false
+    if e1 is .Some(a) {
+        if e2 is .Some(b) {
+            ok = a.doc.nodes[0].sx == b.doc.nodes[0].sx && a.doc.nodes[0].sy == b.doc.nodes[0].sy && a.doc.nodes[0].sz == b.doc.nodes[0].sz
+            let t1 = nt_world_transform(a.nt, 0u64)
+            let t2 = nt_world_transform(b.nt, 0u64)
+            if t1 is .Some(x) {
+                if t2 is .Some(y) {
+                    ok = ok && x.basis.x.x == y.basis.x.x && x.basis.y.y == y.basis.y.y && x.basis.z.z == y.basis.z.z
+                        && x.basis.x.y == y.basis.x.y && x.basis.y.x == y.basis.y.x
+                }
+            }
+        }
+    }
+    assert ok
+}
