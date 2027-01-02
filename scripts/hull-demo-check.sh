@@ -66,6 +66,14 @@ echo "$OUT" | grep -q "\[hull\] hull_dyn_sphere rest_hy=990 rest_sy=2480 sx=250 
 # sphere-rest parity since both carry a 0.5 vertical extent), centered drop
 # (bx=0 - the flat face-on-face landing holds the column), both asleep.
 echo "$OUT" | grep -q "\[hull\] hull_dyn_box rest_hy=990 rest_by=2480 bx=0 sleep=true ok=true" || { echo "FAIL: kind-24 hull-dyn-box stack witness failed"; exit 1; }
+# Kind-25 hull-vs-dynamic-capsule stack (the 3D-physics pivot W4 third wave,
+# COMPLETING hull-vs-all-dynamic-primitives): MEASURED hull rest 990 milli
+# (the kind-14 ground-rest parity), capsule rest 2980 milli (hull top ~1.99 +
+# the capsule's vertical extent half 0.5 + radius 0.5 - slop band; the kind-
+# 23/24 rest parities extended by the capsule's 1.0 vertical extent), centered
+# drop (cx=0 - the cap-bottom-on-flat-face landing holds the column), both
+# asleep.
+echo "$OUT" | grep -q "\[hull\] hull_dyn_capsule rest_hy=990 rest_cy=2980 cx=0 sleep=true ok=true" || { echo "FAIL: kind-25 hull-dyn-capsule stack witness failed"; exit 1; }
 # Determinism teeth: element-wise double-run identity + snapshot replay.
 echo "$OUT" | grep -q "\[hull\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[hull\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
