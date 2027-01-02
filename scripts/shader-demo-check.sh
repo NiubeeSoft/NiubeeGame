@@ -35,10 +35,24 @@
 #     behavioral no-mutation anchor (framediff=0 redraw), and the DEFAULT-
 #     RESTORE neutrality anchor (restoring 0.25 / (0.2,0.4,0.6,1.0) reproduces
 #     the R252 uniform frame BYTE-IDENTICALLY - framediff=0);
+#   - R254 per-draw material slots (wave 1): hd_set_material_slot /
+#     hd_use_material_slot extend the parameterization to PER-DRAW granularity
+#     - the SD_SRC_MAT source self-declares the binding-6 MatU uniform (the
+#     prelude covers 0..5; the user pipeline's group 0 wraps the shared main
+#     layout whose binding 6 IS the per-draw-uploaded matub) and outputs the
+#     albedo factors directly: the GLOBAL-MODE control frame reads white
+#     (255,255,255 - the selector's -1 default keeps the pre-R254 path),
+#     slot0 delivers RED (255,0,0) + slot1 delivers BLUE (0,0,255) at all
+#     three quad probes (the framediff=1568 teeth), ONE composed frame carries
+#     red quad L AND blue quads M/R from TWO consecutive draw calls (the
+#     material-variety proof - the L-first order is required: a same-geometry
+#     redraw at equal depth fails the LESS depth test), and clearing the
+#     selector reproduces the control frame BYTE-IDENTICALLY (framediff=0 -
+#     the slot round-trip left nothing behind);
 #   - the BMP witnesses (/tmp/shader-demo-normal.bmp + the R251
-#     /tmp/shader-demo-vsdisp.bmp + the R252 /tmp/shader-demo-uniform.bmp)
-#     exist and are each BYTE-IDENTICAL across two independent process runs
-#     (artifact-level determinism).
+#     /tmp/shader-demo-vsdisp.bmp + the R252 /tmp/shader-demo-uniform.bmp +
+#     the R254 /tmp/shader-demo-matslot.bmp) exist and are each BYTE-IDENTICAL
+#     across two independent process runs (artifact-level determinism).
 # LEG STATUS (standing gaps, documented honestly): mac (Darwin) + linux are
 # the GPU legs; Windows has no offscreen readback path here (the win host is
 # windowed-only in this repo's check infrastructure) and wasip1 has no GPU -
@@ -115,6 +129,20 @@ for w in \
   "uniform setter framediff=1568" \
   "uniform setter no-mutation framediff=0" \
   "uniform setter restore framediff=0" \
+  "probe MA-L (46,48) rgb=(255,255,255) expect (255,255,255)" \
+  "probe MA-M (64,48) rgb=(255,255,255) expect (255,255,255)" \
+  "probe MA-R (81,48) rgb=(255,255,255) expect (255,255,255)" \
+  "probe MB-L (46,48) rgb=(255,0,0) expect (255,0,0)" \
+  "probe MB-M (64,48) rgb=(255,0,0) expect (255,0,0)" \
+  "probe MB-R (81,48) rgb=(255,0,0) expect (255,0,0)" \
+  "probe MC-L (46,48) rgb=(0,0,255) expect (0,0,255)" \
+  "probe MC-M (64,48) rgb=(0,0,255) expect (0,0,255)" \
+  "probe MC-R (81,48) rgb=(0,0,255) expect (0,0,255)" \
+  "material slot framediff=1568" \
+  "probe MD-L (46,48) rgb=(255,0,0) expect (255,0,0)" \
+  "probe MD-M (64,48) rgb=(0,0,255) expect (0,0,255)" \
+  "probe MD-R (81,48) rgb=(0,0,255) expect (0,0,255)" \
+  "material neutrality framediff=0" \
   "fallback framediff=0"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
@@ -145,6 +173,11 @@ if [ ! -f /tmp/shader-demo-uniform.bmp ]; then
   exit 1
 fi
 cp /tmp/shader-demo-uniform.bmp "$WORK/uniform1.bmp"
+if [ ! -f /tmp/shader-demo-matslot.bmp ]; then
+  echo "FAIL: R254 material-slot BMP witness missing"
+  exit 1
+fi
+cp /tmp/shader-demo-matslot.bmp "$WORK/matslot1.bmp"
 
 echo "== shader-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/shader-demo" > "$WORK/run2.log" 2>&1
@@ -166,6 +199,11 @@ fi
 cp /tmp/shader-demo-uniform.bmp "$WORK/uniform2.bmp"
 if ! cmp -s "$WORK/uniform1.bmp" "$WORK/uniform2.bmp"; then
   echo "FAIL: R252 uniform BMP differs across runs (non-deterministic artifact)"
+  exit 1
+fi
+cp /tmp/shader-demo-matslot.bmp "$WORK/matslot2.bmp"
+if ! cmp -s "$WORK/matslot1.bmp" "$WORK/matslot2.bmp"; then
+  echo "FAIL: R254 material-slot BMP differs across runs (non-deterministic artifact)"
   exit 1
 fi
 

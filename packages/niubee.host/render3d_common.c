@@ -922,6 +922,42 @@ static float g_3d_mat_occ_strength = 1.0f;
 // never reads it (grep-verified), so the upload-site value change (0.0 -> 1.0
 // default) is pixel-neutral for all pre-existing consumers.
 static float g_3d_mat_nrm_scale = 1.0f;
+// R254 (per-draw materials, wave 1): the MATERIAL SLOT TABLE - a fixed CPU-side
+// array of NH3D_MAT_SLOTS records, each a full 16-float MatU LAYOUT MIRROR (the
+// SAME field order the per-draw upload site writes: ar ag ab alpha | metallic
+// roughness occ_strength nrm_scale | camx camy camz pad3 | er eg eb unlit).
+// The table NEVER rides the GPU as a resource - the upload site copies the
+// selected record into its mu[16] local on the CPU side (zero bind-group /
+// resize-rebuild participation; the header's R254 section documents the
+// contract). DEFAULTS: every slot initializes to the MODULE-DEFAULT material
+// (white albedo / alpha 1 / metallic 0 / roughness 1 / occ 1 / nrm 1 / cam 0 /
+// zero emission / unlit off - the NH3D_MAT_*_DEF values), so an unwritten slot
+// is indistinguishable from the global default state by construction. The
+// camera fields are OVERWRITTEN per draw at the upload site in BOTH modes
+// (view-dependent, never material); occ/nrm/emission/unlit/alpha keep their
+// table values while a slot is selected (the documented shadowing semantics -
+// unset slot fields hold their table defaults). Naming note: the existing
+// "slot" vocabulary in this module means slot TEXTURES (MR/OCC/EMI/NRM) and
+// light slots; this family is exclusively "MATERIAL SLOT" (the FFI names carry
+// the full qualifier). Single-threaded-main assumption matches the lane.
+static float g_3d_mattab[NH3D_MAT_SLOTS][16] = {
+    // ar ag ab alpha | metallic roughness occ nrm | camx camy camz pad | er eg eb unlit
+    { 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f },
+    { 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f },
+    { 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f },
+    { 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f },
+    { 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f },
+    { 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f },
+    { 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f },
+    { 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }
+};
+// R254: the PER-DRAW material-slot SELECTOR (module state). DEFAULT -1 =
+// GLOBAL MODE - the upload site below takes the pre-R254 module-global path
+// BYTE-IDENTICALLY (no existing source triggers the slot path; the neutrality
+// mechanism is structural: the branch condition is false by default). >= 0
+// selects the named table record (sticky until replaced or cleared - the
+// knob-persistence precedent). Validated at nh3d_use_material_slot.
+static int g_3d_mat_slot_use = -1;
 // Arc C part 11: the SLOT-TEXTURE handles (MR/OCC/EMI). Each kind carries a
 // user-set RGBA8Unorm texture + view (NULL until set) and falls back to the
 // module-owned 1x1 WHITE default (g_3d_slot_white_view - created EAGERLY by
@@ -1910,6 +1946,23 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     // by the transparent variant's fs_mesh_alpha - probe-measured rename
     // neutrality framediff=0 with a dirty field).
     float mu[16];
+    // R254 (per-draw materials, wave 1): the MATERIAL SLOT branch - when the
+    // selector names a table record, the per-draw upload takes the RECORD's
+    // contents instead of the module-global state (the header's R254 section
+    // documents the shadowing semantics: the slot shadows the full MatU
+    // vocabulary except camera, which stays PER-DRAW below in BOTH modes). The
+    // DEFAULT selector (-1) takes the ELSE path BELOW - the pre-R254 module-
+    // global assignments BYTE-IDENTICALLY (the neutrality mechanism: the
+    // branch condition is false by construction for every existing source).
+    if (g_3d_mat_slot_use >= 0) {
+        memcpy(mu, g_3d_mattab[g_3d_mat_slot_use], 64u);
+        // Camera stays per-draw in slot mode too (view-dependent, never
+        // material - the same values the global path would carry).
+        mu[8] = mcam[0];
+        mu[9] = mcam[1];
+        mu[10] = mcam[2];
+        mu[11] = 0.0f;
+    } else {
     mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
     // Arc C part 12: mu[7] (@28, the former pad2) now carries the NRM SCALE
     // factor (DEFAULT 1.0 - every stage EXCEPT fs_mesh_pbr_tbn declares pad2
@@ -1918,6 +1971,7 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = g_3d_mat_nrm_scale;
     mu[8] = mcam[0];          mu[9] = mcam[1];          mu[10] = mcam[2];         mu[11] = 0.0f;
     mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    }
     wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     if (clear_first) {
         // fs_comp computes scene*(gi_amb+light_intensity) + light_rgb, so a
@@ -5408,6 +5462,53 @@ int nh3d_set_material(const Nh3dHost *h, float ar, float ag, float ab,
     g_3d_mat_alb[2] = ab;
     g_3d_mat_m = metallic;
     g_3d_mat_r = roughness;
+    return 0;
+}
+
+// ---- R254 (per-draw materials, wave 1): the MATERIAL SLOT family -------------
+// See render3d_common.h's R254 section for the FULL contract record (the slot
+// table + selector design, the shadowing semantics, the wave-1 deferrals:
+// per-draw textures / alpha / the tan+uv1 dedicated entries). The five written
+// fields mirror nh3d_set_material's vocabulary and DOMAIN contract EXACTLY
+// (albedo ANY-finite pass-through; metallic/roughness ANY-finite shader-
+// clamped - the same documented deviation class); the other eleven MatU fields
+// of a slot keep their TABLE DEFAULTS (an unwritten slot is indistinguishable
+// from the global default state by construction).
+
+int nh3d_set_material_slot(const Nh3dHost *h, int slot, float ar, float ag, float ab,
+                           float metallic, float roughness) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (the
+    // nh3d_set_material convention: a refusal leaves the table byte-identical
+    // and touches no resource). WHOLE-CALL validation: ANY non-finite field or
+    // an out-of-range slot refuses the whole call with NO partial mutation (a
+    // slot never half-writes - the nh3d_set_material_emission triplet form).
+    // Slot range: 0-BASED within [0, NH3D_MAT_SLOTS); -1 is NOT a valid WRITE
+    // target (it is the selector's GLOBAL-MODE value only - writing it would
+    // conflate the two vocabularies). Returns 0 on success, 1 on refusal.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (slot < 0 || slot >= NH3D_MAT_SLOTS) return 1;
+    if (!isfinite(ar) || !isfinite(ag) || !isfinite(ab)) return 1;
+    if (!isfinite(metallic) || !isfinite(roughness)) return 1;
+    float *s = g_3d_mattab[slot];
+    s[0] = ar;
+    s[1] = ag;
+    s[2] = ab;
+    s[4] = metallic;
+    s[5] = roughness;
+    return 0;
+}
+
+int nh3d_use_material_slot(const Nh3dHost *h, int slot) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (the
+    // nh3d_set_material_pbr knob convention). The selector takes the slot
+    // range PLUS the -1 clear value (global mode - the DEFAULT). Sticky until
+    // replaced or cleared (the PBR/PCF/MRT/user knob-persistence precedent);
+    // NO invalidation clear (consumption, not contents - the R103/R104
+    // rationale: the upload reads the selector fresh per draw). Returns 0 on
+    // success, 1 on refusal.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (slot != -1 && (slot < 0 || slot >= NH3D_MAT_SLOTS)) return 1;
+    g_3d_mat_slot_use = slot;
     return 0;
 }
 

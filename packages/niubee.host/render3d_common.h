@@ -1415,6 +1415,16 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
 #define NH3D_MAT_METALLIC_DEF 0.0f
 #define NH3D_MAT_ROUGHNESS_DEF 1.0f
 
+// R254 (per-draw materials, wave 1): the MATERIAL SLOT TABLE capacity. A fixed
+// CPU-side table of NH3D_MAT_SLOTS material records (each a full 16-float MatU
+// mirror - the SAME layout the per-draw upload writes); a draw whose SELECTOR
+// names a slot uploads that record instead of the module-global state. Fixed
+// capacity = no GPU resource, no bind-group change, no resize-rebuild
+// participation (the table never rides the GPU until a draw reads it on the
+// CPU side). Slot indices are 0-BASED; the selector's -1 value means GLOBAL
+// MODE (the default - byte-identical to the pre-R254 behavior).
+#define NH3D_MAT_SLOTS 8
+
 /// Round 107: configure the GPU-lane MATERIAL parameters (module state;
 /// DEFAULTS above - byte-identical for consumers that never call this).
 /// Consumed by the PBR pipeline variant ONLY (knob OFF = invisible). ARGB
@@ -3308,6 +3318,70 @@ int nh3d_set_user_uniform_seed(const Nh3dHost *h, float seed);
 /// prefer the hd_set_user_uniform_tint wrapper. Returns 0 on success, 1 on
 /// refusal. Single-threaded-main assumption matches the lane.
 int nh3d_set_user_uniform_tint(const Nh3dHost *h, float tr, float tg, float tb, float ta);
+
+// ---- R254 (per-draw materials, wave 1): the MATERIAL SLOT family -------------
+// The parameterization loop's per-draw extension: the R134/R252/R253 story
+// uploads module-GLOBAL material state per draw; this wave adds a fixed
+// CPU-side slot TABLE (NH3D_MAT_SLOTS records) + a per-draw SELECTOR, so
+// consecutive draws can carry DIFFERENT materials (material variety within one
+// scene). The upload site (nh3d_draw_mesh_slot's unconditional MatU write) is
+// the single branch point: selector -1 (DEFAULT) = the module-global path
+// BYTE-IDENTICAL to the pre-R254 behavior; selector >= 0 = the named table
+// record shadows the global material fields for that draw. CAMERA stays
+// PER-DRAW in both modes (view-dependent, never material). TEXTURE bindings
+// stay MODULE-GLOBAL in wave 1 (per-draw textures would need bind-group
+// rebuilds - documented deferral); per-draw ALPHA defers too (it drives the
+// transparent-pipeline SELECTION rule at :1872, which reads the global state -
+// composing it with slots needs a selection-rule decision). The slot applies
+// to EVERY mesh of one draw-list call (the selector is per-CALL granularity;
+// callers needing per-MESH granularity issue nmesh=1 calls - the demo3d /
+// shader-demo pattern). The tan-NRM and uv1-PBR dedicated entries keep their
+// own uploads (wave-1 scope: the main lane only - documented deferral).
+// CONSUMPTION: every main-lane variant that reads the shared g_3d_matub
+// buffer (default Lambert fs_mesh, alpha, PBR, MRT, cascade, user) observes
+// the slot contents - the upload is shared, the branch is upstream of all of
+// them.
+
+/// R254 (per-draw materials, wave 1): write ONE MATERIAL SLOT of the fixed
+/// CPU-side table (DEFAULT: every slot holds the module-default material -
+/// white albedo / alpha 1 / metallic 0 / roughness 1 / occ 1 / nrm 1 / zero
+/// emission / unlit off - byte-identical to the global defaults until written).
+/// The five WRITTEN fields mirror nh3d_set_material's vocabulary EXACTLY
+/// (albedo triplet + metallic + roughness; the same DOMAIN contract: albedo
+/// ANY finite pass-through, metallic/roughness ANY finite shader-clamped); the
+/// OTHER eleven MatU fields of the slot KEEP their table defaults (a slot
+/// write NEVER partially mutates - whole-call validation: ANY non-finite
+/// component or an out-of-range slot refuses the WHOLE call with NO mutation).
+/// SEMANTICS: ORDER-INDEPENDENT (writes the table, works BEFORE any draw);
+/// PERSISTENT (slots survive everything except a later write to the same
+/// index); consumed ONLY while the SELECTOR names this slot (nh3d_use_
+/// material_slot) - inert otherwise. FAIL-CLOSED: NULL host/device/queue,
+/// slot outside [0, NH3D_MAT_SLOTS), or non-finite field -> rc 1. NEUTRALITY:
+/// consumers that never call this keep the global-material path byte-
+/// identically; the table is CPU-side only (no GPU resource until a selected
+/// draw uploads it). REQUIRES cap bit0 (the draw path); prefer the
+/// hd_set_material_slot wrapper. Returns 0 on success, 1 on refusal. Single-
+/// threaded-main assumption matches the lane.
+int nh3d_set_material_slot(const Nh3dHost *h, int slot, float ar, float ag, float ab,
+                           float metallic, float roughness);
+
+/// R254 (per-draw materials, wave 1): set the PER-DRAW material-slot SELECTOR
+/// (module state; DEFAULT -1 = GLOBAL MODE - the per-draw upload reads the
+/// module-global material state BYTE-IDENTICALLY to the pre-R254 behavior).
+/// slot >= 0: the NEXT-and-every subsequent main-lane draw uploads the named
+/// table record instead of the global state (STICKY until replaced or cleared
+/// - the knob-persistence precedent: PBR/PCF/MRT/user are sticky opt-ins);
+/// slot == -1: clear back to global mode. The selector SHADOWS the global
+/// material fields while active (the global setters still write their state -
+/// it resurfaces when the selector clears; a shadowing witness pins this).
+/// Validation: slot == -1 or slot in [0, NH3D_MAT_SLOTS); anything else
+/// refuses closed with NO mutation. FAIL-CLOSED: NULL host/device/queue or an
+/// invalid slot -> rc 1. NEUTRALITY: the default -1 keeps every existing draw
+/// byte-identical; no existing source triggers the slot path (grep-verified).
+/// REQUIRES cap bit0 (the draw path); prefer the hd_use_material_slot wrapper.
+/// Returns 0 on success, 1 on refusal. Single-threaded-main assumption matches
+/// the lane.
+int nh3d_use_material_slot(const Nh3dHost *h, int slot);
 
 // ---- Arc C deepening: multiple render targets (MRT) --------------------------
 // The shader arc's documented gap item 3 closed ("MRT: single BGRA8Unorm target

@@ -2288,6 +2288,63 @@ int nh3d_set_user_uniform_tint_3d(float tr, float tg, float tb, float ta) {
     return nh3d_set_user_uniform_tint(&h, tr, tg, tb, ta);
 }
 
+// ---- R254 (per-draw materials, wave 1): the MATERIAL SLOT family -------------
+// Same g_ctx fill shape as the R96-R112 wrappers above (FIELD-NAME NOTE, the
+// round-102 lesson - THE Windows build failure of that round was a fog wrapper
+// copying the Linux context's ow/oh field names): this host's context carries
+// the client-area size as client_w/client_h (uint32_t, NO cast - verified
+// against THIS file's NHCtx struct); the mac/linux contexts use ow/oh instead
+// and their copies reflect that. ADDITIVE ONLY - no existing symbol changes.
+// The sign-off contracts live in render3d_common.h's R254 section. Pattern-
+// verified against this file's own wrappers (no windows toolchain on the
+// verification machine - standing gap).
+
+/// R254: write ONE material slot of the fixed CPU-side table (DEFAULT: every
+/// slot holds the module-default material - byte-identical to the global
+/// defaults until written). The five written fields mirror nh3d_set_material's
+/// vocabulary and DOMAIN contract EXACTLY; the other eleven MatU fields keep
+/// their table defaults. WHOLE-CALL validation: ANY non-finite field or an
+/// out-of-range slot refuses the whole call with NO partial mutation. FAIL-
+/// CLOSED: unready host, slot outside [0, NH3D_MAT_SLOTS), or non-finite field
+/// -> rc 1 with NO state mutation. Returns 0 on success, 1 on refusal.
+int nh3d_set_material_slot_3d(int slot, float ar, float ag, float ab,
+                              float metallic, float roughness) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_material_slot(&h, slot, ar, ag, ab, metallic, roughness);
+}
+
+/// R254: set the PER-DRAW material-slot SELECTOR (module state; DEFAULT -1 =
+/// GLOBAL MODE - the per-draw upload reads the module-global material state
+/// byte-identically). slot >= 0 selects the named table record (STICKY until
+/// replaced or cleared - the knob-persistence precedent); slot == -1 clears
+/// back to global mode. Validation: slot == -1 or [0, NH3D_MAT_SLOTS);
+/// anything else refuses closed with NO mutation. FAIL-CLOSED: unready host or
+/// invalid slot -> rc 1. Returns 0 on success, 1 on refusal.
+int nh3d_use_material_slot_3d(int slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_use_material_slot(&h, slot);
+}
+
 // ---- Arc C MRT deepening: multiple render targets ---------------------------
 // Same g_ctx fill shape as the R96-R112 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson - THE Windows build failure of that round was a fog wrapper

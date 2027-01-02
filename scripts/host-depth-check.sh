@@ -2962,6 +2962,14 @@ extern int nh3d_use_user_shader_3d(int enabled);
 // per-host wrapper chain). Hand-declared like every other host extern here.
 extern int nh3d_set_user_uniform_seed_3d(float seed);
 extern int nh3d_set_user_uniform_tint_3d(float tr, float tg, float tb, float ta);
+// R254 per-draw material slots (wave 1): the slot-table setter + the per-draw
+// selector (the U10 section drives them end-to-end through the per-host
+// wrapper chain). Hand-declared like every other host extern here (the R253
+// sixth-site trap: a missing declaration fails the FIRST compile with implicit-
+// declaration errors - both symbols MUST be listed here).
+extern int nh3d_set_material_slot_3d(int slot, float ar, float ag, float ab,
+                                     float metallic, float roughness);
+extern int nh3d_use_material_slot_3d(int slot);
 // Arc C MRT deepening: the two-target knob + the auxiliary-target readback
 // (COUNT form: bytes written >0, or 0 = refusal/failure). Hand-declared like
 // every other host extern in this harness (no header include).
@@ -7454,6 +7462,231 @@ int main(int argc, char **argv) {
     // Terminal hygiene (the U6/U7/U8 end state EXACTLY - V sees no drift).
     CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U9 terminal re-set rc");
     CHECK(nh3d_use_user_shader_3d(0) == 0, "U9 disable rc");
+
+    // U10. R254 (per-draw materials, wave 1): the MATERIAL SLOT table + the
+    // per-draw SELECTOR. The slot family extends the R134/R252/R253
+    // parameterization story from module-GLOBAL state to PER-DRAW granularity:
+    // nh3d_set_material_slot_3d writes one of NH3D_MAT_SLOTS (= 8) fixed
+    // CPU-side table records; nh3d_use_material_slot_3d selects the record the
+    // per-draw MatU upload takes instead of the module-global state (the
+    // single branch point: nh3d_draw_mesh_slot's unconditional upload). The
+    // DEFAULT selector (-1) keeps the pre-R254 global path BYTE-IDENTICALLY
+    // (the neutrality mechanism is structural: the branch condition is false
+    // by construction). WITNESS SOURCE NOTE: uWgslMat DECLARES the MatU struct
+    // + the binding-6 uniform ITSELF - the shared kUserShaderPrelude covers
+    // bindings 0..5 ONLY, but the user pipeline's group 0 wraps the SHARED
+    // main layout (g_3d_main_blay) whose binding 6 IS the per-draw-uploaded
+    // matub, so a self-declared binding-6 uniform validates + binds with ZERO
+    // engine-side WGSL/gate machinery (the pure-WGSL consumption pattern the
+    // R254 header section documents). The oracle is the albedo factors
+    // THEMSELVES (vec4f(matu.ar, matu.ag, matu.ab, 1.0) - no lighting, no
+    // atlas texel, closed-form EXACT under the on-axis qvp camera). The
+    // source mentions NEITHER gate marker (vs_user/userv) -> the single-group
+    // path. Sub-witnesses:
+    //   U10a GLOBAL-MODE control (selector untouched = -1; the global material
+    //       state is T4's terminal DEFAULTS -> the frame is WHITE exactly) +
+    //       the slot setup (slot0 = red, slot1 = blue) + the error-counter
+    //       gate sanity.
+    //   U10b SLOT DELIVERY: selector 0 -> RED exactly; selector 1 -> BLUE
+    //       exactly (the same geometry/camera/light - the ONLY variable is the
+    //       selector; the framediff between the two frames is the teeth).
+    //   U10c SHADOWING + RESURFACE: the global setter still writes while a
+    //       slot is active (the slot SHADOWS it - the frame stays red);
+    //       clearing the selector RESURFACES the global state (green exactly).
+    //   U10d REFUSAL battery + behavioral no-mutation: slot -1 / slot 8 /
+    //       NaN-albedo / inf-metallic slot writes refuse closed; selector -2 /
+    //       selector 8 refuse closed; the post-refusal redraw reproduces the
+    //       U10b red frame BYTE-IDENTICALLY (the refusals touched nothing -
+    //       whole-call validation left slot0 = red AND the selector = -1).
+    //   U10e NEUTRALITY (the slot round-trip leaves the global path untouched):
+    //       restore T4's terminal defaults + capture D1 (white exactly); run a
+    //       FULL slot cycle (0 -> 1 -> -1) + capture D2; D2 == D1 BYTE-
+    //       IDENTICALLY (framediff=0) AND D1 == U10a's control (nothing
+    //       drifted across the whole section).
+    //   U10f METALLIC/ROUGHNESS delivery: the setter's remaining two written
+    //       fields (uWgslMatMR reads them directly; slot2 = metallic 0.75 /
+    //       roughness 0.25 -> R=191 / G=64 EXACTLY - closes the five-field
+    //       write surface so a partial-write mutant fires here).
+    // Terminal hygiene: the U6-U9 end state EXACTLY + the selector back to
+    // its -1 default + the global material state back to T4's terminal values
+    // (V sees no drift).
+    static const char uWgslMat[] =
+        "struct MatU {\n"
+        "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+        "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+        "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+        "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+        "};\n"
+        "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(matu.ar, matu.ag, matu.ab, 1.0);\n"
+        "}\n";
+    // U10a. Slot setup + GLOBAL-MODE control (the selector is NEVER set before
+    // this draw - the -1 default carries it; T4's terminal restore left the
+    // global material state at the documented defaults).
+    CHECK(nh3d_set_material_slot_3d(0, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f) == 0, "U10a slot0 red set rc");
+    CHECK(nh3d_set_material_slot_3d(1, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f) == 0, "U10a slot1 blue set rc");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMat, strlen(uWgslMat)) == 0, "U10a set rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "U10a enable rc");
+    int ugen10 = nh3d_error_gen();
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U10a control draw rc");
+    CHECK(nh_composite() == 0, "U10a control composite");
+    static uint8_t uuctl[W * H * 4];
+    CHECK(nh_copy_pixels(uuctl, (size_t)(W * H * 4)) == 0, "U10a control copy");
+    CHECK(UPXC(uuctl, 32, 32, 0) == 255 && UPXC(uuctl, 32, 32, 1) == 255 &&
+          UPXC(uuctl, 32, 32, 2) == 255 && UPXC(uuctl, 32, 32, 3) == 255,
+          "U10a global-mode control oracle EXACT (255,255,255,255 - default white albedo; selector untouched)");
+    CHECK(nh3d_error_gen() == ugen10, "U10a error counter UNCHANGED (clean creation+draw - gate sanity)");
+    // U10b. SLOT DELIVERY (the per-draw granularity made visible: the SAME
+    // geometry/camera/light, the ONLY variable is the selector).
+    CHECK(nh3d_use_material_slot_3d(0) == 0, "U10b use slot0 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U10b draw rc");
+    CHECK(nh_composite() == 0, "U10b composite");
+    static uint8_t uurea[W * H * 4];
+    CHECK(nh_copy_pixels(uurea, (size_t)(W * H * 4)) == 0, "U10b copy");
+    CHECK(UPXC(uurea, 32, 32, 0) == 0 && UPXC(uurea, 32, 32, 1) == 0 &&
+          UPXC(uurea, 32, 32, 2) == 255 && UPXC(uurea, 32, 32, 3) == 255,
+          "U10b slot0 delivery oracle EXACT (R=255 - the red albedo from the table)");
+    CHECK(nh3d_use_material_slot_3d(1) == 0, "U10b use slot1 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U10b draw2 rc");
+    CHECK(nh_composite() == 0, "U10b composite2");
+    static uint8_t uublu[W * H * 4];
+    CHECK(nh_copy_pixels(uublu, (size_t)(W * H * 4)) == 0, "U10b copy2");
+    CHECK(UPXC(uublu, 32, 32, 0) == 255 && UPXC(uublu, 32, 32, 1) == 0 &&
+          UPXC(uublu, 32, 32, 2) == 0 && UPXC(uublu, 32, 32, 3) == 255,
+          "U10b slot1 delivery oracle EXACT (B=255 - the blue albedo from the table)");
+    {
+        int ud10b = 0;
+        for (int k = 0; k < sizeof(uurea); k++) { if (uurea[k] != uublu[k]) ud10b++; }
+        printf("[hdcheck] U10b slot0-vs-slot1 framediff=%d\n", ud10b);
+        CHECK(ud10b > 0, "U10b slot frames DIFFER (teeth - the selector steers the upload)");
+    }
+    // U10c. SHADOWING + RESURFACE (the documented semantics: the global
+    // setters still write their state while a slot is active - shadowed; the
+    // state resurfaces when the selector clears).
+    CHECK(nh3d_set_material_3d(0.0f, 1.0f, 0.0f, 0.0f, 1.0f) == 0, "U10c global green set rc");
+    CHECK(nh3d_use_material_slot_3d(0) == 0, "U10c re-use slot0 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U10c shadowed draw rc");
+    CHECK(nh_composite() == 0, "U10c shadowed composite");
+    static uint8_t uushd[W * H * 4];
+    CHECK(nh_copy_pixels(uushd, (size_t)(W * H * 4)) == 0, "U10c shadowed copy");
+    {
+        int ud10c = 0;
+        for (int k = 0; k < sizeof(uurea); k++) { if (uurea[k] != uushd[k]) ud10c++; }
+        printf("[hdcheck] U10c shadowed-vs-U10b-red framediff=%d\n", ud10c);
+        CHECK(ud10c == 0, "U10c slot0 SHADOWS the green global (frame stays red byte-identically)");
+    }
+    CHECK(nh3d_use_material_slot_3d(-1) == 0, "U10c clear rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U10c resurface draw rc");
+    CHECK(nh_composite() == 0, "U10c resurface composite");
+    static uint8_t uugrn[W * H * 4];
+    CHECK(nh_copy_pixels(uugrn, (size_t)(W * H * 4)) == 0, "U10c resurface copy");
+    CHECK(UPXC(uugrn, 32, 32, 0) == 0 && UPXC(uugrn, 32, 32, 1) == 255 &&
+          UPXC(uugrn, 32, 32, 2) == 0 && UPXC(uugrn, 32, 32, 3) == 255,
+          "U10c resurface oracle EXACT (G=255 - the green global resurfaced)");
+    {
+        int ud10cr = 0;
+        for (int k = 0; k < sizeof(uurea); k++) { if (uurea[k] != uugrn[k]) ud10cr++; }
+        printf("[hdcheck] U10c red-vs-green framediff=%d\n", ud10cr);
+        CHECK(ud10cr > 0, "U10c shadowed-vs-resurface frames DIFFER (teeth)");
+    }
+    // U10d. REFUSAL battery (fail-closed + behavioral no-mutation). State at
+    // entry: selector -1, slot0 = red, slot1 = blue, global = green.
+    CHECK(nh3d_set_material_slot_3d(-1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f) == 1, "U10d slot -1 write refused");
+    CHECK(nh3d_set_material_slot_3d(8, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f) == 1, "U10d slot 8 refused");
+    CHECK(nh3d_set_material_slot_3d(0, NAN, 0.0f, 0.0f, 0.0f, 1.0f) == 1, "U10d NaN albedo refused");
+    CHECK(nh3d_set_material_slot_3d(0, 1.0f, 0.0f, 0.0f, INFINITY, 1.0f) == 1, "U10d inf metallic refused");
+    CHECK(nh3d_use_material_slot_3d(-2) == 1, "U10d selector -2 refused");
+    CHECK(nh3d_use_material_slot_3d(8) == 1, "U10d selector 8 refused");
+    // Behavioral no-mutation: the refusals touched NOTHING -> re-selecting
+    // slot0 reproduces the U10b red frame BYTE-IDENTICALLY (the NaN/inf slot0
+    // writes left slot0 = red - whole-call validation, no partial mutation -
+    // AND the rejected selector calls left it at -1).
+    CHECK(nh3d_use_material_slot_3d(0) == 0, "U10d post-refusal use slot0 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U10d post-refusal draw rc");
+    CHECK(nh_composite() == 0, "U10d post-refusal composite");
+    static uint8_t uunm[W * H * 4];
+    CHECK(nh_copy_pixels(uunm, (size_t)(W * H * 4)) == 0, "U10d post-refusal copy");
+    {
+        int ud10d = 0;
+        for (int k = 0; k < sizeof(uurea); k++) { if (uurea[k] != uunm[k]) ud10d++; }
+        printf("[hdcheck] U10d post-refusal-vs-U10b-red framediff=%d\n", ud10d);
+        CHECK(ud10d == 0, "U10d refused calls left the state BYTE-IDENTICAL to U10b (no-mutation)");
+    }
+    // U10e. NEUTRALITY (the slot round-trip leaves the global path untouched).
+    // Restore T4's terminal defaults + capture D1 (white exactly - the same
+    // state U10a's control saw); then a FULL slot cycle (0 -> 1 -> -1) +
+    // capture D2; D2 == D1 == U10a's control BYTE-IDENTICALLY.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "U10e restore defaults rc");
+    CHECK(nh3d_use_material_slot_3d(-1) == 0, "U10e clear rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U10e D1 draw rc");
+    CHECK(nh_composite() == 0, "U10e D1 composite");
+    static uint8_t uud1[W * H * 4];
+    CHECK(nh_copy_pixels(uud1, (size_t)(W * H * 4)) == 0, "U10e D1 copy");
+    CHECK(UPXC(uud1, 32, 32, 0) == 255 && UPXC(uud1, 32, 32, 1) == 255 &&
+          UPXC(uud1, 32, 32, 2) == 255 && UPXC(uud1, 32, 32, 3) == 255,
+          "U10e D1 oracle EXACT (255,255,255,255 - defaults restored, selector clear)");
+    CHECK(nh3d_use_material_slot_3d(0) == 0, "U10e cycle use slot0 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U10e cycle draw0 rc");
+    CHECK(nh3d_use_material_slot_3d(1) == 0, "U10e cycle use slot1 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U10e cycle draw1 rc");
+    CHECK(nh3d_use_material_slot_3d(-1) == 0, "U10e cycle clear rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U10e D2 draw rc");
+    CHECK(nh_composite() == 0, "U10e D2 composite");
+    static uint8_t uud2[W * H * 4];
+    CHECK(nh_copy_pixels(uud2, (size_t)(W * H * 4)) == 0, "U10e D2 copy");
+    {
+        int ud10e1 = 0;
+        int ud10e2 = 0;
+        for (int k = 0; k < sizeof(uud1); k++) { if (uud1[k] != uud2[k]) ud10e1++; }
+        for (int k = 0; k < sizeof(uuctl); k++) { if (uuctl[k] != uud1[k]) ud10e2++; }
+        printf("[hdcheck] U10e D2-vs-D1 framediff=%d\n", ud10e1);
+        printf("[hdcheck] U10e D1-vs-U10a-control framediff=%d\n", ud10e2);
+        CHECK(ud10e1 == 0, "U10e slot cycle left the global path BYTE-IDENTICAL (D2 == D1)");
+        CHECK(ud10e2 == 0, "U10e D1 == U10a control BYTE-IDENTICALLY (nothing drifted across the section)");
+    }
+    // U10f. METALLIC/ROUGHNESS delivery (the setter's REMAINING two written
+    // fields - U10a-U10e's albedo-direct oracle covers ar/ag/ab only; this
+    // sub-witness closes the whole five-field write surface, so a partial-
+    // write mutant that skips metallic/roughness FIRES here). Source reads
+    // vec4f(matu.metallic, matu.roughness, 0.0, 1.0): slot2 = (white albedo,
+    // metallic 0.75, roughness 0.25) -> R = 0.75*255 = 191.25 -> 191 + G =
+    // 0.25*255 = 63.75 -> 64 (both pinned by the standing U8a/U9a witnesses'
+    // rounding behavior - NO .5 boundary; the BGRA8Unorm store normalizes at
+    // write, NO pre-scaling - the UNORM finding). The slot's albedo stays
+    // white (the table default for the unwritten fields - the shadowing
+    // semantics made visible: B = 0 from the SOURCE's constant, not the
+    // albedo).
+    static const char uWgslMatMR[] =
+        "struct MatU {\n"
+        "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+        "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+        "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+        "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+        "};\n"
+        "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(matu.metallic, matu.roughness, 0.0, 1.0);\n"
+        "}\n";
+    CHECK(nh3d_set_material_slot_3d(2, 1.0f, 1.0f, 1.0f, 0.75f, 0.25f) == 0, "U10f slot2 MR set rc");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMatMR, strlen(uWgslMatMR)) == 0, "U10f set rc");
+    CHECK(nh3d_use_material_slot_3d(2) == 0, "U10f use slot2 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U10f draw rc");
+    CHECK(nh_composite() == 0, "U10f composite");
+    static uint8_t uumr[W * H * 4];
+    CHECK(nh_copy_pixels(uumr, (size_t)(W * H * 4)) == 0, "U10f copy");
+    CHECK(UPXC(uumr, 32, 32, 0) == 0 && UPXC(uumr, 32, 32, 1) == 64 &&
+          UPXC(uumr, 32, 32, 2) == 191 && UPXC(uumr, 32, 32, 3) == 255,
+          "U10f MR delivery oracle EXACT (R=191 metallic 0.75, G=64 roughness 0.25 - the full five-field write surface)");
+    // Terminal hygiene (the U6-U9 end state EXACTLY + the selector's -1
+    // default + T4's terminal material values - V sees no drift). The
+    // selector CLEAR is load-bearing: U10f selected slot2 and an uncleared
+    // selector would shadow EVERY downstream section's global material state
+    // (the first post-change run's 82-failure pattern - MA/MB/ST/SA/BU/V3 -
+    // witnessed exactly this class; the clear restores the -1 default).
+    CHECK(nh3d_use_material_slot_3d(-1) == 0, "U10 terminal clear rc");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U10 terminal re-set rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "U10 disable rc");
 
     // V. Arc C MRT deepening: multiple render targets. Runs LAST (R101-R117
     // neutrality convention). The shader arc's documented gap item 3 closed:

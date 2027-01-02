@@ -23,6 +23,18 @@ namespace shader.demo
 // the fixed-step clock (1/64 per draw) + pinned defaults, with the
 // determinism riding the documented re-registration clock reset.
 //
+// R254 per-draw material slots (wave 1): hd_set_material_slot /
+// hd_use_material_slot extend the parameterization story from module-GLOBAL
+// state to PER-DRAW granularity - the SD_SRC_MAT source self-declares the
+// binding-6 MatU uniform (the prelude covers 0..5; the user pipeline's group 0
+// wraps the shared main layout whose binding 6 IS the per-draw-uploaded matub)
+// and outputs the albedo factors directly, so the slot table's delivery is
+// exactly observable: a global-mode control frame (white), two slot frames
+// (red/blue - the framediff teeth), ONE mixed-material frame (red quad L +
+// blue quads M/R via consecutive draw calls - the material-variety proof),
+// and a neutrality anchor (clearing the selector reproduces the control frame
+// byte-identically). The BMP witness pins the mixed frame across runs.
+//
 // Conventions exercised (render3d_common.h's Arc C section documents them):
 // the fixed prelude supplies vs_mesh + the six-binding table; the user source
 // supplies @fragment fn fs_user(i: VsOut) -> @location(0) vec4f; the stride-32
@@ -88,6 +100,21 @@ const SD_SRC_BADVS: str = "@vertex fn vs_user(i: VsIn) -> VsOut { var o: VsOut; 
 // the three submesh draws read time 0 / 1/64 / 2/64 -> R = 0 / 4 / 8 (the
 // UNORM rounding of 3.98/7.97 - all deterministic).
 const SD_SRC_UNI: str = "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(userv.time, userv.seed, userv.tint.r, 1.0); }"
+
+// R254 per-draw material slot source (wave 1): reads the MatU uniform that the
+// per-draw upload site writes - the SAME 64B buffer every main-lane variant
+// binds at group-0 binding 6. The shared prelude covers bindings 0..5 ONLY, so
+// the source DECLARES the MatU struct + the binding-6 uniform ITSELF (the user
+// pipeline's group 0 wraps the SHARED main layout - g_3d_main_blay - whose
+// binding 6 IS the per-draw-uploaded matub, so a self-declared binding-6
+// uniform validates + binds with ZERO engine-side WGSL/gate machinery; the
+// pure-WGSL consumption pattern the R254 header section documents). The output
+// is the albedo factors THEMSELVES (no lighting, no atlas texel - closed-form
+// EXACT under the on-axis camera), which makes the per-draw slot delivery
+// directly observable: each quad probe reads the selected table record's
+// albedo. The source mentions NEITHER gate marker (vs_user/userv) -> the
+// single-group path stays byte-identical. Deterministic: no clock, no RNG.
+const SD_SRC_MAT: str = "struct MatU { ar: f32, ag: f32, ab: f32, alpha: f32, metallic: f32, roughness: f32, occ_strength: f32, pad2: f32, camx: f32, camy: f32, camz: f32, pad3: f32, er: f32, eg: f32, eb: f32, unlit: f32, }; @group(0) @binding(6) var<uniform> matu: MatU; @fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(matu.ar, matu.ag, matu.ab, 1.0); }"
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     // Entry points cannot list extern host services in needs; provide them
@@ -677,6 +704,218 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
     dbg("shader-demo: fallback framediff=${fdfd}")
     if fdfd != 0u64 {
         dbg("shader-demo: fallback broken (vs_mesh not restored byte-identically)")
+        return 1u8
+    }
+
+    // ---- R254 per-draw material slots (wave 1): the slot-table delivery -----
+    // hd_set_material_slot / hd_use_material_slot extend the parameterization
+    // story from module-GLOBAL state to PER-DRAW granularity: the slot table
+    // holds fixed CPU-side material records; the selector names the record the
+    // per-draw MatU upload takes instead of the global state. Witnesses (all
+    // exact-byte via SD_SRC_MAT's albedo-direct oracle, all deterministic):
+    // (MA) GLOBAL-MODE control - the selector DEFAULTS to -1 and the global
+    // material state is the documented default (white albedo), so all three
+    // quad probes read (255,255,255) EXACTLY (the pre-R254 path, byte-neutral).
+    // (MB) SLOT DELIVERY (slot0 = red) - use_slot(0) -> all three probes
+    // (255,0,0) EXACTLY. (MC) slot1 = blue - use_slot(1) -> all three probes
+    // (0,0,255) EXACTLY; the framediff between the MB and MC frames is the
+    // teeth (an inert selector or a fixed-slot mutant would reproduce one
+    // frame twice). (MD) MATERIAL VARIETY IN ONE FRAME - TWO consecutive draw
+    // calls compose one frame from TWO materials: quad L alone under slot0
+    // (red, clear_first=1), then quads M+R under slot1 (blue, clear_first=0)
+    // -> the SAME frame carries red quad L AND blue quads M/R (the per-draw
+    // granularity made visible; probes MD-L red / MD-M + MD-R blue; the
+    // L-first order is REQUIRED - a same-geometry redraw at equal depth fails
+    // the LESS depth test). (ME) NEUTRALITY
+    // - use_slot(-1) restores the global path: the redraw reproduces the MA
+    // control frame BYTE-IDENTICALLY (framediff=0 - the slot round-trip left
+    // nothing behind). BMP witness: the MD mixed-material frame
+    // (/tmp/shader-demo-matslot.bmp), byte-identical across runs (the check
+    // script pins it).
+    if !niubee.host.hd_set_material_slot(0, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32) {
+        dbg("shader-demo: material slot0 set refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_slot(1, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32) {
+        dbg("shader-demo: material slot1 set refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_user_shader(SD_SRC_MAT) {
+        dbg("shader-demo: material source set refused")
+        return 1u8
+    }
+    // MA. GLOBAL-MODE control (the selector was NEVER set - the -1 default
+    // carries it; the global material state is the demo's untouched default).
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: material control draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: material control composite failed")
+        return 1u8
+    }
+    let wctl = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut wctl)
+    let wa0 = check_probe(wctl, npx, p0, 255u8, 255u8, 255u8, "MA-L")
+    let wa1 = check_probe(wctl, npx, p1, 255u8, 255u8, 255u8, "MA-M")
+    let wa2 = check_probe(wctl, npx, p2, 255u8, 255u8, 255u8, "MA-R")
+    if !wa0 || !wa1 || !wa2 {
+        return 1u8
+    }
+    // MB. SLOT DELIVERY (the per-draw granularity: the SAME geometry/camera/
+    // light, the ONLY variable is the selector).
+    if !niubee.host.hd_use_material_slot(0) {
+        dbg("shader-demo: material use slot0 refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: material slot0 draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: material slot0 composite failed")
+        return 1u8
+    }
+    let wrea = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut wrea)
+    let wb0 = check_probe(wrea, npx, p0, 0u8, 0u8, 255u8, "MB-L")
+    let wb1 = check_probe(wrea, npx, p1, 0u8, 0u8, 255u8, "MB-M")
+    let wb2 = check_probe(wrea, npx, p2, 0u8, 0u8, 255u8, "MB-R")
+    if !wb0 || !wb1 || !wb2 {
+        return 1u8
+    }
+    if !niubee.host.hd_use_material_slot(1) {
+        dbg("shader-demo: material use slot1 refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: material slot1 draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: material slot1 composite failed")
+        return 1u8
+    }
+    let wblu = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut wblu)
+    let wc0 = check_probe(wblu, npx, p0, 255u8, 0u8, 0u8, "MC-L")
+    let wc1 = check_probe(wblu, npx, p1, 255u8, 0u8, 0u8, "MC-M")
+    let wc2 = check_probe(wblu, npx, p2, 255u8, 0u8, 0u8, "MC-R")
+    if !wc0 || !wc1 || !wc2 {
+        return 1u8
+    }
+    // Teeth: the slot0 frame DIFFERS from the slot1 frame (an inert selector
+    // or a fixed-slot mutant would reproduce one frame twice).
+    let wmbdf = 0u64
+    let wmbi = 0u64
+    while wmbi < npx {
+        if wrea[wmbi] != wblu[wmbi] { wmbdf = wmbdf + 1u64 }
+        wmbi = wmbi + 1u64
+    }
+    dbg("shader-demo: material slot framediff=${wmbdf}")
+    if wmbdf == 0u64 {
+        dbg("shader-demo: material slot inert (selector not steering the upload?)")
+        return 1u8
+    }
+    // MD. MATERIAL VARIETY IN ONE FRAME: TWO consecutive draw calls compose
+    // one frame from TWO materials - quad L alone under slot0 (red,
+    // clear_first=1 establishes the frame + its depth), then quads M+R under
+    // slot1 (blue, clear_first=0 composes over it). ORDER NOTE: the L-first
+    // order is REQUIRED - a same-geometry redraw at EQUAL depth fails the
+    // depth test (LESS comparison), so the blue full-scene pass must NOT
+    // precede the red L pass; drawing L first leaves M/R's pixels at the
+    // cleared depth (the second pass wins there) and L's pixels untouched by
+    // the second pass (different screen region). The per-draw granularity is
+    // the point: consecutive draw CALLS, different materials, one frame. The
+    // sub-ranges slice the standing stream (vo/vn/io/inn; the indices are
+    // 0-BASED RELATIVE to each sub-range per the standing contract).
+    let lvo = Vec.new<u64>()
+    lvo.push(vo[0])
+    let lvn = Vec.new<u64>()
+    lvn.push(vn[0])
+    let lio = Vec.new<u64>()
+    lio.push(io[0])
+    let lin = Vec.new<u64>()
+    lin.push(inn[0])
+    let mvo = Vec.new<u64>()
+    mvo.push(vo[1])
+    mvo.push(vo[2])
+    let mvn = Vec.new<u64>()
+    mvn.push(vn[1])
+    mvn.push(vn[2])
+    let mio = Vec.new<u64>()
+    mio.push(io[1])
+    mio.push(io[2])
+    let min = Vec.new<u64>()
+    min.push(inn[1])
+    min.push(inn[2])
+    if !niubee.host.hd_use_material_slot(0) {
+        dbg("shader-demo: material mixed use slot0 refused")
+        return 1u8
+    }
+    if !niubee.host.hd_draw_mesh_list(verts.view_of(), verts.len(), idx.view_of(), idx.len(), lvo.view_of(), lvn.view_of(), lio.view_of(), lin.view_of(), 1u64, vpv.view_of(), lv.view_of(), 0.25f32, 1) {
+        dbg("shader-demo: material mixed draw L refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_material_slot(1) {
+        dbg("shader-demo: material mixed use slot1 refused")
+        return 1u8
+    }
+    if !niubee.host.hd_draw_mesh_list(verts.view_of(), verts.len(), idx.view_of(), idx.len(), mvo.view_of(), mvn.view_of(), mio.view_of(), min.view_of(), 2u64, vpv.view_of(), lv.view_of(), 0.25f32, 0) {
+        dbg("shader-demo: material mixed draw MR refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: material mixed composite failed")
+        return 1u8
+    }
+    let wmix = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut wmix)
+    let wd0 = check_probe(wmix, npx, p0, 0u8, 0u8, 255u8, "MD-L")
+    let wd1 = check_probe(wmix, npx, p1, 255u8, 0u8, 0u8, "MD-M")
+    let wd2 = check_probe(wmix, npx, p2, 255u8, 0u8, 0u8, "MD-R")
+    if !wd0 || !wd1 || !wd2 {
+        return 1u8
+    }
+    // BMP witness (the mixed-material frame - the material-variety proof).
+    let fbm = niubee.runtime.fb_new(SD_W, SD_H)
+    let bmi = 0u64
+    while bmi < fbm.px.len() {
+        fbm.px[bmi] = wmix[bmi + 2u64]
+        fbm.px[bmi + 1u64] = wmix[bmi + 1u64]
+        fbm.px[bmi + 2u64] = wmix[bmi]
+        fbm.px[bmi + 3u64] = 255u8
+        bmi = bmi + 4u64
+    }
+    let mat_path = "/tmp/shader-demo-matslot.bmp"
+    std.sys.Fs.write(mat_path, niubee.runtime.fb_to_bmp(fbm))?
+    dbg("shader-demo: wrote ${mat_path}")
+    // ME. NEUTRALITY: clearing the selector restores the global path - the
+    // redraw reproduces the MA control frame BYTE-IDENTICALLY (the slot
+    // round-trip left nothing behind; the global default state is untouched).
+    if !niubee.host.hd_use_material_slot(-1) {
+        dbg("shader-demo: material clear refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: material restore draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: material restore composite failed")
+        return 1u8
+    }
+    let wneu = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut wneu)
+    let wmdf = 0u64
+    let wmdi = 0u64
+    while wmdi < npx {
+        if wctl[wmdi] != wneu[wmdi] { wmdf = wmdf + 1u64 }
+        wmdi = wmdi + 1u64
+    }
+    dbg("shader-demo: material neutrality framediff=${wmdf}")
+    if wmdf != 0u64 {
+        dbg("shader-demo: material neutrality broken (slot round-trip left drift)")
         return 1u8
     }
 

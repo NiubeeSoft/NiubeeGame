@@ -1277,6 +1277,69 @@ pub fn hd_set_user_uniform_tint(tr: f32, tg: f32, tb: f32, ta: f32) -> bool need
     hd_rc_ok(rc)
 }
 
+/// R254 (per-draw materials, wave 1): write ONE material slot of the fixed
+/// CPU-side table (DEFAULT: every slot holds the module-default material -
+/// byte-identical to the global defaults until written). The five written
+/// fields mirror hd_set_material's vocabulary and DOMAIN contract EXACTLY
+/// (albedo ANY-finite pass-through; metallic/roughness ANY-finite shader-
+/// clamped); the other eleven MatU fields of the slot KEEP their table
+/// defaults. SEMANTICS: ORDER-INDEPENDENT (writes the table, works BEFORE any
+/// draw); PERSISTENT (slots survive everything except a later write to the
+/// same index); consumed ONLY while the SELECTOR names this slot (the
+/// hd_use_material_slot wrapper) - inert otherwise. Refuses closed BEFORE
+/// crossing FFI unless the depth-testing capability bit is set (bit0 - the
+/// draw path; NO new cap bit), the local slot-range gate passes (0-BASED within
+/// [0, NH3D_MAT_SLOTS) = 8 - the C header's constant mirrored here; -1 is NOT
+/// a valid WRITE target, it is the selector's GLOBAL-MODE value only), AND the
+/// local finiteness gate passes on all five fields (the hd_set_material
+/// pattern - NaN fails every comparison, so the negated form rejects NaN AND
+/// +-inf closed; the AUTHORITATIVE numeric validation stays C-side as the
+/// single source of truth). WHOLE-CALL refusal: ANY bad field or slot leaves
+/// the table BYTE-IDENTICAL (no partial writes). FAIL-CLOSED: unready host or
+/// invalid input -> rc 1 maps to false with NO state mutation. NEUTRALITY:
+/// consumers that never call this keep the global-material path byte-
+/// identically. PRECONDITION: call AFTER host init + atlas upload (the
+/// capability gate probes). Returns true only for the documented success rc.
+pub fn hd_set_material_slot(slot: i32, ar: f32, ag: f32, ab: f32,
+                            metallic: f32, roughness: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    // Slot range: 0-BASED within the C header's NH3D_MAT_SLOTS (= 8, mirrored
+    // here - the constant lives in render3d_common.h; a mismatch would fail
+    // CLOSED at the C-side authoritative re-validation, never open).
+    if slot < 0 || slot > 7 { return false }
+    if !(ar >= -HD_MAT_FIN_MAX) || !(ar <= HD_MAT_FIN_MAX) { return false }
+    if !(ag >= -HD_MAT_FIN_MAX) || !(ag <= HD_MAT_FIN_MAX) { return false }
+    if !(ab >= -HD_MAT_FIN_MAX) || !(ab <= HD_MAT_FIN_MAX) { return false }
+    if !(metallic >= -HD_MAT_FIN_MAX) || !(metallic <= HD_MAT_FIN_MAX) { return false }
+    if !(roughness >= -HD_MAT_FIN_MAX) || !(roughness <= HD_MAT_FIN_MAX) { return false }
+    let rc = NiubeeDepth3d.nh3d_set_material_slot_3d(slot, ar, ag, ab, metallic, roughness)
+    hd_rc_ok(rc)
+}
+
+/// R254 (per-draw materials, wave 1): set the PER-DRAW material-slot SELECTOR
+/// (module state; DEFAULT -1 = GLOBAL MODE - the per-draw upload reads the
+/// module-global material state byte-identically to the pre-R254 behavior).
+/// slot >= 0: the next-and-every subsequent main-lane draw uploads the named
+/// table record instead of the global state (STICKY until replaced or cleared
+/// - the knob-persistence precedent: PBR/PCF/MRT/user are sticky opt-ins);
+/// slot == -1: clear back to global mode. The selector SHADOWS the global
+/// material fields while active (the global setters still write their state -
+/// it resurfaces when the selector clears). Refuses closed BEFORE crossing FFI
+/// unless the capability bit is set (bit0; NO new cap bit) AND the local range
+/// gate passes (slot == -1 or 0-BASED within [0, NH3D_MAT_SLOTS) = 8 - the C
+/// header's constant mirrored here; the C-side authoritative re-validation
+/// fails closed on any mismatch, never open). FAIL-CLOSED: unready host or
+/// invalid slot -> rc 1 maps to false with NO state mutation. NEUTRALITY: the
+/// default -1 keeps every existing draw byte-identical; no existing source
+/// triggers the slot path. PRECONDITION: call AFTER host init + atlas upload.
+/// Returns true only for the documented success rc.
+pub fn hd_use_material_slot(slot: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if slot != -1 && (slot < 0 || slot > 7) { return false }
+    let rc = NiubeeDepth3d.nh3d_use_material_slot_3d(slot)
+    hd_rc_ok(rc)
+}
+
 // ---- Arc C MRT deepening: multiple render targets ---------------------------
 // The shader arc's documented gap item 3 closed on the GPU lane: ONE draw
 // writes the scene color into target 0 AND an auxiliary debug view into target
