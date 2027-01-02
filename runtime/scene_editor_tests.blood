@@ -12547,3 +12547,578 @@ test "scene-editor: sel_extra determinism - repeated seeded sequences element-wi
     assert s1.sel_extra.len() == 0u64
     assert s1.selected == SE_NO_SEL
 }
+
+// ------------------------------------------------- Group ops (W4) ---
+// Oracle suite for the selection-set group ops (R245 gizmos arc W4, design
+// spec D4): the se_sel_set / se_sel_set_sorted readers (order + range gate),
+// the alignsel/distributesel goldens (five policies + even spacing, dyadic-
+// exact, axis-channel-only writes), the copymulti/pastemulti forest cycle
+// (ascending capture, name allocation, parent remap, ONE snapshot, undo/redo
+// byte fidelity), the deletemulti whole-set deletion (subtree-closure union,
+// prop repair, primary/extras remap, undo fidelity), the grammar full-pipeline
+// agreement + badline forms, the neutrality core (empty-extras inertness +
+// the existing grammar routing staying byte-identical - D4's no-widening
+// pin), play-lock membership and determinism. The shadow model stays doc-only
+// by construction - the selection set is session UI state, so these tests pin
+// the session-state contracts directly (element-wise, never folded).
+
+fn se_t_gm_fixture() -> EditorSession {
+    // Root(0) with children A(1), B(2), C(3); dyadic-distinct px positions
+    // (se_add selects each new node, so the primary sits on C).
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), -1.0f32, 2.0f32, 0.0f32)
+    assert se_add(mut s, "C".clone(), "Root".clone(), 3.0f32, -2.0f32, 0.0f32)
+    assert s.selected == 3u64
+    return s
+}
+
+test "scene-editor: group ops - se_sel_set reads selected joined with sel_extra primary-first, range-gated; se_sel_set_sorted ascending" {
+    let s = se_new()
+    // Empty session: no primary, no extras -> empty set (both readers).
+    assert se_sel_set(s).len() == 0u64
+    assert se_sel_set_sorted(s).len() == 0u64
+    let s = se_t_gm_fixture()
+    // Primary = Root(0); extras in INSERTION order B(2) then A(1) -> the set
+    // reads [0, 2, 1] (PRIMARY FIRST - the anchor of the set), the sorted
+    // reader yields [0, 1, 2] (the ascending capture order).
+    assert se_select(mut s, 0u64)
+    assert se_sel_add(mut s, 2u64)
+    assert se_sel_add(mut s, 1u64)
+    let set = se_sel_set(s)
+    assert set.len() == 3u64
+    assert set[0] == 0u64
+    assert set[1] == 2u64
+    assert set[2] == 1u64
+    let sorted = se_sel_set_sorted(s)
+    assert sorted.len() == 3u64
+    assert sorted[0] == 0u64
+    assert sorted[1] == 1u64
+    assert sorted[2] == 2u64
+    // The range gate: a corrupt-session stale entry contributes NOTHING to
+    // either reader (the defense layer - the repair paths keep sets in range,
+    // so this never fires on a well-formed session).
+    s.sel_extra.push(99u64)
+    let set2 = se_sel_set(s)
+    assert set2.len() == 3u64
+    let sorted2 = se_sel_set_sorted(s)
+    assert sorted2.len() == 3u64
+    // No-selection shape: SE_NO_SEL contributes nothing; the extras alone
+    // form the set (insertion order preserved).
+    let s = se_t_gm_fixture()
+    se_deselect(mut s)
+    assert se_sel_add(mut s, 1u64)
+    let set3 = se_sel_set(s)
+    assert set3.len() == 1u64
+    assert set3[0] == 1u64
+}
+
+test "scene-editor: group ops - alignsel golden: five policies on the selection set, axis-channel-only writes, ONE snapshot" {
+    // Set [A(1) px=1, B(2) px=-1, C(3) px=3] (primary A first): the policy
+    // targets are hand-computed dyadic pins. EACH policy runs on a FRESH
+    // fixture (the op mutates the coords it reads).
+    // first = the PRIMARY's coordinate (set order anchors on the primary).
+    let s = se_t_gm_fixture()
+    assert se_select(mut s, 1u64)
+    assert se_sel_add(mut s, 2u64)
+    assert se_sel_add(mut s, 3u64)
+    let pre = se_save_text(s)
+    let hist0 = s.hist.ops.len()
+    assert se_align_sel(mut s, "x".clone(), "first".clone())
+    assert s.doc.nodes[1].px == 1.0f32
+    assert s.doc.nodes[2].px == 1.0f32
+    assert s.doc.nodes[3].px == 1.0f32
+    assert s.hist.ops.len() == hist0 + 1u64 // ONE snapshot for the whole op
+    // min = the minimum coordinate (-1).
+    let s = se_t_gm_fixture()
+    assert se_select(mut s, 1u64)
+    assert se_sel_add(mut s, 2u64)
+    assert se_sel_add(mut s, 3u64)
+    assert se_align_sel(mut s, "x".clone(), "min".clone())
+    assert s.doc.nodes[1].px == -1.0f32
+    assert s.doc.nodes[2].px == -1.0f32
+    assert s.doc.nodes[3].px == -1.0f32
+    // max = the maximum coordinate (3).
+    let s = se_t_gm_fixture()
+    assert se_select(mut s, 1u64)
+    assert se_sel_add(mut s, 2u64)
+    assert se_sel_add(mut s, 3u64)
+    assert se_align_sel(mut s, "x".clone(), "max".clone())
+    assert s.doc.nodes[1].px == 3.0f32
+    assert s.doc.nodes[2].px == 3.0f32
+    assert s.doc.nodes[3].px == 3.0f32
+    // center = the extent midpoint ((-1+3)/2 = 1).
+    let s = se_t_gm_fixture()
+    assert se_select(mut s, 1u64)
+    assert se_sel_add(mut s, 2u64)
+    assert se_sel_add(mut s, 3u64)
+    assert se_align_sel(mut s, "x".clone(), "center".clone())
+    assert s.doc.nodes[1].px == 1.0f32
+    assert s.doc.nodes[2].px == 1.0f32
+    assert s.doc.nodes[3].px == 1.0f32
+    // average = the arithmetic mean ((1-1+3)/3 = 1).
+    let s = se_t_gm_fixture()
+    assert se_select(mut s, 1u64)
+    assert se_sel_add(mut s, 2u64)
+    assert se_sel_add(mut s, 3u64)
+    assert se_align_sel(mut s, "x".clone(), "average".clone())
+    assert s.doc.nodes[1].px == 1.0f32
+    assert s.doc.nodes[2].px == 1.0f32
+    assert s.doc.nodes[3].px == 1.0f32
+    // SCOPE BOUNDARY: only the axis channel moves - py/pz/rotation/structure
+    // stay byte-identical, the doc stays valid, and the non-members (Root)
+    // are untouched. Undo restores the pre-doc byte-for-byte.
+    let s = se_t_gm_fixture()
+    assert se_select(mut s, 1u64)
+    assert se_sel_add(mut s, 2u64)
+    assert se_sel_add(mut s, 3u64)
+    let pre2 = se_save_text(s)
+    assert se_align_sel(mut s, "y".clone(), "min".clone())
+    assert s.doc.nodes[1].py == -2.0f32 // C's py was the minimum (-2)
+    assert s.doc.nodes[2].py == -2.0f32
+    assert s.doc.nodes[3].py == -2.0f32
+    assert s.doc.nodes[1].px == 1.0f32 // px untouched by the y-align
+    assert s.doc.nodes[2].px == -1.0f32
+    assert s.doc.nodes[3].px == 3.0f32
+    assert s.doc.nodes[0].py == 0.0f32 // Root untouched
+    assert s.doc.nodes[1].qw == 1.0f32 // rotation untouched
+    assert se_valid(s.doc)
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre2
+}
+
+test "scene-editor: group ops - alignsel refusals: empty set, single member (empty-extras inertness), bad words, doc untouched" {
+    // Empty selection set (no nodes at all): refused.
+    let s = se_new()
+    assert !se_align_sel(mut s, "x".clone(), "center".clone())
+    // Nodes present but NO selection and NO extras: the set is empty -> the
+    // <2 gate refuses (doc untouched proof below).
+    let s = se_t_gm_fixture()
+    se_deselect(mut s)
+    let pre = se_save_text(s)
+    let hist0 = s.hist.ops.len()
+    assert !se_align_sel(mut s, "x".clone(), "center".clone())
+    // THE STRUCTURAL-NEUTRALITY CORE: sel_extra EMPTY -> the set is {primary}
+    // alone -> the <2 gate refuses (the children variant's refusal mirrored -
+    // the group op is INERT without extras).
+    let s = se_t_gm_fixture()
+    assert se_select(mut s, 1u64)
+    assert !se_align_sel(mut s, "x".clone(), "center".clone())
+    // Unknown axis word / unknown policy word: refused fail-closed (the
+    // applier-door second layer - the parse gate already refuses these).
+    assert !se_align_sel(mut s, "q".clone(), "center".clone())
+    assert !se_align_sel(mut s, "x".clone(), "bogus".clone())
+    // Doc untouched across EVERY refusal (byte-identical save text) and NO
+    // history recorded (the capacity guards run before any mutation).
+    assert se_save_text(s) == pre
+    assert s.hist.ops.len() == hist0
+}
+
+test "scene-editor: group ops - distributesel golden: even spacing, endpoints exact, stable tie order" {
+    // Set [A(1) px=0, B(2) px=3, C(3) px=1]: stable sort -> [(0,A),(1,C),
+    // (3,B)]; lo=0 hi=3 denom=2; the middle takes 0 + (3*1)/2 = 1.5 (the
+    // multiply-before-divide grouping keeps it exact in f32); the endpoints
+    // keep their EXACT values (A stays 0, B stays 3 - bit-stable).
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), 3.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "C".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s, 1u64)
+    assert se_sel_add(mut s, 2u64)
+    assert se_sel_add(mut s, 3u64)
+    let pre = se_save_text(s)
+    let hist0 = s.hist.ops.len()
+    assert se_distribute_sel(mut s, "x".clone())
+    assert s.doc.nodes[1].px == 0.0f32 // endpoint exact (bit-stable)
+    assert s.doc.nodes[3].px == 1.5f32 // the middle: 0 + (3*1)/2
+    assert s.doc.nodes[2].px == 3.0f32 // endpoint exact (bit-stable)
+    assert s.doc.nodes[0].px == 0.0f32 // Root untouched
+    assert s.hist.ops.len() == hist0 + 1u64 // ONE snapshot
+    assert se_valid(s.doc)
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    // TIE STABILITY: two members at the SAME coordinate keep SET order (the
+    // primary first) through the stable sort - the primary stays the low
+    // endpoint, the tied extra takes the middle slot.
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "C".clone(), "Root".clone(), 3.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s, 1u64) // primary A (px=1)
+    assert se_sel_add(mut s, 2u64) // extra B (px=1, tied)
+    assert se_sel_add(mut s, 3u64) // extra C (px=3)
+    assert se_distribute_sel(mut s, "x".clone())
+    assert s.doc.nodes[1].px == 1.0f32 // A: set-order-first tie keeps the low endpoint
+    assert s.doc.nodes[2].px == 2.0f32 // B: the middle 1 + (2*1)/2
+    assert s.doc.nodes[3].px == 3.0f32 // C: the high endpoint exact
+}
+
+test "scene-editor: group ops - distributesel refusals: single member (empty-extras inertness), bad axis, doc untouched" {
+    // Empty selection set: refused.
+    let s = se_new()
+    assert !se_distribute_sel(mut s, "x".clone())
+    // sel_extra EMPTY -> the set is {primary} alone -> the <2 gate refuses.
+    let s = se_t_gm_fixture()
+    assert se_select(mut s, 1u64)
+    let pre = se_save_text(s)
+    assert !se_distribute_sel(mut s, "x".clone())
+    // Unknown axis word: refused fail-closed.
+    assert !se_distribute_sel(mut s, "q".clone())
+    // Doc untouched across every refusal.
+    assert se_save_text(s) == pre
+}
+
+test "scene-editor: group ops - copymulti captures the whole set ASCENDING, props capture-local, read-only" {
+    let s = se_t_gm_fixture()
+    // A prop on B(2) rides the capture (owner-matched against the SET).
+    assert si_set_prop(mut s.doc, 2u64, "hp".clone(), 5.0f32)
+    // Set [B(2) primary, A(1), C(3)] in insertion order; the CAPTURE order is
+    // ASCENDING [A(1), B(2), C(3)] (the topological forest-block order).
+    assert se_select(mut s, 2u64)
+    assert se_sel_add(mut s, 1u64)
+    assert se_sel_add(mut s, 3u64)
+    let pre = se_save_text(s)
+    let hist0 = s.hist.ops.len()
+    assert se_copy_multi(mut s)
+    // The clipboard carries the set in ASCENDING order (names A, B, C).
+    assert s.clip.nodes.len() == 3u64
+    assert s.clip.nodes[0].name == "A"
+    assert s.clip.nodes[1].name == "B"
+    assert s.clip.nodes[2].name == "C"
+    // Positions ride verbatim; src names the FIRST captured member.
+    assert s.clip.nodes[0].px == 1.0f32
+    assert s.clip.nodes[1].px == -1.0f32
+    assert s.clip.nodes[2].px == 3.0f32
+    assert s.clip.src == "A"
+    // The prop keys by CAPTURE-LOCAL index (B is position 1 in the clip).
+    assert s.clip.props.len() == 1u64
+    assert s.clip.props[0].node == 1u64
+    assert s.clip.props[0].key == "hp"
+    assert s.clip.props[0].value == 5.0f32
+    // READ-ONLY contract: doc byte-identical, NO history entry, selection
+    // NEVER moves (copy creates nothing).
+    assert se_save_text(s) == pre
+    assert s.hist.ops.len() == hist0
+    assert s.selected == 2u64
+    // Empty selection set: refused (no primary AND no extras).
+    let s = se_t_gm_fixture()
+    se_deselect(mut s)
+    assert !se_copy_multi(mut s)
+}
+
+test "scene-editor: group ops - pastemulti forest paste: name allocation, parent remap, ONE snapshot, undo/redo byte fidelity" {
+    // Custom 3-node fixture Root(0)/A(1)/B(2): the paste block lands at
+    // indices 3..4 (the append head), keeping the index arithmetic explicit.
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), -1.0f32, 2.0f32, 0.0f32)
+    // A prop on A(1) rides the capture -> the paste onto owner 3.
+    assert si_set_prop(mut s.doc, 1u64, "hp".clone(), 7.0f32)
+    // Set [A(1) primary, B(2)]: capture ascending [A, B]; placement resolves
+    // from the CURRENT selection's parent (A's parent = "Root").
+    assert se_select(mut s, 1u64)
+    assert se_sel_add(mut s, 2u64)
+    assert se_copy_multi(mut s)
+    let pre = se_save_text(s)
+    let hist0 = s.hist.ops.len()
+    assert se_paste_multi(mut s)
+    // The block APPENDS (no survivor shifts): Root(0) A(1) B(2) A2(3) B2(4).
+    assert s.doc.nodes.len() == 5u64
+    assert s.doc.nodes[3].name == "A2"
+    assert s.doc.nodes[4].name == "B2"
+    // Forest roots take the TARGET parent (both were Root-level sources).
+    assert s.doc.nodes[3].parent == "Root"
+    assert s.doc.nodes[4].parent == "Root"
+    // Positions ride verbatim; the prop lands on the new owner (3 = A2).
+    assert s.doc.nodes[3].px == 1.0f32
+    assert s.doc.nodes[4].px == -1.0f32
+    let hit = si_get_prop(s.doc, 3u64, "hp".clone())
+    assert hit.is_some()
+    if hit is .Some(v) { assert v == 7.0f32 }
+    // ONE snapshot; selection follows the FIRST pasted node (the block head).
+    assert s.hist.ops.len() == hist0 + 1u64
+    assert s.selected == 3u64
+    assert se_valid(s.doc)
+    // Undo restores the pre-paste document BYTE-FOR-BYTE; redo reproduces the
+    // post-paste one (the clipboard survives undo like an OS clipboard).
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    assert s.doc.nodes.len() == 3u64
+    assert se_redo(mut s)
+    assert s.doc.nodes.len() == 5u64
+    assert s.doc.nodes[3].name == "A2"
+    // Refusal forms: empty clipboard + unresolvable target parent.
+    let s2 = se_new()
+    assert !se_paste_multi(mut s2) // empty clipboard
+}
+
+test "scene-editor: group ops - pastemulti nested-member closure: a child of a captured member remaps INSIDE the block" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A1".clone(), "A".clone(), 0.0f32, 1.0f32, 0.0f32)
+    // Set [A1(2) PRIMARY, A(1) extra]: the SET order reads [2, 1] (primary
+    // first) but the CAPTURE order is ASCENDING [A(1), A1(2)] - the two orders
+    // DIFFER here on purpose, pinning the topological capture contract (a
+    // set-order capture would append the child BEFORE its parent and break
+    // the forward-reference invariant - si_validate would fire).
+    assert se_select(mut s, 2u64)
+    assert se_sel_add(mut s, 1u64)
+    assert se_copy_multi(mut s)
+    // The capture is ascending (A first, A1 second) regardless of set order.
+    assert s.clip.nodes.len() == 2u64
+    assert s.clip.nodes[0].name == "A"
+    assert s.clip.nodes[1].name == "A1"
+    // Placement resolves from the CURRENT selection (A1's parent = "A"); the
+    // paste remaps A1's parent to A's fresh allocation INSIDE the block (the
+    // forest closure rule), while A itself takes the target parent.
+    assert se_paste_multi(mut s)
+    assert s.doc.nodes.len() == 5u64
+    assert s.doc.nodes[3].name == "A2"
+    assert s.doc.nodes[3].parent == "A" // forest root -> target parent (A1's parent)
+    assert s.doc.nodes[4].name == "A12" // "A1" + first-free suffix
+    assert s.doc.nodes[4].parent == "A2" // remapped INSIDE the block
+    assert se_valid(s.doc)
+    // Undo restores byte-for-byte (same selection shape).
+    let s2 = se_new()
+    assert se_add(mut s2, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "A1".clone(), "A".clone(), 0.0f32, 1.0f32, 0.0f32)
+    assert se_select(mut s2, 2u64)
+    assert se_sel_add(mut s2, 1u64)
+    assert se_copy_multi(mut s2)
+    let pre = se_save_text(s2)
+    assert se_paste_multi(mut s2)
+    assert se_undo(mut s2)
+    assert se_save_text(s2) == pre
+}
+
+test "scene-editor: group ops - deletemulti: whole-set deletion with subtree closure, prop repair, primary/extras remap, ONE snapshot, undo fidelity" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A1".clone(), "A".clone(), 0.0f32, 1.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), -1.0f32, 2.0f32, 0.0f32)
+    // A prop on A1(2) drops with its subtree; a prop on Root(0) survives.
+    assert si_set_prop(mut s.doc, 2u64, "hp".clone(), 3.0f32)
+    assert si_set_prop(mut s.doc, 0u64, "tag".clone(), 9.0f32)
+    // Set [A(1) primary, B(3)]: gone = subtree(A)={1,2} UNION subtree(B)={3}.
+    assert se_select(mut s, 1u64)
+    assert se_sel_add(mut s, 3u64)
+    let pre = se_save_text(s)
+    let hist0 = s.hist.ops.len()
+    assert se_delete_multi(mut s)
+    // Only Root survives (index 0, unmapped).
+    assert s.doc.nodes.len() == 1u64
+    assert s.doc.nodes[0].name == "Root"
+    // Prop repair: the gone owner's prop dropped, the survivor's survived.
+    assert s.doc.props.len() == 1u64
+    assert s.doc.props[0].key == "tag"
+    assert s.doc.props[0].node == 0u64
+    // Selection state CLEARS WHOLE (the honest clear invariant): the gone
+    // set covers the entire selection set by construction (every member
+    // rides its own subtree closure), so the primary AND every extra leave.
+    assert s.selected == SE_NO_SEL
+    assert s.sel_extra.len() == 0u64
+    // ONE snapshot; doc valid.
+    assert s.hist.ops.len() == hist0 + 1u64
+    assert se_valid(s.doc)
+    // Undo restores the ENTIRE pre-document byte-for-byte (all four nodes).
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    assert s.doc.nodes.len() == 4u64
+    assert se_redo(mut s)
+    assert s.doc.nodes.len() == 1u64
+    // Refusal forms: empty selection set (no primary AND no extras).
+    let s2 = se_t_gm_fixture()
+    se_deselect(mut s2)
+    assert !se_delete_multi(mut s2)
+}
+
+test "scene-editor: group ops - deletemulti nested members ride the closure ONCE (dedup) + selection state clears whole" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A1".clone(), "A".clone(), 0.0f32, 1.0f32, 0.0f32)
+    assert se_add(mut s, "Z".clone(), "Root".clone(), 5.0f32, 0.0f32, 0.0f32)
+    // Nodes: Root(0) A(1) A1(2) Z(3). Set [A(1) primary, A1(2)]: A1 rides
+    // A's closure - the dedup guard keeps the gone set {1, 2} (A1 enters
+    // ONCE, never twice). Z(3) survives OUTSIDE the gone set (index remap
+    // 3 -> 1 through old2new for the prop table).
+    assert se_select(mut s, 1u64)
+    assert se_sel_add(mut s, 2u64)
+    let pre = se_save_text(s)
+    assert se_delete_multi(mut s)
+    // Survivors: Root(0) + Z(3 -> 1) - the gone set {1, 2} closed once each.
+    assert s.doc.nodes.len() == 2u64
+    assert s.doc.nodes[0].name == "Root"
+    assert s.doc.nodes[1].name == "Z"
+    // THE HONEST CLEAR INVARIANT: the gone set covers the ENTIRE selection
+    // set by construction (every member rides its own subtree closure), so
+    // the selection state clears WHOLE - primary AND extras (the Godot
+    // delete-selected outcome; no remap branch can fire).
+    assert s.selected == SE_NO_SEL
+    assert s.sel_extra.len() == 0u64
+    assert se_valid(s.doc)
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+}
+
+test "scene-editor: group ops - grammar full-pipeline agreement + badline forms + se_apply routing" {
+    // The alignsel parse gate: exact arity + axis/policy vocabulary at parse
+    // time (the alignchildren gates verbatim).
+    let c = se_parse_command("alignsel x center".clone())
+    assert c.is_some()
+    if c is .Some(v) {
+        assert v.op == SE_OP_ALIGN_SEL
+        assert v.a == "x"
+        assert v.b == "center"
+    }
+    let c = se_parse_command("distributesel y".clone())
+    assert c.is_some()
+    if c is .Some(v) {
+        assert v.op == SE_OP_DISTRIBUTE_SEL
+        assert v.a == "y"
+    }
+    let c = se_parse_command("copymulti".clone())
+    assert c.is_some()
+    if c is .Some(v) { assert v.op == SE_OP_COPY_MULTI }
+    let c = se_parse_command("pastemulti".clone())
+    assert c.is_some()
+    if c is .Some(v) { assert v.op == SE_OP_PASTE_MULTI }
+    let c = se_parse_command("deletemulti".clone())
+    assert c.is_some()
+    if c is .Some(v) { assert v.op == SE_OP_DELETE_MULTI }
+    // Badline forms: unknown word / wrong arity / bad vocabulary -> None (the
+    // dispatcher reports SE_BADLINE untouched).
+    assert se_parse_command("alignsel".clone()).is_none()
+    assert se_parse_command("alignsel x".clone()).is_none()
+    assert se_parse_command("alignsel x center extra".clone()).is_none()
+    assert se_parse_command("alignsel q center".clone()).is_none()
+    assert se_parse_command("alignsel x bogus".clone()).is_none()
+    assert se_parse_command("distributesel".clone()).is_none()
+    assert se_parse_command("distributesel q".clone()).is_none()
+    assert se_parse_command("copymulti extra".clone()).is_none()
+    assert se_parse_command("pastemulti 1".clone()).is_none()
+    assert se_parse_command("deletemulti 1".clone()).is_none()
+    // FULL PIPELINE: parse -> se_apply routes to the applier (SE_OK on a
+    // valid set; SE_REFUSED on the empty-extras inertness gate).
+    let s = se_t_gm_fixture()
+    assert se_select(mut s, 1u64)
+    assert se_sel_add(mut s, 2u64)
+    assert se_sel_add(mut s, 3u64)
+    let cmd = se_parse_command("alignsel x min".clone()) ?? se_cmd_new_probe()
+    assert se_apply(mut s, cmd) == SE_OK
+    assert s.doc.nodes[1].px == -1.0f32
+    // The single-member (empty-extras) shape refuses through the pipeline.
+    let s2 = se_t_gm_fixture()
+    assert se_select(mut s2, 1u64)
+    let cmd2 = se_parse_command("alignsel x min".clone()) ?? se_cmd_new_probe()
+    assert se_apply(mut s2, cmd2) == SE_REFUSED
+}
+
+test "scene-editor: group ops - neutrality core: empty-extras inertness + the existing grammar routing staying byte-identical (D4 no-widening pin)" {
+    // D4 PIN: the existing single-selection grammar STILL routes to the OLD
+    // opcodes (the new vocabulary never widens them - the registry bytes are
+    // the contract).
+    let c = se_parse_command("alignchildren x center".clone())
+    assert c.is_some()
+    if c is .Some(v) { assert v.op == SE_OP_ALIGN_CHILDREN }
+    let c = se_parse_command("distributechildren x".clone())
+    assert c.is_some()
+    if c is .Some(v) { assert v.op == SE_OP_DISTRIBUTE_CHILDREN }
+    let c = se_parse_command("copy".clone())
+    assert c.is_some()
+    if c is .Some(v) { assert v.op == SE_OP_COPY }
+    let c = se_parse_command("paste".clone())
+    assert c.is_some()
+    if c is .Some(v) { assert v.op == SE_OP_PASTE }
+    let c = se_parse_command("remove 1".clone())
+    assert c.is_some()
+    if c is .Some(v) { assert v.op == SE_OP_REMOVE }
+    // The new opcodes occupy the FRESH registry slots (58-62) - no collision.
+    assert SE_OP_ALIGN_SEL == 58u64
+    assert SE_OP_DISTRIBUTE_SEL == 59u64
+    assert SE_OP_COPY_MULTI == 60u64
+    assert SE_OP_PASTE_MULTI == 61u64
+    assert SE_OP_DELETE_MULTI == 62u64
+    // EMPTY-EXTRAS INERTNESS: the position group ops refuse (the set is
+    // {primary} alone); the refusal leaves the doc byte-identical AND records
+    // NO history (fail-closed, capacity guards run before any mutation).
+    let s = se_t_gm_fixture()
+    assert se_select(mut s, 1u64)
+    let pre = se_save_text(s)
+    let hist0 = s.hist.ops.len()
+    assert !se_align_sel(mut s, "x".clone(), "center".clone())
+    assert !se_distribute_sel(mut s, "x".clone())
+    assert se_save_text(s) == pre
+    assert s.hist.ops.len() == hist0
+    // Selection state NEVER touches the saved text (the W3 neutrality core
+    // extended to the group-op reading): extras added/removed leave the doc
+    // byte-identical.
+    assert se_sel_add(mut s, 2u64)
+    assert se_save_text(s) == pre
+    se_deselect(mut s)
+    assert se_save_text(s) == pre
+}
+
+test "scene-editor: group ops - play-lock membership: all five group opcodes join the lock (uniformity)" {
+    // The mutating family joins se_op_play_locked (the align/distribute/copy/
+    // paste uniformity precedent; copymulti joins for surface uniformity -
+    // it is READ-ONLY on the doc, like copy).
+    assert se_op_play_locked(SE_OP_ALIGN_SEL)
+    assert se_op_play_locked(SE_OP_DISTRIBUTE_SEL)
+    assert se_op_play_locked(SE_OP_COPY_MULTI)
+    assert se_op_play_locked(SE_OP_PASTE_MULTI)
+    assert se_op_play_locked(SE_OP_DELETE_MULTI)
+    // The W3 view-only selection family stays OUTSIDE the lock (regression
+    // pin - the foothold's contract unchanged).
+    assert !se_op_play_locked(SE_OP_SELECT_ADD)
+    assert !se_op_play_locked(SE_OP_SELECT_TOGGLE)
+    assert !se_op_play_locked(SE_OP_SELECT_CLEAR)
+}
+
+test "scene-editor: group ops - determinism: two seeded runs element-wise identical (save text + session state)" {
+    // Two identical seeded runs (no local closures - the house discipline);
+    // element-wise agreement is the determinism claim.
+    let s1 = se_t_gm_fixture()
+    assert se_select(mut s1, 1u64)
+    assert se_sel_add(mut s1, 2u64)
+    assert se_sel_add(mut s1, 3u64)
+    assert se_align_sel(mut s1, "x".clone(), "center".clone())
+    assert se_distribute_sel(mut s1, "y".clone())
+    assert se_copy_multi(mut s1)
+    assert se_paste_multi(mut s1)
+    assert se_delete_multi(mut s1)
+    let s2 = se_t_gm_fixture()
+    assert se_select(mut s2, 1u64)
+    assert se_sel_add(mut s2, 2u64)
+    assert se_sel_add(mut s2, 3u64)
+    assert se_align_sel(mut s2, "x".clone(), "center".clone())
+    assert se_distribute_sel(mut s2, "y".clone())
+    assert se_copy_multi(mut s2)
+    assert se_paste_multi(mut s2)
+    assert se_delete_multi(mut s2)
+    // Element-wise agreement (never a folded hash).
+    assert se_save_text(s1) == se_save_text(s2)
+    assert s1.selected == s2.selected
+    assert s1.sel_extra.len() == s2.sel_extra.len()
+    let i = 0u64
+    while i < s1.sel_extra.len() {
+        assert s1.sel_extra[i] == s2.sel_extra[i]
+        i = i + 1u64
+    }
+    assert s1.clip.nodes.len() == s2.clip.nodes.len()
+    let j = 0u64
+    while j < s1.clip.nodes.len() {
+        assert s1.clip.nodes[j].name == s2.clip.nodes[j].name
+        assert s1.clip.nodes[j].px == s2.clip.nodes[j].px
+        j = j + 1u64
+    }
+    assert se_valid(s1.doc)
+    assert se_valid(s2.doc)
+}

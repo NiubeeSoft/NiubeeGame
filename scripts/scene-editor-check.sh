@@ -17979,3 +17979,171 @@ PYEOF
 cmp "$WORK/cza_pre.json" "$WORK/czar_pre.json" || { echo "FAIL: CZa saved JSON not deterministic (pre)"; exit 1; }
 cmp "$WORK/cza_post.json" "$WORK/czar_post.json" || { echo "FAIL: CZa saved JSON not deterministic (post)"; exit 1; }
 echo "scenario CZ green (R245 gizmos W3: multi-select foothold - the ADDITIVE sel_extra Vec alongside the untouched single-u64 selected primary (D4: new opcodes SE_OP_SELECT_ADD/TOGGLE/CLEAR = 55/56/57 + the seladd/seltoggle/selclear grammar twins, never widening SE_OP_SELECT); the gated tree-highlight pass paints the SELX-orange band behind the extras' rows ONLY when sel_extra is non-empty (empty = zero pixels = the structural neutrality - every pre-W3 scenario byte-identical by construction); the index-repair paths extend to sel_extra (se_remove drop/decrement, se_remove_subtree gone-drop/old2new remap, se_duplicate_subtree splice remap, undo/redo prune - proven element-wise BY NAME in the oracle suite); the SPIKE-VERIFIED Ctrl-click path delivers through the REAL pkg/ui routing (shell_mac translate_mods ctrl bit -> mac_mods -> InputEvent.mods -> se_ptr_reply ev.mods.ctrl -> ClickAddAt -> SE_APP_CLICK_ADD -> the tree-row SELECT_TOGGLE recursion (the Godot convention: absent joins, present leaves); headless via the pointer hook's mod-word extension); witnesses: CZa scripted add (SELX + ACC bands + doc-neutral), CZb/CZc toggle-off/clear (zero SELX), CZd refusals (primary + out-of-range, doc-untouched), CZf the remove-repair band-follow, CZg the ctrl-click add/toggle-off/refusal/plain-control, CZh determinism (content-band BMP identity + status diff confined to the plabel region + JSON))"
+#
+# Scenario DA (R245 gizmos arc W4): GROUP OPS - the payoff of the W3 multi-
+# select foothold. The group ops read the SELECTION SET (`selected` joined
+# with sel_extra) through NEW opcodes/vocabulary (D4: SE_OP_ALIGN_SEL=58 /
+# SE_OP_DISTRIBUTE_SEL=59 / SE_OP_COPY_MULTI=60 / SE_OP_PASTE_MULTI=61 /
+# SE_OP_DELETE_MULTI=62 + the alignsel/distributesel/copymulti/pastemulti/
+# deletemulti grammar twins - the existing single-selection ops stay
+# byte-identical). STRUCTURAL NEUTRALITY (§8 W3/W4): sel_extra EMPTY (the
+# default, every pre-W4 scenario) -> the position group ops refuse (<2 members
+# - the DAe inertness witness) and the new opcodes never fire from existing
+# scripts, so the full baseline fleet stays byte-identical BY CONSTRUCTION.
+# Witnesses: DAa the selection-set align (saved-doc px band + scope-boundary
+# py invariance + ONE-snapshot undo byte-exactness); DAb the selection-set
+# distribute (even-spacing golden: endpoints bit-stable, middle exact 1.5);
+# DAc the copymulti/pastemulti forest cycle (append block + name allocation +
+# parent remap + undo/redo byte fidelity); DAd the deletemulti whole-set
+# deletion (subtree-closure union + survivor table + honest selection clear +
+# undo byte-exactness); DAe the refusal forms (empty-extras inertness +
+# empty-doc refusals + badline forms - doc-untouched proofs); DAf
+# determinism (full-frame BMP identity across reruns).
+da_build() {
+    echo "new"
+    echo "add Root _ 0 0 0"
+    echo "add A Root 1 0 0"
+    echo "add B Root -1 2 0"
+    echo "add C Root 3 -2 0"
+}
+# DAa: the selection-set align - select A(1), seladd B(2) + C(3) -> the set
+# [A,B,C]; alignsel x min pulls ALL THREE members to the minimum coordinate
+# (-1) while Root and the py channels stay untouched (the axis-channel-only
+# scope boundary); undo restores the pre-doc BYTE-FOR-BYTE (ONE snapshot).
+{ da_build; echo "select 1"; echo "seladd 2"; echo "seladd 3"; echo "save SCENE_DA_PRE"; echo "alignsel x min"; echo "save SCENE_DA_POST"; echo "undo"; echo "save SCENE_DA_UNDO"; } > "$WORK/daa.script"
+sed -i '' "s|SCENE_DA_PRE|$WORK/daa_pre.json|" "$WORK/daa.script" 2>/dev/null || sed -i "s|SCENE_DA_PRE|$WORK/daa_pre.json|" "$WORK/daa.script"
+sed -i '' "s|SCENE_DA_POST|$WORK/daa_post.json|" "$WORK/daa.script" 2>/dev/null || sed -i "s|SCENE_DA_POST|$WORK/daa_post.json|" "$WORK/daa.script"
+sed -i '' "s|SCENE_DA_UNDO|$WORK/daa_undo.json|" "$WORK/daa.script" 2>/dev/null || sed -i "s|SCENE_DA_UNDO|$WORK/daa_undo.json|" "$WORK/daa.script"
+mkdir -p "$WORK/runDAa"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/daa.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDAa" "$APP" > "$WORK/daa.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/daa.out" || { echo "FAIL: scenario DAa not green"; tail -5 "$WORK/daa.out"; exit 1; }
+grep -q "op=alignsel" "$WORK/daa.out" || { echo "FAIL: DAa alignsel marker missing"; tail -5 "$WORK/daa.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+pre = json.load(open(work + "/daa_pre.json"))
+post = json.load(open(work + "/daa_post.json"))
+# Nodes: Root(0) A(1) B(2) C(3); set [A,B,C]; alignsel x min -> all px = -1.
+for i in (1, 2, 3):
+    assert post["nodes"][i]["px"] == -1.0, "DAa: node %d px %r != -1" % (i, post["nodes"][i]["px"])
+assert post["nodes"][0]["px"] == 0.0, "DAa: Root moved (non-member leak)"
+# Scope boundary: the py channels stay untouched (B.py=2, C.py=-2).
+assert post["nodes"][2]["py"] == 2.0, "DAa: B py leaked (%r)" % post["nodes"][2]["py"]
+assert post["nodes"][3]["py"] == -2.0, "DAa: C py leaked (%r)" % post["nodes"][3]["py"]
+assert len(post["nodes"]) == len(pre["nodes"]), "DAa: node count changed"
+print("DAa doc: A/B/C px aligned to min (-1), Root + py channels untouched")
+PYEOF
+cmp "$WORK/daa_undo.json" "$WORK/daa_pre.json" || { echo "FAIL: DAa undo not byte-exact"; exit 1; }
+echo "scenario DAa green (R245 gizmos W4: alignsel on the selection set - select A + seladd B/C -> alignsel x min pulls all three members to -1, Root + py channels untouched (axis-channel-only scope), ONE-snapshot undo byte-exact)"
+# DAb: the selection-set distribute - members at px 0/3/1 (set order A,B,C);
+# the stable sort orders [0,1,3], the endpoints keep their EXACT values (bit-
+# stable), the middle takes 0 + (3*1)/2 = 1.5 EXACTLY (dyadic); undo restores.
+{ echo "new"; echo "add Root _ 0 0 0"; echo "add A Root 0 0 0"; echo "add B Root 3 0 0"; echo "add C Root 1 0 0"; echo "select 1"; echo "seladd 2"; echo "seladd 3"; echo "save SCENE_DAB_PRE"; echo "distributesel x"; echo "save SCENE_DAB_POST"; echo "undo"; echo "save SCENE_DAB_UNDO"; } > "$WORK/dab.script"
+sed -i '' "s|SCENE_DAB_PRE|$WORK/dab_pre.json|" "$WORK/dab.script" 2>/dev/null || sed -i "s|SCENE_DAB_PRE|$WORK/dab_pre.json|" "$WORK/dab.script"
+sed -i '' "s|SCENE_DAB_POST|$WORK/dab_post.json|" "$WORK/dab.script" 2>/dev/null || sed -i "s|SCENE_DAB_POST|$WORK/dab_post.json|" "$WORK/dab.script"
+sed -i '' "s|SCENE_DAB_UNDO|$WORK/dab_undo.json|" "$WORK/dab.script" 2>/dev/null || sed -i "s|SCENE_DAB_UNDO|$WORK/dab_undo.json|" "$WORK/dab.script"
+mkdir -p "$WORK/runDAb"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dab.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDAb" "$APP" > "$WORK/dab.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dab.out" || { echo "FAIL: scenario DAb not green"; tail -5 "$WORK/dab.out"; exit 1; }
+grep -q "op=distributesel" "$WORK/dab.out" || { echo "FAIL: DAb distributesel marker missing"; tail -5 "$WORK/dab.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+post = json.load(open(work + "/dab_post.json"))
+# A(1) px=0 endpoint exact; C(3) px=1 -> middle 1.5; B(2) px=3 endpoint exact.
+assert post["nodes"][1]["px"] == 0.0, "DAb: low endpoint moved (%r)" % post["nodes"][1]["px"]
+assert post["nodes"][3]["px"] == 1.5, "DAb: middle not 1.5 (%r)" % post["nodes"][3]["px"]
+assert post["nodes"][2]["px"] == 3.0, "DAb: high endpoint moved (%r)" % post["nodes"][2]["px"]
+print("DAb doc: endpoints bit-stable (0/3), middle exact 1.5")
+PYEOF
+cmp "$WORK/dab_undo.json" "$WORK/dab_pre.json" || { echo "FAIL: DAb undo not byte-exact"; exit 1; }
+echo "scenario DAb green (R245 gizmos W4: distributesel on the selection set - endpoints bit-stable, middle exact 1.5 (multiply-before-divide dyadic), ONE-snapshot undo byte-exact)"
+# DAc: the copymulti/pastemulti forest cycle - capture the set [A,B] (primary
+# A), paste under the selection's parent (Root): the block APPENDS (A2/B2 at
+# indices 4..5 - no survivor shifts), names allocate first-free suffixes, the
+# props ride onto the new owners; undo restores byte-for-byte, redo reproduces.
+{ da_build; echo "select 1"; echo "seladd 2"; echo "copymulti"; echo "save SCENE_DAC_PRE"; echo "pastemulti"; echo "save SCENE_DAC_POST"; echo "undo"; echo "save SCENE_DAC_UNDO"; echo "redo"; echo "save SCENE_DAC_REDO"; } > "$WORK/dac.script"
+sed -i '' "s|SCENE_DAC_PRE|$WORK/dac_pre.json|" "$WORK/dac.script" 2>/dev/null || sed -i "s|SCENE_DAC_PRE|$WORK/dac_pre.json|" "$WORK/dac.script"
+sed -i '' "s|SCENE_DAC_POST|$WORK/dac_post.json|" "$WORK/dac.script" 2>/dev/null || sed -i "s|SCENE_DAC_POST|$WORK/dac_post.json|" "$WORK/dac.script"
+sed -i '' "s|SCENE_DAC_UNDO|$WORK/dac_undo.json|" "$WORK/dac.script" 2>/dev/null || sed -i "s|SCENE_DAC_UNDO|$WORK/dac_undo.json|" "$WORK/dac.script"
+sed -i '' "s|SCENE_DAC_REDO|$WORK/dac_redo.json|" "$WORK/dac.script" 2>/dev/null || sed -i "s|SCENE_DAC_REDO|$WORK/dac_redo.json|" "$WORK/dac.script"
+mkdir -p "$WORK/runDAc"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dac.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDAc" "$APP" > "$WORK/dac.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dac.out" || { echo "FAIL: scenario DAc not green"; tail -5 "$WORK/dac.out"; exit 1; }
+grep -q "op=copymulti" "$WORK/dac.out" || { echo "FAIL: DAc copymulti marker missing"; tail -5 "$WORK/dac.out"; exit 1; }
+grep -q "op=pastemulti" "$WORK/dac.out" || { echo "FAIL: DAc pastemulti marker missing"; tail -5 "$WORK/dac.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+post = json.load(open(work + "/dac_post.json"))
+# Root(0) A(1) B(2) C(3) + the appended block A2(4) B2(5) under Root.
+assert len(post["nodes"]) == 6, "DAC: node count %d != 6" % len(post["nodes"])
+assert post["nodes"][4]["name"] == "A2", "DAC: A2 missing (%r)" % post["nodes"][4]["name"]
+assert post["nodes"][5]["name"] == "B2", "DAC: B2 missing (%r)" % post["nodes"][5]["name"]
+assert post["nodes"][4]["parent"] == "Root", "DAC: A2 parent wrong"
+assert post["nodes"][5]["parent"] == "Root", "DAC: B2 parent wrong"
+assert post["nodes"][4]["px"] == 1.0 and post["nodes"][5]["px"] == -1.0, "DAC: positions not verbatim"
+print("DAc doc: forest block appended (A2/B2 under Root), names + positions verbatim")
+PYEOF
+cmp "$WORK/dac_undo.json" "$WORK/dac_pre.json" || { echo "FAIL: DAc undo not byte-exact"; exit 1; }
+cmp "$WORK/dac_redo.json" "$WORK/dac_post.json" || { echo "FAIL: DAc redo not byte-exact"; exit 1; }
+echo "scenario DAc green (R245 gizmos W4: copymulti/pastemulti forest cycle - the set captured ascending, the block appended under the selection's parent (A2/B2, first-free names), undo/redo byte-exact)"
+# DAd: the deletemulti whole-set deletion - set [A(1) primary, B(3)]: gone =
+# subtree(A)={1,2} UNION subtree(B)={3}; only Root survives; the selection
+# state clears WHOLE (the honest clear invariant); undo restores all four
+# nodes byte-for-byte.
+{ echo "new"; echo "add Root _ 0 0 0"; echo "add A Root 1 0 0"; echo "add A1 A 0 1 0"; echo "add B Root -1 2 0"; echo "select 1"; echo "seladd 3"; echo "save SCENE_DAD_PRE"; echo "deletemulti"; echo "save SCENE_DAD_POST"; echo "undo"; echo "save SCENE_DAD_UNDO"; } > "$WORK/dad.script"
+sed -i '' "s|SCENE_DAD_PRE|$WORK/dad_pre.json|" "$WORK/dad.script" 2>/dev/null || sed -i "s|SCENE_DAD_PRE|$WORK/dad_pre.json|" "$WORK/dad.script"
+sed -i '' "s|SCENE_DAD_POST|$WORK/dad_post.json|" "$WORK/dad.script" 2>/dev/null || sed -i "s|SCENE_DAD_POST|$WORK/dad_post.json|" "$WORK/dad.script"
+sed -i '' "s|SCENE_DAD_UNDO|$WORK/dad_undo.json|" "$WORK/dad.script" 2>/dev/null || sed -i "s|SCENE_DAD_UNDO|$WORK/dad_undo.json|" "$WORK/dad.script"
+mkdir -p "$WORK/runDAd"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dad.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDAd" "$APP" > "$WORK/dad.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dad.out" || { echo "FAIL: scenario DAd not green"; tail -5 "$WORK/dad.out"; exit 1; }
+grep -q "op=deletemulti" "$WORK/dad.out" || { echo "FAIL: DAd deletemulti marker missing"; tail -5 "$WORK/dad.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+post = json.load(open(work + "/dad_post.json"))
+# Only Root survives (the gone set {1,2,3} closed: A + its child A1 + B).
+assert len(post["nodes"]) == 1, "DAd: node count %d != 1" % len(post["nodes"])
+assert post["nodes"][0]["name"] == "Root", "DAd: survivor wrong"
+print("DAd doc: whole set deleted with subtree closure (only Root survives)")
+PYEOF
+cmp "$WORK/dad_undo.json" "$WORK/dad_pre.json" || { echo "FAIL: DAd undo not byte-exact"; exit 1; }
+echo "scenario DAd green (R245 gizmos W4: deletemulti whole-set deletion - subtree-closure union (A+A1+B), only Root survives, ONE-snapshot undo byte-exact)"
+# DAe: the refusal forms - (1) the EMPTY-EXTRAS INERTNESS: a single primary
+# with NO extras refuses alignsel/distributesel (<2 members) leaving the doc
+# byte-identical; (2) the empty-doc refusals (no selection: deletemulti/
+# copymulti refuse; empty clipboard: pastemulti refuses); (3) the badline
+# forms (unknown axis word / extra token -> badline, doc untouched).
+{ da_build; echo "select 1"; echo "save SCENE_DAE_PRE"; echo "alignsel x min"; echo "distributesel x"; echo "save SCENE_DAE_POST"; echo "alignsel q center"; echo "copymulti extra"; } > "$WORK/dae.script"
+sed -i '' "s|SCENE_DAE_PRE|$WORK/dae_pre.json|" "$WORK/dae.script" 2>/dev/null || sed -i "s|SCENE_DAE_PRE|$WORK/dae_pre.json|" "$WORK/dae.script"
+sed -i '' "s|SCENE_DAE_POST|$WORK/dae_post.json|" "$WORK/dae.script" 2>/dev/null || sed -i "s|SCENE_DAE_POST|$WORK/dae_post.json|" "$WORK/dae.script"
+mkdir -p "$WORK/runDAe"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dae.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDAe" "$APP" > "$WORK/dae.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dae.out" || { echo "FAIL: scenario DAe not green"; tail -5 "$WORK/dae.out"; exit 1; }
+grep -q "refused.*op=alignsel" "$WORK/dae.out" || { echo "FAIL: DAe alignsel inertness refusal missing"; tail -5 "$WORK/dae.out"; exit 1; }
+grep -q "refused.*op=distributesel" "$WORK/dae.out" || { echo "FAIL: DAe distributesel inertness refusal missing"; tail -5 "$WORK/dae.out"; exit 1; }
+grep -q "badline.*alignsel q center" "$WORK/dae.out" || { echo "FAIL: DAe badline (bad axis) missing"; tail -5 "$WORK/dae.out"; exit 1; }
+grep -q "badline.*copymulti extra" "$WORK/dae.out" || { echo "FAIL: DAe badline (extra token) missing"; tail -5 "$WORK/dae.out"; exit 1; }
+cmp "$WORK/dae_post.json" "$WORK/dae_pre.json" || { echo "FAIL: DAe refusals mutated the document"; exit 1; }
+# The empty-doc refusal battery: fresh session (no nodes, no selection, empty
+# clipboard) - deletemulti/copymulti/pastemulti all refuse rc=1.
+{ echo "new"; echo "deletemulti"; echo "copymulti"; echo "pastemulti"; } > "$WORK/dae2.script"
+mkdir -p "$WORK/runDAe2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/dae2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDAe2" "$APP" > "$WORK/dae2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dae2.out" || { echo "FAIL: scenario DAe2 not green"; tail -5 "$WORK/dae2.out"; exit 1; }
+grep -q "refused.*op=deletemulti" "$WORK/dae2.out" || { echo "FAIL: DAe2 deletemulti refusal missing"; tail -5 "$WORK/dae2.out"; exit 1; }
+grep -q "refused.*op=copymulti" "$WORK/dae2.out" || { echo "FAIL: DAe2 copymulti refusal missing"; tail -5 "$WORK/dae2.out"; exit 1; }
+grep -q "refused.*op=pastemulti" "$WORK/dae2.out" || { echo "FAIL: DAe2 pastemulti refusal missing"; tail -5 "$WORK/dae2.out"; exit 1; }
+echo "scenario DAe green (R245 gizmos W4: refusal forms - empty-extras inertness (single primary refuses alignsel/distributesel, doc byte-identical), empty-doc refusals (deletemulti/copymulti/pastemulti rc=1), badline forms (unknown axis / extra token))"
+# DAf: determinism - the DAa script rerun under a second out dir: the full
+# frame BMP byte-identical across runs (the CXd precedent) + both runs green.
+mkdir -p "$WORK/runDAf1" "$WORK/runDAf2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/daa.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDAf1" "$APP" > "$WORK/daf1.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/daa.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDAf2" "$APP" > "$WORK/daf2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/daf1.out" || { echo "FAIL: scenario DAf run1 not green"; tail -5 "$WORK/daf1.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/daf2.out" || { echo "FAIL: scenario DAf run2 not green"; tail -5 "$WORK/daf2.out"; exit 1; }
+cmp "$WORK/runDAf1/scene_editor.bmp" "$WORK/runDAf2/scene_editor.bmp" || { echo "FAIL: scenario DA BMP not deterministic across runs"; exit 1; }
+echo "scenario DAf green (R245 gizmos W4: determinism - full-frame BMP byte-identical across reruns)"
+echo "scenario DA green (R245 gizmos W4: GROUP OPS - the payoff of the W3 multi-select foothold: the selection-set readers (selected joined with sel_extra) through NEW opcodes/vocabulary per D4 (SE_OP_ALIGN_SEL/DISTRIBUTE_SEL/COPY_MULTI/PASTE_MULTI/DELETE_MULTI = 58-62 + the alignsel/distributesel/copymulti/pastemulti/deletemulti grammar twins - the existing single-selection ops stay byte-identical); alignsel/distributesel mirror the children variant's skeleton over the selection set (five policies / even spacing, ONE snapshot, axis-channel-only scope); copymulti captures the whole set ASCENDING (topological forest order) and pastemulti appends it as a FOREST under the selection's parent (first-free name allocation + parent-chain closure remap INSIDE the block); deletemulti deletes the whole set with subtree-closure union (prop/anim/blend/addlayer repair mirrors removesub; the selection state clears WHOLE - the honest clear invariant); structural neutrality: sel_extra EMPTY -> the position ops refuse (<2 members - the DAe inertness witness) and the new vocabulary never fires from existing scripts; witnesses: DAa align golden + undo byte-exact, DAb distribute golden (endpoints bit-stable, middle exact 1.5), DAc forest paste cycle + undo/redo byte-exact, DAd whole-set deletion + undo byte-exact, DAe refusals (inertness + empty-doc + badline, doc-untouched), DAf determinism)"

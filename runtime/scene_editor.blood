@@ -551,6 +551,25 @@ pub const SE_OP_SNAP_TO_GRID: u64 = 54u64
 pub const SE_OP_SELECT_ADD: u64 = 55u64
 pub const SE_OP_SELECT_TOGGLE: u64 = 56u64
 pub const SE_OP_SELECT_CLEAR: u64 = 57u64
+/// Group ops (R245 gizmos arc W4, design spec D4): the selection-set readers -
+/// these opcodes read the SELECTION SET (`selected` joined with sel_extra, the
+/// W3 foothold) rather than the single primary or a node's children. NEW
+/// vocabulary (D4): they NEVER widen the existing single-selection ops
+/// (SE_OP_COPY/PASTE/REMOVE/REMOVE_SUBTREE/ALIGN_CHILDREN/
+/// DISTRIBUTE_CHILDREN stay byte-identical - every existing consumer keeps its
+/// exact behavior). STRUCTURAL NEUTRALITY (spec §8 W3/W4): when sel_extra is
+/// EMPTY (the default) the set degenerates to {primary} alone - alignsel/
+/// distributesel then refuse on <2 members (the children variant's <2 refusal
+/// mirrored), and copymulti/pastemulti/deletemulti operate on the single
+/// primary (their single-selection analogues); the new opcodes never fire
+/// from existing scripts (new grammar words). Grammar twins: alignsel/
+/// distributesel/copymulti/pastemulti/deletemulti. MUTATING family like
+/// align/distribute/copy/paste: they join se_op_play_locked (uniformity).
+pub const SE_OP_ALIGN_SEL: u64 = 58u64
+pub const SE_OP_DISTRIBUTE_SEL: u64 = 59u64
+pub const SE_OP_COPY_MULTI: u64 = 60u64
+pub const SE_OP_PASTE_MULTI: u64 = 61u64
+pub const SE_OP_DELETE_MULTI: u64 = 62u64
 /// Curve-view DISPLAY sentinel (Arc D deepening part 11): the owning key
 /// carries handles, so its segment samples through the cubic-Bezier lane and
 /// paints in the handle hue. DISPLAY-ONLY - never stored in documents:
@@ -707,6 +726,39 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         // 1-token arity gate, the "new" form's precedent).
         if toks.len() != 1u64 { return .None }
         c.op = SE_OP_SELECT_CLEAR
+        return .Some(c)
+    }
+    // Group-op grammar (R245 gizmos arc W4, D4 new vocabulary): the
+    // selection-set readers. `alignsel <axis> <policy>` aligns the SELECTION
+    // SET (selected joined with sel_extra) to a common coordinate on one
+    // axis; `distributesel <axis>` evenly spaces it; `copymulti` captures the
+    // whole set into the session clipboard; `pastemulti` pastes it as a FOREST
+    // under the selection's parent; `deletemulti` deletes the whole set with
+    // subtree closure. The align/distribute pair validates the axis/policy
+    // words AT PARSE TIME (the alignchildren gates verbatim - fail-closed: an
+    // unknown word yields None -> the dispatcher reports SE_BADLINE
+    // untouched); the clipboard/delete trio take NO args (the target resolves
+    // from the session at DISPATCH - the copy/paste no-arg form's shape).
+    // Exact arity throughout.
+    if op == "alignsel" {
+        if toks.len() != 3u64 { return .None }
+        if se_align_axis_key(toks[1].clone()).len() == 0u64 { return .None }
+        if !se_align_policy_ok(toks[2].clone()) { return .None }
+        c.op = SE_OP_ALIGN_SEL
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        return .Some(c)
+    }
+    if op == "distributesel" {
+        if toks.len() != 2u64 { return .None }
+        if se_align_axis_key(toks[1].clone()).len() == 0u64 { return .None }
+        c.op = SE_OP_DISTRIBUTE_SEL
+        c.a = toks[1].clone()
+        return .Some(c)
+    }
+    if op == "copymulti" || op == "pastemulti" || op == "deletemulti" {
+        if toks.len() != 1u64 { return .None }
+        c.op = if op == "copymulti" { SE_OP_COPY_MULTI } else { if op == "pastemulti" { SE_OP_PASTE_MULTI } else { SE_OP_DELETE_MULTI } }
         return .Some(c)
     }
     if op == "removesub" {
@@ -3272,6 +3324,554 @@ pub fn se_sel_toggle(mut s: EditorSession, idx: u64) -> bool {
 /// se_deselect precedent at the session-state level).
 pub fn se_sel_clear(mut s: EditorSession) {
     s.sel_extra = Vec.new<u64>()
+}
+
+// ------------------------------------------------- Group ops (W4) ---
+// The selection-set readers (R245 gizmos arc W4, design spec D4): the group
+// ops read `selected` joined with sel_extra (the W3 foothold's union) rather
+// than the single primary or a node's children. They are NEW appliers on NEW
+// opcodes (58-62) - the existing single-selection appliers (se_align_children
+// / se_distribute_children / se_copy_subtree / se_paste_subtree / se_remove /
+// se_remove_subtree) stay BYTE-IDENTICAL (D4's no-widening contract).
+// STRUCTURAL NEUTRALITY (§8 W3/W4): sel_extra empty (default) -> the set is
+// {primary} alone -> alignsel/distributesel refuse (<2 members, the children
+// variant's refusal mirrored) and the clipboard/delete trio behave like their
+// single-selection analogues. Every applier follows the landed skeleton
+// (resolve the set -> refuse gates -> capacity guard -> clone pre -> mutate ->
+// ONE se_snap -> dirty); the position-write appliers mirror se_align_children/
+// se_distribute_children EXACTLY (same policy/axis vocabulary, same f32
+// expressions - dyadic-exact agreement); the structural appliers mirror
+// se_copy_subtree/se_paste_subtree/se_remove_subtree (name allocation, prop
+// repair, index remap). Selection NEVER moves for the position appliers (they
+// edit EXISTING nodes); the paste applier follows the pasted block's head (the
+// se_add convention); the delete applier CLEARS the whole selection state
+// (the gone set covers every member by construction - no selected node can
+// survive its own deletion; the honest clear form, witnessed by the oracle).
+
+/// The SELECTION SET: `selected` joined with sel_extra. Order: the PRIMARY
+/// first (when valid), then the extras in INSERTION order (deterministic; the
+/// primary owns its node - the anchor of the set). The W3 disjointness
+/// invariant (the setters refuse the primary as a member) keeps the union
+/// duplicate-free by construction. Out-of-range entries contribute NOTHING
+/// (the range gate is the corrupt-session defense layer - the repair paths
+/// and the se_sel_clamp/se_selx_prune failsafes keep the sets in range, so
+/// the gate never fires on a well-formed session). SE_NO_SEL contributes
+/// nothing (out of range). Pure.
+pub fn se_sel_set(s: EditorSession) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if s.selected != SE_NO_SEL && s.selected < s.doc.nodes.len() { out.push(s.selected) }
+    let i = 0u64
+    while i < s.sel_extra.len() {
+        if s.sel_extra[i] < s.doc.nodes.len() { out.push(s.sel_extra[i]) }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// The selection set in ASCENDING node-index order (the copymulti capture
+/// order): the parents-precede-children record invariant puts every parent
+/// BEFORE its child in index order, so ascending capture is a valid
+/// topological order for the resulting forest block (the se_copy_subtree
+/// ascending-members precedent). Stable insertion sort (the distribute
+/// kernel's shape; the selection set is tiny). Pure.
+pub fn se_sel_set_sorted(s: EditorSession) -> Vec<u64> {
+    let sorted = se_sel_set(s)
+    let n = sorted.len()
+    let i = 1u64
+    while i < n {
+        let cv = sorted[i]
+        let j = i
+        while j > 0u64 && sorted[j - 1u64] > cv {
+            sorted[j] = sorted[j - 1u64]
+            j = j - 1u64
+        }
+        sorted[j] = cv
+        i = i + 1u64
+    }
+    return sorted
+}
+
+/// Compute the common align target from gathered coordinates per policy word
+/// (the five-policy vocabulary). The expressions mirror se_align_children's
+/// inline computation EXACTLY (dyadic-exact agreement - the shadow model
+/// restates the same forms); the helper exists so the W4 selection-set
+/// applier rides ONE named kernel WITHOUT touching the children applier
+/// (D4's no-widening contract). CONTRACT: coords.len() >= 2 and policy is one
+/// of the five vocabulary words (both gated by the caller - se_align_sel).
+/// Pure.
+pub fn se_align_target(coords: Vec<f32>, move policy: str) -> f32 {
+    let n = coords.len()
+    let target = 0.0f32
+    if policy == "first" {
+        target = coords[0]
+    } else if policy == "min" {
+        target = coords[0]
+        let mi = 1u64
+        while mi < n {
+            if coords[mi] < target { target = coords[mi] }
+            mi = mi + 1u64
+        }
+    } else if policy == "max" {
+        target = coords[0]
+        let ma = 1u64
+        while ma < n {
+            if coords[ma] > target { target = coords[ma] }
+            ma = ma + 1u64
+        }
+    } else if policy == "center" {
+        let lo = coords[0]
+        let hi = coords[0]
+        let xi = 1u64
+        while xi < n {
+            if coords[xi] < lo { lo = coords[xi] }
+            if coords[xi] > hi { hi = coords[xi] }
+            xi = xi + 1u64
+        }
+        target = (lo + hi) / 2.0f32
+    } else {
+        // average: the arithmetic mean (sum / count).
+        let sum = 0.0f32
+        let si = 0u64
+        while si < n {
+            sum = sum + coords[si]
+            si = si + 1u64
+        }
+        target = sum / n.to_f32()
+    }
+    return target
+}
+
+/// Align every member of the SELECTION SET (selected joined with sel_extra)
+/// to a COMMON coordinate on one axis (the W4 group-op analogue of
+/// se_align_children - NEW vocabulary per D4: this reads the selection set,
+/// NOT the selected node's children; the children applier stays
+/// byte-identical). Set order: the primary first, then the extras in
+/// insertion order (se_sel_set) - the "first" policy anchors on the PRIMARY's
+/// coordinate. Same five-policy vocabulary (first/min/max/center/average),
+/// same axis vocabulary (x/y/z -> px/py/pz), same ONE-snapshot history shape,
+/// same position-channel-only scope boundary as the children variant
+/// (rotation/body/mesh/props/structure/animation clips untouched). Selection
+/// NEVER moves. Refusal (fail-closed, doc untouched): empty selection set,
+/// fewer than 2 members (the children variant's <2 refusal mirrored - with
+/// sel_extra EMPTY the set is {primary} alone and THIS gate fires: the
+/// structural-neutrality core), unknown axis/policy word, history capacity.
+/// Returns true on success.
+pub fn se_align_sel(mut s: EditorSession, move axis: str, move policy: str) -> bool {
+    let key = se_align_axis_key(axis.clone())
+    if key.len() == 0u64 { return false }
+    if !se_align_policy_ok(policy.clone()) { return false }
+    let members = se_sel_set(s)
+    let n = members.len()
+    if n < 2u64 { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    // Gather the current coordinates (set order). px/py/pz are always
+    // whitelisted, so se_get_field is always .Some; the ?? fallback is
+    // unreachable but keeps the Option total (the se_align_children comment).
+    let coords = Vec.new<f32>()
+    let ci = 0u64
+    while ci < n {
+        coords.push(se_get_field(s.doc, members[ci], key.clone()) ?? 0.0f32)
+        ci = ci + 1u64
+    }
+    let target = se_align_target(coords, policy)
+    // Write the target onto EVERY member's axis channel; ONE snapshot for the
+    // whole operation (rollback restores the pre-doc byte-for-byte).
+    let pre = s.doc.clone()
+    let wi = 0u64
+    while wi < n {
+        se_write_field(mut s.doc.nodes[members[wi]], key.clone(), target)
+        wi = wi + 1u64
+    }
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Evenly space the SELECTION SET's members along one axis (the W4 group-op
+/// analogue of se_distribute_children - NEW vocabulary per D4). STABLE
+/// insertion sort orders the members by their current position on the axis
+/// (ties keep SET order - the primary first - the swap fires only on a
+/// STRICTLY-greater predecessor); the endpoints (sorted min/max) keep their
+/// EXACT original values (bit-stable - the endpoint members are written back
+/// their own coordinate), and the middles take equal spacing along the
+/// documented formula p_i = lo + ((hi - lo) * i) / (n - 1) (the SAME f32
+/// expression the children variant and the shadow model restate, so the two
+/// agree element-wise; the multiply-before-divide grouping keeps integer-
+/// friendly coordinates exact). Writes ONLY the axis channel; everything else
+/// is untouched (the align scope boundary). ONE snapshot history entry.
+/// Selection NEVER moves. n == 2 is a valid NO-OP (the two members ARE the
+/// endpoints); all-coincident members are a no-op too. Refusal (fail-closed,
+/// doc untouched): empty selection set, fewer than 2 members (the empty-
+/// extras inertness gate), unknown axis word, history capacity.
+pub fn se_distribute_sel(mut s: EditorSession, move axis: str) -> bool {
+    let key = se_align_axis_key(axis.clone())
+    if key.len() == 0u64 { return false }
+    let members = se_sel_set(s)
+    let n = members.len()
+    if n < 2u64 { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    // Gather (coord, member) pairs in set order into parallel arrays.
+    let coords = Vec.new<f32>()
+    let sorted_members = Vec.new<u64>()
+    let ci = 0u64
+    while ci < n {
+        coords.push(se_get_field(s.doc, members[ci], key.clone()) ?? 0.0f32)
+        sorted_members.push(members[ci])
+        ci = ci + 1u64
+    }
+    // STABLE insertion sort ascending: shift a larger predecessor right, place
+    // the carried element at the first slot whose value is <= it (ties keep
+    // set order). The se_distribute_children kernel verbatim over the set.
+    let i = 1u64
+    while i < n {
+        let cv = coords[i]
+        let kv = sorted_members[i]
+        let j = i
+        while j > 0u64 {
+            if coords[j - 1u64] > cv {
+                coords[j] = coords[j - 1u64]
+                sorted_members[j] = sorted_members[j - 1u64]
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        coords[j] = cv
+        sorted_members[j] = kv
+        i = i + 1u64
+    }
+    // Endpoints keep their EXACT sorted-first/last values (bit-stable); the
+    // middles take the documented equal-spacing formula. The explicit
+    // ((hi-lo)*i)/denom grouping (multiply BEFORE divide) keeps integer-
+    // friendly coordinates exact in f32 (the shadow restates the SAME
+    // expression, so the two agree element-wise bit-for-bit).
+    let lo = coords[0]
+    let hi = coords[n - 1u64]
+    let denom = (n - 1u64).to_f32()
+    let pre = s.doc.clone()
+    let wi = 0u64
+    while wi < n {
+        let t = if wi == 0u64 { lo } else { if wi == n - 1u64 { hi } else { lo + ((hi - lo) * wi.to_f32()) / denom } }
+        se_write_field(mut s.doc.nodes[sorted_members[wi]], key.clone(), t)
+        wi = wi + 1u64
+    }
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Capture the WHOLE SELECTION SET (selected joined with sel_extra) together
+/// with each member's owned props into the session clipboard (the W4 group-op
+/// analogue of se_copy_subtree - NEW vocabulary per D4). READ-ONLY on the
+/// document: no mutation, no history entry, no dirty flag (the copy family
+/// contract); selection NEVER moves (copy creates nothing). Members are
+/// captured in ASCENDING node-index order (se_sel_set_sorted): the parents-
+/// precede-children record invariant makes ascending order a valid
+/// topological order for the resulting FOREST block. NO subtree closure (the
+/// set is captured VERBATIM - a member's children stay behind unless they are
+/// ALSO members; the user selects the roots they want). Owned props key by
+/// CAPTURE-LOCAL index (the se_copy_subtree precedent). Animation clips/
+/// blends/additive layers are NAME-keyed and stay with the SOURCE (the copy
+/// scope boundary). The clipboard OVERWRITES the single-copy clipboard (ONE
+/// clipboard - the Godot convention; src names the FIRST captured member).
+/// Refusal (fail-closed): empty selection set (no primary AND no valid
+/// extras). Returns true on success.
+pub fn se_copy_multi(mut s: EditorSession) -> bool {
+    let members = se_sel_set_sorted(s)
+    let k = members.len()
+    if k == 0u64 { return false }
+    let clip_nodes = Vec.new<SiNode>()
+    let ci = 0u64
+    while ci < k {
+        clip_nodes.push(s.doc.nodes[members[ci]].clone())
+        ci = ci + 1u64
+    }
+    // Owned props: capture-local owner indices (position in clip_nodes).
+    let clip_props = Vec.new<SiProp>()
+    let p = 0u64
+    while p < s.doc.props.len() {
+        let pr = s.doc.props[p].clone()
+        let li = 0u64
+        while li < k {
+            if members[li] == pr.node {
+                clip_props.push(SiProp { node: li, key: pr.key.clone(), value: pr.value })
+            }
+            li = li + 1u64
+        }
+        p = p + 1u64
+    }
+    s.clip = SeClipboard { nodes: clip_nodes, props: clip_props, src: s.doc.nodes[members[0]].name.clone() }
+    return true
+}
+
+/// Paste the session clipboard as a FOREST under the CURRENT selection's
+/// parent (the W4 group-op analogue of se_paste_subtree - NEW vocabulary per
+/// D4). The block APPENDS at the end of the node table - the forward-reference
+/// constraint holds by construction (every existing node precedes the block;
+/// the block keeps the capture's ascending order, and the capture's
+/// topological property puts every parent before its child INSIDE the block)
+/// and NO survivor index shifts, so the prop table needs no repair pass (the
+/// single-paste precedent). Parent remap (the FOREST generalization of the
+/// single-paste closure rule): a member whose captured parent NAME is another
+/// CLIP member remaps to that member's fresh allocation (parent-chain closure
+/// INSIDE the block); every other member (a forest root) takes the TARGET
+/// parent. NAME ALLOCATION: the single-paste PASS-1 machinery verbatim (base
+/// + first-free suffix against every existing name PLUS the allocations made
+/// so far - "A" -> "A2"; the clipboard PERSISTS, so a second paste allocates
+/// the next free suffix). ONE snapshot history entry (undo restores the pre-
+/// document byte-for-byte; the clipboard itself survives undo like an OS
+/// clipboard); selection follows the FIRST pasted node (the block's head -
+/// the duplicate/se_add/paste convention). Refusal forms: empty clipboard,
+/// history capacity, unresolvable target parent. Nothing else.
+pub fn se_paste_multi(mut s: EditorSession) -> bool {
+    if s.clip.nodes.len() == 0u64 { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    // Placement: the selection's parent ("" = root level when nothing valid
+    // is selected - the single-paste placement rule verbatim). A well-formed
+    // selection always resolves; a corrupt doc fails closed.
+    let par_name = ""
+    if s.selected != SE_NO_SEL && s.selected < s.doc.nodes.len() {
+        par_name = s.doc.nodes[s.selected].parent.clone()
+    }
+    if par_name.len() > 0u64 {
+        if se_find(s.doc, par_name.clone()).is_none() { return false }
+    }
+    let k = s.clip.nodes.len()
+    let n_old = s.doc.nodes.len()
+    let pre = s.doc.clone()
+    // PASS 1 - name allocation (the single-paste machinery verbatim: `used`
+    // mirrors the document's names PLUS the allocations made so far - the
+    // self-collision guard).
+    let used = Vec.new<str>()
+    let ui = 0u64
+    while ui < n_old {
+        used.push(pre.nodes[ui].name.clone())
+        ui = ui + 1u64
+    }
+    let alloc = Vec.new<str>()
+    let ai = 0u64
+    while ai < k {
+        let base = s.clip.nodes[ai].name.clone()
+        let tries = 2u64
+        let cand = base.clone()
+        std.text.push_u64(mut cand, tries)
+        while se_name_in(used, cand.clone()) {
+            tries = tries + 1u64
+            cand = base.clone()
+            std.text.push_u64(mut cand, tries)
+        }
+        used.push(cand.clone())
+        alloc.push(cand)
+        ai = ai + 1u64
+    }
+    // PASS 2 - copies with parent remap (FOREST generalization): a member
+    // whose captured parent is another clip member remaps INSIDE the block;
+    // every other member (a forest root) takes the TARGET parent. (In a
+    // well-formed doc the FIRST member can never remap inside - its parent
+    // would need a smaller index and thus also be a member.)
+    let copies = Vec.new<SiNode>()
+    let ci = 0u64
+    while ci < k {
+        let src = s.clip.nodes[ci].clone()
+        let par = src.parent.clone()
+        let found = false
+        let pi = 0u64
+        while pi < k {
+            if s.clip.nodes[pi].name == par { par = alloc[pi].clone(); found = true }
+            pi = pi + 1u64
+        }
+        if !found { par = par_name.clone() }
+        copies.push(SiNode { name: alloc[ci].clone(), parent: par, px: src.px, py: src.py, pz: src.pz, qx: src.qx, qy: src.qy, qz: src.qz, qw: src.qw, sx: src.sx, sy: src.sy, sz: src.sz, has_body: src.has_body, body_half: src.body_half, body_grav: src.body_grav, body_trigger: src.body_trigger, lc_flags: src.lc_flags, mesh: src.mesh })
+        ci = ci + 1u64
+    }
+    // Node table: [0..n_old) + copies (append - no survivor shifts).
+    let kept = Vec.new<SiNode>()
+    let si = 0u64
+    while si < n_old {
+        kept.push(s.doc.nodes[si].clone())
+        si = si + 1u64
+    }
+    let cpi = 0u64
+    while cpi < k {
+        kept.push(copies[cpi].clone())
+        cpi = cpi + 1u64
+    }
+    s.doc.nodes = kept
+    // Prop table: originals UNTOUCHED (no index shift to repair); append the
+    // clipboard's props onto the NEW owner indices (n_old + capture-local
+    // position - the block-order identity, the single-paste precedent).
+    let dp = 0u64
+    while dp < s.clip.props.len() {
+        let pr = s.clip.props[dp].clone()
+        s.doc.props.push(SiProp { node: n_old + pr.node, key: pr.key.clone(), value: pr.value })
+        dp = dp + 1u64
+    }
+    // Animation clips / blends / additive layers stay with the SOURCE (they
+    // are name-keyed and the pasted nodes carry fresh names - the documented
+    // scope boundary; no repair pass needed because nothing was removed).
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    // Selection follows the FIRST pasted node (the block's head - the
+    // duplicate/se_add/paste convention). sel_extra needs NO repair: the
+    // append shifts nothing (the single-paste precedent).
+    s.selected = n_old
+    s.dirty = true
+    return true
+}
+
+/// Delete the WHOLE SELECTION SET together with each member's subtree (the
+/// W4 group-op analogue of se_remove_subtree - NEW vocabulary per D4). The
+/// gone set is the UNION of the members' subtree closures (a member whose
+/// parent is another member rides the closure - dedup via se_idx_in; deleting
+/// the parent deletes the child ONCE). ONE undoable step recording ONE
+/// snapshot entry capturing the full pre-state: undo restores the entire
+/// pre-document byte-for-byte (the removesub precedent). ROOT removal is
+/// ALLOWED per member (the removesub precedent; the editor can always rebuild
+/// via new/add). Prop/anim/blend/addlayer repair mirrors se_remove_subtree
+/// EXACTLY (gone owners drop, survivors remap through the old-to-new index
+/// map, name-keyed tables drop by gone name). Selection state CLEARS WHOLE
+/// (the gone set covers the entire selection set by construction - every
+/// member rides its own subtree closure into gone - so the primary AND every
+/// extra leave; the Godot delete-selected outcome). Refusal forms: empty
+/// selection set (no primary AND no valid extras), history capacity.
+/// Out-of-range members cannot reach the walker (se_sel_set's range gate
+/// filters them - the corrupt-session defense layer). Returns true on
+/// success.
+pub fn se_delete_multi(mut s: EditorSession) -> bool {
+    let members = se_sel_set(s)
+    let k = members.len()
+    if k == 0u64 { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    // Union of the members' subtree closures (dedup via se_idx_in - the
+    // removesub walker's membership idiom).
+    let gone = Vec.new<u64>()
+    let gi = 0u64
+    while gi < k {
+        let sub = se_subtree_indices(s.doc, members[gi])
+        let si = 0u64
+        while si < sub.len() {
+            if !se_idx_in(gone, sub[si]) { gone.push(sub[si]) }
+            si = si + 1u64
+        }
+        gi = gi + 1u64
+    }
+    let pre = s.doc.clone()
+    // Rebuild the node table keeping survivors in order; old2new maps each
+    // surviving old index to its new position (the se_remove_subtree machinery
+    // verbatim over the multi-root gone set). Entries written for removed
+    // indices are never read: ownership is checked against `gone` first.
+    let n_old = s.doc.nodes.len()
+    let old2new = Vec.new<u64>()
+    let kept = Vec.new<SiNode>()
+    let oi = 0u64
+    while oi < n_old {
+        if se_idx_in(gone, oi) {
+            old2new.push(0u64)
+        } else {
+            old2new.push(kept.len())
+            kept.push(s.doc.nodes[oi].clone())
+        }
+        oi = oi + 1u64
+    }
+    s.doc.nodes = kept
+    let repaired = Vec.new<SiProp>()
+    let p = 0u64
+    while p < s.doc.props.len() {
+        let pr = s.doc.props[p].clone()
+        if se_idx_in(gone, pr.node) {
+            // dropped: the owner left with a deleted subtree
+        } else {
+            repaired.push(SiProp { node: old2new[pr.node], key: pr.key.clone(), value: pr.value })
+        }
+        p = p + 1u64
+    }
+    s.doc.props = repaired
+    // Animation-clip repair (name-keyed, the removesub rule): every clip owned
+    // by a removed node drops with the subtree. Names are collected from the
+    // PRE document (the node table is already rebuilt).
+    let gone_names = Vec.new<str>()
+    let gni = 0u64
+    while gni < gone.len() {
+        gone_names.push(pre.nodes[gone[gni]].name.clone())
+        gni = gni + 1u64
+    }
+    let kept_anims = Vec.new<SiAnim>()
+    let ai = 0u64
+    while ai < s.doc.anims.len() {
+        let aname = s.doc.anims[ai].node.clone()
+        let owned = false
+        let ga = 0u64
+        while ga < gone_names.len() {
+            if gone_names[ga] == aname { owned = true }
+            ga = ga + 1u64
+        }
+        if !owned {
+            kept_anims.push(s.doc.anims[ai].clone())
+        }
+        ai = ai + 1u64
+    }
+    s.doc.anims = kept_anims
+    // Blend-descriptor repair (the removesub rule): every blend owned by a
+    // removed node drops with the subtree (same name-keyed rule).
+    let kept_bl = Vec.new<SiBlend>()
+    let bi = 0u64
+    while bi < s.doc.blends.len() {
+        let bname = s.doc.blends[bi].node.clone()
+        let owned = false
+        let gb = 0u64
+        while gb < gone_names.len() {
+            if gone_names[gb] == bname { owned = true }
+            gb = gb + 1u64
+        }
+        if !owned {
+            kept_bl.push(s.doc.blends[bi].clone())
+        }
+        bi = bi + 1u64
+    }
+    s.doc.blends = kept_bl
+    // Additive-layer repair (the removesub rule): every add-layer owned by a
+    // removed node drops with the subtree (same name-keyed rule).
+    let kept_al = Vec.new<SiAddLayer>()
+    let li = 0u64
+    while li < s.doc.addlayers.len() {
+        let lname = s.doc.addlayers[li].node.clone()
+        let owned = false
+        let gl = 0u64
+        while gl < gone_names.len() {
+            if gone_names[gl] == lname { owned = true }
+            gl = gl + 1u64
+        }
+        if !owned {
+            kept_al.push(s.doc.addlayers[li].clone())
+        }
+        li = li + 1u64
+    }
+    s.doc.addlayers = kept_al
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    // Selection repair (the HONEST clear form): the gone set covers the
+    // ENTIRE selection set BY CONSTRUCTION - every member (the primary AND
+    // every extra) rides its own subtree closure into gone - so the whole
+    // selection state CLEARS (the Godot delete-selected outcome: nothing
+    // stays selected). The remap branches the removesub sibling carries are
+    // UNREACHABLE here (no selected node can survive its own deletion); the
+    // clamp/prune failsafes ride below for the stale-entry defense layer.
+    s.selected = SE_NO_SEL
+    s.sel_extra = Vec.new<u64>()
+    se_sel_clamp(mut s)
+    se_selx_prune(mut s)
+    s.dirty = true
+    return true
 }
 
 // ------------------------------------------------- Animation authoring ---
@@ -6273,6 +6873,35 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         se_sel_clear(mut s)
         return SE_OK
     }
+    // Group ops (R245 gizmos arc W4): the selection-set readers (D4 new
+    // vocabulary - the existing single-selection arms above stay EXACTLY as
+    // they were). The axis/policy words ride the command's a/b slots (the
+    // parse gate validated them; the appliers re-validate fail-closed); the
+    // target resolves from the session's selection set inside the appliers (an
+    // empty set refuses through the <2 gate - the empty-extras inertness).
+    // Generic rc=1 refusal forms (the oracle suite pins the exact bool
+    // semantics; the app's play lock adds the reason=playing form on top
+    // during play).
+    if cmd.op == SE_OP_ALIGN_SEL {
+        let ok = se_align_sel(mut s, cmd.a.clone(), cmd.b.clone())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_DISTRIBUTE_SEL {
+        let ok = se_distribute_sel(mut s, cmd.a.clone())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_COPY_MULTI {
+        let ok = se_copy_multi(mut s)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_PASTE_MULTI {
+        let ok = se_paste_multi(mut s)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_DELETE_MULTI {
+        let ok = se_delete_multi(mut s)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
     // Animation-authoring ops (Arc D deepening part 4): pure document ops,
     // dispatched here like add/rename/setfield. Refusal forms are the generic
     // rc=1 (the oracle suite pins the exact bool semantics; the app's play
@@ -7892,6 +8521,17 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // level up). The op is pure document authoring, so the grammar form
         // and any future keyboard twin agree mid-play.
         || op == SE_OP_SNAP_TO_GRID
+        // Group ops join the lock (R245 gizmos arc W4): the uniformity
+        // decision - repositioning/cloning/deleting the selection set mid-
+        // play would mutate the frozen document (the align/distribute and
+        // copy/paste clauses one level up). copymulti joins for surface
+        // uniformity too (it is READ-ONLY on the doc, like copy - the
+        // increment-3 precedent locked a view-only op too).
+        || op == SE_OP_ALIGN_SEL
+        || op == SE_OP_DISTRIBUTE_SEL
+        || op == SE_OP_COPY_MULTI
+        || op == SE_OP_PASTE_MULTI
+        || op == SE_OP_DELETE_MULTI
         || op == SE_OP_EDIT_OPEN
         || op == SE_OP_EDIT_TYPE
         || op == SE_OP_EDIT_CLEAR
