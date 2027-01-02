@@ -804,7 +804,7 @@ namespace scene.editor
 // highlights (start/mid/end lifecycle, cross-pane isolation, mid-play
 // exemption, determinism).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimBlendEaseCycle, AnimBlendNudgeStart, AnimBlendNudgeDur, AnimBlendNudgeStartNeg, AnimBlendNudgeDurNeg, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, Duplicate, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimKeyValOpen, AnimBlendEaseCycle, AnimBlendNudgeStart, AnimBlendNudgeDur, AnimBlendNudgeStartNeg, AnimBlendNudgeDurNeg, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 }, KbdPageUp, KbdPageDown }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -1710,6 +1710,7 @@ fn se_op_name(op: u64) -> str {
     if op == niubee.runtime.SE_OP_ADD { return "add" }
     if op == niubee.runtime.SE_OP_REMOVE { return "remove" }
     if op == niubee.runtime.SE_OP_REMOVE_SUBTREE { return "removesub" }
+    if op == niubee.runtime.SE_OP_DUPLICATE { return "duplicate" }
     if op == niubee.runtime.SE_OP_RENAME { return "rename" }
     if op == niubee.runtime.SE_OP_REPARENT { return "reparent" }
     if op == niubee.runtime.SE_OP_SETPROP { return "setprop" }
@@ -5227,6 +5228,16 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Right, ui.Mods {}, .NavRight)
         v.key(ui.KeyIn.Delete, ui.Mods {}, .Del)
         v.key(ui.KeyIn.Backspace, ui.Mods {}, .Del)
+        // Node duplicate (Arc D deepening part 56): Ctrl+D (100 + the ctrl mod
+        // bit) duplicates the selected subtree. 'd' ALONE stays the blend-
+        // duration nudge (part 44) - pkg/ui's matcher requires EXACT mods
+        // equality (step.blood's bound_owned_key_slot), and View.key derives
+        // the binding id from key.hash() + mods.hash(), so the ctrl arm
+        // registers as a DISTINCT binding beside the empty-mods arm (the
+        // '+'(43) two-arm precedent, part 46 - no double-fire: each event
+        // carries ONE (key, mods) pair). UNBOUND in the editing/hedit/lmode
+        // branches (those modes own every key - the bo_edit witness shape).
+        v.key(ui.KeyIn.Char { ch: 100 }, ui.Mods { ctrl: true }, .Duplicate)
         v.key(ui.KeyIn.Enter, ui.Mods {}, .MenuEnter)
         v.key(ui.KeyIn.F { n: 2 }, ui.Mods {}, .EditOpenRename) // F2: rename field
         v.key(ui.KeyIn.F { n: 5 }, ui.Mods {}, .PlayToggle)    // F5: play/stop toggle
@@ -5666,6 +5677,12 @@ fn se_menu_apply(mut s: State, menu: u64, item: u64) {
             else if item == 1u64 { st_push_act(mut s, SE_APP_EDIT_OPEN_RENAME, 0u64) }
             else if item == 2u64 { if s.sel != niubee.runtime.SE_NO_SEL { st_push_act(mut s, niubee.runtime.SE_OP_REMOVE, s.sel) } }
             else if item == 3u64 { if s.sel != niubee.runtime.SE_NO_SEL { st_push_act(mut s, niubee.runtime.SE_OP_REMOVE_SUBTREE, s.sel) } }
+            // Part 56 append (item 4 - NEVER an insert: rows 0..3 keep their
+            // routing indices, the BC/BD probes stay put): the Duplicate item
+            // routes to SE_OP_DUPLICATE with the SAME selection-gated guard
+            // shape as the Delete items (no selection -> nothing pushes, the
+            // menu closes silently).
+            else if item == 4u64 { if s.sel != niubee.runtime.SE_NO_SEL { st_push_act(mut s, niubee.runtime.SE_OP_DUPLICATE, s.sel) } }
         } else if pane == niubee.runtime.SE_PANE_PROPS {
             if item == 0u64 { st_push_act(mut s, SE_APP_EDIT_OPEN_NUM, 0u64) }
         } else if pane == niubee.runtime.SE_PANE_TIMELINE {
@@ -5705,6 +5722,18 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         }
         .Del => {
             if s.sel != niubee.runtime.SE_NO_SEL { s.req = niubee.runtime.SE_OP_REMOVE; s.arg = s.sel.to_f32() }
+        }
+        // Node duplicate (Arc D deepening part 56): Ctrl+D duplicates the
+        // SELECTED node's whole subtree (the Godot duplicate convention)
+        // through the core se_duplicate_subtree op - ONE undoable snapshot
+        // step. Selection-gated EXACTLY like the Edit menu's Delete items
+        // (no selection means no valid payload, so nothing pushes and the key
+        // is inert); the act rides the packed FIFO into the same se_run_cmd
+        // dispatch the script hook uses (NOT the s.req slot - the headless
+        // `key 100 ctrl` injection drains acts, so the binding is witnessed
+        // end-to-end headlessly; the MenuEnter act-queue precedent).
+        .Duplicate => {
+            if s.sel != niubee.runtime.SE_NO_SEL { st_push_act(mut s, niubee.runtime.SE_OP_DUPLICATE, s.sel) }
         }
         // 'a' opens the inline add-field instead of auto-naming (stage 2):
         // the committed ADD goes through se_run_cmd's edit-commit handler.

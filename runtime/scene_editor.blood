@@ -391,6 +391,37 @@ pub const SE_OP_LAYOUT_SET: u64 = 42u64
 //           only; "rot" is badline - the deferral stands at every gate).
 pub const SE_OP_ANIM_KEY_VAL: u64 = 43u64
 pub const SE_OP_ANIM_KEYVAL_OPEN: u64 = 44u64
+// Node-DUPLICATE opcode (Arc D deepening part 56, the editor-interactivity
+// pillar's first increment): the Godot duplicate convention - the selected
+// node's WHOLE subtree clones in place under freshly allocated names. A PURE
+// document op dispatching through se_apply like add/removesub, and it joins
+// the play-mode edit lock (duplicating mid-play would mutate the frozen
+// document - the uniformity precedent R125/R127). Grammar:
+//   duplicate <idx>
+//               Clone the node AT idx together with its whole subtree: every
+//               copied node takes its base name with the FIRST FREE numeric
+//               suffix (base+"2", base+"3", ... checked against every existing
+//               name AND the names allocated earlier in the SAME operation, so
+//               a subtree carrying "A" and "A2" duplicates to "A2"/"A3" without
+//               self-collision); the copy block splices in DIRECTLY AFTER the
+//               source's array index (the source's NEXT sibling in tree order -
+//               the Godot adjacency convention), members keeping their relative
+//               array order; surviving indices above the splice point shift by
+//               the block length and the prop table repairs through the same
+//               old-to-new map (the se_remove_subtree remap machinery inverted).
+//               Every SiNode field copies verbatim (position, quaternion, body
+//               component, lifecycle mask, mesh binding); props owned by subtree
+//               nodes duplicate onto the new owner indices (si_validate stays
+//               clean). SCOPE BOUNDARY (deliberate): animation clips / blends /
+//               additive layers are NAME-keyed and stay with the SOURCE - the
+//               copy starts clip-less (Godot's duplicate does not carry
+//               animation tracks either); a "duplicate with animations" op
+//               remains a future candidate. ONE snapshot history entry: undo
+//               restores the pre-document byte-for-byte (the se_remove_subtree
+//               history shape); selection follows the COPY ROOT (the se_add
+//               select-the-new-node convention). Refusal forms: unknown index,
+//               history capacity. Nothing else.
+pub const SE_OP_DUPLICATE: u64 = 47u64
 /// Curve-view DISPLAY sentinel (Arc D deepening part 11): the owning key
 /// carries handles, so its segment samples through the cubic-Bezier lane and
 /// paints in the handle hue. DISPLAY-ONLY - never stored in documents:
@@ -534,6 +565,16 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         if toks.len() != 2u64 { return .None }
         let idx = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
         c.op = SE_OP_REMOVE_SUBTREE
+        c.num = idx.to_f32()
+        return .Some(c)
+    }
+    if op == "duplicate" {
+        // Node duplicate (Arc D deepening part 56): exact 2-token arity, the
+        // remove/removesub form's fail-closed shape (unknown word / bad index
+        // yields None -> the dispatcher reports SE_BADLINE untouched).
+        if toks.len() != 2u64 { return .None }
+        let idx = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
+        c.op = SE_OP_DUPLICATE
         c.num = idx.to_f32()
         return .Some(c)
     }
@@ -1718,6 +1759,17 @@ fn se_idx_in(list: Vec<u64>, v: u64) -> bool {
     return false
 }
 
+/// True when `v` lies in `names` (the se_idx_in precedent at str type: the
+/// duplicate walker's name-allocation membership check).
+fn se_name_in(names: Vec<str>, v: str) -> bool {
+    let i = 0u64
+    while i < names.len() {
+        if names[i] == v { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
 /// True when node `idx`'s parent NAME matches the name of any node in `group`.
 fn se_parent_hit(d: SceneDoc, idx: u64, group: Vec<u64>) -> bool {
     let pname = d.nodes[idx].parent.clone()
@@ -1876,6 +1928,161 @@ pub fn se_remove_subtree(mut s: EditorSession, idx: u64) -> bool {
         s.selected = old2new[s.selected]
     }
     se_sel_clamp(mut s)
+    s.dirty = true
+    return true
+}
+
+/// Duplicate a node TOGETHER WITH ITS WHOLE SUBTREE - the inverse of
+/// se_remove_subtree and the Godot duplicate convention (Arc D deepening part
+/// 56, the editor-interactivity pillar's first increment). The opcode header
+/// carries the full design spec; the load-bearing invariants:
+///   - NAME ALLOCATION: base + FIRST-FREE numeric suffix over every existing
+///     name PLUS the names allocated earlier in this same operation (a subtree
+///     carrying "A" and "A2" duplicates to "A2"/"A3" - never self-colliding);
+///   - PLACEMENT: the copy block splices in directly AFTER the source's array
+///     index (members keep their relative array order), surviving indices above
+///     the splice shift by the block length, and the prop table repairs through
+///     the same old-to-new map (the se_remove_subtree remap machinery inverted);
+///   - ONE snapshot history entry (undo restores the pre-document byte-for-
+///     byte); selection follows the COPY ROOT (the se_add convention);
+///   - refusal forms: unknown index, history capacity, an unresolvable member
+///     parent (fail-closed on a corrupt document - well-formed docs always
+///     resolve, subtree membership is parent-chain closure).
+pub fn se_duplicate_subtree(mut s: EditorSession, idx: u64) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let sub = se_subtree_indices(s.doc, idx)
+    // Members in ASCENDING array order (the copy block keeps the source's
+    // relative order; se_subtree_indices returns root-first BFS order, so
+    // re-walk the table for the array-order list).
+    let n_old = s.doc.nodes.len()
+    let members = Vec.new<u64>()
+    let mi = 0u64
+    while mi < n_old {
+        if se_idx_in(sub, mi) { members.push(mi) }
+        mi = mi + 1u64
+    }
+    let k = members.len()
+    let pre = s.doc.clone()
+    // PASS 1 - name allocation: every member takes base + first-free suffix.
+    // `used` mirrors the document's names PLUS the allocations made so far
+    // (the self-collision guard).
+    let used = Vec.new<str>()
+    let ui = 0u64
+    while ui < n_old {
+        used.push(pre.nodes[ui].name.clone())
+        ui = ui + 1u64
+    }
+    let alloc = Vec.new<str>()
+    let ai = 0u64
+    while ai < k {
+        let base = pre.nodes[members[ai]].name.clone()
+        let tries = 2u64
+        let cand = base.clone()
+        std.text.push_u64(mut cand, tries)
+        while se_name_in(used, cand.clone()) {
+            tries = tries + 1u64
+            cand = base.clone()
+            std.text.push_u64(mut cand, tries)
+        }
+        used.push(cand.clone())
+        alloc.push(cand)
+        ai = ai + 1u64
+    }
+    // PASS 2 - copies with parent remap (the parent is ALWAYS a subtree
+    // member for m != idx - membership is parent-chain closure; an
+    // unresolvable parent fails closed on a corrupt document).
+    let copies = Vec.new<SiNode>()
+    let ci = 0u64
+    while ci < k {
+        let m = members[ci]
+        let src = pre.nodes[m].clone()
+        let par = src.parent.clone()
+        if m != idx {
+            let found = false
+            let pi = 0u64
+            while pi < k {
+                if pre.nodes[members[pi]].name == par {
+                    par = alloc[pi].clone()
+                    found = true
+                }
+                pi = pi + 1u64
+            }
+            if !found { return false }
+        }
+        copies.push(SiNode { name: alloc[ci].clone(), parent: par, px: src.px, py: src.py, pz: src.pz, qx: src.qx, qy: src.qy, qz: src.qz, qw: src.qw, has_body: src.has_body, body_half: src.body_half, body_grav: src.body_grav, body_trigger: src.body_trigger, lc_flags: src.lc_flags, mesh: src.mesh })
+        ci = ci + 1u64
+    }
+    // Old-to-new index map (POSITIONAL): the originals are NOT removed - a
+    // member at or below the splice keeps its index, everything above shifts
+    // by the block length. (The COPIES' own indices come from the block order
+    // - idx+1..idx+k - used by the duplicate-prop pass below, NOT here.)
+    let old2new = Vec.new<u64>()
+    let oi = 0u64
+    while oi < n_old {
+        if oi > idx {
+            old2new.push(oi + k)
+        } else {
+            old2new.push(oi)
+        }
+        oi = oi + 1u64
+    }
+    // Node table: [0..idx] + copies + [idx+1..n_old).
+    let kept = Vec.new<SiNode>()
+    let si = 0u64
+    while si <= idx {
+        kept.push(s.doc.nodes[si].clone())
+        si = si + 1u64
+    }
+    let cpi = 0u64
+    while cpi < k {
+        kept.push(copies[cpi].clone())
+        cpi = cpi + 1u64
+    }
+    let sj = idx + 1u64
+    while sj < n_old {
+        kept.push(s.doc.nodes[sj].clone())
+        sj = sj + 1u64
+    }
+    s.doc.nodes = kept
+    // Prop table: repair owners through old2new, then APPEND the duplicated
+    // props (owner-matched against the PRE table - the append-after-originals
+    // order is what the shadow model mirrors by construction).
+    let repaired = Vec.new<SiProp>()
+    let p = 0u64
+    while p < s.doc.props.len() {
+        let pr = s.doc.props[p].clone()
+        repaired.push(SiProp { node: old2new[pr.node], key: pr.key.clone(), value: pr.value })
+        p = p + 1u64
+    }
+    s.doc.props = repaired
+    let dp = 0u64
+    while dp < pre.props.len() {
+        let pr = pre.props[dp].clone()
+        if se_idx_in(members, pr.node) {
+            // Owner is a member: the duplicate lands on the OWNER'S COPY -
+            // the block-order index (members[ci] spliced at idx+1+ci), NOT
+            // the positional map (the original keeps its own place).
+            let cpos = 0u64
+            let ci2 = 0u64
+            while ci2 < k {
+                if members[ci2] == pr.node { cpos = ci2 }
+                ci2 = ci2 + 1u64
+            }
+            s.doc.props.push(SiProp { node: idx + 1u64 + cpos, key: pr.key.clone(), value: pr.value })
+        }
+        dp = dp + 1u64
+    }
+    // Animation clips / blends / additive layers stay with the SOURCE (they
+    // are name-keyed and the copies carry fresh names - the documented scope
+    // boundary; no repair pass needed because nothing was removed).
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    // Selection follows the COPY ROOT (members[0] == idx spliced at idx+1 -
+    // the se_add select-the-new-node convention).
+    s.selected = idx + 1u64
     s.dirty = true
     return true
 }
@@ -4666,7 +4873,10 @@ pub const SE_MENU_CTX: u64 = 3u64
 /// refuses upstream on a zero count - an empty context menu never shows).
 /// Pure.
 pub fn se_ctx_item_count(pane: u64) -> u64 {
-    if pane == SE_PANE_TREE { return 4u64 }
+    // Tree carries FIVE items since Arc D deepening part 56 (the Duplicate
+    // append keeps rows 0..3 stable - every pre-part-56 routing index and
+    // pixel probe stays put; the box just grows one row taller).
+    if pane == SE_PANE_TREE { return 5u64 }
     if pane == SE_PANE_PROPS { return 1u64 }
     if pane == SE_PANE_TIMELINE { return 2u64 }
     return 0u64
@@ -4680,6 +4890,10 @@ pub fn se_ctx_item(pane: u64, k: u64) -> str {
         if k == 1u64 { return "Rename".clone() }
         if k == 2u64 { return "Delete".clone() }
         if k == 3u64 { return "Delete Subtree".clone() }
+        // Part 56 append (NEVER an insert - the routing indices above stay
+        // byte-stable): the Godot tree right-click duplicate convention,
+        // routing to SE_OP_DUPLICATE through the shared se_menu_apply table.
+        if k == 4u64 { return "Duplicate".clone() }
         return "".clone()
     }
     if pane == SE_PANE_PROPS {
@@ -4934,6 +5148,14 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
     }
     if cmd.op == SE_OP_REMOVE_SUBTREE {
         let ok = se_remove_subtree(mut s, cmd.num.to_u64())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    // Node duplicate (Arc D deepening part 56): pure document op like the
+    // structural family above - dispatched here with the generic rc=1 refusal
+    // forms (the oracle suite pins the exact bool semantics; the app's play
+    // lock adds the reason=playing form on top during play).
+    if cmd.op == SE_OP_DUPLICATE {
+        let ok = se_duplicate_subtree(mut s, cmd.num.to_u64())
         return if ok { SE_OK } else { SE_REFUSED }
     }
     if cmd.op == SE_OP_RENAME {
@@ -6543,6 +6765,10 @@ pub fn se_op_play_locked(op: u64) -> bool {
         || op == SE_OP_IMPORT_GLB
         || op == SE_OP_SETFIELD
         || op == SE_OP_REMOVE_SUBTREE
+        // Node duplication joins the lock (Arc D deepening part 56): same
+        // uniformity precedent - cloning a subtree mid-play would mutate the
+        // frozen document (the removesub precedent one level up).
+        || op == SE_OP_DUPLICATE
         || op == SE_OP_EDIT_OPEN
         || op == SE_OP_EDIT_TYPE
         || op == SE_OP_EDIT_CLEAR

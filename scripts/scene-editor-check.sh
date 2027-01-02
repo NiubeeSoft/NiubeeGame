@@ -8550,11 +8550,12 @@ echo "scenario BB green (button discrimination: right press opens the ctx menu (
 # NOTHING (doc-untouched-until-select witnessed below).
 # WITNESSES:
 #   - OPEN STATE (bc_open): a right press on the tree pane opens the menu at
-#     the pointer - "[se] ctx open x=100 y=300 pane=tree items=4" - and the
+#     the pointer - "[se] ctx open x=100 y=300 pane=tree items=5" - and the
 #     BMP shows the menu box at the anchor: the position-pinned CONTAINMENT
-#     probe (EVERY content diff falls inside [100,167)x[300,356) - w=67 =
-#     uitext_width("Delete Subtree")+12, h=56 = 4*SE_MENU_ITEM_H, both
-#     MEASURED), the full-width top border, the row-0 accent fill (menu_sel=0)
+#     probe (EVERY content diff falls inside [100,167)x[300,370) - w=67 =
+#     uitext_width("Delete Subtree")+12, h=70 = 5*SE_MENU_ITEM_H after the
+#     part-56 Duplicate append, both MEASURED), the full-width top border,
+#     the row-0 accent fill (menu_sel=0)
 #     and the item glyphs (ink pixels). DOC UNTOUCHED-UNTIL-SELECT: the saved
 #     document is byte-identical to the baseline (opening is pure navigation).
 #   - ITEM ROUTING (bc_route): selecting "Delete" (row 2) routes to the
@@ -8643,7 +8644,7 @@ grep -q "^\[se] checks green" "$WORK/bcref.out" || { echo "FAIL: scenario BC bcr
 grep -q "^\[se] checks green" "$WORK/bcpl.out" || { echo "FAIL: scenario BC bcpl not green"; tail -5 "$WORK/bcpl.out"; exit 1; }
 # --- MARKER WITNESSES ---
 # OPEN STATE: the ctx-open marker carries the pane + item count.
-grep -q "^\[se] ctx open x=100 y=300 pane=tree items=4" "$WORK/bco.out" || { echo "FAIL: BC ctx-open marker missing"; exit 1; }
+grep -q "^\[se] ctx open x=100 y=300 pane=tree items=5" "$WORK/bco.out" || { echo "FAIL: BC ctx-open marker missing"; exit 1; }
 # ITEM ROUTING: the Delete item routes to SE_OP_REMOVE (save drops to nodes=0)
 # and undo restores nodes=1; the journal carries the removal entry.
 grep -q "saved path=.* nodes=0 props=0" "$WORK/bcr.out" || { echo "FAIL: BC routed-delete did not drop the doc"; exit 1; }
@@ -8666,7 +8667,7 @@ cmp "$WORK/runBcRefuse/BC_REF" "$WORK/runBcBase/BC_BASE" || { echo "FAIL: BC ref
 # PLAY-LOCK: mid-play open WORKS (the exemption) and the routed Delete item
 # refuses reason=playing through its OWN lock; the old btnright refusal form
 # is gone; the whole cycle is doc-neutral.
-grep -q "^\[se] ctx open x=100 y=300 pane=tree items=4" "$WORK/bcpl.out" || { echo "FAIL: BC mid-play ctx-open missing (exemption regressed?)"; exit 1; }
+grep -q "^\[se] ctx open x=100 y=300 pane=tree items=5" "$WORK/bcpl.out" || { echo "FAIL: BC mid-play ctx-open missing (exemption regressed?)"; exit 1; }
 grep -q "^\[se] refused op=remove reason=playing" "$WORK/bcpl.out" || { echo "FAIL: BC mid-play item refusal missing"; exit 1; }
 grep -q "op=btnright reason=playing" "$WORK/bcpl.out" && { echo "FAIL: BC play-lock run reached the old blanket btnright refusal"; exit 1; }
 cmp "$WORK/runBcPlaylock/BC_PLAY" "$WORK/runBcBase/BC_BASE" || { echo "FAIL: BC play cycle mutated the doc"; exit 1; }
@@ -8704,23 +8705,24 @@ disl = read_bmp(work + "/runBcDismissl/scene_editor.bmp")
 dise = read_bmp(work + "/runBcDismise/scene_editor.bmp")
 disr = read_bmp(work + "/runBcDismissr/scene_editor.bmp")
 refu = read_bmp(work + "/runBcRefuse/scene_editor.bmp")
-# OPEN: the menu box at the anchor (100,300), tree 4 items: w=67 (MEASURED:
-# uitext_width("Delete Subtree")+12), h=56 = 4*SE_MENU_ITEM_H. Containment:
-# every content diff falls inside [100,167)x[300,356); the top border row is
+# OPEN: the menu box at the anchor (100,300), tree 5 items (part 56 appended
+# "Duplicate" at index 4 - rows 0..3 stable): w=67 (MEASURED:
+# uitext_width("Delete Subtree")+12), h=70 = 5*SE_MENU_ITEM_H. Containment:
+# every content diff falls inside [100,167)x[300,370); the top border row is
 # complete; row 0 carries the accent (menu_sel=0; BGR file order: the kernel's
 # (60,90,160) reads (160,90,60)); the item glyphs paint (ink 235).
 nd = 0
 for y in range(y0, y1):
     for x in range(x0, x1):
         if px(base, x, y) != px(openm, x, y):
-            assert 100 <= x < 167 and 300 <= y < 356, "BC: content diff at (%d,%d) OUTSIDE the menu rect" % (x, y)
+            assert 100 <= x < 167 and 300 <= y < 370, "BC: content diff at (%d,%d) OUTSIDE the menu rect" % (x, y)
             nd += 1
 assert nd > 0, "BC: open painted NOTHING (ctx menu missing?)"
 for bx in range(100, 167):
     assert px(openm, bx, 300) == (90, 90, 90), "BC: ctx menu top border incomplete at x=%d" % bx
 acc = sum(1 for yy in range(301, 313) for xx in range(101, 166) if px(openm, xx, yy) == (160, 90, 60))
 assert acc > 200, "BC: ctx menu row-0 accent fill missing (%d px)" % acc
-ink = sum(1 for yy in range(300, 356) for xx in range(100, 167) if px(openm, xx, yy) == (235, 235, 235))
+ink = sum(1 for yy in range(300, 370) for xx in range(100, 167) if px(openm, xx, yy) == (235, 235, 235))
 assert ink > 100, "BC: ctx menu item glyphs missing (%d ink px)" % ink
 # DISMISS RESTORES BYTE-IDENTITY: left-outside / ESC / right-toggle each end
 # with the menu CLOSED - the content band equals the no-menu baseline exactly
@@ -8730,7 +8732,7 @@ assert band(base, y0, y1, x0, x1) == band(dise, y0, y1, x0, x1), "BC: ESC dismis
 assert band(base, y0, y1, x0, x1) == band(disr, y0, y1, x0, x1), "BC: right-toggle dismiss did not restore the content band"
 # REFUSALS OPEN NOTHING: the refusal run's content band equals the baseline.
 assert band(base, y0, y1, x0, x1) == band(refu, y0, y1, x0, x1), "BC: refusal run changed the content band (a menu opened?)"
-print("bc px ok (open menu contained in [100,167)x[300,356) with border+accent+glyphs; three dismiss paths restore byte-identity; refusals open nothing)")
+print("bc px ok (open menu contained in [100,167)x[300,370) with border+accent+glyphs; three dismiss paths restore byte-identity; refusals open nothing)")
 PYEOF
 BCP_RC=$?
 set -e
@@ -8746,8 +8748,9 @@ echo "scenario BC green (context menu: right-click opens menu-at-point with the 
 # pane by pane (the menu is a NAVIGATION surface over existing functionality;
 # every witness below is an act that already had a keyboard/click twin).
 # THE PER-PANE ITEM SETS (the core's se_ctx_* vocabulary, rationale in its
-# section header): tree 4 (Add Node/Rename/Delete/Delete Subtree - the Edit
-# menu's node-action subset + rename, the Godot tree right-click shape);
+# section header): tree 5 (Add Node/Rename/Delete/Delete Subtree/Duplicate -
+# the Edit menu's node-action subset + rename + the part-56 Duplicate append,
+# the Godot tree right-click shape);
 # props 1 (Edit Field - the numeric inline-field opener, 'p'/Tab keyboard
 # form; field targeting from the anchor row needs the loop-owned scroll
 # bridge and stays a follow-up); timeline 2 (Insert Key/Seek Home - the 'k'
@@ -8824,7 +8827,7 @@ for f in bdb bdrn bdpr bdtk bdsh; do
 done
 grep -q "^\[se] checks green" "$WORK/bdns.out" || { echo "FAIL: scenario BD bdns not green"; tail -5 "$WORK/bdns.out"; exit 1; }
 # --- MARKER WITNESSES ---
-grep -q "^\[se] ctx open x=100 y=300 pane=tree items=4" "$WORK/bdrn.out" || { echo "FAIL: BD tree ctx-open missing"; exit 1; }
+grep -q "^\[se] ctx open x=100 y=300 pane=tree items=5" "$WORK/bdrn.out" || { echo "FAIL: BD tree ctx-open missing"; exit 1; }
 grep -q "^\[se] edit open mode=rename node=0" "$WORK/bdrn.out" || { echo "FAIL: BD rename route missing"; exit 1; }
 cmp "$WORK/runBdRename/BD_REN" "$WORK/runBdBase/BD_BASE" || { echo "FAIL: BD rename-open mutated the doc (open is not a commit)"; exit 1; }
 grep -q "^\[se] ctx open x=400 y=150 pane=props items=1" "$WORK/bdpr.out" || { echo "FAIL: BD props ctx-open missing"; exit 1; }
@@ -15662,3 +15665,198 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/co.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCo2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/co2.out" 2>&1
 cmp "$WORK/runCo/scene_editor.bmp" "$WORK/runCo2/scene_editor.bmp" || { echo "FAIL: scenario CO BMP not deterministic across runs"; exit 1; }
 echo "scenario CO green (latin-1 parity + percent re-attempt glyph witness: node renamed A¡B¿C% renders '¡' (4 px), '¿' (5 px) and '%' (5 px) in the TREE row label via the part-55 appended 3x5 glyphs - the ¡ ¿ pair mirrors the shipped !/? exactly like font.blood's own pair and % compresses font.blood's two-dot-diagonal, legacy 'A'(10)/'B'(10)/'C'(7) anchors pin the cell geometry, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario CP (Arc D deepening part 56): NODE DUPLICATE - the editor-
+# interactivity pillar's FIRST increment (the R180 resurvey's fifth gap:
+# the four-pillar frame's editor leg). THE OPERATION: the Godot duplicate
+# convention - the selected node's WHOLE subtree clones in place under
+# freshly allocated names (base + first-free numeric suffix), spliced in
+# directly after the source (the source's NEXT sibling in tree order), ONE
+# undoable snapshot step, selection following the copy root. THREE SURFACES
+# converge on the ONE core applier (se_duplicate_subtree): the script grammar
+# (`duplicate <idx>`), the Ctrl+D keyboard binding (Char{100} + the ctrl mod
+# bit - a DISTINCT binding beside the bare-'d' blend nudge via pkg/ui's
+# exact-mods matcher, the '+'(43) two-arm precedent), and the tree context
+# menu's part-56 APPENDED item 4 ("Duplicate" - rows 0..3 stay byte-stable,
+# BC/BD's routing indices untouched). SCOPE BOUNDARY (deliberate, documented
+# in the opcode header): animation clips / blends / additive layers are
+# NAME-keyed and stay with the SOURCE - the copy starts clip-less.
+# WITNESSES:
+#   - CORE (cp_core, strict): seed Root/A/AChild + prop speed on A; duplicate
+#     A's subtree -> nodes=5 props=2; the saved doc carries "A2" under "Root"
+#     and "AChild2" under "A2" (the INTERNAL parent remapped) element-wise;
+#     the prop duplicates onto the COPY's owner index (append-after-originals);
+#     UNDO restores the pre-document BYTE-FOR-BYTE and REDO reproduces the
+#     post-document byte-for-byte (the SNAP history shape); the final marker
+#     pins sel=2 (the copy root - the se_add select-the-new-node convention).
+#   - CONVERGENCE (cp_key / cp_ctx, strict): the Ctrl+D injection (`key 100
+#     ctrl` through the REAL EV_KEY routing -> v.key binding -> act queue ->
+#     dispatch) and the ctx-menu CLICK route (right-press opens items=5, the
+#     row-4 press routes the item through the shared se_menu_apply table) each
+#     save a document BYTE-IDENTICAL to the grammar run's - the three surfaces
+#     are ONE operation by construction.
+#   - REFUSALS (cp_refuse, non-strict): unknown index refuses rc=1 with the
+#     doc byte-identical; the parse gates fail closed (bare word / extra arity
+#     / non-numeric index -> badline x3); the well-formed form parses.
+#   - PLAY LOCK (cp_playlock, non-strict): mid-play the op refuses
+#     reason=playing (the uniformity precedent - the removesub clause one
+#     level up); the whole cycle leaves the doc byte-identical.
+#   - PIXELS (cp_px): the selection accent (ACC blue) MOVES from row 1's band
+#     (A selected, control) to row 3's band (A2 selected, duplicated) - the
+#     tree really grew the copy and really selected it (countable per-band
+#     fills, the AC idiom).
+#   - TEETH (mutation targets, verified red-then-reverted): (1) the suffix
+#     policy - `let tries = 2u64` -> `1u64` in PASS 1 gives the copies base+1
+#     names ("A1"): the oracle suite's "A2" pins AND cp_core's fragments fail
+#     red; (2) drop SE_OP_DUPLICATE from se_op_play_locked -> cp_playlock's
+#     refusal witness fails (the duplicate succeeds mid-play); (3) the
+#     duplicate-prop owner `idx + 1u64 + cpos` -> `idx` lands the copy's prop
+#     on the SOURCE owner: the oracle suite's props[1].node pin fails red.
+#   - NEUTRALITY: additive by construction - the new opcode fires ONLY on an
+#     explicit duplicate/Ctrl+D/ctx-item-4 trigger (no existing scenario
+#     carries one); the Ctrl+D arm is a distinct (key, mods) binding pair so
+#     the bare-'d' blend nudge keeps its exact behavior; BC/BD carry the
+#     INTENTIONAL vocabulary updates (items=5, the box one row taller) and
+#     every other scenario's frames/docs stay byte-identical.
+#   - DETERMINISM: the cp_core rerun re-saves the document byte-identically
+#     AND the BMP byte-identically (the R166 same-script-rerun discipline;
+#     the save path is baked into the script, so the status-bar label stays
+#     identical at any WORK length).
+# ---------------------------------------------------------------
+cp_build() {
+    cat <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+add AChild A 0.5 1 0
+select 1
+setprop speed 4.5
+EOF
+}
+{ cp_build; echo "save CP_BASE"; } > "$WORK/cp_base.script"
+{ cp_build; echo "duplicate 1"; echo "save CP_CORE"; echo "undo"; echo "save CP_UNDO"; echo "redo"; echo "save CP_REDO"; } > "$WORK/cp_core.script"
+{ cp_build; echo "duplicate 99"; echo "duplicate"; echo "duplicate x"; echo "duplicate 1 2"; echo "save CP_REF"; } > "$WORK/cp_refuse.script"
+{ cp_build; echo "play"; echo "duplicate 1"; echo "stop"; echo "save CP_PL"; } > "$WORK/cp_playlock.script"
+{ cp_build; echo "key 100 ctrl"; echo "save CP_KEY"; } > "$WORK/cp_key.script"
+{ cp_build; echo "pointer 100 300 right"; echo "pointer 120 360 left"; echo "save CP_CTX"; } > "$WORK/cp_ctx.script"
+{ cp_build; echo "save CP_PX_BASE"; } > "$WORK/cp_px_base.script"
+{ cp_build; echo "duplicate 1"; echo "save CP_PX"; } > "$WORK/cp_px.script"
+# Placeholder -> absolute path substitution (the scenario A idiom). ORDER
+# MATTERS: CP_PX_BASE BEFORE CP_PX (the prefix containment).
+sed -i '' "s|CP_PX_BASE|$WORK/runCpPxBase/CP_PX_BASE|" "$WORK/cp_px_base.script" 2>/dev/null || sed -i "s|CP_PX_BASE|$WORK/runCpPxBase/CP_PX_BASE|" "$WORK/cp_px_base.script"
+sed -i '' "s|CP_PX|$WORK/runCpPx/CP_PX|" "$WORK/cp_px.script" 2>/dev/null || sed -i "s|CP_PX|$WORK/runCpPx/CP_PX|" "$WORK/cp_px.script"
+sed -i '' "s|CP_BASE|$WORK/runCpBase/CP_BASE|" "$WORK/cp_base.script" 2>/dev/null || sed -i "s|CP_BASE|$WORK/runCpBase/CP_BASE|" "$WORK/cp_base.script"
+sed -i '' "s|CP_CORE|$WORK/runCpCore/CP_CORE|" "$WORK/cp_core.script" 2>/dev/null || sed -i "s|CP_CORE|$WORK/runCpCore/CP_CORE|" "$WORK/cp_core.script"
+sed -i '' "s|CP_UNDO|$WORK/runCpCore/CP_UNDO|" "$WORK/cp_core.script" 2>/dev/null || sed -i "s|CP_UNDO|$WORK/runCpCore/CP_UNDO|" "$WORK/cp_core.script"
+sed -i '' "s|CP_REDO|$WORK/runCpCore/CP_REDO|" "$WORK/cp_core.script" 2>/dev/null || sed -i "s|CP_REDO|$WORK/runCpCore/CP_REDO|" "$WORK/cp_core.script"
+sed -i '' "s|CP_REF|$WORK/runCpRefuse/CP_REF|" "$WORK/cp_refuse.script" 2>/dev/null || sed -i "s|CP_REF|$WORK/runCpRefuse/CP_REF|" "$WORK/cp_refuse.script"
+sed -i '' "s|CP_PL|$WORK/runCpPlaylock/CP_PL|" "$WORK/cp_playlock.script" 2>/dev/null || sed -i "s|CP_PL|$WORK/runCpPlaylock/CP_PL|" "$WORK/cp_playlock.script"
+sed -i '' "s|CP_KEY|$WORK/runCpKey/CP_KEY|" "$WORK/cp_key.script" 2>/dev/null || sed -i "s|CP_KEY|$WORK/runCpKey/CP_KEY|" "$WORK/cp_key.script"
+sed -i '' "s|CP_CTX|$WORK/runCpCtx/CP_CTX|" "$WORK/cp_ctx.script" 2>/dev/null || sed -i "s|CP_CTX|$WORK/runCpCtx/CP_CTX|" "$WORK/cp_ctx.script"
+# All run dirs pre-created (the CK idiom): a missing OUT dir makes the app's
+# BMP dump fail with IoError under set -e (silent abort).
+mkdir -p "$WORK/runCpBase" "$WORK/runCpCore" "$WORK/runCpCore2" "$WORK/runCpRefuse" "$WORK/runCpPlaylock" "$WORK/runCpKey" "$WORK/runCpCtx" "$WORK/runCpPxBase" "$WORK/runCpPx"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cp_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCpBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cpb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cp_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCpCore" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cpc.out" 2>&1
+# The refusal + play-lock runs are NON-STRICT (the J/BC idiom): the refusals
+# are the witnesses; strict mode would fail them by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cp_refuse.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCpRefuse" "$APP" > "$WORK/cpr.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cp_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCpPlaylock" "$APP" > "$WORK/cpl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cp_key.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCpKey" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cpk.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cp_ctx.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCpCtx" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cpx.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cp_px_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCpPxBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cppb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cp_px.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCpPx" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cpp.out" 2>&1
+for f in cpb cpc cpk cpx cppb cpp; do
+    grep -q "^\[se\] checks green" "$WORK/$f.out" || { echo "FAIL: scenario CP $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se\] checks green" "$WORK/cpr.out" || { echo "FAIL: scenario CP cpr not green"; tail -5 "$WORK/cpr.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cpl.out" || { echo "FAIL: scenario CP cpl not green"; tail -5 "$WORK/cpl.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# CORE: 12 ok lines (new + 3 adds + select + setprop + duplicate + save +
+# undo + save + redo + save); the nodes=5 save appears TWICE (post-dup and
+# post-redo); the final marker pins the copy-root selection.
+OKN=$(grep -c "^\[se\] ok line=" "$WORK/cpc.out")
+[ "$OKN" = "12" ] || { echo "FAIL: scenario CP cp_core expected 12 ok lines, got $OKN"; exit 1; }
+N5=$(grep -c "saved path=.* nodes=5 props=2" "$WORK/cpc.out")
+[ "$N5" = "2" ] || { echo "FAIL: scenario CP expected 2 nodes=5 saves (post-dup + post-redo), got $N5"; exit 1; }
+grep -q "nodes=5 props=2 valid=true sel=2" "$WORK/cpc.out" || { echo "FAIL: scenario CP final marker missing (copy-root selection?)"; exit 1; }
+# CONVERGENCE: the key binding and the ctx-menu click save documents
+# BYTE-IDENTICAL to the grammar run's (three surfaces, ONE operation).
+cmp "$WORK/runCpKey/CP_KEY" "$WORK/runCpCore/CP_CORE" || { echo "FAIL: scenario CP key-binding doc diverged from grammar"; exit 1; }
+cmp "$WORK/runCpCtx/CP_CTX" "$WORK/runCpCore/CP_CORE" || { echo "FAIL: scenario CP ctx-menu doc diverged from grammar"; exit 1; }
+grep -q "pane=tree items=5" "$WORK/cpx.out" || { echo "FAIL: scenario CP ctx-open items=5 marker missing"; exit 1; }
+# REFUSALS: unknown index refuses rc=1 (line 6), doc byte-identical; the
+# three parse-gate forms fail closed as badline (lines 7-9).
+grep -q "refused line=6 op=duplicate rc=1" "$WORK/cpr.out" || { echo "FAIL: scenario CP refuse marker missing"; exit 1; }
+BLN=$(grep -c "badline line=" "$WORK/cpr.out")
+[ "$BLN" = "3" ] || { echo "FAIL: scenario CP expected 3 badline forms, got $BLN"; exit 1; }
+cmp "$WORK/runCpRefuse/CP_REF" "$WORK/runCpBase/CP_BASE" || { echo "FAIL: scenario CP refusal mutated the doc"; exit 1; }
+# PLAY LOCK: mid-play refusal reason=playing; doc-neutral cycle.
+grep -q "refused op=duplicate reason=playing" "$WORK/cpl.out" || { echo "FAIL: scenario CP play-lock refusal missing"; exit 1; }
+cmp "$WORK/runCpPlaylock/CP_PL" "$WORK/runCpBase/CP_BASE" || { echo "FAIL: scenario CP play cycle mutated the doc"; exit 1; }
+# SAVED-DOC FRAGMENTS (element-wise, never folded).
+grep -q '"name":"A2","parent":"Root"' "$WORK/runCpCore/CP_CORE" || { echo "FAIL: scenario CP copy root not persisted"; exit 1; }
+grep -q '"name":"AChild2","parent":"A2"' "$WORK/runCpCore/CP_CORE" || { echo "FAIL: scenario CP internal parent remap not persisted"; exit 1; }
+# grep -o | wc -l (NOT grep -c): si_save emits ONE LINE, so a line count
+# would read 1 for both props (the occurrence count is the witness).
+SPD=$(grep -o '"key":"speed"' "$WORK/runCpCore/CP_CORE" | wc -l | tr -d ' ')
+[ "$SPD" = "2" ] || { echo "FAIL: scenario CP expected 2 speed props (source + copy), got $SPD"; exit 1; }
+# UNDO/REDO byte-exactness (the SNAP history shape).
+cmp "$WORK/runCpCore/CP_UNDO" "$WORK/runCpBase/CP_BASE" || { echo "FAIL: scenario CP undo did not restore byte-exactly"; exit 1; }
+cmp "$WORK/runCpCore/CP_REDO" "$WORK/runCpCore/CP_CORE" || { echo "FAIL: scenario CP redo did not reproduce byte-exactly"; exit 1; }
+# --- PIXEL WITNESSES (cp_px) ---
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-J capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+ACCENT = (60, 90, 160)     # tree selection accent (se_r_tree's ACC band)
+base = work + "/runCpPxBase/scene_editor.bmp"
+dup = work + "/runCpPx/scene_editor.bmp"
+# TREE ACCENT MOVE: control selects A (row 1, band y 56..68); the duplicate
+# run selects A2 (row 3, band y 80..92 - the copy splices in as the source's
+# next sibling: rows Root/A/AChild/A2/AChild2/B). The counts SWAP (the
+# accent MOVES - the tree really grew the copy and really selected it; the
+# AC idiom's thresholds: >50 present, ==0 absent - the tree kernel paints
+# glyphs over the accent, so the present-side threshold stays well above
+# zero). Geometry (the shipped constants): row r spans y = 44+12r .. 56+12r
+# (SE_TREE_ROWS_Y0=44, SE_TREE_ROW_H=12); x inside the panel (6..278).
+b_row1 = count_color(base, *ACCENT, y0=56, y1=68, x0=6, x1=278)
+b_row3 = count_color(base, *ACCENT, y0=80, y1=92, x0=6, x1=278)
+d_row1 = count_color(dup, *ACCENT, y0=56, y1=68, x0=6, x1=278)
+d_row3 = count_color(dup, *ACCENT, y0=80, y1=92, x0=6, x1=278)
+print("cp tree accent px: ctrl(row1=%d,row3=%d) dup(row1=%d,row3=%d)" % (b_row1, b_row3, d_row1, d_row3))
+assert b_row1 > 50, "ctrl painted no accent on row 1 (control witness dead?)"
+assert b_row3 == 0, "ctrl painted accent on row 3 (%d px)" % b_row3
+assert d_row3 > 50, "dup run painted no accent on row 3 (copy-selection witness dead?)"
+assert d_row1 == 0, "dup run kept accent on row 1 (%d px - accent did not move?)" % d_row1
+PYEOF
+CPP_RC=$?
+set -e
+[ "$CPP_RC" = "0" ] || { echo "FAIL: scenario CP pixel probe"; exit 1; }
+# DETERMINISM: the cp_core rerun re-saves the document byte-identically AND
+# the BMP byte-identically (the R166 same-script-rerun discipline).
+cp "$WORK/runCpCore/CP_CORE" "$WORK/CP_CORE.first"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cp_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCpCore2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cpc2.out" 2>&1
+cmp "$WORK/CP_CORE.first" "$WORK/runCpCore/CP_CORE" || { echo "FAIL: scenario CP re-run saved a divergent document"; exit 1; }
+cmp "$WORK/runCpCore/scene_editor.bmp" "$WORK/runCpCore2/scene_editor.bmp" || { echo "FAIL: scenario CP BMP not deterministic across runs"; exit 1; }
+echo "scenario CP green (node duplicate: the Godot duplicate convention on THREE converging surfaces - grammar 'duplicate <idx>', Ctrl+D (distinct binding beside the bare-d nudge), ctx-menu appended item 4 - whole-subtree clone with base+first-free-suffix names spliced adjacent to the source, internal parents remapped, props duplicated onto the copy owner, ONE undoable snapshot step (undo byte-exact / redo byte-exact), copy-root selection, unknown-index + parse-gate refusals doc-untouched, mid-play reason=playing lock, accent-move pixel witness (row 1 -> row 3), convergence byte-identical across surfaces, deterministic)"

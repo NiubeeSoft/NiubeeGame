@@ -65,6 +65,17 @@ fn sh_find(sh: Shadow, name: str) -> i64 {
     return -1i64
 }
 
+/// True when `v` lies in `list` (the se_t_str_in precedent at u64 type: the
+/// shadow duplicate walker's membership check - Arc D deepening part 56).
+fn sh_idx_in(list: Vec<u64>, v: u64) -> bool {
+    let i = 0u64
+    while i < list.len() {
+        if list[i] == v { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
 fn sh_has_children(sh: Shadow, idx: u64) -> bool {
     let nm = sh.nodes[idx].name.clone()
     let i = 0u64
@@ -163,6 +174,127 @@ fn sh_apply(mut sh: Shadow, op: str, a: str, b: str, num: f32, py: f32, pz: f32,
             p = p + 1u64
         }
         sh.props = kept_p
+        return true
+    }
+    if op == "duplicate" {
+        // Node duplicate (Arc D deepening part 56): the shadow's independent
+        // restatement of the core's se_duplicate_subtree spec - subtree
+        // closure over INDICES (the core walks the same relation through its
+        // own se_subtree_indices), name-keyed props (no index repair needed
+        // in this model - the structural difference from the core's table is
+        // the point), base+first-free-suffix allocation over ALL names PLUS
+        // the allocations so far, block spliced directly after the source.
+        let idx = num.to_u64()
+        if idx >= sh.nodes.len() { return false }
+        // Subtree membership: idx plus every node whose parent-name chain
+        // reaches a member (written straight from the spec).
+        let sub = Vec.new<u64>()
+        sub.push(idx)
+        let changed = true
+        while changed {
+            changed = false
+            let i = 0u64
+            while i < sh.nodes.len() {
+                if !sh_idx_in(sub, i) {
+                    let par = sh.nodes[i].parent.clone()
+                    let hit = false
+                    let j = 0u64
+                    while j < sub.len() {
+                        if sh.nodes[sub[j]].name == par { hit = true }
+                        j = j + 1u64
+                    }
+                    if hit { sub.push(i); changed = true }
+                }
+                i = i + 1u64
+            }
+        }
+        // Members in ASCENDING array order (the copy block keeps the source's
+        // relative order).
+        let memb = Vec.new<u64>()
+        let mi = 0u64
+        while mi < sh.nodes.len() {
+            if sh_idx_in(sub, mi) { memb.push(mi) }
+            mi = mi + 1u64
+        }
+        let k = memb.len()
+        // PRE-name snapshot (the splice rebuilds the table; prop ownership and
+        // the parent remap resolve against the PRE names).
+        let pre_names = Vec.new<str>()
+        let pn = 0u64
+        while pn < sh.nodes.len() { pre_names.push(sh.nodes[pn].name.clone()); pn = pn + 1u64 }
+        // Name allocation: base + first-free suffix (the self-collision guard
+        // checks EVERY name PLUS the earlier allocations of this operation).
+        let used = Vec.new<str>()
+        let ui = 0u64
+        while ui < pre_names.len() { used.push(pre_names[ui].clone()); ui = ui + 1u64 }
+        let alloc = Vec.new<str>()
+        let ai = 0u64
+        while ai < k {
+            let base = pre_names[memb[ai]].clone()
+            let tries = 2u64
+            let cand = base.clone()
+            std.text.push_u64(mut cand, tries)
+            while se_t_str_in(used, cand.clone()) {
+                tries = tries + 1u64
+                cand = base.clone()
+                std.text.push_u64(mut cand, tries)
+            }
+            used.push(cand.clone())
+            alloc.push(cand)
+            ai = ai + 1u64
+        }
+        // Copies with name-keyed parent remap (the parent is ALWAYS a member
+        // for m != idx - membership is parent-chain closure).
+        let copies = Vec.new<ShNode>()
+        let ci = 0u64
+        while ci < k {
+            let m = memb[ci]
+            let src = sh.nodes[m].clone()
+            let par = src.parent.clone()
+            if m != idx {
+                let found = false
+                let pi = 0u64
+                while pi < k {
+                    if pre_names[memb[pi]] == par { par = alloc[pi].clone(); found = true }
+                    pi = pi + 1u64
+                }
+                if !found { return false }
+            }
+            copies.push(ShNode { name: alloc[ci].clone(), parent: par, px: src.px, py: src.py, pz: src.pz })
+            ci = ci + 1u64
+        }
+        // Splice the block directly after the source (array-order adjacency).
+        let kept = Vec.new<ShNode>()
+        let si = 0u64
+        while si <= idx { kept.push(sh.nodes[si].clone()); si = si + 1u64 }
+        let cpi = 0u64
+        while cpi < k { kept.push(copies[cpi].clone()); cpi = cpi + 1u64 }
+        let sj = idx + 1u64
+        while sj < sh.nodes.len() { kept.push(sh.nodes[sj].clone()); sj = sj + 1u64 }
+        sh.nodes = kept
+        // Props: duplicate owner-matched props AFTER the originals (the core
+        // appends its duplicates after the repaired originals - the same
+        // order by construction).
+        let gone_names = Vec.new<str>()
+        let gni = 0u64
+        while gni < sub.len() { gone_names.push(pre_names[sub[gni]].clone()); gni = gni + 1u64 }
+        let dup = Vec.new<ShProp>()
+        let dp = 0u64
+        while dp < sh.props.len() {
+            let pr = sh.props[dp].clone()
+            if se_t_str_in(gone_names, pr.owner.clone()) {
+                let won = ""
+                let j = 0u64
+                while j < k {
+                    if pre_names[memb[j]] == pr.owner { won = alloc[j].clone() }
+                    j = j + 1u64
+                }
+                dup.push(ShProp { owner: won, key: pr.key.clone(), value: pr.value })
+            }
+            dp = dp + 1u64
+        }
+        let di = 0u64
+        while di < dup.len() { sh.props.push(dup[di].clone()); di = di + 1u64 }
         return true
     }
     if op == "rename" {
@@ -309,6 +441,10 @@ fn se_t_step(move s: EditorSession, move sh: Shadow, sel: i64, line: str, op: st
                 if se_t_str_in(gone_names, sel_name_pre.clone()) { nsel = -1i64 }
                 else { nsel = sh_find(ssh, sel_name_pre.clone()) }
             }
+        } else if op == "duplicate" {
+            // Part 56: the copy root lands at idx+1 (the splice adjacency);
+            // selection follows it (the se_add select-the-new-node convention).
+            nsel = num.to_i64() + 1i64
         }
     }
     // The core clamps selection after structural changes; keep both honest.
@@ -9458,12 +9594,13 @@ test "scene-editor: the context-menu slot fails closed in the bar vocabulary" {
 }
 
 test "scene-editor: se_ctx_item_count pins the per-pane item shapes" {
-    // The v1 scope: tree 4 (add/rename/delete/delete-subtree), props 1
-    // (edit field), timeline 2 (insert key / seek home); preview carries NO
-    // context vocabulary (its pointer action is raycast picking - the open
-    // refuses fail-closed upstream), and the no-pane sentinel + unknown
-    // panes fail closed to 0 (an empty context menu never shows).
-    assert se_ctx_item_count(SE_PANE_TREE) == 4u64
+    // The v1 scope: tree 5 (add/rename/delete/delete-subtree/duplicate - the
+    // part-56 Duplicate APPEND keeps rows 0..3 stable), props 1 (edit field),
+    // timeline 2 (insert key / seek home); preview carries NO context
+    // vocabulary (its pointer action is raycast picking - the open refuses
+    // fail-closed upstream), and the no-pane sentinel + unknown panes fail
+    // closed to 0 (an empty context menu never shows).
+    assert se_ctx_item_count(SE_PANE_TREE) == 5u64
     assert se_ctx_item_count(SE_PANE_PROPS) == 1u64
     assert se_ctx_item_count(SE_PANE_TIMELINE) == 2u64
     assert se_ctx_item_count(SE_PANE_PREVIEW) == 0u64
@@ -9479,7 +9616,9 @@ test "scene-editor: se_ctx_item labels are element-wise pinned and fail closed" 
     assert se_ctx_item(SE_PANE_TREE, 1u64) == "Rename"
     assert se_ctx_item(SE_PANE_TREE, 2u64) == "Delete"
     assert se_ctx_item(SE_PANE_TREE, 3u64) == "Delete Subtree"
-    assert se_ctx_item(SE_PANE_TREE, 4u64) == ""
+    // Part 56 append: the Duplicate item (rows 0..3 stay byte-stable).
+    assert se_ctx_item(SE_PANE_TREE, 4u64) == "Duplicate"
+    assert se_ctx_item(SE_PANE_TREE, 5u64) == ""
     assert se_ctx_item(SE_PANE_PROPS, 0u64) == "Edit Field"
     assert se_ctx_item(SE_PANE_PROPS, 1u64) == ""
     assert se_ctx_item(SE_PANE_TIMELINE, 0u64) == "Insert Key"
@@ -9519,7 +9658,7 @@ test "scene-editor: se_ctx_w/se_ctx_h restate the popmenu sizing formulas" {
     // count*SE_MENU_ITEM_H tall; the getters restate BOTH formulas (the
     // hit-test-matches-the-paint discipline), checked element-wise over every
     // item - never a folded aggregate.
-    assert se_ctx_h(SE_PANE_TREE) == 4u64 * SE_MENU_ITEM_H
+    assert se_ctx_h(SE_PANE_TREE) == 5u64 * SE_MENU_ITEM_H // part 56: 5 * 14 = 70
     assert se_ctx_h(SE_PANE_PROPS) == 1u64 * SE_MENU_ITEM_H
     assert se_ctx_h(SE_PANE_TIMELINE) == 2u64 * SE_MENU_ITEM_H
     assert se_ctx_h(SE_PANE_PREVIEW) == 0u64
@@ -9558,7 +9697,7 @@ test "scene-editor: se_ctx_item_at is boundary-exact half-open at the anchor" {
     // CLAMPED anchor; every edge is probed (the R133 boundary discipline):
     // top/left edges IN, past-right/past-bottom edges OUT, one row per item.
     let w = se_ctx_w(SE_PANE_TREE)
-    let h = se_ctx_h(SE_PANE_TREE) // 4 * 14 = 56
+    let h = se_ctx_h(SE_PANE_TREE) // 5 * 14 = 70 (part 56: the Duplicate append)
     let ax = 100u64
     let ay = 50u64
     // Row 0 (Add Node): top edge in, last px of the row in.
@@ -9572,6 +9711,9 @@ test "scene-editor: se_ctx_item_at is boundary-exact half-open at the anchor" {
     assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 41u64, ax, ay) == 2i64 // last px of Delete
     assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 42u64, ax, ay) == 3i64 // Delete Subtree starts
     assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 54u64, ax, ay) == 3i64
+    // Row 4 (Duplicate, part 56 append) spans [ay+56, ay+70).
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 56u64, ax, ay) == 4i64
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 69u64, ax, ay) == 4i64 // last px
     // Past the bottom edge: OUT (half-open).
     assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 55u64, ax, ay) == 3i64
     assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + h, ax, ay) == -1i64
@@ -9615,9 +9757,10 @@ test "scene-editor: se_ctx_clamp_x/y keep the menu box inside the bounds" {
     let cy = se_ctx_clamp_y(SE_PANE_TREE, 583u64, 584u64)
     assert cx + w <= 960u64
     assert cy + h <= 584u64
-    // And the item geometry at the clamped anchor resolves the edge rows.
+    // And the item geometry at the clamped anchor resolves the edge rows
+    // (the LAST row is the part-56 Duplicate append - the box grew one row).
     assert se_ctx_item_at(SE_PANE_TREE, cx, cy, cx, cy) == 0i64
-    assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h - 1u64, cx, cy) == 3i64
+    assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h - 1u64, cx, cy) == 4i64
     assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h, cx, cy) == -1i64
 }
 
@@ -10561,4 +10704,211 @@ test "scene-editor: scrollbar thumb-drag cores - span, grab-relative mapping, co
     assert se_sb_thumb_pane(lay, allm, 626u64, 200u64) == SE_PANE_PROPS
     assert se_sb_thumb_pane(lay, allm, 953u64, 420u64) == SE_PANE_TIMELINE
     assert se_sb_thumb_pane(lay, allm, 400u64, 300u64) == SE_PANE_COUNT // preview gap
+}
+
+// ------------------------------------------------- Node duplicate (part 56) ---
+// The editor-interactivity pillar's first increment: se_duplicate_subtree
+// through the FULL pipeline (se_parse_command -> se_apply), compared against
+// the shadow model's independent restatement (sh_apply's "duplicate" branch),
+// with the undo/redo byte-exact round trip, the refusal battery, the name-
+// allocation policy, the full-field clone and the animation scope boundary
+// all pinned element-wise (never folded).
+
+test "scene-editor: duplicate leaf - shadow agreement, field clone, prop duplication, copy-root selection" {
+    let s = se_new()
+    let sh = se_t_sh_new()
+    let (s, sh, sel) = se_t_step(s, sh, -1i64, "add Root _ 0 0 0", "add", "Root", "_", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add A Root 1 0 0", "add", "A", "Root", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "select 1", "select", "", "", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "setprop speed 4.5", "setprop", "speed", "", 4.5f32, 0.0f32, 0.0f32, true)
+    // Duplicate the leaf A (index 1) through the FULL pipeline; se_t_step
+    // already compared both models element-wise and re-validated the doc.
+    let (s, sh, sel) = se_t_step(s, sh, sel, "duplicate 1", "duplicate", "", "", 1.0f32, 0.0f32, 0.0f32, true)
+    // Concrete shape pins: 3 nodes (Root + A + the copy); the copy splices
+    // in at index 2 named "A2" under "Root" with the source's position;
+    // selection follows the copy root (the se_add convention).
+    assert s.doc.nodes.len() == 3u64
+    assert s.doc.nodes[2].name == "A2"
+    assert s.doc.nodes[2].parent == "Root"
+    assert s.doc.nodes[2].px == 1.0f32
+    assert s.doc.nodes[2].py == 0.0f32
+    assert s.doc.nodes[2].pz == 0.0f32
+    assert sel == 2i64
+    assert s.selected == 2u64
+    // The prop duplicated onto the COPY's owner index (append-after-originals).
+    assert s.doc.props.len() == 2u64
+    assert s.doc.props[0].node == 1u64
+    assert s.doc.props[0].key == "speed"
+    assert s.doc.props[0].value == 4.5f32
+    assert s.doc.props[1].node == 2u64
+    assert s.doc.props[1].key == "speed"
+    assert s.doc.props[1].value == 4.5f32
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: duplicate subtree - structure preserved, internal parents remapped, splice adjacency" {
+    let s = se_new()
+    let sh = se_t_sh_new()
+    let (s, sh, sel) = se_t_step(s, sh, -1i64, "add Root _ 0 0 0", "add", "Root", "_", 0.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add A Root 1 0 0", "add", "A", "Root", 1.0f32, 0.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add AChild A 0.5 1 0", "add", "AChild", "A", 0.5f32, 1.0f32, 0.0f32, true)
+    let (s, sh, sel) = se_t_step(s, sh, sel, "add B Root -1 2 0", "add", "B", "Root", -1.0f32, 2.0f32, 0.0f32, true)
+    // Duplicate A's WHOLE subtree (members: A(1), AChild(2)).
+    let (s, sh, sel) = se_t_step(s, sh, sel, "duplicate 1", "duplicate", "", "", 1.0f32, 0.0f32, 0.0f32, true)
+    // Array order: [Root, A, A2, AChild2, AChild, B] - the block spliced
+    // directly after the source; the originals above the splice shift by the
+    // block length (AChild 2 -> 4, B 3 -> 5) with name/parent untouched.
+    assert s.doc.nodes.len() == 6u64
+    assert s.doc.nodes[0].name == "Root"
+    assert s.doc.nodes[1].name == "A"
+    assert s.doc.nodes[2].name == "A2"
+    assert s.doc.nodes[2].parent == "Root"
+    assert s.doc.nodes[3].name == "AChild2"
+    assert s.doc.nodes[3].parent == "A2" // the INTERNAL parent remapped
+    assert s.doc.nodes[3].px == 0.5f32
+    assert s.doc.nodes[3].py == 1.0f32
+    assert s.doc.nodes[4].name == "AChild"
+    assert s.doc.nodes[4].parent == "A"
+    assert s.doc.nodes[5].name == "B"
+    assert s.doc.nodes[5].parent == "Root"
+    assert sel == 2i64
+    // Tree order (pre-order walk): Root / A / AChild / A2 / AChild2 / B -
+    // the copy sits as the source's NEXT sibling with its own subtree intact.
+    let rows = se_tree_rows(s.doc)
+    assert rows.len() == 6u64
+    assert rows[0].node == 0u64
+    assert rows[1].node == 1u64
+    assert rows[2].node == 4u64 // AChild (the original, visited under A)
+    assert rows[3].node == 2u64 // A2 (the copy root)
+    assert rows[4].node == 3u64 // AChild2 (under A2)
+    assert rows[5].node == 5u64 // B
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: duplicate name allocation skips every taken name (base+2, base+3, ...)" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A2".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    // "A2" is TAKEN by an existing node: A's copy must skip to "A3".
+    let cmd = se_parse_command("duplicate 1") ?? se_cmd_new()
+    assert se_apply(mut s, cmd) == SE_OK
+    assert s.doc.nodes[2].name == "A3" // spliced at idx+1
+    assert s.doc.nodes[3].name == "A2" // the original survived
+    // A SECOND duplicate of A skips BOTH taken suffixes ("A4").
+    let cmd2 = se_parse_command("duplicate 1") ?? se_cmd_new()
+    assert se_apply(mut s, cmd2) == SE_OK
+    // [Root, A, A4, A3, A2]: the second copy lands directly after the source.
+    assert s.doc.nodes.len() == 5u64
+    assert s.doc.nodes[2].name == "A4"
+    assert s.doc.nodes[3].name == "A3"
+    assert s.doc.nodes[4].name == "A2"
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: duplicate refusal forms - unknown index refuses doc-untouched; parse gates fail closed" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let base = se_save_text(s)
+    // Unknown index: refused, document byte-identical.
+    let cmd = se_parse_command("duplicate 5") ?? se_cmd_new()
+    assert se_apply(mut s, cmd) == SE_REFUSED
+    assert se_save_text(s) == base
+    // Far out-of-range index: the same refusal form.
+    let cmd_big = se_parse_command("duplicate 99999") ?? se_cmd_new()
+    assert se_apply(mut s, cmd_big) == SE_REFUSED
+    assert se_save_text(s) == base
+    // Parse gates fail closed (None -> the dispatcher reports SE_BADLINE):
+    // wrong arity, non-numeric index, negative index.
+    assert se_parse_command("duplicate").is_none()
+    assert se_parse_command("duplicate 1 2").is_none()
+    assert se_parse_command("duplicate x").is_none()
+    assert se_parse_command("duplicate -1").is_none()
+    // The well-formed form parses.
+    let okc = se_parse_command("duplicate 0")
+    assert okc.is_some()
+    assert se_save_text(s) == base
+}
+
+test "scene-editor: duplicate undo/redo byte-exact round trip + run-to-run determinism" {
+    // Seed: Root(0) / A(1) / AChild(2) / prop speed=2.5 on A.
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "AChild".clone(), "A".clone(), 0.5f32, 1.0f32, 0.0f32)
+    assert se_select(mut s, 1u64)
+    assert se_set_prop(mut s, "speed".clone(), 2.5f32)
+    let pre = se_save_text(s)
+    let cmd = se_parse_command("duplicate 1") ?? se_cmd_new()
+    assert se_apply(mut s, cmd) == SE_OK
+    let post = se_save_text(s)
+    assert post != pre
+    // Undo restores the pre-document BYTE-FOR-BYTE (one SNAP entry).
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    // Redo reproduces the post-document byte-for-byte.
+    assert se_redo(mut s)
+    assert se_save_text(s) == post
+    // Determinism: the same sequence from scratch yields identical text.
+    let s2 = se_new()
+    assert se_add(mut s2, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "AChild".clone(), "A".clone(), 0.5f32, 1.0f32, 0.0f32)
+    assert se_select(mut s2, 1u64)
+    assert se_set_prop(mut s2, "speed".clone(), 2.5f32)
+    let cmd2 = se_parse_command("duplicate 1") ?? se_cmd_new()
+    assert se_apply(mut s2, cmd2) == SE_OK
+    assert se_save_text(s2) == post
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: duplicate clones EVERY SiNode field verbatim (body, quaternion, lifecycle, mesh)" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "N".clone(), "Root".clone(), 1.5f32, -2.25f32, 3.0f32)
+    // Distinctive values on EVERY field the duplicate must carry over (direct
+    // table writes - the editor's field surface does not expose every SiNode
+    // field, and the clone must be verbatim regardless).
+    let src = SiNode { name: "N".clone(), parent: "Root".clone(), px: 1.5f32, py: -2.25f32, pz: 3.0f32, qx: 0.0f32, qy: 0.70710678f32, qz: 0.0f32, qw: 0.70710678f32, has_body: true, body_half: 0.25f32, body_grav: 0.5f32, body_trigger: true, lc_flags: 3u64, mesh: 0i64 }
+    s.doc.nodes[1] = src
+    let cmd = se_parse_command("duplicate 1") ?? se_cmd_new()
+    assert se_apply(mut s, cmd) == SE_OK
+    let cp = s.doc.nodes[2].clone()
+    assert cp.name == "N2"
+    assert cp.parent == "Root"
+    assert cp.px == 1.5f32
+    assert cp.py == -2.25f32
+    assert cp.pz == 3.0f32
+    assert cp.qx == 0.0f32
+    assert cp.qy == 0.70710678f32
+    assert cp.qz == 0.0f32
+    assert cp.qw == 0.70710678f32
+    assert cp.has_body == true
+    assert cp.body_half == 0.25f32
+    assert cp.body_grav == 0.5f32
+    assert cp.body_trigger == true
+    assert cp.lc_flags == 3u64
+    assert cp.mesh == 0i64
+    assert se_valid(s.doc)
+}
+
+test "scene-editor: duplicate leaves animation clips with the SOURCE (scope boundary) - doc stays valid" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "N".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "spin".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "N".clone(), "spin".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "N".clone(), "spin".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let cmd = se_parse_command("duplicate 1") ?? se_cmd_new()
+    assert se_apply(mut s, cmd) == SE_OK
+    // The clip list is UNCHANGED: one clip, still owned by "N" (the copy
+    // "N2" starts clip-less - the documented scope boundary; name-keyed
+    // targeting means no repair pass is needed).
+    assert s.doc.anims.len() == 1u64
+    assert s.doc.anims[0].node == "N"
+    assert s.doc.nodes[2].name == "N2"
+    assert s.doc.blends.len() == 0u64
+    assert s.doc.addlayers.len() == 0u64
+    // The document stays instantiable (si_validate clean).
+    assert se_valid(s.doc)
 }
