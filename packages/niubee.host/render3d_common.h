@@ -3400,6 +3400,50 @@ int nh3d_set_material_slot_emission(const Nh3dHost *h, int slot, float er, float
 /// hd_set_material_slot_unlit wrapper. Returns 0 on success, 1 on refusal.
 /// Single-threaded-main assumption matches the lane.
 int nh3d_set_material_slot_unlit(const Nh3dHost *h, int slot, int enabled);
+/// R260 (per-draw materials, wave 3): write ONE slot's OCCLUSION-STRENGTH factor
+/// (the remaining cleanly-bounded material field; SIBLING ENTRY, additive-only
+/// discipline: every existing signature is UNCHANGED). The DOMAIN contract
+/// mirrors nh3d_set_material_occ_strength EXACTLY: ANY finite PASS-THROUGH with
+/// NO clamp (the sw3d lane applies strength verbatim in the ao ambient-floor
+/// term); non-finite refuses closed. Stores at the slot record's s[6] (the
+/// MatU layout's occ_strength field @24 - NO size change anywhere). WHOLE-CALL
+/// validation: a non-finite factor or an out-of-range slot refuses the WHOLE
+/// call with NO partial mutation (the nh3d_set_material_slot convention). The
+/// OTHER MatU fields of the slot keep their table values (the R254 shadowing
+/// semantics). CONSUMPTION: every lit main-lane stage scales the AMBIENT floor
+/// by ao = 1 + (occ_texel.r - 1) * strength while the SELECTOR names this slot
+/// (the white-default OCC texture reduces ao to 1.0 IEEE-exactly REGARDLESS of
+/// strength - a non-white OCC texture makes the factor observable). FAIL-CLOSED:
+/// NULL host/device/queue, slot outside [0, NH3D_MAT_SLOTS), or non-finite
+/// strength -> rc 1. NEUTRALITY: consumers that never call this keep the table
+/// default (1.0) byte-identically. REQUIRES cap bit0 (the draw path); prefer
+/// the hd_set_material_slot_occ_strength wrapper. Returns 0 on success, 1 on
+/// refusal. Single-threaded-main assumption matches the lane.
+int nh3d_set_material_slot_occ_strength(const Nh3dHost *h, int slot, float strength);
+
+/// R260 (per-draw materials, wave 3): write ONE slot's NRM-SCALE factor (glTF
+/// normalTexture.scale; SIBLING ENTRY, additive-only discipline: every existing
+/// signature is UNCHANGED). The DOMAIN contract mirrors nh3d_set_material_
+/// nrm_scale EXACTLY: ANY finite PASS-THROUGH with NO clamp (the sw3d lane
+/// scales the X/Y decode components verbatim); non-finite refuses closed.
+/// Stores at the slot record's s[7] (the MatU layout's pad2 field @28 - the
+/// Arc C part-12 renamed semantics; NO size change anywhere). WHOLE-CALL
+/// validation: a non-finite factor or an out-of-range slot refuses the WHOLE
+/// call with NO partial mutation. The OTHER MatU fields of the slot keep their
+/// table values. CONSUMPTION ASYMMETRY (documented honestly): pad2 is consumed
+/// ONLY by fs_mesh_pbr_tbn (+ the composed tan+uv1 variant), which run through
+/// the DEDICATED tan entries whose uploads keep the module-global state (the
+/// R254 header's documented wave-1 deferral) - this sibling COMPLETES the
+/// writable vocabulary and delivers through the main lane's slot upload, but
+/// its end-to-end consumption witness waits for the tan entries' slot-branch
+/// extension (a follow-up wave). FAIL-CLOSED: NULL host/device/queue, slot
+/// outside [0, NH3D_MAT_SLOTS), or non-finite scale -> rc 1. NEUTRALITY:
+/// consumers that never call this keep the table default (1.0) byte-identically
+/// (every main-lane stage declares pad2 and never reads it). REQUIRES cap bit0
+/// (the draw path); prefer the hd_set_material_slot_nrm_scale wrapper. Returns
+/// 0 on success, 1 on refusal. Single-threaded-main assumption matches the lane.
+int nh3d_set_material_slot_nrm_scale(const Nh3dHost *h, int slot, float scale);
+
 
 /// R254 (per-draw materials, wave 1): set the PER-DRAW material-slot SELECTOR
 /// (module state; DEFAULT -1 = GLOBAL MODE - the per-draw upload reads the

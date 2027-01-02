@@ -60,6 +60,25 @@
 #     clearing the selector reproduces the OFF-baseline frame BYTE-IDENTICALLY
 #     (framediff=0 - the field round-trip left nothing behind). NOTE: fs_comp
 #     forces the composited alpha to 1.0, so the oracles ride RGB only;
+#   - R260 per-draw material slots (wave 3): hd_set_material_slot_occ_strength /
+#     hd_set_material_slot_nrm_scale close the remaining cleanly-bounded material
+#     fields (SIBLING ENTRIES - every existing signature unchanged; BOTH fields
+#     ride the MatU SLOT RECORD - occ at s[6], nrm at s[7] = the WGSL pad2 field
+#     - delivered by the slot-upload memcpy verbatim). The SD_SRC_OCCS source
+#     reads the occ_strength field directly (the global-mode control reads WHITE
+#     255 EXACTLY; slot2 occ 0.25 -> (64,64,64) EXACTLY - 0.25 -> 63.75 -> 64
+#     round-to-nearest at the BGRA8Unorm store, NO pre-scaling; the within-source
+#     framediff=2352 is the teeth), and the SD_SRC_NRMS source reads pad2 (the
+#     table-default twin reads 255 EXACTLY; slot2 nrm 0.75 -> (191,191,191)
+#     EXACTLY - 0.75 -> 191.25 -> 191; the framediff=2352 is the teeth); restoring
+#     both factors + clearing the selector reproduces the control frame
+#     BYTE-IDENTICALLY (framediff=0 - the field round-trip left nothing behind).
+#     CONSUMPTION NOTE (honest scope): occ_strength is consumed by every lit
+#     main-lane stage (the depth-check ST3e pins the PBR-lane consumption
+#     end-to-end); nrm_scale's ONLY consumer (fs_mesh_pbr_tbn) runs through the
+#     dedicated tan entries whose uploads keep the global state (the R254
+#     header's documented wave-1 deferral) - the demo pins DELIVERY of the slot
+#     record's fields;
 #   - the BMP witnesses (/tmp/shader-demo-normal.bmp + the R251
 #     /tmp/shader-demo-vsdisp.bmp + the R252 /tmp/shader-demo-uniform.bmp +
 #     the R254 /tmp/shader-demo-matslot.bmp + the R259
@@ -169,6 +188,21 @@ for w in \
   "probe MO-R (81,48) rgb=(255,255,255) expect (255,255,255)" \
   "emission unlit framediff=2352" \
   "emission field neutrality framediff=0" \
+  "probe MP-L (46,48) rgb=(255,255,255) expect (255,255,255)" \
+  "probe MP-M (64,48) rgb=(255,255,255) expect (255,255,255)" \
+  "probe MP-R (81,48) rgb=(255,255,255) expect (255,255,255)" \
+  "probe MQ-L (46,48) rgb=(64,64,64) expect (64,64,64)" \
+  "probe MQ-M (64,48) rgb=(64,64,64) expect (64,64,64)" \
+  "probe MQ-R (81,48) rgb=(64,64,64) expect (64,64,64)" \
+  "occ framediff=2352" \
+  "probe MR-L (46,48) rgb=(255,255,255) expect (255,255,255)" \
+  "probe MR-M (64,48) rgb=(255,255,255) expect (255,255,255)" \
+  "probe MR-R (81,48) rgb=(255,255,255) expect (255,255,255)" \
+  "probe MS-L (46,48) rgb=(191,191,191) expect (191,191,191)" \
+  "probe MS-M (64,48) rgb=(191,191,191) expect (191,191,191)" \
+  "probe MS-R (81,48) rgb=(191,191,191) expect (191,191,191)" \
+  "nrm framediff=2352" \
+  "occ nrm field neutrality framediff=0" \
   "fallback framediff=0"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
@@ -209,6 +243,11 @@ if [ ! -f /tmp/shader-demo-emislot.bmp ]; then
   exit 1
 fi
 cp /tmp/shader-demo-emislot.bmp "$WORK/emislot1.bmp"
+if [ ! -f /tmp/shader-demo-occnrm.bmp ]; then
+  echo "FAIL: R260 occ/nrm-slot BMP witness missing"
+  exit 1
+fi
+cp /tmp/shader-demo-occnrm.bmp "$WORK/occnrm1.bmp"
 
 echo "== shader-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/shader-demo" > "$WORK/run2.log" 2>&1
@@ -242,5 +281,10 @@ if ! cmp -s "$WORK/emislot1.bmp" "$WORK/emislot2.bmp"; then
   echo "FAIL: R259 emission/unlit-slot BMP differs across runs (non-deterministic artifact)"
   exit 1
 fi
+cp /tmp/shader-demo-occnrm.bmp "$WORK/occnrm2.bmp"
+if ! cmp -s "$WORK/occnrm1.bmp" "$WORK/occnrm2.bmp"; then
+  echo "FAIL: R260 occ/nrm-slot BMP differs across runs (non-deterministic artifact)"
+  exit 1
+fi
 
-echo "shader-demo-check: ALL GREEN (native $OS; BMP byte-identical across runs)"
+echo "shader-demo-check: ALL GREEN (native $OS; BMPs byte-identical across runs)"

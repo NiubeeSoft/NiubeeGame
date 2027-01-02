@@ -5543,6 +5543,63 @@ int nh3d_set_material_slot_unlit(const Nh3dHost *h, int slot, int enabled) {
     return 0;
 }
 
+// ---- R260 (per-draw materials, wave 3): the slot OCCLUSION-STRENGTH + NRM-SCALE
+// factor siblings (the remaining cleanly-bounded material fields). See
+// render3d_common.h's R260 declarations for the FULL contract record. SIBLING
+// ENTRIES (additive-only discipline - the R259 emission/unlit precedent: NEW
+// symbols rather than growing any existing signature; no existing call site or
+// ABI changes; every existing witness stays byte-identical). STORAGE CRUX
+// (investigated this round): BOTH fields ride the MatU SLOT RECORD like every
+// other written field - occ_strength at s[6] (the WGSL struct's occ_strength
+// field @24) and nrm_scale at s[7] (the WGSL struct's pad2 field @28 - the Arc
+// C part-12 renamed semantics; the tangent-normal/UvcU binding-15 path carries
+// the multi-UV ROUTING FLAGS, NOT this factor). The per-draw upload's slot
+// branch (nh3d_draw_mesh_slot's 64-byte memcpy) delivers BOTH verbatim - NO
+// separate plumbing. The DOMAIN contracts mirror the GLOBAL setters EXACTLY
+// (nh3d_set_material_occ_strength / nh3d_set_material_nrm_scale): ANY FINITE
+// value accepted - PASS-THROUGH with NO clamp; NON-FINITE refuses closed.
+// WHOLE-CALL validation: a non-finite factor or an out-of-range slot refuses
+// the whole call with NO partial mutation (the nh3d_set_material_slot
+// convention). The OTHER MatU fields of a slot keep their table values (the
+// R254 shadowing semantics - a slot write NEVER partially mutates).
+// CONSUMPTION ASYMMETRY (documented honestly): occ_strength is consumed by
+// EVERY lit main-lane stage (fs_mesh / fs_mesh_alpha / fs_mesh_pbr - the ao
+// ambient-floor term), so the slot sibling is end-to-end observable on the
+// main lane (the depth-check U12a delivery battery + the ST3e PBR-lane
+// consumption witness pin it); nrm_scale is consumed ONLY by fs_mesh_pbr_tbn
+// (+ the composed tan+uv1 variant), which run through the DEDICATED tan
+// entries whose uploads keep the module-global state (the R254 header's
+// documented wave-1 deferral: "the tan-NRM and uv1-PBR dedicated entries keep
+// their own uploads") - the slot sibling COMPLETES the writable vocabulary and
+// delivers through the main lane's slot upload, but its end-to-end consumption
+// witness waits for that deferral's closure (a follow-up wave extends the slot
+// branch to the tan entries).
+
+int nh3d_set_material_slot_occ_strength(const Nh3dHost *h, int slot, float strength) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (the
+    // nh3d_set_material_slot convention: a refusal leaves the table
+    // byte-identical and touches no resource). Slot range: 0-BASED within
+    // [0, NH3D_MAT_SLOTS); -1 is NOT a valid WRITE target (the selector's
+    // GLOBAL-MODE value only). Returns 0 on success, 1 on refusal.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (slot < 0 || slot >= NH3D_MAT_SLOTS) return 1;
+    if (!isfinite(strength)) return 1;
+    g_3d_mattab[slot][6] = strength;
+    return 0;
+}
+
+int nh3d_set_material_slot_nrm_scale(const Nh3dHost *h, int slot, float scale) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (the
+    // nh3d_set_material_slot convention). Slot range: 0-BASED within
+    // [0, NH3D_MAT_SLOTS); -1 is NOT a valid WRITE target. Returns 0 on
+    // success, 1 on refusal.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (slot < 0 || slot >= NH3D_MAT_SLOTS) return 1;
+    if (!isfinite(scale)) return 1;
+    g_3d_mattab[slot][7] = scale;
+    return 0;
+}
+
 int nh3d_use_material_slot(const Nh3dHost *h, int slot) {
     // Fail-closed validation BEFORE any state mutation or GPU work (the
     // nh3d_set_material_pbr knob convention). The selector takes the slot

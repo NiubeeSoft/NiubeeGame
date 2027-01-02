@@ -2978,6 +2978,14 @@ extern int nh3d_use_material_slot_3d(int slot);
 // fails with implicit-declaration errors).
 extern int nh3d_set_material_slot_emission_3d(int slot, float er, float eg, float eb);
 extern int nh3d_set_material_slot_unlit_3d(int slot, int enabled);
+// R260 per-draw material slots (wave 3): the slot OCCLUSION-STRENGTH + NRM-SCALE
+// factor setters (the remaining cleanly-bounded material fields; SIBLING ENTRIES
+// - every existing signature is UNCHANGED). The U12 section drives them
+// end-to-end through the per-host wrapper chain. Hand-declared like every other
+// host extern here (the R253 sixth-site trap: BOTH symbols MUST be listed here
+// or the FIRST compile fails with implicit-declaration errors).
+extern int nh3d_set_material_slot_occ_strength_3d(int slot, float strength);
+extern int nh3d_set_material_slot_nrm_scale_3d(int slot, float scale);
 // Arc C MRT deepening: the two-target knob + the auxiliary-target readback
 // (COUNT form: bytes written >0, or 0 = refusal/failure). Hand-declared like
 // every other host extern in this harness (no header include).
@@ -7845,6 +7853,170 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U10 terminal re-set rc");
     CHECK(nh3d_use_user_shader_3d(0) == 0, "U10 disable rc");
 
+    // U12. R260 (per-draw materials, wave 3): the slot OCCLUSION-STRENGTH +
+    // NRM-SCALE factor siblings (the remaining cleanly-bounded material fields;
+    // SIBLING ENTRIES - every existing signature is UNCHANGED). STORAGE CRUX
+    // (investigated this round): BOTH fields ride the MatU SLOT RECORD (occ at
+    // s[6] = the WGSL occ_strength field @24; nrm at s[7] = the WGSL pad2 field
+    // @28 - the Arc C part-12 renamed semantics), delivered by the main lane's
+    // slot-upload memcpy verbatim. The witnesses read the fields DIRECTLY
+    // through user shaders (the U11 pattern: the user variant shares the main
+    // layout whose binding 6 IS the per-draw-uploaded matub), isolating each
+    // field from the lighting kernel. Sub-witnesses:
+    //   U12a OCC delivery: slot3 occ 0.25 + selector 3 -> (64,64,64) EXACTLY
+    //       (0.25 -> 63.75 -> 64 round-to-nearest at the BGRA8Unorm store - the
+    //       R259 rounding class, NO pre-scaling; A=255 composite-forced).
+    //   U12b NRM delivery: uWgslMatNRM under the SAME slot3/selector - the
+    //       table-default twin reads (255,255,255) EXACTLY; slot3 nrm 0.75 ->
+    //       (191,191,191) EXACTLY (0.75 -> 191.25 -> 191); the framediff
+    //       between the two frames is the teeth (an inert nrm write reproduces
+    //       one frame twice).
+    //   U12c REFUSAL battery + behavioral no-mutation: occ/nrm slot -1 / slot 8
+    //       / NaN / inf writes refuse closed; the post-refusal redraw under
+    //       uWgslMatOCC reproduces the U12a frame BYTE-IDENTICALLY (whole-call
+    //       validation left slot3's occ untouched).
+    //   U12d DEFAULT PRESERVATION (the unwritten-slot contract): slot4 was
+    //       NEVER written -> BOTH new factors hold their TABLE DEFAULTS (1.0)
+    //       -> both sources read (255,255,255) EXACTLY.
+    //   U12e RESTORE neutrality: rewriting slot3 occ 1.0 + nrm 1.0 reproduces
+    //       the U12d occ-default frame BYTE-IDENTICALLY (framediff=0 - the
+    //       setter overwrites cleanly AND the restore path works).
+    // NEUTRALITY NOTE: the nrm sibling's CONSUMPTION side (fs_mesh_pbr_tbn) runs
+    // through the dedicated tan entries whose uploads keep the global state
+    // (the R254 header's documented wave-1 deferral) - U12b pins DELIVERY (the
+    // slot record's pad2 reaches the uniform buffer under slot mode); the
+    // end-to-end consumption witness waits for the tan entries' slot-branch
+    // extension (a follow-up wave; the honest non-fire recorded in the report).
+    static const char uWgslMatOCC[] =
+        "struct MatU {\n"
+        "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+        "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+        "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+        "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+        "};\n"
+        "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(matu.occ_strength, matu.occ_strength, matu.occ_strength, 1.0);\n"
+        "}\n";
+    static const char uWgslMatNRM[] =
+        "struct MatU {\n"
+        "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+        "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+        "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+        "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+        "};\n"
+        "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(matu.pad2, matu.pad2, matu.pad2, 1.0);\n"
+        "}\n";
+    // U12a. OCC delivery (slot3's albedo/emission/unlit stay the table values -
+    // the source reads ONLY the occ field, so the oracle isolates it).
+    CHECK(nh3d_set_material_slot_occ_strength_3d(3, 0.25f) == 0, "U12a slot3 occ set rc");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMatOCC, strlen(uWgslMatOCC)) == 0, "U12a set rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "U12a enable rc");
+    int ugen12 = nh3d_error_gen();
+    CHECK(nh3d_use_material_slot_3d(3) == 0, "U12a use slot3 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U12a draw rc");
+    CHECK(nh_composite() == 0, "U12a composite");
+    static uint8_t uuocc[W * H * 4];
+    CHECK(nh_copy_pixels(uuocc, (size_t)(W * H * 4)) == 0, "U12a copy");
+    CHECK(UPXC(uuocc, 32, 32, 0) == 64 && UPXC(uuocc, 32, 32, 1) == 64 &&
+          UPXC(uuocc, 32, 32, 2) == 64 && UPXC(uuocc, 32, 32, 3) == 255,
+          "U12a occ delivery oracle EXACT (64,64,64 - 0.25 UNORM-normalized at store; A=255 composite-forced)");
+    CHECK(nh3d_error_gen() == ugen12, "U12a error counter UNCHANGED (clean creation+draw - gate sanity)");
+    // U12b. NRM delivery (the within-source contrast: table default -> 0.75).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMatNRM, strlen(uWgslMatNRM)) == 0, "U12b set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U12b off draw rc");
+    CHECK(nh_composite() == 0, "U12b off composite");
+    static uint8_t uunrm0[W * H * 4];
+    CHECK(nh_copy_pixels(uunrm0, (size_t)(W * H * 4)) == 0, "U12b off copy");
+    CHECK(UPXC(uunrm0, 32, 32, 0) == 255 && UPXC(uunrm0, 32, 32, 1) == 255 &&
+          UPXC(uunrm0, 32, 32, 2) == 255 && UPXC(uunrm0, 32, 32, 3) == 255,
+          "U12b nrm-default baseline oracle EXACT (255,255,255 - the factor's table default held)");
+    CHECK(nh3d_set_material_slot_nrm_scale_3d(3, 0.75f) == 0, "U12b slot3 nrm set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U12b on draw rc");
+    CHECK(nh_composite() == 0, "U12b on composite");
+    static uint8_t uunrmi[W * H * 4];
+    CHECK(nh_copy_pixels(uunrmi, (size_t)(W * H * 4)) == 0, "U12b on copy");
+    CHECK(UPXC(uunrmi, 32, 32, 0) == 191 && UPXC(uunrmi, 32, 32, 1) == 191 &&
+          UPXC(uunrmi, 32, 32, 2) == 191 && UPXC(uunrmi, 32, 32, 3) == 255,
+          "U12b nrm delivery oracle EXACT (191,191,191 - 0.75 delivered)");
+    {
+        int ud12b = 0;
+        for (int k = 0; k < sizeof(uunrm0); k++) { if (uunrm0[k] != uunrmi[k]) ud12b++; }
+        printf("[hdcheck] U12b nrm-off-vs-on framediff=%d\n", ud12b);
+        CHECK(ud12b > 0, "U12b nrm frames DIFFER (teeth - the factor steers the upload)");
+    }
+    // U12c. REFUSAL battery (fail-closed + behavioral no-mutation). State at
+    // entry: selector 3, slot3 occ 0.25, slot3 nrm 0.75.
+    CHECK(nh3d_set_material_slot_occ_strength_3d(-1, 0.0f) == 1, "U12c slot -1 occ write refused");
+    CHECK(nh3d_set_material_slot_occ_strength_3d(8, 0.0f) == 1, "U12c slot 8 occ refused");
+    CHECK(nh3d_set_material_slot_occ_strength_3d(3, NAN) == 1, "U12c NaN occ refused");
+    CHECK(nh3d_set_material_slot_occ_strength_3d(3, INFINITY) == 1, "U12c inf occ refused");
+    CHECK(nh3d_set_material_slot_nrm_scale_3d(-1, 0.0f) == 1, "U12c slot -1 nrm write refused");
+    CHECK(nh3d_set_material_slot_nrm_scale_3d(8, 0.0f) == 1, "U12c slot 8 nrm refused");
+    CHECK(nh3d_set_material_slot_nrm_scale_3d(3, NAN) == 1, "U12c NaN nrm refused");
+    CHECK(nh3d_set_material_slot_nrm_scale_3d(3, -INFINITY) == 1, "U12c -inf nrm refused");
+    // Behavioral no-mutation: the refusals touched NOTHING -> the redraw under
+    // uWgslMatOCC reproduces the U12a frame BYTE-IDENTICALLY (whole-call
+    // validation left slot3's occ untouched).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMatOCC, strlen(uWgslMatOCC)) == 0, "U12c set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U12c post-refusal draw rc");
+    CHECK(nh_composite() == 0, "U12c post-refusal composite");
+    static uint8_t uunm12[W * H * 4];
+    CHECK(nh_copy_pixels(uunm12, (size_t)(W * H * 4)) == 0, "U12c post-refusal copy");
+    {
+        int ud12c = 0;
+        for (int k = 0; k < sizeof(uuocc); k++) { if (uuocc[k] != uunm12[k]) ud12c++; }
+        printf("[hdcheck] U12c post-refusal-vs-U12a framediff=%d\n", ud12c);
+        CHECK(ud12c == 0, "U12c refused calls left the state BYTE-IDENTICAL to U12a (no-mutation)");
+    }
+    // U12d. DEFAULT PRESERVATION: slot4 was NEVER written by ANY setter ->
+    // BOTH new factors hold their TABLE DEFAULTS (1.0 - the R254 unwritten-slot
+    // contract made visible through the NEW fields; both sources read WHITE
+    // exactly).
+    CHECK(nh3d_use_material_slot_3d(4) == 0, "U12d use slot4 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U12d occ draw rc");
+    CHECK(nh_composite() == 0, "U12d occ composite");
+    static uint8_t uudfe12[W * H * 4];
+    CHECK(nh_copy_pixels(uudfe12, (size_t)(W * H * 4)) == 0, "U12d occ copy");
+    CHECK(UPXC(uudfe12, 32, 32, 0) == 255 && UPXC(uudfe12, 32, 32, 1) == 255 &&
+          UPXC(uudfe12, 32, 32, 2) == 255 && UPXC(uudfe12, 32, 32, 3) == 255,
+          "U12d unwritten-slot occ default oracle EXACT (255,255,255 - occ 1.0 held)");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMatNRM, strlen(uWgslMatNRM)) == 0, "U12d set2 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U12d nrm draw rc");
+    CHECK(nh_composite() == 0, "U12d nrm composite");
+    static uint8_t uudfu12[W * H * 4];
+    CHECK(nh_copy_pixels(uudfu12, (size_t)(W * H * 4)) == 0, "U12d nrm copy");
+    CHECK(UPXC(uudfu12, 32, 32, 0) == 255 && UPXC(uudfu12, 32, 32, 1) == 255 &&
+          UPXC(uudfu12, 32, 32, 2) == 255 && UPXC(uudfu12, 32, 32, 3) == 255,
+          "U12d unwritten-slot nrm default oracle EXACT (255,255,255 - nrm 1.0 held)");
+    // U12e. RESTORE neutrality: rewriting slot3's factors back to their table
+    // defaults + re-selecting slot3 reproduces the U12d occ-default frame
+    // BYTE-IDENTICALLY (the setter overwrites cleanly AND the restore path
+    // works - both factors return to their table default values).
+    CHECK(nh3d_set_material_slot_occ_strength_3d(3, 1.0f) == 0, "U12e slot3 occ restore rc");
+    CHECK(nh3d_set_material_slot_nrm_scale_3d(3, 1.0f) == 0, "U12e slot3 nrm restore rc");
+    CHECK(nh3d_use_material_slot_3d(3) == 0, "U12e re-use slot3 rc");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslMatOCC, strlen(uWgslMatOCC)) == 0, "U12e set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U12e draw rc");
+    CHECK(nh_composite() == 0, "U12e composite");
+    static uint8_t uurst12[W * H * 4];
+    CHECK(nh_copy_pixels(uurst12, (size_t)(W * H * 4)) == 0, "U12e copy");
+    {
+        int ud12e = 0;
+        for (int k = 0; k < sizeof(uudfe12); k++) { if (uudfe12[k] != uurst12[k]) ud12e++; }
+        printf("[hdcheck] U12e restore-vs-U12d-occ framediff=%d\n", ud12e);
+        CHECK(ud12e == 0, "U12e occ/nrm restore reproduces U12d-occ BYTE-IDENTICALLY (clean overwrite + restore)");
+    }
+    // Terminal hygiene (the U11 end state EXACTLY + the selector's -1 default -
+    // an uncleared selector would shadow EVERY downstream section's global
+    // material state, the U11-terminal-clear rationale).
+    CHECK(nh3d_use_material_slot_3d(-1) == 0, "U12 terminal clear rc");
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U12 terminal re-set rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "U12 disable rc");
+
+
     // V. Arc C MRT deepening: multiple render targets. Runs LAST (R101-R117
     // neutrality convention). The shader arc's documented gap item 3 closed:
     // ONE draw writes the scene color into target 0 AND an auxiliary debug
@@ -10921,6 +11093,49 @@ int main(int argc, char **argv) {
         CHECK(nh3d_set_material_pbr_3d(0) == 0, "ST3d PBR off rc");
         CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "ST3d strength default rc");
         CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "ST3d material defaults rc");
+    }
+    // ST3e. R260 (per-draw materials, wave 3): OCC-STRENGTH under the PBR
+    // variant VIA THE MATERIAL SLOT (the PBR-lane slot witness - the ST3d
+    // directional oracle's shape extended to the slot record; this closes the
+    // R259-noted gap that occ/nrm shadowing had no slot-mode CONSUMPTION
+    // witness). State: slot5's occ factor set to 0.5 through the NEW sibling +
+    // selector 5 + the uniform black OCC texture bound + PBR ON -> ao = 1 +
+    // (0 - 1) * 0.5 = 0.5 (the ambient floor HALVES); the twin keeps the SAME
+    // slot/selector/knob state but clears the OCC texture (white default -> ao
+    // = 1.0 IEEE-exactly REGARDLESS of the slot's 0.5 - the white-default
+    // degeneracy doubles as a bonus neutrality proof for the dirty slot value).
+    // Directional oracle (ST3d verbatim): every channel <= the cleared twin, at
+    // least one strictly darker - the GGX kernel never sees ao. Both draws run
+    // the Q scene with slot5's table-default albedo/metallic/roughness (the
+    // ONLY variable is the OCC texture).
+    {
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "ST3e PBR on rc");
+        CHECK(nh3d_set_material_slot_occ_strength_3d(5, 0.5f) == 0, "ST3e slot5 occ 0.5 rc");
+        CHECK(nh3d_use_material_slot_3d(5) == 0, "ST3e use slot5 rc");
+        CHECK(nh3d_set_slot_texture_3d(2, st_occ_u, 256, 256) == 0, "ST3e OCC upload rc");
+        static uint8_t stfr3e[W * H * 4], stfr3et[W * H * 4];
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, malA, 0.25f, 1) == 0, "ST3e bound draw rc");
+        CHECK(nh_composite() == 0, "ST3e bound composite");
+        CHECK(nh_copy_pixels(stfr3e, (size_t)(W * H * 4)) == 0, "ST3e bound copy");
+        CHECK(nh3d_clear_slot_texture_3d(2) == 0, "ST3e OCC clear rc");
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, malA, 0.25f, 1) == 0, "ST3e cleared draw rc");
+        CHECK(nh_composite() == 0, "ST3e cleared composite");
+        CHECK(nh_copy_pixels(stfr3et, (size_t)(W * H * 4)) == 0, "ST3e cleared copy");
+        int st3ed = 0, st3ele = 1;   // d = framediff; le = every channel <= twin
+        for (size_t k = 0; k < sizeof(stfr3e); k++) {
+            if (stfr3e[k] != stfr3et[k]) st3ed++;
+            if (stfr3e[k] > stfr3et[k]) st3ele = 0;
+        }
+        int st3elT = 0;   // at least one channel strictly darker somewhere
+        for (size_t k = 0; k < sizeof(stfr3e); k++) { if (stfr3e[k] < stfr3et[k]) { st3elT = 1; break; } }
+        printf("[hdcheck] ST3e PBR-slot-OCC directional framediff=%d le=%d strict=%d\n", st3ed, st3ele, st3elT);
+        CHECK(st3ed > 0 && st3ele && st3elT, "ST3e PBR variant CONSUMES the slot-set occ factor (ambient floor halves vs the white-default twin)");
+        // Restore hygiene: selector clear + slot5 occ back to its table default
+        // + PBR off + the OCC texture already cleared by the twin draw (the
+        // ST3d terminal shape).
+        CHECK(nh3d_use_material_slot_3d(-1) == 0, "ST3e selector clear rc");
+        CHECK(nh3d_set_material_slot_occ_strength_3d(5, 1.0f) == 0, "ST3e slot5 occ restore rc");
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "ST3e PBR off rc");
     }
     // ST4. ALPHA-VARIANT INHERITANCE (the R135 binding-6 inheritance precedent
     // extended): the transparent pipeline variant wraps the SHARED main layout,

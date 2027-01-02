@@ -2368,6 +2368,53 @@ int nh3d_set_material_slot_unlit_3d(int slot, int enabled) {
     return nh3d_set_material_slot_unlit(&h, slot, enabled);
 }
 
+/// R260: write ONE material slot's OCCLUSION-STRENGTH factor (SIBLING ENTRY -
+/// nh3d_set_material_slot_3d's signature is UNCHANGED). The DOMAIN contract
+/// mirrors nh3d_set_material_occ_strength_3d EXACTLY (ANY finite pass-through,
+/// NO clamp). WHOLE-CALL validation: a non-finite factor or an out-of-range
+/// slot refuses the whole call with NO partial mutation. Consumed ONLY while
+/// the selector names this slot. FAIL-CLOSED: unready host, slot outside [0,
+/// NH3D_MAT_SLOTS), or non-finite strength -> rc 1 with NO state mutation.
+/// Returns 0 on success, 1 on refusal.
+int nh3d_set_material_slot_occ_strength_3d(int slot, float strength) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_material_slot_occ_strength(&h, slot, strength);
+}
+
+/// R260: write ONE material slot's NRM-SCALE factor (glTF normalTexture.scale;
+/// SIBLING ENTRY - every existing signature is UNCHANGED). The DOMAIN contract
+/// mirrors nh3d_set_material_nrm_scale_3d EXACTLY (ANY finite pass-through, NO
+/// clamp). WHOLE-CALL validation: a non-finite factor or an out-of-range slot
+/// refuses the whole call with NO partial mutation. Consumed ONLY while the
+/// selector names this slot (end-to-end consumption awaits the tan entries'
+/// slot-branch extension - the R254 header's documented wave-1 deferral). FAIL-
+/// CLOSED: unready host, slot outside [0, NH3D_MAT_SLOTS), or non-finite scale
+/// -> rc 1 with NO state mutation. Returns 0 on success, 1 on refusal.
+int nh3d_set_material_slot_nrm_scale_3d(int slot, float scale) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_material_slot_nrm_scale(&h, slot, scale);
+}
+
 /// R254: set the PER-DRAW material-slot SELECTOR (module state; DEFAULT -1 =
 /// GLOBAL MODE - the per-draw upload reads the module-global material state
 /// byte-identically). slot >= 0 selects the named table record (STICKY until

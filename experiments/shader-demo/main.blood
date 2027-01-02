@@ -138,6 +138,14 @@ const SD_SRC_EMIS: str = "struct MatU { ar: f32, ag: f32, ab: f32, alpha: f32, m
 // source off-vs-on contrast is the teeth). Same self-declared binding-6
 // pattern as SD_SRC_EMIS. Deterministic: no clock, no RNG.
 const SD_SRC_UNLS: str = "struct MatU { ar: f32, ag: f32, ab: f32, alpha: f32, metallic: f32, roughness: f32, occ_strength: f32, pad2: f32, camx: f32, camy: f32, camz: f32, pad3: f32, er: f32, eg: f32, eb: f32, unlit: f32, }; @group(0) @binding(6) var<uniform> matu: MatU; @fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(matu.unlit, matu.unlit, matu.unlit, 1.0); }"
+// R260 per-draw material slots (wave 3): the occ-strength/nrm-scale siblings
+// (the remaining cleanly-bounded material fields). SD_SRC_OCCS reads the
+// MatU layout's occ_strength field directly (the slot sibling writes s[6]);
+// SD_SRC_NRMS reads pad2 (the slot sibling writes s[7] - the Arc C part-12
+// renamed semantics). Both are single-field isolators (the U11 pattern): the
+// frame reads ONE uniform field, so the oracle attributes every byte to it.
+const SD_SRC_OCCS: str = "struct MatU { ar: f32, ag: f32, ab: f32, alpha: f32, metallic: f32, roughness: f32, occ_strength: f32, pad2: f32, camx: f32, camy: f32, camz: f32, pad3: f32, er: f32, eg: f32, eb: f32, unlit: f32, }; @group(0) @binding(6) var<uniform> matu: MatU; @fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(matu.occ_strength, matu.occ_strength, matu.occ_strength, 1.0); }"
+const SD_SRC_NRMS: str = "struct MatU { ar: f32, ag: f32, ab: f32, alpha: f32, metallic: f32, roughness: f32, occ_strength: f32, pad2: f32, camx: f32, camy: f32, camz: f32, pad3: f32, er: f32, eg: f32, eb: f32, unlit: f32, }; @group(0) @binding(6) var<uniform> matu: MatU; @fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(matu.pad2, matu.pad2, matu.pad2, 1.0); }"
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     // Entry points cannot list extern host services in needs; provide them
@@ -1112,6 +1120,211 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
     dbg("shader-demo: emission field neutrality framediff=${wedf2}")
     if wedf2 != 0u64 {
         dbg("shader-demo: emission field neutrality broken (field round-trip left drift)")
+        return 1u8
+    }
+
+    // ---- R260 per-draw material slots (wave 3): the occ-strength/nrm-scale fields ----
+    // hd_set_material_slot_occ_strength / hd_set_material_slot_nrm_scale close
+    // the remaining cleanly-bounded material fields (SIBLING ENTRIES - every
+    // existing signature is unchanged). STORAGE CRUX (investigated this round):
+    // BOTH fields ride the MatU SLOT RECORD (occ at s[6], nrm at s[7] = the
+    // WGSL pad2 field) - delivered by the slot-upload memcpy verbatim. Witnesses
+    // (all exact-byte, all deterministic; NOTE: fs_comp FORCES the composited
+    // alpha to 1.0 - host.m:347 - so the oracles ride RGB only):
+    // (MP) GLOBAL-MODE occ control - selector -1 (MI cleared it) + the global
+    //     default occ_strength 1.0 under SD_SRC_OCCS -> probes (255,255,255)
+    //     EXACTLY.
+    // (MQ) OCC delivery - slot2 occ 0.25 + use_slot(2) -> (64,64,64) EXACTLY
+    //     (0.25 -> 63.75 -> 64 round-to-nearest at the BGRA8Unorm store - the
+    //     R259 rounding class, NO pre-scaling); the framediff vs MP is the
+    //     teeth (an inert occ write reproduces one frame twice).
+    // (MR) NRM-OFF baseline - SD_SRC_NRMS under the SAME slot2/selector (nrm
+    //     still holds its table default 1.0) -> (255,255,255) EXACTLY.
+    // (MS) NRM delivery - slot2 nrm 0.75 -> (191,191,191) EXACTLY (0.75 ->
+    //     191.25 -> 191); the framediff vs MR is the teeth. BMP witness: the
+    //     MS frame (/tmp/shader-demo-occnrm.bmp), byte-identical across runs
+    //     (the check script pins it).
+    // (MT) NEUTRALITY - restore slot2 occ 1.0 + nrm 1.0 + selector cleared ->
+    //     the SD_SRC_OCCS redraw reproduces the MP control frame BYTE-
+    //     IDENTICALLY (framediff=0 - the field round-trip left nothing behind;
+    //     the global path is untouched).
+    // CONSUMPTION NOTE (honest scope): occ_strength is consumed by every lit
+    // main-lane stage (the ao ambient-floor term - the depth-check ST3e pins
+    // the PBR-lane consumption end-to-end); nrm_scale's ONLY consumer
+    // (fs_mesh_pbr_tbn) runs through the dedicated tan entries whose uploads
+    // keep the global state (the R254 header's documented wave-1 deferral) -
+    // MQ/MS pin DELIVERY of the slot record's fields; the nrm consumption
+    // witness waits for the tan entries' slot-branch extension.
+    if !niubee.host.hd_set_user_shader(SD_SRC_OCCS) {
+        dbg("shader-demo: occs source set refused")
+        return 1u8
+    }
+    // MP. GLOBAL-MODE occ control (the selector was cleared by MI; the global
+    // material state is the demo's untouched default - occ_strength 1.0).
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: occ control draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: occ control composite failed")
+        return 1u8
+    }
+    let weopc = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut weopc)
+    let wpo0 = check_probe(weopc, npx, p0, 255u8, 255u8, 255u8, "MP-L")
+    let wpo1 = check_probe(weopc, npx, p1, 255u8, 255u8, 255u8, "MP-M")
+    let wpo2 = check_probe(weopc, npx, p2, 255u8, 255u8, 255u8, "MP-R")
+    if !wpo0 || !wpo1 || !wpo2 {
+        return 1u8
+    }
+    // MQ. OCC delivery (the per-draw granularity made visible: the SAME
+    // geometry/camera/light, the ONLY variables are the slot record + selector).
+    if !niubee.host.hd_set_material_slot_occ_strength(2, 0.25f32) {
+        dbg("shader-demo: occ slot2 set refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_material_slot(2) {
+        dbg("shader-demo: occ use slot2 refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: occ delivery draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: occ delivery composite failed")
+        return 1u8
+    }
+    let weoqc = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut weoqc)
+    let wqo0 = check_probe(weoqc, npx, p0, 64u8, 64u8, 64u8, "MQ-L")
+    let wqo1 = check_probe(weoqc, npx, p1, 64u8, 64u8, 64u8, "MQ-M")
+    let wqo2 = check_probe(weoqc, npx, p2, 64u8, 64u8, 64u8, "MQ-R")
+    if !wqo0 || !wqo1 || !wqo2 {
+        return 1u8
+    }
+    // Teeth: the MP control frame DIFFERS from the MQ delivery frame (an inert
+    // occ write would reproduce one frame twice).
+    let weqdf = 0u64
+    let weqdi = 0u64
+    while weqdi < npx {
+        if weopc[weqdi] != weoqc[weqdi] { weqdf = weqdf + 1u64 }
+        weqdi = weqdi + 1u64
+    }
+    dbg("shader-demo: occ framediff=${weqdf}")
+    if weqdf == 0u64 {
+        dbg("shader-demo: occ inert (factor not delivered?)")
+        return 1u8
+    }
+    // MR. NRM-OFF baseline (the nrm source under the SAME slot2 record +
+    // selector - the factor still holds its table default; the frame reads
+    // WHITE exactly).
+    if !niubee.host.hd_set_user_shader(SD_SRC_NRMS) {
+        dbg("shader-demo: nrms source set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: nrm off draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: nrm off composite failed")
+        return 1u8
+    }
+    let wereNC = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut wereNC)
+    let wre0 = check_probe(wereNC, npx, p0, 255u8, 255u8, 255u8, "MR-L")
+    let wre1 = check_probe(wereNC, npx, p1, 255u8, 255u8, 255u8, "MR-M")
+    let wre2 = check_probe(wereNC, npx, p2, 255u8, 255u8, 255u8, "MR-R")
+    if !wre0 || !wre1 || !wre2 {
+        return 1u8
+    }
+    // MS. NRM delivery (the factor flips the frame WHITE -> 191-gray).
+    if !niubee.host.hd_set_material_slot_nrm_scale(2, 0.75f32) {
+        dbg("shader-demo: nrm slot2 set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: nrm delivery draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: nrm delivery composite failed")
+        return 1u8
+    }
+    let wereNS = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut wereNS)
+    let wsn0 = check_probe(wereNS, npx, p0, 191u8, 191u8, 191u8, "MS-L")
+    let wsn1 = check_probe(wereNS, npx, p1, 191u8, 191u8, 191u8, "MS-M")
+    let wsn2 = check_probe(wereNS, npx, p2, 191u8, 191u8, 191u8, "MS-R")
+    if !wsn0 || !wsn1 || !wsn2 {
+        return 1u8
+    }
+    // Teeth: the MR baseline frame DIFFERS from the MS delivery frame (an inert
+    // nrm write would reproduce one frame twice).
+    let werndf = 0u64
+    let werndi = 0u64
+    while werndi < npx {
+        if wereNC[werndi] != wereNS[werndi] { werndf = werndf + 1u64 }
+        werndi = werndi + 1u64
+    }
+    dbg("shader-demo: nrm framediff=${werndf}")
+    if werndf == 0u64 {
+        dbg("shader-demo: nrm inert (factor not delivered?)")
+        return 1u8
+    }
+    // BMP witness (the nrm-delivery frame - the field-completion proof).
+    let fbm3 = niubee.runtime.fb_new(SD_W, SD_H)
+    let bmi3 = 0u64
+    while bmi3 < fbm3.px.len() {
+        fbm3.px[bmi3] = wereNS[bmi3 + 2u64]
+        fbm3.px[bmi3 + 1u64] = wereNS[bmi3 + 1u64]
+        fbm3.px[bmi3 + 2u64] = wereNS[bmi3]
+        fbm3.px[bmi3 + 3u64] = 255u8
+        bmi3 = bmi3 + 4u64
+    }
+    let nrm_path = "/tmp/shader-demo-occnrm.bmp"
+    std.sys.Fs.write(nrm_path, niubee.runtime.fb_to_bmp(fbm3))?
+    dbg("shader-demo: wrote ${nrm_path}")
+    // MT. NEUTRALITY: restore both factors to their table defaults + clear the
+    // selector -> the SD_SRC_OCCS redraw reproduces the MP control frame
+    // BYTE-IDENTICALLY (the field round-trip left nothing behind; the global
+    // path is untouched).
+    if !niubee.host.hd_set_material_slot_occ_strength(2, 1.0f32) {
+        dbg("shader-demo: occ restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_slot_nrm_scale(2, 1.0f32) {
+        dbg("shader-demo: nrm restore refused")
+        return 1u8
+    }
+    if !niubee.host.hd_use_material_slot(-1) {
+        dbg("shader-demo: occ nrm clear refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_user_shader(SD_SRC_OCCS) {
+        dbg("shader-demo: occs re-set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: occ nrm restore draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: occ nrm restore composite failed")
+        return 1u8
+    }
+    let wereNU = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut wereNU)
+    let weudf = 0u64
+    let weudi = 0u64
+    while weudi < npx {
+        if weopc[weudi] != wereNU[weudi] { weudf = weudf + 1u64 }
+        weudi = weudi + 1u64
+    }
+    dbg("shader-demo: occ nrm field neutrality framediff=${weudf}")
+    if weudf != 0u64 {
+        dbg("shader-demo: occ nrm field neutrality broken (field round-trip left drift)")
         return 1u8
     }
 
