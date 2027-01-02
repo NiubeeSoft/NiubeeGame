@@ -1,0 +1,611 @@
+namespace niubee.runtime
+
+// KTX2 container decode (GPU texture compression arc, wave W1):
+// a PURE function set parsing KTX 2.0 container files into metadata + a
+// per-level byte-range index. No filesystem, no host services, no clock,
+// no RNG - wasip1-friendly like the rest of the core; determinism extends
+// to the parse result (same input -> element-wise identical output, pinned
+// by the oracle tests).
+//
+// ---------------------------------------------------------------------------
+// SCOPE: CONTAINER ONLY - NEVER BLOCK CONTENTS
+// ---------------------------------------------------------------------------
+// This module parses the KTX2 CONTAINER (identifier, header, level index,
+// DFD/KVD/SGDS skip-by-offset) and RECORDS the format codes; it never
+// interprets, decompresses, or validates the COMPRESSED BLOCK PAYLOADS.
+// Block interpretation belongs to the GPU upload lane (the C seam, wave W2)
+// and to whatever produced the file. Consequence (r223 spec, testability
+// section): test fixtures need NO encoder - dummy block bytes of the right
+// SIZE are sufficient ground truth for every container-level contract.
+//
+// IN:  a complete KTX2 file (12-byte identifier + 80-byte header + level
+//      index + DFD/KVD/SGDS blobs + level image data). Caller supplies
+//      bytes (Fs read is the caller's job - same boundary as png_decode).
+// OUT: Ktx2Image { ok, err, vk_format, w, h, level_count, block dims,
+//      bytes_per_block, levels: Vec<Ktx2LevelInfo>, data }. On success
+//      `data` holds the WHOLE file body (caller slices levels via
+//      levels[i].byte_off/byte_len, which are REBASED to the start of the
+//      level-data region - the first level image in the file).
+// FAIL-CLOSED (refusals): see the KTX2_E_* code table below.
+//
+// ---------------------------------------------------------------------------
+// HEADER LAYOUT (verified against KTX-Software's ktxint.h KTX_header2 +
+// checkheader.c ktxCheckHeader2_ + texture2.c constructFromStream; enum
+// values verified against vulkan_core.h v287 via KTX-Software's generated
+// vkformat_enum.h). Little-endian throughout:
+//   [ 0..12)  identifier AB 4B 54 58 20 32 30 BB 0D 0A 1A 0A
+//   [12..16)  vkFormat              u32
+//   [16..20)  typeSize              u32  (bytes per texel BLOCK)
+//   [20..24)  pixelWidth            u32
+//   [24..28)  pixelHeight           u32
+//   [28..32)  pixelDepth            u32  (v1: must be 0 - 2D only)
+//   [32..36)  layerCount            u32  (v1: must be <= 1)
+//   [36..40)  faceCount             u32  (v1: must be 1)
+//   [40..44)  levelCount            u32  (v1: 1..32, explicit chain)
+//   [44..48)  supercompressionScheme u32 (v1/D2: must be 0)
+//   [48..52)  dfdByteOffset         u32
+//   [52..56)  dfdByteLength         u32
+//   [56..60)  kvdByteOffset         u32
+//   [60..64)  kvdByteLength         u32
+//   [64..72)  sgdByteOffset         u64
+//   [72..80)  sgdByteLength         u64
+//   [80..)    level index: levelCount entries of 24 bytes each
+//             (byteOffset u64, byteLength u64, uncompressedByteLength u64),
+//             ENTRY ORDER = level order (entry i at 80 + i*24), but the
+//             IMAGE DATA appears in REVERSE level order: the highest level
+//             (smallest image) sits first in the file, level 0 LAST.
+// NOTE: the r223 spec prose described dfd/kvd offsets as u64; the verified
+// layout above has DFD/KVD as 32-bit index-entry PAIRS and SGDS as a 64-bit
+// pair (this module follows the verified layout).
+//
+// ---------------------------------------------------------------------------
+// PINNED FORMAT TABLE (v1 = the D1 subset; extension is additive)
+// ---------------------------------------------------------------------------
+// vkFormat values are Vulkan enums (append-only stable), verified against
+// vulkan_core.h v287 (KTX-Software generated vkformat_enum.h):
+//   145 BC7_UNORM_BLOCK            4x4  16 B/blk  typeSize 16
+//   146 BC7_SRGB_BLOCK             4x4  16 B/blk  typeSize 16
+//   149 ETC2_R8G8B8A1_UNORM_BLOCK  4x4   8 B/blk  typeSize  8
+//   150 ETC2_R8G8B8A1_SRGB_BLOCK   4x4   8 B/blk  typeSize  8
+//   157 ASTC_4x4_UNORM_BLOCK       4x4  16 B/blk  typeSize 16
+//   158 ASTC_4x4_SRGB_BLOCK        4x4  16 B/blk  typeSize 16
+//   171 ASTC_8x8_UNORM_BLOCK       8x8  16 B/blk  typeSize 16
+//   172 ASTC_8x8_SRGB_BLOCK        8x8  16 B/blk  typeSize 16
+// A vkFormat outside this table refuses KTX2_E_FORMAT (the table is the
+// single source; the D1 product-scope decision may widen it later).
+//
+// ---------------------------------------------------------------------------
+// DEFERRALS (v1, documented - follow-up candidates)
+// ---------------------------------------------------------------------------
+// - Supercompression (D2): supercompressionScheme != 0 refuses
+//   KTX2_E_FORMAT. ZSTD-in-KTX2 rides std.compress.zstd as a SHELF add.
+// - Array/cube/3D textures: layerCount > 1 / faceCount != 1 / pixelDepth != 0
+//   refuse KTX2_E_FORMAT (v1 is 2D single-layer; additive later).
+// - DFD INTERPRETATION: the DFD blob is bounds-checked and its totalSize is
+//   verified against dfdByteLength, but its CONTENTS are not interpreted -
+//   the pinned vkFormat table above is the single source for block geometry.
+//   Full BDFD interpretation is a follow-up (only needed to cross-check the
+//   table against a hostile DFD).
+// - KVDS CONTENTS: skipped by offset (bounds + adjacency checked); the
+//   optional checksum-entry scan is a follow-up (KTX2 has NO mandatory
+//   integrity checksum - this parser's bounds discipline IS the integrity
+//   story, r223 D8; a corrupt-but-in-bounds KTX2 decodes to garbage blocks,
+//   documented contract, not a bug).
+// - SGDS: forbidden when scheme == 0 (refusal); BasisLZ/UASTC support is
+//   shelf territory.
+//
+// ---------------------------------------------------------------------------
+// FAILURE MODEL (mirrors png_decode exactly - r223 D8)
+// ---------------------------------------------------------------------------
+// Every refusal is fail-closed: ktx2_decode returns Ktx2Image { ok: false,
+// err: <KTX2_E_* code> } with EMPTY payload vectors (zero partial-state
+// leakage). ktx2_decode_option gives the Option-shaped convenience view.
+// Error codes:
+//   1  KTX2_E_SIG       identifier missing/wrong (also: file shorter than 12B)
+//   2  KTX2_E_TRUNC     truncated header (< 80B) or truncated level index
+//   3  KTX2_E_FORMAT    vkFormat not in the pinned table; typeSize inconsistent
+//                       with the table; supercompressionScheme != 0; zero
+//                       dimensions; pixelDepth != 0; layerCount > 1;
+//                       faceCount != 1; levelCount == 0 or > 32 or inconsistent
+//                       with the base dimensions (1 << (levelCount-1) > max_dim)
+//   4  KTX2_E_TOOLARGE  w*h beyond KTX2_MAX_PIXELS (checked BEFORE any
+//                       allocation, division form - no w*h overflow)
+//   5  KTX2_E_INDEX     index/blob structural violations: DFD/KVD/SGDS/level
+//                       entry offsets+lengths out of file range (checked by
+//                       SUBTRACTION - tamper-resistant idiom); rebase
+//                       underflow (an entry offset below the first-file
+//                       level); byteLength != uncompressedByteLength; level
+//                       ranges escaping the level-0 end; overlapping level
+//                       ranges; non-4-aligned level starts; level byteLength
+//                       not the exact block-multiple size for its dimensions;
+//                       KVD adjacency/zero-length rules; SGD zero-length rule
+//   6  KTX2_E_DFD       DFD absent (byteOffset == 0), shorter than 16 bytes,
+//                       or its embedded totalSize disagrees with dfdByteLength
+// Code-priority notes (deterministic classification for ambiguous inputs):
+// magic before header; header validity before the pixel cap; the cap before
+// the level-index read; file-range bounds before DFD presence; DFD structure
+// before the remaining index-consistency battery.
+
+pub const KTX2_OK: u64 = 0u64
+pub const KTX2_E_SIG: u64 = 1u64
+pub const KTX2_E_TRUNC: u64 = 2u64
+pub const KTX2_E_FORMAT: u64 = 3u64
+pub const KTX2_E_TOOLARGE: u64 = 4u64
+pub const KTX2_E_INDEX: u64 = 5u64
+pub const KTX2_E_DFD: u64 = 6u64
+
+/// Pixel-count cap for one image (4096x4096 = 16,777,216 px), the same class
+/// as PNG_MAX_PIXELS. Generous for game textures; bounds worst-case
+/// allocation fail-closed BEFORE any allocation happens.
+pub const KTX2_MAX_PIXELS: u64 = 16777216u64
+
+/// One level of the mip chain: dimensions plus the REBASED byte range into
+/// Ktx2Image.data's level-data region (byte_off counts from the first level
+/// image in the file, NOT from the file start - the rebase mirrors
+/// KTX-Software's _firstLevelFileOffset discipline). Copy-safe scalars only.
+@derive(Copy) pub struct Ktx2LevelInfo {
+    pub w: u64
+    pub h: u64
+    pub byte_off: u64
+    pub byte_len: u64
+}
+
+/// One parsed KTX2 container. ok=false carries err (KTX2_E_*) with EMPTY
+/// levels/data vectors (fail-closed, zero partial-state leakage). On success
+/// data holds the whole file body and levels[i] addresses level i's image
+/// bytes inside it (rebased offsets).
+pub struct Ktx2Image {
+    pub ok: bool
+    pub err: u64
+    /// Vulkan format enum, validated against the pinned table above.
+    pub vk_format: u64
+    /// Level-0 dimensions.
+    pub w: u64
+    pub h: u64
+    pub level_count: u64
+    /// Block geometry derived from the pinned table (never from file data).
+    pub block_w: u64
+    pub block_h: u64
+    pub bytes_per_block: u64
+    /// Per-level index entries, level order (levels.len() == level_count).
+    pub levels: Vec<Ktx2LevelInfo>
+    /// The whole KTX2 file body (caller slices levels).
+    pub data: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-checked little-endian readers.
+// ---------------------------------------------------------------------------
+
+fn ktx2_u32le(b: [u8], at: u64) -> Option<u64> {
+    if at + 4u64 > b.len() { return .None }
+    let v = b[at].to_u64() + b[at + 1u64].to_u64() * 256u64 + b[at + 2u64].to_u64() * 65536u64 + b[at + 3u64].to_u64() * 16777216u64
+    return .Some(v)
+}
+
+fn ktx2_u64le(b: [u8], at: u64) -> Option<u64> {
+    if at + 8u64 > b.len() { return .None }
+    let v = b[at].to_u64() + b[at + 1u64].to_u64() * 256u64 + b[at + 2u64].to_u64() * 65536u64 + b[at + 3u64].to_u64() * 16777216u64
+        + b[at + 4u64].to_u64() * 4294967296u64 + b[at + 5u64].to_u64() * 1099511627776u64
+        + b[at + 6u64].to_u64() * 281474976710656u64 + b[at + 7u64].to_u64() * 72057594037927936u64
+    return .Some(v)
+}
+
+/// Pinned-table entry: block geometry + the typeSize the header must carry.
+@derive(Copy) struct Ktx2Fmt {
+    block_w: u64
+    block_h: u64
+    bytes_per_block: u64
+    type_size: u64
+}
+
+/// The pinned format table (single source). None = not in the table.
+fn ktx2_format(fmt: u64) -> Option<Ktx2Fmt> {
+    if fmt == 145u64 { return .Some(Ktx2Fmt { block_w: 4u64, block_h: 4u64, bytes_per_block: 16u64, type_size: 16u64 }) }
+    if fmt == 146u64 { return .Some(Ktx2Fmt { block_w: 4u64, block_h: 4u64, bytes_per_block: 16u64, type_size: 16u64 }) }
+    if fmt == 149u64 { return .Some(Ktx2Fmt { block_w: 4u64, block_h: 4u64, bytes_per_block: 8u64, type_size: 8u64 }) }
+    if fmt == 150u64 { return .Some(Ktx2Fmt { block_w: 4u64, block_h: 4u64, bytes_per_block: 8u64, type_size: 8u64 }) }
+    if fmt == 157u64 { return .Some(Ktx2Fmt { block_w: 4u64, block_h: 4u64, bytes_per_block: 16u64, type_size: 16u64 }) }
+    if fmt == 158u64 { return .Some(Ktx2Fmt { block_w: 4u64, block_h: 4u64, bytes_per_block: 16u64, type_size: 16u64 }) }
+    if fmt == 171u64 { return .Some(Ktx2Fmt { block_w: 8u64, block_h: 8u64, bytes_per_block: 16u64, type_size: 16u64 }) }
+    if fmt == 172u64 { return .Some(Ktx2Fmt { block_w: 8u64, block_h: 8u64, bytes_per_block: 16u64, type_size: 16u64 }) }
+    return .None
+}
+
+/// max(1, base >> level) - the standard mip-chain dimension rule (a level
+/// never drops below 1 pixel/block row).
+fn ktx2_mip_dim(base: u64, level: u64) -> u64 {
+    let d = base >> level
+    if d == 0u64 { return 1u64 }
+    return d
+}
+
+// ---------------------------------------------------------------------------
+// Decode.
+// ---------------------------------------------------------------------------
+
+/// Internal decode: .None signals refusal (err set). Builds the full
+/// Ktx2Image on success. Validation order is the documented code-priority
+/// chain (module header).
+fn ktx2_decode_inner(bytes: [u8], mut err: u64) -> Option<Ktx2Image> {
+    // ---- identifier (12 bytes) ----
+    if bytes.len() < 12u64 {
+        err = KTX2_E_SIG
+        return .None
+    }
+    let ident: [u8; 12] = [0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8, 0x30u8, 0xBBu8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let i = 0u64
+    while i < 12u64 {
+        if bytes[i] != ident[i] {
+            err = KTX2_E_SIG
+            return .None
+        }
+        i = i + 1u64
+    }
+    // ---- fixed header (80 bytes total) ----
+    if bytes.len() < 80u64 {
+        err = KTX2_E_TRUNC
+        return .None
+    }
+    let vk_fmt_r = ktx2_u32le(bytes, 12u64)
+    let type_size_r = ktx2_u32le(bytes, 16u64)
+    let pw_r = ktx2_u32le(bytes, 20u64)
+    let ph_r = ktx2_u32le(bytes, 24u64)
+    let pd_r = ktx2_u32le(bytes, 28u64)
+    let lc_r = ktx2_u32le(bytes, 32u64)
+    let fc_r = ktx2_u32le(bytes, 36u64)
+    let nc_r = ktx2_u32le(bytes, 40u64)
+    let sc_r = ktx2_u32le(bytes, 44u64)
+    let dfd_off_r = ktx2_u32le(bytes, 48u64)
+    let dfd_len_r = ktx2_u32le(bytes, 52u64)
+    let kvd_off_r = ktx2_u32le(bytes, 56u64)
+    let kvd_len_r = ktx2_u32le(bytes, 60u64)
+    let sgd_off_r = ktx2_u64le(bytes, 64u64)
+    let sgd_len_r = ktx2_u64le(bytes, 72u64)
+    if vk_fmt_r.is_none() || type_size_r.is_none() || pw_r.is_none() || ph_r.is_none()
+        || pd_r.is_none() || lc_r.is_none() || fc_r.is_none() || nc_r.is_none()
+        || sc_r.is_none() || dfd_off_r.is_none() || dfd_len_r.is_none()
+        || kvd_off_r.is_none() || kvd_len_r.is_none() || sgd_off_r.is_none() || sgd_len_r.is_none() {
+        err = KTX2_E_TRUNC
+        return .None
+    }
+    let vk_format = 0u64
+    let type_size = 0u64
+    let pw = 0u64
+    let ph = 0u64
+    let pd = 0u64
+    let layer_count = 0u64
+    let face_count = 0u64
+    let level_count = 0u64
+    let scheme = 0u64
+    let dfd_off = 0u64
+    let dfd_len = 0u64
+    let kvd_off = 0u64
+    let kvd_len = 0u64
+    let sgd_off = 0u64
+    let sgd_len = 0u64
+    if vk_fmt_r is .Some(x) { vk_format = x }
+    if type_size_r is .Some(x) { type_size = x }
+    if pw_r is .Some(x) { pw = x }
+    if ph_r is .Some(x) { ph = x }
+    if pd_r is .Some(x) { pd = x }
+    if lc_r is .Some(x) { layer_count = x }
+    if fc_r is .Some(x) { face_count = x }
+    if nc_r is .Some(x) { level_count = x }
+    if sc_r is .Some(x) { scheme = x }
+    if dfd_off_r is .Some(x) { dfd_off = x }
+    if dfd_len_r is .Some(x) { dfd_len = x }
+    if kvd_off_r is .Some(x) { kvd_off = x }
+    if kvd_len_r is .Some(x) { kvd_len = x }
+    if sgd_off_r is .Some(x) { sgd_off = x }
+    if sgd_len_r is .Some(x) { sgd_len = x }
+    // ---- format table (pinned; the single source for block geometry) ----
+    let fmt_o = ktx2_format(vk_format)
+    if fmt_o.is_none() {
+        err = KTX2_E_FORMAT
+        return .None
+    }
+    let blk_w = 0u64
+    let blk_h = 0u64
+    let bpb = 0u64
+    let want_type_size = 0u64
+    if fmt_o is .Some(f) {
+        blk_w = f.block_w
+        blk_h = f.block_h
+        bpb = f.bytes_per_block
+        want_type_size = f.type_size
+    }
+    if type_size != want_type_size {
+        err = KTX2_E_FORMAT
+        return .None
+    }
+    // ---- supercompression (D2: v1 requires none) ----
+    if scheme != 0u64 {
+        err = KTX2_E_FORMAT
+        return .None
+    }
+    // ---- dimension sanity (v1: 2D single-layer, single-face) ----
+    if pw == 0u64 || ph == 0u64 {
+        err = KTX2_E_FORMAT
+        return .None
+    }
+    if pd != 0u64 {
+        err = KTX2_E_FORMAT
+        return .None
+    }
+    if layer_count > 1u64 {
+        err = KTX2_E_FORMAT
+        return .None
+    }
+    if face_count != 1u64 {
+        err = KTX2_E_FORMAT
+        return .None
+    }
+    // ---- level count sanity (explicit chain, 1..32, consistent with dims) ----
+    if level_count == 0u64 || level_count > 32u64 {
+        err = KTX2_E_FORMAT
+        return .None
+    }
+    let max_dim = pw
+    if ph > max_dim { max_dim = ph }
+    // levelCount <= 32 here, so the shift is bounded; compare via division to
+    // stay overflow-free for any level_count the check above admits.
+    let need = 1u64 << (level_count - 1u64)
+    if max_dim < need {
+        err = KTX2_E_FORMAT
+        return .None
+    }
+    // ---- pixel cap BEFORE any allocation (division form: no w*h overflow) ----
+    if pw > KTX2_MAX_PIXELS / ph {
+        err = KTX2_E_TOOLARGE
+        return .None
+    }
+    // ---- level index must fit the file ----
+    // level_count <= 32 here, so 80 + level_count*24 cannot overflow.
+    if 80u64 + level_count * 24u64 > bytes.len() {
+        err = KTX2_E_TRUNC
+        return .None
+    }
+    // ---- read the level index (entry i at 80 + i*24; three u64 fields) ----
+    let idx_off = Vec.new<u64>()
+    let idx_len = Vec.new<u64>()
+    let idx_ulen = Vec.new<u64>()
+    let li = 0u64
+    while li < level_count {
+        let at = 80u64 + li * 24u64
+        let o = ktx2_u64le(bytes, at)
+        let l = ktx2_u64le(bytes, at + 8u64)
+        let u = ktx2_u64le(bytes, at + 16u64)
+        if o.is_none() || l.is_none() || u.is_none() {
+            err = KTX2_E_TRUNC
+            return .None
+        }
+        let ov = 0u64
+        let lv = 0u64
+        let uv = 0u64
+        if o is .Some(x) { ov = x }
+        if l is .Some(x) { lv = x }
+        if u is .Some(x) { uv = x }
+        idx_off.push(ov)
+        idx_len.push(lv)
+        idx_ulen.push(uv)
+        li = li + 1u64
+    }
+    // ---- file-range bounds BEFORE any allocation (subtraction idiom: huge
+    // tampered offsets refuse instead of wrapping into range) ----
+    // DFD blob.
+    if dfd_off > bytes.len() || dfd_len > bytes.len() - dfd_off {
+        err = KTX2_E_INDEX
+        return .None
+    }
+    // KVD blob.
+    if kvd_off > bytes.len() || kvd_len > bytes.len() - kvd_off {
+        err = KTX2_E_INDEX
+        return .None
+    }
+    // SGDS blob.
+    if sgd_off > bytes.len() || sgd_len > bytes.len() - sgd_off {
+        err = KTX2_E_INDEX
+        return .None
+    }
+    // Every level entry.
+    let ei = 0u64
+    while ei < level_count {
+        let o = idx_off[ei]
+        let l = idx_len[ei]
+        if o > bytes.len() || l > bytes.len() - o {
+            err = KTX2_E_INDEX
+            return .None
+        }
+        ei = ei + 1u64
+    }
+    // ---- DFD structure (presence + size + embedded totalSize) ----
+    if dfd_off == 0u64 || dfd_len < 16u64 {
+        err = KTX2_E_DFD
+        return .None
+    }
+    let dfd_total = ktx2_u32le(bytes, dfd_off)
+    if dfd_total.is_none() {
+        err = KTX2_E_DFD
+        return .None
+    }
+    if dfd_total is .Some(dt) && dt != dfd_len {
+        err = KTX2_E_DFD
+        return .None
+    }
+    // ---- rebase to the first level image in the file ----
+    // The highest level (last index entry) sits first in the file; every
+    // entry offset must be >= it (a smaller offset would underflow the
+    // rebase - tampered input refuses rather than wrapping).
+    let first = idx_off[level_count - 1u64]
+    let ri = 0u64
+    while ri < level_count {
+        if idx_off[ri] < first {
+            err = KTX2_E_INDEX
+            return .None
+        }
+        // Non-supercompressed files must carry matching byte lengths.
+        if idx_len[ri] != idx_ulen[ri] {
+            err = KTX2_E_INDEX
+            return .None
+        }
+        ri = ri + 1u64
+    }
+    // ---- containment: no level may end after level 0 (last in file) ----
+    // Both offsets/lengths are file-bounded, so the sum cannot overflow.
+    let data_end = idx_off[0u64] - first + idx_len[0u64]
+    let ci = 0u64
+    while ci < level_count {
+        let o = idx_off[ci] - first
+        let l = idx_len[ci]
+        if o > data_end || l > data_end - o {
+            err = KTX2_E_INDEX
+            return .None
+        }
+        ci = ci + 1u64
+    }
+    // ---- pairwise overlap: level ranges must not intersect ----
+    // level_count <= 32 here, so the quadratic walk is trivially bounded.
+    let ai = 0u64
+    while ai < level_count {
+        let ao = idx_off[ai] - first
+        let al = idx_len[ai]
+        let bi = ai + 1u64
+        while bi < level_count {
+            let bo = idx_off[bi] - first
+            let bl = idx_len[bi]
+            // Intersect iff ao < bo + bl AND bo < ao + al (all sums bounded
+            // by 2*file size; the subtractions below keep them overflow-free).
+            if ao < bo + bl && bo < ao + al {
+                err = KTX2_E_INDEX
+                return .None
+            }
+            bi = bi + 1u64
+        }
+        ai = ai + 1u64
+    }
+    // ---- per-level alignment + exact block-multiple size ----
+    // Level images start 4-byte aligned (absolute file offset) and their
+    // byteLength is EXACTLY ceil(w/blk_w)*ceil(h/blk_h)*bytes_per_block for
+    // the level's mip dimensions (stricter than the reference reader's
+    // trust-the-index load; documented v1 strengthening).
+    let si = 0u64
+    while si < level_count {
+        if idx_off[si] % 4u64 != 0u64 {
+            err = KTX2_E_INDEX
+            return .None
+        }
+        let lw = ktx2_mip_dim(pw, si)
+        let lh = ktx2_mip_dim(ph, si)
+        let nbx = (lw + blk_w - 1u64) / blk_w
+        let nby = (lh + blk_h - 1u64) / blk_h
+        // Dimensions are pixel-capped, so nbx*nby*bpb is far below u64 range.
+        let expect = nbx * nby * bpb
+        if idx_len[si] != expect {
+            err = KTX2_E_INDEX
+            return .None
+        }
+        si = si + 1u64
+    }
+    // ---- KVD adjacency / zero-length rules ----
+    if kvd_len > 0u64 {
+        // Present KVD must sit immediately after the DFD, 4-byte aligned.
+        let expect_kvd = (dfd_off + dfd_len + 3u64) / 4u64 * 4u64
+        if kvd_off != expect_kvd {
+            err = KTX2_E_INDEX
+            return .None
+        }
+    } else if kvd_off != 0u64 {
+        // Non-zero KVD offset with zero length.
+        err = KTX2_E_INDEX
+        return .None
+    }
+    // ---- SGDS rules (scheme == 0 forbids any SGD payload) ----
+    if sgd_len > 0u64 {
+        err = KTX2_E_INDEX
+        return .None
+    }
+    if sgd_off != 0u64 {
+        // Non-zero SGD offset with zero length.
+        err = KTX2_E_INDEX
+        return .None
+    }
+    // ---- build the result (all validation done; allocation is now safe) ----
+    let data = Vec.new<u8>()
+    let di = 0u64
+    while di < bytes.len() {
+        data.push(bytes[di])
+        di = di + 1u64
+    }
+    let levels = Vec.new<Ktx2LevelInfo>()
+    let lo = 0u64
+    while lo < level_count {
+        let lw = ktx2_mip_dim(pw, lo)
+        let lh = ktx2_mip_dim(ph, lo)
+        levels.push(Ktx2LevelInfo { w: lw, h: lh, byte_off: idx_off[lo] - first, byte_len: idx_len[lo] })
+        lo = lo + 1u64
+    }
+    return .Some(Ktx2Image {
+        ok: true,
+        err: KTX2_OK,
+        vk_format: vk_format,
+        w: pw,
+        h: ph,
+        level_count: level_count,
+        block_w: blk_w,
+        block_h: blk_h,
+        bytes_per_block: bpb,
+        levels: levels,
+        data: data,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Public API.
+// ---------------------------------------------------------------------------
+
+/// Decode a KTX2 file's bytes into container metadata + a level index.
+/// Fail-closed: ok=false + err code + empty payloads on any refusal (see
+/// the module code table). Block contents are NEVER interpreted.
+pub fn ktx2_decode(bytes: [u8]) -> Ktx2Image {
+    let err = KTX2_OK
+    let d = ktx2_decode_inner(bytes, mut err)
+    if d.is_none() {
+        return Ktx2Image {
+            ok: false,
+            err: err,
+            vk_format: 0u64,
+            w: 0u64,
+            h: 0u64,
+            level_count: 0u64,
+            block_w: 0u64,
+            block_h: 0u64,
+            bytes_per_block: 0u64,
+            levels: Vec.new<Ktx2LevelInfo>(),
+            data: Vec.new<u8>(),
+        }
+    }
+    if d is .Some(img) {
+        return img
+    }
+    return Ktx2Image {
+        ok: false,
+        err: err,
+        vk_format: 0u64,
+        w: 0u64,
+        h: 0u64,
+        level_count: 0u64,
+        block_w: 0u64,
+        block_h: 0u64,
+        bytes_per_block: 0u64,
+        levels: Vec.new<Ktx2LevelInfo>(),
+        data: Vec.new<u8>(),
+    }
+}
+
+/// Option-shaped convenience view: None on any refusal.
+pub fn ktx2_decode_option(bytes: [u8]) -> Option<Ktx2Image> {
+    let img = ktx2_decode(bytes)
+    if img.ok { return .Some(img) }
+    return .None
+}
