@@ -19020,3 +19020,226 @@ print("DE determ status band: %d px differing (plabel path-dependence; clipped-i
 PYEOF
 cmp "$WORK/runDeDeterm/DE_ORBIT2" "$WORK/runDeOrbit/DE_ORBIT" || { echo "FAIL: DE saved-doc not deterministic across runs"; exit 1; }
 echo "scenario DE green (W5 follow-up orbit camera - the opt-in 'l' mode redefines the EXISTING middle-button camera gesture (the R146 BtnAt/HoverAt/BtnUp arm pattern) into an orbit around the target: se_preview_cam_view rides ONE camera state through the renderer, the picker (se_pick_node_cam/se_hover_node_cam) AND the gizmo drag planes (the ONE-source-of-truth invariant extended from pan to orbit); the unlock (de_xy vs de_ctrl): the X-ring rotate drag commits a NON-ZERO quaternion under orbit (qx band, qy/qz exactly zero - structural literals) where the SAME drag under the FIXED camera is INERT within 1e-5 (measured exactly 0.0 on this build; the band is the cross-platform-safe form, the exact algebra pinned by the oracle suite) - R262's geometric finding witnessed at the product level with ZERO rotate-math changes; toggle/tap neutrality (content-band identity - the mode paints nothing), liveness+isolation (preview band in its measured window, tree/timeline/props byte-identical), clamp+persistence (two gestures -> pitch=85deg x2 - the identity-clamp teeth fire THIS marker + the oracle), play-lock exemption (mid-play arm/disarm, zero refusals), doc neutrality on every run + undo byte-exact, determinism rerun content-band-identical + plabel-confined status diff + saved JSON)"
+# ---------------------------------------------------------------
+# Scenario DF (R264 ZOOM / WHEEL DOLLY): the orbit follow-up that COMPLETES
+# Godot-class viewport navigation - the wheel over the PREVIEW pane under
+# orbit mode ('l') DOLLIES the camera (the eye distance accumulates along the
+# view axis through se_preview_cam_view's new dist parameter); every other
+# wheel context falls through BYTE-IDENTICALLY (orbit off: the preview wheel
+# stays the view-only no-op it always was; the row-window panes keep scrolling
+# EVEN mid-orbit - the pane-targeted gate, NOT a bare mode gate: a mode-gated-
+# only alternative would have broken tree/timeline scrolling while orbiting).
+# THE WHEEL/SCROLL CONFLICT RESOLUTION (the wave's key investigation): the
+# wheel already drives pane scrolling (part 16/29); the resolution rides the
+# EXISTING route-time pane resolution (.WheelAt resolves se_layout_hit_test
+# against the layout mirror) - the zoom gate is (pane == PREVIEW AND orb_on),
+# strictly additive over the shipped behavior. THE ACCUMULATOR: eui.orb_dist
+# (the DISPATCH-owned side - the tl_scroll shape; State carries NO mirror),
+# initialized to SE_ORBIT_BASE_DIST so the default state rebuilds the pre-zoom
+# camera BIT-FOR-BIT (the builder's dist parameter is the SAME multiplication
+# at the base value - zero re-pin budget). Clamps [SE_ORBIT_DIST_MIN 1.0,
+# SE_ORBIT_DIST_MAX 30.0] through the ONE core path (se_orbit_dist_clamp -
+# the recoverability bound, the se_pan_clamp rationale restated). STEP:
+# SE_ORBIT_ZOOM_STEP 0.5 world units per wheel point (~8% of base per notch;
+# every accumulated value dyadic - the goldens pin exactly). Sign: scroll down
+# (+) zooms OUT, scroll up (-) zooms IN (the Godot wheel convention).
+# PLAY-LOCK: SE_APP_ZOOM joins the SCROLL_* exemption (pure view state).
+# HEADLESS WITNESSABILITY: the EXISTING `scroll <x> <y> <dy16>` hook injects
+# EV_MOVE + EV_SCROLL through the REAL routing (no new hook needed).
+# WITNESSES:
+#   - NEUTRALITY CONTROL (df_neutral): orbit OFF - the preview wheel books NO
+#     marker (the no-op survives) and the content band is BYTE-IDENTICAL to
+#     the baseline; the tree wheel scrolls as always (the marker books).
+#   - LIVENESS (df_zoomin): orbit ON + two notches up over the preview prints
+#     "zoom dist=5" and the preview band's diff count lands in its measured
+#     band (the dolly really rasterized - content grows ~20%); the
+#     tree/timeline/props bands stay BYTE-IDENTICAL (zoom touches the preview
+#     camera ONLY - the sibling isolation); the doc == baseline (view op).
+#   - COEXISTENCE (df_coexist): orbit ON + the wheel over the TREE books
+#     "scroll tree=" and ZERO "zoom" markers (the row-window panes keep
+#     scrolling mid-orbit - the conflict resolution witnessed).
+#   - CLAMP + PERSISTENCE (df_clamp): 12 notches up pin MIN (events 10-12 all
+#     print "dist=1" - persistence across events; a broken clamp would print
+#     0.5/0/-0.5...), then 6 large events down pin MAX (the last prints
+#     "dist=30", never the raw 31 - the teeth mutation "identity clamp" fires
+#     THIS marker AND the oracle clamp test).
+#   - PLAY-LOCK (df_playlock, NON-STRICT): a mid-play preview wheel books
+#     "zoom dist=" with ZERO "refused op=zoom" markers (the BE playlock shape).
+#   - DOC NEUTRALITY: every run saves byte-identical to the no-zoom baseline
+#     (the zoom is a view op - the witnessed claim).
+#   - DETERMINISM (df_determ): the df_zoomin script reruns with renamed save
+#     tokens - content-band BMP identity + the status diff confined to the
+#     plabel region (the DCf/CZh idiom; the dyadic zoom arithmetic recomputes
+#     element-wise identically on the same platform).
+# TEETH (mutation targets, verified red-then-reverted on scratch copies):
+#   (1) drop the on() WheelAt zoom gate -> df_zoomin fails (no "zoom dist="
+#   marker + the preview band static); (2) make se_orbit_dist_clamp the
+#   identity -> df_clamp fails ("dist=31" instead of 30) AND the oracle clamp
+#   test fires; (3) make se_preview_cam_view ignore dist -> df_zoomin's
+#   preview band static AND the oracle dist tests fire; (4) make
+#   se_pick_node_cam ignore dist -> the oracle scan-difference test fires
+#   (diffs == 0). Restore -> green.
+# ---------------------------------------------------------------
+GLB_DF="$PWD/experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_DF" || { echo "FAIL: $GLB_DF missing"; exit 1; }
+df_build() {
+    cat <<EOF
+new
+importglb $GLB_DF
+EOF
+}
+{ df_build; echo "hover 100 300"; echo "save @DF_BASE@"; } > "$WORK/df_base.script"
+{ df_build; echo "scroll 700 100 -16"; echo "scroll 100 300 16"; echo "hover 100 300"; echo "save @DF_NEUTRAL@"; } > "$WORK/df_neutral.script"
+{ df_build; echo "key 108"; echo "scroll 700 100 -32"; echo "hover 100 300"; echo "save @DF_ZOOMIN@"; } > "$WORK/df_zoomin.script"
+{ df_build; echo "key 108"; echo "scroll 100 300 16"; echo "hover 100 300"; echo "save @DF_COEXIST@"; } > "$WORK/df_coexist.script"
+{ df_build; echo "key 108"; echo "scroll 700 100 -16"; echo "scroll 700 100 -16"; echo "scroll 700 100 -16"; echo "scroll 700 100 -16"; echo "scroll 700 100 -16"; echo "scroll 700 100 -16"; echo "scroll 700 100 -16"; echo "scroll 700 100 -16"; echo "scroll 700 100 -16"; echo "scroll 700 100 -16"; echo "scroll 700 100 -16"; echo "scroll 700 100 -16"; echo "scroll 700 100 160"; echo "scroll 700 100 160"; echo "scroll 700 100 160"; echo "scroll 700 100 160"; echo "scroll 700 100 160"; echo "scroll 700 100 160"; echo "hover 100 300"; echo "save @DF_CLAMP@"; } > "$WORK/df_clamp.script"
+{ df_build; echo "key 108"; echo "play"; echo "scroll 700 100 -16"; echo "stop"; } > "$WORK/df_playlock.script"
+# The determinism twin: the df_zoomin script reruns IDENTICALLY except for the
+# save token (the renamed-token twin idiom - DCf/CZh).
+sed "s|@DF_ZOOMIN@|@DF_ZOOMIN2@|" "$WORK/df_zoomin.script" > "$WORK/df_determ.script"
+DF_SED="s|@DF_BASE@|$WORK/runDfBase/DF_BASE|g; s|@DF_NEUTRAL@|$WORK/runDfNeutral/DF_NEUTRAL|g; s|@DF_ZOOMIN@|$WORK/runDfZoomin/DF_ZOOMIN|g; s|@DF_ZOOMIN2@|$WORK/runDfDeterm/DF_ZOOMIN2|g; s|@DF_COEXIST@|$WORK/runDfCoexist/DF_COEXIST|g; s|@DF_CLAMP@|$WORK/runDfClamp/DF_CLAMP|g"
+for f in df_base df_neutral df_zoomin df_determ df_coexist df_clamp; do
+    sed -i '' "$DF_SED" "$WORK/$f.script" 2>/dev/null || sed -i "$DF_SED" "$WORK/$f.script"
+done
+mkdir -p "$WORK/runDfBase" "$WORK/runDfNeutral" "$WORK/runDfZoomin" "$WORK/runDfDeterm" "$WORK/runDfCoexist" "$WORK/runDfClamp" "$WORK/runDfPlaylock"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/df_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDfBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/dfbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/df_neutral.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDfNeutral" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/dfneutral.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/df_zoomin.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDfZoomin" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/dfzoomin.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/df_coexist.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDfCoexist" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/dfcoexist.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/df_clamp.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDfClamp" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/dfclamp.out" 2>&1
+# The play-lock run is NON-STRICT (the BE/J/DE idiom): mid-play exemptions are
+# the witnesses; strict mode would fail any unexpected refusal by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/df_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDfPlaylock" "$APP" > "$WORK/dfplaylock.out" 2>&1
+# --- GREEN CHECKS (the strict runs; the playlock run is non-strict) ---
+grep -q "^\[se\] checks green" "$WORK/dfbase.out" || { echo "FAIL: scenario DF base not green"; tail -5 "$WORK/dfbase.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/dfneutral.out" || { echo "FAIL: scenario DF neutral not green"; tail -5 "$WORK/dfneutral.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/dfzoomin.out" || { echo "FAIL: scenario DF zoomin not green"; tail -5 "$WORK/dfzoomin.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/dfcoexist.out" || { echo "FAIL: scenario DF coexist not green"; tail -5 "$WORK/dfcoexist.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/dfclamp.out" || { echo "FAIL: scenario DF clamp not green"; tail -5 "$WORK/dfclamp.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/dfplaylock.out" || { echo "FAIL: scenario DF playlock not green"; tail -5 "$WORK/dfplaylock.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# NEUTRALITY CONTROL: orbit OFF - the preview wheel books NO zoom marker (the
+# no-op survives byte-identically) and the tree wheel scrolls as always.
+grep -q "^\[se\] zoom" "$WORK/dfneutral.out" && { echo "FAIL: DF neutral run booked a zoom marker (orbit-off gate leaked?)"; exit 1; }
+grep -q "^\[se\] scroll tree=" "$WORK/dfneutral.out" || { echo "FAIL: DF neutral tree-scroll marker missing"; exit 1; }
+# LIVENESS: the dolly applied (two notches up = -2 points = -1.0 world units).
+grep -q "^\[se\] zoom dist=5$" "$WORK/dfzoomin.out" || { echo "FAIL: DF zoomin marker missing (dist=5 expected)"; exit 1; }
+# COEXISTENCE: orbit ON + the tree wheel books the SCROLL marker and ZERO zoom
+# markers (the row-window panes keep scrolling mid-orbit).
+grep -q "^\[se\] scroll tree=" "$WORK/dfcoexist.out" || { echo "FAIL: DF coexist tree-scroll marker missing"; exit 1; }
+grep -q "^\[se\] zoom" "$WORK/dfcoexist.out" && { echo "FAIL: DF coexist run booked a zoom marker (tree wheel dollied?)"; exit 1; }
+# CLAMP + PERSISTENCE: 12 notches up pin MIN - events 10-12 ALL print dist=1
+# (event 10 reaches it exactly: 6.0 - 10*0.5 = 1.0; 11-12 clamp-persist), then
+# 6 large events down pin MAX (the last prints 30, never the raw 31 - the
+# identity-clamp teeth fire THIS marker AND the oracle clamp test).
+CLAMP_UP_N=$(grep -c "^\[se\] zoom dist=1$" "$WORK/dfclamp.out")
+[ "$CLAMP_UP_N" = "3" ] || { echo "FAIL: DF clamp-up did not book three dist=1 markers ($CLAMP_UP_N)"; exit 1; }
+CLAMP_DN_N=$(grep -c "^\[se\] zoom dist=30$" "$WORK/dfclamp.out")
+[ "$CLAMP_DN_N" = "1" ] || { echo "FAIL: DF clamp-down did not book exactly one dist=30 marker ($CLAMP_DN_N)"; exit 1; }
+grep -q "^\[se\] zoom dist=6$" "$WORK/dfclamp.out" || { echo "FAIL: DF clamp-down intermediate dist=6 marker missing"; exit 1; }
+# PLAY-LOCK: mid-play the preview wheel books under the exemption, zero refusals.
+grep -q "^\[se\] zoom dist=" "$WORK/dfplaylock.out" || { echo "FAIL: DF play-lock zoom marker missing"; exit 1; }
+grep -q "refused op=zoom" "$WORK/dfplaylock.out" && { echo "FAIL: DF play-lock run refused a zoom act"; exit 1; }
+# --- DOC NEUTRALITY (the zoom is a view op) ---
+cmp "$WORK/runDfBase/DF_BASE" "$WORK/runDfNeutral/DF_NEUTRAL" || { echo "FAIL: DF neutral mutated the doc"; exit 1; }
+cmp "$WORK/runDfBase/DF_BASE" "$WORK/runDfZoomin/DF_ZOOMIN" || { echo "FAIL: DF zoomin mutated the doc"; exit 1; }
+cmp "$WORK/runDfBase/DF_BASE" "$WORK/runDfCoexist/DF_COEXIST" || { echo "FAIL: DF coexist mutated the doc"; exit 1; }
+cmp "$WORK/runDfBase/DF_BASE" "$WORK/runDfClamp/DF_CLAMP" || { echo "FAIL: DF clamp mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/df_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+def band_diff(t1, t2, y0, y1, x0, x1):
+    return sum(1 for y in range(y0, y1) for x in range(x0, x1) if px(t1, x, y) != px(t2, x, y))
+def content_identical(t1, t2):
+    # The content band (y < 588): every pane surface above the status line.
+    return band_diff(t1, t2, 0, 588, 0, t1[2]) == 0
+base = read_bmp(work + "/runDfBase/scene_editor.bmp")
+neut = read_bmp(work + "/runDfNeutral/scene_editor.bmp")
+zoom = read_bmp(work + "/runDfZoomin/scene_editor.bmp")
+coex = read_bmp(work + "/runDfCoexist/scene_editor.bmp")
+# NEUTRALITY CONTROL: orbit OFF - the preview wheel no-ops and the tree scroll
+# is a small-tree no-op: the content band is BYTE-IDENTICAL to the baseline.
+assert content_identical(base, neut), "DF: neutral run changed the content band (orbit-off gate leaked?)"
+# COEXISTENCE: the tree-wheel run under orbit also stays content-identical (the
+# small tree does not overflow - the marker is the routing witness; the pixels
+# prove NOTHING ELSE moved).
+assert content_identical(base, coex), "DF: coexist run changed the content band (tree wheel dollied?)"
+# LIVENESS: the dolly really rasterized (the preview band moved; MEASURED on
+# this deterministic build - the window guards the cross-platform ulp slack
+# without pinning the fragile exact count, the BE bulk-band idiom).
+PREV = (28, 316, 648, 952)
+y0, y1, x0, x1 = PREV
+ndiff = band_diff(base, zoom, y0, y1, x0, x1)
+assert 2000 <= ndiff <= 40000, "DF: preview band diff out of band (%d - zoom inert? or unbounded?)" % ndiff
+# ISOLATION: the tree/timeline/props bands stay BYTE-IDENTICAL (zoom touches
+# the preview camera ONLY - the sibling isolation).
+assert band_diff(base, zoom, 28, 576, 0, 262) == 0, "DF: tree band moved under zoom (isolation broken?)"
+assert band_diff(base, zoom, 340, 576, 268, 952) == 0, "DF: timeline band moved under zoom (isolation broken?)"
+assert band_diff(base, zoom, 28, 316, 262, 644) == 0, "DF: props band moved under zoom (isolation broken?)"
+print("DF px: neutral/coexist content-identical, zoom preview diff=%d in band, isolation exact" % ndiff)
+PYEOF
+python3 "$WORK/df_px.py" "$WORK" || { echo "FAIL: scenario DF pixel probe"; exit 1; }
+# --- DETERMINISM (the renamed-token twin rerun - the DCf/CZh idiom) ---
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/df_determ.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runDfDeterm" "$APP" > "$WORK/dfdeterm.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/dfdeterm.out" || { echo "FAIL: scenario DF determinism rerun not green"; tail -5 "$WORK/dfdeterm.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+a = read_bmp(work + "/runDfZoomin/scene_editor.bmp")
+z = read_bmp(work + "/runDfDeterm/scene_editor.bmp")
+assert a[1:5] == z[1:5], "DF determ: BMP geometry differs across runs"
+w = a[2]
+# LOAD-BEARING PIN: the content band (y < 588 - the tree pane, the preview,
+# the timeline: every zoom surface) is byte-identical across the rerun (the
+# CZh/DCf equality-pin shape; the dyadic zoom arithmetic recomputes
+# element-wise identically on the same platform).
+assert band(a, 0, 588, 0, w) == band(z, 0, 588, 0, w), \
+    "DF determ: content band (preview rendering) NOT deterministic across runs"
+# STATUS BAND: the documented plabel path-dependence (the save-token
+# divergence). Every differing pixel must fall RIGHT of the fixed prefix
+# "[] UNDO:U REDO:- " (17 chars at 6px/char from x=560 -> x >= 662). A diff
+# LEFT of the prefix is REAL non-determinism and fails here.
+PLABEL_X = 560 + 17 * 6
+da = a[0]
+dz = z[0]
+nd = 0
+for y in range(588, a[3]):
+    ba = a[1] + (a[3] - 1 - y) * a[4]
+    bz = z[1] + (z[3] - 1 - y) * z[4]
+    for x in range(w):
+        ia = ba + x * 3
+        iz = bz + x * 3
+        if da[ia] != dz[iz] or da[ia + 1] != dz[iz + 1] or da[ia + 2] != dz[iz + 2]:
+            assert x >= PLABEL_X, \
+                "DF determ: status-band diff at (%d,%d) OUTSIDE the plabel region (x >= %d) - real non-determinism?" % (x, y, PLABEL_X)
+            nd += 1
+print("DF determ status band: %d px differing (plabel path-dependence; clipped-identical under long mktemp paths, visible-confined under short paths)" % nd)
+PYEOF
+cmp "$WORK/runDfDeterm/DF_ZOOMIN2" "$WORK/runDfZoomin/DF_ZOOMIN" || { echo "FAIL: DF saved-doc not deterministic across runs"; exit 1; }
+echo "scenario DF green (R264 zoom / wheel dolly - the orbit follow-up completing Godot-class viewport navigation: the wheel over the PREVIEW pane under orbit mode DOLLIES the camera through se_preview_cam_view's new dist parameter (the accumulator lives in eui.orb_dist, initialized to SE_ORBIT_BASE_DIST - the default state rebuilds the pre-zoom camera bit-for-bit, zero re-pin budget); the WHEEL/SCROLL CONFLICT resolves pane-targetedly (the Godot viewport convention - the wheel zooms the 3D view, scrolls the docks): orbit-off leaves the preview wheel the byte-identical no-op it always was AND the row-window panes keep scrolling EVEN mid-orbit (df_coexist: the tree wheel books the scroll marker with zero zoom markers - a bare mode gate would have broken dock scrolling while orbiting); liveness (two notches up -> dist=5 + the preview band in its measured window), sibling isolation (tree/timeline/props byte-identical), clamp+persistence (12 notches up -> dist=1 x3, 6 large events down -> dist=30 exactly - the identity-clamp teeth fire THIS marker + the oracle), play-lock exemption (mid-play zoom, zero refusals), doc neutrality on every run + determinism rerun content-band-identical + plabel-confined status diff + saved JSON)"
