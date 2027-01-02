@@ -7914,7 +7914,12 @@ pub fn se_preview_ray(cam: RCamera, px: f32, py: f32, fw: u64, fh: u64) -> (Vec3
 /// structural-neutrality precedent). The preview paint, the hover overlay
 /// and the picker ALL consume this one builder - they can never disagree on
 /// placement (the ONE-source-of-truth invariant extended from the camera to
-/// the node transform). Pure.
+/// the node transform). Slice F: the HIERARCHY-AWARE siblings
+/// se_world_transforms / se_node_world_transform (se_hierarchy.blood) compose
+/// this builder up the parent chain for the preview/picker/hover consumers;
+/// THIS form stays the single-node T*R*S primitive it has always been (a root
+/// node's world transform IS this builder, bit-exactly - the neutrality
+/// contract). Pure.
 pub fn se_node_transform(n: SiNode) -> Transform3D {
     let q = Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
     let b = basis_from_quat(q)
@@ -7932,9 +7937,10 @@ pub fn se_node_transform(n: SiNode) -> Transform3D {
 //   - Pane gate: se_layout_hit_test (half-open); the 4px blit border band
 //     around the sub-buffer fails closed to -1 (the paint's border is
 //     chrome, not canvas - the sub-buffer starts at prev_x+4, prev_y+4).
-//   - Geometry: each node's LOCAL transform composed onto its mesh (the
-//     same flat placement se_r_preview uses - hierarchy-composed transforms
-//     are the documented MVP limitation the paint shares).
+//   - Geometry: each node's WORLD transform composed onto its mesh (slice
+//     F: se_world_transforms composes the parent chain - the SAME hierarchy-
+//     aware placement se_r_preview paints with, so pick and paint can never
+//     disagree; pre-slice-F this was the documented flat-placement MVP limit).
 //   - Intersection: ray3_mesh's two-sided Möller–Trumbore - back faces pick
 //     (matching the rasterizer's winding-blind fill), zero-area triangles
 //     refuse (the kernel's |det| < 1e-8 gate), hits behind the eye refuse
@@ -7972,11 +7978,14 @@ pub fn se_pick_node_pan(d: SceneDoc, meshes: Vec<Mesh>, lay: SeLayout, win_x: u6
     let rd = ray.1
     let best_t = 1.0e9f32
     let best_node = -1i64
+    // Slice F: the hierarchy-composed world transforms (ONE forward pass;
+    // root-only docs short-circuit bit-exactly to se_node_transform).
+    let wts = se_world_transforms(d)
     let i = 0u64
     while i < d.nodes.len() {
         let n = d.nodes[i]
         if n.mesh >= 0i64 && n.mesh.to_u64() < meshes.len() {
-            let tr = se_node_transform(n)
+            let tr = wts[i]
             let wm = rmesh_world(meshes[n.mesh.to_u64()], tr)
             let hit = ray3_mesh(ro, rd, wm)
             if hit is .Some(pair) {

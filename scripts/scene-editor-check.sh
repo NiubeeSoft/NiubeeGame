@@ -4671,14 +4671,22 @@ echo "scenario AI green (title/tree/prop hover tints countable, selection wins, 
 # empty-sky click keeps the pre-part-16 noview refusal form EXACTLY; the
 # clicked frame differs from the control and the rerun is byte-identical
 # (determinism). The pick reads the SAME (doc, meshes) the renderer does,
-# so pick and paint agree by construction.
+# so pick and paint agree by construction. SLICE F RE-PIN: the Leaf/Arm
+# pick coordinates were measured under the pre-F FLAT placement and moved
+# when the picker started composing the parent chain (Arm now sits at its
+# world (3,0.5,0) under Root's Ry180, Leaf at (3,-1.5,0) under Arm's
+# scaled basis): the new coordinates (Leaf 932,236 / Arm 928,168) were
+# MEASURED against this deterministic build's own pick map (a grid probe
+# over the pane), never assumed. The Side pick (800,130) and the sky miss
+# (700,100) are UNCHANGED - Side is a scene ROOT, whose placement the root
+# short-circuit keeps bit-exact.
 # ---------------------------------------------------------------
 GLB="experiments/gltf-demo/assets/hierarchy.glb"
 test -s "$GLB" || { echo "FAIL: $GLB missing"; exit 1; }
 { echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; } > "$WORK/aj_ctrl.script"
 { echo "new"; echo "importglb $PWD/$GLB"; echo "pointer 800 130"; } > "$WORK/aj_side.script"
-{ echo "new"; echo "importglb $PWD/$GLB"; echo "pointer 798 68"; } > "$WORK/aj_leaf.script"
-{ echo "new"; echo "importglb $PWD/$GLB"; echo "pointer 738 158"; } > "$WORK/aj_arm.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "pointer 932 236"; } > "$WORK/aj_leaf.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "pointer 928 168"; } > "$WORK/aj_arm.script"
 { echo "new"; echo "importglb $PWD/$GLB"; echo "pointer 700 100"; } > "$WORK/aj_miss.script"
 mkdir -p "$WORK/runAJctrl" "$WORK/runAJside" "$WORK/runAJleaf" "$WORK/runAJarm" "$WORK/runAJmiss" "$WORK/runAJside2"
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aj_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAJctrl" "$APP" > "$WORK/ajc.out" 2>&1
@@ -4693,8 +4701,8 @@ done
 # Pick markers (element-wise): Side/Leaf/Arm selections + the miss refusal.
 grep -q "^\[se] click preview sel=1 x=800 y=130" "$WORK/ajs.out" || { echo "FAIL: AJ side-pick marker missing"; exit 1; }
 grep -q "sel=1" "$WORK/ajs.out" || { echo "FAIL: AJ side-pick final sel missing"; exit 1; }
-grep -q "^\[se] click preview sel=3 x=798 y=68" "$WORK/ajl.out" || { echo "FAIL: AJ leaf-pick marker missing"; exit 1; }
-grep -q "^\[se] click preview sel=2 x=738 y=158" "$WORK/aja.out" || { echo "FAIL: AJ arm-pick marker missing"; exit 1; }
+grep -q "^\[se] click preview sel=3 x=932 y=236" "$WORK/ajl.out" || { echo "FAIL: AJ leaf-pick marker missing"; exit 1; }
+grep -q "^\[se] click preview sel=2 x=928 y=168" "$WORK/aja.out" || { echo "FAIL: AJ arm-pick marker missing"; exit 1; }
 grep -q "^\[se] refused op=click x=700 y=100 reason=noview" "$WORK/ajm.out" || { echo "FAIL: AJ miss noview refusal missing"; exit 1; }
 # Motion: each clicked BMP differs from the control...
 cmp -s "$WORK/runAJctrl/scene_editor.bmp" "$WORK/runAJside/scene_editor.bmp" && { echo "FAIL: AJ side click changed nothing (witness dead?)"; exit 1; }
@@ -4872,7 +4880,7 @@ echo "scenario AK green (timeline wheel-scroll moves the row window - active hig
 # the preview pane overlays the hovered mesh node's wireframe (the R136
 # deferral's edge-overlay treatment). Same hierarchy.glb seed as AJ: Side at
 # doc index 1 (tree row 3), Arm at doc index 2 (row 1), Leaf at 3 (row 2).
-# The hover coordinates are AJ's pick witnesses (800,130 = Side, 738,158 =
+# The hover coordinates are AJ's pick witnesses (800,130 = Side, 928,168 =
 # Arm, 700,100 = empty sky), so the highlight resolves to EXACTLY the node a
 # click there would select (se_hover_node delegates to se_pick_node verbatim).
 # Witnesses: the wireframe appears on the Side hover (countable HGH region +
@@ -4880,14 +4888,18 @@ echo "scenario AK green (timeline wheel-scroll moves the row window - active hig
 # hover-off state (Side then sky) reverts BYTE-IDENTICALLY to the sky-only
 # frame, the region MOVES between nodes (Side vs Arm bboxes differ), no
 # highlight pixel lands outside the sub-buffer rect, the control is clean,
-# and the rerun is byte-identical (determinism).
+# and the rerun is byte-identical (determinism). SLICE F RE-PIN: the Arm
+# hover coordinate follows AJ's re-pin (738,158 -> 928,168 - the composed
+# placement moved Arm under Root); the Side pins (798,172)/(768,130) are
+# UNCHANGED because Side is a scene ROOT (the root short-circuit keeps its
+# placement bit-exact, so its wireframe projects identically).
 # ---------------------------------------------------------------
 GLB="experiments/gltf-demo/assets/hierarchy.glb"
 test -s "$GLB" || { echo "FAIL: $GLB missing"; exit 1; }
 { echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; } > "$WORK/al_ctrl.script"
 { echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; echo "hover 800 130"; } > "$WORK/al_side.script"
 { echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; echo "hover 700 100"; } > "$WORK/al_sky.script"
-{ echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; echo "hover 738 158"; } > "$WORK/al_arm.script"
+{ echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; echo "hover 928 168"; } > "$WORK/al_arm.script"
 { echo "new"; echo "importglb $PWD/$GLB"; echo "select 0"; echo "hover 800 130"; echo "hover 700 100"; } > "$WORK/al_off.script"
 mkdir -p "$WORK/runALctrl" "$WORK/runALside" "$WORK/runALsky" "$WORK/runALarm" "$WORK/runALoff" "$WORK/runALside2"
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/al_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runALctrl" "$APP" > "$WORK/alctrl.out" 2>&1
@@ -9095,8 +9107,13 @@ assert ndiff > 1000, "BE: preview band barely moved (%d px - pan inert?)" % ndif
 # TARGET-PLANE CONTINUITY (position-pinned - the R140/R142-R147 lesson):
 # the z=0 content shifts EXACTLY (+40,0). The pinned interior pixels (MEASURED
 # on this deterministic fixture: 3x3-interior mesh pixels whose +40 relation
-# holds) must satisfy panned(x+40,y)==base(x,y) individually.
-PINS = [(738, 170), (750, 170), (800, 170), (850, 170)]
+# holds) must satisfy panned(x+40,y)==base(x,y) individually. SLICE F
+# RE-PIN: two pre-F pins ((800,170)/(850,170)) survive UNCHANGED; the other
+# two ((738,170)/(750,170)) landed on content the composition moved (Arm/
+# Leaf now sit under Root at world x=3, right of their old flat positions),
+# so the replacements (787,170)/(830,170) were MEASURED on this
+# deterministic build's own frames, never assumed.
+PINS = [(787, 170), (800, 170), (830, 170), (850, 170)]
 for (x, y) in PINS:
     assert px(pan, x + 40, y) == px(base, x, y), \
         "BE: pinned continuity pixel (%d,%d) broke the +40 shift" % (x, y)
@@ -9115,12 +9132,28 @@ for (x, y) in PINS:
 # half-scale footprint. MEASURED HISTORY: 4123 (pre-R242 naive binding) ->
 # 10622 (post-R242 binding fix) -> 4592 (post-slice-B half-scale Leaf).
 # ATTRIBUTION PROOF (mutation): rebuilding with se_node_transform mutated to
-# the rigid form (scale ignored) reproduces 10622 EXACTLY under the current
-# code - the entire drop is the authored scale reaching the rasterizer, and
+# the rigid form (scale ignored) reproduced 10622 EXACTLY under the then-
+# current code - the entire drop is the authored scale reaching the
+# rasterizer, and
 # NOTHING else in the scene's rendering changed (the unit-scale bit-identity
-# contract holds at the pixel level too). The band keeps the +/-10% window
-# shape (4592 * 0.9/1.1); it still guards against a uniform-shift regression
-# without pinning the fragile exact count.
+# contract holds at the pixel level too). Slice F (hierarchical transforms)
+# moved this band HONESTLY AGAIN, same attribution discipline: the editor
+# seam now composes the parent chain, so Arm/Leaf sit under Root at their
+# WORLD positions (world x=3, projected right of the old flat placements and
+# partially clipped by the frustum edge - the scan window x<=910 cuts the
+# clipped right-side content out), shrinking the interior +40-continuous
+# population. MEASURED HISTORY: 4123 (pre-R242 naive binding) -> 10622
+# (post-R242 binding fix) -> 4592 (post-slice-B half-scale Leaf) -> 1730
+# (post-slice-F hierarchy composition). ATTRIBUTION PROOF (mutation, slice
+# F): rebuilding with se_world_transforms mutated to FLAT form (every node
+# at its local transform - the pre-F semantics) reproduces 4592 EXACTLY
+# under the current code AND the pre-F centroid delta (68.8, inside the old
+# 55..85 band) - the entire 4592->1730 drop is the hierarchy composition
+# reaching the rasterizer, and NOTHING else in the scene's rendering
+# changed (the root short-circuit keeps root-only frames bit-identical).
+# The band keeps the +/-10% window shape (1730 * 0.9/1.1); it still guards
+# against a uniform-shift regression without pinning the fragile exact
+# count.
 bulk = 0
 for y in range(30, 314):
     for x in range(650, 910):
@@ -9128,16 +9161,22 @@ for y in range(30, 314):
             continue
         if px(pan, x + 40, y) == px(base, x, y):
             bulk += 1
-assert 4133 <= bulk <= 5051, "BE: bulk +40 match count out of band (%d)" % bulk
-# DIRECTION (parallax-averaged): the mesh centroid moves RIGHT (every depth
-# shifts right under a +x pan; the magnitude exceeds 40 because nearer content
-# parallaxes further - the documented 3D behavior, not a defect).
+assert 1557 <= bulk <= 1903, "BE: bulk +40 match count out of band (%d)" % bulk
+# DIRECTION (parallax-averaged): the mesh centroid moves RIGHT under a +x
+# pan (the direction witness - every depth shifts right; pre-F the average
+# also exceeded 40 because nearer content parallaxes further). SLICE F
+# RE-BAND: the composition moved Arm/Leaf mass to the right frustum edge,
+# where clipping removes shifted pixels from BOTH frames, lowering the
+# parallax average BELOW 40 - measured 37.2 on this deterministic fixture
+# (the flat-mutation control measures 68.8, inside the OLD 55..85 band,
+# proving the whole shift is the composition). Band = measured +/-10%, same
+# shape; the RIGHT-direction guarantee is unchanged.
 def centroid(t):
     xs = [x for y in range(28, 316) for x in range(644, 952) if px(t, x, y) != BG]
     return sum(xs) / len(xs)
 ca = centroid(base)
 cb = centroid(pan)
-assert 55.0 <= cb - ca <= 85.0, "BE: centroid shift %.1f out of the parallax band" % (cb - ca)
+assert 33.5 <= cb - ca <= 41.0, "BE: centroid shift %.1f out of the parallax band" % (cb - ca)
 # SIBLING ISOLATION: tree/props columns + the timeline band byte-identical.
 iso = sum(1 for y in range(24, 588) for x in range(0, 640) if px(base, x, y) != px(pan, x, y))
 assert iso == 0, "BE: pan leaked outside the preview (%d px in the left columns)" % iso

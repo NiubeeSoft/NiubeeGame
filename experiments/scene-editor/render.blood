@@ -988,6 +988,10 @@ fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
 /// pre-part-28 se_preview_cam EXACTLY (byte-neutral short-circuit).
 fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>, tex: niubee.runtime.SeImportTex, lay: niubee.runtime.SeLayout, cp: SeCamPan) {
     niubee.runtime.fb_fill_rect(mut fb, lay.prev_x, lay.prev_y, lay.prev_w, lay.prev_h, 12u8, 13u8, 18u8)
+    // Slice F: the hierarchy-composed world transforms (ONE forward pass over
+    // the parent chain; root-only documents short-circuit bit-exactly to
+    // se_node_transform). All three placement sites below ride THIS batch.
+    let wts = niubee.runtime.se_world_transforms(d)
     // Editor x import gate (R241, the textured-preview slice): does ANY
     // mesh-bound node carry a texture-cell binding? With NONE, the legacy
     // flat path below runs VERBATIM - every pre-slice scene (no imported
@@ -1022,9 +1026,10 @@ fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, 
         while i < d.nodes.len() {
             let n = d.nodes[i]
             if n.mesh >= 0i64 && n.mesh.to_u64() < meshes.len() {
-                // Place the instance at the node's local transform; the mesh
-                // table entry carries geometry only.
-                let t = niubee.runtime.se_node_transform(n)
+                // Place the instance at the node's WORLD transform (slice F:
+                // the parent chain composed); the mesh table entry carries
+                // geometry only.
+                let t = wts[i]
                 insts.push(niubee.runtime.RMeshInst { mesh: used.len(), t: t })
                 used.push(meshes[n.mesh.to_u64()])
             }
@@ -1057,7 +1062,7 @@ fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, 
     while i < d.nodes.len() {
         let n = d.nodes[i]
         if n.mesh >= 0i64 && n.mesh.to_u64() < meshes.len() && niubee.runtime.se_tex_tile_of(tex, n.mesh) < 0i64 {
-            let t = niubee.runtime.se_node_transform(n)
+            let t = wts[i]
             su.insts.push(niubee.runtime.RMeshInst { mesh: uu.len(), t: t })
             uu.push(meshes[n.mesh.to_u64()])
             total = total + 1u64
@@ -1080,7 +1085,7 @@ fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, 
         while j < d.nodes.len() {
             let n = d.nodes[j]
             if n.mesh >= 0i64 && n.mesh.to_u64() < meshes.len() && niubee.runtime.se_tex_tile_of(tex, n.mesh) == c.to_i64() {
-                let t = niubee.runtime.se_node_transform(n)
+                let t = wts[j]
                 st.insts.push(niubee.runtime.RMeshInst { mesh: ut.len(), t: t })
                 ut.push(niubee.runtime.se_mesh_uv_atlas(meshes[n.mesh.to_u64()], c))
                 total = total + 1u64
@@ -1156,11 +1161,11 @@ fn se_r_edge_seg(mut fb: niubee.runtime.Framebuffer, pxx: Vec<i64>, pyy: Vec<i64
 /// projection (mat4_xform_ndc - the same NDC convention rplan_rasterize and
 /// the R122 play markers use) and stroke them 1px in the HGH green.
 /// Conventions (documented):
-//   - Placement: rmesh_world with the node's LOCAL transform - the SAME flat
-//     placement se_r_preview paints and se_pick_node picks with, so the
-//     overlay, the raster and the pick share one geometry source (hierarchy-
-//     composed transforms remain the documented MVP limitation all three
-//     share).
+//   - Placement: rmesh_world with the node's WORLD transform (slice F: the
+//     parent chain composed through se_node_world_transform) - the SAME
+//     hierarchy-aware placement se_r_preview paints and se_pick_node picks
+//     with, so the overlay, the raster and the pick share one geometry source
+//     (pre-slice-F all three shared the flat-placement MVP limitation).
 //   - Depth: the overlay draws OVER the preview content as a UI overlay - no
 //     depth test, painter's order (back-facing edges show too, matching the
 //     picker's winding-blind two-sided semantics: what you can hover is what
@@ -1177,7 +1182,9 @@ fn se_r_hover_edge(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDo
     if node.to_u64() >= d.nodes.len() { return }
     let n = d.nodes[node.to_u64()]
     if n.mesh < 0i64 || n.mesh.to_u64() >= meshes.len() { return }
-    let tr = niubee.runtime.se_node_transform(n)
+    // Slice F: the node's WORLD transform (parent chain composed) - the SAME
+    // placement se_r_preview paints and se_pick_node picks with.
+    let tr = niubee.runtime.se_node_world_transform(d, node.to_u64())
     let wm = niubee.runtime.rmesh_world(meshes[n.mesh.to_u64()], tr)
     // Part 28: the overlay projects through the PANNED camera (the same
     // se_preview_cam_pan builder se_r_preview paints and se_pick_node_pan

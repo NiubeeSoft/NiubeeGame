@@ -1,0 +1,323 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the editor x import HIERARCHICAL-TRANSFORMS
+// slice (slice F part 1: se_world_transforms / se_node_world_transform + the
+// preview/hover/picker consumer switches). Coverage:
+//   - COMPOSITION GOLDEN: a rotated/scaled parent chain composes to the
+//     hand-derived world matrices EXACTLY (the gen-test-glb.py hierarchy
+//     fixture's TRS shape restated locally: Root T*Ry180, Arm child T*Rx180,
+//     Leaf grandchild T*S(0.5) - all dyadic, so component-wise == is exact
+//     IEEE arithmetic, never a folded hash).
+//   - NEUTRALITY (structural): the ROOT short-circuit is bit-exact - a root-
+//     only document's world transforms ARE se_node_transform's outputs, and
+//     an identity-parent child composes bit-exactly too (every pre-slice
+//     root-only scene renders and picks identically).
+//   - FAIL-SAFE FORMS: dangling parent names, order violations (the
+//     parents-precede-children invariant broken), self-parents and mutual
+//     cycles all resolve deterministically to root-local treatment (or the
+//     documented descending-half shape) - never a panic, never a hang.
+//   - ONE SOURCE: the batch (se_world_transforms) and the single-node form
+//     (se_node_world_transform) agree element-wise on a mixed document;
+//     out-of-range fails closed to the identity.
+//   - IMPORT INTEGRATION (the decisive witness): the imported hierarchy.glb
+//     doc's editor world transforms match the INDEPENDENT Python-oracle world
+//     matrices (gen-test-glb.py hand-derives them), and the Leaf quad's
+//     composed corner (2.5,-2,0) is present while the pre-slice-F FLAT corner
+//     (0.5,2.5,0) is ABSENT (the two-sided mutation witness at the data
+//     level).
+//   - CONSUMER WITNESS: the raycast picker resolves the hierarchy-composed
+//     placement (a quad child under a translated parent misses the center
+//     pixel and hits the parent-shifted projection - the :8004 test extended
+//     through a parent chain).
+//   - DETERMINISM: repeated builds export element-wise identical worlds.
+// Pure-document: no host symbols (the GPU-less-CI separation contract).
+// ============================================================================
+
+/// Element-wise Transform3D equality (the house no-folded-hashes discipline).
+fn sht_t_eq(a: Transform3D, b: Transform3D) -> bool {
+    return a.basis.x.x == b.basis.x.x && a.basis.x.y == b.basis.x.y && a.basis.x.z == b.basis.x.z
+        && a.basis.y.x == b.basis.y.x && a.basis.y.y == b.basis.y.y && a.basis.y.z == b.basis.y.z
+        && a.basis.z.x == b.basis.z.x && a.basis.z.y == b.basis.z.y && a.basis.z.z == b.basis.z.z
+        && a.origin.x == b.origin.x && a.origin.y == b.origin.y && a.origin.z == b.origin.z
+}
+
+/// Node builder (partial literals take the declared field defaults - the
+/// R124 additive-field precedent; the scale trio rides its 1.0 default).
+fn sht_node(move name: str, move parent: str, px: f32, py: f32, pz: f32) -> SiNode {
+    return SiNode { name: name, parent: parent, px: px, py: py, pz: pz, mesh: -1i64 }
+}
+
+/// Local vertex witness (element-wise exact-f32 search; the sbs_has_vert
+/// idiom restated locally so this file stays self-contained).
+fn sht_has_vert(m: Mesh, x: f32, y: f32, z: f32) -> bool {
+    let i = 0u64
+    while i < m.vert_n {
+        let vt = m.verts[i]
+        if vt.pos.x == x && vt.pos.y == y && vt.pos.z == z { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// The z=0 unit quad (the scene_editor_tests pick-fixture geometry restated
+/// locally; covers x,y in [-1,1]).
+fn sht_quad_mesh() -> Mesh {
+    let m = mesh_new()
+    let _a = mesh_add_vert(mut m, v3(-1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    let _b = mesh_add_vert(mut m, v3(1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    let _c = mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 1.0f32)
+    let _d = mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+    let _i0 = mesh_add_idx(mut m, 0u16)
+    let _i1 = mesh_add_idx(mut m, 1u16)
+    let _i2 = mesh_add_idx(mut m, 2u16)
+    let _i3 = mesh_add_idx(mut m, 0u16)
+    let _i4 = mesh_add_idx(mut m, 2u16)
+    let _i5 = mesh_add_idx(mut m, 3u16)
+    return m
+}
+
+test "scene-editor hierarchy: the parent chain composes to the hand-derived world matrices exactly" {
+    // The hierarchy.glb fixture's TRS shape restated locally (all dyadic, so
+    // every product/sum below is EXACT IEEE arithmetic):
+    //   Root T(2,0,0) Ry180 q=(0,1,0,0)      -> world = local: diag(-1,1,-1), t=(2,0,0)
+    //   Arm  T(-1,0.5,0) Rx180 q=(1,0,0,0)   -> world: diag(-1,-1,1), t=(3,0.5,0)
+    //   Leaf T(0,2,0) S(0.5,0.5,0.5)         -> world: diag(-0.5,-0.5,0.5), t=(3,-1.5,0)
+    let d = si_doc_new()
+    let mut_root = sht_node("Root".clone(), "".clone(), 2.0f32, 0.0f32, 0.0f32)
+    mut_root.qy = 1.0f32
+    mut_root.qw = 0.0f32
+    d.nodes.push(mut_root)
+    let mut_arm = sht_node("Arm".clone(), "Root".clone(), -1.0f32, 0.5f32, 0.0f32)
+    mut_arm.qx = 1.0f32
+    mut_arm.qw = 0.0f32
+    d.nodes.push(mut_arm)
+    let mut_leaf = sht_node("Leaf".clone(), "Arm".clone(), 0.0f32, 2.0f32, 0.0f32)
+    mut_leaf.sx = 0.5f32
+    mut_leaf.sy = 0.5f32
+    mut_leaf.sz = 0.5f32
+    d.nodes.push(mut_leaf)
+    let wts = se_world_transforms(d)
+    assert wts.len() == 3u64
+    // Root: the local builder IS the world (the short-circuit path).
+    let exp_root = Transform3D { basis: Basis { x: v3(-1.0f32, 0.0f32, 0.0f32), y: v3(0.0f32, 1.0f32, 0.0f32), z: v3(0.0f32, 0.0f32, -1.0f32) }, origin: v3(2.0f32, 0.0f32, 0.0f32) }
+    assert sht_t_eq(wts[0], exp_root)
+    assert sht_t_eq(wts[0], se_node_transform(d.nodes[0]))
+    // Arm: Root * Arm (local first, then parent - the matrix semantics).
+    let exp_arm = Transform3D { basis: Basis { x: v3(-1.0f32, 0.0f32, 0.0f32), y: v3(0.0f32, -1.0f32, 0.0f32), z: v3(0.0f32, 0.0f32, 1.0f32) }, origin: v3(3.0f32, 0.5f32, 0.0f32) }
+    assert sht_t_eq(wts[1], exp_arm)
+    // Leaf: Arm * Leaf (the scaled grandchild - the chain composes THROUGH
+    // the rotation AND the scale; pre-slice-F this node placed at its LOCAL
+    // T(0,2,0)*S(0.5) and ignored both ancestors entirely).
+    let exp_leaf = Transform3D { basis: Basis { x: v3(-0.5f32, 0.0f32, 0.0f32), y: v3(0.0f32, -0.5f32, 0.0f32), z: v3(0.0f32, 0.0f32, 0.5f32) }, origin: v3(3.0f32, -1.5f32, 0.0f32) }
+    assert sht_t_eq(wts[2], exp_leaf)
+    // The single-node form agrees with the batch (ONE implementation).
+    assert sht_t_eq(se_node_world_transform(d, 2u64), exp_leaf)
+}
+
+test "scene-editor hierarchy: the root short-circuit is bit-exact (neutrality contract)" {
+    // ROOT-ONLY document with non-trivial rotations + scales: the world
+    // transforms MUST be se_node_transform's outputs BIT-FOR-BIT (zero
+    // arithmetic on the root path - every pre-slice root-only scene renders
+    // and picks identically).
+    let q = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 1.5707964f32)
+    let d = si_doc_new()
+    let n1 = sht_node("A".clone(), "".clone(), 1.0f32, 2.0f32, 3.0f32)
+    n1.qx = q.x
+    n1.qy = q.y
+    n1.qz = q.z
+    n1.qw = q.w
+    n1.sx = 0.5f32
+    n1.sy = 0.25f32
+    n1.sz = 2.0f32
+    d.nodes.push(n1)
+    let n2 = sht_node("B".clone(), "".clone(), -4.0f32, 0.0f32, 1.0f32)
+    d.nodes.push(n2)
+    let wts = se_world_transforms(d)
+    assert sht_t_eq(wts[0], se_node_transform(d.nodes[0]))
+    assert sht_t_eq(wts[1], se_node_transform(d.nodes[1]))
+    // IDENTITY-PARENT child: composing through an identity parent at the
+    // origin is bit-exact too (the translation-only + identity-basis path -
+    // a child under a plain identity parent never drifts).
+    let d2 = si_doc_new()
+    let par = sht_node("P".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32)
+    d2.nodes.push(par)
+    let chi = sht_node("C".clone(), "P".clone(), 1.0f32, 2.0f32, 3.0f32)
+    chi.qx = q.x
+    chi.qy = q.y
+    chi.qz = q.z
+    chi.qw = q.w
+    d2.nodes.push(chi)
+    let wts2 = se_world_transforms(d2)
+    assert sht_t_eq(wts2[1], se_node_transform(d2.nodes[1]))
+}
+
+test "scene-editor hierarchy: dangling, order-violated, self and cyclic parents fail safe deterministically" {
+    // DANGLING: the parent name resolves to nothing -> root-local treatment
+    // (bit-exact se_node_transform; si_validate refuses this class before
+    // play, the editor surface degrades gracefully).
+    let d = si_doc_new()
+    d.nodes.push(sht_node("X".clone(), "Ghost".clone(), 1.0f32, 0.0f32, 0.0f32))
+    let wts = se_world_transforms(d)
+    assert sht_t_eq(wts[0], se_node_transform(d.nodes[0]))
+    // ORDER VIOLATION: the parent sits AFTER the child (the invariant broken
+    // by hand-editing) -> the child's scan (j < i) finds nothing -> root-local.
+    let d2 = si_doc_new()
+    d2.nodes.push(sht_node("A".clone(), "B".clone(), 1.0f32, 0.0f32, 0.0f32))
+    d2.nodes.push(sht_node("B".clone(), "".clone(), 2.0f32, 0.0f32, 0.0f32))
+    let wts2 = se_world_transforms(d2)
+    assert sht_t_eq(wts2[0], se_node_transform(d2.nodes[0]))
+    assert sht_t_eq(wts2[1], se_node_transform(d2.nodes[1]))
+    // SELF-PARENT: the scan is strictly j < i, so a self-reference never
+    // resolves -> root-local (terminates by construction).
+    let d3 = si_doc_new()
+    d3.nodes.push(sht_node("S".clone(), "S".clone(), 0.0f32, 1.0f32, 0.0f32))
+    let wts3 = se_world_transforms(d3)
+    assert sht_t_eq(wts3[0], se_node_transform(d3.nodes[0]))
+    // MUTUAL CYCLE A(0)<->B(1): A falls back to root-local (its parent B is
+    // not EARLIER), then B composes under A's local - the documented
+    // deterministic descending-half shape (never a hang: every step moves
+    // strictly down-index).
+    let d4 = si_doc_new()
+    d4.nodes.push(sht_node("A".clone(), "B".clone(), 1.0f32, 0.0f32, 0.0f32))
+    d4.nodes.push(sht_node("B".clone(), "A".clone(), 0.0f32, 2.0f32, 0.0f32))
+    let wts4 = se_world_transforms(d4)
+    let la = se_node_transform(d4.nodes[0])
+    let lb = se_node_transform(d4.nodes[1])
+    assert sht_t_eq(wts4[0], la)
+    assert sht_t_eq(wts4[1], transform_mul(la, lb))
+}
+
+test "scene-editor hierarchy: batch and single-node forms agree; out-of-range fails closed to identity" {
+    let d = si_doc_new()
+    d.nodes.push(sht_node("R".clone(), "".clone(), 2.0f32, 0.0f32, 0.0f32))
+    let c1 = sht_node("C".clone(), "R".clone(), 0.0f32, 1.0f32, 0.0f32)
+    c1.qy = 1.0f32
+    c1.qw = 0.0f32
+    d.nodes.push(c1)
+    d.nodes.push(sht_node("G".clone(), "Ghost".clone(), 0.0f32, 0.0f32, 1.0f32))
+    let wts = se_world_transforms(d)
+    let i = 0u64
+    while i < d.nodes.len() {
+        assert sht_t_eq(wts[i], se_node_world_transform(d, i))
+        i = i + 1u64
+    }
+    // Out-of-range: the fail-closed identity (the Option discipline in
+    // Transform3D shape - never a panic, never a stale neighbour).
+    let oob = se_node_world_transform(d, d.nodes.len())
+    let idt = transform_identity()
+    assert sht_t_eq(oob, idt)
+    assert oob.origin.x == 0.0f32 && oob.origin.y == 0.0f32 && oob.origin.z == 0.0f32
+    assert oob.basis.x.x == 1.0f32 && oob.basis.y.y == 1.0f32 && oob.basis.z.z == 1.0f32
+}
+
+test "scene-editor hierarchy: the imported hierarchy.glb world transforms match the independent Python oracle" {
+    // The decisive integration witness: gen-test-glb.py HAND-DERIVES the
+    // fixture's world matrices (and cross-checks them by explicit
+    // multiplication) - the editor seam's composed transforms must match
+    // those independent values element-wise (exact dyadic f32).
+    let imp = gltf_import(GT_HIERARCHY_GLB)
+    assert imp.ok
+    let doc = gltf_to_scene_doc(imp)
+    let wts = se_world_transforms(doc)
+    assert wts.len() == doc.nodes.len()
+    // Locate each node by name (the lookup keeps this witness independent of
+    // ordering assumptions).
+    let ri = -1i64
+    let si = -1i64
+    let ai = -1i64
+    let li = -1i64
+    let i = 0u64
+    while i < doc.nodes.len() {
+        if doc.nodes[i].name == "Root" { ri = i.to_i64() }
+        if doc.nodes[i].name == "Side" { si = i.to_i64() }
+        if doc.nodes[i].name == "Arm" { ai = i.to_i64() }
+        if doc.nodes[i].name == "Leaf" { li = i.to_i64() }
+        i = i + 1u64
+    }
+    assert ri >= 0i64 && si >= 0i64 && ai >= 0i64 && li >= 0i64
+    // SLICE F DEFECT-FIX PIN: Root's Ry180 local decomposes EXACTLY to
+    // q=(0,1,0,0) through gt_basis_to_quat's y-dominant branch (the pre-fix
+    // garbled branch returned the ZERO quaternion -> identity rotation, so
+    // the composed worlds below could never match the independent oracle).
+    assert doc.nodes[ri.to_u64()].qx == 0.0f32
+    assert doc.nodes[ri.to_u64()].qy == 1.0f32
+    assert doc.nodes[ri.to_u64()].qz == 0.0f32
+    assert doc.nodes[ri.to_u64()].qw == 0.0f32
+    // Root: T(2,0,0) Ry180 -> diag(-1,1,-1), t=(2,0,0).
+    assert sht_t_eq(wts[ri.to_u64()], Transform3D { basis: Basis { x: v3(-1.0f32, 0.0f32, 0.0f32), y: v3(0.0f32, 1.0f32, 0.0f32), z: v3(0.0f32, 0.0f32, -1.0f32) }, origin: v3(2.0f32, 0.0f32, 0.0f32) })
+    // Side: a SCENE ROOT at T(0,0,3) (the importer emits it parentless - the
+    // GLB's scene lists Root AND Side as roots) -> identity basis, t=(0,0,3).
+    assert sht_t_eq(wts[si.to_u64()], Transform3D { basis: basis_identity(), origin: v3(0.0f32, 0.0f32, 3.0f32) })
+    // Arm: Root * Arm -> diag(-1,-1,1), t=(3,0.5,0) (the pre-slice-F flat
+    // placement ignored Root entirely and sat at (-1,0.5,0)).
+    assert sht_t_eq(wts[ai.to_u64()], Transform3D { basis: Basis { x: v3(-1.0f32, 0.0f32, 0.0f32), y: v3(0.0f32, -1.0f32, 0.0f32), z: v3(0.0f32, 0.0f32, 1.0f32) }, origin: v3(3.0f32, 0.5f32, 0.0f32) })
+    // Leaf: Arm * Leaf -> diag(-0.5,-0.5,0.5), t=(3,-1.5,0).
+    assert sht_t_eq(wts[li.to_u64()], Transform3D { basis: Basis { x: v3(-0.5f32, 0.0f32, 0.0f32), y: v3(0.0f32, -0.5f32, 0.0f32), z: v3(0.0f32, 0.0f32, 0.5f32) }, origin: v3(3.0f32, -1.5f32, 0.0f32) })
+    // TWO-SIDED MESH WITNESS: the Leaf quad's corner (1,1,0) lands at the
+    // COMPOSED world position diag(-0.5,-0.5,0.5)*(1,1,0) + (3,-1.5,0) =
+    // (2.5,-2,0) - while the FLAT corner (0.5,2.5,0) the pre-slice-F seam
+    // rendered is ABSENT (mutation witness: flattening the composition flips
+    // BOTH assertions).
+    let rec = se_first_rec_of(imp, li.to_u64())
+    assert rec >= 0i64
+    let wm = rmesh_world(imp.meshes[rec.to_u64()].mesh.clone(), wts[li.to_u64()])
+    assert sht_has_vert(wm, 2.5f32, -2.0f32, 0.0f32)
+    assert sht_has_vert(wm, 2.5f32, -1.0f32, 0.0f32)
+    assert sht_has_vert(wm, 3.5f32, -1.0f32, 0.0f32)
+    assert sht_has_vert(wm, 3.5f32, -2.0f32, 0.0f32)
+    assert !sht_has_vert(wm, 0.5f32, 2.5f32, 0.0f32)
+    assert !sht_has_vert(wm, 0.5f32, 1.5f32, 0.0f32)
+    assert !sht_has_vert(wm, -0.5f32, 2.5f32, 0.0f32)
+    assert !sht_has_vert(wm, -0.5f32, 1.5f32, 0.0f32)
+}
+
+test "scene-editor hierarchy: the picker resolves the composed placement (consumer witness)" {
+    // A quad CHILD under a translated parent: the child's world placement is
+    // the PARENT-SHIFTED quad (x in [1,3] at world (2,0,0)) - the center
+    // pixel's ray (~x=0) must MISS it, while the parent-shifted projection
+    // (window (894,172) - the :8004 test's measured pixel for world (2,0,0))
+    // must HIT. Pre-slice-F the picker placed the child FLATLY at the origin
+    // and the center pixel hit instead (the defect golden inverted).
+    let d = si_doc_new()
+    let par = sht_node("P".clone(), "".clone(), 2.0f32, 0.0f32, 0.0f32)
+    d.nodes.push(par)
+    let chi = sht_node("C".clone(), "P".clone(), 0.0f32, 0.0f32, 0.0f32)
+    chi.mesh = 0i64
+    d.nodes.push(chi)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(sht_quad_mesh())
+    let lay = se_layout_default()
+    // Center pixel: the composed quad covers x in [1,3]; the ray at z=0 is
+    // x~0.01 -> miss (the flat placement would have HIT here).
+    assert se_pick_node(d, meshes, lay, 798u64, 172u64) == -1i64
+    // The parent-shifted quad's center (2,0,0) projects to window (894,172).
+    assert se_pick_node(d, meshes, lay, 894u64, 172u64) == 1i64
+}
+
+test "scene-editor hierarchy: repeated builds export element-wise identical worlds (determinism)" {
+    let d1 = si_doc_new()
+    let r1 = sht_node("R".clone(), "".clone(), 2.0f32, 0.0f32, 0.0f32)
+    r1.qy = 1.0f32
+    r1.qw = 0.0f32
+    d1.nodes.push(r1)
+    let c1 = sht_node("C".clone(), "R".clone(), 0.0f32, 1.0f32, 0.0f32)
+    c1.sx = 0.5f32
+    d1.nodes.push(c1)
+    let d2 = si_doc_new()
+    let r2 = sht_node("R".clone(), "".clone(), 2.0f32, 0.0f32, 0.0f32)
+    r2.qy = 1.0f32
+    r2.qw = 0.0f32
+    d2.nodes.push(r2)
+    let c2 = sht_node("C".clone(), "R".clone(), 0.0f32, 1.0f32, 0.0f32)
+    c2.sx = 0.5f32
+    d2.nodes.push(c2)
+    let w1 = se_world_transforms(d1)
+    let w2 = se_world_transforms(d2)
+    assert w1.len() == w2.len()
+    let i = 0u64
+    while i < w1.len() {
+        assert sht_t_eq(w1[i], w2[i])
+        i = i + 1u64
+    }
+}

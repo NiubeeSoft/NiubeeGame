@@ -1,0 +1,105 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Slice F (editor x import integration): HIERARCHY-COMPOSED world transforms
+// for the editor surfaces. Before slice F the editor seam placed every node
+// FLATLY - se_node_transform built ONE node's T*R*S and the preview paint,
+// the hover overlay and the picker all applied it WITHOUT the parent chain,
+// so a node under a rotated/scaled parent did NOT inherit the parent's
+// transform (the documented MVP limitation). This module composes the chain:
+// a node's world transform = the composition of every ancestor's transform
+// times its own (world = parent_world * local, the Godot Transform3D shape,
+// applied local-first via transform_mul).
+//
+//   - ONE SOURCE OF TRUTH: se_world_transforms is the SINGLE implementation;
+//     se_node_world_transform delegates to it, so the single-node and batch
+//     forms can never disagree (the se_node_transform ONE-source discipline
+//     extended from one node to the chain).
+//   - NEUTRALITY (structural): a ROOT node (parent "") short-circuits to
+//     se_node_transform BIT-EXACTLY - zero arithmetic on the root path.
+//     Every root-only document (every pre-slice editor scene that never
+//     parented a node) therefore renders and picks IDENTICALLY; the
+//     composition only engages where a real parent chain exists.
+//   - PARENT CHAIN: SiNode.parent is NAME-keyed with the parents-precede-
+//     children record-order invariant (si_validate enforces both the name
+//     uniqueness and the ordering; se_add/se_reparent maintain the order by
+//     construction). The forward pass resolves each parent to an EARLIER
+//     index by name; a parent that does NOT resolve to an earlier node
+//     (dangling name, order violation, or the descending half of a cycle -
+//     all classes si_validate refuses before play) FAILS SAFE to root-local
+//     treatment: deterministic, terminating (every step moves strictly down-
+//     index), and never a panic.
+//   - CONSUMERS: the preview paint (se_r_preview's three placement sites),
+//     the hover wireframe overlay (se_r_hover_edge) and the raycast picker
+//     (se_pick_node_pan) ALL ride these builders, so paint, highlight and
+//     pick share one placement (the ONE-source-of-truth invariant extended
+//     from the camera to the node CHAIN). This also aligns the editor seam
+//     with si_instantiate, which ALREADY spawns physics bodies at the
+//     hierarchy-aware world position (nt_world_transform) - pre-slice-F the
+//     editor preview DIVERGED from the engine's own placement for rotated
+//     parents.
+//   - SCOPE BOUNDARY (the crisp deferral): this module is EDITOR-SIDE ONLY.
+//     The live-engine path (si_instantiate -> PsNode -> ps_add) stays RIGID
+//     - play-mode SCALE still rides the deferred rung (the ps/nt path is
+//     orthonormal-basis throughout: basis_transpose inverse,
+//     transform_inverse; threading scale there needs the PsNode schema plus
+//     every ps_add site plus epsilon-drift review - R243's deferral spec
+//     stands, now narrowed to scale alone since play mode already composes
+//     hierarchy POSITION and ROTATION through nt).
+// Pure. No host symbols (the GPU-less-CI separation contract).
+// ============================================================================
+
+/// Every node's WORLD transform in one forward pass (record order). Node i's
+/// world = transform_mul(world[parent], local_i) when the parent name resolves
+/// to an EARLIER index, else the node's LOCAL transform (root short-circuit -
+/// bit-exact se_node_transform, zero arithmetic - and the fail-safe root
+/// treatment for dangling/order-violated/cyclic parent references). The
+/// parents-precede-children invariant makes the single pass sufficient; the
+/// strict j < i scan also terminates cycles deterministically (each step moves
+/// down-index). Duplicate names cannot occur (si_validate code 1); the scan
+/// keeps the FIRST earlier match regardless (deterministic by construction).
+/// Pure.
+pub fn se_world_transforms(d: SceneDoc) -> Vec<Transform3D> {
+    let out = Vec.new<Transform3D>()
+    let i = 0u64
+    while i < d.nodes.len() {
+        let n = d.nodes[i]
+        let local = se_node_transform(n)
+        if n.parent.len() == 0u64 {
+            // ROOT: bit-exact short-circuit (the neutrality contract).
+            out.push(local)
+        } else {
+            let pi = -1i64
+            let j = 0u64
+            while j < i {
+                if pi < 0i64 && d.nodes[j].name == n.parent {
+                    pi = j.to_i64()
+                }
+                j = j + 1u64
+            }
+            if pi >= 0i64 {
+                // Compose: apply the local transform FIRST, then the parent's
+                // world (transform_mul(a, b) = b then a - the matrix semantics).
+                out.push(transform_mul(out[pi.to_u64()], local))
+            } else {
+                // Fail-safe root treatment (dangling / order violation / cycle
+                // half - all si_validate-refused classes; deterministic).
+                out.push(local)
+            }
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// ONE node's world transform - the single-node convenience form. Delegates
+/// VERBATIM to se_world_transforms (the ONE implementation: the two forms can
+/// never disagree); the O(n) pass is negligible at editor scale, and the hot
+/// loops (preview paint, picker) precompute the batch once. Out-of-range idx
+/// fails closed to the IDENTITY transform (the fail-closed Option discipline
+/// in Transform3D shape). Pure.
+pub fn se_node_world_transform(d: SceneDoc, idx: u64) -> Transform3D {
+    if idx >= d.nodes.len() { return transform_identity() }
+    let wts = se_world_transforms(d)
+    return wts[idx]
+}
