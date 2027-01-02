@@ -9069,8 +9069,15 @@ for (x, y) in PINS:
         "BE: pinned continuity pixel (%d,%d) broke the +40 shift" % (x, y)
     assert px(base, x, y) != BG, "BE: pinned pixel (%d,%d) is background (stale pin?)" % (x, y)
 # BULK continuity: the interior +40-exact match count stays in its measured
-# band (4123 measured; the band guards against a uniform-shift regression
-# without pinning the fragile exact count).
+# band. R242 slice E moved this band HONESTLY: the owning-node binding fix
+# corrected hierarchy.glb's latent Leaf misbind (under the naive source-index
+# binding Leaf rendered Arm's PyrMesh record; it now renders its OWN
+# QuadMesh), so the preview's interior mesh-pixel population grew (the old
+# scene drew three pyramids - Side, Arm AND Leaf all on PyrMesh records -
+# the fixed scene draws two pyramids + Leaf's quad): 4123 measured under the
+# pre-R242 naive binding, 10622 measured under the fix. The band still
+# guards against a uniform-shift regression without pinning the fragile
+# exact count (the +/-10% window shape the 4123 band used).
 bulk = 0
 for y in range(30, 314):
     for x in range(650, 910):
@@ -9078,7 +9085,7 @@ for y in range(30, 314):
             continue
         if px(pan, x + 40, y) == px(base, x, y):
             bulk += 1
-assert 3500 <= bulk <= 4700, "BE: bulk +40 match count out of band (%d)" % bulk
+assert 9500 <= bulk <= 11700, "BE: bulk +40 match count out of band (%d)" % bulk
 # DIRECTION (parallax-averaged): the mesh centroid moves RIGHT (every depth
 # shifts right under a +x pan; the magnitude exceeds 40 because nearer content
 # parallaxes further - the documented 3D behavior, not a defect).
@@ -17010,3 +17017,153 @@ grep -q "^\[se\] imported glb" "$WORK/cv3.out" || { echo "FAIL: CV3 hierarchy im
 if grep -q "import tex" "$WORK/cv3.out"; then echo "FAIL: CV3 untextured import emitted a tex marker"; exit 1; fi
 grep -q "^\[se\] checks green" "$WORK/cv3.out" || { echo "FAIL: scenario CV3 not green"; tail -5 "$WORK/cv3.out"; exit 1; }
 echo "scenario CV green (editor x import textured preview: the import leg's decoded textures ride the session atlas state into rplan_rasterize_tex - fixture regeneration deterministic, pack markers pinned, red/blue/green/gray pixel classes proven in the preview pane (the two-tone cube's BOTH halves = the remap load-bearing witness), empty-scene control clean, BMP deterministic, undoable replace JSON-exact, untextured imports marker-neutral)"
+
+# ---------------------------------------------------------------
+# Scenario CW (editor x import integration slices E+C, R242): RECORD
+# BINDING FIX + MATERIAL-FACTOR PROPS - the second editor x import arc
+# wave, landing R241's two deferred/bounded slices together. SLICE E:
+# the import leg binds each doc node via GltfMeshRec's OWNING-NODE index
+# (runtime/se_import_bind.blood se_binds_of) instead of trusting the source
+# glTF mesh index as a record index - the latent misbind R241 found (a
+# multi-primitive or capacity-split mesh shifts every later node onto the
+# wrong record). The fixture's TwoPrimMesh gives node A TWO records
+# [rec0(red prim), rec1(blue prim)] while its SOURCE mesh indices are [0,1]:
+# the naive binding maps NodeB onto rec1 (node A's BLUE primitive); the
+# owning-node binding maps it onto rec2 (its OWN green primitive). Pixel
+# witness: red>0 AND green>0 AND blue==0 under the fix (the strict
+# zero-channel classes make the inversion unambiguous - the naive regime
+# flips to blue>0 AND green==0); the saved doc pins NodeB's mesh index at
+# 2. Merge policy (documented MVP limit): a multi-record node binds its
+# FIRST record (chunk-0/primitive-0); the rest stay appended but unbound
+# (SiNode.mesh is a single i64 - R241 observation 3, now honestly bound).
+# SLICE C: each node's first-record material FACTORS ride into the doc as
+# eight mat_* inspector props (albedo rgb, metallic, roughness, emission
+# rgb - fixed key order); the props pane renders arbitrary SiProp keys
+# (render.blood se_r_props), so the slice is ZERO UI change. JSON oracle:
+# node-attributed exact value triples (NodeA <- MatRed 0.125/0.875/0.25,
+# NodeB <- MatGreen 0.25/0.75/0.25 - the attribution witness: NodeB's
+# roughness is 0.75, NOT the misbind-target MatBlue's 0.625), the count
+# marker (props=16), and the undo drop (props ride the doc snapshot).
+# Neutrality: hierarchy.glb carries NO materials, so its import contributes
+# ZERO props (props=0 marker) and its Side node's rebind (rec0 -> rec2, the
+# same shared geometry) leaves every prior scenario byte-stable.
+# ---------------------------------------------------------------
+GENB="experiments/scene-editor/gen-bind-fixture.py"
+test -s "$GENB" || { echo "FAIL: $GENB missing"; exit 1; }
+python3 "$GENB" "$WORK/cw_fixture.glb" > "$WORK/cw_gen.out" 2>&1 || { echo "FAIL: CW fixture generation"; tail -3 "$WORK/cw_gen.out"; exit 1; }
+python3 "$GENB" "$WORK/cw_fixture2.glb" > "$WORK/cw_gen2.out" 2>&1 || { echo "FAIL: CW fixture regen"; tail -3 "$WORK/cw_gen2.out"; exit 1; }
+cmp "$WORK/cw_fixture.glb" "$WORK/cw_fixture2.glb" || { echo "FAIL: CW fixture not deterministic across generations"; exit 1; }
+# CW0: the binding witness - shape + pack + prop-count markers + pixel classes.
+cat > "$WORK/cw0.script" <<EOF
+new
+importglb $WORK/cw_fixture.glb
+EOF
+mkdir -p "$WORK/runCW0"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cw0.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCW0" "$APP" > "$WORK/cw0.out" 2>&1
+grep -q "^\[se\] imported glb path=.* nodes=2 meshes_appended=3 offset=0" "$WORK/cw0.out" || { echo "FAIL: CW fixture import shape marker"; tail -5 "$WORK/cw0.out"; exit 1; }
+grep -q "^\[se\] import tex packed=3 skipped=0" "$WORK/cw0.out" || { echo "FAIL: CW texture-pack marker"; tail -5 "$WORK/cw0.out"; exit 1; }
+grep -q "^\[se\] frames=.* props=16 valid=true" "$WORK/cw0.out" || { echo "FAIL: CW factor-prop count marker"; tail -5 "$WORK/cw0.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cw0.out" || { echo "FAIL: scenario CW0 not green"; tail -5 "$WORK/cw0.out"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def counts(path):
+    """Count the textured-path color classes inside the preview pane region
+    (the CV probe's region) of a 24-bit bottom-up BGR BMP with 4-byte row
+    padding. The strict zero-channel classes are exact by construction (a
+    solid texel channel of 0 shades to 0), and the empty-scene control class
+    (CV1) proved chrome never matches them."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    red = blue = green = 0
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            b, g, r = data[i], data[i + 1], data[i + 2]
+            if g == 0 and b == 0 and r > 0: red += 1
+            elif r == 0 and b == 0 and g > 0: green += 1
+            elif r == 0 and g == 0 and b > 0: blue += 1
+    return red, blue, green
+red, blue, green = counts(work + "/runCW0/scene_editor.bmp")
+print("cw px: red=%d blue=%d green=%d" % (red, blue, green))
+# THE E WITNESS: NodeB renders its OWN green record (green>0) and the
+# misbind-target blue primitive stays UNBOUND (blue==0). The naive
+# source-index binding flips this pair (blue>0, green==0) - the mutation
+# teeth's target. Measured fixed-regime values ~4249/4249; the 3000 floor
+# keeps margin below while the naive regime scores 0 on green.
+assert red >= 3000, "CW: NodeA lost its red first-record pixels (%d)" % red
+assert green >= 3000, "CW: NodeB lost its OWN green record pixels (%d - misbind? the naive-binding shape)" % green
+assert blue == 0, "CW: blue pixels present (%d - the unbound misbind-target primitive rendered?)" % blue
+PYEOF
+CWB_RC=$?
+set -e
+[ "$CWB_RC" = "0" ] || { echo "FAIL: scenario CW pixel probe"; exit 1; }
+# CW1: the factor-prop JSON oracle + undo fidelity (the CV2 pattern extended).
+cat > "$WORK/cw1.script" <<EOF
+new
+importglb $WORK/cw_fixture.glb
+save SCENE_CW1
+undo
+save SCENE_CW2
+EOF
+sed -i '' "s|SCENE_CW1|$WORK/cw1.json|" "$WORK/cw1.script" 2>/dev/null || sed -i "s|SCENE_CW1|$WORK/cw1.json|" "$WORK/cw1.script"
+sed -i '' "s|SCENE_CW2|$WORK/cw2.json|" "$WORK/cw1.script" 2>/dev/null || sed -i "s|SCENE_CW2|$WORK/cw2.json|" "$WORK/cw1.script"
+mkdir -p "$WORK/runCW1"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cw1.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCW1" "$APP" > "$WORK/cw1.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cw1.out" || { echo "FAIL: scenario CW1 not green"; tail -5 "$WORK/cw1.out"; exit 1; }
+grep -q '"name":"NodeA"' "$WORK/cw1.json" || { echo "FAIL: CW imported node missing from save"; exit 1; }
+grep -q '"name":"NodeB","parent":"","px":1.6' "$WORK/cw1.json" || { echo "FAIL: CW NodeB missing from save"; exit 1; }
+# THE E SAVE-SIDE WITNESS: NodeB's mesh index is record 2 (its own green
+# primitive), never 1 (the naive misbind target).
+grep -q '"name":"NodeB","parent":"","px":1.6,"py":-0.8,"pz":0.0,"qx":0.0,"qy":0.0,"qz":0.0,"qw":1.0,"has_body":false,"body_half":0.5,"body_grav":1.0,"body_trigger":false,"lc_flags":0,"mesh":2}' "$WORK/cw1.json" || { echo "FAIL: CW NodeB mesh binding is not record 2 (the E fix did not persist)"; exit 1; }
+# THE C ORACLE: node-attributed exact factor triples (attribution witness:
+# NodeB's roughness is MatGreen's 0.75, NOT the misbind-target MatBlue's
+# 0.625; NodeA's emission_r is MatRed's 0.25).
+grep -q '"node":0,"key":"mat_metallic","value":0.125' "$WORK/cw1.json" || { echo "FAIL: CW NodeA metallic factor missing"; exit 1; }
+grep -q '"node":0,"key":"mat_roughness","value":0.875' "$WORK/cw1.json" || { echo "FAIL: CW NodeA roughness factor missing"; exit 1; }
+grep -q '"node":0,"key":"mat_emission_r","value":0.25' "$WORK/cw1.json" || { echo "FAIL: CW NodeA emission factor missing"; exit 1; }
+grep -q '"node":1,"key":"mat_metallic","value":0.25' "$WORK/cw1.json" || { echo "FAIL: CW NodeB metallic factor missing"; exit 1; }
+grep -q '"node":1,"key":"mat_roughness","value":0.75' "$WORK/cw1.json" || { echo "FAIL: CW NodeB roughness factor missing (attribution broken?)"; exit 1; }
+grep -q '"node":1,"key":"mat_emission_b","value":0.25' "$WORK/cw1.json" || { echo "FAIL: CW NodeB emission factor missing"; exit 1; }
+NPROPS=$(grep -o '"key":"mat_' "$WORK/cw1.json" | wc -l | tr -d ' ')
+[ "$NPROPS" = "16" ] || { echo "FAIL: CW expected 16 mat_ props, got $NPROPS"; exit 1; }
+# Undo fidelity: the props ride the doc snapshot - the undone doc is prop-free.
+grep -q '"name":"NodeA"' "$WORK/cw2.json" && { echo "FAIL: CW undo kept imported nodes"; exit 1; }
+if grep -q '"key":"mat_' "$WORK/cw2.json"; then echo "FAIL: CW undo kept factor props"; exit 1; fi
+# CW2: selection smoke + determinism. Selecting an imported node paints the
+# props pane (the round-38 arbitrary-key renderer); the frame differs from
+# the no-selection control, and a rerun is byte-identical.
+cat > "$WORK/cw2.script" <<EOF
+new
+importglb $WORK/cw_fixture.glb
+select 1
+EOF
+mkdir -p "$WORK/runCW2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cw2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCW2" "$APP" > "$WORK/cw2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/cw2.out" || { echo "FAIL: scenario CW2 not green"; tail -5 "$WORK/cw2.out"; exit 1; }
+if cmp -s "$WORK/runCW0/scene_editor.bmp" "$WORK/runCW2/scene_editor.bmp"; then
+    echo "FAIL: CW selected-scene BMP identical to no-selection control (props pane inert?)"
+    exit 1
+fi
+mkdir -p "$WORK/runCW2b"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cw2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCW2b" "$APP" > "$WORK/cw2b.out" 2>&1
+cmp "$WORK/runCW2/scene_editor.bmp" "$WORK/runCW2b/scene_editor.bmp" || { echo "FAIL: scenario CW BMP not deterministic across runs"; exit 1; }
+# CW3 neutrality: the MATERIAL-LESS hierarchy.glb import contributes ZERO
+# factor props (its docs stay byte-identical; every prior scenario's stdout
+# and pixels are untouched by slice C).
+GLB_HIER2="experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_HIER2" || { echo "FAIL: $GLB_HIER2 missing"; exit 1; }
+cat > "$WORK/cw3.script" <<EOF
+new
+importglb $PWD/$GLB_HIER2
+EOF
+mkdir -p "$WORK/runCW3"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cw3.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCW3" "$APP" > "$WORK/cw3.out" 2>&1
+grep -q "^\[se\] imported glb" "$WORK/cw3.out" || { echo "FAIL: CW3 hierarchy import"; tail -5 "$WORK/cw3.out"; exit 1; }
+grep -q "^\[se\] frames=.* props=0 valid=true" "$WORK/cw3.out" || { echo "FAIL: CW3 material-less import carried props (slice C leaked?)"; tail -5 "$WORK/cw3.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/cw3.out" || { echo "FAIL: scenario CW3 not green"; tail -5 "$WORK/cw3.out"; exit 1; }
+echo "scenario CW green (editor x import slices E+C: owning-node record binding fixes the latent misbind - NodeB renders its OWN green record with the blue misbind-target unbound (pixel inversion witness + saved-doc mesh=2 pin), first-record merge policy documented; material factors ride into the doc as 16 node-attributed mat_* props (exact JSON triples + count marker + undo drop) through the zero-UI-change props pane; fixture regeneration deterministic, BMP deterministic, selection smoke live, material-less imports prop-neutral)"

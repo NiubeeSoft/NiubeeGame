@@ -1,0 +1,267 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the editor x import BINDING + MATERIAL-FACTOR
+// bridge (runtime/se_import_bind.blood, slices E + C). Coverage:
+//   - EMPTY / FAIL-CLOSED: an empty import yields empty binds and no props;
+//     unknown node indices, absent records, negative and out-of-range
+//     material references all refuse to -1 / empty (never a guess).
+//   - THE E DEFECT GOLDEN: a multi-primitive node binds its FIRST owning
+//     record while a later node binds ITS OWN record - the naive source-mesh-
+//     index binding ([0, 1]) misbinds the second node onto the first node's
+//     second primitive; the owning-node derivation binds [0, 2].
+//   - SHARED-MESH SHAPE (hierarchy.glb): two nodes referencing the SAME
+//     source mesh each bind their OWN record ([0, 1], never [0, 0]).
+//   - FIRST-RECORD POLICY: a three-record (split-chunk) node binds the
+//     LOWEST record - the mutation target for a last-record variant.
+//   - OOR SOURCE INDEX: a node whose source mesh index exceeds the record
+//     count binds -1 (the silent out-of-range misbind class, fail-closed).
+//   - MATERIAL RESOLUTION: follows the first owning record; -1 on no record,
+//     no material, or a dangling material reference.
+//   - FACTOR PROPS GOLDEN: eight keys in the fixed order, values bit-exact
+//     against the source GltfMat (including zero/negative extremes), node
+//     field stamped on every entry.
+//   - PER-NODE ATTRIBUTION: node-ascending insertion, material-less nodes
+//     contribute NOTHING, and each node's values come from ITS OWN first
+//     record's material (not a neighbour's).
+//   - DETERMINISM: repeated calls are element-wise identical.
+// ============================================================================
+
+fn sib_node(name: str, mesh: i64) -> GltfNodeRec {
+    return GltfNodeRec { name: name.clone(), parent: -1i64, mesh: mesh, local: mat4_identity(), world: mat4_identity(), pt: v3(0.0f32, 0.0f32, 0.0f32), pq: quat_identity(), ps: v3(1.0f32, 1.0f32, 1.0f32) }
+}
+
+fn sib_rec(node: i64, mat: i64) -> GltfMeshRec {
+    return GltfMeshRec { mesh: mesh_new(), material: mat, node: node, skin: -1i64, skin_verts: Vec.new<GltfSkinVert>(), morph_pos: Vec.new<Vec3>(), morph_nrm: Vec.new<Vec3>(), morph_tan: Vec.new<Vec3>(), morph_w: Vec.new<f32>() }
+}
+
+fn sib_mat(r: f32, g: f32, b: f32, met: f32, rgh: f32) -> GltfMat {
+    return GltfMat { albedo_r: r, albedo_g: g, albedo_b: b, albedo_a: 1.0f32, metallic: met, roughness: rgh, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, base_tex: -1i64, base_tex_coord: 0u64, unlit: false }
+}
+
+fn sib_import(move nodes: Vec<GltfNodeRec>, move meshes: Vec<GltfMeshRec>, move mats: Vec<GltfMat>) -> GltfImport {
+    return GltfImport { ok: true, err: GLTF_OK, nodes: nodes, meshes: meshes, mats: mats, reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), mat_slots: Vec.new<GltfSlot>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
+}
+
+test "scene-editor import-bind: empty import yields empty binds; unknown nodes fail closed" {
+    let imp = sib_import(Vec.new<GltfNodeRec>(), Vec.new<GltfMeshRec>(), Vec.new<GltfMat>())
+    let b = se_binds_of(imp)
+    assert b.len() == 0u64
+    assert se_first_rec_of(imp, 0u64) == -1i64
+    assert se_node_material_of(imp, 0u64) == -1i64
+    let p = se_mat_props_of(imp)
+    assert p.len() == 0u64
+    // Unknown/out-of-range node index on a NON-empty import: fail closed.
+    let nodes = Vec.new<GltfNodeRec>()
+    nodes.push(sib_node("A", 0))
+    let recs = Vec.new<GltfMeshRec>()
+    recs.push(sib_rec(0, 0))
+    let mats = Vec.new<GltfMat>()
+    mats.push(sib_mat(1.0f32, 1.0f32, 1.0f32, 0.5f32, 0.5f32))
+    let imp2 = sib_import(nodes, recs, mats)
+    assert se_first_rec_of(imp2, 1u64) == -1i64
+    assert se_first_rec_of(imp2, 99u64) == -1i64
+    assert se_node_material_of(imp2, 7u64) == -1i64
+    assert se_binds_of(imp2).len() == 1u64
+}
+
+test "scene-editor import-bind: multi-primitive node binds its FIRST owning record - the E defect golden" {
+    // The defect shape: node A owns TWO records (a two-primitive mesh), node
+    // B owns one. Source mesh indices are [0, 1]; the record table is
+    // [rec0(A,prim0), rec1(A,prim1), rec2(B,prim0)]. The naive binding
+    // (source index as record index) gives [0, 1] - node B lands on node A's
+    // SECOND primitive. The owning-node derivation gives [0, 2].
+    let nodes = Vec.new<GltfNodeRec>()
+    nodes.push(sib_node("A", 0))
+    nodes.push(sib_node("B", 1))
+    let recs = Vec.new<GltfMeshRec>()
+    recs.push(sib_rec(0, 0))
+    recs.push(sib_rec(0, 1))
+    recs.push(sib_rec(1, 2))
+    let mats = Vec.new<GltfMat>()
+    mats.push(sib_mat(1.0f32, 0.0f32, 0.0f32, 0.125f32, 0.875f32))
+    mats.push(sib_mat(0.0f32, 0.0f32, 1.0f32, 0.375f32, 0.625f32))
+    mats.push(sib_mat(0.0f32, 1.0f32, 0.0f32, 0.25f32, 0.75f32))
+    let imp = sib_import(nodes, recs, mats)
+    let b = se_binds_of(imp)
+    assert b.len() == 2u64
+    assert b[0] == 0i64
+    assert b[1] == 2i64
+    // The material counterpart follows the SAME first record: node B's
+    // material is mats[2] (its own), never mats[1] (the misbind target).
+    assert se_node_material_of(imp, 0u64) == 0i64
+    assert se_node_material_of(imp, 1u64) == 2i64
+}
+
+test "scene-editor import-bind: shared-mesh nodes each bind their OWN record (hierarchy.glb shape)" {
+    // Two nodes referencing the SAME source mesh produce TWO records (one per
+    // owning node). The naive binding gives both nodes record 0; the
+    // owning-node derivation gives each node its own.
+    let nodes = Vec.new<GltfNodeRec>()
+    nodes.push(sib_node("Arm", 0))
+    nodes.push(sib_node("Side", 0))
+    let recs = Vec.new<GltfMeshRec>()
+    recs.push(sib_rec(0, -1))
+    recs.push(sib_rec(1, -1))
+    let imp = sib_import(nodes, recs, Vec.new<GltfMat>())
+    let b = se_binds_of(imp)
+    assert b.len() == 2u64
+    assert b[0] == 0i64
+    assert b[1] == 1i64
+}
+
+test "scene-editor import-bind: first-record policy picks the LOWEST record for split-chunk nodes" {
+    // One node, three records (capacity-split chunks): the bind is record 0.
+    let nodes = Vec.new<GltfNodeRec>()
+    nodes.push(sib_node("Big", 0))
+    let recs = Vec.new<GltfMeshRec>()
+    recs.push(sib_rec(0, -1))
+    recs.push(sib_rec(0, -1))
+    recs.push(sib_rec(0, -1))
+    let imp = sib_import(nodes, recs, Vec.new<GltfMat>())
+    assert se_first_rec_of(imp, 0u64) == 0i64
+    let b = se_binds_of(imp)
+    assert b.len() == 1u64
+    assert b[0] == 0i64
+}
+
+test "scene-editor import-bind: source mesh index beyond the record count binds -1 (fail-closed OOR class)" {
+    // A node whose source mesh index exceeds the record count (a degenerate
+    // mesh with no primitives, or a hand-built mismatch) must NOT hand the
+    // editor an out-of-range record index: -1 (unbound), never a guess.
+    // Under the naive source-index binding, Ghost would bind offset+5 - out
+    // of range; the owning-node derivation sees Ghost owns NO record.
+    let nodes = Vec.new<GltfNodeRec>()
+    nodes.push(sib_node("Ghost", 5))
+    nodes.push(sib_node("None", -1))
+    let imp = sib_import(nodes, Vec.new<GltfMeshRec>(), Vec.new<GltfMat>())
+    let b = se_binds_of(imp)
+    assert b.len() == 2u64
+    assert b[0] == -1i64
+    assert b[1] == -1i64
+}
+
+test "scene-editor import-bind: material resolution fails closed on absent and dangling references" {
+    let nodes = Vec.new<GltfNodeRec>()
+    nodes.push(sib_node("NoMat", 0))
+    nodes.push(sib_node("Dangling", 1))
+    nodes.push(sib_node("NoRec", 2))
+    let recs = Vec.new<GltfMeshRec>()
+    recs.push(sib_rec(0, -1))
+    recs.push(sib_rec(1, 99))
+    let mats = Vec.new<GltfMat>()
+    mats.push(sib_mat(1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32))
+    let imp = sib_import(nodes, recs, mats)
+    assert se_node_material_of(imp, 0u64) == -1i64
+    assert se_node_material_of(imp, 1u64) == -1i64
+    assert se_node_material_of(imp, 2u64) == -1i64
+    // Material-less / dangling nodes contribute NO props.
+    let p = se_mat_props_of(imp)
+    assert p.len() == 0u64
+}
+
+test "scene-editor import-bind: factor props golden - eight fixed-order keys, bit-exact values" {
+    let m = GltfMat { albedo_r: -0.5f32, albedo_g: 0.0f32, albedo_b: 1.0f32, albedo_a: 0.25f32, metallic: 0.125f32, roughness: 0.875f32, emission_r: 0.0f32, emission_g: -0.25f32, emission_b: 2.0f32, base_tex: 3i64, base_tex_coord: 1u64, unlit: true }
+    let ps = se_mat_props_of_mat(3u64, m)
+    assert ps.len() == 8u64
+    assert ps[0].key == "mat_albedo_r"
+    assert ps[1].key == "mat_albedo_g"
+    assert ps[2].key == "mat_albedo_b"
+    assert ps[3].key == "mat_metallic"
+    assert ps[4].key == "mat_roughness"
+    assert ps[5].key == "mat_emission_r"
+    assert ps[6].key == "mat_emission_g"
+    assert ps[7].key == "mat_emission_b"
+    // Bit-exact value copy (f32 verbatim, no rounding in between).
+    assert ps[0].value == m.albedo_r
+    assert ps[1].value == m.albedo_g
+    assert ps[2].value == m.albedo_b
+    assert ps[3].value == m.metallic
+    assert ps[4].value == m.roughness
+    assert ps[5].value == m.emission_r
+    assert ps[6].value == m.emission_g
+    assert ps[7].value == m.emission_b
+    // Every entry carries the node stamp.
+    let i = 0u64
+    while i < ps.len() {
+        assert ps[i].node == 3u64
+        i = i + 1u64
+    }
+}
+
+test "scene-editor import-bind: per-node attribution - node-ascending, material-less nodes stay prop-free" {
+    // The fixture shape: A (two prims, mats 0+1), B (one prim, mat 2),
+    // C (no mesh). Props: A's eight from mats[0], B's eight from mats[2]
+    // (NOT mats[1] - the merge policy's material counterpart), C none.
+    let nodes = Vec.new<GltfNodeRec>()
+    nodes.push(sib_node("A", 0))
+    nodes.push(sib_node("B", 1))
+    nodes.push(sib_node("C", -1))
+    let recs = Vec.new<GltfMeshRec>()
+    recs.push(sib_rec(0, 0))
+    recs.push(sib_rec(0, 1))
+    recs.push(sib_rec(1, 2))
+    let mats = Vec.new<GltfMat>()
+    mats.push(sib_mat(1.0f32, 0.0f32, 0.0f32, 0.125f32, 0.875f32))
+    mats.push(sib_mat(0.0f32, 0.0f32, 1.0f32, 0.375f32, 0.625f32))
+    mats.push(sib_mat(0.0f32, 1.0f32, 0.0f32, 0.25f32, 0.75f32))
+    let imp = sib_import(nodes, recs, mats)
+    let p = se_mat_props_of(imp)
+    assert p.len() == 16u64
+    // Node A's set: mats[0]'s factors.
+    assert p[0].node == 0u64
+    assert p[0].key == "mat_albedo_r"
+    assert p[0].value == 1.0f32
+    assert p[3].key == "mat_metallic"
+    assert p[3].value == 0.125f32
+    assert p[4].value == 0.875f32
+    // Node B's set: mats[2]'s factors (attribution witness).
+    assert p[8].node == 1u64
+    assert p[8].key == "mat_albedo_r"
+    assert p[8].value == 0.0f32
+    assert p[9].key == "mat_albedo_g"
+    assert p[9].value == 1.0f32
+    assert p[11].key == "mat_metallic"
+    assert p[11].value == 0.25f32
+    assert p[12].key == "mat_roughness"
+    assert p[12].value == 0.75f32
+    // No entry ever carries node C's index.
+    let i = 0u64
+    while i < p.len() {
+        assert p[i].node != 2u64
+        i = i + 1u64
+    }
+}
+
+test "scene-editor import-bind: determinism - repeated calls are element-wise identical" {
+    let nodes = Vec.new<GltfNodeRec>()
+    nodes.push(sib_node("A", 0))
+    nodes.push(sib_node("B", 1))
+    let recs = Vec.new<GltfMeshRec>()
+    recs.push(sib_rec(0, 0))
+    recs.push(sib_rec(0, 1))
+    recs.push(sib_rec(1, 2))
+    let mats = Vec.new<GltfMat>()
+    mats.push(sib_mat(1.0f32, 0.0f32, 0.0f32, 0.125f32, 0.875f32))
+    mats.push(sib_mat(0.0f32, 0.0f32, 1.0f32, 0.375f32, 0.625f32))
+    mats.push(sib_mat(0.0f32, 1.0f32, 0.0f32, 0.25f32, 0.75f32))
+    let imp = sib_import(nodes, recs, mats)
+    let b1 = se_binds_of(imp)
+    let b2 = se_binds_of(imp)
+    assert b1.len() == b2.len()
+    let i = 0u64
+    while i < b1.len() {
+        assert b1[i] == b2[i]
+        i = i + 1u64
+    }
+    let p1 = se_mat_props_of(imp)
+    let p2 = se_mat_props_of(imp)
+    assert p1.len() == p2.len()
+    let j = 0u64
+    while j < p1.len() {
+        assert p1[j].node == p2[j].node
+        assert p1[j].key == p2[j].key
+        assert p1[j].value == p2[j].value
+        j = j + 1u64
+    }
+}

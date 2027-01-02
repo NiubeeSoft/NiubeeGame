@@ -1,0 +1,130 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Editor x import integration - the BINDING + MATERIAL-FACTOR bridge (slices
+// E + C of the R241 editor x import arc, following slice A's textured
+// preview): the machinery that (E) binds each editor doc node to the mesh
+// record its OWNING NODE produced instead of trusting the source glTF mesh
+// index, and (C) carries each bound material's FACTORS into the doc as
+// inspector props so the props pane shows them (the pane renders arbitrary
+// SiProp keys - render.blood se_r_props - so this slice is ZERO UI change).
+//
+// THE DEFECT E FIXES (R241's correction 1): GltfNodeRec.mesh holds the
+// SOURCE glTF mesh index, but GltfImport.meshes holds one GltfMeshRec per
+// NODE x PRIMITIVE x CHUNK (gt_emit_chunk appends per owning node). The two
+// index spaces coincide only under layout coincidence (every referenced mesh
+// single-primitive AND unshared); a multi-primitive mesh or a capacity-split
+// chunk shifts every later node's binding onto the wrong record (and a node
+// whose source index exceeds the record count binds out of range). The old
+// editor leg pushed imp.nodes[i].mesh verbatim as a record index; se_binds_of
+// replaces that with the owning-node derivation below.
+//
+// MERGE POLICY (documented MVP limit, R241 observation 3): SiNode.mesh is a
+// single i64, so a node that owns SEVERAL records (multi-primitive mesh or
+// split chunks) binds its FIRST record (chunk-0 / primitive-0); the node's
+// remaining records stay appended to the mesh table but UNBOUND (the preview
+// renders bound meshes only). This is the pre-existing "one record per node"
+// shape, now honestly bound: the bound record always belongs to the node.
+//
+// SLICE C's prop keys (fixed order, eight per material-bearing node):
+//   mat_albedo_r / mat_albedo_g / mat_albedo_b / mat_metallic /
+//   mat_roughness / mat_emission_r / mat_emission_g / mat_emission_b
+// The albedo ALPHA channel is deliberately NOT pushed (the editor preview
+// has no factor-alpha consumption; the row budget stays at eight). These are
+// DISPLAY props: nothing in the instantiate/play path reads them (si_instantiate
+// consumes nodes/meshes only), and the flat preview kernel shades by normal
+// (render_comp rplan_rasterize), never by these factors - the props inform,
+// they do not rerender.
+//
+// PURE Blood, zero deps beyond the core 3D math + Mesh + the glTF import
+// records + SiProp; wasip1-friendly; deterministic (no clock, no RNG, no
+// host; the se_import_tex precedent). Fail-closed throughout: unknown node
+// indices, absent records, and out-of-range material references all yield
+// -1 / empty vectors, never a guess.
+// ============================================================================
+
+/// The first mesh record OWNED by node `node` (GltfMeshRec.node == node), or
+/// -1 when the node owns no record (no mesh reference, a mesh without
+/// primitives, or an unknown/out-of-range node index - fail-closed).
+/// Records are appended node-major (gt_emit_chunk's caller walks nodes in
+/// output order), so the first match is also the lowest record index.
+pub fn se_first_rec_of(imp: GltfImport, node: u64) -> i64 {
+    if node >= imp.nodes.len() { return -1i64 }
+    let r = 0u64
+    while r < imp.meshes.len() {
+        if imp.meshes[r].node == node.to_i64() { return r.to_i64() }
+        r = r + 1u64
+    }
+    return -1i64
+}
+
+/// Per-node record binds, PARALLEL to imp.nodes: binds[n] is the FIRST mesh
+/// record owned by node n (-1 = none). This is the editor import leg's
+/// binding source - it replaces the source-mesh-index trust that misbinds
+/// multi-primitive / split-chunk / shared-mesh layouts (see the module
+/// header). Length == imp.nodes.len() always (empty for an empty import).
+pub fn se_binds_of(imp: GltfImport) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let n = 0u64
+    while n < imp.nodes.len() {
+        out.push(se_first_rec_of(imp, n))
+        n = n + 1u64
+    }
+    return out
+}
+
+/// The material index of node `node`'s FIRST owning record (the merge
+/// policy's material counterpart), or -1 when the node owns no record or the
+/// record carries no material (-1 = none, the importer's own convention).
+/// An out-of-range material reference fails closed to -1 as well (a malformed
+/// record can never hand the caller a dangling index).
+pub fn se_node_material_of(imp: GltfImport, node: u64) -> i64 {
+    let r = se_first_rec_of(imp, node)
+    if r < 0i64 { return -1i64 }
+    if r.to_u64() >= imp.meshes.len() { return -1i64 }
+    let mi = imp.meshes[r.to_u64()].material
+    if mi < 0i64 || mi.to_u64() >= imp.mats.len() { return -1i64 }
+    return mi
+}
+
+/// The eight material-factor inspector props for ONE material, in the fixed
+/// key order of the module header (albedo rgb, metallic, roughness, emission
+/// rgb). Values copy the GltfMat factors bit-exactly (f32 verbatim - the
+/// JSON surface round-trips them through std.json like every other prop).
+pub fn se_mat_props_of_mat(node: u64, m: GltfMat) -> Vec<SiProp> {
+    let out = Vec.new<SiProp>()
+    out.push(SiProp { node: node, key: "mat_albedo_r".clone(), value: m.albedo_r })
+    out.push(SiProp { node: node, key: "mat_albedo_g".clone(), value: m.albedo_g })
+    out.push(SiProp { node: node, key: "mat_albedo_b".clone(), value: m.albedo_b })
+    out.push(SiProp { node: node, key: "mat_metallic".clone(), value: m.metallic })
+    out.push(SiProp { node: node, key: "mat_roughness".clone(), value: m.roughness })
+    out.push(SiProp { node: node, key: "mat_emission_r".clone(), value: m.emission_r })
+    out.push(SiProp { node: node, key: "mat_emission_g".clone(), value: m.emission_g })
+    out.push(SiProp { node: node, key: "mat_emission_b".clone(), value: m.emission_b })
+    return out
+}
+
+/// Every material-factor prop set for an import: node ascending (the doc
+/// node order gltf_to_scene_doc preserves 1:1), eight props per node whose
+/// FIRST owning record carries a resolvable material (se_node_material_of),
+/// fixed key order within a node. Nodes without a material contribute
+/// NOTHING (an untextured/factor-less node stays prop-free - the hierarchy
+/// imports keep byte-identical docs). Deterministic: same import -> same
+/// vector element-wise.
+pub fn se_mat_props_of(imp: GltfImport) -> Vec<SiProp> {
+    let out = Vec.new<SiProp>()
+    let n = 0u64
+    while n < imp.nodes.len() {
+        let mi = se_node_material_of(imp, n)
+        if mi >= 0i64 {
+            let ps = se_mat_props_of_mat(n, imp.mats[mi.to_u64()])
+            let pi = 0u64
+            while pi < ps.len() {
+                out.push(ps[pi].clone())
+                pi = pi + 1u64
+            }
+        }
+        n = n + 1u64
+    }
+    return out
+}

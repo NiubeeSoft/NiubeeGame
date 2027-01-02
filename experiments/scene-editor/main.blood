@@ -2240,12 +2240,22 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             // composed transforms are a documented MVP limitation (flat
             // application only). gltf_to_scene_doc preserves node order 1:1,
             // so doc node i corresponds to imp node i.
-            let binds = Vec.new<i64>()
-            let bi = 0u64
-            while bi < imp.nodes.len() {
-                binds.push(imp.nodes[bi].mesh)
-                bi = bi + 1u64
-            }
+            // Slice E (editor x import integration): binds come from the
+            // RECORD table's owning-node index (GltfMeshRec.node), NOT the
+            // source glTF mesh index - imp.meshes holds one record per
+            // node x primitive x chunk, so the source index coincides with
+            // a record index only under layout coincidence (single-primitive,
+            // unshared meshes). A multi-primitive or capacity-split node now
+            // binds its FIRST record honestly instead of misbinding later
+            // nodes onto it; the node's remaining records stay appended but
+            // unbound (SiNode.mesh is a single i64 - the documented chunk-0
+            // limit, R241 observation 3).
+            let binds = niubee.runtime.se_binds_of(imp)
+            // Slice C (editor x import integration): the material factors of
+            // each node's first owning record ride into the doc as inspector
+            // props below (the props pane renders arbitrary SiProp keys -
+            // render.blood se_r_props - so this is ZERO UI change here).
+            let matprops = niubee.runtime.se_mat_props_of(imp)
             let raws = Vec.new<niubee.runtime.Mesh>()
             let ri = 0u64
             while ri < imp.meshes.len() {
@@ -2260,6 +2270,16 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                     doc.nodes[i].mesh = offset.to_i64() + binds[i]
                 }
                 i = i + 1u64
+            }
+            // Slice C: merge the factor props into the doc (doc node indices
+            // are 1:1 with imp.nodes - gltf_to_scene_doc preserves order).
+            // They ride the doc snapshot, so undo/redo and save/load carry
+            // them like any other prop; material-less imports contribute
+            // NOTHING (existing docs stay byte-identical).
+            let mpi = 0u64
+            while mpi < matprops.len() {
+                doc.props.push(matprops[mpi].clone())
+                mpi = mpi + 1u64
             }
             let m = 0u64
             while m < raws.len() {
