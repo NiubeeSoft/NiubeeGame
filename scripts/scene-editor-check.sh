@@ -8550,11 +8550,13 @@ echo "scenario BB green (button discrimination: right press opens the ctx menu (
 # NOTHING (doc-untouched-until-select witnessed below).
 # WITNESSES:
 #   - OPEN STATE (bc_open): a right press on the tree pane opens the menu at
-#     the pointer - "[se] ctx open x=100 y=300 pane=tree items=5" - and the
+#     the pointer - "[se] ctx open x=100 y=300 pane=tree items=17" - and the
 #     BMP shows the menu box at the anchor: the position-pinned CONTAINMENT
-#     probe (EVERY content diff falls inside [100,167)x[300,370) - w=67 =
-#     uitext_width("Delete Subtree")+12, h=70 = 5*SE_MENU_ITEM_H after the
-#     part-56 Duplicate append, both MEASURED), the full-width top border,
+#     probe (EVERY content diff falls inside [100,167)x[300,538) - w=67 =
+#     uitext_width("Delete Subtree")+12 (the increment-5 widest label "Align X
+#     Center" ties it in the monospace cell metric), h=238 = 17*SE_MENU_ITEM_H
+#     after the increment-5 align/distribute append, both MEASURED), the
+#     full-width top border,
 #     the row-0 accent fill (menu_sel=0)
 #     and the item glyphs (ink pixels). DOC UNTOUCHED-UNTIL-SELECT: the saved
 #     document is byte-identical to the baseline (opening is pure navigation).
@@ -8644,7 +8646,7 @@ grep -q "^\[se] checks green" "$WORK/bcref.out" || { echo "FAIL: scenario BC bcr
 grep -q "^\[se] checks green" "$WORK/bcpl.out" || { echo "FAIL: scenario BC bcpl not green"; tail -5 "$WORK/bcpl.out"; exit 1; }
 # --- MARKER WITNESSES ---
 # OPEN STATE: the ctx-open marker carries the pane + item count.
-grep -q "^\[se] ctx open x=100 y=300 pane=tree items=5" "$WORK/bco.out" || { echo "FAIL: BC ctx-open marker missing"; exit 1; }
+grep -q "^\[se] ctx open x=100 y=300 pane=tree items=17" "$WORK/bco.out" || { echo "FAIL: BC ctx-open marker missing"; exit 1; }
 # ITEM ROUTING: the Delete item routes to SE_OP_REMOVE (save drops to nodes=0)
 # and undo restores nodes=1; the journal carries the removal entry.
 grep -q "saved path=.* nodes=0 props=0" "$WORK/bcr.out" || { echo "FAIL: BC routed-delete did not drop the doc"; exit 1; }
@@ -8667,7 +8669,7 @@ cmp "$WORK/runBcRefuse/BC_REF" "$WORK/runBcBase/BC_BASE" || { echo "FAIL: BC ref
 # PLAY-LOCK: mid-play open WORKS (the exemption) and the routed Delete item
 # refuses reason=playing through its OWN lock; the old btnright refusal form
 # is gone; the whole cycle is doc-neutral.
-grep -q "^\[se] ctx open x=100 y=300 pane=tree items=5" "$WORK/bcpl.out" || { echo "FAIL: BC mid-play ctx-open missing (exemption regressed?)"; exit 1; }
+grep -q "^\[se] ctx open x=100 y=300 pane=tree items=17" "$WORK/bcpl.out" || { echo "FAIL: BC mid-play ctx-open missing (exemption regressed?)"; exit 1; }
 grep -q "^\[se] refused op=remove reason=playing" "$WORK/bcpl.out" || { echo "FAIL: BC mid-play item refusal missing"; exit 1; }
 grep -q "op=btnright reason=playing" "$WORK/bcpl.out" && { echo "FAIL: BC play-lock run reached the old blanket btnright refusal"; exit 1; }
 cmp "$WORK/runBcPlaylock/BC_PLAY" "$WORK/runBcBase/BC_BASE" || { echo "FAIL: BC play cycle mutated the doc"; exit 1; }
@@ -8705,24 +8707,25 @@ disl = read_bmp(work + "/runBcDismissl/scene_editor.bmp")
 dise = read_bmp(work + "/runBcDismise/scene_editor.bmp")
 disr = read_bmp(work + "/runBcDismissr/scene_editor.bmp")
 refu = read_bmp(work + "/runBcRefuse/scene_editor.bmp")
-# OPEN: the menu box at the anchor (100,300), tree 5 items (part 56 appended
-# "Duplicate" at index 4 - rows 0..3 stable): w=67 (MEASURED:
-# uitext_width("Delete Subtree")+12), h=70 = 5*SE_MENU_ITEM_H. Containment:
-# every content diff falls inside [100,167)x[300,370); the top border row is
+# OPEN: the menu box at the anchor (100,300), tree 17 items (increment 5
+# appended the align/distribute items 5..16 - rows 0..4 stable): w=67 (MEASURED:
+# uitext_width("Delete Subtree")+12; the widest new label ties it), h=238 =
+# 17*SE_MENU_ITEM_H. Containment: every content diff falls inside
+# [100,167)x[300,538); the top border row is
 # complete; row 0 carries the accent (menu_sel=0; BGR file order: the kernel's
 # (60,90,160) reads (160,90,60)); the item glyphs paint (ink 235).
 nd = 0
 for y in range(y0, y1):
     for x in range(x0, x1):
         if px(base, x, y) != px(openm, x, y):
-            assert 100 <= x < 167 and 300 <= y < 370, "BC: content diff at (%d,%d) OUTSIDE the menu rect" % (x, y)
+            assert 100 <= x < 167 and 300 <= y < 538, "BC: content diff at (%d,%d) OUTSIDE the menu rect" % (x, y)
             nd += 1
 assert nd > 0, "BC: open painted NOTHING (ctx menu missing?)"
 for bx in range(100, 167):
     assert px(openm, bx, 300) == (90, 90, 90), "BC: ctx menu top border incomplete at x=%d" % bx
 acc = sum(1 for yy in range(301, 313) for xx in range(101, 166) if px(openm, xx, yy) == (160, 90, 60))
 assert acc > 200, "BC: ctx menu row-0 accent fill missing (%d px)" % acc
-ink = sum(1 for yy in range(300, 370) for xx in range(100, 167) if px(openm, xx, yy) == (235, 235, 235))
+ink = sum(1 for yy in range(300, 538) for xx in range(100, 167) if px(openm, xx, yy) == (235, 235, 235))
 assert ink > 100, "BC: ctx menu item glyphs missing (%d ink px)" % ink
 # DISMISS RESTORES BYTE-IDENTITY: left-outside / ESC / right-toggle each end
 # with the menu CLOSED - the content band equals the no-menu baseline exactly
@@ -8732,7 +8735,7 @@ assert band(base, y0, y1, x0, x1) == band(dise, y0, y1, x0, x1), "BC: ESC dismis
 assert band(base, y0, y1, x0, x1) == band(disr, y0, y1, x0, x1), "BC: right-toggle dismiss did not restore the content band"
 # REFUSALS OPEN NOTHING: the refusal run's content band equals the baseline.
 assert band(base, y0, y1, x0, x1) == band(refu, y0, y1, x0, x1), "BC: refusal run changed the content band (a menu opened?)"
-print("bc px ok (open menu contained in [100,167)x[300,370) with border+accent+glyphs; three dismiss paths restore byte-identity; refusals open nothing)")
+print("bc px ok (open menu contained in [100,167)x[300,538) with border+accent+glyphs; three dismiss paths restore byte-identity; refusals open nothing)")
 PYEOF
 BCP_RC=$?
 set -e
@@ -8748,9 +8751,10 @@ echo "scenario BC green (context menu: right-click opens menu-at-point with the 
 # pane by pane (the menu is a NAVIGATION surface over existing functionality;
 # every witness below is an act that already had a keyboard/click twin).
 # THE PER-PANE ITEM SETS (the core's se_ctx_* vocabulary, rationale in its
-# section header): tree 5 (Add Node/Rename/Delete/Delete Subtree/Duplicate -
-# the Edit menu's node-action subset + rename + the part-56 Duplicate append,
-# the Godot tree right-click shape);
+# section header): tree 17 (Add Node/Rename/Delete/Delete Subtree/Duplicate -
+# the Edit menu's node-action subset + rename + the part-56 Duplicate append +
+# the increment-5 align/distribute append items 5..16, the Godot tree
+# right-click shape);
 # props 1 (Edit Field - the numeric inline-field opener, 'p'/Tab keyboard
 # form; field targeting from the anchor row needs the loop-owned scroll
 # bridge and stays a follow-up); timeline 2 (Insert Key/Seek Home - the 'k'
@@ -8827,7 +8831,7 @@ for f in bdb bdrn bdpr bdtk bdsh; do
 done
 grep -q "^\[se] checks green" "$WORK/bdns.out" || { echo "FAIL: scenario BD bdns not green"; tail -5 "$WORK/bdns.out"; exit 1; }
 # --- MARKER WITNESSES ---
-grep -q "^\[se] ctx open x=100 y=300 pane=tree items=5" "$WORK/bdrn.out" || { echo "FAIL: BD tree ctx-open missing"; exit 1; }
+grep -q "^\[se] ctx open x=100 y=300 pane=tree items=17" "$WORK/bdrn.out" || { echo "FAIL: BD tree ctx-open missing"; exit 1; }
 grep -q "^\[se] edit open mode=rename node=0" "$WORK/bdrn.out" || { echo "FAIL: BD rename route missing"; exit 1; }
 cmp "$WORK/runBdRename/BD_REN" "$WORK/runBdBase/BD_BASE" || { echo "FAIL: BD rename-open mutated the doc (open is not a commit)"; exit 1; }
 grep -q "^\[se] ctx open x=400 y=150 pane=props items=1" "$WORK/bdpr.out" || { echo "FAIL: BD props ctx-open missing"; exit 1; }
@@ -15692,7 +15696,7 @@ echo "scenario CO green (latin-1 parity + percent re-attempt glyph witness: node
 #     pins sel=2 (the copy root - the se_add select-the-new-node convention).
 #   - CONVERGENCE (cp_key / cp_ctx, strict): the Ctrl+D injection (`key 100
 #     ctrl` through the REAL EV_KEY routing -> v.key binding -> act queue ->
-#     dispatch) and the ctx-menu CLICK route (right-press opens items=5, the
+#     dispatch) and the ctx-menu CLICK route (right-press opens items=17, the
 #     row-4 press routes the item through the shared se_menu_apply table) each
 #     save a document BYTE-IDENTICAL to the grammar run's - the three surfaces
 #     are ONE operation by construction.
@@ -15717,7 +15721,8 @@ echo "scenario CO green (latin-1 parity + percent re-attempt glyph witness: node
 #     explicit duplicate/Ctrl+D/ctx-item-4 trigger (no existing scenario
 #     carries one); the Ctrl+D arm is a distinct (key, mods) binding pair so
 #     the bare-'d' blend nudge keeps its exact behavior; BC/BD carry the
-#     INTENTIONAL vocabulary updates (items=5, the box one row taller) and
+#     INTENTIONAL vocabulary updates (items=17 since increment 5, the box
+#     twelve rows taller) and
 #     every other scenario's frames/docs stay byte-identical.
 #   - DETERMINISM: the cp_core rerun re-saves the document byte-identically
 #     AND the BMP byte-identically (the R166 same-script-rerun discipline;
@@ -15785,7 +15790,7 @@ grep -q "nodes=5 props=2 valid=true sel=2" "$WORK/cpc.out" || { echo "FAIL: scen
 # BYTE-IDENTICAL to the grammar run's (three surfaces, ONE operation).
 cmp "$WORK/runCpKey/CP_KEY" "$WORK/runCpCore/CP_CORE" || { echo "FAIL: scenario CP key-binding doc diverged from grammar"; exit 1; }
 cmp "$WORK/runCpCtx/CP_CTX" "$WORK/runCpCore/CP_CORE" || { echo "FAIL: scenario CP ctx-menu doc diverged from grammar"; exit 1; }
-grep -q "pane=tree items=5" "$WORK/cpx.out" || { echo "FAIL: scenario CP ctx-open items=5 marker missing"; exit 1; }
+grep -q "pane=tree items=17" "$WORK/cpx.out" || { echo "FAIL: scenario CP ctx-open items=5 marker missing"; exit 1; }
 # REFUSALS: unknown index refuses rc=1 (line 6), doc byte-identical; the
 # three parse-gate forms fail closed as badline (lines 7-9).
 grep -q "refused line=6 op=duplicate rc=1" "$WORK/cpr.out" || { echo "FAIL: scenario CP refuse marker missing"; exit 1; }
@@ -16452,3 +16457,195 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/cs_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK
 cmp "$WORK/CS_CORE.first" "$WORK/runCsCore/CS_CORE" || { echo "FAIL: scenario CS re-run saved a divergent document"; exit 1; }
 cmp "$WORK/runCsCore/scene_editor.bmp" "$WORK/runCsCore2/scene_editor.bmp" || { echo "FAIL: scenario CS BMP not deterministic across runs"; exit 1; }
 echo "scenario CS green (align/distribute children: the Godot align/distribute convention scoped to the sequential children variant - grammar 'alignchildren <axis> <policy>' (five policies first/min/max/center/average) and 'distributechildren <axis>' (stable-sort endpoint-fixed even spacing) operating on the SELECTED node's direct children via se_children + position-channel writes (no multi-select), ONE undoable snapshot step (undo byte-exact / redo byte-exact), selection frozen, position-only scope boundary (rotation/props/anim untouched), no-selection + <2-children + parse-gate refusals doc-untouched, mid-play reason=playing lock on BOTH ops, reparent+align mesh preview pixel witness (BMP base!=align, base deterministic), deterministic)"
+# ---------------------------------------------------------------
+# Scenario CT (editor-interactivity increment 5): ALIGN/DISTRIBUTE CHILDREN
+# INPUT SURFACES COMPLETE - the CONTEXT-MENU surface of the increment-4 ops.
+# R233 landed align/distribute children on the GRAMMAR surface only and
+# honestly deferred the keyboard + context-menu surfaces ("decide the
+# keyboard payload/UX ... then bind free keys via the exact-mods matcher +
+# act queue"). THIS increment completes the CONTEXT-MENU surface: the tree
+# right-click menu grows TWELVE appended items (rows 5..16 - the part-56
+# Duplicate append keeps rows 0..4 byte-stable): Align X/Y/Z x Min/Center/Max
+# (the Godot canonical directional trio mapped onto the min/center/max policy
+# words; first/average stay grammar-only) + Distribute X/Y/Z. Each item routes
+# through the shared se_menu_apply table to the EXISTING SE_OP_ALIGN_CHILDREN /
+# SE_OP_DISTRIBUTE_CHILDREN appliers with the (axis, policy) pair PACKED into
+# the act-queue scalar payload (axis * 8 + policy, max pack 20 << SE_ACT_MUL -
+# the PAN_END/wheel decode precedent); the drain decodes the pair back to words
+# so se_run_cmd's a/b slots carry the SAME shape the grammar parse produces.
+# THE KEYBOARD SURFACE STAYS DEFERRED (crisp spec in the report): Godot itself
+# uses toolbar/menu buttons for align/distribute (no keyboard convention to
+# converge on), and the remaining work (mode-state or inline-field UX + Msg
+# variants + binding-matrix arms + injection forms) is not cleanly bounded.
+# DESIGN DECISIONS: selection-gated at the menu EXACTLY like the Delete/
+# Duplicate family (no selection -> nothing pushes, the menu closes silently;
+# the applier keeps its own noselection refusal as the second layer); play-lock
+# rides the existing op membership (the menu OPEN stays exempt - pure
+# navigation - and the routed item refuses reason=playing downstream, the BC
+# playlock precedent); the widest new label ("Align X Center", 14 chars) ties
+# "Delete Subtree" in the monospace cell metric, so the menu WIDTH is unchanged
+# (67 px) and only the height grows (17 * 14 = 238 <= STATUS_Y - anchor: the
+# y=300 anchor never clamps).
+# WITNESSES:
+#   - CORE (ct_core, strict): seed Root/A(1)/B(6)/C(2) + select Root;
+#     `alignchildren x min` -> all three px=1.0; UNDO restores the seed
+#     BYTE-FOR-BYTE and REDO reproduces the aligned doc byte-for-byte (the
+#     SNAP history shape); the distribute grammar twin (ct_distg) moves the
+#     middle child to 3.5 ((6-1)/2 + 1) with the endpoints bit-exact.
+#   - CONVERGENCE (ct_ctx / ct_distc, strict): the ctx-menu CLICK route
+#     (right-press opens items=17, the item-5 press at y=377 routes "Align X
+#     Min"; the item-14 press at y=503 routes "Distribute X") each save a
+#     document BYTE-IDENTICAL to the grammar run's - the two surfaces are ONE
+#     operation by construction (the CP convergence idiom).
+#   - TALLER-BOX PAINT (ct_open, strict): the open run's content diffs vs the
+#     seed baseline fall inside [100,167)x[300,538) AND the NEW band
+#     y [370,538) carries ink - the twelve appended items really paint (BC
+#     pins the old five-row region; this pins the growth).
+#   - NO-SELECTION GATE (ct_nosel, non-strict): on an EMPTY document (nothing
+#     selected) the align-item click pushes NOTHING (the Duplicate family
+#     gate) - the doc stays empty, byte-identical to the bare-new baseline.
+#   - PLAY LOCK (ct_playlock, non-strict): mid-play the menu OPENS (the
+#     exemption) and the routed align item refuses reason=playing downstream;
+#     the whole cycle leaves the doc byte-identical.
+#   - TEETH (mutation targets, verified red-then-reverted): (1) drop the
+#     ops-52/53 decode branch in drain_acts -> ct_ctx fails (the act dispatches
+#     with empty words, refuses, doc diverges from grammar); (2) swap the
+#     MIN/CENTER code mapping in se_menu_apply -> ct_ctx's px=1.0 fragment pin
+#     fails (px becomes 3.5); (3) revert se_ctx_item_count(tree) to 5 -> the
+#     CT/BC ctx-open items=17 markers fail AND the item-5 click misses the box.
+#   - NEUTRALITY: additive by construction - the new items fire ONLY on an
+#     explicit ctx-menu trigger (no existing scenario carries one); BC/BD/CP
+#     carry the INTENTIONAL vocabulary updates (items=17, the box twelve rows
+#     taller, the BC containment band [300,538)) and every other scenario's
+#     frames/docs stay byte-identical.
+#   - DETERMINISM: the ct_core rerun re-saves the document byte-identically
+#     AND the BMP byte-identically (the R166 same-script-rerun discipline).
+# ---------------------------------------------------------------
+ct_seed() {
+    cat <<EOF
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+add B Root 6 0 0
+add C Root 2 0 0
+select 0
+EOF
+}
+{ ct_seed; echo "save @CT_SEED@"; } > "$WORK/ct_seed.script"
+{ ct_seed; echo "alignchildren x min"; echo "save @CT_CORE@"; echo "undo"; echo "save @CT_UNDO@"; echo "redo"; echo "save @CT_REDO@"; } > "$WORK/ct_core.script"
+{ ct_seed; echo "distributechildren x"; echo "save @CT_DG@"; } > "$WORK/ct_distg.script"
+# The ctx-menu convergence runs: the menu anchor (100,300), row pitch 14 -
+# item 5 ("Align X Min") spans y [370,384) -> click (120,377); item 14
+# ("Distribute X") spans y [496,510) -> click (120,503).
+{ ct_seed; echo "pointer 100 300 right"; echo "pointer 120 377 left"; echo "save @CT_CTX@"; } > "$WORK/ct_ctx.script"
+{ ct_seed; echo "pointer 100 300 right"; echo "pointer 120 503 left"; echo "save @CT_DC@"; } > "$WORK/ct_distc.script"
+{ ct_seed; echo "pointer 100 300 right"; echo "save @CT_OPEN@"; } > "$WORK/ct_open.script"
+# The no-selection gate run is NON-STRICT (the bd_nosel idiom): the gate is
+# the witness; strict mode would fail the silent-close shape by design.
+cat > "$WORK/ct_nosel.script" <<EOF
+new
+pointer 100 300 right
+pointer 120 377 left
+save @CT_NS@
+EOF
+{ echo "new"; echo "save @CT_NSBASE@"; } > "$WORK/ct_nsbase.script"
+# The play-lock run is NON-STRICT (the J/BC idiom): the refusal IS the witness.
+{ ct_seed; echo "play"; echo "pointer 100 300 right"; echo "pointer 120 377 left"; echo "stop"; echo "save @CT_PL@"; } > "$WORK/ct_playlock.script"
+# Placeholder substitution (@-delimited tokens are collision-free by
+# construction - no ordering concern). macOS `sed -i ''` with the GNU fallback.
+CT_SED="s|@CT_SEED@|$WORK/runCtSeed/CT_SEED|g; s|@CT_CORE@|$WORK/runCtCore/CT_CORE|g; s|@CT_UNDO@|$WORK/runCtCore/CT_UNDO|g; s|@CT_REDO@|$WORK/runCtCore/CT_REDO|g; s|@CT_DG@|$WORK/runCtDistg/CT_DG|g; s|@CT_CTX@|$WORK/runCtCtx/CT_CTX|g; s|@CT_DC@|$WORK/runCtDistc/CT_DC|g; s|@CT_OPEN@|$WORK/runCtOpen/CT_OPEN|g; s|@CT_NS@|$WORK/runCtNoSel/CT_NS|g; s|@CT_NSBASE@|$WORK/runCtNsBase/CT_NSBASE|g; s|@CT_PL@|$WORK/runCtPlaylock/CT_PL|g"
+for f in ct_seed ct_core ct_distg ct_ctx ct_distc ct_open ct_nosel ct_nsbase ct_playlock; do
+    sed -i '' "$CT_SED" "$WORK/$f.script" 2>/dev/null || sed -i "$CT_SED" "$WORK/$f.script"
+done
+# All run dirs pre-created (the CK idiom): a missing OUT dir makes the app's
+# BMP dump fail with IoError under set -e (silent abort).
+mkdir -p "$WORK/runCtSeed" "$WORK/runCtCore" "$WORK/runCtCore2" "$WORK/runCtDistg" "$WORK/runCtCtx" "$WORK/runCtDistc" "$WORK/runCtOpen" "$WORK/runCtNoSel" "$WORK/runCtNsBase" "$WORK/runCtPlaylock"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ct_seed.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCtSeed" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cts.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ct_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCtCore" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ctc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ct_distg.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCtDistg" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ctd.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ct_ctx.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCtCtx" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ctx1.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ct_distc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCtDistc" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ctdc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ct_open.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCtOpen" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/cto.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ct_nosel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCtNoSel" "$APP" > "$WORK/ctns.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ct_nsbase.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCtNsBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ctnsb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ct_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCtPlaylock" "$APP" > "$WORK/ctpl.out" 2>&1
+for f in cts ctc ctd ctx1 ctdc cto ctnsb; do
+    grep -q "^\[se\] checks green" "$WORK/$f.out" || { echo "FAIL: scenario CT $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se\] checks green" "$WORK/ctns.out" || { echo "FAIL: scenario CT ctns not green"; tail -5 "$WORK/ctns.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/ctpl.out" || { echo "FAIL: scenario CT ctpl not green"; tail -5 "$WORK/ctpl.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# CORE: 12 ok lines (new + 3 adds + select + align + save + undo + save + redo
+# + save); the final marker pins sel=0 (Root survives the undo/redo clamp).
+OKN=$(grep -c "^\[se\] ok line=" "$WORK/ctc.out")
+[ "$OKN" = "12" ] || { echo "FAIL: scenario CT ct_core expected 12 ok lines, got $OKN"; exit 1; }
+grep -q "nodes=4 props=0 valid=true sel=0" "$WORK/ctc.out" || { echo "FAIL: scenario CT core final marker missing (sel=0?)"; exit 1; }
+# Align min: A/B/C all px=1.0 (min of [1,6,2]); Root stays px=0.0.
+ALN=$(grep -o '"px":1.0' "$WORK/runCtCore/CT_CORE" | wc -l | tr -d ' ')
+[ "$ALN" = "3" ] || { echo "FAIL: scenario CT align min expected 3 px=1.0, got $ALN"; exit 1; }
+# Undo restores the pre-doc byte-for-byte; redo reproduces the aligned doc.
+cmp "$WORK/runCtCore/CT_UNDO" "$WORK/runCtSeed/CT_SEED" || { echo "FAIL: scenario CT undo did not restore byte-exactly"; exit 1; }
+cmp "$WORK/runCtCore/CT_REDO" "$WORK/runCtCore/CT_CORE" || { echo "FAIL: scenario CT redo did not reproduce byte-exactly"; exit 1; }
+# DISTRIBUTE grammar: sorted A(1) C(2) B(6) -> endpoints A=1.0/B=6.0 EXACT,
+# middle C->3.5 ((6-1)*1/2 + 1). The moved middle is the witness.
+DIS=$(grep -o '"px":3.5' "$WORK/runCtDistg/CT_DG" | wc -l | tr -d ' ')
+[ "$DIS" = "1" ] || { echo "FAIL: scenario CT distribute expected 1 px=3.5, got $DIS"; exit 1; }
+# CONVERGENCE: the ctx-menu clicks save documents BYTE-IDENTICAL to the grammar
+# runs (two surfaces, ONE operation).
+cmp "$WORK/runCtCtx/CT_CTX" "$WORK/runCtCore/CT_CORE" || { echo "FAIL: scenario CT ctx-align doc diverged from grammar"; exit 1; }
+cmp "$WORK/runCtDistc/CT_DC" "$WORK/runCtDistg/CT_DG" || { echo "FAIL: scenario CT ctx-distribute doc diverged from grammar"; exit 1; }
+grep -q "^\[se\] ctx open x=100 y=300 pane=tree items=17" "$WORK/ctx1.out" || { echo "FAIL: scenario CT ctx-open items=17 marker missing"; exit 1; }
+# NO-SELECTION GATE: the empty doc stays empty (the gate pushed nothing).
+cmp "$WORK/runCtNoSel/CT_NS" "$WORK/runCtNsBase/CT_NSBASE" || { echo "FAIL: scenario CT no-selection gate mutated the doc"; exit 1; }
+# PLAY LOCK: mid-play open WORKS (the exemption) and the routed align item
+# refuses reason=playing downstream; doc-neutral cycle.
+grep -q "^\[se\] ctx open x=100 y=300 pane=tree items=17" "$WORK/ctpl.out" || { echo "FAIL: scenario CT mid-play ctx-open missing (exemption regressed?)"; exit 1; }
+grep -q "^\[se\] refused op=alignchildren reason=playing" "$WORK/ctpl.out" || { echo "FAIL: scenario CT mid-play item refusal missing"; exit 1; }
+cmp "$WORK/runCtPlaylock/CT_PL" "$WORK/runCtSeed/CT_SEED" || { echo "FAIL: scenario CT play cycle mutated the doc"; exit 1; }
+# --- PIXEL WITNESS (ct_open: the taller box paints the appended items) ---
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+CONTENT = (0, 588, 0, 960)
+y0, y1, x0, x1 = CONTENT
+base = read_bmp(work + "/runCtSeed/scene_editor.bmp")
+openm = read_bmp(work + "/runCtOpen/scene_editor.bmp")
+# CONTAINMENT: every content diff falls inside the grown menu rect
+# [100,167)x[300,538) (w=67 unchanged - the widest new label ties "Delete
+# Subtree"; h=238 = 17*SE_MENU_ITEM_H).
+nd = 0
+for y in range(y0, y1):
+    for x in range(x0, x1):
+        if px(base, x, y) != px(openm, x, y):
+            assert 100 <= x < 167 and 300 <= y < 538, "CT: content diff at (%d,%d) OUTSIDE the menu rect" % (x, y)
+            nd += 1
+assert nd > 0, "CT: open painted NOTHING (ctx menu missing?)"
+# NEW-BAND INK: the twelve appended items (rows 5..16, y [370,538)) really
+# paint glyphs - BC pins the old five-row region; this pins the GROWTH (the
+# glyph ink threshold: one 3x5 glyph row paints >= 1 px per char column).
+ink_new = sum(1 for yy in range(370, 538) for xx in range(100, 167) if px(openm, xx, yy) == (235, 235, 235))
+assert ink_new > 100, "CT: appended-item band painted no ink (%d px - the growth witness dead?)" % ink_new
+print("ct px ok (open menu contained in [100,167)x[300,538); appended-item band y[370,538) carries %d ink px)" % ink_new)
+PYEOF
+CTP_RC=$?
+set -e
+[ "$CTP_RC" = "0" ] || { echo "FAIL: scenario CT pixel probe"; exit 1; }
+# DETERMINISM: the ct_core rerun re-saves the document byte-identically AND the
+# BMP byte-identically (the R166 same-script-rerun discipline).
+cp "$WORK/runCtCore/CT_CORE" "$WORK/CT_CORE.first"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ct_core.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runCtCore2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ctc2.out" 2>&1
+cmp "$WORK/CT_CORE.first" "$WORK/runCtCore/CT_CORE" || { echo "FAIL: scenario CT re-run saved a divergent document"; exit 1; }
+cmp "$WORK/runCtCore/scene_editor.bmp" "$WORK/runCtCore2/scene_editor.bmp" || { echo "FAIL: scenario CT BMP not deterministic across runs"; exit 1; }
+echo "scenario CT green (align/distribute children input surfaces complete: the tree ctx-menu appended items 5..16 - Align X/Y/Z x Min/Center/Max + Distribute X/Y/Z - routing through the shared se_menu_apply table to the EXISTING SE_OP_ALIGN_CHILDREN/SE_OP_DISTRIBUTE_CHILDREN appliers with the (axis, policy) pair packed into the act-queue scalar payload (axis*8+policy, the PAN_END decode precedent) and decoded back to words at the drain, ctx-click convergence byte-identical to the grammar on BOTH ops, taller-box paint witness (appended band y[370,538) ink), selection gate silent-close (Duplicate family shape), mid-play reason=playing lock on the routed item, ONE undoable snapshot step (undo byte-exact / redo byte-exact), deterministic)"

@@ -10034,7 +10034,7 @@ test "scene-editor: se_ctx_item_count pins the per-pane item shapes" {
     // vocabulary (its pointer action is raycast picking - the open refuses
     // fail-closed upstream), and the no-pane sentinel + unknown panes fail
     // closed to 0 (an empty context menu never shows).
-    assert se_ctx_item_count(SE_PANE_TREE) == 5u64
+    assert se_ctx_item_count(SE_PANE_TREE) == 17u64
     assert se_ctx_item_count(SE_PANE_PROPS) == 1u64
     assert se_ctx_item_count(SE_PANE_TIMELINE) == 2u64
     assert se_ctx_item_count(SE_PANE_PREVIEW) == 0u64
@@ -10052,7 +10052,21 @@ test "scene-editor: se_ctx_item labels are element-wise pinned and fail closed" 
     assert se_ctx_item(SE_PANE_TREE, 3u64) == "Delete Subtree"
     // Part 56 append: the Duplicate item (rows 0..3 stay byte-stable).
     assert se_ctx_item(SE_PANE_TREE, 4u64) == "Duplicate"
-    assert se_ctx_item(SE_PANE_TREE, 5u64) == ""
+    // Increment-5 append pins (items 5..16 - the align/distribute children
+    // vocabulary; rows 0..4 stay byte-stable).
+    assert se_ctx_item(SE_PANE_TREE, 5u64) == "Align X Min"
+    assert se_ctx_item(SE_PANE_TREE, 6u64) == "Align X Center"
+    assert se_ctx_item(SE_PANE_TREE, 7u64) == "Align X Max"
+    assert se_ctx_item(SE_PANE_TREE, 8u64) == "Align Y Min"
+    assert se_ctx_item(SE_PANE_TREE, 9u64) == "Align Y Center"
+    assert se_ctx_item(SE_PANE_TREE, 10u64) == "Align Y Max"
+    assert se_ctx_item(SE_PANE_TREE, 11u64) == "Align Z Min"
+    assert se_ctx_item(SE_PANE_TREE, 12u64) == "Align Z Center"
+    assert se_ctx_item(SE_PANE_TREE, 13u64) == "Align Z Max"
+    assert se_ctx_item(SE_PANE_TREE, 14u64) == "Distribute X"
+    assert se_ctx_item(SE_PANE_TREE, 15u64) == "Distribute Y"
+    assert se_ctx_item(SE_PANE_TREE, 16u64) == "Distribute Z"
+    assert se_ctx_item(SE_PANE_TREE, 17u64) == ""
     assert se_ctx_item(SE_PANE_PROPS, 0u64) == "Edit Field"
     assert se_ctx_item(SE_PANE_PROPS, 1u64) == ""
     assert se_ctx_item(SE_PANE_TIMELINE, 0u64) == "Insert Key"
@@ -10092,7 +10106,7 @@ test "scene-editor: se_ctx_w/se_ctx_h restate the popmenu sizing formulas" {
     // count*SE_MENU_ITEM_H tall; the getters restate BOTH formulas (the
     // hit-test-matches-the-paint discipline), checked element-wise over every
     // item - never a folded aggregate.
-    assert se_ctx_h(SE_PANE_TREE) == 5u64 * SE_MENU_ITEM_H // part 56: 5 * 14 = 70
+    assert se_ctx_h(SE_PANE_TREE) == 17u64 * SE_MENU_ITEM_H // increment 5: 17 * 14 = 238
     assert se_ctx_h(SE_PANE_PROPS) == 1u64 * SE_MENU_ITEM_H
     assert se_ctx_h(SE_PANE_TIMELINE) == 2u64 * SE_MENU_ITEM_H
     assert se_ctx_h(SE_PANE_PREVIEW) == 0u64
@@ -10192,9 +10206,10 @@ test "scene-editor: se_ctx_clamp_x/y keep the menu box inside the bounds" {
     assert cx + w <= 960u64
     assert cy + h <= 584u64
     // And the item geometry at the clamped anchor resolves the edge rows
-    // (the LAST row is the part-56 Duplicate append - the box grew one row).
+    // (the LAST row is the increment-5 Distribute Z append - items 5..16 grew
+    // the box twelve rows past the part-56 Duplicate).
     assert se_ctx_item_at(SE_PANE_TREE, cx, cy, cx, cy) == 0i64
-    assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h - 1u64, cx, cy) == 4i64
+    assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h - 1u64, cx, cy) == 16i64
     assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h, cx, cy) == -1i64
 }
 
@@ -11838,6 +11853,73 @@ test "scene-editor: align/distribute refusal forms - no-selection, <2 children, 
     let okd = se_parse_command("distributechildren y")
     assert okd.is_some()
     assert se_save_text(s) == base
+}
+
+test "scene-editor: align act-payload pack/unpack round trips + word maps fail closed" {
+    // Increment-5 vocabulary: the ctx-menu items ride the packed act queue with
+    // the (axis, policy) pair encoded (axis * 8 + policy); the drain decodes
+    // the codes back to words through these maps. Pin every valid pair's
+    // round trip element-wise, the slot bound, and the fail-closed forms.
+    assert SE_ALIGN_PACK_MUL == 8u64
+    assert SE_ALIGN_AXIS_X == 0u64 && SE_ALIGN_AXIS_Y == 1u64 && SE_ALIGN_AXIS_Z == 2u64
+    assert SE_ALIGN_POL_FIRST == 0u64 && SE_ALIGN_POL_MIN == 1u64 && SE_ALIGN_POL_MAX == 2u64
+    assert SE_ALIGN_POL_CENTER == 3u64 && SE_ALIGN_POL_AVERAGE == 4u64
+    // Every valid (axis, policy) pair round trips; the max pack stays far below
+    // the act-queue payload slot (SE_ACT_MUL = 1_000_000 app-side).
+    let axw = Vec.new<str>()
+    axw.push("x".clone())
+    axw.push("y".clone())
+    axw.push("z".clone())
+    let polw = Vec.new<str>()
+    polw.push("first".clone())
+    polw.push("min".clone())
+    polw.push("max".clone())
+    polw.push("center".clone())
+    polw.push("average".clone())
+    let ai = 0u64
+    while ai < 3u64 {
+        let pi = 0u64
+        while pi < 5u64 {
+            let pay = se_align_pack(ai, pi)
+            assert pay <= 20u64 // 2 * 8 + 4 - the documented maximum
+            assert se_align_pack_axis(pay) == ai
+            assert se_align_pack_policy(pay) == pi
+            assert se_align_axis_word(se_align_pack_axis(pay)) == axw[ai]
+            assert se_align_policy_word(se_align_pack_policy(pay)) == polw[pi]
+            pi = pi + 1u64
+        }
+        ai = ai + 1u64
+    }
+    // The word maps fail closed on unknown codes (the applier-door second
+    // layer refuses the empty word).
+    assert se_align_axis_word(3u64) == ""
+    assert se_align_axis_word(99u64) == ""
+    assert se_align_policy_word(5u64) == ""
+    assert se_align_policy_word(99u64) == ""
+    // CONVERGENCE SHAPE: a packed payload decoded through the word maps feeds
+    // the applier the SAME result as the grammar's raw words (the menu item
+    // and the grammar command are ONE operation by construction).
+    let s1 = se_new()
+    assert se_add(mut s1, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s1, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s1, "B".clone(), "Root".clone(), 6.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s1, 0u64)
+    // Menu item 5 ("Align X Min") packs as axis 0 * 8 + policy 1 = 1.
+    let pay = se_align_pack(SE_ALIGN_AXIS_X, SE_ALIGN_POL_MIN)
+    assert pay == 1u64
+    assert se_align_children(mut s1, se_align_axis_word(se_align_pack_axis(pay)), se_align_policy_word(se_align_pack_policy(pay)))
+    let s2 = se_new()
+    assert se_add(mut s2, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "B".clone(), "Root".clone(), 6.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s2, 0u64)
+    assert se_align_children(mut s2, "x".clone(), "min".clone())
+    assert se_save_text(s1) == se_save_text(s2)
+    // A garbage payload decodes to empty words and the applier refuses
+    // fail-closed (the second-layer gate - doc untouched).
+    let base = se_save_text(s1)
+    assert !se_align_children(mut s1, se_align_axis_word(7u64), se_align_policy_word(9u64))
+    assert se_save_text(s1) == base
 }
 
 test "scene-editor: align/distribute undo/redo byte-exact round trip + determinism" {

@@ -5820,6 +5820,32 @@ fn se_menu_apply(mut s: State, menu: u64, item: u64) {
             // shape as the Delete items (no selection -> nothing pushes, the
             // menu closes silently).
             else if item == 4u64 { if s.sel != niubee.runtime.SE_NO_SEL { st_push_act(mut s, niubee.runtime.SE_OP_DUPLICATE, s.sel) } }
+            // Increment-5 append (items 5..16 - NEVER an insert: rows 0..4 keep
+            // their routing indices): the align/distribute children items route
+            // to SE_OP_ALIGN_CHILDREN / SE_OP_DISTRIBUTE_CHILDREN with the
+            // (axis, policy) pair PACKED into the payload (axis * 8 + policy -
+            // the drain decodes it back to words; the PAN_END payload precedent).
+            // The menu exposes the canonical directional trio per axis
+            // (Min/Center/Max -> the min/center/max policy codes; first/average
+            // stay grammar-only) plus distribute per axis. Selection-gated
+            // EXACTLY like the Delete/Duplicate items above (no selection ->
+            // nothing pushes, the menu closes silently; the applier keeps its
+            // own noselection refusal as the second layer for the grammar/act
+            // paths - the CS witness).
+            else if item >= 5u64 && item <= 16u64 {
+                if s.sel != niubee.runtime.SE_NO_SEL {
+                    if item <= 13u64 {
+                        let slot = item - 5u64
+                        let axc = slot / 3u64
+                        let pc = slot % 3u64
+                        // Menu order Min/Center/Max -> policy codes 1/3/2.
+                        let pcode = if pc == 0u64 { niubee.runtime.SE_ALIGN_POL_MIN } else { if pc == 1u64 { niubee.runtime.SE_ALIGN_POL_CENTER } else { niubee.runtime.SE_ALIGN_POL_MAX } }
+                        st_push_act(mut s, niubee.runtime.SE_OP_ALIGN_CHILDREN, niubee.runtime.se_align_pack(axc, pcode))
+                    } else {
+                        st_push_act(mut s, niubee.runtime.SE_OP_DISTRIBUTE_CHILDREN, niubee.runtime.se_align_pack(item - 14u64, niubee.runtime.SE_ALIGN_POL_FIRST))
+                    }
+                }
+            }
         } else if pane == niubee.runtime.SE_PANE_PROPS {
             if item == 0u64 { st_push_act(mut s, SE_APP_EDIT_OPEN_NUM, 0u64) }
         } else if pane == niubee.runtime.SE_PANE_TIMELINE {
@@ -6372,7 +6398,23 @@ fn drain_acts(mut sess: niubee.runtime.EditorSession, mut meshes: Vec<niubee.run
             let sgn = if apay % 2u64 == 1u64 { 0.0f32 - 1.0f32 } else { 1.0f32 }
             anum = sgn * (apay / 2u64).to_f32() / 16.0f32
         }
-        let acmd = niubee.runtime.SeCommand { op: aop, a: "".clone(), b: "".clone(), num: anum, py: apy, pz: 0.0f32 }
+        // Align/distribute act decode (editor-interactivity increment 5): the
+        // ctx-menu items ride the packed FIFO with the (axis, policy) pair
+        // ENCODED into the scalar payload slot (axis * 8 + policy - max pack
+        // 20 << SE_ACT_MUL; the PAN_END/wheel decode precedent); decode back
+        // to the axis/policy WORDS here so se_run_cmd's a/b slots carry the
+        // SAME shape the grammar parse produces. An out-of-range code decodes
+        // to "" and the applier refuses fail-closed (its own second-layer
+        // gate - the se_align_axis_key / se_align_policy_ok contract).
+        let awa = "".clone()
+        let awb = "".clone()
+        if aop == niubee.runtime.SE_OP_ALIGN_CHILDREN || aop == niubee.runtime.SE_OP_DISTRIBUTE_CHILDREN {
+            awa = niubee.runtime.se_align_axis_word(niubee.runtime.se_align_pack_axis(apay))
+            if aop == niubee.runtime.SE_OP_ALIGN_CHILDREN {
+                awb = niubee.runtime.se_align_policy_word(niubee.runtime.se_align_pack_policy(apay))
+            }
+        }
+        let acmd = niubee.runtime.SeCommand { op: aop, a: awa, b: awb, num: anum, py: apy, pz: 0.0f32 }
         let rc = se_run_cmd(mut sess, acmd, mut meshes, mut eui)?
         // Quit grammar (Arc D deepening part 3): SE_RC_QUIT ends the drain
         // exactly like ESC/cmds.quit() does; remaining queued actions drop

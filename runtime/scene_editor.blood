@@ -2876,6 +2876,74 @@ pub fn se_distribute_children(mut s: EditorSession, move axis: str) -> bool {
     return true
 }
 
+// ------------------------------------- Align/distribute act payload ---
+//
+// Editor-interactivity increment 5: the CONTEXT-MENU input surface for the
+// increment-4 align/distribute children ops. The packed act queue carries ONE
+// scalar payload (op * SE_ACT_MUL + pay), so the (axis, policy) pair rides
+// ENCODED: axis code * 8 + policy code (axis 0..2 = x/y/z, policy 0..4 =
+// first/min/max/center/average - the max pack 2 * 8 + 4 = 20 stays FAR below
+// the SE_ACT_MUL = 1_000_000 slot bound). The app's drain decodes the pair
+// back to words through se_align_axis_word / se_align_policy_word below (the
+// PAN_END / wheel decode precedent - ONE decode site per payload family), so
+// se_run_cmd's a/b slots carry the SAME shape the grammar parse produces and
+// the applier's own fail-closed gates stay the second layer. Pure.
+
+/// Axis codes for the act-payload packing (the x/y/z order the menu items and
+/// the drain decode share). Pure.
+pub const SE_ALIGN_AXIS_X: u64 = 0u64
+pub const SE_ALIGN_AXIS_Y: u64 = 1u64
+pub const SE_ALIGN_AXIS_Z: u64 = 2u64
+
+/// Policy codes for the act-payload packing (the five-policy vocabulary order:
+/// first/min/max/center/average - the grammar's documented order). Pure.
+pub const SE_ALIGN_POL_FIRST: u64 = 0u64
+pub const SE_ALIGN_POL_MIN: u64 = 1u64
+pub const SE_ALIGN_POL_MAX: u64 = 2u64
+pub const SE_ALIGN_POL_CENTER: u64 = 3u64
+pub const SE_ALIGN_POL_AVERAGE: u64 = 4u64
+
+/// Pack factor: the policy codes fit the low bits (max 4 < 8); the axis rides
+/// the high bits. Max pack = 2 * 8 + 4 = 20 << SE_ACT_MUL. Pure.
+pub const SE_ALIGN_PACK_MUL: u64 = 8u64
+
+/// Pack an (axis code, policy code) pair into ONE act-queue payload scalar.
+/// Out-of-range codes pass through unmasked (the caller's contract: the menu
+/// only ever passes valid codes, and the decode fails closed on garbage). Pure.
+pub fn se_align_pack(axis: u64, policy: u64) -> u64 {
+    return axis * SE_ALIGN_PACK_MUL + policy
+}
+
+/// Decode the axis code of a packed payload (the high bits). Pure.
+pub fn se_align_pack_axis(pay: u64) -> u64 {
+    return pay / SE_ALIGN_PACK_MUL
+}
+
+/// Decode the policy code of a packed payload (the low bits). Pure.
+pub fn se_align_pack_policy(pay: u64) -> u64 {
+    return pay % SE_ALIGN_PACK_MUL
+}
+
+/// Axis code -> axis word ("x"/"y"/"z"); unknown codes fail closed to "" (the
+/// applier-door second layer refuses the empty word - se_align_axis_key). Pure.
+pub fn se_align_axis_word(code: u64) -> str {
+    if code == SE_ALIGN_AXIS_X { return "x".clone() }
+    if code == SE_ALIGN_AXIS_Y { return "y".clone() }
+    if code == SE_ALIGN_AXIS_Z { return "z".clone() }
+    return "".clone()
+}
+
+/// Policy code -> policy word (the five-policy vocabulary order); unknown codes
+/// fail closed to "" (the applier-door second layer refuses via se_align_policy_ok). Pure.
+pub fn se_align_policy_word(code: u64) -> str {
+    if code == SE_ALIGN_POL_FIRST { return "first".clone() }
+    if code == SE_ALIGN_POL_MIN { return "min".clone() }
+    if code == SE_ALIGN_POL_MAX { return "max".clone() }
+    if code == SE_ALIGN_POL_CENTER { return "center".clone() }
+    if code == SE_ALIGN_POL_AVERAGE { return "average".clone() }
+    return "".clone()
+}
+
 /// Select a node by index; refused out of range.
 pub fn se_select(mut s: EditorSession, idx: u64) -> bool {
     if idx >= s.doc.nodes.len() { return false }
@@ -5477,10 +5545,12 @@ pub const SE_MENU_CTX: u64 = 3u64
 /// refuses upstream on a zero count - an empty context menu never shows).
 /// Pure.
 pub fn se_ctx_item_count(pane: u64) -> u64 {
-    // Tree carries FIVE items since Arc D deepening part 56 (the Duplicate
-    // append keeps rows 0..3 stable - every pre-part-56 routing index and
-    // pixel probe stays put; the box just grows one row taller).
-    if pane == SE_PANE_TREE { return 5u64 }
+    // Tree carries SEVENTEEN items since editor-interactivity increment 5 (the
+    // align/distribute append keeps rows 0..4 stable - every pre-increment-5
+    // routing index and pixel probe stays put; the box grows twelve rows
+    // taller). Part 56 appended item 4 ("Duplicate"); increment 5 appends
+    // items 5..16 (Align X/Y/Z x Min/Center/Max + Distribute X/Y/Z).
+    if pane == SE_PANE_TREE { return 17u64 }
     if pane == SE_PANE_PROPS { return 1u64 }
     if pane == SE_PANE_TIMELINE { return 2u64 }
     return 0u64
@@ -5498,6 +5568,30 @@ pub fn se_ctx_item(pane: u64, k: u64) -> str {
         // byte-stable): the Godot tree right-click duplicate convention,
         // routing to SE_OP_DUPLICATE through the shared se_menu_apply table.
         if k == 4u64 { return "Duplicate".clone() }
+        // Increment-5 append (items 5..16 - NEVER an insert: rows 0..4 keep
+        // their routing indices, the CP/BC/BD probes stay put): the Godot
+        // align/distribute convention on the tree right-click - the canonical
+        // directional trio per axis (Min/Center/Max <- the min/center/max
+        // policies; first/average stay grammar-only) plus distribute per axis.
+        // Each routes to SE_OP_ALIGN_CHILDREN / SE_OP_DISTRIBUTE_CHILDREN
+        // through the shared se_menu_apply table with the (axis, policy) pair
+        // PACKED into the act payload (se_align_pack; the drain decodes it
+        // back to words - the PAN_END payload precedent). The widest label
+        // ("Align X Center", 14 chars) ties "Delete Subtree" in the monospace
+        // cell metric, so the menu WIDTH is unchanged (uitext_width is
+        // length-linear); only the height grows (17 * SE_MENU_ITEM_H).
+        if k == 5u64 { return "Align X Min".clone() }
+        if k == 6u64 { return "Align X Center".clone() }
+        if k == 7u64 { return "Align X Max".clone() }
+        if k == 8u64 { return "Align Y Min".clone() }
+        if k == 9u64 { return "Align Y Center".clone() }
+        if k == 10u64 { return "Align Y Max".clone() }
+        if k == 11u64 { return "Align Z Min".clone() }
+        if k == 12u64 { return "Align Z Center".clone() }
+        if k == 13u64 { return "Align Z Max".clone() }
+        if k == 14u64 { return "Distribute X".clone() }
+        if k == 15u64 { return "Distribute Y".clone() }
+        if k == 16u64 { return "Distribute Z".clone() }
         return "".clone()
     }
     if pane == SE_PANE_PROPS {
