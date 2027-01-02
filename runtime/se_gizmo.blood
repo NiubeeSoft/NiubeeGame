@@ -1,0 +1,172 @@
+namespace niubee.runtime
+
+// ============================================================================
+// R245 gizmos/multi-select arc - WAVE 0: the PURE gizmo math foundation +
+// the combined translate applier (docs/design-spec-gizmos-multiselect-r245.md
+// §5.1/§9). This module is the de-risking layer the arc's editor-file waves
+// (W1 mode-gated paint, W2 translate drag) consume: EVERY piece of new math
+// lands here, pure and oracle-proven headlessly, BEFORE any main.blood /
+// render.blood edit touches the critical editor files (the D7 pure-math-first
+// staging decision; the R237 probe-wave precedent).
+//
+// CONTENTS:
+//   - se_translate_node: the combined position-write applier - px/py/pz +=
+//     delta with ONE snapshot per call (the se_snap_to_grid skeleton verbatim:
+//     capacity guard BEFORE any mutation, clone-pre, write, ONE se_snap,
+//     rollback-on-record-failure, dirty). The KEY-drag commit precedent
+//     demands ONE snapshot per GESTURE (not per field), so the gizmo's END
+//     commit rides this single applier instead of three se_set_field calls.
+//   - se_gizmo_axis: the world axis direction of a node transform = the
+//     normalized BASIS COLUMN (the Godot Transform3D shape; the basis columns
+//     ARE the images of the axes - transform.blood's header). Degenerate
+//     columns (zero scale) fail safe to the zero vector.
+//   - se_gizmo_plane_point: the ray/plane intersection the gizmo drag maps
+//     pointer pixels onto (the camera-parallel plane through the node origin -
+//     the spec §5.2 data flow). NO ray-plane helper existed repo-wide before
+//     this module (collide3d carries ray3_aabb/ray3_tri/ray3_mesh only); the
+//     fail-closed gates are the parallel-ray epsilon and the behind-ray t.
+//   - se_gizmo_handle_hit: the screen-space handle hit-test (nearest handle
+//     center within an integer-pixel radius; squared-distance comparison -
+//     NO sqrt, deterministic by construction; exact ties resolve to the
+//     LOWEST handle index; -1 fail-closed on a miss).
+//   - se_gizmo_axis_delta: the axis-constrained world delta - the pointer's
+//     world motion projected onto the grabbed axis (the Godot translate-
+//     gizmo convention: grab an axis arrow, motion constrains to that axis).
+//
+// THE LOCAL-DELTA CAVEAT (the spec §10 caveat 2, documented here too): the
+// applier writes LOCAL px/py/pz. Under a rotated parent an axis-constrained
+// LOCAL delta is NOT a world-axis motion (the world axis = parent_world *
+// local axis). Root-only scenes - every current scenario - are unaffected
+// bit-exactly; the world-delta refinement is a banked wave-2+ UX decision
+// (D8), not silently solved here.
+//
+// PURE Blood: zero deps beyond the core 3D math (math3d/transform) + the
+// editor session primitives (scene_editor.blood - same package, the private
+// se_write_field/se_snap seam is visible cross-file within niubee.runtime,
+// probe-verified this round). No host symbols, no clock, no RNG, no Fs:
+// deterministic by construction, wasip1-friendly, unit-testable without a
+// window (the se_import_bind/se_hierarchy module discipline). Fail-closed
+// throughout: unknown indices, degenerate bases, parallel rays and missed
+// handles all refuse deterministically, never guess.
+// ============================================================================
+
+/// Gizmo axis codes (the Basis column order x/y/z - transform.blood stores
+/// the images of the three axes as the basis COLUMNS). Pure.
+pub const SE_GIZMO_AXIS_X: u64 = 0u64
+pub const SE_GIZMO_AXIS_Y: u64 = 1u64
+pub const SE_GIZMO_AXIS_Z: u64 = 2u64
+
+/// Ray/plane intersection epsilon: |dot(rd, n)| below this refuses as
+/// parallel (fail-closed - a near-parallel ray would produce an unbounded t
+/// and a meaningless point). Sized like the collision kernel's |det| gate
+/// (ray3_tri's 1e-8 class). Pure.
+const SE_GIZMO_PLANE_EPS: f32 = 1.0e-8f32
+
+/// The combined position-translation applier (the gizmo END-commit primitive,
+/// D5/D7): reads the node's CURRENT px/py/pz, adds the delta, writes all
+/// three through se_write_field with ONE snapshot (the se_snap_to_grid
+/// skeleton verbatim - capacity guard BEFORE any mutation so no rollback path
+/// is needed for the guard, clone-pre, write, ONE se_snap, doc restore on
+/// record failure, dirty flag). Refusals (documented, the family's exact
+/// bool semantics): out-of-range idx; history at capacity; a non-finite
+/// computed target (the NaN/inf fail-closed gate - `t - t == 0` is false for
+/// BOTH NaN and +/-inf, one idiom covering both; the refusal leaves the doc
+/// untouched because the guard runs BEFORE any write). A zero delta is a
+/// VALID no-op translation (it records one snapshot - the gesture-shape
+/// discipline stays uniform; the app's zero-move-tap rule keeps taps off this
+/// path entirely, D5). Pure over data.
+pub fn se_translate_node(mut s: EditorSession, idx: u64, dx: f32, dy: f32, dz: f32) -> bool {
+    if idx >= s.doc.nodes.len() { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    // px/py/pz are always whitelisted, so se_get_field is always .Some; the
+    // ?? fallback is unreachable but keeps the Option total (the align
+    // gather's shape).
+    let px = se_get_field(s.doc, idx, "px".clone()) ?? 0.0f32
+    let py = se_get_field(s.doc, idx, "py".clone()) ?? 0.0f32
+    let pz = se_get_field(s.doc, idx, "pz".clone()) ?? 0.0f32
+    let tx = px + dx
+    let ty = py + dy
+    let tz = pz + dz
+    // Non-finite fail-closed gate (BEFORE any write - the refusal leaves the
+    // doc byte-identical, witnessed by the oracle suite).
+    if !(tx - tx == 0.0f32) || !(ty - ty == 0.0f32) || !(tz - tz == 0.0f32) { return false }
+    let pre = s.doc.clone()
+    se_write_field(mut s.doc.nodes[idx], "px".clone(), tx)
+    se_write_field(mut s.doc.nodes[idx], "py".clone(), ty)
+    se_write_field(mut s.doc.nodes[idx], "pz".clone(), tz)
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// The world axis direction of a transform: the NORMALIZED basis column for
+/// the axis code (the column IS the image of the axis - basis_xform's own
+/// reading). Unknown axis codes (> 2) fail closed to the ZERO vector, and a
+/// degenerate column (zero length - a zero-scale axis) fails safe to zero
+/// too (v3_norm's documented degenerate form): callers treat a zero result
+/// as "no usable axis" (the paint skips the tip; the drag refuses the grab -
+/// the fail-closed contract, never a NaN propagation). Pure.
+pub fn se_gizmo_axis(tr: Transform3D, axis: u64) -> Vec3 {
+    let col = v3(0.0f32, 0.0f32, 0.0f32)
+    if axis == SE_GIZMO_AXIS_X { col = tr.basis.x } else { if axis == SE_GIZMO_AXIS_Y { col = tr.basis.y } else { if axis == SE_GIZMO_AXIS_Z { col = tr.basis.z } else { return col } } }
+    return v3_norm(col)
+}
+
+/// Ray/plane intersection: the plane is { p | dot(p, n) = d }; returns the
+/// hit POINT (ro + rd*t) or .None fail-closed when the ray is parallel to
+/// the plane (|dot(rd, n)| < SE_GIZMO_PLANE_EPS - a near-parallel ray would
+/// produce an unbounded, meaningless t) or the hit lies BEHIND the ray origin
+/// (t < 0 - the gizmo drag never reaches backwards). The normal need NOT be
+/// normalized for the parallel/t gates (the eps compares the raw dot; the
+/// point formula is exact for any n) - callers pass the camera's forward axis
+/// and the plane offset d = dot(plane_origin, n) (the spec §5.2 plane
+/// through the node origin). Pure.
+pub fn se_gizmo_plane_point(ro: Vec3, rd: Vec3, n: Vec3, d: f32) -> Option<Vec3> {
+    let den = v3_dot(rd, n)
+    if den < SE_GIZMO_PLANE_EPS && den > 0.0f32 - SE_GIZMO_PLANE_EPS { return .None }
+    let t = (d - v3_dot(ro, n)) / den
+    if t < 0.0f32 { return .None }
+    return .Some(v3_add(ro, v3_scale(rd, t)))
+}
+
+/// Screen-space handle hit-test: the index of the NEAREST handle center
+/// (hx[i], hy[i] - integer sub-buffer/window pixels, the se_preview_proj
+/// output space) within `r` integer pixels of (x, y), or -1 on a miss.
+/// SQUARED-distance comparison (NO sqrt - exact integer arithmetic, fully
+/// deterministic); EXACT ties resolve to the LOWEST handle index (the strict
+/// < keeps the first - the picker's earliest-node tie convention restated in
+/// screen space). A handle AT distance exactly r HITS (the inclusive bound -
+/// the grab radius is forgiving by one pixel at the edge; documented). Pure.
+pub fn se_gizmo_handle_hit(hx: Vec<u64>, hy: Vec<u64>, x: u64, y: u64, r: u64) -> i64 {
+    if hx.len() != hy.len() { return -1i64 }
+    let rr = (r * r).to_i64()
+    let best_d = rr + 1i64
+    let best_i = -1i64
+    let i = 0u64
+    while i < hx.len() {
+        let dx = x.to_i64() - hx[i].to_i64()
+        let dy = y.to_i64() - hy[i].to_i64()
+        let d = dx * dx + dy * dy
+        if d <= rr && d < best_d {
+            best_d = d
+            best_i = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    return best_i
+}
+
+/// The axis-constrained world delta: the pointer's world motion (grab -> cur,
+/// both points ON the drag plane) projected onto the grabbed axis direction
+/// (a UNIT vector - the se_gizmo_axis output): delta = axis * dot(cur - grab,
+/// axis). A zero/degenerate axis fails safe to the ZERO vector (the no-usable-
+/// axis contract - never a NaN). The caller feeds the result's components to
+/// se_translate_node (the LOCAL-delta caveat above applies under rotated
+/// parents - D8). Pure.
+pub fn se_gizmo_axis_delta(grab: Vec3, cur: Vec3, axis: Vec3) -> Vec3 {
+    let k = v3_dot(v3_sub(cur, grab), axis)
+    return v3_scale(axis, k)
+}

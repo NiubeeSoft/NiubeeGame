@@ -1,0 +1,310 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example witnesses for the R245 gizmos/multi-select arc WAVE 0 (the
+// pure foundation: se_translate_node + the gizmo geometry primitives;
+// docs/design-spec-gizmos-multiselect-r245.md §6/§7). Coverage:
+//   - TRANSLATE GOLDEN: the combined applier writes px/py/pz += delta with
+//     EXACT dyadic f32 arithmetic, ONE snapshot per call (the D5 gesture
+//     granularity contract), and the dirty flag.
+//   - REFUSAL FORMS: out-of-range idx, non-finite deltas (the (v-v)==0 house
+//     convention covering NaN AND either infinity), and history-at-capacity
+//     ALL refuse with the document left BYTE-IDENTICAL (the save-text cmp).
+//   - UNDO FIDELITY: undo restores the pre-translate save byte-for-byte;
+//     redo re-applies (the snapshot-history discipline).
+//   - DETERMINISM: repeated translates from identical state export
+//     element-wise identical documents.
+//   - AXIS GOLDENS: the basis-column reading (identity, Ry180 - the hierarchy
+//     fixture's dyadic rotation, scaled basis), the degenerate-column and
+//     unknown-code fail-safes (zero vector, never a NaN).
+//   - PLANE GOLDENS: exact hits (axis-aligned planes, unnormalized normals,
+//     the t=0 boundary), the parallel-ray epsilon refusal, the behind-ray
+//     refusal.
+//   - HANDLE HIT GOLDENS: nearest-within-radius, the INCLUSIVE edge bound,
+//     the lowest-index exact tie, mismatched-length and empty fail-closed.
+//   - DELTA GOLDENS: the axis-constrained projection (exact dyadic cases +
+//     the degenerate-axis fail-safe).
+//   - PROJECTION CONSISTENCY (the drag-mapping foundation witness): a world
+//     point projected through se_preview_proj and re-unprojected through
+//     se_preview_ray lands back ON the original ray within the documented
+//     pixel-quantization bound - paint, pick and the future gizmo drag share
+//     one consistent camera algebra.
+//   - INTEGRATION CHAIN: axis extraction + delta projection + translate
+//     compose EXACTLY on a rotated transform (the Ry180 node's X axis is
+//     (-1,0,0); a (-2,5,0) pointer motion yields a (-2,0,0) local delta).
+// Pure-document: no host symbols (the GPU-less-CI separation contract).
+// ============================================================================
+
+/// Element-wise Vec3 equality (the house no-folded-hashes discipline).
+fn sg_v3_eq(a: Vec3, b: Vec3) -> bool {
+    return a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+/// Minimal root-node witness constructor (the sht_node shape restated
+/// locally so this file stays self-contained; the declared-default doctrine
+/// fills qx/qy/qz/qw/sx/sy/sz/body_* - identity quaternion, unit scale).
+fn sg_node(move name: str, px: f32, py: f32, pz: f32) -> SiNode {
+    return SiNode { name: name, parent: "".clone(), px: px, py: py, pz: pz, mesh: -1i64 }
+}
+
+test "scene-editor gizmo: translate writes the three position channels with ONE snapshot and marks dirty" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    assert s.selected == 0u64
+    let ops0 = s.hist.ops.len()
+    // Dyadic delta: every component sum is EXACT IEEE arithmetic.
+    assert se_translate_node(mut s, 0u64, 0.5f32, -1.0f32, 2.25f32)
+    assert s.doc.nodes[0].px == 1.5f32
+    assert s.doc.nodes[0].py == 1.0f32
+    assert s.doc.nodes[0].pz == 5.25f32
+    // THE D5 CONTRACT: ONE snapshot for the whole (three-field) write - the
+    // KEY-drag gesture granularity, NOT three se_set_field snapshots.
+    assert s.hist.ops.len() == ops0 + 1u64
+    assert s.dirty
+    // A second translate stacks its OWN single snapshot (dyadic again).
+    assert se_translate_node(mut s, 0u64, -0.25f32, 0.125f32, 0.0f32)
+    assert s.doc.nodes[0].px == 1.25f32
+    assert s.doc.nodes[0].py == 1.125f32
+    assert s.doc.nodes[0].pz == 5.25f32
+    assert s.hist.ops.len() == ops0 + 2u64
+}
+
+test "scene-editor gizmo: translate refusals leave the document byte-identical" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    let base = se_save_text(s)
+    // Out-of-range idx refuses.
+    assert se_translate_node(mut s, 99u64, 1.0f32, 0.0f32, 0.0f32) == false
+    assert se_save_text(s) == base
+    // Non-finite delta refuses (the (v-v)==0 gate covers BOTH infinities and
+    // NaN; 1e30 * 1e30 overflows f32 to +inf, inf - inf is NaN).
+    let huge = 1.0e30f32 * 1.0e30f32
+    let nan_d = huge - huge
+    assert se_translate_node(mut s, 0u64, huge, 0.0f32, 0.0f32) == false
+    assert se_translate_node(mut s, 0u64, 0.0f32, nan_d, 0.0f32) == false
+    assert se_translate_node(mut s, 0u64, 0.0f32, 0.0f32, -huge) == false
+    // The refusals wrote NOTHING: the doc AND the history are untouched.
+    assert se_save_text(s) == base
+    assert s.doc.nodes[0].px == 1.0f32
+    assert s.hist.ops.len() == 1u64
+    // Capacity refusal: fill the history to SE_MAX_OPS with adds (each records
+    // exactly one op; se_add's own guard stops the fill), then translate
+    // refuses BEFORE any mutation.
+    let s2 = se_new()
+    assert se_add(mut s2, "T".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let guard = 0u64
+    while s2.hist.ops.len() < SE_MAX_OPS && guard < 1000u64 {
+        let nm = "N${guard}".clone()
+        if !se_add(mut s2, nm, "_".clone(), 0.0f32, 0.0f32, 0.0f32) { break }
+        guard = guard + 1u64
+    }
+    assert s2.hist.ops.len() == SE_MAX_OPS
+    let base2 = se_save_text(s2)
+    assert se_translate_node(mut s2, 0u64, 1.0f32, 0.0f32, 0.0f32) == false
+    assert se_save_text(s2) == base2
+}
+
+test "scene-editor gizmo: undo restores the pre-translate document byte-for-byte; redo re-applies" {
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    let pre = se_save_text(s)
+    assert se_translate_node(mut s, 0u64, 2.5f32, -0.5f32, 1.0f32)
+    let post = se_save_text(s)
+    assert post != pre
+    assert s.doc.nodes[0].px == 3.5f32
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre
+    assert se_redo(mut s)
+    assert se_save_text(s) == post
+}
+
+test "scene-editor gizmo: repeated translates from identical state export element-wise identical documents (determinism)" {
+    let s1 = se_new()
+    assert se_add(mut s1, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    assert se_translate_node(mut s1, 0u64, 0.5f32, 0.25f32, -1.0f32)
+    let s2 = se_new()
+    assert se_add(mut s2, "N".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    assert se_translate_node(mut s2, 0u64, 0.5f32, 0.25f32, -1.0f32)
+    assert se_save_text(s1) == se_save_text(s2)
+    // Repeated application on ONE session is deterministic too (the second
+    // pass reads the first pass's written bits - no drift).
+    assert se_translate_node(mut s1, 0u64, 0.5f32, 0.25f32, -1.0f32)
+    assert s1.doc.nodes[0].px == 2.0f32
+    assert s1.doc.nodes[0].py == 2.5f32
+    assert s1.doc.nodes[0].pz == 1.0f32
+    assert se_translate_node(mut s1, 0u64, 0.5f32, 0.25f32, -1.0f32)
+    assert s1.doc.nodes[0].px == 2.5f32
+    assert s1.doc.nodes[0].py == 2.75f32
+    assert s1.doc.nodes[0].pz == 0.0f32
+}
+
+test "scene-editor gizmo: axis extraction reads the normalized basis columns (goldens + fail-safes)" {
+    // IDENTITY: the three axes are the unit vectors, bit-exactly.
+    let idt = transform_identity()
+    assert sg_v3_eq(se_gizmo_axis(idt, SE_GIZMO_AXIS_X), v3(1.0f32, 0.0f32, 0.0f32))
+    assert sg_v3_eq(se_gizmo_axis(idt, SE_GIZMO_AXIS_Y), v3(0.0f32, 1.0f32, 0.0f32))
+    assert sg_v3_eq(se_gizmo_axis(idt, SE_GIZMO_AXIS_Z), v3(0.0f32, 0.0f32, 1.0f32))
+    // Ry180 (the hierarchy fixture's dyadic rotation, q=(0,1,0,0)): the basis
+    // is diag(-1,1,-1), so the axes are the NEGATED unit x/z - exact.
+    let ry = sg_node("R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    ry.qy = 1.0f32
+    ry.qw = 0.0f32
+    let rytr = se_node_transform(ry)
+    assert sg_v3_eq(se_gizmo_axis(rytr, SE_GIZMO_AXIS_X), v3(-1.0f32, 0.0f32, 0.0f32))
+    assert sg_v3_eq(se_gizmo_axis(rytr, SE_GIZMO_AXIS_Y), v3(0.0f32, 1.0f32, 0.0f32))
+    assert sg_v3_eq(se_gizmo_axis(rytr, SE_GIZMO_AXIS_Z), v3(0.0f32, 0.0f32, -1.0f32))
+    // SCALED BASIS (slice B's T*R*S shape): the columns carry the scale, the
+    // normalization strips it back to the unit axis (dyadic factors: exact).
+    let sc = sg_node("S".clone(), 0.0f32, 0.0f32, 0.0f32)
+    sc.sx = 2.0f32
+    sc.sy = 0.5f32
+    sc.sz = 4.0f32
+    let str_ = se_node_transform(sc)
+    assert sg_v3_eq(se_gizmo_axis(str_, SE_GIZMO_AXIS_X), v3(1.0f32, 0.0f32, 0.0f32))
+    assert sg_v3_eq(se_gizmo_axis(str_, SE_GIZMO_AXIS_Y), v3(0.0f32, 1.0f32, 0.0f32))
+    assert sg_v3_eq(se_gizmo_axis(str_, SE_GIZMO_AXIS_Z), v3(0.0f32, 0.0f32, 1.0f32))
+    // DEGENERATE column (zero scale): fails safe to the ZERO vector (the
+    // no-usable-axis contract - never a NaN propagation).
+    let dg = sg_node("D".clone(), 0.0f32, 0.0f32, 0.0f32)
+    dg.sx = 0.0f32
+    let dgtr = se_node_transform(dg)
+    assert sg_v3_eq(se_gizmo_axis(dgtr, SE_GIZMO_AXIS_X), v3(0.0f32, 0.0f32, 0.0f32))
+    // UNKNOWN axis code: fails closed to the zero vector.
+    assert sg_v3_eq(se_gizmo_axis(idt, 3u64), v3(0.0f32, 0.0f32, 0.0f32))
+    assert sg_v3_eq(se_gizmo_axis(idt, 99u64), v3(0.0f32, 0.0f32, 0.0f32))
+}
+
+test "scene-editor gizmo: ray/plane intersection goldens (exact hits, parallel + behind refusals)" {
+    // Axis-aligned plane z=0, ray straight down from (1,1,5): exact hit.
+    let hit = se_gizmo_plane_point(v3(1.0f32, 1.0f32, 5.0f32), v3(0.0f32, 0.0f32, -1.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32)
+    if hit is .Some(p) {
+        assert sg_v3_eq(p, v3(1.0f32, 1.0f32, 0.0f32))
+    } else { assert false }
+    // UNNORMALIZED normal (n=(0,0,2), d=4 is the SAME plane z=2): the point
+    // formula is exact for any n (documented); hit (0,0,2) from the origin.
+    let hit2 = se_gizmo_plane_point(v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 2.0f32), 4.0f32)
+    if hit2 is .Some(p) {
+        assert sg_v3_eq(p, v3(0.0f32, 0.0f32, 2.0f32))
+    } else { assert false }
+    // t=0 boundary: the origin ON the plane hits at the origin (t < 0 refuses,
+    // t == 0 does not).
+    let hit3 = se_gizmo_plane_point(v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, -1.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32)
+    if hit3 is .Some(p) {
+        assert sg_v3_eq(p, v3(1.0f32, 1.0f32, 0.0f32))
+    } else { assert false }
+    // PARALLEL rays refuse (den = 0 and the sub-epsilon near-parallel case).
+    assert se_gizmo_plane_point(v3(0.0f32, 0.0f32, 5.0f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32).is_none()
+    assert se_gizmo_plane_point(v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), v3(1.0e-9f32, 0.0f32, 1.0f32), 0.0f32).is_none()
+    // BEHIND-ray refusal (the hit lies at t < 0).
+    assert se_gizmo_plane_point(v3(1.0f32, 1.0f32, -5.0f32), v3(0.0f32, 0.0f32, -1.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32).is_none()
+}
+
+test "scene-editor gizmo: handle hit-test (nearest, inclusive edge, lowest-index tie, fail-closed)" {
+    let hx = Vec.new<u64>()
+    let hy = Vec.new<u64>()
+    hx.push(10u64); hy.push(10u64)
+    hx.push(20u64); hy.push(20u64)
+    // Nearest within radius: (12,10) is 2px from handle 0 (r=3 hits).
+    assert se_gizmo_handle_hit(hx.clone(), hy.clone(), 12u64, 10u64, 3u64) == 0i64
+    // (25,25) is sqrt(50) from handle 1 (r=8: 50 <= 64 hits).
+    assert se_gizmo_handle_hit(hx.clone(), hy.clone(), 25u64, 25u64, 8u64) == 1i64
+    // (30,30) is sqrt(200) away (r=8: 200 > 64 misses).
+    assert se_gizmo_handle_hit(hx.clone(), hy.clone(), 30u64, 30u64, 8u64) == -1i64
+    // INCLUSIVE edge: distance EXACTLY r hits (the documented one-pixel-
+    // forgiving bound); one pixel beyond misses.
+    assert se_gizmo_handle_hit(hx.clone(), hy.clone(), 13u64, 10u64, 3u64) == 0i64
+    assert se_gizmo_handle_hit(hx.clone(), hy.clone(), 14u64, 10u64, 3u64) == -1i64
+    // EXACT TIE: both handles 1px from (1,0) - the LOWEST index wins (the
+    // strict < keeps the first, the picker's earliest-node convention).
+    let tx = Vec.new<u64>()
+    let ty = Vec.new<u64>()
+    tx.push(0u64); ty.push(0u64)
+    tx.push(2u64); ty.push(0u64)
+    assert se_gizmo_handle_hit(tx.clone(), ty.clone(), 1u64, 0u64, 5u64) == 0i64
+    // Fail-closed: mismatched lengths and empty inputs refuse.
+    assert se_gizmo_handle_hit(hx.clone(), Vec.new<u64>(), 10u64, 10u64, 3u64) == -1i64
+    assert se_gizmo_handle_hit(Vec.new<u64>(), Vec.new<u64>(), 0u64, 0u64, 3u64) == -1i64
+}
+
+test "scene-editor gizmo: axis-constrained delta projection goldens (+ degenerate fail-safe)" {
+    // Pure x motion: the y/z components project OUT (exact dyadic).
+    assert sg_v3_eq(se_gizmo_axis_delta(v3(0.0f32, 0.0f32, 0.0f32), v3(3.0f32, 1.0f32, -2.0f32), v3(1.0f32, 0.0f32, 0.0f32)), v3(3.0f32, 0.0f32, 0.0f32))
+    // Grab-to-cur offset along y (3.5 - 1 = 2.5, exact).
+    assert sg_v3_eq(se_gizmo_axis_delta(v3(1.0f32, 1.0f32, 1.0f32), v3(1.0f32, 3.5f32, 1.0f32), v3(0.0f32, 1.0f32, 0.0f32)), v3(0.0f32, 2.5f32, 0.0f32))
+    // Negative-direction motion keeps the sign.
+    assert sg_v3_eq(se_gizmo_axis_delta(v3(0.0f32, 0.0f32, 0.0f32), v3(-2.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32)), v3(-2.0f32, 0.0f32, 0.0f32))
+    // DEGENERATE axis: fails safe to the zero vector (never a NaN).
+    assert sg_v3_eq(se_gizmo_axis_delta(v3(0.0f32, 0.0f32, 0.0f32), v3(3.0f32, 1.0f32, -2.0f32), v3(0.0f32, 0.0f32, 0.0f32)), v3(0.0f32, 0.0f32, 0.0f32))
+}
+
+test "scene-editor gizmo: project/unproject round trip is consistent within pixel quantization (the drag-mapping foundation)" {
+    // THE WITNESS the gizmo drag mapping rests on: se_preview_proj (the hover
+    // overlay's projector) and se_preview_ray (the picker's unprojector) are
+    // consistent inverses up to the documented integer-pixel truncation.
+    // Point in front of the fixed preview camera (eye (0,0,6) looking at the
+    // origin): world-per-pixel at the target plane is ~0.0114 (hh = tan(0.5)*6
+    // over 288 sub-buffer px), so the truncation bound is ~0.016 world units;
+    // the 0.05 tolerance is generous against it (the milli-unit-witness idiom,
+    // floored at a quantization-derived bound rather than an arbitrary one).
+    let lay = se_layout_default()
+    let cam = se_preview_cam()
+    let vp = rcam_view_proj(cam)
+    let p = v3(0.5f32, -0.25f32, 0.0f32)
+    let pr = se_preview_proj(vp, lay, cam, p)
+    // In range (not the (-1,-1) refusal) and inside the sub-buffer rect.
+    assert pr.0 >= (lay.prev_x + 4u64).to_i64()
+    assert pr.0 < (lay.prev_x + lay.prev_w - 4u64).to_i64()
+    assert pr.1 >= (lay.prev_y + 4u64).to_i64()
+    assert pr.1 < (lay.prev_y + lay.prev_h - 4u64).to_i64()
+    // DETERMINISM: the projection repeats bit-exactly.
+    let pr2 = se_preview_proj(vp, lay, cam, p)
+    assert pr2.0 == pr.0 && pr2.1 == pr.1
+    // Re-unproject the truncated pixel's CENTER through se_preview_ray and
+    // require the ORIGINAL point to lie on the recovered ray (the perpendicular
+    // distance |cross(p - ro, rd)| with the normalized rd).
+    let fw = lay.prev_w - 8u64
+    let fh = lay.prev_h - 8u64
+    let rel_x = (pr.0 - (lay.prev_x + 4u64).to_i64()).to_f32()
+    let rel_y = (pr.1 - (lay.prev_y + 4u64).to_i64()).to_f32()
+    let ray = se_preview_ray(cam, rel_x, rel_y, fw, fh)
+    let dist = v3_len(v3_cross(v3_sub(p, ray.0), ray.1))
+    assert dist < 0.05f32
+    // A SECOND point (off-axis, negative quadrant) closes the sweep.
+    let p2 = v3(-1.5f32, 0.75f32, 1.0f32)
+    let pr3 = se_preview_proj(vp, lay, cam, p2)
+    assert pr3.0 >= 0i64 && pr3.1 >= 0i64
+    let rel_x2 = (pr3.0 - (lay.prev_x + 4u64).to_i64()).to_f32()
+    let rel_y2 = (pr3.1 - (lay.prev_y + 4u64).to_i64()).to_f32()
+    let ray2 = se_preview_ray(cam, rel_x2, rel_y2, fw, fh)
+    let dist2 = v3_len(v3_cross(v3_sub(p2, ray2.0), ray2.1))
+    assert dist2 < 0.05f32
+}
+
+test "scene-editor gizmo: the axis+delta+translate chain composes exactly on a rotated transform (integration witness)" {
+    // The Ry180 node's world X axis is (-1,0,0) (the dyadic fixture rotation);
+    // a pointer motion of (-2,5,0) on the drag plane projects onto that axis
+    // as (-2,0,0); translating the node at (1,2,3) by it lands (-1,2,3) -
+    // EXACT dyadic composition of the three wave-0 primitives (the D8 local-
+    // delta semantics pinned honestly: the delta is LOCAL, the axis came from
+    // the node's own world transform).
+    let n = sg_node("R".clone(), 1.0f32, 2.0f32, 3.0f32)
+    n.qy = 1.0f32
+    n.qw = 0.0f32
+    let tr = se_node_transform(n)
+    let ax = se_gizmo_axis(tr, SE_GIZMO_AXIS_X)
+    assert sg_v3_eq(ax, v3(-1.0f32, 0.0f32, 0.0f32))
+    let delta = se_gizmo_axis_delta(v3(0.0f32, 0.0f32, 0.0f32), v3(-2.0f32, 5.0f32, 0.0f32), ax)
+    assert sg_v3_eq(delta, v3(-2.0f32, 0.0f32, 0.0f32))
+    let s = se_new()
+    assert se_add(mut s, "R".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    s.doc.nodes[0].qy = 1.0f32
+    s.doc.nodes[0].qw = 0.0f32
+    assert se_translate_node(mut s, 0u64, delta.x, delta.y, delta.z)
+    assert s.doc.nodes[0].px == -1.0f32
+    assert s.doc.nodes[0].py == 2.0f32
+    assert s.doc.nodes[0].pz == 3.0f32
+    // The rotated node's Y axis is UNAFFECTED by the x-translate (the basis
+    // is untouched - position-only semantics).
+    let tr2 = se_node_transform(s.doc.nodes[0])
+    assert sg_v3_eq(se_gizmo_axis(tr2, SE_GIZMO_AXIS_Y), v3(0.0f32, 1.0f32, 0.0f32))
+}
