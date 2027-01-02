@@ -3087,6 +3087,34 @@ int nh3d_set_material_base_tex0(const Nh3dHost *h, int on);
 //     The user's source must NOT redefine any prelude symbol (structs,
 //     bindings, vs_mesh) - a duplicate definition is a naga error that fails
 //     the gated compile closed (rc 1, diagnostic logged).
+//   - USER UNIFORMS (R252 wave 1): a registered source MAY ALSO read the
+//     engine-provided UserU uniform via the MENTION gate - when the source
+//     mentions NH3D_USER_UNIFORM_VAR ("userv"), nh3d_user_ensure appends the
+//     UserU struct + the @group(1) @binding(0) declaration BETWEEN the fixed
+//     prelude and the user source, builds a TWO-group pipeline layout (group 0
+//     = the shared main layout; group 1 = the DEDICATED one-entry uniform
+//     layout), and the draw binds the DEDICATED uniform bind group at index 1
+//     alongside the binary variant's group 0. Sources WITHOUT the mention keep
+//     the single-group path BYTE-IDENTICALLY (the standing contract; the R251
+//     mention-gate pattern applied to uniforms). The shared prelude is NEVER
+//     touched (kMrtFsWgsl + kUserUv1Prelude reuse it VERBATIM - the extension
+//     is a SEPARATE appended string, so those lanes are unaffected by
+//     construction). CONTRACT: struct UserU { time: f32, seed: f32, tint:
+//     vec4f } - time@0 (the fixed-step clock, advances NH3D_USER_TIME_STEP per
+//     user-lane draw, RESTARTS on every registration), seed@4, tint@16 (the
+//     vec4f alignment - bytes 8..15 are PADDING; the C-side upload order
+//     matches exactly). Visibility Vertex|Fragment (a user VERTEX stage may
+//     animate with userv.time - the R251 composition). The uniform buffer/
+//     layout/group are LAZY + fail-closed within the draw (NO latch on
+//     resource-creation failure - the device-loss class); the dedicated group
+//     captures ONLY the uniform buffer (no shadow/atlas view), so it does NOT
+//     join the resize rebuild list (the resolution-stable capture shape).
+//     LIMITATION (documented): the USER+uv1 lane does NOT carry the uniform
+//     declarations (its prelude is separate) - a userv-mentioning source there
+//     fails the gated compile CLOSED (naga unknown-identifier, never silent).
+//     WAVE 2 DEFERRED (documented): the Blood-side SETTER for seed/tint (new
+//     FFI symbols -> per-host wrapper replication + allowlist change); wave 1
+//     pins the defaults C-side (module state ready for the setter to mutate).
 //   - COLOR TARGET: BGRA8Unorm (house convention; unchanged). DEPTH: the
 //     standing Depth32Float depth-stencil attachment (Less, write enabled,
 //     stencil disabled) - unchanged; depth-tested draws compose exactly as
@@ -3143,7 +3171,11 @@ int nh3d_set_material_base_tex0(const Nh3dHost *h, int on);
 // ZERO new capture sites (the round-104 twelve-site resize rebuild list is
 // UNTOUCHED - the user lane inherits resize coverage through the shared
 // groups), zero new bind-group lifecycle, and the user lane owns only its
-// shader module + render pipeline.
+// shader module + render pipeline. R252 EXCEPTION (mention-gated): a source
+// mentioning NH3D_USER_UNIFORM_VAR ADDITIONALLY binds the DEDICATED one-entry
+// uniform group at index 1 (group 0 stays the binary variant's - the two-group
+// shape only widens what the pass sets; the uniform group captures NO
+// resolution-dependent resource, so the resize rebuild list stays untouched).
 //
 // CAP-BIT DECISION (round-101..109 precedent): NO new capability bit. The
 // user variant adds no new resource/usage SHAPE on any pre-existing resource
@@ -3184,6 +3216,26 @@ int nh3d_set_material_base_tex0(const Nh3dHost *h, int on);
 /// its fixed vs_mesh_user_uv1 (documented limitation - see above).
 #define NH3D_USER_VS_ENTRY "vs_user"
 
+/// R252 (user uniforms, wave 1): the MENTION marker activating the user-
+/// uniform lane (the conventions table's USER UNIFORMS item). A registered
+/// source that MENTIONS this name gets the UserU declaration appended (a
+/// SEPARATE string - the shared prelude stays VERBATIM) + the TWO-group
+/// pipeline layout + the DEDICATED uniform bind group; sources without the
+/// mention keep the single-group path BYTE-IDENTICALLY (the R251 mention-gate
+/// pattern applied to uniforms). A mention WITHOUT a userv reference is
+/// harmless (the declaration rides unused); a userv REFERENCE without the
+/// declaration is impossible on the plain lane (the gate and the declaration
+/// share one condition).
+#define NH3D_USER_UNIFORM_VAR "userv"
+
+/// R252: the fixed-step user-uniform clock advance PER user-lane draw (wave
+/// 1; documented demo-clock semantics - the first draw after a registration
+/// reads time = 0.0, each subsequent draw advances by this step; the clock
+/// RESTARTS on every set_user_shader). Exact binary fraction (1/64) so the
+/// witness oracles stay all-integral UNORM bytes. Wave 2 may replace the
+/// clock with a setter-driven value.
+#define NH3D_USER_TIME_STEP 0.015625f
+
 /// Arc C: register/replace the user FRAGMENT WGSL source (module state; the
 /// source is APPENDED to the fixed prelude - see the conventions table - and
 /// compiled lazily at the first draw with the knob ON). `src`/`len`: the
@@ -3194,7 +3246,10 @@ int nh3d_set_material_base_tex0(const Nh3dHost *h, int on);
 /// SUCCESS the old source is replaced, its compiled variant (if any) is
 /// released (the R105 release discipline; the SHARED bind groups are NOT
 /// touched - the user lane owns only module+pipeline), and the compile latch
-/// resets (a new registration retries). NO GPU work happens here (the compile
+/// resets (a new registration retries). R252: the uniform lane's DEDICATED
+/// group + buffer release alongside (the layout object stays - source-
+/// independent) and the uniform clock RESTARTS (documented testability
+/// semantics). NO GPU work happens here (the compile
 /// is lazy by design - a syntactically invalid source registers with rc 0 and
 /// fails the first enabled DRAW closed instead). Returns 0 on success, 1 on
 /// refusal. Single-threaded-main assumption matches the lane.

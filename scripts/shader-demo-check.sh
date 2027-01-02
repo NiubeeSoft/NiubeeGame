@@ -17,9 +17,18 @@
 #     byte-identical), and the FALLBACK NEUTRALITY (re-registering the
 #     fragment-only source restores vs_mesh BYTE-IDENTICALLY to the palette
 #     frame - framediff=0);
+#   - R252 user uniforms (wave 1): the mention-gated group-1 lane - the
+#     userv-mentioning source reads time/seed/tint through the DEDICATED
+#     uniform bind group; the three per-quad probes discriminate ALL THREE
+#     fields (the fixed-step clock 1/64 per draw makes the submesh draws read
+#     time 0 / 1/64 / 2/64 -> R = 0 / 4 / 8; seed 0.25 -> G=64; tint.r 0.2 ->
+#     B=51 - the BGRA8Unorm target normalizes at store, NO pre-scaling), the
+#     uniform framediff teeth, the determinism via the documented re-
+#     registration clock reset (framediff=0);
 #   - the BMP witnesses (/tmp/shader-demo-normal.bmp + the R251
-#     /tmp/shader-demo-vsdisp.bmp) exist and are each BYTE-IDENTICAL across
-#     two independent process runs (artifact-level determinism).
+#     /tmp/shader-demo-vsdisp.bmp + the R252 /tmp/shader-demo-uniform.bmp)
+#     exist and are each BYTE-IDENTICAL across two independent process runs
+#     (artifact-level determinism).
 # LEG STATUS (standing gaps, documented honestly): mac (Darwin) + linux are
 # the GPU legs; Windows has no offscreen readback path here (the win host is
 # windowed-only in this repo's check infrastructure) and wasip1 has no GPU -
@@ -85,6 +94,11 @@ for w in \
   "invalid vertex contract held (draw failed closed)" \
   "invalid vertex no-mutation framediff=0" \
   "vertex recovery framediff=0" \
+  "probe U-L (46,48) rgb=(0,64,51) expect (0,64,51)" \
+  "probe U-M (64,48) rgb=(4,64,51) expect (4,64,51)" \
+  "probe U-R (81,48) rgb=(8,64,51) expect (8,64,51)" \
+  "uniform framediff=2352" \
+  "uniform determinism framediff=0" \
   "fallback framediff=0"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
@@ -110,6 +124,11 @@ if [ ! -f /tmp/shader-demo-vsdisp.bmp ]; then
 fi
 cp /tmp/shader-demo-normal.bmp "$WORK/demo1.bmp"
 cp /tmp/shader-demo-vsdisp.bmp "$WORK/vsdisp1.bmp"
+if [ ! -f /tmp/shader-demo-uniform.bmp ]; then
+  echo "FAIL: R252 uniform BMP witness missing"
+  exit 1
+fi
+cp /tmp/shader-demo-uniform.bmp "$WORK/uniform1.bmp"
 
 echo "== shader-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/shader-demo" > "$WORK/run2.log" 2>&1
@@ -126,6 +145,11 @@ fi
 cp /tmp/shader-demo-vsdisp.bmp "$WORK/vsdisp2.bmp"
 if ! cmp -s "$WORK/vsdisp1.bmp" "$WORK/vsdisp2.bmp"; then
   echo "FAIL: R251 vertex BMP differs across runs (non-deterministic artifact)"
+  exit 1
+fi
+cp /tmp/shader-demo-uniform.bmp "$WORK/uniform2.bmp"
+if ! cmp -s "$WORK/uniform1.bmp" "$WORK/uniform2.bmp"; then
+  echo "FAIL: R252 uniform BMP differs across runs (non-deterministic artifact)"
   exit 1
 fi
 

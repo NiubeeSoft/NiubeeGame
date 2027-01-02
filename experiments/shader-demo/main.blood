@@ -17,6 +17,12 @@ namespace shader.demo
 // validation of the invalid path lives in scripts/host-depth-check.sh section
 // U; this demo carries the consumer-facing chain.
 //
+// R252 user uniforms (wave 1): the userv-mentioning source reads the
+// engine-provided UserU uniform (time/seed/tint) through the DEDICATED group-1
+// bind group - the three per-quad probes discriminate all three fields via
+// the fixed-step clock (1/64 per draw) + pinned defaults, with the
+// determinism riding the documented re-registration clock reset.
+//
 // Conventions exercised (render3d_common.h's Arc C section documents them):
 // the fixed prelude supplies vs_mesh + the six-binding table; the user source
 // supplies @fragment fn fs_user(i: VsOut) -> @location(0) vec4f; the stride-32
@@ -67,6 +73,21 @@ const SD_SRC_VS: str = "@vertex fn vs_user(i: VsIn) -> VsOut { var o: VsOut; var
 // registers fine CPU-side but fails the gated compile at draw time (the
 // Phase-0 fail-closed contract on the vertex side).
 const SD_SRC_BADVS: str = "@vertex fn vs_user(i: VsIn) -> VsOut { var o: VsOut; var p = i.pos * 0.5 o.clip = vp.m * vec4f(p, 1.0); o.nrm = i.nrm; o.uv = i.uv; o.lsp = vp.lvp * vec4f(p, 1.0); return o; } @fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(i.nrm, 1.0); }"
+
+// R252 user-uniform source (wave 1): reads the engine-provided UserU uniform
+// via the MENTION gate - the source MENTIONS "userv" (NH3D_USER_UNIFORM_VAR),
+// so the C side appends the UserU declaration (a SEPARATE string - the shared
+// prelude stays VERBATIM) + builds the DEDICATED second bind group (group 1
+// captures ONLY the uniform buffer - no resize-rebuild participation). The
+// witness reads ALL THREE fields in one output: R = time, G = seed,
+// B = tint.r - three distinct offsets (time@0, seed@4, tint@16) in ONE
+// oracle. The BGRA8Unorm target NORMALIZES at store (the witness must NOT
+// pre-scale by 255 - a pre-scaled 63.75 clamps to 1.0 -> 255; probe-measured
+// during wave-1 development). Pinned defaults: seed 0.25 -> 64, tint.r 0.2 ->
+// 51; the fixed-step clock (1/64 per draw, restarting on registration) makes
+// the three submesh draws read time 0 / 1/64 / 2/64 -> R = 0 / 4 / 8 (the
+// UNORM rounding of 3.98/7.97 - all deterministic).
+const SD_SRC_UNI: str = "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f { return vec4f(userv.time, userv.seed, userv.tint.r, 1.0); }"
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     // Entry points cannot list extern host services in needs; provide them
@@ -408,6 +429,90 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
         dbg("shader-demo: vertex recovery broken (latch reset failed)")
         return 1u8
     }
+    // ---- R252 user uniforms (wave 1): the mention-gated group-1 lane -------
+    // The source MENTIONS "userv" -> the C side appends the UserU declaration
+    // + builds the DEDICATED second bind group (group 1 captures ONLY the
+    // uniform buffer). Witnesses: the three per-quad time-discrimination
+    // probes (the fixed-step clock 1/64 per draw: the submesh draws read time
+    // 0 / 1/64 / 2/64 -> R = 0 / 4 / 8; seed 0.25 -> G=64; tint.r 0.2 ->
+    // B=51 - three distinct offsets in one oracle), the framediff teeth (the
+    // uniform frame differs from the palette frame), the determinism via the
+    // documented re-registration clock reset (BYTE-IDENTICAL redraw - a
+    // monotonic-clock mutant diverges here), and a third BMP artifact.
+    if !niubee.host.hd_set_user_shader(SD_SRC_UNI) {
+        dbg("shader-demo: uniform set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: uniform draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: uniform composite failed")
+        return 1u8
+    }
+    let funi = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut funi)
+    let u0 = check_probe(funi, npx, p0, 51u8, 64u8, 0u8, "U-L")
+    let u1 = check_probe(funi, npx, p1, 51u8, 64u8, 4u8, "U-M")
+    let u2 = check_probe(funi, npx, p2, 51u8, 64u8, 8u8, "U-R")
+    if !u0 || !u1 || !u2 {
+        return 1u8
+    }
+    // Teeth: the uniform frame DIFFERS from the palette frame (an inert lane
+    // would reproduce the palette bytes).
+    let udfd = 0u64
+    let udi = 0u64
+    while udi < npx {
+        if frame1[udi] != funi[udi] { udfd = udfd + 1u64 }
+        udi = udi + 1u64
+    }
+    dbg("shader-demo: uniform framediff=${udfd}")
+    if udfd == 0u64 {
+        dbg("shader-demo: uniform inert (lane dead?)")
+        return 1u8
+    }
+    // Determinism via the documented re-registration clock reset: re-registering
+    // restarts the clock -> the redraw reproduces the uniform frame BYTE-
+    // IDENTICALLY.
+    if !niubee.host.hd_set_user_shader(SD_SRC_UNI) {
+        dbg("shader-demo: uniform determinism set refused")
+        return 1u8
+    }
+    if !draw_scene(verts.view_of(), verts.len(), idx.view_of(), idx.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), vpv.view_of(), lv.view_of()) {
+        dbg("shader-demo: uniform determinism draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("shader-demo: uniform determinism composite failed")
+        return 1u8
+    }
+    let funi2 = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut funi2)
+    let udfd2 = 0u64
+    let udj = 0u64
+    while udj < npx {
+        if funi[udj] != funi2[udj] { udfd2 = udfd2 + 1u64 }
+        udj = udj + 1u64
+    }
+    dbg("shader-demo: uniform determinism framediff=${udfd2}")
+    if udfd2 != 0u64 {
+        dbg("shader-demo: uniform determinism broken (clock reset failed?)")
+        return 1u8
+    }
+    // BMP witness (the uniform frame - artifact-level determinism).
+    let fbw = niubee.runtime.fb_new(SD_W, SD_H)
+    let bwi = 0u64
+    while bwi < fbw.px.len() {
+        fbw.px[bwi] = funi2[bwi + 2u64]
+        fbw.px[bwi + 1u64] = funi2[bwi + 1u64]
+        fbw.px[bwi + 2u64] = funi2[bwi]
+        fbw.px[bwi + 3u64] = 255u8
+        bwi = bwi + 4u64
+    }
+    let uni_path = "/tmp/shader-demo-uniform.bmp"
+    std.sys.Fs.write(uni_path, niubee.runtime.fb_to_bmp(fbw))?
+    dbg("shader-demo: wrote ${uni_path}")
     // FALLBACK NEUTRALITY: re-register the FRAGMENT-ONLY source (no vs_user
     // mention) -> the pipeline returns to vs_mesh -> BYTE-IDENTICAL to the
     // original palette frame1 (the default vertex stage restored exactly; the

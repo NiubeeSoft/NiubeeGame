@@ -1371,6 +1371,40 @@
 #          registration restores vs_mesh BYTE-IDENTICALLY to U1b). Consumer-
 #          level witnesses live in experiments/shader-demo + scripts/shader-
 #          demo-check.sh (the scaled-palette probes + the second BMP artifact).
+#          R252 USER-UNIFORM WAVE 1 (section U8, runs between U7 and V): the
+#          registered user source MAY ALSO read the engine-provided UserU
+#          uniform (time/seed/tint) via the MENTION gate - when the source
+#          mentions NH3D_USER_UNIFORM_VAR ("userv"), nh3d_user_ensure appends
+#          the UserU declaration (a SEPARATE string - the shared prelude stays
+#          VERBATIM because kMrtFsWgsl + kUserUv1Prelude reuse it), builds a
+#          TWO-group pipeline layout (group 0 = the shared main layout; group
+#          1 = the DEDICATED one-entry uniform layout) + a DEDICATED uniform
+#          bind group capturing ONLY the uniform buffer (NO shadow/atlas view -
+#          the resolution-STABLE shape, so the resize rebuild list is
+#          UNTOUCHED). Sources WITHOUT the mention keep the single-group path
+#          BYTE-IDENTICALLY (the R251 mention-gate pattern applied to
+#          uniforms). ZERO new FFI symbols (the same registered source carries
+#          the uniform references) - NO per-host wrapper replication, NO
+#          allowlist change, NO build-path ripple (internal to render3d_common
+#          only). LIMITATION (documented): the USER+uv1 lane does not carry
+#          the uniform declarations - a userv-mentioning source there fails
+#          the gated compile CLOSED. WAVE 2 DEFERRED (documented): the Blood-
+#          side setter for seed/tint (new FFI symbols -> per-host replication +
+#          allowlist); wave 1 pins the defaults C-side (module state ready for
+#          the setter). CONTRACT NOTE: the BGRA8Unorm target NORMALIZES at
+#          store - witness shaders must NOT pre-scale by 255 (a pre-scaled
+#          63.75 clamps to 1.0 -> 255; probe-measured during wave-1
+#          development). U8 WITNESSES: U8a byte delivery (R=time/G=seed/B=
+#          tint.r - three distinct offsets in one oracle: time@0/seed@4/tint@16
+#          with the vec4f padding trap covered) + clean-creation counter sanity
+#          + teeth; U8b time progression (R=4 at time=1/64 + frame-differs
+#          teeth); U8c determinism via the re-registration clock reset (BYTE-
+#          IDENTICAL); U8d invalid-uniform fail-closed + no-mutation + latch;
+#          U8e recovery; U8f FALLBACK NEUTRALITY (fragment-only restores U1b
+#          BYTE-IDENTICALLY - no residue on the non-mention path). Consumer-
+#          level witnesses live in experiments/shader-demo + scripts/shader-
+#          demo-check.sh (the three-quad time-discrimination probes + the
+#          third BMP artifact).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -7176,6 +7210,112 @@ int main(int argc, char **argv) {
     // the constant shader + knob OFF.
     CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U7 terminal re-set rc");
     CHECK(nh3d_use_user_shader_3d(0) == 0, "U7 disable rc");
+
+    // U8. R252 USER UNIFORMS (wave 1): the MENTION-GATED group-1 lane. The
+    // registered source mentions NH3D_USER_UNIFORM_VAR ("userv") -> the C side
+    // appends the UserU declaration (SEPARATE string - the shared prelude stays
+    // VERBATIM), builds the TWO-group pipeline layout, and binds the DEDICATED
+    // uniform group at index 1. The witness reads ALL THREE fields in ONE
+    // oracle: R = time, G = seed (pinned 0.25 -> 64), B = tint.r (pinned 0.2
+    // -> 51) - three distinct offsets (time@0, seed@4, tint@16 - the vec4f
+    // padding trap covered by the C-side upload order). CONTRACT NOTE: the
+    // BGRA8Unorm target NORMALIZES at store - NO pre-scaling by 255 (a
+    // pre-scaled 63.75 clamps to 1.0 -> 255; probe-measured during wave-1
+    // development). The clock advances 1/64 per draw and RESTARTS on re-
+    // registration (documented testability semantics).
+    static const char uWgslUni[] =
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(userv.time, userv.seed, userv.tint.r, 1.0);\n"
+        "}\n";
+    static const char uWgslUniBad[] =
+        "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+        "    return vec4f(userv.time oops\n"
+        "}\n";
+    // U8a. BYTE DELIVERY: the first draw after the registration reads time =
+    // 0.0 (the clock restarts) -> BGRA (51,64,0,255) EXACTLY at the center.
+    int ugen8a = nh3d_error_gen();
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslUni, strlen(uWgslUni)) == 0, "U8a set rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "U8a enable rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U8a draw rc");
+    CHECK(nh_composite() == 0, "U8a composite");
+    static uint8_t uuu[W * H * 4];
+    CHECK(nh_copy_pixels(uuu, (size_t)(W * H * 4)) == 0, "U8a copy");
+    CHECK(UPXC(uuu, 32, 32, 0) == 51 && UPXC(uuu, 32, 32, 1) == 64 &&
+          UPXC(uuu, 32, 32, 2) == 0 && UPXC(uuu, 32, 32, 3) == 255,
+          "U8a uniform byte-delivery oracle EXACT (51,64,0,255)");
+    CHECK(nh3d_error_gen() == ugen8a, "U8a error counter UNCHANGED (clean creation+draw - gate sanity)");
+    int udiff8 = 0;
+    for (size_t k = 0; k < sizeof(unrm); k++) { if (unrm[k] != uuu[k]) udiff8++; }
+    printf("[hdcheck] U8a uniform-vs-U1b framediff=%d\n", udiff8);
+    CHECK(udiff8 > 0, "U8a uniform frame differs from U1b (lane LIVE - teeth)");
+    // U8b. TIME PROGRESSION: the second draw (no re-registration) reads
+    // time = 1/64 -> R = round(3.984375) = 4; G/B ride the pinned defaults.
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U8b draw rc");
+    CHECK(nh_composite() == 0, "U8b composite");
+    static uint8_t uu2[W * H * 4];
+    CHECK(nh_copy_pixels(uu2, (size_t)(W * H * 4)) == 0, "U8b copy");
+    CHECK(UPXC(uu2, 32, 32, 2) == 4 && UPXC(uu2, 32, 32, 0) == 51 &&
+          UPXC(uu2, 32, 32, 1) == 64,
+          "U8b time-progression oracle EXACT (R=4 at time=1/64; G/B pinned)");
+    int udiff8b = 0;
+    for (size_t k = 0; k < sizeof(uuu); k++) { if (uuu[k] != uu2[k]) udiff8b++; }
+    printf("[hdcheck] U8b time-vs-first framediff=%d\n", udiff8b);
+    CHECK(udiff8b > 0, "U8b clock ADVANCES (frame differs from U8a - teeth)");
+    // U8c. DETERMINISM via the re-registration clock reset: re-registering
+    // restarts the clock -> the redraw reproduces U8a BYTE-IDENTICALLY.
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslUni, strlen(uWgslUni)) == 0, "U8c re-set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U8c draw rc");
+    CHECK(nh_composite() == 0, "U8c composite");
+    static uint8_t uu3[W * H * 4];
+    CHECK(nh_copy_pixels(uu3, (size_t)(W * H * 4)) == 0, "U8c copy");
+    int udiff8c = 0;
+    for (size_t k = 0; k < sizeof(uuu); k++) { if (uuu[k] != uu3[k]) udiff8c++; }
+    printf("[hdcheck] U8c determinism framediff=%d\n", udiff8c);
+    CHECK(udiff8c == 0, "U8c re-registration restarts the clock (BYTE-IDENTICAL to U8a)");
+    // U8d. INVALID uniform source: registers CPU-side (rc 0), the enabled draw
+    // FAILS CLOSED (rc 1), the scene stays byte-identical, the latch freezes
+    // the counter (the U2/U7c contract on the uniform side).
+    int ugen8d = nh3d_error_gen();
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslUniBad, strlen(uWgslUniBad)) == 0, "U8d invalid set rc (CPU-side accept)");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 1, "U8d invalid draw FAILS CLOSED (rc 1)");
+    CHECK(nh3d_error_gen() > ugen8d, "U8d error counter advanced (diagnostic captured, process survived)");
+    static uint8_t uaft8[W * H * 4];
+    CHECK(nh_composite() == 0, "U8d post composite");
+    CHECK(nh_copy_pixels(uaft8, (size_t)(W * H * 4)) == 0, "U8d post copy");
+    int udiff8d = 0;
+    for (size_t k = 0; k < sizeof(uu3); k++) { if (uu3[k] != uaft8[k]) udiff8d++; }
+    printf("[hdcheck] U8d refusal no-mutation framediff=%d\n", udiff8d);
+    CHECK(udiff8d == 0, "U8d refused draw left the scene byte-identical (no mutation)");
+    int ugen8e = nh3d_error_gen();
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 1, "U8d latched draw fails closed");
+    CHECK(nh3d_error_gen() == ugen8e, "U8d latch: no retry churn (counter frozen)");
+    // U8e. RECOVERY: re-registering the valid uniform source resets the latch;
+    // the redraw reproduces U8a BYTE-IDENTICALLY (the clock restarts again).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslUni, strlen(uWgslUni)) == 0, "U8e recovery set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U8e recovery draw rc");
+    CHECK(nh_composite() == 0, "U8e recovery composite");
+    static uint8_t urec8[W * H * 4];
+    CHECK(nh_copy_pixels(urec8, (size_t)(W * H * 4)) == 0, "U8e recovery copy");
+    int udiff8e = 0;
+    for (size_t k = 0; k < sizeof(uuu); k++) { if (uuu[k] != urec8[k]) udiff8e++; }
+    printf("[hdcheck] U8e recovery framediff=%d\n", udiff8e);
+    CHECK(udiff8e == 0, "U8e recovery BYTE-IDENTICAL (latch reset + clock restart held)");
+    // U8f. FALLBACK NEUTRALITY: re-registering a FRAGMENT-ONLY source (no userv
+    // mention) returns to the single-group path - the frame must be BYTE-
+    // IDENTICAL to U1b's (the uniform lane leaves NO residue on the non-mention
+    // path even after having been live).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslNrm, strlen(uWgslNrm)) == 0, "U8f fallback set rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "U8f fallback draw rc");
+    CHECK(nh_composite() == 0, "U8f fallback composite");
+    static uint8_t ufb8[W * H * 4];
+    CHECK(nh_copy_pixels(ufb8, (size_t)(W * H * 4)) == 0, "U8f fallback copy");
+    int udiff8f = 0;
+    for (size_t k = 0; k < sizeof(unrm); k++) { if (unrm[k] != ufb8[k]) udiff8f++; }
+    printf("[hdcheck] U8f fallback-vs-U1b framediff=%d\n", udiff8f);
+    CHECK(udiff8f == 0, "U8f fragment-only re-registration restores U1b BYTE-IDENTICALLY (no residue)");
+    // Terminal hygiene (the U6/U7 end state EXACTLY - V sees no drift).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "U8 terminal re-set rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "U8 disable rc");
 
     // V. Arc C MRT deepening: multiple render targets. Runs LAST (R101-R117
     // neutrality convention). The shader arc's documented gap item 3 closed:

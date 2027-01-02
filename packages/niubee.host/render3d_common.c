@@ -1158,6 +1158,20 @@ static int g_3d_user_failed = 0;                // latch: first compile failed f
                                                 // per-frame retry churn; reset by
                                                 // a successful set_user_shader)
 static WGPURenderPipeline g_3d_pipe_user = NULL;// the user pipeline variant
+// R252 (user uniforms, wave 1): the MENTION-GATED uniform lane's DEDICATED
+// resources (render3d_common.h's USER UNIFORMS conventions item). The
+// dedicated bind group captures ONLY g_3d_userub (NO shadow/atlas view - the
+// resolution-STABLE capture shape), so it does NOT join the resize rebuild
+// list; the layout object is source-INDEPENDENT (stays across re-registrations,
+// NULL-guarded against retry churn). The clock + pinned defaults are module
+// state ready for the wave-2 setter to mutate (this wave pins them C-side).
+static WGPUBuffer g_3d_userub = NULL;               // UserU uniform (32B: time@0 seed@4 pad tint@16)
+static WGPUBindGroupLayout g_3d_userub_blay = NULL; // one entry (binding 0, Vertex|Fragment, uniform)
+static WGPUBindGroup g_3d_userub_bg = NULL;         // captures g_3d_userub only
+static int g_3d_user_uniform = 0;                   // current registration mentions the marker AND the lane built
+static float g_3d_user_time = 0.0f;                 // fixed-step clock (restarts on re-registration)
+static float g_3d_user_seed = 0.25f;                // pinned default (wave-2 setter target)
+static float g_3d_user_tint[4] = { 0.2f, 0.4f, 0.6f, 1.0f }; // pinned default (wave-2 setter target)
 // ---- Arc C MRT deepening: module state (all DEFAULT to the byte-neutral
 // values: knob OFF, nothing compiled, no aux texture - consumers that never
 // call the MRT entries are byte-identical by construction; the MRT module is
@@ -1681,6 +1695,7 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     WGPURenderPipeline pipe = g_3d_pipe;
     WGPUBindGroup bg = g_3d_bg;
     int mrt_draw = 0;   // MRT branch flag: the pass gains a second attachment
+    int user_ub = 0;    // R252 uniform-lane flag: the pass binds the DEDICATED group 1
     // Round-134: the camera position for the MatU upload - VALID ONLY on the
     // PBR branch (nh3d_vp_cam fills it there, fail-closed as before); every
     // other variant leaves it zero (the default Lambert stage ignores cam*).
@@ -1734,6 +1749,23 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
             if (bg == NULL) return 1;
         } else {
             bg = g_3d_bg;
+        }
+        // R252 (user uniforms, wave 1): the MENTION-GATED uniform lane - upload
+        // the UserU values (the BiasU/MatU per-draw upload pattern; the WGSL
+        // struct layout matches EXACTLY: time@0 seed@4 pad@8/12 tint@16..31 -
+        // the vec4f-alignment padding trap the round-96 lesson covers) + flag
+        // the pass to bind the DEDICATED group 1. The clock advances AFTER the
+        // upload (the first draw after a registration reads time = 0.0).
+        if (g_3d_user_uniform) {
+            float uu[8];
+            uu[0] = g_3d_user_time;
+            uu[1] = g_3d_user_seed;
+            uu[2] = 0.0f; uu[3] = 0.0f;   // padding (tint's vec4f alignment)
+            uu[4] = g_3d_user_tint[0]; uu[5] = g_3d_user_tint[1];
+            uu[6] = g_3d_user_tint[2]; uu[7] = g_3d_user_tint[3];
+            wgpuQueueWriteBuffer(h->queue, g_3d_userub, 0, uu, 32u);
+            g_3d_user_time += NH3D_USER_TIME_STEP;
+            user_ub = 1;
         }
     } else if (g_3d_mat_on) {
         if (!nh3d_pbr_ensure(h)) return 1;
@@ -1953,6 +1985,13 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     // second color attachment.
     wgpuRenderPassEncoderSetPipeline(rp, pipe);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, bg, 0, NULL);
+    if (user_ub) {
+        // R252: the uniform lane's DEDICATED group 1 (the TWO-group pipeline
+        // layout exists ONLY for userv-mentioning sources; WebGPU requires
+        // every layout group set before draw - the binary variant's group 0
+        // above is UNCHANGED for every variant).
+        wgpuRenderPassEncoderSetBindGroup(rp, 1, g_3d_userub_bg, 0, NULL);
+    }
     wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_ibuf, WGPUIndexFormat_Uint16, 0, (size_t)(ni * 2));
     wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_vbuf, 0, (size_t)(nv * 32));
     wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)ni, 1, 0, 0, 0);
@@ -12756,12 +12795,69 @@ static const char kUserShaderPrelude[] =
     "    return o;\n"
     "}\n";
 
+// R252 (user uniforms, wave 1): the MENTION-GATED uniform declarations
+// (render3d_common.h's USER UNIFORMS conventions item). nh3d_user_ensure
+// appends these BETWEEN the fixed prelude and the user source WHEN the
+// registered source mentions NH3D_USER_UNIFORM_VAR ("userv"). The shared
+// kUserShaderPrelude is NEVER touched: kMrtFsWgsl + kUserUv1Prelude reuse it
+// VERBATIM, so touching it would break those lanes' single-group layouts (an
+// MRT module declaring a group-1 resource its layout lacks fails closed). The
+// struct layout is the WGSL alignment truth: time@0, seed@4, tint vec4f@16
+// (bytes 8..15 PADDING - the C-side upload order matches exactly).
+static const char kUserUniformDecl[] =
+    "struct UserU { time: f32, seed: f32, tint: vec4f };\n"
+    "@group(1) @binding(0) var<uniform> userv: UserU;\n";
+
+/// R252: the gated lazy creation of the uniform lane's DEDICATED resources
+/// (INTERNAL): the 32B UserU uniform buffer + the one-entry bind-group layout
+/// (binding 0, Vertex|Fragment - a user VERTEX stage may animate with
+/// userv.time) + the bind group capturing the buffer ONLY (the resolution-
+/// STABLE capture shape - NO resize-rebuild participation). Idempotent (NULL-
+/// guarded reuse); returns 0 on creation failure (caller fails closed - the
+/// draw refuses, rc 1). NO LATCH on failure (the device-loss class - the
+/// part-21 layout/group precedent; a retry recreates). A partial failure
+/// releases what THIS call created (clean retry; the layout object stays once
+/// created - source-independent). PRECONDITION: nh3d_ensure(h) succeeded.
+/// Called ONLY from nh3d_user_ensure when the source mentioned the marker.
+static int nh3d_userub_ensure(const Nh3dHost *h) {
+    if (g_3d_userub == NULL) {
+        WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+        bd.size = 32;
+        bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+        g_3d_userub = wgpuDeviceCreateBuffer(h->device, &bd);
+        if (g_3d_userub == NULL) return 0;
+    }
+    if (g_3d_userub_blay == NULL) {
+        WGPUBindGroupLayoutEntry ue = (WGPUBindGroupLayoutEntry){ .binding = 0,
+            .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
+            .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+        WGPUBindGroupLayoutDescriptor ubld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        ubld.entries = &ue; ubld.entryCount = 1;
+        g_3d_userub_blay = wgpuDeviceCreateBindGroupLayout(h->device, &ubld);
+        if (g_3d_userub_blay == NULL) {
+            wgpuBufferRelease(g_3d_userub);
+            g_3d_userub = NULL;
+            return 0;
+        }
+    }
+    if (g_3d_userub_bg == NULL) {
+        WGPUBindGroupEntry uge = (WGPUBindGroupEntry){ .binding = 0,
+            .buffer = g_3d_userub, .offset = 0, .size = 32 };
+        WGPUBindGroupDescriptor ubgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        ubgd.layout = g_3d_userub_blay; ubgd.entries = &uge; ubgd.entryCount = 1;
+        g_3d_userub_bg = wgpuDeviceCreateBindGroup(h->device, &ubgd);
+        if (g_3d_userub_bg == NULL) return 0;
+    }
+    return 1;
+}
+
 // (Module state lives with the other g_3d_* state near the top of this file -
 // g_3d_user_on / g_3d_user_src / g_3d_user_src_len / g_3d_user_ready /
 // g_3d_user_failed / g_3d_pipe_user - because nh3d_draw_mesh_slot reads it.)
 
 /// Arc C: the gated lazy compile (INTERNAL). Builds the combined source
-/// (prelude + user fragment), creates the shader module + render pipeline
+/// (prelude [+ the R252 uniform decl when the source mentions the marker] +
+/// user fragment), creates the shader module + render pipeline
 /// through the error-counter gate, and stores the result. Idempotent; returns
 /// 0 on refusal/failure (caller fails closed - the draw refuses, rc 1) or
 /// when the lane is latched-failed for the current registration. g_3d_user_ready
@@ -12776,28 +12872,46 @@ static int nh3d_user_ensure(const Nh3dHost *h) {
     if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
     if (g_3d_ubuf == NULL || g_3d_shview == NULL || g_3d_svsamp == NULL) return 0;
     if (g_3d_user_src == NULL || g_3d_user_src_len == 0) return 0;
-    // Combined source: prelude + '\n' + user fragment (heap buffer; the FFI
-    // length form is authoritative - naga receives data+len explicitly).
+    // R252 (user uniforms, wave 1): detect BOTH optional mention gates over
+    // the REGISTERED SOURCE directly (the stored copy is NUL-terminated, so
+    // strstr stops at the source end; an embedded NUL truncates the search,
+    // but such a source fails naga's parse closed anyway - fail-closed either
+    // way). use_vs: the R251 vertex-entry gate (any valid source defining
+    // vs_user contains the string; a mention WITHOUT a definition fails the
+    // gated pipeline creation closed with a naga diagnostic - never silently).
+    // use_u: the uniform-lane gate (the same mention logic applied to the
+    // uniform variable - a userv REFERENCE always mentions the marker, so the
+    // gate and the declaration share one condition; a mention WITHOUT a
+    // reference is harmless - the declaration rides unused).
+    int use_vs = (strstr(g_3d_user_src, NH3D_USER_VS_ENTRY) != NULL);
+    int use_u = (strstr(g_3d_user_src, NH3D_USER_UNIFORM_VAR) != NULL);
+    // Combined source: prelude + '\n' [+ uniform decl + '\n'] + user fragment
+    // (heap buffer; the FFI length form is authoritative - naga receives
+    // data+len explicitly). The uniform decl is appended BETWEEN the fixed
+    // prelude and the user source ONLY when mentioned (the shared prelude
+    // stays VERBATIM - kMrtFsWgsl/kUserUv1Prelude reuse it).
     size_t plen = strlen(kUserShaderPrelude);
-    size_t clen = plen + 1 + (size_t)g_3d_user_src_len;
+    size_t dlen = use_u ? strlen(kUserUniformDecl) : 0;
+    size_t clen = plen + 1 + dlen + (dlen > 0 ? 1 : 0) + (size_t)g_3d_user_src_len;
     char *combined = (char *)malloc(clen + 1);
     if (combined == NULL) return 0;
     memcpy(combined, kUserShaderPrelude, plen);
     combined[plen] = '\n';
-    memcpy(combined + plen + 1, g_3d_user_src, (size_t)g_3d_user_src_len);
+    size_t coff = plen + 1;
+    if (use_u) {
+        memcpy(combined + coff, kUserUniformDecl, dlen);
+        coff += dlen;
+        combined[coff++] = '\n';
+    }
+    memcpy(combined + coff, g_3d_user_src, (size_t)g_3d_user_src_len);
     combined[clen] = '\0';
-    // R251 (user-vertex stage): detect the OPTIONAL user vertex entry by the
-    // documented MENTION gate (the fs_user gate's logic applied vertex-side:
-    // any valid source defining vs_user contains the string; a mention
-    // WITHOUT a definition fails the gated pipeline creation closed with a
-    // naga diagnostic - never silently). The search runs over the USER-SOURCE
-    // region only (kUserShaderPrelude can never contain the marker), and the
-    // region is NUL-terminated at combined[clen], so strstr stops at the
-    // source end; an embedded NUL inside the source would truncate the
-    // search, but such a source fails naga's parse closed anyway - the
-    // outcome stays fail-closed either way.
-    const char *usearch = combined + plen + 1;
-    int use_vs = (strstr(usearch, NH3D_USER_VS_ENTRY) != NULL);
+    // R252: the uniform lane's DEDICATED resources (fail-closed BEFORE the
+    // gated module window - a resource-creation failure refuses the draw with
+    // NO latch; the device-loss class, the part-21 layout/group precedent).
+    if (use_u && !nh3d_userub_ensure(h)) {
+        free(combined);
+        return 0;
+    }
     // GATED module creation (the Phase-0 contract: v29 may return NON-NULL
     // even on failure - the counter delta is the fail-closed signal; a dirty
     // window releases the handle - probe-verified safe - and fails closed).
@@ -12819,14 +12933,19 @@ static int nh3d_user_ensure(const Nh3dHost *h) {
         g_3d_user_failed = 1;
         return 0;
     }
-    // Pipeline layout: wraps the SHARED main bind-group layout (g_3d_main_blay
-    // - the prelude's binding table IS the main layout by construction; a
-    // dedicated pipeline-layout object wraps the shared layout object, which
-    // is legal WebGPU - the BiasU-shared-buffer precedent extends to layouts).
+    // Pipeline layout: group 0 wraps the SHARED main bind-group layout
+    // (g_3d_main_blay - the prelude's binding table IS the main layout by
+    // construction; a dedicated pipeline-layout object wraps the shared layout
+    // object, which is legal WebGPU - the BiasU-shared-buffer precedent extends
+    // to layouts). R252: a userv-mentioning source carries a SECOND group -
+    // the DEDICATED one-entry uniform layout (the TWO-group shape exists ONLY
+    // here; the non-mention path keeps the single-group layout BYTE-IDENTICALLY).
     // Layout creation is CPU-side descriptor validation (fixed valid entries):
     // a NULL return is a device-loss class failure, checked without a gate.
+    WGPUBindGroupLayout lays[2] = { g_3d_main_blay, NULL };
+    if (use_u) lays[1] = g_3d_userub_blay;
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_3d_main_blay;
+    pld.bindGroupLayoutCount = use_u ? 2 : 1; pld.bindGroupLayouts = lays;
     WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
     if (play == NULL) {
         wgpuShaderModuleRelease(mod);
@@ -12892,6 +13011,7 @@ static int nh3d_user_ensure(const Nh3dHost *h) {
     wgpuShaderModuleRelease(mod);
     free(combined);
     g_3d_pipe_user = pipe;
+    g_3d_user_uniform = use_u ? 1 : 0;
     g_3d_user_ready = 1;   // set LAST (the half-built-state discipline)
     return 1;
 }
@@ -12942,6 +13062,22 @@ int nh3d_set_user_shader(const Nh3dHost *h, const char *src, uint64_t len) {
     }
     g_3d_user_uv1_ready = 0;
     g_3d_user_uv1_failed = 0;
+    // R252: the uniform lane's DEDICATED group + buffer release alongside
+    // (the same R105 discipline; the group references the buffer - release
+    // order matters). The layout object g_3d_userub_blay is source-INDEPENDENT
+    // and stays (NULL-guarded against retry churn). The uniform clock RESTARTS
+    // with each registration (documented testability semantics - the witnesses
+    // rely on it).
+    if (g_3d_userub_bg != NULL) {
+        wgpuBindGroupRelease(g_3d_userub_bg);
+        g_3d_userub_bg = NULL;
+    }
+    if (g_3d_userub != NULL) {
+        wgpuBufferRelease(g_3d_userub);
+        g_3d_userub = NULL;
+    }
+    g_3d_user_uniform = 0;
+    g_3d_user_time = 0.0f;
     return 0;
 }
 
