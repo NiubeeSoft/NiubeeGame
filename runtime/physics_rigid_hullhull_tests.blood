@@ -1,0 +1,432 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Wired-lane witnesses for contact-kind 16 (dynamic HULL vs hull STATIC,
+// mesh-collision arc W3b wiring wave): the r66-spec W3b rung on the already-
+// pure full-SAT kernel hull_vs_hull_contact (convex_hull_contact.blood, part
+// 75) - the kernel's own oracles live in convex_hull_hull_tests.blood; this
+// file pins the DISPATCH wiring end to end (the kind-15/22 wired-witness
+// pattern). Coverage:
+//   - REST (W1): a cube hull dropped on a cube hull static RESTS at the
+//     closed-form height (static top + dynamic bottom - slop band), zero
+//     lateral drift (the centered anchor sits directly under the centroid -
+//     zero torque), asleep; the warm cache ADMITS kind-16 records mid-settle
+//     (the generic box-lane admission, like kinds 12/13/15/17/18/20/21/22).
+//   - BOUNCE (W2): the WORLD static_restitution convention (the R201 obs-1
+//     parity the trimesh W2 bounce witness names) decays across apexes and
+//     the hull finally rests.
+//   - BUILD-LANE INSPECTION (W3): the direct rb_build_contacts contract -
+//     kind 16, n_pts = 1 (the kernel's single-point v1 shape), the FLIPPED
+//     normal (+y on a stacked pair - the n-FLIP audit's end-to-end pin: the
+//     UNFLIPPED kernel n would read -y and invert the position pass, the
+//     kind-15 trap class), pen > 0, s == the hull-static index, the fid
+//     decoding to the reserved 384 + hsi band, feat slot 0 carrying the
+//     kernel's class-0 (A-face-normal) pack, and the anchor ON THE DYNAMIC
+//     hull's surface (the argument-order discriminator: a (static, dyn)
+//     call without the flip would anchor on the STATIC's top face instead).
+//   - NEUTRALITY (W4): a hull world WITHOUT hull statics builds NO kind-16
+//     contacts (the ground lane rides normally); a hull-static world WITHOUT
+//     hull bodies builds NO kind-16 contacts (the box lane rides normally -
+//     the build loop is unreachable for non-hull bodies).
+//   - DETERMINISM (W5): double-run element-wise identity across 300 steps +
+//     a mid-run snapshot round-trip continuing identically (the hull_statics
+//     + hull_dyn + cache lanes carry element-wise through the snapshot).
+//   - SLEEP/WAKE (W6): a resting hull sleeps; an explicit impulse wakes it
+//     (wake source 1) and the contact regime returns it to rest.
+//   - CCD (W7): a fast hull fired at a thick hull-static slab does not
+//     tunnel (the part-61 hull-static AABB min-feature fold extends B6 to
+//     this lane with NO kind-16-wave edit - the trimesh W8 mirror).
+//   - PURGE NEUTRALITY (W8): removing an AABB static drops the kind-15
+//     records referencing it while kind-16 records (which reference the
+//     NON-removable hull-static table) SURVIVE with their 384+hsi fid band
+//     unchanged - the no-purge-gate-edit audit decision pinned end to end
+//     (the kind-17/19/20/21 precedent).
+// DOCUMENTED limits carried over (not wiring defects): the single-point
+// friction anchor torque class (R199 observation 1, the kinds 12/13/15
+// family) and the kernel's O(F_A*F_B) axis cost gated by the AABB broadphase
+// (the kernel banner's limit class). Hull-vs-DYNAMIC pairs stay refused (the
+// pair-loop skip gate - W4); hull-vs-hull DYNAMIC pairs are a later rung.
+// ============================================================================
+
+const RHH_DT: f32 = 1.0f32 / 60.0f32
+
+fn rhh_grav() -> Vec3 {
+    return v3(0.0f32, -9.8f32, 0.0f32)
+}
+
+fn rhh_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Build-or-fail box hull (the rt3_box_hull pattern): 8 fixed-order corners
+/// -> hull_build.
+fn rhh_box_hull(hx: f32, hy: f32, hz: f32) -> ConvexHull {
+    let pts = Vec.new<Vec3>()
+    let i = 0u64
+    while i < 8u64 {
+        let x = if (i & 1u64) == 0u64 { -hx } else { hx }
+        let y = if (i & 2u64) == 0u64 { -hy } else { hy }
+        let z = if (i & 4u64) == 0u64 { -hz } else { hz }
+        pts.push(v3(x, y, z))
+        i = i + 1u64
+    }
+    let ho = hull_build(pts)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return ConvexHull { pts: [v3(0.0f32, 0.0f32, 0.0f32); 256], pt_n: 0u64, faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512], face_n: 0u64 }
+}
+
+/// Unit-cube hull via the IMPORT seam (mesh_cube -> hull_of_mesh): the same
+/// record the hull demo uses (AABB [-1,1]^3, top face y = 1.0).
+fn rhh_cube_hull() -> ConvexHull {
+    let m = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let ho = hull_of_mesh(m)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return ConvexHull { pts: [v3(0.0f32, 0.0f32, 0.0f32); 256], pt_n: 0u64, faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512], face_n: 0u64 }
+}
+
+/// The CCD slab hull (the rt_slab_mesh mirror): 8 corners spanning x in
+/// [5, 5.2], y in [0, 2], z in [-1, 1] (thickness 0.2 < the per-step motion
+/// 40/60 = 0.67 of the fired hull).
+fn rhh_slab_hull() -> ConvexHull {
+    let pts = Vec.new<Vec3>()
+    pts.push(v3(5.0f32, 0.0f32, -1.0f32))
+    pts.push(v3(5.2f32, 0.0f32, -1.0f32))
+    pts.push(v3(5.2f32, 0.0f32, 1.0f32))
+    pts.push(v3(5.0f32, 0.0f32, 1.0f32))
+    pts.push(v3(5.0f32, 2.0f32, -1.0f32))
+    pts.push(v3(5.2f32, 2.0f32, -1.0f32))
+    pts.push(v3(5.2f32, 2.0f32, 1.0f32))
+    pts.push(v3(5.0f32, 2.0f32, 1.0f32))
+    let ho = hull_build(pts)
+    assert ho.is_some()
+    if ho is .Some(hu) { return hu }
+    return ConvexHull { pts: [v3(0.0f32, 0.0f32, 0.0f32); 256], pt_n: 0u64, faces: [HullFace { n: v3(0.0f32, 0.0f32, 0.0f32), d: 0.0f32, ia: 0u64, ib: 0u64, ic: 0u64 }; 512], face_n: 0u64 }
+}
+
+test "rigid hullhull W1: hull REST - a cube hull dropped on a hull static rests at the closed-form height, warm cache admitted mid-settle, asleep after" {
+    let w = rigid_world_new()
+    assert rigid_add_hull_static(mut w, rhh_cube_hull())
+    w.static_friction = 0.5f32
+    // Cube hull half 0.4 dropped from y = 2.0 (bottom 1.6, gap 0.6 above the
+    // static's top face 1.0): rest center = 1.0 + 0.4 - slop ~ 1.39 (the
+    // kind-17 Case E parity band - the same geometry with a box body there).
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhh_box_hull(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let contact_seen = false
+    let warm_seen = false
+    let t = 0u64
+    while t < 240u64 {
+        rigid_step(mut w, RHH_DT, rhh_grav())
+        if w.last_contacts > 0u64 { contact_seen = true }
+        // Mid-settle (awake): the warm cache must carry kind-16 records (the
+        // generic box-lane admission; a sleeping body's records drop, so the
+        // scan runs only while the body is awake).
+        if !w.bodies[0].sleeping {
+            let ci = 0u64
+            while ci < w.cache.len() {
+                if w.cache[ci].kind == RB_KIND_HULL_HULL { warm_seen = true }
+                ci = ci + 1u64
+            }
+        }
+        t = t + 1u64
+    }
+    assert contact_seen
+    assert warm_seen
+    let b = w.bodies[0]
+    assert rhh_close(b.pos.y, 1.39f32, 0.03f32)
+    // The centered anchor sits directly under the centroid => zero torque =>
+    // zero lateral drift (the single-point MTV's clean-stack case).
+    assert std.f32.abs(b.pos.x) < 1.0e-3f32
+    assert std.f32.abs(b.pos.z) < 1.0e-3f32
+    assert b.sleeping
+}
+
+test "rigid hullhull W2: hull BOUNCE - the world static restitution off a hull static decays across apexes and finally rests" {
+    let w = rigid_world_new()
+    assert rigid_add_hull_static(mut w, rhh_cube_hull())
+    w.static_friction = 0.5f32
+    // STATIC-contact restitution is the WORLD convention (the frozen lane's
+    // static branch reads w.static_restitution - the R201 observation-1
+    // parity the trimesh W2 bounce witness names; the body's own restitution
+    // pairs only dynamic-dynamic contacts).
+    w.static_restitution = 0.5f32
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), rhh_box_hull(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    // Apex tracking (the trimesh W2 pattern): local maxima of y between
+    // contacts; the bands pin the DECAY ORDER, not exact apex heights.
+    let prev_y = 3.0f32
+    let rising = false
+    let apex_a1 = 0.0f32
+    let apex_a2 = 0.0f32
+    let apex_cnt = 0u64
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, RHH_DT, rhh_grav())
+        let y = w.bodies[0].pos.y
+        if y > prev_y {
+            rising = true
+        } else {
+            if rising {
+                // A local max just completed.
+                if apex_cnt == 0u64 { apex_a1 = prev_y }
+                if apex_cnt == 1u64 { apex_a2 = prev_y }
+                if apex_cnt < 2u64 { apex_cnt = apex_cnt + 1u64 }
+                rising = false
+            }
+        }
+        prev_y = y
+        t = t + 1u64
+    }
+    // The hull bounced at least twice (apex1 below the 3.0 drop, above the
+    // rest height; the second apex decayed below the first - e = 0.5 => the
+    // theoretical apex ratio e^2 = 0.25; solver losses widen it).
+    assert apex_cnt >= 2u64
+    assert apex_a1 < 3.0f32
+    assert apex_a1 > 1.5f32
+    assert apex_a2 < apex_a1
+    let b = w.bodies[0]
+    assert rhh_close(b.pos.y, 1.39f32, 0.03f32)
+    assert b.sleeping
+}
+
+test "rigid hullhull W3: build-lane inspection - kind 16 fills the single-point shape with the 384+hfi fid band and the FLIPPED normal (the n-FLIP audit's end-to-end pin)" {
+    let w = rigid_world_new()
+    assert rigid_add_hull_static(mut w, rhh_cube_hull())
+    // Hull PENETRATING the static's top face (spawn y = 1.2, half 0.4 =>
+    // bottom 0.8, static top 1.0 => pen 0.2): the build lane must fill
+    // kind 16 directly.
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 1.2f32, 0.0f32), rhh_box_hull(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let cs = Vec.new<RbContact>()
+    rb_build_contacts(mut w, mut cs, rhh_grav())
+    let found = false
+    let ci = 0u64
+    while ci < cs.len() {
+        let c = cs[ci]
+        if c.kind == RB_KIND_HULL_HULL {
+            found = true
+            // The static partner index + the reserved fid band.
+            assert c.s == 0u64
+            assert c.fid % 1024u64 == 384u64
+            assert c.a == 0u64 && c.b == 0u64
+            // Single-point manifold (the kernel's v1 contract).
+            assert c.n_pts == 1u64
+            // FLIPPED normal (the n-FLIP audit's end-to-end pin): FROM the
+            // static TOWARD the hull = +y. The UNFLIPPED kernel n (hull->
+            // static) would read -y here and invert the position pass - the
+            // kind-15 trap class.
+            assert c.n.y > 0.99f32
+            assert std.f32.abs(c.n.x) < 1.0e-5f32
+            assert std.f32.abs(c.n.z) < 1.0e-5f32
+            // Strict penetration + the depth lane agrees.
+            assert c.pen > 0.0f32
+            assert rhh_close(c.pen, c.pens[0], 1.0e-6f32)
+            // Feat slot 0 rides the kernel's packed winning-axis identity:
+            // class 0 (A's face normal - the stacked-pair golden's class
+            // pin, mirrored here with the hull as A) + a face sub-index.
+            let f0 = c.feat[0].to_u64()
+            assert (f0 >> HULL_HULL_FEAT_SHIFT) == HULL_HULL_FEAT_FACE_A
+            assert (f0 & HULL_HULL_FEAT_MASK) < 512u64
+            // The anchor sits ON THE DYNAMIC hull's surface (the kernel
+            // anchors on A's surface nearest B's centroid): the spawn's
+            // closest point to the static's centroid (0,0,0) is the dynamic
+            // hull's bottom-face center (0, 0.8, 0). This ALSO discriminates
+            // the argument order: a (static, dyn) call without the flip
+            // would anchor on the STATIC's top face (0, 1.0, 0) instead.
+            assert rhh_close(c.pts[0].y, 0.8f32, 1.0e-4f32)
+            assert std.f32.abs(c.pts[0].x) < 1.0e-4f32
+            assert std.f32.abs(c.pts[0].z) < 1.0e-4f32
+        }
+        ci = ci + 1u64
+    }
+    assert found
+}
+
+test "rigid hullhull W4: neutrality - hull worlds WITHOUT hull statics build NO kind-16 contacts (ground lane intact); hull-static worlds WITHOUT hull bodies build NO kind-16 contacts (box lane intact)" {
+    // (a) ground-only world + hull body: kind 14 fires, no kind 16 exists.
+    let wa = rigid_world_new()
+    wa.has_ground = true
+    // Hull PENETRATING the GROUND plane (spawn y = 0.2: the hull bottom at
+    // -0.2) - kind 14 MUST fire while the EMPTY hull-static side table keeps
+    // kind 16 unreachable.
+    assert rigid_add_hull(mut wa, 1u64, v3(0.0f32, 0.2f32, 0.0f32), rhh_box_hull(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let cs_a = Vec.new<RbContact>()
+    rb_build_contacts(mut wa, mut cs_a, rhh_grav())
+    let found14 = false
+    let ai = 0u64
+    while ai < cs_a.len() {
+        assert cs_a[ai].kind != RB_KIND_HULL_HULL
+        if cs_a[ai].kind == RB_KIND_HULL_GROUND { found14 = true }
+        ai = ai + 1u64
+    }
+    assert found14
+    // (b) hull-static world + BOX body: kind 12 fires (the flag-off default),
+    // no kind 16 exists (the build loop is unreachable for non-hull bodies).
+    let wb = rigid_world_new()
+    assert rigid_add_hull_static(mut wb, rhh_cube_hull())
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 1.2f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let cs_b = Vec.new<RbContact>()
+    rb_build_contacts(mut wb, mut cs_b, rhh_grav())
+    let found12 = false
+    let bi = 0u64
+    while bi < cs_b.len() {
+        assert cs_b[bi].kind != RB_KIND_HULL_HULL
+        if cs_b[bi].kind == RB_KIND_HULL_BOX { found12 = true }
+        bi = bi + 1u64
+    }
+    assert found12
+}
+
+test "rigid hullhull W5: determinism - double-run element-wise identity + mid-run snapshot round-trip" {
+    // Double-run: two identical worlds stepped 300 steps stay equal.
+    let wa = rigid_world_new()
+    let wb = rigid_world_new()
+    assert rigid_add_hull_static(mut wa, rhh_cube_hull())
+    assert rigid_add_hull_static(mut wb, rhh_cube_hull())
+    wa.static_friction = 0.5f32
+    wb.static_friction = 0.5f32
+    // An off-center asymmetric hull drop exercises the transform + SAT paths
+    // with non-cubic geometry (still centered-anchor: zero torque).
+    assert rigid_add_hull(mut wa, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhh_box_hull(0.3f32, 0.25f32, 0.35f32), 1.0f32, 0.2f32, 0.5f32, 1.0f32)
+    assert rigid_add_hull(mut wb, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhh_box_hull(0.3f32, 0.25f32, 0.35f32), 1.0f32, 0.2f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, RHH_DT, rhh_grav())
+        rigid_step(mut wb, RHH_DT, rhh_grav())
+        t = t + 1u64
+    }
+    assert rigid_states_equal(wa, wb)
+    // Snapshot round-trip: snapshot at step 100, restore into a fresh world,
+    // continue both to 300 - they must stay equal (the hull_statics +
+    // hull_dyn + cache lanes carry element-wise through the snapshot).
+    let wc = rigid_world_new()
+    assert rigid_add_hull_static(mut wc, rhh_cube_hull())
+    wc.static_friction = 0.5f32
+    assert rigid_add_hull(mut wc, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhh_box_hull(0.3f32, 0.25f32, 0.35f32), 1.0f32, 0.2f32, 0.5f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 100u64 {
+        rigid_step(mut wc, RHH_DT, rhh_grav())
+        t2 = t2 + 1u64
+    }
+    let snap = rigid_snapshot(wc)
+    let wd = rigid_world_new()
+    rigid_restore(mut wd, snap)
+    assert rigid_states_equal(wd, wc)
+    let t3 = 100u64
+    while t3 < 300u64 {
+        rigid_step(mut wc, RHH_DT, rhh_grav())
+        rigid_step(mut wd, RHH_DT, rhh_grav())
+        t3 = t3 + 1u64
+    }
+    assert rigid_states_equal(wc, wd)
+}
+
+test "rigid hullhull W6: sleep/wake - a resting hull sleeps; an impulse wakes it and it re-rests" {
+    let w = rigid_world_new()
+    assert rigid_add_hull_static(mut w, rhh_cube_hull())
+    w.static_friction = 0.5f32
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 2.0f32, 0.0f32), rhh_box_hull(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, RHH_DT, rhh_grav())
+        t = t + 1u64
+    }
+    assert w.bodies[0].sleeping
+    // Wake: an explicit impulse unfreezes the body (wake source 1; the
+    // sleeper invariant drops its cache records - a later wake seeds cold).
+    assert rigid_apply_impulse(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32))
+    assert !w.bodies[0].sleeping
+    // Re-rest: the ballistic arc + the contact regime return it to the slop
+    // band (flight ~2*3/9.8 s ~ 37 ticks + settle + the sleep window).
+    let t2 = 0u64
+    while t2 < 240u64 {
+        rigid_step(mut w, RHH_DT, rhh_grav())
+        t2 = t2 + 1u64
+    }
+    let b = w.bodies[0]
+    assert rhh_close(b.pos.y, 1.39f32, 0.05f32)
+    assert b.sleeping
+}
+
+test "rigid hullhull W7: CCD - a fast hull fired at a thick hull-static slab does not tunnel (the part-61 min-feature fold extends B6 to the hull-static lane)" {
+    let w = rigid_world_new()
+    let sh = rhh_slab_hull()
+    assert rigid_add_hull_static(mut w, sh)
+    // Hull half 0.2 fired at +40 m/s at the slab face x = 5 (per-step motion
+    // 40/60 = 0.67 > the slab's 0.2 thickness - discrete detection alone
+    // misses it; the CCD min-feature fold gates the substep path; the hull
+    // static's cached AABB fold landed in part 61, so NO kind-16-wave CCD
+    // edit was needed - the trimesh W8 mirror).
+    assert rigid_add_hull(mut w, 1u64, v3(4.0f32, 1.0f32, 0.0f32), rhh_box_hull(0.2f32, 0.2f32, 0.2f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_apply_impulse(mut w, 1u64, v3(40.0f32, 0.0f32, 0.0f32))
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, RHH_DT, rhh_grav())
+        t = t + 1u64
+    }
+    let b = w.bodies[0]
+    // No tunneling: the hull never emerged past the slab's far face (its
+    // center stays below 5.2 + half + band; a tunnel would read x > 5.5+).
+    assert b.pos.x < 5.3f32
+    // It actually HIT something (the impulse carried it there).
+    assert b.pos.x > 4.0f32
+}
+
+test "rigid hullhull W8: purge neutrality - removing an AABB static leaves kind-16 records untouched (the non-removable hull-static table needs no purge-gate edit)" {
+    let w = rigid_world_new()
+    assert rigid_add_hull_static(mut w, rhh_cube_hull())
+    // AABB static concentric with the hull static's column: the hull at
+    // (0, 1.2, 0) half 0.4 penetrates BOTH the hull static's top (y 1.0) and
+    // this AABB's top (y 1.0) => kind 16 + kind 15 records coexist.
+    assert rigid_add_static(mut w, AABB3 { min: v3(-0.5f32, -1.0f32, -1.0f32), max: v3(0.5f32, 1.0f32, 1.0f32) })
+    assert rigid_add_hull(mut w, 1u64, v3(0.0f32, 1.2f32, 0.0f32), rhh_box_hull(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t = 0u64
+    while t < 2u64 {
+        rigid_step(mut w, RHH_DT, rhh_grav())
+        t = t + 1u64
+    }
+    // Both record families must exist pre-removal.
+    let saw16 = false
+    let saw15 = false
+    let ci = 0u64
+    while ci < w.cache.len() {
+        if w.cache[ci].kind == RB_KIND_HULL_HULL { saw16 = true }
+        if w.cache[ci].kind == RB_KIND_HULL_AABB { saw15 = true }
+        ci = ci + 1u64
+    }
+    assert saw16
+    assert saw15
+    // Remove the AABB static (index 0 - the ONLY w.statics entry).
+    assert rigid_remove_static(mut w, 0u64)
+    // Kind-15 records referencing the removed static DROP; kind-16 records
+    // (which reference the NON-removable hull-static table) SURVIVE with
+    // their 384+hsi fid band UNCHANGED (no purge-gate disjunct exists for
+    // kind 16 - the audit decision pinned end to end).
+    let k16 = 0u64
+    let k15 = 0u64
+    ci = 0u64
+    while ci < w.cache.len() {
+        let rec = w.cache[ci]
+        if rec.kind == RB_KIND_HULL_HULL {
+            k16 = k16 + 1u64
+            assert rec.fid % 1024u64 == 384u64
+        }
+        if rec.kind == RB_KIND_HULL_AABB {
+            k15 = k15 + 1u64
+            assert (rec.fid % 1024u64) != 128u64
+        }
+        ci = ci + 1u64
+    }
+    assert k16 >= 1u64
+    assert k15 == 0u64
+    // The sim continues sanely: the hull now rides the hull static alone and
+    // rests at the closed-form height (centered anchor => zero torque).
+    let t2 = 0u64
+    while t2 < 240u64 {
+        rigid_step(mut w, RHH_DT, rhh_grav())
+        t2 = t2 + 1u64
+    }
+    let b = w.bodies[0]
+    assert rhh_close(b.pos.y, 1.39f32, 0.05f32)
+    assert b.sleeping
+}

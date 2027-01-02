@@ -11,6 +11,8 @@
 #     step-0 torque) vs the kind-15 flag-off lateral-launch control (wz0
 #     -0.053, x 2.30 by step 60, fallen y -7.80 by 119),
 #   kind 11 sphere + kind 13 capsule hull-static rests,
+#   kind 16 hull-on-hull-static rest (the mesh-collision arc's W3b wiring
+#     wave - the first hull-vs-hull-static rung),
 #   element-wise double-run identity over the whole battery (rigid_states_equal)
 #   AND snapshot replay identity (ground-drop ballistic + contact regime) -
 # with the wasip1 leg BYTE-IDENTICAL to the native one (pure computation: no
@@ -49,6 +51,10 @@ echo "$OUT" | grep -q "\[hull\] sphere_hull rest_y=1489 sleep=true ok=true" || {
 # Kind-13 capsule rest: MEASURED 1990 milli (hull top 1.0 + half-axis 0.5 +
 # radius 0.5 - slop band).
 echo "$OUT" | grep -q "\[hull\] capsule_hull rest_y=1990 sleep=true ok=true" || { echo "FAIL: kind-13 capsule hull-static rest witness failed"; exit 1; }
+# Kind-16 hull-hull rest: MEASURED rest_y=1990 milli (hull static top 1.0 +
+# dynamic hull bottom -1.0 - slop band; the kind-14 ground-rest parity at 990
+# shifted by the static's height), asleep.
+echo "$OUT" | grep -q "\[hull\] hull_hull rest_y=1990 sleep=true ok=true" || { echo "FAIL: kind-16 hull-hull rest witness failed"; exit 1; }
 # Determinism teeth: element-wise double-run identity + snapshot replay.
 echo "$OUT" | grep -q "\[hull\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[hull\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }

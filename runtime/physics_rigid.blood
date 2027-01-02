@@ -110,7 +110,8 @@ namespace niubee.runtime
 //                    fills up to 4 points riding the kinds-3/5/14 multi-point
 //                    solver lanes (ZERO solver arithmetic changes; the routing
 //                    audit found zero edits beyond the audit). Kind 16 stays
-//                    RESERVED for W3b hull-vs-hull statics. See the
+//                    RESERVED then for W3b hull-vs-hull statics (LANDED later
+//                    - see the HULL-HULL STATIC block). See the
 //                    RB_KIND_HULL_BOX_MP doc + physics_rigid_hullmp_tests.
 //                    W-MP3 WIRES the kind-15 ANALOGUE: kind 18
 //                    RB_KIND_HULL_AABB_MP (dynamic hull BODY vs static AABB -
@@ -127,10 +128,39 @@ namespace niubee.runtime
 //                    removable w.statics lane, like kind 15 - unlike kind 17's
 //                    non-removable hull statics). See the RB_KIND_HULL_AABB_MP
 //                    doc + physics_rigid_hullaabbmp_tests.
-//   NOT in v1    : hull-vs-hull statics (W3b - a new full-SAT kernel lands
-//                    unwired first, R197 precedent), hull-vs-dynamic pairs
-//                    (W4), eigen-aligned asymmetric hulls (W5) - the R201
-//                    spec's wave ladder.
+//   HULL-HULL STATIC (mesh-collision arc W3b wiring wave): kind 16
+//                    RB_KIND_HULL_HULL (dynamic hull BODY vs hull STATIC)
+//                    WIRES the already-pure full-SAT kernel
+//                    hull_vs_hull_contact (convex_hull_contact.blood, part
+//                    75) - the r66-spec W3b rung, the mesh-collision arc's
+//                    banked fallback turned primary. The build lane's hull-
+//                    body branch gains ONE loop over w.hull_statics reusing
+//                    the hoisted world-frame hull copy (wh) + world AABB
+//                    (hwa) the kind-15/22 lanes already compute; the static
+//                    hull is stored world-frame (the kinds 11/12/13
+//                    contract), so NO new transform exists. Role-reversed
+//                    n-FLIP (the kind-15 convention): the kernel's n runs
+//                    body-a->partner (the hull is passed first), so the
+//                    contact normal negates it. Single-point MTV v1 (the
+//                    kernel's contract; multi-point hull-hull clipping is a
+//                    later rung). ZERO solver arithmetic changes - every
+//                    routing site's generic predicate admits 16 with no
+//                    edits (the W2/W3 audit extended once more); fid band
+//                    384 + hull-index (DISJOINT: kind 18's 256+hs tops out
+//                    at RIGID_MAX_STATICS = 128 => 383; trimesh starts at
+//                    512). Hull statics have NO removal API => NO purge-gate
+//                    edit (the kind-17/19/20/21 precedent); CCD needs NO
+//                    edit (the hull-static AABB fold landed in part 61).
+//                    Neutrality by construction: the loop fires ONLY when a
+//                    world combines hull statics AND dynamic hull bodies (no
+//                    pre-wiring world does - grep-verified). See the
+//                    RB_KIND_HULL_HULL doc + physics_rigid_hullhull_tests +
+//                    the hull-demo hull_hull witness.
+//   NOT in v1    : hull-vs-dynamic pairs (W4), eigen-aligned asymmetric
+//                    hulls (W5), hull-vs-hull DYNAMIC pairs + multi-point
+//                    hull-hull manifolds (later rungs) - the R201 spec's
+//                    wave ladder. (Hull-vs-hull STATICS LANDED as kind 16 -
+//                    see the HULL-HULL STATIC block above.)
 //                    Kinematic bodies LANDED in B10 (the flag +
 //                    drive API + carried-body semantics; see the B10 block).
 //                    Continuous collision detection LANDED in B6 as adaptive substepping
@@ -1218,12 +1248,53 @@ pub const RB_KIND_HULL_GROUND: u64 = 14u64
 /// from kinds 12/13): the single-point friction anchor sits on the hull
 /// surface, so a SLIDING hull picks up torque - a manifold-shape limitation
 /// of the v1 kernel, NOT a wiring defect. HULL-VS-DYNAMIC pairs stay refused
-/// in v1 (the pair-loop skip gate - W4); hull-vs-hull statics ride W3b (a
-/// new full-SAT kernel lands unwired first, R197 precedent).
+/// in v1 (the pair-loop skip gate - W4); hull-vs-hull statics LANDED as kind
+/// 16 (the mesh-collision arc's W3b wiring wave - see RB_KIND_HULL_HULL).
 /// (Part 74 W-MP3: the MULTI-POINT counterpart is kind 18
 /// RB_KIND_HULL_AABB_MP, gated on the hull_aabbs_mp world flag - see that
 /// constant's doc.)
+/// (Mesh-collision arc W3b update: hull-vs-hull statics LANDED as kind 16 -
+/// see RB_KIND_HULL_HULL.)
 pub const RB_KIND_HULL_AABB: u64 = 15u64
+
+/// Contact-kind 16 (mesh-collision arc W3b wiring wave): the dynamic HULL vs
+/// hull-STATIC kind - the r66-spec W3b rung, wiring the already-pure full-SAT
+/// kernel hull_vs_hull_contact (convex_hull_contact.blood, part 75) as its
+/// solver consumer. SAME ROLES AS KIND 15 (hull DYNAMIC body a, hull STATIC
+/// partner - the ROLE-REVERSED consumer): the kernel's n runs FROM its first
+/// argument TOWARD its second = body-a TOWARD the partner (the hull is passed
+/// first), but RbContact wants FROM the partner TOWARD body-a, so the contact
+/// normal is the kernel's n scaled by -1 (the kind-15 flip convention; a wrong
+/// flip gives inverted normals -> wrong bounce/rest, the house trap class).
+/// The kernel's anchor q.point sits on hull A's surface = the DYNAMIC hull's
+/// surface (A's surface nearest B's centroid), so the block gather's generic
+/// r_a = pts - pos needs no adjustment. BOTH hulls are consumed WORLD-frame:
+/// the dynamic side reuses the hoisted per-step world transform (wh) the
+/// kind-15/22 lanes already compute ONCE per hull body per step, and the
+/// static side is stored world-frame (the kinds 11/12/13 hull-static
+/// contract) - NO new transform exists. Rides the kinds->2 BOX lane downstream
+/// with ZERO solver arithmetic changes (the verified-generic contract,
+/// re-audited at wiring time): velocity phase-1 EXCLUDES it (the frozen
+/// single-point lane is sphere-only), the block-normal sweep + friction pass
+/// GATHER it (kinds > 2 minus kinds 11/19; its static-partner routing mirrors
+/// kinds 5/8 - rb_block_dyn_partner false, mu = w.static_friction),
+/// rb_position_pass_box takes it as a STATIC partner (its dyn_partner list
+/// excludes 16 -> single-body push), and the warm cache ADMITS it like every
+/// other box kind. Single-point manifold (n_pts = 1, the kernel's v1 contract
+/// - multi-point hull-hull clipping is a later rung); static material pair
+/// (zero partner velocity/omega, w.static_restitution). fid band 384 + hull-
+/// static index - DISJOINT from every existing band (dynamic-pair codes <
+/// RIGID_MAX_BODIES = 64, statics 128+s, kind 17's 192+hsi, ground 254, kind
+/// 18's 256+hs up to RIGID_MAX_STATICS = 128 => 383, trimesh 512+t). Hull
+/// statics have NO removal API (R196) => NO purge/remap-gate edit (the kind-
+/// 17/19/20/21 precedent). CCD needs NO edit: the hull-static AABB fold
+/// landed in part 61 (rb_ccd_min_feature). DOCUMENTED kernel-contract
+/// limitations (carried over from kinds 12/13/15): the single-point friction
+/// anchor torque class (R199 observation 1) + the O(F_A*F_B) axis cost gated
+/// by the AABB broadphase (the kernel banner's limit class). HULL-VS-DYNAMIC
+/// pairs stay refused in v1 (the pair-loop skip gate - W4); hull-vs-hull
+/// DYNAMIC pairs + multi-point hull-hull manifolds are later rungs (W6+).
+pub const RB_KIND_HULL_HULL: u64 = 16u64
 
 /// Contact-kind 17 (Arc B deepening part 72, the W-MP2 wiring wave): the
 /// MULTI-POINT hull-static vs dynamic-BOX kind - the R206 hull_vs_box_manifold
@@ -1249,7 +1320,8 @@ pub const RB_KIND_HULL_AABB: u64 = 15u64
 /// friction pass GATHER it (kinds > 2 minus kind 11), rb_position_pass_box
 /// takes it as a STATIC partner (its dyn_partner list excludes 17 ->
 /// single-body push), and the warm cache ADMITS it like every other box kind.
-/// Kind 16 stays RESERVED for W3b hull-vs-hull statics (the R201 plan).
+/// Kind 16 LANDED for W3b hull-vs-hull statics (the mesh-collision arc's W3b
+/// wiring wave - see RB_KIND_HULL_HULL).
 pub const RB_KIND_HULL_BOX_MP: u64 = 17u64
 
 /// Contact-kind 18 (Arc B deepening part 74, the W-MP3 wiring wave): the
@@ -1401,11 +1473,12 @@ pub const RB_KIND_TRIMESH_HULL: u64 = 22u64
 /// game-visible record): an immutable hull plus its PRECOMPUTED world AABB
 /// (the broadphase gate and the CCD min-feature scan read the AABB; hull
 /// statics never change after add, so the cached AABB cannot go stale).
-/// STATIC-ONLY: dynamic hull bodies (an RB_SHAPE_HULL kind) stay a later
-/// wave; hull-vs-box is WIRED as kind 12 (part 64) and hull-vs-capsule as
-/// kind 13 (part 65) - all three primitive shapes collide with hull statics.
-/// (Part 67 W1 update: dynamic hull bodies landed as RB_SHAPE_HULL - see the
-/// W1 stage banner; this lane stays STATIC-only by construction.)
+/// STATIC-ONLY: the side table holds immovable colliders; hull-vs-box is
+/// WIRED as kind 12 (part 64), hull-vs-capsule as kind 13 (part 65), and
+/// hull-vs-hull as kind 16 (the mesh-collision arc's W3b wiring wave) - all
+/// existing dynamic shapes collide with hull statics. (Part 67 W1 update:
+/// dynamic hull bodies landed as RB_SHAPE_HULL - see the W1 stage banner;
+/// the lane itself stays STATIC-only by construction.)
 @derive(Copy) pub struct RbHullStatic {
     /// The built hull (world frame; obtained from hull_build / hull_of_mesh).
     pub hull: ConvexHull
@@ -3955,6 +4028,61 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>, gravity: Vec3 =
                         }
                     }
                     hs = hs + 1u64
+                }
+                // Mesh-collision arc W3b wiring wave: kind 16 (hull STATIC vs
+                // dynamic HULL - the r66-spec W3b rung on the already-pure
+                // full-SAT kernel hull_vs_hull_contact, convex_hull_contact
+                // .blood part 75). Reuses the HOISTED world-frame hull copy
+                // (wh) + world AABB (hwa) above - the kind-15 transform now
+                // serves THREE static families (AABB / hull / trimesh); the
+                // static hull is ALREADY world-frame (the kinds 11/12/13
+                // hull-static contract), so NO transform runs on it. N-FLIP
+                // (the kind-15 role-reversal convention): the kernel's n runs
+                // FROM its FIRST argument TOWARD its second = body-a TOWARD
+                // the partner (the hull is passed first), so cn = -kernel n
+                // restores RbContact's partner->body-a convention (a wrong
+                // flip gives inverted normals -> wrong bounce/rest, the house
+                // trap class). The anchor q.point sits on hull A's surface =
+                // the DYNAMIC hull's surface (the kernel anchors on A's
+                // surface nearest B's centroid), so the block gather's
+                // generic r_a = pts - pos needs no adjustment. Broadphase:
+                // the hoisted transformed world AABB vs the static's cached
+                // world AABB (strict aabb3_overlap - the kind-15/18/22 gate
+                // for the same body; separation on any axis is a sound
+                // reject, the kernel remains the exact authority behind the
+                // gate). Deterministic order: hull statics in insertion
+                // order, between the body's AABB-static and trimesh-static
+                // contacts. Static material pair + dead-partner conventions:
+                // identical to the kind-15 lane (zero partner velocity/omega,
+                // w.static_restitution; pa0 = pb0 = b.pos - the position pass
+                // reads pb0 only for dyn-partner kinds, which exclude 16).
+                // Single-point manifold (n_pts = 1, the kernel's v1 contract);
+                // feat slot 0 rides the kernel's packed winning-axis identity
+                // (the kinds 6/9/10/12/13/15 single-point precedent). Add-
+                // only: NO purge/remap-gate edit (the non-removable hull-
+                // static table, the kind-17/19/20/21 precedent). ZERO solver
+                // arithmetic changes (the routing sites' generic predicates
+                // admit 16 with no edits - the W2/W3 audit extended once
+                // more; the frozen sphere lane is UNREACHABLE for this kind:
+                // a hull body's radius is 0).
+                let hsi = 0u64
+                while hsi < w.hull_statics.len() {
+                    if aabb3_overlap(hwa, w.hull_statics[hsi].aabb) {
+                        let qh = hull_vs_hull_contact(wh, w.hull_statics[hsi].hull)
+                        if qh is .Some(q) {
+                            if q.depth > 0.0f32 {
+                                w.bodies[i].had_contact = true
+                                let cn = v3_scale(q.n, -1.0f32)
+                                let one_pt: [Vec3; 4] = [q.point, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
+                                let one_pen: [f32; 4] = [q.depth, 0.0f32, 0.0f32, 0.0f32]
+                                let one_feat: [u32; 4] = [q.feat, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE]
+                                let tb = rb_tangent_basis(cn)
+                                let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), b.pos, cn, one_pt, 1u64, w.static_restitution)
+                                out.push(RbContact { a: i, b: 0u64, s: hsi, kind: RB_KIND_HULL_HULL, n: cn, pen: q.depth, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: b.pos, pb0: b.pos, fid: i * 1024u64 + 384u64 + hsi, feat: one_feat })
+                            }
+                        }
+                    }
+                    hsi = hsi + 1u64
                 }
                 // Mesh-collision arc W3 (R239): kind 22 (trimesh-static vs
                 // dynamic HULL - the mesh-collision pillar's fourth wired

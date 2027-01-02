@@ -34,16 +34,23 @@ namespace hull.demo
 //   7. capsule_hull      - kind 13: a capsule dynamic body rests on a hull
 //                          static (the single-point lane unchanged - the
 //                          capsule manifold is a later wave);
-//   8. dual              - double-run bit-identity over the WHOLE battery
+//   8. hull_hull         - kind 16 (the mesh-collision arc's W3b wiring
+//                          wave): a dynamic cube-hull body rests on a hull
+//                          static through the full-SAT kernel's single-point
+//                          MTV lane (the first hull-vs-hull-static rung -
+//                          hull-vs-DYNAMIC pairs remain refused, the W2 skip
+//                          gate);
+//   9. dual              - double-run bit-identity over the WHOLE battery
 //                          (element-wise, rigid_states_equal - never folded
 //                          hashes);
-//   9. snapshot          - mid-flight snapshot restore replays identically
+//   10. snapshot          - mid-flight snapshot restore replays identically
 //                          (the ground-drop ballistic + contact regime).
 // The demo CONSUMES existing runtime capability only - it adds NO physics
 // code (the separation lint's experiments->runtime direction). Hull bodies
 // here NEVER pair with other dynamic bodies (the W2 skip gate: hull-vs-
 // dynamic pairs build no contacts); every hull body faces a static or the
-// ground plane.
+// ground plane (kind 16 pairs a hull body with a hull STATIC - the W3b
+// rung; hull-vs-DYNAMIC pairs stay refused).
 // ============================================================================
 
 const HMD_DT: f32 = 1.0f32 / 60.0f32
@@ -294,6 +301,19 @@ fn hmd_capsule_world() -> niubee.runtime.RigidWorld {
     return w
 }
 
+/// 8. Kind-16 world: hull static + dynamic HULL body dropped from y = 3 (the
+/// mesh-collision arc's W3b rung - the first hull-vs-hull-static collision,
+/// on the full-SAT kernel's single-point MTV lane). MEASURED: rest ~1.99
+/// (hull static top 1.0 + dynamic hull bottom -1.0 - slop band; the kind-14
+/// ground-rest parity at 0.99 shifted by the static's height), asleep.
+fn hmd_hullhull_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_hull_static(mut w, hmd_cube_hull())
+    w.static_friction = 0.5f32
+    assert niubee.runtime.rigid_add_hull(mut w, 1u64, v3d(0.0f32, 3.0f32, 0.0f32), hmd_cube_hull(), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    return w
+}
+
 /// Shared shape runner: steps the drop and returns the rest/sleep witness.
 fn hmd_run_shape(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> HmdShapeWit {
     let t = 0u64
@@ -384,7 +404,17 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_cp = hmd_close(cp_y, 1.99f32, 0.03f32) && cp_sleep
     say("[hull] capsule_hull rest_y=${hmd_milli(cp_y)} sleep=${cp_sleep} ok=${ok_cp}\n")?
 
-    // 8. Dual battery: every scene re-run on a FRESH world with the identical
+    // 8. Kind-16 hull-on-hull-static rest: MEASURED rest ~1.99 (hull static
+    //    top 1.0 + dynamic hull bottom -1.0 - slop band; the kind-14 ground-
+    //    rest parity at 0.99 shifted by the static's height), asleep.
+    let hh_w = hmd_hullhull_world()
+    let hh_wit = hmd_run_shape(mut hh_w, dt, g)
+    let hh_y = hh_wit.y
+    let hh_sleep = hh_wit.sleeping
+    let ok_hh = hmd_close(hh_y, 1.99f32, 0.03f32) && hh_sleep
+    say("[hull] hull_hull rest_y=${hmd_milli(hh_y)} sleep=${hh_sleep} ok=${ok_hh}\n")?
+
+    // 9. Dual battery: every scene re-run on a FRESH world with the identical
     //    schedule; element-wise state identity required (never folded hashes).
     let gw2 = hmd_ground_world()
     let _g2wit = hmd_run_ground(mut gw2, dt, g)
@@ -400,6 +430,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let _sp2wit = hmd_run_shape(mut spw2, dt, g)
     let cpw2 = hmd_capsule_world()
     let _cp2wit = hmd_run_shape(mut cpw2, dt, g)
+    let hh_w2 = hmd_hullhull_world()
+    let _hh2wit = hmd_run_shape(mut hh_w2, dt, g)
     let dual = true
     if !niubee.runtime.rigid_states_equal(gw, gw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(ew, ew2) { dual = false }
@@ -408,14 +440,15 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(ow, ow2) { dual = false }
     if !niubee.runtime.rigid_states_equal(spw, spw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cpw, cpw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(hh_w, hh_w2) { dual = false }
     say("[hull] dual=${dual}\n")?
 
-    // 9. Snapshot round-trip on the ground drop (mid-flight ballistic state
+    // 10. Snapshot round-trip on the ground drop (mid-flight ballistic state
     //    at tick 10, replayed through the contact regime).
     let ok_snap = hmd_run_ground_snapshot(dt, g)
     say("[hull] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_g && ok_e && ok_s && ok_c && ok_o && ok_sp && ok_cp && dual && ok_snap
+    let ok = ok_g && ok_e && ok_s && ok_c && ok_o && ok_sp && ok_cp && ok_hh && dual && ok_snap
     if ok { say("[hull] checks green\n")? }
     if !ok { say("[hull] checks FAILED\n")? }
     0u8
